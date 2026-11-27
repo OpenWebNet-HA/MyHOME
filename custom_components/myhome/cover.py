@@ -177,6 +177,7 @@ from .discovery import (
     config_for,
     default_known_keys,
     parse_unique_id,
+    prune_entity,
 )
 from .gateway import (
     FrameScheduler,
@@ -2485,14 +2486,15 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         ):
             return
         key = str(self._device_id)
+        dev_str = key[2:] if key.startswith("2-") else key
         runtime = get_runtime_data(entry)
         if runtime is not None:
             cover_entities = runtime.entities.get(PLATFORM)
             if isinstance(cover_entities, dict) and cover_entities.get(key) is self:
                 cover_entities.pop(key, None)
         options = dict(getattr(entry, "options", None) or {})
-        legacy_key = _legacy_zero_padded_key(key)
-        keys_to_drop = {key} | ({legacy_key} if legacy_key is not None else set())
+        legacy_key = _legacy_zero_padded_key(dev_str)
+        keys_to_drop = {key, dev_str} | ({legacy_key} if legacy_key is not None else set())
         changed = False
         for option_key in (
             CONF_ADVANCED_COVERS,
@@ -2516,10 +2518,15 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             entry_mac = str((getattr(entry, "data", None) or {}).get(CONF_MAC, "") or "")
             prefixes = {p for p in (self._gateway_handler.mac, entry_mac) if p}
             for prefix_mac in prefixes:
-                if old_entity_id := reg.async_get_entity_id(
-                    "number", DOMAIN, f"{prefix_mac}-2-{key}-min_position_delta"
+                if (
+                    (
+                        old_entity_id := reg.async_get_entity_id(
+                            "number", DOMAIN, f"{prefix_mac}-2-{dev_str}-min_position_delta"
+                        )
+                    )
+                    and (reg_ent := reg.async_get(old_entity_id)) is not None
                 ):
-                    reg.async_remove(old_entity_id)
+                    prune_entity(hass, reg, reg_ent, entry.entry_id)
         except Exception:  # pragma: no cover - registry unavailable in minimal mocks
             pass
 
