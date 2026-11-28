@@ -2027,7 +2027,9 @@ test("every drawing a screen can pick is a themed inline SVG, and A-09 has none"
   const bytes = statSync(new URL("panel-calibration-illustrations-svg.js", panel)).size;
   // 150 KB (it was 110): twenty drawings since 28 Nov, the four new touch versions with the hand on the ①/② pill and
   // the pill outlined in every sequence, at the same precision (a tenth of a unit) and already the shortest markup.
-  assert.ok(bytes <= 150 * 1024, `${bytes} bytes of drawings`);
+  // 160 KB since the one line weight (28 Nov): a thick Figma line drawn thinner keeps its outer edge with a second
+  // shape under the fill, so the cover's parts still meet.
+  assert.ok(bytes <= 160 * 1024, `${bytes} bytes of drawings`);
   assert.match(table, /"05": \["window-closed"/);
   assert.doesNotMatch(table, /"09":/, "A-09 has no drawing");
   const t = (key) => translations.en[key] || key;
