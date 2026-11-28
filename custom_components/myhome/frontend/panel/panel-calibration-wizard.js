@@ -56,6 +56,9 @@ const SHEET_MS = 220;
 const IDLE_LEASE_SECONDS = 1800;
 /** The positioning of a cover with no known closing time waits this long at most (seconds). */
 const HOME_FALLBACK_S = 120;
+/** After «È già chiusa, avanti» on that positioning, the session starts on a still cover this long after the press at
+ * the earliest (seconds; the backend's ECHO_WINDOW), so the close's late statuses come first. */
+const HOME_EARLY_S = 1.5;
 /** A stop frame between these times is an actuator's timer (about 60 s), never the real end of the run. */
 export const TIMER_STOP_SECONDS = screens.TIMER_STOP_SECONDS;
 // Phases a press goes through before the cover stops again: the press that started them still counts.
@@ -1266,6 +1269,9 @@ export class CalibrationWizard {
     if (id === "repeat:closing") { local.ackDescent = false; local.invalidRun = null; return this._send("repeat", { direction: "closing" }); }
     // The ascent's own «Ripeti»: the cover goes back down by itself, then the ascent from the rest.
     if (id === "repeat:opening") { Object.assign(local, { ackAscent: false, invalidRun: null, travelTyped: null, rehomeRepeat: true }); return this._send("repeat", { direction: "opening" }); }
+    // C-04's «È già chiusa, avanti»: the first close ends now, as when it is over. The session's (`rehoming`) by its
+    // `endpoint`; Home Assistant's before «Solo i tempi» by its Stop, then the session once the cover is still.
+    if (id === "already-closed") return local.homing ? this._homeEarly() : this._send("endpoint");
     if (["next", "lift", "endpoint", "repeat", "repeat_step", "accept", "repeat_check", "redo_readings", "continue_anyway", "continue", "skip"].includes(id)) return this._send(id);
     // "It did not do what it should" (A-05): today the run is stopped and S-01 offers to start over (a later backend will repeat the step).
     // Stop during the positioning before a times-only measurement: Home Assistant stops the cover, nothing started.
@@ -1667,6 +1673,22 @@ export class CalibrationWizard {
     return true;
   }
 
+  /**
+   * «È già chiusa, avanti» during the close before «Solo i tempi»: Home Assistant stops the cover (its one Stop, if
+   * not written yet), and the close counts as over once the cover is still and HOME_EARLY_S have passed (the close's
+   * own late statuses must not reach the session, where any movement ends it).
+   */
+  _homeEarly() {
+    const homing = this._local.homing;
+    if (!homing || homing.early != null) return;
+    homing.early = Date.now();
+    if (!homing.stopSent) {
+      homing.stopSent = true;
+      Promise.resolve(this._context.hass.callService?.("cover", "stop_cover", { entity_id: homing.entity })).catch(() => {});
+    }
+    this._homeTick();
+  }
+
   _homeTick() {
     const local = this._local, homing = local.homing;
     if (!homing || !this._root) { clearInterval(this._homeTimer); this._homeTimer = null; return; }
@@ -1688,7 +1710,9 @@ export class CalibrationWizard {
       homing.stopSent = true;
       Promise.resolve(this._context.hass.callService?.("cover", "stop_cover", { entity_id: homing.entity })).catch(() => {});
     }
-    const done = (still && state.state === "closed" && homing.moved) || (estimated && still) || (homing.seconds == null && elapsed >= HOME_FALLBACK_S && still);
+    const early = homing.early != null && Date.now() - homing.early >= HOME_EARLY_S * 1000;
+    const done = (still && state.state === "closed" && homing.moved) || (estimated && still) || (homing.seconds == null && elapsed >= HOME_FALLBACK_S && still)
+      || (early && still);
     if (!done) { this._patch(this._screen()); return; }
     clearInterval(this._homeTimer); this._homeTimer = null;
     local.homing = null;

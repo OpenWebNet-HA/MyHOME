@@ -171,8 +171,11 @@ class CalibrationSession:
         # (see `stop_awaits_endpoint`): seconds from the motor start, rounded as `endpoint`.
         self.motor_stopped = False
         self.stopped_elapsed: float | None = None
-        # The direction (True: opening) and the time a full run was confirmed, to recognise its own late statuses.
+        # The direction (True: opening) and the time a full run was confirmed (or a close back to the rest ended by the
+        # operator, see `already_closed`), to recognise its own late statuses.
         self.run_end: tuple[bool, float] | None = None
+        # The sequence of the view that published the start of the current run back (see `press_in_rehoming`).
+        self.back_sequence: int | None = None
         # The sequence of the view that published that stop (see `press_across_stop`).
         self.stop_sequence: int | None = None
         # The sequence of the view that published a run ended at the actuator's own stop (see `press_after_arrival`).
@@ -1013,6 +1016,7 @@ class CalibrationSession:
             return
         self.once_stopped(written, self.go_back)
         self.emit()
+        self.back_sequence = self.sequence
 
     def once_stopped(self, written: asyncio.Future[float], then: Callable[[], None]) -> None:
         """Once this Stop is written (within STOP_QUEUE_SECONDS) and after a pause, `then`: never a reversal on the fly."""
@@ -1020,13 +1024,16 @@ class CalibrationSession:
         self.arm_deadline(STOP_QUEUE_SECONDS, "not_stopped")
 
         def done(future: asyncio.Future[float]) -> None:
-            if self._motion_token is not token or self.phase not in BACK:
+            if self._motion_token is not token or not self.active:
                 return
             if future.cancelled():
                 self.interrupt("not_delivered")
                 return
             cast(asyncio.TimerHandle, self.deadline).cancel()
-            self.settle = self.hass.loop.call_later(RECLOSE_SETTLE_SECONDS, then)
+            # A close back to the rest the operator ended before this Stop was written (`already_closed`): this Stop
+            # was its only one, and nothing follows it.
+            if self.phase in BACK:
+                self.settle = self.hass.loop.call_later(RECLOSE_SETTLE_SECONDS, then)
         written.add_done_callback(done)
 
     def go_back(self) -> None:
@@ -1078,6 +1085,42 @@ class CalibrationSession:
                 self.back_done()
         elif event.state == 0:
             self.stop_before_movement(event)
+
+    def already_closed(self) -> None:
+        """`endpoint` during `rehoming`: the operator sees the cover already at the rest («It is already closed,
+        continue»). The close back ends now, as at its stop (`back_done`): 0 %, `confirm_closed`, the ascent ready.
+
+        Accepted in every `rehoming` (the session does not know which is the first: the panel offers it only before
+        the first ascent), at any stage, with one Stop: before the close is queued (`stopping`: its Stop still on
+        its way, or the pause after it) that Stop is the only one, and the pause is cancelled; once the close is
+        queued (`starting`, `running`) the close never goes out if not written yet (a new motion token), and
+        `back_done` writes the Stop (a timer actuator keeps its relay on). The close's own late statuses within
+        ECHO_WINDOW (its movement, the stop) change nothing. Nothing else is trusted: an ascent started from a cover
+        not fully closed comes out short and is repeated, as today.
+        """
+        if self.phase != "rehoming":
+            raise ProfileError("calibration_step")
+        self.run_end = (False, monotonic())
+        if self.back_stage != "stopping":
+            self._motion_token = object()
+            self.back_done()
+            return
+        if self.settle:
+            self.settle.cancel()
+            self.settle = None
+        # The Stop still on its way keeps its limit (`not_stopped`) and its check (`not_delivered`), see `once_stopped`.
+        self.started_at = None
+        self.confirm_position(0)
+        self.back_stage = self.risen = None
+        self.phase = "confirm_closed"
+        self.emit()
+
+    def press_in_rehoming(self, msg: dict[str, Any]) -> bool:
+        """An `endpoint` during `rehoming` sent against an earlier view of the same close back (its stage moved on
+        meanwhile: the Stop written, the close started) still ends it: at every stage it means the same."""
+        sequence = msg.get("sequence")
+        return (msg["action"] == "endpoint" and self.phase == "rehoming" and self.back_sequence is not None
+                and isinstance(sequence, int) and self.back_sequence <= sequence <= self.sequence)
 
     def back_done(self) -> None:
         """At the end stop: its stop status came, or the time allowed for the run back has passed.
@@ -1132,7 +1175,8 @@ class CalibrationSession:
             return self.view()
         if self.active and self.press_after_arrival(msg):
             return self.view()
-        if not self.active or (msg.get("sequence") != self.sequence and not self.press_across_stop(msg)):
+        if not self.active or (msg.get("sequence") != self.sequence and not self.press_across_stop(msg)
+                               and not self.press_in_rehoming(msg)):
             raise ProfileError("calibration_step")
         entry, entity = target(self.hass, self.entry_id, self.cover.entity_id)
         if not snapshot(self.hass, self.store, entry, entity)["writable"]:
@@ -1154,6 +1198,8 @@ class CalibrationSession:
             self.start_lift()
         elif action in {"open", "close"}:
             self.move(action)
+        elif action == "endpoint" and self.phase == "rehoming":
+            self.already_closed()
         elif action == "endpoint":
             self.endpoint()
         elif action == "lift":

@@ -174,7 +174,7 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
       phase: message.home && slowHome ? "rehoming" : "confirm_closed", back_stage: message.home && slowHome ? "stopping" : null,
       rehome_seconds: message.home && slowHome ? 27.5 : null, home: !!message.home, reason: null, values: {}, ended_by: {}, stop_requested: false, slats: message.slats === true,
       save_modes: saveModes(message),
-      samples: {}, lift_taken: false, reclose_seconds: null, reopen_seconds: null, back_stage: null, _started: null };
+      samples: {}, lift_taken: false, reclose_seconds: null, reopen_seconds: null, _started: null };
   };
   /** An interruption of a guided session drops its values and its tap. */
   const forgetTap = () => { if (session?.mode === "guided") { session.samples = {}; session.lift_taken = false; } };
@@ -323,6 +323,8 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
     if (action === "open" && session.phase === "confirm_closed") Object.assign(session, { phase: "starting_open", reason: null });
     else if (action === "open" && session.phase === "confirm_lift") Object.assign(session, { phase: "starting_lift", reason: null });
     else if (action === "close" && session.phase === "confirm_open") Object.assign(session, { phase: "starting_close", reason: null });
+    // «È già chiusa, avanti» during a close to the rest: it ends at once, as `rehomed()`.
+    else if (action === "endpoint" && session.phase === "rehoming") Object.assign(session, { phase: "confirm_closed", rehome_seconds: null, back_stage: null, _started: null });
     else if (action === "endpoint" && ["opening", "closing"].includes(session.phase)) {
       session.values[`${session.phase}_time`] = session.motor_stopped ? session.stopped_elapsed : clock - session._started;
       // What ended the run, as Home Assistant's `ended_by`.
