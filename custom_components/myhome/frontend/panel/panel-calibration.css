@@ -1400,8 +1400,10 @@ dialog.cal-dialog .cal-assign-intro { margin: 0; font-size: var(--cal-fs-14); li
    never changed between steps nor within one: the content starts at the top and scrolls, the footer and Stop never move.
    The free height around the centred dialogs is shared 48:92 above and below. Inside, the phone's shell (above). */
 dialog.cal-flow { position: fixed; inset: 0; z-index: 9; display: flex; flex-direction: column; align-items: center; box-sizing: border-box; width: 100%;
-  max-width: none; height: 100%; max-height: none; margin: 0; padding: 0 24px; border: 0; background: transparent; color: var(--primary-text-color);
+  max-width: none; height: 100%; max-height: none; margin: 0; padding: 0 24px; border: 0; border-radius: 0; background: transparent; color: var(--primary-text-color);
   overflow: hidden; overflow: clip; --cal-flow-safe-top: var(--cal-safe-top); --cal-flow-safe-bottom: var(--cal-safe-bottom); }
+/* Square: the frame is the whole window and clips what it holds, so the shell's 18 px dialog corners (`dialog`) cut the
+   corners of a box that touches the window's edge (the tendina's bottom corners); the boxes draw their own corners. */
 /* `clip`, not only `hidden`: a dialog with hidden overflow can still be scrolled by the browser, and WebKit
    (Safari, the Home Assistant app) scrolled it to its focused box while that box slid in from under the window (its
    transform overflowing the dialog), so the sheet showed far higher, then fell into place when the slide ended. A dialog

@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { after, afterEach, describe, test } from "node:test";
 
-import { cascadeCss, rule, winner } from "./css-cascade.mjs";
+import { block, cascadeCss, rule, winner } from "./css-cascade.mjs";
 import { sampleOverview } from "./fake-calibration.mjs";
 import { panelCss as css } from "./panel-css.mjs";
 import { dom, mount, move, pageTab, recalibrateFromCard, reset, settle, tick } from "./wizard-harness.mjs";
@@ -703,6 +703,26 @@ describe("the flow's dialog clips", async () => {
   test("the flow's dialog clips (it cannot be scrolled): the sheet rises from the bottom edge, whatever the panel's scroll", () => {
     const css = read("panel-calibration.css");
     assert.match(css, /dialog\.cal-flow \{[^}]*overflow: hidden; overflow: clip;/);
+  });
+
+  test("a sheet from the bottom is square at the bottom on the phone, its top corners rounded; the centred dialogs keep theirs", () => {
+    // The frame is the whole window and clips: the shell's 18 px dialog corners (`dialog`) cut the tendina's bottom corners.
+    const frame = dom.window.document.createElement("dialog");
+    frame.className = "cal-flow";
+    assert.equal(winner(frame, "border-radius"), "0", "the window's frame has no corners of its own");
+    assert.match(cascadeCss, /(?:^|\})\s*dialog \{[^}]*border-radius: 18px;/, "the shell's own dialogs keep theirs");
+    // The tendina (up to 511 px): the flows, a cover's details and the tab's sheets; the maintainer's sheets and the
+    // wizard's confirmations: rounded top, square bottom.
+    const phone = block("@media (max-width: 511px) {\n  dialog.cal-flow {");
+    assert.match(phone, /\.cal-flow-box \{[^}]*border-radius: var\(--cal-r-14\) var\(--cal-r-14\) 0 0;/);
+    assert.match(block("@media (max-width: 511px) {\n  dialog.cal-dialog.cal-sheet {"), /dialog\.cal-dialog\.cal-sheet \{[^}]*border-radius: var\(--cal-r-14\) var\(--cal-r-14\) 0 0;/);
+    assert.match(cascadeCss, /dialog\.cal-dialog \{ width: 100%; max-width: none; max-height: 90vh; margin: auto 0 0; border-radius: 18px 18px 0 0;/);
+    assert.match(cascadeCss, /\.wiz-dialog \.wiz-dialog-card \{ width: 100%; max-width: none; box-sizing: border-box; border-radius: 18px 18px 0 0;/);
+    // Centred (from 512 px): unchanged, rounded on every side.
+    assert.match(cascadeCss, /\.cal-flow-box \{ position: relative;[^}]*border-radius: var\(--cal-r-14\);/);
+    assert.match(cascadeCss, /dialog\.cal-dialog\.cal-sheet \{ box-sizing: border-box;[^}]*border-radius: var\(--cal-r-14\);/);
+    // Inside the frame nothing rounds the box's bottom: the shell and its content are square.
+    assert.match(cascadeCss, /\.cal-flow \.wiz \{[^}]*border: 0; border-radius: 0;/);
   });
 });
 
