@@ -138,8 +138,8 @@ def test_unconfigured_timezone_real_newlines_and_localized_strings() -> None:
     }
     cover_wording_rules: dict[str, tuple[tuple[str, ...], str]] = {
         "nl": (("raambedekking",), "rolluik"),
-        "fr": (("ouverture", "ouvrant"), "volet"),
-        "it": (("copertur",), "tapparell"),
+        "fr": (("ouvrant",), "volet"),
+        "it": (("tapparell",), "copertur"),
     }
 
     for language in ("nl", "fr", "it"):

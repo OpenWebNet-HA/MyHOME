@@ -722,16 +722,47 @@
             "title": "Step 1 of 2: Closing — click Submit at end stop",
             "description": "**{name}** is closing. Click **Submit** the instant it reaches the bottom end stop (closing this dialog stops the motor immediately)."
           },
+          "timed_close_retry": {
+            "title": "Step 1 of 2: Closing run discarded",
+            "description": "**{name}** stopped before you clicked **Submit** (for example at the actuator's run-time limit or due to an external command), or the measured duration was outside the valid 1–300 s range, so that run was discarded.\n\nMake sure **{name}** is fully open and stationary, then repeat the closing run or enter travel times manually:",
+            "menu_options": {
+              "timed_close_ready": "Repeat closing measurement",
+              "manual_entry": "Enter travel times manually"
+            }
+          },
+          "timed_close_check": {
+            "title": "Step 1 of 2: Confirm bottom end stop",
+            "description": "Recorded closing time for **{name}**: **{down} s**.\n\nDid **{name}** physically reach its **fully closed** end stop right when you clicked **Submit**?",
+            "menu_options": {
+              "timed_open_ready": "Yes — continue to opening measurement",
+              "timed_close_ready": "No — repeat closing measurement",
+              "manual_entry": "Enter travel times manually"
+            }
+          },
           "timed_open_ready": {
             "title": "Step 2 of 2: Ready to time opening",
-            "description": "Measured closing time for **{name}**: **{down} s**.\n\nClick **Submit** to start opening and time the upward run, or tick the box below to reuse **{down} s** for both directions.",
-            "data": {
-              "reuse_down_for_up": "Reuse closing time for opening (skip upward run)"
-            }
+            "description": "Confirmed closing time for **{name}**: **{down} s**. Opening is measured separately because lifting the cover's weight against gravity is usually slower.\n\nMake sure **{name}** is fully closed, then click **Submit** to start opening it. Be ready to click **Submit** again the instant it reaches the top end stop."
           },
           "timed_open_stop": {
             "title": "Step 2 of 2: Opening — click Submit at end stop",
             "description": "**{name}** is opening. Click **Submit** the instant it reaches the top end stop (closing this dialog stops the motor immediately)."
+          },
+          "timed_open_retry": {
+            "title": "Step 2 of 2: Opening run discarded",
+            "description": "**{name}** stopped before you clicked **Submit** (for example at the actuator's run-time limit or due to an external command), or the measured duration was outside the valid 1–300 s range, so that run was discarded.\n\nMake sure **{name}** is fully closed and stationary, then repeat the opening run or enter travel times manually:",
+            "menu_options": {
+              "timed_open_ready": "Repeat opening measurement",
+              "manual_entry": "Enter travel times manually"
+            }
+          },
+          "timed_open_check": {
+            "title": "Step 2 of 2: Confirm top end stop",
+            "description": "Recorded opening time for **{name}**: **{up} s**.\n\nDid **{name}** physically reach its **fully open** end stop right when you clicked **Submit**?",
+            "menu_options": {
+              "confirm_save": "Yes — review and save travel times",
+              "timed_open_ready": "No — repeat opening measurement",
+              "manual_entry": "Enter travel times manually"
+            }
           },
           "manual_entry": {
             "title": "Enter cover travel times",
@@ -788,16 +819,47 @@
             "title": "Step 1 of 2: Closing — click Submit at end stop",
             "description": "**{name}** is closing. Click **Submit** the instant it reaches the bottom end stop (closing this dialog stops the motor immediately)."
           },
+          "timed_close_retry": {
+            "title": "Step 1 of 2: Closing run discarded",
+            "description": "**{name}** stopped before you clicked **Submit** (for example at the actuator's run-time limit or due to an external command), or the measured duration was outside the valid 1–300 s range, so that run was discarded.\n\nMake sure **{name}** is fully open and stationary, then repeat the closing run or enter travel times manually:",
+            "menu_options": {
+              "timed_close_ready": "Repeat closing measurement",
+              "manual_entry": "Enter travel times manually"
+            }
+          },
+          "timed_close_check": {
+            "title": "Step 1 of 2: Confirm bottom end stop",
+            "description": "Recorded closing time for **{name}**: **{down} s**.\n\nDid **{name}** physically reach its **fully closed** end stop right when you clicked **Submit**?",
+            "menu_options": {
+              "timed_open_ready": "Yes — continue to opening measurement",
+              "timed_close_ready": "No — repeat closing measurement",
+              "manual_entry": "Enter travel times manually"
+            }
+          },
           "timed_open_ready": {
             "title": "Step 2 of 2: Ready to time opening",
-            "description": "Measured closing time for **{name}**: **{down} s**.\n\nClick **Submit** to start opening and time the upward run, or tick the box below to reuse **{down} s** for both directions.",
-            "data": {
-              "reuse_down_for_up": "Reuse closing time for opening (skip upward run)"
-            }
+            "description": "Confirmed closing time for **{name}**: **{down} s**. Opening is measured separately because lifting the cover's weight against gravity is usually slower.\n\nMake sure **{name}** is fully closed, then click **Submit** to start opening it. Be ready to click **Submit** again the instant it reaches the top end stop."
           },
           "timed_open_stop": {
             "title": "Step 2 of 2: Opening — click Submit at end stop",
             "description": "**{name}** is opening. Click **Submit** the instant it reaches the top end stop (closing this dialog stops the motor immediately)."
+          },
+          "timed_open_retry": {
+            "title": "Step 2 of 2: Opening run discarded",
+            "description": "**{name}** stopped before you clicked **Submit** (for example at the actuator's run-time limit or due to an external command), or the measured duration was outside the valid 1–300 s range, so that run was discarded.\n\nMake sure **{name}** is fully closed and stationary, then repeat the opening run or enter travel times manually:",
+            "menu_options": {
+              "timed_open_ready": "Repeat opening measurement",
+              "manual_entry": "Enter travel times manually"
+            }
+          },
+          "timed_open_check": {
+            "title": "Step 2 of 2: Confirm top end stop",
+            "description": "Recorded opening time for **{name}**: **{up} s**.\n\nDid **{name}** physically reach its **fully open** end stop right when you clicked **Submit**?",
+            "menu_options": {
+              "confirm_save": "Yes — review and save travel times",
+              "timed_open_ready": "No — repeat opening measurement",
+              "manual_entry": "Enter travel times manually"
+            }
           },
           "manual_entry": {
             "title": "Enter cover travel times",

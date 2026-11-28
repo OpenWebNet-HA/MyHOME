@@ -214,6 +214,9 @@ OFF_SETTLE_DELAY = 0.2
 # no late event-session status frame followed.
 _EMPTY_PROBE_GRACE_S = 0.25
 
+# Failsafe ceiling for an interactive guided manual timing run (covers M=2 300 s + margin).
+MANUAL_TIMING_RUN_TIMEOUT = CALIBRATION_MAX_RUN + 30.0
+
 # Longest an impulse-cover frame may wait for its write confirmation, the bound a
 # door-entry unlock has (lock.LOCK_WRITE_TIMEOUT, MyHOME#835): a pulse written long after
 # the request would move the gate when nobody is watching any more, so it is withdrawn.
@@ -1184,18 +1187,27 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             self._cancel_wall_settle()
             self._travel_recomputed.set()
 
+    @property
+    def is_calibrating(self) -> bool:
+        """Return True if auto-calibration or a guided manual timing session owns this cover."""
+        return bool(self._calibrating or self._manual_timing_owner is not None)
+
     def _cancel_manual_timing_failsafe(self) -> None:
         """Cancel any pending manual-timing failsafe timer."""
         if self._manual_timing_failsafe_unsub is not None:
             self._manual_timing_failsafe_unsub()
             self._manual_timing_failsafe_unsub = None
 
-    def begin_manual_timing(self, owner: object | None = None) -> bool:
+    def begin_manual_timing(self, owner: Any = None) -> bool:
         """Disable early travel-timer settling during a guided manual timing run."""
         token = owner if owner is not None else self
         if self._manual_timing_owner is not None and self._manual_timing_owner is not token:
             return False
-        if self._calibrating or self.calibration_hub.is_calibrating:
+        hub = getattr(self, "calibration_hub", None)
+        if self._calibrating or (
+            hub is not None
+            and (hub.is_calibrating or bool(hub.queued_covers) or hub.is_batch_running)
+        ):
             return False
         self._cancel_manual_timing_failsafe()
         self._manual_timing_owner = token
@@ -1209,10 +1221,13 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 if self._manual_timing_owner is token:
                     self._manual_timing_owner = None
                 self._settles_on_timer = True
+                self._recompute_active_settle()
+                if bool(self._attr_is_opening or self._attr_is_closing):
+                    target_hass.async_create_task(self.async_stop_cover())
 
             self._manual_timing_failsafe_unsub = async_call_later(
                 target_hass,
-                CALIBRATION_RUN_TIMEOUT,
+                MANUAL_TIMING_RUN_TIMEOUT,
                 HassJob(
                     _restore_on_timeout,
                     f"myhome cover manual timing failsafe {self._full_where}",
@@ -2596,7 +2611,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             raise HomeAssistantError(
                 f"{self._display_name}: cannot calibrate while actuator is locked (WHO=14)"
             )
-        if self._calibrating:
+        if self.is_calibrating:
             raise HomeAssistantError(
                 f"{self._display_name} is already being calibrated",
                 translation_domain=DOMAIN,
@@ -2624,6 +2639,15 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 if self._calibration_interrupted:
                     self._fire_calibration_event("failed", error=self._calibration_interrupted)  # type: ignore
                     raise CalibrationInterrupted(self._display_name, self._calibration_interrupted)
+                if bool(getattr(self, "is_calibrating", False)):
+                    err = HomeAssistantError(
+                        f"{self._display_name} is already being calibrated",
+                        translation_domain=DOMAIN,
+                        translation_key="calibration_in_progress",
+                        translation_placeholders={"name": self._display_name},
+                    )
+                    self._fire_calibration_event("failed", error=str(err))
+                    raise err
                 hub.active_cover = self
                 self._calibrating = True
                 self._position_drift_bound = None
@@ -2701,6 +2725,20 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             self._gateway_handler.log_id, self._full_where, down, up,
         )
         return result
+
+    @callback
+    def confirm_open_end_stop(self) -> None:
+        """Confirm the cover reached its 100% open end stop after guided calibration."""
+        self._attr_is_closed = False
+        self._attr_current_cover_position = 100
+        self._start_position = 100
+        self._strategy.on_position_confirmed(self, 100, "calibration")
+        self._position_drift_bound = 0.0
+        if self._slat_tilt:
+            self._attr_current_cover_tilt_position = 100
+        self._refresh_travel_attributes()
+        if self.hass is not None:
+            self.async_write_ha_state()
 
     def _promote_to_timed_strategy(self) -> None:
         """Let the strategy pick its successor once travel times are calibrated.
@@ -3610,7 +3648,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 )
             return
 
-        if self._calibrating:
+        if self.is_calibrating:
             raise HomeAssistantError(
                 f"{self.entity_id} is being calibrated; try again when it has finished",
                 translation_domain=DOMAIN,
@@ -4105,7 +4143,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         if ATTR_TILT_POSITION not in kwargs:
             return
         target_tilt = max(0, min(100, int(round(float(kwargs[ATTR_TILT_POSITION])))))
-        if self._calibrating:
+        if self.is_calibrating:
             raise HomeAssistantError(
                 f"{self.entity_id} is being calibrated; try again when it has finished",
                 translation_domain=DOMAIN,

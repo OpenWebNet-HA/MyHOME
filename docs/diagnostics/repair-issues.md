@@ -408,7 +408,7 @@ Because saving the actuator's relay cutoff as the cover's travel time would prod
 1. **Guided Start → Stop Repair Flow (Recommended)**:
    - Open **Settings → System → Repairs** and click **Fix** on the issue card.
    - Choose one of three options:
-     - **Guided Start → Stop measurement**: Verifies the cover is available, unlocked (`WHO = 14`), and not already calibrating, then drives the cover closed (disabling early timer settle under a `180 s` failsafe so tall covers never settle prematurely), stops immediately when you click **Submit** at the bottom end stop, optionally reuses the closing time or performs the same timed opening measurement, and lets you review and save the exact durations (`1.0–300.0 s`) directly (`calibration_source: manual`). Closing the dialog mid-run automatically stops the motor.
+     - **Guided Start → Stop measurement**: Verifies the cover is available, unlocked (`WHO = 14`), and not already calibrating (including queued or sequential batch runs), then times **closing and opening separately** (because lifting the cover's weight against gravity is usually slower than closing): first driving the cover closed and then driving it back open (disabling early timer settle under a `330 s` — `CALIBRATION_MAX_RUN + 30 s` — failsafe so tall covers up to `300 s` never settle prematurely, while automatically stopping the motor if the dialog is abandoned). Each timed run stops immediately when you click **Submit** at the physical end stop; if the cover stops on its own before **Submit** (for example at its `60 s` / `120 s` actuator run-time cutoff or due to an external command) or the measured duration falls outside `1.0–300.0 s`, the run is automatically discarded into a retry prompt. After each valid run, the wizard asks you to confirm that the cover physically reached its end stop before keeping the time, then lets you review and save both durations (`1.0–300.0 s`, `calibration_source: manual`) and anchors the cover at `100 %` open. Closing the dialog mid-run automatically stops the motor.
      - **Enter travel times manually**: Enter known `travel_time_down` and `travel_time_up` values (`1.0–300.0 s`).
      - **Reset to default**: Clears stored calibration and returns to `myhome.yaml` or the `25 s` default.
 2. **Manual Service Action**:
@@ -432,7 +432,7 @@ At startup or entry reload, MyHOME inspects persisted `cover_travel_times` entri
 Entries saved with `source: "manual"` or `source: "copied"`, native `Dimension 10` position-reporting covers, disabled or deleted entities, ignored addresses, and `slat_time`- or `min_motor_pulse`-only records are never flagged.
 
 ### How to resolve
-1. Open **Settings → System → Repairs** and click **Fix** on the issue card to launch the interactive **Guided Start → Stop** Repair Flow (time the cover interactively with safety checks for availability, `WHO = 14` actuator lock, and active calibration, enter exact manual travel times, or reset to default).
+1. Open **Settings → System → Repairs** and click **Fix** on the issue card to launch the interactive **Guided Start → Stop** Repair Flow (times closing and opening separately under a `330 s` failsafe with pre-Submit cutoff/interruption rejection, post-run end-stop confirmation, `WHO = 14` actuator lock and active/queued calibration checks, and `100 %` open anchoring on save — or lets you enter exact manual travel times or reset to default).
 2. Alternatively, call `myhome.set_cover_travel_time` with the cover's measured travel times or `myhome.reset_cover_travel_time`.
 
 ### How it clears

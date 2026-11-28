@@ -22,14 +22,24 @@ EXPECTED_FIX_FLOW_STEPS = {
     "init",
     "timed_close_ready",
     "timed_close_stop",
+    "timed_close_retry",
+    "timed_close_check",
     "timed_open_ready",
     "timed_open_stop",
+    "timed_open_retry",
+    "timed_open_check",
     "manual_entry",
     "confirm_save",
     "reset_default",
 }
 
-EXPECTED_MENU_OPTIONS = {"timed_close_ready", "manual_entry", "reset_default"}
+EXPECTED_STEP_MENU_OPTIONS: dict[str, set[str]] = {
+    "init": {"timed_close_ready", "manual_entry", "reset_default"},
+    "timed_close_retry": {"timed_close_ready", "manual_entry"},
+    "timed_close_check": {"timed_open_ready", "timed_close_ready", "manual_entry"},
+    "timed_open_retry": {"timed_open_ready", "manual_entry"},
+    "timed_open_check": {"confirm_save", "timed_open_ready", "manual_entry"},
+}
 EXPECTED_ABORT_REASONS = {
     "cover_missing",
     "cover_unavailable",
@@ -68,27 +78,27 @@ def test_generic_who2_cover_terminology_across_locales_and_code() -> None:
         **{lang: _load_catalog(TRANSLATIONS_DIR / f"{lang}.json") for lang in LOCALES},
     }
 
-    # 1. Zero shutter-only terms in generic WHO=2 translation values per locale.
+    # 1. Locale terminology contracts (generic terms in en/nl/fr; idiomatic tapparella in it per #374).
     forbidden_by_locale: dict[str, re.Pattern[str]] = {
         "strings": re.compile(r"\bshutters?\b", re.IGNORECASE),
         "en": re.compile(r"\bshutters?\b", re.IGNORECASE),
         "nl": re.compile(r"rolluik", re.IGNORECASE),
         "fr": re.compile(r"volet", re.IGNORECASE),
-        "it": re.compile(r"tapparell", re.IGNORECASE),
+        "it": re.compile(r"copertur", re.IGNORECASE),
     }
 
     for name, pattern in forbidden_by_locale.items():
         flat = _flatten(catalogs[name])
         offenders = {k: v for k, v in flat.items() if pattern.search(v)}
-        assert not offenders, f"{name}: found stale shutter-only wording: {offenders}"
+        assert not offenders, f"{name}: found forbidden cover wording: {offenders}"
 
-    # Verify natural generic cover terms are present in non-English locales.
+    # Verify natural cover terms are present in non-English locales.
     nl_text = json.dumps(catalogs["nl"], ensure_ascii=False).lower()
     fr_text = json.dumps(catalogs["fr"], ensure_ascii=False).lower()
     it_text = json.dumps(catalogs["it"], ensure_ascii=False).lower()
     assert "raambedekking" in nl_text
-    assert "ouverture" in fr_text
-    assert "copertura" in it_text
+    assert "ouvrant" in fr_text
+    assert "tapparella" in it_text
 
     # 2. Keep centralized_shutter_* JSON keys intact wherever device_automation exists.
     centralized_keys = (
@@ -129,9 +139,30 @@ def test_generic_who2_cover_terminology_across_locales_and_code() -> None:
             strings_data["issues"]["cover_legacy_calibration_cutoff"]["fix_flow"]["step"]["init"]["description"]
         )
     ) == {"name", "down", "up"}
+    expected_step_placeholders: dict[str, set[str]] = {
+        "timed_close_ready": {"name"},
+        "timed_close_stop": {"name"},
+        "timed_close_retry": {"name"},
+        "timed_close_check": {"name", "down"},
+        "timed_open_ready": {"name", "down"},
+        "timed_open_stop": {"name"},
+        "timed_open_retry": {"name"},
+        "timed_open_check": {"name", "up"},
+        "manual_entry": {"name"},
+        "confirm_save": {"name", "down", "up"},
+        "reset_default": {"name"},
+    }
     en_issue_placeholders: dict[str, dict[str, set[str]]] = {}
     for issue_key in REPAIR_ISSUE_KEYS:
         en_issue = strings_data["issues"][issue_key]
+        for step_id, expected_ph in expected_step_placeholders.items():
+            step_obj = en_issue["fix_flow"]["step"][step_id]
+            assert not PLACEHOLDER_RE.findall(step_obj["title"]), (
+                f"strings.{issue_key}.{step_id}.title must not contain placeholders"
+            )
+            assert set(PLACEHOLDER_RE.findall(step_obj["description"])) == expected_ph, (
+                f"strings.{issue_key}.{step_id}.description placeholder mismatch"
+            )
         en_issue_placeholders[issue_key] = {
             k: set(PLACEHOLDER_RE.findall(v)) for k, v in _flatten(en_issue).items()
         }
@@ -154,8 +185,22 @@ def test_generic_who2_cover_terminology_across_locales_and_code() -> None:
             assert set(steps.keys()) == EXPECTED_FIX_FLOW_STEPS, (
                 f"{name}.issues.{issue_key}: unexpected fix_flow steps {sorted(steps.keys())}"
             )
-            assert set(steps["init"].get("menu_options", {}).keys()) == EXPECTED_MENU_OPTIONS
-            assert "reuse_down_for_up" in steps["timed_open_ready"].get("data", {})
+            for menu_step, expected_opts in EXPECTED_STEP_MENU_OPTIONS.items():
+                menu_opts = steps[menu_step].get("menu_options", {})
+                assert set(menu_opts.keys()) == expected_opts, (
+                    f"{name}.issues.{issue_key}.{menu_step}: unexpected menu_options {sorted(menu_opts.keys())}"
+                )
+                for opt_key, opt_label in menu_opts.items():
+                    assert opt_label.strip(), (
+                        f"{name}.issues.{issue_key}.{menu_step}.menu_options.{opt_key}: empty label"
+                    )
+                    assert not PLACEHOLDER_RE.search(opt_label), (
+                        f"{name}.issues.{issue_key}.{menu_step}.menu_options.{opt_key}: "
+                        f"menu_options must not contain placeholders: {opt_label!r}"
+                    )
+            assert "data" not in steps["timed_open_ready"], (
+                f"{name}.issues.{issue_key}.timed_open_ready must not expose reuse_down_for_up data"
+            )
             for form_step in ("manual_entry", "confirm_save"):
                 assert {"travel_time_down", "travel_time_up"} <= set(steps[form_step].get("data", {}).keys())
             assert set(fix_flow.get("abort", {}).keys()) == EXPECTED_ABORT_REASONS

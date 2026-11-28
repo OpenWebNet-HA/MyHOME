@@ -755,8 +755,11 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         self._stored_up: str = str(data.get("up") or "")
         self._moving: bool = False
         self._run_started_at: float | None = None
+        self._expected_run_gen: int | None = None
         self._measured_down: float | None = None
         self._measured_up: float | None = None
+        self._open_stopped_confirmed: bool = False
+        self._open_stopped_gen: int | None = None
         self._manual_timing_cover: Any | None = None
         self._pre_run_snapshot: dict[str, Any] | None = None
 
@@ -876,8 +879,11 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         if getattr(cover, "actuator_locked", None) is True:
             return self.async_abort(reason="cover_locked")
         hub = getattr(cover, "calibration_hub", None)
-        if bool(getattr(cover, "_calibrating", False)) or bool(
-            getattr(hub, "is_calibrating", False)
+        if (
+            bool(getattr(cover, "_calibrating", False))
+            or bool(getattr(hub, "is_calibrating", False))
+            or bool(getattr(hub, "queued_covers", None))
+            or bool(getattr(hub, "is_batch_running", False))
         ):
             return self.async_abort(reason="calibration_in_progress")
         if hasattr(cover, "begin_manual_timing") and not cover.begin_manual_timing(self):
@@ -939,21 +945,17 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         if (usable_up := self._usable_prefill_value(raw_up)) is not None:
             up = usable_up
 
-        last_run = self._read_last_run(cover, entity_id)
-        if isinstance(last_run, Mapping):
-            lr_dir = last_run.get("direction")
-            if (usable_lr := self._usable_prefill_value(last_run.get("seconds"))) is not None:
-                if lr_dir == "close":
-                    down = usable_lr
-                elif lr_dir == "open":
-                    up = usable_lr
+        if self._measured_down is not None:
+            down = self._measured_down
+        if self._measured_up is not None:
+            up = self._measured_up
 
         return round(down, 1), round(up, 1)
 
     def _fresh_last_run_seconds(
         self, cover: Any | None, entity_id: str | None, direction: str
     ) -> float | None:
-        """Return clamped bus-anchored last_run_seconds if it matches this run and direction."""
+        """Return unclamped bus-anchored last_run_seconds if it matches this run and direction."""
         last_run = self._read_last_run(cover, entity_id)
         if not isinstance(last_run, Mapping):
             return None
@@ -968,8 +970,7 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
                 last_run.get("ended_at") is not None and same_ended
             ):
                 return None
-        clamped = min(CALIBRATION_MAX_RUN, max(CALIBRATION_MIN_RUN, float(sec)))
-        return round(clamped, 1)
+        return float(sec)
 
     async def _start_motion(
         self, cover: Any, entity_id: str | None, direction: str
@@ -980,6 +981,7 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
             return abort_res
         self._pre_run_snapshot = self._read_last_run(cover, entity_id)
         self._run_started_at = time.monotonic()
+        self._expected_run_gen = None
         self._moving = True
         try:
             if direction == "close":
@@ -991,27 +993,56 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
             self._run_started_at = None
             self._restore_manual_timing()
             raise
+        expected_flag = "is_closing" if direction == "close" else "is_opening"
+        started_ok = (
+            bool(getattr(cover, expected_flag, False))
+            and not bool(getattr(cover, "_is_tilting", False))
+            and (
+                not hasattr(cover, "begin_manual_timing")
+                or getattr(cover, "_manual_timing_owner", None) is self
+            )
+        )
+        if not started_ok:
+            self._moving = False
+            self._run_started_at = None
+            try:
+                if _cover_is_moving_or_settling(cover):
+                    await cover.async_stop_cover()
+            finally:
+                self._restore_manual_timing()
+            if direction == "close":
+                return await self.async_step_timed_close_retry()
+            return await self.async_step_timed_open_retry()
+        self._expected_run_gen = getattr(cover, "_run_generation", None)
         return None
 
     async def _stop_motion_and_measure(
         self, cover: Any, entity_id: str | None, direction: str
-    ) -> float:
-        """Stop the cover if still moving, capture clamped duration, and restore timer settle."""
-        _was_moving = self._moving
+    ) -> float | None:
+        """Stop a continuously moving run and capture valid duration, or return None to retry."""
         self._moving = False
         started_at = self._run_started_at
         self._run_started_at = None
-        raw_fallback = (
-            time.monotonic() - started_at
-            if started_at is not None
-            else float(DEFAULT_TRAVEL_TIME)
-        )
-        elapsed_fallback = round(
-            min(CALIBRATION_MAX_RUN, max(CALIBRATION_MIN_RUN, raw_fallback)), 1
+        expected_gen = self._expected_run_gen
+        self._expected_run_gen = None
+        expected_flag = "is_closing" if direction == "close" else "is_opening"
+        continuous_motion = (
+            (
+                not hasattr(cover, "begin_manual_timing")
+                or getattr(cover, "_manual_timing_owner", None) is self
+            )
+            and (expected_gen is None or getattr(cover, "_run_generation", None) == expected_gen)
+            and bool(getattr(cover, expected_flag, False))
+            and not bool(getattr(cover, "_is_tilting", False))
+            and getattr(cover, "actuator_locked", None) is not True
         )
         try:
-            if _cover_is_moving_or_settling(cover):
-                await cover.async_stop_cover()
+            if not continuous_motion:
+                if _cover_is_moving_or_settling(cover):
+                    await cover.async_stop_cover()
+                return None
+
+            await cover.async_stop_cover()
 
             measured = self._fresh_last_run_seconds(cover, entity_id, direction)
             if (
@@ -1024,7 +1055,21 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
                     measured = self._fresh_last_run_seconds(cover, entity_id, direction)
                     if measured is not None or getattr(cover, "_run_started_at", None) is None:
                         break
-            return measured if measured is not None else elapsed_fallback
+            raw_duration = (
+                measured
+                if measured is not None
+                else (
+                    time.monotonic() - started_at
+                    if started_at is not None
+                    else float(DEFAULT_TRAVEL_TIME)
+                )
+            )
+            if not (
+                math.isfinite(raw_duration)
+                and CALIBRATION_MIN_RUN <= raw_duration <= CALIBRATION_MAX_RUN
+            ):
+                return None
+            return round(raw_duration, 1)
         finally:
             self._restore_manual_timing()
 
@@ -1079,6 +1124,17 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
                 _LOGGER.warning("Failed saving manual travel times for %s: %s", entity_id, err)
                 return self.async_abort(reason="save_failed")
             else:
+                if (
+                    step_id == "confirm_save"
+                    and self._open_stopped_confirmed
+                    and (
+                        self._open_stopped_gen is None
+                        or getattr(cover, "_run_generation", None) == self._open_stopped_gen
+                    )
+                    and not _cover_is_moving_or_settling(cover)
+                    and hasattr(cover, "confirm_open_end_stop")
+                ):
+                    cover.confirm_open_end_stop()
                 if self._entry_id and self._device_id:
                     async_delete_cover_cutoff_issue(
                         self.hass, self._entry_id, self._device_id, entity_id
@@ -1134,6 +1190,9 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         cover, entity_id, abort_res = self._preflight_cover()
         if abort_res is not None or cover is None:
             return abort_res or self.async_abort(reason="cover_missing")
+        self._measured_down = None
+        self._open_stopped_confirmed = False
+        self._open_stopped_gen = None
         if user_input is not None:
             try:
                 motion_abort = await self._start_motion(cover, entity_id, "close")
@@ -1158,31 +1217,70 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
             return abort_res or self.async_abort(reason="cover_missing")
         if user_input is not None:
             try:
-                self._measured_down = await self._stop_motion_and_measure(cover, entity_id, "close")
+                measured_down = await self._stop_motion_and_measure(cover, entity_id, "close")
             except HomeAssistantError as err:
                 _LOGGER.warning("Failed stopping timed close for %s: %s", entity_id, err)
                 return self.async_abort(reason="save_failed")
-            return await self.async_step_timed_open_ready()
+            if measured_down is None:
+                self._measured_down = None
+                return await self.async_step_timed_close_retry()
+            self._measured_down = measured_down
+            return await self.async_step_timed_close_check()
         return self.async_show_form(
             step_id="timed_close_stop",
             data_schema=flow_schema({}),
             description_placeholders={"name": self._cover_name},
         )
 
+    async def async_step_timed_close_retry(
+        self, user_input: dict[str, Any] | None = None
+    ) -> RepairsFlowResult:
+        """Prompt to repeat closing run when the cover stopped before Submit or failed bounds."""
+        _cover, _entity_id, abort_res = self._preflight_cover()
+        if abort_res is not None:
+            return abort_res
+        self._measured_down = None
+        self._open_stopped_confirmed = False
+        self._open_stopped_gen = None
+        return self.async_show_menu(
+            step_id="timed_close_retry",
+            menu_options=["timed_close_ready", "manual_entry"],
+            description_placeholders={"name": self._cover_name},
+        )
+
+    async def async_step_timed_close_check(
+        self, user_input: dict[str, Any] | None = None
+    ) -> RepairsFlowResult:
+        """Confirm whether the cover reached its closed end stop before keeping closing time."""
+        _cover, _entity_id, abort_res = self._preflight_cover()
+        if abort_res is not None:
+            return abort_res
+        down_val = (
+            self._measured_down if self._measured_down is not None else float(DEFAULT_TRAVEL_TIME)
+        )
+        return self.async_show_menu(
+            step_id="timed_close_check",
+            menu_options=["timed_open_ready", "timed_close_ready", "manual_entry"],
+            description_placeholders={
+                "name": self._cover_name,
+                "down": f"{down_val:.1f}",
+            },
+        )
+
     async def async_step_timed_open_ready(
         self, user_input: dict[str, Any] | None = None
     ) -> RepairsFlowResult:
-        """Optionally reuse closing time or start a timed opening run."""
+        """Prepare to start a timed opening run."""
         cover, entity_id, abort_res = self._preflight_cover()
         if abort_res is not None or cover is None:
             return abort_res or self.async_abort(reason="cover_missing")
         down_val = (
             self._measured_down if self._measured_down is not None else float(DEFAULT_TRAVEL_TIME)
         )
+        self._measured_up = None
+        self._open_stopped_confirmed = False
+        self._open_stopped_gen = None
         if user_input is not None:
-            if user_input.get("reuse_down_for_up"):
-                self._measured_up = down_val
-                return await self.async_step_confirm_save()
             try:
                 motion_abort = await self._start_motion(cover, entity_id, "open")
             except HomeAssistantError as err:
@@ -1193,9 +1291,7 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
             return await self.async_step_timed_open_stop()
         return self.async_show_form(
             step_id="timed_open_ready",
-            data_schema=flow_schema(
-                {vol.Optional("reuse_down_for_up", default=False): selector.BooleanSelector()}
-            ),
+            data_schema=flow_schema({}),
             description_placeholders={
                 "name": self._cover_name,
                 "down": f"{down_val:.1f}",
@@ -1211,15 +1307,58 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
             return abort_res or self.async_abort(reason="cover_missing")
         if user_input is not None:
             try:
-                self._measured_up = await self._stop_motion_and_measure(cover, entity_id, "open")
+                measured_up = await self._stop_motion_and_measure(cover, entity_id, "open")
             except HomeAssistantError as err:
                 _LOGGER.warning("Failed stopping timed open for %s: %s", entity_id, err)
                 return self.async_abort(reason="save_failed")
-            return await self.async_step_confirm_save()
+            if measured_up is None:
+                self._measured_up = None
+                self._open_stopped_confirmed = False
+                self._open_stopped_gen = None
+                return await self.async_step_timed_open_retry()
+            self._measured_up = measured_up
+            self._open_stopped_confirmed = True
+            self._open_stopped_gen = getattr(cover, "_run_generation", None)
+            return await self.async_step_timed_open_check()
         return self.async_show_form(
             step_id="timed_open_stop",
             data_schema=flow_schema({}),
             description_placeholders={"name": self._cover_name},
+        )
+
+    async def async_step_timed_open_retry(
+        self, user_input: dict[str, Any] | None = None
+    ) -> RepairsFlowResult:
+        """Prompt to repeat opening run when the cover stopped before Submit or failed bounds."""
+        _cover, _entity_id, abort_res = self._preflight_cover()
+        if abort_res is not None:
+            return abort_res
+        self._measured_up = None
+        self._open_stopped_confirmed = False
+        self._open_stopped_gen = None
+        return self.async_show_menu(
+            step_id="timed_open_retry",
+            menu_options=["timed_open_ready", "manual_entry"],
+            description_placeholders={"name": self._cover_name},
+        )
+
+    async def async_step_timed_open_check(
+        self, user_input: dict[str, Any] | None = None
+    ) -> RepairsFlowResult:
+        """Confirm whether the cover reached its open end stop before reviewing and saving."""
+        _cover, _entity_id, abort_res = self._preflight_cover()
+        if abort_res is not None:
+            return abort_res
+        up_val = (
+            self._measured_up if self._measured_up is not None else float(DEFAULT_TRAVEL_TIME)
+        )
+        return self.async_show_menu(
+            step_id="timed_open_check",
+            menu_options=["confirm_save", "timed_open_ready", "manual_entry"],
+            description_placeholders={
+                "name": self._cover_name,
+                "up": f"{up_val:.1f}",
+            },
         )
 
     async def async_step_manual_entry(
@@ -1293,6 +1432,7 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
     @callback
     def async_remove(self) -> None:
         """Stop the motor and restore timer settling if the modal is dismissed mid-run."""
+        self._expected_run_gen = None
         if not self._moving:
             self._restore_manual_timing()
             return

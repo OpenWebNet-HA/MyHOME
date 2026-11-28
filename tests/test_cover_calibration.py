@@ -2344,25 +2344,51 @@ async def test_legacy_cutoff_travel_times_create_and_auto_clear_repair_issues(ha
 
 
 async def test_manual_timing_failsafe_restores_settle_on_timeout_and_cancels_cleanly(hass, gateway) -> None:
-    """begin_manual_timing() arms a CALIBRATION_RUN_TIMEOUT failsafe and cancels cleanly on end/removal."""
+    """begin_manual_timing() arms a 330s failsafe, stops runaway covers on expiry, and enforces 2-way exclusivity."""
     from datetime import timedelta
 
+    from homeassistant.components.cover import ATTR_POSITION, ATTR_TILT_POSITION
     from homeassistant.util import dt as dt_util
     from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
-    from custom_components.myhome.const import CALIBRATION_RUN_TIMEOUT
+    from custom_components.myhome.const import CALIBRATION_MAX_RUN, CALIBRATION_RUN_TIMEOUT
+    from custom_components.myhome.cover import MANUAL_TIMING_RUN_TIMEOUT
 
-    cover = _make_cover(hass, gateway, device_id="21", where="21")
+    assert MANUAL_TIMING_RUN_TIMEOUT == CALIBRATION_MAX_RUN + 30.0 == 330.0
 
-    # 1. Timeout restores _settles_on_timer automatically if modal is never closed cleanly
-    cover.begin_manual_timing()
+    cover = _make_cover(hass, gateway, device_id="21", where="21", slat_tilt=True)
+    assert cover.is_calibrating is False
+
+    # 1. Timeout does NOT expire early at 180s (supports M=2 181-300s runs); expires at 330s
+    assert cover.begin_manual_timing() is True
+    assert cover.is_calibrating is True
     assert cover._settles_on_timer is False
     assert cover._manual_timing_failsafe_unsub is not None
 
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=CALIBRATION_RUN_TIMEOUT + 1))
     await hass.async_block_till_done()
+    assert cover._settles_on_timer is False
+    assert cover._manual_timing_owner is cover
+
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=MANUAL_TIMING_RUN_TIMEOUT + 1))
+    await hass.async_block_till_done()
     assert cover._settles_on_timer is True
+    assert cover._manual_timing_owner is None
     assert cover._manual_timing_failsafe_unsub is None
+    assert cover.is_calibrating is False
+
+    # 1b. Abandoned moving cover (e.g. M=4 unlimited cutoff) is actively stopped when 330s failsafe fires
+    gateway.deliveries.clear()
+    assert cover.begin_manual_timing("abandoned_tab") is True
+    await cover.async_close_cover()
+    assert cover.is_closing is True
+    gateway.deliveries.clear()
+
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=MANUAL_TIMING_RUN_TIMEOUT + 1))
+    await hass.async_block_till_done()
+    assert cover._manual_timing_owner is None
+    assert cover._settles_on_timer is True
+    assert "*2*0*21##" in [f for f, _ in gateway.deliveries]
 
     # 2. end_manual_timing() cancels the failsafe handle immediately
     cover.begin_manual_timing()
@@ -2378,17 +2404,66 @@ async def test_manual_timing_failsafe_restores_settle_on_timeout_and_cancels_cle
     assert cover._settles_on_timer is True
     assert cover._manual_timing_failsafe_unsub is None
 
-    # 4. begin_manual_timing rejects while _calibrating, and end_manual_timing ignores non-owner tokens
+    # 4. Two-way exclusivity: _calibrating, queued_covers, and is_batch_running block begin_manual_timing;
+    #    active _manual_timing_owner blocks async_calibrate (pre-lock & inside lock), set_cover_position, and set_cover_tilt_position.
     cover._calibrating = True
+    assert cover.is_calibrating is True
     assert cover.begin_manual_timing("owner_a") is False
     cover._calibrating = False
+
+    hub = cover.calibration_hub
+    other = _make_cover(hass, gateway, device_id="22", where="22")
+    hub.queued_covers.add(other)
+    assert cover.begin_manual_timing("owner_a") is False
+    hub.queued_covers.clear()
+
+    batch_gen = hub.begin_batch()
+    assert cover.begin_manual_timing("owner_a") is False
+    hub.end_batch(batch_gen)
+
     assert cover.begin_manual_timing("owner_a") is True
     cover.end_manual_timing("owner_b")
     assert cover._settles_on_timer is False
     assert cover._manual_timing_owner == "owner_a"
+
+    with pytest.raises(HomeAssistantError) as exc_cal:
+        await cover.async_calibrate()
+    assert exc_cal.value.translation_key == "calibration_in_progress"
+
+    with pytest.raises(HomeAssistantError) as exc_pos:
+        await cover.async_set_cover_position(**{ATTR_POSITION: 50})
+    assert exc_pos.value.translation_key == "cover_busy_calibrating"
+
+    with pytest.raises(HomeAssistantError) as exc_tilt:
+        await cover.async_set_cover_tilt_position(**{ATTR_TILT_POSITION: 50})
+    assert exc_tilt.value.translation_key == "cover_busy_calibrating"
+
     cover.end_manual_timing("owner_a")
     assert cover._settles_on_timer is True
     assert cover._manual_timing_owner is None
+
+    # Inside-lock check: if _manual_timing_owner is claimed while async_calibrate waits on hub.lock
+    await hub.lock.acquire()
+    cal_task = asyncio.create_task(cover.async_calibrate())
+    await asyncio.sleep(0)
+    assert cover in hub.queued_covers
+    cover._manual_timing_owner = "late_owner"
+    hub.lock.release()
+    with pytest.raises(HomeAssistantError) as exc_in_lock:
+        await cal_task
+    assert exc_in_lock.value.translation_key == "calibration_in_progress"
+    cover._manual_timing_owner = None
+
+    # 5. confirm_open_end_stop() anchors position=100, is_closed=False, drift=0.0, and slat_tilt=100
+    cover._attr_current_cover_position = None
+    cover._attr_current_cover_tilt_position = None
+    cover._attr_is_closed = None
+    cover._position_drift_bound = 4.5
+    cover.confirm_open_end_stop()
+    assert cover.current_cover_position == 100
+    assert cover.current_cover_tilt_position == 100
+    assert cover.is_closed is False
+    assert cover._position_drift_bound == 0.0
 
 
 async def test_legacy_cutoff_sync_guards_native_scope_zero_padded_and_registry_removal(

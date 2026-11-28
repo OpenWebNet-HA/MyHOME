@@ -722,16 +722,47 @@
             "title": "Stap 1 van 2: Bezig met sluiten — klik op Verzenden bij de eindstop",
             "description": "**{name}** is aan het sluiten. Klik op **Verzenden** zodra de onderste eindstop is bereikt (als u dit venster sluit, stopt de motor direct)."
           },
+          "timed_close_retry": {
+            "title": "Stap 1 van 2: Sluitmeting verworpen",
+            "description": "**{name}** stopte voordat u op **Verzenden** klikte (bijvoorbeeld op de looptijdgrens van de actuator of door een extern commando), of de gemeten duur viel buiten het geldige bereik van 1–300 s. Deze meting is daarom verworpen.\n\nZorg dat **{name}** helemaal open is en stilstaat en kies vervolgens om het sluiten opnieuw te meten of de looptijden handmatig in te voeren:",
+            "menu_options": {
+              "timed_close_ready": "Sluitmeting herhalen",
+              "manual_entry": "Looptijden handmatig invoeren"
+            }
+          },
+          "timed_close_check": {
+            "title": "Stap 1 van 2: Onderste eindstop bevestigen",
+            "description": "Gemeten sluittijd voor **{name}**: **{down} s**.\n\nHeeft **{name}** fysiek de **volledig gesloten** onderste eindstop bereikt op het moment dat u op **Verzenden** klikte?",
+            "menu_options": {
+              "timed_open_ready": "Ja — doorgaan naar openingsmeting",
+              "timed_close_ready": "Nee — sluitmeting herhalen",
+              "manual_entry": "Looptijden handmatig invoeren"
+            }
+          },
           "timed_open_ready": {
             "title": "Stap 2 van 2: Klaar om openen te meten",
-            "description": "Gemeten sluittijd voor **{name}**: **{down} s**.\n\nKlik op **Verzenden** om het openen te starten en te meten, of vink het vakje hieronder aan om **{down} s** voor beide richtingen te gebruiken.",
-            "data": {
-              "reuse_down_for_up": "Sluittijd ook gebruiken voor openen (openingsmeting overslaan)"
-            }
+            "description": "Bevestigde sluittijd voor **{name}**: **{down} s**. Het openen wordt apart gemeten omdat het optillen van het gewicht van de raambedekking meestal langzamer gaat.\n\nZorg dat **{name}** helemaal gesloten is en klik op **Verzenden** om het openen te starten. Klik direct opnieuw op **Verzenden** zodra de bovenste eindstop wordt bereikt."
           },
           "timed_open_stop": {
             "title": "Stap 2 van 2: Bezig met openen — klik op Verzenden bij de eindstop",
             "description": "**{name}** is aan het openen. Klik op **Verzenden** zodra de bovenste eindstop is bereikt (als u dit venster sluit, stopt de motor direct)."
+          },
+          "timed_open_retry": {
+            "title": "Stap 2 van 2: Openingsmeting verworpen",
+            "description": "**{name}** stopte voordat u op **Verzenden** klikte (bijvoorbeeld op de looptijdgrens van de actuator of door een extern commando), of de gemeten duur viel buiten het geldige bereik van 1–300 s. Deze meting is daarom verworpen.\n\nZorg dat **{name}** helemaal gesloten is en stilstaat en kies vervolgens om het openen opnieuw te meten of de looptijden handmatig in te voeren:",
+            "menu_options": {
+              "timed_open_ready": "Openingsmeting herhalen",
+              "manual_entry": "Looptijden handmatig invoeren"
+            }
+          },
+          "timed_open_check": {
+            "title": "Stap 2 van 2: Bovenste eindstop bevestigen",
+            "description": "Gemeten openingstijd voor **{name}**: **{up} s**.\n\nHeeft **{name}** fysiek de **volledig geopende** bovenste eindstop bereikt op het moment dat u op **Verzenden** klikte?",
+            "menu_options": {
+              "confirm_save": "Ja — looptijden controleren en opslaan",
+              "timed_open_ready": "Nee — openingsmeting herhalen",
+              "manual_entry": "Looptijden handmatig invoeren"
+            }
           },
           "manual_entry": {
             "title": "Looptijden raambedekking invoeren",
@@ -788,16 +819,47 @@
             "title": "Stap 1 van 2: Bezig met sluiten — klik op Verzenden bij de eindstop",
             "description": "**{name}** is aan het sluiten. Klik op **Verzenden** zodra de onderste eindstop is bereikt (als u dit venster sluit, stopt de motor direct)."
           },
+          "timed_close_retry": {
+            "title": "Stap 1 van 2: Sluitmeting verworpen",
+            "description": "**{name}** stopte voordat u op **Verzenden** klikte (bijvoorbeeld op de looptijdgrens van de actuator of door een extern commando), of de gemeten duur viel buiten het geldige bereik van 1–300 s. Deze meting is daarom verworpen.\n\nZorg dat **{name}** helemaal open is en stilstaat en kies vervolgens om het sluiten opnieuw te meten of de looptijden handmatig in te voeren:",
+            "menu_options": {
+              "timed_close_ready": "Sluitmeting herhalen",
+              "manual_entry": "Looptijden handmatig invoeren"
+            }
+          },
+          "timed_close_check": {
+            "title": "Stap 1 van 2: Onderste eindstop bevestigen",
+            "description": "Gemeten sluittijd voor **{name}**: **{down} s**.\n\nHeeft **{name}** fysiek de **volledig gesloten** onderste eindstop bereikt op het moment dat u op **Verzenden** klikte?",
+            "menu_options": {
+              "timed_open_ready": "Ja — doorgaan naar openingsmeting",
+              "timed_close_ready": "Nee — sluitmeting herhalen",
+              "manual_entry": "Looptijden handmatig invoeren"
+            }
+          },
           "timed_open_ready": {
             "title": "Stap 2 van 2: Klaar om openen te meten",
-            "description": "Gemeten sluittijd voor **{name}**: **{down} s**.\n\nKlik op **Verzenden** om het openen te starten en te meten, of vink het vakje hieronder aan om **{down} s** voor beide richtingen te gebruiken.",
-            "data": {
-              "reuse_down_for_up": "Sluittijd ook gebruiken voor openen (openingsmeting overslaan)"
-            }
+            "description": "Bevestigde sluittijd voor **{name}**: **{down} s**. Het openen wordt apart gemeten omdat het optillen van het gewicht van de raambedekking meestal langzamer gaat.\n\nZorg dat **{name}** helemaal gesloten is en klik op **Verzenden** om het openen te starten. Klik direct opnieuw op **Verzenden** zodra de bovenste eindstop wordt bereikt."
           },
           "timed_open_stop": {
             "title": "Stap 2 van 2: Bezig met openen — klik op Verzenden bij de eindstop",
             "description": "**{name}** is aan het openen. Klik op **Verzenden** zodra de bovenste eindstop is bereikt (als u dit venster sluit, stopt de motor direct)."
+          },
+          "timed_open_retry": {
+            "title": "Stap 2 van 2: Openingsmeting verworpen",
+            "description": "**{name}** stopte voordat u op **Verzenden** klikte (bijvoorbeeld op de looptijdgrens van de actuator of door een extern commando), of de gemeten duur viel buiten het geldige bereik van 1–300 s. Deze meting is daarom verworpen.\n\nZorg dat **{name}** helemaal gesloten is en stilstaat en kies vervolgens om het openen opnieuw te meten of de looptijden handmatig in te voeren:",
+            "menu_options": {
+              "timed_open_ready": "Openingsmeting herhalen",
+              "manual_entry": "Looptijden handmatig invoeren"
+            }
+          },
+          "timed_open_check": {
+            "title": "Stap 2 van 2: Bovenste eindstop bevestigen",
+            "description": "Gemeten openingstijd voor **{name}**: **{up} s**.\n\nHeeft **{name}** fysiek de **volledig geopende** bovenste eindstop bereikt op het moment dat u op **Verzenden** klikte?",
+            "menu_options": {
+              "confirm_save": "Ja — looptijden controleren en opslaan",
+              "timed_open_ready": "Nee — openingsmeting herhalen",
+              "manual_entry": "Looptijden handmatig invoeren"
+            }
           },
           "manual_entry": {
             "title": "Looptijden raambedekking invoeren",
