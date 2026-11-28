@@ -944,13 +944,17 @@ dialog.cal-dialog .dialog-head { justify-content: space-between; padding-block: 
 .wiz-leave { color: var(--cal-red-ink); border: 1px solid var(--cal-red-ink); background: transparent; box-shadow: none; }
 @media (hover: hover) { .wiz-leave:hover { background: color-mix(in srgb, var(--panel-error) 8%, transparent); } }
 .wiz-leave:active { background: color-mix(in srgb, var(--panel-error) 12%, transparent); }
-/* Drawings of the steps: Figma size, never wider than the column. */
-/* A drawing is as high as 40 % of the content's area at most (120 px at least), its ratio kept, and goes
-   where the area is too low for it (under 300 px: a landscape phone): never fixed, never pushing a field under the fold. */
-.wiz-illustration { display: block; width: auto; max-width: 100%; height: auto; max-height: max(120px, 40cqh); margin: 0; }
+/* Drawings of the steps: Figma size (scale 1) where there is room, never wider than the column, the drawing's left
+   edge on the text's. A drawing is as high as 40 % of the content's area at most (120 px at least) and goes
+   where the area is too low for it (under 300 px: a landscape phone): never fixed, never pushing a field under the fold.
+   Its box always has the drawing's ratio (`--wiz-drawing-w`, `--wiz-drawing-ratio` from the markup): the width is the smallest
+   of the Figma width, the column's and the width the allowed height leaves, the height follows; no empty band inside
+   the box, no centring of a shrunk drawing. Its own start, not stretched across the column. */
+.wiz-illustration { --wiz-drawing-max-h: max(120px, 40cqh); display: block; align-self: flex-start; justify-self: start;
+  width: min(100%, calc(var(--wiz-drawing-w) * 1px), calc(var(--wiz-drawing-max-h) * var(--wiz-drawing-ratio))); max-width: 100%; height: auto; margin: 0; }
 .wiz .wiz-main { container: wizcontent / size; }
 /* A-08's drawing a little smaller than the others (about a tape drawing's size), the field in view. */
-.wiz-illustration.is-small { max-height: min(160px, max(96px, 30cqh)); }
+.wiz-illustration.is-small { --wiz-drawing-max-h: min(160px, max(96px, 30cqh)); }
 @container wizcontent (max-height: 299px) { .wiz-illustration { display: none; } }
 /* The sequences (A-06, A-07, A-11, A-14) have a touch version (the hand on the ①/② pill); only one of the two is
    shown: the touch one wherever the phone's layout is (the tendina, the 480 px dialog) and on a touch screen
@@ -967,11 +971,15 @@ dialog.cal-dialog .dialog-head { justify-content: space-between; padding-block: 
 }
 /* …and the touch version goes too where the area is too low (the rule above is more specific than the one for all). */
 @container wizcontent (max-height: 299px) { .wiz-illustration.wiz-ill-phone { display: none; } }
-/* The drawings' palette (Figma "v2 panel" variables): light, and dark with the Home Assistant theme. */
-.wiz { --wiz-ill-surface: #FFFFFF; --wiz-ill-cover-skeleton: #FFFFFF; --wiz-ill-text-on-accent: #FFFFFF; --wiz-ill-cover-border: #2E2E2E;
-  --wiz-ill-cover-slats: #BDBDBD; --wiz-ill-cover-last-slat: #939393; --wiz-ill-text: #141414; --wiz-ill-text-2: #5E5E5E; --wiz-ill-accent: #009AC7; }
-.wiz[data-theme="dark"] { --wiz-ill-surface: #1C1C1C; --wiz-ill-cover-skeleton: #242424; --wiz-ill-text-on-accent: #FFFFFF; --wiz-ill-cover-border: #606060;
-  --wiz-ill-cover-slats: #6D6D6D; --wiz-ill-cover-last-slat: #535353; --wiz-ill-text: #E1E1E1; --wiz-ill-text-2: #9B9B9B; --wiz-ill-accent: #009AC7; }
+/* The drawings' palette: Home Assistant's own theme colours, as the rest of the panel (no palette of their own), so
+   light, dark and a user's theme follow by themselves; each fallback is Home Assistant's default light value.
+   The surface is the content's page background the drawing sits on; the cover's white is what is white in light (the
+   cards' surface: a step lighter than that page in an overlay on a dark theme); the digit on the pill is the text on
+   the primary colour, white in both themes. */
+.wiz { --wiz-ill-surface: var(--primary-background-color, #fafafa); --wiz-ill-cover-skeleton: var(--panel-surface);
+  --wiz-ill-cover-border: var(--primary-text-color, #141414); --wiz-ill-cover-slats: var(--disabled-text-color, #bdbdbd);
+  --wiz-ill-cover-last-slat: var(--secondary-text-color, #5e5e5e); --wiz-ill-text: var(--primary-text-color, #141414);
+  --wiz-ill-text-2: var(--secondary-text-color, #5e5e5e); --wiz-ill-accent: var(--panel-accent); --wiz-ill-text-on-accent: var(--text-primary-color, #fff); }
 /* The shell: the phone's frame of the wizard (header bar, the content that
    scrolls, the action bar) in the dialog that holds it on every window, a landscape phone included (no page and no
    landscape layout of their own any more). */
@@ -1330,9 +1338,6 @@ details.cal-card-tail > summary:focus-visible { outline: 2px solid var(--panel-a
    single run has no mark, so its bar and time left start at the box's edge too. */
 .wiz-wait-stages.is-single .wiz-wait-meter { padding-inline-start: 0; }
 .wiz-wait-stages li:nth-child(2)[data-step-state="current"] > ha-icon { transform: scaleX(-1); }
-/* The drawings on the content's page background, phone and dialog (their backdrop and the shapes that hide what is
-   behind them). */
-.wiz, .wiz[data-theme="dark"] { --wiz-ill-surface: var(--primary-background-color); }
 /* Scroll edges: the content itself fades out at the edge it goes on past, a mask on the scrolling box
    (`has-above` once scrolled, `has-more` while there is more below), so the bar's hairline and the page's background
    stay as they are; no coloured patch over them. The phone's pages: the wizard, a cover's page and the
