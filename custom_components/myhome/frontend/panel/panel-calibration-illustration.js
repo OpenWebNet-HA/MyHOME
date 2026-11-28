@@ -29,7 +29,6 @@ export const ILLUSTRATIONS = {
   "curtain-tape-quarter": { width: 207, height: 200 },
   "curtain-tape-half": { width: 207, height: 200 },
   "curtain-tape-three-quarters": { width: 207, height: 200 },
-  "curtain-tape-quarter-ascent": { width: 207, height: 200 },
   "ascent-sequence-no-slats": { width: 558, height: 143 },
   "descent-sequence-no-slats": { width: 528, height: 148 },
   // The touch versions (the hand on the ①/② pill instead of the pointer), laid out for the phone's column.

@@ -2158,7 +2158,7 @@ test("the drawings' palette follows Home Assistant's dark mode", async () => {
 test("the drawing is one inline SVG at its design size, placed by its position, and gone where the mockup has none", async () => {
   const { ILLUSTRATIONS, illustrationMarkup } = await import("../../custom_components/myhome/frontend/panel/panel-calibration-illustration.js");
   assert.deepEqual(Object.keys(ILLUSTRATIONS).sort(), ["ascent-sequence", "ascent-sequence-no-slats", "check", "curtain-open-tape", "curtain-partial-tape",
-    "curtain-tape-half", "curtain-tape-quarter", "curtain-tape-quarter-ascent", "curtain-tape-three-quarters", "descent-sequence", "descent-sequence-no-slats",
+    "curtain-tape-half", "curtain-tape-quarter", "curtain-tape-three-quarters", "descent-sequence", "descent-sequence-no-slats",
     "lift-sequence", "lift-sequence-mobile", "lift-zoom", "two-runs", "window-closed",
     "ascent-sequence-mobile", "descent-sequence-mobile", "descent-sequence-no-slats-mobile", "two-runs-mobile"].sort());
   assert.ok(Object.values(ILLUSTRATIONS).every((size) => size.width <= 564), "never wider than the instruction column");
