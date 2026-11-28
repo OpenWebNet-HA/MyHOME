@@ -382,7 +382,7 @@ async def test_no_sweep_is_not_a_fresh_sweep_on_a_host_that_has_just_booted(
     assert _drain(handler) == ["*#4*0#0*20##"]
 
 
-@pytest.mark.parametrize("model", ["H4890", "H4684", "MH200", "MH201", "MH202"])
+@pytest.mark.parametrize("model", ["H4890", "H4684", "MH200", "MH202"])
 async def test_valve_only_zones_are_read_only_where_the_sweep_asks_every_actuator(hass: HomeAssistant, model: str) -> None:
     """Where the general request is forwarded every thermostat has answered it; elsewhere nothing was measured."""
     asked: list[str] = []
@@ -511,7 +511,7 @@ def test_the_hardware_table_names_what_the_sweep_sends_in_place_of_the_general_r
         assert sent == (ugp.cast_list(row.get("sweep_replaces")) if general else [ugp.GENERAL_ZONE_STATUS]), row["model"]
     table = ugp.generate_gateway_discovery_table()
     assert "WHO 1, 2, 18 (firmware drops `*#4*0##`; `*#4*#0##`, `*#4*0#0*20##` sent in place of `*#4*0##`) |" in table
-    assert "WHO 1, 2, 16 (firmware drops `*#4*0##`) |" in table  # an MH200: nothing is sent in its place
+    assert "WHO 1, 2, 5, 16 (firmware drops `*#4*0##`) |" in table  # an MH200: nothing is sent in its place
 
 
 # ---------------------------------------------------------------- an outside audit of faed68d3

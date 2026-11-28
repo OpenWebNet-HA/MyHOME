@@ -421,10 +421,11 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
         async def _send_time_sync(gw_handler: Any, cmd_dt: Any, cmd_t: Any) -> None:
             await gw_handler.send(cmd_dt)
-            # MyHomeServer1 and 3488 are silent on WHO 13 DIM 0 (*#13**#0*...##)
-            # while ACKing DIM 22 (*#13**#22*...##, which already writes date + time):
+            # MyHomeServer1 and 3488 are silent on WHO 13 DIM #0 (*#13**#0*...##) when NTP is
+            # enabled while ACKing DIM #22 (*#13**#22*...##, which already writes date + time):
             # oracle results/{MyHomeServer1/028206,3488/030205}/oracle/full/who13-clock.tsv:16-32.
-            if _handler_model_key(gw_handler) not in ("MYHOMESERVER1", "3488"):
+            # Bare-metal MH201 (030644, 0x080296c2) implements local write #22 only and NACKs #0.
+            if _handler_model_key(gw_handler) not in ("MYHOMESERVER1", "3488", "MH201"):
                 await gw_handler.send(cmd_t)
 
         if gateway is None:
@@ -551,10 +552,13 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             _LOGGER.warning("No active MyHOME gateways found to sweep.")
             return
 
+        # DIM 51 = total active energy; DIM 113 = instantaneous active power (WHO 18 PDF &
+        # bt_supervisione / F455 / MH201 backtrace; *#18*W*1200## is a read-NACKed write-only
+        # subscription form, #1200).
         energy_queries = [
             query
             for addr in (*(f"5{i}" for i in range(1, 10)), *(f"7{i}#0" for i in range(1, 10)))
-            for query in (f"*#18*{addr}*51##", f"*#18*{addr}*1200##")
+            for query in (f"*#18*{addr}*51##", f"*#18*{addr}*113##")
         ]
 
         force = bool(call.data.get("force", False))
@@ -567,7 +571,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 "*#13**16##",    # Gateway firmware version
                 "*#13**23##",    # Gateway kernel version (modern Linux gateways; NACK ignored on older)
                 "*#13**24##",    # Gateway distribution version (modern Linux gateways; NACK ignored on older)
-                "*#1013*0*1##",  # Gateway diagnostic OBJECT_MODEL
+                "*#1013**1##",   # Gateway diagnostic OBJECT_MODEL (empty WHERE required on F455/MH201)
             ]
             general_queries = ((1, "*#1*0##"), (2, "*#2*0##"), (4, "*#4*0##"), (5, "*#5*0##"), (16, "*#16*0*5##"))
 

@@ -197,7 +197,7 @@ async def test_mh201_3_6_43_first_physical_who1013_object_model_10_and_replay(
         # `who13_model_observed` has since gained `3488` for shared code 200.
         expected_replayed = {
             **ident,
-            "who13_model_observed": "F454 / MyHomeServer1 / MH202 / F461 / H4890 / MH201 / 3488",
+            "who13_model_observed": "F454 / MyHomeServer1 / MH202 / F461 / H4890 / MH201 / 3488 / F455 / F459",
         }
         assert {k: v for k, v in replayed_ident.items() if k != "ssdp_location"} == expected_replayed
         assert isinstance(handler.gateway.profile, MH201Profile)

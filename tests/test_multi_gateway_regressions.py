@@ -199,9 +199,9 @@ async def test_primary_leaves_a_delegated_who_to_its_secondary(hass: HomeAssista
 
     gw_p.send_status_request = AsyncMock()
     await gw_p.initial_discovery()
-    # no *#4*0##: the MH201 firmware drops it (issue_466 sweep trace); WHO 1 and 2 are delegated away
+    # MH201 omits *#4*0## (asks *#4*0#0*20## instead) and has no WHO 16; WHO 1 and 2 are delegated away
     assert [str(c.args[0]) for c in gw_p.send_status_request.await_args_list] == [
-        "*#16*0*5##",
+        "*#4*0#0*20##",
         "*#18*51*51##",
         "*#18*51*113##",
     ]

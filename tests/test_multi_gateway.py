@@ -124,14 +124,15 @@ async def test_initial_discovery_skips_non_delegated_on_secondary(hass: HomeAssi
     gw_primary.send_status_request = AsyncMock()
 
     await gw_primary.initial_discovery()
-    # Primary (MH201) queries WHO=1 (*#1*0##), WHO=2 (*#2*0##), WHO=16 (*#16*0*5##), WHO=18 (*#18*51*51##,
-    # *#18*51*113##); its firmware drops *#4*0##, so that request is left out (issue_466 sweep trace)
+    # Primary (MH201) queries WHO=1 (*#1*0##), WHO=2 (*#2*0##), WHO=4 (*#4*0#0*20## in place of
+    # dropped *#4*0##), WHO=18 (*#18*51*51##, *#18*51*113##); MH201 omits WHO 16 sound.
     assert gw_primary.send_status_request.call_count == 5
 
-    # Secondary with WHO=16 delegated only
+    # Secondary (MH200N, supports WHO 16) with WHO=16 delegated only
     _, gw_secondary = _create_mock_gateway(
         hass,
         "00:03:50:aa:bb:02",
+        name="MH200N",
         topology=TOPOLOGY_SHARED,
         role=ROLE_SECONDARY,
         primary_gateway="00:03:50:aa:bb:01",
@@ -347,9 +348,9 @@ async def test_services_multi_gateway(hass: HomeAssistant, fast_bus_pacing) -> N
     # 1. _get_gateway_handler prefers primary gateway when unspecified
     assert _get_gateway_handler(hass, None) == gw_a
 
-    # 2. sync_time without gateway parameter sets the clock once per bus (primaries only: datetime + time)
+    # 2. sync_time without gateway parameter sets the clock once per bus (primaries only; MH201 sends #22 only, skipping NACKed #0)
     await hass.services.async_call(DOMAIN, SERVICE_SYNC_TIME, {}, blocking=True)
-    assert gw_a.send.call_count == 2
+    assert gw_a.send.call_count == 1
     gw_b.send.assert_not_called()
 
     gw_a.send.reset_mock()
@@ -357,11 +358,11 @@ async def test_services_multi_gateway(hass: HomeAssistant, fast_bus_pacing) -> N
 
     # 3. sweep_bus filters queries: WHO=2/4/5/16/18 are delegated, so only the secondary sweeps them
     await hass.services.async_call(DOMAIN, SERVICE_SWEEP_BUS, {}, blocking=True)
-    # Primary sends RTC (*#13**0##), Model (*#13**15##), FW (*#13**16##), Kernel (*#13**23##), Distro (*#13**24##);
+    # Primary sends RTC (*#13**0##), Model (*#13**15##), FW (*#13**16##), Kernel (*#13**23##), Distro (*#13**24##), WHO 1013 (*#1013**1##);
     # covers/climate/audio/energy are delegated away, so its only general request is Lighting (*#1*0##). All are status requests.
     gw_a.send.assert_not_called()
     assert [str(c.args[0]) for c in gw_a.send_status_request.call_args_list] == [
-        "*#13**0##", "*#13**15##", "*#13**16##", "*#13**23##", "*#13**24##", "*#1013*0*1##", "*#1*0##",
+        "*#13**0##", "*#13**15##", "*#13**16##", "*#13**23##", "*#13**24##", "*#1013**1##", "*#1*0##",
     ]
     gw_b.send.assert_not_called()
     gw_b.send_status_request.assert_not_called()
@@ -377,15 +378,14 @@ async def test_services_multi_gateway(hass: HomeAssistant, fast_bus_pacing) -> N
     )
     gw_a.send.assert_not_called()
     gw_a.send_status_request.assert_not_called()
-    # Secondary sends RTC, Model, FW, Kernel, Distro, the delegated WHO=2 and 5 general requests
-    # (the MH202 firmware drops *#4*0## and *#16*0*5##, own-firmware-oracle, so the sweep leaves
-    # them out like the startup sweep does), plus the 36 delegated WHO=18 energy queries = 43
+    # Secondary (MH202) sends 6 gateway queries, delegated WHO=2, 5, and 16 general requests
+    # (MH202 drops *#4*0## but ships bt_difson WHO 16), plus the 36 delegated WHO=18 energy queries = 45
     gw_b.send.assert_not_called()
     calls_b = [str(c.args[0]) for c in gw_b.send_status_request.call_args_list]
-    assert len(calls_b) == 44
-    assert calls_b[:6] == ["*#13**0##", "*#13**15##", "*#13**16##", "*#13**23##", "*#13**24##", "*#1013*0*1##"]
-    assert calls_b[6:8] == ["*#2*0##", "*#5*0##"]
-    assert len(calls_b[8:]) == 36
+    assert len(calls_b) == 45
+    assert calls_b[:6] == ["*#13**0##", "*#13**15##", "*#13**16##", "*#13**23##", "*#13**24##", "*#1013**1##"]
+    assert calls_b[6:9] == ["*#2*0##", "*#5*0##", "*#16*0*5##"]
+    assert len(calls_b[9:]) == 36
 
     # 4. _get_gateway_handler falls back to next(iter(gateways.values())) if no primary
     hass.config_entries.async_update_entry(
@@ -435,6 +435,7 @@ async def test_options_flow_multi_gateway(hass: HomeAssistant) -> None:
     entry_sec, _ = _create_mock_gateway(
         hass,
         "00:03:50:aa:bb:02",
+        name="F454",
         topology=TOPOLOGY_STANDALONE,
         role=ROLE_PRIMARY,
     )
@@ -1029,6 +1030,7 @@ async def test_service_sweep_delegated_who16_dimension_5(hass: HomeAssistant, fa
     entry_sec, gw_sec = _create_mock_gateway(
         hass,
         "00:03:50:aa:bb:02",
+        name="MH200N",
         topology=TOPOLOGY_SHARED,
         role=ROLE_SECONDARY,
         primary_gateway="00:03:50:aa:bb:01",
@@ -1681,7 +1683,7 @@ def test_gateway_tier_and_capabilities() -> None:
     h4890_whos = gateway_supported_whos("H4890")
     mh202_whos = gateway_supported_whos("MH202")
 
-    assert 5 not in f454_whos
+    assert 5 in f454_whos
     assert 1 in f454_whos
     assert 2 in f454_whos
     assert 4 in f454_whos
@@ -1689,7 +1691,7 @@ def test_gateway_tier_and_capabilities() -> None:
     assert 22 in f454_whos
     assert 5 not in mhs1_whos
     assert 16 not in mhs1_whos
-    assert 22 not in mhs1_whos
+    assert 22 in mhs1_whos
     if 5 in h4890_whos:
         assert 5 in h4890_whos
     else:
@@ -1746,14 +1748,16 @@ def test_infer_shared_bus_topology_golden_pairings(hass: HomeAssistant) -> None:
     assert "unique subsystems" in rec2.rationale
 
     # Case 3: MH201 + MH200N (caiosweet, issue #453)
+    # Bare-metal MH201 omits WHO 5 (Alarm) and WHO 16/22 (Sound), while MH200N ships
+    # bt_alarm, bt_difson, and bt_multi — so MH200N is delegated {5, 16, 22}.
     mh201 = MockConfigEntry(domain=DOMAIN, title="MH201 Gateway", data={"name": "MH201", "mac": "00:03:50:00:02:01"})
     mh200n = MockConfigEntry(domain=DOMAIN, title="MH200N Gateway", data={"name": "MH200N", "mac": "00:03:50:00:02:00"})
     rec3 = infer_shared_bus_topology(mh201, mh200n)
     assert rec3.primary_mac == "00:03:50:00:02:01"
     assert rec3.secondary_mac == "00:03:50:00:02:00"
-    assert rec3.role == ROLE_STANDBY
-    assert rec3.delegated_whos == set()
-    assert "Warm Standby" in rec3.rationale
+    assert rec3.role == ROLE_SECONDARY
+    assert rec3.delegated_whos == {5, 16, 22}
+    assert "unique subsystems" in rec3.rationale
 
     # Case 4: Identical models (e.g. MH201 + MH201)
     mh201_b = MockConfigEntry(domain=DOMAIN, title="MH201 B Gateway", data={"name": "MH201", "mac": "00:03:50:00:02:02"})
@@ -2261,6 +2265,7 @@ async def test_delegated_command_routing_to_secondary(hass: HomeAssistant) -> No
     entry_sec, gw_sec = _create_mock_gateway(
         hass,
         "00:03:50:aa:bb:02",
+        name="MH200N",
         topology=TOPOLOGY_SHARED,
         role=ROLE_SECONDARY,
         primary_gateway="00:03:50:aa:bb:01",
@@ -2483,6 +2488,7 @@ def test_validate_shared_bus_topology_scenarios(hass: HomeAssistant) -> None:
             CONF_PRIMARY_GATEWAY: "00:03:50:aa:bb:01",
             CONF_DELEGATED_WHOS: [16],  # entry2 already delegates 16
         },
+        model_override="MH200N",
     )
     assert errs[CONF_DELEGATED_WHOS] == "overlapping_delegated_whos"
 
@@ -2552,6 +2558,7 @@ def test_validate_shared_bus_topology_scenarios(hass: HomeAssistant) -> None:
             CONF_PRIMARY_GATEWAY: "00:03:50:aa:bb:01",
             CONF_DELEGATED_WHOS: [16],
         },
+        model_override="MH200N",
         target_primary_options={
             CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
             CONF_GATEWAY_ROLE: ROLE_PRIMARY,
@@ -2599,19 +2606,19 @@ def test_door_entry_who6_who8_capabilities_and_coupling(hass: HomeAssistant) -> 
         assert 8 in gateway_supported_whos(model) and 6 not in gateway_supported_whos(model)
         assert 8 in gateway_delegatable_whos(model) and 6 not in gateway_delegatable_whos(model)
 
-    # Single-bus MH scenario programmers with bt_vct (MH200, MH200N / 03565, MH202) accept explicit WHO 6/8
+    # Single-bus legacy bt_vct gateways (F453, H4684, MH200, MH200N / 03565, MH202) accept explicit WHO 6/8
     # delegation (when bridged via F422) without claiming an AV riser during automatic MH inference
-    for model in ("MH200", "MH200N", "BTicino 03565", "MH202", "BTicino MH202"):
+    for model in ("F453", "H4684", "MH200", "MH200N", "BTicino 03565", "MH202", "BTicino MH202"):
         assert 6 not in gateway_supported_whos(model) and 8 not in gateway_supported_whos(model)
         assert {6, 8} <= gateway_delegatable_whos(model), f"{model} should accept WHO 6/8 delegation"
 
-    # WHO 6-only MH gateways accept explicit WHO 6 delegation (via F422) without WHO 8
-    for model in ("F453", "H4684", "H4890", "MH201"):
+    # WHO 6-only gateways (H4890, L4686SDK) accept explicit WHO 6 delegation without WHO 8
+    for model in ("H4890", "L4686SDK"):
         delegatable = gateway_delegatable_whos(model)
         assert 6 in delegatable and 8 not in delegatable, f"{model} should accept WHO 6 only"
 
-    # Automation-only gateways omit bt_vct completely
-    for model in ("MyHomeServer1", "F455", "F461", "F450", "F460"):
+    # Automation-only gateways omit door-entry delegation (zero bt_vct / MH201 absent / F455 TX NACK bug)
+    for model in ("MyHomeServer1", "F455", "F461", "F450", "F460", "MH201"):
         assert 6 not in gateway_supported_whos(model) and 8 not in gateway_supported_whos(model)
         assert 6 not in gateway_delegatable_whos(model) and 8 not in gateway_delegatable_whos(model)
 
@@ -2635,7 +2642,7 @@ def test_door_entry_who6_who8_capabilities_and_coupling(hass: HomeAssistant) -> 
     assert gw_mh200n.profile_supports_who(6) is True and gw_mh200n.profile_supports_who(8) is True
     assert gw_03565.profile_supports_who(6) is True and gw_03565.profile_supports_who(8) is True
     assert gw_mh202.profile_supports_who(6) is True and gw_mh202.profile_supports_who(8) is True
-    assert gw_f453.profile_supports_who(6) is True and gw_f453.profile_supports_who(8) is False
+    assert gw_f453.profile_supports_who(6) is True and gw_f453.profile_supports_who(8) is True
     assert gw_mhs1.profile_supports_who(6) is False and gw_mhs1.profile_supports_who(8) is False
     assert gw_generic.profile_supports_who(6) is True and gw_generic.profile_supports_who(8) is True
 
@@ -2662,7 +2669,7 @@ def test_door_entry_who6_who8_capabilities_and_coupling(hass: HomeAssistant) -> 
     entry_f454.add_to_hass(hass)
     rec_role, rec_whos = recommend_follower(entry_mhs1, entry_f454)
     assert rec_role == ROLE_SECONDARY
-    assert rec_whos == {8, 16, 22}
+    assert rec_whos == {5, 8, 16, 22}
 
     # validate_shared_bus_topology accepts [8] (rejects [6, 8]) on F454; accepts [6, 8] on MH200N and
     # MH202; accepts [6] (rejects [8]) on F453; and rejects [6] on F455 / F461 / MyHomeServer1
@@ -2728,17 +2735,9 @@ def test_door_entry_who6_who8_capabilities_and_coupling(hass: HomeAssistant) -> 
         unique_id="00:03:50:aa:11:06",
     )
     entry_f453.add_to_hass(hass)
+    # F453 runs legacy Gen 1b bt_vct (<chi>6.7</chi> + WHO 8 call RX) and accepts both [6] and [6, 8];
+    # H4890 (WHO 6 only) accepts [6] and rejects [8].
     assert not validate_shared_bus_topology(
-        hass,
-        entry_f453,
-        {
-            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
-            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
-            CONF_PRIMARY_GATEWAY: "00:03:50:aa:11:01",
-            CONF_DELEGATED_WHOS: [6],
-        },
-    )
-    errs_f453_who8 = validate_shared_bus_topology(
         hass,
         entry_f453,
         {
@@ -2748,7 +2747,34 @@ def test_door_entry_who6_who8_capabilities_and_coupling(hass: HomeAssistant) -> 
             CONF_DELEGATED_WHOS: [6, 8],
         },
     )
-    assert errs_f453_who8[CONF_DELEGATED_WHOS] == "who_not_supported_by_gateway"
+    entry_h4890 = MockConfigEntry(
+        domain=DOMAIN,
+        title="H4890 Gateway",
+        data={CONF_NAME: "H4890", CONF_MAC: "00:03:50:aa:11:07"},
+        unique_id="00:03:50:aa:11:07",
+    )
+    entry_h4890.add_to_hass(hass)
+    assert not validate_shared_bus_topology(
+        hass,
+        entry_h4890,
+        {
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: "00:03:50:aa:11:01",
+            CONF_DELEGATED_WHOS: [6],
+        },
+    )
+    errs_h4890_who8 = validate_shared_bus_topology(
+        hass,
+        entry_h4890,
+        {
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: "00:03:50:aa:11:01",
+            CONF_DELEGATED_WHOS: [6, 8],
+        },
+    )
+    assert errs_h4890_who8[CONF_DELEGATED_WHOS] == "who_not_supported_by_gateway"
 
     entry_f455 = MockConfigEntry(
         domain=DOMAIN,
@@ -3351,8 +3377,9 @@ async def test_door_entry_generic_delegation_and_runtime_who13_resolution(
     # 1. Generic manual-IP gateway allows manual WHO 6/8 delegation without auto-inferring WHO 6/8
     assert {6, 8}.isdisjoint(gateway_supported_whos("Generic"))
     assert {6, 8} <= gateway_delegatable_whos("Generic")
-    # ...while its other subsystems still come from the conservative Generic profile
-    assert {5, 9}.isdisjoint(gateway_delegatable_whos("Generic"))
+    # ...while its other subsystems still come from the conservative Generic profile (WHO 9 AUX included, WHO 5 omitted)
+    assert 5 not in gateway_delegatable_whos("Generic")
+    assert 9 in gateway_delegatable_whos("Generic")
 
     entry_pri_check = MockConfigEntry(
         domain=DOMAIN,

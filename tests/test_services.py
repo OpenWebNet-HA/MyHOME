@@ -169,21 +169,21 @@ async def test_sweep_bus_queries_sent(hass: HomeAssistant, attach_gateway) -> No
 
     sent_raw = [str(call.args[0]) for call in mock_handler.send_status_request.await_args_list]
     assert sent_raw[:6] == [
-        "*#13**0##", "*#13**15##", "*#13**16##", "*#13**23##", "*#13**24##", "*#1013*0*1##",
+        "*#13**0##", "*#13**15##", "*#13**16##", "*#13**23##", "*#13**24##", "*#1013**1##",
     ]
     assert not any(raw.startswith(("*#1*", "*#2*", "*#4*", "*#5*", "*#16*")) for raw in sent_raw)
     mock_handler.send.assert_not_called()
-    # Energy Management (WHO 18) F520 discovery queries
+    # Energy Management (WHO 18) F520 discovery queries (DIM 51 total energy + DIM 113 instant power)
     assert "*#18*51*51##" in sent_raw
-    assert "*#18*51*1200##" in sent_raw
+    assert "*#18*51*113##" in sent_raw
     assert "*#18*52*51##" in sent_raw
-    assert "*#18*52*1200##" in sent_raw
+    assert "*#18*52*113##" in sent_raw
     assert "*#18*59*51##" in sent_raw
-    assert "*#18*59*1200##" in sent_raw
+    assert "*#18*59*113##" in sent_raw
     assert "*#18*71#0*51##" in sent_raw
-    assert "*#18*71#0*1200##" in sent_raw
+    assert "*#18*71#0*113##" in sent_raw
     assert "*#18*79#0*51##" in sent_raw
-    assert "*#18*79#0*1200##" in sent_raw
+    assert "*#18*79#0*113##" in sent_raw
 
 
 async def test_sweep_bus_profile_gating_and_force(hass: HomeAssistant, attach_gateway) -> None:
@@ -252,7 +252,7 @@ async def test_sweep_bus_follower_delegated_who1(hass: HomeAssistant, attach_gat
 
     mock_handler.send_paced.assert_awaited_once_with(["*#1*0##"])
     sent_raw = [str(call.args[0]) for call in mock_handler.send_status_request.await_args_list]
-    assert sent_raw == ["*#13**0##", "*#13**15##", "*#13**16##", "*#13**23##", "*#13**24##", "*#1013*0*1##"]
+    assert sent_raw == ["*#13**0##", "*#13**15##", "*#13**16##", "*#13**23##", "*#13**24##", "*#1013**1##"]
     mock_handler.send.assert_not_called()
 
 
@@ -397,8 +397,8 @@ async def test_sweep_bus_discovers_f520_active_power_sensor(hass: HomeAssistant,
             blocking=True,
         )
 
-        # 1. Verify sweep_bus sent Dimension 1200 query for address 52
-        assert "*#18*52*1200##" in sent_frames
+        # 1. Verify sweep_bus sent Dimension 113 instantaneous power query for address 52
+        assert "*#18*52*113##" in sent_frames
         assert "*#18*52*51##" in sent_frames
 
         # 2. In response to Dimension 1200 query, F520 reports active power on Dimension 113
@@ -787,6 +787,30 @@ async def test_valid_calls_still_queue_their_frames(hass: HomeAssistant, sending
     frames = [str(c.args[0]) for c in sending_gateway.send.await_args_list]
     assert len(frames) == 4
     assert all(f.startswith(("*#13**#22*", "*#13**#0*")) for f in frames)
+
+
+@pytest.mark.parametrize("model", ("MyHomeServer1", "3488", "MH201"))
+async def test_sync_time_skips_dim0_write_on_dim22_only_gateways(
+    hass: HomeAssistant, attach_gateway, model: str
+) -> None:
+    """MyHomeServer1, 3488, and MH201 receive only *#13**#22*...## from sync_time (skipping #0)."""
+    from unittest.mock import AsyncMock
+
+    await async_setup_services(hass)
+    gw = MagicMock()
+    gw.is_follower = False
+    gw.model = model
+    gw._model_key = model.upper()
+    gw.send = AsyncMock()
+    gw_mac = f"00:03:50:aa:cc:{len(model):02d}"
+    attach_gateway(gw_mac, gw)
+
+    await hass.services.async_call(
+        DOMAIN, SERVICE_SYNC_TIME, {ATTR_GATEWAY: gw_mac}, blocking=True
+    )
+    sent = [str(call.args[0]) for call in gw.send.await_args_list]
+    assert len(sent) == 1
+    assert sent[0].startswith("*#13**#22*")
 
 
 async def test_newline_after_frame(hass, sending_gateway):

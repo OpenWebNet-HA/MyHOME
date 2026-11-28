@@ -292,6 +292,7 @@ async def test_discovery_asks_an_mh200n_for_its_amplifiers(gateway_handler, fast
         "*#1*0##",
         "*#2*0##",
         "*#4*0#0*20##",
+        "*#5*0##",
         "*#16*0*5##",
         "*#18*51*51##",
         "*#18*51*113##",
@@ -319,7 +320,7 @@ async def test_discovery_asks_an_mh200_for_its_amplifiers(gateway_handler, fast_
     queued = []
     while not gateway_handler.send_buffer.empty():
         queued.append(str(gateway_handler.send_buffer.get_nowait()["message"]))
-    assert queued == ["*#1*0##", "*#2*0##", "*#16*0*5##"]
+    assert queued == ["*#1*0##", "*#2*0##", "*#5*0##", "*#16*0*5##"]
 
 
 def test_profile_supports_who_defaults_to_true_without_profile(gateway_handler):

@@ -139,7 +139,7 @@ def supports_who22(gateway: Any) -> bool:
 
 
 def uses_who22_commands(gateway: Any) -> bool:
-    """Return True on WHO=22-only gateways (MyHomeServer1, F459, F460, F461)."""
+    """Return True on WHO=22-only gateways (MyHomeServer1, 3488, F460, F461)."""
     supports = getattr(gateway, "profile_supports_who", None)
     if not callable(supports):
         return False
@@ -278,7 +278,7 @@ class MyHOMESoundSource(MyHOMEEntity, MediaPlayerEntity):
     _WHO22_POWER_AREA = 1
 
     def _uses_who22_commands(self) -> bool:
-        """Return True on WHO=22-only gateways (MyHomeServer1, F459, F460, F461)."""
+        """Return True on WHO=22-only gateways (MyHomeServer1, 3488, F460, F461)."""
         return uses_who22_commands(self._gateway_handler)
 
     @property

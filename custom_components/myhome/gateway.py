@@ -236,8 +236,8 @@ GENERAL_ZONE_REQUEST_REFUSED = frozenset(
 # and again after about 9 s with no frame at every start on 2026-11-17 (#932); the request
 # holds a command session for those 9 s.
 SOUND_STATUS_REQUEST_REFUSED = frozenset(
-    {"3488", "F450", "F459", "F460", "F461", "MH202", "MYHOMESERVER1"}
-)  # *#16*0*5## (sound-who16-source.tsv)
+    {"3488", "F450", "F460", "F461", "MH201", "MYHOMESERVER1"}
+)  # *#16*0*5## (MH202 and F459 ship & route bt_difson; oracle YAMLs omitted it; MH201 has no WHO 16)
 # Zones of these SCS-only gateways report nothing after the startup sweep, so each zone asks
 # for its temperature (*#4*Z*0##, one bus query answered in ~120 ms on a populated zone): the
 # single-session or uncaptured models refusing *#4*0## whose *#4*Z## is expanded into four bus
@@ -327,12 +327,10 @@ ACTUATOR_REQUEST_REFUSED = frozenset({"F453", "F453AV", "H4684", "MH200", "MH200
 # Emulated firmware only: no physical capture of that read exists for those four, so a read
 # they leave unanswered ends the silent-zone poll like any other (it is the poll's last read).
 ACTUATOR_FORM_REQUEST_REFUSED = frozenset({"H4684", "MH200"})
-# Gateways that refuse the zone form of that request at once but answer the actuator form
-# (``*#4*Z#N*20##``): a physical F455 1.0.76 NACKed *#4*2*20##, *#4*4*20##, *#4*3*20## and
-# *#4*0*20## in 2-18 ms and answered *#4*2#1*20## / *#4*4#1*20## / *#4*3#1*20## in ~0.09 s
-# (issue_466/F455_direct_requests_2026-11-06.jsonl, F455_direct_requests_zone3_2026-11-06.jsonl).
-# A zone's watch is not sent there; a thermo actuator switch (``Z#N``) still asks.
-ZONE_ACTUATOR_REQUEST_REFUSED = frozenset({"F455"})
+# Gateways that refuse the zone form of that request at once (``*#4*Z*20##`` requires 2 `#`-parts)
+# while answering ``*#4*Z#N*20##`` and ``*#4*0#0*20##``: physical F455 1.0.76 + 1.1.2 (0x08023814)
+# and bare-metal MH201 3.6.44 (0x08044eb2: cmp r1, #2 -> B9 00 30 10 for 0#0, 99 for Z#N).
+ZONE_ACTUATOR_REQUEST_REFUSED = frozenset({"F455", "MH201"})
 # One request for every zone, by dimension.
 # Actuators (dimension 20): the published form, ``*#4*0#0*20##`` ("All the actuators [0#0]",
 # WHO 4 p. 22 and p. 62). 2.0.0 asked the F461 and the MyHomeServer1 with ``*#4*#0*20##``,
@@ -350,9 +348,10 @@ ZONE_ACTUATOR_REQUEST_REFUSED = frozenset({"F455"})
 #   the rest on the event session);
 # - the F455 1.0.76 refuses ``*#4*#0*20##`` at once (NACK) and answers ``*#4*0#0*20##`` with the
 #   five actuators of its plant (ACK after 1.34-1.47 s), where the zone form
-#   (``ZONE_ACTUATOR_REQUEST_REFUSED``) and ``*#4*Z#0*20##`` name no actuator.
-# For humidity (dimension 60), all four humidity-forwarding gateways in own-firmware-oracle
-# (thermo-zone-requests: F459, F460, F461, MyHomeServer1) translate ``*#4*0*60##`` into the
+#   (``ZONE_ACTUATOR_REQUEST_REFUSED``) and ``*#4*Z#0*20##`` name no actuator; bare-metal MH201
+#   3.6.44 translates ``*#4*0#0*20##`` to the same ``B9 00 30 10`` broadcast (0x08044eb2).
+# For humidity (dimension 60), all five humidity-forwarding gateways in own-firmware-oracle
+# (thermo-zone-requests: 3488, F459, F460, F461, MyHomeServer1) translate ``*#4*0*60##`` into the
 # broadcast SCS query ``$06D200030308000000`` ("out"); the live MyHomeServer1 3.87.13 ACKed it
 # in 0.50 s with all 17 humidity-probe zones answering (myhomeserver1_live_2026-10-24, #886),
 # and the live F461 2.0.11 answered it in 2.13 s (f461_live_2026-10-23).
@@ -363,6 +362,7 @@ ALL_ZONE_REQUESTS: dict[str, dict[int, str]] = {
     "F459": {60: "*#4*0*60##"},
     "F460": {20: ALL_ACTUATORS_REQUEST, 60: "*#4*0*60##"},
     "F461": {20: ALL_ACTUATORS_REQUEST, 60: "*#4*0*60##"},
+    "MH201": {20: ALL_ACTUATORS_REQUEST},
     "MYHOMESERVER1": {20: ALL_ACTUATORS_REQUEST, 60: "*#4*0*60##"},
 }
 # What a gateway that drops the general request (``GENERAL_ZONE_REQUEST_REFUSED``) is asked at
@@ -387,33 +387,33 @@ ALL_ZONE_REQUESTS: dict[str, dict[int, str]] = {
 #   tried it on. On every model the same request is sent once later, when a report about a
 #   zone shows that a central unit is there to answer it (``request_central_status``).
 STARTUP_ALL_ACTUATORS_REQUEST = frozenset(
-    {"3488", "F450", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461", "MH200N", "MYHOMESERVER1"}
+    {"3488", "F450", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461", "MH200N", "MH201", "MYHOMESERVER1"}
 )
-STARTUP_CENTRAL_STATUS_REQUEST = frozenset({"F461", "MYHOMESERVER1"})
+STARTUP_CENTRAL_STATUS_REQUEST = frozenset({"3488", "F460", "F461", "MYHOMESERVER1"})
 # A zone created from the answers to the sweep's all-actuator request asks for its actuators as
 # it is added (``watch_zone_actuators``). For this long after the sweep sent that request the
 # zone is taken as served: on a live F461 the zones found that way put the same request on the
 # bus again 18 s after the sweep (2026-11-18), and on a MyHomeServer1 each one is 43 actuators.
 ALL_ACTUATORS_SWEEP_FRESH = 30.0
 CENTRAL_STATUS_REQUEST = "*#4*#0##"
-# Gateways whose emulated firmware did not forward the zone humidity request (``*#4*Z*60##``:
-# nack and nothing on the bus) in the own-firmware-oracle thermo-zone-requests suite
-# (findings/thermo-zone-requests.md on main, ``firmware_observed``, emulated firmware); F459,
-# F460, F461 and MyHomeServer1 forwarded it, and the live F461 / MyHomeServer1 answer it.
+# Gateways whose emulated or bare-metal firmware does not forward the zone humidity request
+# (``*#4*Z*60##``): own-firmware-oracle thermo-zone-requests plus bare-metal F455/MH201/L4686SDK.
+# The five humidity-forwarding gateways are 3488, F459, F460, F461, and MyHomeServer1.
 # Read from the OWNd profile first (``supports_heating_humidity_request``: ``True`` / ``False``
-# wins, ``None`` = unverified, OWNd#168 in 2.0.0b14); this table is the fallback for
-# ``GenericGatewayProfile`` / brand-prefixed model strings and ``None`` (such as F455).
-HUMIDITY_REQUEST_REFUSED = frozenset({"F450", "F453", "F453AV", "F454", "F455", "H4684", "MH200", "MH200N", "MH202"})
+# wins, ``None`` = unverified); this table is the fallback for generic or unverified profiles.
+HUMIDITY_REQUEST_REFUSED = frozenset(
+    {"F450", "F453", "F453AV", "F454", "F455", "H4684", "L4686SDK", "MH200", "MH200N", "MH201", "MH202"}
+)
 # The F455 is not in the oracle: a physical F455 1.0.76 NACKed *#4*2*60## in 19 ms with nothing on
 # the bus (issue_466/F455_direct_requests_2026-11-06.jsonl, t=68.6).
-# Every gateway model the request tables can be keyed on: the twelve images the oracle emulates
+# Every gateway model the request tables can be keyed on: the thirteen images the oracle emulates
 # (results/<P>/<V>, refusing and forwarding alike) and the other models OWNd profiles, so a
 # forwarding model named with a brand prefix ("BTicino F461") is keyed as itself (``F461``)
 # and not left as the whole string. The same key on every table of #792 / #793 / #794.
 KNOWN_GATEWAY_MODELS = frozenset(
     {
         "3488", "F450", "F452", "F452V", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461",
-        "H4684", "H4890", "MH200", "MH200N", "MH201", "MH202", "MYHOMESERVER1",
+        "H4684", "H4890", "L4686SDK", "MH200", "MH200N", "MH201", "MH202", "MYHOMESERVER1",
     }
 )
 # WHO 2 SCS pre-move STOP behavior (#959): 11 of 12 emulated Linux automation gateways
@@ -446,10 +446,18 @@ _MODEL_SPELLINGS = {
     "573958": "H4890",
     "078479": "H4890",
     "78479": "H4890",
+    "HW4890": "H4890",
     "HOMETOUCH": "3488",
     "067259": "3488",
     "67259": "3488",
     "SMARTDES": "3488",
+    "LGRF452": "F452",
+    "LGRMH200": "MH200",
+    "H4684IP": "H4684",
+    "003599": "F458",
+    "4686SDK": "L4686SDK",
+    "L4686USB": "L4686SDK",
+    "3559": "L4686SDK",
 }
 
 _NUMERIC_BOUNDARY_CHARS = (".", ":")
@@ -1058,9 +1066,9 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                     )
                     continue
                 # The one request for every zone first: it also serves a gateway that refuses
-                # the zone form (the F455 answers *#4*0#0*20## with every actuator). Left to
-                # ask on their own: zones behind an interface, and on a gateway that refuses the
-                # zone form an actuator named by a thermo switch (``Z#N``, #873), which alone
+                # the zone form (the F455 and MH201 answer *#4*0#0*20## with every actuator).
+                # Left to ask on their own: zones behind an interface, and on a gateway that refuses
+                # the zone form an actuator named by a thermo switch (``Z#N``, #873), which alone
                 # does not call for every actuator of the plant.
                 all_zones = target.all_zone_request(dimension)
                 own_actuators = dimension == 20 and target.zone_actuator_request_refused
@@ -1099,6 +1107,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                             target.model,
                         )
                         wheres = [where for where in wheres if not _is_zone_level_where(where)]
+                if not wheres:
+                    continue
                 for where in wheres:
                     # One zone the builder rejects must not drop the others of the batch.
                     try:

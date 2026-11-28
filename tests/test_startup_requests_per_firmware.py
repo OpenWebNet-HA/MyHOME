@@ -81,9 +81,10 @@ def _zone(hass, handler, where="3", fan=False, **kwargs) -> MyHOMEClimate:
 @pytest.mark.parametrize(
     ("model", "zone_sweep", "sound"),
     [
-        ("F461", False, False), ("MyHomeServer1", False, False), ("3488", False, False), ("MH202", False, False),
-        ("F459", False, False), ("F460", False, False), ("F450", False, False),
-        ("F454", False, True), ("MH200", False, True), ("MH201", False, True),
+        ("F461", False, False), ("MyHomeServer1", False, False), ("3488", False, False),
+        ("F460", False, False), ("F450", False, False), ("MH201", False, False),
+        ("MH202", False, True), ("F459", False, True),
+        ("F454", False, True), ("MH200", False, True),
         ("H4684", False, True), ("HL4684", False, True), ("H/L4684", False, True),
         ("F453", False, True), ("F453AV", False, True), ("MH200N", False, True), ("Generic", True, True),
     ],
@@ -92,7 +93,10 @@ def test_sweep_skips_requests_the_gateway_refuses(hass, model, zone_sweep, sound
     frames = _handler(hass, model)._discovery_frames()
     assert ("*#4*0##" in frames) is zone_sweep
     assert ("*#16*0*5##" in frames) is sound
-    assert frames[:2] == ["*#1*0##", "*#2*0##"]
+    if model == "F450":
+        assert frames == ["*#4*0#0*20##"]
+    else:
+        assert frames[:2] == ["*#1*0##", "*#2*0##"]
 
 
 def test_hardware_compatibility_table_matches_the_sweep(hass):
@@ -106,7 +110,7 @@ def test_hardware_compatibility_table_matches_the_sweep(hass):
 
     from custom_components.myhome.gateway import DISCOVERY_REQUESTS
 
-    assert len(ugp.GATEWAY_DISCOVERY_METADATA) == 12
+    assert len(ugp.GATEWAY_DISCOVERY_METADATA) == 15
     for row in ugp.calibrate_discovery_with_ownd():
         frames = _handler(hass, str(row["profile_name"]))._discovery_frames()
         omitted = [frame for who, frame in DISCOVERY_REQUESTS if who in row["queried_whos"] and frame not in frames]

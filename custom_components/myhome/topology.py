@@ -75,8 +75,15 @@ def entry_firmware(entry: Any) -> str | None:
 
 def gateway_tier(model: str | None) -> int:
     """Return performance tier for a gateway model (1 = Linux fast, 2 = Modern scenario/Touch, 3 = Legacy)."""
+    from .gateway import _resolve_model_key
+
+    key = _resolve_model_key(model)
+    if key in ("F454", "F455", "F459", "F460", "F461", "MYHOMESERVER1"):
+        return 1
+    if key in ("3488", "MH201", "MH202", "H4890"):
+        return 2
     norm = (model or "").strip().upper()
-    if any(k in norm for k in ("F454", "MYHOMESERVER1", "F455", "F461")):
+    if any(k in norm for k in ("F454", "F455", "F459", "F460", "F461", "MYHOMESERVER1")):
         return 1
     if any(
         k in norm
@@ -86,6 +93,7 @@ def gateway_tier(model: str | None) -> int:
             "H4890",
             "AM4890",
             "LN4890",
+            "HW4890",
             "067292",
             "67292",
             "573958",
@@ -98,41 +106,43 @@ def gateway_tier(model: str | None) -> int:
         )
     ):
         return 2
-    from .gateway import _resolve_model_key
-
-    if _resolve_model_key(model) == "3488":
-        return 2
     return 3
 
 
 #: Door entry (WHO 6) and video door entry / intercom (WHO 8): the subsystems whose support
 #: depends on the gateway's firmware routing them to ``bt_vct``.
 DOOR_ENTRY_WHOS: tuple[int, ...] = (6, 8)
-#: A/V gateways assumed to route both WHO 6 and WHO 8. Unverified: F453AV ships ``bt_vct``
-#: (oracle target ``030014``) but its ``stack_open.xml`` routing has not been inspected, and
-#: F452 / F452V are listed by product line.
+#: Dedicated A/V gateways that route WHO 6 and relay WHO 8 calls natively: ``F453AV``
+#: ``030014`` ``stack_open.xml:105-113`` routes ``<chi>6.7</chi>`` to ``bt_vct`` (with
+#: WHO 8 monitor call emission) and ``bt_audiovideo``; ``F452`` / ``F452V`` are listed by
+#: product line.
 DOOR_ENTRY_AV_MODELS: frozenset[str] = frozenset({"F452", "F452V", "F453AV"})
 #: A/V gateways that route WHO 8 but not WHO 6: the F454 ``020051`` ``stack_open.xml`` gives
-#: ``bt_vct`` ``<chi>8</chi>`` and no program ``6``; the F459 ships the same image
-#: (``art.xml.F459``); and the 3488 HOMETOUCH ``030205`` ``bt_vct`` routes WHO 8 only
+#: ``bt_vct`` ``<chi>8</chi>`` and no program ``6``; the F459 ``020105`` ships the same
+#: ``bt_vct`` routing; and the 3488 HOMETOUCH ``030205`` ``bt_vct`` routes WHO 8 only
 #: (``own-firmware-oracle/findings/3488/README.md``). They hear doorbells but NACK ``*6*10*WHERE##``.
 DOOR_ENTRY_WHO8_ONLY_MODELS: frozenset[str] = frozenset({"3488", "F454", "F459"})
-#: ``MH`` scenario programmers that route WHO 6 to ``bt_vct`` (``<chi>6.7</chi>`` on MH202
-#: ``010024``, WHO 6/7 on MH200 ``020102``) and pass WHO 6 / WHO 8 bus frames to the event
-#: session when the door-entry riser reaches their bus, e.g. through an ``F422`` (inferred:
-#: neither capture documents one). Captures: ``mh202_sound_intercom_ducking`` (MH202 1.0: WHO 8
-#: call, WHO 6 lock release) and ``issue_667`` (MH200 2.1.0: WHO 8 call, ``*6*9##``). MH200N is
-#: listed because its OWNd profile advertises WHO 6/8; there is no capture or firmware data.
-DOOR_ENTRY_MH_BRIDGE_AV_MODELS: frozenset[str] = frozenset({"MH200", "MH200N", "MH202"})
-#: Gateways that may route WHO 6 without a captured WHO 8 relay: F453 (``bt_vct`` WHO 6/7),
-#: H4684 (ships ``bt_vct``, routing not inspected). H4890 and MH201 are unmeasured and kept
-#: permissive so their locks raise no false warning.
-DOOR_ENTRY_WHO6_ONLY_MODELS: frozenset[str] = frozenset({"F453", "H4684", "H4890", "MH201"})
-#: Gateways that route neither WHO 6 nor WHO 8: no ``bt_vct`` in the MyHomeServer1 ``028206``
-#: or F450 ``020010`` ``stack_open.xml`` nor in the F455 / F460 oracle targets, and the F461
-#: NACKs both in ~55 ms (``issue_667``).
+#: Single-bus legacy ``bt_vct`` gateways that route ``<chi>6.7</chi>`` (bidirectional WHO 6)
+#: and emit WHO 8 incoming calls (``*8*1#...##``, ``*8*9#...##``) on the event session when
+#: the door-entry riser reaches their bus (e.g. through an ``F422``). Binary-verified across
+#: all five firmware images: ``H4684`` ``020054`` (Gen 1a), ``MH200`` ``020102`` (Gen 1a),
+#: ``F453`` ``010100`` (Gen 1b), ``MH200N`` ``010108`` (Gen 1b), and ``MH202`` ``010024``
+#: (Gen 1b). Captures: ``mh202_sound_intercom_ducking`` (MH202), ``issue_667`` (MH200), and
+#: ``issue_466`` (H/L4684).
+DOOR_ENTRY_MH_BRIDGE_AV_MODELS: frozenset[str] = frozenset(
+    {"F453", "H4684", "MH200", "MH200N", "MH202"}
+)
+#: Gateways that accept WHO 6 without WHO 8: bare-metal ``L4686SDK`` ``012001`` (binary-verified
+#: native WHO 6 TX/RX, zero WHO 8) and ``H4890`` (unmeasured firmware, kept permissive so locks
+#: raise no false warning).
+DOOR_ENTRY_WHO6_ONLY_MODELS: frozenset[str] = frozenset({"H4890", "L4686SDK"})
+#: Gateways that cannot delegate WHO 6 or WHO 8: ``F450`` ``020010``, ``F460`` ``020012``,
+#: ``F461`` ``020011``, ``MyHomeServer1`` ``028206``, and bare-metal ``MH201`` ``030644``
+#: have zero WHO 6 / WHO 8 handlers; bare-metal ``F455`` ``010102`` omits WHO 8 and its
+#: WHO 6 TX handler (``0x08021ca0``) returns ``r4=0xFF`` (NACK) on ``WHAT 10/11/12`` even
+#: after queuing the SCS frame.
 DOOR_ENTRY_UNSUPPORTED_MODELS: frozenset[str] = frozenset(
-    {"F450", "F455", "F460", "F461", "MYHOMESERVER1"}
+    {"F450", "F455", "F460", "F461", "MH201", "MYHOMESERVER1"}
 )
 #: Subsystems eligible for shared-bus delegation.
 DELEGATABLE_WHOS: tuple[int, ...] = (1, 2, 4, 5, 6, 8, 9, 15, 16, 18, 22, 25)
@@ -186,9 +196,10 @@ def gateway_supported_whos(model: str | None, firmware: str | None = None) -> se
         LOGGER.debug("No WHO set from the OWNd profile for %r: %s", model, err)
         model_name = ""
     # Model-specific hardware capability constraints:
-    # MyHomeServer1 firmware omits audio (WHO 16/22), burglar alarm (WHO 5), and door entry (WHO 6/8).
+    # MyHomeServer1 omits WHO 16 (bt_difson), burglar alarm (WHO 5), and door entry (WHO 6/8);
+    # WHO 22 (bt_multi) is supported (cfg/openserver:32-38 client_06=bt_multi, live who22_myhomeserver1_f500_h4562).
     if model_name == "MYHOMESERVER1" or "MYHOMESERVER1" in norm:
-        whos -= {5, 6, 8, 16, 22}
+        whos -= {5, 6, 8, 16}
     if model_name in DOOR_ENTRY_UNSUPPORTED_MODELS or any(k in norm for k in DOOR_ENTRY_UNSUPPORTED_MODELS):
         whos -= {6, 8}
     return {w for w in whos if w in DELEGATABLE_WHOS}

@@ -69,7 +69,7 @@ SCS_ONLY = {
     "BTicino H/L4684": (["*#4*2*0##", "*#4*2*13##"], ["*#4*2*14##", "*#4*2*12##"]),
     "MH200": (["*#4*2*0##", "*#4*2*13##"], ["*#4*2*14##", "*#4*2*12##"]),
     "MH200N": (["*#4*2*0##", "*#4*2*13##"], ["*#4*2*14##", "*#4*2*12##", "*#4*2#1*20##"]),
-    "MH201": (["*#4*2*0##", "*#4*2*13##"], ["*#4*2*14##", "*#4*2*12##", "*#4*2#1*20##"]),
+    "MH201": (["*#4*2*0##", "*#4*2*13##"], ["*#4*2*14##", "*#4*2*12##", "*#4*2#1*20##", "*#4*2*19##"]),
 }
 # model: whether the poll may ask for actuator 1 (the gateway does not drop the actuator form of the
 # request; the MH202 drops the zone form and acknowledges *#4*1#1*20##, thermo-actuator.tsv "ack / out")
@@ -513,7 +513,7 @@ async def test_the_poll_waits_for_the_zone_s_own_poll_on_add(hass) -> None:
 
     async def _own_poll_on_add() -> None:
         await turn.wait()
-        for frame in (TEMPERATURE, KNOB, SETPOINT, MODE):  # what it brought
+        for frame in (TEMPERATURE, KNOB, SETPOINT, MODE, "*#4*2*19*0*0##"):  # what it brought
             zone.handle_event(OWNHeatingEvent(frame))
 
     zone._poll_on_add_task = hass.loop.create_task(_own_poll_on_add())
@@ -536,7 +536,7 @@ async def test_a_cancelled_poll_on_add_does_not_hold_the_poll_back(hass) -> None
     assert not task.done()
     zone._poll_on_add_task.cancel()
     await task
-    assert _queued(handler) == ["*#4*2*0##", "*#4*2*13##", "*#4*2*14##", "*#4*2*12##", "*#4*2#1*20##"]
+    assert _queued(handler) == ["*#4*2*0##", "*#4*2*13##", "*#4*2*14##", "*#4*2*12##", "*#4*2#1*20##", "*#4*2*19##"]
 
 
 async def test_the_deferred_poll_on_add_is_kept_for_the_silent_zone_poll(hass, monkeypatch) -> None:
@@ -590,7 +590,7 @@ async def test_a_knob_read_that_brought_nothing_is_repeated_once_as_the_last_rea
     zone.handle_event(OWNHeatingEvent(TEMPERATURE))
     await zone._poll_if_silent(grace=0)
     assert _queued(handler) == [*on_add, *poll, "*#4*2*13##"]
-    for frame in (SETPOINT, MODE):
+    for frame in (SETPOINT, MODE, "*#4*2*19*0*0##"):
         zone.handle_event(OWNHeatingEvent(frame))
     before = _queued(handler)
     await zone._poll_if_silent(grace=0)

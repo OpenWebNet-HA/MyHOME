@@ -95,7 +95,9 @@ def _sent(gateway) -> list[str]:
         ("MH200", True), ("MH200N", True), ("MH202", True),
         ("F459", False), ("F460", False), ("F461", False), ("MyHomeServer1", False),
         ("F455", True),  # not in the oracle: a live F455 1.0.76 NACKed *#4*2*60## in 19 ms (issue_466)
-        ("MH201", False), ("Generic", False),  # not in the oracle: still asked
+        ("MH201", True),  # bare-metal 3.6.44 0x08045828 omits DIM 60 completely -> always NACKs
+        ("L4686SDK", True),  # bare-metal 1.20.1 omits DIM 60 completely -> always NACKs
+        ("H4890", False), ("Generic", False),  # unmeasured: still asked
     ],
 )
 def test_humidity_request_refused_follows_the_oracle(hass, model, refused):
@@ -139,7 +141,7 @@ async def test_gateway_without_the_property_is_still_asked(hass):
 
 @pytest.mark.parametrize(
     ("model", "refused"),
-    [("MH202", True), ("F454", True), ("F461", False), ("F455", True), ("MH201", False)],
+    [("MH202", True), ("F454", True), ("F461", False), ("F455", True), ("MH201", True), ("H4890", False)],
 )
 def test_profile_flag_none_means_unverified_and_falls_back_to_the_table(hass, model, refused):
     """``None`` = unverified: a listed model is skipped by the table, an unlisted one is polled."""
@@ -148,7 +150,7 @@ def test_profile_flag_none_means_unverified_and_falls_back_to_the_table(hass, mo
     assert handler.humidity_request_refused is refused
 
 
-@pytest.mark.parametrize(("model", "refused"), [("MH202", True), ("F455", True), ("MH201", False)])
+@pytest.mark.parametrize(("model", "refused"), [("MH202", True), ("F455", True), ("MH201", True), ("H4890", False)])
 def test_legacy_profile_without_the_attribute_falls_back_to_the_table(hass, model, refused):
     """An OWNd release whose profiles have no such attribute at all (the pinned one) uses the table."""
     handler = _handler(hass, model)
@@ -158,8 +160,8 @@ def test_legacy_profile_without_the_attribute_falls_back_to_the_table(hass, mode
 
 
 async def test_unverified_flag_on_an_unlisted_model_still_polls(hass):
-    handler = _handler(hass, "MH201")
-    handler.gateway.profile = SimpleNamespace(model_name="MH201", supports_heating_humidity_request=None)
+    handler = _handler(hass, "H4890")
+    handler.gateway.profile = SimpleNamespace(model_name="H4890", supports_heating_humidity_request=None)
     await _humidity_zone(hass, handler).async_update()
     assert "*#4*2*60##" in _sent(handler)
 
