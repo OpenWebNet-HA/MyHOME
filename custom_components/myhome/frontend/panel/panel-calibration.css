@@ -978,11 +978,12 @@ dialog.cal-dialog .dialog-head { justify-content: space-between; padding-block: 
    the primary colour, white in both themes. */
 .wiz { --wiz-ill-surface: var(--primary-background-color, #fafafa); --wiz-ill-cover-skeleton: var(--panel-surface);
   --wiz-ill-cover-border: var(--primary-text-color, #141414); --wiz-ill-cover-slats: var(--disabled-text-color, #bdbdbd);
-  --wiz-ill-cover-last-slat: var(--secondary-text-color, #5e5e5e); --wiz-ill-text: var(--primary-text-color, #141414);
+  --wiz-ill-slat-border: var(--wiz-ill-cover-border); --wiz-ill-cover-last-slat: var(--secondary-text-color, #5e5e5e); --wiz-ill-text: var(--primary-text-color, #141414);
   --wiz-ill-text-2: var(--secondary-text-color, #5e5e5e); --wiz-ill-accent: var(--panel-accent); --wiz-ill-text-on-accent: var(--text-primary-color, #fff); }
 /* The digit on the ①/② pill and the tick: white on the accent in light, the page's near-black in dark (the accent
-   is lighter there). */
-.wiz[data-theme="dark"] { --wiz-ill-text-on-accent: var(--primary-background-color, #111111); }
+   is lighter there). The slats' edge in dark: the background, as in Figma's dark mode (no light outline round each
+   slat); in light it is the frame's line. */
+.wiz[data-theme="dark"] { --wiz-ill-text-on-accent: var(--primary-background-color, #111111); --wiz-ill-slat-border: var(--wiz-ill-surface); }
 /* The shell: the phone's frame of the wizard (header bar, the content that
    scrolls, the action bar) in the dialog that holds it on every window, a landscape phone included (no page and no
    landscape layout of their own any more). */

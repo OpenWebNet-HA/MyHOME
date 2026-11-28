@@ -2146,13 +2146,20 @@ test("the drawings' palette follows Home Assistant's dark mode", async () => {
   assert.deepEqual(palette, {
     "--wiz-ill-surface": "var(--primary-background-color, #fafafa)", "--wiz-ill-cover-skeleton": "var(--panel-surface)",
     "--wiz-ill-cover-border": "var(--primary-text-color, #141414)", "--wiz-ill-cover-slats": "var(--disabled-text-color, #bdbdbd)",
-    "--wiz-ill-cover-last-slat": "var(--secondary-text-color, #5e5e5e)", "--wiz-ill-text": "var(--primary-text-color, #141414)",
+    "--wiz-ill-slat-border": "var(--wiz-ill-cover-border)", "--wiz-ill-cover-last-slat": "var(--secondary-text-color, #5e5e5e)", "--wiz-ill-text": "var(--primary-text-color, #141414)",
     "--wiz-ill-text-2": "var(--secondary-text-color, #5e5e5e)", "--wiz-ill-accent": "var(--panel-accent)", "--wiz-ill-text-on-accent": "var(--text-primary-color, #fff)",
   });
   assert.equal([...css.matchAll(/--wiz-ill-surface:/g)].length, 1, "set once, for both themes");
-  // One exception (28 Nov): the digit on the pill and the tick go near-black in dark, where the accent is lighter.
+  // Two exceptions (28 Nov): the digit on the pill and the tick go near-black in dark, where the accent is lighter; the
+  // slats' edge takes the background, as in Figma's dark mode.
   const dark = [...css.matchAll(/\.wiz\[data-theme="dark"\][^{]*\{([^}]*--wiz-ill-[^}]*)\}/g)].map((match) => match[1].trim());
-  assert.deepEqual(dark, ["--wiz-ill-text-on-accent: var(--primary-background-color, #111111);"], "no dark copy but the digit");
+  assert.deepEqual(dark, ["--wiz-ill-text-on-accent: var(--primary-background-color, #111111); --wiz-ill-slat-border: var(--wiz-ill-surface);"],
+    "no dark copy but the digit and the slats' edge");
+  // Every slat's edge is that property, never the frame's line.
+  const { SVG } = await import("../../custom_components/myhome/frontend/panel/panel-calibration-illustration.js");
+  for (const [id, svg] of Object.entries(SVG)) {
+    assert.doesNotMatch(svg, /fill="var\(--wiz-ill-cover-(?:slats|last-slat),#[0-9A-F]+\)"[^>]*stroke="var\(--wiz-ill-cover-border/, `${id}: a slat edged with the frame's line`);
+  }
 });
 
 test("the drawing is one inline SVG at its design size, placed by its position, and gone where the mockup has none", async () => {
