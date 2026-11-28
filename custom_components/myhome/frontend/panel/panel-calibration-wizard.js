@@ -11,7 +11,7 @@ const [{ escapeHtml: esc }, text, screens, gateways, illustration, { morph }, { 
 const { rich, inline, names } = text;
 const { buildScreen, slug, stopVerdict } = screens;
 const { LiveCalibrationGateway, PreviewCalibrationGateway } = gateways;
-const { illustrationMarkup, ILLUSTRATIONS } = illustration;
+const { illustrationMarkup } = illustration;
 
 /** A cover's room, gateway and bus address: one string, and its units for the header. */
 const subline = (lead, bus) => {
@@ -362,7 +362,7 @@ export class CalibrationWizard {
             ${screen.readOnly ? `<div class="wiz-readonly"><p class="cal-note is-warning wiz-readonly-note">${esc(screen.readOnly.text)}</p><p class="muted wiz-readonly-consequence" hidden></p></div>` : ""}
             ${screen.preview ? `<p class="wiz-preview" role="note"><ha-icon icon="mdi:eye-outline" aria-hidden="true"></ha-icon><span>${esc(t("wizPreview"))}</span></p>` : ""}
             <h4 class="wiz-title" tabindex="-1">${esc(screen.title)}</h4>${screen.subline ? `<p class="cal-note wiz-subline">${esc(screen.subline)}</p>` : ""}
-            <div class="wiz-stopwatch" hidden${ILLUSTRATIONS[screen.illustration?.id] ? ` style="--wiz-stopwatch-width: ${ILLUSTRATIONS[screen.illustration.id].width}px"` : ""}><span class="wiz-stopwatch-label"></span><span class="wiz-stopwatch-value"></span></div>
+            <div class="wiz-stopwatch" hidden><span class="wiz-stopwatch-label"></span><span class="wiz-stopwatch-value"></span></div>
             ${screen.results?.length ? "" : resultNotices}
             ${drawing()}
             ${screen.wait ? this._waitMarkup(screen.wait) : ""}

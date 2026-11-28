@@ -641,8 +641,8 @@ li[data-step-state="current"] > .wiz-step-label { font-weight: 600; }
   background: color-mix(in srgb, var(--panel-warning) 14%, var(--panel-surface)); border: 1px dashed color-mix(in srgb, var(--panel-warning) 60%, transparent); }
 .wiz-body p { margin: 0 0 10px; line-height: 1.55; }
 .wiz-body p:last-child { margin-bottom: 0; }
-/* The motor bar is as wide as the drawing under it (at most 564 px), left-aligned; its value at the right end. */
-.wiz-stopwatch { box-sizing: border-box; width: min(100%, var(--wiz-stopwatch-width, 564px)); display: flex; justify-content: space-between; gap: 12px; padding: 10px 16px; border-radius: var(--cal-btn-radius); background: var(--panel-accent-soft); font-variant-numeric: tabular-nums; }
+/* The motor bar is as wide as the content's column, whatever the drawing under it; its value at the right end. */
+.wiz-stopwatch { box-sizing: border-box; width: 100%; display: flex; justify-content: space-between; gap: 12px; padding: 10px 16px; border-radius: var(--cal-btn-radius); background: var(--panel-accent-soft); font-variant-numeric: tabular-nums; }
 /* Label/value pairs follow the tab's blocks: the label regular, the value bold. */
 .wiz-stopwatch-label { font-weight: 400; color: var(--panel-text-2); }
 /* Live values keep their width: tabular digits and a minimum width, so the label never moves while they count. */

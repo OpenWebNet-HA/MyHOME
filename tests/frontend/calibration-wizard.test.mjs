@@ -249,7 +249,9 @@ test("path A runs the live geometry session from the first close to Save, one me
   await move(backend, { seconds: 4 });
   assert.equal(wiz().querySelector(".wiz-stopwatch").hidden, false);
   assert.equal(wiz().querySelector(".wiz-stopwatch-label").textContent, "Motor");
-  assert.equal(wiz().querySelector(".wiz-stopwatch").getAttribute("style"), "--wiz-stopwatch-width: 555px", "as wide as the drawing under it");
+  assert.equal(wiz().querySelector(".wiz-stopwatch").getAttribute("style"), null, "no width of its own: not tied to the drawing under it");
+  assert.match(panelCss, /\.wiz-stopwatch \{ box-sizing: border-box; width: 100%; display: flex;/, "as wide as the content's column, always");
+  assert.doesNotMatch(panelCss, /--wiz-stopwatch-width/, "no width taken from the drawing");
   assert.match(wiz().querySelector(".wiz-stopwatch-value").textContent, /^moving for \d+(\.\d)? s$/);
   assert.equal(wiz().querySelector('[data-wiz="next"]').disabled, true, "① stays, off once it started the run");
   await press("lift");
