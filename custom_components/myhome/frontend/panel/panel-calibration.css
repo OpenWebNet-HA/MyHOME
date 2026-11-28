@@ -978,12 +978,17 @@ dialog.cal-dialog .dialog-head { justify-content: space-between; padding-block: 
    the primary colour, white in both themes. */
 .wiz { --wiz-ill-surface: var(--primary-background-color, #fafafa); --wiz-ill-cover-skeleton: var(--panel-surface);
   --wiz-ill-cover-border: var(--primary-text-color, #141414); --wiz-ill-cover-slats: var(--disabled-text-color, #bdbdbd);
-  --wiz-ill-slat-border: var(--wiz-ill-cover-border); --wiz-ill-cover-last-slat: var(--secondary-text-color, #5e5e5e); --wiz-ill-text: var(--primary-text-color, #141414);
+  --wiz-ill-slat-border: var(--wiz-ill-cover-border);
+  --wiz-ill-open-slat-border: var(--wiz-ill-cover-border); --wiz-ill-open-last-slat-border: var(--wiz-ill-cover-border); --wiz-ill-cover-last-slat: var(--secondary-text-color, #5e5e5e); --wiz-ill-text: var(--primary-text-color, #141414);
   --wiz-ill-text-2: var(--secondary-text-color, #5e5e5e); --wiz-ill-accent: var(--panel-accent); --wiz-ill-text-on-accent: var(--text-primary-color, #fff); }
 /* The digit on the ①/② pill and the tick: white on the accent in light, the page's near-black in dark (the accent
-   is lighter there). The slats' edge in dark: the background, as in Figma's dark mode (no light outline round each
-   slat); in light it is the frame's line. */
-.wiz[data-theme="dark"] { --wiz-ill-text-on-accent: var(--primary-background-color, #111111); --wiz-ill-slat-border: var(--wiz-ill-surface); }
+   is lighter there). The slats' edge in dark: closed slats, the background (a faint line between them); open slats
+   (a gap between them), the slat's own colour, so the gap is not widened. In light both are the frame's line. The
+   frame's line in dark: a grey (the text 40 % into the background, #646464 on the default theme), as in Figma's dark
+   mode, not the text's near-white. */
+.wiz[data-theme="dark"] { --wiz-ill-text-on-accent: var(--primary-background-color, #111111); --wiz-ill-slat-border: var(--wiz-ill-surface);
+  --wiz-ill-cover-border: color-mix(in srgb, var(--primary-text-color, #e1e1e1) 40%, var(--wiz-ill-surface));
+  --wiz-ill-open-slat-border: var(--wiz-ill-cover-slats); --wiz-ill-open-last-slat-border: var(--wiz-ill-cover-last-slat); }
 /* The shell: the phone's frame of the wizard (header bar, the content that
    scrolls, the action bar) in the dialog that holds it on every window, a landscape phone included (no page and no
    landscape layout of their own any more). */
