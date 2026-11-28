@@ -249,7 +249,7 @@ test("path A runs the live geometry session from the first close to Save, one me
   await move(backend, { seconds: 4 });
   assert.equal(wiz().querySelector(".wiz-stopwatch").hidden, false);
   assert.equal(wiz().querySelector(".wiz-stopwatch-label").textContent, "Motor");
-  assert.equal(wiz().querySelector(".wiz-stopwatch").getAttribute("style"), "--wiz-stopwatch-width: 560px", "as wide as the drawing under it");
+  assert.equal(wiz().querySelector(".wiz-stopwatch").getAttribute("style"), "--wiz-stopwatch-width: 555px", "as wide as the drawing under it");
   assert.match(wiz().querySelector(".wiz-stopwatch-value").textContent, /^moving for \d+(\.\d)? s$/);
   assert.equal(wiz().querySelector('[data-wiz="next"]').disabled, true, "① stays, off once it started the run");
   await press("lift");
@@ -2023,7 +2023,9 @@ test("every drawing a screen can pick is a themed inline SVG, and A-09 has none"
     }
   }
   const bytes = statSync(new URL("panel-calibration-illustrations-svg.js", panel)).size;
-  assert.ok(bytes <= 110 * 1024, `${bytes} bytes of drawings`);
+  // 150 KB (it was 110): twenty drawings since 28 Nov, the four new touch versions with the hand on the ①/② pill and
+  // the pill outlined in every sequence, at the same precision (a tenth of a unit) and already the shortest markup.
+  assert.ok(bytes <= 150 * 1024, `${bytes} bytes of drawings`);
   assert.match(table, /"05": \["window-closed"/);
   assert.doesNotMatch(table, /"09":/, "A-09 has no drawing");
   const t = (key) => translations.en[key] || key;
@@ -2141,7 +2143,8 @@ test("the drawing is one inline SVG at its design size, placed by its position, 
   const { ILLUSTRATIONS } = await import("../../custom_components/myhome/frontend/panel/panel-calibration-illustration.js");
   assert.deepEqual(Object.keys(ILLUSTRATIONS).sort(), ["ascent-sequence", "ascent-sequence-no-slats", "check", "curtain-open-tape", "curtain-partial-tape",
     "curtain-tape-half", "curtain-tape-quarter", "curtain-tape-quarter-ascent", "curtain-tape-three-quarters", "descent-sequence", "descent-sequence-no-slats",
-    "lift-sequence", "lift-sequence-mobile", "lift-zoom", "two-runs", "window-closed"]);
+    "lift-sequence", "lift-sequence-mobile", "lift-zoom", "two-runs", "window-closed",
+    "ascent-sequence-mobile", "descent-sequence-mobile", "descent-sequence-no-slats-mobile", "two-runs-mobile"].sort());
   assert.ok(Object.values(ILLUSTRATIONS).every((size) => size.width <= 564), "never wider than the instruction column");
   const { backend, wiz, code, press, startFor } = await mount();
   await startFor("cover.living_one");
@@ -3783,25 +3786,47 @@ test("a missed heartbeat is a calm status, and the panel reconnects when the pag
   assert.match(notices().textContent, /Connection or command failed/);
 });
 
-test("A-07 carries its phone drawing beside the wide one; the stylesheet shows one per width", async () => {
-  const { illustrationMarkup, PHONE_VERSION, SVG } = await import("../../custom_components/myhome/frontend/panel/panel-calibration-illustration.js");
-  assert.deepEqual(PHONE_VERSION, { "lift-sequence": "lift-sequence-mobile" });
+test("the sequences carry their touch drawing beside the wide one; the stylesheet shows the touch one on a touch screen or a narrow window", async () => {
+  const { illustrationMarkup, ILLUSTRATIONS, PHONE_VERSION, SVG } = await import("../../custom_components/myhome/frontend/panel/panel-calibration-illustration.js");
+  assert.deepEqual(PHONE_VERSION, {
+    "two-runs": "two-runs-mobile", "lift-sequence": "lift-sequence-mobile",
+    "ascent-sequence": "ascent-sequence-mobile", "ascent-sequence-no-slats": "ascent-sequence-mobile",
+    "descent-sequence": "descent-sequence-mobile", "descent-sequence-no-slats": "descent-sequence-no-slats-mobile",
+  });
   const host = document.createElement("div");
-  host.innerHTML = illustrationMarkup("lift-sequence", "Step diagram", (value) => value);
-  const drawings = [...host.querySelectorAll("svg")];
-  assert.deepEqual(drawings.map((svg) => [svg.dataset.illustration, svg.getAttribute("class")]),
-    [["lift-sequence", "wiz-illustration wiz-ill-wide"], ["lift-sequence-mobile", "wiz-illustration wiz-ill-phone"]]);
-  assert.equal(drawings[1].getAttribute("viewBox"), "0 0 358 228");
-  // The "②" stays live text in the panel's font, its colour themed like the rest.
-  const label = drawings[1].querySelector("text");
-  assert.equal(label.textContent, "②");
-  assert.deepEqual([label.getAttribute("font-family"), label.getAttribute("font-weight"), label.getAttribute("fill")], ["inherit", "600", "var(--wiz-ill-surface,#fff)"]);
-  assert.doesNotMatch(SVG["lift-sequence-mobile"], /#(?:009AC7|BDBDBD|2E2E2E)"/i, "no raw paint colour left");
+  for (const [id, touch] of Object.entries(PHONE_VERSION)) {
+    assert.ok(SVG[touch] && ILLUSTRATIONS[touch]?.width > 0 && ILLUSTRATIONS[touch]?.height > 0, `${touch} exists and has a size`);
+    host.innerHTML = illustrationMarkup(id, "Step diagram", (value) => value);
+    const drawings = [...host.querySelectorAll("svg")];
+    assert.deepEqual(drawings.map((svg) => [svg.dataset.illustration, svg.getAttribute("class")]),
+      [[id, "wiz-illustration wiz-ill-wide"], [touch, "wiz-illustration wiz-ill-phone"]], id);
+    assert.deepEqual([drawings[1].getAttribute("width"), drawings[1].getAttribute("height")], [String(ILLUSTRATIONS[touch].width), String(ILLUSTRATIONS[touch].height)]);
+    // The ① and ② of the pill are outlines (no font of their own), every paint a palette property.
+    assert.equal(drawings[1].querySelector("text"), null, `${touch}: no live text`);
+    assert.doesNotMatch(SVG[touch], /#(?:009AC7|BDBDBD|2E2E2E|282828|9B9B9B)"/i, `${touch}: no raw paint colour left`);
+  }
   host.innerHTML = illustrationMarkup("lift-zoom", "Step diagram", (value) => value);
   assert.equal(host.querySelectorAll("svg").length, 1, "other drawings are one SVG");
+  // The rule: the wide drawing by default; the touch one where the window is narrow (the phone's layout: the tendina,
+  // the 480 px dialog) or the main pointer is a finger. Evaluated here for the four cases.
   const css = panelCss;
-  assert.match(css, /@media \(max-width: 1023px\) \{\s*\.wiz-illustration\.wiz-ill-wide \{ display: none; \}/,
-    "the phone's drawing wherever the phone's layout is (the tendina, the 480 px dialog); the medium dialog keeps the wide one");
+  const rule = /@media ([^{]+) \{\s*\.wiz-illustration\.wiz-ill-wide \{ display: none; \}\s*\.wiz-illustration\.wiz-ill-phone \{ display: block; \}\s*\}/g;
+  assert.match(css, /\.wiz-illustration\.wiz-ill-phone \{ display: none; \}/, "the wide one by default");
+  const queries = [...css.matchAll(rule)].map((match) => match[1].trim());
+  assert.deepEqual(queries, ["(max-width: 1023px)", "(hover: none) and (pointer: coarse)"], "the narrow window's threshold is unchanged");
+  const holds = (env) => queries.some((query) => query.split(/\s+and\s+/).every((feature) => {
+    const [, name, value] = feature.match(/^\(([a-z-]+):\s*([^)]+)\)$/);
+    if (name === "max-width") return env.width <= parseInt(value, 10);
+    return env[name] === value;
+  }));
+  const shown = (env) => (holds(env) ? "touch" : "wide");
+  assert.equal(shown({ width: 1280, hover: "hover", pointer: "fine" }), "wide", "a computer with a mouse");
+  assert.equal(shown({ width: 1180, hover: "none", pointer: "coarse" }), "touch", "a tablet in the medium dialog");
+  assert.equal(shown({ width: 800, hover: "hover", pointer: "fine" }), "touch", "a narrow window with a mouse");
+  assert.equal(shown({ width: 390, hover: "none", pointer: "coarse" }), "touch", "a phone");
+  assert.equal(shown({ width: 1366, hover: "hover", pointer: "fine" }), "wide", "a touch laptop or an iPad with its mouse or trackpad");
+  // Where the content's area is too low no drawing is shown, the touch one included.
+  assert.match(css, /@container wizcontent \(max-height: 299px\) \{ \.wiz-illustration\.wiz-ill-phone \{ display: none; \} \}/);
 });
 
 test("our texts name the shell's tabs with the shell's own labels, and never call a window a dialog in Italian", async () => {

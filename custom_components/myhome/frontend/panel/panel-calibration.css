@@ -952,13 +952,21 @@ dialog.cal-dialog .dialog-head { justify-content: space-between; padding-block: 
 /* A-08's drawing a little smaller than the others (about a tape drawing's size), the field in view. */
 .wiz-illustration.is-small { max-height: min(160px, max(96px, 30cqh)); }
 @container wizcontent (max-height: 299px) { .wiz-illustration { display: none; } }
-/* A-07 has a drawing of its own on phones; only one of the two is shown: the phone's own wherever
-   the phone's layout is (the tendina, the 480 px dialog), the wide one in the medium dialog. */
+/* The sequences (A-06, A-07, A-11, A-14) have a touch version (the hand on the ①/② pill); only one of the two is
+   shown: the touch one wherever the phone's layout is (the tendina, the 480 px dialog) and on a touch screen
+   (a finger as the main pointer: a tablet in the medium dialog too), the wide one with a mouse in the medium dialog.
+   An iPad with a trackpad or a touch laptop used with its mouse stays «computer». */
 .wiz-illustration.wiz-ill-phone { display: none; }
 @media (max-width: 1023px) {
   .wiz-illustration.wiz-ill-wide { display: none; }
   .wiz-illustration.wiz-ill-phone { display: block; }
 }
+@media (hover: none) and (pointer: coarse) {
+  .wiz-illustration.wiz-ill-wide { display: none; }
+  .wiz-illustration.wiz-ill-phone { display: block; }
+}
+/* …and the touch version goes too where the area is too low (the rule above is more specific than the one for all). */
+@container wizcontent (max-height: 299px) { .wiz-illustration.wiz-ill-phone { display: none; } }
 /* The drawings' palette (Figma "v2 panel" variables): light, and dark with the Home Assistant theme. */
 .wiz { --wiz-ill-surface: #FFFFFF; --wiz-ill-cover-skeleton: #FFFFFF; --wiz-ill-text-on-accent: #FFFFFF; --wiz-ill-cover-border: #2E2E2E;
   --wiz-ill-cover-slats: #BDBDBD; --wiz-ill-cover-last-slat: #939393; --wiz-ill-text: #141414; --wiz-ill-text-2: #5E5E5E; --wiz-ill-accent: #009AC7; }
