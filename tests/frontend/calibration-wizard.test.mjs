@@ -2141,7 +2141,8 @@ test("the drawings' palette follows Home Assistant's dark mode", async () => {
   assert.equal(wiz().dataset.theme, "light");
   // The palette is Home Assistant's theme (its light defaults as the fallbacks): no colours of its own, no dark copy.
   const css = panelCss.replace(/\/\*[\s\S]*?\*\//g, "");
-  const palette = Object.fromEntries([...css.matchAll(/(--wiz-ill-[a-z0-9-]+): ([^;]+);/g)].map((match) => [match[1], match[2]]));
+  const light = css.match(/\.wiz \{[^}]*--wiz-ill-surface[^}]*\}/)[0];
+  const palette = Object.fromEntries([...light.matchAll(/(--wiz-ill-[a-z0-9-]+): ([^;]+);/g)].map((match) => [match[1], match[2]]));
   assert.deepEqual(palette, {
     "--wiz-ill-surface": "var(--primary-background-color, #fafafa)", "--wiz-ill-cover-skeleton": "var(--panel-surface)",
     "--wiz-ill-cover-border": "var(--primary-text-color, #141414)", "--wiz-ill-cover-slats": "var(--disabled-text-color, #bdbdbd)",
@@ -2149,7 +2150,9 @@ test("the drawings' palette follows Home Assistant's dark mode", async () => {
     "--wiz-ill-text-2": "var(--secondary-text-color, #5e5e5e)", "--wiz-ill-accent": "var(--panel-accent)", "--wiz-ill-text-on-accent": "var(--text-primary-color, #fff)",
   });
   assert.equal([...css.matchAll(/--wiz-ill-surface:/g)].length, 1, "set once, for both themes");
-  assert.doesNotMatch(css, /\.wiz\[data-theme="dark"\][^{]*\{[^}]*--wiz-ill-/, "no dark copy: the theme's variables change by themselves");
+  // One exception (28 Nov): the digit on the pill and the tick go near-black in dark, where the accent is lighter.
+  const dark = [...css.matchAll(/\.wiz\[data-theme="dark"\][^{]*\{([^}]*--wiz-ill-[^}]*)\}/g)].map((match) => match[1].trim());
+  assert.deepEqual(dark, ["--wiz-ill-text-on-accent: var(--primary-background-color, #111111);"], "no dark copy but the digit");
 });
 
 test("the drawing is one inline SVG at its design size, placed by its position, and gone where the mockup has none", async () => {
