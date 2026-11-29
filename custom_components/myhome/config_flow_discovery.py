@@ -412,16 +412,33 @@ class ConfigFlowDiscoveryMixin:
                     reason="reconfigure_successful",
                 )
 
+        submitted = user_input if (errors and user_input is not None) else None
         schema = flow_schema(
             {
-                Required(CONF_HOST, default=entry.data.get(CONF_HOST, "")): str,
-                Required(CONF_PORT, default=entry.data.get(CONF_PORT, 20000)): All(
-                    Coerce(int), Range(min=1, max=65535)
-                ),
+                Required(
+                    CONF_HOST,
+                    default=(
+                        submitted.get(CONF_HOST, "")
+                        if submitted is not None
+                        else entry.data.get(CONF_HOST, "")
+                    ),
+                ): str,
+                Required(
+                    CONF_PORT,
+                    default=(
+                        submitted.get(CONF_PORT, 20000)
+                        if submitted is not None
+                        else entry.data.get(CONF_PORT, 20000)
+                    ),
+                ): All(Coerce(int), Range(min=1, max=65535)),
                 vol.Optional(
                     CONF_PASSWORD,
                     description={
-                        "suggested_value": entry.data.get(CONF_PASSWORD) or ""
+                        "suggested_value": (
+                            submitted.get(CONF_PASSWORD) or ""
+                            if submitted is not None
+                            else (entry.data.get(CONF_PASSWORD) or "")
+                        )
                     },
                 ): str,
             }
