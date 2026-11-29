@@ -404,8 +404,7 @@ class ConfigFlowDiscoveryMixin:
                 new_data = {**entry.data}
                 new_data[CONF_HOST] = address
                 new_data[CONF_PORT] = port
-                if CONF_PASSWORD in user_input:
-                    new_data[CONF_PASSWORD] = user_input.get(CONF_PASSWORD) or None
+                new_data[CONF_PASSWORD] = user_input.get(CONF_PASSWORD) or None
                 return self.async_update_reload_and_abort(  # type: ignore[attr-defined]
                     entry,
                     data=new_data,
@@ -440,7 +439,7 @@ class ConfigFlowDiscoveryMixin:
                             else (entry.data.get(CONF_PASSWORD) or "")
                         )
                     },
-                ): str,
+                ): vol.Maybe(str),
             }
         )
 

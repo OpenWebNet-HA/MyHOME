@@ -612,7 +612,7 @@ async def test_options_data_only_change_after_rejection_schedules_reload(
 async def test_reconfigure_submit2_and_cleared_password_after_rejection(
     hass: HomeAssistant,
 ) -> None:
-    """Reconfigure preserves cleared password on invalid_ip rejection and persists updated data on Submit 2."""
+    """Reconfigure clears stored password when CONF_PASSWORD is omitted (real ha-form payload), '', or None."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         title="F454 Gateway",
@@ -633,14 +633,15 @@ async def test_reconfigure_submit2_and_cleared_password_after_rejection(
         context={"source": "reconfigure", "entry_id": entry.entry_id},
     )
     assert init["type"] == FlowResultType.FORM
+    init_ser = _serialized_fields(init["data_schema"])
+    assert init_ser[CONF_PASSWORD]["description"]["suggested_value"] == "12345"
 
-    # Submit 1: invalid IP + edited port + cleared password.
+    # Submit 1 (real ha-form payload): clearing an optional string omits CONF_PASSWORD from user_input.
     rejected = await hass.config_entries.flow.async_configure(
         init["flow_id"],
         user_input={
             CONF_HOST: "not-an-ip",
             CONF_PORT: 20005,
-            CONF_PASSWORD: "",
         },
     )
     assert rejected["type"] == FlowResultType.FORM
@@ -652,7 +653,7 @@ async def test_reconfigure_submit2_and_cleared_password_after_rejection(
     assert entry.data[CONF_HOST] == "192.0.2.40"
     assert entry.data[CONF_PASSWORD] == "12345"
 
-    # Submit 2: fix IP and keep edited port + cleared password.
+    # Submit 2 (real ha-form payload): fix IP while leaving password empty (CONF_PASSWORD still omitted).
     with patch(
         "homeassistant.config_entries.ConfigEntries.async_reload", return_value=True
     ):
@@ -661,7 +662,6 @@ async def test_reconfigure_submit2_and_cleared_password_after_rejection(
             user_input={
                 CONF_HOST: "192.0.2.88",
                 CONF_PORT: 20005,
-                CONF_PASSWORD: "",
             },
         )
         await hass.async_block_till_done()
@@ -671,6 +671,415 @@ async def test_reconfigure_submit2_and_cleared_password_after_rejection(
     assert entry.data[CONF_HOST] == "192.0.2.88"
     assert entry.data[CONF_PORT] == 20005
     assert entry.data[CONF_PASSWORD] is None
+
+    # Untouched password is kept, single-submit omitted key clears to None, and "" / None also clear to None.
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, CONF_PASSWORD: "77777"}
+    )
+    keep_init = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": "reconfigure", "entry_id": entry.entry_id},
+    )
+    with patch(
+        "homeassistant.config_entries.ConfigEntries.async_reload",
+        return_value=True,
+    ):
+        keep_done = await hass.config_entries.flow.async_configure(
+            keep_init["flow_id"],
+            user_input={
+                CONF_HOST: "192.0.2.90",
+                CONF_PORT: 20000,
+                CONF_PASSWORD: "77777",
+            },
+        )
+        await hass.async_block_till_done()
+    assert keep_done["type"] == FlowResultType.ABORT
+    assert entry.data[CONF_PASSWORD] == "77777"
+
+    for clear_payload in ({}, {CONF_PASSWORD: ""}, {CONF_PASSWORD: None}):
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_PASSWORD: "99999"}
+        )
+        re_init = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": "reconfigure", "entry_id": entry.entry_id},
+        )
+        with patch(
+            "homeassistant.config_entries.ConfigEntries.async_reload",
+            return_value=True,
+        ):
+            re_done = await hass.config_entries.flow.async_configure(
+                re_init["flow_id"],
+                user_input={
+                    CONF_HOST: "192.0.2.89",
+                    CONF_PORT: 20000,
+                    **clear_payload,
+                },
+            )
+            await hass.async_block_till_done()
+        assert re_done["type"] == FlowResultType.ABORT
+        assert re_done["reason"] == "reconfigure_successful"
+        assert entry.data[CONF_PASSWORD] is None
+
+
+async def test_topology_cleared_primary_gateway_not_resurrected_and_rejected_on_follower(
+    hass: HomeAssistant,
+) -> None:
+    """Clearing CONF_PRIMARY_GATEWAY neither resurrects the stored MAC on error nor silently saves on a follower."""
+    primary = MockConfigEntry(
+        domain=DOMAIN,
+        title="F461 Gateway",
+        data={
+            CONF_HOST: "192.0.2.10",
+            CONF_PORT: 20000,
+            "mac": MAC_PRIMARY,
+            CONF_NAME: "F461",
+            CONF_PASSWORD: "12345",
+        },
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_PRIMARY,
+            CONF_WORKER_COUNT: 1,
+        },
+        unique_id=MAC_PRIMARY,
+    )
+    follower = MockConfigEntry(
+        domain=DOMAIN,
+        title="F455 Gateway",
+        data={
+            CONF_HOST: "192.0.2.40",
+            CONF_PORT: 20000,
+            "mac": MAC_FOLLOWER,
+            CONF_NAME: "F455",
+            CONF_PASSWORD: "12345",
+        },
+        options={
+            CONF_WORKER_COUNT: 1,
+            CONF_GENERATE_EVENTS: False,
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: MAC_PRIMARY,
+            CONF_DELEGATED_WHOS: [1, 2],
+        },
+        unique_id=MAC_FOLLOWER,
+    )
+    primary.add_to_hass(hass)
+    follower.add_to_hass(hass)
+
+    init = await hass.config_entries.options.async_init(follower.entry_id)
+    assert init["type"] == FlowResultType.FORM
+    init_ser = _serialized_fields(init["data_schema"])
+    assert (
+        init_ser[CONF_PRIMARY_GATEWAY]["description"]["suggested_value"]
+        == MAC_PRIMARY
+    )
+
+    # Case 1 (live Playwright Submit 2B): omitting cleared primary_gateway and delegated_whos
+    # alongside invalid_ip must omit description on primary_gateway (never resurrect MAC_PRIMARY).
+    rejected_ip = await hass.config_entries.options.async_configure(
+        init["flow_id"],
+        user_input={
+            CONF_ADDRESS: "not-an-ip",
+            CONF_WORKER_COUNT: 1,
+            CONF_GENERATE_EVENTS: False,
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+        },
+    )
+    assert rejected_ip["type"] == FlowResultType.FORM
+    assert rejected_ip["errors"] == {CONF_ADDRESS: "invalid_ip"}
+    ser_ip = _serialized_fields(rejected_ip["data_schema"])
+    assert "description" not in ser_ip[CONF_PRIMARY_GATEWAY]
+    assert ser_ip[CONF_DELEGATED_WHOS]["description"]["suggested_value"] == []
+
+    # Case 2: Fixing IP while leaving primary_gateway cleared (omitted) on a secondary follower
+    # must reject with primary_gateway_required instead of silently falling back to MAC_PRIMARY.
+    rejected_pri = await hass.config_entries.options.async_configure(
+        rejected_ip["flow_id"],
+        user_input={
+            CONF_ADDRESS: "192.0.2.40",
+            CONF_WORKER_COUNT: 1,
+            CONF_GENERATE_EVENTS: False,
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+        },
+    )
+    assert rejected_pri["type"] == FlowResultType.FORM
+    assert rejected_pri["errors"] == {
+        CONF_PRIMARY_GATEWAY: "primary_gateway_required"
+    }
+    ser_pri = _serialized_fields(rejected_pri["data_schema"])
+    assert "description" not in ser_pri[CONF_PRIMARY_GATEWAY]
+    assert follower.options[CONF_PRIMARY_GATEWAY] == MAC_PRIMARY
+
+    # Case 3: Switching to standalone while omitting primary_gateway succeeds and pops primary_gateway.
+    with patch(
+        "homeassistant.config_entries.ConfigEntries.async_reload", return_value=True
+    ):
+        accepted = await hass.config_entries.options.async_configure(
+            rejected_pri["flow_id"],
+            user_input={
+                CONF_ADDRESS: "192.0.2.40",
+                CONF_WORKER_COUNT: 1,
+                CONF_GENERATE_EVENTS: False,
+                CONF_BUS_TOPOLOGY: TOPOLOGY_STANDALONE,
+                CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            },
+        )
+        await hass.async_block_till_done()
+    assert accepted["type"] == FlowResultType.FORM
+    assert accepted["errors"] == {
+        CONF_GATEWAY_ROLE: "secondary_requires_shared_topology"
+    }
+
+    with patch(
+        "homeassistant.config_entries.ConfigEntries.async_reload", return_value=True
+    ):
+        accepted_primary = await hass.config_entries.options.async_configure(
+            accepted["flow_id"],
+            user_input={
+                CONF_ADDRESS: "192.0.2.40",
+                CONF_WORKER_COUNT: 1,
+                CONF_GENERATE_EVENTS: False,
+                CONF_BUS_TOPOLOGY: TOPOLOGY_STANDALONE,
+            },
+        )
+        await hass.async_block_till_done()
+    assert accepted_primary["type"] == FlowResultType.CREATE_ENTRY
+    assert CONF_PRIMARY_GATEWAY not in follower.options
+
+
+async def test_onboarding_bus_topology_cleared_delegated_whos_not_resurrected_on_error(
+    hass: HomeAssistant,
+) -> None:
+    """Onboarding async_step_bus_topology preserves cleared/omitted delegated_whos on error instead of resurrecting inferred WHOs."""
+    mac_standby = "00:03:50:33:33:33"
+    mac_new = "00:03:50:44:44:44"
+    primary = MockConfigEntry(
+        domain=DOMAIN,
+        title="MyHomeServer1 Gateway",
+        data={
+            CONF_HOST: "192.0.2.10",
+            CONF_PORT: 20000,
+            "mac": MAC_PRIMARY,
+            CONF_NAME: "MyHomeServer1",
+        },
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_PRIMARY,
+            CONF_WORKER_COUNT: 1,
+        },
+        unique_id=MAC_PRIMARY,
+    )
+    standby = MockConfigEntry(
+        domain=DOMAIN,
+        title="F454 Gateway",
+        data={
+            CONF_HOST: "192.0.2.11",
+            CONF_PORT: 20000,
+            "mac": mac_standby,
+            CONF_NAME: "F454",
+        },
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_STANDBY,
+            CONF_PRIMARY_GATEWAY: MAC_PRIMARY,
+            CONF_WORKER_COUNT: 1,
+        },
+        unique_id=mac_standby,
+    )
+    primary.add_to_hass(hass)
+    standby.add_to_hass(hass)
+
+    handler = MyhomeFlowHandler()
+    handler.hass = hass
+    handler._pending_entry = (
+        "MH202 Gateway",
+        {
+            CONF_HOST: "192.0.2.20",
+            CONF_PORT: 20000,
+            "mac": mac_new,
+            CONF_NAME: "MH202",
+        },
+        {CONF_WORKER_COUNT: 1},
+    )
+
+    # Initial onboarding form recommends non-empty delegated_whos for MH202 next to MyHomeServer1.
+    initial = await handler.async_step_bus_topology()
+    assert initial["type"] == FlowResultType.FORM
+    init_ser = _serialized_fields(initial["data_schema"])
+    assert init_ser[CONF_DELEGATED_WHOS]["description"]["suggested_value"] != []
+
+    # Rejecting with multiple_standbys while CONF_DELEGATED_WHOS is omitted (cleared) must render []
+    # rather than resurrecting the inferred recommendation.
+    rejected_omitted = await handler.async_step_bus_topology(
+        {
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_PRIMARY_GATEWAY: MAC_PRIMARY,
+            CONF_GATEWAY_ROLE: ROLE_STANDBY,
+        }
+    )
+    assert rejected_omitted["type"] == FlowResultType.FORM
+    assert rejected_omitted["errors"] == {CONF_GATEWAY_ROLE: "multiple_standbys"}
+    ser_omitted = _serialized_fields(rejected_omitted["data_schema"])
+    assert ser_omitted[CONF_DELEGATED_WHOS]["description"]["suggested_value"] == []
+
+    # Passing None on a secondary submit with unsupported WHOs or valid secondary also handles None safely.
+    rejected_none = await handler.async_step_bus_topology(
+        {
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_PRIMARY_GATEWAY: MAC_PRIMARY,
+            CONF_GATEWAY_ROLE: ROLE_STANDBY,
+            CONF_DELEGATED_WHOS: None,
+        }
+    )
+    assert rejected_none["type"] == FlowResultType.FORM
+    assert (
+        _serialized_fields(rejected_none["data_schema"])[CONF_DELEGATED_WHOS][
+            "description"
+        ]["suggested_value"]
+        == []
+    )
+
+    accepted_sec = await handler.async_step_bus_topology(
+        {
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_PRIMARY_GATEWAY: MAC_PRIMARY,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_DELEGATED_WHOS: None,
+        }
+    )
+    assert accepted_sec["type"] == FlowResultType.CREATE_ENTRY
+    assert accepted_sec["options"][CONF_DELEGATED_WHOS] == []
+
+
+async def test_async_step_custom_preserves_zero_and_custom_port_on_invalid_ip(
+    hass: HomeAssistant,
+) -> None:
+    """async_step_custom defaults to 20000 initially and preserves falsy port 0 and custom ports on invalid_ip."""
+    handler = MyhomeFlowHandler()
+    handler.hass = hass
+
+    initial = await handler.async_step_custom()
+    assert initial["type"] == FlowResultType.FORM
+    init_ser = _serialized_fields(initial["data_schema"])
+    assert init_ser["address"]["description"]["suggested_value"] == "192.168.1.100"
+    assert init_ser["port"]["description"]["suggested_value"] == 20000
+
+    rejected_zero = await handler.async_step_custom(
+        {"address": "not-an-ip", "port": 0}
+    )
+    assert rejected_zero["type"] == FlowResultType.FORM
+    assert rejected_zero["errors"] == {"address": "invalid_ip"}
+    zero_ser = _serialized_fields(rejected_zero["data_schema"])
+    assert zero_ser["address"]["description"]["suggested_value"] == "not-an-ip"
+    assert zero_ser["port"]["description"]["suggested_value"] == 0
+
+    rejected_custom = await handler.async_step_custom(
+        {"address": "not-an-ip", "port": 20005}
+    )
+    assert rejected_custom["type"] == FlowResultType.FORM
+    assert (
+        _serialized_fields(rejected_custom["data_schema"])["port"]["description"][
+            "suggested_value"
+        ]
+        == 20005
+    )
+
+    # Cleared empty address ("") must stay "" on error rather than resurrecting "192.168.1.100".
+    rejected_empty_addr = await handler.async_step_custom(
+        {"address": "", "port": 20005}
+    )
+    assert rejected_empty_addr["errors"] == {"address": "invalid_ip"}
+    assert (
+        _serialized_fields(rejected_empty_addr["data_schema"])["address"][
+            "description"
+        ]["suggested_value"]
+        == ""
+    )
+
+    # Cleared empty serialNumber ("") in custom_manual must stay "" rather than resurrecting "00:03:50:00:00:00".
+    handler._custom_address = "192.0.2.10"
+    handler._custom_port = 20000
+    initial_manual = await handler.async_step_custom_manual()
+    assert (
+        _serialized_fields(initial_manual["data_schema"])["serialNumber"][
+            "description"
+        ]["suggested_value"]
+        == "00:03:50:00:00:00"
+    )
+    rejected_empty_mac = await handler.async_step_custom_manual(
+        {"serialNumber": "", "modelName": "F454"}
+    )
+    assert rejected_empty_mac["errors"] == {"serialNumber": "invalid_mac"}
+    assert (
+        _serialized_fields(rejected_empty_mac["data_schema"])["serialNumber"][
+            "description"
+        ]["suggested_value"]
+        == ""
+    )
+
+
+async def test_options_clearing_password_via_omitted_or_empty_string_persists_none(
+    hass: HomeAssistant,
+) -> None:
+    """Options flow normalizes cleared CONF_OWN_PASSWORD (omitted or '') to None and schedules reload on data-only change."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="F454 Gateway",
+        data={
+            CONF_HOST: "192.0.2.40",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: "12345",
+            "mac": MAC_FOLLOWER,
+            CONF_NAME: "F454",
+        },
+        options=_full_default_options(workers=1),
+        unique_id=MAC_FOLLOWER,
+    )
+    entry.add_to_hass(hass)
+
+    for clear_payload in ({}, {CONF_OWN_PASSWORD: ""}):
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_PASSWORD: "12345"}
+        )
+        init = await hass.config_entries.options.async_init(entry.entry_id)
+        rejected = await hass.config_entries.options.async_configure(
+            init["flow_id"],
+            user_input={
+                CONF_ADDRESS: "bad-ip",
+                CONF_WORKER_COUNT: 1,
+                CONF_GENERATE_EVENTS: False,
+                **clear_payload,
+            },
+        )
+        assert rejected["type"] == FlowResultType.FORM
+        assert rejected["errors"] == {CONF_ADDRESS: "invalid_ip"}
+        assert (
+            _serialized_fields(rejected["data_schema"])[CONF_OWN_PASSWORD][
+                "description"
+            ]["suggested_value"]
+            == ""
+        )
+        assert entry.data[CONF_PASSWORD] == "12345"
+
+        with patch.object(
+            hass.config_entries, "async_schedule_reload"
+        ) as mock_schedule_reload:
+            accepted = await hass.config_entries.options.async_configure(
+                rejected["flow_id"],
+                user_input={
+                    CONF_ADDRESS: "192.0.2.40",
+                    CONF_WORKER_COUNT: 1,
+                    CONF_GENERATE_EVENTS: False,
+                    **clear_payload,
+                },
+            )
+            await hass.async_block_till_done()
+
+        assert accepted["type"] == FlowResultType.CREATE_ENTRY
+        assert entry.data[CONF_PASSWORD] is None
+        mock_schedule_reload.assert_called_once_with(entry.entry_id)
 
 
 async def test_options_f454_to_mh200n_submit2_recovery(
@@ -738,3 +1147,251 @@ async def test_options_f454_to_mh200n_submit2_recovery(
     assert entry.data["model_source"] == "manual"
     assert entry.title == "MH200N Gateway"
     assert entry.options[CONF_WORKER_COUNT] == 1
+
+
+async def test_topology_secondary_none_delegated_whos_and_cleared_dropdowns(
+    hass: HomeAssistant,
+) -> None:
+    """Options topology handles CONF_DELEGATED_WHOS=None on secondary and simultaneous clearing of optional topology dropdowns."""
+    from custom_components.myhome.topology import validate_shared_bus_topology
+
+    primary = MockConfigEntry(
+        domain=DOMAIN,
+        title="F461 Gateway",
+        data={
+            CONF_HOST: "192.0.2.10",
+            CONF_PORT: 20000,
+            "mac": MAC_PRIMARY,
+            CONF_NAME: "F461",
+            CONF_PASSWORD: "12345",
+        },
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_PRIMARY,
+            CONF_WORKER_COUNT: 1,
+        },
+        unique_id=MAC_PRIMARY,
+    )
+    follower = MockConfigEntry(
+        domain=DOMAIN,
+        title="F455 Gateway",
+        data={
+            CONF_HOST: "192.0.2.40",
+            CONF_PORT: 20000,
+            "mac": MAC_FOLLOWER,
+            CONF_NAME: "F455",
+            CONF_PASSWORD: "12345",
+        },
+        options={
+            CONF_WORKER_COUNT: 1,
+            CONF_GENERATE_EVENTS: False,
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: MAC_PRIMARY,
+            CONF_DELEGATED_WHOS: [1, 2],
+        },
+        unique_id=MAC_FOLLOWER,
+    )
+    primary.add_to_hass(hass)
+    follower.add_to_hass(hass)
+
+    # 1. validate_shared_bus_topology & async_step_user with CONF_DELEGATED_WHOS=None on ROLE_SECONDARY must not raise TypeError.
+    assert (
+        validate_shared_bus_topology(
+            hass,
+            follower,
+            {
+                CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+                CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+                CONF_PRIMARY_GATEWAY: MAC_PRIMARY,
+                CONF_DELEGATED_WHOS: None,
+            },
+        )
+        == {}
+    )
+
+    flow = MyhomeOptionsFlowHandler(follower)
+    flow.hass = hass
+    await flow.async_step_init()
+    with patch(
+        "homeassistant.config_entries.ConfigEntries.async_reload", return_value=True
+    ):
+        saved_none_whos = await flow.async_step_user(
+            {
+                CONF_ADDRESS: "192.0.2.40",
+                CONF_WORKER_COUNT: 1,
+                CONF_GENERATE_EVENTS: False,
+                CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+                CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+                CONF_PRIMARY_GATEWAY: MAC_PRIMARY,
+                CONF_DELEGATED_WHOS: None,
+            }
+        )
+    assert saved_none_whos["type"] == FlowResultType.CREATE_ENTRY
+    assert saved_none_whos["data"][CONF_DELEGATED_WHOS] == []
+
+    # 2. Clearing only bus_topology while keeping gateway_role=secondary rejects with secondary_requires_shared_topology
+    #    and re-renders bus_topology="standalone" (never resurrecting stored "shared").
+    hass.config_entries.async_update_entry(
+        follower,
+        options={
+            **follower.options,
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: MAC_PRIMARY,
+            CONF_DELEGATED_WHOS: [1, 2],
+        },
+    )
+    init = await hass.config_entries.options.async_init(follower.entry_id)
+    cleared_topo_only = await hass.config_entries.options.async_configure(
+        init["flow_id"],
+        user_input={
+            CONF_ADDRESS: "192.0.2.40",
+            CONF_WORKER_COUNT: 1,
+            CONF_GENERATE_EVENTS: False,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: MAC_PRIMARY,
+        },
+    )
+    assert cleared_topo_only["type"] == FlowResultType.FORM
+    assert cleared_topo_only["errors"] == {
+        CONF_GATEWAY_ROLE: "secondary_requires_shared_topology"
+    }
+    ser_topo_only = _serialized_fields(cleared_topo_only["data_schema"])
+    assert (
+        ser_topo_only[CONF_BUS_TOPOLOGY]["description"]["suggested_value"]
+        == TOPOLOGY_STANDALONE
+    )
+    assert (
+        ser_topo_only[CONF_GATEWAY_ROLE]["description"]["suggested_value"]
+        == ROLE_SECONDARY
+    )
+
+    # 3. Simultaneously clearing all 4 topology fields (omitted by ha-form):
+    #    - on invalid_ip error: renders standalone + primary + omitted primary_gateway + [] delegated_whos (never resurrects stored follower state);
+    #    - on valid submit: resets entry to standalone + primary and pops primary_gateway & delegated_whos.
+    cleared_all_err = await hass.config_entries.options.async_configure(
+        cleared_topo_only["flow_id"],
+        user_input={
+            CONF_ADDRESS: "not-an-ip",
+            CONF_WORKER_COUNT: 1,
+            CONF_GENERATE_EVENTS: False,
+        },
+    )
+    assert cleared_all_err["type"] == FlowResultType.FORM
+    assert cleared_all_err["errors"] == {CONF_ADDRESS: "invalid_ip"}
+    ser_all_err = _serialized_fields(cleared_all_err["data_schema"])
+    assert (
+        ser_all_err[CONF_BUS_TOPOLOGY]["description"]["suggested_value"]
+        == TOPOLOGY_STANDALONE
+    )
+    assert (
+        ser_all_err[CONF_GATEWAY_ROLE]["description"]["suggested_value"]
+        == ROLE_PRIMARY
+    )
+    assert "description" not in ser_all_err[CONF_PRIMARY_GATEWAY]
+    assert ser_all_err[CONF_DELEGATED_WHOS]["description"]["suggested_value"] == []
+
+    with patch(
+        "homeassistant.config_entries.ConfigEntries.async_reload", return_value=True
+    ):
+        cleared_all_ok = await hass.config_entries.options.async_configure(
+            cleared_all_err["flow_id"],
+            user_input={
+                CONF_ADDRESS: "192.0.2.40",
+                CONF_WORKER_COUNT: 1,
+                CONF_GENERATE_EVENTS: False,
+            },
+        )
+        await hass.async_block_till_done()
+    assert cleared_all_ok["type"] == FlowResultType.CREATE_ENTRY
+    assert follower.options[CONF_BUS_TOPOLOGY] == TOPOLOGY_STANDALONE
+    assert follower.options[CONF_GATEWAY_ROLE] == ROLE_PRIMARY
+    assert CONF_PRIMARY_GATEWAY not in follower.options
+    assert CONF_DELEGATED_WHOS not in follower.options
+
+
+async def test_thermo_switch_reconfigure_cleared_optionals_and_unrouted_where_not_corrupted(
+    hass: HomeAssistant,
+) -> None:
+    """ThermoSwitchSubentryFlowHandler.async_step_reconfigure neither resurrects cleared optional fields nor appends stale interface to edited where."""
+    from custom_components.myhome.config_flow_thermo_switch import (
+        ThermoSwitchSubentryFlowHandler,
+    )
+    from custom_components.myhome.const import (
+        CONF_BUS_INTERFACE,
+        CONF_TURN_OFF_COMMAND,
+        CONF_TURN_ON_COMMAND,
+        CONF_WHERE,
+        CONF_WHO,
+        SUBENTRY_TYPE_THERMO_SWITCH,
+    )
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="F461 Gateway",
+        data={
+            CONF_HOST: "192.0.2.10",
+            CONF_PORT: 20000,
+            "mac": MAC_PRIMARY,
+            CONF_NAME: "F461",
+        },
+        unique_id=MAC_PRIMARY,
+        subentries_data=[
+            {
+                "subentry_type": SUBENTRY_TYPE_THERMO_SWITCH,
+                "title": "Old Towel (WHO 4 / WHERE 7#1#4#01)",
+                "unique_id": None,
+                "data": {
+                    CONF_WHO: "4",
+                    CONF_WHERE: "7#1",
+                    CONF_BUS_INTERFACE: "01",
+                    CONF_NAME: "Old Towel",
+                    CONF_TURN_ON_COMMAND: "*25*21#1*21##",
+                    CONF_TURN_OFF_COMMAND: "*25*21#2*21##",
+                },
+            }
+        ],
+    )
+    entry.add_to_hass(hass)
+    sub_id = next(iter(entry.subentries))
+
+    init = await entry.start_subentry_reconfigure_flow(hass, sub_id)
+    assert init["type"] == FlowResultType.FORM
+    init_ser = _serialized_fields(init["data_schema"])
+    assert init_ser[CONF_WHERE]["description"]["suggested_value"] == "7#1#4#01"
+    assert init_ser[CONF_NAME]["description"]["suggested_value"] == "Old Towel"
+
+    # Simulate ha-form omitting cleared CONF_NAME and CONF_TURN_OFF_COMMAND while editing where to unrouted "8#1".
+    rejected = await hass.config_entries.subentries.async_configure(
+        init["flow_id"],
+        user_input={
+            CONF_WHERE: "8#1",
+            CONF_TURN_ON_COMMAND: "*25*21#1*21##",
+        },
+    )
+    assert rejected["type"] == FlowResultType.FORM
+    assert rejected["errors"] == {CONF_TURN_OFF_COMMAND: "paired_commands_required"}
+    rej_ser = _serialized_fields(rejected["data_schema"])
+    assert rej_ser[CONF_WHERE]["description"]["suggested_value"] == "8#1"
+    assert rej_ser[CONF_NAME]["description"]["suggested_value"] == ""
+    assert (
+        rej_ser[CONF_TURN_ON_COMMAND]["description"]["suggested_value"]
+        == "*25*21#1*21##"
+    )
+    assert rej_ser[CONF_TURN_OFF_COMMAND]["description"]["suggested_value"] == ""
+
+    # Submit 2 omits CONF_TURN_ON_COMMAND too -> saves unnamed unrouted 8#1 cleanly.
+    with patch(
+        "homeassistant.config_entries.ConfigEntries.async_reload", return_value=True
+    ):
+        done = await hass.config_entries.subentries.async_configure(
+            rejected["flow_id"],
+            user_input={CONF_WHERE: "8#1"},
+        )
+        await hass.async_block_till_done()
+    assert done["type"] == FlowResultType.ABORT
+    assert done["reason"] == "reconfigure_successful"
+    updated_sub = entry.subentries[sub_id]
+    assert dict(updated_sub.data) == {CONF_WHO: "4", CONF_WHERE: "8#1"}
+    assert ThermoSwitchSubentryFlowHandler is not None

@@ -476,7 +476,7 @@ def validate_shared_bus_topology(
 
         if in_role == ROLE_SECONDARY and CONF_PRIMARY_GATEWAY not in errors:
             delegated: list[int] = []
-            for w in user_input.get(CONF_DELEGATED_WHOS, []):
+            for w in (user_input.get(CONF_DELEGATED_WHOS) or []):
                 try:
                     delegated.append(int(w))
                 except (ValueError, TypeError):
