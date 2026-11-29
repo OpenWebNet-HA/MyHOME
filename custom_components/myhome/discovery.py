@@ -1736,6 +1736,7 @@ class PlatformDiscovery:
         # Signals are keyed on the entry's MAC (what the gateway handler publishes under).
         self.mac: str = str(config_entry.data.get(CONF_MAC) or self.runtime.mac)
         self.known = KnownDevices()
+        self._keys_by_unique_id: dict[str, tuple[str, ...]] = {}
         self.router = self.runtime.router
         is_zb_gw = gateway_address_family(getattr(self.runtime, "gateway", None)) == "zigbee"
         self.configured: dict[str, Any] = (
@@ -1991,12 +1992,45 @@ class PlatformDiscovery:
         sub_keys = (
             list(self.subscribe_keys(ctx)) if self.subscribe_keys is not None else keys
         )
+        key_tuple = tuple(keys)
         for entity in created:
             bind_entity_lifecycle(
                 entity,
                 partial(self.router.subscribe, self.who, sub_keys, entity.handle_event),
             )
+            uid = getattr(entity, "unique_id", None)
+            if isinstance(uid, str) and uid:
+                self._keys_by_unique_id[uid] = key_tuple
+            on_reg_remove = getattr(entity, "async_on_registry_remove", None)
+            if callable(on_reg_remove):
+                on_reg_remove(lambda u=uid: self._sync_removed_registry_entries(u))
         return created
+
+    @callback
+    def _sync_removed_registry_entries(self, removed_unique_id: str | None = None) -> None:
+        """Discard keys of deleted registry entries once no entry of this platform owns them."""
+        active_uids = {
+            e.unique_id
+            for e in self.registry_entries()[1]
+            if e.domain == self.platform and e.unique_id and e.unique_id != removed_unique_id
+        }
+        still_owned = {
+            k
+            for uid, uid_keys in self._keys_by_unique_id.items()
+            if uid in active_uids
+            for k in uid_keys
+        }
+        for uid in [u for u in self._keys_by_unique_id if u not in active_uids]:
+            for key in self._keys_by_unique_id.pop(uid):
+                if key not in still_owned:
+                    self.known.discard(key)
+
+    @callback
+    def _on_registry_updated(self, event: Any) -> None:
+        """Forget keys of entities deleted while disabled or not currently loaded."""
+        data = getattr(event, "data", None)
+        if isinstance(data, dict) and data.get("action") == "remove":
+            self._sync_removed_registry_entries()
 
     # ── bus ─────────────────────────────────────────────────────────────
 
@@ -2071,6 +2105,10 @@ class PlatformDiscovery:
         entities = self.restore() + self.configure()
         if entities and add:
             self.async_add_entities(entities)
+        if hasattr(self.hass, "bus") and hasattr(self.config_entry, "async_on_unload"):
+            self.config_entry.async_on_unload(
+                self.hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, self._on_registry_updated)
+            )
         if listen:
             self.listen()
         raw_log_id = getattr(getattr(self.runtime, "gateway", None), "log_id", None)

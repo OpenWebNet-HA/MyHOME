@@ -48,6 +48,7 @@ from .services import async_setup_services
 from .thermo_switch import load_thermo_switch_subentries
 from .topology import async_check_primary_links, entry_for_mac, entry_primary_mac
 from .trace_recorder import async_cleanup_entry_trace_state, trace_recorder_of
+from .where_grammar import parse_zigbee_where
 from .zigbee_inventory import zigbee_inventory_store
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -483,6 +484,25 @@ async def async_remove_config_entry_device(
     }:
         LOGGER.debug("Refusing to remove gateway device %s", device_entry.id)
         return False
+    zigbee_inv = getattr(runtime.gateway, "zigbee_inventory", None) if runtime is not None else None
+    if runtime is not None and zigbee_inv is not None:
+        zb_prefix = f"{runtime.gateway.mac}-zigbee-"
+        for ident_domain, ident_val in device_entry.identifiers:
+            if ident_domain == DOMAIN and ident_val.startswith(zb_prefix):
+                zb_addr = ident_val[len(zb_prefix) :]
+                removed_keys = await zigbee_inv.async_forget_product(zb_addr)
+                for plat_cfg in runtime.platforms.values():
+                    for key in [
+                        k
+                        for k in plat_cfg
+                        if k in removed_keys
+                        or (
+                            (parsed := parse_zigbee_where(k, address_family="zigbee"))
+                            is not None
+                            and parsed[0] == zb_addr
+                        )
+                    ]:
+                        plat_cfg.pop(key, None)
     return True
 
 

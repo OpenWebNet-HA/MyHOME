@@ -130,6 +130,7 @@ class MyHOMEEntity(RestoreEntity):
     _actuator_lock_registered: bool = False
     _has_been_removed: bool = False
     _lifecycle_bindings: list[_LifecycleBinding] | None = None
+    _registry_removal_callbacks: tuple[Callable[[], None], ...] = ()
 
     _attr_has_entity_name = True
 
@@ -690,8 +691,13 @@ class MyHOMEEntity(RestoreEntity):
             elif last_state.state == "off":
                 setattr(self, "_attr_is_on", False)
 
+    @callback
+    def async_on_registry_remove(self, func: Callable[[], None]) -> None:
+        """Register a callback invoked only when the entity is removed from the registry."""
+        self._registry_removal_callbacks = (*self._registry_removal_callbacks, func)
+
     async def async_removed_from_registry(self) -> None:
-        """Drop the device's fault issues when the owner deletes the entity.
+        """Drop the device's fault issues and discovery locks when the owner deletes the entity.
 
         Home Assistant calls this only for a real registry removal, so neither a reload
         nor an entity_id rename (which removes the old entity object) reaches it. The
@@ -701,3 +707,5 @@ class MyHOMEEntity(RestoreEntity):
         health, address = self._device_health(), self._health_address
         if health is not None and address is not None:
             health.forget_address(*address, owner=self._health_owner)
+        for cb in self._registry_removal_callbacks:
+            cb()

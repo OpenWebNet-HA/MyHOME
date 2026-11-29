@@ -1149,3 +1149,32 @@ class ZigbeeInventoryManager:
         self._drain_post_scan_queues()
         if self._pending_unit_polls:
             await self._drain_pending_unit_polls()
+
+    async def async_forget_product(self, zb_addr: str) -> set[str]:
+        """Remove cached ZigBee product ``zb_addr``, persist ``.storage``, and return its unit WHEREs."""
+        addr_str = str(zb_addr)
+        self._cancel_echo_watchdog(addr_str)
+        self._enriching_addrs.discard(addr_str)
+        self._last_rx_monotonic.pop(addr_str, None)
+        self._node_rx_seq.pop(addr_str, None)
+        product = self._data["products"].pop(addr_str, None)
+        removed_wheres: set[str] = (
+            {
+                unit_rec["where"]
+                for unit_rec in product["units"].values()
+                if unit_rec["where"]
+            }
+            if product is not None
+            else set()
+        )
+        self._pending_unit_polls = [
+            item
+            for item in self._pending_unit_polls
+            if item[1] not in removed_wheres
+            and (
+                (parsed := parse_zigbee_where(item[1], address_family="zigbee")) is None
+                or parsed[0] != addr_str
+            )
+        ]
+        await self._store.async_save(self._data)
+        return removed_wheres

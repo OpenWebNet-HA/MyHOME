@@ -210,6 +210,27 @@ async def async_setup_entry(
     known_calibration_covers: set[str] = set()
     ignored_actuators = IgnoredAddresses.from_config_entry(config_entry)
 
+    @callback
+    def _prune_deleted_button_keys() -> None:
+        """Drop tracking keys for actuators whose companion buttons were removed from the registry."""
+        reg = er.async_get(hass)
+        prefixes = {gateway.mac, mac}
+        for act_key in list(known_button_actuators):
+            act_who, _, act_addr = act_key.partition("-")
+            clean_addr = Address.from_device_id(act_addr).clean_key
+            if not any(
+                reg.async_get_entity_id("button", DOMAIN, f"{p}-{act_who}-{clean_addr}{suf}")
+                for p in prefixes
+                for suf in ("-disable", "-enable")
+            ):
+                known_button_actuators.discard(act_key)
+        for cov_dev in list(known_calibration_covers):
+            if not any(
+                reg.async_get_entity_id("button", DOMAIN, f"{p}-2-{cov_dev}-calibrate")
+                for p in prefixes
+            ):
+                known_calibration_covers.discard(cov_dev)
+
     def _calibration_button_for_cover(device_id: str | int, name: str | None) -> list[ButtonEntity]:
         """One 'Calibrate travel time' button per timed cover, on the cover's device."""
         dev_str = str(device_id)
@@ -325,7 +346,14 @@ async def async_setup_entry(
             model=cfg.get(CONF_DEVICE_MODEL, "Actuator"),
             gateway=gateway,
         )
-        return [DisableCommandButtonEntity(**common), EnableCommandButtonEntity(**common)]
+        pair: list[ButtonEntity] = [
+            DisableCommandButtonEntity(**common),
+            EnableCommandButtonEntity(**common),
+        ]
+        for btn in pair:
+            if isinstance(btn, MyHOMEEntity):
+                btn.async_on_registry_remove(_prune_deleted_button_keys)
+        return pair
 
     def _pruned_in_favour_of_primary(dev_id: str | int, cfg: dict[str, Any]) -> bool:
         """A follower's ``myhome.yaml`` actuator that lives on the primary gateway only.
@@ -471,6 +499,11 @@ async def async_setup_entry(
         if new_btns:
             async_add_entities(new_btns)
 
+    @callback
+    def _on_button_registry_updated(event: Event[er.EventEntityRegistryUpdatedData]) -> None:
+        if event.data.get("action") == "remove" and str(event.data.get("entity_id", "")).startswith("button."):
+            _prune_deleted_button_keys()
+
     if hasattr(config_entry, "async_on_unload"):
         config_entry.async_on_unload(
             async_dispatcher_connect(
@@ -479,6 +512,13 @@ async def async_setup_entry(
                 _async_new_device_listener,
             )
         )
+        if hasattr(hass, "bus"):
+            config_entry.async_on_unload(
+                hass.bus.async_listen(
+                    er.EVENT_ENTITY_REGISTRY_UPDATED,
+                    _on_button_registry_updated,
+                )
+            )
 
     return True
 
