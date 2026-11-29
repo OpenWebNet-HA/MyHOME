@@ -1096,10 +1096,8 @@ class CalibrationSession:
         queued (`starting`, `running`) the close never goes out if not written yet (a new motion token), and
         `back_done` writes the Stop (a timer actuator keeps its relay on). The close's own late statuses within
         ECHO_WINDOW (its movement, the stop) change nothing. Nothing else is trusted: an ascent started from a cover
-        not fully closed comes out short and is repeated, as today.
+        not fully closed comes out short and is repeated, as today. Called by `handle` only in `rehoming`.
         """
-        if self.phase != "rehoming":
-            raise ProfileError("calibration_step")
         self.run_end = (False, monotonic())
         if self.back_stage != "stopping":
             self._motion_token = object()
