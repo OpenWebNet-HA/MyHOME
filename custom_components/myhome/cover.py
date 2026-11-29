@@ -284,7 +284,9 @@ def _is_stored_advanced_cover(config_entry: Any, device_id: str) -> bool:
     stored = options.get(CONF_ADVANCED_COVERS)
     if not isinstance(stored, Mapping):
         return False
-    return stored.get(str(device_id)) is True
+    raw = str(device_id)
+    dev_str = raw[2:] if raw.startswith("2-") else raw
+    return any(stored.get(k) is True for k in (raw, dev_str, f"2-{dev_str}"))
 
 
 def _normalize_bus_interface(raw: Any) -> str | None:
@@ -1703,6 +1705,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             self._attr_current_cover_tilt_position, run_duration, direction
         )
         self._tilt_assumed_from_end = False
+        self._restored_tilt_level = None
 
     @staticmethod
     def _is_unwritten_move(move_written: asyncio.Future[Any] | None) -> bool:
@@ -2254,7 +2257,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             return
         try:
             restored_tilt = max(0, min(100, int(round(float(last_tilt)))))
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             return
         restored_level: int | None = None
         compare_level = self._advanced or self._live_position_seen
@@ -2265,15 +2268,16 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 else last_state.attributes.get(ATTR_CURRENT_POSITION)
             )
             if raw_level is None:
-                raw_level = (
-                    record.get("tilt_level")
-                    if self._advanced
-                    else record.get("position")
-                )
+                if self._advanced:
+                    raw_level = record.get("tilt_level")
+                    if raw_level is None:
+                        raw_level = record.get("position")
+                else:
+                    raw_level = record.get("position")
             if raw_level is not None:
                 try:
                     restored_level = max(0, min(100, int(round(float(raw_level)))))
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, OverflowError):
                     pass
         self._attr_current_cover_tilt_position = restored_tilt
         self._tilt_assumed_from_end = False
@@ -2542,7 +2546,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 cover_entities.pop(key, None)
         options = dict(getattr(entry, "options", None) or {})
         legacy_key = _legacy_zero_padded_key(dev_str)
-        keys_to_drop = {key, dev_str} | ({legacy_key} if legacy_key is not None else set())
+        keys_to_drop = {key, dev_str, f"2-{dev_str}"} | (
+            {legacy_key, f"2-{legacy_key}"} if legacy_key is not None else set()
+        )
         changed = False
         for option_key in (
             CONF_ADVANCED_COVERS,
@@ -2977,8 +2983,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
 
     def _end_run_on_reversal(self, now: float) -> None:
         """Tell the strategy the opposite direction on the bus ended the running run."""
-        if not self._advanced and self._run_started_at is not None:
+        if self._run_started_at is not None:
             self._ran_since_start = True
+        if not self._advanced and self._run_started_at is not None:
             self._accumulate_position_drift(
                 max(0.0, now - self._run_started_at),
                 bool(self._attr_is_opening),
@@ -4084,6 +4091,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             self._carry_overshoot_into_curtain(stopped_at)
         if not failed and self._tilt_direction is not None:
             self._ran_since_start = True
+            self._tilt_assumed_from_end = False
+            self._restored_tilt_level = None
         # The pulse is over: a direction frame from now on is a keypad press, not its echo.
         self._end_echo_window()
         self._is_tilting = False
@@ -4854,6 +4863,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     self._abort_motion()
                 if position is not None:
                     self._attr_current_cover_position = position
+                    self._restored_tilt_level = None
                     if not self._advanced:
                         self._start_position = position
                         if not self._calibrating:
@@ -4864,6 +4874,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                         self._attr_is_closed = position == 0
                 elif position_unknown and self._advanced:
                     self._attr_current_cover_position = None
+                    self._restored_tilt_level = None
                     self._attr_is_closed = None
                 self._finish_handle_event(promoted)
                 return
@@ -4894,6 +4905,20 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             # (*#2*0112*10*12*25*…## until *#2*0112*10*10*0*…##): the status
             # decides, and the level is only the last known position.
             if self._advanced:
+                if (
+                    self._slat_tilt
+                    and not self._is_tilting
+                    and self._attr_current_cover_position is None
+                    and self._restored_tilt_level is not None
+                    and position != self._restored_tilt_level
+                ):
+                    self._turn_slats_for_run(
+                        now,
+                        None,
+                        position > self._restored_tilt_level,
+                        position < self._restored_tilt_level,
+                    )
+                    self._ran_since_start = True
                 self._attr_current_cover_position = position
                 self._restored_tilt_level = None
             position = None
@@ -4902,10 +4927,13 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             return
         if position is not None:
             previous_position = self._attr_current_cover_position
-            if previous_position is None and self._restored_tilt_level is not None:
-                previous_position = self._restored_tilt_level
+            restored_level = self._restored_tilt_level
             self._restored_tilt_level = None
             if self._is_tilting:
+                # Never substitute pre-restart _restored_tilt_level into previous_position
+                # while a slat pulse is active: a pre-move Dim 10 frame whose level differs
+                # from the pre-restart height would otherwise cancel _stop_task and leave
+                # the motor running unstopped.
                 level_changed = previous_position is not None and position != previous_position
                 # A blind that follows a scope cover's pulse is stopped by the scope's stop frame.
                 stop_leader = self._tilt_follows if self._tilt_follows is not None else self
@@ -4955,6 +4983,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     self._finish_handle_event(promoted)
                     return
 
+            if previous_position is None and restored_level is not None:
+                previous_position = restored_level
             self._stop_live_refresh()
             self._cancel_stop_task()
             self._end_echo_window()
@@ -5252,6 +5282,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     self._motor_started.set()
             else:
                 self._turn_slats_for_run(now, self._run_started_at, was_opening, was_closing)
+                if was_opening or was_closing:
+                    self._ran_since_start = True
+                    self._restored_tilt_level = None
                 if self._advanced and (was_opening or was_closing) and self._run_started_at is not None:
                     self._last_run = {
                         "seconds": round(max(0.0, now - self._run_started_at), 2),
@@ -5283,6 +5316,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         if position_unknown and self._advanced:
             # The actuator itself does not know where it is: stop showing a stale level.
             self._attr_current_cover_position = None
+            self._restored_tilt_level = None
             if not (self._attr_is_opening or self._attr_is_closing):
                 self._attr_is_closed = None
 

@@ -38,7 +38,7 @@ from homeassistant.components.cover import CoverEntity
 from homeassistant.components.light import LightEntity
 from homeassistant.components.light.const import ColorMode
 from homeassistant.const import CONF_MAC
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
@@ -191,15 +191,28 @@ def is_motion_end(message: Any) -> bool:
     return getattr(message, "motion_end", False) is True or getattr(message, "unknown_state", None) == 39
 
 
-def parse_unique_id(unique_id: str, mac: str, entry_mac: str | None = None) -> tuple[str | None, str]:
+def parse_unique_id(unique_id: str, mac: str, entry_mac: str | None = None, *extra_macs: str) -> tuple[str | None, str]:
     """Split ``"{mac}-{who}-{device_id}"`` into ``(who, device_id)``.
 
-    Older ids had no WHO part; then ``who`` is ``None`` and the remainder is
-    the device id.
+    MAC prefixes are stripped case-insensitively (both colon-separated and compact
+    hex forms). Older ids had no WHO part; then ``who`` is ``None`` and the
+    remainder is the device id.
     """
-    after_mac = unique_id.replace(f"{mac}-", "", 1)
-    if entry_mac and entry_mac != mac:
-        after_mac = after_mac.replace(f"{entry_mac}-", "", 1)
+    after_mac = unique_id
+    uid_lower = after_mac.lower()
+    mac_candidates: list[str] = []
+    for m in (mac, entry_mac, *extra_macs):
+        if not m:
+            continue
+        mac_candidates.append(m)
+        compact = m.replace(":", "").replace("-", "")
+        if compact and compact != m:
+            mac_candidates.append(compact)
+    for prefix_mac in mac_candidates:
+        prefix = f"{prefix_mac.lower()}-"
+        if uid_lower.startswith(prefix):
+            after_mac = after_mac[len(prefix) :]
+            break
     who, sep, device_id = after_mac.partition("-")
     if not sep:
         return None, after_mac
@@ -279,6 +292,8 @@ def _kept_by_sibling_actuator(
 ) -> tuple[bool, set[str]]:
     """Whether another registered or configured actuator shares ``entry``'s bus address."""
     uids: set[str] = {entry.unique_id} if entry.unique_id else set()
+    if entry.domain not in ACTUATOR_DOMAINS:
+        return False, uids
     cfg_entry = hass.config_entries.async_get_entry(config_entry_id)
     runtime = get_runtime_data(cfg_entry) if cfg_entry is not None else None
     who: str | None = None
@@ -286,7 +301,7 @@ def _kept_by_sibling_actuator(
     if runtime is not None and cfg_entry is not None and entry.unique_id:
         gw_mac = str(getattr(runtime.gateway, "mac", runtime.mac))
         entry_mac = str(cfg_entry.data.get(CONF_MAC, runtime.mac))
-        parsed_who, dev_id = parse_unique_id(entry.unique_id, gw_mac, entry_mac)
+        parsed_who, dev_id = parse_unique_id(entry.unique_id, gw_mac, entry_mac, str(runtime.mac))
         if parsed_who in ("1", "2") and dev_id:
             cand = Address.from_device_id(dev_id)
             if cand.where.isascii() and cand.where.isdigit():
@@ -653,7 +668,9 @@ def _prune_climate_companions_by_id(
     removing_four_zone_central = False
     if zone is None:
         central_zone, central_iface = _four_zone_central_from_unique_id(unique_id, macs)
-        if central_zone is not None:
+        if central_zone is not None and not _has_separate_master_zone_config(
+            cfg_entry, _climate_config_map(runtime), central_zone, central_iface
+        ):
             zone, iface = central_zone, central_iface
             removing_four_zone_central = True
 
@@ -799,7 +816,7 @@ def prune_companions_for_removed_entry(
             touched_devices.add(comp.device_id)
         registry.async_remove(entity_id)
 
-    if not kept_by_sibling:
+    if entry.domain in ACTUATOR_DOMAINS and not kept_by_sibling:
         for uid in candidate_uids:
             for suffix in COMPANION_SUFFIXES:
                 button = registry.async_get_entity_id("button", DOMAIN, f"{uid}{suffix}")
@@ -855,7 +872,7 @@ def prune_companions_for_removed_entity(entity: Any) -> None:
         who = str(getattr(entity, "_who", "") or "")
         dev_id = str(getattr(entity, "_device_id", "") or "")
         gw_mac = str(getattr(getattr(entity, "_gateway_handler", None), "mac", "") or "")
-        if who in ("1", "2") and dev_id and gw_mac:
+        if domain in ACTUATOR_DOMAINS and who in ("1", "2") and dev_id and gw_mac:
             clean_dev = dev_id.removeprefix(f"{who}-")
             unique_id: str | None = f"{gw_mac}-{who}-{clean_dev}"
         else:
@@ -884,6 +901,93 @@ def prune_entity(hass: HomeAssistant, registry: er.EntityRegistry, entry: er.Reg
     """
     registry.async_remove(entry.entity_id)
     prune_companions_for_removed_entry(hass, registry, entry, config_entry_id)
+
+
+_COMPANION_PARENT_DOMAINS = frozenset({"light", "switch", "cover", "climate", "binary_sensor"})
+
+
+@callback
+def install_removed_entity_companion_pruner(
+    hass: HomeAssistant, config_entry: MyHOMEConfigEntry
+) -> Callable[[], None]:
+    """Listen for entity-registry removals on ``config_entry`` and prune companions.
+
+    Home Assistant does not instantiate disabled entities in ``EntityPlatform``,
+    so ``async_removed_from_registry()`` never runs when a user deletes a disabled
+    entity from the UI. This entry-level listener catches both enabled and disabled
+    manual deletions while leaving ``#995`` Dormant Skip untouched across reloads.
+    """
+    registry = er.async_get(hass)
+    entry_id = config_entry.entry_id
+    tracked: dict[str, tuple[str, str, str | None]] = {}
+    pruning: set[str] = set()
+
+    def _track_entry(reg_entry: er.RegistryEntry) -> None:
+        if reg_entry.config_entry_id == entry_id and reg_entry.unique_id:
+            tracked[reg_entry.entity_id] = (
+                reg_entry.domain,
+                reg_entry.unique_id,
+                reg_entry.device_id,
+            )
+
+    for existing in er.async_entries_for_config_entry(registry, entry_id):
+        _track_entry(existing)
+
+    @callback
+    def _on_entity_registry_updated(event: Event[Any]) -> None:
+        action = event.data.get("action")
+        entity_id = event.data.get("entity_id")
+        if not isinstance(entity_id, str) or not entity_id:
+            return
+        if action in ("create", "update"):
+            if action == "update":
+                old_entity_id = event.data.get("old_entity_id")
+                if isinstance(old_entity_id, str) and old_entity_id != entity_id:
+                    tracked.pop(old_entity_id, None)
+            current = registry.async_get(entity_id)
+            if current is not None and current.config_entry_id == entry_id and current.unique_id:
+                _track_entry(current)
+            else:
+                tracked.pop(entity_id, None)
+            return
+        if action != "remove":
+            return
+        meta = tracked.pop(entity_id, None)
+        if entity_id in pruning or get_runtime_data(config_entry) is None:
+            return
+        if meta is None:
+            for deleted in registry.deleted_entities.values():
+                if (
+                    deleted.entity_id == entity_id
+                    and deleted.config_entry_id == entry_id
+                    and deleted.platform == DOMAIN
+                    and deleted.unique_id
+                ):
+                    meta = (deleted.domain, deleted.unique_id, None)
+                    break
+        if meta is None:
+            return
+        domain, unique_id, device_id = meta
+        if domain not in _COMPANION_PARENT_DOMAINS:
+            return
+        if domain == "switch" and unique_id.endswith("-invert"):
+            return
+        removed_stub = SimpleNamespace(
+            domain=domain,
+            entity_id=entity_id,
+            unique_id=unique_id,
+            device_id=device_id,
+        )
+        pruning.add(entity_id)
+        try:
+            prune_companions_for_removed_entry(hass, registry, removed_stub, entry_id)
+        finally:
+            pruning.discard(entity_id)
+
+    unsub = hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, _on_entity_registry_updated)
+    if hasattr(config_entry, "async_on_unload"):
+        config_entry.async_on_unload(unsub)
+    return unsub
 
 
 @callback
@@ -1292,14 +1396,23 @@ class PlatformDiscovery:
                     prune_entity(self.hass, registry, entry, self.config_entry.entry_id)
                 continue
 
-            # Ignored addresses: permanently skip discovery, entities and fault tracking
-            if self._is_ignored(address):
+            # Ignored addresses: permanently skip discovery, entities and fault tracking.
+            # Also check the configured bus WHERE/ZONE for symbolic hyphenated YAML keys
+            # (e.g. ``{MAC}-gate-31-opening`` configured with ``where: "32"``).
+            cfg_address = (
+                Address.from_config(address.key, ctx.cfg)
+                if ctx.cfg and (CONF_WHERE in ctx.cfg or CONF_ZONE in ctx.cfg)
+                else None
+            )
+            if self._is_ignored(address) or (
+                cfg_address is not None and self._is_ignored(cfg_address)
+            ):
                 LOGGER.info(
                     "%s: Pruned ignored entity %s (WHO %s WHERE %s)",
                     self.platform,
                     entry.entity_id,
                     self.who,
-                    address.key,
+                    cfg_address.key if cfg_address is not None and self._is_ignored(cfg_address) else address.key,
                 )
                 if registry is not None:
                     prune_entity(self.hass, registry, entry, self.config_entry.entry_id)

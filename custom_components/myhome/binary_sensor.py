@@ -260,7 +260,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
                         if dom == DOMAIN and "-1-" in ident:
                             device_id = ident.split("-1-", 1)[1]
                             break
-            default_label = ctx.address.suffix if ctx.address.interface else (norm_raw or raw)
+            default_label = Address.from_device_id(norm_raw or raw).suffix
             name = cfg.get(CONF_NAME, f"Motion Sensor {default_label}")
         else:
             cfg, where, device_id = {}, ctx.address.key, ctx.address.key
@@ -445,7 +445,8 @@ def _motion_peer_spellings(unique_id: str) -> list[str]:
 
 
 def _motion_spellings(where: str) -> list[str]:
-    """Spellings of a WHO 1 motion address, unifying Area-00 ``0001..0009`` with ``01..09``."""
+    """Spellings of a WHO 1 motion address, unifying Area-00 ``0001..0009`` with ``01..09``
+    and symmetric ``#4#01`` <-> ``#4#1`` F422 interface spellings."""
     head, sep, _tail = where.rpartition("-")
     if sep and head != "1":
         return [where]
@@ -453,16 +454,22 @@ def _motion_spellings(where: str) -> list[str]:
     extra: list[str] = []
     for key in keys:
         clean = key.split("-")[-1]
-        base, sep, iface = clean.partition(BUS_ROUTING)
+        base, has_iface, iface = clean.partition(BUS_ROUTING)
+        iface_forms: tuple[str, ...] = ("",)
+        if has_iface:
+            if iface.isascii() and iface.isdigit() and 1 <= len(iface) <= 2 and int(iface) <= 15:
+                iface_forms = tuple(dict.fromkeys((iface, iface.zfill(2), str(int(iface)))))
+            else:
+                iface_forms = (iface,)
+        base_forms = [base]
         if base.isascii() and base.isdigit():
             if len(base) == 4 and base.startswith("000") and base[3] != "0":
-                alt: str | None = base[2:]
+                base_forms.append(base[2:])
             elif len(base) == 2 and base.startswith("0") and base[1] != "0":
-                alt = f"00{base}"
-            else:
-                alt = None
-            if alt is not None:
-                extra.append(f"{alt}{BUS_ROUTING}{iface}" if sep else alt)
+                base_forms.append(f"00{base}")
+        for b in base_forms:
+            for iff in iface_forms:
+                extra.append(f"{b}{BUS_ROUTING}{iff}" if has_iface else b)
     return list(dict.fromkeys([*keys, *extra]))
 
 
@@ -582,6 +589,24 @@ def _strip_class_suffix(candidate: str) -> str:
     return candidate
 
 
+def _strip_mac_prefix(unique_id: str, *macs: str) -> str:
+    """Strip a leading ``{mac}-`` prefix case-insensitively (colon or compact hex form)."""
+    uid_lower = unique_id.lower()
+    candidates: list[str] = []
+    for m in macs:
+        if not m:
+            continue
+        candidates.append(m)
+        compact = m.replace(":", "").replace("-", "")
+        if compact and compact != m:
+            candidates.append(compact)
+    for mac_cand in candidates:
+        prefix = f"{mac_cand.lower()}-"
+        if uid_lower.startswith(prefix):
+            return unique_id[len(prefix) :]
+    return unique_id
+
+
 def classify_binary_sensor_registry_entry(
     entry: Any, gateway_mac: str, entry_mac: str
 ) -> tuple[str, str] | None:
@@ -591,7 +616,7 @@ def classify_binary_sensor_registry_entry(
     dry contacts, then motion sensors.
     """
     unique_id = str(entry.unique_id or "")
-    after_mac = unique_id.replace(f"{gateway_mac}-", "", 1).replace(f"{entry_mac}-", "", 1)
+    after_mac = _strip_mac_prefix(unique_id, gateway_mac, entry_mac)
     if after_mac.startswith("9-") or "-9-" in unique_id:
         raw = after_mac.replace("9-", "", 1) if after_mac.startswith("9-") else after_mac
         return "9", _strip_class_suffix(raw)
@@ -751,8 +776,31 @@ class _MyHOMEInvertibleBinarySensor(MyHOMEEntity, BinarySensorEntity):
         self._unregister_entity_ref(self._attr_device_class)  # type: ignore
 
     async def async_removed_from_registry(self) -> None:
-        """Drop device fault issues and companion invert switch on manual deletion."""
+        """Drop device fault issues, inverted option, and companion invert switch on manual deletion."""
         await super().async_removed_from_registry()
+        entry = getattr(self._gateway_handler, "config_entry", None)
+        target_hass = self.hass or self._hass
+        if (
+            entry is not None
+            and isinstance(getattr(entry, "entry_id", None), str)
+            and target_hass is not None
+            and hasattr(target_hass, "config_entries")
+        ):
+            options = dict(getattr(entry, "options", None) or {})
+            stored = options.get(CONF_INVERTED_BINARY_SENSORS)
+            if isinstance(stored, Mapping):
+                opt_key = binary_sensor_option_key(self._who, self._where)
+                keys_to_drop = {opt_key}
+                if str(self._who) == "25":
+                    padded = padded_contact_where(binary_sensor_canonical_where("25", self._where))
+                    keys_to_drop.add(f"25-{padded}")
+                if any(k in stored for k in keys_to_drop):
+                    updated = {k: v for k, v in stored.items() if k not in keys_to_drop}
+                    if updated:
+                        options[CONF_INVERTED_BINARY_SENSORS] = updated
+                    else:
+                        options.pop(CONF_INVERTED_BINARY_SENSORS, None)
+                    target_hass.config_entries.async_update_entry(entry, options=options)
         prune_companions_for_removed_entity(self)
 
     @callback

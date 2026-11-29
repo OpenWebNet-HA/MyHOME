@@ -26,13 +26,13 @@ def _split_f422_suffix(where: str) -> tuple[str, str | None, bool]:
     """Split optional trailing ``#4#II`` (``00``..``15``) from ``where``.
 
     Returns ``(base, normalized_iface, is_valid)``. When ``#4#`` is present with
-    an empty base or an invalid interface token (e.g. ``#4#20``), ``is_valid`` is
-    ``False``.
+    an empty base, a duplicated ``#4#`` segment, or an invalid interface token
+    (e.g. ``#4#20``), ``is_valid`` is ``False``.
     """
     base, sep, iface = where.rpartition("#4#")
     if not sep:
         return where, None, True
-    if not base or not _is_ascii_digits(iface) or len(iface) > 2 or int(iface) > 15:
+    if not base or "#4#" in base or not _is_ascii_digits(iface) or len(iface) > 2 or int(iface) > 15:
         return "", None, False
     return base, iface.zfill(2), True
 
@@ -156,6 +156,16 @@ def parse_ignored_address(value: Any) -> tuple[int, str] | None:
     return None
 
 
+def _dedupe_canonical_pairs(pairs: Iterable[tuple[int, str]]) -> list[str]:
+    """Deduplicate equivalent parsed ``(who, where)`` pairs (e.g. ``18/71#0`` and ``18/71``)."""
+    by_norm: dict[tuple[int, str], tuple[int, str]] = {}
+    for who, where in sorted(set(pairs), key=lambda p: (p[0], p[1])):
+        norm_key = (who, IgnoredAddresses._norm_where(where, who))
+        if norm_key not in by_norm:
+            by_norm[norm_key] = (who, where)
+    return [f"{who}/{where}" for who, where in sorted(by_norm.values(), key=lambda p: (p[0], p[1]))]
+
+
 def parse_ignored_addresses(raw: Any) -> list[str]:
     """Parse and normalize raw ignored addresses into a canonical list of ``"who/where"`` strings.
 
@@ -174,7 +184,7 @@ def parse_ignored_addresses(raw: Any) -> list[str]:
             if parsed is not None:
                 results.add(parsed)
 
-    return [f"{who}/{where}" for who, where in sorted(results, key=lambda p: (p[0], p[1]))]
+    return _dedupe_canonical_pairs(results)
 
 
 def validate_ignored_addresses(raw: Any) -> tuple[list[str], bool]:
@@ -204,7 +214,7 @@ def validate_ignored_addresses(raw: Any) -> tuple[list[str], bool]:
     else:
         return [], False
 
-    return [f"{who}/{where}" for who, where in sorted(results, key=lambda p: (p[0], p[1]))], True
+    return _dedupe_canonical_pairs(results), True
 
 
 class IgnoredAddresses:

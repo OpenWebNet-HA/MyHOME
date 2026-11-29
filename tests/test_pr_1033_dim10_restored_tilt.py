@@ -1,8 +1,10 @@
 """Regression tests for PR #1033 N1: Dim 10 Venetian blind restored tilt + height across restart."""
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock
+import asyncio
+from unittest.mock import AsyncMock, MagicMock, patch
 
+from homeassistant.components.cover import ATTR_TILT_POSITION
 from homeassistant.const import (
     CONF_HOST,
     CONF_MAC,
@@ -160,3 +162,219 @@ async def test_dim10_first_end_poll_still_assumes_end_tilt_without_restore(
     assert cov.current_cover_position == 0
     assert cov.current_cover_tilt_position == 0
     assert cov._tilt_assumed_from_end is True
+
+    # Top end-stop 100 assumes tilt=100 too
+    cov_top = _make_cover(hass)
+    cov_top.handle_event(OWNEvent.parse("*#2*21*10*10*100*001*15##"))
+    assert cov_top.current_cover_position == 100
+    assert cov_top.current_cover_tilt_position == 100
+    assert cov_top._tilt_assumed_from_end is True
+
+
+async def test_b1_tilt_pulse_before_first_dim10_does_not_run_away(
+    hass: HomeAssistant,
+) -> None:
+    """B1: Pre-move stopped Dim 10 after restart must NOT cancel _stop_task on an active slat pulse."""
+    cov = _make_cover(hass)
+    cov.async_get_last_extra_data = AsyncMock(  # type: ignore[method-assign]
+        return_value=RestoredExtraData({"tilt": 50, "tilt_level": 50})
+    )
+    await cov.async_restore_last_state(
+        State("cover.venetian_21", "open", {"current_position": 50, "current_tilt_position": 50})
+    )
+    assert cov.current_cover_position is None
+    assert cov._restored_tilt_level == 50
+
+    loop = asyncio.get_running_loop()
+    sent_cmds: list[str] = []
+
+    async def _send(cmd: object, **_kw: object) -> asyncio.Future[float]:
+        sent_cmds.append(str(cmd))
+        fut: asyncio.Future[float] = loop.create_future()
+        fut.set_result(loop.time())
+        return fut
+
+    cov._gateway_handler.send = AsyncMock(side_effect=_send)
+    with patch("custom_components.myhome.cover.asyncio.sleep", new=AsyncMock()):
+        await cov.async_set_cover_tilt_position(**{ATTR_TILT_POSITION: 100})
+        assert cov._is_tilting is True
+        assert cov._stop_task is not None and not cov._stop_task.done()
+
+        # Pre-move stopped Dim 10 reports 0 (blind moved while HA was down): must NOT cancel _stop_task!
+        cov.handle_event(OWNEvent.parse(DIM10_STOPPED_AT_0))
+        assert cov._is_tilting is True
+        assert cov._restored_tilt_level is None
+        assert cov.current_cover_position == 0
+        assert cov._stop_task is not None and not cov._stop_task.cancelled()
+
+        # Motor starts and pulse completes cleanly, sending STOP (*2*0*21##).
+        cov.handle_event(OWNEvent.parse("*#2*21*10*11*0*001*15##"))
+        await asyncio.wait_for(cov._stop_task, timeout=2.0)
+
+    assert "*2*1*21##" in sent_cmds
+    assert "*2*0*21##" in sent_cmds
+    assert cov._is_tilting is False
+
+    # Scope-follower blind following a leader's pulse must also keep _is_tilting across pre-move Dim 10.
+    leader = _make_cover(hass)
+    follower = _make_cover(hass)
+    follower.async_get_last_extra_data = AsyncMock(  # type: ignore[method-assign]
+        return_value=RestoredExtraData({"tilt": 50, "tilt_level": 50})
+    )
+    await follower.async_restore_last_state(
+        State("cover.venetian_21", "open", {"current_position": 50, "current_tilt_position": 50})
+    )
+    follower._follow_pulse(leader, "open")
+    assert follower._is_tilting is True
+    assert follower._tilt_follows is leader
+    follower.handle_event(OWNEvent.parse(DIM10_STOPPED_AT_0))
+    assert follower._is_tilting is True
+    assert follower._tilt_follows is leader
+    assert follower._restored_tilt_level is None
+    assert follower.current_cover_position == 0
+
+
+async def test_m2_moving_dim10_after_restore_reconciles_pre_restart_height(
+    hass: HomeAssistant,
+) -> None:
+    """M2: A moving Dim 10 frame arriving before any idle poll reconciles pre-restart height change."""
+    cov = _make_cover(hass)
+    cov.async_get_last_extra_data = AsyncMock(  # type: ignore[method-assign]
+        return_value=RestoredExtraData({"tilt": 65, "tilt_level": 50})
+    )
+    await cov.async_restore_last_state(
+        State("cover.venetian_21", "open", {"current_position": 50, "current_tilt_position": 65})
+    )
+    assert cov._restored_tilt_level == 50
+
+    # Curtain lowered to 0 while HA was down; first frame after restart is moving UP from 0.
+    cov.handle_event(OWNEvent.parse("*#2*21*10*11*0*001*15##"))
+    assert cov.current_cover_position == 0
+    assert cov.current_cover_tilt_position == 0
+    assert cov._restored_tilt_level is None
+    assert cov._ran_since_start is True
+
+
+async def test_m3_stale_restored_tilt_level_cleared_by_plain_runs_pulses_info14_and_unknown(
+    hass: HomeAssistant,
+) -> None:
+    """M3: Stale _restored_tilt_level never survives plain runs, slat pulses, info=14, or 255 unknown."""
+    # 1. Plain WHAT=1 -> WHAT=0 short wall pulse turns slats partially and clears _restored_tilt_level
+    cov = _make_cover(hass)
+    cov.async_get_last_extra_data = AsyncMock(  # type: ignore[method-assign]
+        return_value=RestoredExtraData({"tilt": 50, "tilt_level": 0})
+    )
+    await cov.async_restore_last_state(
+        State("cover.venetian_21", "closed", {"current_position": 0, "current_tilt_position": 50})
+    )
+    assert cov._restored_tilt_level == 0
+    t_now = 1000.0
+    with patch("custom_components.myhome.cover.time.monotonic", side_effect=lambda: t_now):
+        cov.handle_event(OWNEvent.parse("*2*1*21##"))
+        t_now = 1000.5  # 0.5 s / 2.0 s slat_time = +25% -> tilt 75%
+        cov.handle_event(OWNEvent.parse("*2*0*21##"))
+        assert cov._ran_since_start is True
+        assert cov._restored_tilt_level is None
+        assert cov.current_cover_tilt_position == 75
+
+        # Subsequent Dim 10 stopped @ level 1 must NOT see stale previous_position=0 and slam to 100%
+        t_now = 1000.55
+        cov.handle_event(OWNEvent.parse("*#2*21*10*10*1*001*15##"))
+        assert cov.current_cover_position == 1
+        assert cov.current_cover_tilt_position == 75
+
+    # 2. _apply_tilt_stop clears _restored_tilt_level and _tilt_assumed_from_end
+    cov_pulse = _make_cover(hass)
+    cov_pulse._restored_tilt_level = 20
+    cov_pulse._tilt_assumed_from_end = True
+    cov_pulse._is_tilting = True
+    cov_pulse._tilt_direction = "open"
+    cov_pulse._tilt_start_time = 1000.0
+    cov_pulse._apply_tilt_stop(1000.5)
+    assert cov_pulse._restored_tilt_level is None
+    assert cov_pulse._tilt_assumed_from_end is False
+
+    # 3. dim10_info == 14 (position and position_unknown) clears _restored_tilt_level
+    cov_refused = _make_cover(hass)
+    cov_refused._restored_tilt_level = 30
+    cov_refused._attr_is_opening = True
+    cov_refused._move_confirmed = False
+    cov_refused.handle_event(OWNEvent.parse("*#2*21*10*10*40*001*14##"))
+    assert cov_refused._restored_tilt_level is None
+
+    cov_refused_unk = _make_cover(hass)
+    cov_refused_unk._restored_tilt_level = 30
+    cov_refused_unk._attr_is_opening = True
+    cov_refused_unk._move_confirmed = False
+    cov_refused_unk.handle_event(OWNEvent.parse("*#2*21*10*10*255*001*14##"))
+    assert cov_refused_unk._restored_tilt_level is None
+
+    # 4. Standalone position_unknown (255) clears _restored_tilt_level
+    cov_unk = _make_cover(hass)
+    cov_unk._restored_tilt_level = 30
+    cov_unk.handle_event(OWNEvent.parse("*#2*21*10*10*255*001*15##"))
+    assert cov_unk._restored_tilt_level is None
+    assert cov_unk.current_cover_position is None
+
+    # 5. _end_run_on_reversal sets _ran_since_start = True even on advanced covers
+    cov_rev = _make_cover(hass)
+    cov_rev._run_started_at = 1000.0
+    cov_rev._end_run_on_reversal(1001.0)
+    assert cov_rev._ran_since_start is True
+
+
+async def test_restore_tilt_edge_cases_falsy_zero_overflow_migration_and_timed_race(
+    hass: HomeAssistant,
+) -> None:
+    """Cover falsy tilt=0, OverflowError guard, timed->advanced migration fallback, and timed Dim10-before-restore."""
+    # 1. Falsy tilt=0 is saved and restored cleanly
+    cov_zero = _make_cover(hass)
+    cov_zero._attr_current_cover_position = 50
+    cov_zero._attr_current_cover_tilt_position = 0
+    extra = cov_zero.extra_restore_state_data
+    assert extra is not None and extra.as_dict()["tilt"] == 0 and extra.as_dict()["tilt_level"] == 50
+
+    cov_zero2 = _make_cover(hass)
+    cov_zero2.async_get_last_extra_data = AsyncMock(return_value=RestoredExtraData(extra.as_dict()))  # type: ignore[method-assign]
+    await cov_zero2.async_restore_last_state(
+        State("cover.venetian_21", "open", {"current_position": 50, "current_tilt_position": 0})
+    )
+    assert cov_zero2.current_cover_tilt_position == 0
+
+    # 2. OverflowError (float("inf")) is ignored without raising
+    cov_ovf = _make_cover(hass)
+    cov_ovf.async_get_last_extra_data = AsyncMock(  # type: ignore[method-assign]
+        return_value=RestoredExtraData({"tilt": float("inf"), "tilt_level": float("inf")})
+    )
+    await cov_ovf.async_restore_last_state(State("cover.venetian_21", STATE_UNAVAILABLE, {}))
+    assert cov_ovf.current_cover_tilt_position is None
+
+    cov_ovf_lvl = _make_cover(hass)
+    cov_ovf_lvl.async_get_last_extra_data = AsyncMock(  # type: ignore[method-assign]
+        return_value=RestoredExtraData({"tilt": 40, "tilt_level": float("inf")})
+    )
+    await cov_ovf_lvl.async_restore_last_state(State("cover.venetian_21", STATE_UNAVAILABLE, {}))
+    assert cov_ovf_lvl.current_cover_tilt_position == 40
+    assert cov_ovf_lvl._restored_tilt_level is None
+
+    # 3. Migrating timed -> advanced across STATE_UNAVAILABLE falls back to record["position"]
+    cov_mig = _make_cover(hass)
+    cov_mig.async_get_last_extra_data = AsyncMock(  # type: ignore[method-assign]
+        return_value=RestoredExtraData({"tilt": 60, "position": 50})
+    )
+    await cov_mig.async_restore_last_state(State("cover.venetian_21", STATE_UNAVAILABLE, {}))
+    assert cov_mig.current_cover_tilt_position == 60
+    assert cov_mig._restored_tilt_level == 50
+
+    # 4. advanced=False timed blind with Dim 10 arriving before restore uses record["position"]
+    cov_timed = _make_cover(hass)
+    cov_timed._advanced = False
+    cov_timed._allow_auto_advanced = False
+    cov_timed.handle_event(OWNEvent.parse(DIM10_STOPPED_AT_0))
+    assert cov_timed._live_position_seen is True
+    assert cov_timed.current_cover_position == 0
+    cov_timed.async_get_last_extra_data = AsyncMock(  # type: ignore[method-assign]
+        return_value=RestoredExtraData({"tilt": 65, "position": 50})
+    )
+    await cov_timed.async_restore_last_state(State("cover.venetian_21", STATE_UNAVAILABLE, {}))
+    assert cov_timed.current_cover_tilt_position == 0

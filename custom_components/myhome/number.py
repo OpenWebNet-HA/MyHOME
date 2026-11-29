@@ -220,7 +220,7 @@ async def async_setup_entry(
                 if reg_entry.domain != "cover" or not reg_entry.unique_id:
                     continue
                 who, device_id = parse_unique_id(
-                    reg_entry.unique_id, gateway.mac, entry_mac
+                    reg_entry.unique_id, gateway.mac, entry_mac, mac
                 )
                 if who == "2" and device_id:
                     device = (
