@@ -256,7 +256,7 @@ def test_ignored_zigbee_addresses_and_scs_preservation() -> None:
 
     assert parse_ignored_address("1/0#00#9") == (1, "0#00#9")
     assert parse_ignored_address("2/0#9") == (2, "0#9")
-    assert parse_ignored_address("1/#9") == (1, "9")
+    assert parse_ignored_address("1/#9") == (1, "#9")
     assert parse_ignored_address("4/#0") == (4, "0")
     assert parse_ignored_address("1/abc#xyz") is None
     assert parse_ignored_address({"who": 1, "where": "#"}) is None

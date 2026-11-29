@@ -324,7 +324,12 @@ async def async_setup_entry(
         ):
             known.discard(address.key)
             return True
-        valid_iface, iface = bus_interface_from_message(message)
+        if getattr(message, "is_zigbee", False) is True and (
+            gateway_address_family(gateway) == "zigbee" or address.key in known
+        ):
+            valid_iface, iface = True, None
+        else:
+            valid_iface, iface = bus_interface_from_message(message)
         if foreign.is_sensor_frame(message):
             if valid_iface:
                 sensor_addr = Address(address.where, iface)
@@ -1736,7 +1741,12 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
                         if written_inst is None:
                             _rollback_ct_br()
                         else:
-                            if self._attr_is_on is True:
+                            if self._coarse_speed_seen:
+                                self._apply_brightness_state(
+                                    clamped_target, is_on=True, raw_brightness=raw_u8
+                                )
+                                self.async_schedule_update_ha_state()
+                            elif self._attr_is_on is True and not self._exact_level_seen:
                                 self._attr_brightness = raw_u8
                             if not self._exact_level_seen or self._coarse_speed_seen:
                                 self._retained_coarse_level = (

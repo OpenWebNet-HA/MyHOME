@@ -914,3 +914,25 @@ async def test_zigbee_dimmer_curve_900ms_debounce_1pct_status_and_dynamic_promot
     assert zb_cov._echo_window == ZIGBEE_ECHO_WINDOW == 4.0
     assert scs_cov._echo_window == ECHO_WINDOW == 1.5
 
+    zb_bcast = SimpleNamespace(
+        where="0#9",
+        where_param=["9"],
+        is_zigbee=True,
+        is_general=False,
+        is_area=False,
+        is_group=False,
+    )
+    assert zb_cov._is_own_point_message(zb_bcast) is False  # type: ignore[arg-type]
+
+    from custom_components.myhome.gateway_resync import LightingResyncManager
+
+    gw.hass = hass
+    gw.broadcast_resync = True
+    gw._terminate_listener = False
+    gw._terminate_sender = False
+    resync = LightingResyncManager(gw)  # type: ignore[arg-type]
+    resync.register_group_members("#25#9", ["700920901#9"])
+    resync.schedule_resync(OWNMessage.parse("*1*1*#25#9##", gateway=gw.profile))
+    assert "#25#9" in resync._resync_timers
+    resync.cancel_all()
+

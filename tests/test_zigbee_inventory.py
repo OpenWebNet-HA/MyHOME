@@ -1621,6 +1621,20 @@ async def test_supervisor_immediate_restore_retry_unsolicited_dim67_and_midscan_
     assert mgr.data["product_count"] == 5
     assert sup_frame in unsol_sent
 
+    # 5. Queued join on an already-recorded cold product (units={}) schedules passive enrich
+    mgr._data["products"]["7009999"] = {
+        "addr": "7009999",
+        "index": None,
+        "reachable": True,
+        "units": {},
+        "last_seen": None,
+        "dev_ids": [],
+    }
+    mgr._pending_join_addrs.append("7009999")
+    with patch.object(mgr, "_schedule_passive_enrich") as mock_enrich:
+        mgr._drain_post_scan_queues()
+    mock_enrich.assert_called_once_with("7009999", None)
+
     mgr.cancel()
 
 
