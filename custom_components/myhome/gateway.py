@@ -358,8 +358,10 @@ ZONE_ACTUATOR_REQUEST_REFUSED = frozenset({"F455", "MH201"})
 ALL_ACTUATORS_REQUEST = "*#4*0#0*20##"
 ALL_ZONE_REQUESTS: dict[str, dict[int, str]] = {
     "3488": {20: ALL_ACTUATORS_REQUEST, 60: "*#4*0*60##"},
+    "F450": {20: ALL_ACTUATORS_REQUEST},
+    "F454": {20: ALL_ACTUATORS_REQUEST},
     "F455": {20: ALL_ACTUATORS_REQUEST},
-    "F459": {60: "*#4*0*60##"},
+    "F459": {20: ALL_ACTUATORS_REQUEST, 60: "*#4*0*60##"},
     "F460": {20: ALL_ACTUATORS_REQUEST, 60: "*#4*0*60##"},
     "F461": {20: ALL_ACTUATORS_REQUEST, 60: "*#4*0*60##"},
     "MH201": {20: ALL_ACTUATORS_REQUEST},
@@ -375,8 +377,8 @@ ALL_ZONE_REQUESTS: dict[str, dict[int, str]] = {
 #   MyHomeServer1 (above); F450, F453, F453AV, F454, F459, F460 and MH200N by the oracle
 #   row above (`thermo-zone-requests.tsv:17` -> `$04B9003010\r` on F450/F453/F453AV/F454/F459/MH200N,
 #   `$004B9003010\r` on F460, `$104B9003010\r` on 3488; findings/bt-termo.md §7; F450/F453/F453AV/
-#   F454/F459/F460/MH200N not tried on a plant). Not sent where the oracle shows it dropped
-#   (H4684, MH200, MH202) nor on the MH201 (catalogued, no capture). Every actuator answers as
+#   F454/F459/F460/MH200N not tried on a plant) and bare-metal MH201 (3.6.44, 0x08044eb2). Not
+#   sent where the oracle shows it dropped (H4684, MH200, MH202). Every actuator answers as
 #   ``Z#N``: a fan coil creates its zone at once, a plain valve is kept until the zone is known
 #   to be a thermostat (#785), see ``climate._ask_actuator_only_zones``.
 # - The central unit's status, ``*#4*#0##``, where an unanswered request is cheap: the F461
@@ -420,13 +422,14 @@ KNOWN_GATEWAY_MODELS = frozenset(
 # (5 bt_luci + 6 coso libplug_automation_tr.so) plus live-verified F455 (fw 1.0.76,
 # Bus 1 capture 2026-11-25) synthesize a 2-telegram SCS sequence
 # ($03<W>00120A STOP + $03<W>001208/1209 UP/DOWN) for *2*1*W## / *2*2*W## (firmware_oracle.json
-# and mcp_index.json). MH202 (010024, older coso without pre-STOP) and bare-metal MH201 (3.3.6
-# live plant trace; also confirmed on 3.6.44) emit only the single direction telegram, so energized timed relay actuators
-# (L4671/2, F411/2, F411/4, F411U2) stop instead of reversing unless HA stops first.
+# and mcp_index.json). MH202 (010024, older coso without pre-STOP), bare-metal MH201 (3.3.6
+# live plant trace; also confirmed on 3.6.44), and bare-metal L4686SDK (012001, 0x781C) emit
+# only the single direction telegram, so energized timed relay actuators (L4671/2, F411/2,
+# F411/4, F411U2) stop instead of reversing unless HA stops first.
 COVER_PRE_MOVE_STOP_EMITTED = frozenset(
     {"3488", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461", "H4684", "MH200", "MH200N", "MYHOMESERVER1"}
 )
-COVER_PRE_MOVE_STOP_OMITTED = frozenset({"MH201", "MH202"})
+COVER_PRE_MOVE_STOP_OMITTED = frozenset({"L4686SDK", "MH201", "MH202"})
 # The models the tables know, longest first so ``MH200N`` is not read as ``MH200``.
 _ZONE_REQUEST_MODELS = sorted(
     KNOWN_GATEWAY_MODELS | ACTUATOR_REQUEST_REFUSED | HUMIDITY_REQUEST_REFUSED | set(ALL_ZONE_REQUESTS)

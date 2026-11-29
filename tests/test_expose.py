@@ -3269,9 +3269,11 @@ async def test_unverified_gateway_disables_who4_who18_with_one_warning(
         "gateway F461 does not accept WHO 18 dimension reports (supports_who18_response_injection=False)"
     )
 
-    # Real MH202 firmware: WHO 4 injection unset, WHO 18 explicitly rejected
+    # Real MH202 firmware: both WHO 4 (#0) and WHO 18 injection explicitly rejected (oracle/backtrace)
     gw.profile = MH202Profile()
-    assert "is unverified for WHO 4" in (mgr._injection_block_reason(4) or "")
+    assert mgr._injection_block_reason(4) == (
+        "gateway MH202 does not accept WHO 4 #0 temperature writes (supports_who4_command_injection=False)"
+    )
     assert mgr._injection_block_reason(18) == (
         "gateway MH202 does not accept WHO 18 dimension reports (supports_who18_response_injection=False)"
     )

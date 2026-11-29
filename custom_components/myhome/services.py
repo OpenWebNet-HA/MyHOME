@@ -424,8 +424,15 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             # MyHomeServer1 and 3488 are silent on WHO 13 DIM #0 (*#13**#0*...##) when NTP is
             # enabled while ACKing DIM #22 (*#13**#22*...##, which already writes date + time):
             # oracle results/{MyHomeServer1/028206,3488/030205}/oracle/full/who13-clock.tsv:16-32.
-            # Bare-metal MH201 (030644, 0x080296c2) implements local write #22 only and NACKs #0.
-            if _handler_model_key(gw_handler) not in ("MYHOMESERVER1", "3488", "MH201"):
+            # Bare-metal MH201 (030644, 0x080296c2) and F455 (010102, 0x08010f78) implement local
+            # write #22 only and NACK empty-WHERE #0; L4686SDK (012001) requires WHERE=0 for #0.
+            if _handler_model_key(gw_handler) not in (
+                "MYHOMESERVER1",
+                "3488",
+                "MH201",
+                "F455",
+                "L4686SDK",
+            ):
                 await gw_handler.send(cmd_t)
 
         if gateway is None:

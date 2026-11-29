@@ -66,7 +66,10 @@ def test_every_all_actuator_request_is_the_published_form() -> None:
     assert ALL_ACTUATORS_REQUEST == "*#4*0#0*20##"
     assert {model: dims[20] for model, dims in ALL_ZONE_REQUESTS.items() if 20 in dims} == {
         "3488": "*#4*0#0*20##",
+        "F450": "*#4*0#0*20##",
+        "F454": "*#4*0#0*20##",
         "F455": "*#4*0#0*20##",
+        "F459": "*#4*0#0*20##",
         "F460": "*#4*0#0*20##",
         "F461": "*#4*0#0*20##",
         "MH201": "*#4*0#0*20##",

@@ -680,11 +680,11 @@ class MyHOMESoundSource(MyHOMEEntity, MediaPlayerEntity):
     def handle_who22_event(self, message: Any) -> None:
         """Apply a WHO=22 report of this tuner (source address ``5#2#S`` / ``2#S``).
 
-        Dual-stack gateways (MH200N, F454, F453AV, H/L4684 FW >= 6.0) run both
-        ``bt_difson`` (WHO=16) and ``bt_multi`` (WHO=22), emitting both families
+        Dual-stack gateways (F453, F453AV, MH200N, MH202, F454, F459, H/L4684 FW >= 6.0)
+        run both ``bt_difson`` (WHO=16) and ``bt_multi`` (WHO=22), emitting both families
         in non-deterministic order for every SCS tuner frame; each update is
         idempotent, so the repeat changes nothing. On WHO=22-only gateways
-        (MyHomeServer1, F459, F460, F461), ``bt_multi`` is the sole translator
+        (MyHomeServer1, 3488, F460, F461), ``bt_multi`` is the sole translator
         of the tuner's power state, frequency, stored preset and RDS text.
         """
         raw_dim = getattr(message, "dimension", None)

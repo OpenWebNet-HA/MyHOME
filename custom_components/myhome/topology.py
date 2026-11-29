@@ -112,10 +112,10 @@ def gateway_tier(model: str | None) -> int:
 #: Door entry (WHO 6) and video door entry / intercom (WHO 8): the subsystems whose support
 #: depends on the gateway's firmware routing them to ``bt_vct``.
 DOOR_ENTRY_WHOS: tuple[int, ...] = (6, 8)
-#: Dedicated A/V gateways that route WHO 6 and relay WHO 8 calls natively: ``F453AV``
-#: ``030014`` ``stack_open.xml:105-113`` routes ``<chi>6.7</chi>`` to ``bt_vct`` (with
-#: WHO 8 monitor call emission) and ``bt_audiovideo``; ``F452`` / ``F452V`` are listed by
-#: product line.
+#: Dedicated A/V gateways that route WHO 6 and relay WHO 8 calls on monitor sessions: ``F453AV``
+#: ``030014`` ``stack_open.xml:104-113`` routes ``<chi>6.7</chi>`` to ``bt_vct`` (inbound WHO 8
+#: commands are NACKed by ``openserver``, while monitor WHO 8 call notifications are emitted) and
+#: ``bt_audiovideo``; ``F452`` / ``F452V`` are listed by product line.
 DOOR_ENTRY_AV_MODELS: frozenset[str] = frozenset({"F452", "F452V", "F453AV"})
 #: A/V gateways that route WHO 8 but not WHO 6: the F454 ``020051`` ``stack_open.xml`` gives
 #: ``bt_vct`` ``<chi>8</chi>`` and no program ``6``; the F459 ``020105`` ships the same
@@ -133,8 +133,9 @@ DOOR_ENTRY_MH_BRIDGE_AV_MODELS: frozenset[str] = frozenset(
     {"F453", "H4684", "MH200", "MH200N", "MH202"}
 )
 #: Gateways that accept WHO 6 without WHO 8: bare-metal ``L4686SDK`` ``012001`` (binary-verified
-#: native WHO 6 TX/RX, zero WHO 8) and ``H4890`` (unmeasured firmware, kept permissive so locks
-#: raise no false warning).
+#: native WHO 6 TX/RX, zero WHO 8; note ``WHAT 10/11/12`` returns a synchronous NACK followed by
+#: async bus-completion ACK at ``0xCEB4``/``0xD56E``) and ``H4890`` (unmeasured firmware, kept
+#: permissive so locks raise no false warning).
 DOOR_ENTRY_WHO6_ONLY_MODELS: frozenset[str] = frozenset({"H4890", "L4686SDK"})
 #: Gateways that cannot delegate WHO 6 or WHO 8: ``F450`` ``020010``, ``F460`` ``020012``,
 #: ``F461`` ``020011``, ``MyHomeServer1`` ``028206``, and bare-metal ``MH201`` ``030644``

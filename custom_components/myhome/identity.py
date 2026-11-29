@@ -470,7 +470,7 @@ class GatewayIdentityMixin:
         if where not in (None, ""):
             return
         dim_val = getattr(message, "dimension_value", [])
-        if not dim_val or not isinstance(dim_val, list) or len(dim_val) == 3:
+        if not isinstance(dim_val, (list, tuple)) or len(dim_val) not in (1, 4):
             return
         reading = read_who1013(str(dim_val[0]))
         self._who1013["code"] = reading.code

@@ -189,7 +189,13 @@ async def identify_gateway(gateway: typing.Any) -> GatewayIdentity:
             # A shared code (WHO13_SHARED_DEVICE_TYPES) names no model: ask WHO=1013 (#420)
             if code13 and read_who13(code13).shared:
                 for reply in await _ask(OWNGatewayDiagnosticCommand.request_diagnostic_object_model()):
-                    if getattr(reply, "who", None) == 1013 and getattr(reply, "object_model", None):
+                    dim_val = getattr(reply, "dimension_value", None)
+                    if (
+                        getattr(reply, "who", None) == 1013
+                        and getattr(reply, "where", None) in (None, "")
+                        and (not isinstance(dim_val, (list, tuple)) or len(dim_val) in (1, 4))
+                        and getattr(reply, "object_model", None)
+                    ):
                         code1013 = code1013 or str(reply.object_model)
             if mac_request_is_safe(code13, code1013):
                 for reply in await _ask(OWNGatewayCommand.request_mac_address()):

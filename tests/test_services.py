@@ -789,11 +789,11 @@ async def test_valid_calls_still_queue_their_frames(hass: HomeAssistant, sending
     assert all(f.startswith(("*#13**#22*", "*#13**#0*")) for f in frames)
 
 
-@pytest.mark.parametrize("model", ("MyHomeServer1", "3488", "MH201"))
+@pytest.mark.parametrize("model", ("MyHomeServer1", "3488", "MH201", "F455", "L4686SDK"))
 async def test_sync_time_skips_dim0_write_on_dim22_only_gateways(
     hass: HomeAssistant, attach_gateway, model: str
 ) -> None:
-    """MyHomeServer1, 3488, and MH201 receive only *#13**#22*...## from sync_time (skipping #0)."""
+    """MyHomeServer1, 3488, MH201, F455, and L4686SDK skip empty-WHERE *#13**#0*...## in sync_time."""
     from unittest.mock import AsyncMock
 
     await async_setup_services(hass)
