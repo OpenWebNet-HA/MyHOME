@@ -1701,10 +1701,20 @@ async def test_dali_combined_ct_brightness_f422_nack_poll_guard_and_coarse_quant
     pri_dali._promote_color_mode(ColorMode.COLOR_TEMP)
     pri_dali._attr_is_on = False
     pri_e.runtime_data.entities["light"] = {"27#4#02": pri_dali}
+
+    @callback
+    def handle_primary_dali_message(msg: Any) -> None:
+        # Match PlatformDiscovery.handle_message: dispatch must update the light
+        # on the event loop before the standby watchdog processes the same echo.
+        # An undecorated lambda runs in the executor and races that watchdog.
+        assert asyncio.get_running_loop() is hass.loop
+        if isinstance(msg, OWNEvent):
+            pri_dali.handle_event(msg)
+
     unsub_pri = async_dispatcher_connect(
         hass,
         f"myhome_message_{pri_mac}",
-        lambda msg: pri_dali.handle_event(msg) if isinstance(msg, OWNEvent) else None,
+        handle_primary_dali_message,
     )
     try:
         done_stb = hass.loop.create_future()
