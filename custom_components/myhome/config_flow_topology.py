@@ -273,7 +273,9 @@ class OptionsFlowTopologyMixin:
         ]
 
     def _append_topology_schema(
-        self, schema_dict: dict[typing.Any, typing.Any]
+        self,
+        schema_dict: dict[typing.Any, typing.Any],
+        user_input: dict[str, typing.Any] | None = None,
     ) -> None:
         """Append shared-bus topology fields when multiple gateways exist.
 
@@ -308,14 +310,15 @@ class OptionsFlowTopologyMixin:
             )
             for e in other_gateways
         ]
+        submitted_topo = (
+            user_input.get(CONF_BUS_TOPOLOGY)
+            if user_input is not None and CONF_BUS_TOPOLOGY in user_input
+            else self.options.get(CONF_BUS_TOPOLOGY, TOPOLOGY_STANDALONE)
+        )
         schema_dict[
             vol.Optional(
                 CONF_BUS_TOPOLOGY,
-                description={
-                    "suggested_value": self.options.get(
-                        CONF_BUS_TOPOLOGY, TOPOLOGY_STANDALONE
-                    )
-                },
+                description={"suggested_value": submitted_topo},
             )
         ] = selector.SelectSelector(
             selector.SelectSelectorConfig(
@@ -324,9 +327,24 @@ class OptionsFlowTopologyMixin:
                 translation_key=CONF_BUS_TOPOLOGY,
             )
         )
-        suggested_role = self.options.get(CONF_GATEWAY_ROLE)
-        suggested_whos = [str(w) for w in self.options.get(CONF_DELEGATED_WHOS, [])]
-        selected_pri = self.options.get(CONF_PRIMARY_GATEWAY)
+        suggested_role = (
+            user_input.get(CONF_GATEWAY_ROLE)
+            if user_input is not None and CONF_GATEWAY_ROLE in user_input
+            else self.options.get(CONF_GATEWAY_ROLE)
+        )
+        suggested_whos = [
+            str(w)
+            for w in (
+                user_input.get(CONF_DELEGATED_WHOS, [])
+                if user_input is not None and CONF_DELEGATED_WHOS in user_input
+                else self.options.get(CONF_DELEGATED_WHOS, [])
+            )
+        ]
+        selected_pri = (
+            user_input.get(CONF_PRIMARY_GATEWAY)
+            if user_input is not None and CONF_PRIMARY_GATEWAY in user_input
+            else self.options.get(CONF_PRIMARY_GATEWAY)
+        )
         if not selected_pri and gw_options:
             selected_pri = gw_options[0]["value"]
         if selected_pri and (suggested_role is None or not suggested_whos):
@@ -372,7 +390,13 @@ class OptionsFlowTopologyMixin:
         schema_dict[
             vol.Optional(
                 CONF_PRIMARY_GATEWAY,
-                description={"suggested_value": self.options.get(CONF_PRIMARY_GATEWAY)},
+                description={
+                    "suggested_value": (
+                        user_input.get(CONF_PRIMARY_GATEWAY)
+                        if user_input is not None and CONF_PRIMARY_GATEWAY in user_input
+                        else self.options.get(CONF_PRIMARY_GATEWAY)
+                    )
+                },
             )
         ] = selector.SelectSelector(
             selector.SelectSelectorConfig(
