@@ -59,6 +59,7 @@ from .data import MyHOMEConfigEntry, MyHOMERuntimeData, get_runtime_data
 from .expose import is_exposed_on_bus
 from .ignored import IgnoredAddresses
 from .myhome_device import MyHOMEEntity
+from .thermo_switch import has_thermo_switch_subentry
 from .topology import entry_for_mac, peer_unique_id
 from .where_grammar import (
     canonical_central_zone,
@@ -696,6 +697,40 @@ def _prune_climate_companions(
     return touched_devices - protected_devices, protected_devices
 
 
+def _keeps_thermo_pump_device(
+    hass: HomeAssistant, config_entry_id: str, entry: er.RegistryEntry
+) -> bool:
+    """Whether a pruned WHO=4 ``0#N`` entity still has a sibling subentry on the other platform.
+
+    Reconfiguring a zone-0 circulation pump subentry between read-only ``binary_sensor``
+    (blank commands) and controllable ``switch`` (paired commands) prunes the old platform
+    entity while keeping the same device identifier ``{mac}-4-0#N``. Preserving the device
+    retains user-assigned ``area_id``, ``name_by_user``, and ``labels`` regardless of
+    platform reload order.
+    """
+    if entry.domain not in ("binary_sensor", "switch") or not entry.device_id:
+        return False
+    unique_id = str(entry.unique_id or "")
+    if "-4-0#" not in unique_id:
+        return False
+    config_entries = getattr(hass, "config_entries", None)
+    config_entry = (
+        config_entries.async_get_entry(config_entry_id)
+        if config_entries is not None and callable(getattr(config_entries, "async_get_entry", None))
+        else None
+    )
+    if config_entry is None:
+        return False
+    addr = Address.from_device_id("0#" + unique_id.split("-4-0#", 1)[1])
+    sibling = "switch" if entry.domain == "binary_sensor" else "binary_sensor"
+    return has_thermo_switch_subentry(
+        config_entry,
+        addr.clean_where,
+        addr.interface,
+        platform=sibling,
+    )
+
+
 @callback
 def prune_entity(hass: HomeAssistant, registry: er.EntityRegistry, entry: er.RegistryEntry, config_entry_id: str) -> None:
     """Remove an entity with its lock / unlock / calibrate buttons, and its device once empty (#524).
@@ -731,6 +766,8 @@ def prune_entity(hass: HomeAssistant, registry: er.EntityRegistry, entry: er.Reg
         if entry.domain == "climate"
         else (set(), set())
     )
+    if _keeps_thermo_pump_device(hass, config_entry_id, entry) and entry.device_id:
+        protected_devices.add(entry.device_id)
     devices_to_check = set(extra_devices)
     if not kept_by_sibling and entry.device_id:
         devices_to_check.add(entry.device_id)
@@ -1240,7 +1277,16 @@ class PlatformDiscovery:
         # Unique ids start with the gateway's normalised MAC; the entry's stored MAC may differ in case
         peer = peer_unique_id(unique_id, str(self.runtime.mac), primary_mac)
         peers = [peer, *(self.peer_spellings(peer) if self.peer_spellings else ())] if peer else []
-        return any(isinstance(registry.async_get_entity_id(self.platform, DOMAIN, p), str) for p in peers)
+        platforms = (
+            ("binary_sensor", "switch")
+            if self.who == "4" and self.platform in ("binary_sensor", "switch")
+            else (self.platform,)
+        )
+        return any(
+            isinstance(registry.async_get_entity_id(plat, DOMAIN, p), str)
+            for plat in platforms
+            for p in peers
+        )
 
     def _discovers(self) -> bool:
         """Whether this gateway creates new entities of this platform's WHO from bus traffic.

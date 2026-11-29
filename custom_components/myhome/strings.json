@@ -301,7 +301,7 @@
       "error": {
         "where_required": "A WHO=4 zone, actuator, or pump WHERE address is required (e.g. 7#1, 7, or 0#1).",
         "invalid_where": "Invalid WHO=4 actuator WHERE address. Expected Z (1..99), Z#N (Z=1..99, N=1..9), or 0#N (pump, N=1..9), optionally behind #4#IF (00..15).",
-        "paired_commands_required": "Provide both Turn ON and Turn OFF OpenWebNet commands together, or leave both blank for direct Dimension 20 control.",
+        "paired_commands_required": "Provide both Turn ON and Turn OFF OpenWebNet commands together, or leave both blank (direct Dimension 20 control for zones 1..99, or read-only running sensor for zone-0 pumps 0#1..0#9).",
         "invalid_command": "Invalid OpenWebNet command frame (must be a valid write/action frame such as *25*21#1*21## or *1*1*09##, not a status read or ACK).",
         "already_configured": "A WHO=4 thermo actuator or pump is already configured for this WHERE address."
       },

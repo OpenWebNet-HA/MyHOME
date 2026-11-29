@@ -301,7 +301,7 @@
       "error": {
         "where_required": "Une adresse WHERE de zone, d'actionneur ou de pompe WHO=4 est requise (ex. 7#1, 7 ou 0#1).",
         "invalid_where": "Adresse WHERE d'actionneur WHO=4 non valide. Attendu : Z (1..99), Z#N (Z=1..99, N=1..9) ou 0#N (pompe, N=1..9), éventuellement derrière #4#IF (00..15).",
-        "paired_commands_required": "Renseignez les deux commandes OpenWebNet marche et arrêt ensemble, ou laissez les deux vides pour le contrôle direct par Dimension 20.",
+        "paired_commands_required": "Renseignez les deux commandes OpenWebNet marche et arrêt ensemble, ou laissez les deux vides (contrôle direct par Dimension 20 pour les zones 1..99, ou capteur d'état en lecture seule pour les pompes de zone 0, 0#1..0#9).",
         "invalid_command": "Trame de commande OpenWebNet non valide (doit être une trame d'action ou d'écriture valide telle que *25*21#1*21## ou *1*1*09##, et non une lecture d'état ou un ACK).",
         "already_configured": "Un actionneur thermique ou une pompe WHO=4 est déjà configuré pour cette adresse WHERE."
       },

@@ -283,7 +283,7 @@ async def async_setup_entry(
                     f"4-{ctx.address.clean_key}",
                     ctx.config_id or "",
                     f"thermo_switch:{pump_key}",
-                    f"thermo_pump_bus:{iface or 'local'}",
+                    f"thermo_pump_sw_bus:{iface or 'local'}",
                 )
                 if k
             ]
@@ -330,7 +330,7 @@ async def async_setup_entry(
                 )
                 return [f"thermo_switch:{pump_key}"]
             if not active and calling_zone is not None:
-                return [f"thermo_pump_bus:{call_iface or 'local'}"]
+                return [f"thermo_pump_sw_bus:{call_iface or 'local'}"]
             return []
         zone = thermo_event_zone(message)
         if zone is not None:
@@ -1204,7 +1204,6 @@ class MyHOMEThermoSwitch(MyHOMEEntity, SwitchEntity):
                     self._gateway_handler.log_id,
                     message.human_readable_log,
                 )
-                self._check_direct_write_revert(dim20_active)
                 self._attr_is_on = dim20_active
                 if self._off_icon is not None and self._on_icon is not None:
                     self._attr_icon = self._on_icon if self._attr_is_on else self._off_icon

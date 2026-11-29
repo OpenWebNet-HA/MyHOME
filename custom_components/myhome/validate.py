@@ -543,7 +543,7 @@ def _validate_switch_entry(entry: dict[str, typing.Any]) -> dict[str, typing.Any
         return entry
 
     try:
-        norm_where, _zone, _act, norm_if = parse_thermo_actuator_where(
+        norm_where, zone, _act, norm_if = parse_thermo_actuator_where(
             entry[CONF_WHERE], entry.get(CONF_BUS_INTERFACE)
         )
     except ValueError as err:
@@ -557,6 +557,11 @@ def _validate_switch_entry(entry: dict[str, typing.Any]) -> dict[str, typing.Any
     if bool(on_cmd) != bool(off_cmd):
         raise Invalid(
             "turn_on_command and turn_off_command must both be provided together"
+        )
+    if zone == "0" and not (on_cmd and off_cmd):
+        raise Invalid(
+            "WHO=4 zone-0 circulation pumps (0#1..0#9) under 'switch:' require paired "
+            "'turn_on_command' and 'turn_off_command'; use 'binary_sensor:' for read-only pump monitoring"
         )
     if on_cmd is not None and off_cmd is not None:
         try:

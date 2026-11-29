@@ -301,7 +301,7 @@
       "error": {
         "where_required": "È richiesto un indirizzo WHERE di zona, attuatore o pompa WHO=4 (es. 7#1, 7 o 0#1).",
         "invalid_where": "Indirizzo WHERE attuatore WHO=4 non valido. Atteso Z (1..99), Z#N (Z=1..99, N=1..9) o 0#N (pompa, N=1..9), opzionalmente dietro #4#IF (00..15).",
-        "paired_commands_required": "Inserisci entrambi i comandi OpenWebNet di accensione (ON) e spegnimento (OFF), oppure lasciali entrambi vuoti per il controllo diretto tramite Dimensione 20.",
+        "paired_commands_required": "Inserisci entrambi i comandi OpenWebNet di accensione (ON) e spegnimento (OFF), oppure lasciali entrambi vuoti (controllo diretto tramite Dimensione 20 per le zone 1..99, oppure sensore di stato in sola lettura per le pompe di zona 0, 0#1..0#9).",
         "invalid_command": "Frame di comando OpenWebNet non valido (deve essere un comando o scrittura valido come *25*21#1*21## o *1*1*09##, non una lettura di stato o ACK).",
         "already_configured": "Esiste già un attuatore termo o pompa WHO=4 configurato per questo indirizzo WHERE."
       },

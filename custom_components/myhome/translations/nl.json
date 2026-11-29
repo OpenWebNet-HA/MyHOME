@@ -301,7 +301,7 @@
       "error": {
         "where_required": "Een WHO=4 zone-, actuator- of pomp-WHERE-adres is vereist (bijv. 7#1, 7 of 0#1).",
         "invalid_where": "Ongeldig WHO=4 actuator-WHERE-adres. Verwacht: Z (1..99), Z#N (Z=1..99, N=1..9) of 0#N (pomp, N=1..9), optioneel achter #4#IF (00..15).",
-        "paired_commands_required": "Geef zowel het AAN- als het UIT-OpenWebNet-commando samen op, of laat beide leeg voor directe Dimensie 20-aansturing.",
+        "paired_commands_required": "Geef zowel het AAN- als het UIT-OpenWebNet-commando samen op, of laat beide leeg (directe Dimensie 20-aansturing voor zones 1..99, of alleen-lezen statussensor voor zone-0-pompen 0#1..0#9).",
         "invalid_command": "Ongeldig OpenWebNet-commandoframe (moet een geldig actie- of schrijfframe zijn zoals *25*21#1*21## of *1*1*09##, geen statusaanvraag of ACK).",
         "already_configured": "Er is al een WHO=4 thermo-actuator of pomp geconfigureerd voor dit WHERE-adres."
       },

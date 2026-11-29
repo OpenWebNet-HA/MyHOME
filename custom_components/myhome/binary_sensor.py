@@ -416,7 +416,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
                 f"4-{ctx.address.clean_key}",
                 ctx.config_id or "",
                 f"thermo_pump:{pump_key}",
-                f"thermo_pump_bus:{bus_key}",
+                f"thermo_pump_bs_bus:{bus_key}",
             )
             if k
         ]
@@ -448,7 +448,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
                 )
                 return [f"thermo_pump:{pump_key}"]
             if not active and calling_zone is not None:
-                return [f"thermo_pump_bus:{call_iface or 'local'}"]
+                return [f"thermo_pump_bs_bus:{call_iface or 'local'}"]
         return []
 
     common = dict(hass=hass, config_entry=config_entry, async_add_entities=async_add_entities, platform=PLATFORM)
@@ -674,6 +674,8 @@ def classify_binary_sensor_registry_entry(
     after_mac = unique_id.replace(f"{gateway_mac}-", "", 1).replace(f"{entry_mac}-", "", 1)
     if after_mac.startswith("4-0#"):
         return "4", _strip_class_suffix(after_mac[2:])
+    if "-4-0#" in unique_id:
+        return "4", _strip_class_suffix("0#" + unique_id.split("-4-0#", 1)[1])
     if after_mac.startswith("9-") or "-9-" in unique_id:
         raw = after_mac.replace("9-", "", 1) if after_mac.startswith("9-") else after_mac
         return "9", _strip_class_suffix(raw)
@@ -1197,6 +1199,7 @@ class MyHOMEThermoPumpBinarySensor(MyHOMEEntity, BinarySensorEntity):
     (``*4*4001#Z*0#N##``, ``*4*4002#Z*0#N##``, ``*4*4002*Z##``, ``*4*4002*0#N##``).
     """
 
+    _name_from_device_class = True
     _unrecorded_attributes = frozenset({"output_level"})
 
     def __init__(

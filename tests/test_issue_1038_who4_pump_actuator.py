@@ -29,6 +29,7 @@ from homeassistant.components.binary_sensor import BinarySensorDeviceClass
 from homeassistant.const import CONF_MAC, CONF_NAME, STATE_OFF, STATE_ON
 from homeassistant.core import HomeAssistant, State
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from OWNd.message import (
@@ -53,13 +54,19 @@ from custom_components.myhome.climate import MyHOMEClimate
 from custom_components.myhome.climate import (
     async_setup_entry as climate_setup_entry,
 )
-from custom_components.myhome.climate_discovery import _thermo_switch_zones
+from custom_components.myhome.climate_discovery import (
+    _calling_zones,
+    _thermo_switch_zones,
+)
 from custom_components.myhome.config_flow_thermo_switch import (
     ThermoSwitchSubentryFlowHandler,
 )
 from custom_components.myhome.const import (
     CONF_BUS_INTERFACE,
     CONF_DEVICE_CLASS,
+    CONF_ENTITY_NAME,
+    CONF_ICON,
+    CONF_ICON_ON,
     CONF_INVERTED,
     CONF_TURN_OFF_COMMAND,
     CONF_TURN_ON_COMMAND,
@@ -70,8 +77,14 @@ from custom_components.myhome.const import (
     SUBENTRY_TYPE_THERMO_SWITCH,
 )
 from custom_components.myhome.data import MyHOMERuntimeData
+from custom_components.myhome.discovery import (
+    PlatformDiscovery,
+    _keeps_thermo_pump_device,
+    prune_entity,
+)
 from custom_components.myhome.gateway import MyHOMEGatewayHandler
 from custom_components.myhome.legacy_yaml import _apply_yaml_platforms
+from custom_components.myhome.sensor import async_setup_entry as sensor_setup_entry
 from custom_components.myhome.switch import (
     MyHOMEInvertSwitch,
     MyHOMEThermoSwitch,
@@ -90,6 +103,7 @@ from custom_components.myhome.validate import (
     switch_schema,
 )
 from custom_components.myhome.where_grammar import (
+    _extract_pump_where_target,
     is_thermo_pump_where,
     parse_thermo_actuator_where,
     thermo_event_zone,
@@ -1031,3 +1045,535 @@ async def test_replay_issue_1038_real_myhomeserver1_pump_traces(
     assert pump.extra_state_attributes["requesting_zones"] == []
     assert sorted(c._where for c in climates) == ["1", "2", "3", "4", "5", "6", "7", "8"]
     assert switches == []
+
+
+# ---------------------------------------------------------------------------
+# 6. Review Follow-Up Hardening & Full Branch / Edge-Case Coverage
+# ---------------------------------------------------------------------------
+
+
+def test_pump_grammar_malformed_what_params_00_wire_and_edge_branches() -> None:
+    """Verify M1 (malformed what_params rejected), M5 (00#N wire parity), and _extract_pump_where_target edges."""
+    # M1: out-of-range or non-numeric what_params must return None instead of pump-wide release
+    assert thermo_pump_call_info(OWNHeatingEvent("*4*4002#999*0#1##")) is None
+    assert thermo_pump_call_info(OWNHeatingEvent("*4*4002#0*0#1##")) is None
+    assert thermo_pump_call_info(OWNHeatingEvent("*4*4001#0*0#1##")) is None
+    assert thermo_pump_call_info(OWNHeatingEvent("*4*4001#999*0#1##")) is None
+    bad_param_evt = OWNHeatingEvent("*4*4002*0#1##")
+    bad_param_evt._what_param = ["abc"]
+    assert thermo_pump_call_info(bad_param_evt) is None
+    # Invalid typed calling_zone (OWNd#190+ duck-typed) also rejected
+    assert (
+        thermo_pump_call_info(
+            SimpleNamespace(
+                who=4,
+                dimension=None,
+                where="0",
+                where_param=["1"],
+                message_type="pump_call",
+                pump_call_active=False,
+                calling_zone=0,
+            )
+        )
+        is None
+    )
+    assert (
+        thermo_pump_call_info(
+            SimpleNamespace(
+                who=4,
+                dimension=None,
+                where="0",
+                where_param=["1"],
+                message_type="pump_call",
+                pump_call_active=True,
+                calling_zone=True,
+            )
+        )
+        is None
+    )
+
+    # M5: 00#N wire frames match symmetrically with parse_thermo_actuator_where("00#1") -> "0#1"
+    assert thermo_pump_dim20_target(OWNMessage.parse("*#4*00#1*20*1##")) == ("1", None)
+    assert thermo_pump_dim20_target(OWNMessage.parse("*#4*00#2*#20*0##")) == ("2", None)
+    assert thermo_pump_call_info(OWNMessage.parse("*4*4001#5*00#1##")) == (True, 5, "1", None)
+    assert thermo_pump_call_info(OWNMessage.parse("*4*4002#5*00#1##")) == (False, 5, "1", None)
+    assert thermo_pump_call_info(OWNMessage.parse("*4*4002*00#1##")) == (False, None, "1", None)
+
+    # _extract_pump_where_target edge branches: non-WHO-4, bad tail length, interface property
+    assert _extract_pump_where_target(SimpleNamespace(who=1, where="0", where_param=["1"])) is None
+    assert _extract_pump_where_target(SimpleNamespace(who=4, where="0", where_param=["1", "2"])) is None
+    assert (
+        _extract_pump_where_target(
+            SimpleNamespace(who=4, where="0", where_param=["2"], interface="1")
+        )
+        == ("2", "01")
+    )
+    assert (
+        _extract_pump_where_target(
+            SimpleNamespace(who=4, where="0", where_param=["2"], interface="99")
+        )
+        is None
+    )
+    assert (
+        _extract_pump_where_target(
+            SimpleNamespace(who=4, where="0", where_param=["2"], interface="bad")
+        )
+        is None
+    )
+
+    # thermo_pump_call_info fallback to private _what, typed pump attribute, and no-target rejection
+    assert thermo_pump_call_info(
+        SimpleNamespace(
+            who=4,
+            dimension=None,
+            where="0",
+            where_param=["1"],
+            _what="4001",
+            _what_param=["4"],
+        )
+    ) == (True, 4, "1", None)
+    assert thermo_pump_call_info(
+        SimpleNamespace(
+            who=4,
+            dimension=None,
+            where="5",
+            where_param=[],
+            message_type="pump_call",
+            pump_call_active=True,
+            pump=3,
+            calling_zone=5,
+        )
+    ) == (True, 5, "3", None)
+    # Broadcast WHAT 4002 with neither pump nor valid calling zone returns None
+    assert thermo_pump_call_info(OWNHeatingEvent("*4*4002*0##")) is None
+
+
+def test_yaml_switch_rejects_blank_command_zone0_pump() -> None:
+    """Verify N2: YAML switch: requires paired turn_on/turn_off commands for zone-0 pumps (0#1..0#9)."""
+    with pytest.raises(vol.Invalid, match="binary_sensor"):
+        switch_schema(
+            {
+                "heating_pump": {
+                    CONF_WHO: "4",
+                    CONF_WHERE: "0#1",
+                    CONF_NAME: "Heating Pump",
+                }
+            }
+        )
+
+
+async def test_climate_discovery_rejects_zone0_pump_call_and_live_climate_ignores_pump_calls(
+    hass: HomeAssistant,
+) -> None:
+    """Verify N1.1 (no phantom Central Unit 0 on 4001#0) and N1.3 (live climate ignores 4001/4002)."""
+    assert _calling_zones(OWNHeatingEvent("*4*4001#0*0#1##")) == ([], None)
+    assert _calling_zones(OWNHeatingEvent("*4*4002#0*0#1##")) == ([], None)
+    assert _calling_zones(OWNHeatingEvent("*4*4001#999*0#1##")) == ([], None)
+
+    gw = _mock_gateway()
+    gw.has_central_unit = False
+    entry = _mock_entry(hass, gw)
+    added: list[MyHOMEClimate] = []
+
+    def _add(entities, update_before_add=False, **kw):
+        for ent in entities:
+            ent.hass = hass
+            ent.entity_id = f"climate.zone_{ent._where}"
+            ent.async_write_ha_state = MagicMock()
+            added.append(ent)
+
+    await climate_setup_entry(hass, entry, _add)
+
+    # Malformed *4*4001#0*0#1## must never spawn Central Unit 0 or flip has_central_unit
+    async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNHeatingEvent("*4*4001#0*0#1##"))
+    async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNHeatingEvent("*4*4002#0*0#1##"))
+    assert added == []
+    assert gw.has_central_unit is False
+
+    # Live zone 5 climate entity must ignore WHAT 4001/4002 (no _poll_health bump, no state write)
+    async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNHeatingEvent("*#4*5*0*0215##"))
+    async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNHeatingEvent("*4*1*5##"))
+    assert [c._where for c in added] == ["5"]
+    z5 = added[0]
+    frames_before = z5._poll_health.frames
+    z5.async_write_ha_state.reset_mock()
+    for raw in ("*4*4001#5*0#1##", "*4*4002#5*0#1##", "*4*4002*5##"):
+        async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNHeatingEvent(raw))
+    assert z5._poll_health.frames == frames_before
+    z5.async_write_ha_state.assert_not_called()
+
+
+async def test_pump_binary_sensor_name_mac_case_yaml_restore_and_edge_branches(
+    hass: HomeAssistant,
+) -> None:
+    """Verify M2 (_name_from_device_class), M4 (MAC-case fallback), YAML restore, and all binary_sensor edge paths."""
+    # M4: classify_binary_sensor_registry_entry handles MAC case differences (use hex MAC with letters!)
+    hex_mac = "00:03:50:aa:bb:cc"
+    upper_entry = SimpleNamespace(
+        unique_id=f"{hex_mac.upper()}-4-0#1",
+        original_device_class=BinarySensorDeviceClass.RUNNING,
+    )
+    assert classify_binary_sensor_registry_entry(upper_entry, hex_mac.lower(), hex_mac.lower()) == ("4", "0#1")
+    routed_entry = SimpleNamespace(
+        unique_id=f"{hex_mac.upper()}-4-0#2#4#01-running",
+        original_device_class=BinarySensorDeviceClass.RUNNING,
+    )
+    assert classify_binary_sensor_registry_entry(routed_entry, hex_mac.lower(), hex_mac.lower()) == (
+        "4",
+        "0#2#4#01",
+    )
+
+    # YAML-configured WHO=4 binary_sensor already in registry is NOT pruned by stale_thermo_pump
+    # plus invalid / non-pump WHO=4 entries return None in build_thermo_pump, and M2 preserves entity_name + icon
+    gw = _mock_gateway()
+    entry = _mock_entry(
+        hass,
+        gw,
+        platforms={
+            "binary_sensor": {
+                "4-0#1": {
+                    CONF_WHO: "4",
+                    CONF_WHERE: "0#1",
+                    CONF_NAME: "Boiler Pump",
+                    CONF_ENTITY_NAME: "Pump Running",
+                    CONF_ICON: "mdi:pump",
+                },
+                "4-bad": {
+                    CONF_WHO: "4",
+                    CONF_WHERE: "bad",
+                    CONF_NAME: "Invalid Pump",
+                },
+                "4-7#1": {
+                    CONF_WHO: "4",
+                    CONF_WHERE: "7#1",
+                    CONF_NAME: "Not A Pump",
+                },
+            }
+        },
+    )
+    ent_reg = er.async_get(hass)
+    ent_reg.async_get_or_create(
+        "binary_sensor",
+        DOMAIN,
+        f"{MAC}-4-0#1",
+        config_entry=entry,
+        original_device_class=BinarySensorDeviceClass.RUNNING,
+    )
+    added: list[MyHOMEThermoPumpBinarySensor] = []
+
+    def _add(entities, update_before_add=False, **kw):
+        for ent in entities:
+            ent.hass = hass
+            ent.entity_id = f"binary_sensor.pump_{ent._actuator}"
+            ent.async_write_ha_state = MagicMock()
+            added.append(ent)
+
+    await binary_sensor_setup_entry(hass, entry, _add)
+    assert len(added) == 1
+    pump = added[0]
+    assert pump._name_from_device_class is True
+    assert pump._attr_name == "Pump Running"
+    assert pump._attr_icon == "mdi:pump"
+
+    # handle_event edge branches: translation, wrong pump, unknown Dim 20 code, proportional -> discrete ON/OFF,
+    # non-pump frame, wrong interface pump call
+    pump.async_write_ha_state.reset_mock()
+    pump.handle_event(SimpleNamespace(is_translation=True))  # type: ignore[arg-type]
+    pump.handle_event(OWNHeatingEvent("*#4*0#2*20*1##"))
+    pump.handle_event(OWNHeatingEvent("*#4*0#1*20*99##"))
+    pump.handle_event(OWNHeatingEvent("*#4*1*0*0215##"))
+    pump.handle_event(OWNHeatingEvent("*4*4001#5*0#1#4#01##"))
+    assert pump.is_on is None
+    pump.async_write_ha_state.assert_not_called()
+
+    # Proportional 50% -> discrete ON clears output_level -> proportional 50% -> discrete OFF sets output_level=0
+    pump.handle_event(OWNHeatingEvent("*#4*0#1*20*150##"))
+    assert pump.is_on is True
+    assert pump.extra_state_attributes["output_level"] == 50
+    pump.handle_event(OWNHeatingEvent("*#4*0#1*20*1##"))
+    assert pump.is_on is True
+    assert "output_level" not in pump.extra_state_attributes
+    pump.handle_event(OWNHeatingEvent("*#4*0#1*20*150##"))
+    assert pump.extra_state_attributes["output_level"] == 50
+    pump.handle_event(OWNHeatingEvent("*#4*0#1*20*0##"))
+    assert pump.is_on is False
+    assert pump.extra_state_attributes["output_level"] == 0
+
+    # async_update fallback when gateway double lacks actuator_read_refused, and interface refusal
+    simple_gw = SimpleNamespace(
+        mac=MAC,
+        log_id="[gw]",
+        device_registry_id=None,
+        actuator_request_refused=True,
+        interface_zone_request_refused=True,
+        send_status_request=AsyncMock(),
+    )
+    pump_fallback = MyHOMEThermoPumpBinarySensor(
+        hass=hass,
+        name="Fallback Pump",
+        entity_name=None,
+        icon=None,
+        device_id="0#1",
+        where="0#1",
+        actuator="1",
+        interface=None,
+        device_class="running",
+        manufacturer="BTicino S.p.A.",
+        model="Thermo Pump Actuator",
+        gateway=simple_gw,  # type: ignore[arg-type]
+    )
+    await pump_fallback.async_update()
+    simple_gw.send_status_request.assert_not_awaited()
+
+    gw_if_refused = _mock_gateway(actuator_refused=False, interface_zone_refused=True)
+    pump_if_refused = MyHOMEThermoPumpBinarySensor(
+        hass=hass,
+        name="Routed Pump",
+        entity_name=None,
+        icon=None,
+        device_id="0#1#4#01",
+        where="0#1",
+        actuator="1",
+        interface="01",
+        device_class="running",
+        manufacturer="BTicino S.p.A.",
+        model="Thermo Pump Actuator",
+        gateway=gw_if_refused,
+    )
+    await pump_if_refused.async_update()
+    gw_if_refused.send_status_request.assert_not_awaited()
+
+
+async def test_pump_switch_edge_branches_sensor_skip_and_no_double_bus_dispatch(
+    hass: HomeAssistant,
+) -> None:
+    """Verify M3 (no double delivery of *4*4002*Z##), sensor.py zone-0 skip, and all switch.py 0#N branches."""
+    gw = _mock_gateway()
+    entry = _mock_entry(
+        hass,
+        gw,
+        platforms={
+            "switch": {
+                "4-0#2": {
+                    CONF_WHO: "4",
+                    CONF_WHERE: "0#2",
+                    CONF_NAME: "Pump 2 Switch",
+                    CONF_ICON: "mdi:pump-off",
+                    CONF_ICON_ON: "mdi:pump",
+                    CONF_TURN_ON_COMMAND: "*25*21#1*21##",
+                    CONF_TURN_OFF_COMMAND: "*25*21#2*21##",
+                }
+            }
+        },
+        subentries=[
+            {
+                "subentry_type": SUBENTRY_TYPE_THERMO_SWITCH,
+                "title": "Pump 1 Sensor",
+                "unique_id": "4-0#1",
+                "data": {CONF_WHERE: "0#1", CONF_NAME: "Pump 1 Sensor"},
+            },
+        ],
+    )
+
+    bs_added: list[MyHOMEThermoPumpBinarySensor] = []
+    sw_added: list[MyHOMEThermoSwitch] = []
+    sensor_added: list = []
+
+    def _add_bs(entities, update_before_add=False, **kw):
+        for ent in entities:
+            ent.hass = hass
+            ent.entity_id = f"binary_sensor.pump_{ent._actuator}"
+            ent.async_write_ha_state = MagicMock()
+            bs_added.append(ent)
+
+    def _add_sw(entities, update_before_add=False, **kw):
+        for ent in entities:
+            ent.hass = hass
+            ent.entity_id = f"switch.pump_{ent._actuator}"
+            ent.async_write_ha_state = MagicMock()
+            sw_added.append(ent)
+
+    await binary_sensor_setup_entry(hass, entry, _add_bs)
+    await switch_setup_entry(hass, entry, _add_sw)
+    # Also run sensor_setup_entry to cover sensor.py `if sw_zone == "0": continue`
+    await sensor_setup_entry(hass, entry, sensor_added.extend)
+
+    assert len(bs_added) == 1 and len(sw_added) == 1
+    pump_bs = bs_added[0]
+    pump_sw = sw_added[0]
+
+    # Restore requesting_zones on MyHOMEThermoSwitch(zone="0")
+    await pump_sw.async_restore_last_state(
+        State(
+            "switch.pump_2",
+            STATE_ON,
+            {"requesting_zones": [3, 5, 0, True, "bad"]},
+        )
+    )
+    assert pump_sw.is_on is True
+    assert pump_sw.extra_state_attributes["requesting_zones"] == [3, 5]
+
+    # M3: *4*4002*5## broadcast release must be delivered EXACTLY ONCE to each platform entity
+    pump_bs.handle_event(OWNHeatingEvent("*4*4001#5*0#1##"))
+    bs_pub = MagicMock()
+    sw_pub = MagicMock()
+    pump_bs._publish_state = bs_pub  # type: ignore[method-assign]
+    pump_sw._publish_state = sw_pub  # type: ignore[method-assign]
+
+    # Verify FrameRouter namespaces binary_sensor vs switch pump bus keys separately
+    router_handlers_bs = entry.runtime_data.router._handlers.get(("4", "thermo_pump_bs_bus:local"), [])
+    router_handlers_sw = entry.runtime_data.router._handlers.get(("4", "thermo_pump_sw_bus:local"), [])
+    assert len(router_handlers_bs) == 1
+    assert len(router_handlers_sw) == 1
+    assert ("4", "thermo_pump_bus:local") not in entry.runtime_data.router._handlers
+
+    with patch.object(
+        entry.runtime_data.router, "publish", wraps=entry.runtime_data.router.publish
+    ) as pub_spy:
+        async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNHeatingEvent("*4*4002*5##"))
+        # Pump-less WHAT 4001 call (*4*4001*5##) matches no pump and must not fall through to zone-5 switch routing
+        async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNHeatingEvent("*4*4001*5##"))
+    assert pump_bs.extra_state_attributes["requesting_zones"] == []
+    assert pump_sw.extra_state_attributes["requesting_zones"] == [3]
+    assert bs_pub.call_count == 1
+    assert sw_pub.call_count == 1
+    published_keys = [
+        k for call in pub_spy.call_args_list for k in call.args[1] if "thermo_pump" in str(k)
+    ]
+    assert published_keys == ["thermo_pump_bs_bus:local", "thermo_pump_sw_bus:local"]
+
+    # Cover all remaining switch.py 0#N handle_event branches:
+    # wrong pump, unknown Dim 20 code, proportional -> discrete ON -> proportional -> discrete OFF (clears requesting_zones + flips icon),
+    # non-pump frame, wrong interface pump call, targeted 4002#Z*0#2 release, and pump-wide 4002*0#2 release
+    pump_sw.handle_event(OWNHeatingEvent("*#4*0#1*20*1##"))
+    pump_sw.handle_event(OWNHeatingEvent("*#4*0#2*20*99##"))
+    pump_sw.handle_event(OWNHeatingEvent("*#4*1*0*0215##"))
+    pump_sw.handle_event(OWNHeatingEvent("*4*4001#6*0#2#4#01##"))
+
+    pump_sw.handle_event(OWNHeatingEvent("*#4*0#2*20*150##"))
+    assert pump_sw.is_on is True
+    assert pump_sw._attr_icon == "mdi:pump"
+    assert pump_sw.extra_state_attributes["output_level"] == 50
+
+    pump_sw.handle_event(OWNHeatingEvent("*#4*0#2*20*1##"))
+    assert "output_level" not in pump_sw.extra_state_attributes
+
+    pump_sw.handle_event(OWNHeatingEvent("*#4*0#2*20*150##"))
+    pump_sw.handle_event(OWNHeatingEvent("*#4*0#2*20*0##"))
+    assert pump_sw.is_on is False
+    assert pump_sw._attr_icon == "mdi:pump-off"
+    assert pump_sw.extra_state_attributes["output_level"] == 0
+    assert pump_sw.extra_state_attributes["requesting_zones"] == []
+
+    # Targeted zone release (*4*4002#5*0#2##) and pump-wide release (*4*4002*0#2##)
+    pump_sw.handle_event(OWNHeatingEvent("*4*4001#5*0#2##"))
+    pump_sw.handle_event(OWNHeatingEvent("*4*4001#6*0#2##"))
+    assert pump_sw.extra_state_attributes["requesting_zones"] == [5, 6]
+    pump_sw.handle_event(OWNHeatingEvent("*4*4002#5*0#2##"))
+    assert pump_sw.extra_state_attributes["requesting_zones"] == [6]
+    pump_sw.handle_event(OWNHeatingEvent("*4*4002*0#2##"))
+    assert pump_sw.extra_state_attributes["requesting_zones"] == []
+
+
+async def test_reconfigure_preserves_device_metadata_and_shared_bus_cross_platform_dedup(
+    hass: HomeAssistant,
+) -> None:
+    """Verify m1 (reconfigure 0#N preserves device area/name/labels) and N3 (shared-bus cross-platform dedup)."""
+    gw = _mock_gateway()
+    entry = _mock_entry(
+        hass,
+        gw,
+        subentries=[
+            {
+                "subentry_type": SUBENTRY_TYPE_THERMO_SWITCH,
+                "title": "Heating Pump",
+                "unique_id": "4-0#1",
+                "data": {
+                    CONF_WHERE: "0#1",
+                    CONF_NAME: "Heating Pump",
+                    CONF_TURN_ON_COMMAND: "*25*21#1*21##",
+                    CONF_TURN_OFF_COMMAND: "*25*21#2*21##",
+                },
+            }
+        ],
+    )
+    dev_reg = dr.async_get(hass)
+    ent_reg = er.async_get(hass)
+    device = dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, f"{MAC}-4-0#1")},
+        name="Heating Pump",
+    )
+    dev_reg.async_update_device(
+        device.id,
+        area_id="boiler_room",
+        name_by_user="Main Boiler Pump",
+        labels={"heating"},
+    )
+    old_bs = ent_reg.async_get_or_create(
+        "binary_sensor",
+        DOMAIN,
+        f"{MAC}-4-0#1",
+        config_entry=entry,
+        device_id=device.id,
+        original_device_class=BinarySensorDeviceClass.RUNNING,
+    )
+
+    # Pruning stale binary_sensor while switch subentry exists keeps the device + user metadata intact
+    prune_entity(hass, ent_reg, old_bs, entry.entry_id)
+    assert ent_reg.async_get(old_bs.entity_id) is None
+    kept_dev = dev_reg.async_get(device.id)
+    assert kept_dev is not None
+    assert kept_dev.area_id == "boiler_room"
+    assert kept_dev.name_by_user == "Main Boiler Pump"
+    assert kept_dev.labels == {"heating"}
+
+    # Missing config_entry_id returns False cleanly in _keeps_thermo_pump_device
+    fake_entry = SimpleNamespace(
+        domain="binary_sensor",
+        device_id=device.id,
+        unique_id=f"{MAC}-4-0#1",
+    )
+    assert _keeps_thermo_pump_device(hass, "nonexistent_entry_id", fake_entry) is False  # type: ignore[arg-type]
+
+    # Deleting the subentry completely removes both the remaining entity and the device
+    for sub_id in list(entry.subentries):
+        hass.config_entries.async_remove_subentry(entry, sub_id)
+    old_sw = ent_reg.async_get_or_create(
+        "switch",
+        DOMAIN,
+        f"{MAC}-4-0#1",
+        config_entry=entry,
+        device_id=device.id,
+    )
+    prune_entity(hass, ent_reg, old_sw, entry.entry_id)
+    assert ent_reg.async_get(old_sw.entity_id) is None
+    assert dev_reg.async_get(device.id) is None
+
+    # N3: Shared-bus follower skips duplicating a WHO=4 pump already owned by primary on the sibling platform
+    primary_mac = "00:03:50:aa:bb:01"
+    follower_mac = "00:03:50:aa:bb:02"
+    primary_entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: primary_mac}, unique_id=primary_mac)
+    primary_entry.add_to_hass(hass)
+    ent_reg.async_get_or_create(
+        "binary_sensor",
+        DOMAIN,
+        f"{primary_mac}-4-0#1",
+        config_entry=primary_entry,
+    )
+    follower_gw = _mock_gateway(mac=follower_mac)
+    follower_gw.is_follower = True
+    follower_gw.primary_gateway_mac = primary_mac
+    follower_entry = _mock_entry(hass, follower_gw)
+
+    sw_disc = PlatformDiscovery(
+        hass=hass,
+        config_entry=follower_entry,
+        async_add_entities=MagicMock(),
+        platform="switch",
+        who="4",
+        event_type=None,
+        build=MagicMock(),
+    )
+    assert sw_disc._owned_by_primary(ent_reg, f"{follower_mac}-4-0#1") is True
+    assert sw_disc._owned_by_primary(ent_reg, f"{follower_mac}-4-0#2") is False

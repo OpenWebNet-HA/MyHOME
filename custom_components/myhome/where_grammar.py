@@ -419,8 +419,8 @@ def is_external_probe(where: str) -> bool:
 
 
 def is_pump(message: Any) -> bool:
-    """WHERE ``0#N``: OWNd reports WHERE ``0`` with the pump number as a parameter."""
-    return str(getattr(message, "where", None)) == "0" and bool(where_param(message))
+    """WHERE ``0#N`` (or ``00#N``): OWNd reports WHERE ``0`` / ``00`` with the pump number as a parameter."""
+    return str(getattr(message, "where", None)) in ("0", "00") and bool(where_param(message))
 
 
 def is_split_unit(message: Any) -> bool:
@@ -1068,7 +1068,9 @@ def thermo_pump_call_info(
 
     calling_zone: int | None = None
     raw_cz = getattr(message, "calling_zone", None)
-    if isinstance(raw_cz, int) and not isinstance(raw_cz, bool) and 1 <= raw_cz <= 99:
+    if raw_cz is not None:
+        if not (isinstance(raw_cz, int) and not isinstance(raw_cz, bool) and 1 <= raw_cz <= 99):
+            return None
         calling_zone = raw_cz
     else:
         what_params = (
@@ -1078,8 +1080,9 @@ def thermo_pump_call_info(
         )
         if what_params:
             tok = str(what_params[0])
-            if _is_ascii_uint(tok) and 1 <= int(tok) <= 99:
-                calling_zone = int(tok)
+            if not (_is_ascii_uint(tok) and 1 <= int(tok) <= 99):
+                return None
+            calling_zone = int(tok)
         elif pump is None:
             # Broadcast release form ``*4*4002*Z##`` (or ``*4*4002*Z#4#II##``) puts Z in WHERE.
             zone_str = thermo_event_zone(message)
