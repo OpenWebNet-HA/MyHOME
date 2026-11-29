@@ -8,9 +8,9 @@ name: Integration Quality Scale
 
 on:
   push:
-    branches: [main, master, "v2-*", "fix/*", "feat/*", "chore/release-*"]
+    branches: [main, master, "v2-*", "fix/*", "feat/*", "release/*", "chore/release-*"]
   pull_request:
-    branches: [main, master, "v2-*", "chore/release-*"]
+    branches: [main, master, "v2-*", "release/*", "chore/release-*"]
   schedule:
     - cron: "30 4 * * 1" # weekly, Monday 04:30 UTC
   workflow_dispatch:
@@ -53,10 +53,7 @@ jobs:
         run: python scripts/manage_translations.py check -v
 
       - name: Quality scale audit and badge
-        id: audit
-        run: |
-          python scripts/quality_scale_report.py --badge quality_scale.svg --json quality_scale.json --update-readme README.md --require platinum
-          echo "reached=$(python -c 'import json;print(json.load(open("quality_scale.json"))["reached"])')" >> "$GITHUB_OUTPUT"
+        run: python scripts/quality_scale_report.py --badge quality_scale.svg --json quality_scale.json --require platinum
 
       - name: Upload audit result
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

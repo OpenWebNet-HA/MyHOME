@@ -79,6 +79,12 @@ jobs:
           git fetch --force --tags origin +refs/heads/gh-pages:refs/remotes/origin/gh-pages || true
           git fetch --no-tags origin +refs/heads/master:refs/remotes/origin/master
 
+          # Stable 2.x.y releases are strictly cut linearly from `master` (since the
+          # `protected-branches` ruleset does not lock branch `creation`, only `origin/master`
+          # guarantees compulsory non-author `@OpenWebNet-HA/owners` PR audit). The older-minor
+          # deploy branch below still serves `workflow_dispatch` redeploys of historical `master`
+          # tags (e.g. v2.0.0 after master advances to 2.1+); any future `release/2.x` backport
+          # tag line must pair branch-creation protection with an explicit `origin/release/*` check.
           if [ -n "${RELEASE_TAG}" ]; then
             CLEAN_CHECK_VER="${RELEASE_TAG#v}"
             if echo "${CLEAN_CHECK_VER}" | grep -Eq '^2\.[0-9]+\.[0-9]+$'; then
@@ -86,7 +92,7 @@ jobs:
                 echo "::error::Refusing stable docs deploy: tag ${RELEASE_TAG} ($(git rev-parse HEAD)) is not an ancestor of origin/master."
                 exit 1
               fi
-              python -c 'import json, os, sys; tag = os.environ["RELEASE_TAG"].lstrip("v"); ver = json.load(open("custom_components/myhome/manifest.json", encoding="utf-8"))["version"]; sys.exit(0 if tag == ver else f"Release tag {tag!r} != manifest.json version {ver!r}")'
+              python -c 'import json, os, sys; tag = os.environ["RELEASE_TAG"].removeprefix("v"); ver = json.load(open("custom_components/myhome/manifest.json", encoding="utf-8"))["version"]; sys.exit(0 if tag == ver else f"Release tag {tag!r} != manifest.json version {ver!r}")'
             fi
           fi
 
