@@ -1710,9 +1710,11 @@ export class CalibrationWizard {
       homing.stopSent = true;
       Promise.resolve(this._context.hass.callService?.("cover", "stop_cover", { entity_id: homing.entity })).catch(() => {});
     }
+    // Once «È già chiusa, avanti» is pressed, only its own rule ends the close: still AND the full HOME_EARLY_S (a
+    // «closed» right after the Stop is one of the close's late statuses too).
     const early = homing.early != null && Date.now() - homing.early >= HOME_EARLY_S * 1000;
-    const done = (still && state.state === "closed" && homing.moved) || (estimated && still) || (homing.seconds == null && elapsed >= HOME_FALLBACK_S && still)
-      || (early && still);
+    const done = homing.early != null ? early && still
+      : (still && state.state === "closed" && homing.moved) || (estimated && still) || (homing.seconds == null && elapsed >= HOME_FALLBACK_S && still);
     if (!done) { this._patch(this._screen()); return; }
     clearInterval(this._homeTimer); this._homeTimer = null;
     local.homing = null;
