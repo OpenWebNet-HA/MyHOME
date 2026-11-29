@@ -4975,7 +4975,13 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 self._attr_current_cover_position = position
                 self._restored_tilt_level = None
             position = None
-        if position is None and self._handle_echo(message, now):
+        # A timed cover (not self._advanced) whose actuator speaks Dimension 10 still
+        # gets *#2*WHERE*10*10*LEVEL*…## on the gateway's pre-move STOP and on our own
+        # timed STOP (#1043): consume it as an echo like *2*0*WHERE##; slat pulses keep
+        # their own level-aware handling under `if self._is_tilting:` below.
+        if (
+            position is None or (not self._advanced and not self._is_tilting)
+        ) and self._handle_echo(message, now):
             self._publish_state()
             return
         if position is not None:
@@ -5062,6 +5068,17 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 self._start_position = position
                 if not self._calibrating:
                     self._position_drift_bound = 0.0
+                self._move_written = None
+                self._run_start_position = None
+                self._run_start_tilt = None
+                self._run_lead = self._move_lead = 0.0
+                self._auto_stop_duration = None
+                self._expected_run_duration = None
+                self._full_run_to_end = False
+                self._provisional_write_ts = None
+                self._move_confirmed = False
+                self._probing_p2p_direction = None
+                self._following_scope = False
             self._move_start_time = None
             self._attr_is_opening = False
             self._attr_is_closing = False
@@ -5097,12 +5114,21 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 self._last_stop_at = now
                 self._ran_since_start = True
                 self._stopped_event.set()
-                if self._advanced and self._run_started_at is not None:
+                if self._run_started_at is not None:
                     self._last_run = {
                         "seconds": round(max(0.0, now - self._run_started_at), 2),
                         "direction": "open" if was_opening else "close",
                         "ended_at": dt_util.utcnow().isoformat(timespec="milliseconds"),
                     }
+                    if not self._advanced:
+                        self._strategy.on_run_ended(
+                            self,
+                            "end_stop" if position in (0, 100) else "stop",
+                            position,
+                            now,
+                        )
+                        if position in (0, 100):
+                            self._strategy.on_position_confirmed(self, position, "end_stop")
                 self._motion_started_at = None
                 self._run_started_at = None
                 self._refresh_travel_attributes()
