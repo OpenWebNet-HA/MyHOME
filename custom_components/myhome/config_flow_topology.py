@@ -289,10 +289,15 @@ class OptionsFlowTopologyMixin:
         other_gateways = self._other_gateways()
         if not other_gateways:
             if entry_is_follower(self.config_entry):
+                orphaned_topo = (
+                    user_input.get(CONF_BUS_TOPOLOGY) or TOPOLOGY_SHARED
+                    if user_input is not None
+                    else TOPOLOGY_SHARED
+                )
                 schema_dict[
                     vol.Optional(
                         CONF_BUS_TOPOLOGY,
-                        description={"suggested_value": TOPOLOGY_SHARED},
+                        description={"suggested_value": orphaned_topo},
                     )
                 ] = selector.SelectSelector(
                     selector.SelectSelectorConfig(
@@ -335,9 +340,9 @@ class OptionsFlowTopologyMixin:
         suggested_whos = [
             str(w)
             for w in (
-                user_input.get(CONF_DELEGATED_WHOS, [])
-                if user_input is not None and CONF_DELEGATED_WHOS in user_input
-                else self.options.get(CONF_DELEGATED_WHOS, [])
+                (user_input.get(CONF_DELEGATED_WHOS) or [])
+                if user_input is not None
+                else (self.options.get(CONF_DELEGATED_WHOS) or [])
             )
         ]
         selected_pri = (
@@ -347,7 +352,11 @@ class OptionsFlowTopologyMixin:
         )
         if not selected_pri and gw_options:
             selected_pri = gw_options[0]["value"]
-        if selected_pri and (suggested_role is None or not suggested_whos):
+        if (
+            user_input is None
+            and selected_pri
+            and (suggested_role is None or not suggested_whos)
+        ):
             from .topology import infer_shared_bus_topology
 
             pri_entry = entry_for_mac(self.hass, selected_pri)

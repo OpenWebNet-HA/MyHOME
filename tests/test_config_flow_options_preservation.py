@@ -1,0 +1,740 @@
+"""Regression tests for form-field preservation across rejected options, topology, reconfigure, and port submits."""
+
+from __future__ import annotations
+
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import probatio
+from homeassistant.const import CONF_HOST, CONF_NAME, CONF_PASSWORD, CONF_PORT
+from homeassistant.core import HomeAssistant
+from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import entity_registry as er
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.myhome.config_flow import (
+    MyhomeFlowHandler,
+    MyhomeOptionsFlowHandler,
+)
+from custom_components.myhome.const import (
+    CONF_ADDRESS,
+    CONF_AUTO_JOIN_STREAMING,
+    CONF_BROADCAST_RESYNC,
+    CONF_BUS_TOPOLOGY,
+    CONF_DECODER_COMPANION,
+    CONF_DECODER_ENTITY,
+    CONF_DECODER_PRE_GAIN,
+    CONF_DECODER_SLOTS,
+    CONF_DECODER_SOURCE,
+    CONF_DELEGATED_WHOS,
+    CONF_GATEWAY_ROLE,
+    CONF_GENERATE_EVENTS,
+    CONF_IGNORED_ADDRESSES,
+    CONF_OWN_PASSWORD,
+    CONF_PRIMARY_GATEWAY,
+    CONF_SOURCE_DEFAULT_FIELD,
+    CONF_SOURCE_DEFAULTS,
+    CONF_SOURCE_NAME,
+    CONF_SOURCE_SLOTS,
+    CONF_SOURCE_TUNER,
+    CONF_STANDALONE_ZONES,
+    CONF_TRANSITION_MODE,
+    CONF_WORKER_COUNT,
+    DEFAULT_AUTO_JOIN_STREAMING,
+    DEFAULT_TRANSITION_MODE,
+    DOMAIN,
+    ROLE_PRIMARY,
+    ROLE_SECONDARY,
+    ROLE_STANDBY,
+    TOPOLOGY_SHARED,
+    TOPOLOGY_STANDALONE,
+)
+
+MAC_PRIMARY = "00:03:50:11:11:11"
+MAC_FOLLOWER = "00:03:50:22:22:22"
+
+
+def _field_by_name(schema: Any, name: str) -> Any:
+    """Return the voluptuous marker for ``name`` from a flow data_schema."""
+    return next(key for key in schema.schema if key == name)
+
+
+def _serialized_fields(schema: Any) -> dict[str, dict[str, Any]]:
+    """Serialize a flow schema via HA's probatio serializer and index by field name."""
+    fields = probatio.to_field_list(schema, custom_serializer=cv.custom_serializer)
+    return {field["name"]: field for field in fields}
+
+
+def _register_audio_zone(hass: HomeAssistant, entry: MockConfigEntry, zone: str = "21") -> None:
+    """Register a WHO=16 media_player zone so environment routing options appear."""
+    ent_reg = er.async_get(hass)
+    ent_reg.async_get_or_create(
+        "media_player",
+        DOMAIN,
+        f"{entry.data['mac']}-{zone}#16",
+        config_entry=entry,
+        suggested_object_id=f"audio_zone_{zone}",
+    )
+
+
+def _register_decoder_players(hass: HomeAssistant, *object_ids: str) -> None:
+    """Register third-party media_player entities eligible as decoders/companions."""
+    ent_reg = er.async_get(hass)
+    for object_id in object_ids:
+        ent_reg.async_get_or_create(
+            "media_player",
+            "dlna_dmr",
+            f"uid_{object_id}",
+            suggested_object_id=object_id,
+        )
+
+
+def _full_default_options(workers: int = 1) -> dict[str, Any]:
+    """Return a complete options dict matching what an already-saved standalone entry stores."""
+    options: dict[str, Any] = {
+        CONF_WORKER_COUNT: workers,
+        CONF_GENERATE_EVENTS: False,
+        CONF_BROADCAST_RESYNC: True,
+        CONF_TRANSITION_MODE: DEFAULT_TRANSITION_MODE,
+        CONF_AUTO_JOIN_STREAMING: DEFAULT_AUTO_JOIN_STREAMING,
+        CONF_IGNORED_ADDRESSES: [],
+        CONF_STANDALONE_ZONES: [],
+        CONF_SOURCE_DEFAULTS: {},
+        CONF_BUS_TOPOLOGY: TOPOLOGY_STANDALONE,
+        CONF_GATEWAY_ROLE: ROLE_PRIMARY,
+    }
+    for i in range(1, CONF_SOURCE_SLOTS + 1):
+        options[CONF_SOURCE_NAME.format(i)] = ""
+        options[CONF_SOURCE_TUNER.format(i)] = False
+    for i in range(1, CONF_DECODER_SLOTS + 1):
+        options[CONF_DECODER_ENTITY.format(i)] = ""
+        options[CONF_DECODER_SOURCE.format(i)] = i
+        options[CONF_DECODER_PRE_GAIN.format(i)] = 0
+    return options
+
+
+async def test_audio_fields_preserved_on_duplicate_decoder_source_and_non_audio_error(
+    hass: HomeAssistant,
+) -> None:
+    """Rejected options submits preserve every audio field, update dropdown labels, and serialize cleanly via probatio."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="F454 Gateway",
+        data={
+            CONF_HOST: "192.0.2.40",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: "12345",
+            "mac": MAC_FOLLOWER,
+            CONF_NAME: "F454",
+        },
+        options={
+            CONF_WORKER_COUNT: 1,
+            CONF_GENERATE_EVENTS: False,
+            CONF_SOURCE_NAME.format(1): "Old Source 1",
+            CONF_SOURCE_NAME.format(2): "Old Source 2",
+            CONF_SOURCE_TUNER.format(1): True,
+            CONF_SOURCE_TUNER.format(2): False,
+            CONF_SOURCE_DEFAULTS: {"2": 3},
+            CONF_DECODER_ENTITY.format(1): "media_player.old_box",
+            CONF_DECODER_COMPANION.format(1): "media_player.old_dmr",
+            CONF_DECODER_SOURCE.format(1): 3,
+            CONF_DECODER_PRE_GAIN.format(1): 40,
+            CONF_DECODER_ENTITY.format(2): "media_player.box_two",
+            CONF_DECODER_SOURCE.format(2): 4,
+            CONF_DECODER_PRE_GAIN.format(2): 15,
+        },
+        unique_id=MAC_FOLLOWER,
+    )
+    entry.add_to_hass(hass)
+    _register_audio_zone(hass, entry, zone="21")
+    _register_decoder_players(
+        hass,
+        "old_box",
+        "old_dmr",
+        "new_box",
+        "new_dmr",
+        "box_two",
+    )
+
+    init = await hass.config_entries.options.async_init(entry.entry_id)
+    assert init["type"] == FlowResultType.FORM
+
+    # Case 1: Audio validation error (duplicate_decoder_source).
+    # - source_1_name renamed, source_2_name omitted (cleared) -> must NOT resurrect "Old Source 2"
+    # - source_1_tuner toggled False (falsy), source_2_tuner toggled True
+    # - default_source_env_2 changed to "1"
+    # - decoder_1_entity & companion edited, decoder_1_source & decoder_2_source collide on "2"
+    # - decoder_1_pre_gain=0 (falsy int) & decoder_2_pre_gain=25.0 (float) preserved
+    rejected_dup = await hass.config_entries.options.async_configure(
+        init["flow_id"],
+        user_input={
+            CONF_ADDRESS: "192.0.2.40",
+            CONF_OWN_PASSWORD: "12345",
+            CONF_WORKER_COUNT: 1,
+            CONF_GENERATE_EVENTS: False,
+            CONF_SOURCE_NAME.format(1): "Vinyl",
+            CONF_SOURCE_TUNER.format(1): False,
+            CONF_SOURCE_TUNER.format(2): True,
+            CONF_SOURCE_DEFAULT_FIELD.format("2"): "1",
+            CONF_DECODER_ENTITY.format(1): "media_player.new_box",
+            CONF_DECODER_COMPANION.format(1): "media_player.new_dmr",
+            CONF_DECODER_SOURCE.format(1): "2",
+            CONF_DECODER_PRE_GAIN.format(1): 0,
+            CONF_DECODER_ENTITY.format(2): "media_player.box_two",
+            CONF_DECODER_SOURCE.format(2): "2",
+            CONF_DECODER_PRE_GAIN.format(2): 25.0,
+        },
+    )
+    assert rejected_dup["type"] == FlowResultType.FORM
+    assert rejected_dup["errors"] == {
+        CONF_DECODER_SOURCE.format(2): "duplicate_decoder_source"
+    }
+    # Entry options remain untouched on error.
+    assert entry.options[CONF_SOURCE_NAME.format(1)] == "Old Source 1"
+    assert entry.options[CONF_DECODER_PRE_GAIN.format(1)] == 40
+
+    serialized = _serialized_fields(rejected_dup["data_schema"])
+    assert serialized[CONF_SOURCE_NAME.format(1)]["description"]["suggested_value"] == "Vinyl"
+    assert serialized[CONF_SOURCE_NAME.format(2)]["description"]["suggested_value"] == ""
+    assert serialized[CONF_SOURCE_TUNER.format(1)]["default"] is False
+    assert serialized[CONF_SOURCE_TUNER.format(2)]["default"] is True
+    assert serialized[CONF_SOURCE_DEFAULT_FIELD.format("2")]["default"] == "1"
+    env_labels = {
+        opt["value"]: opt["label"]
+        for opt in serialized[CONF_SOURCE_DEFAULT_FIELD.format("2")]["selector"]["select"]["options"]
+    }
+    assert env_labels["1"] == "S1 — Vinyl"
+    assert env_labels["2"] == "S2 (unnamed)"
+    dec_src_labels = {
+        opt["value"]: opt["label"]
+        for opt in serialized[CONF_DECODER_SOURCE.format(1)]["selector"]["select"]["options"]
+    }
+    assert dec_src_labels["1"] == "S1 — Vinyl"
+    assert dec_src_labels["2"] == "S2 (unnamed)"
+
+    assert (
+        serialized[CONF_DECODER_ENTITY.format(1)]["description"]["suggested_value"]
+        == "media_player.new_box"
+    )
+    assert (
+        serialized[CONF_DECODER_COMPANION.format(1)]["description"]["suggested_value"]
+        == "media_player.new_dmr"
+    )
+    assert serialized[CONF_DECODER_SOURCE.format(1)]["default"] == "2"
+    assert serialized[CONF_DECODER_SOURCE.format(2)]["default"] == "2"
+    assert serialized[CONF_DECODER_PRE_GAIN.format(1)]["default"] == 0
+    assert serialized[CONF_DECODER_PRE_GAIN.format(2)]["default"] == 25
+
+    # Case 2: Non-audio error (invalid_ip) with cleared optional entity, cleared companion,
+    # cleared source name, default_source_env_2 reset to "none", and float 0.0 pre_gain.
+    rejected_ip = await hass.config_entries.options.async_configure(
+        rejected_dup["flow_id"],
+        user_input={
+            CONF_ADDRESS: "not-an-ip",
+            CONF_OWN_PASSWORD: "12345",
+            CONF_WORKER_COUNT: 1,
+            CONF_GENERATE_EVENTS: False,
+            CONF_SOURCE_NAME.format(1): "Streaming",
+            CONF_SOURCE_TUNER.format(1): False,
+            CONF_SOURCE_DEFAULT_FIELD.format("2"): "none",
+            # decoder_1_entity and decoder_1_companion intentionally omitted (cleared)
+            CONF_DECODER_SOURCE.format(1): "4",
+            CONF_DECODER_PRE_GAIN.format(1): 0.0,
+        },
+    )
+    assert rejected_ip["type"] == FlowResultType.FORM
+    assert rejected_ip["errors"] == {CONF_ADDRESS: "invalid_ip"}
+
+    serialized_ip = _serialized_fields(rejected_ip["data_schema"])
+    assert serialized_ip[CONF_SOURCE_NAME.format(1)]["description"]["suggested_value"] == "Streaming"
+    assert serialized_ip[CONF_SOURCE_NAME.format(2)]["description"]["suggested_value"] == ""
+    assert serialized_ip[CONF_SOURCE_TUNER.format(1)]["default"] is False
+    assert serialized_ip[CONF_SOURCE_DEFAULT_FIELD.format("2")]["default"] == "none"
+    # Cleared optional EntitySelectors must NOT resurrect old self.options values.
+    assert "description" not in serialized_ip[CONF_DECODER_ENTITY.format(1)]
+    assert "description" not in serialized_ip[CONF_DECODER_COMPANION.format(1)]
+    assert serialized_ip[CONF_DECODER_SOURCE.format(1)]["default"] == "4"
+    assert serialized_ip[CONF_DECODER_PRE_GAIN.format(1)]["default"] == 0
+
+
+async def test_audio_companion_without_decoder_and_direct_edge_values(
+    hass: HomeAssistant,
+) -> None:
+    """Cleared decoder entity is not resurrected on companion_without_decoder; omitted/invalid audio values fall back safely."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="F454 Gateway",
+        data={
+            CONF_HOST: "192.0.2.40",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: "12345",
+            "mac": MAC_FOLLOWER,
+            CONF_NAME: "F454",
+        },
+        options={
+            CONF_WORKER_COUNT: 1,
+            CONF_GENERATE_EVENTS: False,
+            CONF_SOURCE_NAME.format(1): "Stored Name",
+            CONF_SOURCE_DEFAULTS: {"2": 3},
+            CONF_DECODER_ENTITY.format(1): "media_player.stored_box",
+            CONF_DECODER_COMPANION.format(1): "media_player.stored_dmr",
+            CONF_DECODER_SOURCE.format(1): 3,
+            CONF_DECODER_PRE_GAIN.format(1): 45,
+        },
+        unique_id=MAC_FOLLOWER,
+    )
+    entry.add_to_hass(hass)
+    _register_audio_zone(hass, entry, zone="21")
+    _register_decoder_players(hass, "stored_box", "stored_dmr", "chosen_dmr")
+
+    # Via HA options flow: clear decoder_1_entity (omit key) while keeping companion -> companion_without_decoder
+    init = await hass.config_entries.options.async_init(entry.entry_id)
+    rejected = await hass.config_entries.options.async_configure(
+        init["flow_id"],
+        user_input={
+            CONF_ADDRESS: "192.0.2.40",
+            CONF_WORKER_COUNT: 1,
+            CONF_GENERATE_EVENTS: False,
+            CONF_DECODER_COMPANION.format(1): "media_player.chosen_dmr",
+        },
+    )
+    assert rejected["type"] == FlowResultType.FORM
+    assert rejected["errors"] == {
+        CONF_DECODER_COMPANION.format(1): "companion_without_decoder"
+    }
+    serialized = _serialized_fields(rejected["data_schema"])
+    assert "description" not in serialized[CONF_DECODER_ENTITY.format(1)]
+    assert (
+        serialized[CONF_DECODER_COMPANION.format(1)]["description"]["suggested_value"]
+        == "media_player.chosen_dmr"
+    )
+
+    # Direct flow call with omitted default_source_env_2, omitted decoder_1_source,
+    # None entity/companion, and non-numeric pre_gain -> no resurrection, no crash.
+    flow = MyhomeOptionsFlowHandler(entry)
+    flow.hass = hass
+    await flow.async_step_init()
+    direct_rejected = await flow.async_step_user(
+        {
+            CONF_ADDRESS: "bad-ip",
+            CONF_WORKER_COUNT: 1,
+            CONF_GENERATE_EVENTS: False,
+            CONF_DECODER_ENTITY.format(1): None,
+            CONF_DECODER_COMPANION.format(1): "",
+            CONF_DECODER_PRE_GAIN.format(1): "invalid",
+        }
+    )
+    assert direct_rejected["type"] == FlowResultType.FORM
+    assert direct_rejected["errors"] == {CONF_ADDRESS: "invalid_ip"}
+    direct_ser = _serialized_fields(direct_rejected["data_schema"])
+    assert direct_ser[CONF_SOURCE_NAME.format(1)]["description"]["suggested_value"] == ""
+    assert direct_ser[CONF_SOURCE_DEFAULT_FIELD.format("2")]["default"] == "none"
+    assert "description" not in direct_ser[CONF_DECODER_ENTITY.format(1)]
+    assert "description" not in direct_ser[CONF_DECODER_COMPANION.format(1)]
+    # Omitted decoder_1_source falls back to slot default "1", NOT stored 3.
+    assert direct_ser[CONF_DECODER_SOURCE.format(1)]["default"] == "1"
+    # Invalid pre_gain falls back safely to 0, NOT stored 45.
+    assert direct_ser[CONF_DECODER_PRE_GAIN.format(1)]["default"] == 0
+
+
+async def test_topology_delegated_whos_empty_omitted_and_none_not_clobbered(
+    hass: HomeAssistant,
+) -> None:
+    """Switching to standby / clearing delegated_whos alongside an error is not overwritten by smart-default inference."""
+    primary = MockConfigEntry(
+        domain=DOMAIN,
+        title="MyHomeServer1 Gateway",
+        data={
+            CONF_HOST: "192.0.2.10",
+            CONF_PORT: 20000,
+            "mac": MAC_PRIMARY,
+            CONF_NAME: "MyHomeServer1",
+            CONF_PASSWORD: "12345",
+        },
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_PRIMARY,
+            CONF_WORKER_COUNT: 1,
+        },
+        unique_id=MAC_PRIMARY,
+    )
+    # MH202 (Tier 2, has WHO 5/16/22) paired with MyHomeServer1 (Tier 1, lacks WHO 5/16/22)
+    # triggers infer_shared_bus_topology -> role="secondary", non-empty delegated_whos.
+    follower = MockConfigEntry(
+        domain=DOMAIN,
+        title="MH202 Gateway",
+        data={
+            CONF_HOST: "192.0.2.40",
+            CONF_PORT: 20000,
+            "mac": MAC_FOLLOWER,
+            CONF_NAME: "MH202",
+            CONF_PASSWORD: "12345",
+        },
+        options={
+            CONF_WORKER_COUNT: 1,
+            CONF_GENERATE_EVENTS: False,
+        },
+        unique_id=MAC_FOLLOWER,
+    )
+    primary.add_to_hass(hass)
+    follower.add_to_hass(hass)
+
+    # Initial form (user_input is None) still populates inferred smart defaults.
+    init = await hass.config_entries.options.async_init(follower.entry_id)
+    assert init["type"] == FlowResultType.FORM
+    init_whos = _field_by_name(init["data_schema"], CONF_DELEGATED_WHOS).description[
+        "suggested_value"
+    ]
+    assert init_whos != []
+
+    # Switching to standby with delegated_whos=[] alongside invalid_ip must NOT be overwritten.
+    rejected = await hass.config_entries.options.async_configure(
+        init["flow_id"],
+        user_input={
+            CONF_ADDRESS: "not-an-ip",
+            CONF_WORKER_COUNT: 1,
+            CONF_GENERATE_EVENTS: False,
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_STANDBY,
+            CONF_PRIMARY_GATEWAY: MAC_PRIMARY,
+            CONF_DELEGATED_WHOS: [],
+        },
+    )
+    assert rejected["type"] == FlowResultType.FORM
+    assert rejected["errors"] == {CONF_ADDRESS: "invalid_ip"}
+    serialized = _serialized_fields(rejected["data_schema"])
+    assert serialized[CONF_GATEWAY_ROLE]["description"]["suggested_value"] == ROLE_STANDBY
+    assert serialized[CONF_DELEGATED_WHOS]["description"]["suggested_value"] == []
+
+    # Now start from an entry that ALREADY stores delegated_whos=[1, 2]:
+    # omitting CONF_DELEGATED_WHOS or passing None must clear to [], never resurrect [1, 2] or raise TypeError.
+    hass.config_entries.async_update_entry(
+        follower,
+        options={
+            **follower.options,
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: MAC_PRIMARY,
+            CONF_DELEGATED_WHOS: [1, 2],
+        },
+    )
+    flow = MyhomeOptionsFlowHandler(follower)
+    flow.hass = hass
+    await flow.async_step_init()
+
+    omitted_res = await flow.async_step_user(
+        {
+            CONF_ADDRESS: "not-an-ip",
+            CONF_WORKER_COUNT: 1,
+            CONF_GENERATE_EVENTS: False,
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_STANDBY,
+            CONF_PRIMARY_GATEWAY: MAC_PRIMARY,
+        }
+    )
+    assert omitted_res["type"] == FlowResultType.FORM
+    assert (
+        _field_by_name(omitted_res["data_schema"], CONF_DELEGATED_WHOS).description[
+            "suggested_value"
+        ]
+        == []
+    )
+
+    none_res = await flow.async_step_user(
+        {
+            CONF_ADDRESS: "not-an-ip",
+            CONF_WORKER_COUNT: 1,
+            CONF_GENERATE_EVENTS: False,
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_STANDBY,
+            CONF_PRIMARY_GATEWAY: MAC_PRIMARY,
+            CONF_DELEGATED_WHOS: None,
+        }
+    )
+    assert none_res["type"] == FlowResultType.FORM
+    assert (
+        _field_by_name(none_res["data_schema"], CONF_DELEGATED_WHOS).description[
+            "suggested_value"
+        ]
+        == []
+    )
+
+
+async def test_orphaned_follower_preserves_standalone_choice_on_error(
+    hass: HomeAssistant,
+) -> None:
+    """An orphaned follower switching bus_topology to standalone alongside an error keeps standalone."""
+    orphaned = MockConfigEntry(
+        domain=DOMAIN,
+        title="F454 Gateway",
+        data={
+            CONF_HOST: "192.0.2.40",
+            CONF_PORT: 20000,
+            "mac": MAC_FOLLOWER,
+            CONF_NAME: "F454",
+            CONF_PASSWORD: "12345",
+        },
+        options={
+            CONF_WORKER_COUNT: 1,
+            CONF_GENERATE_EVENTS: False,
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: MAC_PRIMARY,
+        },
+        unique_id=MAC_FOLLOWER,
+    )
+    orphaned.add_to_hass(hass)
+
+    init = await hass.config_entries.options.async_init(orphaned.entry_id)
+    assert init["type"] == FlowResultType.FORM
+    assert (
+        _field_by_name(init["data_schema"], CONF_BUS_TOPOLOGY).description["suggested_value"]
+        == TOPOLOGY_SHARED
+    )
+
+    rejected = await hass.config_entries.options.async_configure(
+        init["flow_id"],
+        user_input={
+            CONF_ADDRESS: "not-an-ip",
+            CONF_WORKER_COUNT: 1,
+            CONF_GENERATE_EVENTS: False,
+            CONF_BUS_TOPOLOGY: TOPOLOGY_STANDALONE,
+        },
+    )
+    assert rejected["type"] == FlowResultType.FORM
+    assert rejected["errors"] == {CONF_ADDRESS: "invalid_ip"}
+    serialized = _serialized_fields(rejected["data_schema"])
+    assert (
+        serialized[CONF_BUS_TOPOLOGY]["description"]["suggested_value"]
+        == TOPOLOGY_STANDALONE
+    )
+
+
+async def test_async_step_port_preserves_submitted_invalid_port(
+    hass: HomeAssistant,
+) -> None:
+    """async_step_port keeps 20000 initially and preserves invalid submitted ports (including falsy 0)."""
+    handler = MyhomeFlowHandler()
+    handler.hass = hass
+    handler.context = {
+        CONF_HOST: "192.0.2.40",
+        CONF_NAME: "F454",
+        "mac": MAC_FOLLOWER,
+    }
+    handler.gateway_handler = MagicMock()
+
+    initial = await handler.async_step_port()
+    assert initial["type"] == FlowResultType.FORM
+    assert _serialized_fields(initial["data_schema"])[CONF_PORT]["description"][
+        "suggested_value"
+    ] == 20000
+
+    rejected_zero = await handler.async_step_port({CONF_PORT: 0})
+    assert rejected_zero["type"] == FlowResultType.FORM
+    assert rejected_zero["errors"] == {CONF_PORT: "invalid_port"}
+    assert _serialized_fields(rejected_zero["data_schema"])[CONF_PORT]["description"][
+        "suggested_value"
+    ] == 0
+
+    rejected_high = await handler.async_step_port({CONF_PORT: 70000})
+    assert rejected_high["type"] == FlowResultType.FORM
+    assert rejected_high["errors"] == {CONF_PORT: "invalid_port"}
+    assert _serialized_fields(rejected_high["data_schema"])[CONF_PORT]["description"][
+        "suggested_value"
+    ] == 70000
+
+
+async def test_options_data_only_change_after_rejection_schedules_reload(
+    hass: HomeAssistant,
+) -> None:
+    """When Submit 2 only changes entry.data (options identical) after a rejection, async_schedule_reload is called."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="F454 Gateway",
+        data={
+            CONF_HOST: "192.0.2.40",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: "12345",
+            "mac": MAC_FOLLOWER,
+            CONF_NAME: "F454",
+        },
+        options=_full_default_options(workers=1),
+        unique_id=MAC_FOLLOWER,
+    )
+    entry.add_to_hass(hass)
+
+    init = await hass.config_entries.options.async_init(entry.entry_id)
+    assert init["type"] == FlowResultType.FORM
+
+    # Submit 1 fails with invalid_ip while editing host, password, and model only.
+    rejected = await hass.config_entries.options.async_configure(
+        init["flow_id"],
+        user_input={
+            CONF_ADDRESS: "bad-ip",
+            CONF_OWN_PASSWORD: "67890",
+            CONF_NAME: "F455",
+            CONF_WORKER_COUNT: 1,
+            CONF_GENERATE_EVENTS: False,
+        },
+    )
+    assert rejected["type"] == FlowResultType.FORM
+    assert rejected["errors"] == {CONF_ADDRESS: "invalid_ip"}
+    assert entry.data[CONF_HOST] == "192.0.2.40"
+    assert entry.data[CONF_PASSWORD] == "12345"
+    assert entry.data[CONF_NAME] == "F454"
+
+    # Submit 2 fixes only the IP; options remain identical -> explicit async_schedule_reload must fire.
+    with patch.object(
+        hass.config_entries, "async_schedule_reload"
+    ) as mock_schedule_reload:
+        accepted = await hass.config_entries.options.async_configure(
+            rejected["flow_id"],
+            user_input={
+                CONF_ADDRESS: "192.0.2.99",
+                CONF_OWN_PASSWORD: "67890",
+                CONF_NAME: "F455",
+                CONF_WORKER_COUNT: 1,
+                CONF_GENERATE_EVENTS: False,
+            },
+        )
+        await hass.async_block_till_done()
+
+    assert accepted["type"] == FlowResultType.CREATE_ENTRY
+    mock_schedule_reload.assert_called_once_with(entry.entry_id)
+    assert entry.data[CONF_HOST] == "192.0.2.99"
+    assert entry.data[CONF_PASSWORD] == "67890"
+    assert entry.data[CONF_NAME] == "F455"
+    assert entry.data["model_source"] == "manual"
+    assert entry.title == "F455 Gateway"
+
+
+async def test_reconfigure_submit2_and_cleared_password_after_rejection(
+    hass: HomeAssistant,
+) -> None:
+    """Reconfigure preserves cleared password on invalid_ip rejection and persists updated data on Submit 2."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="F454 Gateway",
+        data={
+            CONF_HOST: "192.0.2.40",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: "12345",
+            "mac": MAC_FOLLOWER,
+            CONF_NAME: "F454",
+        },
+        options={CONF_WORKER_COUNT: 1, CONF_GENERATE_EVENTS: False},
+        unique_id=MAC_FOLLOWER,
+    )
+    entry.add_to_hass(hass)
+
+    init = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": "reconfigure", "entry_id": entry.entry_id},
+    )
+    assert init["type"] == FlowResultType.FORM
+
+    # Submit 1: invalid IP + edited port + cleared password.
+    rejected = await hass.config_entries.flow.async_configure(
+        init["flow_id"],
+        user_input={
+            CONF_HOST: "not-an-ip",
+            CONF_PORT: 20005,
+            CONF_PASSWORD: "",
+        },
+    )
+    assert rejected["type"] == FlowResultType.FORM
+    assert rejected["errors"] == {CONF_HOST: "invalid_ip"}
+    serialized = _serialized_fields(rejected["data_schema"])
+    assert serialized[CONF_HOST]["default"] == "not-an-ip"
+    assert serialized[CONF_PORT]["default"] == 20005
+    assert serialized[CONF_PASSWORD]["description"]["suggested_value"] == ""
+    assert entry.data[CONF_HOST] == "192.0.2.40"
+    assert entry.data[CONF_PASSWORD] == "12345"
+
+    # Submit 2: fix IP and keep edited port + cleared password.
+    with patch(
+        "homeassistant.config_entries.ConfigEntries.async_reload", return_value=True
+    ):
+        accepted = await hass.config_entries.flow.async_configure(
+            rejected["flow_id"],
+            user_input={
+                CONF_HOST: "192.0.2.88",
+                CONF_PORT: 20005,
+                CONF_PASSWORD: "",
+            },
+        )
+        await hass.async_block_till_done()
+
+    assert accepted["type"] == FlowResultType.ABORT
+    assert accepted["reason"] == "reconfigure_successful"
+    assert entry.data[CONF_HOST] == "192.0.2.88"
+    assert entry.data[CONF_PORT] == 20005
+    assert entry.data[CONF_PASSWORD] is None
+
+
+async def test_options_f454_to_mh200n_submit2_recovery(
+    hass: HomeAssistant,
+) -> None:
+    """Switching F454 -> MH200N rejected for 3 workers succeeds on Submit 2 when lowered to 1."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="F454 Gateway",
+        data={
+            CONF_HOST: "192.0.2.40",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: "12345",
+            "mac": MAC_FOLLOWER,
+            CONF_NAME: "F454",
+        },
+        options={CONF_WORKER_COUNT: 3, CONF_GENERATE_EVENTS: False},
+        unique_id=MAC_FOLLOWER,
+    )
+    entry.add_to_hass(hass)
+
+    init = await hass.config_entries.options.async_init(entry.entry_id)
+    assert init["type"] == FlowResultType.FORM
+
+    rejected = await hass.config_entries.options.async_configure(
+        init["flow_id"],
+        user_input={
+            CONF_ADDRESS: "192.0.2.40",
+            CONF_OWN_PASSWORD: "12345",
+            CONF_NAME: "MH200N",
+            CONF_WORKER_COUNT: 3,
+            CONF_GENERATE_EVENTS: False,
+        },
+    )
+    assert rejected["type"] == FlowResultType.FORM
+    assert rejected["errors"] == {
+        CONF_WORKER_COUNT: "worker_count_above_gateway_limit"
+    }
+    assert _field_by_name(rejected["data_schema"], CONF_NAME).default() == "MH200N"
+    assert (
+        _field_by_name(rejected["data_schema"], CONF_WORKER_COUNT).description[
+            "suggested_value"
+        ]
+        == 1
+    )
+    assert entry.data[CONF_NAME] == "F454"
+
+    with patch(
+        "homeassistant.config_entries.ConfigEntries.async_reload", return_value=True
+    ):
+        accepted = await hass.config_entries.options.async_configure(
+            rejected["flow_id"],
+            user_input={
+                CONF_ADDRESS: "192.0.2.40",
+                CONF_OWN_PASSWORD: "12345",
+                CONF_NAME: "MH200N",
+                CONF_WORKER_COUNT: 1,
+                CONF_GENERATE_EVENTS: False,
+            },
+        )
+        await hass.async_block_till_done()
+
+    assert accepted["type"] == FlowResultType.CREATE_ENTRY
+    assert entry.data[CONF_NAME] == "MH200N"
+    assert entry.data["model_source"] == "manual"
+    assert entry.title == "MH200N Gateway"
+    assert entry.options[CONF_WORKER_COUNT] == 1

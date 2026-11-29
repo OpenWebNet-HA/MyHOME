@@ -816,11 +816,18 @@ class ConfigFlowDiscoveryMixin:
                 return await self.async_step_test_connection()
             errors["port"] = "invalid_port"
 
+        suggested_port = (
+            user_input.get(CONF_PORT, 20000)
+            if errors and user_input is not None
+            else 20000
+        )
         return self.async_show_form(  # type: ignore[attr-defined]
             step_id="port",
             data_schema=flow_schema(
                 {
-                    Required(CONF_PORT, description={"suggested_value": 20000}): int,
+                    Required(
+                        CONF_PORT, description={"suggested_value": suggested_port}
+                    ): int,
                 }
             ),
             description_placeholders={

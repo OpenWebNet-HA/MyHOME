@@ -341,7 +341,7 @@ class MyhomeOptionsFlowHandler(
             ),
         }
 
-        self._append_audio_schema(schema_dict)
+        self._append_audio_schema(schema_dict, user_input=submitted)
         self._append_topology_schema(schema_dict, user_input=submitted)
 
         return self.async_show_form(
