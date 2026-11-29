@@ -626,6 +626,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._resync_manager = LightingResyncManager(self)
         self._echo_watchdog = LightEchoWatchdog(self)
         self._actuator_locks = ActuatorLockManager(self)
+        self._who14_buttons_enabled: bool | None = None
         self._event_runner = EventSessionRunner(self)
         self._command_pool = CommandWorkerPool(
             self,
@@ -1827,7 +1828,10 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             if primary is not None and not primary._available:
                 primary._evaluate_failover()
                 async_dispatcher_send(self.hass, primary.availability_signal)
-        elif self.is_secondary and self.delegated_whos:
+        elif self.is_secondary and (
+            self.delegated_whos
+            or getattr(self, "_own_supports_who14_commands", True) is True
+        ):
             primary = self._get_primary_gateway()
             if primary is not None:
                 async_dispatcher_send(self.hass, primary.availability_signal)

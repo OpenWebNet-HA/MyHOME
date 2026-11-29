@@ -273,6 +273,9 @@ async def async_setup_entry(
     def _supports_who14() -> bool:
         return getattr(gateway, "supports_who14_commands", True) is not False
 
+    if gateway is not None:
+        gateway._who14_buttons_enabled = _supports_who14()
+
     def _create_buttons_for_device(dev_id: str | int, cfg: dict[str, Any]) -> list[ButtonEntity]:
         """Lock and unlock buttons for one actuator (a yaml entry or an announcement)."""
         if not _supports_who14():

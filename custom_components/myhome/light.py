@@ -1660,7 +1660,7 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
                 if isinstance(written, asyncio.Future):
                     await asyncio.wait([written])
         except TimeoutError:
-            pass
+            self._brightness_refresh_from_live = False
         except asyncio.CancelledError:
             aborted = True
             raise
@@ -1696,8 +1696,8 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
                         else (self._attr_brightness_pct if self._actuator_locked is True else None)
                     )
                     self._brightness_refresh_repeats = 1
-                if self._request_brightness_refresh(force=True) and next_from_live:
-                    self._brightness_refresh_from_live = True
+                started = self._request_brightness_refresh(force=True)
+                self._brightness_refresh_from_live = bool(started and next_from_live)
         return not aborted
 
     def _request_status_check(self, background: bool) -> bool:

@@ -4417,13 +4417,22 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         )
 
     def _cover_poll_targets_self(self, sent: Any) -> bool:
-        """Return True when a WHO=2 (or general WHO=1 ``*#1*0##``) status query ``sent`` covers this cover."""
+        """Return True when a WHO=2 (or general WHO=1 ``*#1*0##`` / ``*#1*0#4#II##``) status query ``sent`` covers this cover."""
         sent_who = getattr(sent, "who", None)
         if sent_who == 1:
-            return (
-                getattr(sent, "is_status_request", False) is True
-                and expose_message_where(sent) == "0"
-            )
+            if getattr(sent, "is_status_request", False) is not True:
+                return False
+            raw_where = expose_message_where(sent)
+            if raw_where == "0":
+                return True
+            base, sep, sent_iface_raw = raw_where.rpartition("#4#")
+            if sep and base.strip() == "0":
+                sent_iface = _normalize_bus_interface(sent_iface_raw)
+                return (
+                    sent_iface is not None
+                    and sent_iface == _normalize_bus_interface(self._interface)
+                )
+            return False
         if sent_who != 2 or not (
             getattr(sent, "is_status_request", False) is True
             or getattr(sent, "is_dimension_request", False) is True

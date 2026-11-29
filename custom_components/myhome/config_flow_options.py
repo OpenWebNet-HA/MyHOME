@@ -28,6 +28,7 @@ from .const import (
     CONF_WORKER_COUNT,
     DEFAULT_AUTO_JOIN_STREAMING,
     DEFAULT_TRANSITION_MODE,
+    DOMAIN,
     IDENTIFICATION_MANUAL,
     SUPPORTED_GATEWAY_MODELS,
 )
@@ -189,6 +190,9 @@ class MyhomeOptionsFlowHandler(
                 # Changing a follower's topology/delegated WHOs/model can change its
                 # shared-bus primary's WHO=14 button creation/pruning and delegated
                 # subsystem discovery; OptionsFlowWithReload only reloads this entry.
+                # When this entry itself is LOADED and about to reload, defer the
+                # primary reload until async_unload_entry finishes clearing this
+                # entry's old runtime_data so the primary never sees a stale handler.
                 proposed = SimpleNamespace(options=self.options, data=self.data)
                 new_topo_sig = topology_signature(proposed)
                 new_primary_mac = entry_primary_mac(proposed)
@@ -196,18 +200,28 @@ class MyhomeOptionsFlowHandler(
                     _model_update and (old_primary_mac or new_primary_mac)
                 ):
                     my_mac = entry_mac(self.config_entry)
-                    for pri_mac in dict.fromkeys(
-                        m for m in (old_primary_mac, new_primary_mac) if m and m != my_mac
-                    ):
-                        pri_entry = entry_for_mac(self.hass, pri_mac)
-                        if (
-                            pri_entry is not None
-                            and getattr(pri_entry, "state", None)
+                    pri_ids = [
+                        pri_entry.entry_id
+                        for pri_mac in dict.fromkeys(
+                            m for m in (old_primary_mac, new_primary_mac) if m and m != my_mac
+                        )
+                        if (pri_entry := entry_for_mac(self.hass, pri_mac)) is not None
+                        and getattr(pri_entry, "state", None) is ConfigEntryState.LOADED
+                    ]
+                    if pri_ids:
+                        will_self_reload = (
+                            getattr(self.config_entry, "state", None)
                             is ConfigEntryState.LOADED
-                        ):
-                            self.hass.config_entries.async_schedule_reload(
-                                pri_entry.entry_id
+                            and (_data_update or self.config_entry.options != self.options)
+                        )
+                        if will_self_reload:
+                            pending = self.hass.data.setdefault(DOMAIN, {}).setdefault(
+                                "_pending_primary_reloads", {}
                             )
+                            pending[self.config_entry.entry_id] = pri_ids
+                        else:
+                            for pri_id in pri_ids:
+                                self.hass.config_entries.async_schedule_reload(pri_id)
 
                 return self.async_create_entry(title="", data=self.options)
 

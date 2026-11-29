@@ -5,6 +5,7 @@ import hashlib
 import os
 from typing import Any
 
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_HOST, CONF_MAC
 from homeassistant.core import Event, HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
@@ -36,7 +37,7 @@ from .legacy_yaml import load_legacy_myhome_yaml
 from .migrate import migrate_entry_and_registries, prune_stale_devices
 from .services import async_setup_services
 from .thermo_switch import load_thermo_switch_subentries
-from .topology import async_check_primary_links
+from .topology import async_check_primary_links, entry_for_mac, entry_primary_mac
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
@@ -382,6 +383,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> bo
     # Prune orphaned devices with 0 entities from the device registry
     prune_stale_devices(hass, entry, gateway_device_entry, gateway)
 
+    # If a re-enabled/newly loaded secondary now gives a refusing primary (F455/F450)
+    # outbound WHO=14 capability, reload the primary once so Lock/Unlock buttons appear.
+    if gateway.is_secondary:
+        pri_gw = gateway._get_primary_gateway()
+        pri_entry = getattr(pri_gw, "config_entry", None) if pri_gw is not None else None
+        if (
+            pri_gw is not None
+            and pri_entry is not None
+            and getattr(pri_entry, "state", None) is ConfigEntryState.LOADED
+            and getattr(pri_gw, "_who14_buttons_enabled", None) is False
+            and pri_gw.supports_who14_commands
+        ):
+            hass.config_entries.async_schedule_reload(pri_entry.entry_id)
+
     return True
 
 
@@ -407,6 +422,34 @@ async def async_remove_config_entry_device(
     return True
 
 
+def _schedule_affected_primary_reloads(
+    hass: HomeAssistant,
+    entry: MyHOMEConfigEntry,
+    *,
+    include_current_primary: bool = False,
+) -> None:
+    """Reload loaded shared-bus primary entries affected by a follower's reload/disable/removal."""
+    domain_data = hass.data.get(DOMAIN)
+    pending_map = (
+        domain_data.get("_pending_primary_reloads")
+        if isinstance(domain_data, dict)
+        else None
+    )
+    target_ids: list[str] = list(
+        pending_map.pop(entry.entry_id, ()) if isinstance(pending_map, dict) else ()
+    )
+    if include_current_primary:
+        pri_mac = entry_primary_mac(entry)
+        if pri_mac:
+            pri_entry = entry_for_mac(hass, pri_mac)
+            if pri_entry is not None and pri_entry.entry_id != entry.entry_id:
+                target_ids.append(pri_entry.entry_id)
+    for pri_id in dict.fromkeys(target_ids):
+        pri_entry = hass.config_entries.async_get_entry(pri_id)
+        if pri_entry is not None and pri_entry.state is ConfigEntryState.LOADED:
+            hass.config_entries.async_schedule_reload(pri_id)
+
+
 async def async_remove_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> None:
     """Drop what a removed gateway leaves behind: its store, its repair issues, and
     flag the secondary/standby gateways it was the primary of (#453)."""
@@ -416,6 +459,7 @@ async def async_remove_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> N
         if domain == DOMAIN and (issue_id.endswith(f"_{entry.entry_id}") or f"_{entry.entry_id}_" in issue_id):
             ir.async_delete_issue(hass, DOMAIN, issue_id)
     async_check_primary_links(hass, removed=entry.entry_id)
+    _schedule_affected_primary_reloads(hass, entry, include_current_primary=True)
     if not [e for e in hass.config_entries.async_entries(DOMAIN) if e.entry_id != entry.entry_id]:
         domain_data = hass.data.setdefault(DOMAIN, {})
         domain_data["_lovelace_unregistered"] = True
@@ -441,7 +485,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> b
     hass.data.get(DOMAIN, {}).pop(entry.data.get(CONF_MAC), None)
     setattr(entry, "runtime_data", None)
 
+    include_primary = getattr(entry, "disabled_by", None) is not None
     if not isinstance(runtime, MyHOMERuntimeData):
+        _schedule_affected_primary_reloads(
+            hass, entry, include_current_primary=include_primary
+        )
         return True
 
     gateway_handler = runtime.gateway
@@ -451,4 +499,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> b
     if isinstance(health, DeviceHealth):
         health.clear_all(keep_ignored=True)
 
-    return await gateway_handler.close_listener()
+    closed = await gateway_handler.close_listener()
+    _schedule_affected_primary_reloads(
+        hass, entry, include_current_primary=include_primary
+    )
+    return closed

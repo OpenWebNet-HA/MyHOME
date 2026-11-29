@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_MAC, CONF_NAME
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
@@ -595,7 +596,12 @@ class GatewayTopologyMixin:
         standby = self._get_standby_gateway()
         return bool(standby is not None and standby.available)
 
-    def _who14_secondary(self, *, connected_only: bool = False) -> MyHOMEGatewayHandler | None:
+    def _who14_secondary(
+        self,
+        *,
+        connected_only: bool = False,
+        available_only: bool = False,
+    ) -> MyHOMEGatewayHandler | None:
         """Return the capable secondary gateway responsible for WHO=14 lock commands, if delegated.
 
         Never returns a secondary that refuses outbound WHO 14 commands (``F450`` / ``F455``).
@@ -617,11 +623,18 @@ class GatewayTopologyMixin:
                 return False
             return bool(peer._profile_supports_who(1) or peer._profile_supports_who(2))
 
+        def _ready(peer: Any) -> bool:
+            if connected_only and not peer.is_connected:
+                return False
+            if available_only and not peer.available:
+                return False
+            return True
+
         if 14 in self.delegated_away_whos:
             sec = self._get_secondary_for_who(14)
             if _capable_who14(sec):
                 assert sec is not None
-                return sec if (not connected_only or sec.is_connected) else None
+                return sec if _ready(sec) else None
 
         if (
             not (self._profile_supports_who(1) or self._profile_supports_who(2))
@@ -634,7 +647,7 @@ class GatewayTopologyMixin:
                 if (
                     sec_lock is not None
                     and _capable_who14(sec_lock)
-                    and (not connected_only or sec_lock.is_connected)
+                    and _ready(sec_lock)
                     and peer_handles_who(sec_lock, cand_who)
                 ):
                     return sec_lock
@@ -652,7 +665,7 @@ class GatewayTopologyMixin:
                 if (
                     sec_lock is not None
                     and _capable_who14(sec_lock)
-                    and (not connected_only or sec_lock.is_connected)
+                    and _ready(sec_lock)
                     and peer_handles_who(sec_lock, cand_who)
                 ):
                     return sec_lock
@@ -662,16 +675,12 @@ class GatewayTopologyMixin:
                 gw: MyHOMEGatewayHandler | None = getattr(
                     getattr(dep, "runtime_data", None), "gateway", None
                 )
-                if (
-                    gw is not None
-                    and _capable_who14(gw)
-                    and (not connected_only or gw.is_connected)
-                ):
+                if gw is not None and _capable_who14(gw) and _ready(gw):
                     return gw
         return None
 
     def _has_pending_who14_secondary(self) -> bool:
-        """Return True when an unloaded shared-bus secondary can supply outbound WHO=14."""
+        """Return True when an unloaded, enabled shared-bus secondary can supply outbound WHO=14."""
         if self.is_follower or getattr(self, "hass", None) is None:
             return False
         from .gateway import WHO14_COMMANDS_REFUSED, _resolve_model_key
@@ -680,6 +689,10 @@ class GatewayTopologyMixin:
         delegated = self.delegated_away_whos
         for dep in dependents(self.hass, self.mac):
             if entry_role(dep) != ROLE_SECONDARY:
+                continue
+            if getattr(dep, "disabled_by", None) is not None:
+                continue
+            if getattr(dep, "state", None) is ConfigEntryState.SETUP_ERROR:
                 continue
             if getattr(getattr(dep, "runtime_data", None), "gateway", None) is not None:
                 continue
@@ -706,8 +719,7 @@ class GatewayTopologyMixin:
         """Return True if this gateway (or its delegated/standby peer) can currently handle the given WHO."""
         who_int = int(who)
         if who_int == 14:
-            sec = self._who14_secondary()
-            if sec is not None and sec.available and peer_handles_who(sec, 14):
+            if self._who14_secondary(available_only=True) is not None:
                 return True
             if self._available and getattr(self, "_own_supports_who14_commands", True) is True:
                 return True
@@ -1004,6 +1016,15 @@ class GatewayTopologyMixin:
                     sec_lock.log_id,
                 )
                 return sec_lock
+            if getattr(self, "_own_supports_who14_commands", True) is False:
+                sec_grace = self._who14_secondary(available_only=True)
+                if sec_grace is not None:
+                    LOGGER.debug(
+                        "%s Subsystem WHO=14 queued on reconnecting secondary gateway %s (primary refuses WHO=14).",
+                        self.log_id,
+                        sec_grace.log_id,
+                    )
+                    return sec_grace
             return None
         if who_int not in self.delegated_away_whos:
             return None

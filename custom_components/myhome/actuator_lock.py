@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -299,20 +300,28 @@ def is_who1_status_poll_reply(
     allowed_dims: tuple[int | None, ...] = (
         (None, 1, 4) if dimension in (None, 1, 4) else (dimension,)
     )
+    now = time.monotonic()
+
+    def _matches(sent: Any) -> bool:
+        return (
+            getattr(sent, "who", None) == 1
+            and (
+                getattr(sent, "is_dimension_request", False) is True
+                or getattr(sent, "is_status_request", False) is True
+            )
+            and getattr(sent, "dimension", None) in allowed_dims
+            and who1_poll_targets_entity(entity, sent, is_own_point=is_own_point)
+        )
+
     for h in who1_bus_gateways(getattr(entity, "_gateway_handler", None)):
         if getattr(h, "sweep_active", False) is True:
             return True
-        in_flight = getattr(getattr(h, "_command_pool", None), "_in_flight_messages", ())
-        for sent in tuple(in_flight):
-            if (
-                getattr(sent, "who", None) == 1
-                and (
-                    getattr(sent, "is_dimension_request", False) is True
-                    or getattr(sent, "is_status_request", False) is True
-                )
-                and getattr(sent, "dimension", None) in allowed_dims
-                and who1_poll_targets_entity(entity, sent, is_own_point=is_own_point)
-            ):
+        pool = getattr(h, "_command_pool", None)
+        for sent in tuple(getattr(pool, "_in_flight_messages", ())):
+            if _matches(sent):
+                return True
+        for ts, sent in tuple(getattr(pool, "_recent_who1_polls", ())):
+            if now - ts <= 1.0 and _matches(sent):
                 return True
     return False
 
