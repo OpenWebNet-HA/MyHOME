@@ -1295,3 +1295,59 @@
     class: OWNHeatingCommand
     method: actuators_status
     args: ["0#0"]
+
+- id: thermo.capture.dim20.valve_opened.write.zone5.act1
+  frame: "*#4*5#1*#20*2##"
+  direction: dimension_write
+  who: 4
+  what: null
+  where: "5"
+  where_param: ["1"]
+  dimension: 20
+  dimension_values: ["2"]
+  source: community-plant-capture
+  mcp_valid: true
+  mcp_notes: "Thermoregulation: Dimension 20 write opening motorized zone valve (state 2 = Opened) on zone 5 actuator 1, emitted by standalone H4691 thermostat behind MyHomeServer1 FW 2.87.13 (MyHOME#1038, tests/fixtures/traces/issue_1038_mhs1_pump/myhome_trace_MyHomeServer1_all_2026-11-28T21-19-14.json, frame 36)"
+  roundtrip: true
+
+- id: thermo.capture.dim20.valve_opened.resp.zone5.act1
+  frame: "*#4*5#1*20*2##"
+  direction: dimension_response
+  who: 4
+  what: null
+  where: "5"
+  where_param: ["1"]
+  dimension: 20
+  dimension_values: ["2"]
+  source: community-plant-capture
+  mcp_valid: true
+  mcp_notes: "Thermoregulation: Dimension 20 status report showing motorized zone valve Opened (state 2) on zone 5 actuator 1, 525 ms after *#4*5#1*#20*2## on MyHomeServer1 FW 2.87.13 (MyHOME#1038, tests/fixtures/traces/issue_1038_mhs1_pump/myhome_trace_MyHomeServer1_all_2026-11-28T21-19-14.json, frame 38)"
+  roundtrip: true
+
+- id: thermo.capture.dim20.valve_closed.write.zone5.act1
+  frame: "*#4*5#1*#20*3##"
+  direction: dimension_write
+  who: 4
+  what: null
+  where: "5"
+  where_param: ["1"]
+  dimension: 20
+  dimension_values: ["3"]
+  source: community-plant-capture
+  mcp_valid: true
+  mcp_notes: "Thermoregulation: Dimension 20 write closing motorized zone valve (state 3 = Closed) on zone 5 actuator 1 when switching to Frost Guard on MyHomeServer1 FW 2.87.13 (MyHOME#1038, tests/fixtures/traces/issue_1038_mhs1_pump/myhome_trace_MyHomeServer1_all_2026-11-28T21-16-50.json, frame 42)"
+  roundtrip: true
+
+- id: thermo.capture.dim20.valve_closed.resp.zone5.act1
+  frame: "*#4*5#1*20*3##"
+  direction: dimension_response
+  who: 4
+  what: null
+  where: "5"
+  where_param: ["1"]
+  dimension: 20
+  dimension_values: ["3"]
+  source: community-plant-capture
+  mcp_valid: true
+  mcp_notes: "Thermoregulation: Dimension 20 status report showing motorized zone valve Closed (state 3) on zone 5 actuator 1, 455 ms after *#4*5#1*#20*3## on MyHomeServer1 FW 2.87.13 (MyHOME#1038, tests/fixtures/traces/issue_1038_mhs1_pump/myhome_trace_MyHomeServer1_all_2026-11-28T21-16-50.json, frame 44)"
+  roundtrip: true
