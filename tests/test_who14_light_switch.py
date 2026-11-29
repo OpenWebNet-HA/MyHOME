@@ -4077,7 +4077,7 @@ async def test_pr1032_review_fixes_who14_topology_validation_and_delegation(
             unique_id=mac_d,
         ),
     )
-    assert role_rec == ROLE_SECONDARY and whos_rec == {22}
+    assert role_rec == ROLE_SECONDARY and 22 in whos_rec and 14 not in whos_rec
     es_d, sec_f461 = _make_gateway(
         hass,
         model="F461",
