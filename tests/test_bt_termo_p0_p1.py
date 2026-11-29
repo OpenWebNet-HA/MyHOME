@@ -1037,4 +1037,21 @@ async def test_zone_poll_skips_dim11_when_status_reply_reveals_valve_season(
     assert sent_dim7 == ["*#4*60*11##"]
 
 
+def test_standalone_explicit_manual_preserved_across_trailing_season(
+    hass: HomeAssistant,
+) -> None:
+    """Explicit standalone manual (*4*110*2## / *#4*2*7*1*0##) survives trailing season frames."""
+    z1 = _make_zone(hass, "2", standalone=True)
+    z1._handle_event(OWNMessage.parse("*4*110*2##"))
+    assert z1.extra_state_attributes.get("zone_operation") == "manual"
+    z1._handle_event(OWNMessage.parse("*4*1*2##"))
+    assert z1.extra_state_attributes.get("zone_operation") == "manual"
+
+    z2 = _make_zone(hass, "2", standalone=True)
+    z2._handle_event(OWNMessage.parse("*#4*2*7*1*0##"))
+    assert z2.extra_state_attributes.get("zone_operation") == "manual"
+    z2._handle_event(OWNMessage.parse("*4*1*2##"))
+    assert z2.extra_state_attributes.get("zone_operation") == "manual"
+
+
 

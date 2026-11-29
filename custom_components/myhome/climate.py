@@ -600,6 +600,9 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         # HVACMode.AUTO before any season was known, so a trailing *4*1*Z## / *4*0*Z## replaces
         # it without cancelling a real DIM 7 ``automatic`` mode (e.g. *#4*Z*7*3*0##).
         self._seasonless_auto = False
+        # True only while zone_operation=="manual" came from seasonless 410/510, so normal
+        # *4*110*Z## / *#4*Z*7*1*0## manual operation survives trailing *4*1*Z## season frames.
+        self._seasonless_manual = False
         # True while zone_operation is a comfort / eco state the zone reported in Dimension 7
         # context 3 (automatic), e.g. *#4*Z*7*3*3##: that is the zone's own AUTO, so its trailing
         # season frame keeps AUTO (PR #880 review rule), unlike a 107/108/207/208 preset.
@@ -3216,6 +3219,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         if master_mode == HVACMode.OFF:
             self._attr_hvac_mode = HVACMode.OFF
             self._seasonless_auto = False
+            self._seasonless_manual = False
             self._attr_hvac_action = HVACAction.OFF
             self._zone_operation = None
             self._mark_actuators_off()
@@ -4091,6 +4095,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             self._dim7_automatic_preset = (
                 state in ("comfort", "eco") and zone_context == "automatic"
             )
+            self._seasonless_manual = False
         if state in _ZONE_STATES_OFF:
             self._restore_nominal_before_protection()
             self._attr_hvac_mode = HVACMode.OFF
@@ -4958,11 +4963,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 or (
                     self._standalone
                     and self._zone_operation == "manual"
-                    and (
-                        self._attr_hvac_mode != HVACMode.AUTO
-                        or self._seasonless_auto
-                        or self._hvac_mode_restored
-                    )
+                    and (self._seasonless_manual or self._hvac_mode_restored)
                 )
             ):
                 # A zone in protection (102 / 202) or a preset (107 / 108 / 207 / 208) reports
@@ -4971,10 +4972,11 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 # the season frame (*4*1*Z## / *4*0*Z##) returning says it left protection or
                 # the preset and is running a normal setpoint again. On a standalone zone,
                 # returning from seasonless 410 / 510 (manual) via *4*1*Z## / *4*0*Z## also
-                # leaves manual operation (central-managed zones keep "manual" because
-                # *4*110*#Z## is followed by *4*1*Z##, and DIM 7 *#4*Z*7*3*0## keeps AUTO).
+                # leaves manual operation (normal *4*110*Z## / DIM 7 manual and central-managed
+                # *4*110*#Z## keep "manual" across trailing *4*1*Z## season frames).
                 self._zone_operation = None
             self._seasonless_auto = False
+            self._seasonless_manual = False
             season_mode = HVACMode.HEAT if message.season == SEASON_HEATING else HVACMode.COOL
             prev_mode = self._attr_hvac_mode
             # A HEAT / COOL that Home Assistant restored, not one the zone reported since the
@@ -5098,6 +5100,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 # Off (103 / 203 / 303) and anything not in the table clear it.
                 self._zone_operation = _ZONE_OPERATION.get(raw_what)
                 self._dim7_automatic_preset = False
+                self._seasonless_manual = raw_what in ("410", "510")
             if protection is not None:
                 # *4*102*#0## / *4*202*#0## is the central unit in antifreeze / thermal
                 # protection (WHO 4 p. 5, p. 64): the plant keeps its season and holds the
@@ -5251,6 +5254,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 raw_what = str(message).split("*")[2] if str(message).startswith("*4*") else ""
                 self._zone_operation = _ZONE_OPERATION.get(raw_what.split("#", 1)[0])
                 self._dim7_automatic_preset = False
+                self._seasonless_manual = False
             if message.mode == CLIMATE_MODE_AUTO and HVACMode.AUTO in self._attr_hvac_modes:
                 LOGGER.debug(
                     "%s %s",
@@ -5324,7 +5328,10 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 message.human_readable_log,
             )
             self._apply_zone_state(message)
-        elif message.message_type == MESSAGE_TYPE_ACTION:
+        elif (
+            message.message_type == MESSAGE_TYPE_ACTION
+            or getattr(message, "dimension", None) == 19
+        ):
             LOGGER.debug(
                 "%s %s",
                 self._gateway_handler.log_id,
