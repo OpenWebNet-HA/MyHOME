@@ -254,6 +254,11 @@ def test_p2_14_local_offset_release_refreshes_dim13_and_dim12_only_when_needed()
     # Bus command echo must not count as thermostat telemetry in poll health
     assert zone._poll_health.frames == frames_before
 
+    # Malformed parameterized *4*40#1*2## is ignored on both OWNd 2.0.2 and OWNd#190
+    zone._gateway_handler.request_zone_dimension.reset_mock()
+    zone.handle_event(OWNEvent.parse("*4*40#1*2##"))
+    zone._gateway_handler.request_zone_dimension.assert_not_called()
+
     # Synthetic *4*40*#2## via central unit is ignored on a standalone zone
     zone._gateway_handler.request_zone_dimension.reset_mock()
     zone.handle_event(_parse_typed("*4*40*#2##", _MESSAGE_TYPE_LOCAL_OFFSET_RELEASE))
@@ -367,14 +372,22 @@ def test_p2_helpers_work_with_both_typed_and_untyped_events() -> None:
     assert is_local_offset_release(SimpleNamespace(message_type="local_offset_release")) is True
     assert is_local_offset_release(SimpleNamespace(message_type=None, dimension=None, _what=40)) is True
     assert is_local_offset_release(SimpleNamespace(message_type=None, dimension=13, _what=40)) is False
+    assert (
+        is_local_offset_release(
+            SimpleNamespace(message_type=None, dimension=None, _what=40, _what_param=["1"])
+        )
+        is False
+    )
+    assert is_local_offset_release(OWNEvent.parse("*4*40#1*2##")) is False
     assert is_pump_call(SimpleNamespace(message_type="pump_call")) is True
     assert is_pump_call(SimpleNamespace(message_type=None, dimension=None, _what=4001)) is True
     assert is_pump_call(SimpleNamespace(message_type=None, dimension=20, _what=4001)) is False
-    assert (
-        _zone_address(
-            SimpleNamespace(
-                who=4, what=4001, what_param=["bad"], where="0", where_params=["1"], dimension=None
-            )
-        )
-        is None
-    )
+    for malformed in (
+        SimpleNamespace(
+            who=4, what=4001, what_param=["bad"], where="0", where_params=["1"], dimension=None
+        ),
+        OWNEvent.parse("*4*4001#1#2*0#3##"),
+        OWNEvent.parse("*4*4001#001*0#3##"),
+        OWNEvent.parse("*4*4001#\uff11*0#3##"),
+    ):
+        assert _zone_address(malformed) is None

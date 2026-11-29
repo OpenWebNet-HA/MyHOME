@@ -87,10 +87,13 @@ _MESSAGE_TYPE_LOCAL_OFFSET_RELEASE = "local_offset_release"
 
 
 def is_local_offset_release(message: Any) -> bool:
-    """Return True for WHO=4 WHAT 40 (*4*40*Z##) on both OWNd 2.0.2 and OWNd#190."""
+    """Return True for unparameterized WHO=4 WHAT 40 (*4*40*Z##) on both OWNd 2.0.2 and OWNd#190."""
     if getattr(message, "message_type", None) == _MESSAGE_TYPE_LOCAL_OFFSET_RELEASE:
         return True
     if getattr(message, "dimension", None) is not None:
+        return False
+    what_param = getattr(message, "what_param", None) or getattr(message, "_what_param", None)
+    if what_param:
         return False
     what = getattr(message, "what", None) or getattr(message, "_what", None)
     return str(what) == "40"
@@ -245,13 +248,12 @@ def _calling_zones(message: Any) -> tuple[list[str], str | None]:
     if what in ("4001", "4002", 4001, 4002):
         if four_zone_central_where(message) is not None:
             return [], interface
-        if what_param:
-            try:
-                calling_zone = int(what_param[0])
+        if len(what_param) == 1:
+            param_str = str(what_param[0])
+            if param_str.isascii() and param_str.isdigit() and len(param_str) <= 2:
+                calling_zone = int(param_str)
                 if 0 < calling_zone <= 99:
                     zones.append(str(calling_zone))
-            except (ValueError, TypeError):
-                pass
     clean_raw = str(raw_where).split("-")[-1] if raw_where is not None else ""
     if (
         not zones
