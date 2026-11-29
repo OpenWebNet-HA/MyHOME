@@ -42,9 +42,7 @@ from .const import (
     CONF_WHO,
     DOMAIN,
     LOGGER,
-    ROLE_SECONDARY,
     SERVICE_CALIBRATE_COVER,
-    TOPOLOGY_SHARED,
 )
 from .cover import is_native_point_cover
 from .cover_calibration import (
@@ -69,15 +67,38 @@ from .repairs import (
     resolve_cover_label,
 )
 from .sound_source import source_address, tuner_source, uses_who22_commands
-from .topology import (
-    entry_delegated_whos,
-    entry_primary_mac,
-    entry_role,
-    entry_topology,
-)
 
 PARALLEL_UPDATES = 0
 PLATFORM = Platform.BUTTON
+
+
+def prune_who14_lock_buttons(
+    hass: HomeAssistant,
+    config_entry: Any,
+    gateway: Any,
+) -> int:
+    """Remove stale WHO=14 Lock/Unlock buttons when a gateway cannot send WHO=14."""
+    if getattr(gateway, "supports_who14_commands", True) is not False:
+        return 0
+    registry = er.async_get(hass)
+    mac = str(getattr(gateway, "mac", "") or "")
+    data = getattr(config_entry, "data", None)
+    raw_mac = str(data.get(CONF_MAC, mac) if isinstance(data, Mapping) else mac)
+    mac_prefixes = tuple(p for p in dict.fromkeys((f"{mac}-".lower(), f"{raw_mac}-".lower())) if p != "-")
+    removed = 0
+    for registered in list(er.async_entries_for_config_entry(registry, config_entry.entry_id)):
+        if registered.domain != "button" or registered.platform != DOMAIN:
+            continue
+        uid_lower = registered.unique_id.lower()
+        reg_id = ""
+        for prefix in mac_prefixes:
+            if uid_lower.startswith(prefix):
+                reg_id = registered.unique_id[len(prefix) :]
+                break
+        if reg_id.startswith(("1-", "2-")) and reg_id.endswith(("-disable", "-enable")):
+            registry.async_remove(registered.entity_id)
+            removed += 1
+    return removed
 
 
 def _valid_device_address(address: str) -> bool:
@@ -252,26 +273,6 @@ async def async_setup_entry(
     def _supports_who14() -> bool:
         return getattr(gateway, "supports_who14_commands", True) is not False
 
-    def _has_pending_who14_secondary() -> bool:
-        """True when a shared-bus secondary delegating WHO 14 or {1, 2} has not loaded yet."""
-        delegated: set[int] = getattr(gateway, "delegated_away_whos", set())
-        if not (14 in delegated or {1, 2}.issubset(delegated)):
-            return False
-        for peer in hass.config_entries.async_entries(DOMAIN):
-            if peer.entry_id == config_entry.entry_id:
-                continue
-            if (
-                entry_topology(peer) == TOPOLOGY_SHARED
-                and entry_role(peer) == ROLE_SECONDARY
-                and entry_primary_mac(peer) == mac
-            ):
-                peer_whos = entry_delegated_whos(peer)
-                if (14 in peer_whos or {1, 2}.issubset(peer_whos)) and getattr(
-                    getattr(peer, "runtime_data", None), "gateway", None
-                ) is None:
-                    return True
-        return False
-
     def _create_buttons_for_device(dev_id: str | int, cfg: dict[str, Any]) -> list[ButtonEntity]:
         """Lock and unlock buttons for one actuator (a yaml entry or an announcement)."""
         if not _supports_who14():
@@ -338,21 +339,13 @@ async def async_setup_entry(
 
     def _registered_id(registered: er.RegistryEntry) -> str:
         if registered.platform == DOMAIN:
+            uid_lower = registered.unique_id.lower()
             for prefix in mac_prefixes:
-                if registered.unique_id.startswith(prefix):
-                    return registered.unique_id[len(prefix):]
+                if uid_lower.startswith(prefix.lower()):
+                    return registered.unique_id[len(prefix) :]
         return ""
 
-    if not _supports_who14() and not _has_pending_who14_secondary():
-        for registered in list(registered_entries):
-            if registered.domain != "button":
-                continue
-            reg_id = _registered_id(registered)
-            if (
-                (reg_id.startswith(("1-", "2-")))
-                and reg_id.endswith(("-disable", "-enable"))
-            ):
-                registry.async_remove(registered.entity_id)
+    if prune_who14_lock_buttons(hass, config_entry, gateway):
         registered_entries = er.async_entries_for_config_entry(registry, config_entry.entry_id)
 
     # Platform setup order is not guaranteed. Determine sensor/switch ownership
@@ -519,8 +512,8 @@ class DisableCommandButtonEntity(ButtonEntity, MyHOMEEntity):
         """Press the button; raise when the gateway rejects or never receives the frame."""
         cmd = OWNCommand.parse(f"*14*0*{self._full_where}##")
         if cmd is not None:
-            # A live F455 1.0.76 answered this frame with NACK (an F461 2.0.11 acknowledged it;
-            # why the F455 refused is unknown): the press must fail visibly, not return success.
+            # F450/F455 reject outbound WHO=14 before the bus, and F461/MyHomeServer1 NACK
+            # unpopulated addresses: the press must fail visibly, not return success.
             await async_send_confirmed(self._gateway_handler, cmd, name=self._display_name)
 
 
@@ -587,8 +580,8 @@ class EnableCommandButtonEntity(ButtonEntity, MyHOMEEntity):
         """Press the button; raise when the gateway rejects or never receives the frame."""
         cmd = OWNCommand.parse(f"*14*1*{self._full_where}##")
         if cmd is not None:
-            # A live F455 1.0.76 answered this frame with NACK (an F461 2.0.11 acknowledged it;
-            # why the F455 refused is unknown): the press must fail visibly, not return success.
+            # F450/F455 reject outbound WHO=14 before the bus, and F461/MyHomeServer1 NACK
+            # unpopulated addresses: the press must fail visibly, not return success.
             await async_send_confirmed(self._gateway_handler, cmd, name=self._display_name)
 
 

@@ -205,16 +205,28 @@ def who1_bus_gateways(handler: Any) -> tuple[Any, ...]:
     root = pri_gw if pri_gw is not None else handler
     sec_fn = getattr(root, "_get_secondary_for_who", None)
     stb_fn = getattr(root, "_get_standby_gateway", None)
-    return tuple(
-        h
-        for h in (
-            handler,
-            pri_gw,
-            sec_fn(1) if callable(sec_fn) else None,
-            stb_fn() if callable(stb_fn) else None,
-        )
-        if h is not None
-    )
+    candidates: list[Any] = [
+        handler,
+        pri_gw,
+        sec_fn(1) if callable(sec_fn) else None,
+        stb_fn() if callable(stb_fn) else None,
+    ]
+    root_hass = getattr(root, "hass", None)
+    root_mac = getattr(root, "mac", None)
+    if root_hass is not None and root_mac:
+        from .topology import dependents
+
+        for dep in dependents(root_hass, root_mac):
+            dep_gw = getattr(getattr(dep, "runtime_data", None), "gateway", None)
+            if dep_gw is not None:
+                candidates.append(dep_gw)
+    seen: set[int] = set()
+    result: list[Any] = []
+    for cand in candidates:
+        if cand is not None and id(cand) not in seen:
+            seen.add(id(cand))
+            result.append(cand)
+    return tuple(result)
 
 
 def who1_poll_targets_entity(
@@ -284,7 +296,9 @@ def is_who1_status_poll_reply(
     """Return True when ``message`` is a reply to a WHO=1 status/dimension poll or sweep."""
     if getattr(message, "_from_status_request", False) is True:
         return True
-    allowed_dims: tuple[int | None, ...] = (None, 1) if dimension in (None, 1) else (dimension,)
+    allowed_dims: tuple[int | None, ...] = (
+        (None, 1, 4) if dimension in (None, 1, 4) else (dimension,)
+    )
     for h in who1_bus_gateways(getattr(entity, "_gateway_handler", None)):
         if getattr(h, "sweep_active", False) is True:
             return True

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import ipaddress
 import typing
+from types import SimpleNamespace
 
 import voluptuous as vol
-from homeassistant.config_entries import ConfigEntry, OptionsFlowWithReload
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState, OptionsFlowWithReload
 from homeassistant.const import CONF_HOST, CONF_NAME, CONF_PASSWORD
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import selector
@@ -32,6 +33,7 @@ from .const import (
 )
 from .gateway import command_session_default, command_session_limit
 from .ignored import validate_ignored_addresses
+from .topology import entry_for_mac, entry_mac, entry_primary_mac, topology_signature
 from .typing_compat import flow_schema
 from .where_grammar import validate_standalone_zones
 
@@ -126,6 +128,8 @@ class MyhomeOptionsFlowHandler(
                 self._apply_topology(user_input, errors)
 
             if not errors:
+                old_topo_sig = topology_signature(self.config_entry)
+                old_primary_mac = entry_primary_mac(self.config_entry)
                 self.options[CONF_IGNORED_ADDRESSES] = parsed_ignored
                 self.options[CONF_STANDALONE_ZONES] = standalone_zones
                 self.options.update({CONF_WORKER_COUNT: user_input[CONF_WORKER_COUNT]})
@@ -181,6 +185,29 @@ class MyhomeOptionsFlowHandler(
                         self.hass.config_entries.async_schedule_reload(
                             self.config_entry.entry_id
                         )
+
+                # Changing a follower's topology/delegated WHOs/model can change its
+                # shared-bus primary's WHO=14 button creation/pruning and delegated
+                # subsystem discovery; OptionsFlowWithReload only reloads this entry.
+                proposed = SimpleNamespace(options=self.options, data=self.data)
+                new_topo_sig = topology_signature(proposed)
+                new_primary_mac = entry_primary_mac(proposed)
+                if new_topo_sig != old_topo_sig or (
+                    _model_update and (old_primary_mac or new_primary_mac)
+                ):
+                    my_mac = entry_mac(self.config_entry)
+                    for pri_mac in dict.fromkeys(
+                        m for m in (old_primary_mac, new_primary_mac) if m and m != my_mac
+                    ):
+                        pri_entry = entry_for_mac(self.hass, pri_mac)
+                        if (
+                            pri_entry is not None
+                            and getattr(pri_entry, "state", None)
+                            is ConfigEntryState.LOADED
+                        ):
+                            self.hass.config_entries.async_schedule_reload(
+                                pri_entry.entry_id
+                            )
 
                 return self.async_create_entry(title="", data=self.options)
 

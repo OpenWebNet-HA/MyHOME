@@ -568,6 +568,7 @@ class GatewayIdentityMixin:
         self.gateway._log_id = f"[{model} gateway - {self.gateway.host}]"
         self._trim_sending_workers(model)
         self._recheck_door_entry_locks()
+        self._recheck_who14_buttons()
         new_data = dict(self.config_entry.data)
         if new_data.get(CONF_NAME) == model:
             return
@@ -603,6 +604,33 @@ class GatewayIdentityMixin:
                     warn_if_locks_unsupported(primary, list(pri_locks.values()))
         elif (getattr(self, "is_standby", False) or locks) and callable(notify):
             notify()
+
+    def _recheck_who14_buttons(self) -> None:
+        """Prune stale WHO=14 Lock/Unlock buttons and refresh availability on in-band model change."""
+        hass = getattr(self, "hass", None)
+        entry = getattr(self, "config_entry", None)
+        if hass is None or entry is None:
+            return
+        from .button import prune_who14_lock_buttons
+
+        removed = prune_who14_lock_buttons(hass, entry, self)
+        notify = getattr(self, "_notify_availability", None)
+        if (removed or getattr(self, "_own_supports_who14_commands", True) is False) and callable(
+            notify
+        ):
+            notify()
+        if getattr(self, "is_follower", False):
+            primary_fn = getattr(self, "_get_primary_gateway", None)
+            primary = primary_fn() if callable(primary_fn) else None
+            pri_entry = getattr(primary, "config_entry", None) if primary is not None else None
+            if primary is not None and pri_entry is not None:
+                pri_removed = prune_who14_lock_buttons(hass, pri_entry, primary)
+                pri_notify = getattr(primary, "_notify_availability", None)
+                if (
+                    pri_removed
+                    or getattr(self, "_own_supports_who14_commands", True) is False
+                ) and callable(pri_notify):
+                    pri_notify()
 
     def _trim_sending_workers(self, model: str) -> None:
         """Stop the command workers a corrected model has no sessions for."""

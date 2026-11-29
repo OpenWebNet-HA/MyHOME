@@ -1198,6 +1198,7 @@
         "6": "6 - Door entry",
         "8": "8 - Video door entry / intercom",
         "9": "9 - Auxiliary",
+        "14": "14 - Actuator lock (special commands)",
         "15": "15 - CEN scenarios",
         "16": "16 - Sound diffusion",
         "18": "18 - Energy management",

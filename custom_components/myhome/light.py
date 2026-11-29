@@ -1044,8 +1044,7 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
 
     async def async_will_remove_from_hass(self) -> None:
         await self._cancel_fade_robustly()
-        self._brightness_refresh_again = False
-        self._brightness_refresh_next_preset = None
+        self._reset_brightness_refresh_guard()
         if self._brightness_refresh_task is not None:
             self._brightness_refresh_task.cancel()
         if self._level_zero_check_task is not None:
@@ -1680,6 +1679,7 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
             self._brightness_refresh_after = time.monotonic() + _BRIGHTNESS_REFRESH_WINDOW_S
             if aborted:
                 self._brightness_refresh_again = False
+                self._brightness_refresh_from_live = False
                 self._brightness_refresh_again_from_live = False
                 self._brightness_refresh_next_preset = None
             elif self._brightness_refresh_again:
