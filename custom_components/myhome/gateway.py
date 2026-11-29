@@ -342,8 +342,8 @@ ZONE_ACTUATOR_REQUEST_REFUSED = frozenset({"F455"})
 # - the F455 1.0.76 refuses ``*#4*#0*20##`` at once (NACK) and answers ``*#4*0#0*20##`` with the
 #   five actuators of its plant (ACK after 1.34-1.47 s), where the zone form
 #   (``ZONE_ACTUATOR_REQUEST_REFUSED``) and ``*#4*Z#0*20##`` name no actuator.
-# For humidity (dimension 60), all four humidity-forwarding gateways in own-firmware-oracle
-# (thermo-zone-requests: F459, F460, F461, MyHomeServer1) translate ``*#4*0*60##`` into the
+# For humidity (dimension 60), all five humidity-forwarding gateways in own-firmware-oracle
+# (thermo-zone-requests: 3488, F459, F460, F461, MyHomeServer1) translate ``*#4*0*60##`` into the
 # broadcast SCS query ``$06D200030308000000`` ("out"); the live MyHomeServer1 3.87.13 ACKed it
 # in 0.50 s with all 17 humidity-probe zones answering (myhomeserver1_live_2026-10-24, #886),
 # and the live F461 2.0.11 answered it in 2.13 s (f461_live_2026-10-23).
@@ -362,7 +362,7 @@ ALL_ZONE_REQUESTS: dict[str, dict[int, str]] = {
 # minutes later; twelve seconds after ``*#4*#0##`` and the zones were read from another client
 # it had its central unit and three zones (2026-11-18).
 # - The all-actuator request, where the firmware forwards it: live on F455, F461 and
-#   MyHomeServer1 (above); F450, F454, F459 and F460 by the oracle row above (not tried on a
+#   MyHomeServer1 (above); 3488, F450, F454, F459 and F460 by the oracle row above (not tried on a
 #   plant). Not sent where the oracle shows it dropped (H4684, MH200, MH202) nor on the MH201
 #   (not in the oracle, no capture). Every actuator answers as ``Z#N``: a fan coil creates its
 #   zone at once, a plain valve is kept until the zone is known to be a thermostat (#785), see
@@ -384,7 +384,7 @@ ALL_ACTUATORS_SWEEP_FRESH = 30.0
 CENTRAL_STATUS_REQUEST = "*#4*#0##"
 # Gateways whose emulated firmware did not forward the zone humidity request (``*#4*Z*60##``:
 # nack and nothing on the bus) in the own-firmware-oracle thermo-zone-requests suite
-# (findings/thermo-zone-requests.md on main, ``firmware_observed``, emulated firmware); F459,
+# (findings/thermo-zone-requests.md on main, ``firmware_observed``, emulated firmware); 3488, F459,
 # F460, F461 and MyHomeServer1 forwarded it, and the live F461 / MyHomeServer1 answer it.
 # Read from the OWNd profile first (``supports_heating_humidity_request``: ``True`` / ``False``
 # wins, ``None`` = unverified, OWNd#168 in 2.0.0b14); this table is the fallback for
@@ -398,7 +398,7 @@ HUMIDITY_REQUEST_REFUSED = frozenset({"F450", "F453", "F453AV", "F454", "F455", 
 # and not left as the whole string. The same key on every table of #792 / #793 / #794.
 KNOWN_GATEWAY_MODELS = frozenset(
     {
-        "F450", "F452", "F452V", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461",
+        "3488", "F450", "F452", "F452V", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461",
         "H4684", "H4890", "MH200", "MH200N", "MH201", "MH202", "MYHOMESERVER1",
     }
 )
