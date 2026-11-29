@@ -821,7 +821,7 @@ async def test_group3_audit_pr1033_deep_fixes(hass: HomeAssistant) -> None:
         hass,
         model="F461",
         options={
-            CONF_IGNORED_ADDRESSES: ["1/55", "2/56"],
+            CONF_IGNORED_ADDRESSES: ["1/55", "2/56", "2/88"],
             CONF_ADVANCED_COVERS: {"34": True, "99": True},
             CONF_COVER_MIN_POSITION_DELTAS: {"2-34": 5},
         },
@@ -833,13 +833,16 @@ async def test_group3_audit_pr1033_deep_fixes(hass: HomeAssistant) -> None:
     orphan_dev = dev_reg.async_get_or_create(
         config_entry_id=entry.entry_id,
         identifiers={(DOMAIN, f"{MAC}-2-88")},
-        name="Deleted Cover 88",
+        name="Ignored Cover 88",
     )
     orphan_cal = ent_reg.async_get_or_create(
         "button", DOMAIN, f"{MAC}-2-88-calibrate", config_entry=entry, device_id=orphan_dev.id
     )
     orphan_dis = ent_reg.async_get_or_create(
         "button", DOMAIN, f"{MAC}-1-55-disable", config_entry=entry
+    )
+    unignored_btn = ent_reg.async_get_or_create(
+        "button", DOMAIN, f"{MAC}-1-77-disable", config_entry=entry
     )
     foreign_btn = ent_reg.async_get_or_create(
         "button", DOMAIN, "ff:ff:ff:ff:ff:ff-1-99-disable", config_entry=entry
@@ -860,6 +863,7 @@ async def test_group3_audit_pr1033_deep_fixes(hass: HomeAssistant) -> None:
     assert ent_reg.async_get(orphan_cal.entity_id) is None
     assert ent_reg.async_get(orphan_dis.entity_id) is None
     assert dev_reg.async_get(orphan_dev.id) is None
+    assert ent_reg.async_get(unignored_btn.entity_id) is not None
     assert ent_reg.async_get(foreign_btn.entity_id) is not None
 
     # 2. MyHOMEImpulseCover manual delete prunes companion WHO=14 lock/unlock buttons + empty device

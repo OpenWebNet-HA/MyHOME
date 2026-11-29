@@ -384,21 +384,8 @@ async def async_setup_entry(
             CONF_DEVICE_MODEL: getattr(device, "model", None) or "Actuator",
         }))
 
-    # Prune orphaned lock/unlock and calibrate buttons whose parent actuator was deleted
-    # (e.g. while disabled/unloaded) or added to ignored_addresses.
-    yaml_calibration_covers: set[str] = set()
-    for cov_id, cov_cfg in configured_platforms.get("cover", {}).items():
-        if str(cov_cfg.get(CONF_WHO, "2")) != "2":
-            continue
-        cov_addr = Address.from_config(str(cov_id), cov_cfg)
-        if (
-            cov_addr.clean_key
-            and not ignored_actuators.is_ignored(2, cov_addr.where, cov_addr.interface)
-            and not is_exposed_on_bus(hass, config_entry, 2, cov_addr.clean_key)
-            and not _is_non_calibratable_cover(hass, config_entry, gateway.mac, cov_addr.clean_key)
-        ):
-            yaml_calibration_covers.add(cov_addr.clean_key)
-
+    # Prune registered lock/unlock and calibrate buttons whose address is explicitly
+    # ignored (without touching un-ignored buttons whose parent platform may load later).
     for reg_entry in list(registered_entries):
         if reg_entry.domain != "button" or not reg_entry.unique_id:
             continue
@@ -407,15 +394,15 @@ async def async_setup_entry(
             continue
         if reg_id.endswith(("-disable", "-enable")):
             act_key = reg_id.rsplit("-", 1)[0]
-            if act_key.startswith(("1-", "2-")) and act_key not in known_button_actuators:
-                prune_entity(hass, registry, reg_entry, config_entry.entry_id)
+            if act_key.startswith(("1-", "2-")):
+                who_str, _, dev_str = act_key.partition("-")
+                where, _, iface = dev_str.partition("#4#")
+                if ignored_actuators.is_ignored(int(who_str), where, iface or None):
+                    prune_entity(hass, registry, reg_entry, config_entry.entry_id)
         elif reg_id.endswith("-calibrate") and reg_id.startswith("2-"):
             dev_str = reg_id[2 : -len("-calibrate")]
-            if (
-                dev_str
-                and dev_str not in known_calibration_covers
-                and dev_str not in yaml_calibration_covers
-            ):
+            where, _, iface = dev_str.partition("#4#")
+            if dev_str and ignored_actuators.is_ignored(2, where, iface or None):
                 prune_entity(hass, registry, reg_entry, config_entry.entry_id)
 
     if _buttons:
