@@ -18,17 +18,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     permissions:
-      # On main / master / v2-* pushes: commit the coverage badge and generated
-      # doc tables (contents), and sync the trace issue (issues,
-      # scripts/update_trace_matrix.py).
-      contents: write
+      contents: read
+      # On main / master / v2-* pushes: sync the trace issue (scripts/update_trace_matrix.py).
       issues: write
 
     steps:
-      # Credentials are only kept for a push, where the commit step needs them.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: ${{ github.event_name == 'push' }} # zizmor: ignore[artipacked]
+          persist-credentials: false
 
       # MyHOME requires Home Assistant >= 2026.8 (Python 3.14.2+); pytest-homeassistant-custom-component
       # pins the exact core release it was built for, so the suite runs on the core users run.
@@ -54,22 +51,14 @@ jobs:
           python scripts/update_readme_coverage.py
 
       # Its own step so the token is only in this step's environment, never in
-      # the test run's.
-      - name: Commit coverage badge & documentation tables
+      # the test run's. Direct pushes to protected branches are disallowed by
+      # repository rulesets, so only the GitHub trace issue is synced here.
+      - name: Sync trace availability issue
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/v2-'))
         env:
           GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }} # update_trace_matrix.py: trace issue sync
         run: |
-          python scripts/sync_documentation.py --update || true
           python scripts/update_trace_matrix.py || true
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git add coverage.svg || true
-          git add README.md ROADMAP.md docs/roadmap.md docs/trace-availability.md docs/configuration/gateways.md docs/getting-started/hardware-compatibility.md docs/index.md docs/openwebnet-who-specifications.md docs/configuration/services.md || true
-          if ! git diff --staged --quiet; then
-            git commit -m "chore: auto-generate coverage badge & documentation tables [skip ci]"
-            git push || echo "No files pushed"
-          fi
 
       - name: Enforce 100% test coverage on ownd core
         run: |

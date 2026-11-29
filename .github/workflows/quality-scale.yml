@@ -27,15 +27,11 @@ jobs:
     name: Audit quality_scale.yaml
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    permissions:
-      # Commits the badge and README table on main / master / v2-* pushes.
-      contents: write
     steps:
-      # Credentials are only kept for a push, where the commit step needs them.
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: ${{ github.event_name == 'push' }} # zizmor: ignore[artipacked]
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -69,16 +65,3 @@ jobs:
           path: |
             quality_scale.json
             quality_scale.svg
-
-      - name: Commit badge and README table on the default branch
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/v2-'))
-        env:
-          REACHED: ${{ steps.audit.outputs.reached }}
-        run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git add quality_scale.svg README.md
-          if ! git diff --staged --quiet; then
-            git commit -m "chore: update quality scale badge and README table (${REACHED}) [skip ci]"
-            git push || echo "No files pushed"
-          fi

@@ -11,6 +11,7 @@
   ],
   "codeowners": [
     "@anotherjulien",
+    "@gdluck",
     "@GreenGrassBlueOcean"
   ],
   "config_flow": true,
