@@ -100,7 +100,12 @@ def _attach_live_entity(hass: HomeAssistant, entity: Any, entity_id: str) -> lis
     entity.async_write_ha_state = _write_state
     entity.async_schedule_update_ha_state = _write_state
     events: list[Event] = []
-    async_track_state_change_event(hass, [entity_id], events.append)
+
+    @callback
+    def _record_event(ev: Event) -> None:
+        events.append(ev)
+
+    async_track_state_change_event(hass, [entity_id], _record_event)
     return events
 
 
