@@ -884,3 +884,155 @@ test("setConfig and disarming while send is mid-flight suppress stale send compl
   assert.equal(el("send-safety-notice").style.display, "none");
   assert.equal(el("btn-send").disabled, true);
 });
+
+test("setConfig clears _gatewayInfo when mac changes and _refreshGatewayInfo suppresses stale _configSeq replies", async () => {
+  const card = create({ model: "MH202" });
+  card._gatewayInfo = {
+    model: "MH202",
+    model_key: "MH202",
+    firmware: "1.0.24",
+    crash_protections: {
+      model_key: "MH202",
+      model_known: true,
+      blanket_rule_count: 9,
+      gateway_rules: [{ rule_id: "mh202_who4_all_probes_001_099", summary: "MH202 probes" }],
+      delegated_peers: [],
+    },
+  };
+  card._render();
+  assert.equal(el("stat-gateway").textContent, "MH202 (1.0.24)");
+
+  // Start an in-flight _refreshGatewayInfo() for the first gateway before switching mac
+  let resolveStaleInfo;
+  card._hass.callWS = (payload) => {
+    if (payload.type === "myhome/bus_monitor/info") {
+      return new Promise((res) => { resolveStaleInfo = res; });
+    }
+    return Promise.resolve({});
+  };
+  const staleRefresh = card._refreshGatewayInfo();
+
+  // Updating title/max_frames WITHOUT changing mac preserves _gatewayInfo (though _configSeq increments)
+  card.setConfig({ title: "Same Gateway", max_frames: 400 });
+  assert.ok(card._gatewayInfo !== null);
+  assert.equal(el("stat-gateway").textContent, "MH202 (1.0.24)");
+
+  // Late response from before setConfig() is dropped by _configSeq guard
+  resolveStaleInfo({
+    gateway: { model: "H4684", model_key: "H4684", firmware: "2.0.54" },
+    stats: { total_rx: 999 },
+  });
+  await staleRefresh;
+  assert.equal(card._gatewayInfo.model, "MH202");
+  assert.notEqual(card._stats.total_rx, 999);
+
+  // Switching mac clears _gatewayInfo immediately so stale gateway badge/tooltip do not linger
+  let unsubscribed = false;
+  let resubscribedMac = null;
+  card._unsub = () => { unsubscribed = true; };
+  card._hass.connection = {
+    subscribeMessage: async (_cb, payload) => {
+      resubscribedMac = payload.mac;
+      return () => {};
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  let resolveOldMacInfo;
+  card._hass.callWS = (payload) => {
+    if (payload.type === "myhome/bus_monitor/info" && !payload.mac) {
+      return new Promise((res) => { resolveOldMacInfo = res; });
+    }
+    if (payload.type === "myhome/bus_monitor/history") {
+      return Promise.resolve({
+        frames: [],
+        gateway: {
+          model: "F461",
+          model_key: "F461",
+          firmware: "2.0.11",
+          crash_protections: {
+            model_key: "F461",
+            model_known: true,
+            blanket_rule_count: 9,
+            gateway_rules: [],
+            delegated_peers: [],
+          },
+        },
+      });
+    }
+    return Promise.resolve({});
+  };
+  const oldMacRefresh = card._refreshGatewayInfo();
+
+  card.setConfig({ title: "Second Gateway", mac: "00:03:50:00:04:61" });
+  assert.equal(card._gatewayInfo, null, "switching mac clears _gatewayInfo immediately");
+  assert.equal(el("stat-gateway").textContent, "Unknown");
+  assert.equal(unsubscribed, true);
+
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(resubscribedMac, "00:03:50:00:04:61");
+  assert.equal(el("stat-gateway").textContent, "F461 (2.0.11)");
+
+  // Now resolve the stale info reply from the previous mac — must NOT overwrite F461!
+  resolveOldMacInfo({
+    gateway: { model: "MH202", model_key: "MH202", firmware: "1.0.24" },
+  });
+  await oldMacRefresh;
+  assert.equal(el("stat-gateway").textContent, "F461 (2.0.11)");
+  card.disconnectedCallback();
+});
+
+test("MyHomeServer1 display casing renders mixed-case in stats badge, tooltip, delegated peers, block banner, and cautions", () => {
+  const card = create({ model: "MYHOMESERVER1" });
+  card._gatewayInfo = {
+    model: "MYHOMESERVER1",
+    model_key: "MYHOMESERVER1",
+    firmware: "3.87.13",
+    crash_protections: {
+      model_key: "MYHOMESERVER1",
+      model_known: true,
+      blanket_rule_count: 9,
+      gateway_rules: [
+        { rule_id: "who22_bare_what_33_44_45", summary: "Bare WHO 22" },
+      ],
+      delegated_peers: [{ role: "secondary", model_key: "MYHOMESERVER1" }],
+    },
+  };
+  card._render();
+  assert.equal(el("stat-gateway").textContent, "MyHomeServer1 (3.87.13)");
+  assert.match(el("stat-gateway-wrap").title, /MyHomeServer1-specific/);
+  assert.match(el("stat-gateway-wrap").title, /delegated peers: MyHomeServer1/);
+  assert.doesNotMatch(el("stat-gateway-wrap").title, /MYHOMESERVER1/);
+
+  card._toggleArmed(true);
+  card._applySafetyVerdict("*22*33*3#1#1##", {
+    valid: true,
+    blocked: true,
+    severity: "crash",
+    rule_id: "who22_bare_what_33_44_45",
+    reason: "WHO 22 bare WHAT 33 without #parameters crashes the sound daemon on MyHomeServer1.",
+    target_model: "MYHOMESERVER1",
+    delegated_from: "MYHOMESERVER1",
+    affected_models: ["3488", "MYHOMESERVER1"],
+    oracle_ref: "own-firmware-oracle/sound-who22-what",
+  });
+  const notice = el("send-safety-notice");
+  assert.match(notice.innerHTML, /Blocked for MyHomeServer1 \(routed via MyHomeServer1\)/);
+  assert.doesNotMatch(notice.innerHTML, /MYHOMESERVER1/);
+
+  card._applySafetyVerdict("*22*33*3#1#1##", {
+    valid: true,
+    blocked: false,
+    severity: "warning",
+    rule_id: "unknown_gateway_model_specific",
+    reason: "Target gateway model is unknown.",
+    target_model: "",
+    delegated_from: null,
+    affected_models: ["3488", "MYHOMESERVER1"],
+  });
+  assert.match(notice.innerHTML, /Affected models: 3488, MyHomeServer1/);
+  assert.doesNotMatch(notice.innerHTML, /MYHOMESERVER1/);
+  card._toggleArmed(false);
+});
+

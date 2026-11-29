@@ -91,6 +91,11 @@ class MyHomeBusCard extends HTMLElement {
   }
 
   setConfig(config) {
+    const prevMac =
+      this._config && this._config.mac != null
+        ? String(this._config.mac).trim()
+        : "";
+    const hasPrevConfig = this._config != null;
     this._config = Object.assign(
       {
         title: "MyHOME OpenWebNet Bus Monitor",
@@ -102,6 +107,9 @@ class MyHomeBusCard extends HTMLElement {
     if (this._config.title == null) {
       this._config.title = "MyHOME OpenWebNet Bus Monitor";
     }
+    const nextMac =
+      this._config.mac != null ? String(this._config.mac).trim() : "";
+    const macChanged = hasPrevConfig && prevMac !== nextMac;
     const parsedMax = Number(this._config.max_frames);
     this._maxDisplayFrames =
       Number.isFinite(parsedMax) && parsedMax > 0
@@ -117,6 +125,20 @@ class MyHomeBusCard extends HTMLElement {
     this._checkSeq++;
     this._lastCheck = null;
     this._hasSendError = false;
+    if (macChanged) {
+      this._gatewayInfo = null;
+      if (this._unsub) {
+        try { this._unsub(); } catch (e) {}
+        this._unsub = null;
+        if (
+          this._hass &&
+          this._hass.connection &&
+          typeof this._hass.connection.subscribeMessage === "function"
+        ) {
+          this._subscribeStream();
+        }
+      }
+    }
     this._render();
   }
 
@@ -201,6 +223,7 @@ class MyHomeBusCard extends HTMLElement {
 
   async _loadHistory() {
     if (!this._hass) return;
+    const configSeq = this._configSeq;
     try {
       // Backfill as much as the card can show: after an HA restart the startup status
       // sweep easily exceeds 50 frames. Unfiltered on purpose - the WHO / WHERE / direction
@@ -209,6 +232,7 @@ class MyHomeBusCard extends HTMLElement {
       const res = await this._hass.callWS(
         this._wsPayload("myhome/bus_monitor/history", { limit: this._maxDisplayFrames })
       );
+      if (configSeq !== this._configSeq) return;
       if (res && res.frames) {
         const existingKeys = new Set(
           this._frames.map((f) => `${f.timestamp}_${f.raw}_${f.direction}`)
@@ -1046,12 +1070,20 @@ class MyHomeBusCard extends HTMLElement {
     }
   }
 
+  _formatModelName(name) {
+    const s = String(name || "").trim();
+    if (s.toUpperCase() === "MYHOMESERVER1") return "MyHomeServer1";
+    return s;
+  }
+
   async _refreshGatewayInfo() {
     if (!this._hass) return;
+    const configSeq = this._configSeq;
     try {
       const infoRes = await this._hass.callWS(
         this._wsPayload("myhome/bus_monitor/info")
       );
+      if (configSeq !== this._configSeq) return;
       if (infoRes && typeof infoRes === "object") {
         let changed = false;
         if (infoRes.gateway) {
@@ -1065,7 +1097,9 @@ class MyHomeBusCard extends HTMLElement {
         if (changed) this._updateStats();
       }
     } catch (err) {
-      console.debug("MyHOME Bus Monitor: Failed to refresh gateway info", err);
+      if (configSeq === this._configSeq) {
+        console.debug("MyHOME Bus Monitor: Failed to refresh gateway info", err);
+      }
     }
   }
 
@@ -1127,8 +1161,8 @@ class MyHomeBusCard extends HTMLElement {
     this._hasSendError = false;
 
     if (res && res.blocked === true) {
-      const target = res.target_model ? String(res.target_model).trim() : "";
-      const delegated = res.delegated_from ? String(res.delegated_from).trim() : "";
+      const target = res.target_model ? this._formatModelName(res.target_model) : "";
+      const delegated = res.delegated_from ? this._formatModelName(res.delegated_from) : "";
       const isInvalid = res.severity === "invalid";
       let heading = "Blocked";
       if (!isInvalid && target) {
@@ -1152,8 +1186,8 @@ class MyHomeBusCard extends HTMLElement {
     }
 
     if (res && res.severity === "warning") {
-      const target = res.target_model ? String(res.target_model).trim() : "";
-      const delegated = res.delegated_from ? String(res.delegated_from).trim() : "";
+      const target = res.target_model ? this._formatModelName(res.target_model) : "";
+      const delegated = res.delegated_from ? this._formatModelName(res.delegated_from) : "";
       const heading = target && delegated
         ? `Caution (routed to ${target} via ${delegated})`
         : "Caution";
@@ -1164,9 +1198,12 @@ class MyHomeBusCard extends HTMLElement {
       if (
         Array.isArray(res.affected_models) &&
         res.affected_models.length > 0 &&
-        !res.affected_models.some((m) => reason.includes(String(m)))
+        !res.affected_models.some(
+          (m) => reason.includes(String(m)) || reason.includes(this._formatModelName(m))
+        )
       ) {
-        modelsHtml = ` <span>(Affected models: ${this._escapeHtml(res.affected_models.join(", "))})</span>`;
+        const displayModels = res.affected_models.map((m) => this._formatModelName(m));
+        modelsHtml = ` <span>(Affected models: ${this._escapeHtml(displayModels.join(", "))})</span>`;
       }
       const refHtml = res.oracle_ref
         ? ` <code>(${this._escapeHtml(res.oracle_ref)})</code>`
@@ -1385,10 +1422,11 @@ class MyHomeBusCard extends HTMLElement {
         (!cp || cp.model_known !== false) &&
         gw.model_key &&
         String(gw.model_key).trim();
-      const rawModel =
+      const rawModel = this._formatModelName(
         knownKey ||
         (gw.model && String(gw.model).trim()) ||
-        "Unknown";
+        "Unknown"
+      );
       const fw = gw.firmware && String(gw.firmware).trim();
       const hasFw = fw && fw.toLowerCase() !== "unknown";
       const gwLabel = hasFw ? `${rawModel} (${fw})` : rawModel;
@@ -1407,9 +1445,9 @@ class MyHomeBusCard extends HTMLElement {
         if (Array.isArray(cp.delegated_peers) && cp.delegated_peers.length > 0) {
           const peerLabels = cp.delegated_peers
             .map((p) => {
-              if (typeof p === "string") return p.trim();
+              if (typeof p === "string") return this._formatModelName(p);
               if (p && typeof p === "object") {
-                return String(p.model_key || p.model || p.mac || "").trim();
+                return this._formatModelName(p.model_key || p.model || p.mac || "");
               }
               return "";
             })
@@ -1427,9 +1465,9 @@ class MyHomeBusCard extends HTMLElement {
         gwWrap.title = gwTooltip;
       }
     }
-    if (ver && this._gatewayInfo) {
-      const intVer = this._gatewayInfo.integration_version || CARD_VERSION;
-      const owndVer = this._gatewayInfo.ownd_version;
+    if (ver) {
+      const intVer = gw.integration_version || CARD_VERSION;
+      const owndVer = gw.ownd_version;
       ver.textContent = owndVer && owndVer !== "unknown" ? `v${intVer} (OWNd ${owndVer})` : `v${intVer}`;
     }
   }
@@ -1651,12 +1689,13 @@ ${framesText}
     const origText = btn ? btn.innerHTML : "💾 Export Trace";
     if (btn) btn.innerHTML = "⏳ Exporting...";
 
+    const configSeq = this._configSeq;
     if (this._hass) {
       try {
         const infoRes = await this._hass.callWS(
           this._wsPayload("myhome/bus_monitor/info")
         );
-        if (infoRes) {
+        if (infoRes && configSeq === this._configSeq) {
           if (infoRes.gateway) this._gatewayInfo = infoRes.gateway;
           if (infoRes.stats) {
             this._stats = Object.assign({}, this._stats, infoRes.stats);
@@ -1787,12 +1826,13 @@ ${framesText}
     if (btn) btn.innerHTML = "⏳ Generating...";
 
     // Try fetching the freshest gateway & buffer telemetry from backend
+    const reportConfigSeq = this._configSeq;
     if (this._hass) {
       try {
         const infoRes = await this._hass.callWS(
           this._wsPayload("myhome/bus_monitor/info")
         );
-        if (infoRes) {
+        if (infoRes && reportConfigSeq === this._configSeq) {
           if (infoRes.gateway) this._gatewayInfo = infoRes.gateway;
           if (infoRes.stats) {
             this._stats = Object.assign({}, this._stats, infoRes.stats);

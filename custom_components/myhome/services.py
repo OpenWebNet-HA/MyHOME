@@ -41,6 +41,8 @@ from .frame_safety import (
 )
 from .frame_safety import (
     evaluate_frame_safety,
+    format_gateway_model,
+    parse_sendable_frame,
 )
 from .frame_safety import (
     gateway_crash_frame_reason as gateway_crash_frame_reason,
@@ -351,7 +353,6 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
         _LOGGER.debug("Handling message `%s` to be sent to `%s`", message, gateway)
         handler = _require_gateway_handler(hass, gateway)
-        from OWNd.message import OWNCommand
 
         def _invalid_frame() -> ServiceValidationError:
             _LOGGER.error("Could not parse message `%s`, not sending it.", message)
@@ -390,7 +391,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 "%s Refusing to send crash frame `%s` on %s (%s, %s): %s",
                 handler.log_id,
                 message,
-                verdict.target_model or "gateway",
+                format_gateway_model(verdict.target_model) or "gateway",
                 verdict.rule_id,
                 verdict.oracle_ref or "oracle",
                 verdict.reason,
@@ -407,15 +408,15 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         # stripped.
         if verdict.blocked or not is_valid_ascii_own_frame(message):
             raise _invalid_frame()
-        own_message = OWNCommand.parse(message)
-        if own_message is None or not own_message.is_valid:  # pragma: no cover - validated by evaluate_frame_safety
+        own_message = parse_sendable_frame(message)
+        if own_message is None:  # pragma: no cover - validated by evaluate_frame_safety
             raise _invalid_frame()
         if verdict.severity == "warning" and verdict.reason:
             _LOGGER.warning(
                 "%s Caution sending `%s` on %s (%s): %s",
                 handler.log_id,
                 message,
-                verdict.target_model or "gateway",
+                format_gateway_model(verdict.target_model) or "gateway",
                 verdict.rule_id,
                 verdict.reason,
             )

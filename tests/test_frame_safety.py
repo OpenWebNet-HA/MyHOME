@@ -758,7 +758,7 @@ def test_mock_handler_who4_target_fallback() -> None:
         ("*22*60*3#1#1##", ("MH202",), "F461", "noreply_who22_high_what"),
         ("*22*99*3#1#1##", ("MH202",), "F461", "noreply_who22_high_what"),
         ("*22*120*3#1#1##", ("MH202",), "F461", "noreply_who22_high_what"),
-        ("*#13**27##", ("MH200", "MH200N", "MYHOMESERVER1"), "F461", "noreply_who13_dim27"),
+        ("*#13**27##", ("3488", "MH200", "MH200N", "MYHOMESERVER1"), "F461", "noreply_who13_dim27"),
     ],
 )
 def test_noreply_warning_verdicts(
@@ -1577,3 +1577,318 @@ async def test_unparseable_crash_frame_worker_pool_and_destructive_fallback(
     assert v_unparsed_ownd.blocked is True
     assert v_unparsed_ownd.severity == "crash"
     assert v_unparsed_ownd.rule_id == "ownd_destructive_frame"
+
+
+# ---------------------------------------------------------------------------
+# 12. PR #1036 @gdluck review regressions (Items 1-4 + accuracy/UX nits)
+# ---------------------------------------------------------------------------
+
+
+def test_review_item1_3488_who13_dim27_and_myhomeserver1_display_casing() -> None:
+    """Item 1 & Nit 2: 3488 warns on *#13**27##, and MYHOMESERVER1 formats as MyHomeServer1 in human prose."""
+    from custom_components.myhome.frame_safety import format_gateway_model
+
+    assert format_gateway_model("MYHOMESERVER1") == "MyHomeServer1"
+    assert format_gateway_model("myhomeserver1") == "MyHomeServer1"
+    assert format_gateway_model("F461") == "F461"
+    assert format_gateway_model("") == ""
+
+    v_3488 = evaluate_frame_safety(_make_handler("3488"), "*#13**27##")
+    assert v_3488.valid is True
+    assert v_3488.blocked is False
+    assert v_3488.severity == "warning"
+    assert v_3488.rule_id == "noreply_who13_dim27"
+    assert "3488" in v_3488.affected_models
+    assert "stored descriptor is empty" in (v_3488.reason or "")
+
+    v_mhs1 = evaluate_frame_safety(_make_handler("MYHOMESERVER1"), "*#13**27##")
+    assert v_mhs1.severity == "warning"
+    assert v_mhs1.target_model == "MYHOMESERVER1"
+    assert "MyHomeServer1" in (v_mhs1.reason or "")
+    assert "MYHOMESERVER1" not in (v_mhs1.reason or "")
+
+    v_mhs1_crash = evaluate_frame_safety(_make_handler("MYHOMESERVER1"), "*22*33*3#1#1##")
+    assert v_mhs1_crash.blocked is True
+    assert v_mhs1_crash.target_model == "MYHOMESERVER1"
+    assert "MyHomeServer1" in (v_mhs1_crash.reason or "")
+    assert "MYHOMESERVER1" not in (v_mhs1_crash.reason or "")
+
+    v_unknown_mhs1 = evaluate_frame_safety(_make_handler(""), "*22*33*3#1#1##")
+    assert v_unknown_mhs1.severity == "warning"
+    assert "MyHomeServer1" in (v_unknown_mhs1.reason or "")
+    assert "MYHOMESERVER1" not in (v_unknown_mhs1.reason or "")
+
+    # Delegating primary with MYHOMESERVER1 displays as MyHomeServer1 in delegated_from
+    mh202 = _make_handler("MH202", mac="00:03:50:00:02:02")
+    mhs1_delegating = _make_handler("MYHOMESERVER1", delegated=lambda _msg: mh202)
+    v_del = evaluate_frame_safety(mhs1_delegating, "*#4*001##")
+    assert v_del.delegated_from == "MyHomeServer1"
+
+
+async def test_review_item2_unified_parser_across_check_ws_and_send_message(
+    hass: Any,
+    attach_gateway: Any,
+) -> None:
+    """Item 2: *#99*1## and *99*1*1## parse identically in parse_sendable_frame, check_frame, WS send, and send_message."""
+    from homeassistant.components import websocket_api
+
+    from custom_components.myhome.frame_safety import parse_sendable_frame
+    from custom_components.myhome.websocket import ws_bus_monitor_check_frame, ws_bus_monitor_send
+
+    await services.async_setup_services(hass)
+    f461 = _make_handler("F461", mac="00:03:50:99:04:61")
+    f461.log_id = "[F461]"
+    f461.send = AsyncMock()
+    f461.send_status_request = AsyncMock()
+    attach_gateway("00:03:50:99:04:61", f461)
+
+    # Edge rejections in parse_sendable_frame
+    assert parse_sendable_frame("") is None
+    assert parse_sendable_frame("not_a_frame") is None
+    assert parse_sendable_frame("*#*1##") is None
+    assert parse_sendable_frame("*#123456789##") is None
+    assert parse_sendable_frame("*#13**#0*15*00##") is None
+    assert parse_sendable_frame("*#4*2*#22##") is None
+    assert parse_sendable_frame("*1*2##") is None
+    assert (
+        parse_sendable_frame(
+            "*1*1*12##",
+            parse_fn=lambda _f: SimpleNamespace(is_valid=False),
+        )
+        is None
+    )
+
+    # 1. Unregistered subsystem status request *#99*1## -> status request on all paths
+    cmd_sr = parse_sendable_frame("*#99*1##")
+    assert cmd_sr is not None and cmd_sr.is_valid is True and cmd_sr.is_status_request is True
+
+    await hass.services.async_call(
+        DOMAIN,
+        services.SERVICE_SEND_MESSAGE,
+        {ATTR_GATEWAY: "00:03:50:99:04:61", ATTR_MESSAGE: "*#99*1##"},
+        blocking=True,
+    )
+    f461.send_status_request.assert_awaited_once()
+    assert str(f461.send_status_request.await_args.args[0]) == "*#99*1##"
+    f461.send.assert_not_awaited()
+
+    # 2. Unregistered subsystem command *99*1*1## -> command send on all paths
+    f461.send_status_request.reset_mock()
+    cmd_ev = parse_sendable_frame("*99*1*1##")
+    assert cmd_ev is not None and cmd_ev.is_valid is True and cmd_ev.is_status_request is False
+
+    await hass.services.async_call(
+        DOMAIN,
+        services.SERVICE_SEND_MESSAGE,
+        {ATTR_GATEWAY: "00:03:50:99:04:61", ATTR_MESSAGE: "*99*1*1##"},
+        blocking=True,
+    )
+    f461.send.assert_awaited_once()
+    assert str(f461.send.await_args.args[0]) == "*99*1*1##"
+    f461.send_status_request.assert_not_awaited()
+
+    # Both also pass WS check_frame and WS send identically
+    conn = MagicMock(spec=websocket_api.ActiveConnection)
+    conn.user.is_admin = True
+    conn.send_result = MagicMock()
+    conn.send_error = MagicMock()
+    for idx, raw in enumerate(("*#99*1##", "*99*1*1##"), start=1):
+        ws_bus_monitor_check_frame(
+            hass,
+            conn,
+            {"id": idx, "type": "myhome/bus_monitor/check_frame", "mac": "00:03:50:99:04:61", "frame": raw},
+        )
+        ws_bus_monitor_send(
+            hass,
+            conn,
+            {"id": 10 + idx, "type": "myhome/bus_monitor/send", "mac": "00:03:50:99:04:61", "frame": raw},
+        )
+    await hass.async_block_till_done()
+    conn.send_error.assert_not_called()
+    assert conn.send_result.call_count == 4
+
+
+@pytest.mark.parametrize(
+    ("frame", "expected_rule"),
+    [
+        # CRASH-01: bare '#' in WHERE
+        ("*#4*###", "who4_bt_termo_bare_hash_where"),
+        ("*4*1*###", "who4_bt_termo_bare_hash_where"),
+        ("*#4*#*0##", "who4_bt_termo_bare_hash_where"),
+        ("*#4*#*14##", "who4_bt_termo_bare_hash_where"),
+        ("*#4*#*#14*0215*1##", "who4_bt_termo_bare_hash_where"),
+        ("*#4*#*#11*1##", "who4_bt_termo_bare_hash_where"),
+        ("*#04*###", "who4_bt_termo_bare_hash_where"),
+        # CRASH-03: len(WHO) >= 5, len(Extract_dove()) >= 10, or dim write len(V0) >= 5
+        ("*#00004*1*0##", "who4_bt_termo_buffer_overflow"),
+        ("*00004*1*1##", "who4_bt_termo_buffer_overflow"),
+        ("*#4*1234567890*0##", "who4_bt_termo_buffer_overflow"),
+        ("*#4*0123456789##", "who4_bt_termo_buffer_overflow"),
+        ("*4*1*#012345678##", "who4_bt_termo_buffer_overflow"),
+        ("*#4*1*#11*12345##", "who4_bt_termo_buffer_overflow"),
+        ("*#4*1*#20*12345##", "who4_bt_termo_buffer_overflow"),
+        ("*#4*1*#0*12345##", "who4_bt_termo_buffer_overflow"),
+        ("*#4*1*#7*12345*1##", "who4_bt_termo_buffer_overflow"),
+        ("*#4*1*#14*00215*1##", "who4_dim14_5digit_setpoint"),
+        # CRASH-04: #14 < 2 values, or #7 setpoint M*F without 3rd value
+        ("*#4*1*#14##", "who4_bt_termo_missing_write_args"),
+        ("*#4*1*#14*0200##", "who4_bt_termo_missing_write_args"),
+        ("*#4*1*#14*0200*##", "who4_bt_termo_missing_write_args"),
+        ("*#4*1*#14*0200*###", "who4_bt_termo_missing_write_args"),
+        ("*#4*#0*#14*0200##", "who4_bt_termo_missing_write_args"),
+        ("*#4*1*#7*0*1##", "who4_bt_termo_missing_write_args"),
+        ("*#4*1*#7*1*1##", "who4_bt_termo_missing_write_args"),
+        ("*#4*1*#7*2*1##", "who4_bt_termo_missing_write_args"),
+        ("*#4*1*#7*3*1##", "who4_bt_termo_missing_write_args"),
+        ("*#4*1*#7*0*31##", "who4_bt_termo_missing_write_args"),
+        ("*#4*1*#7*1*1*##", "who4_bt_termo_missing_write_args"),
+        ("*#4*1*#7*1*1*###", "who4_bt_termo_missing_write_args"),
+        ("*#4*1*#7**1##", "who4_bt_termo_missing_write_args"),
+        ("*#4*1*#7*#*1##", "who4_bt_termo_missing_write_args"),
+        ("*#4*1*#7**31##", "who4_bt_termo_missing_write_args"),
+    ],
+)
+async def test_review_item3_bt_termo_crash01_03_04_blocked_without_ownd_189(
+    hass: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    frame: str,
+    expected_rule: str,
+) -> None:
+    """Item 3: CRASH-01/03/04 are blocked with severity='crash' even when OWNd==2.0.2 lacks OWNd#189."""
+    monkeypatch.setattr(services, "_ownd_destructive_frame_reason", None)
+    f461 = _make_handler("F461")
+
+    verdict = evaluate_frame_safety(f461, frame)
+    assert verdict.blocked is True
+    assert verdict.severity == "crash"
+    assert verdict.rule_id == expected_rule
+    assert verdict.scope == "blanket"
+
+    blanket = evaluate_blanket_crash_safety(frame)
+    assert blanket.blocked is True
+    assert blanket.severity == "crash"
+    assert blanket.rule_id == expected_rule
+
+
+@pytest.mark.parametrize(
+    "safe_frame",
+    [
+        "*#4*1*#11*1234##",
+        "*#4*123456789*0##",
+        "*#4*#10#1#4#01*20##",
+        "*#4*11#4#01#12##",
+        "*#4*1*#14*0215*1##",
+        "*#4*1*#7*1*1*0215##",
+        "*#4*1*#7*1*0##",
+        "*#4*1*#7*1*3##",
+        "*#4*1*#7*1*4##",
+        "*#4*1*#7*0*5##",
+        "*#4*1*#7*1*31##",
+        "*#4*1*#7*1*32##",
+        "*#4*1*#7*0*11##",
+        "*#4*1*#7*1*##",
+        "*#4*#0*#30*25*12*2026##",
+        "*#4*#0*#31*14*30##",
+        "*#4*#0*#32*02*00##",
+    ],
+)
+def test_review_item3_bt_termo_safe_controls_not_blocked(
+    monkeypatch: pytest.MonkeyPatch,
+    safe_frame: str,
+) -> None:
+    """Item 3: QEMU-verified safe 4-char V0, 9-char WHERE, #7 non-setpoint, and 3-arg #7 writes pass."""
+    monkeypatch.setattr(services, "_ownd_destructive_frame_reason", None)
+    verdict = evaluate_frame_safety(_make_handler("F461"), safe_frame)
+    assert verdict.valid is True
+    assert verdict.blocked is False
+    assert verdict.severity is None
+
+
+def test_review_item3_bt_termo_unparseable_dim_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Item 3: Unparseable non-crashing #7/# forms stay invalid, while 5-char V0 on bare #* still blocks as crash."""
+    monkeypatch.setattr(services, "_ownd_destructive_frame_reason", None)
+    f461 = _make_handler("F461")
+    for non_crash_invalid in ("*#4*1*#7##", "*#4*1*#*1##"):
+        v_inv = evaluate_frame_safety(f461, non_crash_invalid)
+        assert v_inv.blocked is True
+        assert v_inv.severity == "invalid"
+        assert v_inv.rule_id == "invalid_frame_format"
+
+    for crash_overflow in ("*#4*1*#11#1*12345##", "*#4*1*#*12345##"):
+        v_crash = evaluate_frame_safety(f461, crash_overflow)
+        assert v_crash.blocked is True
+        assert v_crash.severity == "crash"
+        assert v_crash.rule_id == "who4_bt_termo_buffer_overflow"
+
+
+async def test_review_item3_worker_pool_drops_bare_hash_where_crash01(
+    hass: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Item 3: CommandWorkerPool drops *#4*#*0## as severity='crash' even on OWNd==2.0.2."""
+    monkeypatch.setattr(services, "_ownd_destructive_frame_reason", None)
+    ready = asyncio.Event()
+    ready.set()
+    bus_monitor = MagicMock()
+    bus_monitor.record_frame = MagicMock()
+    handler = SimpleNamespace(
+        hass=hass,
+        _model_key="F461",
+        mac="00:03:50:de:ad:45",
+        log_id="[F461]",
+        command_session_idle_timeout=5.0,
+        bus_monitor=bus_monitor,
+        config_entry=None,
+        gateway=SimpleNamespace(
+            model_name="F461",
+            model="F461",
+            profile=SimpleNamespace(max_queue_size=50, command_queue_delay=0.0),
+        ),
+        _delegated_target=lambda _msg: None,
+        _failover_target=lambda _msg: None,
+        _on_auth_refused=MagicMock(),
+    )
+    fake_session = MagicMock()
+    fake_session.connect = AsyncMock(return_value={"Success": True, "Message": None})
+    fake_session.send = AsyncMock(return_value=True)
+    fake_session.close = AsyncMock()
+    fake_session.last_error = None
+    pool = CommandWorkerPool(handler, event_session_ready=ready)
+
+    with (
+        patch("custom_components.myhome.gateway.OWNCommandSession", return_value=fake_session),
+        patch("custom_components.myhome.gateway._session_is_open", return_value=True),
+    ):
+        worker_task = asyncio.create_task(pool.sending_loop(0))
+        try:
+            raw_crash01: Any = OWNMessage("*#4*#*0##")
+            written_fut = await pool.send(raw_crash01)
+            await pool.send_buffer.put(None)
+            await asyncio.wait_for(worker_task, timeout=2.0)
+        finally:
+            if not worker_task.done():
+                worker_task.cancel()
+
+    bus_monitor.record_frame.assert_not_called()
+    fake_session.send.assert_not_awaited()
+    assert written_fut.cancelled() is True
+    assert getattr(written_fut, "_not_written", False) is True
+
+
+def test_review_nit1_who22_bare_affected_models_split_mh202() -> None:
+    """Nit 1: Bare WHO 22 {0,1,2,21,22,23} omit MH202 from affected_models; {19,20,36..43,46..53,57} include MH202."""
+    for silent_on_mh202 in (0, 1, 2, 21, 22, 23):
+        v = evaluate_frame_safety(_make_handler("F461"), f"*22*{silent_on_mh202}*3#1#1##")
+        assert v.blocked is True
+        assert v.rule_id == "who22_bare_what_all"
+        assert "MH202" not in v.affected_models
+        assert "F461" in v.affected_models
+
+    for crash_on_mh202 in (19, 20, 36, 43, 46, 53, 57):
+        v = evaluate_frame_safety(_make_handler("MH202"), f"*22*{crash_on_mh202}*3#1#1##")
+        assert v.blocked is True
+        assert v.rule_id == "who22_bare_what_all"
+        assert "MH202" in v.affected_models
+

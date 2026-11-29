@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from homeassistant.const import CONF_MAC, CONF_NAME
-from OWNd.message import OWNMessage, OWNSignaling
+from OWNd.message import OWNCommand, OWNMessage, OWNSignaling
 
 from .where_grammar import where_param
 
@@ -35,9 +35,12 @@ __all__ = [
     "active_gateway_protections",
     "evaluate_blanket_crash_safety",
     "evaluate_frame_safety",
+    "format_gateway_model",
     "gateway_crash_frame_reason",
     "is_valid_ascii_own_frame",
+    "parse_sendable_frame",
     "resolve_effective_target",
+    "who4_bt_termo_crash_verdict",
 ]
 
 _MISSING = object()
@@ -109,22 +112,27 @@ _WHO22_UNSTRUCTURED_WHERE_MODELS: tuple[str, ...] = (
     "MYHOMESERVER1",
 )
 _WHO4_DIM14_5DIGIT_MODELS: tuple[str, ...] = ("3488", "F460", "F461")
+_WHO4_BT_TERMO_GEN_D_MODELS: tuple[str, ...] = ("3488", "F460", "F461", "MYHOMESERVER1")
 _WHO13_NET_DIM_MODELS: tuple[str, ...] = ("H4684", "MH200")
 _WHO13_DIM50_MODELS: tuple[str, ...] = ("F453", "F453AV", "MH200N")
 _MH202_MODELS: tuple[str, ...] = ("MH202",)
 _NOREPLY_WHO1_WHAT19_MODELS: tuple[str, ...] = ("H4684", "MH200")
-_NOREPLY_WHO13_DIM27_MODELS: tuple[str, ...] = ("MH200", "MH200N", "MYHOMESERVER1")
+_NOREPLY_WHO13_DIM27_MODELS: tuple[str, ...] = ("3488", "MH200", "MH200N", "MYHOMESERVER1")
 
 # Blanket WHO 22 bare WHAT values (zero gateways forward these without #params).
+# MH202 drops {0, 1, 2, 21, 22, 23} cleanly (nack, silent in sound-who22-bare-power.tsv
+# and sound-who22-what-range.cases:15) and crashes on {19, 20, 36..43, 46..53, 57}.
+_WHO22_BARE_WHAT_NO_MH202: frozenset[int] = frozenset({0, 1, 2, 21, 22, 23})
 _WHO22_BARE_WHAT_BLANKET: frozenset[int] = frozenset(
-    {0, 1, 2, 19, 20, 21, 22, 23, *range(36, 44), *range(46, 54), 57}
+    {*_WHO22_BARE_WHAT_NO_MH202, 19, 20, *range(36, 44), *range(46, 54), 57}
 )
 # Per-gateway WHO 22 bare WHAT values (MH202 forwards them; 9 other gateways crash).
 _WHO22_BARE_WHAT_PER_GATEWAY: frozenset[int] = frozenset({33, 44, 45})
 
-BLANKET_RULE_COUNT = 6
+BLANKET_RULE_COUNT = 9
 
 _ASCII_OWN_FRAME_RE = re.compile(r"\*[0-9*#]*##", re.ASCII)
+_LEADING_DIGITS_RE = re.compile(r"^([0-9]+)", re.ASCII)
 _WHO1_EMPTY_WHERE_RE = re.compile(r"\*#0*1\*##", re.ASCII)
 _MH202_ALL_PROBES_CRASH_RE = re.compile(
     r"\*#0*4\*0(?:0[1-9]|[1-9][0-9])(?:[#*][0-9*#]*)?##", re.ASCII
@@ -377,18 +385,26 @@ def _handler_mac(handler: Any) -> str:
     return ""
 
 
+def format_gateway_model(model: str) -> str:
+    """Return the canonical human-readable product casing for a gateway model key."""
+    stripped = str(model or "").strip()
+    if stripped.upper() == "MYHOMESERVER1":
+        return "MyHomeServer1"
+    return stripped
+
+
 def _handler_display_model(handler: Any) -> str:
     """Return a human-readable model label for ``handler`` when its key is empty."""
     model_key = _handler_model_key(handler)
     if model_key:
-        return model_key
+        return format_gateway_model(model_key)
     raw_gw = getattr(handler, "gateway", None)
     for cand in (
         getattr(raw_gw, "model_name", None),
         getattr(handler, "model", None),
     ):
         if isinstance(cand, str) and cand.strip():
-            return cand.strip()
+            return format_gateway_model(cand)
     mac = _handler_mac(handler)
     return mac or "primary"
 
@@ -644,6 +660,197 @@ def _who18_dim52_verdict(
     )
 
 
+def _c_atoi_nonneg(token: str) -> int | None:
+    """Parse a leading unsigned base-10 integer like C ``atoi()`` on ``[0-9#]*`` tokens."""
+    match = _LEADING_DIGITS_RE.match(token)
+    return int(match.group(1)) if match else None
+
+
+def who4_bt_termo_crash_verdict(
+    clean: str,
+    *,
+    who: int | None,
+    dim: int | None,
+    is_dim_frame: bool,
+    raw_where: str,
+    raw_dim_token: str | None,
+    valid: bool,
+    target_model: str,
+    target_mac: str,
+    delegated_from: str | None = None,
+) -> FrameSafetyVerdict | None:
+    """Evaluate ``bt_termo`` CRASH-01, CRASH-03, and CRASH-04 WHO 4 crash vectors.
+
+    Enforces ``OWNd``'s ``who4_bt_termo_crash_reason()`` (``own-firmware-oracle``
+    ``findings/bt-termo.md`` §3.2, §3.6, §6.1) directly in ``frame_safety`` so
+    installations running ``OWNd==2.0.2`` remain protected across all paths.
+    """
+    if who != 4:
+        return None
+
+    raw_fields = (clean[2:-2] if is_dim_frame else clean[1:-2]).split("*")
+    raw_who = raw_fields[0]
+
+    # CRASH-03a: len(WHO) >= 5 overflows bt_termo's 5-byte Extract_chi() stack buffer
+    if len(raw_who) >= 5:
+        return FrameSafetyVerdict(
+            valid=valid,
+            blocked=True,
+            severity="crash",
+            rule_id="who4_bt_termo_buffer_overflow",
+            reason=(
+                f"WHO 4 token '{raw_who}' ({len(raw_who)} chars) overflows bt_termo's "
+                "5-byte chi stack buffer on 3488, F460 and F461 gateways (SIGABRT, CRASH-03)."
+            ),
+            scope="blanket",
+            target_model=target_model,
+            target_mac=target_mac,
+            delegated_from=delegated_from,
+            affected_models=_WHO4_DIM14_5DIGIT_MODELS,
+            oracle_ref="own-firmware-oracle/bt-termo",
+        )
+
+    # CRASH-01: bare '#' (or '#'-only) WHERE dereferences an empty vector in OpenMsg::where()
+    if raw_where and "#" in raw_where and not raw_where.strip("#"):
+        return FrameSafetyVerdict(
+            valid=valid,
+            blocked=True,
+            severity="crash",
+            rule_id="who4_bt_termo_bare_hash_where",
+            reason=(
+                "WHO 4 frame with bare '#' in WHERE dereferences an empty vector "
+                "in bt_termo (SIGSEGV, CRASH-01)."
+            ),
+            scope="blanket",
+            target_model=target_model,
+            target_mac=target_mac,
+            delegated_from=delegated_from,
+            affected_models=_WHO4_DIM22_MODELS,
+            oracle_ref="own-firmware-oracle/bt-termo",
+        )
+
+    # CRASH-03b: primary WHERE token before '#' >= 10 chars overflows 10-byte Extract_dove() buffer
+    primary_where = (
+        "#" + raw_where[1:].split("#", 1)[0]
+        if raw_where.startswith("#")
+        else raw_where.split("#", 1)[0]
+    )
+    if len(primary_where) >= 10:
+        return FrameSafetyVerdict(
+            valid=valid,
+            blocked=True,
+            severity="crash",
+            rule_id="who4_bt_termo_buffer_overflow",
+            reason=(
+                f"WHO 4 primary WHERE '{primary_where}' ({len(primary_where)} chars) overflows "
+                "bt_termo's 10-byte dove stack buffer on 3488, F460 and F461 gateways (SIGABRT, CRASH-03)."
+            ),
+            scope="blanket",
+            target_model=target_model,
+            target_mac=target_mac,
+            delegated_from=delegated_from,
+            affected_models=_WHO4_DIM14_5DIGIT_MODELS,
+            oracle_ref="own-firmware-oracle/bt-termo",
+        )
+
+    if not is_dim_frame or raw_dim_token is None or not raw_dim_token.startswith("#"):
+        return None
+
+    raw_values = raw_fields[3:]
+    dim_num = dim if dim is not None else _c_atoi_nonneg(raw_dim_token[1:])
+
+    # CRASH-03c: any WHO 4 dimension write whose first value V0 has len(V0) >= 5
+    if raw_values and len(raw_values[0]) >= 5:
+        if dim_num == 14:
+            return FrameSafetyVerdict(
+                valid=valid,
+                blocked=True,
+                severity="crash",
+                rule_id="who4_dim14_5digit_setpoint",
+                reason=(
+                    f"WHO 4 dimension 14 setpoint write '{raw_values[0]}' has {len(raw_values[0])} digits "
+                    "(spec mandates 4-digit 0050..0400) and crashes 3488, F460 and F461 gateways."
+                ),
+                scope="blanket",
+                target_model=target_model,
+                target_mac=target_mac,
+                delegated_from=delegated_from,
+                affected_models=_WHO4_DIM14_5DIGIT_MODELS,
+                oracle_ref="own-firmware-oracle/thermo-setpoint-writes-high",
+            )
+        return FrameSafetyVerdict(
+            valid=valid,
+            blocked=True,
+            severity="crash",
+            rule_id="who4_bt_termo_buffer_overflow",
+            reason=(
+                f"WHO 4 dimension write value '{raw_values[0]}' ({len(raw_values[0])} chars) overflows "
+                "bt_termo's 5-byte value stack buffer on 3488, F460 and F461 gateways (SIGABRT, CRASH-03)."
+            ),
+            scope="blanket",
+            target_model=target_model,
+            target_mac=target_mac,
+            delegated_from=delegated_from,
+            affected_models=_WHO4_DIM14_5DIGIT_MODELS,
+            oracle_ref="own-firmware-oracle/bt-termo",
+        )
+
+    # CRASH-04a: WHO 4 dimension #14 write with fewer than 2 non-empty values
+    if dim_num == 14 and (
+        len(raw_values) < 2
+        or not raw_values[0].strip("#")
+        or not raw_values[1].strip("#")
+    ):
+        return FrameSafetyVerdict(
+            valid=valid,
+            blocked=True,
+            severity="crash",
+            rule_id="who4_bt_termo_missing_write_args",
+            reason=(
+                "WHO 4 dimension #14 write with fewer than 2 values throws an uncaught "
+                "exception in bt_termo on 3488, F460, F461 and MyHomeServer1 (SIGABRT, CRASH-04)."
+            ),
+            scope="blanket",
+            target_model=target_model,
+            target_mac=target_mac,
+            delegated_from=delegated_from,
+            affected_models=_WHO4_BT_TERMO_GEN_D_MODELS,
+            oracle_ref="own-firmware-oracle/bt-termo",
+        )
+
+    # CRASH-04b: WHO 4 dimension #7 write with M*F in {0*1, 1*1, 2*1, 3*1, 0*31} and < 3 values
+    if dim_num == 7 and len(raw_values) >= 2:
+        m_val = _c_atoi_nonneg(raw_values[0])
+        if m_val is None:
+            m_val = 0
+        f_val = _c_atoi_nonneg(raw_values[1])
+        if (
+            m_val <= 3
+            and f_val is not None
+            and (f_val <= 5 or f_val in (31, 32))
+            and int(f"{m_val}{f_val}") in (1, 11, 21, 31)
+            and (len(raw_values) < 3 or not raw_values[2].strip("#"))
+        ):
+            return FrameSafetyVerdict(
+                valid=valid,
+                blocked=True,
+                severity="crash",
+                rule_id="who4_bt_termo_missing_write_args",
+                reason=(
+                    "WHO 4 dimension #7 setpoint write without a 3rd temperature value throws an "
+                    "uncaught exception in bt_termo on 3488, F460, F461 and MyHomeServer1 (SIGABRT, CRASH-04)."
+                ),
+                scope="blanket",
+                target_model=target_model,
+                target_mac=target_mac,
+                delegated_from=delegated_from,
+                affected_models=_WHO4_BT_TERMO_GEN_D_MODELS,
+                oracle_ref="own-firmware-oracle/bt-termo",
+            )
+
+    return None
+
+
 def _evaluate_blanket_rules(
     clean: str,
     parsed: Any,
@@ -677,7 +884,7 @@ def _evaluate_blanket_rules(
         what,
         what_params,
         dim,
-        dim_values,
+        _dim_values,
         where_params,
         raw_where,
         raw_dim_token,
@@ -718,6 +925,11 @@ def _evaluate_blanket_rules(
         and not what_params
         and what in _WHO22_BARE_WHAT_BLANKET
     ):
+        bare_models = (
+            _WHO22_BARE_33_44_45_MODELS
+            if what in _WHO22_BARE_WHAT_NO_MH202
+            else _WHO22_BARE_ALL_MODELS
+        )
         return FrameSafetyVerdict(
             valid=valid,
             blocked=True,
@@ -731,7 +943,7 @@ def _evaluate_blanket_rules(
             target_model=target_model,
             target_mac=target_mac,
             delegated_from=delegated_from,
-            affected_models=_WHO22_BARE_ALL_MODELS,
+            affected_models=bare_models,
             oracle_ref="own-firmware-oracle/sound-who22-what",
         )
 
@@ -754,34 +966,21 @@ def _evaluate_blanket_rules(
             oracle_ref="own-firmware-oracle/who-forwarding-matrix",
         )
 
-    # 5. WHO 4 dimension 14 write with >= 5-digit setpoint temperature
-    is_write = bool(getattr(parsed, "is_dimension_writing", False)) or (
-        raw_dim_token is not None and raw_dim_token.startswith("#")
+    # 5. WHO 4 bt_termo CRASH-01 (bare '#'), CRASH-03 (WHO/dove/V0 overflow), CRASH-04 (#14/#7 missing args)
+    bt_termo_verdict = who4_bt_termo_crash_verdict(
+        clean,
+        who=who,
+        dim=dim,
+        is_dim_frame=is_dim_frame,
+        raw_where=raw_where,
+        raw_dim_token=raw_dim_token,
+        valid=valid,
+        target_model=target_model,
+        target_mac=target_mac,
+        delegated_from=delegated_from,
     )
-    if (
-        is_dim_frame
-        and who == 4
-        and dim == 14
-        and is_write
-        and dim_values
-        and len(dim_values[0]) >= 5
-    ):
-        return FrameSafetyVerdict(
-            valid=valid,
-            blocked=True,
-            severity="crash",
-            rule_id="who4_dim14_5digit_setpoint",
-            reason=(
-                f"WHO 4 dimension 14 setpoint write '{dim_values[0]}' has {len(dim_values[0])} digits "
-                "(spec mandates 4-digit 0050..0400) and crashes 3488, F460 and F461 gateways."
-            ),
-            scope="blanket",
-            target_model=target_model,
-            target_mac=target_mac,
-            delegated_from=delegated_from,
-            affected_models=_WHO4_DIM14_5DIGIT_MODELS,
-            oracle_ref="own-firmware-oracle/thermo-setpoint-writes-high",
-        )
+    if bt_termo_verdict is not None:
+        return bt_termo_verdict
 
     # 6. Fallback hook for any additional OWNd destructive frame classifier
     ownd_reason = _services.destructive_frame_reason(clean)
@@ -968,14 +1167,15 @@ def _evaluate_noreply_warnings(
         )
 
     if is_dim_frame and who == 13 and dim == 27 and target_model in _NOREPLY_WHO13_DIM27_MODELS:
+        display_target = format_gateway_model(target_model)
         return FrameSafetyVerdict(
             valid=True,
             blocked=False,
             severity="warning",
             rule_id="noreply_who13_dim27",
             reason=(
-                f"WHO 13 dimension 27 can stall the command session on {target_model} "
-                "(no ACK when unpopulated)."
+                f"WHO 13 dimension 27 can stall the command session on {display_target} "
+                "(no ACK when the stored descriptor is empty)."
             ),
             scope="gateway",
             target_model=target_model,
@@ -1054,6 +1254,38 @@ def _invalid_format_verdict(clean: str, *, base_model: str, base_mac: str) -> Fr
     )
 
 
+def parse_sendable_frame(
+    frame: str,
+    *,
+    parse_fn: Callable[[str], Any] | None = None,
+) -> OWNCommand | None:
+    """Parse ``frame`` into a sendable ``OWNCommand`` using the unified transmit predicate.
+
+    Accepts canonical ``OWNCommand.parse`` results as well as valid generic
+    OpenWebNet frames (such as unregistered subsystems like ``*#99*1##`` or
+    ``*99*1*1##``) via ``OWNCommand(frame)``, while rejecting ``OWNSignaling``
+    frames, parser exceptions (such as truncated ``WHO = 13`` clock writes),
+    and malformed strings.
+    """
+    if not frame or not is_valid_ascii_own_frame(frame):
+        return None
+    msg_parser = parse_fn if parse_fn is not None else OWNMessage.parse
+    try:
+        parsed_msg = msg_parser(frame)
+    except Exception:
+        return None
+    if isinstance(parsed_msg, OWNSignaling):
+        return None
+    if parsed_msg is not None and not getattr(parsed_msg, "is_valid", False):
+        return None
+    if isinstance(parsed_msg, OWNCommand):
+        return parsed_msg
+    cmd = OWNCommand.parse(frame)
+    if cmd is None:
+        cmd = OWNCommand(frame)
+    return cmd if getattr(cmd, "is_valid", False) else None
+
+
 def _parse_or_raw_stub(
     clean: str, *, base_model: str, base_mac: str
 ) -> tuple[Any, bool, FrameSafetyVerdict | None]:
@@ -1062,23 +1294,11 @@ def _parse_or_raw_stub(
         return None, False, _invalid_format_verdict(clean, base_model=base_model, base_mac=base_mac)
 
     try:
-        parsed = OWNMessage.parse(clean)
+        parsed_msg = OWNMessage.parse(clean)
     except Exception:
         return _build_raw_frame_stub(clean), False, None
 
-    if parsed is None:
-        try:
-            fallback = OWNMessage(clean)
-        except Exception:  # pragma: no cover - defensive against future OWNd changes
-            fallback = None
-        if (
-            fallback is not None
-            and not isinstance(fallback, OWNSignaling)
-            and getattr(fallback, "is_valid", False)
-        ):
-            parsed = fallback
-
-    if isinstance(parsed, OWNSignaling):
+    if isinstance(parsed_msg, OWNSignaling):
         return None, False, FrameSafetyVerdict(
             valid=False,
             blocked=True,
@@ -1089,8 +1309,9 @@ def _parse_or_raw_stub(
             target_mac=base_mac,
         )
 
-    if parsed is not None and getattr(parsed, "is_valid", False):
-        return parsed, True, None
+    cmd = parse_sendable_frame(clean, parse_fn=lambda _f: parsed_msg)
+    if cmd is not None:
+        return cmd, True, None
 
     return _build_raw_frame_stub(clean), False, None
 
@@ -1164,7 +1385,7 @@ def evaluate_frame_safety(
                 blocked=True,
                 severity="crash",
                 rule_id=rule_id,
-                reason=f"{base_reason} on {target_model}.",
+                reason=f"{base_reason} on {format_gateway_model(target_model)}.",
                 scope="gateway",
                 target_model=target_model,
                 target_mac=target_mac,
@@ -1173,14 +1394,15 @@ def evaluate_frame_safety(
                 oracle_ref=oracle_ref,
             )
         if is_valid and target_model not in ALL_EMULATED_GATEWAYS:
-            model_desc = target_model or "unknown"
+            model_desc = format_gateway_model(target_model) or "unknown"
+            affected_desc = ", ".join(format_gateway_model(m) for m in affected_models)
             return FrameSafetyVerdict(
                 valid=True,
                 blocked=False,
                 severity="warning",
                 rule_id="unknown_gateway_model_specific",
                 reason=(
-                    f"{base_reason} on {', '.join(affected_models)}; target gateway model "
+                    f"{base_reason} on {affected_desc}; target gateway model "
                     f"({model_desc}) is not emulated in the Firmware Oracle."
                 ),
                 scope="gateway",

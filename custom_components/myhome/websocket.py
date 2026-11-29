@@ -39,7 +39,12 @@ from .const import (
     INTEGRATION_VERSION,
 )
 from .data import get_runtime_data
-from .frame_safety import active_gateway_protections, evaluate_frame_safety
+from .frame_safety import (
+    active_gateway_protections,
+    evaluate_frame_safety,
+    format_gateway_model,
+    parse_sendable_frame,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -196,7 +201,7 @@ def _extract_gateway_info(gw: Optional[Any], ownd_version: str = "unknown") -> d
     protections = active_gateway_protections(gw)
 
     return {
-        "model": model,
+        "model": format_gateway_model(model),
         "model_key": protections["model_key"] if protections["model_known"] else "",
         "manufacturer": manufacturer,
         "firmware": firmware,
@@ -411,9 +416,9 @@ async def ws_bus_monitor_send(
                 "and is blocked for safety",
             )
             return
-        target_desc = verdict.target_model or "gateway"
+        target_desc = format_gateway_model(verdict.target_model) or "gateway"
         if verdict.delegated_from:
-            target_desc = f"{target_desc} (routed via {verdict.delegated_from})"
+            target_desc = f"{target_desc} (routed via {format_gateway_model(verdict.delegated_from)})"
         connection.send_error(
             msg["id"],
             ERR_INVALID_FORMAT,
@@ -422,9 +427,14 @@ async def ws_bus_monitor_send(
         return
 
     try:
-        parsed = OWNMessage.parse(frame_str)
-        if parsed is None:
-            parsed = OWNMessage(frame_str)
+        parsed = parse_sendable_frame(frame_str, parse_fn=OWNMessage.parse)
+        if parsed is None:  # pragma: no cover - validated by evaluate_frame_safety
+            connection.send_error(
+                msg["id"],
+                ERR_INVALID_FORMAT,
+                f"Invalid OpenWebNet frame format: {frame_str}",
+            )
+            return
         is_read = bool(
             getattr(parsed, "is_status_request", False)
             or getattr(parsed, "is_dimension_request", False)

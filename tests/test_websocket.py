@@ -1100,3 +1100,56 @@ async def test_ws_check_and_send_unparseable_crash_frames_report_crash_not_inval
     assert del_err_code == websocket_api.ERR_INVALID_FORMAT
     assert "MH202 (routed via F461)" in del_err_msg
     f461.send.assert_not_awaited()
+
+
+async def test_ws_myhomeserver1_display_casing_in_info_and_send_errors(
+    hass: HomeAssistant,
+    mock_ws_connection,
+    attach_gateway,
+):
+    """Nit 2: MYHOMESERVER1 renders as 'MyHomeServer1' in gateway info model and WS send block messages."""
+    from types import SimpleNamespace
+
+    mhs1 = SimpleNamespace(
+        _model_key="MYHOMESERVER1",
+        mac="00:03:50:02:82:06",
+        is_connected=True,
+        sending_workers=[],
+        send_buffer=None,
+        config_entry=SimpleNamespace(data={}),
+        gateway=SimpleNamespace(
+            model_name="MYHOMESERVER1",
+            model="MYHOMESERVER1",
+            manufacturer="BTicino S.p.A.",
+            firmware="3.87.13",
+            host="10.0.0.10",
+            port=20000,
+            profile=None,
+        ),
+        _delegated_target=lambda _msg: None,
+        _failover_target=lambda _msg: None,
+        send=AsyncMock(),
+        send_status_request=AsyncMock(),
+    )
+    attach_gateway("00:03:50:02:82:06", mhs1, BusMonitor(maxlen=5))
+
+    info = _extract_gateway_info(mhs1)
+    assert info["model"] == "MyHomeServer1"
+    assert info["model_key"] == "MYHOMESERVER1"
+
+    ws_bus_monitor_send(
+        hass,
+        mock_ws_connection,
+        {
+            "id": 500,
+            "type": "myhome/bus_monitor/send",
+            "mac": "00:03:50:02:82:06",
+            "frame": "*22*33*3#1#1##",
+        },
+    )
+    await hass.async_block_till_done()
+    _, err_code, err_msg = mock_ws_connection.send_error.call_args[0]
+    assert err_code == websocket_api.ERR_INVALID_FORMAT
+    assert "Refusing to send *22*33*3#1#1## on MyHomeServer1:" in err_msg
+    assert "MYHOMESERVER1" not in err_msg
+
