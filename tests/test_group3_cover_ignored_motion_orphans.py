@@ -798,3 +798,253 @@ async def test_group3_audit_dim10_end_tilt_who22_motion_and_companion_pruning(
     )
 
 
+async def test_group3_audit_pr1033_deep_fixes(hass: HomeAssistant) -> None:
+    """Verify deep PR#1033 audit fixes: button ignore/orphan prune, impulse cover delete, #0#N companions, Area-00 motion wire spelling, and tilt edge cases."""
+    from homeassistant.components.cover import CoverDeviceClass
+    from homeassistant.core import State
+    from homeassistant.helpers import device_registry as dr
+
+    from custom_components.myhome import button as button_mod
+    from custom_components.myhome.const import (
+        CONF_ADVANCED_COVERS,
+        CONF_COVER_MIN_POSITION_DELTAS,
+        CONF_IGNORED_ADDRESSES,
+    )
+    from custom_components.myhome.cover import MyHOMEImpulseCover
+    from custom_components.myhome.discovery import (
+        _has_unified_four_zone_central,
+        prune_entity,
+    )
+
+    # 1. Button platform respects IgnoredAddresses and prunes orphaned -disable/-enable/-calibrate buttons at startup
+    entry, handler = _make_gateway(
+        hass,
+        model="F461",
+        options={
+            CONF_IGNORED_ADDRESSES: ["1/55", "2/56"],
+            CONF_ADVANCED_COVERS: {"34": True, "99": True},
+            CONF_COVER_MIN_POSITION_DELTAS: {"2-34": 5},
+        },
+    )
+    assert entry.runtime_data is not None
+    ent_reg = er.async_get(hass)
+    dev_reg = dr.async_get(hass)
+
+    orphan_dev = dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, f"{MAC}-2-88")},
+        name="Deleted Cover 88",
+    )
+    orphan_cal = ent_reg.async_get_or_create(
+        "button", DOMAIN, f"{MAC}-2-88-calibrate", config_entry=entry, device_id=orphan_dev.id
+    )
+    orphan_dis = ent_reg.async_get_or_create(
+        "button", DOMAIN, f"{MAC}-1-55-disable", config_entry=entry
+    )
+    foreign_btn = ent_reg.async_get_or_create(
+        "button", DOMAIN, "ff:ff:ff:ff:ff:ff-1-99-disable", config_entry=entry
+    )
+    ent_reg.async_get_or_create("cover", DOMAIN, f"{MAC}-2-56", config_entry=entry)
+
+    entry.runtime_data.platforms["button"] = {
+        "55": {"who": "1", "where": "55", "name": "Ignored Light"},
+    }
+    entry.runtime_data.platforms["cover"] = {
+        "gate": {"who": "1", "where": "45", "name": "Impulse Gate"},
+        "56": {"who": "2", "where": "56", "name": "Ignored Cover"},
+    }
+    added_btns: list = []
+    assert await button_mod.async_setup_entry(hass, entry, added_btns.extend) is True
+    assert not any(getattr(b, "unique_id", "").startswith(f"{MAC}-1-55") for b in added_btns)
+    assert not any(getattr(b, "unique_id", "").startswith(f"{MAC}-2-56") for b in added_btns)
+    assert ent_reg.async_get(orphan_cal.entity_id) is None
+    assert ent_reg.async_get(orphan_dis.entity_id) is None
+    assert dev_reg.async_get(orphan_dev.id) is None
+    assert ent_reg.async_get(foreign_btn.entity_id) is not None
+
+    # 2. MyHOMEImpulseCover manual delete prunes companion WHO=14 lock/unlock buttons + empty device
+    imp_dev = dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, f"{MAC}-1-45")},
+        name="Impulse Gate",
+    )
+    imp_dis = ent_reg.async_get_or_create(
+        "button", DOMAIN, f"{MAC}-1-45-disable", config_entry=entry, device_id=imp_dev.id
+    )
+    imp_cov = MyHOMEImpulseCover(
+        hass=hass,
+        name="Impulse Gate",
+        entity_name=None,
+        device_id="45",
+        who="1",
+        where="45",
+        interface=None,
+        device_class=CoverDeviceClass.GATE,
+        travel_time=15.0,
+        pulse_duration=0.5,
+        min_cycle_time=1.0,
+        pin_code=None,
+        state_sensor=None,
+        manufacturer="BTicino",
+        model="Relay",
+        gateway=handler,
+    )
+    imp_cov.entity_id = "cover.impulse_gate"
+    await imp_cov.async_removed_from_registry()
+    assert ent_reg.async_get(imp_dis.entity_id) is None
+    assert dev_reg.async_get(imp_dev.id) is None
+
+    # 3. MyHOMECover manual delete clears CONF_ADVANCED_COVERS / CONF_COVER_MIN_POSITION_DELTAS for both "34" and "2-34"
+    cov34 = MyHOMECover(
+        hass=hass,
+        name="Blind 34",
+        entity_name=None,
+        device_id="2-34",
+        who="2",
+        where="34",
+        interface=None,
+        advanced=True,
+        slat_time=2.0,
+        manufacturer="BTicino",
+        model="F401",
+        gateway=handler,
+    )
+    cov34.entity_id = "cover.blind_34"
+    await cov34.async_removed_from_registry()
+    assert "34" not in (entry.options.get(CONF_ADVANCED_COVERS) or {})
+    assert CONF_COVER_MIN_POSITION_DELTAS not in entry.options
+
+    # 4. Dim 10 tilt restore edge cases: missing tilt, invalid tilt_level, double offline restart, external jump _ran_since_start
+    cov_edge = MyHOMECover(
+        hass=hass,
+        name="Venetian Edge",
+        entity_name=None,
+        device_id="35",
+        who="2",
+        where="35",
+        interface=None,
+        advanced=True,
+        slat_tilt=True,
+        slat_time=2.0,
+        manufacturer="BTicino",
+        model="F401",
+        gateway=handler,
+    )
+    cov_edge._async_last_restore_record = AsyncMock(return_value={})  # type: ignore[method-assign]
+    await cov_edge.async_restore_last_state(State("cover.venetian_edge", "open", {}))
+    assert cov_edge.current_cover_tilt_position is None
+
+    cov_edge._async_last_restore_record = AsyncMock(  # type: ignore[method-assign]
+        return_value={"tilt": 40, "tilt_level": "not-a-number"}
+    )
+    await cov_edge.async_restore_last_state(State("cover.venetian_edge", STATE_UNAVAILABLE, {}))
+    assert cov_edge.current_cover_tilt_position == 40
+    assert cov_edge._restored_tilt_level is None
+
+    # Double offline restart preserves tilt_level from _restored_tilt_level when current_cover_position is still None
+    cov_double = MyHOMECover(
+        hass=hass,
+        name="Venetian Double",
+        entity_name=None,
+        device_id="36",
+        who="2",
+        where="36",
+        interface=None,
+        advanced=True,
+        slat_tilt=True,
+        slat_time=2.0,
+        manufacturer="BTicino",
+        model="F401",
+        gateway=handler,
+    )
+    cov_double._async_last_restore_record = AsyncMock(  # type: ignore[method-assign]
+        return_value={"tilt": 55, "tilt_level": 70}
+    )
+    await cov_double.async_restore_last_state(State("cover.venetian_double", STATE_UNAVAILABLE, {}))
+    assert cov_double.current_cover_position is None
+    assert cov_double._restored_tilt_level == 70
+    extra = cov_double.extra_restore_state_data
+    assert extra is not None
+    assert extra.as_dict()["tilt"] == 55
+    assert extra.as_dict()["tilt_level"] == 70
+
+    # External Dim 10 jump marks _ran_since_start = True and clears _tilt_assumed_from_end
+    cov_double._attr_current_cover_position = 70
+    cov_double._tilt_assumed_from_end = True
+    cov_double.handle_event(OWNEvent.parse("*#2*36*10*10*30*0*0##"))
+    assert cov_double._ran_since_start is True
+    assert cov_double._tilt_assumed_from_end is False
+
+    # 5. Area-00 motion sensor canonical wire spelling ("04", not "0004") + "1-" YAML key known_keys
+    assert binary_sensor_mod.binary_sensor_canonical_where("1", "0004") == "04"
+    ent_reg.async_get_or_create(
+        "binary_sensor",
+        DOMAIN,
+        f"{MAC}-1-0004-motion",
+        config_entry=entry,
+        original_device_class="motion",
+    )
+    entry.runtime_data.platforms["binary_sensor"] = {
+        "1-04": {"who": "1", "where": "04", "name": "Hallway Motion", "device_class": "motion"}
+    }
+    added_bs: list = []
+    assert await binary_sensor_mod.async_setup_entry(hass, entry, added_bs.extend) is True
+    assert len(added_bs) == 1
+    assert added_bs[0]._where == "04"
+    assert added_bs[0].unique_id == f"{MAC}-1-0004-motion"
+
+    # 6. Unified #0#1 central delete prunes -temperature, -humidity, -output-level & device; prune_entity on climate hits _prune_climate_companions
+    cu_dev = dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, f"{MAC}-4-#0#1")},
+        name="Central Unit 01",
+    )
+    cu_reg = ent_reg.async_get_or_create(
+        "climate", DOMAIN, f"{MAC}-4-#0#1", config_entry=entry, device_id=cu_dev.id
+    )
+    cu_temp = ent_reg.async_get_or_create(
+        "sensor", DOMAIN, f"{MAC}-4-1-temperature", config_entry=entry, device_id=cu_dev.id
+    )
+    cu_hum = ent_reg.async_get_or_create(
+        "sensor", DOMAIN, f"{MAC}-4-1-humidity", config_entry=entry, device_id=cu_dev.id
+    )
+    cu_out = ent_reg.async_get_or_create(
+        "sensor", DOMAIN, f"{MAC}-4-1#1-output-level", config_entry=entry, device_id=cu_dev.id
+    )
+    cu_live = MyHOMEClimate(
+        hass=hass,
+        name="Central Unit 01",
+        device_id="#0#1",
+        who="4",
+        where="#0#1",
+        heating=True,
+        cooling=True,
+        fan=False,
+        standalone=False,
+        central=True,
+        unified_master=True,
+        manufacturer="BTicino",
+        model="4695",
+        gateway=handler,
+    )
+    cu_live.entity_id = cu_reg.entity_id
+    cu_live.registry_entry = cu_reg
+    entry.runtime_data.entities.setdefault("climate", {})["#0#1"] = cu_live
+    assert not _has_unified_four_zone_central(
+        ent_reg,
+        entry.entry_id,
+        entry,
+        entry.runtime_data,
+        "1",
+        None,
+        {MAC},
+        exclude_entity_id=cu_reg.entity_id,
+    )
+    prune_entity(hass, ent_reg, cu_reg, entry.entry_id)
+    assert ent_reg.async_get(cu_temp.entity_id) is None
+    assert ent_reg.async_get(cu_hum.entity_id) is None
+    assert ent_reg.async_get(cu_out.entity_id) is None
+    assert dev_reg.async_get(cu_dev.id) is None
+
+
+

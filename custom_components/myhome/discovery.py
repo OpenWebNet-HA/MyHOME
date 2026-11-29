@@ -447,21 +447,27 @@ def _has_unified_four_zone_central(
     zone: str,
     iface: str | None,
     macs: set[str],
+    *,
+    exclude_entity_id: str | None = None,
 ) -> bool:
     """Whether master ``(zone, iface)`` is unified into a ``#0#N`` 4-zone central unit."""
     climate_cfgs = _climate_config_map(runtime)
     if _has_separate_master_zone_config(cfg_entry, climate_cfgs, zone, iface):
         return False
     for other in er.async_entries_for_config_entry(registry, config_entry_id):
-        if other.domain == "climate" and _four_zone_central_from_unique_id(
-            other.unique_id, macs
-        ) == (zone, iface):
+        if (
+            other.domain == "climate"
+            and (exclude_entity_id is None or other.entity_id != exclude_entity_id)
+            and _four_zone_central_from_unique_id(other.unique_id, macs) == (zone, iface)
+        ):
             return True
     if runtime is not None:
         live_climates = runtime.entities.get("climate")
         if isinstance(live_climates, Mapping):
             for ent_key, ent in live_climates.items():
                 if getattr(ent, "_unified_master", True) is False:
+                    continue
+                if exclude_entity_id is not None and getattr(ent, "entity_id", None) == exclude_entity_id:
                     continue
                 k_addr = Address.from_device_id(str(ent_key))
                 c_pair = (_four_zone_central_master(k_addr.where), k_addr.interface)
@@ -644,6 +650,12 @@ def _prune_climate_companions_by_id(
     )
     if runtime_mac:
         macs.add(runtime_mac)
+    removing_four_zone_central = False
+    if zone is None:
+        central_zone, central_iface = _four_zone_central_from_unique_id(unique_id, macs)
+        if central_zone is not None:
+            zone, iface = central_zone, central_iface
+            removing_four_zone_central = True
 
     sibling_climate = False
     if zone is not None:
@@ -662,8 +674,19 @@ def _prune_climate_companions_by_id(
                 break
 
     dev_reg = dr.async_get(hass)
-    unified_into_central = zone is not None and _has_unified_four_zone_central(
-        registry, config_entry_id, cfg_entry, runtime, zone, iface, macs
+    unified_into_central = (
+        not removing_four_zone_central
+        and zone is not None
+        and _has_unified_four_zone_central(
+            registry,
+            config_entry_id,
+            cfg_entry,
+            runtime,
+            zone,
+            iface,
+            macs,
+            exclude_entity_id=removed_entity_id,
+        )
     )
     keep_yaml_temp = zone is not None and _has_active_yaml_zone_temperature(
         hass, registry, cfg_entry, runtime, zone, iface
@@ -681,7 +704,8 @@ def _prune_climate_companions_by_id(
         reg_ent = registry.async_get(entity_id)
         if reg_ent is not None:
             if (
-                zone is not None
+                not removing_four_zone_central
+                and zone is not None
                 and (reg_ent.unique_id or "").endswith("-output-level")
                 and _device_owns_four_zone_central(
                     dev_reg, reg_ent.device_id, zone, iface, macs
@@ -750,7 +774,7 @@ def _prune_climate_companions_by_id(
                 for dom, ident in dev.identifiers
             )
         }
-        if zone is not None
+        if zone is not None and not removing_four_zone_central
         else set()
     )
     return touched_devices - protected_devices, protected_devices

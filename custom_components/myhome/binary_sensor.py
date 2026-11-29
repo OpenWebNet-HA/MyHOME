@@ -68,6 +68,7 @@ from .myhome_device import MyHOMEEntity
 from .where_grammar import (
     bus_interface_from_message,
     canonical_contact_where,
+    canonical_point_spelling,
     contact_where_aliases,
     padded_contact_where,
     where_param,
@@ -248,15 +249,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
         elif ctx.source == "registry":
             raw = ctx.address.key
             norm_raw = binary_sensor_canonical_where("1", raw)
-            lookup_keys = list(
-                dict.fromkeys(
-                    k
-                    for s in (norm_raw, raw, *_motion_spellings(raw))
-                    if s
-                    for k in (f"1-{s}", s)
-                )
-            )
-            cfg = _first_config(configured, *lookup_keys)
+            cfg = _first_config(configured, *_motion_config_keys(raw))
             where = Address.from_config(raw, cfg).key if cfg else (norm_raw or raw)
             device_id = raw if raw in configured else (norm_raw or raw)
             reg_dev_id = getattr(ctx.registry_entry, "device_id", None)
@@ -305,11 +298,12 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
         spellings = _spellings_for(ctx.who)
         keys = [ctx.key, ctx.config_id or "", *spellings(ctx.address.key)]
         if ctx.source != "bus":
-            cfg = (
-                _first_config(configured, *dry_contact_config_keys(ctx.address.key))
-                if ctx.source == "registry" and ctx.who == "25"
-                else ctx.cfg
-            )
+            if ctx.source == "registry" and ctx.who == "25":
+                cfg = _first_config(configured, *dry_contact_config_keys(ctx.address.key))
+            elif ctx.source == "registry" and ctx.who == "1":
+                cfg = _first_config(configured, *_motion_config_keys(ctx.address.key))
+            else:
+                cfg = ctx.cfg
             if cfg.get(CONF_WHERE):
                 keys.extend(spellings(Address.from_config(ctx.key, cfg).key))
         return [k for k in keys if k]
@@ -517,6 +511,19 @@ def _first_config(configured: dict[str, Any], *keys: str) -> dict[str, Any]:
     return {}
 
 
+def _motion_config_keys(candidate: str) -> tuple[str, ...]:
+    """Config lookup keys for a WHO 1 motion sensor across canonical and raw spellings."""
+    norm = binary_sensor_canonical_where("1", candidate)
+    return tuple(
+        dict.fromkeys(
+            k
+            for s in (norm, candidate, *_motion_spellings(candidate))
+            if s
+            for k in (f"1-{s}", s)
+        )
+    )
+
+
 def binary_sensor_canonical_where(who: str, where: str) -> str:
     """Return canonical WHERE key for binary sensor options without normalizing WHO=9."""
     raw = str(where).removeprefix(f"{who}-")
@@ -527,6 +534,8 @@ def binary_sensor_canonical_where(who: str, where: str) -> str:
         norm_base = base.lstrip("0") or "0"
     else:
         norm_base = normalize_where(base) or base
+        if str(who) == "1":
+            norm_base = canonical_point_spelling(norm_base)
     if sep:
         norm_iface = (
             iface.zfill(2)
@@ -657,7 +666,7 @@ def _motion_address(message) -> Address | None:  # type: ignore
     valid_iface, interface = _bus_interface_from_message(message)
     if not valid_iface:
         return None
-    return Address(_primary(where_str), interface)
+    return Address(canonical_point_spelling(_primary(where_str)), interface)
 
 
 async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:  # type: ignore

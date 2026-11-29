@@ -1702,6 +1702,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._attr_current_cover_tilt_position = self._strategy.turn_slats_after(
             self._attr_current_cover_tilt_position, run_duration, direction
         )
+        self._tilt_assumed_from_end = False
 
     @staticmethod
     def _is_unwritten_move(move_written: asyncio.Future[Any] | None) -> bool:
@@ -2256,14 +2257,19 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         except (ValueError, TypeError):
             return
         restored_level: int | None = None
-        if self._advanced:
+        compare_level = self._advanced or self._live_position_seen
+        if compare_level:
             raw_level = (
-                record.get("tilt_level")
+                None
                 if saved_unavailable
                 else last_state.attributes.get(ATTR_CURRENT_POSITION)
             )
             if raw_level is None:
-                raw_level = record.get("tilt_level")
+                raw_level = (
+                    record.get("tilt_level")
+                    if self._advanced
+                    else record.get("position")
+                )
             if raw_level is not None:
                 try:
                     restored_level = max(0, min(100, int(round(float(raw_level)))))
@@ -2271,7 +2277,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     pass
         self._attr_current_cover_tilt_position = restored_tilt
         self._tilt_assumed_from_end = False
-        if self._advanced and restored_level is not None:
+        if compare_level and restored_level is not None:
             if self._attr_current_cover_position is None:
                 self._restored_tilt_level = restored_level
             elif self._attr_current_cover_position != restored_level:
@@ -2455,8 +2461,14 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             # WHO=2 Dimension 10 reports curtain height only, never slat angle; persist
             # slat tilt for both timed and advanced (Dim 10) Venetian blinds.
             data["tilt"] = tilt
-            if self._advanced and (level := self.current_cover_position) is not None:
-                data["tilt_level"] = level
+            if self._advanced:
+                level = (
+                    self.current_cover_position
+                    if self.current_cover_position is not None
+                    else self._restored_tilt_level
+                )
+                if level is not None:
+                    data["tilt_level"] = level
         if self._last_run:
             data["last_run"] = dict(self._last_run)
         if self._actuator_locked is not None and self.scope is None:
@@ -4968,8 +4980,10 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                         pass
                     elif position < previous_position:
                         self._turn_slats_for_run(now, None, False, True)
+                        self._ran_since_start = True
                     else:
                         self._turn_slats_for_run(now, None, True, False)
+                        self._ran_since_start = True
                 elif (
                     position != previous_position
                     and position in (0, 100)
@@ -5455,6 +5469,11 @@ class MyHOMEImpulseCover(MyHOMEEntity, CoverEntity):
         if self._actuator_locked is not None:
             data["actuator_locked"] = self._actuator_locked
         return RestoredExtraData(data) if data else None
+
+    async def async_removed_from_registry(self) -> None:
+        """Drop device fault issues and companion WHO=14 lock/unlock buttons on manual deletion."""
+        await super().async_removed_from_registry()
+        prune_companions_for_removed_entity(self)
 
     async def async_added_to_hass(self) -> None:
         """Register listeners when added to Home Assistant."""

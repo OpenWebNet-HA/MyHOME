@@ -56,9 +56,11 @@ from .discovery import (
     Address,
     actuator_only_on_primary,
     parse_unique_id,
+    prune_entity,
     prune_orphaned_companions,
 )
 from .expose import is_exposed_on_bus
+from .ignored import IgnoredAddresses
 from .myhome_device import MyHOMEEntity
 from .repairs import (
     async_create_cover_cutoff_issue,
@@ -171,11 +173,15 @@ async def async_setup_entry(
 
     known_button_actuators: set[str] = set()
     known_calibration_covers: set[str] = set()
+    ignored_actuators = IgnoredAddresses.from_config_entry(config_entry)
 
     def _calibration_button_for_cover(device_id: str | int, name: str | None) -> list[ButtonEntity]:
         """One 'Calibrate travel time' button per timed cover, on the cover's device."""
         dev_str = str(device_id)
         if not dev_str or dev_str in known_calibration_covers:
+            return []
+        address = Address.from_device_id(dev_str)
+        if ignored_actuators.is_ignored(2, address.where, address.interface):
             return []
         if is_exposed_on_bus(hass, config_entry, 2, dev_str):
             return []
@@ -188,7 +194,6 @@ async def async_setup_entry(
                     reg.async_remove(old_entity_id)
             return []
         known_calibration_covers.add(dev_str)
-        address = Address.from_device_id(dev_str)
         return [
             CalibrateCoverButtonEntity(
                 hass=hass,
@@ -249,13 +254,17 @@ async def async_setup_entry(
         address = Address.from_config(str(dev_id), cfg)
         if not address.where or address.where.startswith("#"):
             return []  # groups / general have no lock
+        if ignored_actuators.is_ignored(int(who), address.where, address.interface):
+            return []
         if is_exposed_on_bus(hass, config_entry, who, address.key):
             return []
 
         actuator_key = f"{who}-{address.key}"
-        if actuator_key in known_button_actuators:
+        clean_actuator_key = f"{who}-{address.clean_key}"
+        if actuator_key in known_button_actuators or clean_actuator_key in known_button_actuators:
             return []
         known_button_actuators.add(actuator_key)
+        known_button_actuators.add(clean_actuator_key)
 
         common = dict(
             hass=hass,
@@ -374,6 +383,40 @@ async def async_setup_entry(
             CONF_MANUFACTURER: getattr(device, "manufacturer", None) or "BTicino",
             CONF_DEVICE_MODEL: getattr(device, "model", None) or "Actuator",
         }))
+
+    # Prune orphaned lock/unlock and calibrate buttons whose parent actuator was deleted
+    # (e.g. while disabled/unloaded) or added to ignored_addresses.
+    yaml_calibration_covers: set[str] = set()
+    for cov_id, cov_cfg in configured_platforms.get("cover", {}).items():
+        if str(cov_cfg.get(CONF_WHO, "2")) != "2":
+            continue
+        cov_addr = Address.from_config(str(cov_id), cov_cfg)
+        if (
+            cov_addr.clean_key
+            and not ignored_actuators.is_ignored(2, cov_addr.where, cov_addr.interface)
+            and not is_exposed_on_bus(hass, config_entry, 2, cov_addr.clean_key)
+            and not _is_non_calibratable_cover(hass, config_entry, gateway.mac, cov_addr.clean_key)
+        ):
+            yaml_calibration_covers.add(cov_addr.clean_key)
+
+    for reg_entry in list(registered_entries):
+        if reg_entry.domain != "button" or not reg_entry.unique_id:
+            continue
+        reg_id = _registered_id(reg_entry)
+        if not reg_id:
+            continue
+        if reg_id.endswith(("-disable", "-enable")):
+            act_key = reg_id.rsplit("-", 1)[0]
+            if act_key.startswith(("1-", "2-")) and act_key not in known_button_actuators:
+                prune_entity(hass, registry, reg_entry, config_entry.entry_id)
+        elif reg_id.endswith("-calibrate") and reg_id.startswith("2-"):
+            dev_str = reg_id[2 : -len("-calibrate")]
+            if (
+                dev_str
+                and dev_str not in known_calibration_covers
+                and dev_str not in yaml_calibration_covers
+            ):
+                prune_entity(hass, registry, reg_entry, config_entry.entry_id)
 
     if _buttons:
         async_add_entities(_buttons)
