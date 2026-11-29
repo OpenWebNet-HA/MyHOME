@@ -1,0 +1,501 @@
+"""Tests for coarse WHAT bucket brightness retention on ZigBee & legacy SCS dimmers (#233)."""
+from __future__ import annotations
+
+from datetime import timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+from homeassistant.components.light import (
+    ATTR_BRIGHTNESS,
+    ATTR_BRIGHTNESS_PCT,
+    ATTR_TRANSITION,
+    ColorMode,
+)
+from homeassistant.core import HomeAssistant, State
+from OWNd.message import (
+    OWNLightingEvent,
+    OWNMessage,
+    clear_coarse_dimmer_wheres,
+)
+from OWNd.profiles import F454Profile, Legrand3578Profile
+from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+from custom_components.myhome.const import (
+    CONF_TRANSITION_MODE,
+    TRANSITION_MODE_NATIVE,
+    TRANSITION_MODE_SOFTWARE,
+    percent_to_eight_bits,
+)
+from custom_components.myhome.light import MyHOMELight
+from custom_components.myhome.light_group import MyHOMELightGroup
+
+EUI64_MAC = "00:03:50:00:00:01:02:03"
+
+
+def _make_zigbee_dimmer(
+    hass: HomeAssistant, where: str = "700920901#9"
+) -> tuple[MyHOMELight, MagicMock]:
+    """Build a ZigBee dimmer entity backed by Legrand3578Profile."""
+    profile = Legrand3578Profile()
+    gw = MagicMock()
+    gw.mac = EUI64_MAC
+    gw.unique_id = EUI64_MAC
+    gw.log_id = "[3578]"
+    gw.profile = profile
+    gw.is_zigbee_address_family = True
+    gw.is_serial_transport = True
+    gw.gateway = SimpleNamespace(profile=profile)
+    gw.zigbee_inventory = SimpleNamespace(
+        products={"7009209": {"reachable": True, "units": {}}},
+        get_node_model=lambda _addr: "Dimmer Switch",
+        is_dimmer_where=lambda w: w == where,
+        is_non_actuator_where=lambda _w: False,
+    )
+    gw.device_registry_id = "gw-dev-1"
+    gw.availability_signal = f"myhome_{EUI64_MAC}_availability"
+    gw.available = True
+    gw.is_who_available.return_value = True
+    gw.send = AsyncMock(return_value=True)
+    gw.send_status_request = AsyncMock(return_value=True)
+    gw.sweep_active = False
+    gw.initial_discovery_pending = False
+
+    ent = MyHOMELight(
+        hass=hass,
+        name="ZigBee 7009209",
+        entity_name=None,
+        icon=None,
+        icon_on=None,
+        device_id=where,
+        who="1",
+        where=where,
+        interface=None,
+        dimmable=True,
+        manufacturer="Legrand / BTicino",
+        model="Dimmer Switch",
+        gateway=gw,
+    )
+    ent.hass = hass
+    ent.entity_id = "light.zigbee_7009209_unit_1"
+    ent.async_schedule_update_ha_state = MagicMock()
+    ent.async_write_ha_state = MagicMock()
+    return ent, gw
+
+
+def _make_scs_dimmer(
+    hass: HomeAssistant,
+    where: str = "61",
+    *,
+    transition_mode: str = TRANSITION_MODE_SOFTWARE,
+) -> tuple[MyHOMELight, MagicMock]:
+    """Build a wired SCS dimmer entity."""
+    profile = F454Profile()
+    gw = MagicMock()
+    gw.mac = "00:03:50:aa:bb:cc"
+    gw.unique_id = gw.mac
+    gw.log_id = "[F454]"
+    gw.profile = profile
+    gw.is_zigbee_address_family = False
+    gw.is_serial_transport = False
+    gw.device_registry_id = "gw-scs-1"
+    gw.availability_signal = f"myhome_{gw.mac}_availability"
+    gw.available = True
+    gw.is_who_available.return_value = True
+    gw.send = AsyncMock(return_value=True)
+    gw.send_status_request = AsyncMock(return_value=True)
+    cfg = MagicMock()
+    cfg.options = {CONF_TRANSITION_MODE: transition_mode}
+    gw.config_entry = cfg
+
+    ent = MyHOMELight(
+        hass=hass,
+        name="Living Dimmer",
+        entity_name="Living Dimmer",
+        icon=None,
+        icon_on=None,
+        device_id=where,
+        who="1",
+        where=where,
+        interface=None,
+        dimmable=True,
+        manufacturer="BTicino",
+        model="F414",
+        gateway=gw,
+    )
+    ent.hass = hass
+    ent.entity_id = f"light.dimmer_{where}"
+    ent.async_schedule_update_ha_state = MagicMock()
+    ent.async_write_ha_state = MagicMock()
+    return ent, gw
+
+
+async def test_zigbee_dimmer_non_optimistic_echo_and_poll_retain_exact_percent(
+    hass: HomeAssistant,
+) -> None:
+    """Setting 32% (82/255 -> WHAT 5) stays non-optimistic until echo and retains 32% instead of 30%."""
+    dim_ent, gw = _make_zigbee_dimmer(hass)
+
+    # 1. Command 32% via ATTR_BRIGHTNESS=82 while OFF -> sends *1*5*... non-optimistically
+    await dim_ent.async_turn_on(**{ATTR_BRIGHTNESS: 82})
+    assert str(gw.send.await_args_list[-1].args[0]) == "*1*5*700920901#9##"
+    assert dim_ent._attr_is_on is None
+    assert dim_ent._attr_brightness is None
+    assert dim_ent._pending_coarse_level == (5, 32, 82)
+    dim_ent.async_schedule_update_ha_state.assert_not_called()
+
+    # 2. Supervisor echo *1*5*700920901#9## arrives ~150 ms - 2.4 s later -> applies 32% / 82
+    echo_5 = OWNMessage.parse("*1*5*700920901#9##", gateway=gw.profile)
+    assert isinstance(echo_5, OWNLightingEvent)
+    dim_ent.handle_event(echo_5)
+    assert dim_ent.is_on is True
+    assert dim_ent._attr_brightness_pct == 32
+    assert dim_ent.brightness == 82
+    assert dim_ent._last_brightness_pct == 32
+    assert dim_ent._pending_coarse_level is None
+    assert dim_ent._retained_coarse_level == (5, 32, 82)
+
+    # 3. Subsequent *#1*700920901#9## status poll returning *1*5*... keeps 32% / 82
+    poll_5 = OWNMessage.parse(
+        "*1*5*700920901#9##", gateway=gw.profile, is_status_reply=True
+    )
+    assert isinstance(poll_5, OWNLightingEvent)
+    dim_ent.handle_event(poll_5)
+    assert dim_ent._attr_brightness_pct == 32
+    assert dim_ent.brightness == 82
+
+    # 4. Same-bucket slider nudge while ON (32% -> 34%, ATTR_BRIGHTNESS=87, still WHAT 5):
+    # applies immediately AND still sends *1*5*... so 4.5s missing-echo watchdog stays active!
+    dim_ent.async_schedule_update_ha_state.reset_mock()
+    await dim_ent.async_turn_on(**{ATTR_BRIGHTNESS: 87})
+    assert str(gw.send.await_args_list[-1].args[0]) == "*1*5*700920901#9##"
+    assert dim_ent._attr_brightness_pct == 34
+    assert dim_ent.brightness == 87
+    assert dim_ent._retained_coarse_level == (5, 34, 87)
+    dim_ent.async_schedule_update_ha_state.assert_called_once()
+
+    # Delayed echo *1*5*... keeps 34% / 87
+    dim_ent.handle_event(echo_5)
+    assert dim_ent._attr_brightness_pct == 34
+    assert dim_ent.brightness == 87
+
+    # 5. Exact uint8 fidelity: ATTR_BRIGHTNESS=81 (31.76% -> 32%, WHAT 5) keeps raw 81, not 82
+    await dim_ent.async_turn_on(**{ATTR_BRIGHTNESS: 81})
+    assert dim_ent._attr_brightness_pct == 32
+    assert dim_ent.brightness == 81
+    dim_ent.handle_event(echo_5)
+    assert dim_ent.brightness == 81
+
+    # 6. Cross-bucket change while ON (32% -> 62%, ATTR_BRIGHTNESS=158 -> WHAT 8):
+    # stays non-optimistically at (32%, 81) until *1*8*... echo confirms RF delivery!
+    dim_ent.async_schedule_update_ha_state.reset_mock()
+    await dim_ent.async_turn_on(**{ATTR_BRIGHTNESS: 158})
+    assert str(gw.send.await_args_list[-1].args[0]) == "*1*8*700920901#9##"
+    assert dim_ent._attr_brightness_pct == 32
+    assert dim_ent.brightness == 81
+    dim_ent.async_schedule_update_ha_state.assert_not_called()
+
+    echo_8 = OWNMessage.parse("*1*8*700920901#9##", gateway=gw.profile)
+    assert isinstance(echo_8, OWNLightingEvent)
+    dim_ent.handle_event(echo_8)
+    assert dim_ent._attr_brightness_pct == 62
+    assert dim_ent.brightness == 158
+
+    # 7. Physical wall switch override to a different step (*1*6*... -> WHAT 6) updates to 40%
+    wall_6 = OWNMessage.parse("*1*6*700920901#9##", gateway=gw.profile)
+    assert isinstance(wall_6, OWNLightingEvent)
+    dim_ent.handle_event(wall_6)
+    assert dim_ent._attr_brightness_pct == 40
+    assert dim_ent.brightness == percent_to_eight_bits(40)
+    assert dim_ent._retained_coarse_level == (6, 40, percent_to_eight_bits(40))
+
+    # 8. ATTR_BRIGHTNESS_PCT=38 (same WHAT 6 bucket: 35..44% -> WHAT 6) retains 38% / 97
+    await dim_ent.async_turn_on(**{ATTR_BRIGHTNESS_PCT: 38})
+    assert dim_ent._attr_brightness_pct == 38
+    assert dim_ent.brightness == percent_to_eight_bits(38)
+    dim_ent.handle_event(wall_6)
+    assert dim_ent._attr_brightness_pct == 38
+
+
+async def test_zigbee_dimmer_what1_minimum_vs_what2_and_low_u8_edges(
+    hass: HomeAssistant,
+    freezer,
+) -> None:
+    """Distinguish WHAT=1 (1% status reply) from WHAT=2 (5%) so wall steps 1% -> 5% always update."""
+    dim_ent, gw = _make_zigbee_dimmer(hass)
+
+    # 1. Command brightness=1 (1/255 clamps 0% -> 1% -> 3/255, sends *1*2*...)
+    await dim_ent.async_turn_on(**{ATTR_BRIGHTNESS: 1})
+    assert str(gw.send.await_args_list[-1].args[0]) == "*1*2*700920901#9##"
+    echo_2 = OWNMessage.parse("*1*2*700920901#9##", gateway=gw.profile)
+    assert isinstance(echo_2, OWNLightingEvent)
+    dim_ent.handle_event(echo_2)
+    assert dim_ent._attr_brightness_pct == 1
+    assert dim_ent.brightness == percent_to_eight_bits(1)
+    assert dim_ent._retained_coarse_level == (2, 1, percent_to_eight_bits(1))
+
+    # Command brightness=2 (2/255 already rounds to 1%, keeps exact raw 2/255)
+    await dim_ent.async_turn_on(**{ATTR_BRIGHTNESS: 2})
+    assert dim_ent.brightness == 2
+    assert dim_ent._retained_coarse_level == (2, 1, 2)
+
+    # 2. Physical wall dim to hardware minimum: tap *1*1*... -> 900ms poll -> status-reply *1*1*...
+    tap_1 = OWNMessage.parse("*1*1*700920901#9##", gateway=gw.profile)
+    assert isinstance(tap_1, OWNLightingEvent)
+    dim_ent.handle_event(tap_1)
+    freezer.tick(timedelta(milliseconds=950))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+
+    reply_1 = OWNMessage.parse(
+        "*1*1*700920901#9##", gateway=gw.profile, is_status_reply=True
+    )
+    assert isinstance(reply_1, OWNLightingEvent)
+    dim_ent.handle_event(reply_1)
+    assert dim_ent._attr_brightness_pct == 1
+    assert dim_ent.brightness == percent_to_eight_bits(1)
+    assert dim_ent._retained_coarse_level == (1, 1, percent_to_eight_bits(1))
+
+    # 3. Wall step UP from WHAT=1 (1%) to WHAT=2 (*1*2*...) MUST update 1% -> 5%!
+    dim_ent.handle_event(echo_2)
+    assert dim_ent._attr_brightness_pct == 5
+    assert dim_ent.brightness == percent_to_eight_bits(5)
+    assert dim_ent._retained_coarse_level == (2, 5, percent_to_eight_bits(5))
+
+
+async def test_zigbee_dimmer_off_plain_on_timed_no_load_and_restore(
+    hass: HomeAssistant,
+) -> None:
+    """Keep retained bucket across OFF -> plain turn_on, timed turn_on, and HA state restoration."""
+    dim_ent, gw = _make_zigbee_dimmer(hass)
+
+    # 1. Set 32% (82) and confirm echo
+    await dim_ent.async_turn_on(**{ATTR_BRIGHTNESS: 82})
+    echo_5 = OWNMessage.parse("*1*5*700920901#9##", gateway=gw.profile)
+    assert isinstance(echo_5, OWNLightingEvent)
+    dim_ent.handle_event(echo_5)
+    assert dim_ent.brightness == 82
+
+    # 2. Turn OFF (also test brightness=0 routing to async_turn_off)
+    await dim_ent.async_turn_on(**{ATTR_BRIGHTNESS: 0})
+    assert str(gw.send.await_args_list[-1].args[0]) == "*1*0*700920901#9##"
+    off_ev = OWNMessage.parse("*1*0*700920901#9##", gateway=gw.profile)
+    assert isinstance(off_ev, OWNLightingEvent)
+    dim_ent.handle_event(off_ev)
+    assert dim_ent.is_on is False
+    assert dim_ent._retained_coarse_level == (5, 32, 82)
+
+    # 3. Plain turn_on() -> *1*1*... -> echoed *1*5*... restores 32% / 82!
+    await dim_ent.async_turn_on()
+    assert str(gw.send.await_args_list[-1].args[0]) == "*1*1*700920901#9##"
+    dim_ent.handle_event(echo_5)
+    assert dim_ent.is_on is True
+    assert dim_ent._attr_brightness_pct == 32
+    assert dim_ent.brightness == 82
+
+    # 4. Turn OFF -> plain turn_on() -> echoed *1*7*... (different bucket) updates to 50%!
+    dim_ent.handle_event(off_ev)
+    await dim_ent.async_turn_on()
+    echo_7 = OWNMessage.parse("*1*7*700920901#9##", gateway=gw.profile)
+    assert isinstance(echo_7, OWNLightingEvent)
+    dim_ent.handle_event(echo_7)
+    assert dim_ent._attr_brightness_pct == 50
+    assert dim_ent.brightness == percent_to_eight_bits(50)
+
+    # 5. async_turn_on_timed with brightness=82 stays non-optimistic, then retains 82 on echo
+    dim_ent.handle_event(off_ev)
+    await dim_ent.async_turn_on_timed(seconds=30, brightness=82)
+    assert dim_ent.is_on is False
+    assert dim_ent._pending_coarse_level == (5, 32, 82)
+    dim_ent.handle_event(echo_5)
+    assert dim_ent.is_on is True
+    assert dim_ent._attr_brightness_pct == 32
+    assert dim_ent.brightness == 82
+
+    # 6. Pending command cleared on WHAT 19 (no_load) and _set_brightness_instant(0)
+    await dim_ent._set_brightness_instant(28)
+    assert dim_ent._pending_coarse_level == (5, 28, percent_to_eight_bits(28))
+    no_load = OWNMessage.parse("*1*19*700920901#9##", gateway=gw.profile)
+    assert isinstance(no_load, OWNLightingEvent)
+    dim_ent.handle_event(no_load)
+    assert dim_ent._pending_coarse_level is None
+    await dim_ent._set_brightness_instant(0)
+    assert dim_ent._pending_coarse_level is None
+
+    # 7. State restoration: 32% (82), 1/255 (1% -> what=1), and 0/255
+    restored_32, _ = _make_zigbee_dimmer(hass)
+    await restored_32.async_restore_last_state(
+        State(
+            "light.zigbee_7009209_unit_1",
+            "on",
+            {"supported_color_modes": [ColorMode.BRIGHTNESS], ATTR_BRIGHTNESS: 82},
+        )
+    )
+    assert restored_32._retained_coarse_level == (5, 32, 82)
+    restored_32.handle_event(
+        OWNMessage.parse(
+            "*1*5*700920901#9##", gateway=gw.profile, is_status_reply=True
+        )
+    )
+    assert restored_32._attr_brightness_pct == 32
+    assert restored_32.brightness == 82
+
+    # Restored at 1/255 (eight_bits_to_percent(1)==0 -> clamped_pct=1, what=1)
+    restored_min, _ = _make_zigbee_dimmer(hass)
+    await restored_min.async_restore_last_state(
+        State(
+            "light.zigbee_7009209_unit_1",
+            "on",
+            {"supported_color_modes": [ColorMode.BRIGHTNESS], ATTR_BRIGHTNESS: 1},
+        )
+    )
+    assert restored_min._retained_coarse_level == (1, 1, 1)
+    restored_min.handle_event(
+        OWNMessage.parse(
+            "*1*1*700920901#9##", gateway=gw.profile, is_status_reply=True
+        )
+    )
+    assert restored_min._attr_brightness_pct == 1
+    assert restored_min.brightness == 1
+    # Startup scan returning *1*2*... updates 1% -> 5%
+    restored_min.handle_event(
+        OWNMessage.parse(
+            "*1*2*700920901#9##", gateway=gw.profile, is_status_reply=True
+        )
+    )
+    assert restored_min._attr_brightness_pct == 5
+
+    # Restored at 0 clears _retained_coarse_level
+    await restored_min.async_restore_last_state(
+        State(
+            "light.zigbee_7009209_unit_1",
+            "off",
+            {"supported_color_modes": [ColorMode.BRIGHTNESS], ATTR_BRIGHTNESS: 0},
+        )
+    )
+    assert restored_min._retained_coarse_level is None
+
+
+async def test_scs_coarse_vs_fine_dimmers_and_software_fade_edges(
+    hass: HomeAssistant,
+) -> None:
+    """Support coarse-only SCS dimmers (SPEED=240) without altering fine Dimension 1 dimmers (#851)."""
+    clear_coarse_dimmer_wheres()
+    try:
+        # A. Legacy coarse-only SCS dimmer (SPEED=240) in native / transition=0 mode
+        coarse_scs, gw_coarse = _make_scs_dimmer(
+            hass, where="61", transition_mode=TRANSITION_MODE_SOFTWARE
+        )
+        coarse_scs.handle_event(OWNMessage.parse("*#1*61*1*130*240##"))
+        assert coarse_scs._coarse_speed_seen is True
+
+        # Non-faded transition=0 command at 32% (82) -> sends *1*5*61## and retains 82 on echo!
+        await coarse_scs.async_turn_on(**{ATTR_BRIGHTNESS: 82})
+        assert str(gw_coarse.send.await_args_list[-1].args[0]) == "*1*5*61##"
+        assert coarse_scs.brightness == 82
+        coarse_scs.handle_event(OWNMessage.parse("*1*5*61##"))
+        assert coarse_scs._attr_brightness_pct == 32
+        assert coarse_scs.brightness == 82
+
+        # Software-stepped delta <= 1% shortcut (32% -> 33%, ATTR_BRIGHTNESS=84, transition=1.0)
+        await coarse_scs.async_turn_on(**{ATTR_BRIGHTNESS: 84, ATTR_TRANSITION: 1.0})
+        assert coarse_scs._attr_brightness_pct == 33
+        assert coarse_scs.brightness == 84
+        coarse_scs.handle_event(OWNMessage.parse("*1*5*61##"))
+        assert coarse_scs._attr_brightness_pct == 33
+        assert coarse_scs.brightness == 84
+
+        # Timed turn-on on coarse SCS dimmer retains 32% / 82 across *1*5*61## echo
+        await coarse_scs.async_turn_on_timed(seconds=30, brightness=82)
+        assert coarse_scs.brightness == 82
+        coarse_scs.handle_event(OWNMessage.parse("*1*5*61##"))
+        assert coarse_scs.brightness == 82
+
+        # State restore on wired SCS coarse dimmer
+        restored_scs, _ = _make_scs_dimmer(hass, where="61")
+        await restored_scs.async_restore_last_state(
+            State("light.dimmer_61", "on", {ATTR_BRIGHTNESS: 82})
+        )
+        assert restored_scs._retained_coarse_level == (5, 32, 82)
+        restored_scs.handle_event(OWNMessage.parse("*1*5*61##"))
+        assert restored_scs.brightness == 82
+
+        # B. Fine Dimension 1 SCS dimmer (#851): NEVER suppresses Dimension 1 refresh!
+        fine_scs, gw_fine = _make_scs_dimmer(
+            hass, where="0010", transition_mode=TRANSITION_MODE_NATIVE
+        )
+        fine_scs.handle_event(OWNMessage.parse("*#1*0010*1*153*4##"))
+        assert fine_scs._exact_level_seen is True
+
+        # Native command on fine SCS dimmer leaves _retained_coarse_level None
+        await fine_scs.async_turn_on(**{ATTR_BRIGHTNESS: 82})
+        assert str(gw_fine.send.await_args_list[-1].args[0]) == "*#1*0010*#1*132*0##"
+        assert fine_scs._retained_coarse_level is None
+
+        await fine_scs.async_turn_on_timed(seconds=30, brightness_pct=32)
+        assert fine_scs._retained_coarse_level is None
+
+        # Software-stepped delta <= 1% on fine SCS dimmer also keeps _retained_coarse_level None
+        fine_soft, gw_fine_soft = _make_scs_dimmer(
+            hass, where="0011", transition_mode=TRANSITION_MODE_SOFTWARE
+        )
+        fine_soft.handle_event(OWNMessage.parse("*#1*0011*1*132*4##"))
+        await fine_soft.async_turn_on(**{ATTR_BRIGHTNESS: 84, ATTR_TRANSITION: 1.0})
+        assert fine_soft._retained_coarse_level is None
+
+        # Preset echo *1*5*0010## on fine dimmer shows mapped 30% provisionally and polls Dim 1
+        gw_fine.send_status_request.reset_mock()
+        fine_scs.handle_event(OWNMessage.parse("*1*5*0010##"))
+        await hass.async_block_till_done()
+        assert fine_scs._attr_brightness_pct == 30
+        gw_fine.send_status_request.assert_awaited_once()
+        assert str(gw_fine.send_status_request.await_args.args[0]) == "*#1*0010*1##"
+    finally:
+        clear_coarse_dimmer_wheres()
+
+
+async def test_zigbee_assumed_state_light_group_retains_commanded_brightness(
+    hass: HomeAssistant,
+) -> None:
+    """Assumed-state ZigBee groups (#25#9, members=[]) retain exact brightness on same-bucket echo."""
+    _, gw = _make_zigbee_dimmer(hass)
+    grp = MyHOMELightGroup(
+        hass=hass,
+        name="ZigBee Dimmer Group",
+        device_id="#25#9",
+        group=25,
+        gateway=gw,
+        members=[],
+        dimmable=True,
+        color_temp=False,
+        rgb=False,
+        hs=False,
+        raw_where="#25#9",
+    )
+    grp.hass = hass
+    grp.entity_id = "light.zigbee_dimmer_group"
+    grp.async_write_ha_state = MagicMock()
+
+    # 1. Set 32% (ATTR_BRIGHTNESS=82) -> sends *1*5*#25#9## and retains 82 across *1*5*#25#9## echo
+    await grp.async_turn_on(**{ATTR_BRIGHTNESS: 82})
+    assert str(gw.send.await_args_list[-1].args[0]) == "*1*5*#25#9##"
+    assert grp.brightness == 82
+    assert grp._last_brightness_pct == 32
+
+    grp.handle_event(OWNMessage.parse("*1*5*#25#9##", gateway=gw.profile))
+    assert grp.brightness == 82
+    assert grp._last_brightness_pct == 32
+
+    # 2. Turn group OFF and plain ON -> echoed *1*5*#25#9## restores 82 / 32%
+    await grp.async_turn_off()
+    grp.handle_event(OWNMessage.parse("*1*0*#25#9##", gateway=gw.profile))
+    assert grp.is_on is False
+    await grp.async_turn_on()
+    grp.handle_event(OWNMessage.parse("*1*5*#25#9##", gateway=gw.profile))
+    assert grp.is_on is True
+    assert grp.brightness == 82
+    assert grp._last_brightness_pct == 32
+
+    # 3. Different bucket (*1*8*#25#9## -> 60%) updates group brightness to 60% / 153
+    grp.handle_event(OWNMessage.parse("*1*8*#25#9##", gateway=gw.profile))
+    assert grp.brightness == percent_to_eight_bits(60)
+    assert grp._last_brightness_pct == 60

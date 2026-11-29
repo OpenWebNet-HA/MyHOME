@@ -145,6 +145,7 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
         # member states (_update_from_members); this field only tracks the last
         # *commanded* value and may diverge if a member does not acknowledge.
         self._last_brightness_pct = 100
+        self._retained_coarse_level: tuple[int, int, int] | None = None
 
     def _declared_member_unique_ids(self) -> list[tuple[str, str]]:
         """Return ``(where_spec, unique_id)`` pairs for all declared member lights."""
@@ -298,14 +299,37 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
                 self._attr_is_on = True
             elif msg.is_on is False:
                 self._attr_is_on = False
+            preset = getattr(msg, "brightness_preset", None)
             preset_pct = getattr(msg, "brightness_preset_percent", None)
             if (
                 isinstance(preset_pct, int)
                 and not isinstance(preset_pct, bool)
                 and 0 < preset_pct <= 100
             ):
-                self._attr_brightness = percent_to_eight_bits(preset_pct)
-                self._last_brightness_pct = preset_pct
+                if (
+                    self._is_zigbee_group
+                    and isinstance(preset, int)
+                    and not isinstance(preset, bool)
+                    and self._retained_coarse_level is not None
+                    and self._retained_coarse_level[0] == preset
+                ):
+                    _, ret_pct, ret_u8 = self._retained_coarse_level
+                    self._attr_brightness = ret_u8
+                    self._last_brightness_pct = ret_pct
+                else:
+                    raw_preset_u8 = percent_to_eight_bits(preset_pct)
+                    if (
+                        self._is_zigbee_group
+                        and isinstance(preset, int)
+                        and not isinstance(preset, bool)
+                    ):
+                        self._retained_coarse_level = (
+                            preset,
+                            preset_pct,
+                            raw_preset_u8,
+                        )
+                    self._attr_brightness = raw_preset_u8
+                    self._last_brightness_pct = preset_pct
 
         # Also parse dimension frames (status replies and the gateway's echo of a
         # group dimension write, *#1*#G*#D*...##, which OWNd parses as a command).
@@ -437,7 +461,8 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
 
         # Dispatch brightness if specified (and not already included in HSV frame)
         if ATTR_BRIGHTNESS in kwargs and ATTR_HS_COLOR not in kwargs:
-            level = eight_bits_to_min_percent(kwargs[ATTR_BRIGHTNESS])
+            raw_u8 = max(0, min(255, int(kwargs[ATTR_BRIGHTNESS])))
+            level = eight_bits_to_min_percent(raw_u8)
             if self._is_zigbee_group:
                 cmd = OWNLightingCommand.set_brightness(
                     self._full_where,
@@ -449,8 +474,14 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
                 cmd = OWNLightingCommand.set_brightness(self._full_where, level)
             await self._gateway_handler.send(cmd)
             if not self._member_entity_ids:
-                self._attr_brightness = kwargs[ATTR_BRIGHTNESS]
+                self._attr_brightness = raw_u8
                 self._attr_is_on = True
+                if self._is_zigbee_group and cmd.brightness_preset is not None:
+                    self._retained_coarse_level = (
+                        cmd.brightness_preset,
+                        level,
+                        raw_u8,
+                    )
             if level > 0:
                 self._last_brightness_pct = level
         elif ATTR_COLOR_TEMP_KELVIN not in kwargs and ATTR_HS_COLOR not in kwargs:

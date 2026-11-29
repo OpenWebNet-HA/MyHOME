@@ -42,6 +42,8 @@ from homeassistant.util.color import (
 from OWNd.message import (
     OWNLightingCommand,
     OWNLightingEvent,
+    percent_to_brightness_preset,
+    percent_to_zigbee_brightness_preset,
 )
 
 from .actuator_lock import (
@@ -743,6 +745,8 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
         self._combined_ct_fade_task: asyncio.Task[None] | None = None
         self._zigbee_what1_debounce_unsub: CALLBACK_TYPE | None = None
         self._zigbee_awaiting_status_until: float = 0.0
+        self._pending_coarse_level: tuple[int, int, int] | None = None
+        self._retained_coarse_level: tuple[int, int, int] | None = None
 
     @property
     def color_temp(self) -> int | None:
@@ -931,6 +935,9 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
             self._brightness_restored = True
             if self._attr_brightness_pct > 0:
                 self._last_brightness_pct = self._attr_brightness_pct
+            self._seed_restored_coarse_level(
+                self._attr_brightness, self._attr_brightness_pct
+            )
 
         # 3. Restore color temperature (Kelvin / mireds)
         last_kelvin = last_state.attributes.get(ATTR_COLOR_TEMP_KELVIN)
@@ -1091,27 +1098,142 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
             return OWNLightingCommand.set_brightness(self._full_where, pct, transition)
         return OWNLightingCommand.set_brightness(self._full_where, pct)
 
+    def _seed_restored_coarse_level(self, raw_u8: int, pct: int) -> None:
+        """Seed coarse WHAT bucket retention from a restored HA brightness."""
+        clamped_u8 = max(0, min(255, int(raw_u8)))
+        clamped_pct = max(0, min(100, int(pct)))
+        if clamped_u8 <= 0:
+            self._retained_coarse_level = None
+            return
+        if clamped_pct == 0:
+            clamped_pct = 1
+        if self._is_zigbee:
+            what = (
+                1
+                if clamped_pct == 1
+                else percent_to_zigbee_brightness_preset(clamped_pct)
+            )
+        else:
+            what = percent_to_brightness_preset(clamped_pct)
+        self._retained_coarse_level = (what, clamped_pct, clamped_u8)
+
+    def _record_native_brightness_command(
+        self, cmd: OWNLightingCommand, target_pct: int, raw_u8: int
+    ) -> None:
+        """Track coarse WHAT bucket retention and apply state per transport policy."""
+        if self._is_zigbee:
+            expected_what = (
+                cmd.brightness_preset
+                or percent_to_zigbee_brightness_preset(target_pct)
+            )
+            if (
+                self._attr_is_on is True
+                and self._retained_coarse_level is not None
+                and self._retained_coarse_level[0] == expected_what
+            ):
+                self._pending_coarse_level = None
+                self._retained_coarse_level = (expected_what, target_pct, raw_u8)
+                self._apply_brightness_state(
+                    target_pct, is_on=True, raw_brightness=raw_u8
+                )
+                self.async_schedule_update_ha_state()
+            else:
+                self._pending_coarse_level = (expected_what, target_pct, raw_u8)
+            return
+
+        if self.actuator_locked is True:
+            self._pending_coarse_level = None
+            self._retained_coarse_level = None
+            return
+        if self._coarse_speed_seen or cmd.is_coarse_dimmer:
+            scs_what = cmd.brightness_preset or percent_to_brightness_preset(target_pct)
+            self._pending_coarse_level = None
+            self._retained_coarse_level = (scs_what, target_pct, raw_u8)
+            self._apply_brightness_state(target_pct, is_on=True, raw_brightness=raw_u8)
+            self.async_schedule_update_ha_state()
+            return
+        if not self._exact_level_seen:
+            scs_what = cmd.brightness_preset or percent_to_brightness_preset(target_pct)
+            self._pending_coarse_level = (scs_what, target_pct, raw_u8)
+        else:
+            self._pending_coarse_level = None
+            self._retained_coarse_level = None
+
+    def _apply_coarse_preset_event(self, preset: int, mapped_pct: int) -> None:
+        """Apply a coarse WHAT 2..10 event, retaining HA's exact % when in the same bucket."""
+        pending = self._pending_coarse_level
+        self._pending_coarse_level = None
+        if pending is not None and pending[0] == preset:
+            _, target_pct, raw_u8 = pending
+            self._retained_coarse_level = (preset, target_pct, raw_u8)
+            self._apply_brightness_state(
+                target_pct, is_on=True, raw_brightness=raw_u8
+            )
+            return
+        retained = self._retained_coarse_level
+        if retained is not None and retained[0] == preset:
+            _, ret_pct, ret_u8 = retained
+            self._apply_brightness_state(
+                ret_pct, is_on=True, raw_brightness=ret_u8
+            )
+            return
+        mapped_u8 = percent_to_eight_bits(mapped_pct)
+        self._retained_coarse_level = (preset, mapped_pct, mapped_u8)
+        self._apply_brightness_state(
+            mapped_pct, is_on=True, raw_brightness=mapped_u8
+        )
+
     async def _set_brightness_instant(self, pct: int) -> Any:
         """Send set_brightness with transition=0, or switch_off when pct <= 0."""
         if pct <= 0:
+            self._pending_coarse_level = None
             return await self._gateway_handler.send(OWNLightingCommand.switch_off(self._full_where))
         cmd = self._build_set_brightness(pct, 0)
         send_fade = getattr(self._gateway_handler, "send_fade_step", None)
         if self._fade_engine.is_fading and inspect.iscoroutinefunction(send_fade):
             written = await send_fade(cmd)
             self._supersede_level_zero_check(written)
-            return written
-        return await self._send_switch_on(cmd)
+        else:
+            written = await self._send_switch_on(cmd)
+        clamped_pct = max(1, min(100, int(pct)))
+        raw_u8 = percent_to_eight_bits(clamped_pct)
+        if self._is_zigbee:
+            expected_what = (
+                cmd.brightness_preset
+                or percent_to_zigbee_brightness_preset(clamped_pct)
+            )
+            self._pending_coarse_level = (expected_what, clamped_pct, raw_u8)
+        elif (
+            self.actuator_locked is not True
+            and (
+                not self._exact_level_seen
+                or self._coarse_speed_seen
+                or cmd.is_coarse_dimmer
+            )
+        ):
+            scs_what = cmd.brightness_preset or percent_to_brightness_preset(clamped_pct)
+            self._retained_coarse_level = (scs_what, clamped_pct, raw_u8)
+        return written
 
     async def _maybe_instant_brightness(
         self, start_pct: int, target_pct: int, is_on: bool | None = None
     ) -> bool:
         return await self._fade_engine.maybe_instant_brightness(start_pct, target_pct, is_on=is_on)
 
-    def _apply_brightness_state(self, pct: int, is_on: bool | None = None) -> None:
+    def _apply_brightness_state(
+        self,
+        pct: int,
+        is_on: bool | None = None,
+        *,
+        raw_brightness: int | None = None,
+    ) -> None:
         pct = max(0, min(100, int(pct)))
         self._attr_brightness_pct = pct
-        self._attr_brightness = percent_to_eight_bits(pct)
+        self._attr_brightness = (
+            max(0, min(255, int(raw_brightness)))
+            if raw_brightness is not None
+            else percent_to_eight_bits(pct)
+        )
         if is_on is not None:
             self._attr_is_on = is_on
         else:
@@ -1236,10 +1358,15 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
         await self._cancel_fade_robustly()
 
         target_pct: int | None = None
+        raw_u8: int | None = None
         if brightness_pct is not None:
-            target_pct = brightness_pct
+            target_pct = max(0, min(100, int(brightness_pct)))
+            raw_u8 = percent_to_eight_bits(target_pct)
         elif brightness is not None:
-            target_pct = eight_bits_to_min_percent(brightness)
+            raw_u8 = max(0, min(255, int(brightness)))
+            target_pct = eight_bits_to_min_percent(raw_u8)
+            if raw_u8 > 0 and eight_bits_to_percent(raw_u8) == 0:
+                raw_u8 = percent_to_eight_bits(target_pct)
 
         if (
             target_pct is not None
@@ -1252,9 +1379,10 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
             )
         ):
             clamped_pct = max(1, min(100, int(target_pct)))
-            await self._send_with_pending_brightness(
-                self._build_set_brightness(clamped_pct),
-                clamped_pct,
+            bri_cmd = self._build_set_brightness(clamped_pct)
+            await self._send_with_pending_brightness(bri_cmd, clamped_pct)
+            self._record_native_brightness_command(
+                bri_cmd, clamped_pct, cast(int, raw_u8)
             )
 
         cmd = build_timed_turn_on_command(
@@ -1442,6 +1570,8 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
                 cmd = OWNLightingCommand.set_hsv_color(self._full_where, h_int, s_int, v_int)
             else:  # pragma: no cover
                 cmd = OWNLightingCommand.set_rgb_color(self._full_where, int(r), int(g), int(b))
+            self._pending_coarse_level = None
+            self._retained_coarse_level = None
             if v_int > 0:
                 await self._send_with_pending_brightness(cmd, v_int)
             else:
@@ -1532,13 +1662,15 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
             transition = float(kwargs.get(ATTR_TRANSITION, 0.0))
 
             if has_brightness_kwarg:
-                target_pct = (
-                    int(kwargs[ATTR_BRIGHTNESS_PCT])
-                    if ATTR_BRIGHTNESS_PCT in kwargs
-                    else eight_bits_to_percent(int(kwargs[ATTR_BRIGHTNESS]))
-                )
-                if target_pct == 0 and int(kwargs.get(ATTR_BRIGHTNESS, 0)) > 0:
-                    target_pct = 1  # brightness 1..2 of 255 is "on at minimum", not off
+                if ATTR_BRIGHTNESS_PCT in kwargs:
+                    target_pct = max(0, min(100, int(kwargs[ATTR_BRIGHTNESS_PCT])))
+                    raw_u8 = percent_to_eight_bits(target_pct)
+                else:
+                    raw_u8 = max(0, min(255, int(kwargs[ATTR_BRIGHTNESS])))
+                    target_pct = eight_bits_to_percent(raw_u8)
+                    if target_pct == 0 and raw_u8 > 0:
+                        target_pct = 1  # brightness 1..2 of 255 is "on at minimum", not off
+                        raw_u8 = percent_to_eight_bits(1)
 
                 if target_pct == 0:
                     await self.async_turn_off(**kwargs)
@@ -1574,6 +1706,8 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
                 )
 
                 if self._should_use_software_stepped(transition):
+                    self._pending_coarse_level = None
+                    self._retained_coarse_level = None
                     if self.actuator_locked is True:
                         await self._send_with_pending_brightness(
                             OWNLightingCommand.set_brightness(self._full_where, clamped_target),
@@ -1602,6 +1736,14 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
                         if written_inst is None:
                             _rollback_ct_br()
                         else:
+                            if self._attr_is_on is True:
+                                self._attr_brightness = raw_u8
+                            if not self._exact_level_seen or self._coarse_speed_seen:
+                                self._retained_coarse_level = (
+                                    percent_to_brightness_preset(clamped_target),
+                                    clamped_target,
+                                    raw_u8,
+                                )
                             tok_inst_br: list[Any] = [_PENDING_UNSENT]
                             self._pending_cmd_brightness_pct = (
                                 clamped_target,
@@ -1625,7 +1767,7 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
                         fade_task.add_done_callback(self._restore_combined_ct_brightness_on_abort)
                     return
 
-                # native path (echo-confirmed; coarse WHAT 2..10 on ZigBee)
+                # native path (echo-confirmed; non-optimistic on ZigBee when changing buckets/off)
                 cmd_br = self._build_set_brightness(
                     clamped_target, int(transition) if ATTR_TRANSITION in kwargs else None
                 )
@@ -1636,6 +1778,7 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
                     use_prior_pending=owns_ct_br,
                     fallback_last_on_cancel=combined_ct_brightness,
                 )
+                self._record_native_brightness_command(cmd_br, clamped_target, raw_u8)
                 return
             else:
                 # transition-only (no brightness kwarg)
@@ -1647,6 +1790,8 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
                 )
 
                 await self._cancel_fade_robustly()
+                self._pending_coarse_level = None
+                self._retained_coarse_level = None
 
                 if self._should_use_software_stepped(transition):
                     if self.actuator_locked is True:
@@ -1667,6 +1812,7 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
                 return
         else:
             # plain on path (preserved; skip immediate Dimension 1 poll on ZigBee)
+            self._pending_coarse_level = None
             await self._send_switch_on(OWNLightingCommand.switch_on(self._full_where))
             if (
                 not self._is_zigbee
@@ -1684,6 +1830,7 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
         """Turn the device off."""
         self._cancel_zigbee_what1_debounce()
         self._zigbee_awaiting_status_until = 0.0
+        self._pending_coarse_level = None
         status_on, level_zero_on, pending = (
             self._status_on, self._level_zero_on, self._level_zero_pending
         )
@@ -2186,6 +2333,8 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
             if msg_what == 0 or has_preset:
                 self._cancel_zigbee_what1_debounce()
                 self._zigbee_awaiting_status_until = 0.0
+                if msg_what == 0:
+                    self._pending_coarse_level = None
             elif msg_what == 1:
                 awaited = (
                     False
@@ -2195,9 +2344,22 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
                 if getattr(message, "is_status_reply", False) is True or awaited:
                     self._cancel_zigbee_what1_debounce()
                     self._zigbee_awaiting_status_until = 0.0
-                    self._apply_brightness_state(
-                        ZIGBEE_STATUS_WHAT_TO_PERCENT[1], is_on=True
-                    )
+                    self._pending_coarse_level = None
+                    if (
+                        self._retained_coarse_level is not None
+                        and self._retained_coarse_level[0] == 1
+                    ):
+                        _, ret_pct, ret_u8 = self._retained_coarse_level
+                        self._apply_brightness_state(
+                            ret_pct, is_on=True, raw_brightness=ret_u8
+                        )
+                    else:
+                        min_pct = ZIGBEE_STATUS_WHAT_TO_PERCENT[1]
+                        min_u8 = percent_to_eight_bits(min_pct)
+                        self._retained_coarse_level = (1, min_pct, min_u8)
+                        self._apply_brightness_state(
+                            min_pct, is_on=True, raw_brightness=min_u8
+                        )
                     self._bus_state_complete = True
                 else:
                     self._schedule_zigbee_what1_debounce_poll()
@@ -2205,6 +2367,7 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
         if is_no_load:
             self._pending_cmd_brightness_pct = None
             self._pending_cmd_color_temp = None
+            self._pending_coarse_level = None
             self._attr_is_on = False
             self._is_on_restored = False
             self._brightness_restored = False
@@ -2360,6 +2523,8 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
             raw_v = getattr(message, "value", None)
             if isinstance(raw_v, (int, float)) and not isinstance(raw_v, bool):
                 val = int(raw_v)
+                self._pending_coarse_level = None
+                self._retained_coarse_level = None
                 self._attr_brightness_pct = val
                 self._attr_brightness = percent_to_eight_bits(val)
                 self._attr_is_on = val > 0
@@ -2505,6 +2670,8 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
                 if coarse_quantized_start:
                     coarse_dim1_refinement = True
                     self._fade_engine.fade_start_pct = level
+                    self._pending_coarse_level = None
+                    self._retained_coarse_level = None
                     self._apply_brightness_state(level, is_on=True)
                 else:
                     # Precise policy during fade: only apply significant physical changes.
@@ -2521,6 +2688,8 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
                     )
                     if reported == 0 or abs(reported - current_opt) >= cancel_delta:
                         self._cancel_fade_if_active()
+                        self._pending_coarse_level = None
+                        self._retained_coarse_level = None
                         self._apply_brightness_state(reported)
                     # else: keep optimistic state
             else:
@@ -2529,6 +2698,8 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
                     and prev_brightness_pct is not None
                     and abs(level - prev_brightness_pct) <= 15
                 )
+                self._pending_coarse_level = None
+                self._retained_coarse_level = None
                 self._attr_brightness_pct = level
                 self._attr_brightness = percent_to_eight_bits(level)
                 self._brightness_restored = False
@@ -2563,12 +2734,14 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
                 and abs(mapped - prev_brightness_pct) <= 15
             )
             if not self._is_fine_dimmer(message) and not locked_hold_preset:
-                self._apply_brightness_state(mapped)
+                self._apply_coarse_preset_event(cast(int, preset), mapped)
                 if self._is_zigbee:
                     self._bus_state_complete = True
                 elif not self._coarse_speed_seen and getattr(message, "is_coarse_dimmer", None) is not True:
                     self._brightness_from_coarse_preset = True
             else:
+                self._pending_coarse_level = None
+                self._retained_coarse_level = None
                 now = time.monotonic()
                 quiet = (
                     self._last_preset_echo_at is None
