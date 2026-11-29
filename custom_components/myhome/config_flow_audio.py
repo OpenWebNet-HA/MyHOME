@@ -24,6 +24,14 @@ from .const import (
 from .decoder_companion import async_get_excluded_decoders
 
 
+def _coerce_pre_gain(value: typing.Any) -> int:
+    """Coerce a decoder pre-gain value (int, float, or numeric string) to int."""
+    try:
+        return int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 class OptionsFlowAudioMixin:
     """Audio environment, matrix source, and decoder pool options helper mixin."""
 
@@ -144,7 +152,9 @@ class OptionsFlowAudioMixin:
             self.options[gain_key] = int(float(user_input.get(gain_key, 0) or 0))
 
     def _append_audio_schema(
-        self, schema_dict: dict[typing.Any, typing.Any]
+        self,
+        schema_dict: dict[typing.Any, typing.Any],
+        user_input: dict[str, typing.Any] | None = None,
     ) -> None:
         """Append matrix source, environment routing, and decoder slot fields to schema."""
         assert self.options is not None
@@ -152,7 +162,12 @@ class OptionsFlowAudioMixin:
         _source_names: dict[int, str] = {}
         for i in range(1, CONF_SOURCE_SLOTS + 1):
             name_key = CONF_SOURCE_NAME.format(i)
-            _name = str(self.options.get(name_key, "") or "").strip()
+            _raw_name = (
+                user_input.get(name_key, "")
+                if user_input is not None
+                else self.options.get(name_key, "")
+            )
+            _name = str(_raw_name or "").strip()
             if _name:
                 _source_names[i] = _name
             schema_dict[
@@ -165,10 +180,15 @@ class OptionsFlowAudioMixin:
             # interface does not, and nothing on the bus tells them apart until
             # the device speaks, so the user declares it.
             tuner_key = CONF_SOURCE_TUNER.format(i)
+            _tuner_val = bool(
+                user_input.get(tuner_key, False)
+                if user_input is not None
+                else self.options.get(tuner_key, False)
+            )
             schema_dict[
                 vol.Required(
                     tuner_key,
-                    default=bool(self.options.get(tuner_key, False)),
+                    default=_tuner_val,
                 )
             ] = selector.BooleanSelector()
 
@@ -176,15 +196,24 @@ class OptionsFlowAudioMixin:
         _stored_defaults = self.options.get(CONF_SOURCE_DEFAULTS) or {}
         for env in self._audio_environments():
             field = CONF_SOURCE_DEFAULT_FIELD.format(env)
-            _current = (
-                _stored_defaults.get(env)
-                if isinstance(_stored_defaults, dict)
-                else None
+            _raw_default = (
+                user_input.get(field)
+                if user_input is not None
+                else (
+                    _stored_defaults.get(env)
+                    if isinstance(_stored_defaults, dict)
+                    else None
+                )
+            )
+            _env_default = (
+                "none"
+                if not _raw_default or _raw_default == "none"
+                else str(_raw_default)
             )
             schema_dict[
                 vol.Required(
                     field,
-                    default=str(_current) if _current else "none",
+                    default=_env_default,
                 )
             ] = selector.SelectSelector(
                 selector.SelectSelectorConfig(
@@ -235,7 +264,14 @@ class OptionsFlowAudioMixin:
             source_key = CONF_DECODER_SOURCE.format(i)
             gain_key = CONF_DECODER_PRE_GAIN.format(i)
 
-            _entity_val = self.options.get(entity_key, "")
+            _entity_val = str(
+                (
+                    user_input.get(entity_key, "")
+                    if user_input is not None
+                    else self.options.get(entity_key, "")
+                )
+                or ""
+            ).strip()
             if _entity_val:
                 schema_dict[
                     vol.Optional(
@@ -249,7 +285,14 @@ class OptionsFlowAudioMixin:
                 )
 
             companion_key = CONF_DECODER_COMPANION.format(i)
-            _companion_val = self.options.get(companion_key, "")
+            _companion_val = str(
+                (
+                    user_input.get(companion_key, "")
+                    if user_input is not None
+                    else self.options.get(companion_key, "")
+                )
+                or ""
+            ).strip()
             schema_dict[
                 vol.Optional(
                     companion_key,
@@ -259,7 +302,12 @@ class OptionsFlowAudioMixin:
                 )
             ] = selector.EntitySelector(_decoder_selector_cfg)
 
-            _source_val = int(self.options.get(source_key, i) or i)
+            _raw_source = (
+                user_input.get(source_key)
+                if user_input is not None
+                else self.options.get(source_key)
+            )
+            _source_val = int(_raw_source or i)
             schema_dict[
                 vol.Required(
                     source_key,
@@ -271,10 +319,15 @@ class OptionsFlowAudioMixin:
                     mode=selector.SelectSelectorMode.DROPDOWN,
                 )
             )
+            _gain_val = _coerce_pre_gain(
+                user_input.get(gain_key)
+                if user_input is not None
+                else self.options.get(gain_key)
+            )
             schema_dict[
                 vol.Required(
                     gain_key,
-                    default=int(self.options.get(gain_key, 0) or 0),
+                    default=_gain_val,
                 )
             ] = selector.NumberSelector(
                 selector.NumberSelectorConfig(

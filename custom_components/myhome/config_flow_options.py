@@ -154,16 +154,17 @@ class MyhomeOptionsFlowHandler(
                     self.data["model_source"] = IDENTIFICATION_MANUAL
                     _model_update = True
 
+                normalized_password = user_input.get(CONF_OWN_PASSWORD) or None
                 _data_update = (
                     not (
                         self.data.get(CONF_HOST) == normalized_host
-                        and self.data.get(CONF_PASSWORD)
-                        == user_input.get(CONF_OWN_PASSWORD)
+                        and (self.data.get(CONF_PASSWORD) or None)
+                        == normalized_password
                     )
                     or _model_update
                 )
                 self.data.update({CONF_HOST: normalized_host})
-                self.data.update({CONF_PASSWORD: user_input.get(CONF_OWN_PASSWORD)})
+                self.data.update({CONF_PASSWORD: normalized_password})
 
                 if _data_update:
                     update_kwargs: dict[str, typing.Any] = {"data": self.data}
@@ -341,7 +342,7 @@ class MyhomeOptionsFlowHandler(
             ),
         }
 
-        self._append_audio_schema(schema_dict)
+        self._append_audio_schema(schema_dict, user_input=submitted)
         self._append_topology_schema(schema_dict, user_input=submitted)
 
         return self.async_show_form(

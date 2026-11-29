@@ -404,8 +404,7 @@ class ConfigFlowDiscoveryMixin:
                 new_data = {**entry.data}
                 new_data[CONF_HOST] = address
                 new_data[CONF_PORT] = port
-                if CONF_PASSWORD in user_input:
-                    new_data[CONF_PASSWORD] = user_input.get(CONF_PASSWORD) or None
+                new_data[CONF_PASSWORD] = user_input.get(CONF_PASSWORD) or None
                 return self.async_update_reload_and_abort(  # type: ignore[attr-defined]
                     entry,
                     data=new_data,
@@ -440,7 +439,7 @@ class ConfigFlowDiscoveryMixin:
                             else (entry.data.get(CONF_PASSWORD) or "")
                         )
                     },
-                ): str,
+                ): vol.Maybe(str),
             }
         )
 
@@ -816,11 +815,18 @@ class ConfigFlowDiscoveryMixin:
                 return await self.async_step_test_connection()
             errors["port"] = "invalid_port"
 
+        suggested_port = (
+            user_input.get(CONF_PORT, 20000)
+            if errors and user_input is not None
+            else 20000
+        )
         return self.async_show_form(  # type: ignore[attr-defined]
             step_id="port",
             data_schema=flow_schema(
                 {
-                    Required(CONF_PORT, description={"suggested_value": 20000}): int,
+                    Required(
+                        CONF_PORT, description={"suggested_value": suggested_port}
+                    ): int,
                 }
             ),
             description_placeholders={

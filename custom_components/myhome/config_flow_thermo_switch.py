@@ -222,9 +222,9 @@ class ThermoSwitchSubentryFlowHandler(ConfigSubentryFlow):
                     entry, subentry, title=title, data=cleaned
                 )
 
-        defaults = dict(subentry.data)
-        if user_input:
-            defaults.update(user_input)
+        defaults = (
+            dict(user_input) if user_input is not None else dict(subentry.data)
+        )
         return self.async_show_form(
             step_id="reconfigure",
             data_schema=self._build_schema(defaults),
