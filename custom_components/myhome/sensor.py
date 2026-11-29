@@ -361,6 +361,8 @@ async def async_setup_entry(
             )
         except ValueError:
             continue
+        if sw_zone == "0":
+            continue
         has_explicit_climate = bool(
             _climate_zone_config(configured_climate, sw_zone, sw_if)
             or (

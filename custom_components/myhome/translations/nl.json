@@ -272,26 +272,26 @@
     },
     "thermo_switch": {
       "initiate_flow": {
-        "user": "Thermo-actuator / handdoekradiator-schakelaar toevoegen (WHO 4)",
-        "reconfigure": "Thermo-actuatorschakelaar herconfigureren"
+        "user": "Thermo-actuator / pomp / handdoekradiator toevoegen (WHO 4)",
+        "reconfigure": "Thermo-actuator / pomp herconfigureren"
       },
-      "entry_type": "Thermo-actuatorschakelaar",
+      "entry_type": "Thermo-actuator / pomp",
       "step": {
         "user": {
-          "title": "WHO=4 thermo-actuator / handdoekradiator-schakelaar toevoegen",
-          "description": "Configureer een thermoreguleringsrelais zonder temperatuursensor (bijv. BTicino F430/2 of F430/4 handdoekradiator) als aan/uit-schakelaar. Gebruik Z#N (bijv. 7#1) om één actuatorkanaal aan te sturen zonder een echte thermostaat op zone Z te beïnvloeden, of Z (bijv. 7) om de volledige zone als schakelaar te gebruiken. Laat de triggercommando's leeg om directe Dimensie 20-schrijfopdrachten te sturen (*#4*7#1*#20*1## en *#4*7#1*#20*0##). Geef op MyHomeServer1 (Home + Project) bij 'Handdoekradiator'-objecten het paar CEN+-frames (bijv. *25*21#1*21## en *25*21#2*21##) of WHO=1-frames op die gekoppeld zijn aan uw Home + Project-scenario's/automatiseringen.",
+          "title": "WHO=4 thermo-actuator / pomp / handdoekradiator toevoegen",
+          "description": "Configureer een thermoreguleringsrelais zonder temperatuursensor (bijv. BTicino F430/2 of F430/4 handdoekradiator of circulatiepomp op zone 0). Gebruik `Z#N` (bijv. `7#1`) voor één actuatorkanaal zonder een thermostaat op zone `Z` te beïnvloeden, `Z` (bijv. `7`) om de volledige zone als schakelaar te gebruiken, of `0#N` (bijv. `0#1`, `N=1..9`) voor een circulatiepomp op zone 0 (blootgesteld als alleen-lezen binaire sensor met pompstatus en aanvragende zones, tenzij aangepaste triggercommando's zijn opgegeven). Laat voor zones `1..99` de triggercommando's leeg om directe Dimensie 20-schrijfopdrachten te sturen (`*#4*7#1*#20*1##` en `*#4*7#1*#20*0##`). Geef op MyHomeServer1 (Home + Project) het paar CEN+-frames (bijv. `*25*21#1*21##` en `*25*21#2*21##`) of WHO=1-frames op.",
           "data": {
-            "where": "Thermo-actuator WHERE-adres (bijv. 7#1, 7 of 7#1#4#01)",
+            "where": "Thermo-actuator WHERE-adres (bijv. 7#1, 7, 0#1 of 7#1#4#01)",
             "name": "Weergavenaam (optioneel)",
             "turn_on_command": "Aangepast AAN OpenWebNet-frame (optioneel, bijv. *25*21#1*21##)",
             "turn_off_command": "Aangepast UIT OpenWebNet-frame (optioneel, bijv. *25*21#2*21##)"
           }
         },
         "reconfigure": {
-          "title": "WHO=4 thermo-actuatorschakelaar herconfigureren",
-          "description": "Werk het WHERE-adres, de weergavenaam of de aangepaste OpenWebNet-triggercommando's voor deze sensorloze thermo-actuatorschakelaar bij.",
+          "title": "WHO=4 thermo-actuator / pomp herconfigureren",
+          "description": "Werk het WHERE-adres, de weergavenaam of de aangepaste OpenWebNet-triggercommando's voor deze sensorloze thermo-actuator of circulatiepomp bij.",
           "data": {
-            "where": "Thermo-actuator WHERE-adres (bijv. 7#1, 7 of 7#1#4#01)",
+            "where": "Thermo-actuator WHERE-adres (bijv. 7#1, 7, 0#1 of 7#1#4#01)",
             "name": "Weergavenaam (optioneel)",
             "turn_on_command": "Aangepast AAN OpenWebNet-frame (optioneel, bijv. *25*21#1*21##)",
             "turn_off_command": "Aangepast UIT OpenWebNet-frame (optioneel, bijv. *25*21#2*21##)"
@@ -299,14 +299,14 @@
         }
       },
       "error": {
-        "where_required": "Een WHO=4 zone- of actuator-WHERE-adres is vereist (bijv. 7#1 of 7).",
-        "invalid_where": "Ongeldig WHO=4 actuator-WHERE-adres. Verwacht: Z (1..99) of Z#N (N=1..9), optioneel achter #4#IF (00..15).",
+        "where_required": "Een WHO=4 zone-, actuator- of pomp-WHERE-adres is vereist (bijv. 7#1, 7 of 0#1).",
+        "invalid_where": "Ongeldig WHO=4 actuator-WHERE-adres. Verwacht: Z (1..99), Z#N (Z=1..99, N=1..9) of 0#N (pomp, N=1..9), optioneel achter #4#IF (00..15).",
         "paired_commands_required": "Geef zowel het AAN- als het UIT-OpenWebNet-commando samen op, of laat beide leeg voor directe Dimensie 20-aansturing.",
         "invalid_command": "Ongeldig OpenWebNet-commandoframe (moet een geldig actie- of schrijfframe zijn zoals *25*21#1*21## of *1*1*09##, geen statusaanvraag of ACK).",
-        "already_configured": "Er is al een WHO=4 thermo-actuatorschakelaar geconfigureerd voor dit WHERE-adres."
+        "already_configured": "Er is al een WHO=4 thermo-actuator of pomp geconfigureerd voor dit WHERE-adres."
       },
       "abort": {
-        "reconfigure_successful": "Thermo-actuatorschakelaar succesvol bijgewerkt."
+        "reconfigure_successful": "Thermo-actuator / pomp succesvol bijgewerkt."
       }
     }
   },

@@ -170,15 +170,22 @@ def test_parse_thermo_actuator_where_valid_and_invalid() -> None:
     assert parse_thermo_actuator_where("7#2", "0") == ("7#2", "7", "2", "00")
     assert parse_thermo_actuator_where("7#1#4#05", "5") == ("7#1", "7", "1", "05")
 
+    assert parse_thermo_actuator_where("0#1") == ("0#1", "0", "1", None)
+    assert parse_thermo_actuator_where("00#9") == ("0#9", "0", "9", None)
+    assert parse_thermo_actuator_where("0#1#4#01") == ("0#1", "0", "1", "01")
+
     for bad_where in (
         None,
         True,
         False,
         "",
         "0",
+        "00",
         "#0",
+        "#0#1",
         "#7",
-        "0#1",
+        "0#0",
+        "0#10",
         "100",
         "105",
         "007",
@@ -457,7 +464,7 @@ async def test_thermo_switch_subentry_flow_user_and_reconfigure(
     assert res_bool["errors"][CONF_WHERE] == "where_required"
 
     # Invalid where
-    res_bad_where = await flow.async_step_user({CONF_WHERE: "0#1"})
+    res_bad_where = await flow.async_step_user({CONF_WHERE: "0#0"})
     assert res_bad_where["errors"][CONF_WHERE] == "invalid_where"
 
     # Bool commands

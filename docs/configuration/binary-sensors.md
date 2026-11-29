@@ -1,6 +1,6 @@
-# Binary Sensors & Contacts (WHO = 25, WHO = 1, WHO = 9)
+# Binary Sensors & Contacts (WHO = 25, WHO = 1, WHO = 9, WHO = 4)
 
-The **MyHOME** integration provides monitoring for dry contact interfaces, PIR motion sensors, and security auxiliary contacts across OpenWebNet **WHO = 25**, **WHO = 1**, and **WHO = 9**.
+The **MyHOME** integration provides monitoring for dry contact interfaces, PIR motion sensors, security auxiliary contacts, and zone-0 thermoregulation circulation pump actuators across OpenWebNet **WHO = 25**, **WHO = 1**, **WHO = 9**, and **WHO = 4**.
 
 `WHO = 25` dry contacts (`3xxx`) and `WHO = 1` motion detectors are **automatically discovered from SCS bus traffic**, whereas `WHO = 9` auxiliary channels (`WHERE = 0..9`) require declaration in `/config/myhome.yaml`. Device presentation (such as choosing between a door sensor, window contact, or motion detector) can be configured directly in Home Assistant's UI settings.
 
@@ -35,6 +35,21 @@ binary_sensor:
     where: "1"
     name: Utility Water Leak
     class: moisture
+```
+
+### 4. Zone-0 Circulation Pump Actuators (WHO = 4 — UI Subentry or `myhome.yaml`)
+* **Hardware**: BTicino `F430/2` / `F430/4` thermoregulation actuators configured on zone `0` (`0#1`..`0#9`) as central circulation pumps or boiler enable relays requested by zone thermostats via `WHAT 4001` / `4002`.
+* **Addresses**: `WHERE = 0#1` through `0#9` (optionally behind an F422 bus interface: `0#1#4#01`).
+* **Configuration**: Add via **Settings → Devices & Services → MyHOME → Add thermo actuator / pump / towel-warmer (WHO 4)** with `WHERE = 0#1` and blank trigger commands (creates a read-only `binary_sensor` with `device_class: running`, live Dimension 20 state, and `requesting_zones` attribute), or declare under `binary_sensor:` in `/config/myhome.yaml`:
+
+```yaml
+# /config/myhome.yaml
+binary_sensor:
+  heating_pump:
+    who: "4"
+    where: "0#1"
+    name: Heating Pump
+    class: running
 ```
 
 ---

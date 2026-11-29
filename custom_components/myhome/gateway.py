@@ -987,7 +987,9 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 served = [
                     where
                     for where in wheres
-                    if BUS_ROUTING not in where and not (own_actuators and not _is_zone_level_where(where))
+                    if BUS_ROUTING not in where
+                    and not (own_actuators and not _is_zone_level_where(where))
+                    and not (dimension == 20 and where.startswith("0#") and where != "0#0")
                 ]
                 if all_zones is not None and served:
                     # 0 is "no sweep asked yet", not a time: on a host whose monotonic clock is
@@ -1753,6 +1755,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                     for where, dimension in self._zone_requests
                     if dimension != 20
                     or BUS_ROUTING in where
+                    or (where.startswith("0#") and where != "0#0")
                     or (own_actuators and not _is_zone_level_where(where))
                 }
         finally:

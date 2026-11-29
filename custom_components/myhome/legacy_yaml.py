@@ -117,10 +117,11 @@ def _apply_yaml_platforms(
                     configured_platforms[plat][d_id] = runtime_cfg
                 if isinstance(runtime_cfg, dict):
                     who, dash, clean_id = d_id.partition("-")
-                    is_thermo_switch = (
-                        plat == "switch" and str(runtime_cfg.get(CONF_WHO)) == "4"
+                    is_who4_actuator = (
+                        plat in ("switch", "binary_sensor")
+                        and str(runtime_cfg.get(CONF_WHO)) == "4"
                     )
-                    if dash and who.isascii() and who.isdigit() and not is_thermo_switch:
+                    if dash and who.isascii() and who.isdigit() and not is_who4_actuator:
                         if clean_id in central_keys:
                             central_aliases.append((plat, clean_id, runtime_cfg))
                         else:
@@ -128,7 +129,7 @@ def _apply_yaml_platforms(
                     if "where" in runtime_cfg:
                         where_key = (
                             f"4-{runtime_cfg['where']}{routing}"
-                            if is_thermo_switch
+                            if is_who4_actuator
                             else f"{runtime_cfg['where']}{routing}"
                         )
                         configured_platforms[plat][where_key] = runtime_cfg

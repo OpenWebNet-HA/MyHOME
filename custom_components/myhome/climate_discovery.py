@@ -342,6 +342,8 @@ def _thermo_switch_zones(
             )
         except ValueError:
             continue
+        if sw_zone == "0":
+            continue
         zone_addr = Address(sw_zone, sw_if)
         zpad_addr = Address(f"0{sw_zone}", sw_if) if len(sw_zone) == 1 else None
         has_explicit_climate = bool(
