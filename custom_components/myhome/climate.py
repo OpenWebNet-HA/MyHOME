@@ -55,7 +55,14 @@ from OWNd.message import (
     OWNHeatingEvent,
 )
 
-from .climate_discovery import ZoneDiscovery, _two_digit_interface, _zone_address, _zone_route_keys
+from .climate_discovery import (
+    ZoneDiscovery,
+    _two_digit_interface,
+    _zone_address,
+    _zone_route_keys,
+    is_local_offset_release,
+    is_pump_call,
+)
 from .const import (
     BUS_ROUTING,
     CONF_CENTRAL,
@@ -4321,12 +4328,15 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         """
         if self._central or not self._standalone:
             return False
-        if message.message_type not in (
-            MESSAGE_TYPE_MODE,
-            MESSAGE_TYPE_MODE_TARGET,
-            MESSAGE_TYPE_SEASON,
-            MESSAGE_TYPE_TARGET_TEMPERATURE,
-            _MESSAGE_TYPE_LOCAL_OFFSET_RELEASE,
+        if not (
+            message.message_type
+            in (
+                MESSAGE_TYPE_MODE,
+                MESSAGE_TYPE_MODE_TARGET,
+                MESSAGE_TYPE_SEASON,
+                MESSAGE_TYPE_TARGET_TEMPERATURE,
+            )
+            or is_local_offset_release(message)
         ):
             return False
         if self._is_own_four_zone_central_report(message):
@@ -4452,7 +4462,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     ask()  # the central unit has no entity until a frame of its own comes
         self._note_own_state(message)
         if (
-            message.message_type != _MESSAGE_TYPE_LOCAL_OFFSET_RELEASE
+            not is_local_offset_release(message)
             and self._poll_health.frame_seen()
         ):
             self._clear_unresponsive_issue()
@@ -5369,13 +5379,13 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             elif diag_what == 31:
                 self._battery_fault = True
                 self._report_fault(FaultKind.CENTRAL_BATTERY_FAULT, code="31")
-        elif message.message_type == _MESSAGE_TYPE_PUMP_CALL:
+        elif is_pump_call(message):
             LOGGER.debug(
                 "%s %s",
                 self._gateway_handler.log_id,
                 message.human_readable_log,
             )
-        elif message.message_type == _MESSAGE_TYPE_LOCAL_OFFSET_RELEASE:
+        elif is_local_offset_release(message):
             LOGGER.debug(
                 "%s %s",
                 self._gateway_handler.log_id,

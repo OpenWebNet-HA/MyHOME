@@ -85,6 +85,26 @@ from .where_grammar import (
 _MESSAGE_TYPE_PUMP_CALL = "pump_call"
 _MESSAGE_TYPE_LOCAL_OFFSET_RELEASE = "local_offset_release"
 
+
+def is_local_offset_release(message: Any) -> bool:
+    """Return True for WHO=4 WHAT 40 (*4*40*Z##) on both OWNd 2.0.2 and OWNd#190."""
+    if getattr(message, "message_type", None) == _MESSAGE_TYPE_LOCAL_OFFSET_RELEASE:
+        return True
+    if getattr(message, "dimension", None) is not None:
+        return False
+    what = getattr(message, "what", None) or getattr(message, "_what", None)
+    return str(what) == "40"
+
+
+def is_pump_call(message: Any) -> bool:
+    """Return True for WHO=4 WHAT 4001/4002 pump calls on both OWNd 2.0.2 and OWNd#190."""
+    if getattr(message, "message_type", None) == _MESSAGE_TYPE_PUMP_CALL:
+        return True
+    if getattr(message, "dimension", None) is not None:
+        return False
+    what = getattr(message, "what", None) or getattr(message, "_what", None)
+    return str(what) in ("4001", "4002")
+
 # How many zones in a row may leave their temperature read unanswered before the zones known
 # only from their actuators are left to report by themselves (``_ask_actuator_only_zones``):
 # an unanswered read holds a command session for 2.1 s on an F461 and about 9 s on an F455.
@@ -794,9 +814,11 @@ class ZoneDiscovery:
                 )
                 return False
         msg_type = getattr(ctx.message, "message_type", None)
-        if ctx.source == "bus" and msg_type == _MESSAGE_TYPE_LOCAL_OFFSET_RELEASE:
+        if ctx.source == "bus" and (
+            is_local_offset_release(ctx.message) or is_pump_call(ctx.message)
+        ):
             LOGGER.debug(
-                "Deferring climate zone %s creation on bus command echo (%s)",
+                "Deferring climate zone %s creation on non-telemetry WHO=4 frame (%s)",
                 ctx.address.key,
                 ctx.message,
             )
@@ -804,10 +826,10 @@ class ZoneDiscovery:
         if (
             ctx.source == "bus"
             and _zone_pair(ctx.address) in self._switch_actuator_zones
-            and msg_type in (None, _MESSAGE_TYPE_PUMP_CALL)
+            and msg_type is None
         ):
             LOGGER.debug(
-                "Deferring climate zone %s creation on non-telemetry WHO=4 frame (%s) for thermo switch zone (#785)",
+                "Deferring climate zone %s creation on typeless WHO=4 frame (%s) for thermo switch zone (#785)",
                 ctx.address.key,
                 ctx.message,
             )

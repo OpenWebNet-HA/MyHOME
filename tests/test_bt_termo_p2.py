@@ -43,17 +43,11 @@ _HAS_OWND_P2 = hasattr(own_message, "MESSAGE_TYPE_PUMP_CALL") and hasattr(
 
 
 def _parse_typed(frame: str, expected_type: str) -> OWNHeatingEvent:
-    """Parse a WHO=4 frame and verify its P2 message_type when OWNd P2 is installed.
-
-    On PyPI OWNd 2.0.2 (before OWNd#190 is released), the parser leaves ``_type`` as
-    ``None`` for P2 frames; populate ``_type`` so MyHOME's handlers are still exercised.
-    """
+    """Parse a WHO=4 frame without monkey-patching _type so OWNd 2.0.2 fallbacks are exercised too."""
     ev = OWNEvent.parse(frame)
     assert isinstance(ev, OWNHeatingEvent)
     if _HAS_OWND_P2:
         assert ev.message_type == expected_type
-    else:
-        ev._type = expected_type
     return ev
 
 
@@ -197,7 +191,7 @@ def test_p2_13_zero_calling_zone_pump_call_has_no_discovery_address() -> None:
 async def test_p2_14_local_offset_release_never_promotes_unconfigured_held_zone(
     hass: HomeAssistant,
 ) -> None:
-    """*4*40*Z## is a bus command echo and must not promote even a non-switch held actuator zone."""
+    """*4*40*Z## and 4001/4002 pump calls must not promote even a non-switch held actuator zone."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         title="F461",
@@ -221,6 +215,16 @@ async def test_p2_14_local_offset_release_never_promotes_unconfigured_held_zone(
         hass,
         f"myhome_message_{MAC}",
         _parse_typed("*4*40*9##", _MESSAGE_TYPE_LOCAL_OFFSET_RELEASE),
+    )
+    async_dispatcher_send(
+        hass,
+        f"myhome_message_{MAC}",
+        _parse_typed("*4*4001#9*0#1##", _MESSAGE_TYPE_PUMP_CALL),
+    )
+    async_dispatcher_send(
+        hass,
+        f"myhome_message_{MAC}",
+        _parse_typed("*4*4002*9##", _MESSAGE_TYPE_PUMP_CALL),
     )
     await hass.async_block_till_done()
     assert added == []
@@ -349,3 +353,28 @@ def test_p2_15_silent_zone_reads_and_startup_poll_avoid_quirk05_on_zero_padded_y
     assert all("*#4*02" not in frame for frame in reads)
     assert zone._request_where == "2"
     assert str(OWNHeatingCommand.get_temperature(zone._request_where)) == "*#4*2*0##"
+
+
+def test_p2_helpers_work_with_both_typed_and_untyped_events() -> None:
+    """Helpers match both OWNd#190 typed events and OWNd 2.0.2 untyped WHAT-only events."""
+    from types import SimpleNamespace
+
+    from custom_components.myhome.climate_discovery import (
+        is_local_offset_release,
+        is_pump_call,
+    )
+
+    assert is_local_offset_release(SimpleNamespace(message_type="local_offset_release")) is True
+    assert is_local_offset_release(SimpleNamespace(message_type=None, dimension=None, _what=40)) is True
+    assert is_local_offset_release(SimpleNamespace(message_type=None, dimension=13, _what=40)) is False
+    assert is_pump_call(SimpleNamespace(message_type="pump_call")) is True
+    assert is_pump_call(SimpleNamespace(message_type=None, dimension=None, _what=4001)) is True
+    assert is_pump_call(SimpleNamespace(message_type=None, dimension=20, _what=4001)) is False
+    assert (
+        _zone_address(
+            SimpleNamespace(
+                who=4, what=4001, what_param=["bad"], where="0", where_params=["1"], dimension=None
+            )
+        )
+        is None
+    )
