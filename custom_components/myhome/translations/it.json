@@ -7,7 +7,8 @@
         "title": "Scegli il tuo gateway \"MyHome\"",
         "description": "MyHOME mantiene aperta una connessione permanente per gli eventi, più una connessione per ogni worker di comando (1 di default). Un gateway accetta solo poche connessioni OpenWebNet contemporanee (4 su un MH201, circa 10 su un F455), condivise con tutto ciò che vi si collega: l'app Legrand/BTicino Home+Project, altre istanze di Home Assistant, altre integrazioni. Se le connessioni si esauriscono, MyHOME o l'altro client viene rifiutato o disconnesso. Chiudi i client non necessari e mantieni basso il numero di worker di comando.",
         "data": {
-          "host": "Indirizzo Ip"
+          "host": "Indirizzo Ip",
+          "serial": "Gateway"
         }
       },
       "port": {
@@ -66,6 +67,21 @@
           "gateway_role": "Suggerito in base alle capacità dei due gateway: secondario se questo gateway supporta sottosistemi che mancano al primario, altrimenti di riserva.",
           "delegated_whos": "Sottosistemi di cui questo gateway rileva i nuovi dispositivi. I dispositivi che il primario ha già restano sul primario."
         }
+      },
+      "serial": {
+        "title": "Gateway USB / Seriale OpenZigBee",
+        "description": "Seleziona la porta seriale USB BTicino 3578 / Legrand 088328 (o inserisci un URL seriale come socket://host:porta). Solo un supervisore OpenWebNet può essere attivo alla volta su una rete ZigBee; arresta eventuali altri bridge OpenWebNet prima di continuare.",
+        "data": {
+          "serial_port": "Porta seriale o URL",
+          "name": "Modello gateway"
+        }
+      },
+      "reconfigure_serial": {
+        "title": "Riconfigura gateway USB / Seriale {name}",
+        "description": "Aggiorna la porta seriale o l'URL del tuo gateway OpenZigBee {name}.",
+        "data": {
+          "serial_port": "Porta seriale o URL"
+        }
       }
     },
     "error": {
@@ -84,7 +100,11 @@
       "circular_gateway_reference": "Riferimento circolare: il gateway primario selezionato punta già a questo gateway.",
       "primary_gateway_not_shared_primary": "Il gateway selezionato deve prima essere configurato con topologia del bus Condiviso e ruolo Primario.",
       "secondary_requires_shared_topology": "I ruoli secondario e di riserva richiedono che la topologia del bus sia impostata su Condiviso.",
-      "gateway_has_dependents": "Altri gateway usano questo gateway come primario. Prima falli puntare a un altro primario (o rendili autonomi)."
+      "gateway_has_dependents": "Altri gateway usano questo gateway come primario. Prima falli puntare a un altro primario (o rendili autonomi).",
+      "cannot_connect": "Impossibile connettersi al gateway o alla porta seriale.",
+      "port_busy": "La porta seriale è già in uso da un altro processo o integrazione.",
+      "no_zigbee_interface": "Il dispositivo seriale non ha risposto come coordinatore OpenZigBee (*13*60*## / *#13**12##).",
+      "different_device": "Il dispositivo seriale su questa porta ha un indirizzo IEEE EUI-64 diverso da questa configurazione."
     },
     "abort": {
       "discovery_timeout": "Impossibile trovare il gateway MyHome",
@@ -368,7 +388,6 @@
           "delegated_whos": "Sottosistemi delegati",
           "auto_join_streaming": "Unisci automaticamente ai gruppi di streaming",
           "ignored_addresses": "Indirizzi ignorati",
-          "standalone_zones": "Termostati autonomi",
           "tuner_pictures": "Immagini dei sintonizzatori"
         },
         "data_description": {
@@ -580,6 +599,34 @@
       "name": "Reimposta il tempo di corsa della tapparella",
       "description": "Dimentica i tempi di corsa misurati o impostati manualmente e torna al travel_time di myhome.yaml o al valore predefinito di 25 s."
     },
+    "tuner_seek_up": {
+      "name": "Ricerca frequenza successiva sintonizzatore",
+      "description": "Cerca in avanti la frequenza radio FM ricevibile successiva su una sorgente sintonizzatore F500."
+    },
+    "tuner_seek_down": {
+      "name": "Ricerca frequenza precedente sintonizzatore",
+      "description": "Cerca all'indietro la frequenza radio FM ricevibile precedente su una sorgente sintonizzatore F500."
+    },
+    "tuner_set_frequency": {
+      "name": "Imposta frequenza sintonizzatore",
+      "description": "Sintonizza direttamente una frequenza radio FM manuale (87,50–108,00 MHz) su una sorgente sintonizzatore F500 / F500N.",
+      "fields": {
+        "frequency": {
+          "name": "Frequenza",
+          "description": "Frequenza radio FM desiderata in MHz (87,50–108,00 MHz, passi di 0,05 MHz)."
+        }
+      }
+    },
+    "tuner_store_station": {
+      "name": "Memorizza stazione sintonizzatore",
+      "description": "Memorizza la frequenza radio FM attuale in una posizione preimpostata (1–15) su una sorgente sintonizzatore F500 / F500N.",
+      "fields": {
+        "station": {
+          "name": "Stazione",
+          "description": "Numero della memoria preimpostata (1–15). Le posizioni 6–15 richiedono il supporto WHO = 22 del gateway (1–5 sui gateway solo WHO = 16)."
+        }
+      }
+    },
     "send_scenario_plus_command": {
       "name": "Invia comando scenario plus",
       "description": "Invia un comando scenario plus WHO 25 (on, off, increase, decrease, stop) a un oggetto scenario plus indirizzato.",
@@ -666,36 +713,6 @@
       "title": "La zona di riscaldamento {device} non risponde più ({gateway})",
       "description": "La zona di riscaldamento {device} su {gateway} non ha risposto alla richiesta di stato per due riavvii consecutivi, quindi MyHOME ha smesso di interrogarla all'avvio (ogni richiesta senza risposta costa diversi secondi alla coda comandi del gateway). Se la zona non esiste più, rimuovi il relativo dispositivo o entità in Home Assistant. Se esiste ancora, questo avviso si risolve automaticamente appena la zona invia un frame e verrà nuovamente interrogata dopo una settimana."
     },
-    "unconfigured_timezone": {
-      "title": "Fuso orario non configurato sul gateway MyHOME ({gateway})",
-      "description": "Il gateway MyHOME {gateway} segnala un fuso orario non configurato (codice segnaposto '999'). Ciò può causare errori nell'analisi di data e ora o la perdita di messaggi diagnostici del gateway.\n\nAccedi all'interfaccia web del gateway o a MyHOME Suite, configura un fuso orario valido e riavvia il gateway."
-    },
-    "unknown_gateway_model": {
-      "title": "Codice tipo dispositivo gateway sconosciuto ({code})",
-      "description": "Il gateway ha segnalato un codice del tipo di dispositivo hardware ({code}) sconosciuto all'integrazione MyHOME. Fai clic su 'Ulteriori informazioni' per aprire una segnalazione su GitHub e allegare una traccia diagnostica per consentirci di aggiungere il supporto per questo modello."
-    },
-    "incompatible_decoder_platform": {
-      "title": "Il decoder {decoder} usa un'integrazione non supportata ({platform})",
-      "fix_flow": {
-        "step": {
-          "confirm_companion": {
-            "title": "Usa compagno di streaming DLNA",
-            "description": "Il decoder configurato `{decoder}` ({platform}) non supporta gli URL di streaming HTTP diretti. Tuttavia, per questo dispositivo è stato rilevato un DLNA Digital Media Renderer compatibile: `{companion}`.\n\nFai clic su **Invia** per aggiornare automaticamente la configurazione del decoder MyHOME in modo da usare `{companion}`."
-          },
-          "missing_companion": {
-            "title": "Renderer DLNA non trovato",
-            "description": "Il decoder configurato `{decoder}` ({platform}) richiede l'integrazione DLNA Digital Media Renderer per accettare gli URL di streaming da Music Assistant.\n\nHome Assistant non ha ancora configurato DLNA per questo dispositivo. Vai su **Impostazioni → Dispositivi e servizi**, aggiungi l'integrazione **DLNA Digital Media Renderer** per il tuo dispositivo e fai clic su **Invia** per completare."
-          }
-        },
-        "abort": {
-          "companion_still_missing": "Non è stata trovata alcuna entità DLNA Digital Media Renderer per questo dispositivo. Configura DLNA e riprova."
-        }
-      }
-    },
-    "gateway_authentication_failed": {
-      "title": "Autenticazione non riuscita sul gateway MyHOME {gateway}",
-      "description": "Il gateway ha rifiutato le credenziali OpenWebNet. Riconfigura la password."
-    },
     "central_remote_control_disabled": {
       "title": "Telegestione disabilitata sulla centrale di termoregolazione {device} ({gateway})",
       "description": "La centrale {device} (WHO {who}, indirizzo `{where}`) su {gateway} ha segnalato lo stato OpenWebNet `*4*20*{where}##` (`Remote control disabled` / *Telegestione disabilitata*).\n\nFinché la telegestione è disabilitata sulla centrale fisica (es. BTicino 3550 / 4695), il gateway conferma i comandi OpenWebNet con `*#*1##`, ma la centrale ignora le modifiche di modalità e setpoint inviate da Home Assistant.\n\nAbilita la **Telegestione** (*Controllo remoto*) nel menu impostazioni della centrale fisica. Questo avviso si risolve automaticamente appena la centrale segnala `*4*21*{where}##` (`Remote control enabled`)."
@@ -703,6 +720,18 @@
     "central_battery_fault": {
       "title": "Guasto batteria tampone sulla centrale di termoregolazione {device} ({gateway})",
       "description": "La centrale {device} (WHO {who}, indirizzo `{where}`) su {gateway} ha segnalato lo stato OpenWebNet `*4*31*{where}##` (`Central unit battery KO`).\n\nControlla o sostituisci la batteria tampone nella centrale fisica (es. BTicino 3550 / 4695) per preservare i programmi settimanali e l'orologio durante le interruzioni di corrente. Questo avviso si risolve automaticamente al successivo rapporto di stato (`*#4*{where}##`) quando `*4*31*{where}##` non è più presente."
+    },
+    "gateway_authentication_failed": {
+      "title": "Autenticazione non riuscita sul gateway MyHOME {gateway}",
+      "description": "Il gateway ha rifiutato le credenziali OpenWebNet. Riconfigura la password."
+    },
+    "unconfigured_timezone": {
+      "title": "Fuso orario non configurato sul gateway MyHOME ({gateway})",
+      "description": "Il gateway MyHOME {gateway} segnala un fuso orario non configurato (codice segnaposto '999'). Ciò può causare errori nell'analisi di data e ora o la perdita di messaggi diagnostici del gateway.\n\nAccedi all'interfaccia web del gateway o a MyHOME Suite, configura un fuso orario valido e riavvia il gateway."
+    },
+    "unknown_gateway_model": {
+      "title": "Codice tipo dispositivo gateway sconosciuto ({code})",
+      "description": "Il gateway ha segnalato un codice del tipo di dispositivo hardware ({code}) sconosciuto all'integrazione MyHOME. Fai clic su 'Ulteriori informazioni' per aprire una segnalazione su GitHub e allegare una traccia diagnostica per consentirci di aggiungere il supporto per questo modello."
     },
     "unmapped_device_status": {
       "title": "{device} segnala uno stato non documentato",
@@ -750,6 +779,24 @@
     "legacy_yaml_imported": {
       "title": "Configurazione myhome.yaml importata per {gateway}",
       "description": "La configurazione dei dispositivi in `myhome.yaml` per {gateway} è stata copiata nelle opzioni della voce di configurazione di Home Assistant. Finché `myhome.yaml` esiste resta il riferimento e la copia ne segue le modifiche. Se il file viene rimosso o diventa illeggibile, i dispositivi mantengono la configurazione dell'ultima copia."
+    },
+    "incompatible_decoder_platform": {
+      "title": "Il decoder {decoder} usa un'integrazione non supportata ({platform})",
+      "fix_flow": {
+        "step": {
+          "confirm_companion": {
+            "title": "Usa compagno di streaming DLNA",
+            "description": "Il decoder configurato `{decoder}` ({platform}) non supporta gli URL di streaming HTTP diretti. Tuttavia, per questo dispositivo è stato rilevato un DLNA Digital Media Renderer compatibile: `{companion}`.\n\nFai clic su **Invia** per aggiornare automaticamente la configurazione del decoder MyHOME in modo da usare `{companion}`."
+          },
+          "missing_companion": {
+            "title": "Renderer DLNA non trovato",
+            "description": "Il decoder configurato `{decoder}` ({platform}) richiede l'integrazione DLNA Digital Media Renderer per accettare gli URL di streaming da Music Assistant.\n\nHome Assistant non ha ancora configurato DLNA per questo dispositivo. Vai su **Impostazioni → Dispositivi e servizi**, aggiungi l'integrazione **DLNA Digital Media Renderer** per il tuo dispositivo e fai clic su **Invia** per completare."
+          }
+        },
+        "abort": {
+          "companion_still_missing": "Non è stata trovata alcuna entità DLNA Digital Media Renderer per questo dispositivo. Configura DLNA e riprova."
+        }
+      }
     },
     "cover_calibration_cutoff": {
       "title": "{name}: l'attuatore si è fermato al limite di {limit} s",
@@ -952,15 +999,6 @@
     "alarm_read_only": {
       "message": "{name} è di sola lettura: inserisci e disinserisci l'allarme con i comandi AUX programmati sulla centrale"
     },
-    "central_command_not_written": {
-      "message": "{name}: il gateway non ha scritto {frame} entro 15 secondi; il comando è stato annullato"
-    },
-    "central_command_refused": {
-      "message": "{name}: il gateway ha rifiutato {frame}"
-    },
-    "central_command_unconfirmed": {
-      "message": "{name}: il gateway non ha confermato {frame}; potrebbe comunque aver raggiunto la centrale"
-    },
     "fan_speed_zone_only": {
       "message": "{name} non ha una velocità del ventilatore propria: solo una zona (1-99) può averne una"
     },
@@ -984,6 +1022,12 @@
     },
     "zone_command_refused": {
       "message": "{name}: il gateway ha rifiutato {frame}"
+    },
+    "central_command_refused": {
+      "message": "{name}: il gateway ha rifiutato {frame}"
+    },
+    "central_command_unconfirmed": {
+      "message": "{name}: il gateway non ha confermato {frame}; potrebbe comunque aver raggiunto la centrale"
     },
     "setpoint_not_taken_via_central": {
       "message": "{name} non ha accettato il setpoint di {temperature} °C inviato tramite la centrale ({frame}): segnala ancora {reported} °C. Se si tratta di un termostato autonomo, elenca la sua zona in \"Termostati autonomi\" nelle opzioni del gateway (oppure imposta `standalone: true` in myhome.yaml)"
@@ -1084,15 +1128,6 @@
     "decoder_wake_timeout": {
       "message": "{entity_id}: il decoder {decoder} non si è riattivato entro 5 secondi"
     },
-    "unknown_station": {
-      "message": "{entity_id}: stazione sconosciuta \"{station}\""
-    },
-    "frequency_out_of_range": {
-      "message": "{entity_id}: {frequency} MHz è fuori dalla banda FM"
-    },
-    "invalid_tuner_media": {
-      "message": "{entity_id}: \"{media_id}\" non è né una stazione né una frequenza"
-    },
     "seek_not_supported": {
       "message": "{entity_id}: la ricerca di frequenza è supportata solo sulle entità sintonizzatore"
     },
@@ -1119,6 +1154,21 @@
     },
     "scenario_plus_command_invalid": {
       "message": "Impossibile costruire il comando scenario plus per l'indirizzo WHERE \"{where}\" e l'azione \"{action}\""
+    },
+    "gateway_not_found": {
+      "message": "Gateway \"{gateway}\" non trovato"
+    },
+    "no_gateway_loaded": {
+      "message": "Nessun gateway MyHOME configurato"
+    },
+    "send_message_invalid_frame": {
+      "message": "\"{message}\" non è un frame OpenWebNet valido; non è stato inviato nulla"
+    },
+    "send_message_refused_frame": {
+      "message": "Invio di \"{message}\" rifiutato: questo frame è bloccato per precauzione di sicurezza; non è stato inviato nulla"
+    },
+    "sync_time_unsupported_offset": {
+      "message": "Impossibile sincronizzare l'orologio del gateway per il fuso orario \"{timezone}\": {error}. OpenWebNet supporta solo offset UTC di ore intere."
     },
     "thermo_switch_no_timer": {
       "message": "{name} è un attuatore di termoregolazione WHO=4 e non supporta i timer hardware su bus WHO=1; utilizza invece un ritardo nelle automazioni di Home Assistant."
@@ -1233,6 +1283,16 @@
     "switch": {
       "invert_state": {
         "name": "Inverti stato"
+      }
+    },
+    "light": {
+      "zigbee_unit": {
+        "name": "Unità {unit}"
+      }
+    },
+    "cover": {
+      "zigbee_unit": {
+        "name": "Unità {unit}"
       }
     }
   },

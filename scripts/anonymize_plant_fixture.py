@@ -48,11 +48,14 @@ from typing import Any
 import yaml
 
 IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
-MAC = re.compile(r"\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b")
+EUI64 = re.compile(r"\b(?:[0-9A-Fa-f]{2}:){7}[0-9A-Fa-f]{2}\b")
+MAC = re.compile(r"(?<![0-9A-Fa-f]{2}:)\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b(?!:[0-9A-Fa-f]{2})")
 WHO13_IPV4 = re.compile(
     r"(\*#13\*[^*]*\*#?(?:10|13|50|51|52))\*(\d{1,3})\*(\d{1,3})\*(\d{1,3})\*(\d{1,3})\*?##"
 )
 WHO13_MAC = re.compile(r"(\*#13\*[^*]*\*#?12)((?:\*[0-9A-Fa-f]{1,3}){4,8})\*?##")
+SERIAL_BY_ID = re.compile(r"/dev/serial/by-(?:id|path)/[^\s\"',]+")
+SYNTHETIC_SERIAL_BY_ID = "/dev/serial/by-id/usb-0000_0000-if00"
 YAML_KEY = re.compile(r"^(\s*)([^\s#][^:]*):(\s*)(.*)$")
 
 LABELS = {
@@ -87,20 +90,31 @@ class Anonymizer:
         self.plant = plant
         self.ips: dict[str, str] = {}
         self.macs: dict[str, str] = {}
+        self.eui64s: dict[str, str] = {}
         self.entity_ids: dict[str, str] = {}
         #: (platform, old device key) -> (new device key, new name)
         self.devices: dict[tuple[str, str], tuple[str, str]] = {}
 
     # ── scalars ──────────────────────────────────────────────────────
 
+    def _plant_offset(self, seen_count: int) -> int:
+        # Plant-specific so fixtures never share a gateway identity: the first number in
+        # the plant name (the issue number) fills the last two octets, later entries count up.
+        number = re.search(r"\d+", self.plant)
+        return int((number.group(0) if number else "0")[-4:], 16) + seen_count
+
     def ip(self, match: re.Match[str]) -> str:
         return self.ips.setdefault(match.group(0), f"192.0.2.{len(self.ips) + 1}")
 
+    def eui64(self, match: re.Match[str]) -> str:
+        base = self._plant_offset(len(self.eui64s))
+        return self.eui64s.setdefault(
+            match.group(0).lower(),
+            f"00:03:50:00:00:00:{base >> 8:02x}:{base & 0xFF:02x}",
+        )
+
     def mac(self, match: re.Match[str]) -> str:
-        # Plant-specific so fixtures never share a gateway identity: the first number in
-        # the plant name (the issue number) fills the last two octets, later MACs count up.
-        number = re.search(r"\d+", self.plant)
-        base = int((number.group(0) if number else "0")[-4:], 16) + len(self.macs)
+        base = self._plant_offset(len(self.macs))
         return self.macs.setdefault(match.group(0).lower(), f"00:03:50:00:{base >> 8:02x}:{base & 0xFF:02x}")
 
     def who13_ip(self, match: re.Match[str]) -> str:
@@ -115,6 +129,14 @@ class Anonymizer:
         parts = match.group(2).lstrip("*").split("*")
         if all(p in ("0", "00", "000") for p in parts):
             return match.group(0)
+        if len(parts) == 8 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
+            colon = ":".join(f"{int(p):02x}" for p in parts)
+            base = self._plant_offset(len(self.eui64s))
+            synth = self.eui64s.setdefault(
+                colon, f"00:03:50:00:00:00:{base >> 8:02x}:{base & 0xFF:02x}"
+            )
+            dec_octets = "*".join(str(int(o, 16)) for o in synth.split(":"))
+            return f"{match.group(1)}*{dec_octets}##"
         if len(parts) == 6 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
             colon = ":".join(f"{int(p):02x}" for p in parts)
         elif len(parts) == 6 and all(len(p) <= 2 for p in parts):
@@ -128,7 +150,9 @@ class Anonymizer:
         return f"{match.group(1)}*{dec_octets}##"
 
     def scrub_text(self, text: str) -> str:
+        text = SERIAL_BY_ID.sub(SYNTHETIC_SERIAL_BY_ID, text)
         text = WHO13_MAC.sub(self.who13_mac, WHO13_IPV4.sub(self.who13_ip, text))
+        text = EUI64.sub(self.eui64, text)
         return MAC.sub(self.mac, IPV4.sub(self.ip, text))
 
     # ── myhome.yaml ──────────────────────────────────────────────────
@@ -245,6 +269,8 @@ class Anonymizer:
                 return "UTC"
             if key == "file_path" and isinstance(value, str):
                 return "/config/myhome.yaml"
+            if key == "serial_port" and isinstance(value, str):
+                return value if value == "**REDACTED**" else "/dev/ttyUSB0"
             if key == "copied_from" and isinstance(value, str):
                 return self.entity_ids.get(value, "cover.cover_11i02")
             if isinstance(value, str):
@@ -258,7 +284,7 @@ class Anonymizer:
         return walk(diag)
 
 
-SECRET_KEYS = frozenset({"password", "pin", "token", "secret", "UDN", "friendly_name"})
+SECRET_KEYS = frozenset({"password", "pin", "token", "secret", "UDN", "friendly_name", "serial_number"})
 
 
 def dump_json(value: Any, indent: int = 0) -> str:
@@ -324,7 +350,7 @@ def _is_safe_who13_mac(fields_blob: str) -> bool:
     parts = fields_blob.lstrip("*").split("*")
     if all(p in ("0", "00", "000") for p in parts):
         return True
-    if len(parts) == 6:
+    if len(parts) in (6, 8):
         if (
             all(p.isdigit() for p in parts)
             and [int(p) for p in parts[:4]] == [0, 3, 80, 0]
@@ -380,7 +406,10 @@ def findings(text: str, data_file: bool = True, *, filename: str = "") -> list[s
     if data_file and has_lan_ip:
         found.append("LAN address")
     has_real_mac = (
-        any(not m.lower().startswith("00:03:50:00:") for m in MAC.findall(text))
+        any(
+            not m.lower().startswith("00:03:50:00:")
+            for m in EUI64.findall(text) + MAC.findall(text)
+        )
         or any(not _is_safe_who13_mac(m.group(2)) for m in WHO13_MAC.finditer(text))
         or any(
             not m.lower().startswith("00035000")
@@ -389,6 +418,8 @@ def findings(text: str, data_file: bool = True, *, filename: str = "") -> list[s
     )
     if data_file and has_real_mac:
         found.append("non-synthetic MAC")
+    if data_file and any(m != SYNTHETIC_SERIAL_BY_ID for m in SERIAL_BY_ID.findall(text)):
+        found.append("serial by-id path")
     if data_file and SECRET.search(text):
         found.append("secret value")
     if data_file and UNREDACTED_TRACE_HEADER.search(text):

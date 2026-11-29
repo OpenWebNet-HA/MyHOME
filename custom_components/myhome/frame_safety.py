@@ -1495,6 +1495,7 @@ def parse_sendable_frame(
     frame: str,
     *,
     parse_fn: Callable[[str], Any] | None = None,
+    gateway: Any = None,
 ) -> OWNCommand | None:
     """Parse ``frame`` into a sendable ``OWNCommand`` using the unified transmit predicate.
 
@@ -1506,9 +1507,12 @@ def parse_sendable_frame(
     """
     if not frame or not is_valid_ascii_own_frame(frame):
         return None
-    msg_parser = parse_fn if parse_fn is not None else OWNMessage.parse
     try:
-        parsed_msg = msg_parser(frame)
+        parsed_msg = (
+            parse_fn(frame)
+            if parse_fn is not None
+            else OWNMessage.parse(frame, gateway=gateway)
+        )
     except Exception:
         return None
     if isinstance(parsed_msg, OWNSignaling):
@@ -1518,7 +1522,11 @@ def parse_sendable_frame(
     if isinstance(parsed_msg, OWNCommand):
         return parsed_msg
     try:
-        cmd = OWNCommand.parse(frame)
+        cmd = (
+            OWNCommand.parse(frame, gateway=gateway)
+            if gateway is not None
+            else OWNCommand.parse(frame)
+        )
         if cmd is None:
             cmd = OWNCommand(frame)
     except Exception:
@@ -1527,14 +1535,18 @@ def parse_sendable_frame(
 
 
 def _parse_or_raw_stub(
-    clean: str, *, base_model: str, base_mac: str
+    clean: str, *, base_model: str, base_mac: str, gateway: Any = None
 ) -> tuple[Any, bool, FrameSafetyVerdict | None]:
     """Validate single-frame ASCII syntax and parse via OWNd, falling back to a wire-token stub."""
     if not clean or not is_valid_ascii_own_frame(clean):
         return None, False, _invalid_format_verdict(clean, base_model=base_model, base_mac=base_mac)
 
     try:
-        parsed_msg = OWNMessage.parse(clean)
+        parsed_msg = (
+            OWNMessage.parse(clean, gateway=gateway)
+            if gateway is not None
+            else OWNMessage.parse(clean)
+        )
     except Exception:
         return _build_raw_frame_stub(clean), False, None
 
@@ -1549,7 +1561,7 @@ def _parse_or_raw_stub(
             target_mac=base_mac,
         )
 
-    cmd = parse_sendable_frame(clean, parse_fn=lambda _f: parsed_msg)
+    cmd = parse_sendable_frame(clean, parse_fn=lambda _f: parsed_msg, gateway=gateway)
     if cmd is not None:
         return cmd, True, None
 
@@ -1592,7 +1604,10 @@ def evaluate_frame_safety(
     base_mac = _handler_mac(handler)
 
     parsed, is_valid, hard_verdict = _parse_or_raw_stub(
-        clean, base_model=base_model, base_mac=base_mac
+        clean,
+        base_model=base_model,
+        base_mac=base_mac,
+        gateway=getattr(handler, "profile", None),
     )
     if hard_verdict is not None:
         return hard_verdict

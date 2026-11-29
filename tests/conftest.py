@@ -2,6 +2,7 @@
 import asyncio
 import contextlib
 import importlib
+import importlib.util
 import json
 import logging
 import os
@@ -145,6 +146,7 @@ if not os.environ.get("OWND_SMOKE_TEST"):
             OWNCenCommand,
             OWNHeatingCommand,
             OWNLightingCommand,
+            OWNMessage,
             area_of_where,
             is_apl_address,
             normalize_where,
@@ -153,6 +155,8 @@ if not os.environ.get("OWND_SMOKE_TEST"):
             raise AttributeError("central_status not found on OWNHeatingCommand")
         if not hasattr(OWNLightingCommand, "get_hsv_color"):
             raise AttributeError("get_hsv_color not found on OWNLightingCommand")
+        if not hasattr(OWNMessage, "is_zigbee"):
+            raise AttributeError("is_zigbee not found on OWNMessage")
     except (ImportError, AttributeError):
         _install_ownd_for_tests()
         importlib.invalidate_caches()
@@ -497,6 +501,10 @@ def event_loop():
 def pytest_configure(config):
     """Configure pytest to ignore third-party HA dependency warnings."""
     get_ha_deprecation_guard()
+    if importlib.util.find_spec("pytest_freezer") is None:
+        config.addinivalue_line(
+            "markers", "freeze_time(...): use freezegun to freeze time"
+        )
     config.addinivalue_line(
         "filterwarnings",
         "ignore::aiohttp.web_exceptions.NotAppKeyWarning",
@@ -687,3 +695,18 @@ def _cancel_open_central_cycles(monkeypatch: pytest.MonkeyPatch):
         for cancel in list(health._central_cycles.values()):
             cancel()
         health._central_cycles.clear()
+
+
+if importlib.util.find_spec("pytest_freezer") is None:
+    import freezegun
+
+    freezegun.configure(extend_ignore_list=["_pytest.terminal", "_pytest.runner"])
+
+    @pytest.fixture
+    def freezer(request):
+        """Provide freezegun time control when pytest-freezer is not installed."""
+        marker = request.node.get_closest_marker("freeze_time")
+        args = getattr(marker, "args", ())
+        kwargs = getattr(marker, "kwargs", {})
+        with freezegun.freeze_time(*args, **kwargs) as frozen:
+            yield frozen
