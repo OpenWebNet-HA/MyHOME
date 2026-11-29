@@ -45,6 +45,7 @@ from .const import (
     DEFAULT_BAUDRATE,
     DOMAIN,
     LOGGER,
+    redact_serial_port_for_log,
 )
 from .device_health import DeviceHealth
 from .gateway_confirm import LightEchoWatchdog
@@ -799,7 +800,9 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         if isinstance(self.gateway.profile, GenericGatewayProfile):
             self.gateway.profile = _profile_for_model(self.gateway.model_name, self.gateway.firmware)
         if self.serial_port and not has_host:
-            self.gateway.log_id = f"[{self.gateway.model_name} - {self.serial_port}]"
+            self.gateway.log_id = (
+                f"[{self.gateway.model_name} - {redact_serial_port_for_log(self.serial_port)}]"
+            )
         self.is_connected = False
         self._available = False
         self._failover_active = False

@@ -72,6 +72,8 @@ DIAGNOSTIC_PROBE_TIMEOUT = 5.0
 ZIGBEE_ECHO_WATCHDOG_S = 4.5
 SUPERVISOR_MIN_INTERVAL_S = 1.0
 _SUPERVISOR_DEBOUNCE_S = 0.2
+_SUPERVISOR_MAX_ATTEMPTS = 3
+_SUPERVISOR_RETRY_DELAY_S = 0.25
 _TIER_OTHERS = 3
 _SAVE_DELAY = 1.0
 
@@ -191,6 +193,8 @@ class ZigbeeInventoryManager:
         self._supervisor_timer: CALLBACK_TYPE | None = None
         self._bg_tasks: set[asyncio.Task[None]] = set()
         self._enriching_addrs: set[str] = set()
+        self._pending_join_addrs: list[str] = []
+        self._pending_enrich_addrs: dict[str, int] = {}
         self._pending_unit_polls: list[tuple[int, str]] = []
         self._drain_polls_active = False
         self._last_rx_monotonic: dict[str, float] = {}
@@ -483,6 +487,8 @@ class ZigbeeInventoryManager:
                 task.cancel()
         self._bg_tasks.clear()
         self._enriching_addrs.clear()
+        self._pending_join_addrs.clear()
+        self._pending_enrich_addrs.clear()
         self._pending_unit_polls.clear()
 
     async def _send_lowest_tier(
@@ -568,20 +574,31 @@ class ZigbeeInventoryManager:
                 prune_entity(hass, ent_reg, reg_entry, entry_id)
 
     async def _restore_supervisor(self) -> None:
-        """Restore OpenZigBee supervisor mode (``*13*66*##``, KB ``c001825``)."""
-        if not getattr(self.handler, "is_connected", False):
-            return
-        self._last_supervisor_at = time.monotonic()
-        try:
-            await self._send_lowest_tier(
-                OWNGatewayCommand.enable_supervisor(), timeout=CONTROL_TIMEOUT
-            )
-        except Exception as err:  # noqa: BLE001 - best-effort supervisor restore in finally
-            LOGGER.debug(
-                "%s Failed to restore ZigBee supervisor mode: %s",
-                self.handler.log_id,
-                err,
-            )
+        """Restore OpenZigBee supervisor mode (``*13*66*##``, KB ``c001825``) with bounded retry."""
+        for attempt in range(_SUPERVISOR_MAX_ATTEMPTS):
+            if not getattr(self.handler, "is_connected", False):
+                return
+            self._last_supervisor_at = time.monotonic()
+            try:
+                outcome = await self._send_lowest_tier(
+                    OWNGatewayCommand.enable_supervisor(), timeout=CONTROL_TIMEOUT
+                )
+            except Exception as err:  # noqa: BLE001 - best-effort supervisor restore in finally
+                LOGGER.debug(
+                    "%s Failed to restore ZigBee supervisor mode: %s",
+                    self.handler.log_id,
+                    err,
+                )
+                return
+            if (
+                outcome.written_ok
+                and not outcome.busy
+                and not outcome.nacked
+                and not outcome.timed_out
+            ):
+                return
+            if attempt + 1 < _SUPERVISOR_MAX_ATTEMPTS:
+                await asyncio.sleep(_SUPERVISOR_RETRY_DELAY_S * (attempt + 1))
 
     def _schedule_supervisor_restore(self) -> None:
         """Schedule a debounced, rate-limited (<= 1/s) ``*13*66*##`` Supervisor restore."""
@@ -762,7 +779,10 @@ class ZigbeeInventoryManager:
 
     def _schedule_passive_enrich(self, addr: str, index: int) -> None:
         """Passively query ``*#13**66*<index>##`` for an online node with empty cached units."""
-        if addr in self._enriching_addrs or self._scan_lock.locked():
+        if addr in self._enriching_addrs:
+            return
+        if self._scan_lock.locked():
+            self._pending_enrich_addrs[addr] = index
             return
         self._enriching_addrs.add(addr)
         self._spawn_bg_task(
@@ -822,7 +842,8 @@ class ZigbeeInventoryManager:
 
     def _handle_zigbee_join(self, addr: str | None) -> None:
         """Handle ``WHO 13 WHAT 33`` join announcement (KB ``c001825``)."""
-        self._schedule_supervisor_restore()
+        if not self._scan_lock.locked():
+            self._schedule_supervisor_restore()
         if not addr:
             return
         product = self._data["products"].get(addr)
@@ -836,12 +857,17 @@ class ZigbeeInventoryManager:
                     if unit_rec["unit"] != "00" and who in (1, 2):
                         self._enqueue_unit_poll(who, unit_rec["where"])
             return
-        if addr not in self._enriching_addrs and not self._scan_lock.locked():
-            self._enriching_addrs.add(addr)
-            self._spawn_bg_task(
-                self._async_discover_joined_node(addr),
-                name=f"myhome_{self._eui64}_zigbee_join_{addr}",
-            )
+        if addr in self._enriching_addrs:
+            return
+        if self._scan_lock.locked():
+            if addr not in self._pending_join_addrs:
+                self._pending_join_addrs.append(addr)
+            return
+        self._enriching_addrs.add(addr)
+        self._spawn_bg_task(
+            self._async_discover_joined_node(addr),
+            name=f"myhome_{self._eui64}_zigbee_join_{addr}",
+        )
 
     @callback
     def _on_bus_message(self, message: Any) -> None:
@@ -856,6 +882,8 @@ class ZigbeeInventoryManager:
                 count = getattr(message, "network_product_count", None)
                 if isinstance(count, int) and not isinstance(count, bool):
                     self._data["product_count"] = count
+                if not self._scan_lock.locked():
+                    self._schedule_supervisor_restore()
                 return
             if getattr(message, "is_zigbee_join", False) is True or what == 33:
                 self._handle_zigbee_join(self._extract_zigbee_addr(message))
@@ -961,6 +989,30 @@ class ZigbeeInventoryManager:
         if poll_outcome.timed_out or poll_outcome.nacked:
             self.mark_unreachable(addr)
 
+    def _drain_post_scan_queues(self) -> None:
+        """Drain ``WHAT 33`` joins and passive enrichments queued while ``_scan_lock`` was held."""
+        pending_enrich = dict(self._pending_enrich_addrs)
+        self._pending_enrich_addrs.clear()
+        for addr in pending_enrich:
+            product = self._data["products"].get(addr)
+            if product is not None and not product["units"]:
+                self._schedule_passive_enrich(addr, product["index"])
+
+        pending_joins = list(self._pending_join_addrs)
+        self._pending_join_addrs.clear()
+        for addr in pending_joins:
+            product = self._data["products"].get(addr)
+            if product is not None:
+                if not product["units"]:
+                    self._schedule_passive_enrich(addr, product["index"])
+                continue
+            if addr not in self._enriching_addrs:
+                self._enriching_addrs.add(addr)
+                self._spawn_bg_task(
+                    self._async_discover_joined_node(addr),
+                    name=f"myhome_{self._eui64}_zigbee_join_{addr}",
+                )
+
     async def async_run_scan(
         self, *, include_diagnostic_probes: bool = False
     ) -> None:
@@ -988,6 +1040,7 @@ class ZigbeeInventoryManager:
                 _on_gateway_message,
             )
             product_count: int | None = None
+            supervisor_restored = False
             try:
                 scan_outcome = await self._send_lowest_tier(
                     OWNGatewayCommand.scan_network(), timeout=CONTROL_TIMEOUT
@@ -1017,6 +1070,9 @@ class ZigbeeInventoryManager:
                             break
                     if product_count is None and product_count_box:
                         product_count = product_count_box[-1]
+
+                await self._restore_supervisor()
+                supervisor_restored = True
 
                 if product_count is not None:
                     now_iso = dt_util.utcnow().isoformat()
@@ -1048,7 +1104,8 @@ class ZigbeeInventoryManager:
                     self._schedule_save()
             finally:
                 unsub()
-                await self._restore_supervisor()
+                if not supervisor_restored:
+                    await self._restore_supervisor()
 
             if product_count is not None:
                 polled_wheres: set[str] = set()
@@ -1089,5 +1146,6 @@ class ZigbeeInventoryManager:
                         probe_cmd, timeout=DIAGNOSTIC_PROBE_TIMEOUT
                     )
 
+        self._drain_post_scan_queues()
         if self._pending_unit_polls:
             await self._drain_pending_unit_polls()

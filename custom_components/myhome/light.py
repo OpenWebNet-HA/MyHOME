@@ -1672,10 +1672,11 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
                 not self._is_zigbee
                 and self.actuator_locked is not True
                 and (
-                ColorMode.BRIGHTNESS in self._attr_supported_color_modes
-                or ColorMode.COLOR_TEMP in self._attr_supported_color_modes
-                or ColorMode.HS in self._attr_supported_color_modes
-                or ColorMode.RGB in self._attr_supported_color_modes
+                    ColorMode.BRIGHTNESS in self._attr_supported_color_modes
+                    or ColorMode.COLOR_TEMP in self._attr_supported_color_modes
+                    or ColorMode.HS in self._attr_supported_color_modes
+                    or ColorMode.RGB in self._attr_supported_color_modes
+                )
             ):
                 await self.async_update()
 

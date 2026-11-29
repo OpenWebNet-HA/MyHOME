@@ -41,8 +41,10 @@ from custom_components.myhome.const import (
     CONF_WORKER_COUNT,
     DEFAULT_BAUDRATE,
     DOMAIN,
+    LOGGER,
     ROLE_PRIMARY,
     TOPOLOGY_STANDALONE,
+    redact_serial_port_for_log,
 )
 from custom_components.myhome.topology import (
     GatewayTopologyMixin,
@@ -163,17 +165,27 @@ async def test_eui64_validation_and_serial_helpers(hass, tmp_path) -> None:
 
 
 async def test_async_probe_zigbee_serial_paths(hass) -> None:
-    """Exercise probe success (EUI-64 + firmware) and every failure mapping."""
+    """Exercise probe success (EUI-64 + firmware), redacted logger wiring, and failure mapping."""
+    assert redact_serial_port_for_log(TEST_PORT) == "/dev/serial/by-id/**REDACTED**"
+    assert (
+        redact_serial_port_for_log("/dev/serial/by-path/pci-0000:00:14.0-usb-0:2:1.0")
+        == "/dev/serial/by-path/**REDACTED**"
+    )
+    assert redact_serial_port_for_log(ALT_PORT) == ALT_PORT
+
     transport_ok = _FakeProbeTransport(ieee_address=TEST_EUI64, firmware_version="1.2.3")
     with patch(
         "custom_components.myhome.config_flow.AsyncSerialTransport",
         return_value=transport_ok,
-    ):
+    ) as mock_cls:
         eui64, fw, err = await _async_probe_zigbee_serial(hass, TEST_PORT, DEFAULT_BAUDRATE)
     assert err is None
     assert eui64 == TEST_EUI64
     assert fw == "1.2.3"
     assert transport_ok.disconnected is True
+    assert mock_cls.call_args.kwargs["logger"] is LOGGER
+    assert mock_cls.call_args.kwargs["log_id"] == "[3578 - /dev/serial/by-id/**REDACTED**]"
+    assert "usb-BTicino_3578" not in mock_cls.call_args.kwargs["log_id"]
 
     # Invalid / zeroed / missing EUI-64 -> no_zigbee_interface
     t_bad_eui = _FakeProbeTransport(ieee_address="00:00:00:00:00:00:00:00")

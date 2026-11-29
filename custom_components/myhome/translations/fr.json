@@ -388,6 +388,7 @@
           "delegated_whos": "Sous-systèmes délégués",
           "auto_join_streaming": "Rejoindre automatiquement les groupes de streaming",
           "ignored_addresses": "Adresses ignorées",
+          "standalone_zones": "Thermostats autonomes",
           "tuner_pictures": "Images des tuners"
         },
         "data_description": {
@@ -520,34 +521,6 @@
         "force": {
           "name": "Forcer le balayage",
           "description": "Force le balayage de tous les sous-systèmes (y compris Alarme et Énergie) quelles que soient les restrictions du profil de la passerelle, y compris les requêtes générales normalement ignorées par le firmware."
-        }
-      }
-    },
-    "tuner_seek_up": {
-      "name": "Recherche fréquence avant du tuner",
-      "description": "Recherche la fréquence radio FM captable suivante sur une source tuner F500."
-    },
-    "tuner_seek_down": {
-      "name": "Recherche fréquence arrière du tuner",
-      "description": "Recherche la fréquence radio FM captable précédente sur une source tuner F500."
-    },
-    "tuner_set_frequency": {
-      "name": "Régler la fréquence du tuner",
-      "description": "Règle directement une fréquence radio FM manuelle (87,50–108,00 MHz) sur une source tuner F500 / F500N.",
-      "fields": {
-        "frequency": {
-          "name": "Fréquence",
-          "description": "Fréquence radio FM cible en MHz (87,50–108,00 MHz, pas de 0,05 MHz)."
-        }
-      }
-    },
-    "tuner_store_station": {
-      "name": "Mémoriser une station du tuner",
-      "description": "Mémorise la fréquence radio FM actuelle dans un emplacement de station (1–15) sur une source tuner F500 / F500N.",
-      "fields": {
-        "station": {
-          "name": "Station",
-          "description": "Numéro d'emplacement mémoire (1–15). Les emplacements 6–15 nécessitent la prise en charge WHO = 22 par la passerelle (1–5 sur les passerelles WHO = 16 uniquement)."
         }
       }
     },
@@ -1041,6 +1014,15 @@
     "zone_cool_in_heating_season": {
       "message": "{name} suit la centrale, qui est en saison de chauffage : changez la saison sur la centrale"
     },
+    "command_rejected": {
+      "message": "{name} : la passerelle {gateway} a rejeté la commande ({frame}) avec NACK"
+    },
+    "command_not_delivered": {
+      "message": "{name} : la commande ({frame}) n'a pas pu être envoyée à la passerelle {gateway}, ou la connexion a été perdue avant sa réponse ; elle a peut-être été exécutée"
+    },
+    "command_not_confirmed": {
+      "message": "{name} : la passerelle {gateway} n'a pas confirmé la commande ({frame}) à temps ; elle a peut-être été exécutée"
+    },
     "command_delivery_cancelled": {
       "message": "{name} : l'envoi de la commande de direction a été annulé avant d'atteindre le bus"
     },
@@ -1119,17 +1101,26 @@
     "routing_unsupported": {
       "message": "{entity_id} : l'amplificateur {where} n'a pas d'adresse de routage dans la matrice (environnement 0, ou amplificateur non à deux chiffres) ; changez sa source depuis un panneau mural"
     },
+    "decoder_incompatible_platform": {
+      "message": "{entity_id}: le décodeur {decoder} ({platform}) ne prend pas en charge les URL de flux ; configurez-le plutôt via DLNA DMR"
+    },
     "foreign_entity_not_supported": {
       "message": "{entity_id}: impossible de rejoindre l'entité externe {member} ; seules les zones audio MyHOME peuvent être groupées"
     },
     "grouping_unavailable": {
       "message": "{entity_id}: le regroupement audio n'est pas encore disponible ; le pool de décodeurs n'a pas été initialisé"
     },
-    "decoder_incompatible_platform": {
-      "message": "{entity_id}: le décodeur {decoder} ({platform}) ne prend pas en charge les URL de flux ; configurez-le plutôt via DLNA DMR"
-    },
     "decoder_wake_timeout": {
       "message": "{entity_id}: le décodeur {decoder} ne s'est pas réveillé dans les 5 secondes"
+    },
+    "unknown_station": {
+      "message": "{entity_id} : station inconnue « {station} »"
+    },
+    "frequency_out_of_range": {
+      "message": "{entity_id} : {frequency} MHz est en dehors de la bande FM"
+    },
+    "invalid_tuner_media": {
+      "message": "{entity_id} : « {media_id} » n'est ni une station ni une fréquence"
     },
     "seek_not_supported": {
       "message": "{entity_id} : la recherche de fréquence n'est prise en charge que sur les entités tuner"
@@ -1214,30 +1205,6 @@
     },
     "lock_command_failed": {
       "message": "{name} : échec de la commande d'ouverture portier : {error}"
-    },
-    "command_rejected": {
-      "message": "{name} : la passerelle {gateway} a rejeté la commande ({frame}) avec NACK"
-    },
-    "command_not_delivered": {
-      "message": "{name} : la commande ({frame}) n'a pas pu être envoyée à la passerelle {gateway}, ou la connexion a été perdue avant sa réponse ; elle a peut-être été exécutée"
-    },
-    "command_not_confirmed": {
-      "message": "{name} : la passerelle {gateway} n'a pas confirmé la commande ({frame}) à temps ; elle a peut-être été exécutée"
-    },
-    "gateway_not_found": {
-      "message": "Passerelle « {gateway} » introuvable"
-    },
-    "no_gateway_loaded": {
-      "message": "Aucune passerelle MyHOME n'est configurée"
-    },
-    "send_message_invalid_frame": {
-      "message": "« {message} » n'est pas une trame OpenWebNet valide ; rien n'a été envoyé"
-    },
-    "send_message_refused_frame": {
-      "message": "Refus d'envoyer « {message} » : cette trame est bloquée par mesure de sécurité ; rien n'a été envoyé"
-    },
-    "sync_time_unsupported_offset": {
-      "message": "Impossible de synchroniser l'horloge de la passerelle pour le fuseau horaire « {timezone} » : {error}. OpenWebNet ne prend en charge que les décalages UTC d'heures entières."
     },
     "bus_recording_io_error": {
       "message": "Impossible de démarrer l'enregistrement de trace du bus en raison d'une erreur d'E/S disque ; vérifiez les permissions et l'espace disque disponible"

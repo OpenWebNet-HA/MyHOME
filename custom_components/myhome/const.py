@@ -29,9 +29,16 @@ ATTR_GATEWAY = "gateway"
 ATTR_MESSAGE = "message"
 ATTR_WHERE = "where"
 ATTR_ACTION = "action"
-INTEGRATION_VERSION = "2.1.0b2"
+INTEGRATION_VERSION = "2.1.0b3"
 # hass.data[DOMAIN] key holding the OWNd version resolved off the event loop
 DATA_OWND_VERSION = "_ownd_version"
+
+_SERIAL_LOG_PATH_RE = re.compile(r"(/dev/serial/by-(?:id|path)/)[^\s\"'\]]+")
+
+
+def redact_serial_port_for_log(port: str) -> str:
+    """Scrub USB serial-number tokens from ``/dev/serial/by-(id|path)/...`` log prefixes."""
+    return _SERIAL_LOG_PATH_RE.sub(r"\1**REDACTED**", port)
 
 
 @lru_cache(maxsize=1)

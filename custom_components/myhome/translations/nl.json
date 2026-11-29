@@ -388,6 +388,7 @@
           "delegated_whos": "Gedelegeerde subsystemen",
           "auto_join_streaming": "Automatisch aansluiten bij streaminggroepen",
           "ignored_addresses": "Genegeerde adressen",
+          "standalone_zones": "Zelfstandige thermostaten",
           "tuner_pictures": "Tunerafbeeldingen"
         },
         "data_description": {
@@ -520,34 +521,6 @@
         "force": {
           "name": "Scan forceren",
           "description": "Forceer een scan over alle subsystemen (inclusief Alarm en Energie) ongeacht de beperkingen van het gatewayprofiel, inclusief de algemene verzoeken die de gatewayfirmware normaal negeert."
-        }
-      }
-    },
-    "tuner_seek_up": {
-      "name": "Tuner vooruit zoeken",
-      "description": "Zoek vooruit naar de volgende ontvangbare FM-frequentie op een F500-tunerbron."
-    },
-    "tuner_seek_down": {
-      "name": "Tuner achteruit zoeken",
-      "description": "Zoek achteruit naar de vorige ontvangbare FM-frequentie op een F500-tunerbron."
-    },
-    "tuner_set_frequency": {
-      "name": "Tunerfrequentie instellen",
-      "description": "Stem direct af op een handmatige FM-radiofrequentie (87,50–108,00 MHz) op een F500 / F500N-tunerbron.",
-      "fields": {
-        "frequency": {
-          "name": "Frequentie",
-          "description": "Gewenste FM-radiofrequentie in MHz (87,50–108,00 MHz, stappen van 0,05 MHz)."
-        }
-      }
-    },
-    "tuner_store_station": {
-      "name": "Tunerzender opslaan",
-      "description": "Sla de huidig afgestemde FM-frequentie op onder een voorkeuzezender (1–15) op een F500 / F500N-tunerbron.",
-      "fields": {
-        "station": {
-          "name": "Zender",
-          "description": "Nummer van het voorkeuzegeheugen (1–15). Voorkeuzeplaatsen 6–15 vereisen WHO = 22-ondersteuning op de gateway (1–5 op gateways met alleen WHO = 16)."
         }
       }
     },
@@ -1041,6 +1014,15 @@
     "zone_cool_in_heating_season": {
       "message": "{name} volgt de centrale, die in het stookseizoen staat: wijzig het seizoen op de centrale"
     },
+    "command_rejected": {
+      "message": "{name}: gateway {gateway} heeft het commando ({frame}) afgewezen met NACK"
+    },
+    "command_not_delivered": {
+      "message": "{name}: het commando ({frame}) kon niet naar gateway {gateway} worden verzonden, of de verbinding is verbroken vóór het antwoord; het is mogelijk wel uitgevoerd"
+    },
+    "command_not_confirmed": {
+      "message": "{name}: gateway {gateway} heeft het commando ({frame}) niet op tijd bevestigd; het is mogelijk wel uitgevoerd"
+    },
     "command_delivery_cancelled": {
       "message": "{name}: de aflevering van het richtingscommando is geannuleerd voordat het de bus bereikte"
     },
@@ -1119,17 +1101,26 @@
     "routing_unsupported": {
       "message": "{entity_id}: versterker {where} heeft geen routeringsadres in de matrix (omgeving 0, of geen tweecijferige versterker); wissel de bron via een bedieningspaneel"
     },
+    "decoder_incompatible_platform": {
+      "message": "{entity_id}: decoder {decoder} ({platform}) ondersteunt geen streaming-URL's; configureer deze via DLNA DMR"
+    },
     "foreign_entity_not_supported": {
       "message": "{entity_id}: kan externe entiteit {member} niet koppelen; alleen MyHOME-audiozones kunnen worden gegroepeerd"
     },
     "grouping_unavailable": {
       "message": "{entity_id}: audiogroepering is nog niet beschikbaar; de decoderpool is nog niet geïnitialiseerd"
     },
-    "decoder_incompatible_platform": {
-      "message": "{entity_id}: decoder {decoder} ({platform}) ondersteunt geen streaming-URL's; configureer deze via DLNA DMR"
-    },
     "decoder_wake_timeout": {
       "message": "{entity_id}: decoder {decoder} werd niet binnen 5 seconden wakker"
+    },
+    "unknown_station": {
+      "message": "{entity_id}: onbekende zender \"{station}\""
+    },
+    "frequency_out_of_range": {
+      "message": "{entity_id}: {frequency} MHz valt buiten de FM-band"
+    },
+    "invalid_tuner_media": {
+      "message": "{entity_id}: \"{media_id}\" is noch een zender noch een frequentie"
     },
     "seek_not_supported": {
       "message": "{entity_id}: frequentie zoeken wordt alleen ondersteund op tunerbron-entiteiten"
@@ -1214,30 +1205,6 @@
     },
     "lock_command_failed": {
       "message": "{name}: ontgrendelcommando voor deurintercom mislukt: {error}"
-    },
-    "command_rejected": {
-      "message": "{name}: gateway {gateway} heeft het commando ({frame}) afgewezen met NACK"
-    },
-    "command_not_delivered": {
-      "message": "{name}: het commando ({frame}) kon niet naar gateway {gateway} worden verzonden, of de verbinding is verbroken vóór het antwoord; het is mogelijk wel uitgevoerd"
-    },
-    "command_not_confirmed": {
-      "message": "{name}: gateway {gateway} heeft het commando ({frame}) niet op tijd bevestigd; het is mogelijk wel uitgevoerd"
-    },
-    "gateway_not_found": {
-      "message": "Gateway \"{gateway}\" niet gevonden"
-    },
-    "no_gateway_loaded": {
-      "message": "Er is geen MyHOME-gateway ingesteld"
-    },
-    "send_message_invalid_frame": {
-      "message": "\"{message}\" is geen geldig OpenWebNet-frame; er is niets verzonden"
-    },
-    "send_message_refused_frame": {
-      "message": "Verzenden van \"{message}\" geweigerd: dit frame is uit veiligheidsvoorzorg geblokkeerd; er is niets verzonden"
-    },
-    "sync_time_unsupported_offset": {
-      "message": "Kan de gatewayklok niet synchroniseren voor tijdzone \"{timezone}\": {error}. OpenWebNet ondersteunt alleen hele UTC-uren."
     },
     "bus_recording_io_error": {
       "message": "Kan bustrace-opname niet starten vanwege een schijf-I/O-fout; controleer de schrijfrechten en beschikbare schijfruimte"

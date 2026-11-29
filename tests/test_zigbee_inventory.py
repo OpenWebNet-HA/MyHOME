@@ -1416,3 +1416,211 @@ async def test_inventory_remaining_edge_branches(hass) -> None:
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=10.0))
     await hass.async_block_till_done()
 
+
+async def test_supervisor_immediate_restore_retry_unsolicited_dim67_and_midscan_queues(
+    hass, monkeypatch
+) -> None:
+    """Verify Item 3 fixes: early supervisor restore, busy/NACK retry, unsolicited DIM 67, and mid-scan join/enrich queues."""
+    from datetime import timedelta
+
+    from homeassistant.helpers.dispatcher import async_dispatcher_send
+    from homeassistant.util import dt as dt_util
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+    from custom_components.myhome.zigbee_inventory import _TierSendOutcome
+
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(
+        "custom_components.myhome.zigbee_inventory.asyncio.sleep",
+        lambda _delay: real_sleep(0),
+    )
+
+    profile = Legrand3578Profile("1.2.3")
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: TEST_EUI64}, unique_id=TEST_EUI64)
+    entry.add_to_hass(hass)
+    handler = SimpleNamespace(
+        hass=hass,
+        mac=TEST_EUI64,
+        firmware="1.2.3",
+        log_id="[3578]",
+        availability_signal=f"myhome_{TEST_EUI64}_availability",
+        config_entry=entry,
+        send_buffer=FrameScheduler(),
+        profile=profile,
+        is_connected=True,
+    )
+    mgr = ZigbeeInventoryManager(
+        handler,
+        store=_InMemoryStore(
+            {
+                "eui64": TEST_EUI64,
+                "firmware": "1.2.3",
+                "last_scan_at": None,
+                "product_count": 2,
+                "products": {
+                    "7004100": {
+                        "addr": "7004100",
+                        "index": 1,
+                        "reachable": False,
+                        "last_seen": None,
+                        "units": {},
+                    }
+                },
+            }
+        ),
+    )  # type: ignore[arg-type]
+    await mgr.async_load()
+
+    scan_frame = str(OWNGatewayCommand.scan_network())
+    sup_frame = str(OWNGatewayCommand.enable_supervisor())
+    info0_frame = str(OWNGatewayCommand.get_product_info(0))
+    info1_frame = str(OWNGatewayCommand.get_product_info(1))
+    info2_frame = str(OWNGatewayCommand.get_product_info(2))
+
+    # 1. Early supervisor restore BEFORE DIM 66 loop, with transient busy NACK retry on attempt 1 -> ACK on attempt 2,
+    #    plus mid-scan WHAT 33 joins (brand-new 7009100, duplicate 7009100, scan-resolved 7009101, scan-offline 7009102,
+    #    already-enriching 7009103) and mid-scan passive enrich on cold 7004100!
+    sup_attempts = 0
+    sent_order: list[str] = []
+    allow_cold_enrich = False
+
+    async def _midscan_send(cmd, *, timeout=35.0):
+        nonlocal sup_attempts
+        frame = str(cmd)
+        sent_order.append(frame)
+        if frame == scan_frame:
+            # While _scan_lock is held:
+            # - passive enrich on cold node 7004100
+            async_dispatcher_send(
+                hass,
+                f"myhome_message_{TEST_EUI64}",
+                OWNMessage.parse("*1*1*700410001#9##", gateway=profile),
+            )
+            # - brand-new WHAT 33 joins (including duplicate & already-enriching)
+            mgr._enriching_addrs.add("7009103")
+            mgr._handle_zigbee_join("7009103")
+            for join_addr in ("7009100", "7009100", "7009101", "7009102"):
+                async_dispatcher_send(
+                    hass,
+                    f"myhome_message_{TEST_EUI64}",
+                    OWNMessage.parse(f"*13*33*{join_addr}00#9##", gateway=profile),
+                )
+            async_dispatcher_send(
+                hass,
+                f"myhome_message_{TEST_EUI64}",
+                OWNMessage.parse("*#13**67*2##", gateway=profile),
+            )
+            return _TierSendOutcome(True, False, False, False, [])
+        if frame == sup_frame:
+            sup_attempts += 1
+            if sup_attempts == 1:
+                # Transient busy NACK on first attempt -> must retry immediately!
+                return _TierSendOutcome(False, False, True, True, [])
+            return _TierSendOutcome(True, False, False, False, [])
+        if frame == info0_frame:
+            # Scan discovers 7009101 with units, and 7009102 offline (units={})
+            mgr._data["products"]["7009102"] = {
+                "addr": "7009102",
+                "index": 2,
+                "reachable": False,
+                "last_seen": None,
+                "units": {},
+            }
+            ev0 = OWNMessage.parse("*#13*700910101#9*66*0*256##", gateway=profile)
+            return _TierSendOutcome(True, False, False, False, [ev0])
+        if frame == info1_frame:
+            if not allow_cold_enrich:
+                # During scan, index 1 times out so 7004100 still has units={} when scan exits
+                return _TierSendOutcome(False, True, False, False, [])
+            ev1 = OWNMessage.parse("*#13*700410001#9*66*1*258##", gateway=profile)
+            return _TierSendOutcome(True, False, False, False, [ev1])
+        if frame == "*#13**67##":
+            return _TierSendOutcome(
+                True,
+                False,
+                False,
+                False,
+                [OWNMessage.parse("*#13**67*3##", gateway=profile)],
+            )
+        if frame == info2_frame:
+            ev2 = OWNMessage.parse("*#13*700910001#9*66*2*256##", gateway=profile)
+            ev2b = OWNMessage.parse("*#13*700910201#9*66*2*256##", gateway=profile)
+            return _TierSendOutcome(True, False, False, False, [ev2, ev2b])
+        return _TierSendOutcome(True, False, False, False, [])
+
+    with patch.object(mgr, "_send_lowest_tier", side_effect=_midscan_send):
+        # Flip allow_cold_enrich right as _drain_post_scan_queues spawns _async_passive_enrich
+        orig_drain = mgr._drain_post_scan_queues
+
+        def _flip_and_drain() -> None:
+            nonlocal allow_cold_enrich
+            allow_cold_enrich = True
+            mgr._enriching_addrs.discard("7009103")
+            orig_drain()
+
+        with patch.object(mgr, "_drain_post_scan_queues", side_effect=_flip_and_drain):
+            await mgr.async_run_scan()
+            await hass.async_block_till_done()
+
+    # Supervisor MUST be restored (2 attempts: busy NACK -> ACK) BEFORE the first DIM 66 probe!
+    assert sup_attempts == 2
+    assert sent_order.index(sup_frame) < sent_order.index(info0_frame)
+    # Queued join 7009100, offline-joined 7009102, and cold passive-enrich 7004100 all drained!
+    assert "01" in mgr.products["7009100"]["units"]
+    assert "01" in mgr.products["7009102"]["units"]
+    assert "01" in mgr.products["7004100"]["units"]
+
+    # 2. Scan cancelled/failing during scan_network still restores supervisor in finally:
+    finally_sup_called = 0
+
+    async def _fail_scan(cmd, *, timeout=35.0):
+        nonlocal finally_sup_called
+        if str(cmd) == scan_frame:
+            raise RuntimeError("scan aborted")
+        if str(cmd) == sup_frame:
+            finally_sup_called += 1
+        return _TierSendOutcome(True, False, False, False, [])
+
+    with (
+        patch.object(mgr, "_send_lowest_tier", side_effect=_fail_scan),
+        pytest.raises(RuntimeError, match="scan aborted"),
+    ):
+        await mgr.async_run_scan()
+    assert finally_sup_called == 1
+
+    # 3. _restore_supervisor stops mid-retry if handler disconnects
+    disconnect_attempts = 0
+
+    async def _busy_then_disconnect(cmd, *, timeout=10.0):
+        nonlocal disconnect_attempts
+        disconnect_attempts += 1
+        handler.is_connected = False
+        return _TierSendOutcome(False, False, True, True, [])
+
+    with patch.object(mgr, "_send_lowest_tier", side_effect=_busy_then_disconnect):
+        await mgr._restore_supervisor()
+    assert disconnect_attempts == 1
+    handler.is_connected = True
+
+    # 4. Unsolicited DIM 67 outside async_run_scan schedules debounced *13*66*## restore
+    unsol_sent: list[str] = []
+
+    async def _record_unsol(cmd, *, timeout=10.0):
+        unsol_sent.append(str(cmd))
+        return _TierSendOutcome(True, False, False, False, [])
+
+    with patch.object(mgr, "_send_lowest_tier", side_effect=_record_unsol):
+        async_dispatcher_send(
+            hass,
+            f"myhome_message_{TEST_EUI64}",
+            OWNMessage.parse("*#13**67*5##", gateway=profile),
+        )
+        assert mgr._supervisor_timer is not None
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=5.0))
+        await hass.async_block_till_done()
+    assert mgr.data["product_count"] == 5
+    assert sup_frame in unsol_sent
+
+    mgr.cancel()
+
+

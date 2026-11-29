@@ -52,6 +52,7 @@ from .const import (
     SUBENTRY_TYPE_THERMO_SWITCH,
     SUPPORTED_GATEWAY_MODELS,
     SUPPORTED_SERIAL_MODELS,
+    redact_serial_port_for_log,
 )
 from .gateway import MyHOMEGatewayHandler, command_session_default
 from .typing_compat import flow_schema
@@ -175,6 +176,8 @@ async def _async_probe_zigbee_serial(
     transport = AsyncSerialTransport(
         port=resolved_port,
         baudrate=baudrate,
+        log_id=f"[3578 - {redact_serial_port_for_log(resolved_port)}]",
+        logger=LOGGER,
         gateway=Legrand3578Profile(),
         handshake=True,
         reconnect=False,
