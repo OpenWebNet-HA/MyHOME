@@ -814,8 +814,20 @@ class ZoneDiscovery:
                 )
                 return False
         msg_type = getattr(ctx.message, "message_type", None)
+        zone_pair = _zone_pair(ctx.address)
         if ctx.source == "bus" and (
-            is_local_offset_release(ctx.message) or is_pump_call(ctx.message)
+            is_local_offset_release(ctx.message)
+            or (
+                is_pump_call(ctx.message)
+                and zone_pair is not None
+                and (
+                    zone_pair in self._switch_actuator_zones
+                    or any(
+                        s.startswith(("act:", "dim19"))
+                        for s in self._held.get(zone_pair, ())
+                    )
+                )
+            )
         ):
             LOGGER.debug(
                 "Deferring climate zone %s creation on non-telemetry WHO=4 frame (%s)",
