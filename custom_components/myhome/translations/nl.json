@@ -581,7 +581,7 @@
         },
         "redact": {
           "name": "Netwerkidentiteit anonimiseren",
-          "description": "Hasht de MAC-tag van de gateway en verwijdert netwerk- en wachtwoordgegevens uit tracebestanden (aanbevolen)."
+          "description": "Hasht de MAC-tag van de gateway en verwijdert netwerk-, inlog-, hostnaam-, RDS- en serienummergegevens uit tracebestanden, met behoud van tijdgestempelde busactiviteit in huis (inbraakalarm, deursloten, aanwezigheid/beweging, vermogen en WHO 13-tijdzone); tracebestanden onder myhome_traces/ worden opgenomen in Home Assistant-back-ups totdat ze worden verwijderd."
         }
       }
     },
@@ -848,6 +848,9 @@
     },
     "sync_time_unsupported_offset": {
       "message": "Kan de gatewayklok niet synchroniseren voor tijdzone \"{timezone}\": {error}. OpenWebNet ondersteunt alleen hele UTC-uren."
+    },
+    "bus_recording_io_error": {
+      "message": "Kan bustrace-opname niet starten vanwege een schijf-I/O-fout; controleer de schrijfrechten en beschikbare schijfruimte"
     }
   },
   "entity": {

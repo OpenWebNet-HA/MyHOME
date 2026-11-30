@@ -581,7 +581,7 @@
         },
         "redact": {
           "name": "Anonymiser l'identité réseau",
-          "description": "Hache l'identifiant MAC de la passerelle et expurge les données réseau ou d'authentification des fichiers de trace (recommandé)."
+          "description": "Hache l'identifiant MAC de la passerelle et expurge les données réseau, d'authentification, de nom d'hôte, RDS et de numéro de série matériel des fichiers de trace tout en conservant l'activité horodatée du bus domestique (alarme, serrures, présence/mouvement, puissance et fuseau horaire WHO 13) ; les traces sous myhome_traces/ sont incluses dans les sauvegardes Home Assistant jusqu'à leur suppression."
         }
       }
     },
@@ -848,6 +848,9 @@
     },
     "sync_time_unsupported_offset": {
       "message": "Impossible de synchroniser l'horloge de la passerelle pour le fuseau horaire « {timezone} » : {error}. OpenWebNet ne prend en charge que les décalages UTC d'heures entières."
+    },
+    "bus_recording_io_error": {
+      "message": "Impossible de démarrer l'enregistrement de trace du bus en raison d'une erreur d'E/S disque ; vérifiez les permissions et l'espace disque disponible"
     }
   },
   "entity": {

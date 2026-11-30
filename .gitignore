@@ -163,4 +163,6 @@ site/
 
 # Bus trace captures
 myhome_traces/
+myhome_trace_*.jsonl*
 *.trace.jsonl*
+.active_recording_*.json
