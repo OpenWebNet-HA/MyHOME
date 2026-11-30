@@ -23,6 +23,7 @@ from .data import get_runtime_data
 from .thermo_switch import (
     load_thermo_switch_subentries as load_thermo_switch_subentries,
 )
+from .thermo_switch import thermo_subentry_platform
 from .typing_compat import flow_schema
 from .where_grammar import parse_thermo_actuator_where, validate_thermo_trigger_command
 
@@ -78,12 +79,13 @@ class ThermoSwitchSubentryFlowHandler(ConfigSubentryFlow):
             else str(raw_where).strip()
         )
         norm_where = ""
+        zone_str = ""
         norm_if: str | None = None
         if not where_str:
             errors[CONF_WHERE] = "where_required"
         else:
             try:
-                norm_where, _zone, _act, norm_if = parse_thermo_actuator_where(
+                norm_where, zone_str, _act, norm_if = parse_thermo_actuator_where(
                     where_str, user_input.get(CONF_BUS_INTERFACE)
                 )
             except ValueError:
@@ -153,20 +155,24 @@ class ThermoSwitchSubentryFlowHandler(ConfigSubentryFlow):
 
         runtime = get_runtime_data(entry)
         if runtime is not None:
-            for cfg in runtime.platforms.get("switch", {}).values():
-                if not isinstance(cfg, dict) or str(cfg.get(CONF_WHO)) != "4":
-                    continue
-                if exclude_subentry_id and cfg.get("subentry_id") == exclude_subentry_id:
-                    continue
-                try:
-                    c_where, _cz, _ca, c_if = parse_thermo_actuator_where(
-                        cfg.get(CONF_WHERE), cfg.get(CONF_BUS_INTERFACE)
-                    )
-                except ValueError:
-                    continue
-                if (c_where, c_if) == candidate_pair:
-                    errors["base"] = "already_configured"
-                    return {}, errors, ""
+            for plat_name in ("switch", "binary_sensor"):
+                for cfg in runtime.platforms.get(plat_name, {}).values():
+                    if not isinstance(cfg, dict) or str(cfg.get(CONF_WHO)) != "4":
+                        continue
+                    if cfg.get("subentry_id"):
+                        # Active subentries are checked live against ``entry.subentries`` above;
+                        # deleting a subentry in HA does not reload the parent entry, so skipping
+                        # subentry-sourced runtime entries lets users delete and re-add cleanly.
+                        continue
+                    try:
+                        c_where, _cz, _ca, c_if = parse_thermo_actuator_where(
+                            cfg.get(CONF_WHERE), cfg.get(CONF_BUS_INTERFACE)
+                        )
+                    except ValueError:
+                        continue
+                    if (c_where, c_if) == candidate_pair:
+                        errors["base"] = "already_configured"
+                        return {}, errors, ""
 
         cleaned: dict[str, typing.Any] = {
             CONF_WHO: "4",
@@ -181,10 +187,15 @@ class ThermoSwitchSubentryFlowHandler(ConfigSubentryFlow):
             cleaned[CONF_TURN_OFF_COMMAND] = off_cmd
 
         addr_label = f"{norm_where}{BUS_ROUTING}{norm_if}" if norm_if else norm_where
+        default_prefix = (
+            "Thermo Pump"
+            if thermo_subentry_platform(zone_str, on_cmd, off_cmd) == "binary_sensor"
+            else "Thermo Switch"
+        )
         title = (
             f"{name} (WHO 4 / WHERE {addr_label})"
             if name
-            else f"Thermo Switch (WHO 4 / WHERE {addr_label})"
+            else f"{default_prefix} (WHO 4 / WHERE {addr_label})"
         )
         return cleaned, errors, title
 

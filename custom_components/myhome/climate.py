@@ -4639,6 +4639,13 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
 
     def _handle_event(self, message: OWNHeatingEvent) -> None:
         """Take what the frame says about this zone or central unit."""
+        if is_pump_call(message):
+            LOGGER.debug(
+                "%s %s",
+                self._gateway_handler.log_id,
+                message.human_readable_log,
+            )
+            return
         if self._central and self._is_own_central_echo(message):
             LOGGER.debug("%s %s: own command echoed by the gateway, not a central unit report", self._gateway_handler.log_id, message)
             return
@@ -5705,12 +5712,6 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             elif diag_what == 31:
                 self._battery_fault = True
                 self._report_fault(FaultKind.CENTRAL_BATTERY_FAULT, code="31")
-        elif is_pump_call(message):
-            LOGGER.debug(
-                "%s %s",
-                self._gateway_handler.log_id,
-                message.human_readable_log,
-            )
         elif is_local_offset_release(message):
             LOGGER.debug(
                 "%s %s",
