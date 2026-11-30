@@ -3154,6 +3154,23 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     translation_key="fan_speed_zone_only",
                     translation_placeholders={"name": self._display_name},
                 ) from err
+            side = self._season_side(self._season)
+            if self._fan_coil_sides and side is not None and not self._fan_coil_sides.get(side, False):
+                # Dimension 19 proved this zone has no fan coil on the active season's side
+                # (e.g. heating valve + cooling fan coil while in heating). The gateway ACKs
+                # *#4*Z*#11*S## onto the bus while the thermostat ignores it and NACKs *#4*Z*11##,
+                # so an optimistic update would leave this HA instance out of sync with the bus
+                # and any peer gateway (live Bus 2 Zone 47 *#4*47*19*5*1## in heating).
+                raise ServiceValidationError(
+                    f"{self._display_name} has no fan coil in the {side} season",
+                    translation_domain=DOMAIN,
+                    translation_key=(
+                        "fan_speed_no_fancoil_in_heating_season"
+                        if side == "heating"
+                        else "fan_speed_no_fancoil_in_cooling_season"
+                    ),
+                    translation_placeholders={"name": self._display_name},
+                )
             written: Any = await self._gateway_handler.send(command)
             if isinstance(written, asyncio.Future):
                 await asyncio.wait([written], timeout=SETPOINT_DELIVERY_TIMEOUT)

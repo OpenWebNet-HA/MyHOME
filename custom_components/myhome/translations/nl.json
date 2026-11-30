@@ -903,6 +903,12 @@
     "fan_speed_zone_only": {
       "message": "{name} heeft geen eigen ventilatorsnelheid: alleen een zone (1-99) kan er een krijgen"
     },
+    "fan_speed_no_fancoil_in_heating_season": {
+      "message": "{name} heeft geen ventilatorconvector in het stookseizoen"
+    },
+    "fan_speed_no_fancoil_in_cooling_season": {
+      "message": "{name} heeft geen ventilatorconvector in het koelseizoen"
+    },
     "auto_standalone_zone": {
       "message": "{name} is een zelfstandige thermostaat: de centrale heeft er geen programma voor"
     },
