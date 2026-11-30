@@ -351,8 +351,8 @@ ZONE_ACTUATOR_REQUEST_REFUSED = frozenset({"F455"})
 # - the F455 1.0.76 refuses ``*#4*#0*20##`` at once (NACK) and answers ``*#4*0#0*20##`` with the
 #   five actuators of its plant (ACK after 1.34-1.47 s), where the zone form
 #   (``ZONE_ACTUATOR_REQUEST_REFUSED``) and ``*#4*Z#0*20##`` name no actuator.
-# For humidity (dimension 60), all four humidity-forwarding gateways in own-firmware-oracle
-# (thermo-zone-requests: F459, F460, F461, MyHomeServer1) translate ``*#4*0*60##`` into the
+# For humidity (dimension 60), all five humidity-forwarding gateways in own-firmware-oracle
+# (thermo-zone-requests: 3488, F459, F460, F461, MyHomeServer1) translate ``*#4*0*60##`` into the
 # broadcast SCS query ``$06D200030308000000`` ("out"); the live MyHomeServer1 3.87.13 ACKed it
 # in 0.50 s with all 17 humidity-probe zones answering (myhomeserver1_live_2026-10-24, #886),
 # and the live F461 2.0.11 answered it in 2.13 s (f461_live_2026-10-23).
@@ -386,6 +386,11 @@ ALL_ZONE_REQUESTS: dict[str, dict[int, str]] = {
 #   8.95 s), the reason ``*#4*0##`` is not sent there. Not in the sweep of the models nobody
 #   tried it on. On every model the same request is sent once later, when a report about a
 #   zone shows that a central unit is there to answer it (``request_central_status``).
+# Note on Gen B (`F453`, `F453AV`, `MH200N`): per own-firmware-oracle `findings/bt-termo.md` §7.2
+# (`plant-cu4695.tsv:47`), Gen B executes `*#4*0#0*20##` in Mode `0` (`cmd:` NACKs after ~7-8 s
+# without a `0#N` pump, or ACKs immediately after `0#1` dropping `1..99` from `cmd:`). That is safe
+# for this one-shot startup sweep (actuators `1..99` arrive on `evt:` and `send_paced()` drains
+# late replies), but Gen B must NOT be added to `ALL_ZONE_REQUESTS[20]`.
 STARTUP_ALL_ACTUATORS_REQUEST = frozenset(
     {"3488", "F450", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461", "MH200N", "MYHOMESERVER1"}
 )
@@ -398,15 +403,15 @@ ALL_ACTUATORS_SWEEP_FRESH = 30.0
 CENTRAL_STATUS_REQUEST = "*#4*#0##"
 # Gateways whose emulated firmware did not forward the zone humidity request (``*#4*Z*60##``:
 # nack and nothing on the bus) in the own-firmware-oracle thermo-zone-requests suite
-# (findings/thermo-zone-requests.md on main, ``firmware_observed``, emulated firmware); F459,
-# F460, F461 and MyHomeServer1 forwarded it, and the live F461 / MyHomeServer1 answer it.
+# (findings/thermo-zone-requests.md on main, ``firmware_observed``, emulated firmware); 3488, F459,
+# F460, F461 and MyHomeServer1 forwarded it, and the live 3488 / F461 / MyHomeServer1 answer it.
 # Read from the OWNd profile first (``supports_heating_humidity_request``: ``True`` / ``False``
 # wins, ``None`` = unverified, OWNd#168 in 2.0.0b14); this table is the fallback for
 # ``GenericGatewayProfile`` / brand-prefixed model strings and ``None`` (such as F455).
 HUMIDITY_REQUEST_REFUSED = frozenset({"F450", "F453", "F453AV", "F454", "F455", "H4684", "MH200", "MH200N", "MH202"})
 # The F455 is not in the oracle: a physical F455 1.0.76 NACKed *#4*2*60## in 19 ms with nothing on
 # the bus (issue_466/F455_direct_requests_2026-11-06.jsonl, t=68.6).
-# Every gateway model the request tables can be keyed on: the twelve images the oracle emulates
+# Every gateway model the request tables can be keyed on: the thirteen images the oracle emulates
 # (results/<P>/<V>, refusing and forwarding alike) and the other models OWNd profiles, so a
 # forwarding model named with a brand prefix ("BTicino F461") is keyed as itself (``F461``)
 # and not left as the whole string. The same key on every table of #792 / #793 / #794.
@@ -416,8 +421,8 @@ KNOWN_GATEWAY_MODELS = frozenset(
         "H4684", "H4890", "MH200", "MH200N", "MH201", "MH202", "MYHOMESERVER1",
     }
 )
-# WHO 2 SCS pre-move STOP behavior (#959): 11 of 12 emulated Linux automation gateways
-# (5 bt_luci + 6 coso libplug_automation_tr.so) plus live-verified F455 (fw 1.0.76,
+# WHO 2 SCS pre-move STOP behavior (#959): 12 of 13 emulated Linux automation gateways
+# (5 bt_luci + 7 coso libplug_automation_tr.so) plus live-verified F455 (fw 1.0.76,
 # Bus 1 capture 2026-11-25) synthesize a 2-telegram SCS sequence
 # ($03<W>00120A STOP + $03<W>001208/1209 UP/DOWN) for *2*1*W## / *2*2*W## (firmware_oracle.json
 # and mcp_index.json). MH202 (010024, older coso without pre-STOP) and bare-metal MH201 (3.3.6
@@ -544,7 +549,7 @@ def gateway_emits_cover_pre_move_stop(model: str | None, *, profile: Any = None)
     """Return whether a gateway injects an SCS STOP (120A) ahead of UP/DOWN (1208/1209) (#959).
 
     Read from the OWNd profile first when present; otherwise from the firmware-oracle and
-    live-trace tables (``True`` on 11/12 emulated Linux automation gateways, ``False`` on
+    live-trace tables (``True`` on 12/13 emulated Linux automation gateways, ``False`` on
     ``MH201`` and ``MH202``, ``None`` when unmeasured).
     """
     emits = getattr(profile, "emits_cover_pre_move_stop", None)

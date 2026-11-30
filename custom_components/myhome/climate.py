@@ -642,6 +642,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         self._local_offset_reported = False
         self._local_offset_read_sent = False
         self._zone_status_request_sent = False  # *#4*Z## went out: it asks for the knob too
+        self._startup_poll_done = False  # startup _async_send_zone_polls() ran (sent or skipped)
         self._knob_pos: str = "UNKNOWN"
         self._local_target_temperature: float | None = None
         # True while _local_target_temperature is the zone's own dimension 12 report (the
@@ -1464,6 +1465,23 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         pace: bool = False,
     ) -> None:
         """Dispatch point-to-point WHO 4 status queries needed by this entity."""
+        try:
+            await self._async_dispatch_zone_polls(
+                skip_reported=skip_reported,
+                humidity_coalesced=humidity_coalesced,
+                pace=pace,
+            )
+        finally:
+            self._startup_poll_done = True
+
+    async def _async_dispatch_zone_polls(
+        self,
+        *,
+        skip_reported: bool = False,
+        humidity_coalesced: bool = False,
+        pace: bool = False,
+    ) -> None:
+        """Send whichever WHO 4 startup/update queries are still needed for this entity."""
         wants_humidity = (
             self._humidity
             and getattr(self._gateway_handler, "humidity_request_refused", False) is not True
@@ -2940,6 +2958,10 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             return
         if _two_digit_interface(thermo_event_interface(message)) != self._interface:
             return  # the same zone number on another bus
+        self._record_own_season(season)
+
+    def _record_own_season(self, season: str) -> None:
+        """Record a plain-Z season report and check whether it disagrees with the central unit."""
         self._own_season = season
         if self._own_season_reported is not None:
             self._own_season_reported.set()
@@ -4070,11 +4092,21 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             if zone_context in ("heating", "cooling") and not self._central:
                 previous_season = self._season
                 new_season = SEASON_HEATING if zone_context == "heating" else SEASON_CONDITIONING
+                cooling_learned = (
+                    zone_context == "cooling"
+                    and not self._cooling_configured
+                    and not self._cooling
+                )
+                if cooling_learned:
+                    self._cooling = True
                 season_changed = new_season != self._season or not self._season_reported
                 self._season = new_season
                 self._season_reported = True
-                if season_changed:
+                if not is_central_thermo_where(message):
+                    self._record_own_season(new_season)
+                if season_changed or cooling_learned:
                     self._refresh_hvac_modes()
+                if season_changed:
                     self._refresh_fan_mode_feature()
                     self._follow_season_change(previous_season)
             # Dimension 7 state 2 is antifreeze in the heating context and thermal protection
@@ -4111,23 +4143,24 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             return
         prev_mode = self._attr_hvac_mode
         mode = _ZONE_CONTEXT_MODES.get(zone_context)
-        if (
-            mode == HVACMode.COOL
-            and not self._cooling_configured
-            and not self._cooling
-            and not self._central
-        ):
-            self._cooling = True
-            self._refresh_hvac_modes()
         if mode is not None and mode in self._attr_hvac_modes:
             self._attr_hvac_mode = mode
             self._hvac_mode_restored = False  # the zone reported the mode it runs in
             self._seasonless_auto = False
             if self._attr_hvac_action == HVACAction.OFF:
                 self._attr_hvac_action = HVACAction.IDLE
-        elif self._attr_hvac_mode in (None, HVACMode.OFF) and (
-            mode == HVACMode.AUTO
-            or (zone_context == "generic" and state in ("comfort", "eco", "manual"))
+        elif (
+            # Generic setpoint (*#4*Z*7*0*1*TTTT##) while already OFF keeps OFF and stores the
+            # nominal setpoint (#429); seed an active mode only from None or on comfort/eco/manual.
+            self._attr_hvac_mode in (None, HVACMode.OFF)
+            and (
+                mode == HVACMode.AUTO
+                or (zone_context == "generic" and state in ("comfort", "eco", "manual"))
+            )
+        ) or (
+            self._attr_hvac_mode is None
+            and zone_context == "generic"
+            and state == "setpoint"
         ):
             season_mode = (
                 HVACMode.HEAT
@@ -4136,18 +4169,24 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 if self._season in (SEASON_CONDITIONING, "cooling")
                 else None
             )
-            fallback = next(
-                (
-                    m
-                    for m in (season_mode, HVACMode.HEAT, HVACMode.COOL)
-                    if m is not None and m in self._attr_hvac_modes
-                ),
-                None,
+            seasonless_fallback = (
+                zone_context == "generic" and season_mode is None and not self._standalone
             )
+            if seasonless_fallback and HVACMode.AUTO in self._attr_hvac_modes:
+                fallback: HVACMode | None = HVACMode.AUTO
+            else:
+                fallback = next(
+                    (
+                        m
+                        for m in (season_mode, HVACMode.HEAT, HVACMode.COOL)
+                        if m is not None and m in self._attr_hvac_modes
+                    ),
+                    None,
+                )
             if fallback is not None:
                 self._attr_hvac_mode = fallback
                 self._hvac_mode_restored = False
-                self._seasonless_auto = False
+                self._seasonless_auto = seasonless_fallback
                 if self._attr_hvac_action == HVACAction.OFF:
                     self._attr_hvac_action = HVACAction.IDLE
         temperature = message.set_temperature if state == "setpoint" else None
@@ -4501,7 +4540,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         return is_central_thermo_where(message)
 
     def _is_generic_central_zone_frame(self, message: OWNHeatingEvent) -> bool:
-        """Whether a ``*4*310*#Z##`` / ``*4*311*#Z##`` frame reaches a zone of the central unit.
+        """Whether a ``*4*304*#Z##`` / ``*4*310*#Z##`` / ``*4*311*#Z##`` frame reaches a zone of the central unit.
 
         WHO 4 p. 9 lists 310 / 311 (manual / automatic generic) both as the command that sets a
         zone of the central and as a monitor frame. The 3550 reports its zones' state with the
@@ -4523,7 +4562,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         where = raw.split("*")[3] if raw.count("*") >= 3 else ""
         if where.removeprefix("#").split("#", 1)[0] == "0":
             return False
-        return raw.split("*")[2] in ("310", "311")
+        return raw.split("*")[2] in ("304", "310", "311")
 
     def _hold_generic_zone_frame(self, message: OWNHeatingEvent) -> bool:
         """Hold a generic ``#Z`` frame until the zone's seasonal status shows it was a prelude.
@@ -4636,7 +4675,12 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         elif self._is_generic_central_zone_frame(message):
             if self._hold_generic_zone_frame(message):
                 return
-        elif message.message_type in (MESSAGE_TYPE_MODE, MESSAGE_TYPE_MODE_TARGET, MESSAGE_TYPE_SEASON):
+        elif message.message_type in (
+            MESSAGE_TYPE_MODE,
+            MESSAGE_TYPE_MODE_TARGET,
+            MESSAGE_TYPE_SEASON,
+            MESSAGE_TYPE_ZONE_STATE,
+        ):
             self._cancel_generic_zone_frame()
         if message.message_type == MESSAGE_TYPE_MAIN_TEMPERATURE:
             if self._matches_zone_sensor_event(message):
@@ -4975,6 +5019,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 # leaves manual operation (normal *4*110*Z## / DIM 7 manual and central-managed
                 # *4*110*#Z## keep "manual" across trailing *4*1*Z## season frames).
                 self._zone_operation = None
+            was_seasonless_auto = self._seasonless_auto
             self._seasonless_auto = False
             self._seasonless_manual = False
             season_mode = HVACMode.HEAT if message.season == SEASON_HEATING else HVACMode.COOL
@@ -4992,6 +5037,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             if (
                 self._central
                 or standalone_mode
+                or was_seasonless_auto
                 or self._attr_hvac_mode in (None, HVACMode.OFF)
                 or restored_off_season
             ):
@@ -5443,7 +5489,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             mixed_season_pending_poll = (
                 self._season is None
                 and self._gateway_supports_zone_status
-                and not self._zone_status_request_sent
+                and not self._startup_poll_done
+                and not self._core_zone_state_reported()
                 and False in self._fan_coil_sides.values()
             )
             if (

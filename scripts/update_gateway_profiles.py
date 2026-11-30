@@ -229,7 +229,14 @@ GATEWAY_DISCOVERY_METADATA: list[dict[str, object]] = [
         "notes": "Full lighting, cover, sound (`bt_difson` firmware-verified), and energy meter 51 queries. The `020051` firmware drops `*#4*0##` (own-firmware-oracle), so the sweep asks every actuator in its place (`*#4*0#0*20##`); zones are polled with `*#4*<WHERE>##` (#629, #866). Alarm query omitted.",
     },
     {
-        "model": "**F452 / F453 / F453AV**",
+        "model": "**F452 / F452V**",
+        "profile_name": "F452",
+        "pinned_whos": [1, 2, 4, 16, 18],
+        "sweep_omits": [],
+        "notes": "Lighting, cover, climate, sound (unmeasured class default), and energy meter 51 queries. Alarm query omitted.",
+    },
+    {
+        "model": "**F453 / F453AV**",
         "profile_name": "F453AV",
         "pinned_whos": [1, 2, 4, 16, 18],
         "sweep_omits": [GENERAL_ZONE_STATUS],
