@@ -135,11 +135,11 @@ def test_emitted_own_frames_parseable_by_ownd():
 
 
 # On these firmwares scsserver reports a bus write as delivered only when a device
-# acknowledges it (PIC answer $00800 on the F460/F461 3-digit protocol, $08 in the
-# MyHomeServer1 2.82.06 "v8" PIC mode, and likewise 3488/030205 whose 345 empty-bus
-# forwarded rows return nack/out); otherwise it retries three times and the
+# acknowledges it (PIC answer $00800 on the 3488/F460/F461 3-digit protocol, $08 in the
+# MyHomeServer1 2.82.06 "v8" PIC mode); otherwise it retries three times and the
 # command session replies NACK. The oracle's full suites run on an empty bus, so
-# their reply is NACK for almost every frame these gateways forward. The verdict
+# their reply is NACK for almost every frame these gateways forward (3488/030205:
+# 346 nack/out rows; F460/F461/MyHomeServer1: 345 each). The verdict
 # (out vs silent) is the evidence there: live F461 2.0.11 traces ACK every frame the
 # oracle saw go out (see test_f461_live_trace_agrees_with_oracle). Documented in
 # own-firmware-oracle README.md and findings/pic-inbound-protocol.md.
@@ -336,10 +336,11 @@ def test_all_gateway_responses_conform_to_openwebnet_protocol():
     valid_verdicts = {"out", "silent", "timeout", "crash"}
 
     for inp, entries in ALL_VERDICTS.items():
-        assert (
-            (inp.startswith("*") and inp.endswith("##"))
-            or bool(_HEX_BUS_FRAME_RE.match(inp))
-        ), f"Invalid input frame format: {inp}"
+        is_own_frame = inp.startswith("*") and inp.endswith("##")
+        is_hex_bus_stimulus = bool(_HEX_BUS_FRAME_RE.match(inp)) and all(
+            entry.get("direction") == "up" for entry in entries
+        )
+        assert is_own_frame or is_hex_bus_stimulus, f"Invalid input frame format: {inp}"
         for entry in entries:
             assert entry["reply"] in valid_replies, (
                 f"Invalid reply '{entry['reply']}' for {inp} on {entry['product']}"

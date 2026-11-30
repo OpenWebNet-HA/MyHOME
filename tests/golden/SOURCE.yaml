@@ -135,8 +135,8 @@ authorities:
     repository: "https://github.com/OpenWebNet-HA/own-firmware-oracle"
     snapshot_file: "tests/golden/firmware_oracle.json"
     schema_version: "1.2.0"
-    verdicts_sha256: "203661e0e881ea50c5149a5ecb473eba78a917b945cb0ff088a4ddda4a6af831"
-    total_unique_inputs: 738
+    verdicts_sha256: "af4654d617fc23fb62d28c9d37a9a04faf9f6087f47504ad43805b3c5798aa22"
+    total_unique_inputs: 742
     role: "Provides hash-pinned empirical verdicts, gateway reply codes, and SCS bus frames from 13 emulated BTicino/Legrand gateway firmwares."
 
   community_capture:
