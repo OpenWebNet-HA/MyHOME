@@ -50,6 +50,8 @@ REVIEWED: dict[str, str] = {
     "gateway_sessions.py::CommandWorkerPool.claim_in_flight_dimension_where": "WHO-filtered in-flight dimension request WHERE for anonymous WHERE 0 reply correlation",
     # Diagnostics only: the WHERE is shown or filtered on, never routed.
     "bus_monitor.py::BusFrame.__init__": "diagnostics record",
+    "config_flow_discovery.py::identify_gateway": "WHO 1013: local gateway identity replies carry empty WHERE (reject remote bus devices)",
+    "identity.py::GatewayIdentityMixin._handle_gateway_identity_diagnostics": "WHO 1013: local gateway identity replies carry empty WHERE (reject remote bus devices)",
     "websocket.py::_matches_filter": "diagnostics filter",
 }
 

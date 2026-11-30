@@ -80,6 +80,34 @@ from .where_grammar import (
     zone_number,
 )
 
+# Matches OWNd P2's MESSAGE_TYPE_PUMP_CALL and MESSAGE_TYPE_LOCAL_OFFSET_RELEASE
+# while staying compatible with OWNd 2.0.2.
+_MESSAGE_TYPE_PUMP_CALL = "pump_call"
+_MESSAGE_TYPE_LOCAL_OFFSET_RELEASE = "local_offset_release"
+
+
+def is_local_offset_release(message: Any) -> bool:
+    """Return True for unparameterized WHO=4 WHAT 40 (*4*40*Z##) on both OWNd 2.0.2 and OWNd#190."""
+    if getattr(message, "message_type", None) == _MESSAGE_TYPE_LOCAL_OFFSET_RELEASE:
+        return True
+    if getattr(message, "dimension", None) is not None:
+        return False
+    what_param = getattr(message, "what_param", None) or getattr(message, "_what_param", None)
+    if what_param:
+        return False
+    what = getattr(message, "what", None) or getattr(message, "_what", None)
+    return str(what) == "40"
+
+
+def is_pump_call(message: Any) -> bool:
+    """Return True for WHO=4 WHAT 4001/4002 pump calls on both OWNd 2.0.2 and OWNd#190."""
+    if getattr(message, "message_type", None) == _MESSAGE_TYPE_PUMP_CALL:
+        return True
+    if getattr(message, "dimension", None) is not None:
+        return False
+    what = getattr(message, "what", None) or getattr(message, "_what", None)
+    return str(what) in ("4001", "4002")
+
 # How many zones in a row may leave their temperature read unanswered before the zones known
 # only from their actuators are left to report by themselves (``_ask_actuator_only_zones``):
 # an unanswered read holds a command session for 2.1 s on an F461 and about 9 s on an F455.
@@ -217,11 +245,15 @@ def _calling_zones(message: Any) -> tuple[list[str], str | None]:
     # switch zone 2 (#431).
     if zone is not None and zone > 0:
         zones.append(str(zone))
-    if what in ("4001", "4002", 4001, 4002) and what_param:
-        try:
-            zones.append(str(int(what_param[0])))
-        except (ValueError, TypeError):
-            pass
+    if what in ("4001", "4002", 4001, 4002):
+        if four_zone_central_where(message) is not None:
+            return [], interface
+        if len(what_param) == 1:
+            param_str = str(what_param[0])
+            if param_str.isascii() and param_str.isdigit() and len(param_str) <= 2:
+                calling_zone = int(param_str)
+                if 0 < calling_zone <= 99:
+                    zones.append(str(calling_zone))
     clean_raw = str(raw_where).split("-")[-1] if raw_where is not None else ""
     if (
         not zones
@@ -783,10 +815,32 @@ class ZoneDiscovery:
                     ctx.address.key,
                 )
                 return False
+        msg_type = getattr(ctx.message, "message_type", None)
+        zone_pair = _zone_pair(ctx.address)
+        if ctx.source == "bus" and (
+            is_local_offset_release(ctx.message)
+            or (
+                is_pump_call(ctx.message)
+                and zone_pair is not None
+                and (
+                    zone_pair in self._switch_actuator_zones
+                    or any(
+                        s.startswith(("act:", "dim19"))
+                        for s in self._held.get(zone_pair, ())
+                    )
+                )
+            )
+        ):
+            LOGGER.debug(
+                "Deferring climate zone %s creation on non-telemetry WHO=4 frame (%s)",
+                ctx.address.key,
+                ctx.message,
+            )
+            return False
         if (
             ctx.source == "bus"
             and _zone_pair(ctx.address) in self._switch_actuator_zones
-            and getattr(ctx.message, "message_type", None) is None
+            and msg_type is None
         ):
             LOGGER.debug(
                 "Deferring climate zone %s creation on typeless WHO=4 frame (%s) for thermo switch zone (#785)",
@@ -808,11 +862,12 @@ class ZoneDiscovery:
                 if dim19 is not None and zone_pair is not None:
                     if self._accept_candidate_actuator(zone_pair):
                         return True
-                    events = self._held.setdefault(zone_pair, {})
-                    if dim19[2]:
+                    if dim19[2] is True:
+                        events = self._held.setdefault(zone_pair, {})
                         events.pop("dim19", None)
                         events["dim19"] = ctx.message
-                    else:
+                    elif dim19[2] is False:
+                        events = self._held.setdefault(zone_pair, {})
                         events.pop("dim19", None)
                         events.pop("dim19_off", None)
                         events["dim19_off"] = ctx.message

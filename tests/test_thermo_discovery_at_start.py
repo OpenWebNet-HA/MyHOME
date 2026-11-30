@@ -46,25 +46,35 @@ ZONE_3_TEMPERATURE = "*#4*3*0*0255##"
         ("F454", ["*#4*0#0*20##"]),
         ("F450", ["*#4*0#0*20##"]),
         ("F459", ["*#4*0#0*20##"]),
-        ("F460", ["*#4*0#0*20##"]),
+        ("3488", ["*#4*#0##", "*#4*0#0*20##"]),
+        ("F460", ["*#4*#0##", "*#4*0#0*20##"]),
         ("H4684", []),  # the oracle shows the request dropped
         ("MH200", []),
         ("MH202", []),
-        ("MH201", []),  # not in the oracle, no capture
-        ("MH200N", ["*#4*0##"]),  # forwards the general request: nothing changes
-        ("F453", ["*#4*0##"]),
+        ("MH201", ["*#4*0#0*20##"]),  # bare-metal 3.6.44 0x08044eb2 translates *#4*0#0*20## -> B9 00 30 10
+        ("MH200N", ["*#4*0#0*20##"]),  # Gen B *#4*0## polls zone 0 (QUIRK-15); oracle forwards *#4*0#0*20##
+        ("F453", ["*#4*0#0*20##"]),
+        ("F453AV", ["*#4*0#0*20##"]),
     ],
 )
 def test_what_replaces_the_general_request_at_start(hass: HomeAssistant, model: str, who4: list[str]) -> None:
-    frames = _handler(hass, model)._discovery_frames()
+    handler = _handler(hass, model)
+    if model == "F460":
+        # Stock F460 BlockWho blocks WHO 4 on remote LAN clients; loopback (127.0.0.1) runs the sweep.
+        assert [frame for frame in handler._discovery_frames() if frame.startswith("*#4*")] == []
+        handler.gateway.host = "127.0.0.1"
+    frames = handler._discovery_frames()
     assert [frame for frame in frames if frame.startswith("*#4*")] == who4
 
 
 def test_every_all_actuator_request_is_the_published_form() -> None:
     assert ALL_ACTUATORS_REQUEST == "*#4*0#0*20##"
     assert {model: dims[20] for model, dims in ALL_ZONE_REQUESTS.items() if 20 in dims} == {
+        "3488": "*#4*0#0*20##",
         "F455": "*#4*0#0*20##",
+        "F460": "*#4*0#0*20##",
         "F461": "*#4*0#0*20##",
+        "MH201": "*#4*0#0*20##",
         "MYHOMESERVER1": "*#4*0#0*20##",
     }
 
