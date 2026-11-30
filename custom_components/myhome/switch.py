@@ -70,6 +70,7 @@ from .discovery import (
     Address,
     DeviceContext,
     PlatformDiscovery,
+    _routed_symbolic_config,
     binary_sensor_only_on_primary,
     default_known_keys,
     devices_with_binary_sensor,
@@ -378,16 +379,17 @@ async def async_setup_entry(
         if reg_entry.domain != "binary_sensor" or not reg_entry.unique_id:
             continue
         classified = classify_binary_sensor_registry_entry(
-            reg_entry, gateway_mac, entry_mac
+            reg_entry, gateway_mac, entry_mac, configured=configured_bs
         )
         if classified is None or classified[0] not in ("25", "9"):
             continue
         bs_who, candidate = classified
-        clean_cand = candidate.split("-")[-1]
         if bs_who == "25":
-            candidate = Address.from_device_id(candidate).key
-            clean_cand = candidate.split("-")[-1]
+            bs_addr = Address.from_device_id(candidate)
+            candidate = bs_addr.key
             bs_cfg = _bs_first_cfg(*dry_contact_config_keys(candidate))
+            if not bs_cfg and bs_addr.interface is not None:
+                bs_cfg = _routed_symbolic_config(configured_bs, bs_addr, "25")
             bs_where = Address.from_config(candidate, bs_cfg).key if bs_cfg else candidate
             norm_w = normalize_where(bs_where) or normalize_where(bs_where.split("-")[-1])
             bs_dev_id = (
@@ -400,11 +402,12 @@ async def async_setup_entry(
             default_name = f"Dry Contact {Address(bs_norm_base, bs_where_addr.interface).suffix}"
             default_model = "Dry Contact Interface"
         else:
+            clean_cand = candidate.removeprefix("9-") if candidate.startswith("9-") else candidate
             bs_cfg = _bs_first_cfg(
-                f"9-{candidate}", f"9-{clean_cand}", candidate, clean_cand
+                candidate, f"9-{candidate}", f"9-{clean_cand}", clean_cand
             )
             bs_where = str(bs_cfg.get(CONF_WHERE, clean_cand or candidate))
-            clean_w = bs_where.split("-")[-1]
+            clean_w = bs_where.removeprefix("9-") if bs_where.startswith("9-") else bs_where
             bs_dev_id = clean_w or clean_cand or candidate
             default_name = f"Auxiliary Channel {clean_w}"
             default_model = "Auxiliary Channel"

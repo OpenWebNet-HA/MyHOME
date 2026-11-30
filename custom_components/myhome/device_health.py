@@ -278,8 +278,13 @@ class DeviceHealth:
                 return
             del self._owners[key]
         self._names.pop(key, None)
-        for fault in [f for f in self._active.values() if (f.who, f.where) == key]:
-            self.clear(fault.who, fault.where, fault.kind)
+        for kind in FaultKind:
+            self.clear(key[0], key[1], kind)
+
+    def forget_owner(self, owner: Hashable) -> None:
+        """Drop ``owner`` from every address it registered under, clearing faults once unowned."""
+        for who, where in [key for key, owners in self._owners.items() if owner in owners]:
+            self.forget_address(who, where, owner=owner)
 
     def report(self, fault: Fault, device: str | None = None) -> None:
         """Raise ``fault``, or update its issue when its code or evidence changed."""

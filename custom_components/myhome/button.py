@@ -310,14 +310,16 @@ async def async_setup_entry(
     registry = er.async_get(hass)
     registered_entries = er.async_entries_for_config_entry(registry, config_entry.entry_id)
     # Registry ids may carry the config entry's MAC spelling as well as the gateway's
-    mac_prefixes = (f"{gateway.mac}-", f"{config_entry.data.get(CONF_MAC, mac)}-")
+    entry_mac = str(config_entry.data.get(CONF_MAC, mac) or "")
 
     def _registered_id(registered: er.RegistryEntry) -> str:
-        if registered.platform == DOMAIN:
-            for prefix in mac_prefixes:
-                if registered.unique_id.startswith(prefix):
-                    return registered.unique_id[len(prefix):]
-        return ""
+        if registered.platform != DOMAIN or not registered.unique_id:
+            return ""
+        who, dev_id = parse_unique_id(registered.unique_id, gateway.mac, entry_mac, mac)
+        if who is None:
+            return dev_id if dev_id != registered.unique_id else ""
+        rebuilt = f"{who}-{dev_id}"
+        return rebuilt if rebuilt != registered.unique_id else ""
 
     # Platform setup order is not guaranteed. Determine sensor/switch ownership
     # before restoring any lights, rather than waiting for light.py's cleanup.

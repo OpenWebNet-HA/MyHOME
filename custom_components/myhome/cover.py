@@ -278,15 +278,25 @@ _TIMED_TRAVEL_ATTR_KEYS: tuple[str, ...] = (
 )
 
 
+def _ordered_cover_option_keys(device_id: str) -> tuple[str, ...]:
+    """Return ordered option-storage keys for a cover ``device_id`` (exact, unprefixed, prefixed, canonical/legacy 000X)."""
+    raw = str(device_id)
+    dev_str = raw[2:] if raw.startswith("2-") else raw
+    candidates: list[str] = [raw, dev_str, f"2-{dev_str}"]
+    if (canonical := _canonical_from_zero_padded(dev_str)) is not None:
+        candidates.extend((canonical, f"2-{canonical}"))
+    if (legacy := _legacy_zero_padded_key(dev_str)) is not None:
+        candidates.extend((legacy, f"2-{legacy}"))
+    return tuple(dict.fromkeys(candidates))
+
+
 def _is_stored_advanced_cover(config_entry: Any, device_id: str) -> bool:
     """Return True when this cover was previously auto-detected as Dimension 10 native."""
     options = getattr(config_entry, "options", None) or {}
     stored = options.get(CONF_ADVANCED_COVERS)
     if not isinstance(stored, Mapping):
         return False
-    raw = str(device_id)
-    dev_str = raw[2:] if raw.startswith("2-") else raw
-    return any(stored.get(k) is True for k in (raw, dev_str, f"2-{dev_str}"))
+    return any(stored.get(k) is True for k in _ordered_cover_option_keys(device_id))
 
 
 def _normalize_bus_interface(raw: Any) -> str | None:
@@ -363,13 +373,14 @@ def resolve_cover_min_position_delta(
     options = getattr(config_entry, "options", None) or {}
     stored = options.get(CONF_COVER_MIN_POSITION_DELTAS)
     if isinstance(stored, Mapping):
-        raw = stored.get(str(device_id))
-        if (
-            isinstance(raw, int)
-            and not isinstance(raw, bool)
-            and MIN_MIN_POSITION_DELTA <= raw <= MAX_MIN_POSITION_DELTA
-        ):
-            return raw
+        for key in _ordered_cover_option_keys(device_id):
+            raw = stored.get(key)
+            if (
+                isinstance(raw, int)
+                and not isinstance(raw, bool)
+                and MIN_MIN_POSITION_DELTA <= raw <= MAX_MIN_POSITION_DELTA
+            ):
+                return raw
     if isinstance(cfg, Mapping) and CONF_MIN_POSITION_DELTA in cfg:
         try:
             return max(
@@ -404,6 +415,8 @@ def is_native_point_cover(
             for mac in dict.fromkeys(m for m in (gateway_mac, entry_mac) if m):
                 entity_id = ent_reg.async_get_entity_id(
                     "cover", DOMAIN, f"{mac}-2-{device_id}"
+                ) or ent_reg.async_get_entity_id(
+                    "cover", DOMAIN, f"{mac}-{device_id}"
                 )
                 if entity_id is not None:
                     break
@@ -445,6 +458,57 @@ def _canonical_from_zero_padded(device_id: str) -> str | None:
     if len(base) == 4 and base.startswith("00") and base[2] == "0" and base[3] != "0":
         return f"{base[2:]}{sep}{rest}"
     return None
+
+
+def cleanup_removed_cover_state(
+    hass: HomeAssistant | None,
+    entry: ConfigEntry | None,
+    device_id: str,
+) -> None:
+    """Idempotently drop persisted per-cover options and calibration repair issues on deletion."""
+    if (
+        entry is None
+        or not isinstance(getattr(entry, "entry_id", None), str)
+        or hass is None
+        or not hasattr(hass, "config_entries")
+    ):
+        return
+    key = str(device_id)
+    dev_str = key[2:] if key.startswith("2-") else key
+    keys_to_drop = set(_ordered_cover_option_keys(key))
+    options = dict(getattr(entry, "options", None) or {})
+    changed = False
+    for option_key in (
+        CONF_ADVANCED_COVERS,
+        CONF_COVER_MIN_POSITION_DELTAS,
+        CONF_COVER_TRAVEL_TIMES,
+    ):
+        stored = options.get(option_key)
+        if isinstance(stored, Mapping) and any(k in stored for k in keys_to_drop):
+            updated = {k: v for k, v in stored.items() if k not in keys_to_drop}
+            if updated:
+                options[option_key] = updated
+            else:
+                options.pop(option_key, None)
+            changed = True
+    if changed and (
+        not callable(getattr(hass.config_entries, "async_get_entry", None))
+        or hass.config_entries.async_get_entry(entry.entry_id) is not None
+    ):
+        hass.config_entries.async_update_entry(entry, options=options)
+    issue_keys = dict.fromkeys(
+        k
+        for k in (
+            key,
+            dev_str,
+            _canonical_from_zero_padded(dev_str),
+            _legacy_zero_padded_key(dev_str),
+        )
+        if k
+    )
+    for issue_key in issue_keys:
+        async_delete_cover_cutoff_issue(hass, entry.entry_id, issue_key)
+    async_sync_cover_calibration_issues(hass, entry)
 
 
 def async_sync_cover_calibration_issues(
@@ -2538,35 +2602,12 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         ):
             return
         key = str(self._device_id)
-        dev_str = key[2:] if key.startswith("2-") else key
         runtime = get_runtime_data(entry)
         if runtime is not None:
             cover_entities = runtime.entities.get(PLATFORM)
             if isinstance(cover_entities, dict) and cover_entities.get(key) is self:
                 cover_entities.pop(key, None)
-        options = dict(getattr(entry, "options", None) or {})
-        legacy_key = _legacy_zero_padded_key(dev_str)
-        keys_to_drop = {key, dev_str, f"2-{dev_str}"} | (
-            {legacy_key, f"2-{legacy_key}"} if legacy_key is not None else set()
-        )
-        changed = False
-        for option_key in (
-            CONF_ADVANCED_COVERS,
-            CONF_COVER_MIN_POSITION_DELTAS,
-            CONF_COVER_TRAVEL_TIMES,
-        ):
-            stored = options.get(option_key)
-            if isinstance(stored, Mapping) and any(k in stored for k in keys_to_drop):
-                updated = {k: v for k, v in stored.items() if k not in keys_to_drop}
-                if updated:
-                    options[option_key] = updated
-                else:
-                    options.pop(option_key, None)
-                changed = True
-        if changed:
-            hass.config_entries.async_update_entry(entry, options=options)
-        async_delete_cover_cutoff_issue(hass, entry.entry_id, key)
-        async_sync_cover_calibration_issues(hass, entry)
+        cleanup_removed_cover_state(hass, entry, key)
         prune_companions_for_removed_entity(self)
 
 
@@ -4862,6 +4903,20 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     self._run_generation += 1
                     self._abort_motion()
                 if position is not None:
+                    if (
+                        self._advanced
+                        and self._slat_tilt
+                        and self._attr_current_cover_position is None
+                        and self._restored_tilt_level is not None
+                        and position != self._restored_tilt_level
+                    ):
+                        self._turn_slats_for_run(
+                            now,
+                            None,
+                            position > self._restored_tilt_level,
+                            position < self._restored_tilt_level,
+                        )
+                        self._ran_since_start = True
                     self._attr_current_cover_position = position
                     self._restored_tilt_level = None
                     if not self._advanced:
@@ -4969,6 +5024,19 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     # An unchanged level, or the previous pulse's own stopped level, late.
                     # Routine status/poll reply during a slat pulse: update position
                     # but preserve active pulse state and auto-stop task.
+                    if (
+                        self._slat_tilt
+                        and previous_position is None
+                        and restored_level is not None
+                        and position != restored_level
+                        and not self._move_confirmed
+                        and self._tilt_start_time is None
+                    ):
+                        rebased_tilt = 100 if position > restored_level else 0
+                        self._tilt_initial_position = rebased_tilt
+                        self._attr_current_cover_tilt_position = rebased_tilt
+                        self._tilt_assumed_from_end = False
+                        self._ran_since_start = True
                     if level_changed:
                         self._clear_pulse_end()  # that pulse's level has come: the next one is not its own
                     self._attr_current_cover_position = position

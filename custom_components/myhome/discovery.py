@@ -30,6 +30,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -37,6 +38,7 @@ from homeassistant.components.climate import ClimateEntity
 from homeassistant.components.cover import CoverEntity
 from homeassistant.components.light import LightEntity
 from homeassistant.components.light.const import ColorMode
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_MAC
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
@@ -219,16 +221,52 @@ def parse_unique_id(unique_id: str, mac: str, entry_mac: str | None = None, *ext
     return who, device_id
 
 
+def _who_stripped_where(where: str) -> str | None:
+    """Strip a leading numeric ``"{who}-"`` prefix (``"1-12"`` -> ``"12"``), never splitting symbolic names."""
+    head, sep, tail = where.partition("-")
+    if sep and tail and head.isascii() and head.isdigit():
+        return tail
+    return None
+
+
+def _routed_symbolic_config(
+    configured: Mapping[str, Any], address: Address, who: str | None = None
+) -> dict[str, Any]:
+    """Resolve an F422-routed symbolic YAML entry (e.g. ``gate-31: {where: '32#4#01'}``) without breaking #408."""
+    if address.interface is None:
+        return {}
+    sym_keys: list[str] = []
+    if who and not address.where.startswith(f"{who}-"):
+        sym_keys.append(f"{who}-{address.where}")
+    sym_keys.append(address.where)
+    if (stripped := _who_stripped_where(address.where)) is not None:
+        sym_keys.append(stripped)
+    for sym_key in dict.fromkeys(sym_keys):
+        cand_cfg = configured.get(sym_key)
+        if not isinstance(cand_cfg, Mapping) or not cand_cfg:
+            continue
+        if who is not None and CONF_WHO in cand_cfg and str(cand_cfg[CONF_WHO]) != str(who):
+            continue
+        if Address.from_config(sym_key, dict(cand_cfg)).interface == address.interface:
+            return dict(cand_cfg)
+    return {}
+
+
 def config_for(configured: dict[str, Any], address: Address, *extra_keys: str) -> dict[str, Any]:
     """The ``myhome.yaml`` entry for an address.
 
-    An unrouted address is tried by key, WHERE, clean WHERE, then the extras.
-    A routed one (behind an F422) is tried only under interface-qualified
-    keys and the extras: a bare WHERE entry belongs to the local bus, and the
-    same WHERE exists on every bus (#408).
+    An unrouted address is tried by key, WHERE, WHO-stripped WHERE (only when
+    prefixed with numeric WHO digits), then the extras. A routed one (behind an
+    F422) is tried only under interface-qualified keys and the extras: a bare
+    WHERE entry belongs to the local bus, and the same WHERE exists on every
+    bus (#408).
     """
+    stripped = _who_stripped_where(address.where)
     if address.interface is None:
-        candidates = [address.key, address.where, address.clean_where, *extra_keys]
+        candidates = [address.key, address.where]
+        if stripped is not None:
+            candidates.append(stripped)
+        candidates.extend(extra_keys)
     else:
         iface = (
             address.interface.zfill(2)
@@ -237,11 +275,16 @@ def config_for(configured: dict[str, Any], address: Address, *extra_keys: str) -
         )
         candidates = [
             address.key,
-            address.clean_key,
             f"{address.where}{BUS_ROUTING}{iface}",
-            f"{address.clean_where}{BUS_ROUTING}{iface}",
-            *extra_keys,
         ]
+        if stripped is not None:
+            candidates.extend(
+                (
+                    f"{stripped}{BUS_ROUTING}{address.interface}",
+                    f"{stripped}{BUS_ROUTING}{iface}",
+                )
+            )
+        candidates.extend(extra_keys)
     for key in candidates:
         cfg = configured.get(key)
         if cfg:
@@ -311,7 +354,12 @@ def _kept_by_sibling_actuator(
                     for m in {gw_mac, str(runtime.mac), entry_mac}
                     if m
                 )
-    if any(registry.async_get_entity_id(d, DOMAIN, uid) for d in ACTUATOR_DOMAINS for uid in uids):
+    if any(
+        (eid := registry.async_get_entity_id(d, DOMAIN, uid)) is not None
+        and eid != getattr(entry, "entity_id", None)
+        for d in ACTUATOR_DOMAINS
+        for uid in uids
+    ):
         return True, uids
     if runtime is None or cfg_entry is None or who is None or target is None:
         return False, uids
@@ -328,6 +376,11 @@ def _kept_by_sibling_actuator(
                 for uid in uids
             )
         )
+    ):
+        return False, uids
+    if getattr(cfg_entry, "state", None) not in (
+        ConfigEntryState.SETUP_IN_PROGRESS,
+        ConfigEntryState.NOT_LOADED,
     ):
         return False, uids
     for dom in ACTUATOR_DOMAINS:
@@ -797,12 +850,176 @@ def _prune_climate_companions_by_id(
     return touched_devices - protected_devices, protected_devices
 
 
+_EPOCH_MIN = datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _climate_health_where(unique_id: str, macs: set[str]) -> str:
+    """Resolve the ``DeviceHealth`` WHO=4 WHERE string for a climate registry ``unique_id``."""
+    raw_dev, _ = _extract_who4_device_id(unique_id, macs)
+    if not raw_dev:
+        return ""
+    if raw_dev == "0" or raw_dev.startswith("0#4#"):
+        return f"#{raw_dev}"
+    addr = Address.from_device_id(raw_dev)
+    if (canon := canonical_thermo_zone(addr.where)) is not None:
+        return f"{canon}{BUS_ROUTING}{addr.interface}" if addr.interface else canon
+    return raw_dev
+
+
+def _resolve_binary_sensor_where(
+    bs_who: str, candidate: str, configured_bs: Mapping[str, Any]
+) -> str:
+    """Resolve the bus WHERE for a classified binary_sensor registry entry."""
+    if bs_who == "25":
+        from .binary_sensor import dry_contact_config_keys
+
+        bs_addr = Address.from_device_id(candidate)
+        bs_cfg = next(
+            (dict(configured_bs[k]) for k in dry_contact_config_keys(bs_addr.key) if configured_bs.get(k)),
+            {},
+        )
+        if not bs_cfg and bs_addr.interface is not None:
+            bs_cfg = _routed_symbolic_config(configured_bs, bs_addr, "25")
+        return Address.from_config(bs_addr.key, bs_cfg).key if bs_cfg else bs_addr.key
+    if bs_who == "9":
+        clean_cand = candidate.removeprefix("9-") if candidate.startswith("9-") else candidate
+        bs_cfg = next(
+            (
+                dict(configured_bs[k])
+                for k in (candidate, f"9-{candidate}", f"9-{clean_cand}", clean_cand)
+                if configured_bs.get(k)
+            ),
+            {},
+        )
+        return str(bs_cfg.get(CONF_WHERE, clean_cand or candidate))
+    bs_addr = Address.from_device_id(candidate)
+    bs_cfg = config_for(dict(configured_bs), bs_addr, f"1-{bs_addr.key}")
+    if not bs_cfg and bs_addr.interface is not None:
+        bs_cfg = _routed_symbolic_config(configured_bs, bs_addr, "1")
+    return Address.from_config(bs_addr.key, bs_cfg).key if bs_cfg else bs_addr.key
+
+
+def _has_other_binary_sensor_on_address(
+    registry: er.EntityRegistry,
+    config_entry_id: str,
+    removed_entity_id: str | None,
+    bs_who: str,
+    canon_where: str,
+    gw_mac: str,
+    entry_mac: str,
+    configured_bs: Mapping[str, Any],
+) -> bool:
+    """Return True if another registered binary_sensor shares ``(bs_who, canon_where)``."""
+    from .binary_sensor import (
+        binary_sensor_canonical_where,
+        classify_binary_sensor_registry_entry,
+    )
+
+    for other in er.async_entries_for_config_entry(registry, config_entry_id):
+        if other.domain != "binary_sensor" or not other.unique_id or other.entity_id == removed_entity_id:
+            continue
+        other_cls = classify_binary_sensor_registry_entry(
+            other, gw_mac, entry_mac, configured=configured_bs
+        )
+        if other_cls is None or other_cls[0] != bs_who:
+            continue
+        other_where = _resolve_binary_sensor_where(bs_who, other_cls[1], configured_bs)
+        if binary_sensor_canonical_where(bs_who, other_where) == canon_where:
+            return True
+    return False
+
+
+@callback
+def _cleanup_removed_entity_state(
+    hass: HomeAssistant,
+    registry: er.EntityRegistry,
+    entry: Any,
+    config_entry_id: str,
+    *,
+    kept_by_sibling: bool,
+    has_sibling_bs: bool,
+) -> None:
+    """Idempotently clean persisted ``entry.options`` and Repairs issues on manual deletion."""
+    cfg_entry = hass.config_entries.async_get_entry(config_entry_id)
+    if cfg_entry is None:
+        return
+    runtime = get_runtime_data(cfg_entry)
+    runtime_mac = str(runtime.mac) if runtime is not None and runtime.mac else ""
+    gw_mac = str(getattr(runtime.gateway, "mac", runtime_mac)) if runtime is not None else ""
+    entry_mac = str(cfg_entry.data.get(CONF_MAC, runtime_mac))
+    health = getattr(runtime.gateway, "device_health", None) if runtime is not None else None
+    unique_id = getattr(entry, "unique_id", None) or ""
+
+    if health is not None and unique_id:
+        health.forget_owner(unique_id)
+
+    if entry.domain == "cover" and not kept_by_sibling and unique_id:
+        from .cover import cleanup_removed_cover_state
+
+        parsed_who, dev_id = parse_unique_id(unique_id, gw_mac, entry_mac, runtime_mac)
+        if parsed_who in ("2", None) and dev_id:
+            cleanup_removed_cover_state(hass, cfg_entry, dev_id)
+            if health is not None:
+                addr = Address.from_device_id(dev_id)
+                health.forget_address(2, addr.clean_key, owner=unique_id)
+    elif entry.domain in ("light", "switch") and not kept_by_sibling and unique_id:
+        if health is not None:
+            parsed_who, dev_id = parse_unique_id(unique_id, gw_mac, entry_mac, runtime_mac)
+            who_str = parsed_who if parsed_who in ("1", "2") else ACTUATOR_DEFAULT_WHOS[entry.domain]
+            if dev_id:
+                addr = Address.from_device_id(dev_id)
+                health.forget_address(int(who_str), addr.clean_key, owner=unique_id)
+    elif entry.domain == "binary_sensor" and not has_sibling_bs and unique_id:
+        from .binary_sensor import (
+            binary_sensor_canonical_where,
+            classify_binary_sensor_registry_entry,
+            cleanup_removed_binary_sensor_options,
+        )
+
+        configured_bs = runtime.platforms.get("binary_sensor", {}) if runtime is not None else {}
+        classified = classify_binary_sensor_registry_entry(
+            entry, gw_mac, entry_mac, configured=configured_bs
+        )
+        if classified is not None:
+            bs_who, candidate = classified
+            bs_where = _resolve_binary_sensor_where(bs_who, candidate, configured_bs)
+            if not _has_other_binary_sensor_on_address(
+                registry,
+                config_entry_id,
+                getattr(entry, "entity_id", None),
+                bs_who,
+                binary_sensor_canonical_where(bs_who, bs_where),
+                gw_mac,
+                entry_mac,
+                configured_bs,
+            ):
+                if bs_who in ("25", "9"):
+                    cleanup_removed_binary_sensor_options(hass, cfg_entry, bs_who, bs_where)
+                if health is not None and bs_who in ("1", "9", "25") and bs_where:
+                    health.forget_address(int(bs_who), bs_where, owner=unique_id)
+    elif entry.domain == "climate" and unique_id and health is not None:
+        macs = {m for m in (gw_mac, entry_mac, runtime_mac) if m}
+        health_where = _climate_health_where(unique_id, macs)
+        if health_where:
+            has_sibling_climate = any(
+                other.domain == "climate"
+                and other.unique_id
+                and other.entity_id != getattr(entry, "entity_id", None)
+                and _climate_health_where(other.unique_id, macs) == health_where
+                for other in er.async_entries_for_config_entry(registry, config_entry_id)
+            )
+            if not has_sibling_climate:
+                health.forget_address(4, health_where, owner=unique_id)
+
+
 @callback
 def prune_companions_for_removed_entry(
     hass: HomeAssistant,
     registry: er.EntityRegistry,
     entry: Any,
     config_entry_id: str,
+    *,
+    cleanup_state: bool = False,
 ) -> None:
     """Remove companion buttons/numbers/switches/sensors and empty devices for a removed entry."""
     if not isinstance(getattr(registry, "entities", None), Mapping):
@@ -822,19 +1039,76 @@ def prune_companions_for_removed_entry(
                 button = registry.async_get_entity_id("button", DOMAIN, f"{uid}{suffix}")
                 if button is not None:
                     _remove_companion(button)
-    if entry.domain == "cover":
+    if entry.domain == "cover" and not kept_by_sibling:
         for uid in candidate_uids:
             delta_number = registry.async_get_entity_id(
                 "number", DOMAIN, f"{uid}-min_position_delta"
             )
             if delta_number is not None:
                 _remove_companion(delta_number)
-    if entry.domain == "binary_sensor" and entry.device_id:
-        remaining = er.async_entries_for_device(registry, entry.device_id, include_disabled_entities=True)
-        if not any(e.domain == "binary_sensor" and e.entity_id != entry.entity_id for e in remaining):
-            for e in list(remaining):
-                if e.domain == "switch" and (e.unique_id or "").endswith("-invert"):
-                    _remove_companion(e.entity_id)
+    has_sibling_bs = False
+    if entry.domain == "binary_sensor":
+        if entry.device_id:
+            remaining = er.async_entries_for_device(
+                registry, entry.device_id, include_disabled_entities=True
+            )
+            has_sibling_bs = any(
+                e.domain == "binary_sensor" and e.entity_id != entry.entity_id
+                for e in remaining
+            )
+            if not has_sibling_bs:
+                for e in list(remaining):
+                    if e.domain == "switch" and (e.unique_id or "").endswith("-invert"):
+                        _remove_companion(e.entity_id)
+        elif entry.unique_id:
+            cfg_entry = hass.config_entries.async_get_entry(config_entry_id)
+            runtime = get_runtime_data(cfg_entry) if cfg_entry is not None else None
+            runtime_mac = str(runtime.mac) if runtime is not None and runtime.mac else ""
+            gw_mac = str(getattr(runtime.gateway, "mac", runtime_mac)) if runtime is not None else ""
+            entry_mac = str(cfg_entry.data.get(CONF_MAC, runtime_mac)) if cfg_entry is not None else ""
+            configured_bs = runtime.platforms.get("binary_sensor", {}) if runtime is not None else {}
+            from .binary_sensor import (
+                binary_sensor_canonical_where,
+                classify_binary_sensor_registry_entry,
+            )
+            from .where_grammar import padded_contact_where
+
+            classified = classify_binary_sensor_registry_entry(
+                entry, gw_mac, entry_mac, configured=configured_bs
+            )
+            invert_uids: set[str] = {f"{entry.unique_id}-invert"}
+            if classified is not None:
+                bs_who, candidate = classified
+                bs_where = _resolve_binary_sensor_where(bs_who, candidate, configured_bs)
+                canon_where = binary_sensor_canonical_where(bs_who, bs_where)
+                has_sibling_bs = _has_other_binary_sensor_on_address(
+                    registry,
+                    config_entry_id,
+                    getattr(entry, "entity_id", None),
+                    bs_who,
+                    canon_where,
+                    gw_mac,
+                    entry_mac,
+                    configured_bs,
+                )
+                if not has_sibling_bs and bs_who in ("25", "9"):
+                    cand_devs = {
+                        candidate.removeprefix(f"{bs_who}-"),
+                        canon_where,
+                        bs_where.removeprefix(f"{bs_who}-"),
+                    }
+                    if bs_who == "25":
+                        cand_devs.add(padded_contact_where(canon_where))
+                    for m in {gw_mac, entry_mac, runtime_mac}:
+                        if m:
+                            for d in cand_devs:
+                                if d:
+                                    invert_uids.add(f"{m}-{bs_who}-{d}-invert")
+            if not has_sibling_bs:
+                for inv_uid in invert_uids:
+                    inv_eid = registry.async_get_entity_id("switch", DOMAIN, inv_uid)
+                    if inv_eid is not None:
+                        _remove_companion(inv_eid)
     extra_devices, protected_devices = (
         _prune_climate_companions(hass, registry, entry, config_entry_id)
         if entry.domain == "climate"
@@ -853,6 +1127,15 @@ def prune_companions_for_removed_entry(
                 registry, dev_id, include_disabled_entities=True
             ):
                 dev_reg.async_remove_device(dev_id)
+    if cleanup_state:
+        _cleanup_removed_entity_state(
+            hass,
+            registry,
+            entry,
+            config_entry_id,
+            kept_by_sibling=kept_by_sibling,
+            has_sibling_bs=has_sibling_bs,
+        )
 
 
 @callback
@@ -919,7 +1202,7 @@ def install_removed_entity_companion_pruner(
     """
     registry = er.async_get(hass)
     entry_id = config_entry.entry_id
-    tracked: dict[str, tuple[str, str, str | None]] = {}
+    tracked: dict[str, tuple[str, str, str | None, str | None]] = {}
     pruning: set[str] = set()
 
     def _track_entry(reg_entry: er.RegistryEntry) -> None:
@@ -928,6 +1211,7 @@ def install_removed_entity_companion_pruner(
                 reg_entry.domain,
                 reg_entry.unique_id,
                 reg_entry.device_id,
+                reg_entry.original_device_class,
             )
 
     for existing in er.async_entries_for_config_entry(registry, entry_id):
@@ -953,22 +1237,47 @@ def install_removed_entity_companion_pruner(
         if action != "remove":
             return
         meta = tracked.pop(entity_id, None)
-        if entity_id in pruning or get_runtime_data(config_entry) is None:
+        if (
+            entity_id in pruning
+            or get_runtime_data(config_entry) is None
+            or getattr(config_entry, "state", None) is not ConfigEntryState.LOADED
+            or hass.config_entries.async_get_entry(entry_id) is None
+        ):
             return
         if meta is None:
-            for deleted in registry.deleted_entities.values():
+            matching_deleted = [
+                (idx, deleted)
+                for idx, deleted in enumerate(registry.deleted_entities.values())
+                if deleted.entity_id == entity_id
+            ]
+            if matching_deleted:
+                _, latest = max(
+                    matching_deleted,
+                    key=lambda pair: (
+                        getattr(pair[1], "modified_at", None) or _EPOCH_MIN,
+                        pair[0],
+                    ),
+                )
                 if (
-                    deleted.entity_id == entity_id
-                    and deleted.config_entry_id == entry_id
-                    and deleted.platform == DOMAIN
-                    and deleted.unique_id
+                    latest.config_entry_id == entry_id
+                    and latest.platform == DOMAIN
+                    and latest.unique_id
                 ):
-                    meta = (deleted.domain, deleted.unique_id, None)
-                    break
+                    meta = (
+                        latest.domain,
+                        latest.unique_id,
+                        None,
+                        getattr(latest, "original_device_class", None)
+                        or getattr(latest, "device_class", None),
+                    )
         if meta is None:
             return
-        domain, unique_id, device_id = meta
+        domain, unique_id, device_id, original_device_class = meta
         if domain not in _COMPANION_PARENT_DOMAINS:
+            runtime = get_runtime_data(config_entry)
+            health = getattr(runtime.gateway, "device_health", None) if runtime is not None else None
+            if health is not None and unique_id:
+                health.forget_owner(unique_id)
             return
         if domain == "switch" and unique_id.endswith("-invert"):
             return
@@ -977,17 +1286,31 @@ def install_removed_entity_companion_pruner(
             entity_id=entity_id,
             unique_id=unique_id,
             device_id=device_id,
+            original_device_class=original_device_class,
         )
         pruning.add(entity_id)
         try:
-            prune_companions_for_removed_entry(hass, registry, removed_stub, entry_id)
+            prune_companions_for_removed_entry(
+                hass, registry, removed_stub, entry_id, cleanup_state=True
+            )
         finally:
             pruning.discard(entity_id)
 
-    unsub = hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, _on_entity_registry_updated)
+    raw_unsub = hass.bus.async_listen(
+        er.EVENT_ENTITY_REGISTRY_UPDATED, _on_entity_registry_updated
+    )
+    unsub_called = False
+
+    @callback
+    def _unsub() -> None:
+        nonlocal unsub_called
+        if not unsub_called:
+            unsub_called = True
+            raw_unsub()
+
     if hasattr(config_entry, "async_on_unload"):
-        config_entry.async_on_unload(unsub)
-    return unsub
+        config_entry.async_on_unload(_unsub)
+    return _unsub
 
 
 @callback
@@ -1371,9 +1694,27 @@ class PlatformDiscovery:
             else:
                 _who, device_id = parse_unique_id(entry.unique_id, str(self.runtime.mac), self.mac)
                 address = Address.from_device_id(device_id, self.key_suffix)
+            exact_cfg = self.configured.get(address.key)
+            who_prefixed = (
+                f"{self.who}-{address.key}"
+                if not address.where.startswith(f"{self.who}-")
+                else ""
+            )
+            if (
+                isinstance(exact_cfg, Mapping)
+                and exact_cfg
+                and str(exact_cfg.get(CONF_WHO, self.who)) == str(self.who)
+            ):
+                ctx_cfg = dict(exact_cfg)
+            elif who_prefixed and self.configured.get(who_prefixed):
+                ctx_cfg = dict(self.configured[who_prefixed])
+            else:
+                ctx_cfg = config_for(self.configured, address)
+            if not ctx_cfg and address.interface is not None:
+                ctx_cfg = _routed_symbolic_config(self.configured, address, self.who)
             ctx = DeviceContext(
                 address=address, who=self.who, source="registry", registry_entry=entry, device_id=device_id,
-                cfg=config_for(self.configured, address),
+                cfg=ctx_cfg,
             )
             if self.reject_registry_entry and self.reject_registry_entry(entry, ctx):
                 if registry is not None:
@@ -1401,7 +1742,9 @@ class PlatformDiscovery:
             # (e.g. ``{MAC}-gate-31-opening`` configured with ``where: "32"``).
             cfg_address = (
                 Address.from_config(address.key, ctx.cfg)
-                if ctx.cfg and (CONF_WHERE in ctx.cfg or CONF_ZONE in ctx.cfg)
+                if ctx.cfg
+                and str(ctx.cfg.get(CONF_WHO, self.who)) == str(self.who)
+                and (CONF_WHERE in ctx.cfg or CONF_ZONE in ctx.cfg)
                 else None
             )
             if self._is_ignored(address) or (

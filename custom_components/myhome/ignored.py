@@ -156,11 +156,24 @@ def parse_ignored_address(value: Any) -> tuple[int, str] | None:
     return None
 
 
+def _canonical_ignored_where(who: int, where: str) -> str:
+    """Canonical deduplication key for a parsed ``(who, where)`` pair."""
+    norm = IgnoredAddresses._norm_where(where, who)
+    return canonical_contact_where(norm) if who == 25 else norm
+
+
 def _dedupe_canonical_pairs(pairs: Iterable[tuple[int, str]]) -> list[str]:
-    """Deduplicate equivalent parsed ``(who, where)`` pairs (e.g. ``18/71#0`` and ``18/71``)."""
+    """Deduplicate equivalent parsed ``(who, where)`` pairs (e.g. ``18/71#0`` and ``18/71``, ``25/301`` and ``25/31``)."""
     by_norm: dict[tuple[int, str], tuple[int, str]] = {}
-    for who, where in sorted(set(pairs), key=lambda p: (p[0], p[1])):
-        norm_key = (who, IgnoredAddresses._norm_where(where, who))
+    unique_pairs = [
+        (who, where, _canonical_ignored_where(who, where))
+        for who, where in set(pairs)
+    ]
+    for who, where, norm in sorted(
+        unique_pairs,
+        key=lambda item: (item[0], item[1] != item[2], len(item[1]), item[1]),
+    ):
+        norm_key = (who, norm)
         if norm_key not in by_norm:
             by_norm[norm_key] = (who, where)
     return [f"{who}/{where}" for who, where in sorted(by_norm.values(), key=lambda p: (p[0], p[1]))]

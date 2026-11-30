@@ -1304,6 +1304,9 @@ async def test_pr1033_review_m1_m4_m5_m6_m7_m8_m9_m10_real_registry_and_regressi
     assert ent_reg.async_get(btn_en_04.entity_id) is not None
 
     # ── M8 + M11: Real HA ent_reg.async_remove() on DISABLED & ENABLED entities + dev_reg.async_remove_device() ──
+    from homeassistant.config_entries import ConfigEntryState
+
+    entry.mock_state(hass, ConfigEntryState.LOADED)
     unsub = install_removed_entity_companion_pruner(hass, entry)
     try:
         # 1. Disabled light deletion prunes its -disable/-enable buttons and now-empty device
@@ -1405,28 +1408,15 @@ async def test_pr1033_review_m1_m4_m5_m6_m7_m8_m9_m10_real_registry_and_regressi
         assert ent_reg.async_get(rem_btn.entity_id) is None
         assert dev_reg.async_get(rem_dev.id) is None
 
-        # 5. Real HA EntityPlatform enabled cover + ent_reg.async_remove() triggers async_removed_from_registry()
+        # 5. Real HA EntityPlatform enabled cover + install_removed_entity_companion_pruner on the SAME ConfigEntry
         from datetime import timedelta
 
         from homeassistant.helpers.entity_platform import EntityPlatform
 
-        entry2 = MockConfigEntry(
-            domain=DOMAIN,
-            data={
-                CONF_HOST: "192.0.2.100",
-                CONF_PORT: 20000,
-                CONF_PASSWORD: "secret",
-                CONF_MAC: "00:03:50:aa:33:99",
-                CONF_NAME: "F461-EP",
-            },
-            options={CONF_ADVANCED_COVERS: {"2-91": True}},
-            unique_id="00:03:50:aa:33:99",
+        hass.config_entries.async_update_entry(
+            entry,
+            options={**entry.options, CONF_ADVANCED_COVERS: {"2-91": True}},
         )
-        entry2.add_to_hass(hass)
-        handler2 = MyHOMEGatewayHandler(hass, entry2)
-        handler2.send = AsyncMock()
-        handler2.send_status_request = AsyncMock()
-        entry2.runtime_data = MyHOMERuntimeData(gateway=handler2)
         ep = EntityPlatform(
             hass=hass,
             logger=binary_sensor_mod.LOGGER,
@@ -1436,7 +1426,7 @@ async def test_pr1033_review_m1_m4_m5_m6_m7_m8_m9_m10_real_registry_and_regressi
             scan_interval=timedelta(seconds=30),
             entity_namespace=None,
         )
-        ep.config_entry = entry2
+        ep.config_entry = entry
         cov_ep = MyHOMECover(
             hass=hass,
             name="Cover 91",
@@ -1448,7 +1438,7 @@ async def test_pr1033_review_m1_m4_m5_m6_m7_m8_m9_m10_real_registry_and_regressi
             device_class=None,
             manufacturer="BTicino",
             model="F401",
-            gateway=handler2,
+            gateway=handler,
             advanced=True,
         )
         await ep.async_add_entities([cov_ep])
@@ -1458,17 +1448,18 @@ async def test_pr1033_review_m1_m4_m5_m6_m7_m8_m9_m10_real_registry_and_regressi
         cov_ep_btn = ent_reg.async_get_or_create(
             "button",
             DOMAIN,
-            "00:03:50:aa:33:99-2-91-disable",
-            config_entry=entry2,
+            f"{MAC}-2-91-disable",
+            config_entry=entry,
             device_id=cov_ep_dev_id,
         )
         cov_ep_num = ent_reg.async_get_or_create(
             "number",
             DOMAIN,
-            "00:03:50:aa:33:99-2-91-min_position_delta",
-            config_entry=entry2,
+            f"{MAC}-2-91-min_position_delta",
+            config_entry=entry,
             device_id=cov_ep_dev_id,
         )
+        await hass.async_block_till_done()
         ent_reg.async_remove(cov_ep.entity_id)
         await hass.async_block_till_done()
         assert ent_reg.async_get(cov_ep.entity_id) is None
@@ -1476,7 +1467,7 @@ async def test_pr1033_review_m1_m4_m5_m6_m7_m8_m9_m10_real_registry_and_regressi
         assert ent_reg.async_get(cov_ep_num.entity_id) is None
         if cov_ep_dev_id is not None:
             assert dev_reg.async_get(cov_ep_dev_id) is None
-        assert CONF_ADVANCED_COVERS not in entry2.options
+        assert CONF_ADVANCED_COVERS not in entry.options
 
         # 6. Listener defensive guards: malformed event, unknown action, deleted_entities fallback, and unloaded entry
         hass.bus.async_fire(er.EVENT_ENTITY_REGISTRY_UPDATED, {"action": "remove"})
@@ -1510,4 +1501,517 @@ async def test_pr1033_review_m1_m4_m5_m6_m7_m8_m9_m10_real_registry_and_regressi
         unsub()
 
 
+async def test_pr1033_review_6113356154_major_and_minor_regressions(
+    hass: HomeAssistant,
+) -> None:
+    """Cover PR #1033 review #6113356154 Major findings #2-#5 and Minor items A, D, E."""
+    from types import SimpleNamespace
 
+    from homeassistant.config_entries import ConfigEntryState
+    from homeassistant.helpers import device_registry as dr
+    from homeassistant.helpers import issue_registry as ir
+
+    from custom_components.myhome import button as button_mod
+    from custom_components.myhome import switch as switch_mod
+    from custom_components.myhome.const import (
+        CONF_ADVANCED_COVERS,
+        CONF_COVER_MIN_POSITION_DELTAS,
+        CONF_COVER_TRAVEL_TIMES,
+        CONF_IGNORED_ADDRESSES,
+        CONF_INVERTED_BINARY_SENSORS,
+    )
+    from custom_components.myhome.cover import (
+        _is_stored_advanced_cover,
+        cleanup_removed_cover_state,
+        resolve_cover_min_position_delta,
+    )
+    from custom_components.myhome.device_health import Fault, FaultKind, fault_issue_id
+    from custom_components.myhome.discovery import (
+        Address,
+        PlatformDiscovery,
+        config_for,
+        install_removed_entity_companion_pruner,
+        prune_entity,
+    )
+    from custom_components.myhome.ignored import (
+        parse_ignored_addresses,
+        validate_ignored_addresses,
+    )
+    from custom_components.myhome.repairs import (
+        ISSUE_COVER_CALIBRATION_CUTOFF,
+        ISSUE_COVER_LEGACY_CUTOFF,
+        async_create_cover_cutoff_issue,
+        async_sync_legacy_cover_cutoff_issues,
+    )
+
+    compact_mac = MAC.replace(":", "")
+
+    # ── Minor E: ignored.py _dedupe_canonical_pairs prefers canonical spellings & handles WHO=25 ──
+    assert validate_ignored_addresses("25/301, 25/31") == (["25/31"], True)
+    assert validate_ignored_addresses("25/301#4#1, 25/31#4#01") == (["25/31#4#01"], True)
+    assert parse_ignored_addresses("1/0004, 1/04") == ["1/04"]
+    assert parse_ignored_addresses("1/074, 1/74") == ["1/74"]
+    assert parse_ignored_addresses("1/0004#4#1, 1/04#4#01") == ["1/04#4#01"]
+
+    # ── Major 3: classify_binary_sensor_registry_entry avoids -9-/-25- hijack & rejects foreign MACs ──
+    pir_9 = SimpleNamespace(unique_id=f"{MAC}-pir-9-motion", original_device_class="motion")
+    pir_25 = SimpleNamespace(unique_id=f"{MAC}-pir-25-motion", original_device_class="motion")
+    zone_9_door = SimpleNamespace(unique_id=f"{MAC}-zone-9-door-door", original_device_class="door")
+    foreign_colon = SimpleNamespace(unique_id="ff:ff:ff:ff:ff:ff-1-04-motion", original_device_class="motion")
+    foreign_hyphen = SimpleNamespace(unique_id="ff-ff-ff-ff-ff-ff-25-31-opening", original_device_class="opening")
+    foreign_compact = SimpleNamespace(unique_id="ffffffffffff-1-04-motion", original_device_class="motion")
+    assert binary_sensor_mod.classify_binary_sensor_registry_entry(pir_9, MAC, MAC) == ("1", "pir-9")
+    assert binary_sensor_mod.classify_binary_sensor_registry_entry(pir_25, MAC, MAC) == ("1", "pir-25")
+    assert binary_sensor_mod.classify_binary_sensor_registry_entry(zone_9_door, MAC, MAC) == ("25", "zone-9-door")
+    assert binary_sensor_mod.classify_binary_sensor_registry_entry(foreign_colon, MAC, MAC) is None
+    assert binary_sensor_mod.classify_binary_sensor_registry_entry(foreign_hyphen, MAC, MAC) is None
+    assert binary_sensor_mod.classify_binary_sensor_registry_entry(foreign_compact, MAC, MAC) is None
+    # Non-WHO symbolic hyphenated keys stay unsplit in _spellings
+    assert binary_sensor_mod._spellings("zone-9-siren") == ["zone-9-siren"]
+
+    # ── Major 4: symbolic hyphenated keys (no false delete, routed symbolic, {who}-{symbolic}) ──
+    # 1. config_for never strips symbolic prefix "gate-" from "gate-31" into "31"
+    configured_no_collision = {
+        "31": {"who": 25, "where": "31", "name": "Other 31"},
+        "25-31": {"who": 25, "where": "31", "name": "Other 31"},
+        "32": {"who": 25, "where": "32", "name": "Gate 32"},
+        "25-32": {"who": 25, "where": "32", "name": "Gate 32"},
+    }
+    assert config_for(configured_no_collision, Address("gate-31")) == {}
+    assert config_for(configured_no_collision, Address("25-31"))["name"] == "Other 31"
+    assert config_for({"13#4#03": {"where": "13", "bus_interface": "03"}}, Address("1-13", "3"))["where"] == "13"
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_HOST: "192.0.2.101",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: "secret",
+            CONF_MAC: MAC,
+            CONF_NAME: "F461-R611",
+        },
+        options={
+            CONF_IGNORED_ADDRESSES: ["25/31", "25/32#4#01", "1/04", "9/2", "2/66"],
+            CONF_ADVANCED_COVERS: {"0004": True, "2-44": True, "21": True},
+            CONF_COVER_MIN_POSITION_DELTAS: {"2-34": 4, "0004": 3, "44": 2},
+            CONF_COVER_TRAVEL_TIMES: {"44": {"down": 61.0, "up": 61.0, "source": "calibrated"}},
+            CONF_INVERTED_BINARY_SENSORS: {"25-31": True, "25-301": True, "9-1": True, "25-39": True},
+        },
+        unique_id=MAC,
+    )
+    entry.add_to_hass(hass)
+    handler = MyHOMEGatewayHandler(hass, entry)
+    handler.send = AsyncMock()
+    handler.send_status_request = AsyncMock()
+    entry.runtime_data = MyHOMERuntimeData(gateway=handler)
+
+    ent_reg = er.async_get(hass)
+    dev_reg = dr.async_get(hass)
+    iss_reg = ir.async_get(hass)
+
+    # 4a. False deletion guard: gate-31 (unrelated to 25/31) must survive when 25/31 is ignored;
+    #     also verify exact key "gate-31" beats "25-gate-31" when both exist, and who-prefixed fallback works.
+    gate31_safe = ent_reg.async_get_or_create(
+        "binary_sensor", DOMAIN, f"{MAC}-gate-31-opening", config_entry=entry, original_device_class="opening"
+    )
+    solo_prefixed = ent_reg.async_get_or_create(
+        "binary_sensor", DOMAIN, f"{MAC}-solo-opening", config_entry=entry, original_device_class="opening"
+    )
+    entry.runtime_data.platforms["binary_sensor"] = {
+        **configured_no_collision,
+        "25-solo": {"who": 25, "where": "31", "name": "Ignored Solo"},
+    }
+    disc_bs25 = PlatformDiscovery(
+        hass,
+        entry,
+        lambda _e: None,
+        platform="binary_sensor",
+        who="25",
+        event_type=object,
+        build=lambda ctx: SimpleNamespace(
+            unique_id=ctx.registry_entry.unique_id,
+            async_on_remove=lambda _cb: None,
+            handle_event=lambda _m: None,
+        ),  # type: ignore[arg-type,return-value]
+        registry_address=lambda e: (
+            Address("gate-31")
+            if e.entity_id == gate31_safe.entity_id
+            else Address("solo")
+            if e.entity_id == solo_prefixed.entity_id
+            else None
+        ),
+    )
+    restored_safe = disc_bs25.restore()
+    assert len(restored_safe) == 1
+    assert ent_reg.async_get(gate31_safe.entity_id) is not None
+    assert ent_reg.async_get(solo_prefixed.entity_id) is None
+    ent_reg.async_remove(gate31_safe.entity_id)
+
+    # 4b. Routed symbolic key + {who}-{symbolic} keys (1-hall, 25-gate, 9-siren, 25-gate-31, 25-gate-31#4#01)
+    #     are matched by PlatformDiscovery.restore() and pruned when their configured bus WHERE is ignored,
+    #     while #408 local-bus entry never leaks onto a routed F422 address.
+    routed_sym = ent_reg.async_get_or_create(
+        "binary_sensor", DOMAIN, f"{MAC}-gate-31#4#01-opening", config_entry=entry, original_device_class="opening"
+    )
+    routed_local_iso = ent_reg.async_get_or_create(
+        "binary_sensor", DOMAIN, f"{MAC}-local-gate#4#01-opening", config_entry=entry, original_device_class="opening"
+    )
+    who_sym_25 = ent_reg.async_get_or_create(
+        "binary_sensor", DOMAIN, f"{MAC}-25-gate-31-opening", config_entry=entry, original_device_class="opening"
+    )
+    who_sym_25_routed = ent_reg.async_get_or_create(
+        "binary_sensor", DOMAIN, f"{MAC}-25-gate-31#4#01-opening", config_entry=entry, original_device_class="opening"
+    )
+    who_sym_1 = ent_reg.async_get_or_create(
+        "binary_sensor", DOMAIN, f"{MAC}-1-hall-motion", config_entry=entry, original_device_class="motion"
+    )
+    who_sym_9 = ent_reg.async_get_or_create(
+        "binary_sensor", DOMAIN, f"{MAC}-9-siren", config_entry=entry
+    )
+    # Also test switch.py symmetry for routed symbolic key & 9-siren (non-ignored 25/35#4#01 & 9/3)
+    routed_sym_keep = ent_reg.async_get_or_create(
+        "binary_sensor", DOMAIN, f"{MAC}-porch-35#4#01-opening", config_entry=entry, original_device_class="opening"
+    )
+    siren_keep = ent_reg.async_get_or_create(
+        "binary_sensor", DOMAIN, f"{MAC}-9-bell", config_entry=entry
+    )
+    entry.runtime_data.platforms["binary_sensor"] = {
+        "gate-31": {"who": 25, "where": "32#4#01", "name": "Routed Gate"},
+        "local-gate": {"who": 25, "where": "31", "name": "Local Gate"},
+        "25-gate-31": {"who": 25, "where": "31", "name": "Prefixed Gate"},
+        "25-gate-31#4#01": {"who": 25, "where": "32#4#01", "name": "Prefixed Routed Gate"},
+        "1-hall": {"who": 1, "where": "04", "name": "Hall PIR", "device_class": "motion"},
+        "9-siren": {"who": 9, "where": "2", "name": "Siren Aux"},
+        "porch-35": {"who": 25, "where": "35#4#01", "name": "Porch Contact"},
+        "9-bell": {"who": 9, "where": "3", "name": "Bell Aux"},
+    }
+    assert binary_sensor_mod.classify_binary_sensor_registry_entry(
+        who_sym_25, MAC, MAC, configured=entry.runtime_data.platforms["binary_sensor"]
+    ) == ("25", "25-gate-31")
+    assert binary_sensor_mod.classify_binary_sensor_registry_entry(
+        who_sym_1, MAC, MAC, configured=entry.runtime_data.platforms["binary_sensor"]
+    ) == ("1", "1-hall")
+    assert binary_sensor_mod.classify_binary_sensor_registry_entry(
+        who_sym_9, MAC, MAC, configured=entry.runtime_data.platforms["binary_sensor"]
+    ) == ("9", "9-siren")
+
+    added_bs: list = []
+    assert await binary_sensor_mod.async_setup_entry(hass, entry, added_bs.extend) is True
+    assert ent_reg.async_get(routed_sym.entity_id) is None
+    assert ent_reg.async_get(who_sym_25.entity_id) is None
+    assert ent_reg.async_get(who_sym_25_routed.entity_id) is None
+    assert ent_reg.async_get(who_sym_1.entity_id) is None
+    assert ent_reg.async_get(who_sym_9.entity_id) is None
+    # #408: local-gate (interface=None) did NOT falsely match routed local-gate#4#01
+    assert ent_reg.async_get(routed_local_iso.entity_id) is not None
+    assert ent_reg.async_get(routed_sym_keep.entity_id) is not None
+    assert ent_reg.async_get(siren_keep.entity_id) is not None
+
+    # switch.py symmetry for routed symbolic contact & 9-bell
+    entry.runtime_data.platforms.setdefault("switch", {})
+    added_sw: list = []
+    assert await switch_mod.async_setup_entry(hass, entry, added_sw.extend) is True
+    assert any(getattr(s, "_where", "") == "35#4#01" and getattr(s, "_who", "") == "25" for s in added_sw)
+    assert any(getattr(s, "_who", "") == "9" and getattr(s, "_where", "") == "3" for s in added_sw)
+    ent_reg.async_remove(routed_local_iso.entity_id)
+    ent_reg.async_remove(routed_sym_keep.entity_id)
+    ent_reg.async_remove(siren_keep.entity_id)
+
+    # ── Minor A: cover option-key symmetries, number.py WHO-less/0004/compact MAC, button.py parse_unique_id ──
+    assert _is_stored_advanced_cover(entry, "04") is True
+    assert _is_stored_advanced_cover(entry, "0004") is True
+    assert resolve_cover_min_position_delta(entry, "34") == 4
+    assert resolve_cover_min_position_delta(entry, "2-34") == 4
+    assert resolve_cover_min_position_delta(entry, "04") == 3
+    assert resolve_cover_min_position_delta(entry, "0004") == 3
+
+    # WHO-less cover {MAC}-21, legacy 0004 cover + YAML 04 dedupe, compact-MAC orphan pruning, foreign-MAC keep
+    cov_wholess = ent_reg.async_get_or_create("cover", DOMAIN, f"{MAC}-21", config_entry=entry)
+    cov_0004 = ent_reg.async_get_or_create("cover", DOMAIN, f"{MAC}-2-0004", config_entry=entry)
+    orphan_compact_num = ent_reg.async_get_or_create(
+        "number", DOMAIN, f"{compact_mac}-2-99-min_position_delta", config_entry=entry
+    )
+    foreign_num = ent_reg.async_get_or_create(
+        "number", DOMAIN, "ff:ff:ff:ff:ff:ff-2-99-min_position_delta", config_entry=entry
+    )
+    entry.runtime_data.platforms["cover"] = {"04": {"who": "2", "where": "04", "name": "Cover 04"}}
+    added_nums: list = []
+    assert await number_mod.async_setup_entry(hass, entry, added_nums.extend) is True
+    num_uids = [getattr(n, "unique_id", None) for n in added_nums]
+    assert f"{MAC}-2-21-min_position_delta" in num_uids
+    assert f"{MAC}-2-0004-min_position_delta" in num_uids
+    assert f"{MAC}-2-04-min_position_delta" not in num_uids  # deduped across 0004 <-> 04
+    assert ent_reg.async_get(orphan_compact_num.entity_id) is None
+    assert ent_reg.async_get(foreign_num.entity_id) is not None
+    ent_reg.async_remove(cov_wholess.entity_id)
+    ent_reg.async_remove(cov_0004.entity_id)
+    ent_reg.async_remove(foreign_num.entity_id)
+    entry.runtime_data.platforms["cover"] = {}
+
+    # button.py: uppercase & compact MACs handled symmetrically in creation and ignored startup pruning
+    entry.runtime_data.platforms.setdefault("button", {})
+    upper_light = ent_reg.async_get_or_create("light", DOMAIN, f"{MAC.upper()}-1-55", config_entry=entry)
+    compact_ign_btn = ent_reg.async_get_or_create(
+        "button", DOMAIN, f"{compact_mac}-2-66-disable", config_entry=entry
+    )
+    upper_ign_cal = ent_reg.async_get_or_create(
+        "button", DOMAIN, f"{MAC.upper()}-2-66-calibrate", config_entry=entry
+    )
+    foreign_ign_btn = ent_reg.async_get_or_create(
+        "button", DOMAIN, "ff:ff:ff:ff:ff:ff-2-66-disable", config_entry=entry
+    )
+    added_btns: list = []
+    assert await button_mod.async_setup_entry(hass, entry, added_btns.extend) is True
+    assert any(getattr(b, "unique_id", None) == f"{MAC}-1-55-disable" for b in added_btns)
+    assert ent_reg.async_get(compact_ign_btn.entity_id) is None
+    assert ent_reg.async_get(upper_ign_cal.entity_id) is None
+    assert ent_reg.async_get(foreign_ign_btn.entity_id) is not None
+    ent_reg.async_remove(upper_light.entity_id)
+    ent_reg.async_remove(foreign_ign_btn.entity_id)
+
+    # ── Major 5 (#1): pruning duplicate cover preserves surviving sibling's -min_position_delta & options ──
+    sib_dev = dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={(DOMAIN, f"{MAC}-2-21")}, name="Cover 21"
+    )
+    canon_cov = ent_reg.async_get_or_create("cover", DOMAIN, f"{MAC}-2-21", config_entry=entry, device_id=sib_dev.id)
+    dup_cov = ent_reg.async_get_or_create("cover", DOMAIN, f"{MAC.upper()}-2-21", config_entry=entry, device_id=sib_dev.id)
+    sib_dis = ent_reg.async_get_or_create("button", DOMAIN, f"{MAC}-2-21-disable", config_entry=entry, device_id=sib_dev.id)
+    sib_num = ent_reg.async_get_or_create("number", DOMAIN, f"{MAC}-2-21-min_position_delta", config_entry=entry, device_id=sib_dev.id)
+    prune_entity(hass, ent_reg, dup_cov, entry.entry_id)
+    assert ent_reg.async_get(canon_cov.entity_id) is not None
+    assert ent_reg.async_get(sib_dis.entity_id) is not None
+    assert ent_reg.async_get(sib_num.entity_id) is not None
+    assert dev_reg.async_get(sib_dev.id) is not None
+
+    # ── Minor D: _kept_by_sibling_actuator runtime.platforms fallback limited to SETUP_IN_PROGRESS ──
+    entry.runtime_data.platforms["switch"] = {"1-56": {"who": "1", "where": "56", "name": "Relay 56"}}
+    l56_dev = dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={(DOMAIN, f"{MAC}-1-56")}, name="Actuator 56"
+    )
+    l56_a = ent_reg.async_get_or_create("light", DOMAIN, f"{MAC}-1-56", config_entry=entry, device_id=l56_dev.id)
+    l56_btn = ent_reg.async_get_or_create("button", DOMAIN, f"{MAC}-1-56-disable", config_entry=entry, device_id=l56_dev.id)
+    entry.mock_state(hass, ConfigEntryState.SETUP_IN_PROGRESS)
+    prune_entity(hass, ent_reg, l56_a, entry.entry_id)
+    assert ent_reg.async_get(l56_btn.entity_id) is not None  # kept during SETUP_IN_PROGRESS
+    # Once LOADED, stale YAML entry must NOT block pruning when light is deleted
+    l56_b = ent_reg.async_get_or_create("light", DOMAIN, f"{MAC}-1-56", config_entry=entry, device_id=l56_dev.id)
+    entry.mock_state(hass, ConfigEntryState.LOADED)
+    prune_entity(hass, ent_reg, l56_b, entry.entry_id)
+    assert ent_reg.async_get(l56_btn.entity_id) is None
+    entry.runtime_data.platforms["switch"] = {}
+
+    # ── Major 2 + Major 5 (#2) + Minor D (LOADED guard & deviceless binary_sensor) ──
+    unsub = install_removed_entity_companion_pruner(hass, entry)
+    try:
+        # Major 2 (#1): deleting a DISABLED cover cleans CONF_ADVANCED_COVERS, CONF_COVER_MIN_POSITION_DELTAS,
+        # CONF_COVER_TRAVEL_TIMES, cover cutoff & legacy cutoff repair issues, and fault issues
+        cov44_dev = dev_reg.async_get_or_create(
+            config_entry_id=entry.entry_id, identifiers={(DOMAIN, f"{MAC}-2-44")}, name="Disabled Cover 44"
+        )
+        cov44_reg = ent_reg.async_get_or_create(
+            "cover",
+            DOMAIN,
+            f"{MAC}-2-44",
+            config_entry=entry,
+            device_id=cov44_dev.id,
+            disabled_by=er.RegistryEntryDisabler.USER,
+        )
+        cov44_num = ent_reg.async_get_or_create(
+            "number", DOMAIN, f"{MAC}-2-44-min_position_delta", config_entry=entry, device_id=cov44_dev.id
+        )
+        async_create_cover_cutoff_issue(
+            hass, entry.entry_id, "44", cov44_reg.entity_id, "Disabled Cover 44", limit_seconds=60.0, elapsed_seconds=61.0
+        )
+        async_sync_legacy_cover_cutoff_issues(
+            hass,
+            entry.entry_id,
+            [{"device_id": "44", "entity_id": cov44_reg.entity_id, "name": "Disabled Cover 44", "down": 61.0, "up": 61.0}],
+        )
+        assert iss_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_44") is not None
+        assert iss_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_44") is not None
+        await hass.async_block_till_done()
+
+        ent_reg.async_remove(cov44_reg.entity_id)
+        await hass.async_block_till_done()
+        assert ent_reg.async_get(cov44_num.entity_id) is None
+        assert dev_reg.async_get(cov44_dev.id) is None
+        assert "2-44" not in entry.options.get(CONF_ADVANCED_COVERS, {})
+        assert "44" not in entry.options.get(CONF_COVER_MIN_POSITION_DELTAS, {})
+        assert CONF_COVER_TRAVEL_TIMES not in entry.options
+        assert iss_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_44") is None
+        assert iss_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_44") is None
+
+        # Cleanup cutoff issue under unprefixed dev_str & canonical 04 when deleting 0004
+        async_create_cover_cutoff_issue(
+            hass, entry.entry_id, "04", "cover.c04", "Cover 04", limit_seconds=60.0, elapsed_seconds=61.0
+        )
+        cleanup_removed_cover_state(hass, entry, "2-0004")
+        assert iss_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_04") is None
+        assert "0004" not in entry.options.get(CONF_ADVANCED_COVERS, {})
+        assert "0004" not in entry.options.get(CONF_COVER_MIN_POSITION_DELTAS, {})
+
+        # Major 2 (#2) + Minor D (deviceless binary_sensor): deleting disabled dry contact & aux cleans
+        # CONF_INVERTED_BINARY_SENSORS and deviceless -invert switch (both {uid}-invert & {mac}-{who}-{dev}-invert)
+        dis_contact = ent_reg.async_get_or_create(
+            "binary_sensor",
+            DOMAIN,
+            f"{MAC}-25-31-opening",
+            config_entry=entry,
+            original_device_class="opening",
+            disabled_by=er.RegistryEntryDisabler.USER,
+        )
+        deviceless_inv_exact = ent_reg.async_get_or_create(
+            "switch", DOMAIN, f"{MAC}-25-31-opening-invert", config_entry=entry
+        )
+        deviceless_inv_std = ent_reg.async_get_or_create(
+            "switch", DOMAIN, f"{MAC}-25-31-invert", config_entry=entry
+        )
+        dis_aux = ent_reg.async_get_or_create(
+            "binary_sensor",
+            DOMAIN,
+            f"{MAC}-9-1",
+            config_entry=entry,
+            disabled_by=er.RegistryEntryDisabler.USER,
+        )
+        dis_aux_inv = ent_reg.async_get_or_create(
+            "switch", DOMAIN, f"{MAC}-9-1-invert", config_entry=entry
+        )
+        await hass.async_block_till_done()
+        ent_reg.async_remove(dis_contact.entity_id)
+        ent_reg.async_remove(dis_aux.entity_id)
+        await hass.async_block_till_done()
+        assert ent_reg.async_get(deviceless_inv_exact.entity_id) is None
+        assert ent_reg.async_get(deviceless_inv_std.entity_id) is None
+        assert ent_reg.async_get(dis_aux_inv.entity_id) is None
+        assert entry.options.get(CONF_INVERTED_BINARY_SENSORS) == {"25-39": True}
+
+        # Major 2 (#3): disable-then-delete & disabled-after-restart clear device_fault issues across domains
+        health = handler.device_health
+        # a) Light faulted, registered owner, disabled then deleted -> clears fault
+        f_light = ent_reg.async_get_or_create(
+            "light", DOMAIN, f"{MAC}-1-74", config_entry=entry, disabled_by=er.RegistryEntryDisabler.USER
+        )
+        health.report(Fault(1, "74", FaultKind.UNMAPPED_STATUS, "99"), device="Light 74")
+        health.name_address(1, "74", "Light 74", owner=f"{MAC}-1-74")
+        assert iss_reg.async_get_issue(DOMAIN, fault_issue_id(entry.entry_id, FaultKind.UNMAPPED_STATUS, 1, "74")) is not None
+        # b) Climate zone & central unit (#0 configured as 0) disabled then deleted -> clears faults
+        f_zone = ent_reg.async_get_or_create(
+            "climate", DOMAIN, f"{MAC}-4-7", config_entry=entry, disabled_by=er.RegistryEntryDisabler.USER
+        )
+        health.report(Fault(4, "7", FaultKind.UNRESPONSIVE), device="Zone 7")
+        f_cu = ent_reg.async_get_or_create(
+            "climate", DOMAIN, f"{MAC}-4-0", config_entry=entry, disabled_by=er.RegistryEntryDisabler.USER
+        )
+        health.report(Fault(4, "#0", FaultKind.CENTRAL_BATTERY_FAULT, "31"), device="Central")
+        # c) Non-companion domain (sensor) owning a faulted address -> forget_owner clears it on disabled delete
+        f_sens = ent_reg.async_get_or_create(
+            "sensor", DOMAIN, f"{MAC}-1-75-illuminance", config_entry=entry, disabled_by=er.RegistryEntryDisabler.USER
+        )
+        health.report(Fault(1, "75", FaultKind.UNMAPPED_STATUS, "99"), device="Sensor 75")
+        health.name_address(1, "75", "Sensor 75", owner=f"{MAC}-1-75-illuminance")
+        await hass.async_block_till_done()
+
+        ent_reg.async_remove(f_light.entity_id)
+        ent_reg.async_remove(f_zone.entity_id)
+        ent_reg.async_remove(f_cu.entity_id)
+        ent_reg.async_remove(f_sens.entity_id)
+        await hass.async_block_till_done()
+        assert iss_reg.async_get_issue(DOMAIN, fault_issue_id(entry.entry_id, FaultKind.UNMAPPED_STATUS, 1, "74")) is None
+        assert iss_reg.async_get_issue(DOMAIN, fault_issue_id(entry.entry_id, FaultKind.UNRESPONSIVE, 4, "7")) is None
+        assert iss_reg.async_get_issue(DOMAIN, fault_issue_id(entry.entry_id, FaultKind.CENTRAL_BATTERY_FAULT, 4, "#0")) is None
+        assert iss_reg.async_get_issue(DOMAIN, fault_issue_id(entry.entry_id, FaultKind.UNMAPPED_STATUS, 1, "75")) is None
+
+        # Major 5 (#2): cross-integration deleted_entities scan must NOT delete active MyHOME companions
+        old_blind = ent_reg.async_get_or_create("cover", DOMAIN, f"{MAC.upper()}-2-22", config_entry=entry)
+        ent_reg.async_update_entity(old_blind.entity_id, new_entity_id="cover.recycled_blind")
+        await hass.async_block_till_done()
+        # First delete old uppercase-MAC cover.recycled_blind (creates historical MyHOME DeletedRegistryEntry)
+        ent_reg.async_remove("cover.recycled_blind")
+        await hass.async_block_till_done()
+        # Active canonical MyHOME cover + companion live under cover.myhome_blind_22 while another integration
+        # reuses cover.recycled_blind
+        active_cov = ent_reg.async_get_or_create("cover", DOMAIN, f"{MAC}-2-22", config_entry=entry, suggested_object_id="myhome_blind_22")
+        active_num = ent_reg.async_get_or_create("number", DOMAIN, f"{MAC}-2-22-min_position_delta", config_entry=entry)
+        other_entry = MockConfigEntry(domain="other_integration", data={}, unique_id="other-1")
+        other_entry.add_to_hass(hass)
+        other_blind = ent_reg.async_get_or_create(
+            "cover", "other_integration", "other-blind-1", config_entry=other_entry, suggested_object_id="recycled_blind"
+        )
+        assert other_blind.entity_id == "cover.recycled_blind"
+        await hass.async_block_till_done()
+        # Deleting the OTHER integration's cover.recycled_blind must NOT match MyHOME's stale DeletedRegistryEntry
+        ent_reg.async_remove("cover.recycled_blind")
+        await hass.async_block_till_done()
+        assert ent_reg.async_get(active_cov.entity_id) is not None
+        assert ent_reg.async_get(active_num.entity_id) is not None
+
+        # Minor D: FAILED_UNLOAD state blocks _on_entity_registry_updated from pruning or updating entry
+        fu_light = ent_reg.async_get_or_create("light", DOMAIN, f"{MAC}-1-81", config_entry=entry)
+        fu_btn = ent_reg.async_get_or_create("button", DOMAIN, f"{MAC}-1-81-disable", config_entry=entry)
+        await hass.async_block_till_done()
+        entry.mock_state(hass, ConfigEntryState.FAILED_UNLOAD)
+        ent_reg.async_remove(fu_light.entity_id)
+        await hass.async_block_till_done()
+        assert ent_reg.async_get(fu_btn.entity_id) is not None
+
+        # Extra defensive & edge-case coverage across helpers:
+        # - cleanup helpers no-op on missing entry/hass
+        cleanup_removed_cover_state(hass, None, "21")
+        binary_sensor_mod.cleanup_removed_binary_sensor_options(hass, None, "25", "31")
+        # - _routed_symbolic_config: unrouted, WHO-stripped symbolic fallback, wrong-WHO skip
+        from custom_components.myhome.discovery import (
+            _cleanup_removed_entity_state,
+            _climate_health_where,
+            _routed_symbolic_config,
+        )
+
+        assert _routed_symbolic_config({"gate": {"who": 25, "where": "32"}}, Address("gate"), "25") == {}
+        assert (
+            _routed_symbolic_config(
+                {"gate-31": {"who": 25, "where": "32#4#01"}}, Address("25-gate-31", "01"), "25"
+            )["where"]
+            == "32#4#01"
+        )
+        assert (
+            _routed_symbolic_config(
+                {"gate-31": {"who": 1, "where": "04#4#01"}}, Address("gate-31", "01"), "25"
+            )
+            == {}
+        )
+        # - _climate_health_where on empty/non-WHO4 and 4-zone central #0#1
+        assert _climate_health_where("", {MAC}) == ""
+        assert _climate_health_where(f"{MAC}-4-#0#1", {MAC}) == "#0#1"
+        # - _cleanup_removed_entity_state on missing entry & disabled routed WHO=1 motion sensor
+        _cleanup_removed_entity_state(
+            hass,
+            ent_reg,
+            SimpleNamespace(domain="light", unique_id=f"{MAC}-1-90", entity_id="light.x"),
+            "nonexistent-entry-id",
+            kept_by_sibling=False,
+            has_sibling_bs=False,
+        )
+        entry.mock_state(hass, ConfigEntryState.LOADED)
+        entry.runtime_data.platforms["binary_sensor"] = {
+            "hall-04": {"who": 1, "where": "04#4#01", "name": "Routed Hall PIR", "device_class": "motion"}
+        }
+        f_pir = ent_reg.async_get_or_create(
+            "binary_sensor",
+            DOMAIN,
+            f"{MAC}-hall-04#4#01-motion",
+            config_entry=entry,
+            original_device_class="motion",
+            disabled_by=er.RegistryEntryDisabler.USER,
+        )
+        health.report(Fault(1, "04#4#01", FaultKind.UNMAPPED_STATUS, "99"), device="Routed Hall PIR")
+        await hass.async_block_till_done()
+        ent_reg.async_remove(f_pir.entity_id)
+        await hass.async_block_till_done()
+        assert iss_reg.async_get_issue(DOMAIN, fault_issue_id(entry.entry_id, FaultKind.UNMAPPED_STATUS, 1, "04#4#01")) is None
+        # - button.py _registered_id with WHO-less cover & non-DOMAIN entry on same config_entry
+        wholess_reg = ent_reg.async_get_or_create("cover", DOMAIN, f"{MAC}-29", config_entry=entry)
+        other_plat_reg = ent_reg.async_get_or_create("button", "other_platform", "other-uid", config_entry=entry)
+        assert await button_mod.async_setup_entry(hass, entry, lambda _e: None) is True
+        ent_reg.async_remove(wholess_reg.entity_id)
+        ent_reg.async_remove(other_plat_reg.entity_id)
+    finally:
+        unsub()

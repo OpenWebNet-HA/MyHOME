@@ -294,13 +294,37 @@ async def test_m3_stale_restored_tilt_level_cleared_by_plain_runs_pulses_info14_
     assert cov_pulse._restored_tilt_level is None
     assert cov_pulse._tilt_assumed_from_end is False
 
-    # 3. dim10_info == 14 (position and position_unknown) clears _restored_tilt_level
+    # 3. dim10_info == 14 (position and position_unknown) clears _restored_tilt_level and reconciles slats
     cov_refused = _make_cover(hass)
+    cov_refused._attr_current_cover_tilt_position = 50
     cov_refused._restored_tilt_level = 30
     cov_refused._attr_is_opening = True
     cov_refused._move_confirmed = False
     cov_refused.handle_event(OWNEvent.parse("*#2*21*10*10*40*001*14##"))
     assert cov_refused._restored_tilt_level is None
+    assert cov_refused.current_cover_position == 40
+    assert cov_refused.current_cover_tilt_position == 100
+    assert cov_refused._ran_since_start is True
+
+    cov_refused_down = _make_cover(hass)
+    cov_refused_down._attr_current_cover_tilt_position = 50
+    cov_refused_down._restored_tilt_level = 30
+    cov_refused_down._attr_is_closing = True
+    cov_refused_down._move_confirmed = False
+    cov_refused_down.handle_event(OWNEvent.parse("*#2*21*10*10*10*001*14##"))
+    assert cov_refused_down._restored_tilt_level is None
+    assert cov_refused_down.current_cover_position == 10
+    assert cov_refused_down.current_cover_tilt_position == 0
+
+    cov_refused_same = _make_cover(hass)
+    cov_refused_same._attr_current_cover_tilt_position = 50
+    cov_refused_same._restored_tilt_level = 30
+    cov_refused_same._attr_is_opening = True
+    cov_refused_same._move_confirmed = False
+    cov_refused_same.handle_event(OWNEvent.parse("*#2*21*10*10*30*001*14##"))
+    assert cov_refused_same._restored_tilt_level is None
+    assert cov_refused_same.current_cover_position == 30
+    assert cov_refused_same.current_cover_tilt_position == 50
 
     cov_refused_unk = _make_cover(hass)
     cov_refused_unk._restored_tilt_level = 30
@@ -348,6 +372,92 @@ async def test_restore_tilt_edge_cases_falsy_zero_overflow_migration_and_timed_r
     )
     await cov_ovf.async_restore_last_state(State("cover.venetian_21", STATE_UNAVAILABLE, {}))
     assert cov_ovf.current_cover_tilt_position is None
+
+
+async def test_pre_move_dim10_rebases_tilt_initial_position_on_partial_pulse_before_first_poll(
+    hass: HomeAssistant,
+) -> None:
+    """Pre-move stopped Dim 10 after an offline height change rebases _tilt_initial_position before motor start."""
+    loop = asyncio.get_running_loop()
+
+    async def _run_case(
+        *,
+        restored_level: int,
+        restored_tilt: int,
+        target_tilt: int,
+        pre_move_level: int,
+        expected_rebased_initial: int,
+        expected_final_tilt: int,
+    ) -> None:
+        cov = _make_cover(hass)
+        cov.async_get_last_extra_data = AsyncMock(  # type: ignore[method-assign]
+            return_value=RestoredExtraData({"tilt": restored_tilt, "tilt_level": restored_level})
+        )
+        await cov.async_restore_last_state(
+            State(
+                "cover.venetian_21",
+                "open",
+                {"current_position": restored_level, "current_tilt_position": restored_tilt},
+            )
+        )
+
+        async def _send(_cmd: object, **_kw: object) -> asyncio.Future[float]:
+            fut: asyncio.Future[float] = loop.create_future()
+            fut.set_result(1000.0)
+            return fut
+
+        cov._gateway_handler.send = AsyncMock(side_effect=_send)
+        t_now = 1000.0
+        with (
+            patch("custom_components.myhome.cover.time.monotonic", side_effect=lambda: t_now),
+            patch("custom_components.myhome.cover.asyncio.sleep", new=AsyncMock()),
+        ):
+            await cov.async_set_cover_tilt_position(**{ATTR_TILT_POSITION: target_tilt})
+            assert cov._is_tilting is True
+            assert cov._move_confirmed is False
+            assert cov._tilt_start_time is None
+
+            # Pre-move stopped Dim 10 arrives before motor start
+            cov.handle_event(OWNEvent.parse(f"*#2*21*10*10*{pre_move_level}*001*15##"))
+            assert cov._is_tilting is True
+            assert cov._stop_task is not None and not cov._stop_task.cancelled()
+            assert cov._tilt_initial_position == expected_rebased_initial
+            assert cov.current_cover_position == pre_move_level
+
+            # Motor starts at t=1000.0 and stops 0.5 s later (25% of 2.0 s slat_time)
+            cov._tilt_start_time = 1000.0
+            t_now = 1000.5
+            cov._cancel_stop_task()
+            cov._apply_tilt_stop(1000.5)
+            assert cov.current_cover_tilt_position == expected_final_tilt
+
+    # 1. Lowered offline 50 -> 0, partial +25% pulse -> rebases to 0, lands at 25% (not 75%)
+    await _run_case(
+        restored_level=50,
+        restored_tilt=50,
+        target_tilt=75,
+        pre_move_level=0,
+        expected_rebased_initial=0,
+        expected_final_tilt=25,
+    )
+    # 2. Raised offline 50 -> 80, partial -25% pulse -> rebases to 100, lands at 75% (not 25%)
+    await _run_case(
+        restored_level=50,
+        restored_tilt=50,
+        target_tilt=25,
+        pre_move_level=80,
+        expected_rebased_initial=100,
+        expected_final_tilt=75,
+    )
+    # 3. Unchanged offline height 50 -> 50, partial +25% pulse -> keeps 50, lands at 75%
+    await _run_case(
+        restored_level=50,
+        restored_tilt=50,
+        target_tilt=75,
+        pre_move_level=50,
+        expected_rebased_initial=50,
+        expected_final_tilt=75,
+    )
 
     cov_ovf_lvl = _make_cover(hass)
     cov_ovf_lvl.async_get_last_extra_data = AsyncMock(  # type: ignore[method-assign]
