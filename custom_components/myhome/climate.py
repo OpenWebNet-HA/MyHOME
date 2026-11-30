@@ -345,9 +345,10 @@ async def async_setup_entry(
             interface=interface,
             name=name,
             heating=cfg.get(CONF_HEATING_SUPPORT, True),
-            # ``myhome.yaml`` says whether a zone cools (``cool:``, False unless stated). A zone
-            # found on the bus has no such entry: it learns it from its valve status (None here).
-            # A central unit has no valve status and runs both seasons, as before.
+            # Explicit ``cool: true/false`` in ``myhome.yaml`` pins cooling support; when
+            # omitted (``None``) a zone learns cooling from its valve/season frames just
+            # like autodiscovery, while a central unit has no valve status and supports
+            # both seasons by default.
             cooling=cfg.get(CONF_COOLING_SUPPORT, True) if is_central else cfg.get(CONF_COOLING_SUPPORT),
             fan=cfg.get(CONF_FAN_SUPPORT, False),
             humidity=cfg.get(CONF_HUMIDITY_SUPPORT, False),

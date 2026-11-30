@@ -188,8 +188,8 @@ climate:
 ```
 `zone` is the zone (equivalent to `where`)  
 `heat` is an optional boolean defaulting to `True` you can set if your installation supports heating  
-`cool` is an optional boolean defaulting to `False` you can set if your installation supports cooling  
-`standalone` is an optional boolean defaulting to `False`, you can either ignore it or set it manually to `False` when you have a 99 zones setup
+`cool` is an optional boolean; when omitted, central units support both heating and cooling by default and zones learn cooling from the bus just like autodiscovery (set `cool: False` explicitly to lock a zone or central unit to heating-only)  
+`standalone` is an optional boolean; when omitted, the zone follows the plant topology automatically (just like autodiscovery), or you can set `standalone: False` / `True` explicitly to override it
 
 #### 4 zones central unit
 
@@ -219,9 +219,9 @@ climate:
 ```
 `zone` is the zone (equivalent to `where`)  
 `heat` is an optional boolean defaulting to `True` you can set if your installation supports heating  
-`cool` is an optional boolean defaulting to `False` you can set if your installation supports cooling  
-`central`is an optional boolean defaulting to`False` that you need to set to `True` only for the zone that acts as the central unit in your 4 zones setup    
-`standalone` is an optional boolean defaulting to `False` that you need to set to `True` for all subordinate zones in a 4 zones setup
+`cool` is an optional boolean; when omitted, central units support both heating and cooling by default and zones learn cooling from the bus (set `cool: False` explicitly to lock to heating-only)  
+`central` is an optional boolean defaulting to `False` that you need to set to `True` only for the zone that acts as the central unit in your 4 zones setup  
+`standalone` is an optional boolean; when omitted, the zone follows the plant automatically, or you can set `standalone: True` explicitly for subordinate zones in a 4 zones setup
 
 #### No central unit
 
@@ -250,8 +250,8 @@ climate:
 ```
 `zone` is the zone (equivalent to `where`)  
 `heat` is an optional boolean defaulting to `True` you can set if your installation supports heating  
-`cool` is an optional boolean defaulting to `False` you can set if your installation supports cooling  
-`standalone` is an optional boolean defaulting to `False` that you need to set to `True` for all zones when you don't have any central unit
+`cool` is an optional boolean; when omitted, zones learn cooling from the bus automatically (set `cool: False` explicitly to lock to heating-only)  
+`standalone` is an optional boolean; when omitted, zones on a plant without a central unit are treated as standalone automatically (or set `standalone: True` explicitly)
 
 ### Sensors
 At this point, only energy and temperature sensors are supported as part of WHO 18 and WHO 4:

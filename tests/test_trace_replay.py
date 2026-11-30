@@ -1049,7 +1049,9 @@ class TestTraceReplayHarness:
         assert z1.attributes.get("current_temperature") == 23.4
         assert z1.attributes.get("temperature") == 20.0
         assert z1.attributes.get("current_humidity") == 55
-        assert z1.state == HVACMode.OFF
+        # Trace turns Zone 1 ON from *4*303*1## to cooling 20.0 °C (tx *#4*1*#14*0200*2##,
+        # rx *4*0*1##, rx *#4*1#2*20*8##); YAML omits cool: so it learns cooling from the bus.
+        assert z1.state == HVACMode.COOL
 
         # Zone 2: *#4*2*12*0210*3##, *4*0*2##, *#4*2*0*0231##, *#4*2#2*20*8## (high), *#4*2#2*20*5## (off)
         z2 = hass.states.get("climate.climate_zone_2")
