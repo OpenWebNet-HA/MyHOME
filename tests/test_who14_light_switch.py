@@ -5000,8 +5000,53 @@ def test_prune_who14_lock_buttons_handles_uninitialized_entity_registry_and_remo
     assert "gateway" not in mock_peer.__dict__
 
 
+def test_recheck_who14_buttons_clears_flag_and_failover_respects_peer_handles_who14(
+    hass: HomeAssistant,
+) -> None:
+    """PR #1032 regressions: in-band prune clears _who14_buttons_enabled and _failover_target uses peer_handles_who."""
+    from custom_components.myhome.identity import GatewayIdentityMixin
+    from custom_components.myhome.topology import GatewayTopologyMixin
 
+    pri_entry = SimpleNamespace(entry_id="pri-e", data={CONF_MAC: "00:03:50:aa:00:01"})
+    sec_entry = SimpleNamespace(entry_id="sec-e", data={CONF_MAC: "00:03:50:aa:00:02"})
+    pri_gw = SimpleNamespace(
+        hass=hass,
+        config_entry=pri_entry,
+        mac="00:03:50:aa:00:01",
+        supports_who14_commands=False,
+        _who14_buttons_enabled=True,
+        _notify_availability=MagicMock(),
+    )
+    sec_gw = SimpleNamespace(
+        hass=hass,
+        config_entry=sec_entry,
+        mac="00:03:50:aa:00:02",
+        supports_who14_commands=False,
+        _own_supports_who14_commands=False,
+        _who14_buttons_enabled=True,
+        is_follower=True,
+        _get_primary_gateway=lambda: pri_gw,
+        _notify_availability=MagicMock(),
+    )
+    with patch("custom_components.myhome.button.prune_who14_lock_buttons", return_value=2):
+        GatewayIdentityMixin._recheck_who14_buttons(sec_gw)
+    assert sec_gw._who14_buttons_enabled is False
+    assert pri_gw._who14_buttons_enabled is False
 
-
-
+    # _failover_target must reject a standby blocked on WHO=14 via peer_handles_who
+    blocked_standby = SimpleNamespace(
+        is_connected=True,
+        log_id="[f460-lan]",
+        supports_who14_commands=True,
+        _own_supports_who14_commands=True,
+        _effective_profile=lambda: SimpleNamespace(remote_blocked_who=(14,)),
+        _profile_supports_who=lambda w: w in (1, 2),
+    )
+    primary = SimpleNamespace(
+        is_connected=False,
+        log_id="[pri]",
+        _get_standby_gateway=lambda: blocked_standby,
+        _evaluate_failover=MagicMock(),
+    )
+    assert GatewayTopologyMixin._failover_target(primary, SimpleNamespace(who=14)) is None
 

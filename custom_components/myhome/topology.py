@@ -1069,7 +1069,7 @@ class GatewayTopologyMixin:
             who_int = int(msg_who)
             supports = (
                 (standby._profile_supports_who(1) or standby._profile_supports_who(2))
-                and getattr(standby, "supports_who14_commands", True) is True
+                and peer_handles_who(standby, 14)
                 if who_int == 14
                 else standby._profile_supports_who(who_int)
             )
