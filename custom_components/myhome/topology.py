@@ -927,11 +927,13 @@ class GatewayTopologyMixin:
 
             async_create_shared_bus_issue(self.hass, pair_key[0], pair_key[1])
 
-    def _delegated_target(self, message: OWNCommand) -> MyHOMEGatewayHandler | None:
-        """The connected secondary gateway that owns the delegated WHO subsystem for TX."""
+    def _peek_delegated_target_with_who(
+        self, message: OWNCommand
+    ) -> tuple[MyHOMEGatewayHandler | None, int | None]:
+        """Return ``(secondary_handler, matched_who)`` for TX without logging or side effects."""
         msg_who = getattr(message, "who", getattr(message, "_who", None))
         if msg_who in (13, 1013) or msg_who is None:
-            return None
+            return None, None
         who_int = int(msg_who)
         if who_int == 14 and (
             not (self._profile_supports_who_tx(1) or self._profile_supports_who_tx(2))
@@ -946,19 +948,45 @@ class GatewayTopologyMixin:
                         and peer_handles_who_tx(sec_lock, cand_who)
                         and peer_handles_who_tx(sec_lock, 14)
                     ):
-                        LOGGER.debug("%s Subsystem WHO=14 routed through WHO=%s secondary gateway %s.", self.log_id, cand_who, sec_lock.log_id)
-                        return sec_lock
-            return None
+                        return sec_lock, cand_who
+            return None, None
         if who_int not in self.delegated_away_whos:
-            return None
+            return None, None
         sec = self._get_secondary_for_who(who_int)
         if sec is None or not sec.is_connected or not peer_handles_who_tx(sec, who_int):
-            return None
-        LOGGER.debug("%s Subsystem WHO=%s is delegated; sending `%s` through secondary gateway %s.", self.log_id, who_int, message, sec.log_id)
-        return sec
+            return None, None
+        return sec, who_int
 
-    def _failover_target(self, message: OWNCommand) -> MyHOMEGatewayHandler | None:
-        """The connected warm standby to send through while this primary is disconnected."""
+    def _peek_delegated_target(self, message: OWNCommand) -> MyHOMEGatewayHandler | None:
+        """Return the delegated secondary gateway without logging or side effects."""
+        target, _ = GatewayTopologyMixin._peek_delegated_target_with_who(self, message)
+        return target
+
+    def _delegated_target(self, message: OWNCommand) -> MyHOMEGatewayHandler | None:
+        """The connected secondary gateway that owns the delegated WHO subsystem for TX."""
+        target, matched_who = GatewayTopologyMixin._peek_delegated_target_with_who(self, message)
+        if target is None or matched_who is None:
+            return None
+        msg_who = int(getattr(message, "who", getattr(message, "_who", matched_who)))
+        if msg_who == 14 and matched_who in (1, 2):
+            LOGGER.debug(
+                "%s Subsystem WHO=14 routed through WHO=%s secondary gateway %s.",
+                self.log_id,
+                matched_who,
+                target.log_id,
+            )
+        else:
+            LOGGER.debug(
+                "%s Subsystem WHO=%s is delegated; sending `%s` through secondary gateway %s.",
+                self.log_id,
+                matched_who,
+                message,
+                target.log_id,
+            )
+        return target
+
+    def _peek_failover_target(self, message: OWNCommand) -> MyHOMEGatewayHandler | None:
+        """Return the warm standby target without mutating failover/repair state or logging."""
         msg_who = getattr(message, "who", getattr(message, "_who", None))
         if msg_who in (13, 1013) or self.is_connected:
             return None
@@ -978,6 +1006,18 @@ class GatewayTopologyMixin:
                 )
                 if not supports:
                     return None
-        LOGGER.debug("%s Primary gateway is disconnected; sending `%s` through standby gateway %s.", self.log_id, message, standby.log_id)
+        return standby
+
+    def _failover_target(self, message: OWNCommand) -> MyHOMEGatewayHandler | None:
+        """The connected warm standby to send through while this primary is disconnected."""
+        standby = GatewayTopologyMixin._peek_failover_target(self, message)
+        if standby is None:
+            return None
+        LOGGER.debug(
+            "%s Primary gateway is disconnected; sending `%s` through standby gateway %s.",
+            self.log_id,
+            message,
+            standby.log_id,
+        )
         self._evaluate_failover()
         return standby

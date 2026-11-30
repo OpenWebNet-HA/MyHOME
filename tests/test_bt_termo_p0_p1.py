@@ -274,7 +274,12 @@ async def test_p0_4_inbound_dim14_on_f455_and_dim11_write_echoes(hass: HomeAssis
     ],
 )
 def test_p1_9_trigger_validator_refuses_bt_termo_crash_frames(bad_frame: str) -> None:
-    with pytest.raises(ValueError, match=r"Refusing .*OpenWebNet"):
+    expected = (
+        r"Invalid OpenWebNet command frame"
+        if "##" in bad_frame[:-2]
+        else r"Refusing .*OpenWebNet"
+    )
+    with pytest.raises(ValueError, match=expected):
         validate_thermo_trigger_command(bad_frame)
 
 
@@ -288,11 +293,11 @@ def test_validate_thermo_trigger_command_rejects_invalid_parsed_frames(
     with pytest.raises(ValueError, match=r"Invalid OpenWebNet command frame"):
         validate_thermo_trigger_command("*1*#*11##")
 
-    # Even without OWNd#189's destructive_frame_reason, bare '#' WHAT on WHO 4 is rejected.
+    # Even without OWNd#189's destructive_frame_reason, bare '#' WHAT on WHO 4 is blocked by frame_safety CRASH-01.
     monkeypatch.setattr(services, "_ownd_destructive_frame_reason", None)
-    with pytest.raises(ValueError, match=r"Invalid OpenWebNet command frame"):
+    with pytest.raises(ValueError, match=r"Refusing OpenWebNet trigger command"):
         validate_thermo_trigger_command("*4*#*1##")
-    with pytest.raises(ValueError, match=r"Invalid OpenWebNet command frame"):
+    with pytest.raises(ValueError, match=r"Refusing OpenWebNet trigger command"):
         validate_thermo_trigger_command("*4*#*#0##")
 
 
