@@ -1,6 +1,8 @@
 """Tests for coarse WHAT bucket brightness retention on ZigBee & legacy SCS dimmers (#233)."""
 from __future__ import annotations
 
+import asyncio
+import time
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -8,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
     ATTR_BRIGHTNESS_PCT,
+    ATTR_HS_COLOR,
     ATTR_TRANSITION,
     ColorMode,
 )
@@ -410,14 +413,21 @@ async def test_scs_coarse_vs_fine_dimmers_and_software_fade_edges(
         coarse_scs.handle_event(OWNMessage.parse("*1*5*61##"))
         assert coarse_scs.brightness == 82
 
-        # State restore on wired SCS coarse dimmer
+        # State restore on wired SCS coarse dimmer across startup poll (_from_status_request)
         restored_scs, _ = _make_scs_dimmer(hass, where="61")
         await restored_scs.async_restore_last_state(
             State("light.dimmer_61", "on", {ATTR_BRIGHTNESS: 82})
         )
         assert restored_scs._retained_coarse_level == (5, 32, 82)
-        restored_scs.handle_event(OWNMessage.parse("*1*5*61##"))
+        poll_scs = OWNMessage.parse("*1*5*61##")
+        setattr(poll_scs, "_from_status_request", True)
+        restored_scs.handle_event(poll_scs)
         assert restored_scs.brightness == 82
+
+        # Same-percent u8 nudge with software transition=1.0 (delta=0 no-op send) preserves retention
+        await coarse_scs.async_turn_on(**{ATTR_BRIGHTNESS: 81, ATTR_TRANSITION: 1.0})
+        assert coarse_scs.brightness == 81
+        assert coarse_scs._retained_coarse_level == (5, 32, 81)
 
         # B. Fine Dimension 1 SCS dimmer (#851): NEVER suppresses Dimension 1 refresh!
         fine_scs, gw_fine = _make_scs_dimmer(
@@ -499,3 +509,148 @@ async def test_zigbee_assumed_state_light_group_retains_commanded_brightness(
     grp.handle_event(OWNMessage.parse("*1*8*#25#9##", gateway=gw.profile))
     assert grp.brightness == percent_to_eight_bits(60)
     assert grp._last_brightness_pct == 60
+
+
+async def test_zigbee_dimmer_echo_ttl_nack_stale_poll_and_multi_unit(
+    hass: HomeAssistant,
+    freezer,
+) -> None:
+    """Verify TTL window, NACK cleanup, stale poll preservation, and multi-unit isolation."""
+    unit1, gw = _make_zigbee_dimmer(hass, where="700920901#9")
+    unit2, _ = _make_zigbee_dimmer(hass, where="700920902#9")
+    unit2._gateway_handler = gw
+    unit2.entity_id = "light.zigbee_7009209_unit_2"
+
+    # 1. Echo within 2.4s keeps 32% / 82; after 8s TTL, status poll keeps 32%, unsolicited flips to 30%
+    await unit1.async_turn_on(**{ATTR_BRIGHTNESS: 82})
+    freezer.tick(timedelta(seconds=2.4))
+    echo_5 = OWNMessage.parse("*1*5*700920901#9##", gateway=gw.profile)
+    assert isinstance(echo_5, OWNLightingEvent)
+    unit1.handle_event(echo_5)
+    assert unit1._attr_brightness_pct == 32
+    assert unit1.brightness == 82
+
+    freezer.tick(timedelta(seconds=10))
+    poll_5 = OWNMessage.parse(
+        "*1*5*700920901#9##", gateway=gw.profile, is_status_reply=True
+    )
+    assert isinstance(poll_5, OWNLightingEvent)
+    unit1.handle_event(poll_5)
+    assert unit1._attr_brightness_pct == 32
+    assert unit1.brightness == 82
+
+    # Unsolicited external *1*5*... long after HA's command updates to mapped 30%
+    unit1.handle_event(echo_5)
+    assert unit1._attr_brightness_pct == 30
+    assert unit1.brightness == percent_to_eight_bits(30)
+
+    # 2. Multi-unit isolation: unit2 retains 62% (WHAT 8) independently of unit1
+    await unit2.async_turn_on(**{ATTR_BRIGHTNESS: 158})
+    echo_u2_8 = OWNMessage.parse("*1*8*700920902#9##", gateway=gw.profile)
+    assert isinstance(echo_u2_8, OWNLightingEvent)
+    unit2.handle_event(echo_u2_8)
+    assert unit2._attr_brightness_pct == 62
+    assert unit2.brightness == 158
+    assert unit1._attr_brightness_pct == 30
+
+    # 3. Stale poll of old bucket (WHAT 5) while new cross-bucket command (WHAT 8 -> 62%) is pending
+    await unit1.async_turn_on(**{ATTR_BRIGHTNESS: 82})
+    unit1.handle_event(echo_5)
+    assert unit1._attr_brightness_pct == 32
+    await unit1.async_turn_on(**{ATTR_BRIGHTNESS: 158})  # pending WHAT 8 (62%)
+    unit1.handle_event(poll_5)  # stale poll for WHAT 5 arrives first
+    assert unit1._attr_brightness_pct == 32
+    assert unit1._pending_coarse_level == (8, 62, 158)
+    echo_8 = OWNMessage.parse("*1*8*700920901#9##", gateway=gw.profile)
+    assert isinstance(echo_8, OWNLightingEvent)
+    unit1.handle_event(echo_8)
+    assert unit1._attr_brightness_pct == 62
+    assert unit1.brightness == 158
+
+    # 4. Dropped pending command expires after TTL so later external *1*5*... applies 30%
+    unit1.handle_event(OWNMessage.parse("*1*0*700920901#9##", gateway=gw.profile))
+    await unit1.async_turn_on(**{ATTR_BRIGHTNESS: 82})
+    assert unit1._pending_coarse_level == (5, 32, 82)
+    freezer.tick(timedelta(seconds=10))
+    unit1.handle_event(echo_5)
+    assert unit1._attr_brightness_pct == 30
+    assert unit1._pending_coarse_level is None
+
+    # 5. Async Future NACK clears pending immediately; delayed write_ts anchors TTL
+    unit1.handle_event(OWNMessage.parse("*1*0*700920901#9##", gateway=gw.profile))
+    loop = asyncio.get_running_loop()
+    nack_fut: asyncio.Future[float] = loop.create_future()
+    gw.send.return_value = nack_fut
+    await unit1.async_turn_on(**{ATTR_BRIGHTNESS: 82})
+    assert unit1._pending_coarse_level == (5, 32, 82)
+    nack_fut.set_exception(RuntimeError("NACK"))
+    await asyncio.sleep(0)
+    assert unit1._pending_coarse_level is None
+
+    queued_fut: asyncio.Future[float] = loop.create_future()
+    gw.send.return_value = queued_fut
+    await unit1.async_turn_on(**{ATTR_BRIGHTNESS: 82})
+    assert unit1._pending_coarse_level == (5, 32, 82)
+    freezer.tick(timedelta(seconds=3))
+    queued_fut.set_result(time.monotonic())
+    await asyncio.sleep(0)
+    freezer.tick(timedelta(seconds=6))  # 6s after write_ts (< 8s TTL)
+    unit1.handle_event(echo_5)
+    assert unit1._attr_brightness_pct == 32
+    gw.send.return_value = True
+
+
+async def test_zigbee_light_group_echo_ttl_poll_and_clear_edges(
+    hass: HomeAssistant,
+    freezer,
+) -> None:
+    """Assumed-state ZigBee group enforces echo TTL, poll retention, 1/255 floor, and NACK cleanup."""
+    _, gw = _make_zigbee_dimmer(hass)
+    grp = MyHOMELightGroup(
+        hass=hass,
+        name="ZigBee Dimmer Group",
+        device_id="#25#9",
+        group=25,
+        gateway=gw,
+        members=[],
+        dimmable=True,
+        color_temp=False,
+        rgb=True,
+        hs=True,
+        raw_where="#25#9",
+    )
+    grp.hass = hass
+    grp.entity_id = "light.zigbee_dimmer_group"
+    grp.async_write_ha_state = MagicMock()
+
+    # 1/255 normalizes to percent_to_eight_bits(1) == 3
+    await grp.async_turn_on(**{ATTR_BRIGHTNESS: 1})
+    assert grp.brightness == percent_to_eight_bits(1)
+    assert grp._retained_coarse_level == (2, 1, percent_to_eight_bits(1))
+
+    # Set 32% (82) -> after TTL, status poll keeps 82 while unsolicited event updates to 30%
+    await grp.async_turn_on(**{ATTR_BRIGHTNESS: 82})
+    freezer.tick(timedelta(seconds=10))
+    poll_5 = OWNMessage.parse("*1*5*#25#9##", gateway=gw.profile, is_status_reply=True)
+    grp.handle_event(poll_5)
+    assert grp.brightness == 82
+    assert grp._last_brightness_pct == 32
+
+    grp.handle_event(OWNMessage.parse("*1*5*#25#9##", gateway=gw.profile))
+    assert grp.brightness == percent_to_eight_bits(30)
+    assert grp._last_brightness_pct == 30
+
+    # NACK clears echo window immediately; HS command clears _retained_coarse_level
+    loop = asyncio.get_running_loop()
+    nack_fut: asyncio.Future[float] = loop.create_future()
+    gw.send.return_value = nack_fut
+    await grp.async_turn_on(**{ATTR_BRIGHTNESS: 82})
+    nack_fut.set_exception(RuntimeError("NACK"))
+    await asyncio.sleep(0)
+    assert grp._coarse_echo_until == 0.0
+    grp.handle_event(OWNMessage.parse("*1*5*#25#9##", gateway=gw.profile))
+    assert grp.brightness == percent_to_eight_bits(30)
+    gw.send.return_value = True
+
+    await grp.async_turn_on(**{ATTR_HS_COLOR: (120.0, 50.0), ATTR_BRIGHTNESS: 82})
+    assert grp._retained_coarse_level is None
