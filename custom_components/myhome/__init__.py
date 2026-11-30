@@ -414,7 +414,10 @@ async def async_remove_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> N
     """Drop what a removed gateway leaves behind: its store, its repair issues, and
     flag the secondary/standby gateways it was the primary of (#453)."""
     await decoder_pool_store(hass, entry.entry_id).async_remove()
-    await async_cleanup_entry_trace_state(hass, entry.entry_id)
+    raw_mac = entry.data.get(CONF_MAC)
+    await async_cleanup_entry_trace_state(
+        hass, entry.entry_id, mac=raw_mac if isinstance(raw_mac, str) else None
+    )
     issue_registry = ir.async_get(hass)
     for domain, issue_id in list(issue_registry.issues):
         if domain == DOMAIN and (issue_id.endswith(f"_{entry.entry_id}") or f"_{entry.entry_id}_" in issue_id):

@@ -32,7 +32,7 @@ from .const import (
 from .data import MyHOMERuntimeData, get_runtime_data
 from .device_health import DeviceHealth
 from .legacy_yaml import CONF_MIGRATED_YAML_PLATFORMS
-from .trace_recorder import trace_recorder_of
+from .trace_recorder import _extract_frame_semantics, scrub_bus_frame, trace_recorder_of
 
 # A diagnostics download is meant to be attached to a public issue. Secrets go
 # without saying; the rest identifies a household - where the gateway lives on
@@ -292,10 +292,28 @@ async def async_get_config_entry_diagnostics(
 
         bus_monitor = getattr(gateway_handler, "bus_monitor", None)
         if bus_monitor is not None:
+            recent_frames: list[dict[str, Any]] = []
+            for raw_frame in bus_monitor.get_recent_frames(limit=bus_monitor.maxlen):
+                frame_dict = dict(raw_frame)
+                orig_raw = str(frame_dict.get("raw", "")).strip()
+                scrubbed_raw = scrub_bus_frame(orig_raw)
+                frame_dict["raw"] = scrubbed_raw
+                if scrubbed_raw != orig_raw:
+                    who_s, where_s, what_s, dim_s = _extract_frame_semantics(
+                        scrubbed_raw, None
+                    )
+                    frame_dict["who"] = who_s
+                    frame_dict["where"] = where_s
+                    frame_dict["what"] = what_s
+                    frame_dict["dimension"] = dim_s
+                    if scrubbed_raw == "*#REDACTED##":
+                        frame_dict["is_ack"] = False
+                        frame_dict["is_nack"] = False
+                recent_frames.append(frame_dict)
             bus_monitor_info = {
                 "stats": bus_monitor.get_stats(),
                 # The whole ring: the startup status sweep alone can exceed 100 frames
-                "recent_frames": bus_monitor.get_recent_frames(limit=bus_monitor.maxlen),
+                "recent_frames": recent_frames,
             }
 
         trace_recorder = trace_recorder_of(gateway_handler)
