@@ -894,6 +894,8 @@ def test_validate_thermo_trigger_command_allows_valid_triggers(good_trigger: str
         ("MH202", "*#4*001##"),
         ("MH202", "*#1*1111##"),
         ("H4684", "*#13**10##"),
+        ("L4686SDK", "*#13*0*0##"),
+        ("L4686SDK", "*#13*0*1##"),
     ],
 )
 async def test_command_worker_pool_refuses_crash_frame_before_wire(
@@ -2300,4 +2302,183 @@ def test_review_6113446797_m2_m5_a6_gen_c_hyphens_and_polish() -> None:
         assert parse_sendable_frame("*99*1*1##", parse_fn=lambda _f: None) is None
 
 
+def test_l4686sdk_who13_clock_reset_rule_in_frame_safety() -> None:
+    """L4686SDK *#13*0*0## / *#13*0*1## (and leading-zero forms) are hard-blocked per-gateway."""
+    from custom_components.myhome.frame_safety import active_gateway_protections
 
+    for alias in ("L4686SDK", "3559", "03559", "003559", "088230", "N4686SDK", "0 882 30", "0 035 59"):
+        h = _make_handler(alias, mac="00:03:50:10:86:01")
+        for frame in (
+            "*#13*0*0##",
+            "*#13*0*1##",
+            "*#013*00*00##",
+            "*#013*0*01##",
+            "*#13*0*0#1##",
+            "*#13*0*1#1##",
+        ):
+            v = evaluate_frame_safety(h, frame)
+            assert v.blocked is True, (alias, frame)
+            assert v.severity == "crash", (alias, frame)
+            assert v.scope == "gateway", (alias, frame)
+            assert v.rule_id == "l4686sdk_who13_clock_reset", (alias, frame)
+            assert v.target_model == "L4686SDK", (alias, frame)
+            assert v.affected_models == ("L4686SDK",), (alias, frame)
+            assert v.oracle_ref == "own-firmware-oracle/4686SDK_012001", (alias, frame)
+
+        # Malformed truncated clock writes/reads remain blocked as invalid_frame_format
+        for malformed in ("*#13*0*#0##", "*#13*0*#1##", "*#13*0*0*##"):
+            v_bad = evaluate_frame_safety(h, malformed)
+            assert v_bad.blocked is True, (alias, malformed)
+            assert v_bad.severity == "invalid", (alias, malformed)
+
+        # Explicit writes, non-clock reads, empty-WHERE reads, and clock reports remain allowed
+        for safe_frame in (
+            "*#13*0*#0*12*30*00*001##",
+            "*#13*0*#1*00*01*01*2026##",
+            "*#13*0*16##",
+            "*#13**0##",
+            "*#13**1##",
+            "*#13*0*0*12*30*00*001##",
+        ):
+            v_safe = evaluate_frame_safety(h, safe_frame)
+            assert v_safe.blocked is False, (alias, safe_frame)
+            assert v_safe.rule_id is None, (alias, safe_frame)
+
+    # Active protections summary advertises the rule for L4686SDK
+    prot = active_gateway_protections(_make_handler("L4686SDK"))
+    assert prot["model_key"] == "L4686SDK"
+    assert prot["model_known"] is True
+    assert [r["rule_id"] for r in prot["gateway_rules"]] == ["l4686sdk_who13_clock_reset"]
+
+    # Emulated Linux gateways are unaffected (not blocked, no warning)
+    f461 = _make_handler("F461")
+    for frame in ("*#13*0*0##", "*#13*0*1##"):
+        v_f461 = evaluate_frame_safety(f461, frame)
+        assert v_f461.blocked is False
+        assert v_f461.severity is None
+
+    # WHO 13 stays gateway-local on shared-bus delegation and failover
+    l4686_sec = _make_handler("L4686SDK", mac="00:03:50:10:86:02")
+    f461_with_l4686 = _make_handler(
+        "F461",
+        mac="00:03:50:10:86:03",
+        delegated=lambda _msg: l4686_sec,
+        failover=lambda _msg: l4686_sec,
+    )
+    v_local_f461 = evaluate_frame_safety(f461_with_l4686, "*#13*0*0##")
+    assert v_local_f461.blocked is False
+    assert v_local_f461.target_model == "F461"
+    assert v_local_f461.delegated_from is None
+
+    l4686_with_f461 = _make_handler(
+        "L4686SDK",
+        mac="00:03:50:10:86:04",
+        delegated=lambda _msg: f461,
+        failover=lambda _msg: f461,
+    )
+    v_local_sdk = evaluate_frame_safety(l4686_with_f461, "*#13*0*0##")
+    assert v_local_sdk.blocked is True
+    assert v_local_sdk.rule_id == "l4686sdk_who13_clock_reset"
+    assert v_local_sdk.target_model == "L4686SDK"
+    assert v_local_sdk.delegated_from is None
+
+    # Unemulated / unknown gateways receive non-blocking amber caution
+    unknown = _make_handler("")
+    v_unk = evaluate_frame_safety(unknown, "*#13*0*0##")
+    assert v_unk.blocked is False
+    assert v_unk.severity == "warning"
+    assert v_unk.rule_id == "unknown_gateway_model_specific"
+    assert v_unk.affected_models == ("L4686SDK",)
+
+
+def test_topology_tx_only_routing_parity_and_trigger_ownd_hook(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Preflight routing honors #1039 TX-only checks; trigger validation forwards OWNd destructive hook."""
+    from custom_components.myhome.topology import GatewayTopologyMixin
+
+    class _TxTopologyHandler(GatewayTopologyMixin):
+        def __init__(
+            self,
+            model_key: str,
+            *,
+            mac: str,
+            connected: bool = True,
+            delegated: set[int] | None = None,
+            secondary: Any = None,
+            standby: Any = None,
+            tx_whos: set[int] | None = None,
+            rx_whos: set[int] | None = None,
+        ) -> None:
+            self._model_key = model_key
+            self.mac = mac
+            self.log_id = f"[{model_key}]"
+            self.is_connected = connected
+            self._delegated = delegated or set()
+            self._secondary = secondary
+            self._standby = standby
+            self._tx_whos = tx_whos if tx_whos is not None else {1, 2, 4, 14}
+            self._rx_whos = rx_whos if rx_whos is not None else set(self._tx_whos)
+            self.gateway = SimpleNamespace(
+                model_name=model_key,
+                model=model_key,
+                profile=_profile_for_model(model_key),
+            )
+
+        @property
+        def delegated_away_whos(self) -> set[int]:
+            return self._delegated
+
+        def _profile_supports_who_tx(self, who: int) -> bool:
+            return who in self._tx_whos
+
+        def _profile_supports_who(self, who: int) -> bool:
+            return who in self._rx_whos
+
+        def _get_secondary_for_who(self, _who: int) -> Any:
+            return self._secondary
+
+        def _get_standby_gateway(self) -> Any:
+            return self._standby
+
+        def _evaluate_failover(self) -> None:
+            return None
+
+    # F460 remote BlockWho blocks WHO 14 over LAN: WHO 14 stays on F461 on delegation and failover
+    f460_blocked = _TxTopologyHandler("F460", mac="00:03:50:11:04:60", tx_whos={1, 2, 4}, rx_whos={1, 2, 4})
+    f461_del = _TxTopologyHandler(
+        "F461", mac="00:03:50:11:04:61", delegated={1, 2}, secondary=f460_blocked
+    )
+    f461_fail = _TxTopologyHandler(
+        "F461", mac="00:03:50:11:04:62", connected=False, standby=f460_blocked
+    )
+    who14_cmd = OWNMessage.parse("*#14*11##")
+    assert f461_del._delegated_target(who14_cmd) is None
+    assert f461_fail._failover_target(who14_cmd) is None
+
+    v_del14 = evaluate_frame_safety(f461_del, "*#14*11##")
+    assert v_del14.target_model == "F461" and v_del14.delegated_from is None
+    v_fb14 = evaluate_frame_safety(f461_fail, "*#14*11##")
+    assert v_fb14.target_model == "F461" and v_fb14.delegated_from is None
+
+    # 3488 is RX-only for WHO 8: WHO 8 delegation must not resolve to 3488 for TX
+    gw_3488 = _TxTopologyHandler("3488", mac="00:03:50:11:34:88", tx_whos={1, 2, 4}, rx_whos={1, 2, 4, 8})
+    f461_who8 = _TxTopologyHandler(
+        "F461", mac="00:03:50:11:04:63", delegated={8}, secondary=gw_3488
+    )
+    who8_cmd = OWNMessage.parse("*8*19*20##")
+    assert f461_who8._delegated_target(who8_cmd) is None
+    v_who8 = evaluate_frame_safety(f461_who8, "*8*19*20##")
+    assert v_who8.target_model == "F461" and v_who8.delegated_from is None
+
+    # validate_thermo_trigger_command still enforces services._ownd_destructive_frame_reason via frame_safety
+    monkeypatch.setattr(
+        services,
+        "_ownd_destructive_frame_reason",
+        lambda frame: "synthetic OWNd destructive reason" if frame == "*1*1*11##" else None,
+    )
+    with pytest.raises(
+        ValueError,
+        match=r"Refusing OpenWebNet trigger command \*1\*1\*11##: synthetic OWNd destructive reason",
+    ):
+        validate_thermo_trigger_command("*1*1*11##")

@@ -123,6 +123,7 @@ _WHO4_BT_TERMO_GEN_C_D_MODELS: tuple[str, ...] = (
 )
 _WHO13_NET_DIM_MODELS: tuple[str, ...] = ("H4684", "MH200")
 _WHO13_DIM50_MODELS: tuple[str, ...] = ("F453", "F453AV", "MH200N")
+_L4686SDK_MODELS: tuple[str, ...] = ("L4686SDK",)
 _MH202_MODELS: tuple[str, ...] = ("MH202",)
 _NOREPLY_WHO1_WHAT19_MODELS: tuple[str, ...] = ("H4684", "MH200")
 _NOREPLY_WHO13_DIM27_MODELS: tuple[str, ...] = ("3488", "MH200", "MH200N", "MYHOMESERVER1")
@@ -240,6 +241,15 @@ _GATEWAY_RULE_CATALOG: tuple[_GatewayRuleDescriptor, ...] = (
         summary="WHO 13 dimension 50 crashes the gateway daemon.",
         affected_models=_WHO13_DIM50_MODELS,
         oracle_ref="own-firmware-oracle/gateway-who13-dimension-range",
+    ),
+    _GatewayRuleDescriptor(
+        rule_id="l4686sdk_who13_clock_reset",
+        summary=(
+            "WHO 13 time/date reads (*#13*0*0## / *#13*0*1##) ignore the '#' write flag on "
+            "L4686SDK and broadcast 00:00:00 / 00/00/0000 onto the SCS bus."
+        ),
+        affected_models=_L4686SDK_MODELS,
+        oracle_ref="own-firmware-oracle/4686SDK_012001",
     ),
     _GatewayRuleDescriptor(
         rule_id="mh202_who4_all_probes_001_099",
@@ -1197,10 +1207,10 @@ def _match_per_gateway_crash_rule(
         what,
         what_params,
         dim,
-        _dim_values,
+        dim_values,
         _where_params,
         raw_where,
-        _raw_dim_token,
+        raw_dim_token,
     ) = _extract_frame_fields(clean, parsed)
 
     if (
@@ -1232,6 +1242,26 @@ def _match_per_gateway_crash_rule(
             "WHO 13 dimension 50 crashes the gateway daemon",
             _WHO13_DIM50_MODELS,
             "own-firmware-oracle/gateway-who13-dimension-range",
+        )
+
+    if (
+        is_dim_frame
+        and who == 13
+        and _is_token_int(raw_where, 0)
+        and dim in (0, 1)
+        and raw_dim_token is not None
+        and not raw_dim_token.startswith("#")
+        and not dim_values
+    ):
+        return (
+            "l4686sdk_who13_clock_reset",
+            (
+                "WHO 13 time/date read (*#13*0*0## / *#13*0*1##) ignores the '#' write flag "
+                "(4686SDK_012001.HEX 0xA92C..0xAB58) and broadcasts 00:00:00 / 00/00/0000 "
+                "onto the SCS bus"
+            ),
+            _L4686SDK_MODELS,
+            "own-firmware-oracle/4686SDK_012001",
         )
 
     if is_dim_frame and who == 4:

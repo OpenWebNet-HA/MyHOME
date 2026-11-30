@@ -1566,7 +1566,7 @@ def validate_thermo_trigger_command(raw: str | None) -> str:
             "OpenWebNet status request cannot be used as a write/trigger command"
         )
     from .frame_safety import evaluate_blanket_crash_safety
-    from .services import destructive_frame_reason, services_has_dimension_22_detector
+    from .services import services_has_dimension_22_detector
 
     verdict = evaluate_blanket_crash_safety(frame)
     if verdict.blocked or not verdict.valid:
@@ -1586,10 +1586,6 @@ def validate_thermo_trigger_command(raw: str | None) -> str:
                 )
             raise ValueError(f"Refusing OpenWebNet trigger command {frame}: {verdict.reason}")
         raise ValueError(f"Invalid OpenWebNet command frame: {frame}")
-    if (destructive_reason := destructive_frame_reason(frame)) is not None:
-        raise ValueError(
-            f"Refusing destructive OpenWebNet frame `{frame}`: {destructive_reason}"
-        )
     if not _TRIGGER_COMMAND_RE.fullmatch(frame):
         raise ValueError(f"Invalid OpenWebNet command frame: {frame}")
     try:
