@@ -876,6 +876,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
     _manual_timing_owner: object | None = None
     _echo_stop_position: int | None = None
     _stop_pair_until: float | None = None
+    _stop_pair_translation_seen: bool = False
 
     def __init__(  # type: ignore
         self,
@@ -1111,6 +1112,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._echo_stop_unsub: CALLBACK_TYPE | None = None
         self._stop_pair_until: float | None = None
         self._stop_pair_seen: set[str] = set()
+        self._stop_pair_translation_seen: bool = False
         self._run_generation: int = 0
         self._run_start_position: int | None = None
         self._run_start_tilt: int | None = None
@@ -1569,11 +1571,26 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         """Arm the paired-stop companion window for ``*2*0*`` <-> ``Dim 10``."""
         self._stop_pair_until = now + ECHO_WINDOW
         self._stop_pair_seen = set(seen)
+        self._stop_pair_translation_seen = False
 
     def _clear_stop_pair(self) -> None:
         """Clear any armed paired-stop companion window."""
         self._stop_pair_until = None
         self._stop_pair_seen = set()
+        self._stop_pair_translation_seen = False
+
+    def _consume_stop_pair_translation(self, now: float) -> bool:
+        """Consume a single pre-status ``*2*1000#0*`` stop translation for an armed stop pair."""
+        until = self._stop_pair_until
+        if (
+            until is not None
+            and now <= until
+            and not self._stop_pair_seen
+            and not self._stop_pair_translation_seen
+        ):
+            self._stop_pair_translation_seen = True
+            return True
+        return False
 
     def _consume_stop_pair_companion(
         self, message: OWNMessage, now: float, *, own_point: bool
@@ -4192,7 +4209,6 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             and self._tilt_direction is not None
             and not self._advanced
             and self.scope is None
-            and self._tilt_follows is None
         )
         if record_end and not failed and self._tilt_direction is not None:
             self._pulse_ended_at = stopped_at
@@ -4313,6 +4329,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             self._apply_tilt_stop(time.monotonic(), record_end=False)
         # A curtain or level command ends any claim of an earlier pulse.
         self._clear_pulse_end()
+        self._clear_stop_pair()
 
     def _end_curtain_for_takeover(self, now: float) -> None:
         """Settle an in-progress curtain run's position and slat angle when a new command takes over."""
@@ -4848,8 +4865,14 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
 
         is_translation = getattr(message, "is_translation", None) is True
         if is_translation:
-            self._clear_stop_pair()
             effective_what = getattr(message, "effective_what", None)
+            if effective_what in (0, 10):
+                now = time.monotonic()
+                if self._consume_stop_pair_translation(now):
+                    self._last_stop_at = now
+                    self._stopped_event.set()
+                    return
+            self._clear_stop_pair()
             if effective_what not in (0, 10):
                 if self._pending_cmd == "stop" and effective_what in (1, 2, 11, 12, 13, 14):
                     self._end_echo_window()
@@ -5517,6 +5540,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 self._apply_tilt_stop(stop_at)
                 if self._stop_pair_until is not None and not is_translation and own_point:
                     self._arm_stop_pair(stop_at, ("plain",))
+                elif self._stop_pair_until is not None and is_translation:
+                    self._stop_pair_translation_seen = True
             elif not self._advanced:
                 stop_ctx: dict[str, Any] | None = None
                 if is_translation and (was_opening or was_closing):

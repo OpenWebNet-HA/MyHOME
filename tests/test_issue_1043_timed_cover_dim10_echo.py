@@ -1166,9 +1166,19 @@ async def test_timed_venetian_blind_f461_pre_move_and_pulse_stop_vs_mh201_takeov
         assert venetian._stop_pair_until is not None
         gen_b1 = venetian._run_generation
 
+        clock.now += 0.001
+        venetian.handle_event(_parse_event("*2*1000#0*0014##"))
+        assert venetian._stop_pair_until is not None
+        assert venetian._stop_pair_translation_seen is True
+        assert venetian._run_generation == gen_b1
+        assert venetian.current_cover_position == 50
+        assert venetian.current_cover_tilt_position == 50
+
         clock.now += 0.03
-        venetian.handle_event(_parse_event("*#2*0014*10*10*65*000*0##"))
+        venetian.handle_event(_parse_event("*#2*0014*10*10*32*001*15##"))
         assert venetian._stop_pair_until is not None  # waiting for companion *2*0*
+        assert venetian.current_cover_position == 50
+        assert venetian.current_cover_tilt_position == 50
         clock.now += 0.045
         venetian.handle_event(_parse_event("*2*0*0014##"))
         assert venetian._stop_pair_until is None
@@ -1176,7 +1186,7 @@ async def test_timed_venetian_blind_f461_pre_move_and_pulse_stop_vs_mh201_takeov
         assert venetian.current_cover_tilt_position == 50
         assert venetian._run_generation == gen_b1
 
-        # 1b-ii. Post-write pulse stop (stop_written resolves FIRST), then *2*0* -> Dim 10:
+        # 1b-ii. Post-write pulse stop (stop_written resolves FIRST), then *2*1000#0* -> *2*0* -> Dim 10:
         clock.now += 2.0
         venetian._attr_current_cover_tilt_position = 0
         await venetian.async_set_cover_tilt_position(**{ATTR_TILT_POSITION: 50})
@@ -1199,11 +1209,19 @@ async def test_timed_venetian_blind_f461_pre_move_and_pulse_stop_vs_mh201_takeov
         await real_sleep(0)
         gen_b2 = venetian._run_generation
 
+        clock.now += 0.001
+        venetian.handle_event(_parse_event("*2*1000#0*0014##"))
+        assert venetian._stop_pair_until is not None
+        assert venetian._stop_pair_translation_seen is True
+        assert venetian._run_generation == gen_b2
+        assert venetian.current_cover_position == 50
+        assert venetian.current_cover_tilt_position == 50
+
         clock.now += 0.03
         venetian.handle_event(_parse_event("*2*0*0014##"))
         assert venetian._stop_pair_until is not None  # waiting for companion Dim 10
         clock.now += 0.08
-        venetian.handle_event(_parse_event("*#2*0014*10*10*65*000*0##"))
+        venetian.handle_event(_parse_event("*#2*0014*10*10*32*001*15##"))
         assert venetian._stop_pair_until is None
         assert venetian.current_cover_position == 50
         assert venetian.current_cover_tilt_position == 50
@@ -1465,4 +1483,242 @@ async def test_unknown_timed_cover_at_physical_limit_learns_endpoint_without_fal
         _cleanup_cover(cov_open)
         _cleanup_cover(cov_close)
         _cleanup_cover(cov_mid)
+
+
+@pytest.mark.asyncio
+async def test_timed_venetian_post_write_stop_translation_guards_and_scope_follower(
+    hass: HomeAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #1044 audit: single-use *2*1000#0* guard & scope-follower timed Venetian pulse stop."""
+    clock = _Clock(8000.0)
+    monkeypatch.setattr("custom_components.myhome.cover.time", clock)
+    monkeypatch.setattr("custom_components.myhome.cover_scope.time", clock)
+    sleep_waiters, real_sleep = _install_controlled_sleep(monkeypatch)
+
+    f461 = _FakeGateway("F461")
+    f461.emits_cover_pre_move_stop = True
+
+    venetian = _build_timed_cover(
+        hass,
+        f461,
+        where="0014",
+        travel_time=23,
+        position=50,
+        slat_tilt=True,
+        slat_time=1.4,
+    )
+    member = _build_timed_cover(
+        hass,
+        f461,
+        where="0015",
+        travel_time=23,
+        position=50,
+        slat_tilt=True,
+        slat_time=1.4,
+    )
+    family = CoverFamily()
+    family.add(member)
+    with patch("custom_components.myhome.myhome_device.Entity.__init__", return_value=None):
+        area_00 = MyHOMEScopeCover(
+            hass=hass,
+            name="Area 00 Venetian",
+            entity_name=None,  # type: ignore[arg-type]
+            device_id="00",
+            who="2",
+            where="00",
+            interface=None,  # type: ignore[arg-type]
+            advanced=False,
+            manufacturer="BTicino",
+            model="Venetian",
+            gateway=f461,  # type: ignore[arg-type]
+            travel_time=23,
+            slat_tilt=True,
+            slat_time=1.4,
+            scope=CoverScope.of("00", None),
+        )
+    area_00.hass = hass
+    area_00.entity_id = "cover.area_00_venetian"
+    area_00.async_write_ha_state = MagicMock()
+    area_00.async_schedule_update_ha_state = MagicMock()
+    family.add(area_00)
+
+    async def _run_point_pulse(target_tilt: int) -> tuple[float, asyncio.Future[float]]:
+        await venetian.async_set_cover_tilt_position(**{ATTR_TILT_POSITION: target_tilt})
+        await real_sleep(0)
+        _, dir_written = f461.deliveries[-1]
+        dir_written.set_result(clock.now)
+        await real_sleep(0)
+        clock.now += 0.03
+        t_start = clock.now
+        venetian.handle_event(_parse_event("*#2*0014*10*11*65*000*0##"))
+        venetian.handle_event(_parse_event("*2*1*0014##"))
+        await real_sleep(0)
+        _, wake = sleep_waiters.pop(0)
+        clock.now = t_start + 0.70
+        wake.set()
+        await real_sleep(0)
+        await real_sleep(0)
+        _, stop_fut = f461.deliveries[-1]
+        return t_start, stop_fut
+
+    try:
+        # 1a. Second *2*1000#0* clears _stop_pair_until and bumps _run_generation:
+        venetian._attr_current_cover_tilt_position = 0
+        _, stop_fut_1 = await _run_point_pulse(50)
+        stop_fut_1.set_result(clock.now)
+        await real_sleep(0)
+        gen_1 = venetian._run_generation
+        clock.now += 0.001
+        venetian.handle_event(_parse_event("*2*1000#0*0014##"))
+        assert venetian._stop_pair_until is not None
+        assert venetian._stop_pair_translation_seen is True
+        assert venetian._run_generation == gen_1
+        clock.now += 0.005
+        venetian.handle_event(_parse_event("*2*1000#0*0014##"))
+        assert venetian._stop_pair_until is None
+        assert venetian._stop_pair_translation_seen is False
+        assert venetian._run_generation == gen_1 + 1
+
+        # 1b. *2*1000#0* arriving AFTER a status frame (_stop_pair_seen non-empty) clears _stop_pair_until:
+        clock.now += 2.0
+        venetian._attr_current_cover_tilt_position = 0
+        _, stop_fut_2 = await _run_point_pulse(50)
+        stop_fut_2.set_result(clock.now)
+        await real_sleep(0)
+        gen_2 = venetian._run_generation
+        clock.now += 0.02
+        venetian.handle_event(_parse_event("*#2*0014*10*10*32*001*15##"))
+        assert venetian._stop_pair_until is not None
+        assert venetian._stop_pair_seen == {"dim10"}
+        clock.now += 0.01
+        venetian.handle_event(_parse_event("*2*1000#0*0014##"))
+        assert venetian._stop_pair_until is None
+        assert venetian._run_generation == gen_2 + 1
+
+        # 1c. Direction translation (*2*1000#1*) clears _stop_pair_until immediately:
+        clock.now += 2.0
+        venetian._attr_current_cover_tilt_position = 0
+        _, stop_fut_3 = await _run_point_pulse(50)
+        stop_fut_3.set_result(clock.now)
+        await real_sleep(0)
+        assert venetian._stop_pair_until is not None
+        clock.now += 0.01
+        venetian.handle_event(_parse_event("*2*1000#1*0014##"))
+        assert venetian._stop_pair_until is None
+
+        # 1d. In-flight *2*1000#0* arriving while _is_tilting is True (before stop_written resolves)
+        # arms _stop_pair_until with _stop_pair_translation_seen=True, consumes paired Dim 10 + *2*0*,
+        # and does not swallow a second *2*1000#0*:
+        clock.now += 2.0
+        venetian._attr_current_cover_tilt_position = 0
+        _, stop_fut_4 = await _run_point_pulse(50)
+        assert not stop_fut_4.done()
+        assert venetian._is_tilting is True
+        clock.now += 0.005
+        venetian.handle_event(_parse_event("*2*1000#0*0014##"))
+        assert venetian._is_tilting is False
+        assert venetian._stop_pair_until is not None
+        assert venetian._stop_pair_translation_seen is True
+        gen_4 = venetian._run_generation
+        # A second *2*1000#0* would clear _stop_pair_until; verify first that Dim 10 + *2*0* are consumed:
+        clock.now += 0.03
+        venetian.handle_event(_parse_event("*#2*0014*10*10*32*001*15##"))
+        assert venetian._stop_pair_until is not None
+        clock.now += 0.045
+        venetian.handle_event(_parse_event("*2*0*0014##"))
+        assert venetian._stop_pair_until is None
+        assert venetian.current_cover_position == 50
+        assert venetian.current_cover_tilt_position == 50
+        assert venetian._run_generation == gen_4
+        stop_fut_4.set_result(clock.now)
+        await real_sleep(0)
+
+        # Verify second *2*1000#0* after in-flight *2*1000#0* is NOT swallowed:
+        clock.now += 2.0
+        venetian._attr_current_cover_tilt_position = 0
+        _, stop_fut_5 = await _run_point_pulse(50)
+        clock.now += 0.005
+        venetian.handle_event(_parse_event("*2*1000#0*0014##"))
+        assert venetian._stop_pair_translation_seen is True
+        gen_5 = venetian._run_generation
+        clock.now += 0.005
+        venetian.handle_event(_parse_event("*2*1000#0*0014##"))
+        assert venetian._stop_pair_until is None
+        assert venetian._run_generation == gen_5 + 1
+        stop_fut_5.set_result(clock.now)
+        await real_sleep(0)
+
+        # 2. Scope-follower timed Venetian pulse stop (Audit item #2):
+        clock.now += 2.0
+        member._attr_current_cover_tilt_position = 0
+        await area_00.async_set_cover_tilt_position(**{ATTR_TILT_POSITION: 50})
+        await real_sleep(0)
+        assert member._tilt_follows is area_00
+        assert member._is_tilting is True
+        cmd_scope_up, scope_up_written = f461.deliveries[-1]
+        assert cmd_scope_up == "*2*1*00##"
+
+        # Pre-move STOP translation + member Dim 10 + *2*0* before motor start:
+        clock.now += 0.03
+        area_00.handle_event(_parse_event("*2*1000#0*00##"))
+        member.handle_event(_parse_event("*2*1000#0*00##"))
+        clock.now += 0.02
+        member.handle_event(_parse_event("*#2*0015*10*10*32*000*0##"))
+        member.handle_event(_parse_event("*2*0*0015##"))
+        assert member._is_tilting is True
+        assert member.current_cover_position == 50
+
+        # Motor start frames:
+        scope_up_written.set_result(clock.now)
+        await real_sleep(0)
+        clock.now += 0.03
+        t_scope_pulse = clock.now
+        area_00.handle_event(_parse_event("*2*1*00##"))
+        member.handle_event(_parse_event("*#2*0015*10*11*32*000*0##"))
+        member.handle_event(_parse_event("*2*1*00##"))
+        await real_sleep(0)
+        _, wake_scope_pulse = sleep_waiters.pop(0)
+
+        # Wake auto-stop at +0.70 s and resolve stop_written FIRST (post-write stop):
+        clock.now = t_scope_pulse + 0.70
+        wake_scope_pulse.set()
+        await real_sleep(0)
+        await real_sleep(0)
+        cmd_scope_stop, scope_stop_written = f461.deliveries[-1]
+        assert cmd_scope_stop == "*2*0*00##"
+        scope_stop_written.set_result(clock.now)
+        await real_sleep(0)
+
+        assert member._is_tilting is False
+        assert member._tilt_follows is None
+        assert member._stop_pair_until is not None
+        assert member.current_cover_position == 50
+        assert member.current_cover_tilt_position == 50
+        member_gen = member._run_generation
+
+        # +1 ms: relayed scope stop translation *2*1000#0*00## arrives at both area_00 & member:
+        clock.now += 0.001
+        area_00.handle_event(_parse_event("*2*1000#0*00##"))
+        member.handle_event(_parse_event("*2*1000#0*00##"))
+        assert member._stop_pair_until is not None
+        assert member._stop_pair_translation_seen is True
+        assert member._run_generation == member_gen
+
+        # +30 ms & +45 ms: member actuator Dim 10 + *2*0* pair arrives:
+        clock.now += 0.03
+        member.handle_event(_parse_event("*#2*0015*10*10*32*001*15##"))
+        assert member._stop_pair_until is not None
+        assert member.current_cover_position == 50
+        assert member.current_cover_tilt_position == 50
+        clock.now += 0.015
+        member.handle_event(_parse_event("*2*0*0015##"))
+        assert member._stop_pair_until is None
+        assert member.current_cover_position == 50
+        assert member.current_cover_tilt_position == 50
+        assert member._run_generation == member_gen
+    finally:
+        _cleanup_cover(venetian)
+        _cleanup_cover(member)
+        _cleanup_cover(area_00)
 
