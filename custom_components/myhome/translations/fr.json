@@ -903,6 +903,12 @@
     "fan_speed_zone_only": {
       "message": "{name} n'a pas de vitesse de ventilation propre : seule une zone (1-99) peut en avoir une"
     },
+    "fan_speed_no_fancoil_in_heating_season": {
+      "message": "{name} n'a pas de ventilo-convecteur en saison de chauffage"
+    },
+    "fan_speed_no_fancoil_in_cooling_season": {
+      "message": "{name} n'a pas de ventilo-convecteur en saison de climatisation"
+    },
     "auto_standalone_zone": {
       "message": "{name} est un thermostat autonome : la centrale n'a pas de programme pour lui"
     },

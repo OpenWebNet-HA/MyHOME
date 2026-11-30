@@ -903,6 +903,12 @@
     "fan_speed_zone_only": {
       "message": "{name} has no fan speed of its own: only a zone (1-99) takes one"
     },
+    "fan_speed_no_fancoil_in_heating_season": {
+      "message": "{name} has no fan coil in the heating season"
+    },
+    "fan_speed_no_fancoil_in_cooling_season": {
+      "message": "{name} has no fan coil in the cooling season"
+    },
     "auto_standalone_zone": {
       "message": "{name} is a standalone thermostat: the central unit has no program for it"
     },
