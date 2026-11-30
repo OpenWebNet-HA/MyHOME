@@ -84,7 +84,8 @@ from .topology import (
     DOOR_ENTRY_WHO6_ONLY_MODELS,
     DOOR_ENTRY_WHO8_ONLY_MODELS,
     GatewayTopologyMixin,
-    peer_handles_who,
+    defined_callable,
+    peer_handles_who_tx,
 )
 
 __all__ = [
@@ -153,6 +154,10 @@ def _call_get_gateway_profile(
     return fn(model)
 
 
+_ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
+_LEGRAND_SPACED_SKU_RE = re.compile(r"^[0-9] [0-9]{3} [0-9]{2}$")
+
+
 def _profile_for_model(
     model: str | None, firmware: str | None = None, *, lookup: Any = None
 ) -> Any:
@@ -160,11 +165,20 @@ def _profile_for_model(
 
     SSDP spellings such as ``H/L4684`` / ``HL4684`` / ``HC4684`` are aliased by the pinned OWNd
     itself (OWNd#147, in OWNd 2.0.0b13). Touch screen family spellings (067292, etc.) are mapped
-    via ``_MODEL_SPELLINGS`` (#832).
+    via ``_MODEL_SPELLINGS`` (#832), rejecting MAC/IP/decimal/hyphen/slash-delimited fragments
+    so they never bypass OWNd's delimiter guard.
     """
     profile = _call_get_gateway_profile(model, firmware, lookup=lookup)
     if isinstance(profile, GenericGatewayProfile) and model:
-        mapped = _MODEL_SPELLINGS.get(_alnum(model))
+        raw = str(model).strip()
+        if ":" in raw or "." in raw:
+            return profile
+        alnum = _alnum(raw)
+        if _ASCII_DIGITS_RE.fullmatch(alnum) and not (
+            _ASCII_DIGITS_RE.fullmatch(raw) or _LEGRAND_SPACED_SKU_RE.fullmatch(raw)
+        ):
+            return profile
+        mapped = _MODEL_SPELLINGS.get(alnum)
         if mapped is not None:
             return _call_get_gateway_profile(mapped, firmware, lookup=lookup)
     return profile
@@ -220,30 +234,39 @@ DISCOVERY_REQUESTS: tuple[tuple[int, str], ...] = (
 # (``supports_general_heating_status``, ``supports_who(16)``); these tables are the fallback
 # until the flags exist there. Gateways not listed keep sending the request.
 GENERAL_ZONE_REQUEST_REFUSED = frozenset(
-    {"F450", "F454", "F455", "F459", "F460", "F461", "H4684", "MH200", "MH201", "MH202", "MYHOMESERVER1"}
-)  # *#4*0## (trace-corpus.tsv); F453, F453AV and MH200N forward it. The MH201 is not in the
-# oracle: a physical MH201 3.3.6 sent *#4*0## and got no zone frame back although zones 2, 3
-# and 4 report on that plant (tests/fixtures/traces/issue_466, sweep 19-11-35 frame 11 against
-# trace 19-05-42 frames 0-10). The F455 is not in the oracle either: a physical F455 1.0.76
-# ACKed *#4*0## after 9.1 s with no frame on either session, on a plant whose zones answer
-# every single read (tests/fixtures/traces/issue_466/F455_direct_requests_2026-11-06.jsonl),
+    {
+        "3488", "F450", "F453", "F453AV", "F454", "F455", "F459",
+        "F460", "F461", "H4684", "MH200", "MH200N", "MH201", "MH202", "MYHOMESERVER1",
+    }
+)  # *#4*0## (trace-corpus.tsv); Gen B (F453, F453AV, MH200N) forwards *#4*0## only because
+# its zone check omits zone > 0, emitting point-to-point $04 99 00 30 {00,12,0E,0D} to
+# non-existent zone 0 (thermo-four-zone-central.tsv:41, findings/bt-termo.md QUIRK-15) and
+# stalling 1.3-8.8 s with 0 replies on physical plants (discussion_856, issue_466, issue_619).
+# The MH201 is not in the oracle: a physical MH201 3.3.6 sent *#4*0## and got no zone frame
+# back although zones 2, 3 and 4 report on that plant (tests/fixtures/traces/issue_466,
+# sweep 19-11-35 frame 11 against trace 19-05-42 frames 0-10). The F455 is not in the oracle
+# either: a physical F455 1.0.76 ACKed *#4*0## after 9.1 s with no frame on either session, on
+# a plant whose zones answer every single read (tests/fixtures/traces/issue_466/F455_direct_requests_2026-11-06.jsonl),
 # and again after about 9 s with no frame at every start on 2026-11-17 (#932); the request
 # holds a command session for those 9 s.
 SOUND_STATUS_REQUEST_REFUSED = frozenset(
-    {"F450", "F459", "F460", "F461", "MH202", "MYHOMESERVER1"}
-)  # *#16*0*5## (sound-who16-source.tsv)
+    {"3488", "F450", "F455", "F460", "F461", "MH201", "MYHOMESERVER1"}
+)  # *#16*0*5## (MH202 and F459 ship & route bt_difson, verified in own-firmware-oracle#102; F455/MH201 have no WHO 16)
 # Zones of these SCS-only gateways report nothing after the startup sweep, so each zone asks
 # for its temperature (*#4*Z*0##, one bus query answered in ~120 ms on a populated zone): the
 # single-session or uncaptured models refusing *#4*0## whose *#4*Z## is expanded into four bus
-# queries ($0499ZZ3000 / 12 / 0E / 0D in trace-corpus.tsv), and the MH201, whose standalone
-# thermostats stayed unknown after every restart (#185; its *#4*0## refusal is the issue_466
-# sweep trace, the MH201 is not in the oracle). F454, MH202, F460, F461 and MyHomeServer1 refuse
+# queries ($0499ZZ3000 / 12 / 0E / 0D in trace-corpus.tsv), Gen B models whose *#4*0## polls
+# non-existent zone 0 (F453, F453AV, MH200N), and the MH201, whose standalone thermostats
+# stayed unknown after every restart (#185; its *#4*0## refusal is the issue_466 sweep trace,
+# the MH201 is not in the oracle). F454, MH202, 3488, F460, F461 and MyHomeServer1 refuse
 # *#4*0## too but answer *#4*Z## themselves (F454 supports up to 4 command sessions and answers
 # all five frames in ~1.3 s on both central-unit #629 and standalone #866 plants; MH202 answers
-# all five frames in ~160-250 ms, #866; F460, F461 and MyHomeServer1 expand it into $0499013000 in
-# trace-corpus.tsv and answer all five frames on the SCS bus in ~1.3-1.9 s, #649 / #714 / #886),
-# so their zones keep the zone status poll and are not listed here.
-ZONE_TEMPERATURE_POLL = frozenset({"F450", "F459", "H4684", "MH200", "MH201"})
+# all five frames in ~160-250 ms, #866; 3488, F460, F461 and MyHomeServer1 expand it into
+# $0499013000 in trace-corpus.tsv and answer all five frames on the SCS bus in ~1.3-1.9 s,
+# #649 / #714 / #886), so their zones keep the zone status poll and are not listed here.
+ZONE_TEMPERATURE_POLL = frozenset(
+    {"F450", "F453", "F453AV", "F459", "H4684", "MH200", "MH200N", "MH201"}
+)
 # The silent-zone poll (#466, #932), on every gateway. Whether a gateway answers the general
 # request (*#4*0##) or the zone status request (*#4*Z##) with the state of a zone is known for
 # the models in the tables above and unknown for any other, and a zone whose thermostat nobody
@@ -295,7 +318,7 @@ SILENT_ZONE_GRACE = 30.0
 # one after another), and a single-dimension read on a probe-less channel holds a command
 # session ~9 s before the NACK.
 KNOB_READ_IN_SILENT_ZONE_POLL = frozenset({"F455"})
-# Zones behind an F422 bus interface (WHERE Z#4#II): zero of the twelve emulated gateways in
+# Zones behind an F422 bus interface (WHERE Z#4#II): zero of the thirteen emulated gateways in
 # own-firmware-oracle (findings/thermo-zone-requests.md) emit $06EC / $06E4 interface-routed SCS
 # frames for WHO 4. Gateways either NACK/drop Z#4#II queries, truncate Z#4#II at # and cross-poll
 # local main-bus zone Z (F450, F454, F459, F460, F461, H4684, MH200, MyHomeServer1), or on MH202
@@ -325,12 +348,10 @@ ACTUATOR_FORM_REQUEST_REFUSED = frozenset({"H4684", "MH200"})
 # verified live on F459 in f459_full_debug_log_2026-11-26:1378-1382), so local pump watches on those
 # three fall back to ``*#4*0#0*20##`` instead of emitting guaranteed-NACKed ``*#4*0#N*20##`` frames.
 PUMP_ACTUATOR_REQUEST_REFUSED = frozenset({"F450", "F454", "F459", "H4684", "MH200"})
-# Gateways that refuse the zone form of that request at once but answer the actuator form
-# (``*#4*Z#N*20##``): a physical F455 1.0.76 NACKed *#4*2*20##, *#4*4*20##, *#4*3*20## and
-# *#4*0*20## in 2-18 ms and answered *#4*2#1*20## / *#4*4#1*20## / *#4*3#1*20## in ~0.09 s
-# (issue_466/F455_direct_requests_2026-11-06.jsonl, F455_direct_requests_zone3_2026-11-06.jsonl).
-# A zone's watch is not sent there; a thermo actuator switch (``Z#N``) still asks.
-ZONE_ACTUATOR_REQUEST_REFUSED = frozenset({"F455"})
+# Gateways that refuse the zone form of that request at once (``*#4*Z*20##`` requires 2 `#`-parts)
+# while answering ``*#4*Z#N*20##`` and ``*#4*0#0*20##``: physical F455 1.0.76 + 1.1.2 (0x08023814)
+# and bare-metal MH201 3.6.44 (0x08044eb2: cmp r1, #2 -> B9 00 30 10 for 0#0, 99 for Z#N).
+ZONE_ACTUATOR_REQUEST_REFUSED = frozenset({"F455", "MH201"})
 # One request for every zone, by dimension.
 # Actuators (dimension 20): the published form, ``*#4*0#0*20##`` ("All the actuators [0#0]",
 # WHO 4 p. 22 and p. 62). 2.0.0 asked the F461 and the MyHomeServer1 with ``*#4*#0*20##``,
@@ -348,18 +369,21 @@ ZONE_ACTUATOR_REQUEST_REFUSED = frozenset({"F455"})
 #   the rest on the event session);
 # - the F455 1.0.76 refuses ``*#4*#0*20##`` at once (NACK) and answers ``*#4*0#0*20##`` with the
 #   five actuators of its plant (ACK after 1.34-1.47 s), where the zone form
-#   (``ZONE_ACTUATOR_REQUEST_REFUSED``) and ``*#4*Z#0*20##`` name no actuator.
-# For humidity (dimension 60), all four humidity-forwarding gateways in own-firmware-oracle
-# (thermo-zone-requests: F459, F460, F461, MyHomeServer1) translate ``*#4*0*60##`` into the
+#   (``ZONE_ACTUATOR_REQUEST_REFUSED``) and ``*#4*Z#0*20##`` name no actuator; bare-metal MH201
+#   3.6.44 translates ``*#4*0#0*20##`` to the same ``B9 00 30 10`` broadcast (0x08044eb2).
+# For humidity (dimension 60), all five humidity-forwarding gateways in own-firmware-oracle
+# (thermo-zone-requests: 3488, F459, F460, F461, MyHomeServer1) translate ``*#4*0*60##`` into the
 # broadcast SCS query ``$06D200030308000000`` ("out"); the live MyHomeServer1 3.87.13 ACKed it
 # in 0.50 s with all 17 humidity-probe zones answering (myhomeserver1_live_2026-10-24, #886),
 # and the live F461 2.0.11 answered it in 2.13 s (f461_live_2026-10-23).
 ALL_ACTUATORS_REQUEST = "*#4*0#0*20##"
 ALL_ZONE_REQUESTS: dict[str, dict[int, str]] = {
+    "3488": {20: ALL_ACTUATORS_REQUEST, 60: "*#4*0*60##"},
     "F455": {20: ALL_ACTUATORS_REQUEST},
     "F459": {60: "*#4*0*60##"},
-    "F460": {60: "*#4*0*60##"},
+    "F460": {20: ALL_ACTUATORS_REQUEST, 60: "*#4*0*60##"},
     "F461": {20: ALL_ACTUATORS_REQUEST, 60: "*#4*0*60##"},
+    "MH201": {20: ALL_ACTUATORS_REQUEST},
     "MYHOMESERVER1": {20: ALL_ACTUATORS_REQUEST, 60: "*#4*0*60##"},
 }
 # What a gateway that drops the general request (``GENERAL_ZONE_REQUEST_REFUSED``) is asked at
@@ -368,12 +392,14 @@ ALL_ZONE_REQUESTS: dict[str, dict[int, str]] = {
 # unit's quarter-hour push): a new F461 entry sent no WHO 4 frame and had no climate entity two
 # minutes later; twelve seconds after ``*#4*#0##`` and the zones were read from another client
 # it had its central unit and three zones (2026-11-18).
-# - The all-actuator request, where the firmware forwards it: live on F455, F461 and
-#   MyHomeServer1 (above); F450, F454, F459 and F460 by the oracle row above (not tried on a
-#   plant). Not sent where the oracle shows it dropped (H4684, MH200, MH202) nor on the MH201
-#   (not in the oracle, no capture). Every actuator answers as ``Z#N``: a fan coil creates its
-#   zone at once, a plain valve is kept until the zone is known to be a thermostat (#785), see
-#   ``climate._ask_actuator_only_zones``.
+# - The all-actuator request, where the firmware forwards it: live on 3488, F455, F461 and
+#   MyHomeServer1 (above); F450, F453, F453AV, F454, F459, F460 and MH200N by the oracle
+#   row above (`thermo-zone-requests.tsv:17` -> `$04B9003010\r` on F450/F453/F453AV/F454/F459/MH200N,
+#   `$004B9003010\r` on F460, `$104B9003010\r` on 3488; findings/bt-termo.md §7; F450/F453/F453AV/
+#   F454/F459/F460/MH200N not tried on a plant) and bare-metal MH201 (3.6.44, 0x08044eb2). Not
+#   sent where the oracle shows it dropped (H4684, MH200, MH202). Every actuator answers as
+#   ``Z#N``: a fan coil creates its zone at once, a plain valve is kept until the zone is known
+#   to be a thermostat (#785), see ``climate._ask_actuator_only_zones``.
 # - The central unit's status, ``*#4*#0##``, where an unanswered request is cheap: the F461
 #   answered it in 0.16 s with the 3550's state, and a MyHomeServer1 with no central unit
 #   NACKed it after 2.09 s. Not on the F455: it answered in 1.07 s on a plant with a 3550, but
@@ -381,45 +407,53 @@ ALL_ZONE_REQUESTS: dict[str, dict[int, str]] = {
 #   8.95 s), the reason ``*#4*0##`` is not sent there. Not in the sweep of the models nobody
 #   tried it on. On every model the same request is sent once later, when a report about a
 #   zone shows that a central unit is there to answer it (``request_central_status``).
-STARTUP_ALL_ACTUATORS_REQUEST = frozenset({"F450", "F454", "F455", "F459", "F460", "F461", "MYHOMESERVER1"})
-STARTUP_CENTRAL_STATUS_REQUEST = frozenset({"F461", "MYHOMESERVER1"})
+# Note on Gen B (`F453`, `F453AV`, `MH200N`): per own-firmware-oracle `findings/bt-termo.md` §7.2
+# (`plant-cu4695.tsv:47`), Gen B executes `*#4*0#0*20##` in Mode `0` (`cmd:` NACKs after ~7-8 s
+# without a `0#N` pump, or ACKs immediately after `0#1` dropping `1..99` from `cmd:`). That is safe
+# for this one-shot startup sweep (actuators `1..99` arrive on `evt:` and `send_paced()` drains
+# late replies), but Gen B must NOT be added to `ALL_ZONE_REQUESTS[20]`.
+STARTUP_ALL_ACTUATORS_REQUEST = frozenset(
+    {"3488", "F450", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461", "MH200N", "MH201", "MYHOMESERVER1"}
+)
+STARTUP_CENTRAL_STATUS_REQUEST = frozenset({"3488", "F460", "F461", "MYHOMESERVER1"})
 # A zone created from the answers to the sweep's all-actuator request asks for its actuators as
 # it is added (``watch_zone_actuators``). For this long after the sweep sent that request the
 # zone is taken as served: on a live F461 the zones found that way put the same request on the
 # bus again 18 s after the sweep (2026-11-18), and on a MyHomeServer1 each one is 43 actuators.
 ALL_ACTUATORS_SWEEP_FRESH = 30.0
 CENTRAL_STATUS_REQUEST = "*#4*#0##"
-# Gateways whose emulated firmware did not forward the zone humidity request (``*#4*Z*60##``:
-# nack and nothing on the bus) in the own-firmware-oracle thermo-zone-requests suite
-# (findings/thermo-zone-requests.md on main, ``firmware_observed``, emulated firmware); F459,
-# F460, F461 and MyHomeServer1 forwarded it, and the live F461 / MyHomeServer1 answer it.
+# Gateways whose emulated or bare-metal firmware does not forward the zone humidity request
+# (``*#4*Z*60##``): own-firmware-oracle thermo-zone-requests plus bare-metal F455/MH201/L4686SDK.
+# The five humidity-forwarding gateways are 3488, F459, F460, F461, and MyHomeServer1 (confirmed live on 3488/F461/MyHomeServer1).
 # Read from the OWNd profile first (``supports_heating_humidity_request``: ``True`` / ``False``
-# wins, ``None`` = unverified, OWNd#168 in 2.0.0b14); this table is the fallback for
-# ``GenericGatewayProfile`` / brand-prefixed model strings and ``None`` (such as F455).
-HUMIDITY_REQUEST_REFUSED = frozenset({"F450", "F453", "F453AV", "F454", "F455", "H4684", "MH200", "MH200N", "MH202"})
+# wins, ``None`` = unverified); this table is the fallback for generic or unverified profiles.
+HUMIDITY_REQUEST_REFUSED = frozenset(
+    {"F450", "F453", "F453AV", "F454", "F455", "H4684", "L4686SDK", "MH200", "MH200N", "MH201", "MH202"}
+)
 # The F455 is not in the oracle: a physical F455 1.0.76 NACKed *#4*2*60## in 19 ms with nothing on
 # the bus (issue_466/F455_direct_requests_2026-11-06.jsonl, t=68.6).
-# Every gateway model the request tables can be keyed on: the twelve images the oracle emulates
+# Every gateway model the request tables can be keyed on: the thirteen images the oracle emulates
 # (results/<P>/<V>, refusing and forwarding alike) and the other models OWNd profiles, so a
 # forwarding model named with a brand prefix ("BTicino F461") is keyed as itself (``F461``)
 # and not left as the whole string. The same key on every table of #792 / #793 / #794.
 KNOWN_GATEWAY_MODELS = frozenset(
     {
-        "F450", "F452", "F452V", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461",
-        "H4684", "H4890", "MH200", "MH200N", "MH201", "MH202", "MYHOMESERVER1",
+        "3488", "F450", "F452", "F452V", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461",
+        "H4684", "H4890", "L4686SDK", "MH200", "MH200N", "MH201", "MH202", "MYHOMESERVER1",
     }
 )
-# WHO 2 SCS pre-move STOP behavior (#959): 11 of 12 emulated Linux automation gateways
-# (5 bt_luci + 6 coso libplug_automation_tr.so) plus live-verified F455 (fw 1.0.76,
+# WHO 2 SCS pre-move STOP behavior (#959): 12 of 13 emulated Linux automation gateways
+# (5 bt_luci + 7 coso libplug_automation_tr.so) plus live-verified F455 (fw 1.0.76,
 # Bus 1 capture 2026-11-25) synthesize a 2-telegram SCS sequence
 # ($03<W>00120A STOP + $03<W>001208/1209 UP/DOWN) for *2*1*W## / *2*2*W## (firmware_oracle.json
-# and mcp_index.json). MH202 (010024, older coso without pre-STOP) and bare-metal MH201 (3.3.6
-# live plant trace; also confirmed on 3.6.44) emit only the single direction telegram, so energized timed relay actuators
-# (L4671/2, F411/2, F411/4, F411U2) stop instead of reversing unless HA stops first.
+# and mcp_index.json). MH202 (010024, older coso without pre-STOP), bare-metal MH201 (3.3.6
+# live plant trace; also confirmed on 3.6.44), and bare-metal L4686SDK (012001, 0x781C) emit
+# only the single direction telegram, so energized timed relay actuators (L4671/2, F411/2,
+# F411/4, F411U2) stop instead of reversing unless HA stops first.
 COVER_PRE_MOVE_STOP_EMITTED = frozenset(
     {"3488", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461", "H4684", "MH200", "MH200N", "MYHOMESERVER1"}
 )
-COVER_PRE_MOVE_STOP_OMITTED = frozenset({"MH201", "MH202"})
+COVER_PRE_MOVE_STOP_OMITTED = frozenset({"L4686SDK", "MH201", "MH202"})
 # The models the tables know, longest first so ``MH200N`` is not read as ``MH200``.
 _ZONE_REQUEST_MODELS = sorted(
     KNOWN_GATEWAY_MODELS | ACTUATOR_REQUEST_REFUSED | HUMIDITY_REQUEST_REFUSED | set(ALL_ZONE_REQUESTS)
@@ -431,20 +465,71 @@ _ZONE_REQUEST_MODELS = sorted(
     key=len,
     reverse=True,
 )
-# Legrand 067292 Céliane 3.5" touch screen family (issue #832) SSDP model names mapped
-# to the H4890 profile until OWNd aliases them upstream.
+# Legrand 067292 Céliane 3.5" touch screen family (issue #832) and 3488 HOMETOUCH
+# catalogue/firmware spellings mapped until OWNd aliases them upstream.
 _MODEL_SPELLINGS = {
     "067292": "H4890",
     "67292": "H4890",
     "573958": "H4890",
     "078479": "H4890",
     "78479": "H4890",
+    "HW4890": "H4890",
+    "HOMETOUCH": "3488",
+    "067259": "3488",
+    "67259": "3488",
+    "SMARTDES": "3488",
+    "LGRF452": "F452",
+    "LGRMH200": "MH200",
+    "H4684IP": "H4684",
+    "003597": "F450",
+    "03597": "F450",
+    "003599": "F458",
+    "4686SDK": "L4686SDK",
+    "L4686USB": "L4686SDK",
+    "N4686SDK": "L4686SDK",
+    "NT4686SDK": "L4686SDK",
+    "3559": "L4686SDK",
+    "03559": "L4686SDK",
+    "003559": "L4686SDK",
+    "088230": "L4686SDK",
 }
+
+_NUMERIC_BOUNDARY_CHARS = (".", ":")
+_LEGRAND_SPACED_SKU_SPAN_RE = re.compile(
+    r"(?<![A-Za-z0-9.:-])([0-9])\s+([0-9]{3})\s+([0-9]{2})(?![A-Za-z0-9.:-])",
+    re.ASCII,
+)
+_MODEL_SPELLINGS_SORTED = tuple(
+    sorted(_MODEL_SPELLINGS.items(), key=lambda kv: len(kv[0]), reverse=True)
+)
+_NETWORK_ADDR_RE = re.compile(
+    r"\[[0-9A-Fa-f:]+\](?::[0-9]+)?"
+    r"|(?:[0-9A-Fa-f]{0,4}:){2,}[0-9A-Fa-f:]*"
+    r"|[0-9A-Fa-f]{2}(?:-[0-9A-Fa-f]{2}){5}"
+    r"|[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?::[0-9]+)?",
+    re.ASCII,
+)
 
 
 def _alnum(name: object) -> str:
     """A model string reduced to its upper-case letters and digits (``"BTicino F461"`` -> ``BTICINOF461``)."""
     return "".join(character for character in str(name).upper() if character.isalnum())
+
+
+def _is_isolated_numeric_span(raw: str, start: int, end: int) -> bool:
+    """True when ``raw[start:end]`` is not adjacent to digits, ``.``, ``:``, or digit-bound ``-``/``/``."""
+    before = raw[start - 1] if start > 0 else ""
+    after = raw[end] if end < len(raw) else ""
+    if (
+        before in _NUMERIC_BOUNDARY_CHARS
+        or after in _NUMERIC_BOUNDARY_CHARS
+        or before.isdigit()
+        or after.isdigit()
+    ):
+        return False
+    if before in ("-", "/") and start >= 2 and raw[start - 2].isdigit():
+        return False
+    return not (after in ("-", "/") and end + 1 < len(raw) and raw[end + 1].isdigit())
 
 
 def _resolved_model(word: str) -> str | None:
@@ -454,10 +539,14 @@ def _resolved_model(word: str) -> str | None:
     ``03565`` -> ``MH200N`` (OWNd's aliases and catalogue item numbers); spellings OWNd has no
     alias for are mapped first via ``_MODEL_SPELLINGS``.
     """
-    key = _MODEL_SPELLINGS.get(_alnum(word), word)
+    alnum = _alnum(word)
+    mapped = _MODEL_SPELLINGS.get(alnum)
+    key = mapped if mapped is not None else word
     profile = get_gateway_profile(key)
     if isinstance(profile, GenericGatewayProfile):
-        return None
+        if mapped is not None:
+            return mapped
+        return alnum if alnum in KNOWN_GATEWAY_MODELS else None
     return _alnum(profile.model_name)
 
 
@@ -467,19 +556,52 @@ def _resolve_model_key(model: str | None, *, profile: Any = None) -> str:
         name: object = getattr(profile, "model_name", None) or model or ""
     else:
         name = model or ""
-    for word in re.findall(r"[A-Za-z0-9]+", str(name)):
+    raw = str(name)
+    cleaned = _NETWORK_ADDR_RE.sub(" : ", raw)
+    cleaned = _LEGRAND_SPACED_SKU_SPAN_RE.sub(r"\1\2\3", cleaned)
+    for match in re.finditer(r"[A-Za-z0-9]+", cleaned):
+        word = match.group(0)
+        if word.isdigit() and not _is_isolated_numeric_span(cleaned, match.start(), match.end()):
+            continue
         resolved = _resolved_model(word)
         if resolved is not None:
             return resolved
-    normalized = _MODEL_SPELLINGS.get(_alnum(name), _alnum(name))
-    return next((known for known in _ZONE_REQUEST_MODELS if known in normalized), normalized)
+    alnum = _alnum(raw)
+    searchable = "".join(
+        ch for ch in cleaned.upper() if ch.isalnum() or ch in _NUMERIC_BOUNDARY_CHARS
+    )
+    for spelling, target in _MODEL_SPELLINGS_SORTED:
+        if spelling.isdigit():
+            if any(
+                _is_isolated_numeric_span(cleaned, m.start(), m.end())
+                for m in re.finditer(re.escape(spelling), cleaned)
+            ):
+                return target
+        elif spelling in searchable:
+            return target
+    for known in _ZONE_REQUEST_MODELS:
+        if known.isdigit():
+            if any(
+                _is_isolated_numeric_span(cleaned, m.start(), m.end())
+                for m in re.finditer(re.escape(known), cleaned)
+            ):
+                return known
+        elif known in searchable:
+            return known
+    if (
+        alnum in _ZONE_REQUEST_MODELS
+        or alnum in _MODEL_SPELLINGS
+        or (alnum.isdigit() and _resolved_model(alnum) is not None)
+    ):
+        return ""
+    return alnum
 
 
 def gateway_emits_cover_pre_move_stop(model: str | None, *, profile: Any = None) -> bool | None:
     """Return whether a gateway injects an SCS STOP (120A) ahead of UP/DOWN (1208/1209) (#959).
 
     Read from the OWNd profile first when present; otherwise from the firmware-oracle and
-    live-trace tables (``True`` on 11/12 emulated Linux automation gateways, ``False`` on
+    live-trace tables (``True`` on 12/13 emulated Linux automation gateways, ``False`` on
     ``MH201`` and ``MH202``, ``None`` when unmeasured).
     """
     emits = getattr(profile, "emits_cover_pre_move_stop", None)
@@ -786,10 +908,10 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         firmware: str | None = self.gateway.firmware
         return firmware
 
-    @property
-    def supports_zone_status(self) -> bool:
-        """Whether the gateway supports point-to-point zone status queries (*#4*Z##)."""
-        profile = getattr(getattr(self, "gateway", None), "profile", None)
+    @staticmethod
+    def _own_supports_zone_status(handler: MyHOMEGatewayHandler) -> bool:
+        """Whether ``handler`` itself supports point-to-point zone status queries (*#4*Z##)."""
+        profile = getattr(getattr(handler, "gateway", None), "profile", None)
         supported = getattr(profile, "supports_heating_zone_status", None)
         if isinstance(supported, bool):
             return supported
@@ -797,9 +919,9 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         # "HL4684"), and the profile model _profile_for_model resolves it to (L4684, NT4684,
         # H/L4684, HL4684, HC4684, and MyHOME_Suite catalogue codes such as 003598).
         names = (
-            self.model.upper(),
-            _alnum(self.model),
-            str(_profile_for_model(self.model).model_name).upper(),
+            handler.model.upper(),
+            _alnum(handler.model),
+            str(_profile_for_model(handler.model).model_name).upper(),
         )
         return not any(
             k in norm
@@ -817,6 +939,14 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 "H4684",
             )
         )
+
+    @property
+    def supports_zone_status(self) -> bool:
+        """Whether the gateway serving WHO 4 supports point-to-point zone status queries (*#4*Z##)."""
+        target = self._who4_target()
+        if target is not self and isinstance(getattr(target, "model", None), str):
+            return MyHOMEGatewayHandler._own_supports_zone_status(target)
+        return MyHOMEGatewayHandler._own_supports_zone_status(self)
 
     @property
     def _model_key(self) -> str:
@@ -1000,9 +1130,9 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                     )
                     continue
                 # The one request for every zone first: it also serves a gateway that refuses
-                # the zone form (the F455 answers *#4*0#0*20## with every actuator). Left to
-                # ask on their own: zones behind an interface, and on a gateway that refuses the
-                # zone form an actuator named by a thermo switch (``Z#N``, #873), which alone
+                # the zone form (the F455 and MH201 answer *#4*0#0*20## with every actuator).
+                # Left to ask on their own: zones behind an interface, and on a gateway that refuses
+                # the zone form an actuator named by a thermo switch (``Z#N``, #873), which alone
                 # does not call for every actuator of the plant.
                 all_zones = target.all_zone_request(dimension)
                 own_actuators = dimension == 20 and target.zone_actuator_request_refused
@@ -1074,6 +1204,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                             target.model,
                         )
                         wheres = [where for where in wheres if not _is_pump_actuator_where(where)]
+                if not wheres:
+                    continue
                 for where in wheres:
                     # One zone the builder rejects must not drop the others of the batch.
                     try:
@@ -1191,7 +1323,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
     @property
     def sound_status_request_refused(self) -> bool:
         """Whether this gateway drops the sound status request (``*#16*0*5##``)."""
-        if not self._profile_supports_who(16):
+        if not self._profile_supports_who_tx(16):
             return True
         return self._model_key in SOUND_STATUS_REQUEST_REFUSED
 
@@ -1267,7 +1399,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
     def interface_zone_request_refused(self) -> bool:
         """Whether WHO 4 requests behind an ``#4#II`` interface are dropped, misrouted, or crash the gateway.
 
-        Zero of the twelve emulated gateways in own-firmware-oracle (``findings/thermo-zone-requests.md``)
+        Zero of the thirteen emulated gateways in own-firmware-oracle (``findings/thermo-zone-requests.md``)
         emit ``$06EC`` / ``$06E4`` interface-routed SCS frames for WHO 4: gateways either NACK/drop them,
         truncate ``Z#4#II`` at ``#`` and cross-poll local zone ``Z`` on the main bus, or on MH202 ``010024``
         misparse trailing ``#4#01`` as local zone 4 actuator 1 and crash ``coso`` with ``SIGSEGV`` on
@@ -1476,17 +1608,43 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             if not self._ended_by_auth_refusal():
                 raise
 
+    def _is_remote_tcp(self) -> bool:
+        """Return True when the gateway is reached over a non-loopback LAN address."""
+        host = str(getattr(self.gateway, "host", None) or getattr(self, "host", None) or "").strip().lower()
+        if host.startswith("[") and host.endswith("]"):
+            host = host[1:-1]
+        return bool(host) and host not in ("127.0.0.1", "::1", "localhost")
+
     def profile_supports_who(self, who: int) -> bool:
-        """Return whether the startup sweep asks this gateway's profile about a WHO."""
+        """Return whether this gateway's profile supports receiving/handling ``who``."""
         return self._profile_supports_who(who)
 
+    def profile_supports_who_tx(self, who: int) -> bool:
+        """Return whether this gateway's profile supports standard command TX for ``who``."""
+        return self._profile_supports_who_tx(who)
+
+    def _effective_profile(self) -> Any:
+        """Return the effective OWNd profile without mutating ``self.gateway.profile``.
+
+        Brand-prefixed or compound model strings (e.g. ``"BTicino F460"``, ``"HomeTouch 3488"``,
+        ``"BTicino H/L4684"``, ``"Legrand 0 035 97"``) keep ``self.gateway.profile`` as a
+        ``GenericGatewayProfile`` while ``self._model_key`` resolves the canonical model key.
+        Resolve that canonical profile here so WHO support, ``rx_only_who``, and
+        ``remote_blocked_who`` checks stay aligned with ``topology._profile_and_model()``.
+        """
+        profile = getattr(self.gateway, "profile", None)
+        if isinstance(profile, GenericGatewayProfile) and self._model_key in _ZONE_REQUEST_MODELS:
+            fw = getattr(self.gateway, "firmware", None)
+            return _profile_for_model(self._model_key, fw if isinstance(fw, str) else None)
+        return profile
+
     def _profile_supports_who(self, who: int) -> bool:
-        """Return whether the gateway profile advertises a WHO subsystem (True when unknown).
+        """Return whether the gateway profile advertises a WHO subsystem for RX/general use (True when unknown).
 
         The H4684's WHO 22 from firmware 6.0.0 comes from the firmware-aware OWNd profile
         (``_profile_for_model(model, firmware)``, refreshed on ``*#13**16*V*R*B##``).
         """
-        profile = getattr(self.gateway, "profile", None)
+        profile = self._effective_profile()
         if who in (6, 8):
             if self._model_key in DOOR_ENTRY_AV_MODELS or self._model_key in DOOR_ENTRY_MH_BRIDGE_AV_MODELS:
                 return True
@@ -1498,13 +1656,42 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 return False
             if isinstance(profile, GenericGatewayProfile):
                 return True
-        supports = getattr(profile, "supports_who", None)
-        if not callable(supports):
+        supports_rx = defined_callable(profile, "supports_who_rx")
+        if supports_rx is not None:
+            try:
+                return bool(supports_rx(who, remote=self._is_remote_tcp()))
+            except TypeError:  # pragma: no cover - tolerate mocks without remote kwarg
+                pass
+            except Exception:  # pragma: no cover - defensive against foreign profile objects
+                return True
+        supports = defined_callable(profile, "supports_who")
+        if supports is None:
             return True
         try:
             return bool(supports(who))
         except Exception:  # pragma: no cover - defensive against foreign profile objects
             return True
+
+    def _profile_supports_who_tx(self, who: int) -> bool:
+        """Return whether the gateway profile supports standard command TX for ``who``.
+
+        Excludes RX-only subsystems (e.g. WHO 8 on ``HlsNeeded=8`` gateways such as 3488/F453AV,
+        WHO 9 on H4684, WHO 15 on MH201) and non-loopback ``BlockWho`` subsystems on F460.
+        """
+        if not self._profile_supports_who(who):
+            return False
+        profile = self._effective_profile()
+        rx_only = getattr(profile, "rx_only_who", ())
+        if isinstance(rx_only, (tuple, list, set, frozenset)) and who in rx_only:
+            return False
+        remote_blocked = getattr(profile, "remote_blocked_who", ())
+        if (
+            self._is_remote_tcp()
+            and isinstance(remote_blocked, (tuple, list, set, frozenset))
+            and who in remote_blocked
+        ):
+            return False
+        return True
 
     def _natively_hears_who(self, who: int) -> bool:
         """Return whether this gateway hears ``who`` on its local bus without an external F422 bridge."""
@@ -1645,6 +1832,10 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                     written.done() and not written.cancelled() and written.exception() is None
                 ):
                     delivered.append(frame)
+                # Wait for the bus to go quiet before the next request. This also drains
+                # late replies 9..N after bt_termo's 8-reply cap (findings/bt-termo.md
+                # QUIRK-08: *#4*0#0*20## and *#4*0*60## return *#*1## after reply #8
+                # while replies 9..N continue arriving on the event session).
                 await self._wait_for_bus_quiet(time.monotonic())
                 if getattr(cmd, "who", None) == 4:
                     await self._wait_for_who4_recovery(written)
@@ -1768,9 +1959,9 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             if who in getattr(self, "delegated_away_whos", set()):
                 LOGGER.debug("%s Skipping WHO=%s discovery: delegated to a secondary gateway.", self.log_id, who)
                 continue
-            if not self._profile_supports_who(who):
+            if not self._profile_supports_who_tx(who):
                 LOGGER.debug(
-                    "%s Skipping WHO=%s discovery: not supported by %s profile.",
+                    "%s Skipping WHO=%s discovery: not supported for TX by %s profile.",
                     self.log_id,
                     who,
                     self.gateway.model_name,
@@ -1935,11 +2126,14 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         """Claim the sole point-to-point WHERE with an in-flight dimension request (#777)."""
         if who not in (13, 1013) and who in self.delegated_away_whos:
             sec = self._get_secondary_for_who(who)
-            if sec is not None and sec.is_connected and peer_handles_who(sec, int(who)):
+            if sec is not None and sec.is_connected and peer_handles_who_tx(sec, int(who)):
                 return sec._command_pool.claim_in_flight_dimension_where(who, dimension)
         if who not in (13, 1013) and not self.is_connected:
             standby = self._get_standby_gateway()
-            if standby is not None and standby.is_connected and standby._profile_supports_who(int(who)):
+            tx_check = defined_callable(
+                standby, "_profile_supports_who_tx", "_profile_supports_who"
+            )
+            if standby is not None and standby.is_connected and (tx_check is None or tx_check(int(who))):
                 return standby._command_pool.claim_in_flight_dimension_where(who, dimension)
         return self._command_pool.claim_in_flight_dimension_where(who, dimension)
 

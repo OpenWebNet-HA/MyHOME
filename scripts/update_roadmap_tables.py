@@ -61,13 +61,16 @@ MODEL_CANONICAL_ALIASES: dict[str, str] = {
     "LN4890A": "LN4890",
     "MHS1": "MyHomeServer1",
     "MYHOMESERVER1": "MyHomeServer1",
-    # The 3488 HOMETOUCH is set up under the model name MyHomeServer1 and counted with it
-    # (docs/trace-availability.md); ``g3488_*`` are its traces in who4_four_gateways_2026_11_18.
+    # The 3488 HOMETOUCH (Legrand 067259) shares the Gen D bt_termo stack with MyHomeServer1
+    # and is counted with it in docs/trace-availability.md (g3488_* in who4_four_gateways_2026_11_18).
     "3488": "MyHomeServer1",
+    "067259": "MyHomeServer1",
     "G3488": "MyHomeServer1",
     "F459": "F459",
     "F454": "F454",
     "F455": "F455",
+    "F450": "F450",
+    "F460": "F460",
     "F461": "F461",
     "MH202": "MH202",
     "MH201": "MH201",
@@ -158,6 +161,24 @@ GATEWAY_ROADMAP_ROWS: tuple[GatewayRoadmapRowSpec, ...] = (
         models=("F459",),
         covered_note="*None needed — WHO 1013 code 65 & WHO 4 capture active in CI.*",
         missing_target="**Production plant trace**: Capture from a BTicino F459 plant server.",
+    ),
+    GatewayRoadmapRowSpec(
+        key="f450",
+        display_name="**F450**",
+        mermaid_id="GW_F450",
+        mermaid_title="F450",
+        models=("F450",),
+        covered_note="*None needed — BACnet/OpenWebNet thermoregulation gateway plant active in CI.*",
+        missing_target="**Production plant trace**: Physical WHO 4 & WHO 1013 capture from an F450 gateway (oracle-verified on `020010`).",
+    ),
+    GatewayRoadmapRowSpec(
+        key="f460",
+        display_name="**F460 Web Server**",
+        mermaid_id="GW_F460",
+        mermaid_title="F460",
+        models=("F460",),
+        covered_note="*None needed — DIN Ethernet Web Server plant active in CI.*",
+        missing_target="**Production plant trace**: Physical WHO 1013 & OpenWebNet capture from an F460 gateway (oracle-verified on `020012`).",
     ),
     GatewayRoadmapRowSpec(
         key="f461",
@@ -594,7 +615,9 @@ _FREE_TEXT_MODEL_TOKENS: tuple[str, ...] = (
     "F453",
     "F454",
     "F455",
+    "F450",
     "F459",
+    "F460",
     "F461",
     "MH200N",
     "MH200",

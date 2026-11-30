@@ -78,7 +78,7 @@ async def test_a_zone_that_reported_everything_else_is_still_asked_for_its_state
     assert _queued(handler) == ["*#4*4#1*20##", "*#4*4*19##"]
 
 
-@pytest.mark.parametrize("model", ["F454", "F461", "MH201", "MH200", "MyHomeServer1", "Generic"])
+@pytest.mark.parametrize("model", ["F454", "F461", "MH200", "MyHomeServer1", "Generic"])
 async def test_no_dimension_19_where_the_zone_form_is_not_refused(hass, model) -> None:
     """Elsewhere the zone is asked ``*#4*Z*20##`` when it is added, or the gateway drops every actuator read."""
     handler = _handler(hass, model)

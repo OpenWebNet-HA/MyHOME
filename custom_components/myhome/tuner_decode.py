@@ -3,10 +3,10 @@
 On the SCS bus an F500 / F500N tuner broadcasts a single ``D2`` telegram for
 each tuning or RDS update. Inside BTicino gateways, ``bt_difson`` translates
 those telegrams to WHO=16 (source ``10S``) and ``bt_multi`` translates them to
-WHO=22 (compound source ``5#2#S``). Legacy gateways (MH200, H4684, MH202) run
-``bt_difson`` only; dual-stack gateways (MH200N, F454, F453AV) run both daemons
+WHO=22 (compound source ``5#2#S``). Legacy gateways (MH200, H4684 FW 2.x, L4686SDK) run ``bt_difson`` / WHO=16 only;
+dual-stack gateways (F453, F453AV, MH200N, MH202, F454, F459) run both daemons
 and emit mirrored WHO=16 and WHO=22 reports; modern gateways (MyHomeServer1,
-F459, F460, F461) ship ``bt_multi`` only and report exclusively on WHO=22:
+3488, F460, F461) ship ``bt_multi`` only and report exclusively on WHO=22:
 
 ======================  ====================  ==========================
 Fact                    WHO=16 (source 10S)   WHO=22 (source 5#2#S)
