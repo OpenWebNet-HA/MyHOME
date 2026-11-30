@@ -58,7 +58,12 @@ ZONE_3_TEMPERATURE = "*#4*3*0*0255##"
     ],
 )
 def test_what_replaces_the_general_request_at_start(hass: HomeAssistant, model: str, who4: list[str]) -> None:
-    frames = _handler(hass, model)._discovery_frames()
+    handler = _handler(hass, model)
+    if model == "F460":
+        # Stock F460 BlockWho blocks WHO 4 on remote LAN clients; loopback (127.0.0.1) runs the sweep.
+        assert [frame for frame in handler._discovery_frames() if frame.startswith("*#4*")] == []
+        handler.gateway.host = "127.0.0.1"
+    frames = handler._discovery_frames()
     assert [frame for frame in frames if frame.startswith("*#4*")] == who4
 
 

@@ -506,6 +506,8 @@ def test_the_hardware_table_names_what_the_sweep_sends_in_place_of_the_general_r
     """Audit: "WHO 1, 2, 18 (firmware drops `*#4*0##`)" next to notes that list two WHO 4 requests."""
     for row in ugp.GATEWAY_DISCOVERY_METADATA:
         handler = _handler(hass, str(row["profile_name"]))
+        if str(row["profile_name"]) == "F460":
+            handler.gateway.host = "127.0.0.1"
         general = ugp.GENERAL_ZONE_STATUS in ugp.cast_list(row.get("sweep_omits"))
         sent = [frame for frame in handler._discovery_frames() if frame.startswith("*#4*")]
         assert sent == (ugp.cast_list(row.get("sweep_replaces")) if general else [ugp.GENERAL_ZONE_STATUS]), row["model"]

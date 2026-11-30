@@ -84,7 +84,7 @@ from .topology import (
     DOOR_ENTRY_WHO6_ONLY_MODELS,
     DOOR_ENTRY_WHO8_ONLY_MODELS,
     GatewayTopologyMixin,
-    peer_handles_who,
+    peer_handles_who_tx,
 )
 
 __all__ = [
@@ -153,6 +153,10 @@ def _call_get_gateway_profile(
     return fn(model)
 
 
+_ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
+_LEGRAND_SPACED_SKU_RE = re.compile(r"^[0-9] [0-9]{3} [0-9]{2}$")
+
+
 def _profile_for_model(
     model: str | None, firmware: str | None = None, *, lookup: Any = None
 ) -> Any:
@@ -160,11 +164,20 @@ def _profile_for_model(
 
     SSDP spellings such as ``H/L4684`` / ``HL4684`` / ``HC4684`` are aliased by the pinned OWNd
     itself (OWNd#147, in OWNd 2.0.0b13). Touch screen family spellings (067292, etc.) are mapped
-    via ``_MODEL_SPELLINGS`` (#832).
+    via ``_MODEL_SPELLINGS`` (#832), rejecting MAC/IP/decimal/hyphen/slash-delimited fragments
+    so they never bypass OWNd's delimiter guard.
     """
     profile = _call_get_gateway_profile(model, firmware, lookup=lookup)
     if isinstance(profile, GenericGatewayProfile) and model:
-        mapped = _MODEL_SPELLINGS.get(_alnum(model))
+        raw = str(model).strip()
+        if ":" in raw or "." in raw:
+            return profile
+        alnum = _alnum(raw)
+        if _ASCII_DIGITS_RE.fullmatch(alnum) and not (
+            _ASCII_DIGITS_RE.fullmatch(raw) or _LEGRAND_SPACED_SKU_RE.fullmatch(raw)
+        ):
+            return profile
+        mapped = _MODEL_SPELLINGS.get(alnum)
         if mapped is not None:
             return _call_get_gateway_profile(mapped, firmware, lookup=lookup)
     return profile
@@ -237,7 +250,7 @@ GENERAL_ZONE_REQUEST_REFUSED = frozenset(
 # holds a command session for those 9 s.
 SOUND_STATUS_REQUEST_REFUSED = frozenset(
     {"3488", "F450", "F460", "F461", "MH201", "MYHOMESERVER1"}
-)  # *#16*0*5## (MH202 and F459 ship & route bt_difson; oracle YAMLs omitted it; MH201 has no WHO 16)
+)  # *#16*0*5## (MH202 and F459 ship & route bt_difson, verified in own-firmware-oracle#102; MH201 has no WHO 16)
 # Zones of these SCS-only gateways report nothing after the startup sweep, so each zone asks
 # for its temperature (*#4*Z*0##, one bus query answered in ~120 ms on a populated zone): the
 # single-session or uncaptured models refusing *#4*0## whose *#4*Z## is expanded into four bus
@@ -455,10 +468,17 @@ _MODEL_SPELLINGS = {
     "LGRF452": "F452",
     "LGRMH200": "MH200",
     "H4684IP": "H4684",
+    "003597": "F450",
+    "03597": "F450",
     "003599": "F458",
     "4686SDK": "L4686SDK",
     "L4686USB": "L4686SDK",
+    "N4686SDK": "L4686SDK",
+    "NT4686SDK": "L4686SDK",
     "3559": "L4686SDK",
+    "03559": "L4686SDK",
+    "003559": "L4686SDK",
+    "088230": "L4686SDK",
 }
 
 _NUMERIC_BOUNDARY_CHARS = (".", ":")
@@ -1227,7 +1247,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
     @property
     def sound_status_request_refused(self) -> bool:
         """Whether this gateway drops the sound status request (``*#16*0*5##``)."""
-        if not self._profile_supports_who(16):
+        if not self._profile_supports_who_tx(16):
             return True
         return self._model_key in SOUND_STATUS_REQUEST_REFUSED
 
@@ -1512,12 +1532,23 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             if not self._ended_by_auth_refusal():
                 raise
 
+    def _is_remote_tcp(self) -> bool:
+        """Return True when the gateway is reached over a non-loopback LAN address."""
+        host = str(getattr(self.gateway, "host", None) or getattr(self, "host", None) or "").strip().lower()
+        if host.startswith("[") and host.endswith("]"):
+            host = host[1:-1]
+        return bool(host) and host not in ("127.0.0.1", "::1", "localhost")
+
     def profile_supports_who(self, who: int) -> bool:
-        """Return whether the startup sweep asks this gateway's profile about a WHO."""
+        """Return whether this gateway's profile supports receiving/handling ``who``."""
         return self._profile_supports_who(who)
 
+    def profile_supports_who_tx(self, who: int) -> bool:
+        """Return whether this gateway's profile supports standard command TX for ``who``."""
+        return self._profile_supports_who_tx(who)
+
     def _profile_supports_who(self, who: int) -> bool:
-        """Return whether the gateway profile advertises a WHO subsystem (True when unknown).
+        """Return whether the gateway profile advertises a WHO subsystem for RX/general use (True when unknown).
 
         The H4684's WHO 22 from firmware 6.0.0 comes from the firmware-aware OWNd profile
         (``_profile_for_model(model, firmware)``, refreshed on ``*#13**16*V*R*B##``).
@@ -1534,6 +1565,14 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 return False
             if isinstance(profile, GenericGatewayProfile):
                 return True
+        supports_rx = getattr(profile, "supports_who_rx", None)
+        if callable(supports_rx):
+            try:
+                return bool(supports_rx(who, remote=self._is_remote_tcp()))
+            except TypeError:  # pragma: no cover - tolerate mocks without remote kwarg
+                pass
+            except Exception:  # pragma: no cover - defensive against foreign profile objects
+                return True
         supports = getattr(profile, "supports_who", None)
         if not callable(supports):
             return True
@@ -1541,6 +1580,21 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             return bool(supports(who))
         except Exception:  # pragma: no cover - defensive against foreign profile objects
             return True
+
+    def _profile_supports_who_tx(self, who: int) -> bool:
+        """Return whether the gateway profile supports standard command TX for ``who``.
+
+        Excludes RX-only subsystems (e.g. WHO 8 on ``HlsNeeded=8`` gateways such as 3488/F453AV,
+        WHO 9 on H4684, WHO 15 on MH201) and non-loopback ``BlockWho`` subsystems on F460.
+        """
+        if not self._profile_supports_who(who):
+            return False
+        profile = getattr(self.gateway, "profile", None)
+        if who in (getattr(profile, "rx_only_who", ()) or ()):
+            return False
+        if self._is_remote_tcp() and who in (getattr(profile, "remote_blocked_who", ()) or ()):
+            return False
+        return True
 
     def _natively_hears_who(self, who: int) -> bool:
         """Return whether this gateway hears ``who`` on its local bus without an external F422 bridge."""
@@ -1808,9 +1862,9 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             if who in getattr(self, "delegated_away_whos", set()):
                 LOGGER.debug("%s Skipping WHO=%s discovery: delegated to a secondary gateway.", self.log_id, who)
                 continue
-            if not self._profile_supports_who(who):
+            if not self._profile_supports_who_tx(who):
                 LOGGER.debug(
-                    "%s Skipping WHO=%s discovery: not supported by %s profile.",
+                    "%s Skipping WHO=%s discovery: not supported for TX by %s profile.",
                     self.log_id,
                     who,
                     self.gateway.model_name,
@@ -1974,11 +2028,14 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         """Claim the sole point-to-point WHERE with an in-flight dimension request (#777)."""
         if who not in (13, 1013) and who in self.delegated_away_whos:
             sec = self._get_secondary_for_who(who)
-            if sec is not None and sec.is_connected and peer_handles_who(sec, int(who)):
+            if sec is not None and sec.is_connected and peer_handles_who_tx(sec, int(who)):
                 return sec._command_pool.claim_in_flight_dimension_where(who, dimension)
         if who not in (13, 1013) and not self.is_connected:
             standby = self._get_standby_gateway()
-            if standby is not None and standby.is_connected and standby._profile_supports_who(int(who)):
+            tx_check = getattr(standby, "_profile_supports_who_tx", None) or getattr(
+                standby, "_profile_supports_who", None
+            )
+            if standby is not None and standby.is_connected and (not callable(tx_check) or tx_check(int(who))):
                 return standby._command_pool.claim_in_flight_dimension_where(who, dimension)
         return self._command_pool.claim_in_flight_dimension_where(who, dimension)
 

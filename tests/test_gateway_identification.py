@@ -1474,7 +1474,10 @@ def test_tz_999_suppressed_on_all_local_manage_time_gateways(dev_reg, issues, mo
 
 def test_model_spellings_and_gateway_tiers():
     """Verify newly added firmware/catalogue aliases resolve to canonical models and tiers."""
-    from custom_components.myhome.gateway import _resolve_model_key
+    from OWNd.profiles import F450Profile, GenericGatewayProfile, L4686SDKProfile
+
+    from custom_components.myhome.const import WHO1013_OBJECT_MODELS
+    from custom_components.myhome.gateway import _profile_for_model, _resolve_model_key
     from custom_components.myhome.topology import gateway_tier
 
     for raw, expected in (
@@ -1483,21 +1486,79 @@ def test_model_spellings_and_gateway_tiers():
         ("LGRF452", "F452"),
         ("LGRMH200", "MH200"),
         ("H4684_IP", "H4684"),
+        ("003597", "F450"),
+        ("03597", "F450"),
         ("003599", "F458"),
         ("4686SDK", "L4686SDK"),
         ("L4686USB", "L4686SDK"),
+        ("N4686SDK", "L4686SDK"),
+        ("NT4686SDK", "L4686SDK"),
         ("3559", "L4686SDK"),
+        ("03559", "L4686SDK"),
+        ("003559", "L4686SDK"),
+        ("088230", "L4686SDK"),
     ):
         assert _resolve_model_key(raw) == expected, raw
 
+    # Spaced Legrand SKU formatting still resolves via _profile_for_model
+    assert isinstance(_profile_for_model("0 035 97"), F450Profile)
+    assert isinstance(_profile_for_model("0 882 30"), L4686SDKProfile)
+
+    # Delimiter-separated MAC/IP/date/version fragments must NOT bypass OWNd's delimiter guard
+    for non_model in (
+        "06:72:92",
+        "06.72.92",
+        "06-72-92",
+        "06 72 92",
+        "34:88",
+        "34-88",
+        "35:59",
+        "35-59",
+        "35/59",
+        "35_59",
+        "35 59",
+        "00-35-97",
+        "00:35:99",
+        "08-82-30",
+        "f4:54",
+    ):
+        assert isinstance(_profile_for_model(non_model), GenericGatewayProfile), non_model
+
+    # WHO 1013 modobj table includes F450 (52) and F460 (132)
+    assert WHO1013_OBJECT_MODELS["52"] == ("F450", "003597")
+    assert WHO1013_OBJECT_MODELS["132"] == ("F460",)
+
+    # F460 stays Tier 3 because stock fw 2.0.12 BlockWho blocks LAN TCP WHOs
     assert gateway_tier("F459") == 1
-    assert gateway_tier("F460") == 1
+    assert gateway_tier("F460") == 3
     assert gateway_tier("F455") == 1
     assert gateway_tier("3488") == 2
     assert gateway_tier("067259") == 2
     assert gateway_tier("HW4890") == 2
     assert gateway_tier("F450") == 3
     assert gateway_tier("L4686SDK") == 3
+
+
+def test_who1013_code_52_and_132_identification_and_tz999_suppression(dev_reg, issues):
+    """WHO 1013 DIM 1 identifies F450 (code 52) and F460 (code 132) and suppresses F460 TZ=999."""
+    h_f450 = _handler({"name": "Generic"}, title="Generic Gateway")
+    h_f450.gateway.model_name = "Generic"
+    h_f450._handle_gateway_identity_diagnostics(OWNEvent.parse("*#1013**1*52*15*1*0##"))
+    assert h_f450._who1013["code"] == "52"
+    assert h_f450._who1013["model"] == "F450"
+
+    h_f460 = _handler({"name": "Generic"}, title="Generic Gateway")
+    h_f460.gateway.model_name = "Generic"
+    with (
+        patch("custom_components.myhome.gateway.async_create_unconfigured_timezone_issue") as create_tz,
+        patch("custom_components.myhome.gateway.async_delete_unconfigured_timezone_issue") as delete_tz,
+    ):
+        h_f460._handle_gateway_identity_diagnostics(OWNEvent.parse("*#1013**1*132*15*5*0##"))
+        assert h_f460._who1013["code"] == "132"
+        assert h_f460._who1013["model"] == "F460"
+        h_f460._handle_gateway_diagnostics(OWNEvent.parse("*#13**0*12*30*00*999##"))
+    create_tz.assert_not_called()
+    assert delete_tz.called
 
 
 

@@ -49,19 +49,19 @@ MH201_TRACE = TRACES / "issue_466" / "myhome_trace_MH201_all_2026-09-25T19-05-42
 ZONE_TEMPERATURE = re.compile(r"^\*#4\*(\d{1,2})\*0\*(\d{4})##$")  # *#4*Z*0*TTTT## of a plain zone 1..99
 
 
-def _entry(model: str) -> MagicMock:
+def _entry(model: str, *, host: str = "192.0.2.185") -> MagicMock:
     entry = MagicMock()
     entry.entry_id = f"entry-{model}"
     entry.data = {
-        CONF_HOST: "192.0.2.185", CONF_PORT: 20000, CONF_PASSWORD: "x",
+        CONF_HOST: host, CONF_PORT: 20000, CONF_PASSWORD: "x",
         CONF_NAME: model, CONF_FIRMWARE: "2.0.11", CONF_MAC: MAC,
     }
     entry.runtime_data = None
     return entry
 
 
-def _handler(hass, model: str) -> MyHOMEGatewayHandler:
-    return MyHOMEGatewayHandler(hass, _entry(model))
+def _handler(hass, model: str, *, host: str = "192.0.2.185") -> MyHOMEGatewayHandler:
+    return MyHOMEGatewayHandler(hass, _entry(model, host=host))
 
 
 def _zone(hass, handler, where="3", fan=False, **kwargs) -> MyHOMEClimate:
@@ -95,6 +95,14 @@ def test_sweep_skips_requests_the_gateway_refuses(hass, model, zone_sweep, sound
     assert ("*#16*0*5##" in frames) is sound
     if model == "F450":
         assert frames == ["*#4*0#0*20##"]
+    elif model == "F460":
+        # Remote LAN TCP hits cfg/openserver BlockWho=0,1,2,9,4,14,15,18,22,29;
+        # loopback (127.0.0.1 / SSH tunnel) bypasses BlockWho and runs the full sweep.
+        assert frames == []
+        local_frames = _handler(hass, model, host="127.0.0.1")._discovery_frames()
+        assert local_frames == [
+            "*#1*0##", "*#2*0##", "*#4*#0##", "*#4*0#0*20##", "*#18*51*51##", "*#18*51*113##",
+        ]
     else:
         assert frames[:2] == ["*#1*0##", "*#2*0##"]
 
@@ -112,7 +120,10 @@ def test_hardware_compatibility_table_matches_the_sweep(hass):
 
     assert len(ugp.GATEWAY_DISCOVERY_METADATA) == 15
     for row in ugp.calibrate_discovery_with_ownd():
-        frames = _handler(hass, str(row["profile_name"]))._discovery_frames()
+        # F460's shipped translator table corresponds to loopback (127.0.0.1), where
+        # openserver skips BlockWho; non-localhost LAN sweeps are explicitly tested above.
+        host = "127.0.0.1" if str(row["profile_name"]) == "F460" else "192.0.2.185"
+        frames = _handler(hass, str(row["profile_name"]), host=host)._discovery_frames()
         omitted = [frame for who, frame in DISCOVERY_REQUESTS if who in row["queried_whos"] and frame not in frames]
         assert omitted == list(row["sweep_omits"]), row["model"]
         assert sorted({who for who, frame in DISCOVERY_REQUESTS if frame in frames}) == ugp.sweep_whos(row), row["model"]

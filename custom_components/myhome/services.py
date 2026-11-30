@@ -66,6 +66,7 @@ _WHO4_DIMENSIONLESS_STATUS_RE = re.compile(r"\*#4\*([^*]+)##", re.ASCII)
 _WHO13_NETWORK_DIM_CRASH_RE = re.compile(
     r"\*#13\*[^*]*\*#?1[012](?:\*[^#]*)?##", re.ASCII
 )
+_L4686SDK_CLOCK_RESET_RE = re.compile(r"\*#13\*0\*[01]##", re.ASCII)
 
 
 def is_valid_ascii_own_frame(frame: str) -> bool:
@@ -202,6 +203,12 @@ def gateway_crash_frame_reason(handler: Any, frame: str) -> str | None:
         return (
             f"WHO 13 network dimensions 10, 11 and 12 crash the gateway daemon on {model_key} "
             "(own-firmware-oracle who13-identification)"
+        )
+    if model_key == "L4686SDK" and _L4686SDK_CLOCK_RESET_RE.fullmatch(clean) is not None:
+        return (
+            "WHO 13 time/date read (*#13*0*0## / *#13*0*1##) ignores the '#' write flag on "
+            "L4686SDK (4686SDK_012001.HEX 0xA92C..0xAB58) and broadcasts 00:00:00 / 00/00/0000 "
+            "onto the SCS bus"
         )
     if clean.startswith("*#4*") and _effective_who4_model_key(handler, model_key) == "MH202":
         if _is_mh202_who4_crash_frame(clean):

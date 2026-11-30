@@ -292,8 +292,8 @@ GATEWAY_DISCOVERY_METADATA: list[dict[str, object]] = [
         "pinned_whos": [1, 2, 4, 18],
         "sweep_omits": [GENERAL_ZONE_STATUS],
         "sweep_replaces": [CENTRAL_UNIT_STATUS, ALL_ACTUATORS_STATUS],
-        "notes": "Same AArch64 translator stack as F461 (WHO 22 sound only, no `bt_difson`; drops `*#4*0##`, so the sweep asks `*#4*#0##` and `*#4*0#0*20##` in its place; alarm query omitted). Stock `cfg/openserver` sets `BlockWho` on non-localhost TCP clients.",
-        "notes_without_who16": "Same AArch64 translator stack as F461 (WHO 22 sound only, no `bt_difson`; drops `*#4*0##`, so the sweep asks `*#4*#0##` and `*#4*0#0*20##` in its place; alarm query omitted). Stock `cfg/openserver` sets `BlockWho` on non-localhost TCP clients.",
+        "notes": "Same AArch64 translator stack as F461 (WHO 22 sound only, no `bt_difson`; drops `*#4*0##`, so the sweep asks `*#4*#0##` and `*#4*0#0*20##` in its place; alarm query omitted). Stock `cfg/openserver` sets `BlockWho` on non-localhost TCP clients (startup sweep skipped over remote LAN; full sweep runs on localhost/`127.0.0.1`).",
+        "notes_without_who16": "Same AArch64 translator stack as F461 (WHO 22 sound only, no `bt_difson`; drops `*#4*0##`, so the sweep asks `*#4*#0##` and `*#4*0#0*20##` in its place; alarm query omitted). Stock `cfg/openserver` sets `BlockWho` on non-localhost TCP clients (startup sweep skipped over remote LAN; full sweep runs on localhost/`127.0.0.1`).",
     },
     {
         "model": "**F461**",

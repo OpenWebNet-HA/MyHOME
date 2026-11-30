@@ -543,11 +543,13 @@ WHO1013_OBJECT_MODELS: dict[str, tuple[str, ...]] = {
     "42": ("F453",),
     "44": ("MH200N", "003565"),
     "51": ("F454", "003598"),
+    "52": ("F450", "003597"),
     "54": ("MH4892", "MH4893", "067267", "067268"),
     "55": ("MH4892C", "MH4893C", "067228", "067219"),
     "65": ("F459",),
     "67": ("MyHomeServer1",),
     "105": ("F458", "003599"),
+    "132": ("F460",),
     "134": ("F461",),
 }
 # WHO=1013 dimension 1 OBJECT_MODEL values confirmed on physical hardware that are kept

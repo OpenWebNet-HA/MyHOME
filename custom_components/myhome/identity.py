@@ -407,7 +407,7 @@ class GatewayIdentityMixin:
                 if self.config_entry:
                     if (
                         _gw._resolve_model_key(self.model) in ("F461", "F460", "MYHOMESERVER1", "3488")
-                        or self._who1013.get("code") in ("134", "67", "128")
+                        or self._who1013.get("code") in ("134", "132", "67", "128")
                     ):
                         _gw.async_delete_unconfigured_timezone_issue(self.hass, self.config_entry.entry_id)
                     else:
@@ -535,7 +535,7 @@ class GatewayIdentityMixin:
         model = resolution.model or configured
         if (
             (model and _gw._resolve_model_key(model) in ("F461", "F460", "MYHOMESERVER1", "3488"))
-            or self._who1013.get("code") in ("134", "67", "128")
+            or self._who1013.get("code") in ("134", "132", "67", "128")
         ) and entry_id:
             _gw.async_delete_unconfigured_timezone_issue(self.hass, entry_id)
         if model and model.lower() != configured.lower():
