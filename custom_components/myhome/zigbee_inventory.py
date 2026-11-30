@@ -777,14 +777,26 @@ class ZigbeeInventoryManager:
                 updated = True
         return updated
 
-    def _schedule_passive_enrich(self, addr: str, index: int) -> None:
+    def _schedule_passive_enrich(self, addr: str, index: int | None) -> None:
         """Passively query ``*#13**66*<index>##`` for an online node with empty cached units."""
         if addr in self._enriching_addrs:
             return
+        valid_index = isinstance(index, int) and not isinstance(index, bool)
         if self._scan_lock.locked():
-            self._pending_enrich_addrs[addr] = index
+            if valid_index:
+                assert isinstance(index, int)
+                self._pending_enrich_addrs[addr] = index
+            elif addr not in self._pending_join_addrs:
+                self._pending_join_addrs.append(addr)
             return
         self._enriching_addrs.add(addr)
+        if not valid_index:
+            self._spawn_bg_task(
+                self._async_discover_joined_node(addr),
+                name=f"myhome_{self._eui64}_zigbee_join_{addr}",
+            )
+            return
+        assert isinstance(index, int)
         self._spawn_bg_task(
             self._async_passive_enrich(addr, index),
             name=f"myhome_{self._eui64}_zigbee_enrich_{addr}",
@@ -1155,6 +1167,8 @@ class ZigbeeInventoryManager:
         addr_str = str(zb_addr)
         self._cancel_echo_watchdog(addr_str)
         self._enriching_addrs.discard(addr_str)
+        self._pending_join_addrs = [a for a in self._pending_join_addrs if a != addr_str]
+        self._pending_enrich_addrs.pop(addr_str, None)
         self._last_rx_monotonic.pop(addr_str, None)
         self._node_rx_seq.pop(addr_str, None)
         product = self._data["products"].pop(addr_str, None)

@@ -313,6 +313,9 @@ async def test_deleted_unplugged_zigbee_device_stays_gone_across_reload(
             time.monotonic() + 10.0,
         )
         inv._enriching_addrs.add("7005596")
+        inv._pending_join_addrs.extend(["7005596", "7007777"])
+        inv._pending_enrich_addrs["7005596"] = 0
+        inv._pending_enrich_addrs["7007777"] = 1
         inv._pending_unit_polls = [
             (1, "700559601#9"),
             (1, "700559603#9"),
@@ -332,6 +335,8 @@ async def test_deleted_unplugged_zigbee_device_stays_gone_across_reload(
 
         assert "7005596" not in inv._echo_timers
         assert "7005596" not in inv._enriching_addrs
+        assert inv._pending_join_addrs == ["7007777"]
+        assert inv._pending_enrich_addrs == {"7007777": 1}
         assert inv._pending_unit_polls == [(1, "700777701#9")]
         assert "700559603#9" not in entry.runtime_data.platforms["light"]
 

@@ -465,3 +465,30 @@ async def test_serial_options_flow_and_topology_exclusions(hass) -> None:
     assert result["data"][CONF_WORKER_COUNT] == 1
     assert result["data"][CONF_GENERATE_EVENTS] is True
     assert result["data"][CONF_BROADCAST_RESYNC] is False
+
+
+async def test_ha_debug_logging_enables_ownd_and_myhome_loggers(hass) -> None:
+    """Enabling debug logging for myhome in HA enables DEBUG on both custom_components.myhome and OWNd."""
+    import json
+    import logging
+    from pathlib import Path
+
+    from homeassistant.components.logger.helpers import get_integration_loggers
+
+    manifest = json.loads(
+        Path("custom_components/myhome/manifest.json").read_text(encoding="utf-8")
+    )
+    assert "OWNd" in manifest["loggers"]
+    resolved = await get_integration_loggers(hass, DOMAIN)
+    assert "OWNd" in resolved
+    assert "custom_components.myhome" in resolved
+    # Child logger OWNd.transport.serial inherits DEBUG when OWNd is set to DEBUG
+    ownd_logger = logging.getLogger("OWNd")
+    serial_logger = logging.getLogger("OWNd.transport.serial")
+    prev_level = ownd_logger.level
+    try:
+        ownd_logger.setLevel(logging.DEBUG)
+        assert serial_logger.isEnabledFor(logging.DEBUG) is True
+    finally:
+        ownd_logger.setLevel(prev_level)
+

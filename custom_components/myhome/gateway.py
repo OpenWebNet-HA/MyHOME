@@ -1909,9 +1909,14 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         """Process a received message and dispatch to Home Assistant."""
         if self.zigbee_inventory is not None and getattr(message, "is_zigbee", False) is True:
             zb_addr = getattr(message, "zigbee_device_id", None)
+            is_leave = (
+                getattr(message, "is_zigbee_leave", False) is True
+                or (getattr(message, "who", None) == 13 and getattr(message, "what", None) == 34)
+            )
             if (
                 isinstance(zb_addr, str)
                 and zb_addr
+                and not is_leave
                 and not getattr(message, "is_zigbee_product_unreachable", False)
             ):
                 self.zigbee_inventory.mark_reachable(zb_addr)

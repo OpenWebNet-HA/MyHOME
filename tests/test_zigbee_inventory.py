@@ -1635,6 +1635,48 @@ async def test_supervisor_immediate_restore_retry_unsolicited_dim67_and_midscan_
         mgr._drain_post_scan_queues()
     mock_enrich.assert_called_once_with("7009999", None)
 
+    # 6. _schedule_passive_enrich with index=None safely falls back to _async_discover_joined_node
+    with patch.object(mgr, "_async_discover_joined_node", new=AsyncMock()) as mock_disc:
+        mgr._schedule_passive_enrich("7009999", None)
+        await hass.async_block_till_done()
+    mock_disc.assert_awaited_once_with("7009999")
+
+    # Also queues into _pending_join_addrs (not _pending_enrich_addrs) when _scan_lock is held
+    async with mgr._scan_lock:
+        mgr._schedule_passive_enrich("7009998", None)
+        assert "7009998" in mgr._pending_join_addrs
+        assert "7009998" not in mgr._pending_enrich_addrs
+    mgr._pending_join_addrs.clear()
+
     mgr.cancel()
+
+
+async def test_gateway_process_message_skips_mark_reachable_on_who13_leave(hass) -> None:
+    """WHAT 34 leave frames must not call mark_reachable before _on_bus_message marks unreachable."""
+    from custom_components.myhome.const import CONF_SERIAL_PORT
+    from custom_components.myhome.gateway import MyHOMEGatewayHandler
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_MAC: TEST_EUI64,
+            CONF_SERIAL_PORT: "/dev/ttyUSB0",
+            CONF_NAME: "3578",
+        },
+        unique_id=TEST_EUI64,
+    )
+    entry.add_to_hass(hass)
+    handler = MyHOMEGatewayHandler(hass, entry)
+    assert handler.zigbee_inventory is not None
+    profile = Legrand3578Profile("1.2.3")
+    leave_msg = OWNMessage.parse("*13*34*700559600#9##", gateway=profile)
+    with (
+        patch.object(handler.zigbee_inventory, "mark_reachable") as mock_reach,
+        patch.object(handler._event_dispatcher, "process_message", new=AsyncMock()),
+    ):
+        await handler._process_message(leave_msg)
+    mock_reach.assert_not_called()
+    handler.zigbee_inventory.cancel()
+
 
 
