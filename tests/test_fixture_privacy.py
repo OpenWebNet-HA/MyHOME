@@ -221,3 +221,66 @@ def test_serializer_keeps_frames_one_per_line_and_round_trips():
     assert json.loads(out) == value
     assert '  "frames": [\n    {"raw": "*1*1*12##", "n": 1},\n    {"raw": "*1*0*12##", "n": 2}\n  ]' in out
     assert '"b": []' in out and '"c": {}' in out
+
+
+def test_check_rejects_unredacted_bus_trace_archive(tmp_path, capsys, monkeypatch):
+    """Unredacted, oversized, and corrupt .jsonl.gz bus traces under tests/ are caught by check()."""
+    import gzip
+
+    import scripts.anonymize_plant_fixture as anon_mod
+
+    tree = tmp_path / "tests" / "fixtures" / "traces"
+    tree.mkdir(parents=True)
+
+    dirty_gz = tree / "myhome_trace_000350abcdef_20261130_120000.jsonl.gz"
+    dirty_lines = (
+        '{"schema":"myhome_bus_trace_v1","type":"header","redacted":false}\n'
+        '{"type":"frame","seq":1,"raw":"*#13**10*192*168*1*50##"}\n'
+        '{"type":"frame","seq":2,"raw":"*#13**12*0*3*80*171*205*239##"}\n'
+    )
+    with gzip.open(dirty_gz, "wt", encoding="utf-8") as fh:
+        fh.write(dirty_lines)
+
+    clean_gz = tree / "myhome_trace_deadbeef_20261130_120500.jsonl.gz"
+    clean_lines = (
+        '{"schema":"myhome_bus_trace_v1","type":"header","redacted":true}\n'
+        '{"type":"frame","seq":1,"raw":"*#13**10*0*0*0*0##"}\n'
+        '{"type":"frame","seq":2,"raw":"*#13**12*0*0*0*0*0*0##"}\n'
+        '{"type":"frame","seq":3,"raw":"*1*1*12##"}\n'
+    )
+    with gzip.open(clean_gz, "wt", encoding="utf-8") as fh:
+        fh.write(clean_lines)
+
+    assert check([clean_gz]) == 0
+    capsys.readouterr()
+
+    assert check([tmp_path / "tests"]) == 1
+    out = capsys.readouterr().out
+    assert f"{dirty_gz}: LAN address, non-synthetic MAC, unredacted bus trace" in out
+    assert "2 files checked, 1 with personal data" in out
+
+    # Oversized .jsonl.gz archive (> _MAX_DECOMPRESSED_CHECK_BYTES) never skips silently
+    monkeypatch.setattr(anon_mod, "_MAX_DECOMPRESSED_CHECK_BYTES", 200)
+    oversized_gz = tree / "myhome_trace_deadbeef_20261130_120600.jsonl.gz"
+    with gzip.open(oversized_gz, "wt", encoding="utf-8") as fh:
+        fh.write(dirty_lines + ('{"type":"frame","seq":9,"raw":"*1*1*12##"}\n' * 10))
+    assert check([oversized_gz]) == 1
+    out_over = capsys.readouterr().out
+    assert (
+        f"{oversized_gz}: LAN address, non-synthetic MAC, unredacted bus trace, oversized bus trace"
+        in out_over
+    )
+
+    oversized_clean_prefix = tree / "myhome_trace_deadbeef_20261130_120630.jsonl.gz"
+    with gzip.open(oversized_clean_prefix, "wt", encoding="utf-8") as fh:
+        fh.write(clean_lines + ('{"type":"frame","seq":9,"raw":"*1*1*12##"}\n' * 10))
+    assert check([oversized_clean_prefix]) == 1
+    assert f"{oversized_clean_prefix}: oversized bus trace" in capsys.readouterr().out
+
+    # Corrupt/truncated .jsonl.gz archive still checks filename MAC and flags corrupt bus trace
+    corrupt_gz = tree / "myhome_trace_000350abcdef_20261130_120700.jsonl.gz"
+    corrupt_gz.write_bytes(b"\x1f\x8b\x08\x00truncated-not-valid-gzip")
+    assert check([corrupt_gz]) == 1
+    out_corrupt = capsys.readouterr().out
+    assert f"{corrupt_gz}: non-synthetic MAC, corrupt bus trace" in out_corrupt
+

@@ -41,6 +41,7 @@ import gzip
 import json
 import re
 import sys
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -339,14 +340,18 @@ def _is_data_file(path: Path) -> bool:
     return path.suffix in DATA_SUFFIXES or path.name.endswith(".jsonl.gz")
 
 
-def _read_check_text(path: Path) -> str:
+def _read_check_text(path: Path) -> tuple[str, list[str]]:
     if path.name.endswith(".jsonl.gz"):
         with gzip.open(path, "rb") as gz_fh:
             payload = gz_fh.read(_MAX_DECOMPRESSED_CHECK_BYTES + 1)
         if len(payload) > _MAX_DECOMPRESSED_CHECK_BYTES:
-            raise OSError("Decompressed trace exceeds check cap")
-        return payload.decode("utf-8")
-    return path.read_text(encoding="utf-8")
+            prefix = payload[:_MAX_DECOMPRESSED_CHECK_BYTES].decode(
+                "utf-8", errors="replace"
+            )
+            extra = [] if ALLOW_SAMPLES in prefix else ["oversized bus trace"]
+            return prefix, extra
+        return payload.decode("utf-8"), []
+    return path.read_text(encoding="utf-8"), []
 
 
 def findings(text: str, data_file: bool = True, *, filename: str = "") -> list[str]:
@@ -401,10 +406,14 @@ def check(paths: list[Path]) -> int:
     dirty = 0
     for f in sorted(files):
         try:
-            text = _read_check_text(f)
-        except (UnicodeDecodeError, OSError, EOFError):
+            text, extra_hits = _read_check_text(f)
+        except (UnicodeDecodeError, OSError, EOFError, zlib.error):
+            if f.name.endswith(".jsonl.gz"):
+                hits = [*findings("", data_file=True, filename=f.name), "corrupt bus trace"]
+                dirty += 1
+                print(f"{f}: {', '.join(hits)}")
             continue
-        hits = findings(text, data_file=_is_data_file(f), filename=f.name)
+        hits = [*findings(text, data_file=_is_data_file(f), filename=f.name), *extra_hits]
         if hits:
             dirty += 1
             print(f"{f}: {', '.join(hits)}")

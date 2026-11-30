@@ -753,3 +753,80 @@ async def test_diagnostics_redacts_migrated_yaml_platforms_and_decoder_companion
     assert "4321" not in serialized
     assert shared_z152["name"] == "Camera 152"
     assert "camera_152" in raw_options["migrated_yaml_platforms"]["climate"]
+
+
+@pytest.mark.asyncio
+async def test_diagnostics_scrubs_bus_monitor_recent_frames(hass: HomeAssistant) -> None:
+    """bus_monitor.recent_frames scrubs WHO 13 network/hostname, auth, WHO 10xx IDs, and RDS text."""
+    mac = "00:03:50:aa:bb:e1"
+    mock_entry = MagicMock()
+    mock_entry.entry_id = "test_busmon_scrub"
+    mock_entry.version = 1
+    mock_entry.domain = DOMAIN
+    mock_entry.title = "Casa Rossi"
+    mock_entry.data = {CONF_MAC: mac, "name": "MH200N"}
+    mock_entry.options = {}
+
+    bus_mon = BusMonitor(maxlen=20)
+    bus_mon.record_frame(
+        direction="rx",
+        raw="*#13**10*192*168*42*99##",
+        parsed=OWNMessage.parse("*#13**10*192*168*42*99##"),
+    )
+    bus_mon.record_frame(
+        direction="rx",
+        raw="*#13**12*00*03*50*ab*cd*ef##*#*1##",
+    )
+    bus_mon.record_frame(direction="tx", raw="*#987654##")
+    bus_mon.record_frame(direction="tx", raw="*98*2##")
+    bus_mon.record_frame(
+        direction="rx",
+        raw="*#13**27*72#79#83#84##",
+    )
+    bus_mon.record_frame(
+        direction="rx",
+        raw="*#1001*10*13*5234376##",
+    )
+    bus_mon.record_frame(
+        direction="rx",
+        raw="*#16*1*8*82*65*68*73*79##",
+    )
+    bus_mon.record_frame(
+        direction="rx",
+        raw="*1*1*12##",
+        parsed=OWNMessage.parse("*1*1*12##"),
+    )
+
+    mock_handler = MagicMock()
+    mock_handler.gateway = None
+    mock_handler.send_buffer = None
+    mock_handler.bus_monitor = bus_mon
+    mock_handler.device_health = None
+    hass.data[DOMAIN] = {mac: {CONF_ENTITY: mock_handler, CONF_PLATFORMS: {}}}
+    attach_runtime(hass, mock_entry, mac, mock_handler)
+
+    diag = await async_get_config_entry_diagnostics(hass, mock_entry)
+    recent = diag["bus_monitor"]["recent_frames"]
+    assert [f["raw"] for f in recent] == [
+        "*#13**10*0*0*0*0##",
+        "*#13**12*0*0*0*0*0*0##*#*1##",
+        "*#REDACTED##",
+        "*#REDACTED##",
+        "*#13**27*0##",
+        "*#1001*10*13*0##",
+        "*#16*1*8*0##",
+        "*1*1*12##",
+    ]
+    assert recent[0]["who"] == "13"
+    assert recent[0]["dimension"] == "10"
+    assert recent[2]["who"] is None
+    assert recent[2]["where"] is None
+    assert recent[2]["what"] is None
+    assert recent[2]["dimension"] is None
+    assert recent[2]["is_ack"] is False
+    assert recent[2]["is_nack"] is False
+    assert (recent[7]["who"], recent[7]["where"], recent[7]["what"]) == ("1", "12", "1")
+    serialized = repr(diag["bus_monitor"])
+    for secret in ("192*168*42*99", "ab*cd*ef", "987654", "*98*2##", "72#79#83#84", "5234376", "82*65*68"):
+        assert secret not in serialized
+

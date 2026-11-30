@@ -79,7 +79,7 @@ _WHO13_NET_RE = re.compile(
     r"^\*#13\*([^*]*)\*(#?)(10|11|12|13|50|51|52)((?:\*[^*#]+)+)##$"
 )
 _WHO13_HOSTNAME_RE = re.compile(
-    r"^\*#13\*([^*]*)\*(#?)27\*(?:[0-9]+(?:[#*][0-9]+)*|[A-Za-z0-9_.-]+)##$"
+    r"^\*#13\*([^*]*)\*(#?)27\*(?=[A-Za-z0-9_ ])(?:(?!##).)+##$"
 )
 _WHO10XX_MAC_RE = re.compile(
     r"^\*#(10[0-9]{2})\*([^*]*)\*(#?)12((?:\*[^*#]+)+)##$"
@@ -91,7 +91,7 @@ _WHO10XX_DEVID_DIM_RE = re.compile(
     r"^\*#(10[0-9]{2})\*([^*]*)\*(#?)13((?:\*[^*#]+)+)##$"
 )
 _RDS_TEXT_RE = re.compile(
-    r"^\*#(16\*[^*]*\*#?8|22\*[^*]*\*#?10)(?:\*[^*#]+)+##$"
+    r"^\*#(16\*[^*]*\*#?8|22\*[^*]*\*#?10)\*(?=[A-Za-z0-9_ \"'])(?:(?!##).)+##$"
 )
 _TRUNCATED_SENSITIVE_RE = re.compile(
     r"(?:"
@@ -108,7 +108,7 @@ _URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
 _SERIAL_BY_ID_RE = re.compile(r"/dev/serial/by-id/[^\s\"'<>]+")
 _WIN_USER_PATH_RE = re.compile(r"[A-Za-z]:[\\/]+Users[\\/]+[^\s\"'<>]+", re.IGNORECASE)
 _POSIX_USER_PATH_RE = re.compile(r"/(?:home|Users)/[A-Za-z0-9_.-]+(?:/[^\s\"'<>]*)?")
-_ULID_RE = re.compile(r"\b01[A-Z0-9]{24}\b", re.IGNORECASE)
+_ULID_RE = re.compile(r"(?<![A-Za-z0-9])01[A-Z0-9]{24}(?![A-Za-z0-9])", re.IGNORECASE)
 _IPV6_RE = re.compile(
     r"(?<![A-Za-z0-9:])"
     r"(?:"
@@ -119,8 +119,10 @@ _IPV6_RE = re.compile(
     r"(?:%[A-Za-z0-9_.-]+)?"
     r"(?![A-Za-z0-9:])"
 )
-_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
-_MAC_RE = re.compile(r"\b(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}\b")
+_IPV4_RE = re.compile(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])")
+_MAC_RE = re.compile(
+    r"(?<![0-9a-fA-F:-])(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}(?![0-9a-fA-F:-])"
+)
 _COMPACT_MAC12_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{12}(?![0-9a-fA-F])")
 _SEGMENT_STEM_RE = re.compile(r"^(myhome_trace_.+_\d{8}_\d{6})(?:_\d+)?$")
 
@@ -701,6 +703,7 @@ class BusTraceRecorder:
         self._pending_raw_bytes: int = 0
 
         self._lifecycle_lock: asyncio.Lock = asyncio.Lock()
+        self._session_gen: int = 0
         self._flush_lock: asyncio.Lock = asyncio.Lock()
         self._flush_handle: asyncio.TimerHandle | None = None
         self._flush_task: asyncio.Task[None] | None = None
@@ -1203,10 +1206,11 @@ class BusTraceRecorder:
             return
         if self._duration_task is not None and not self._duration_task.done():
             return
+        expected_gen = self._session_gen
         with contextlib.suppress(RuntimeError):
             loop = asyncio.get_running_loop()
             self._duration_task = loop.create_task(
-                self.async_stop(reason="duration_reached")
+                self.async_stop(reason="duration_reached", _expected_gen=expected_gen)
             )
 
     def _register_hass_stop_listener(self) -> None:
@@ -1551,8 +1555,16 @@ class BusTraceRecorder:
                     await dur_task
             self._duration_task = None
 
-    async def _async_stop_unlocked(self, *, reason: str = "stopped") -> dict[str, Any]:
+    async def _async_stop_unlocked(
+        self,
+        *,
+        reason: str = "stopped",
+        _expected_gen: int | None = None,
+    ) -> dict[str, Any]:
         """Stop recording while caller already holds `self._lifecycle_lock`."""
+        if _expected_gen is not None and _expected_gen != self._session_gen:
+            return self.status()
+
         self._cancel_flush_timer()
         self._cancel_duration_timer()
         self._unregister_hass_stop_listener()
@@ -1596,6 +1608,7 @@ class BusTraceRecorder:
             async with self._lifecycle_lock:
                 if self._active:
                     await self._async_stop_unlocked(reason="restarted")
+                self._session_gen += 1
 
                 dur_h = max(
                     MIN_DURATION_HOURS, min(MAX_DURATION_HOURS, float(duration_hours))
@@ -1722,6 +1735,7 @@ class BusTraceRecorder:
                 self._restore_saved_metadata(
                     saved, trace_dir, fallback_started_epoch=now_epoch
                 )
+                self._session_gen += 1
                 self._stop_reason = None
 
                 stamp = now_utc.strftime("%Y%m%d_%H%M%S")
@@ -1761,12 +1775,19 @@ class BusTraceRecorder:
         finally:
             await self._async_drain_duration_task_outside_lock()
 
-    async def async_stop(self, *, reason: str = "stopped") -> dict[str, Any]:
+    async def async_stop(
+        self,
+        *,
+        reason: str = "stopped",
+        _expected_gen: int | None = None,
+    ) -> dict[str, Any]:
         """Stop active recording, flush remaining data, and delete resume state."""
         await self._async_drain_duration_task_outside_lock()
         try:
             async with self._lifecycle_lock:
-                return await self._async_stop_unlocked(reason=reason)
+                return await self._async_stop_unlocked(
+                    reason=reason, _expected_gen=_expected_gen
+                )
         finally:
             if self._duration_task is asyncio.current_task():
                 self._duration_task = None
