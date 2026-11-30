@@ -799,6 +799,47 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         """
         return self._local_offset_read_pending and not self._local_offset_read_sent
 
+    def _fan_mode_available(self) -> bool:
+        """Whether the zone's fan coil can be controlled in the active season.
+
+        False once Dimension 19 (live or restored) has explicitly proved that the
+        active season's side has no fan coil. Unknown sides (empty or partial
+        ``_fan_coil_sides``) or an unknown season keep fan mode available until
+        Dimension 19 proves otherwise.
+        """
+        if not self._fan:
+            return False
+        side = self._season_side(getattr(self, "_season", None))
+        return not (side is not None and self._fan_coil_sides.get(side) is False)
+
+    def _refresh_fan_mode_feature(self) -> bool:
+        """Advertise ``FAN_MODE`` only while the active season has a fan coil.
+
+        Mirrors ``_advertised_hvac_modes()``: omitting ``ClimateEntityFeature.FAN_MODE``
+        (and clearing ``fan_mode`` / ``fan_modes``) during a non-fancoil season hides
+        the non-functional fan dropdown on Home Assistant Thermostat cards, prevents
+        winter ``scene.create`` -> ``scene.turn_on`` crashes, and lets ``area_id`` /
+        ``floor_id`` ``climate.set_fan_mode`` service calls skip the zone cleanly.
+        """
+        if self._fan_mode_available():
+            changed = not bool(self._attr_supported_features & ClimateEntityFeature.FAN_MODE)
+            self._attr_supported_features |= ClimateEntityFeature.FAN_MODE
+            self._attr_fan_modes = ["auto", "low", "medium", "high"]
+            if self._attr_fan_mode is None:
+                self._attr_fan_mode = "auto"
+                changed = True
+            return changed
+        if (
+            not (self._attr_supported_features & ClimateEntityFeature.FAN_MODE)
+            and self._attr_fan_modes is None
+            and self._attr_fan_mode is None
+        ):
+            return False
+        self._attr_supported_features &= ~ClimateEntityFeature.FAN_MODE
+        self._attr_fan_modes = None
+        self._attr_fan_mode = None
+        return True
+
     def _enable_fan_mode(self) -> None:
         """Dynamically enable fan mode support if not already enabled."""
         if self._central:
@@ -806,10 +847,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         if not self._fan:
             self._fan = True
             self._poll_on_add = not self._interface_poll_refused and not is_actuator_where(self._where)
-            self._attr_supported_features |= ClimateEntityFeature.FAN_MODE
-            self._attr_fan_modes = ["auto", "low", "medium", "high"]
-            if self._attr_fan_mode is None:
-                self._attr_fan_mode = "auto"
+        self._refresh_fan_mode_feature()
 
     def _has_no_fan_coil_sides(self) -> bool:
         """Whether dimension 19 reported that neither side of this zone is a fan coil."""
@@ -934,7 +972,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         if self._scenario is not None:
             attrs["scenario"] = self._scenario
         if self._fan:
-            attrs["fan_mode"] = self._attr_fan_mode
+            if self._attr_fan_mode is not None:
+                attrs["fan_mode"] = self._attr_fan_mode
             if self._running_fan_speed is not None:
                 attrs["running_fan_speed"] = self._running_fan_speed
         if self._actuator_states:
@@ -1233,11 +1272,14 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             if (
                 "fan_mode" in last_state.attributes
                 or bool(last_state.attributes.get("supported_features", 0) & ClimateEntityFeature.FAN_MODE)
+                or any(self._fan_coil_sides.values())
             ) and not (self._has_no_fan_coil_sides() and not self._fan_configured):
                 self._enable_fan_mode()
                 restored_fan_mode = last_state.attributes.get("fan_mode")
-                if restored_fan_mode in ("auto", "low", "medium", "high"):
+                if restored_fan_mode in ("auto", "low", "medium", "high") and self._fan_mode_available():
                     self._attr_fan_mode = restored_fan_mode
+            elif self._fan:
+                self._refresh_fan_mode_feature()
             if (
                 "current_humidity" in last_state.attributes
                 and last_state.attributes["current_humidity"] is not None
@@ -1950,6 +1992,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         """
         season = getattr(message, "season", None)
         if isinstance(season, str):
+            previous_season = self._season
             changed = season != self._season or not self._season_reported
             self._season = season
             self._season_reported = True
@@ -1959,6 +2002,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 # list right after this: ``*4*210*#4##`` on a zone last seen in heating was
                 # dropped because ``cool`` was not in a list made for the heating season.
                 self._refresh_hvac_modes()
+                self._refresh_fan_mode_feature()
+                self._follow_season_change(previous_season)
 
     def _raise_unresponsive_issue(self) -> None:
         self._report_fault(FaultKind.UNRESPONSIVE)
@@ -3155,7 +3200,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     translation_placeholders={"name": self._display_name},
                 ) from err
             side = self._season_side(self._season)
-            if self._fan_coil_sides and side is not None and not self._fan_coil_sides.get(side, False):
+            if side is not None and self._fan_coil_sides.get(side) is False:
                 # Dimension 19 proved this zone has no fan coil on the active season's side
                 # (e.g. heating valve + cooling fan coil while in heating). The gateway ACKs
                 # *#4*Z*#11*S## onto the bus while the thermostat ignores it and NACKs *#4*Z*11##,
@@ -3959,14 +4004,23 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         WHAT 102/202 do (#383).  Comfort and eco carry no temperature.
         """
         state = getattr(message, "zone_state", None)
+        zone_context = getattr(message, "zone_context", None) or ""
         if state in _ZONE_STATES_OFF or state in _ZONE_STATES_ON:
+            if zone_context in ("heating", "cooling") and not self._central:
+                previous_season = self._season
+                new_season = SEASON_HEATING if zone_context == "heating" else SEASON_CONDITIONING
+                season_changed = new_season != self._season or not self._season_reported
+                self._season = new_season
+                self._season_reported = True
+                if season_changed:
+                    self._refresh_hvac_modes()
+                    self._refresh_fan_mode_feature()
+                    self._follow_season_change(previous_season)
             # Dimension 7 state 2 is antifreeze in the heating context and thermal protection
             # in the cooling one (the zone also reports *4*102*Z## / *4*202*Z##); the other
             # states carry no operation of the central unit's vocabulary.
             self._zone_operation = (
-                {"heating": "antifreeze", "cooling": "thermal_protection"}.get(
-                    getattr(message, "zone_context", None) or ""
-                )
+                {"heating": "antifreeze", "cooling": "thermal_protection"}.get(zone_context)
                 if state == "protection"
                 else None
             )
@@ -4786,6 +4840,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self._note_central_reported_state(message, None)
             self._note_own_season(message)
             self._refresh_hvac_modes()
+            self._refresh_fan_mode_feature()
             if self._zone_operation in _ZONE_PROTECTION_OPERATIONS:
                 # A zone in protection reports 102 / 202 in place of its season frame (live
                 # F461 reply to *#4*2## in antifreeze: 0, 12, *4*102*2##, 14, 13): the season
@@ -4881,10 +4936,12 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             # season the thermostat runs in, which the fan coil poll needs.
             raw_what = str(message).split("*")[2] if str(message).startswith("*4*") else ""
             if raw_what in ("0", "1") and not self._central:
+                before_legacy = self._season
                 self._season = SEASON_HEATING if raw_what == "1" else "cooling"
                 self._season_reported = True
                 self._refresh_hvac_modes()
-                self._follow_season_change(previous_season)
+                self._refresh_fan_mode_feature()
+                self._follow_season_change(before_legacy)
             self._program = getattr(message, "program", None)
             self._holiday_days = getattr(message, "holiday_days", None)
             self._daily_holiday = raw_what.split("#", 1)[0] in ("115", "215", "315")
@@ -5146,6 +5203,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     # (*#4*Z*19##) is answered (myhomeserver1_live_2026-10-25 zones 35..70, issue_674 F455):
                     # retract the tentative fan_mode once dimension 19 proves neither side is a fan coil.
                     self._disable_fan_mode()
+                else:
+                    self._refresh_fan_mode_feature()
             elif dimension == 20:
                 dim20 = thermo_dim20_status(message)
                 if dim20 is None:
@@ -5319,16 +5378,12 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self._fan_off_reported = False
                 if not self._actuator_fan_speeds and self._running_fan_speed == "off":
                     self._running_fan_speed = None
-            if speed == 0:
-                self._attr_fan_mode = "auto"
-            elif speed == 1:
-                self._attr_fan_mode = "low"
-            elif speed == 2:
-                self._attr_fan_mode = "medium"
-            elif speed == 3:
-                self._attr_fan_mode = "high"
+            if speed in (0, 1, 2, 3):
+                if self._fan_mode_available():
+                    self._attr_fan_mode = ("auto", "low", "medium", "high")[speed]
             elif getattr(message, "fan_on", None) is True:
-                self._attr_fan_mode = "auto"
+                if self._fan_mode_available():
+                    self._attr_fan_mode = "auto"
             elif (
                 (getattr(message, "dimension_value", None) or [""])[0] == "15"
                 and not self._actuator_fan_speeds
