@@ -288,3 +288,25 @@ async def test_turn_on_timed_service_dispatches_across_light_and_switch_platform
     switch_ent.async_turn_on_timed.assert_awaited_once()
     sensor_ent.async_turn_on_timed.assert_not_awaited()
 
+
+def test_l4686sdk_clock_read_midnight_broadcast_guard(hass: HomeAssistant) -> None:
+    """*#13*0*0## and *#13*0*1## broadcast 00:00:00 / 00/00/0000 on L4686SDK and must be refused."""
+    for idx, alias in enumerate(("L4686SDK", "3559", "088230", "N4686SDK")):
+        h = _make_real_handler(
+            hass,
+            gw_model_name=alias,
+            entry_name=alias,
+            mac=f"00:03:50:10:86:{idx:02x}",
+        )
+        assert gateway_crash_frame_reason(h, "*#13*0*0##") is not None, alias
+        assert gateway_crash_frame_reason(h, "*#13*0*1##") is not None, alias
+        # Explicit writes and non-clock reads remain permitted
+        assert gateway_crash_frame_reason(h, "*#13*0*#0*12*30*00*001##") is None, alias
+        assert gateway_crash_frame_reason(h, "*#13*0*16##") is None, alias
+        assert gateway_crash_frame_reason(h, "*#13**0##") is None, alias
+
+    # Non-L4686SDK gateways are unaffected
+    h_f461 = _make_real_handler(hass, gw_model_name="F461", entry_name="F461", mac="00:03:50:10:86:ff")
+    assert gateway_crash_frame_reason(h_f461, "*#13*0*0##") is None
+    assert gateway_crash_frame_reason(h_f461, "*#13*0*1##") is None
+

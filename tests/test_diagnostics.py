@@ -356,7 +356,9 @@ async def test_topology_inference_diagnostics_paired_and_redacted(hass: HomeAssi
     has_alarm = 5 in gateway_supported_whos("H4890")
     expected_diag = [5, 16, 22] if has_alarm else [16, 22]
     assert eval_peer["delegated_whos"] == expected_diag
-    assert eval_peer["audio_coupled"] is False
+    # MyHomeServer1 supports WHO 22 (bt_multi) but lacks WHO 16 (bt_difson), so H4890's
+    # unique WHO 16 triggers audio coupling to delegate both WHO 16 and WHO 22 together.
+    assert eval_peer["audio_coupled"] is True
     assert "unique subsystems" in eval_peer["rationale"]
 
     # Alignment verification
