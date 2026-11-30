@@ -50,6 +50,7 @@ REVIEWED: dict[str, str] = {
     "gateway_sessions.py::CommandWorkerPool.claim_in_flight_dimension_where": "WHO-filtered in-flight dimension request WHERE for anonymous WHERE 0 reply correlation",
     # Diagnostics only: the WHERE is shown or filtered on, never routed.
     "bus_monitor.py::BusFrame.__init__": "diagnostics record",
+    "trace_recorder.py::_extract_frame_semantics": "diagnostics trace record",
     "websocket.py::_matches_filter": "diagnostics filter",
 }
 

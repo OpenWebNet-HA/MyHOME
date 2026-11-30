@@ -37,9 +37,11 @@ data in files or directories instead of rewriting (the pre-commit hook and
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import re
 import sys
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +49,10 @@ import yaml
 
 IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 MAC = re.compile(r"\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b")
+WHO13_IPV4 = re.compile(
+    r"(\*#13\*[^*]*\*#?(?:10|13|50|51|52))\*(\d{1,3})\*(\d{1,3})\*(\d{1,3})\*(\d{1,3})\*?##"
+)
+WHO13_MAC = re.compile(r"(\*#13\*[^*]*\*#?12)((?:\*[0-9A-Fa-f]{1,3}){4,8})\*?##")
 YAML_KEY = re.compile(r"^(\s*)([^\s#][^:]*):(\s*)(.*)$")
 
 LABELS = {
@@ -97,7 +103,32 @@ class Anonymizer:
         base = int((number.group(0) if number else "0")[-4:], 16) + len(self.macs)
         return self.macs.setdefault(match.group(0).lower(), f"00:03:50:00:{base >> 8:02x}:{base & 0xFF:02x}")
 
+    def who13_ip(self, match: re.Match[str]) -> str:
+        octets = (match.group(2), match.group(3), match.group(4), match.group(5))
+        if all(int(o) == 0 for o in octets):
+            return match.group(0)
+        dotted = ".".join(str(int(o)) for o in octets)
+        synth = self.ips.setdefault(dotted, f"192.0.2.{len(self.ips) + 1}")
+        return f"{match.group(1)}*{synth.replace('.', '*')}##"
+
+    def who13_mac(self, match: re.Match[str]) -> str:
+        parts = match.group(2).lstrip("*").split("*")
+        if all(p in ("0", "00", "000") for p in parts):
+            return match.group(0)
+        if len(parts) == 6 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
+            colon = ":".join(f"{int(p):02x}" for p in parts)
+        elif len(parts) == 6 and all(len(p) <= 2 for p in parts):
+            colon = ":".join(p.lower().zfill(2) for p in parts)
+        else:
+            return f"{match.group(1)}{'*0' * len(parts)}##"
+        number = re.search(r"\d+", self.plant)
+        base = int((number.group(0) if number else "0")[-4:], 16) + len(self.macs)
+        synth = self.macs.setdefault(colon, f"00:03:50:00:{base >> 8:02x}:{base & 0xFF:02x}")
+        dec_octets = "*".join(str(int(o, 16)) for o in synth.split(":"))
+        return f"{match.group(1)}*{dec_octets}##"
+
     def scrub_text(self, text: str) -> str:
+        text = WHO13_MAC.sub(self.who13_mac, WHO13_IPV4.sub(self.who13_ip, text))
         return MAC.sub(self.mac, IPV4.sub(self.ip, text))
 
     # ── myhome.yaml ──────────────────────────────────────────────────
@@ -269,26 +300,92 @@ SECRET = re.compile(
 ALLOW_SAMPLES = "privacy-check: allow-samples"
 
 
-DATA_SUFFIXES = (".json", ".yaml", ".yml")
+DATA_SUFFIXES = (".json", ".yaml", ".yml", ".jsonl")
+TRACE_FILENAME_MAC = re.compile(r"(?:^|_)([0-9a-fA-F]{12})_\d{8}_\d{6}")
+UNREDACTED_TRACE_HEADER = re.compile(
+    r'"schema"\s*:\s*"myhome_bus_trace_v\d+"[^\n]*"redacted"\s*:\s*false'
+    r'|"redacted"\s*:\s*false[^\n]*"schema"\s*:\s*"myhome_bus_trace_v\d+"'
+)
+_MAX_DECOMPRESSED_CHECK_BYTES = 64 * 1024 * 1024
 
 
-def findings(text: str, data_file: bool = True) -> list[str]:
+def _is_safe_who13_ipv4(octets: tuple[str, str, str, str]) -> bool:
+    nums = tuple(int(x) for x in octets)
+    if nums == (0, 0, 0, 0) or any(n > 255 for n in nums):
+        return True
+    return nums[:3] in ((192, 0, 2), (198, 51, 100), (203, 0, 113))
+
+
+def _is_safe_who13_mac(fields_blob: str) -> bool:
+    parts = fields_blob.lstrip("*").split("*")
+    if all(p in ("0", "00", "000") for p in parts):
+        return True
+    if len(parts) == 6:
+        if (
+            all(p.isdigit() for p in parts)
+            and [int(p) for p in parts[:4]] == [0, 3, 80, 0]
+            and all(0 <= int(p) <= 255 for p in parts)
+        ):
+            return True
+        if all(len(p) <= 2 for p in parts):
+            try:
+                if [int(p, 16) for p in parts[:4]] == [0, 3, 0x50, 0]:
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
+def _is_data_file(path: Path) -> bool:
+    return path.suffix in DATA_SUFFIXES or path.name.endswith(".jsonl.gz")
+
+
+def _read_check_text(path: Path) -> tuple[str, list[str]]:
+    if path.name.endswith(".jsonl.gz"):
+        with gzip.open(path, "rb") as gz_fh:
+            payload = gz_fh.read(_MAX_DECOMPRESSED_CHECK_BYTES + 1)
+        if len(payload) > _MAX_DECOMPRESSED_CHECK_BYTES:
+            prefix = payload[:_MAX_DECOMPRESSED_CHECK_BYTES].decode(
+                "utf-8", errors="replace"
+            )
+            extra = [] if ALLOW_SAMPLES in prefix else ["oversized bus trace"]
+            return prefix, extra
+        return payload.decode("utf-8"), []
+    return path.read_text(encoding="utf-8"), []
+
+
+def findings(text: str, data_file: bool = True, *, filename: str = "") -> list[str]:
     """What in ``text`` looks like personal data (empty when clean).
 
-    Data files (JSON / YAML) get the full rule set: a diagnostics download or a
-    plant configuration pasted into the tree lands there. Source files keep
-    placeholder addresses and passwords on purpose, so only the strong signals
-    apply to them: a local path with a user name, a real config-entry id.
+    Data files (JSON / YAML / JSONL / JSONL.GZ) get the full rule set: a
+    diagnostics download, bus trace capture, or plant configuration pasted into
+    the tree lands there. Source files keep placeholder addresses and passwords
+    on purpose, so only the strong signals apply to them: a local path with a
+    user name, a real config-entry id.
     """
     found: list[str] = []
     if ALLOW_SAMPLES in text:
         return found
-    if data_file and PRIVATE_IP.search(text):
+    has_lan_ip = bool(PRIVATE_IP.search(text)) or any(
+        not _is_safe_who13_ipv4((m.group(2), m.group(3), m.group(4), m.group(5)))
+        for m in WHO13_IPV4.finditer(text)
+    )
+    if data_file and has_lan_ip:
         found.append("LAN address")
-    if data_file and any(not m.lower().startswith("00:03:50:00:") for m in MAC.findall(text)):
+    has_real_mac = (
+        any(not m.lower().startswith("00:03:50:00:") for m in MAC.findall(text))
+        or any(not _is_safe_who13_mac(m.group(2)) for m in WHO13_MAC.finditer(text))
+        or any(
+            not m.lower().startswith("00035000")
+            for m in TRACE_FILENAME_MAC.findall(filename)
+        )
+    )
+    if data_file and has_real_mac:
         found.append("non-synthetic MAC")
     if data_file and SECRET.search(text):
         found.append("secret value")
+    if data_file and UNREDACTED_TRACE_HEADER.search(text):
+        found.append("unredacted bus trace")
     if LOCAL_PATH.search(text):
         found.append("local path")
     if any(not u.startswith("01PLANT") for u in re.findall(r"\b01[A-Z0-9]{24}\b", text)):
@@ -299,16 +396,24 @@ def findings(text: str, data_file: bool = True) -> list[str]:
 def check(paths: list[Path]) -> int:
     """Report personal data in the given files or directories; exit 1 when any is found."""
     files = [
-        f for path in paths for f in (path.rglob("*") if path.is_dir() else [path])
-        if f.suffix in DATA_SUFFIXES + (".py", ".md", ".js", ".ambr") and "translations" not in f.parts
+        f
+        for path in paths
+        for f in (path.rglob("*") if path.is_dir() else [path])
+        if f.is_file()
+        and (_is_data_file(f) or f.suffix in (".py", ".md", ".js", ".ambr"))
+        and "translations" not in f.parts
     ]
     dirty = 0
     for f in sorted(files):
         try:
-            text = f.read_text(encoding="utf-8")
-        except (UnicodeDecodeError, OSError):
+            text, extra_hits = _read_check_text(f)
+        except (UnicodeDecodeError, OSError, EOFError, zlib.error):
+            if f.name.endswith(".jsonl.gz"):
+                hits = [*findings("", data_file=True, filename=f.name), "corrupt bus trace"]
+                dirty += 1
+                print(f"{f}: {', '.join(hits)}")
             continue
-        hits = findings(text, data_file=f.suffix in DATA_SUFFIXES)
+        hits = [*findings(text, data_file=_is_data_file(f), filename=f.name), *extra_hits]
         if hits:
             dirty += 1
             print(f"{f}: {', '.join(hits)}")

@@ -562,6 +562,48 @@
     "acknowledge_cover_fault": {
       "name": "Riconosci guasto cancello o porta garage",
       "description": "Cancella il guasto bloccato quando un cancello o una porta garage non ha raggiunto lo stato previsto dopo un impulso (possibile ostacolo o inversione). Solo un utente autorizzato presente a casa può riconoscerlo; fino ad allora la chiusura da Home Assistant resta bloccata."
+    },
+    "start_bus_recording": {
+      "name": "Avvia registrazione traccia bus",
+      "description": "Avvia una registrazione senza perdita in formato JSONL compresso con rotazione giornaliera (myhome_bus_trace_v1) in myhome_traces/ tramite le sessioni gateway esistenti senza aprire socket aggiuntivi, riprendendo automaticamente dopo i riavvii di Home Assistant.",
+      "fields": {
+        "gateway": {
+          "name": "Gateway",
+          "description": "L'indirizzo MAC del gateway (facoltativo; predefinito gateway principale)."
+        },
+        "duration_hours": {
+          "name": "Durata",
+          "description": "Durata della registrazione in ore prima dell'arresto automatico (0,1–720, predefinito 168 = 7 giorni)."
+        },
+        "max_megabytes": {
+          "name": "Dimensione massima su disco",
+          "description": "Limite rigoroso su disco in megabyte per i segmenti di traccia compressi (1–500 MB, predefinito 50 MB)."
+        },
+        "redact": {
+          "name": "Oscura identità di rete",
+          "description": "Calcola l'hash del MAC del gateway e rimuove indirizzi di rete, credenziali, nome host, testo RDS e numeri di serie hardware dai file di traccia, mantenendo però l'attività domestica sul bus con marca temporale (antifurto, serrature, presenza/movimento, carichi elettrici e fuso orario WHO 13); i file in myhome_traces/ sono inclusi nei backup di Home Assistant finché non vengono eliminati."
+        }
+      }
+    },
+    "stop_bus_recording": {
+      "name": "Interrompi registrazione traccia bus",
+      "description": "Interrompe la registrazione senza perdita della traccia del bus OpenWebNet, salva su disco le trame rimanenti e rimuove il file di ripresa automatica.",
+      "fields": {
+        "gateway": {
+          "name": "Gateway",
+          "description": "L'indirizzo MAC del gateway (facoltativo; predefinito tutti i gateway attivi)."
+        }
+      }
+    },
+    "bus_recording_status": {
+      "name": "Stato registrazione traccia bus",
+      "description": "Restituisce lo stato della registrazione traccia bus attiva o più recente, i nomi dei segmenti, i byte scritti e i contatori delle trame.",
+      "fields": {
+        "gateway": {
+          "name": "Gateway",
+          "description": "L'indirizzo MAC del gateway (facoltativo; predefinito gateway principale)."
+        }
+      }
     }
   },
   "issues": {
@@ -815,6 +857,9 @@
     },
     "sync_time_unsupported_offset": {
       "message": "Impossibile sincronizzare l'orologio del gateway per il fuso orario \"{timezone}\": {error}. OpenWebNet supporta solo offset UTC di ore intere."
+    },
+    "bus_recording_io_error": {
+      "message": "Impossibile avviare la registrazione della traccia del bus a causa di un errore di I/O su disco; verifica i permessi e lo spazio disponibile su disco"
     }
   },
   "entity": {
