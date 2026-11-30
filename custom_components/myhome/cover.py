@@ -2198,11 +2198,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 self._abort_motion()
                 raise _MoveSuperseded
             self._move_confirmed = True
-            if self._move_start_time is None:
-                anchor_ts = (write_ts + MOTOR_START_DELAY) if write_ts is not None else time.monotonic()
-                self._anchor_run(anchor_ts)
-                self._publish_state()
-            return self._move_start_time  # type: ignore[return-value]
+            return self._move_start_time if self._move_start_time is not None else time.monotonic()
         finally:
             if generation == self._run_generation:
                 self._probing_p2p_direction = None
@@ -4860,6 +4856,34 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             self._last_stop_at = now
             self._stopped_event.set()
             return True
+        if (
+            not is_translation
+            and not is_stop
+            and not self._is_tilting
+            and not self._move_confirmed
+            and not self._motor_started.is_set()
+            and self._is_own_point_message(message)
+            and (
+                (is_opening and self._attr_is_opening)
+                or (is_closing and self._attr_is_closing)
+            )
+        ):
+            # A delayed motor-start echo or in-flight *#2*WHERE## probe reply arrived
+            # after stop_cover() was queued, confirming the run we are stopping actually
+            # moved. Anchor from _provisional_write_ts and keep the stop echo window open
+            # so the pending stop freezes the real elapsed travel instead of rolling back.
+            self._move_confirmed = True
+            self._actuation_unconfirmed = False
+            if not self._advanced and self._move_start_time is None:
+                anchor_ts = (
+                    self._provisional_write_ts + MOTOR_START_DELAY
+                    if self._provisional_write_ts is not None
+                    else now
+                )
+                self._anchor_run(anchor_ts)
+                if ctx is not None and ctx.get("run_started_at") is None:
+                    ctx["run_started_at"] = self._run_started_at
+            return True
         # Opposite or external command during stop echo window: end window and handle externally.
         self._end_echo_window()
         return False
@@ -5390,6 +5414,13 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                         and (own_point or self.scope is not None or self._following_scope)
                     ):
                         self._move_confirmed = True
+                        if not self._advanced and not self._is_tilting and self._move_start_time is None:
+                            anchor_ts = (
+                                self._provisional_write_ts + MOTOR_START_DELAY
+                                if self._provisional_write_ts is not None
+                                else now
+                            )
+                            self._anchor_run(anchor_ts)
                         self._motor_started.set()
                 else:
                     self._move_confirmed = True
@@ -5451,6 +5482,13 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                         and (own_point or self.scope is not None or self._following_scope)
                     ):
                         self._move_confirmed = True
+                        if not self._advanced and not self._is_tilting and self._move_start_time is None:
+                            anchor_ts = (
+                                self._provisional_write_ts + MOTOR_START_DELAY
+                                if self._provisional_write_ts is not None
+                                else now
+                            )
+                            self._anchor_run(anchor_ts)
                         self._motor_started.set()
                 else:
                     self._move_confirmed = True
