@@ -400,6 +400,11 @@ ALL_ZONE_REQUESTS: dict[str, dict[int, str]] = {
 #   8.95 s), the reason ``*#4*0##`` is not sent there. Not in the sweep of the models nobody
 #   tried it on. On every model the same request is sent once later, when a report about a
 #   zone shows that a central unit is there to answer it (``request_central_status``).
+# Note on Gen B (`F453`, `F453AV`, `MH200N`): per own-firmware-oracle `findings/bt-termo.md` §7.2
+# (`plant-cu4695.tsv:47`), Gen B executes `*#4*0#0*20##` in Mode `0` (`cmd:` NACKs after ~7-8 s
+# without a `0#N` pump, or ACKs immediately after `0#1` dropping `1..99` from `cmd:`). That is safe
+# for this one-shot startup sweep (actuators `1..99` arrive on `evt:` and `send_paced()` drains
+# late replies), but Gen B must NOT be added to `ALL_ZONE_REQUESTS[20]`.
 STARTUP_ALL_ACTUATORS_REQUEST = frozenset(
     {"3488", "F450", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461", "MH200N", "MH201", "MYHOMESERVER1"}
 )
@@ -412,7 +417,7 @@ ALL_ACTUATORS_SWEEP_FRESH = 30.0
 CENTRAL_STATUS_REQUEST = "*#4*#0##"
 # Gateways whose emulated or bare-metal firmware does not forward the zone humidity request
 # (``*#4*Z*60##``): own-firmware-oracle thermo-zone-requests plus bare-metal F455/MH201/L4686SDK.
-# The five humidity-forwarding gateways are 3488, F459, F460, F461, and MyHomeServer1.
+# The five humidity-forwarding gateways are 3488, F459, F460, F461, and MyHomeServer1 (confirmed live on 3488/F461/MyHomeServer1).
 # Read from the OWNd profile first (``supports_heating_humidity_request``: ``True`` / ``False``
 # wins, ``None`` = unverified); this table is the fallback for generic or unverified profiles.
 HUMIDITY_REQUEST_REFUSED = frozenset(
@@ -430,8 +435,8 @@ KNOWN_GATEWAY_MODELS = frozenset(
         "H4684", "H4890", "L4686SDK", "MH200", "MH200N", "MH201", "MH202", "MYHOMESERVER1",
     }
 )
-# WHO 2 SCS pre-move STOP behavior (#959): 11 of 12 emulated Linux automation gateways
-# (5 bt_luci + 6 coso libplug_automation_tr.so) plus live-verified F455 (fw 1.0.76,
+# WHO 2 SCS pre-move STOP behavior (#959): 12 of 13 emulated Linux automation gateways
+# (5 bt_luci + 7 coso libplug_automation_tr.so) plus live-verified F455 (fw 1.0.76,
 # Bus 1 capture 2026-11-25) synthesize a 2-telegram SCS sequence
 # ($03<W>00120A STOP + $03<W>001208/1209 UP/DOWN) for *2*1*W## / *2*2*W## (firmware_oracle.json
 # and mcp_index.json). MH202 (010024, older coso without pre-STOP), bare-metal MH201 (3.3.6
@@ -505,7 +510,7 @@ def _alnum(name: object) -> str:
 
 
 def _is_isolated_numeric_span(raw: str, start: int, end: int) -> bool:
-    """True when ``raw[start:end]`` is not adjacent to digits, ``.``, ``:``, or digit-bound ``-``."""
+    """True when ``raw[start:end]`` is not adjacent to digits, ``.``, ``:``, or digit-bound ``-``/``/``."""
     before = raw[start - 1] if start > 0 else ""
     after = raw[end] if end < len(raw) else ""
     if (
@@ -515,9 +520,9 @@ def _is_isolated_numeric_span(raw: str, start: int, end: int) -> bool:
         or after.isdigit()
     ):
         return False
-    if before == "-" and start >= 2 and raw[start - 2].isdigit():
+    if before in ("-", "/") and start >= 2 and raw[start - 2].isdigit():
         return False
-    return not (after == "-" and end + 1 < len(raw) and raw[end + 1].isdigit())
+    return not (after in ("-", "/") and end + 1 < len(raw) and raw[end + 1].isdigit())
 
 
 def _resolved_model(word: str) -> str | None:
@@ -589,7 +594,7 @@ def gateway_emits_cover_pre_move_stop(model: str | None, *, profile: Any = None)
     """Return whether a gateway injects an SCS STOP (120A) ahead of UP/DOWN (1208/1209) (#959).
 
     Read from the OWNd profile first when present; otherwise from the firmware-oracle and
-    live-trace tables (``True`` on 11/12 emulated Linux automation gateways, ``False`` on
+    live-trace tables (``True`` on 12/13 emulated Linux automation gateways, ``False`` on
     ``MH201`` and ``MH202``, ``None`` when unmeasured).
     """
     emits = getattr(profile, "emits_cover_pre_move_stop", None)

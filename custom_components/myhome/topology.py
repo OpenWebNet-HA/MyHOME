@@ -88,30 +88,6 @@ def gateway_tier(model: str | None) -> int:
         return 1
     if key in ("3488", "MH201", "MH202", "H4890"):
         return 2
-    norm = (model or "").strip().upper()
-    if any(k in norm for k in ("F454", "F455", "F459", "F461", "MYHOMESERVER1")):
-        return 1
-    if any(
-        k in norm
-        for k in (
-            "MH201",
-            "MH202",
-            "H4890",
-            "AM4890",
-            "LN4890",
-            "HW4890",
-            "067292",
-            "67292",
-            "573958",
-            "078479",
-            "78479",
-            "067259",
-            "67259",
-            "HOMETOUCH",
-            "SMARTDES",
-        )
-    ):
-        return 2
     return 3
 
 
@@ -692,7 +668,7 @@ class GatewayTopologyMixin:
             )
             if tx_check is not None:
                 if who_int == 14:
-                    return bool(tx_check(1)) or bool(tx_check(2))
+                    return (bool(tx_check(1)) or bool(tx_check(2))) and peer_handles_who_tx(standby, 14)
                 return bool(tx_check(who_int))
             return True
         return False
@@ -964,7 +940,12 @@ class GatewayTopologyMixin:
             for cand_who in (1, 2):
                 if cand_who in self.delegated_away_whos:
                     sec_lock = self._get_secondary_for_who(cand_who)
-                    if sec_lock is not None and sec_lock.is_connected and peer_handles_who_tx(sec_lock, cand_who):
+                    if (
+                        sec_lock is not None
+                        and sec_lock.is_connected
+                        and peer_handles_who_tx(sec_lock, cand_who)
+                        and peer_handles_who_tx(sec_lock, 14)
+                    ):
                         LOGGER.debug("%s Subsystem WHO=14 routed through WHO=%s secondary gateway %s.", self.log_id, cand_who, sec_lock.log_id)
                         return sec_lock
             return None
@@ -991,7 +972,7 @@ class GatewayTopologyMixin:
             )
             if tx_check is not None:
                 supports = (
-                    bool(tx_check(1)) or bool(tx_check(2))
+                    (bool(tx_check(1)) or bool(tx_check(2))) and peer_handles_who_tx(standby, 14)
                     if who_int == 14
                     else bool(tx_check(who_int))
                 )

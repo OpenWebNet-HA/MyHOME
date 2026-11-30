@@ -126,8 +126,8 @@ You can adjust integration runtime parameters at any time without re-adding the 
 ### 1. Command Worker Concurrency (`command_worker_count`)
 - **Range**: `1` to `4` on profiled gateways (`1` to `10` on `Generic`).
 - Dynamically capped and validated against the gateway model's hardware limit:
-    - **1 worker**: `3488` / `067259`, `MH200`, `MH200N`, `MH201`, `F452`, `F452V`, `F453`, `F453AV`, `H4684`, `AM4890` / `H4890` / `LN4890`.
-    - **Up to 2 workers**: `MH202` (default `1`).
+    - **1 worker**: `MH200`, `MH200N`, `MH201`, `F452`, `F452V`, `F453`, `F453AV`, `H4684`, `AM4890` / `H4890` / `LN4890`.
+    - **Up to 2 workers**: `3488` / `067259`, `MH202` (default `1`).
     - **Up to 4 workers**: `F454`, `F461` (default `1`); `F455`, `MyHomeServer1` (default `2`).
 - Prevents socket flooding and gateway CPU exhaustion while maximizing throughput on modern multi-session gateways.
 
@@ -394,9 +394,9 @@ Rather than requiring users to manually calculate subsystem overlaps and gateway
 ```
 
 ##### Gateway Performance Tiers & Pacing
-1. **Tier 1 (High Throughput / Multi-Session, 20–50 ms pacing)**: `F454`, `F455`, `F461`, `MyHomeServer1`.
-2. **Tier 2 (Modern Scenario & Touchscreen Gateways, 50–100 ms pacing)**: `MH201`, `MH202`, `H4890` / `AM4890` / `LN4890` (and Legrand catalogue equivalents `067292`, `573958`, `078479`).
-3. **Tier 3 (Legacy & Single-Session Gateways)**: `MH200N`, `MH200`, `F452`, `F452V`, `F453`, `F453AV`, `H4684` / `H/L4684`, and `Generic`.
+1. **Tier 1 (High Throughput / Multi-Session, 20–50 ms pacing)**: `F454`, `F455`, `F459`, `F461`, `MyHomeServer1`.
+2. **Tier 2 (Modern Scenario & Touchscreen Gateways, 50–100 ms pacing)**: `3488` / `067259`, `MH201`, `MH202`, `H4890` / `AM4890` / `LN4890` (and Legrand catalogue equivalents `067292`, `573958`, `078479`).
+3. **Tier 3 (Legacy, Remote-Blocked & Single-Session Gateways)**: `F450`, `F460`, `L4686SDK`, `MH200N`, `MH200`, `F452`, `F452V`, `F453`, `F453AV`, `H4684` / `H/L4684`, and `Generic`.
 
 When two gateways are paired on a shared bus, the integration ranks them by performance tier (Tier 1 > Tier 2 > Tier 3), supported OpenWebNet subsystem coverage (more supported WHO dimensions wins), and deterministic MAC address ordering (`pri_mac <= sec_mac`) as a final tie-breaker. The broader, more performant gateway is assigned as the **Primary**.
 

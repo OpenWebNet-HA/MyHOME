@@ -1082,4 +1082,134 @@ def test_standalone_explicit_manual_preserved_across_trailing_season(
     assert z2.extra_state_attributes.get("zone_operation") == "manual"
 
 
+@pytest.mark.asyncio
+async def test_b2a_dim7_cooling_protection_learns_cooling_and_records_own_season(
+    hass: HomeAssistant,
+) -> None:
+    """B2-a: DIM 7 cooling protection learns _cooling before _refresh_hvac_modes and records _own_season."""
+    import asyncio
+
+    # Unconfigured central-unit zone (cooling=None -> _cooling=False) receiving *#4*3*7*2*2##
+    z_cu = _make_zone(hass, "3", standalone=False, heating=True, cooling=None)
+    assert z_cu._cooling is False
+    season_evt = asyncio.Event()
+    z_cu._own_season_reported = season_evt
+    z_cu.handle_event(OWNMessage.parse("*#4*3*7*2*2##"))
+    assert z_cu._cooling is True
+    assert z_cu._season == "conditioning"
+    assert HVACMode.COOL in z_cu.hvac_modes
+    assert z_cu.hvac_mode == HVACMode.OFF
+    assert z_cu._zone_operation == "thermal_protection"
+    assert z_cu._own_season == "conditioning"
+    assert season_evt.is_set()
+
+    # Unconfigured standalone zone also learns COOL and triggers _check_season_against_central
+    z_st = _make_zone(hass, "4", standalone=None, heating=True, cooling=None)
+    z_st._gateway_handler.has_central_unit = True
+    z_st._gateway_handler.central_season = "heating"
+    z_st.handle_event(OWNMessage.parse("*#4*4*7*2*2##"))
+    assert z_st._cooling is True
+    assert HVACMode.COOL in z_st.hvac_modes
+    assert z_st._own_season == "conditioning"
+
+
+def test_b2b_b2c_generic_dim7_setpoint_and_central_seasonless_fallback(
+    hass: HomeAssistant,
+) -> None:
+    """B2-b/B2-c: generic DIM 7 setpoint exits OFF; central unknown-season generic settles on trailing season."""
+    # B2-b: generic setpoint *#4*2*7*0*1*0220## from unknown mode (None) seeds active mode and
+    # updates target_temperature, while while-OFF generic setpoint preserves #429 OFF contract.
+    z_sp = _make_zone(hass, "2", standalone=True)
+    assert z_sp.hvac_mode is None
+    z_sp.handle_event(OWNMessage.parse("*#4*2*7*0*1*0220##"))
+    assert z_sp.hvac_mode == HVACMode.HEAT
+    assert z_sp.target_temperature == 22.0
+    z_sp.handle_event(OWNMessage.parse("*4*303*2##"))
+    z_sp._local_target_temperature = 7.0
+    assert z_sp.hvac_mode == HVACMode.OFF
+    z_sp.handle_event(OWNMessage.parse("*#4*2*7*0*1*0230##"))
+    assert z_sp.hvac_mode == HVACMode.OFF
+    assert z_sp._target_temperature == 23.0
+    assert z_sp.target_temperature == 7.0
+
+    # B2-c (with AUTO advertised): central-unit zone with _season=None lands on AUTO, then settles to COOL
+    z_auto = _make_zone(hass, "4", standalone=False, heating=True, cooling=None)
+    assert HVACMode.AUTO in z_auto.hvac_modes
+    assert z_auto._season is None
+    z_auto.handle_event(OWNMessage.parse("*#4*4*7*0*3##"))
+    assert z_auto.hvac_mode == HVACMode.AUTO
+    assert z_auto._seasonless_auto is True
+    assert z_auto._zone_operation == "comfort"
+    z_auto.handle_event(OWNMessage.parse("*4*0*4##"))
+    assert z_auto.hvac_mode == HVACMode.COOL
+    assert z_auto._seasonless_auto is False
+
+    # B2-c (without AUTO advertised): central-unit fallback HEAT still settles to COOL on trailing *4*0*4##
+    z_no_auto = _make_zone(hass, "5", standalone=False, heating=True, cooling=True)
+    z_no_auto._attr_hvac_modes = [HVACMode.OFF, HVACMode.HEAT, HVACMode.COOL]
+    assert z_no_auto._season is None
+    z_no_auto.handle_event(OWNMessage.parse("*#4*5*7*0*3##"))
+    assert z_no_auto.hvac_mode == HVACMode.HEAT
+    assert z_no_auto._seasonless_auto is True
+    z_no_auto.handle_event(OWNMessage.parse("*4*0*5##"))
+    assert z_no_auto.hvac_mode == HVACMode.COOL
+    assert z_no_auto._seasonless_auto is False
+
+
+@pytest.mark.asyncio
+async def test_b2d_generic_central_hold_covers_304_and_cancels_on_dim7_zone_state(
+    hass: HomeAssistant,
+) -> None:
+    """B2-d: *4*304*#Z## is held like 310/311, and MESSAGE_TYPE_ZONE_STATE cancels held preludes."""
+    z = _make_zone(hass, "4", standalone=False)
+    z.platform = MagicMock()
+    z.entity_id = "climate.zone_4"
+
+    # 304 generic central frame is held, then cancelled by DIM 7 zone_state
+    z.handle_event(OWNMessage.parse("*4*304*#4##"))
+    assert z._generic_zone_frame_unsub is not None
+    assert z.hvac_mode is None
+
+    # 311 generic central prelude held, then cancelled by *#4*4*7*1*1*0220##
+    z.handle_event(OWNMessage.parse("*4*311*#4##"))
+    assert z._generic_zone_frame_unsub is not None
+    z.handle_event(OWNMessage.parse("*#4*4*7*1*1*0220##"))
+    assert z._generic_zone_frame_unsub is None
+    assert z.hvac_mode == HVACMode.HEAT
+    assert z.target_temperature == 22.0
+    assert z._zone_operation is None
+
+
+@pytest.mark.asyncio
+async def test_b3_mixed_zone_runtime_dim11_not_suppressed_after_skipped_startup_poll(
+    hass: HomeAssistant,
+) -> None:
+    """B3: when startup ask_status was skipped (OFF+temp), runtime DIM 19 still polls DIM 11."""
+    z = _make_zone(hass, "57", standalone=True)
+    z._gateway_handler.request_zone_dimension = MagicMock(return_value=True)
+    # Zone reported OFF + temperature + knob during discovery (so _async_send_zone_polls skips early)
+    z.handle_event(OWNMessage.parse("*4*303*57##"))
+    z.handle_event(OWNMessage.parse("*#4*57*0*0215##"))
+    z.handle_event(OWNMessage.parse("*#4*57*13*00##"))
+    assert z._core_zone_state_reported() is True
+    assert z._season is None
+
+    sent: list[str] = []
+
+    async def _fake_send(cmd: object, **kwargs: object) -> None:
+        sent.append(str(cmd))
+
+    z._send_zone_poll_frame = _fake_send  # type: ignore[method-assign]
+    await z._async_send_zone_polls(skip_reported=True, pace=True)
+    assert sent == []
+    assert z._zone_status_request_sent is False
+    assert z._startup_poll_done is True
+
+    # Zone later activates via seasonless frame and resolves mixed DIM 19 with _season still None
+    z.handle_event(OWNMessage.parse("*4*408*57##"))
+    z.handle_event(OWNMessage.parse("*#4*57*19*5*0##"))
+    assert z._season is None
+    z._gateway_handler.request_zone_dimension.assert_called_once_with("57", 11)
+
+
 
