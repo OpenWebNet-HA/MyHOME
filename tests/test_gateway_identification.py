@@ -1561,4 +1561,72 @@ def test_who1013_code_52_and_132_identification_and_tz999_suppression(dev_reg, i
     assert delete_tz.called
 
 
+def test_resolve_model_key_spaced_skus_hyphen_guard_and_tx_rx_symmetry():
+    """Cover spaced Legrand SKUs, digit-bound hyphen rejection, MagicMock safety, and TX/RX symmetry."""
+    from unittest.mock import MagicMock
+
+    from custom_components.myhome.gateway import (
+        SOUND_STATUS_REQUEST_REFUSED,
+        _resolve_model_key,
+    )
+    from custom_components.myhome.services import _handler_supports_who
+    from custom_components.myhome.topology import gateway_tier
+
+    # Spaced Legrand 6-digit SKUs resolve to canonical models and tiers
+    for raw, expected in (
+        ("0 035 98", "F454"),
+        ("Legrand 0 035 98", "F454"),
+        ("0 035 97", "F450"),
+        ("0 035 59", "L4686SDK"),
+        ("0 672 59", "3488"),
+        ("0 035 65", "MH200N"),
+        ("0 035 35", "MH202"),
+        ("0 035 94", "F455"),
+        ("BTicino-3488", "3488"),
+        ("3488-HomeTouch", "3488"),
+        ("MH-200", "MH200"),
+    ):
+        assert _resolve_model_key(raw) == expected, raw
+    assert gateway_tier("0 035 98") == 1
+
+    # Digit-bound hyphenated fragments never false-match models or numeric SKUs
+    for bad in ("3488-01", "01-3488", "34-88", "00-35-98", "00-35-97"):
+        assert _resolve_model_key(bad) not in ("3488", "F454", "F450"), bad
+    assert _resolve_model_key("00-35-98") == ""
+
+    # MagicMock profile mocking only supports_who=False must not be overridden by auto-created supports_who_rx
+    h_mock = _handler({"name": "Generic"}, title="Generic")
+    mock_prof = MagicMock()
+    mock_prof.supports_who = MagicMock(return_value=False)
+    h_mock.gateway.profile = mock_prof
+    assert h_mock._profile_supports_who(16) is False
+    assert h_mock._profile_supports_who_tx(16) is False
+
+    # Standby is_who_available uses TX for command subsystems (WHO 15 on MH201, WHO 14) and RX for WHO 8
+    h_pri = _handler({"name": "F461"}, title="Primary")
+    h_pri._available = False
+    h_mh201 = _handler({"name": "MH201"}, title="Standby MH201")
+    h_mh201._available = True
+    h_pri._get_standby_gateway = lambda: h_mh201  # type: ignore[method-assign]
+    assert h_pri.is_who_available(1) is True
+    assert h_pri.is_who_available(14) is True
+    assert h_pri.is_who_available(15) is False
+
+    h_3488 = _handler({"name": "3488"}, title="Standby 3488")
+    h_3488._available = True
+    h_pri._get_standby_gateway = lambda: h_3488  # type: ignore[method-assign]
+    assert h_pri.is_who_available(8) is True
+    assert h_pri.is_who_available(6) is False
+
+    # services._handler_supports_who prefers TX capability (remote F460 blocks WHO 1 over LAN)
+    h_f460 = _handler({"host": "192.168.1.50", "name": "F460"}, title="Remote F460")
+    assert _handler_supports_who(h_f460, 1) is False
+    h_f460_local = _handler({"host": "127.0.0.1", "name": "F460"}, title="Local F460")
+    assert _handler_supports_who(h_f460_local, 1) is True
+
+    # F455 has no WHO 16 and refuses *#16*0*5##
+    assert "F455" in SOUND_STATUS_REQUEST_REFUSED
+
+
+
 

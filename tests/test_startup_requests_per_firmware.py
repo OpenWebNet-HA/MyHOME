@@ -8,8 +8,9 @@
   physical MH201 3.3.6 answered ``*#4*0##`` with no zone frame (``issue_466`` sweep trace). Where it is refused, an SCS-only
   gateway's zones ask for their temperature one by one (``*#4*Z*0##``), which every
   emulated gateway forwards.
-- ``*#16*0*5##`` is refused by 3488, F450, F459, F460, F461, MH202 and MyHomeServer1
-  (``results/<P>/<V>/oracle/full/sound-who16-source.tsv``).
+- ``*#16*0*5##`` is refused by 3488, F450, F455, F460, F461, MH201 and MyHomeServer1
+  (``results/<P>/<V>/oracle/full/sound-who16-source.tsv``, own-firmware-oracle#102;
+  MH202 and F459 ship & route ``bt_difson``).
 - A restored ``current_temperature`` is flagged ``current_temperature_restored`` until the
   zone reports again.
 

@@ -657,9 +657,22 @@ class GatewayTopologyMixin:
             return True
         standby = self._get_standby_gateway()
         if standby is not None and standby.available:
-            if who_int == 14:
-                return standby._profile_supports_who(1) or standby._profile_supports_who(2)
-            return standby._profile_supports_who(who_int)
+            if who_int == 8:
+                return standby._profile_supports_who(8)
+            standby_dict = getattr(standby, "__dict__", ())
+            tx_check = (
+                getattr(standby, "_profile_supports_who_tx", None)
+                if (
+                    hasattr(type(standby), "_profile_supports_who_tx")
+                    or "_profile_supports_who_tx" in standby_dict
+                )
+                else getattr(standby, "_profile_supports_who", None)
+            )
+            if callable(tx_check):
+                if who_int == 14:
+                    return bool(tx_check(1)) or bool(tx_check(2))
+                return bool(tx_check(who_int))
+            return True
         return False
 
     @property

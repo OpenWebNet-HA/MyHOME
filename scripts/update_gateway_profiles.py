@@ -244,7 +244,7 @@ GATEWAY_DISCOVERY_METADATA: list[dict[str, object]] = [
         "profile_name": "MH202",
         "pinned_whos": [1, 2, 4, 5, 16, 18],
         "sweep_omits": [GENERAL_ZONE_STATUS],
-        "notes": "Burglar Alarm (`*#5*0##`), Sound (`bt_difson` shipped and routed in `stack_open.xml:89-93,124-129`; omitted by oracle target YAML), and Energy (`*#18*51*...`) queries. The `010024` firmware drops `*#4*0##` (own-firmware-oracle), so climate zones are polled with `*#4*<WHERE>##` (#866).",
+        "notes": "Burglar Alarm (`*#5*0##`), Sound (`bt_difson` firmware-verified, own-firmware-oracle), and Energy (`*#18*51*...`) queries. The `010024` firmware drops `*#4*0##` (own-firmware-oracle), so climate zones are polled with `*#4*<WHERE>##` (#866).",
     },
     {
         "model": "**H4890 / AM4890**",
@@ -267,7 +267,7 @@ GATEWAY_DISCOVERY_METADATA: list[dict[str, object]] = [
         "pinned_whos": [1, 2, 4, 5, 16, 18],
         "sweep_omits": [GENERAL_ZONE_STATUS],
         "sweep_replaces": [ALL_ACTUATORS_STATUS],
-        "notes": "Lighting, cover, burglar alarm (`cosoai` on `scsai:21001`), sound (`bt_difson` shipped and routed in `stack_open.xml:94-98,177-182`; omitted by oracle target YAML), and energy meter 51 queries. The `020105` firmware drops `*#4*0##` (own-firmware-oracle), so the sweep asks every actuator in its place (`*#4*0#0*20##`); zones are polled with `*#4*<WHERE>*0##`.",
+        "notes": "Lighting, cover, burglar alarm (`cosoai` on `scsai:21001`), sound (`bt_difson` firmware-verified, own-firmware-oracle), and energy meter 51 queries. The `020105` firmware drops `*#4*0##` (own-firmware-oracle), so the sweep asks every actuator in its place (`*#4*0#0*20##`); zones are polled with `*#4*<WHERE>*0##`.",
     },
     {
         "model": "**F452 / F453 / F453AV**",
@@ -1139,10 +1139,6 @@ def verify_profiles_against_oracle(
         (18, "*#18*51*51##", "WHO 18 Energy"),
         (25, "*25*21#1*21##", "WHO 25 CEN+"),
     )
-    # Gateways whose firmware ships and routes bt_difson (WHO 16) in stack_open.xml,
-    # verified by binary backtrace, but whose own-firmware-oracle target YAML omits
-    # bt_difson from the emulated process list.
-    oracle_omits_bt_difson: frozenset[str] = frozenset({"MH202", "F459"})
 
     for gw in gateways:
         if gw.get("status") != "emulated":
@@ -1158,13 +1154,12 @@ def verify_profiles_against_oracle(
                 f"{product} ({fw_dotted}) is emulated in firmware oracle but has auth_measured=False."
             )
 
-        if product not in oracle_omits_bt_difson:
-            expected_audio = _verdict(product, "*#16*0*5##") == ("ack", "out")
-            if profile.audio_measured != expected_audio:
-                violations.append(
-                    f"{product} ({fw_dotted}) audio_measured={profile.audio_measured} disagrees with "
-                    f"oracle *#16*0*5## verdict (expected {expected_audio})."
-                )
+        expected_audio = _verdict(product, "*#16*0*5##") == ("ack", "out")
+        if profile.audio_measured != expected_audio:
+            violations.append(
+                f"{product} ({fw_dotted}) audio_measured={profile.audio_measured} disagrees with "
+                f"oracle *#16*0*5## verdict (expected {expected_audio})."
+            )
 
         for who_code, probe_frame, label in probe_checks:
             verdict_pair = _verdict(product, probe_frame)

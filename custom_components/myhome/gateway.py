@@ -249,8 +249,8 @@ GENERAL_ZONE_REQUEST_REFUSED = frozenset(
 # and again after about 9 s with no frame at every start on 2026-11-17 (#932); the request
 # holds a command session for those 9 s.
 SOUND_STATUS_REQUEST_REFUSED = frozenset(
-    {"3488", "F450", "F460", "F461", "MH201", "MYHOMESERVER1"}
-)  # *#16*0*5## (MH202 and F459 ship & route bt_difson, verified in own-firmware-oracle#102; MH201 has no WHO 16)
+    {"3488", "F450", "F455", "F460", "F461", "MH201", "MYHOMESERVER1"}
+)  # *#16*0*5## (MH202 and F459 ship & route bt_difson, verified in own-firmware-oracle#102; F455/MH201 have no WHO 16)
 # Zones of these SCS-only gateways report nothing after the startup sweep, so each zone asks
 # for its temperature (*#4*Z*0##, one bus query answered in ~120 ms on a populated zone): the
 # single-session or uncaptured models refusing *#4*0## whose *#4*Z## is expanded into four bus
@@ -482,6 +482,10 @@ _MODEL_SPELLINGS = {
 }
 
 _NUMERIC_BOUNDARY_CHARS = (".", ":")
+_LEGRAND_SPACED_SKU_SPAN_RE = re.compile(
+    r"(?<![A-Za-z0-9.:-])([0-9])\s+([0-9]{3})\s+([0-9]{2})(?![A-Za-z0-9.:-])",
+    re.ASCII,
+)
 _MODEL_SPELLINGS_SORTED = tuple(
     sorted(_MODEL_SPELLINGS.items(), key=lambda kv: len(kv[0]), reverse=True)
 )
@@ -500,15 +504,19 @@ def _alnum(name: object) -> str:
 
 
 def _is_isolated_numeric_span(raw: str, start: int, end: int) -> bool:
-    """True when ``raw[start:end]`` is not adjacent to digits, ``.`` or ``:``."""
+    """True when ``raw[start:end]`` is not adjacent to digits, ``.``, ``:``, or digit-bound ``-``."""
     before = raw[start - 1] if start > 0 else ""
     after = raw[end] if end < len(raw) else ""
-    return (
-        before not in _NUMERIC_BOUNDARY_CHARS
-        and after not in _NUMERIC_BOUNDARY_CHARS
-        and not before.isdigit()
-        and not after.isdigit()
-    )
+    if (
+        before in _NUMERIC_BOUNDARY_CHARS
+        or after in _NUMERIC_BOUNDARY_CHARS
+        or before.isdigit()
+        or after.isdigit()
+    ):
+        return False
+    if before == "-" and start >= 2 and raw[start - 2].isdigit():
+        return False
+    return not (after == "-" and end + 1 < len(raw) and raw[end + 1].isdigit())
 
 
 def _resolved_model(word: str) -> str | None:
@@ -537,6 +545,7 @@ def _resolve_model_key(model: str | None, *, profile: Any = None) -> str:
         name = model or ""
     raw = str(name)
     cleaned = _NETWORK_ADDR_RE.sub(" : ", raw)
+    cleaned = _LEGRAND_SPACED_SKU_SPAN_RE.sub(r"\1\2\3", cleaned)
     for match in re.finditer(r"[A-Za-z0-9]+", cleaned):
         word = match.group(0)
         if word.isdigit() and not _is_isolated_numeric_span(cleaned, match.start(), match.end()):
@@ -566,7 +575,13 @@ def _resolve_model_key(model: str | None, *, profile: Any = None) -> str:
                 return known
         elif known in searchable:
             return known
-    return "" if (alnum in _ZONE_REQUEST_MODELS or alnum in _MODEL_SPELLINGS) else alnum
+    if (
+        alnum in _ZONE_REQUEST_MODELS
+        or alnum in _MODEL_SPELLINGS
+        or (alnum.isdigit() and _resolved_model(alnum) is not None)
+    ):
+        return ""
+    return alnum
 
 
 def gateway_emits_cover_pre_move_stop(model: str | None, *, profile: Any = None) -> bool | None:
@@ -1565,7 +1580,15 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 return False
             if isinstance(profile, GenericGatewayProfile):
                 return True
-        supports_rx = getattr(profile, "supports_who_rx", None)
+        supports_rx = (
+            getattr(profile, "supports_who_rx", None)
+            if profile is not None
+            and (
+                hasattr(type(profile), "supports_who_rx")
+                or "supports_who_rx" in getattr(profile, "__dict__", ())
+            )
+            else None
+        )
         if callable(supports_rx):
             try:
                 return bool(supports_rx(who, remote=self._is_remote_tcp()))
@@ -1590,9 +1613,15 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         if not self._profile_supports_who(who):
             return False
         profile = getattr(self.gateway, "profile", None)
-        if who in (getattr(profile, "rx_only_who", ()) or ()):
+        rx_only = getattr(profile, "rx_only_who", ())
+        if isinstance(rx_only, (tuple, list, set, frozenset)) and who in rx_only:
             return False
-        if self._is_remote_tcp() and who in (getattr(profile, "remote_blocked_who", ()) or ()):
+        remote_blocked = getattr(profile, "remote_blocked_who", ())
+        if (
+            self._is_remote_tcp()
+            and isinstance(remote_blocked, (tuple, list, set, frozenset))
+            and who in remote_blocked
+        ):
             return False
         return True
 

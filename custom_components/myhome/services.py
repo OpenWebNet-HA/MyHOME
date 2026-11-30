@@ -380,10 +380,20 @@ def _handler_refuses_frame(handler: MyHOMEGatewayHandler, frame: str) -> bool:
 
 
 def _handler_supports_who(handler: MyHOMEGatewayHandler, who: int) -> bool:
-    """Return whether the gateway handler profile advertises a WHO subsystem."""
-    target = getattr(handler, "profile_supports_who", None) or getattr(
-        handler, "_profile_supports_who", None
-    )
+    """Return whether the gateway handler profile supports TX queries for a WHO subsystem."""
+    target = None
+    handler_dict = getattr(handler, "__dict__", ())
+    for attr in (
+        "profile_supports_who_tx",
+        "_profile_supports_who_tx",
+        "profile_supports_who",
+        "_profile_supports_who",
+    ):
+        if hasattr(type(handler), attr) or attr in handler_dict:
+            cand = getattr(handler, attr, None)
+            if callable(cand):
+                target = cand
+                break
     if callable(target):
         try:
             return bool(target(who))
