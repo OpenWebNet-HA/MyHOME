@@ -69,6 +69,8 @@ class MyHomeBusCard extends HTMLElement {
     this._checkTimeout = null;
     this._checkSeq = 0;
     this._configSeq = 0;
+    this._streamSeq = 0;
+    this._disconnected = false;
     this._lastCheck = null;
     this._isSending = false;
     this._hasSendError = false;
@@ -126,17 +128,30 @@ class MyHomeBusCard extends HTMLElement {
     this._lastCheck = null;
     this._hasSendError = false;
     if (macChanged) {
+      this._streamSeq++;
+      const hadRetry = this._retryTimeout != null;
+      if (this._retryTimeout) {
+        clearTimeout(this._retryTimeout);
+        this._retryTimeout = null;
+      }
+      this._retryDelay = 1000;
+      this._frames = [];
+      this._stats = { captured: 0, total_rx: 0, total_tx: 0 };
       this._gatewayInfo = null;
+      const hadSub = this._unsub != null;
       if (this._unsub) {
         try { this._unsub(); } catch (e) {}
         this._unsub = null;
-        if (
-          this._hass &&
-          this._hass.connection &&
-          typeof this._hass.connection.subscribeMessage === "function"
-        ) {
-          this._subscribeStream();
-        }
+      }
+      if (
+        !this._isSubscribing &&
+        !this._disconnected &&
+        (hadSub || hadRetry || this.isConnected) &&
+        this._hass &&
+        this._hass.connection &&
+        typeof this._hass.connection.subscribeMessage === "function"
+      ) {
+        this._subscribeStream();
       }
     }
     this._render();
@@ -154,21 +169,27 @@ class MyHomeBusCard extends HTMLElement {
     if (!oldHass && hass) {
       this._subscribeStream();
     } else if (oldHass && hass && oldHass.connection !== hass.connection) {
+      this._streamSeq++;
       if (this._unsub) {
         try { this._unsub(); } catch (e) {}
         this._unsub = null;
       }
-      this._subscribeStream();
+      if (!this._isSubscribing) {
+        this._subscribeStream();
+      }
     }
   }
 
   connectedCallback() {
+    this._disconnected = false;
     if (this._hass && !this._unsub && !this._isSubscribing) {
       this._subscribeStream();
     }
   }
 
   disconnectedCallback() {
+    this._disconnected = true;
+    this._streamSeq++;
     if (this._retryTimeout) {
       clearTimeout(this._retryTimeout);
       this._retryTimeout = null;
@@ -263,14 +284,35 @@ class MyHomeBusCard extends HTMLElement {
 
   async _subscribeStream() {
     if (!this._hass || this._unsub || this._isSubscribing) return;
+    const streamSeq = this._streamSeq;
     this._isSubscribing = true;
     this._updateConnectionStatus("connecting");
 
     try {
-      this._unsub = await this._hass.connection.subscribeMessage(
-        (frame) => this._onNewFrame(frame),
+      const unsub = await this._hass.connection.subscribeMessage(
+        (frame) => {
+          if (streamSeq !== this._streamSeq) return;
+          this._onNewFrame(frame);
+        },
         this._wsPayload("myhome/bus_monitor/stream")
       );
+      if (streamSeq !== this._streamSeq) {
+        if (typeof unsub === "function") {
+          try { unsub(); } catch (e) {}
+        }
+        this._isSubscribing = false;
+        if (
+          !this._disconnected &&
+          this._hass &&
+          this._hass.connection &&
+          typeof this._hass.connection.subscribeMessage === "function" &&
+          !this._unsub
+        ) {
+          this._subscribeStream();
+        }
+        return;
+      }
+      this._unsub = unsub;
       this._isSubscribing = false;
       this._retryDelay = 1000;
       this._updateConnectionStatus("connected");
@@ -278,6 +320,18 @@ class MyHomeBusCard extends HTMLElement {
       this._loadHistory();
     } catch (err) {
       this._isSubscribing = false;
+      if (streamSeq !== this._streamSeq) {
+        if (
+          !this._disconnected &&
+          this._hass &&
+          this._hass.connection &&
+          typeof this._hass.connection.subscribeMessage === "function" &&
+          !this._unsub
+        ) {
+          this._subscribeStream();
+        }
+        return;
+      }
       console.warn(`MyHOME Bus Monitor: Failed to subscribe to stream, retrying in ${this._retryDelay / 1000}s`, err);
       this._updateConnectionStatus("disconnected");
       this._scheduleRetry();
@@ -1343,17 +1397,38 @@ class MyHomeBusCard extends HTMLElement {
       this._checkTimeout = null;
     }
 
-    if (
-      this._lastCheck &&
-      this._lastCheck.frame === frame &&
-      this._lastCheck.result &&
-      this._lastCheck.result.blocked === true
-    ) {
+    const configSeq = this._configSeq;
+
+    if (!this._lastCheck || this._lastCheck.frame !== frame) {
+      this._isSending = true;
+      this._syncSendButtonState();
+      try {
+        await this._runFrameCheck(frame);
+      } finally {
+        if (configSeq === this._configSeq) {
+          this._isSending = false;
+          this._syncSendButtonState();
+        }
+      }
+      if (configSeq !== this._configSeq || !this._sendArmed) return;
+      const curAfterCheck = this.shadowRoot && this.shadowRoot.getElementById("send-frame");
+      const curFrameAfterCheck = curAfterCheck
+        ? String(curAfterCheck.value || "").trim()
+        : "";
+      if (curFrameAfterCheck !== frame) return;
+      if (this._lastCheck && this._lastCheck.frame === frame && this._lastCheck.result) {
+        if (
+          this._lastCheck.result.blocked === true ||
+          this._lastCheck.result.severity === "warning"
+        ) {
+          return;
+        }
+      }
+    } else if (this._lastCheck.result && this._lastCheck.result.blocked === true) {
       this._applySafetyVerdict(frame, this._lastCheck.result);
       return;
     }
 
-    const configSeq = this._configSeq;
     this._checkSeq++;
     this._isSending = true;
     this._syncSendButtonState();
@@ -1363,27 +1438,39 @@ class MyHomeBusCard extends HTMLElement {
       );
       if (configSeq !== this._configSeq) return;
       const curInput = this.shadowRoot && this.shadowRoot.getElementById("send-frame");
-      if (curInput) curInput.value = "";
-      this._checkSeq++;
-      this._lastCheck = null;
-      this._clearSafetyNotice();
+      const curFrame = curInput ? String(curInput.value || "").trim() : "";
+      if (curInput && curFrame === frame) {
+        curInput.value = "";
+        this._checkSeq++;
+        this._lastCheck = null;
+        this._clearSafetyNotice();
+      } else if (curFrame) {
+        this._scheduleFrameCheck();
+      }
     } catch (err) {
       if (configSeq !== this._configSeq) return;
       const errMsg = (err && typeof err === "object" && err.message)
         ? String(err.message)
         : String(err || "Unknown error");
-      this._checkSeq++;
+      const curInput = this.shadowRoot && this.shadowRoot.getElementById("send-frame");
+      const curFrame = curInput ? String(curInput.value || "").trim() : "";
       if (this._sendArmed) {
-        if (err && typeof err === "object" && err.code === "invalid_format") {
-          this._lastCheck = {
-            frame,
-            result: { blocked: true, reason: errMsg },
-          };
-        } else {
-          this._lastCheck = null;
+        if (curFrame === frame) {
+          this._checkSeq++;
+          if (err && typeof err === "object" && err.code === "invalid_format") {
+            this._lastCheck = {
+              frame,
+              result: { blocked: true, reason: errMsg },
+            };
+          } else {
+            this._lastCheck = null;
+          }
+          this._showSendError(errMsg);
+        } else if (curFrame) {
+          this._scheduleFrameCheck();
         }
-        this._showSendError(errMsg);
       } else {
+        this._checkSeq++;
         this._lastCheck = null;
       }
       this._showBanner(

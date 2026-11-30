@@ -112,7 +112,15 @@ _WHO22_UNSTRUCTURED_WHERE_MODELS: tuple[str, ...] = (
     "MYHOMESERVER1",
 )
 _WHO4_DIM14_5DIGIT_MODELS: tuple[str, ...] = ("3488", "F460", "F461")
-_WHO4_BT_TERMO_GEN_D_MODELS: tuple[str, ...] = ("3488", "F460", "F461", "MYHOMESERVER1")
+_WHO4_BT_TERMO_GEN_C_D_MODELS: tuple[str, ...] = (
+    "3488",
+    "F450",
+    "F454",
+    "F459",
+    "F460",
+    "F461",
+    "MYHOMESERVER1",
+)
 _WHO13_NET_DIM_MODELS: tuple[str, ...] = ("H4684", "MH200")
 _WHO13_DIM50_MODELS: tuple[str, ...] = ("F453", "F453AV", "MH200N")
 _MH202_MODELS: tuple[str, ...] = ("MH202",)
@@ -126,10 +134,14 @@ _WHO22_BARE_WHAT_NO_MH202: frozenset[int] = frozenset({0, 1, 2, 21, 22, 23})
 _WHO22_BARE_WHAT_BLANKET: frozenset[int] = frozenset(
     {*_WHO22_BARE_WHAT_NO_MH202, 19, 20, *range(36, 44), *range(46, 54), 57}
 )
-# Per-gateway WHO 22 bare WHAT values (MH202 forwards them; 9 other gateways crash).
+# Per-gateway WHO 22 bare WHAT values (MH202 NACKs them cleanly via *#*0##; 9 bt_multi gateways crash).
 _WHO22_BARE_WHAT_PER_GATEWAY: frozenset[int] = frozenset({33, 44, 45})
+# WHO 22 2-parameter WHAT values that crash all 9 bt_multi gateways when given only 1 param.
+# (0#<mm> and 1#<mm> NULL-check the 3rd strtok at F461 0x5b48 / 0x5c58 and are valid.)
+_WHO22_TWO_PARAM_WHAT: frozenset[int] = frozenset({2, 21, 22, 23, 44, 45})
+_WHO22_PARAM_REQUIRED_WHAT: frozenset[int] = _WHO22_BARE_WHAT_BLANKET | _WHO22_BARE_WHAT_PER_GATEWAY
 
-BLANKET_RULE_COUNT = 9
+BLANKET_RULE_COUNT = 13
 
 _ASCII_OWN_FRAME_RE = re.compile(r"\*[0-9*#]*##", re.ASCII)
 _C_ATOI_RE = re.compile(r"^\s*([+-]?[0-9]+)", re.ASCII)
@@ -237,13 +249,16 @@ _GATEWAY_RULE_CATALOG: tuple[_GatewayRuleDescriptor, ...] = (
     ),
     _GatewayRuleDescriptor(
         rule_id="mh202_who4_status_numeric_invalid",
-        summary="WHO 4 dimensionless status with WHERE 000, 100, or leading-zero 0001..0099 crashes MH202.",
+        summary="WHO 4 dimensionless status with WHERE 000, 100..900, or leading-zero 0001..0099 crashes MH202.",
         affected_models=_MH202_MODELS,
         oracle_ref="own-firmware-oracle/thermo-where-forms",
     ),
     _GatewayRuleDescriptor(
         rule_id="mh202_who4_status_actuator_hash",
-        summary="WHO 4 dimensionless status with actuator #-form WHERE (Z#C, A#B#C, A#B#C#D, 1<=act<=9) crashes MH202.",
+        summary=(
+            "WHO 4 dimensionless status with actuator #-form WHERE "
+            "(Z#N, 0<=Z<=99, 1<=N<=9; or 3+-token ...#L#I, 1<=L<=99, 1<=I<=9) crashes MH202."
+        ),
         affected_models=_MH202_MODELS,
         oracle_ref="own-firmware-oracle/thermo-where-forms",
     ),
@@ -410,12 +425,21 @@ def _handler_display_model(handler: Any) -> str:
     return mac or "primary"
 
 
+def _target_resolver(obj: Any, peek_name: str, live_name: str) -> Callable[..., Any] | None:
+    """Prefer side-effect-free ``peek_name`` unless ``live_name`` is explicitly overridden on ``obj``."""
+    inst_dict = getattr(obj, "__dict__", None)
+    if isinstance(inst_dict, Mapping) and live_name in inst_dict and peek_name not in inst_dict:
+        return _declared_callable(obj, live_name)
+    return _declared_callable(obj, peek_name) or _declared_callable(obj, live_name)
+
+
 def resolve_effective_target(handler: Any, parsed: Any) -> tuple[Any, str | None]:
     """Resolve the gateway handler that will actually transmit ``parsed``.
 
     WHO 13 and WHO 1013 are gateway-local and always stay on ``handler``.
-    Other WHO subsystems follow ``_delegated_target(parsed)`` or
-    ``_failover_target(parsed)`` with a cycle guard. For ``who == 4``, if
+    Other WHO subsystems follow the side-effect-free ``_peek_delegated_target(parsed)``
+    or ``_peek_failover_target(parsed)`` hooks (falling back to ``_delegated_target``
+    / ``_failover_target`` for test stubs) with a cycle guard. For ``who == 4``, if
     ``handler`` omits both delegation/failover hooks (as in lightweight mocks),
     falls back to ``_who4_target()``.
 
@@ -431,8 +455,8 @@ def resolve_effective_target(handler: Any, parsed: Any) -> tuple[Any, str | None
     visited: set[int] = {id(current)}
 
     while True:
-        delegated_fn = _declared_callable(current, "_delegated_target")
-        failover_fn = _declared_callable(current, "_failover_target")
+        delegated_fn = _target_resolver(current, "_peek_delegated_target", "_delegated_target")
+        failover_fn = _target_resolver(current, "_peek_failover_target", "_failover_target")
         next_target: Any = None
         if delegated_fn is not None or failover_fn is not None:
             if delegated_fn is not None:
@@ -466,12 +490,14 @@ def resolve_effective_target(handler: Any, parsed: Any) -> tuple[Any, str | None
 def _is_mh202_who4_status_numeric_invalid(raw_where: str) -> bool:
     """True for WHO 4 dimensionless status numeric WHERE forms that crash MH202.
 
-    Matches ``000``, ``100``, and 4+ digit leading-zero spellings ``0001..0099``
-    (``own-firmware-oracle`` ``thermo-where-forms.cases:30-42``).
+    Matches ``000``, ``100..900`` (``dev_type=1`` in ``libthermo.so:0x1b4c``),
+    and 4+ digit leading-zero spellings ``0001..0099``
+    (``own-firmware-oracle`` ``findings/bt-termo.md`` ``CRASH-06``,
+    ``thermo-where-forms.cases:30-42``).
     """
     if not raw_where or not (raw_where.isascii() and raw_where.isdigit()):
         return False
-    if raw_where in ("000", "100"):
+    if len(raw_where) == 3 and raw_where.endswith("00"):
         return True
     if len(raw_where) >= 4 and raw_where.startswith("0"):
         val = int(raw_where)
@@ -482,23 +508,30 @@ def _is_mh202_who4_status_numeric_invalid(raw_where: str) -> bool:
 def _is_mh202_who4_status_actuator_hash(raw_where: str) -> bool:
     """True for WHO 4 dimensionless status actuator ``#``-forms that crash MH202.
 
-    ``libthermo.so`` classifies ``Z#C`` (``0<=Z<=99, 1<=C<=9``),
-    ``A#B#C`` (``1<=B<=99, 1<=C<=9``), and ``A#B#C#D`` (``1<=C<=99, 1<=D<=9``)
-    as an actuator and ``libplug_thermo_tr.so`` dereferences a NULL list on
-    STATE REQUEST. ``C == 0`` (e.g. ``11#4#00``, ``11#4#0``) is safe.
+    ``libopenmsg.so`` (``0x2628``) terminates ``WHERE`` at the first ``##``
+    (dropping a trailing ``#`` as in ``*#4*11#4#01###``) and shifts every 4th+
+    ``#``-token into ``[0x10]``, leaving the final two tokens in ``[0x14]`` and
+    ``[0x18]`` (``0x2568..0x25dc``). ``libthermo.so:device_recognition``
+    (``0x1a34..0x1b48``) classifies ``Z#N`` (``0<=Z<=99, 1<=N<=9``) or any
+    3+-token ``...#L#I`` (``1<=L<=99, 1<=I<=9``) as ``dev_type=4`` (actuator),
+    causing ``libplug_thermo_tr.so`` to dereference NULL on STATE REQUEST.
     """
     if not raw_where or raw_where.startswith("#") or "#" not in raw_where:
         return False
-    parts = raw_where.split("#")
-    if not all(part and part.isascii() and part.isdigit() for part in parts):  # pragma: no cover - ASCII validated
+    effective = raw_where[:-1] if raw_where.endswith("#") else raw_where
+    if "#" not in effective:
+        return False
+    parts = effective.split("#")
+    if not (
+        parts[-2].isascii()
+        and parts[-2].isdigit()
+        and parts[-1].isascii()
+        and parts[-1].isdigit()
+    ):  # pragma: no cover - ASCII validated
         return False
     if len(parts) == 2:
         return 0 <= int(parts[0]) <= 99 and 1 <= int(parts[1]) <= 9
-    if len(parts) == 3:
-        return 1 <= int(parts[1]) <= 99 and 1 <= int(parts[2]) <= 9
-    if len(parts) == 4:
-        return 1 <= int(parts[2]) <= 99 and 1 <= int(parts[3]) <= 9
-    return False
+    return 1 <= int(parts[-2]) <= 99 and 1 <= int(parts[-1]) <= 9
 
 
 _MH202_WHO4_RULE_IDS: frozenset[str] = frozenset(
@@ -867,13 +900,14 @@ def who4_bt_termo_crash_verdict(
             rule_id="who4_bt_termo_missing_write_args",
             reason=(
                 "WHO 4 dimension #14 write with fewer than 2 values throws an uncaught "
-                "exception in bt_termo on 3488, F460, F461 and MyHomeServer1 (SIGABRT, CRASH-04)."
+                "exception in bt_termo on F450, F454, F459, 3488, F460, F461 and MyHomeServer1 "
+                "(SIGABRT, CRASH-04)."
             ),
             scope="blanket",
             target_model=target_model,
             target_mac=target_mac,
             delegated_from=delegated_from,
-            affected_models=_WHO4_BT_TERMO_GEN_D_MODELS,
+            affected_models=_WHO4_BT_TERMO_GEN_C_D_MODELS,
             oracle_ref="own-firmware-oracle/bt-termo",
         )
 
@@ -899,17 +933,32 @@ def who4_bt_termo_crash_verdict(
                 rule_id="who4_bt_termo_missing_write_args",
                 reason=(
                     "WHO 4 dimension #7 setpoint write without a 3rd temperature value throws an "
-                    "uncaught exception in bt_termo on 3488, F460, F461 and MyHomeServer1 (SIGABRT, CRASH-04)."
+                    "uncaught exception in bt_termo on F450, F454, F459, 3488, F460, F461 and "
+                    "MyHomeServer1 (SIGABRT, CRASH-04)."
                 ),
                 scope="blanket",
                 target_model=target_model,
                 target_mac=target_mac,
                 delegated_from=delegated_from,
-                affected_models=_WHO4_BT_TERMO_GEN_D_MODELS,
+                affected_models=_WHO4_BT_TERMO_GEN_C_D_MODELS,
                 oracle_ref="own-firmware-oracle/bt-termo",
             )
 
     return None
+
+
+def _is_who22_incomplete_speaker_where(is_dim_frame: bool, raw_where: str) -> bool:
+    """True for WHO 22 speaker WHERE forms missing ``#<P>`` that SIGSEGV ``bt_multi``."""
+    if not raw_where:
+        return False
+    if not is_dim_frame and raw_where == "3":
+        return True
+    tokens = raw_where.split("#")
+    if len(tokens) >= 2 and tokens[0] == "3":
+        return len(tokens) < 3 or not tokens[1] or not tokens[2]
+    if len(tokens) >= 2 and tokens[0] == "5" and tokens[1] == "3":
+        return len(tokens) < 4 or not tokens[2] or not tokens[3]
+    return False
 
 
 def _evaluate_blanket_rules(
@@ -977,6 +1026,33 @@ def _evaluate_blanket_rules(
                 delegated_from=delegated_from,
             )
 
+    # 2b. WHO 18 non-write dimension request with >= 10-char grandezza or primary dove
+    #     overflows bt_supervisione's 10-byte gr_req[10] / dove_req[10] buffers (SIGABRT on 3488/F460/F461)
+    if (
+        is_dim_frame
+        and who == 18
+        and raw_dim_token is not None
+        and not raw_dim_token.startswith("#")
+        and (len(raw_dim_token) >= 10 or _extract_dove_len(raw_where) >= 10)
+    ):
+        return FrameSafetyVerdict(
+            valid=valid,
+            blocked=True,
+            severity="crash",
+            rule_id="who18_bt_supervisione_buffer_overflow",
+            reason=(
+                "WHO 18 dimension request with >= 10-character DIMENSION or primary WHERE "
+                "overflows bt_supervisione's 10-byte tracking buffer on 3488, F460 and F461 "
+                "gateways (SIGABRT)."
+            ),
+            scope="blanket",
+            target_model=target_model,
+            target_mac=target_mac,
+            delegated_from=delegated_from,
+            affected_models=_WHO18_DIM52_MODELS,
+            oracle_ref="own-firmware-oracle/bt-supervisione",
+        )
+
     # 3. WHO 22 bare WHAT commands (zero gateways forward these without #params)
     if (
         not is_dim_frame
@@ -1008,6 +1084,35 @@ def _evaluate_blanket_rules(
             oracle_ref="own-firmware-oracle/sound-who22-what",
         )
 
+    # 3b. WHO 22 incomplete or empty #parameters on 2-param WHATs ({2, 21, 22, 23, 44, 45})
+    #     and trailing/empty # on 1-param WHATs (e.g. *22*36#*3#1#1##, *22*33#*3#1#1##)
+    if not is_dim_frame and who == 22 and what is not None and bool(raw_where) and what_params:
+        non_empty_params = tuple(p for p in what_params if p)
+        if (what in _WHO22_TWO_PARAM_WHAT and len(non_empty_params) < 2) or (
+            what in _WHO22_PARAM_REQUIRED_WHAT and not non_empty_params
+        ):
+            missing_models = (
+                _WHO22_BARE_33_44_45_MODELS
+                if what in (_WHO22_BARE_WHAT_NO_MH202 | _WHO22_BARE_WHAT_PER_GATEWAY)
+                else _WHO22_BARE_ALL_MODELS
+            )
+            return FrameSafetyVerdict(
+                valid=valid,
+                blocked=True,
+                severity="crash",
+                rule_id="who22_missing_what_params",
+                reason=(
+                    f"WHO 22 WHAT {what} with incomplete or empty #parameters crashes the "
+                    "sound daemon (provide all required #params)."
+                ),
+                scope="blanket",
+                target_model=target_model,
+                target_mac=target_mac,
+                delegated_from=delegated_from,
+                affected_models=missing_models,
+                oracle_ref="own-firmware-oracle/sound-who22-what",
+            )
+
     # 4. WHO 22 status/dimension frame with unstructured WHERE (exempt WHERE == "6")
     if is_dim_frame and who == 22 and bool(raw_where) and not where_params and raw_where != "6":
         return FrameSafetyVerdict(
@@ -1025,6 +1130,25 @@ def _evaluate_blanket_rules(
             delegated_from=delegated_from,
             affected_models=_WHO22_UNSTRUCTURED_WHERE_MODELS,
             oracle_ref="own-firmware-oracle/who-forwarding-matrix",
+        )
+
+    # 4b. WHO 22 incomplete speaker WHERE (bare 3 on commands, 3#<A>, or 5#3#<A> without #<P>)
+    if who == 22 and _is_who22_incomplete_speaker_where(is_dim_frame, raw_where):
+        return FrameSafetyVerdict(
+            valid=valid,
+            blocked=True,
+            severity="crash",
+            rule_id="who22_incomplete_speaker_where",
+            reason=(
+                f"WHO 22 incomplete speaker WHERE '{raw_where}' dereferences NULL in bt_multi "
+                "(use full speaker address 3#A#P or 5#3#A#P)."
+            ),
+            scope="blanket",
+            target_model=target_model,
+            target_mac=target_mac,
+            delegated_from=delegated_from,
+            affected_models=_WHO22_UNSTRUCTURED_WHERE_MODELS,
+            oracle_ref="own-firmware-oracle/sound-who22-what",
         )
 
     # 5. WHO 4 bt_termo CRASH-01 (bare '#'), CRASH-03 (WHO/dove/V0 overflow), CRASH-04 (#14/#7 missing args)
@@ -1161,10 +1285,10 @@ def _evaluate_noreply_warnings(
         what,
         _what_params,
         dim,
-        _dim_values,
+        dim_values,
         _where_params,
         _raw_where,
-        raw_dim_token,
+        _raw_dim_token,
     ) = _extract_frame_fields(clean, parsed)
 
     if not is_dim_frame and who == 1 and what == 19 and target_model in _NOREPLY_WHO1_WHAT19_MODELS:
@@ -1184,17 +1308,14 @@ def _evaluate_noreply_warnings(
             oracle_ref="own-firmware-oracle/lights-no-reply",
         )
 
-    is_write = bool(getattr(parsed, "is_dimension_writing", False)) or (
-        raw_dim_token is not None and raw_dim_token.startswith("#")
-    )
-    if is_dim_frame and who == 14 and not is_write and target_model == "MH202":
+    if is_dim_frame and who == 14 and target_model == "MH202":
         return FrameSafetyVerdict(
             valid=True,
             blocked=False,
             severity="warning",
             rule_id="noreply_who14_request",
             reason=(
-                "WHO 14 status/dimension requests produce no ACK/NACK reply on MH202 and may stall the command session."
+                "WHO 14 status/dimension frames produce no ACK/NACK reply on MH202 and may stall the command session."
             ),
             scope="gateway",
             target_model=target_model,
@@ -1202,6 +1323,31 @@ def _evaluate_noreply_warnings(
             delegated_from=delegated_from,
             affected_models=_MH202_MODELS,
             oracle_ref="own-firmware-oracle/actuator-lock-no-reply",
+        )
+
+    if (
+        is_dim_frame
+        and who == 22
+        and dim == 6
+        and target_model == "MH202"
+        and dim_values
+        and (_parsed_int(dim_values[0]) or 0) >= 33
+    ):
+        return FrameSafetyVerdict(
+            valid=True,
+            blocked=False,
+            severity="warning",
+            rule_id="noreply_who22_dim6_overflow",
+            reason=(
+                f"WHO 22 dimension 6 track/station {dim_values[0]} (>= 33) produces no ACK/NACK "
+                "reply on MH202 and may stall the command session."
+            ),
+            scope="gateway",
+            target_model=target_model,
+            target_mac=target_mac,
+            delegated_from=delegated_from,
+            affected_models=_MH202_MODELS,
+            oracle_ref="own-firmware-oracle/sound-who22",
         )
 
     if (
@@ -1341,9 +1487,12 @@ def parse_sendable_frame(
         return None
     if isinstance(parsed_msg, OWNCommand):
         return parsed_msg
-    cmd = OWNCommand.parse(frame)
-    if cmd is None:
-        cmd = OWNCommand(frame)
+    try:
+        cmd = OWNCommand.parse(frame)
+        if cmd is None:
+            cmd = OWNCommand(frame)
+    except Exception:
+        return None
     return cmd if getattr(cmd, "is_valid", False) else None
 
 

@@ -1566,26 +1566,26 @@ def validate_thermo_trigger_command(raw: str | None) -> str:
             "OpenWebNet status request cannot be used as a write/trigger command"
         )
     from .frame_safety import evaluate_blanket_crash_safety
-    from .services import services_has_dimension_22_detector
+    from .services import destructive_frame_reason, services_has_dimension_22_detector
 
     verdict = evaluate_blanket_crash_safety(frame)
-    if verdict.blocked and verdict.severity == "crash":
-        if verdict.rule_id == "who4_dim22_no_actuator":
-            if services_has_dimension_22_detector():
-                detail = "only the split-unit write *#4*3#Z#N*#22*MOD*SP*VEL*SWING## is accepted"
-            else:
-                detail = (
-                    "the installed OWNd (< 2.0.0b12) cannot tell the split-unit write "
-                    "*#4*3#Z#N*#22*MOD*SP*VEL*SWING## from the crash forms, so every "
-                    "Dimension 22 write is refused"
+    if verdict.blocked or not verdict.valid:
+        if verdict.severity == "crash":
+            if verdict.rule_id == "who4_dim22_no_actuator":
+                if services_has_dimension_22_detector():
+                    detail = "only the split-unit write *#4*3#Z#N*#22*MOD*SP*VEL*SWING## is accepted"
+                else:
+                    detail = (
+                        "the installed OWNd (< 2.0.0b12) cannot tell the split-unit write "
+                        "*#4*3#Z#N*#22*MOD*SP*VEL*SWING## from the crash forms, so every "
+                        "Dimension 22 write is refused"
+                    )
+                raise ValueError(
+                    "WHO=4 Dimension 22 in this form crashes the gateway's thermostat daemon; "
+                    + detail
                 )
-            raise ValueError(
-                "WHO=4 Dimension 22 in this form crashes the gateway's thermostat daemon; "
-                + detail
-            )
-        raise ValueError(f"Refusing OpenWebNet trigger command {frame}: {verdict.reason}")
-    from .services import destructive_frame_reason
-
+            raise ValueError(f"Refusing OpenWebNet trigger command {frame}: {verdict.reason}")
+        raise ValueError(f"Invalid OpenWebNet command frame: {frame}")
     if (destructive_reason := destructive_frame_reason(frame)) is not None:
         raise ValueError(
             f"Refusing destructive OpenWebNet frame `{frame}`: {destructive_reason}"

@@ -1096,7 +1096,9 @@ def test_internal_parsing_handler_and_classifier_edge_cases(monkeypatch: pytest.
     assert _is_mh202_who4_status_numeric_invalid("0000") is False
     assert _is_mh202_who4_status_numeric_invalid("12") is False
     assert _is_mh202_who4_status_actuator_hash("2#abc") is False
-    assert _is_mh202_who4_status_actuator_hash("1#2#3#4#5") is False
+    assert _is_mh202_who4_status_actuator_hash("11#") is False
+    assert _is_mh202_who4_status_actuator_hash("1#2#3#4#5") is True
+    assert _is_mh202_who4_status_actuator_hash("1#2#3#4#0") is False
     assert _is_mh202_who1_status_where_crash("") is False
     assert _is_mh202_who1_status_where_crash("#4") is False
     assert _is_mh202_who1_status_where_crash("11#2") is False
@@ -2005,5 +2007,295 @@ def test_bt_termo_p1_9_trigger_validator_and_dove_helpers(
     # Malformed frame passing _TRIGGER_COMMAND_RE & safety rules must still fail parsed.is_valid
     with pytest.raises(ValueError, match=r"Invalid OpenWebNet command frame"):
         validate_thermo_trigger_command("*1*#*11##")
+
+    # Multi-frame concatenated input (severity="invalid") fails immediately at safety boundary
+    with pytest.raises(ValueError, match=r"Invalid OpenWebNet command frame"):
+        validate_thermo_trigger_command("*1*1*12##*1*0*12##")
+
+
+def test_review_6113446797_h3_h4_mh202_who4_crash06() -> None:
+    """H3 (200..900) and H4 (libopenmsg sliding window + trailing #) on MH202 CRASH-06."""
+    from custom_components.myhome.frame_safety import _GATEWAY_RULE_CATALOG
+
+    mh202 = _make_handler("MH202")
+    f461 = _make_handler("F461")
+
+    # H3: 000, 100, 200..900 dimensionless status crash MH202; 0100, 101, and dim *200*0## stay allowed
+    for century in ("000", "100", "200", "300", "400", "500", "600", "700", "800", "900"):
+        v = evaluate_frame_safety(mh202, f"*#4*{century}##")
+        assert v.blocked is True, century
+        assert v.severity == "crash"
+        assert v.rule_id == "mh202_who4_status_numeric_invalid"
+        assert evaluate_frame_safety(f461, f"*#4*{century}##").blocked is False
+
+    for safe_frame in ("*#4*0100##", "*#4*101##", "*#4*200*0##", "*#4*900*0##"):
+        v_safe = evaluate_frame_safety(mh202, safe_frame)
+        assert v_safe.blocked is False, safe_frame
+
+    # H4: libopenmsg shifts 4th+ #-tokens leaving parts[-2] & parts[-1] in [0x14]/[0x18],
+    # and drops a single trailing '#' cut by g_strstr_len("##")
+    for crash_frame in (
+        "*#4*11#0#1#1##",
+        "*#4*11#4#01#1#1##",
+        "*#4*11#0#0#1#1##",
+        "*#4*11#4#01###",
+        "*#4*11#4###",
+    ):
+        v = evaluate_frame_safety(mh202, crash_frame)
+        assert v.blocked is True, crash_frame
+        assert v.severity == "crash", f"{crash_frame} must stay severity='crash' (not downgraded to invalid)"
+        assert v.rule_id == "mh202_who4_status_actuator_hash"
+
+    for non_crash_frame in (
+        "*#4*11#4#01#0##",
+        "*#4*11#4#01#0#1##",
+        "*#4*11#4#01#1#0##",
+    ):
+        v = evaluate_frame_safety(mh202, non_crash_frame)
+        assert v.blocked is False, non_crash_frame
+
+    # Single trailing '#' on plain zone (*#4*11###) is invalid syntax, not actuator-hash crash
+    v_plain_trailing = evaluate_frame_safety(mh202, "*#4*11###")
+    assert v_plain_trailing.blocked is True
+    assert v_plain_trailing.severity == "invalid"
+
+    # Catalog summaries stay synced with H3 and H4
+    summaries = {r.rule_id: r.summary for r in _GATEWAY_RULE_CATALOG}
+    assert "100..900" in summaries["mh202_who4_status_numeric_invalid"]
+    assert "3+-token" in summaries["mh202_who4_status_actuator_hash"]
+
+
+def test_review_6113446797_a3_who22_missing_params_and_speaker_where() -> None:
+    """A3: WHO 22 1-param 2-arg WHATs, empty # params, and incomplete speaker WHERE crash bt_multi."""
+    from custom_components.myhome.frame_safety import _is_who22_incomplete_speaker_where
+
+    f461 = _make_handler("F461")
+    mh202 = _make_handler("MH202")
+
+    # 1-param 2-arg WHATs and empty-# forms -> blanket crash
+    for frame in (
+        "*22*2#4*3#1#1##",
+        "*22*2#4#*3#1#1##",
+        "*22*21#4*3#1#1##",
+        "*22*22#4*3#1#1##",
+        "*22*23#4*3#1#1##",
+        "*22*44#1*3#1#1##",
+        "*22*45#1*3#1#1##",
+        "*22*33#*3#1#1##",
+        "*22*0#*3#1#1##",
+        "*22*1#*3#1#1##",
+    ):
+        v = evaluate_frame_safety(f461, frame)
+        assert v.blocked is True, frame
+        assert v.severity == "crash"
+        assert v.scope == "blanket"
+        assert v.rule_id == "who22_missing_what_params"
+        assert "MH202" not in v.affected_models
+
+    # Empty-# on 1-param WHATs like 36# also crashes MH202
+    v_36 = evaluate_frame_safety(mh202, "*22*36#*3#1#1##")
+    assert v_36.blocked is True
+    assert v_36.severity == "crash"
+    assert v_36.rule_id == "who22_missing_what_params"
+    assert "MH202" in v_36.affected_models
+
+    # Safe controls: 0#<mm> and 1#<mm> NULL-check the 3rd strtok (ack out on F461), plus complete params
+    for safe_frame in (
+        "*22*0#4*3#1#1##",
+        "*22*1#4*3#1#1##",
+        "*22*2#4#1*3#1#1##",
+        "*22*21#4#1*3#1#1##",
+        "*22*44#1#1*3#1#1##",
+        "*22*45#1#1*3#1#1##",
+        "*22*36#1*3#1#1##",
+        "*22*33#1*3#1#1##",
+    ):
+        v_ok = evaluate_frame_safety(f461, safe_frame)
+        assert v_ok.blocked is False, safe_frame
+
+    # Incomplete speaker WHERE (bare 3 on command, 3#<A>, 5#3#<A> without #<P>)
+    assert _is_who22_incomplete_speaker_where(True, "") is False
+    for frame in (
+        "*22*5*3##",
+        "*22*5*3#1##",
+        "*22*5*3#1###",
+        "*#22*3#1##",
+        "*#22*3#1*1##",
+        "*22*5*5#3#1##",
+        "*#22*5#3#1##",
+    ):
+        v = evaluate_frame_safety(f461, frame)
+        assert v.blocked is True, frame
+        assert v.severity == "crash"
+        assert v.scope == "blanket"
+        assert v.rule_id == "who22_incomplete_speaker_where"
+
+    # Safe WHERE controls (3#A#P, 5#3#A#P, 0#3#1, 5#2#1, 6)
+    for safe_where in (
+        "*22*5*3#1#1##",
+        "*#22*3#1#1##",
+        "*22*5*5#3#1#1##",
+        "*#22*5#3#1#1##",
+        "*22*5*0#3#1##",
+        "*22*5*5#2#1##",
+        "*#22*6##",
+    ):
+        v_ok = evaluate_frame_safety(f461, safe_where)
+        assert v_ok.blocked is False, safe_where
+
+
+def test_review_6113446797_a4_who18_bt_supervisione_buffers() -> None:
+    """A4: WHO 18 non-write dimension requests with >= 10-char grandezza or primary dove SIGABRT."""
+    f461 = _make_handler("F461")
+
+    for crash_frame in (
+        "*#18*51*511#100#15##",
+        "*#18*51*511#100#15*1##",
+        "*#18*5000000001*113##",
+        "*#18*7000000001#0*113##",
+    ):
+        v = evaluate_frame_safety(f461, crash_frame)
+        assert v.blocked is True, crash_frame
+        assert v.severity == "crash"
+        assert v.scope == "blanket"
+        assert v.rule_id == "who18_bt_supervisione_buffer_overflow"
+        assert v.affected_models == ("3488", "F460", "F461")
+
+    # 9-char controls and dimension writes stay allowed
+    for safe_frame in (
+        "*#18*51*511#10#15##",
+        "*#18*500000001*113##",
+        "*#18*70000000#0*113##",
+        "*#18*51*#1200#1*10##",
+    ):
+        v_ok = evaluate_frame_safety(f461, safe_frame)
+        assert v_ok.blocked is False, safe_frame
+
+
+def test_review_6113446797_m1_peek_routing_has_no_side_effects_or_logs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """M1: resolve_effective_target uses side-effect-free, log-free _peek_* helpers on real handlers."""
+    import logging
+
+    from custom_components.myhome.topology import GatewayTopologyMixin
+
+    class _FakeTopologyHandler(GatewayTopologyMixin):
+        def __init__(
+            self,
+            model_key: str,
+            *,
+            mac: str,
+            connected: bool = True,
+            delegated: set[int] | None = None,
+            secondary: Any = None,
+            standby: Any = None,
+        ) -> None:
+            self._model_key = model_key
+            self.mac = mac
+            self.log_id = f"[{model_key}]"
+            self.is_connected = connected
+            self._delegated = delegated or set()
+            self._secondary = secondary
+            self._standby = standby
+            self.evaluate_failover_calls = 0
+
+        @property
+        def delegated_away_whos(self) -> set[int]:
+            return self._delegated
+
+        def _profile_supports_who(self, _who: int) -> bool:
+            return True
+
+        def _get_secondary_for_who(self, _who: int) -> Any:
+            return self._secondary
+
+        def _get_standby_gateway(self) -> Any:
+            return self._standby
+
+        def _evaluate_failover(self) -> None:
+            self.evaluate_failover_calls += 1
+
+    mh202_sec = _FakeTopologyHandler("MH202", mac="00:03:50:00:02:02", connected=True)
+    primary_del = _FakeTopologyHandler(
+        "F461",
+        mac="00:03:50:00:04:61",
+        connected=True,
+        delegated={4},
+        secondary=mh202_sec,
+    )
+    primary_failover = _FakeTopologyHandler(
+        "F461",
+        mac="00:03:50:00:04:62",
+        connected=False,
+        standby=mh202_sec,
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="custom_components.myhome.topology"):
+        v_del = evaluate_frame_safety(primary_del, "*#4*001##")
+        v_fb = evaluate_frame_safety(primary_failover, "*#4*001##")
+
+    assert v_del.blocked is True and v_del.target_model == "MH202" and v_del.delegated_from == "F461"
+    assert v_fb.blocked is True and v_fb.target_model == "MH202" and v_fb.delegated_from == "F461"
+    assert primary_failover.evaluate_failover_calls == 0
+    assert caplog.records == [], f"Unexpected topology logs during read-only check: {caplog.records}"
+
+    # Verify live _failover_target still invokes _evaluate_failover() when actually transmitting
+    assert primary_failover._failover_target(OWNMessage.parse("*#4*1*0##")) is mh202_sec
+    assert primary_failover.evaluate_failover_calls == 1
+
+
+def test_review_6113446797_m2_m5_a6_gen_c_hyphens_and_polish() -> None:
+    """M2 (Gen C CRASH-04), M5 (hyphenated numeric spans + spaced SKU), and A6 polish checks."""
+    from OWNd.profiles import F461Profile, GenericGatewayProfile, H4684Profile, H4890Profile
+
+    from custom_components.myhome.frame_safety import (
+        BLANKET_RULE_COUNT,
+        active_gateway_protections,
+        parse_sendable_frame,
+    )
+
+    # M2: CRASH-04 includes Gen C (F450, F454, F459) and Gen D
+    for frame in ("*#4*1*#14*0200##", "*#4*1*#7*1*1##"):
+        v = evaluate_blanket_crash_safety(frame)
+        assert v.rule_id == "who4_bt_termo_missing_write_args"
+        for model in ("F450", "F454", "F459", "3488", "F460", "F461", "MYHOMESERVER1"):
+            assert model in v.affected_models
+        assert "F450" in (v.reason or "") and "F454" in (v.reason or "") and "F459" in (v.reason or "")
+
+    # M5: Hyphenated & slash-delimited numeric spans stay Generic; spaced Legrand SKU & brand-hyphen resolve
+    for fragment in ("00-35-35", "00-35-98", "0-067292", "00/35/98", "34-88"):
+        assert isinstance(_profile_for_model(fragment), GenericGatewayProfile), fragment
+        assert _resolve_model_key(fragment) not in KNOWN_GATEWAY_MODELS, fragment
+
+    assert _resolve_model_key("00-35-35") == ""
+    assert _resolve_model_key("00-35-98") == ""
+    assert isinstance(_profile_for_model("0 672 92"), H4890Profile)
+    assert isinstance(_profile_for_model("0 672 92 (192.168.1.10)"), H4890Profile)
+    assert isinstance(_profile_for_model("F461 (00-03-50-12-34-88)"), F461Profile)
+    assert isinstance(_profile_for_model("H/L4684"), H4684Profile)
+    assert _resolve_model_key("0 672 92") == "H4890"
+    assert _resolve_model_key("BTicino-3488") == "3488"
+
+    # A6: BLANKET_RULE_COUNT synced, MH202 WHO 14 dim write & WHO 22 dim #6>=33 warnings, parse_sendable_frame exception safety
+    mh202 = _make_handler("MH202")
+    f461 = _make_handler("F461")
+    assert BLANKET_RULE_COUNT == 13
+    assert active_gateway_protections(mh202)["blanket_rule_count"] == 13
+
+    v_who14_w = evaluate_frame_safety(mh202, "*#14*32*#1*0##")
+    assert v_who14_w.valid is True and v_who14_w.blocked is False
+    assert v_who14_w.severity == "warning" and v_who14_w.rule_id == "noreply_who14_request"
+    assert evaluate_frame_safety(f461, "*#14*32*#1*0##").severity is None
+
+    v_who22_d6 = evaluate_frame_safety(mh202, "*#22*2#1*#6*33##")
+    assert v_who22_d6.valid is True and v_who22_d6.blocked is False
+    assert v_who22_d6.severity == "warning" and v_who22_d6.rule_id == "noreply_who22_dim6_overflow"
+    assert evaluate_frame_safety(mh202, "*#22*2#1*#6*32##").severity is None
+    assert evaluate_frame_safety(f461, "*#22*2#1*#6*33##").severity is None
+
+    with patch("custom_components.myhome.frame_safety.OWNCommand.parse", side_effect=RuntimeError("boom")):
+        assert parse_sendable_frame("*99*1*1##", parse_fn=lambda _f: None) is None
+
 
 

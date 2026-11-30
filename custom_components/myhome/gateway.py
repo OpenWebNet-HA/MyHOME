@@ -154,10 +154,6 @@ def _call_get_gateway_profile(
     return fn(model)
 
 
-_ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
-_LEGRAND_SPACED_SKU_RE = re.compile(r"^[0-9] [0-9]{3} [0-9]{2}$")
-
-
 def _profile_for_model(
     model: str | None, firmware: str | None = None, *, lookup: Any = None
 ) -> Any:
@@ -165,13 +161,14 @@ def _profile_for_model(
 
     SSDP spellings such as ``H/L4684`` / ``HL4684`` / ``HC4684`` are aliased by the pinned OWNd
     itself (OWNd#147, in OWNd 2.0.0b13). Touch screen family spellings (067292, etc.) are mapped
-    via ``_MODEL_SPELLINGS`` (#832), rejecting MAC/IP/decimal/hyphen/slash-delimited fragments
-    so they never bypass OWNd's delimiter guard.
+    via ``_MODEL_SPELLINGS`` (#832), rejecting MAC/IP/decimal/hyphen/slash-delimited numeric
+    fragments so they never bypass OWNd's delimiter guard.
     """
     if model:
         raw_model = str(model)
-        if any(ch in raw_model for ch in _NUMERIC_BOUNDARY_CHARS):
+        if any(ch in raw_model for ch in _NUMERIC_BOUNDARY_CHARS) or _DIGIT_SEP_RE.search(raw_model):
             cleaned = _NETWORK_ADDR_RE.sub(" : ", raw_model)
+            cleaned = _LEGRAND_SPACED_SKU_SPAN_RE.sub(r"\1\2\3", cleaned)
             alnum = _alnum(cleaned)
             if not alnum or (
                 alnum.isdigit()
@@ -182,7 +179,9 @@ def _profile_for_model(
             ):
                 return GenericGatewayProfile(model_name=raw_model)
             stripped_net = _NETWORK_ADDR_RE.sub(" ", raw_model)
-            if any(ch in stripped_net for ch in _NUMERIC_BOUNDARY_CHARS):
+            if any(ch in stripped_net for ch in _NUMERIC_BOUNDARY_CHARS) or _DIGIT_SEP_RE.search(
+                stripped_net
+            ):
                 return GenericGatewayProfile(model_name=raw_model)
             mapped = _MODEL_SPELLINGS.get(alnum)
             candidate = _call_get_gateway_profile(
@@ -193,17 +192,16 @@ def _profile_for_model(
             return candidate
     profile = _call_get_gateway_profile(model, firmware, lookup=lookup)
     if isinstance(profile, GenericGatewayProfile) and model:
-        raw = str(model).strip()
-        if ":" in raw or "." in raw:
-            return profile
-        alnum = _alnum(raw)
-        if _ASCII_DIGITS_RE.fullmatch(alnum) and not (
-            _ASCII_DIGITS_RE.fullmatch(raw) or _LEGRAND_SPACED_SKU_RE.fullmatch(raw)
+        cleaned = _NETWORK_ADDR_RE.sub(" : ", str(model))
+        cleaned = _LEGRAND_SPACED_SKU_SPAN_RE.sub(r"\1\2\3", cleaned)
+        alnum = _alnum(cleaned)
+        if not alnum.isdigit() or any(
+            _is_isolated_numeric_span(cleaned, m.start(), m.end())
+            for m in re.finditer(re.escape(alnum), cleaned)
         ):
-            return profile
-        mapped = _MODEL_SPELLINGS.get(alnum)
-        if mapped is not None:
-            return _call_get_gateway_profile(mapped, firmware, lookup=lookup)
+            mapped = _MODEL_SPELLINGS.get(alnum)
+            if mapped is not None:
+                return _call_get_gateway_profile(mapped, firmware, lookup=lookup)
     return profile
 
 
@@ -518,6 +516,7 @@ _MODEL_SPELLINGS = {
 }
 
 _NUMERIC_BOUNDARY_CHARS = (".", ":")
+_DIGIT_SEP_RE = re.compile(r"[0-9][-/][0-9]", re.ASCII)
 _LEGRAND_SPACED_SKU_SPAN_RE = re.compile(
     r"(?<![A-Za-z0-9.:-])([0-9])\s+([0-9]{3})\s+([0-9]{2})(?![A-Za-z0-9.:-])",
     re.ASCII,

@@ -837,6 +837,7 @@ test("setConfig and disarming while send is mid-flight suppress stale send compl
 
   card._toggleArmed(true);
   input.value = "*#4*001##";
+  await card._runFrameCheck("*#4*001##");
   const inFlightReject = card._sendCustomFrame();
   assert.equal(card._isSending, true);
 
@@ -860,6 +861,7 @@ test("setConfig and disarming while send is mid-flight suppress stale send compl
   };
   card._toggleArmed(true);
   el("send-frame").value = "*1*1*12##";
+  await card._runFrameCheck("*1*1*12##");
   const inFlightResolve = card._sendCustomFrame();
   card.setConfig({ title: "Switched Again", mac: "00:03:50:00:04:62" });
   card._toggleArmed(true);
@@ -875,6 +877,7 @@ test("setConfig and disarming while send is mid-flight suppress stale send compl
     }
     return Promise.resolve({});
   };
+  await card._runFrameCheck("*1*0*12##");
   const inFlightDisarmed = card._sendCustomFrame();
   card._toggleArmed(false);
   rejectSend({ code: "invalid_format", message: "Rejected after disarm" });
@@ -1035,4 +1038,154 @@ test("MyHomeServer1 display casing renders mixed-case in stats badge, tooltip, d
   assert.doesNotMatch(notice.innerHTML, /MYHOMESERVER1/);
   card._toggleArmed(false);
 });
+
+test("M3: macChanged resets _frames/_stats/_retryTimeout and unwinds an in-flight _subscribeStream race", async () => {
+  const card = create({ model: "MH202" });
+  card.setConfig({ title: "Gateway A", mac: "00:03:50:00:02:02" });
+  card._frames = [frame("*1*1*12##", { who: "1", where: "12" })];
+  card._stats = { captured: 5, total_rx: 4, total_tx: 1 };
+  card._retryDelay = 8000;
+  card._retryTimeout = setTimeout(() => {}, 60000);
+
+  // Start an in-flight subscribeMessage for Gateway A
+  let resolveOldSub;
+  let oldStreamCb;
+  let oldUnsubCalled = false;
+  const subscribedMacs = [];
+  let newUnsubCalled = false;
+  card._unsub = null;
+  card._hass.connection = {
+    subscribeMessage: (cb, payload) => {
+      subscribedMacs.push(payload.mac);
+      if (payload.mac === "00:03:50:00:02:02") {
+        oldStreamCb = cb;
+        return new Promise((res) => { resolveOldSub = res; });
+      }
+      return Promise.resolve(() => { newUnsubCalled = true; });
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  card._hass.callWS = async () => ({ frames: [], gateway: { model: "F461", model_key: "F461" } });
+
+  const oldSubPromise = card._subscribeStream();
+  assert.equal(card._isSubscribing, true);
+
+  // Title-only edit (same mac) must NOT reset frames/stats or kill stream
+  card.setConfig({ title: "Gateway A Renamed", mac: "00:03:50:00:02:02" });
+  assert.equal(card._frames.length, 1);
+  assert.equal(card._stats.total_rx, 4);
+
+  // Switch mac while _subscribeStream is still in flight
+  card.setConfig({ title: "Gateway B", mac: "00:03:50:00:04:61" });
+  assert.deepEqual(card._frames, [], "macChanged clears _frames");
+  assert.deepEqual(card._stats, { captured: 0, total_rx: 0, total_tx: 0 }, "macChanged resets _stats");
+  assert.equal(card._retryTimeout, null, "macChanged clears pending _retryTimeout");
+  assert.equal(card._retryDelay, 1000, "macChanged resets _retryDelay");
+  assert.equal(card._gatewayInfo, null, "macChanged clears _gatewayInfo");
+
+  // Resolve the stale Gateway A subscribeMessage -> must immediately unsub and re-subscribe Gateway B
+  resolveOldSub(() => { oldUnsubCalled = true; });
+  await oldSubPromise;
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.equal(oldUnsubCalled, true, "stale subscribeMessage must call unsub()");
+  assert.deepEqual(subscribedMacs, ["00:03:50:00:02:02", "00:03:50:00:04:61"]);
+  assert.equal(card._isSubscribing, false);
+  assert.ok(card._unsub !== null);
+
+  // Any late frame emitted on the stale Gateway A callback must be ignored
+  oldStreamCb(frame("*1*0*12##", { who: "1", where: "12" }));
+  assert.equal(card._frames.length, 0);
+
+  card.disconnectedCallback();
+  assert.equal(newUnsubCalled, true);
+});
+
+test("M4: fast Enter awaits preflight for blocked/warning frames and mid-send edits never lose block state", async () => {
+  const card = create({ model: "3488" });
+  const input = el("send-frame");
+  const sentFrames = [];
+  let resolveValidSend;
+
+  card._hass.callWS = (payload) => {
+    if (payload.type === "myhome/bus_monitor/check_frame") {
+      if (payload.frame === "*#4*1*22##") {
+        return Promise.resolve({
+          valid: true,
+          blocked: true,
+          severity: "crash",
+          rule_id: "who4_dim22_no_actuator",
+          reason: "WHO 4 dimension 22 crashes thermostat daemon.",
+          target_model: "3488",
+        });
+      }
+      if (payload.frame === "*#13**27##") {
+        return Promise.resolve({
+          valid: true,
+          blocked: false,
+          severity: "warning",
+          rule_id: "noreply_who13_dim27",
+          reason: "WHO 13 dimension 27 can stall on 3488.",
+          target_model: "3488",
+        });
+      }
+      return Promise.resolve({ valid: true, blocked: false, severity: null, target_model: "3488" });
+    }
+    if (payload.type === "myhome/bus_monitor/send") {
+      sentFrames.push(payload.frame);
+      if (payload.frame === "*1*1*12##") {
+        return new Promise((res) => { resolveValidSend = res; });
+      }
+      return Promise.resolve({ success: true });
+    }
+    return Promise.resolve({});
+  };
+
+  card._toggleArmed(true);
+
+  // 1. Fast Enter (<150ms) on a blocked frame runs preflight and blocks WITHOUT calling send
+  input.value = "*#4*1*22##";
+  card._scheduleFrameCheck();
+  await card._sendCustomFrame();
+  assert.deepEqual(sentFrames, []);
+  assert.equal(el("btn-send").disabled, true);
+  assert.match(el("send-safety-notice").className, /safety-notice-blocked/);
+
+  // 2. Fast Enter (<150ms) on an amber warning frame pauses on 1st Enter to display caution, then sends on 2nd
+  input.value = "*#13**27##";
+  card._scheduleFrameCheck();
+  await card._sendCustomFrame();
+  assert.deepEqual(sentFrames, [], "1st fast Enter must pause to show amber caution");
+  assert.match(el("send-safety-notice").className, /safety-notice-warning/);
+  assert.equal(el("btn-send").disabled, false);
+
+  await card._sendCustomFrame();
+  assert.deepEqual(sentFrames, ["*#13**27##"], "2nd Enter confirms and sends amber warning frame");
+  assert.equal(input.value, "");
+
+  // 3. Typing a crash frame while an earlier valid send is in flight must NOT wipe the new frame or re-enable Send
+  input.value = "*1*1*12##";
+  await card._runFrameCheck("*1*1*12##");
+  const validSendPromise = card._sendCustomFrame();
+  assert.equal(card._isSending, true);
+
+  // User types *#4*1*22## while *1*1*12## is in flight and preflight blocks it
+  input.value = "*#4*1*22##";
+  await card._runFrameCheck("*#4*1*22##");
+  assert.equal(card._lastCheck.frame, "*#4*1*22##");
+  assert.equal(card._lastCheck.result.blocked, true);
+
+  // Earlier *1*1*12## send resolves -> must keep *#4*1*22##, keep notice, and keep #btn-send DISABLED
+  resolveValidSend({ success: true });
+  await validSendPromise;
+
+  assert.equal(input.value, "*#4*1*22##", "mid-send edit must not be cleared");
+  assert.equal(card._lastCheck.frame, "*#4*1*22##", "mid-send crash verdict must not be wiped");
+  assert.equal(el("btn-send").disabled, true, "#btn-send must remain disabled on mid-send crash frame");
+  assert.match(el("send-safety-notice").className, /safety-notice-blocked/);
+
+  card._toggleArmed(false);
+});
+
 
