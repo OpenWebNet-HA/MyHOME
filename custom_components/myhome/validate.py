@@ -823,7 +823,7 @@ def _validate_binary_sensor_entry(device: dict[str, typing.Any]) -> dict[str, ty
         # MyHomeDeviceSchema defaults CONF_DEVICE_CLASS to SwitchDeviceClass.SWITCH;
         # normalize omitted/switch default to RUNNING so WHO=4 YAML pump sensors never
         # crash MyHOMEThermoPumpBinarySensor with ValueError("switch is not a valid BinarySensorDeviceClass").
-        raw_cls = device.get(CONF_DEVICE_CLASS)
+        raw_cls = device.get(CONF_DEVICE_CLASS) or device.get("device_class")
         if raw_cls is None or raw_cls == SwitchDeviceClass.SWITCH:
             device[CONF_DEVICE_CLASS] = BinarySensorDeviceClass.RUNNING
         device[CONF_WHERE] = norm_where

@@ -439,7 +439,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             return [f"thermo_pump:{pump_key}"]
         call = thermo_pump_call_info(message)
         if call is not None:
-            active, calling_zone, call_pump, call_iface = call
+            _active, _calling_zone, call_pump, call_iface = call
             if call_pump is not None:
                 pump_key = (
                     f"0#{call_pump}{BUS_ROUTING}{call_iface}"
@@ -447,8 +447,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
                     else f"0#{call_pump}"
                 )
                 return [f"thermo_pump:{pump_key}"]
-            if not active and calling_zone is not None:
-                return [f"thermo_pump_bs_bus:{call_iface or 'local'}"]
+            return [f"thermo_pump_bs_bus:{call_iface or 'local'}"]
         return []
 
     common = dict(hass=hass, config_entry=config_entry, async_add_entities=async_add_entities, platform=PLATFORM)

@@ -544,9 +544,10 @@ def _is_zone_level_where(where: str) -> bool:
 
 
 def _is_pump_actuator_where(where: str) -> bool:
-    """A zone-0 circulation-pump actuator (``0#N`` or ``0#N#4#II``, excluding ``0#0``)."""
+    """A zone-0 circulation-pump actuator (``0#1``..``0#9`` / ``00#1``..``00#9``, optionally behind ``#4#II``)."""
     base = where.partition(BUS_ROUTING)[0]
-    return base.startswith("0#") and base != "0#0"
+    zone, sep, actuator = base.partition("#")
+    return sep == "#" and zone in ("0", "00") and len(actuator) == 1 and "1" <= actuator <= "9"
 
 
 class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):

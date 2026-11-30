@@ -321,7 +321,7 @@ async def async_setup_entry(
             return [f"thermo_switch:{pump_key}"]
         call = thermo_pump_call_info(message)
         if call is not None:
-            active, calling_zone, call_pump, call_iface = call
+            _active, _calling_zone, call_pump, call_iface = call
             if call_pump is not None:
                 pump_key = (
                     f"0#{call_pump}{BUS_ROUTING}{call_iface}"
@@ -329,9 +329,7 @@ async def async_setup_entry(
                     else f"0#{call_pump}"
                 )
                 return [f"thermo_switch:{pump_key}"]
-            if not active and calling_zone is not None:
-                return [f"thermo_pump_sw_bus:{call_iface or 'local'}"]
-            return []
+            return [f"thermo_pump_sw_bus:{call_iface or 'local'}"]
         zone = thermo_event_zone(message)
         if zone is not None:
             iface = thermo_event_interface(message)

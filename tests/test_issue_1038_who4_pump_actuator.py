@@ -11,8 +11,10 @@ Covers:
    vs paired custom-command ``switch``), and reconfigure platform transitions + stale pruning.
 4. ``MyHOMEThermoPumpBinarySensor`` and ``MyHOMEThermoSwitch`` (``0#N``) live state,
    ``WHAT 4001``/``4002`` ``requesting_zones`` tracking, F422 interface isolation,
-   state restoration, direct ``*#4*0#N*20##`` polling (never coalesced into ``0#0``),
-   absence of bogus ``MyHOMEInvertSwitch`` or phantom Zone 0 ``climate`` entities.
+   state restoration, direct ``*#4*0#N*20##`` polling on supporting gateways
+   (with Gen C ``F450``/``F454``/``F459`` ``*#4*0#0*20##`` fallback and Gen A
+   ``H4684``/``MH200`` refusal), absence of bogus ``MyHOMEInvertSwitch`` or
+   phantom Zone 0 ``climate`` entities.
 5. Verbatim replay of both real ``MyHomeServer1`` 2.87.13 traces from Issue #1038.
 """
 
@@ -1508,9 +1510,17 @@ async def test_pump_switch_edge_branches_sensor_skip_and_no_double_bus_dispatch(
     with patch.object(
         entry.runtime_data.router, "publish", wraps=entry.runtime_data.router.publish
     ) as pub_spy:
+        # Malformed pump-addressed releases on non-pump WHERE must NOT clear requesting_zones on any pump (R2)
+        for bad_frame in (
+            "*4*4002#5*6##",
+            "*4*4002#5*999##",
+            "*4*4002#5*0##",
+            "*4*4001*5##",
+        ):
+            async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNHeatingEvent(bad_frame))
+        assert pump_bs.extra_state_attributes["requesting_zones"] == [5]
+        assert pump_sw.extra_state_attributes["requesting_zones"] == [3, 5]
         async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNHeatingEvent("*4*4002*5##"))
-        # Pump-less WHAT 4001 call (*4*4001*5##) matches no pump and must not fall through to zone-5 switch routing
-        async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNHeatingEvent("*4*4001*5##"))
     assert pump_bs.extra_state_attributes["requesting_zones"] == []
     assert pump_sw.extra_state_attributes["requesting_zones"] == [3]
     assert bs_pub.call_count == 1
@@ -1619,9 +1629,29 @@ async def test_reconfigure_preserves_device_metadata_and_shared_bus_cross_platfo
     )
     assert _keeps_thermo_pump_device(hass, "nonexistent_entry_id", fake_entry) is False  # type: ignore[arg-type]
 
-    # Deleting the subentry completely removes both the remaining entity and the device
+    # Deleting the subentry completely removes both the remaining entity and the device,
+    # unless a sibling YAML entry keeps the 0#1 device on the other platform
     for sub_id in list(entry.subentries):
         hass.config_entries.async_remove_subentry(entry, sub_id)
+    entry.runtime_data.platforms["binary_sensor"] = {
+        "4-0#1": {CONF_WHO: "4", CONF_WHERE: "0#1", CONF_NAME: "Boiler Pump YAML"}
+    }
+    moved_sw = ent_reg.async_get_or_create(
+        "switch",
+        DOMAIN,
+        f"{MAC}-4-0#1",
+        config_entry=entry,
+        device_id=device.id,
+    )
+    prune_entity(hass, ent_reg, moved_sw, entry.entry_id)
+    assert ent_reg.async_get(moved_sw.entity_id) is None
+    kept_yaml_dev = dev_reg.async_get(device.id)
+    assert kept_yaml_dev is not None
+    assert kept_yaml_dev.area_id == area.id
+    assert kept_yaml_dev.name_by_user == "Main Boiler Pump"
+    assert kept_yaml_dev.labels == {label.label_id}
+
+    entry.runtime_data.platforms.pop("binary_sensor", None)
     old_sw = ent_reg.async_get_or_create(
         "switch",
         DOMAIN,
@@ -1830,3 +1860,132 @@ async def test_yaml_who4_pump_without_class_or_model_gen_c_refusal_and_ownd190_f
     f454._zone_requests = {("0#1#4#01", 20)}
     await f454._send_zone_requests()
     assert f454.send_paced.call_args_list == []
+
+    # 5. Gen A (H4684 / MH200) drops direct local ("0#1", 20) in _send_zone_requests (no 0#0 fallback)
+    for gen_a_model, mac_tail in (("H4684", "84"), ("MH200", "20")):
+        ga_entry = MockConfigEntry(
+            domain=DOMAIN,
+            data={
+                "host": "192.0.2.84",
+                "port": 20000,
+                "password": "secret",
+                CONF_MAC: f"00:03:50:aa:{mac_tail}:01",
+                "name": gen_a_model,
+            },
+            options={"gateway_model": gen_a_model},
+            unique_id=f"00:03:50:aa:{mac_tail}:01",
+        )
+        ga_entry.add_to_hass(hass)
+        ga_gw = MyHOMEGatewayHandler(hass, ga_entry)
+        ga_gw._initial_discovery_done.set()
+        ga_gw._sweep_idle.set()
+        ga_gw.send_paced = AsyncMock(side_effect=lambda frames: list(frames))
+        ga_gw._zone_requests = {("0#1", 20)}
+        await ga_gw._send_zone_requests()
+        assert ga_gw.send_paced.call_args_list == []
+
+    # 6. _is_pump_actuator_where accepts un-normalized 00#N while rejecting 0#0, 00#0, 0#01, #0#1
+    from custom_components.myhome.gateway import _is_pump_actuator_where
+
+    for valid_pump in ("0#1", "0#9", "00#1", "00#9", "0#1#4#01", "00#3#4#15"):
+        assert _is_pump_actuator_where(valid_pump) is True
+    for invalid_pump in ("0#0", "00#0", "0#01", "0#10", "#0#1", "1#1", "0", "00"):
+        assert _is_pump_actuator_where(invalid_pump) is False
+
+    # 7. R1: YAML binary_sensor with device_class: alias preserves user class instead of overwriting to running
+    for alias_cls in (
+        BinarySensorDeviceClass.HEAT,
+        BinarySensorDeviceClass.POWER,
+        BinarySensorDeviceClass.PROBLEM,
+    ):
+        alias_validated = binary_sensor_schema(
+            {
+                "heating_pump": {
+                    "who": "4",
+                    "where": "0#1",
+                    "name": "Heating Pump",
+                    "device_class": alias_cls,
+                }
+            }
+        )
+        assert next(iter(alias_validated.values()))[CONF_DEVICE_CLASS] == alias_cls
+
+    heat_validated = binary_sensor_schema(
+        {
+            "heating_pump": {
+                "who": "4",
+                "where": "0#1",
+                "name": "Heating Pump",
+                "device_class": BinarySensorDeviceClass.HEAT,
+            }
+        }
+    )
+    heat_entry = _mock_entry(hass, _mock_gateway())
+    heat_entry.runtime_data.platforms["binary_sensor"] = heat_validated
+    heat_added: list[object] = []
+    assert await binary_sensor_setup_entry(hass, heat_entry, heat_added.extend) is True
+    heat_ent = next(e for e in heat_added if isinstance(e, MyHOMEThermoPumpBinarySensor))
+    assert heat_ent.device_class == BinarySensorDeviceClass.HEAT
+
+    # Explicit class: takes precedence over device_class: (consistent with MyHomeDeviceSchema)
+    both_validated = binary_sensor_schema(
+        {
+            "heating_pump": {
+                "who": "4",
+                "where": "0#1",
+                "name": "Heating Pump",
+                "class": BinarySensorDeviceClass.HEAT,
+                "device_class": BinarySensorDeviceClass.POWER,
+            }
+        }
+    )
+    assert next(iter(both_validated.values()))[CONF_DEVICE_CLASS] == BinarySensorDeviceClass.HEAT
+
+    # 8. R2: Malformed pump-addressed 4001#Z/4002#Z on non-pump WHERE and pump-less 4001*Z are rejected
+    for raw in (
+        "*4*4002#5*6##",
+        "*4*4001#5*6##",
+        "*4*4002#5*999##",
+        "*4*4002#5*0##",
+        "*4*4002#5*6#4#01##",
+        "*4*4001*5##",
+        "*4*4001*5#4#01##",
+    ):
+        assert thermo_pump_call_info(OWNMessage.parse(raw)) is None
+    assert _calling_zones(OWNHeatingEvent("*4*4002#5*6##")) == (["6"], None)
+    assert _calling_zones(OWNHeatingEvent("*4*4002*#0#3##")) == ([], None)
+    assert _calling_zones(OWNHeatingEvent("*4*4001#5*0#10##")) == (["5"], None)
+
+    # Also test BOTH OWNd 2.0.2 (no calling_zone attr) and OWNd#190+ (calling_zone attr) shapes directly
+    for legacy_msg in (
+        SimpleNamespace(who="4", _what="4002", _what_param=["5"], where="6", _where_param=[]),
+        SimpleNamespace(who="4", _what="4002", _what_param=["5"], where="999", _where_param=[]),
+        SimpleNamespace(who="4", _what="4002", _what_param=["5"], where="0", _where_param=[]),
+        SimpleNamespace(who="4", _what="4001", _what_param=[], where="5", _where_param=[]),
+    ):
+        assert thermo_pump_call_info(legacy_msg) is None
+    for typed_msg in (
+        SimpleNamespace(
+            who="4",
+            message_type="pump_call",
+            pump_call_active=False,
+            calling_zone=5,
+            pump=None,
+            _what="4002",
+            _what_param=["5"],
+            where="6",
+            _where_param=[],
+        ),
+        SimpleNamespace(
+            who="4",
+            message_type="pump_call",
+            pump_call_active=True,
+            calling_zone=5,
+            pump=None,
+            _what="4001",
+            _what_param=[],
+            where="5",
+            _where_param=[],
+        ),
+    ):
+        assert thermo_pump_call_info(typed_msg) is None

@@ -700,10 +700,10 @@ def _prune_climate_companions(
 def _keeps_thermo_pump_device(
     hass: HomeAssistant, config_entry_id: str, entry: er.RegistryEntry
 ) -> bool:
-    """Whether a pruned WHO=4 ``0#N`` entity still has a sibling subentry on the other platform.
+    """Whether a pruned WHO=4 ``0#N`` entity still has a sibling subentry or YAML config on the other platform.
 
-    Reconfiguring a zone-0 circulation pump subentry between read-only ``binary_sensor``
-    (blank commands) and controllable ``switch`` (paired commands) prunes the old platform
+    Reconfiguring a zone-0 circulation pump subentry (or moving its ``myhome.yaml`` entry)
+    between read-only ``binary_sensor`` and controllable ``switch`` prunes the old platform
     entity while keeping the same device identifier ``{mac}-4-0#N``. Preserving the device
     retains user-assigned ``area_id``, ``name_by_user``, and ``labels`` regardless of
     platform reload order.
@@ -723,11 +723,20 @@ def _keeps_thermo_pump_device(
         return False
     addr = Address.from_device_id("0#" + unique_id.split("-4-0#", 1)[1])
     sibling = "switch" if entry.domain == "binary_sensor" else "binary_sensor"
-    return has_thermo_switch_subentry(
+    if has_thermo_switch_subentry(
         config_entry,
         addr.clean_where,
         addr.interface,
         platform=sibling,
+    ):
+        return True
+    runtime = get_runtime_data(config_entry)
+    sibling_cfgs = runtime.platforms.get(sibling, {}) if runtime is not None else {}
+    return any(
+        isinstance(cfg, Mapping)
+        and str(cfg.get(CONF_WHO) or "") == "4"
+        and Address.from_config(str(cfg_key), dict(cfg)).clean_key == addr.clean_key
+        for cfg_key, cfg in sibling_cfgs.items()
     )
 
 

@@ -1071,6 +1071,10 @@ def thermo_pump_call_info(
         or getattr(message, "_what_param", None)
         or []
     )
+    if what_params and pump is None:
+        # Pump-addressed calls (``4001#Z`` / ``4002#Z``) require a valid pump WHERE (``0#1``..``0#9``);
+        # malformed frames like ``*4*4002#5*6##`` or ``*4*4002#5*0##`` must not become bus-wide releases.
+        return None
     calling_zone: int | None = None
     if hasattr(message, "calling_zone"):
         raw_cz = message.calling_zone
@@ -1090,14 +1094,14 @@ def thermo_pump_call_info(
         if not (_is_ascii_uint(tok) and len(tok) <= 2 and 1 <= int(tok) <= 99):
             return None
         calling_zone = int(tok)
-    elif pump is None:
+    elif pump is None and not active:
         # Broadcast release form ``*4*4002*Z##`` (or ``*4*4002*Z#4#II##``) puts Z in WHERE;
         # ``thermo_zone_sensor_target`` enforces the same 1-2 digit bare-zone grammar as OWNd#190+.
         zone_target = thermo_zone_sensor_target(message)
         if zone_target is not None:
             calling_zone = int(zone_target[0])
 
-    if pump is None and calling_zone is None:
+    if pump is None and (active or calling_zone is None):
         return None
     return active, calling_zone, pump, iface
 
