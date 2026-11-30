@@ -1054,14 +1054,74 @@ async def test_replay_issue_1038_real_myhomeserver1_pump_traces(
 
 def test_pump_grammar_malformed_what_params_00_wire_and_edge_branches() -> None:
     """Verify M1 (malformed what_params rejected), M5 (00#N wire parity), and _extract_pump_where_target edges."""
-    # M1: out-of-range or non-numeric what_params must return None instead of pump-wide release
+    # M1: out-of-range, multi-param, >2-digit, or non-numeric what_params must return None
+    # instead of resurrecting calling_zone or triggering a pump-wide release (OWNd 2.0.2 & OWNd#190)
     assert thermo_pump_call_info(OWNHeatingEvent("*4*4002#999*0#1##")) is None
     assert thermo_pump_call_info(OWNHeatingEvent("*4*4002#0*0#1##")) is None
     assert thermo_pump_call_info(OWNHeatingEvent("*4*4001#0*0#1##")) is None
+    assert thermo_pump_call_info(OWNHeatingEvent("*4*4001#00*0#3##")) is None
     assert thermo_pump_call_info(OWNHeatingEvent("*4*4001#999*0#1##")) is None
+    assert thermo_pump_call_info(OWNHeatingEvent("*4*4001#1#2*0#3##")) is None
+    assert thermo_pump_call_info(OWNHeatingEvent("*4*4002#1#2*0#3##")) is None
+    assert thermo_pump_call_info(OWNHeatingEvent("*4*4001#001*0#3##")) is None
+    assert thermo_pump_call_info(OWNHeatingEvent("*4*4002#001*0#3##")) is None
+    assert thermo_pump_call_info(OWNHeatingEvent("*4*4001#05*0#1##")) == (True, 5, "1", None)
+    assert thermo_pump_call_info(OWNHeatingEvent("*4*4002*05##")) == (False, 5, None, None)
+    assert thermo_pump_call_info(OWNHeatingEvent("*4*4002*001##")) is None
+    assert thermo_pump_call_info(OWNHeatingEvent("*4*4002*5#1##")) is None
     bad_param_evt = OWNHeatingEvent("*4*4002*0#1##")
     bad_param_evt._what_param = ["abc"]
     assert thermo_pump_call_info(bad_param_evt) is None
+    # OWNd#190+ explicitly sets calling_zone=None on malformed what_param; trust it rather than
+    # falling back to what_param[0], while still allowing genuine pump-wide release (empty what_param)
+    assert (
+        thermo_pump_call_info(
+            SimpleNamespace(
+                who=4,
+                dimension=None,
+                where="0",
+                where_param=["3"],
+                message_type="pump_call",
+                pump_call_active=True,
+                calling_zone=None,
+                pump=3,
+                _what="4001",
+                _what_param=["1", "2"],
+            )
+        )
+        is None
+    )
+    assert (
+        thermo_pump_call_info(
+            SimpleNamespace(
+                who=4,
+                dimension=None,
+                where="0",
+                where_param=["3"],
+                message_type="pump_call",
+                pump_call_active=False,
+                calling_zone=None,
+                pump=3,
+                _what="4002",
+                _what_param=["001"],
+            )
+        )
+        is None
+    )
+    assert thermo_pump_call_info(
+        SimpleNamespace(
+            who=4,
+            dimension=None,
+            where="0",
+            where_param=["1"],
+            message_type="pump_call",
+            pump_call_active=False,
+            calling_zone=None,
+            pump=1,
+            _what="4002",
+            _what_param=[],
+        )
+    ) == (False, None, "1", None)
     # Invalid typed calling_zone (OWNd#190+ duck-typed) also rejected
     assert (
         thermo_pump_call_info(
@@ -1169,6 +1229,24 @@ async def test_climate_discovery_rejects_zone0_pump_call_and_live_climate_ignore
     assert _calling_zones(OWNHeatingEvent("*4*4001#0*0#1##")) == ([], None)
     assert _calling_zones(OWNHeatingEvent("*4*4002#0*0#1##")) == ([], None)
     assert _calling_zones(OWNHeatingEvent("*4*4001#999*0#1##")) == ([], None)
+    assert _calling_zones(OWNHeatingEvent("*4*4001#1#2*0#3##")) == ([], None)
+    assert _calling_zones(OWNHeatingEvent("*4*4002#1#2*0#3##")) == ([], None)
+    assert _calling_zones(OWNHeatingEvent("*4*4001#001*0#3##")) == ([], None)
+    assert _calling_zones(OWNHeatingEvent("*4*4002#001*0#3##")) == ([], None)
+    assert _calling_zones(
+        SimpleNamespace(
+            who=4,
+            dimension=None,
+            where="0",
+            where_param=["3"],
+            message_type="pump_call",
+            pump_call_active=True,
+            calling_zone=None,
+            pump=3,
+            _what="4001",
+            _what_param=["1", "2"],
+        )
+    ) == ([], None)
 
     gw = _mock_gateway()
     gw.has_central_unit = False

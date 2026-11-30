@@ -1066,28 +1066,36 @@ def thermo_pump_call_info(
         ):
             pump = str(raw_pump)
 
+    what_params = (
+        getattr(message, "what_param", None)
+        or getattr(message, "_what_param", None)
+        or []
+    )
     calling_zone: int | None = None
-    raw_cz = getattr(message, "calling_zone", None)
-    if raw_cz is not None:
-        if not (isinstance(raw_cz, int) and not isinstance(raw_cz, bool) and 1 <= raw_cz <= 99):
-            return None
-        calling_zone = raw_cz
-    else:
-        what_params = (
-            getattr(message, "what_param", None)
-            or getattr(message, "_what_param", None)
-            or []
-        )
-        if what_params:
-            tok = str(what_params[0])
-            if not (_is_ascii_uint(tok) and 1 <= int(tok) <= 99):
+    if hasattr(message, "calling_zone"):
+        raw_cz = message.calling_zone
+        if raw_cz is not None:
+            if not (isinstance(raw_cz, int) and not isinstance(raw_cz, bool) and 1 <= raw_cz <= 99):
                 return None
-            calling_zone = int(tok)
-        elif pump is None:
-            # Broadcast release form ``*4*4002*Z##`` (or ``*4*4002*Z#4#II##``) puts Z in WHERE.
-            zone_str = thermo_event_zone(message)
-            if zone_str is not None:
-                calling_zone = int(zone_str)
+            calling_zone = raw_cz
+        elif what_params:
+            # OWNd#190+ explicitly rejected a malformed WHAT parameter (e.g. ``4001#1#2`` or
+            # ``4001#001``) by leaving ``calling_zone = None``; reject the frame rather than
+            # falling back to ``what_params[0]`` or misreading ``4002`` as a pump-wide release.
+            return None
+    elif what_params:
+        if len(what_params) != 1:
+            return None
+        tok = str(what_params[0])
+        if not (_is_ascii_uint(tok) and len(tok) <= 2 and 1 <= int(tok) <= 99):
+            return None
+        calling_zone = int(tok)
+    elif pump is None:
+        # Broadcast release form ``*4*4002*Z##`` (or ``*4*4002*Z#4#II##``) puts Z in WHERE;
+        # ``thermo_zone_sensor_target`` enforces the same 1-2 digit bare-zone grammar as OWNd#190+.
+        zone_target = thermo_zone_sensor_target(message)
+        if zone_target is not None:
+            calling_zone = int(zone_target[0])
 
     if pump is None and calling_zone is None:
         return None
