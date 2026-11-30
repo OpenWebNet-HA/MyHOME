@@ -314,6 +314,55 @@ async def test_winter_restore_preserves_fancoil_capability_and_hides_feature(
     assert excinfo2.value.translation_key == "fan_speed_no_fancoil_in_heating_season"
     mock_gateway.send.assert_not_awaited()
 
+    # Restarting that YAML-forced pure-valve zone from its Option B saved state (no fan_mode /
+    # FAN_MODE bit, both fan_coil_* False) must immediately drop the __init__ FAN_MODE feature.
+    valve_only_restored = _zone(hass, mock_gateway, "3", fan=True)
+    assert valve_only_restored.supported_features & ClimateEntityFeature.FAN_MODE
+    assert valve_only_restored.fan_mode == "auto"
+    await valve_only_restored.async_restore_last_state(
+        State(
+            "climate.zone_3",
+            HVACMode.HEAT,
+            {
+                "season": "heating",
+                "fan_coil_heating": False,
+                "fan_coil_cooling": False,
+            },
+        )
+    )
+    assert valve_only_restored._fan is True
+    assert not (valve_only_restored.supported_features & ClimateEntityFeature.FAN_MODE)
+    assert valve_only_restored.fan_mode is None
+    assert valve_only_restored.fan_modes is None
+    assert "fan_mode" not in valve_only_restored.extra_state_attributes
+    with pytest.raises(ServiceValidationError) as excinfo3:
+        await valve_only_restored.async_set_fan_mode("low")
+    assert excinfo3.value.translation_key == "fan_speed_no_fancoil_in_heating_season"
+    mock_gateway.send.assert_not_awaited()
+
+    # Zero-YAML zone where a tentative Dim 20 frame arrived before async_restore_last_state()
+    # restored a pure-valve 0/0 saved state must also drop FAN_MODE immediately.
+    pre_event_valve = _zone(hass, mock_gateway, "4", fan=False)
+    pre_event_valve.handle_event(OWNEvent.parse("*#4*4#1*20*5##"))
+    assert pre_event_valve._fan is True
+    assert pre_event_valve.supported_features & ClimateEntityFeature.FAN_MODE
+    await pre_event_valve.async_restore_last_state(
+        State(
+            "climate.zone_4",
+            HVACMode.HEAT,
+            {
+                "fan_mode": "auto",
+                "supported_features": int(ClimateEntityFeature.FAN_MODE),
+                "season": "heating",
+                "fan_coil_heating": False,
+                "fan_coil_cooling": False,
+            },
+        )
+    )
+    assert not (pre_event_valve.supported_features & ClimateEntityFeature.FAN_MODE)
+    assert pre_event_valve.fan_mode is None
+    assert pre_event_valve.fan_modes is None
+
 
 async def test_dimension_7_and_mode_with_season_keep_fan_mode_and_poll_in_sync(
     hass: HomeAssistant, mock_gateway
