@@ -111,8 +111,9 @@ def test_gateway_profile_lockstep_still_fails_on_pinned_smoke_target(
 
 
 @pytest.mark.parametrize("target", ["latest", "dev"])
+@pytest.mark.parametrize("missing_return", ["generic", None])
 def test_discovery_profiles_exist_still_enforced_on_unpinned_smoke_targets(
-    monkeypatch: pytest.MonkeyPatch, target: str
+    monkeypatch: pytest.MonkeyPatch, target: str, missing_return: str | None
 ) -> None:
     """Unpinned smoke targets still fail if OWNd removes or renames a referenced profile."""
     import OWNd.profiles as ownd_profiles
@@ -122,7 +123,7 @@ def test_discovery_profiles_exist_still_enforced_on_unpinned_smoke_targets(
 
     def _missing_f454(name: str, *args: Any, **kwargs: Any) -> Any:
         if name == "F454":
-            return ownd_profiles.GenericGatewayProfile()
+            return ownd_profiles.GenericGatewayProfile() if missing_return == "generic" else None
         return real_get(name, *args, **kwargs)
 
     monkeypatch.setattr(ownd_profiles, "get_gateway_profile", _missing_f454)

@@ -395,7 +395,12 @@ def test_discovery_profiles_exist_in_ownd():
         if not prof_name or prof_name in seen:
             continue
         seen.add(prof_name)
-        if isinstance(get_gateway_profile(prof_name), GenericGatewayProfile):
+        prof = get_gateway_profile(prof_name)
+        if (
+            prof is None
+            or isinstance(prof, GenericGatewayProfile)
+            or not callable(getattr(prof, "supports_who", None))
+        ):
             missing.append(prof_name)
     assert missing == [], f"MyHOME gateway profile(s) missing in installed OWNd: {missing}"
 
