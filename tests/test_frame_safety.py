@@ -1749,7 +1749,7 @@ async def test_review_item2_unified_parser_across_check_ws_and_send_message(
 @pytest.mark.parametrize(
     ("frame", "expected_rule"),
     [
-        # CRASH-01: bare '#' in WHERE
+        # CRASH-01: bare '#' in WHERE or normal-command WHAT
         ("*#4*###", "who4_bt_termo_bare_hash_where"),
         ("*4*1*###", "who4_bt_termo_bare_hash_where"),
         ("*#4*#*0##", "who4_bt_termo_bare_hash_where"),
@@ -1757,9 +1757,14 @@ async def test_review_item2_unified_parser_across_check_ws_and_send_message(
         ("*#4*#*#14*0215*1##", "who4_bt_termo_bare_hash_where"),
         ("*#4*#*#11*1##", "who4_bt_termo_bare_hash_where"),
         ("*#04*###", "who4_bt_termo_bare_hash_where"),
-        # CRASH-03: len(WHO) >= 5, len(Extract_dove()) >= 10, or dim write len(V0) >= 5
+        ("*4*#*1##", "who4_bt_termo_bare_hash_what"),
+        ("*4*#*#0##", "who4_bt_termo_bare_hash_what"),
+        # CRASH-03: len(WHO) >= 5, len(Extract_cosa()) >= 20, len(Extract_dove()) >= 10, or dim write len(V0) >= 5
         ("*#00004*1*0##", "who4_bt_termo_buffer_overflow"),
         ("*00004*1*1##", "who4_bt_termo_buffer_overflow"),
+        ("*4*12345678901234567890*1##", "who4_bt_termo_buffer_overflow"),
+        ("*4*312#0215#12345678901*#0##", "who4_bt_termo_buffer_overflow"),
+        ("*4*12345678901234567890##", "who4_bt_termo_buffer_overflow"),
         ("*#4*1234567890*0##", "who4_bt_termo_buffer_overflow"),
         ("*#4*0123456789##", "who4_bt_termo_buffer_overflow"),
         ("*4*1*#012345678##", "who4_bt_termo_buffer_overflow"),
@@ -1768,7 +1773,7 @@ async def test_review_item2_unified_parser_across_check_ws_and_send_message(
         ("*#4*1*#0*12345##", "who4_bt_termo_buffer_overflow"),
         ("*#4*1*#7*12345*1##", "who4_bt_termo_buffer_overflow"),
         ("*#4*1*#14*00215*1##", "who4_dim14_5digit_setpoint"),
-        # CRASH-04: #14 < 2 values, or #7 setpoint M*F without 3rd value
+        # CRASH-04: #14 < 2 values, or #7 setpoint M*F (incl. LP64 (int32_t)strtol wrap/clamp) without 3rd value
         ("*#4*1*#14##", "who4_bt_termo_missing_write_args"),
         ("*#4*1*#14*0200##", "who4_bt_termo_missing_write_args"),
         ("*#4*1*#14*0200*##", "who4_bt_termo_missing_write_args"),
@@ -1784,6 +1789,11 @@ async def test_review_item2_unified_parser_across_check_ws_and_send_message(
         ("*#4*1*#7**1##", "who4_bt_termo_missing_write_args"),
         ("*#4*1*#7*#*1##", "who4_bt_termo_missing_write_args"),
         ("*#4*1*#7**31##", "who4_bt_termo_missing_write_args"),
+        ("*#4*1*#7*1*4294967297##", "who4_bt_termo_missing_write_args"),
+        ("*#4*1*#7**4294967297##", "who4_bt_termo_missing_write_args"),
+        ("*#4*1*#7*0*4294967327##", "who4_bt_termo_missing_write_args"),
+        ("*#4*1*#7*1*2147483648##", "who4_bt_termo_missing_write_args"),
+        ("*#4*1*#7*1*999999999999999999999##", "who4_bt_termo_missing_write_args"),
     ],
 )
 async def test_review_item3_bt_termo_crash01_03_04_blocked_without_ownd_189(
@@ -1815,8 +1825,13 @@ async def test_review_item3_bt_termo_crash01_03_04_blocked_without_ownd_189(
         "*#4*123456789*0##",
         "*#4*#10#1#4#01*20##",
         "*#4*11#4#01#12##",
+        "*4*1234567890123456789*1##",
         "*#4*1*#14*0215*1##",
         "*#4*1*#7*1*1*0215##",
+        "*#4*1*#7*1*4294967297*0200##",
+        "*#4*1*#7*1*6##",
+        "*#4*1*#7*1*4294967302##",
+        "*#4*1*#7*0*2147483648##",
         "*#4*1*#7*1*0##",
         "*#4*1*#7*1*3##",
         "*#4*1*#7*1*4##",
@@ -1929,4 +1944,66 @@ def test_review_nit1_who22_bare_affected_models_split_mh202() -> None:
         assert v.blocked is True
         assert v.rule_id == "who22_bare_what_all"
         assert "MH202" in v.affected_models
+
+
+def test_bt_termo_p1_9_trigger_validator_and_dove_helpers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OWNd#189 review parity: trigger validation rejects is_valid=False and new P1-9 crashes."""
+    from custom_components.myhome.frame_safety import (
+        _extract_dove_len,
+        who4_bt_termo_crash_verdict,
+    )
+    from custom_components.myhome.where_grammar import validate_thermo_trigger_command
+
+    monkeypatch.setattr(services, "_ownd_destructive_frame_reason", None)
+
+    assert _extract_dove_len("##123456789") == 10
+    assert _extract_dove_len("##12345678") == 9
+    assert _extract_dove_len("#10#1#4#01") == 3
+    assert _extract_dove_len("11#4#01#12") == 2
+
+    # Direct leading-space / '# #' defensive boundary checks
+    v_ws_dove = who4_bt_termo_crash_verdict(
+        "*#4* #123456789*0##",
+        who=4,
+        dim=0,
+        is_dim_frame=True,
+        raw_where=" #123456789",
+        raw_dim_token="0",
+        valid=False,
+        target_model="F461",
+        target_mac="",
+    )
+    assert v_ws_dove is not None and v_ws_dove.rule_id == "who4_bt_termo_buffer_overflow"
+
+    v_ws_hash = who4_bt_termo_crash_verdict(
+        "*#4*# #*0##",
+        who=4,
+        dim=0,
+        is_dim_frame=True,
+        raw_where="# #",
+        raw_dim_token="0",
+        valid=False,
+        target_model="F461",
+        target_mac="",
+    )
+    assert v_ws_hash is not None and v_ws_hash.rule_id == "who4_bt_termo_bare_hash_where"
+
+    for bad_trigger in (
+        "*4*#*1##",
+        "*4*#*#0##",
+        "*4*12345678901234567890*1##",
+        "*4*312#0215#12345678901*#0##",
+        "*#4*1*#7*1*4294967297##",
+        "*#4*1*#7*1*2147483648##",
+        "*#4*1*#7*1*999999999999999999999##",
+    ):
+        with pytest.raises(ValueError, match=r"Refusing OpenWebNet trigger command"):
+            validate_thermo_trigger_command(bad_trigger)
+
+    # Malformed frame passing _TRIGGER_COMMAND_RE & safety rules must still fail parsed.is_valid
+    with pytest.raises(ValueError, match=r"Invalid OpenWebNet command frame"):
+        validate_thermo_trigger_command("*1*#*11##")
+
 

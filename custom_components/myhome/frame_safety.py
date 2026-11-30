@@ -132,7 +132,8 @@ _WHO22_BARE_WHAT_PER_GATEWAY: frozenset[int] = frozenset({33, 44, 45})
 BLANKET_RULE_COUNT = 9
 
 _ASCII_OWN_FRAME_RE = re.compile(r"\*[0-9*#]*##", re.ASCII)
-_LEADING_DIGITS_RE = re.compile(r"^([0-9]+)", re.ASCII)
+_C_ATOI_RE = re.compile(r"^\s*([+-]?[0-9]+)", re.ASCII)
+_HASH_OR_WS_ONLY_RE = re.compile(r"^[#\s]+\Z", re.ASCII)
 _WHO1_EMPTY_WHERE_RE = re.compile(r"\*#0*1\*##", re.ASCII)
 _MH202_ALL_PROBES_CRASH_RE = re.compile(
     r"\*#0*4\*0(?:0[1-9]|[1-9][0-9])(?:[#*][0-9*#]*)?##", re.ASCII
@@ -660,10 +661,28 @@ def _who18_dim52_verdict(
     )
 
 
-def _c_atoi_nonneg(token: str) -> int | None:
-    """Parse a leading unsigned base-10 integer like C ``atoi()`` on ``[0-9#]*`` tokens."""
-    match = _LEADING_DIGITS_RE.match(token)
+def _c_atoi(token: str) -> int | None:
+    """Parse a leading base-10 integer the way C ``atoi()``/``strtol()`` does."""
+    match = _C_ATOI_RE.match(token)
     return int(match.group(1)) if match else None
+
+
+def _c_strtol_int32_variants(token: str) -> tuple[int, ...]:
+    """Return signed 32-bit ``(int)strtol(token, NULL, 10)`` on ILP32 and LP64."""
+    val = _c_atoi(token)
+    if val is None:
+        return (0,)
+    ilp32 = max(-0x8000_0000, min(0x7FFF_FFFF, val))
+    clamped64 = max(-0x8000_0000_0000_0000, min(0x7FFF_FFFF_FFFF_FFFF, val))
+    lp64 = ((clamped64 + 0x8000_0000) & 0xFFFF_FFFF) - 0x8000_0000
+    return (ilp32,) if ilp32 == lp64 else (ilp32, lp64)
+
+
+def _extract_dove_len(where: str) -> int:
+    """Length of ``Extract_dove()`` after ``Assegna_livello_interfaccia()``."""
+    if where.startswith("#"):
+        return 1 + len(where.lstrip("#").split("#", 1)[0])
+    return len(where.split("#", 1)[0])
 
 
 def who4_bt_termo_crash_verdict(
@@ -710,8 +729,47 @@ def who4_bt_termo_crash_verdict(
             oracle_ref="own-firmware-oracle/bt-termo",
         )
 
-    # CRASH-01: bare '#' (or '#'-only) WHERE dereferences an empty vector in OpenMsg::where()
-    if raw_where and "#" in raw_where and not raw_where.strip("#"):
+    # CRASH-01 & CRASH-03 on normal-command WHAT (Extract_cosa 20-byte buffer at 0x7258,
+    # and OpenMsg::what() empty-vector SIGSEGV on bare '#' WHAT).
+    if not is_dim_frame and len(raw_fields) >= 2:
+        raw_what = raw_fields[1]
+        if "#" in raw_what and _HASH_OR_WS_ONLY_RE.match(raw_what):
+            return FrameSafetyVerdict(
+                valid=valid,
+                blocked=True,
+                severity="crash",
+                rule_id="who4_bt_termo_bare_hash_what",
+                reason=(
+                    "WHO 4 normal command with bare '#' in WHAT dereferences an empty vector "
+                    "in bt_termo (SIGSEGV, CRASH-01)."
+                ),
+                scope="blanket",
+                target_model=target_model,
+                target_mac=target_mac,
+                delegated_from=delegated_from,
+                affected_models=_WHO4_DIM22_MODELS,
+                oracle_ref="own-firmware-oracle/bt-termo",
+            )
+        if len(raw_what) >= 20:
+            return FrameSafetyVerdict(
+                valid=valid,
+                blocked=True,
+                severity="crash",
+                rule_id="who4_bt_termo_buffer_overflow",
+                reason=(
+                    f"WHO 4 normal command WHAT '{raw_what}' ({len(raw_what)} chars) overflows "
+                    "bt_termo's 20-byte cosa stack buffer on 3488, F460 and F461 gateways (SIGABRT, CRASH-03)."
+                ),
+                scope="blanket",
+                target_model=target_model,
+                target_mac=target_mac,
+                delegated_from=delegated_from,
+                affected_models=_WHO4_DIM14_5DIGIT_MODELS,
+                oracle_ref="own-firmware-oracle/bt-termo",
+            )
+
+    # CRASH-01: bare '#' (or '#'/whitespace-only) WHERE dereferences an empty vector in OpenMsg::where()
+    if "#" in raw_where and _HASH_OR_WS_ONLY_RE.match(raw_where):
         return FrameSafetyVerdict(
             valid=valid,
             blocked=True,
@@ -730,19 +788,20 @@ def who4_bt_termo_crash_verdict(
         )
 
     # CRASH-03b: primary WHERE token before '#' >= 10 chars overflows 10-byte Extract_dove() buffer
-    primary_where = (
-        "#" + raw_where[1:].split("#", 1)[0]
-        if raw_where.startswith("#")
-        else raw_where.split("#", 1)[0]
-    )
-    if len(primary_where) >= 10:
+    dove_len = max(_extract_dove_len(raw_where), _extract_dove_len(raw_where.lstrip()))
+    if dove_len >= 10:
+        primary_where = (
+            "#" + raw_where.lstrip().lstrip("#").split("#", 1)[0]
+            if raw_where.lstrip().startswith("#")
+            else raw_where.split("#", 1)[0]
+        )
         return FrameSafetyVerdict(
             valid=valid,
             blocked=True,
             severity="crash",
             rule_id="who4_bt_termo_buffer_overflow",
             reason=(
-                f"WHO 4 primary WHERE '{primary_where}' ({len(primary_where)} chars) overflows "
+                f"WHO 4 primary WHERE '{primary_where}' ({dove_len} chars) overflows "
                 "bt_termo's 10-byte dove stack buffer on 3488, F460 and F461 gateways (SIGABRT, CRASH-03)."
             ),
             scope="blanket",
@@ -757,7 +816,7 @@ def who4_bt_termo_crash_verdict(
         return None
 
     raw_values = raw_fields[3:]
-    dim_num = dim if dim is not None else _c_atoi_nonneg(raw_dim_token[1:])
+    dim_num = dim if dim is not None else _c_atoi(raw_dim_token[1:].split("#", 1)[0])
 
     # CRASH-03c: any WHO 4 dimension write whose first value V0 has len(V0) >= 5
     if raw_values and len(raw_values[0]) >= 5:
@@ -798,8 +857,8 @@ def who4_bt_termo_crash_verdict(
     # CRASH-04a: WHO 4 dimension #14 write with fewer than 2 non-empty values
     if dim_num == 14 and (
         len(raw_values) < 2
-        or not raw_values[0].strip("#")
-        or not raw_values[1].strip("#")
+        or not raw_values[0].strip("# \t\r\n")
+        or not raw_values[1].strip("# \t\r\n")
     ):
         return FrameSafetyVerdict(
             valid=valid,
@@ -818,18 +877,20 @@ def who4_bt_termo_crash_verdict(
             oracle_ref="own-firmware-oracle/bt-termo",
         )
 
-    # CRASH-04b: WHO 4 dimension #7 write with M*F in {0*1, 1*1, 2*1, 3*1, 0*31} and < 3 values
+    # CRASH-04b: WHO 4 dimension #7 write with M*F in {0*1, 1*1, 2*1, 3*1, 0*31}
+    # (including ILP32/LP64 (int32_t)strtol wrap & LONG_MAX clamp on V1) and < 3 values
     if dim_num == 7 and len(raw_values) >= 2:
-        m_val = _c_atoi_nonneg(raw_values[0])
+        m_val = _c_atoi(raw_values[0])
         if m_val is None:
             m_val = 0
-        f_val = _c_atoi_nonneg(raw_values[1])
         if (
             m_val <= 3
-            and f_val is not None
-            and (f_val <= 5 or f_val in (31, 32))
-            and int(f"{m_val}{f_val}") in (1, 11, 21, 31)
-            and (len(raw_values) < 3 or not raw_values[2].strip("#"))
+            and any(
+                (f_val <= 5 or f_val in (31, 32))
+                and _c_atoi(f"{m_val}{f_val}") in (1, 11, 21, 31)
+                for f_val in _c_strtol_int32_variants(raw_values[1])
+            )
+            and (len(raw_values) < 3 or not raw_values[2].strip("# \t\r\n"))
         ):
             return FrameSafetyVerdict(
                 valid=valid,
