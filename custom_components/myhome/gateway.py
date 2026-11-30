@@ -168,6 +168,29 @@ def _profile_for_model(
     via ``_MODEL_SPELLINGS`` (#832), rejecting MAC/IP/decimal/hyphen/slash-delimited fragments
     so they never bypass OWNd's delimiter guard.
     """
+    if model:
+        raw_model = str(model)
+        if any(ch in raw_model for ch in _NUMERIC_BOUNDARY_CHARS):
+            cleaned = _NETWORK_ADDR_RE.sub(" : ", raw_model)
+            alnum = _alnum(cleaned)
+            if not alnum or (
+                alnum.isdigit()
+                and not any(
+                    _is_isolated_numeric_span(cleaned, m.start(), m.end())
+                    for m in re.finditer(re.escape(alnum), cleaned)
+                )
+            ):
+                return GenericGatewayProfile(model_name=raw_model)
+            stripped_net = _NETWORK_ADDR_RE.sub(" ", raw_model)
+            if any(ch in stripped_net for ch in _NUMERIC_BOUNDARY_CHARS):
+                return GenericGatewayProfile(model_name=raw_model)
+            mapped = _MODEL_SPELLINGS.get(alnum)
+            candidate = _call_get_gateway_profile(
+                mapped or stripped_net.strip(), firmware, lookup=lookup
+            )
+            if isinstance(candidate, GenericGatewayProfile):
+                return GenericGatewayProfile(model_name=raw_model)
+            return candidate
     profile = _call_get_gateway_profile(model, firmware, lookup=lookup)
     if isinstance(profile, GenericGatewayProfile) and model:
         raw = str(model).strip()

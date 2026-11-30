@@ -1304,6 +1304,44 @@ def test_numeric_and_aliased_valid_models_still_resolve(valid_raw: str, expected
     assert isinstance(_profile_for_model("[fe80::67292]"), GenericGatewayProfile)
 
 
+def test_profile_for_model_blocks_colon_and_dot_fragments_before_ownd_aliases() -> None:
+    """Colon/dot fragments stay Generic even when OWNd aliases numeric catalogue numbers (OWNd#193)."""
+    from OWNd.profiles import F454Profile, F461Profile, GenericGatewayProfile, H4890Profile
+
+    def _ownd_193_like_lookup(model_name: str | None) -> object:
+        if not model_name:
+            return GenericGatewayProfile(model_name="")
+        norm = "".join(ch for ch in model_name.lower() if ch.isalnum())
+        if norm in ("067292", "67292", "h4890"):
+            return H4890Profile()
+        if norm in ("003598", "f454"):
+            return F454Profile()
+        if norm == "f461":
+            return F461Profile()
+        return GenericGatewayProfile(model_name=model_name)
+
+    for fragment in (
+        "06:72:92",
+        "67.292",
+        "00:35:98",
+        "00.35.98",
+        "f4:54",
+        "f4.61",
+        "::f461",
+        "[fe80::67292]",
+        "[fe80::f461]",
+    ):
+        prof = _profile_for_model(fragment, lookup=_ownd_193_like_lookup)
+        assert isinstance(prof, GenericGatewayProfile), f"{fragment!r} resolved to {type(prof).__name__}"
+
+    assert isinstance(_profile_for_model("067292", lookup=_ownd_193_like_lookup), H4890Profile)
+    assert isinstance(_profile_for_model("067292 (192.168.1.10)", lookup=_ownd_193_like_lookup), H4890Profile)
+    assert isinstance(_profile_for_model("F461 (192.168.1.10)", lookup=_ownd_193_like_lookup), F461Profile)
+    unknown = _profile_for_model("UnknownGateway (192.168.1.10)", lookup=_ownd_193_like_lookup)
+    assert isinstance(unknown, GenericGatewayProfile)
+    assert unknown.model_name == "UnknownGateway (192.168.1.10)"
+
+
 @pytest.mark.parametrize(
     ("gw_name", "cfg_name", "cfg_title"),
     [
