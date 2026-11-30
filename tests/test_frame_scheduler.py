@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from OWNd.message import OWNAutomationCommand, OWNCommand
 
-from custom_components.myhome.cover import MyHOMECover
+from custom_components.myhome.const import EVENT_COVER_CALIBRATION
+from custom_components.myhome.cover import CalibrationInterrupted, MyHOMECover
 from custom_components.myhome.gateway import FrameScheduler, MyHOMEGatewayHandler
 from custom_components.myhome.gateway_sessions import (
     CommandPriorityQueue,
@@ -1035,8 +1037,10 @@ async def test_get_forwards_wakeup_when_cancelled_after_resolution() -> None:
     scheduler.task_done()
 
 
-async def test_cover_async_stop_supersedes_queued_move_in_command_worker_pool(hass: Any) -> None:
-    """Production cover._async_stop() through MyHOMEGatewayHandler + CommandWorkerPool drops queued moves."""
+async def test_cover_async_stop_supersedes_queued_move_in_command_worker_pool(
+    hass: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Production cover._async_stop() through MyHOMEGatewayHandler + CommandWorkerPool drops queued moves without logging ERROR."""
     gw = MagicMock()
     gw.hass = hass
     gw.mac = "00:03:50:aa:bb:cc"
@@ -1106,9 +1110,12 @@ async def test_cover_async_stop_supersedes_queued_move_in_command_worker_pool(ha
             self._stream_reader = None
             self._stream_writer = None
 
-    with patch(
-        "custom_components.myhome.gateway.OWNCommandSession",
-        side_effect=lambda **_: FakeSession(),
+    with (
+        caplog.at_level(logging.ERROR, logger="custom_components.myhome"),
+        patch(
+            "custom_components.myhome.gateway.OWNCommandSession",
+            side_effect=lambda **_: FakeSession(),
+        ),
     ):
         worker = asyncio.create_task(pool.sending_loop(0))
         await asyncio.sleep(0)
@@ -1119,6 +1126,8 @@ async def test_cover_async_stop_supersedes_queued_move_in_command_worker_pool(ha
 
         # Queue a cover close via MyHOMECover, followed by an unrelated cover move.
         await cover.async_close_cover()
+        # Yield so _settle() enters _await_motion_anchor() and suspends on close_written (#1047).
+        await asyncio.sleep(0)
         queued_close = pool.send_buffer._queue._commands[0]
         assert str(queued_close["message"]) == "*2*2*21##"
         assert "is_cancel" not in queued_close
@@ -1130,6 +1139,7 @@ async def test_cover_async_stop_supersedes_queued_move_in_command_worker_pool(ha
         # _async_stop() calls gw.send(*2*0*21##) without is_cancel=True, which must implicitly
         # drop *2*2*21##, cancel its delivery future, and jump ahead of *2*1*35## (#645, #1010).
         await cover.async_stop_cover()
+        await asyncio.sleep(0)
 
         assert close_written.cancelled()
         queued_frames = [str(item["message"]) for item in pool.send_buffer._queue._commands]
@@ -1146,6 +1156,442 @@ async def test_cover_async_stop_supersedes_queued_move_in_command_worker_pool(ha
     assert cover.current_cover_position == 100
     assert cover.is_closing is False
     assert cover.is_opening is False
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+async def test_cover_async_stop_supersedes_queued_tilt_pulse_without_error(
+    hass: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Stopping a queued Venetian slat-tilt pulse exits _auto_stop_tilt silently (#1047)."""
+    gw = MagicMock()
+    gw.hass = hass
+    gw.mac = "00:03:50:aa:bb:cd"
+    gw.log_id = "[test-gw]"
+    gw.availability_signal = "myhome_avail"
+    gw.available = True
+    gw.device_registry_id = None
+    gw.config_entry = None
+    gw.command_session_idle_timeout = 5.0
+    gw.gateway = MagicMock()
+    gw.gateway.profile.max_queue_size = 250
+    gw.gateway.profile.command_queue_delay = 0.0
+    gw.bus_monitor = MagicMock()
+    gw._delegated_target = MagicMock(return_value=None)
+    gw._failover_target = MagicMock(return_value=None)
+    gw.send_status_request = AsyncMock()
+    gw.send = lambda msg, **kw: MyHOMEGatewayHandler.send(gw, msg, **kw)
+
+    pool = CommandWorkerPool(gw)
+    pool._event_session_ready.set()
+    gw._command_pool = pool
+    gw.send_buffer = pool.send_buffer
+
+    cover = MyHOMECover(
+        hass=hass,
+        name="Venetian 21",
+        entity_name=None,
+        device_id="21",
+        who="2",
+        where="21",
+        interface=None,
+        advanced=False,
+        manufacturer="BTicino",
+        model="Shutter",
+        gateway=gw,
+        travel_time=10,
+        slat_tilt=True,
+        slat_time=2.0,
+    )
+    cover.hass = hass
+    cover.async_write_ha_state = MagicMock()  # type: ignore[method-assign]
+    cover.async_schedule_update_ha_state = MagicMock()  # type: ignore[method-assign]
+    cover._attr_current_cover_position = 50
+    cover._start_position = 50
+    cover._attr_current_cover_tilt_position = 0
+
+    wire_frames: list[str] = []
+    blocker_sending = asyncio.Event()
+    release_blocker = asyncio.Event()
+
+    class FakeSession:
+        def __init__(self) -> None:
+            self._stream_reader: object | None = object()
+            self._stream_writer: object | None = object()
+
+        async def connect(self) -> dict[str, Any]:
+            self._stream_reader = object()
+            self._stream_writer = object()
+            return {"Success": True}
+
+        async def send(self, message: Any, is_status_request: bool = False) -> list[Any]:
+            raw = str(message)
+            if raw == "*1*1*55##":
+                blocker_sending.set()
+                await release_blocker.wait()
+            wire_frames.append(raw)
+            return []
+
+        async def close(self) -> None:
+            self._stream_reader = None
+            self._stream_writer = None
+
+    with (
+        caplog.at_level(logging.ERROR, logger="custom_components.myhome"),
+        patch(
+            "custom_components.myhome.gateway.OWNCommandSession",
+            side_effect=lambda **_: FakeSession(),
+        ),
+    ):
+        worker = asyncio.create_task(pool.sending_loop(0))
+        await asyncio.sleep(0)
+
+        f_blocker = await gw.send(OWNCommand("*1*1*55##"))
+        await blocker_sending.wait()
+
+        await cover.async_set_cover_tilt_position(tilt_position=100)
+        # Yield so _auto_stop_tilt() suspends awaiting tilt_written.
+        await asyncio.sleep(0)
+        queued_tilt = pool.send_buffer._queue._commands[0]
+        assert str(queued_tilt["message"]) == "*2*1*21##"
+        tilt_written = queued_tilt["written"]
+
+        # _begin_stop() keeps _run_generation unchanged while _is_tilting is True;
+        # _auto_stop_tilt() must still recognize its own task cancellation and exit silently.
+        await cover.async_stop_cover()
+        await asyncio.sleep(0)
+        assert tilt_written.cancelled()
+
+        release_blocker.set()
+        await asyncio.wait_for(f_blocker, timeout=1.0)
+        await pool.send_buffer.join()
+
+        await pool.send_buffer.put(None)
+        await asyncio.wait_for(worker, timeout=1.0)
+
+    assert wire_frames == ["*1*1*55##", "*2*0*21##"]
+    assert cover.current_cover_tilt_position == 0
+    assert cover._is_tilting is False
+    assert cover.is_opening is False
+    assert cover.is_closing is False
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+async def test_cover_stop_calibration_on_queued_move_raises_calibration_interrupted(
+    hass: Any,
+) -> None:
+    """Stopping calibration while its direction frame is queued raises CalibrationInterrupted, not CancelledError (#1047)."""
+    gw = MagicMock()
+    gw.hass = hass
+    gw.mac = "00:03:50:aa:bb:ce"
+    gw.log_id = "[test-gw]"
+    gw.availability_signal = "myhome_avail"
+    gw.available = True
+    gw.device_registry_id = None
+    gw.config_entry = None
+    gw.command_session_idle_timeout = 5.0
+    gw.gateway = MagicMock()
+    gw.gateway.profile.max_queue_size = 250
+    gw.gateway.profile.command_queue_delay = 0.0
+    gw.bus_monitor = MagicMock()
+    gw._delegated_target = MagicMock(return_value=None)
+    gw._failover_target = MagicMock(return_value=None)
+    gw.send_status_request = AsyncMock()
+    gw.send = lambda msg, **kw: MyHOMEGatewayHandler.send(gw, msg, **kw)
+
+    pool = CommandWorkerPool(gw)
+    pool._event_session_ready.set()
+    gw._command_pool = pool
+    gw.send_buffer = pool.send_buffer
+
+    cover = MyHOMECover(
+        hass=hass,
+        name="Shutter 21",
+        entity_name=None,
+        device_id="21",
+        who="2",
+        where="21",
+        interface=None,
+        advanced=False,
+        manufacturer="BTicino",
+        model="Shutter",
+        gateway=gw,
+        travel_time=10,
+    )
+    cover.hass = hass
+    cover.entity_id = "cover.shutter_21"
+    cover.async_write_ha_state = MagicMock()  # type: ignore[method-assign]
+    cover.async_schedule_update_ha_state = MagicMock()  # type: ignore[method-assign]
+
+    events: list[dict[str, Any]] = []
+    unsub = hass.bus.async_listen(
+        EVENT_COVER_CALIBRATION, lambda event: events.append(dict(event.data))
+    )
+
+    blocker_sending = asyncio.Event()
+    release_blocker = asyncio.Event()
+
+    class FakeSession:
+        def __init__(self) -> None:
+            self._stream_reader: object | None = object()
+            self._stream_writer: object | None = object()
+
+        async def connect(self) -> dict[str, Any]:
+            self._stream_reader = object()
+            self._stream_writer = object()
+            return {"Success": True}
+
+        async def send(self, message: Any, is_status_request: bool = False) -> list[Any]:
+            raw = str(message)
+            if raw == "*1*1*55##":
+                blocker_sending.set()
+                await release_blocker.wait()
+            return []
+
+        async def close(self) -> None:
+            self._stream_reader = None
+            self._stream_writer = None
+
+    try:
+        with patch(
+            "custom_components.myhome.gateway.OWNCommandSession",
+            side_effect=lambda **_: FakeSession(),
+        ):
+            worker = asyncio.create_task(pool.sending_loop(0))
+            await asyncio.sleep(0)
+
+            f_blocker = await gw.send(OWNCommand("*1*1*55##"))
+            await blocker_sending.wait()
+
+            cal_task = asyncio.create_task(cover.async_calibrate())
+            for _ in range(10):
+                await asyncio.sleep(0)
+                if pool.send_buffer._queue._commands:
+                    break
+            assert len(pool.send_buffer._queue._commands) == 1
+            assert str(pool.send_buffer._queue._commands[0]["message"]) == "*2*1*21##"
+            cal_written = pool.send_buffer._queue._commands[0]["written"]
+            # Yield once more so _calibration_run() is suspended inside _await_motion_anchor().
+            await asyncio.sleep(0)
+
+            await cover.async_stop_calibration()
+            assert cal_written.cancelled()
+
+            with pytest.raises(CalibrationInterrupted):
+                await asyncio.wait_for(cal_task, timeout=1.0)
+
+            release_blocker.set()
+            await asyncio.wait_for(f_blocker, timeout=1.0)
+            await pool.send_buffer.join()
+
+            await pool.send_buffer.put(None)
+            await asyncio.wait_for(worker, timeout=1.0)
+    finally:
+        unsub()
+
+    assert cover._calibrating is False
+    assert any(ev.get("phase") == "failed" for ev in events)
+
+
+async def test_cover_unexpected_written_cancellation_still_aborts_and_logs_error(
+    hass: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """When a queued direction future is cancelled without cancelling _stop_task (NACK/shutdown), ERROR is still logged."""
+    gw = MagicMock()
+    gw.hass = hass
+    gw.mac = "00:03:50:aa:bb:cf"
+    gw.log_id = "[test-gw]"
+    gw.availability_signal = "myhome_avail"
+    gw.available = True
+    gw.device_registry_id = None
+    gw.config_entry = None
+    gw.command_session_idle_timeout = 5.0
+    gw.gateway = MagicMock()
+    gw.gateway.profile.max_queue_size = 250
+    gw.gateway.profile.command_queue_delay = 0.0
+    gw.bus_monitor = MagicMock()
+    gw._delegated_target = MagicMock(return_value=None)
+    gw._failover_target = MagicMock(return_value=None)
+    gw.send_status_request = AsyncMock()
+    gw.send = lambda msg, **kw: MyHOMEGatewayHandler.send(gw, msg, **kw)
+
+    pool = CommandWorkerPool(gw)
+    pool._event_session_ready.set()
+    gw._command_pool = pool
+    gw.send_buffer = pool.send_buffer
+
+    cover = MyHOMECover(
+        hass=hass,
+        name="Shutter 21",
+        entity_name=None,
+        device_id="21",
+        who="2",
+        where="21",
+        interface=None,
+        advanced=False,
+        manufacturer="BTicino",
+        model="Shutter",
+        gateway=gw,
+        travel_time=10,
+    )
+    cover.hass = hass
+    cover.async_write_ha_state = MagicMock()  # type: ignore[method-assign]
+    cover.async_schedule_update_ha_state = MagicMock()  # type: ignore[method-assign]
+    cover._attr_current_cover_position = 100
+    cover._start_position = 100
+
+    blocker_sending = asyncio.Event()
+    release_blocker = asyncio.Event()
+
+    class FakeSession:
+        def __init__(self) -> None:
+            self._stream_reader: object | None = object()
+            self._stream_writer: object | None = object()
+
+        async def connect(self) -> dict[str, Any]:
+            self._stream_reader = object()
+            self._stream_writer = object()
+            return {"Success": True}
+
+        async def send(self, message: Any, is_status_request: bool = False) -> list[Any]:
+            raw = str(message)
+            if raw == "*1*1*55##":
+                blocker_sending.set()
+                await release_blocker.wait()
+            return []
+
+        async def close(self) -> None:
+            self._stream_reader = None
+            self._stream_writer = None
+
+    with (
+        caplog.at_level(logging.ERROR, logger="custom_components.myhome"),
+        patch(
+            "custom_components.myhome.gateway.OWNCommandSession",
+            side_effect=lambda **_: FakeSession(),
+        ),
+    ):
+        worker = asyncio.create_task(pool.sending_loop(0))
+        await asyncio.sleep(0)
+
+        f_blocker = await gw.send(OWNCommand("*1*1*55##"))
+        await blocker_sending.wait()
+
+        await cover.async_close_cover()
+        await asyncio.sleep(0)
+        close_written = pool.send_buffer._queue._commands[0]["written"]
+
+        # Cancel the delivery future directly (simulating NACK/timeout/shutdown, not user stop).
+        close_written.cancel()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+        release_blocker.set()
+        await asyncio.wait_for(f_blocker, timeout=1.0)
+        await pool.send_buffer.join()
+
+        await pool.send_buffer.put(None)
+        await asyncio.wait_for(worker, timeout=1.0)
+
+    assert cover.current_cover_position == 100
+    assert cover.is_closing is False
+    error_msgs = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert any("direction command delivery was cancelled before reaching the bus" in m for m in error_msgs)
+
+
+async def test_cover_wait_pulse_stop_written_propagates_task_cancel_when_future_cancelled(
+    hass: Any,
+) -> None:
+    """_async_wait_pulse_stop_written propagates caller cancellation even if pending is also cancelled (#1047)."""
+    gw = MagicMock()
+    gw.hass = hass
+    gw.mac = "00:03:50:aa:bb:d0"
+    gw.log_id = "[test-gw]"
+    gw.availability_signal = "myhome_avail"
+    gw.available = True
+    gw.device_registry_id = None
+    gw.config_entry = None
+
+    cover = MyHOMECover(
+        hass=hass,
+        name="Venetian 21",
+        entity_name=None,
+        device_id="21",
+        who="2",
+        where="21",
+        interface=None,
+        advanced=False,
+        manufacturer="BTicino",
+        model="Shutter",
+        gateway=gw,
+        travel_time=10,
+        slat_tilt=True,
+        slat_time=2.0,
+    )
+    pending: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+    cover._pulse_stop_written = pending
+
+    waiter = asyncio.create_task(cover._async_wait_pulse_stop_written())
+    await asyncio.sleep(0)
+
+    # Cancel both the caller task and the pending future in the same turn.
+    waiter.cancel()
+    pending.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+
+
+async def test_cover_tilt_pulse_write_timeout_aborts_and_logs_error(
+    hass: Any, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When a tilt direction future times out past WRITE_TIMEOUT, _auto_stop_tilt aborts tilt and logs ERROR (#1047)."""
+    import custom_components.myhome.cover as cover_module
+
+    monkeypatch.setattr(cover_module, "WRITE_TIMEOUT", 0.01)
+
+    gw = MagicMock()
+    gw.hass = hass
+    gw.mac = "00:03:50:aa:bb:d1"
+    gw.log_id = "[test-gw]"
+    gw.availability_signal = "myhome_avail"
+    gw.available = True
+    gw.device_registry_id = None
+    gw.config_entry = None
+
+    cover = MyHOMECover(
+        hass=hass,
+        name="Venetian 21",
+        entity_name=None,
+        device_id="21",
+        who="2",
+        where="21",
+        interface=None,
+        advanced=False,
+        manufacturer="BTicino",
+        model="Shutter",
+        gateway=gw,
+        travel_time=10,
+        slat_tilt=True,
+        slat_time=2.0,
+    )
+    cover.hass = hass
+    cover.async_write_ha_state = MagicMock()  # type: ignore[method-assign]
+    cover.async_schedule_update_ha_state = MagicMock()  # type: ignore[method-assign]
+    cover._is_tilting = True
+    cover._attr_is_opening = True
+
+    pending: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+
+    with caplog.at_level(logging.ERROR, logger="custom_components.myhome"):
+        cover._start_pulse_auto_stop(pending, cover._run_generation, asyncio.Event())
+        assert cover._stop_task is not None
+        await asyncio.wait_for(cover._stop_task, timeout=1.0)
+
+    assert not pending.cancelled()
+    assert cover._is_tilting is False
+    assert cover.is_opening is False
+    error_msgs = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert any("Tilt pulse for 21 was not delivered" in m and "not delivered within" in m for m in error_msgs)
 
 
 async def test_pool_stop_supersedes_held_scope_and_wakes_blocked_workers() -> None:

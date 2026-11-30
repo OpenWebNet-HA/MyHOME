@@ -845,6 +845,7 @@ async def test_s5_offline_power_cycle_self_heal_curtain_tilt_and_impulse(
             assert sup_task is not None
             await asyncio.sleep(0)
             await asyncio.sleep(0)
+            await asyncio.sleep(0)
             blind_31._run_generation += 1
             ev_sup.set()
             await asyncio.wait_for(sup_task, timeout=2.0)
