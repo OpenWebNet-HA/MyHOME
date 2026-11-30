@@ -581,7 +581,7 @@
         },
         "redact": {
           "name": "Oscura identità di rete",
-          "description": "Calcola l'hash del MAC del gateway e rimuove indirizzi di rete o credenziali dai file di traccia (consigliato)."
+          "description": "Calcola l'hash del MAC del gateway e rimuove indirizzi di rete, credenziali, nome host, testo RDS e numeri di serie hardware dai file di traccia, mantenendo però l'attività domestica sul bus con marca temporale (antifurto, serrature, presenza/movimento, carichi elettrici e fuso orario WHO 13); i file in myhome_traces/ sono inclusi nei backup di Home Assistant finché non vengono eliminati."
         }
       }
     },
@@ -857,6 +857,9 @@
     },
     "sync_time_unsupported_offset": {
       "message": "Impossibile sincronizzare l'orologio del gateway per il fuso orario \"{timezone}\": {error}. OpenWebNet supporta solo offset UTC di ore intere."
+    },
+    "bus_recording_io_error": {
+      "message": "Impossibile avviare la registrazione della traccia del bus a causa di un errore di I/O su disco; verifica i permessi e lo spazio disponibile su disco"
     }
   },
   "entity": {

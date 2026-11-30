@@ -15,11 +15,12 @@ import time
 from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, Any
 
+import OWNd.connection.command_session as _ownd_command_session
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from OWNd.connection import OWNCommandSession, OWNEventSession, OWNGateway
 from OWNd.exceptions import OWNAuthError, OWNProtocolError
-from OWNd.message import OWNCommand, OWNGatewayEvent, OWNMessage
+from OWNd.message import OWNCommand, OWNGatewayEvent, OWNMessage, OWNSignaling
 
 from .actuator_lock import actuator_locks_of
 from .const import LOGGER, area_of_where, is_apl_address
@@ -78,6 +79,7 @@ _PRE_WIRE_SEND_REASONS: frozenset[str] = frozenset(
         "password_error",
         "password_required",
         "password_retry",
+        "auth_cooldown",
         "negotiation_error",
         "negotiation_timeout",
         "negotiation_refused",
@@ -85,6 +87,9 @@ _PRE_WIRE_SEND_REASONS: frozenset[str] = frozenset(
         "destructive_frame",
         "invalid_frame",
     }
+)
+_ownd_destructive_frame_reason = getattr(
+    _ownd_command_session, "destructive_frame_reason", None
 )
 
 _POOL_TERMINATED = "pool_terminated"
@@ -1811,7 +1816,9 @@ class CommandWorkerPool:
             cmd_logged_open = now_open
             if (recorder := trace_recorder_of(self.handler)) is not None:
                 recorder.record_session(
-                    "cmd", "cmd_connected" if now_open else "cmd_disconnected"
+                    "cmd",
+                    "cmd_connected" if now_open else "cmd_disconnected",
+                    worker_id=worker_id,
                 )
 
         self._active_worker_loops += 1
@@ -1926,12 +1933,33 @@ class CommandWorkerPool:
                         else None
                     )
                     tx_mono_ns = time.monotonic_ns()
-                    if (recorder := trace_recorder_of(self.handler)) is not None:
+                    _pre_wire_msg = (
+                        tx_parsed
+                        if tx_parsed is not None
+                        else OWNMessage.parse(tx_raw_str)
+                    )
+                    _skip_cmd_tx_trace = (
+                        self._auth_refused
+                        or self._terminate_sender
+                        or not session_is_open(_command_session)
+                        or (
+                            callable(_ownd_destructive_frame_reason)
+                            and _ownd_destructive_frame_reason(tx_raw_str) is not None
+                        )
+                        or _pre_wire_msg is None
+                        or not getattr(_pre_wire_msg, "is_valid", False)
+                        or isinstance(_pre_wire_msg, OWNSignaling)
+                    )
+                    if (
+                        not _skip_cmd_tx_trace
+                        and (recorder := trace_recorder_of(self.handler)) is not None
+                    ):
                         recorder.record_frame(
                             channel="cmd",
                             direction="tx",
                             raw=tx_raw_str,
                             parsed=tx_parsed,
+                            worker_id=worker_id,
                         )
                     self.bus_monitor.record_frame(
                         direction="tx",
@@ -1950,6 +1978,7 @@ class CommandWorkerPool:
                         )
                     sent_to_session = True
                     had_open_streams = session_is_open(_command_session)
+                    prev_writer = getattr(_command_session, "_stream_writer", None)
                     self._in_flight_messages.append(task["message"])
                     collected: Any = None
                     try:
@@ -1976,6 +2005,13 @@ class CommandWorkerPool:
                         if task["is_status_request"]
                         else None
                     )
+                    if (
+                        had_open_streams
+                        and session_is_open(_command_session)
+                        and getattr(_command_session, "_stream_writer", None) is not prev_writer
+                    ):
+                        _sync_cmd_session_trace(False)
+                        _sync_cmd_session_trace(True)
                     now_still_open = session_is_open(_command_session) or (
                         not had_open_streams
                         and cmd_logged_open
@@ -2001,12 +2037,17 @@ class CommandWorkerPool:
                                 direction="rx",
                                 raw=str(cmd_resp),
                                 parsed=cmd_resp if isinstance(cmd_resp, OWNMessage) else None,
+                                worker_id=worker_id,
                             )
                         if collected is None and isinstance(last_error, OWNAuthError):
                             cmd_outcome = str(getattr(last_error, "reason", None) or "password_error")
                         elif bleed_zones is not None:
                             cmd_outcome = "fifo_desync"
-                        elif collected is None and not (is_exposed and session_is_open(_command_session)):
+                        elif collected is None and not (
+                            is_exposed
+                            and last_error is None
+                            and session_is_open(_command_session)
+                        ):
                             err_reason = getattr(last_error, "reason", None)
                             if isinstance(err_reason, str) and err_reason:
                                 cmd_outcome = err_reason
@@ -2023,6 +2064,7 @@ class CommandWorkerPool:
                             outcome=cmd_outcome,
                             latency_ms=cmd_latency_ms,
                             rx_frames=[str(r) for r in raw_cmd_replies],
+                            worker_id=worker_id,
                         )
                     if collected is None and isinstance(last_error, OWNAuthError):
                         # OWNd reopened the socket inside send() and the gateway refused the

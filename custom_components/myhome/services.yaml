@@ -400,7 +400,12 @@ start_bus_recording:
           mode: box
     redact:
       name: Redact network identity
-      description: Hash gateway MAC tag and scrub network/credential payloads from trace files (recommended).
+      description: >-
+        Hash the gateway MAC tag and scrub network, credential, hostname, RDS, and
+        hardware-serial payloads from trace files while preserving timestamped household
+        bus activity (alarm, door locks, occupancy/motion, power load, and WHO 13
+        timezone offset); trace files under myhome_traces/ are included in Home
+        Assistant backups until deleted.
       default: true
       selector:
         boolean:

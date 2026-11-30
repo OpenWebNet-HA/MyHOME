@@ -413,13 +413,19 @@ Starts an in-band, lossless, daily-rotated gzipped JSONL bus trace recording (`m
 
 Buffered records are flushed off the event loop in compressed gzip blocks every 30 seconds (or at 64 KiB), and active multi-day recordings automatically resume across Home Assistant restarts until `duration_hours` elapses or `max_megabytes` is reached.
 
+> [!IMPORTANT]
+> **Privacy & Backups**:
+> - **Administrator-Only Access**: `myhome.start_bus_recording`, `myhome.stop_bus_recording`, and `myhome.bus_recording_status` are registered as administrator-only actions (`async_register_admin_service`); non-administrator Home Assistant users cannot start, inspect, or stop bus recordings (automations and scripts continue to work normally).
+> - **What `redact: true` Scrubs vs. Preserves**: When `redact: true` (the default), the recorder hashes the gateway MAC tag (`8`-hex SHA-256) and scrubs network addresses (`WHO 13` IP/netmask/MAC/gateway/DNS, IPv4/IPv6, SSDP URLs), credentials (`*98*` negotiation, OPEN/HMAC authentication frames, passwords, PINs, UDNs, ULIDs, serial ports, and OS user paths), gateway hostnames (`WHO 13` Dimension 27), RDS station text (`WHO 16` Dimension 8 and `WHO 22` Dimension 10), and factory hardware serials (`WHO 10xx` Dimension 12/13 and `#<DeviceID>`). However, trace files **intentionally preserve timestamped household bus activity**—including burglar alarm arm/disarm states, door lock actuations, room occupancy/motion events, power load readings, and `WHO 13` local timezone offset frames. Always review trace files before sharing them publicly.
+> - **Home Assistant Backups**: Compressed trace archives under `<config>/myhome_traces/` reside inside the Home Assistant configuration directory and are **included in Home Assistant backups** until manually deleted or until the MyHOME config entry is removed (which automatically purges matching trace segments and state files).
+
 ### Fields
 | Parameter | Type | Required | Description | Example |
 | :--- | :---: | :---: | :--- | :--- |
 | `gateway` | string | No | Target gateway MAC address (defaults to primary gateway). | `"00:03:50:00:00:01"` |
 | `duration_hours` | float | No | Recording duration in hours (`0.1`–`720`, default `168` = 7 days). | `168` |
 | `max_megabytes` | integer | No | Hard disk cap in megabytes across compressed trace segments (`1`–`500` MB, default `50` MB). | `50` |
-| `redact` | boolean | No | Hash gateway MAC tag (`8`-hex SHA-256) and scrub network/credential payloads from trace files (default `true`). | `true` |
+| `redact` | boolean | No | Hash gateway MAC tag (`8`-hex SHA-256) and scrub network, credential, hostname, RDS, and hardware-serial payloads while preserving timestamped household bus activity; `<config>/myhome_traces/` is included in Home Assistant backups until deleted (default `true`). | `true` |
 
 ### Example YAML Call
 ```yaml
