@@ -310,9 +310,11 @@ def peer_handles_who_tx(peer: Any, who: int) -> bool:
     """Whether a delegated or standby peer can transmit standard commands for ``who``.
 
     Rejects RX-only subsystems (e.g. WHO 8 on ``HlsNeeded=8`` gateways such as
-    ``3488``/``F453AV``, WHO 9 on ``H4684``, WHO 15 on ``MH201``) and non-loopback
-    ``BlockWho`` subsystems on ``F460``.
+    ``3488``/``F453AV``, WHO 9 on ``H4684``, WHO 15 on ``MH201``), non-loopback
+    ``BlockWho`` subsystems on ``F460``, and peers that cannot handle WHO 14.
     """
+    if who == 14 and not peer_handles_who(peer, 14):
+        return False
     fn_tx = defined_callable(peer, "_profile_supports_who_tx", "profile_supports_who_tx")
     if fn_tx is not None:
         if who in DOOR_ENTRY_WHOS:

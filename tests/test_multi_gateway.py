@@ -3942,3 +3942,17 @@ def test_defined_callable_blocks_magicmock_auto_attribute_bypass_across_failover
         assert gateway_supported_whos("CUSTOM") == {1, 4}
     assert "supports_who_tx" not in mock_profile.__dict__
 
+    # peer_handles_who_tx(peer, 14) must defer to peer_handles_who(peer, 14) so TX failover/delegation
+    # cannot bypass WHO=14 refusals (e.g. F450/F455 from #1032) or remote F460 BlockWho.
+    assert peer_handles_who_tx(standby, 14) is False
+    assert "_profile_supports_who_tx" not in standby.__dict__
+    who14_refusing_peer = SimpleNamespace(
+        gateway=SimpleNamespace(profile=F460Profile()),
+        _profile_supports_who=lambda w: True,
+        _profile_supports_who_tx=lambda w: True,
+    )
+    with patch("custom_components.myhome.topology.peer_handles_who", return_value=False) as mock_rx:
+        assert peer_handles_who_tx(who14_refusing_peer, 14) is False
+        mock_rx.assert_called_once_with(who14_refusing_peer, 14)
+
+
