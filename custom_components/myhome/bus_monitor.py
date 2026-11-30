@@ -20,15 +20,19 @@ _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_RING_BUFFER_SIZE = 500
 _WHO13_DIM10_RE = re.compile(r"^\*#13\*\*10(?:\*\d{1,3}){4}##$")
-_WHO13_DIM12_RE = re.compile(r"^\*#13\*\*12(?:\*\d{1,3}){6}(?:(?:\*\d{1,3}){2})?##$")
+_WHO13_DIM12_MAC_RE = re.compile(r"^\*#13\*\*12(?:\*\d{1,3}){6}##$")
+_WHO13_DIM12_EUI64_RE = re.compile(r"^\*#13\*\*12(?:\*\d{1,3}){8}##$")
 
 
 def _redact_raw_bus_frame(raw: str) -> str:
     """Redact gateway IPv4 (DIM 10) and MAC/EUI-64 (DIM 12) octets in BusMonitor."""
     if raw.startswith("*#13**10*") and _WHO13_DIM10_RE.match(raw):
-        return "*#13**10*REDACTED##"
-    if raw.startswith("*#13**12*") and _WHO13_DIM12_RE.match(raw):
-        return "*#13**12*REDACTED##"
+        return "*#13**10*0*0*0*0##"
+    if raw.startswith("*#13**12*"):
+        if _WHO13_DIM12_MAC_RE.match(raw):
+            return "*#13**12*0*0*0*0*0*0##"
+        if _WHO13_DIM12_EUI64_RE.match(raw):
+            return "*#13**12*0*0*0*0*0*0*0*0##"
     return raw
 
 

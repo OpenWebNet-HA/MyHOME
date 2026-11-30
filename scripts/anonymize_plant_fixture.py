@@ -119,7 +119,7 @@ class Anonymizer:
 
     def who13_ip(self, match: re.Match[str]) -> str:
         octets = (match.group(2), match.group(3), match.group(4), match.group(5))
-        if all(int(o) == 0 for o in octets):
+        if all(int(o) == 0 for o in octets) or any(int(o) > 255 for o in octets):
             return match.group(0)
         dotted = ".".join(str(int(o)) for o in octets)
         synth = self.ips.setdefault(dotted, f"192.0.2.{len(self.ips) + 1}")
@@ -141,6 +141,8 @@ class Anonymizer:
             colon = ":".join(f"{int(p):02x}" for p in parts)
         elif len(parts) == 6 and all(len(p) <= 2 for p in parts):
             colon = ":".join(p.lower().zfill(2) for p in parts)
+        elif all(p.isdigit() for p in parts) and any(int(p) > 255 for p in parts):
+            return match.group(0)
         else:
             return f"{match.group(1)}{'*0' * len(parts)}##"
         number = re.search(r"\d+", self.plant)

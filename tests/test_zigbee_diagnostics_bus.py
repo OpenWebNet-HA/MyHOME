@@ -433,9 +433,9 @@ async def test_serial_bus_monitor_dedup_probes_and_who13_decimal_redaction(
     f_ip = mon.record_frame(direction="rx", raw="*#13**10*192*168*1*50##")
     f_mac = mon.record_frame(direction="rx", raw="*#13**12*0*3*80*32*120*1##")
     f_eui = mon.record_frame(direction="rx", raw="*#13**12*0*18*75*0*1*2*3*4##")
-    assert f_ip.raw == "*#13**10*REDACTED##"
-    assert f_mac.raw == "*#13**12*REDACTED##"
-    assert f_eui.raw == "*#13**12*REDACTED##"
+    assert f_ip.raw == "*#13**10*0*0*0*0##"
+    assert f_mac.raw == "*#13**12*0*0*0*0*0*0##"
+    assert f_eui.raw == "*#13**12*0*0*0*0*0*0*0*0##"
     assert mon.has_frame_since(t0, "rx", "*#13**10*192*168*1*50##") is True
     assert mon.has_frame_since(t0, "rx", "*#13**12*0*18*75*0*1*2*3*4##") is True
 
