@@ -382,8 +382,8 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             or cfg.get("device_class")
             or BinarySensorDeviceClass.RUNNING
         )
-        manufacturer = str(cfg.get(CONF_MANUFACTURER, "BTicino S.p.A."))
-        model = str(cfg.get(CONF_DEVICE_MODEL, "Thermo Pump Actuator"))
+        manufacturer = str(cfg.get(CONF_MANUFACTURER) or "BTicino S.p.A.")
+        model = str(cfg.get(CONF_DEVICE_MODEL) or "Thermo Pump Actuator")
         device_id = f"{norm_where}{BUS_ROUTING}{norm_if}" if norm_if else norm_where
         raw_sub_id = cfg.get("subentry_id")
         subentry_id = str(raw_sub_id) if raw_sub_id else None
@@ -1240,11 +1240,13 @@ class MyHOMEThermoPumpBinarySensor(MyHOMEEntity, BinarySensorEntity):
         )
         self._requesting_zones: set[int] = set()
         self._output_level: int | None = None
-        self._attr_device_class = (
-            BinarySensorDeviceClass(device_class)
-            if device_class
-            else BinarySensorDeviceClass.RUNNING
-        )
+        if device_class:
+            try:
+                self._attr_device_class = BinarySensorDeviceClass(device_class)
+            except ValueError:
+                self._attr_device_class = BinarySensorDeviceClass.RUNNING
+        else:
+            self._attr_device_class = BinarySensorDeviceClass.RUNNING
         if icon is not None:
             self._attr_icon = icon
         self._attr_is_on = None

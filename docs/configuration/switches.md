@@ -3,7 +3,7 @@
 The **MyHOME** integration provides `switch` entities across three OpenWebNet families:
 
 1. **On/Off Relay Actuators (`WHO = 1`)**: Socket outlets, contactors, pumps, and appliance relays declared under `switch:` in `/config/myhome.yaml`.
-2. **Probe-less Thermo Actuators & Towel Warmers (`WHO = 4`)**: `F430/2` and `F430/4` thermoregulation relays configured via the UI Config Subentry flow (**Add thermo actuator / towel-warmer switch (WHO 4)**) or `switch:` in `/config/myhome.yaml`.
+2. **Probe-less Thermo Actuators & Towel Warmers (`WHO = 4`)**: `F430/2` and `F430/4` thermoregulation relays configured via the UI Config Subentry flow (**Add thermo actuator / pump / towel-warmer (WHO 4)**) or `switch:` in `/config/myhome.yaml`.
 3. **Contact Polarity Toggle (`WHO = 9` & `WHO = 25`)**: Per-device **Invert state** configuration switches (`EntityCategory.CONFIG`) created automatically alongside every `WHO = 25` dry contact and `WHO = 9` auxiliary binary sensor.
 
 ---

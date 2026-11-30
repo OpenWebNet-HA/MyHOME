@@ -978,7 +978,7 @@ def _extract_pump_where_target(message: Any) -> tuple[str, str | None] | None:
     else:
         return None
     pump_tok = base_tail[0]
-    if not _is_ascii_uint(pump_tok) or not (1 <= int(pump_tok) <= 9):
+    if not _is_ascii_uint(pump_tok) or len(pump_tok) != 1 or not (1 <= int(pump_tok) <= 9):
         return None
     if raw_if is None:
         iface = thermo_event_interface(message)

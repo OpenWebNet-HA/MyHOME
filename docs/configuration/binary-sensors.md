@@ -38,7 +38,7 @@ binary_sensor:
 ```
 
 ### 4. Zone-0 Circulation Pump Actuators (WHO = 4 — UI Subentry or `myhome.yaml`)
-* **Hardware**: BTicino `F430/2` (`OWN-DEV-0147`, which supports physical zone `00` circulation-pump configuration with interlocking excluded) or `F430/4` (`OWN-DEV-0148`) thermoregulation actuators configured on zone `0` (`0#1`..`0#9`) as central circulation pumps or boiler enable relays requested by zone thermostats via `WHAT 4001` / `4002`. *(Note per OpenWebNet Encyclopedia `OWN-DEV-0148` / `ST-00000903-EN`: `F430/4` physical `ZA=0, ZB=0` zone-`00` configurators are prohibited in the technical sheet; zone-`00` pump role on `F430/4` exists only as virtual/MyHOME_Suite Object `52` software configuration.)*
+* **Hardware**: BTicino `F430/2` (`OWN-DEV-0147`, which supports physical zone `00` circulation-pump configuration with interlocking excluded) or `F430/4` (`OWN-DEV-0148`) thermoregulation actuators configured on zone `0` (`0#1`..`0#9`) as central circulation pumps or boiler enable relays requested by zone thermostats via `WHAT 4001` / `4002`. *(Note per OpenWebNet Encyclopedia `OWN-DEV-0148` / `ST-00000903-EN`: `F430/4` physical `ZA=0, ZB=0` zone-`00` configurators are prohibited in the technical sheet; MyHOME_Suite software configuration is separate from physical configurator setup.)*
 * **Addresses**: `WHERE = 0#1` through `0#9` (optionally behind an F422 bus interface: `0#1#4#01`).
 * **Configuration**: Add via **Settings → Devices & Services → MyHOME → Add thermo actuator / pump / towel-warmer (WHO 4)** with `WHERE = 0#1` and blank trigger commands (creates a read-only `binary_sensor` with `device_class: running`, live Dimension 20 state, and `requesting_zones` attribute), or declare under `binary_sensor:` in `/config/myhome.yaml`:
 

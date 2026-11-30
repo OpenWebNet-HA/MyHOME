@@ -1575,8 +1575,13 @@ async def test_reconfigure_preserves_device_metadata_and_shared_bus_cross_platfo
             }
         ],
     )
+    from homeassistant.helpers import area_registry as ar
+    from homeassistant.helpers import label_registry as lr
+
     dev_reg = dr.async_get(hass)
     ent_reg = er.async_get(hass)
+    area = ar.async_get(hass).async_create("Boiler Room")
+    label = lr.async_get(hass).async_create("Heating")
     device = dev_reg.async_get_or_create(
         config_entry_id=entry.entry_id,
         identifiers={(DOMAIN, f"{MAC}-4-0#1")},
@@ -1584,9 +1589,9 @@ async def test_reconfigure_preserves_device_metadata_and_shared_bus_cross_platfo
     )
     dev_reg.async_update_device(
         device.id,
-        area_id="boiler_room",
+        area_id=area.id,
         name_by_user="Main Boiler Pump",
-        labels={"heating"},
+        labels={label.label_id},
     )
     old_bs = ent_reg.async_get_or_create(
         "binary_sensor",
@@ -1602,9 +1607,9 @@ async def test_reconfigure_preserves_device_metadata_and_shared_bus_cross_platfo
     assert ent_reg.async_get(old_bs.entity_id) is None
     kept_dev = dev_reg.async_get(device.id)
     assert kept_dev is not None
-    assert kept_dev.area_id == "boiler_room"
+    assert kept_dev.area_id == area.id
     assert kept_dev.name_by_user == "Main Boiler Pump"
-    assert kept_dev.labels == {"heating"}
+    assert kept_dev.labels == {label.label_id}
 
     # Missing config_entry_id returns False cleanly in _keeps_thermo_pump_device
     fake_entry = SimpleNamespace(
@@ -1655,3 +1660,173 @@ async def test_reconfigure_preserves_device_metadata_and_shared_bus_cross_platfo
     )
     assert sw_disc._owned_by_primary(ent_reg, f"{follower_mac}-4-0#1") is True
     assert sw_disc._owned_by_primary(ent_reg, f"{follower_mac}-4-0#2") is False
+
+
+async def test_yaml_who4_pump_without_class_or_model_gen_c_refusal_and_ownd190_fallback(
+    hass: HomeAssistant,
+) -> None:
+    """Cover YAML class/model defaults, Gen C *#4*0#N*20## refusal, 0#01 guard, and OWNd fallback."""
+    from custom_components.myhome.gateway import (
+        ALL_ACTUATORS_REQUEST,
+        PUMP_ACTUATOR_REQUEST_REFUSED,
+        MyHOMEGatewayHandler,
+    )
+    from custom_components.myhome.switch import MyHOMEThermoSwitch
+    from custom_components.myhome.switch import async_setup_entry as switch_setup_entry
+    from custom_components.myhome.validate import binary_sensor_schema
+
+    # 1. YAML binary_sensor with who="4" and no class:/model: defaults to RUNNING & real model
+    validated = binary_sensor_schema(
+        {"heating_pump": {"who": "4", "where": "0#1", "name": "Heating Pump"}}
+    )
+    pump_cfg = next(iter(validated.values()))
+    assert pump_cfg["class"] == BinarySensorDeviceClass.RUNNING
+    assert pump_cfg["model"] is None
+
+    gw = _mock_gateway()
+    entry = _mock_entry(hass, gw)
+    entry.runtime_data.platforms["binary_sensor"] = validated
+    added: list[object] = []
+    assert await binary_sensor_setup_entry(hass, entry, added.extend) is True
+    pump_ent = next(e for e in added if isinstance(e, MyHOMEThermoPumpBinarySensor))
+    assert pump_ent.device_class == BinarySensorDeviceClass.RUNNING
+    assert pump_ent._model == "Thermo Pump Actuator"
+
+    # Legacy migrated config carrying invalid device_class="switch" safely falls back to RUNNING
+    migrated = MyHOMEThermoPumpBinarySensor(
+        hass=hass,
+        name="Migrated Pump",
+        entity_name=None,
+        icon=None,
+        device_id="0#2",
+        where="0#2",
+        actuator="2",
+        interface=None,
+        device_class="switch",
+        manufacturer="BTicino S.p.A.",
+        model="Thermo Pump Actuator",
+        gateway=gw,
+    )
+    assert migrated.device_class == BinarySensorDeviceClass.RUNNING
+    empty_cls = MyHOMEThermoPumpBinarySensor(
+        hass=hass,
+        name="Empty Class Pump",
+        entity_name=None,
+        icon=None,
+        device_id="0#4",
+        where="0#4",
+        actuator="4",
+        interface=None,
+        device_class="",
+        manufacturer="BTicino S.p.A.",
+        model="Thermo Pump Actuator",
+        gateway=gw,
+    )
+    assert empty_cls.device_class == BinarySensorDeviceClass.RUNNING
+
+    # YAML switch with who="4" and no model: falls back to real model (never literal "None")
+    sw_validated = switch_schema(
+        {
+            "pump_sw": {
+                CONF_WHO: "4",
+                CONF_WHERE: "0#3",
+                CONF_NAME: "Pump Switch",
+                CONF_TURN_ON_COMMAND: "*1*1*11##",
+                CONF_TURN_OFF_COMMAND: "*1*0*11##",
+            }
+        }
+    )
+    sw_entry = _mock_entry(hass, gw)
+    sw_entry.runtime_data.platforms["switch"] = sw_validated
+    sw_added: list[object] = []
+    assert await switch_setup_entry(hass, sw_entry, sw_added.extend) is True
+    sw_ent = next(e for e in sw_added if isinstance(e, MyHOMEThermoSwitch))
+    assert sw_ent._model == "Thermo Actuator"
+
+    # 2. Multi-digit pump token (0#01) is rejected consistently with OWNd#190
+    assert thermo_pump_call_info(OWNMessage.parse("*4*4001#5*0#01##")) is None
+    assert thermo_pump_dim20_target(OWNMessage.parse("*#4*0#01*20*1##")) is None
+
+    # 3. OWNd 2.0.2 fallback branches stay covered even when OWNd#190 is installed
+    assert (
+        thermo_pump_call_info(
+            SimpleNamespace(who="4", _what="4001", _what_param=["1", "2"], where="0", _where_param=["1"])
+        )
+        is None
+    )
+    assert (
+        thermo_pump_call_info(
+            SimpleNamespace(who="4", _what="4001", _what_param=["bad"], where="0", _where_param=["1"])
+        )
+        is None
+    )
+    assert thermo_pump_call_info(
+        SimpleNamespace(who="4", _what="4001", _what_param=["5"], where="0", _where_param=["1"])
+    ) == (True, 5, "1", None)
+    assert thermo_pump_call_info(
+        SimpleNamespace(who="4", _what="4002", _what_param=[], where="5", _where_param=[])
+    ) == (False, 5, None, None)
+    assert (
+        thermo_pump_call_info(
+            SimpleNamespace(who="4", _what="4002", _what_param=[], where="001", _where_param=[])
+        )
+        is None
+    )
+
+    # 4. Gen C (F450/F454/F459) & Gen A (H4684/MH200) refuse direct *#4*0#N*20##; Gen C uses *#4*0#0*20##
+    assert {"F450", "F454", "F459", "H4684", "MH200"} <= PUMP_ACTUATOR_REQUEST_REFUSED
+    for model, expect_refused in (
+        ("F454", True),
+        ("F459", True),
+        ("F450", True),
+        ("H4684", True),
+        ("F461", False),
+        ("F455", False),
+    ):
+        e = MockConfigEntry(
+            domain=DOMAIN,
+            data={
+                "host": "192.0.2.10",
+                "port": 20000,
+                "password": "secret",
+                CONF_MAC: f"00:03:50:aa:00:{model[-2:] if model[-2:].isdigit() else '99'}",
+                "name": model,
+            },
+            options={"gateway_model": model},
+            unique_id=f"test-{model}",
+        )
+        e.add_to_hass(hass)
+        h = MyHOMEGatewayHandler(hass, e)
+        assert h.actuator_read_refused("0#1") is expect_refused
+        assert h.actuator_read_refused("0#1#4#01") is expect_refused
+        assert h.actuator_read_refused("1#1") is (model == "H4684")
+
+    # Verify _send_zone_requests on F454 sends *#4*0#0*20## for local 0#1, keeps per-zone 1, and drops routed 0#1#4#01
+    f454_entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            "host": "192.0.2.54",
+            "port": 20000,
+            "password": "secret",
+            CONF_MAC: "00:03:50:aa:54:01",
+            "name": "F454",
+        },
+        options={"gateway_model": "F454"},
+        unique_id="00:03:50:aa:54:01",
+    )
+    f454_entry.add_to_hass(hass)
+    f454 = MyHOMEGatewayHandler(hass, f454_entry)
+    f454._initial_discovery_done.set()
+    f454._sweep_idle.set()
+    f454.send_paced = AsyncMock(side_effect=lambda frames: list(frames))
+    f454._zone_requests = {("0#1", 20), ("1", 20), ("0#1#4#01", 20)}
+    await f454._send_zone_requests()
+    sent_batches = [call.args[0] for call in f454.send_paced.call_args_list]
+    assert sent_batches == [[ALL_ACTUATORS_REQUEST, "*#4*1*20##"]]
+
+    # Even if interface zone requests were allowed on a pump-refusing gateway, routed 0#1#4#01 is still dropped
+    f454.send_paced.reset_mock()
+    f454.gateway.profile = SimpleNamespace(supports_interface_zone_requests=True)
+    f454._zone_requests = {("0#1#4#01", 20)}
+    await f454._send_zone_requests()
+    assert f454.send_paced.call_args_list == []

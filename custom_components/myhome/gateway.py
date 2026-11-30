@@ -318,6 +318,13 @@ ACTUATOR_REQUEST_REFUSED = frozenset({"F453", "F453AV", "H4684", "MH200", "MH200
 # Emulated firmware only: no physical capture of that read exists for those four, so a read
 # they leave unanswered ends the silent-zone poll like any other (it is the poll's last read).
 ACTUATOR_FORM_REQUEST_REFUSED = frozenset({"H4684", "MH200"})
+# Gateways whose firmware drops direct zone-0 circulation-pump actuator reads (``*#4*0#N*20##``)
+# before the bus (own-firmware-oracle thermo-four-zone-central.tsv:42: ``reply=nack verdict=silent
+# bus=-`` on F450 020010, F454 020051, F459 020105, H4684 020054, MH200 020102). Gen C gateways
+# (F450, F454, F459) still forward the plant-wide ``*#4*0#0*20##`` sweep (thermo-zone-requests.tsv:17,
+# verified live on F459 in f459_full_debug_log_2026-11-26:1378-1382), so local pump watches on those
+# three fall back to ``*#4*0#0*20##`` instead of emitting guaranteed-NACKed ``*#4*0#N*20##`` frames.
+PUMP_ACTUATOR_REQUEST_REFUSED = frozenset({"F450", "F454", "F459", "H4684", "MH200"})
 # Gateways that refuse the zone form of that request at once but answer the actuator form
 # (``*#4*Z#N*20##``): a physical F455 1.0.76 NACKed *#4*2*20##, *#4*4*20##, *#4*3*20## and
 # *#4*0*20## in 2-18 ms and answered *#4*2#1*20## / *#4*4#1*20## / *#4*3#1*20## in ~0.09 s
@@ -534,6 +541,12 @@ def _zone_request_frame(where: str, dimension: int) -> str:
 def _is_zone_level_where(where: str) -> bool:
     """A zone as a whole (``Z``, ``#Z``, ``Z#4#II``), not one of its actuators (``Z#N``, ``Z#N#4#II``)."""
     return "#" not in where.partition(BUS_ROUTING)[0].lstrip("#")
+
+
+def _is_pump_actuator_where(where: str) -> bool:
+    """A zone-0 circulation-pump actuator (``0#N`` or ``0#N#4#II``, excluding ``0#0``)."""
+    base = where.partition(BUS_ROUTING)[0]
+    return base.startswith("0#") and base != "0#0"
 
 
 class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
@@ -863,16 +876,24 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         """Whether this gateway drops the actuator form of the request too (``*#4*Z#N*20##``)."""
         return self._model_key in ACTUATOR_FORM_REQUEST_REFUSED
 
+    @property
+    def pump_actuator_request_refused(self) -> bool:
+        """Whether this gateway drops direct zone-0 pump reads (``*#4*0#N*20##``)."""
+        return self._model_key in PUMP_ACTUATOR_REQUEST_REFUSED
+
     def actuator_read_refused(self, where: str) -> bool:
         """Whether the dimension 20 read of ``where`` is not sent, by the form ``where`` takes.
 
         A zone (``Z``) is the zone form, refused where ``actuator_request_refused`` or
-        ``zone_actuator_request_refused`` says so; an actuator (``Z#N``) is refused only where
-        ``actuator_form_request_refused`` does. Decided by the gateway the read goes through.
+        ``zone_actuator_request_refused`` says so; a zone-0 pump (``0#N``) is refused where
+        ``pump_actuator_request_refused`` says so; any other actuator (``Z#N``) is refused only
+        where ``actuator_form_request_refused`` does. Decided by the gateway the read goes through.
         """
         target = self._who4_target()
         if _is_zone_level_where(where):
             return target.actuator_request_refused or target.zone_actuator_request_refused
+        if _is_pump_actuator_where(where):
+            return target.pump_actuator_request_refused
         return target.actuator_form_request_refused
 
     def all_zone_request(self, dimension: int) -> str | None:
@@ -989,8 +1010,29 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                     for where in wheres
                     if BUS_ROUTING not in where
                     and not (own_actuators and not _is_zone_level_where(where))
-                    and not (dimension == 20 and where.startswith("0#") and where != "0#0")
+                    and not (
+                        dimension == 20
+                        and _is_pump_actuator_where(where)
+                        and not target.pump_actuator_request_refused
+                    )
                 ]
+                # Gen C gateways (F450, F454, F459) drop direct ``*#4*0#N*20##`` before the bus
+                # (thermo-four-zone-central.tsv:42) and do not coalesce regular zone queries into
+                # ``*#4*0#0*20##``, yet forward ``*#4*0#0*20##`` (thermo-zone-requests.tsv:17).
+                # Serve local zone-0 pumps via ``*#4*0#0*20##`` without coalescing regular zones.
+                if (
+                    all_zones is None
+                    and dimension == 20
+                    and target.pump_actuator_request_refused
+                    and target._model_key in STARTUP_ALL_ACTUATORS_REQUEST
+                ):
+                    served = [
+                        where
+                        for where in wheres
+                        if BUS_ROUTING not in where and _is_pump_actuator_where(where)
+                    ]
+                    if served:
+                        all_zones = ALL_ACTUATORS_REQUEST
                 if all_zones is not None and served:
                     # 0 is "no sweep asked yet", not a time: on a host whose monotonic clock is
                     # itself under ALL_ACTUATORS_SWEEP_FRESH it would read as a sweep just sent.
@@ -1021,6 +1063,16 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                             target.model,
                         )
                         wheres = [where for where in wheres if not _is_zone_level_where(where)]
+                if dimension == 20 and target.pump_actuator_request_refused:
+                    pumps = [where for where in wheres if _is_pump_actuator_where(where)]
+                    if pumps:
+                        LOGGER.debug(
+                            "%s Pumps %s: %s drops direct zone-0 pump actuator requests; not asking",
+                            self.log_id,
+                            pumps,
+                            target.model,
+                        )
+                        wheres = [where for where in wheres if not _is_pump_actuator_where(where)]
                 for where in wheres:
                     # One zone the builder rejects must not drop the others of the batch.
                     try:
@@ -1755,7 +1807,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                     for where, dimension in self._zone_requests
                     if dimension != 20
                     or BUS_ROUTING in where
-                    or (where.startswith("0#") and where != "0#0")
+                    or (_is_pump_actuator_where(where) and not self.pump_actuator_request_refused)
                     or (own_actuators and not _is_zone_level_where(where))
                 }
         finally:

@@ -820,6 +820,12 @@ def _validate_binary_sensor_entry(device: dict[str, typing.Any]) -> dict[str, ty
             )
         if device.get(CONF_INVERTED):
             raise Invalid("WHO=4 pump binary sensors do not support inverted state.")
+        # MyHomeDeviceSchema defaults CONF_DEVICE_CLASS to SwitchDeviceClass.SWITCH;
+        # normalize omitted/switch default to RUNNING so WHO=4 YAML pump sensors never
+        # crash MyHOMEThermoPumpBinarySensor with ValueError("switch is not a valid BinarySensorDeviceClass").
+        raw_cls = device.get(CONF_DEVICE_CLASS)
+        if raw_cls is None or raw_cls == SwitchDeviceClass.SWITCH:
+            device[CONF_DEVICE_CLASS] = BinarySensorDeviceClass.RUNNING
         device[CONF_WHERE] = norm_where
         if norm_if is not None:
             device[CONF_BUS_INTERFACE] = norm_if

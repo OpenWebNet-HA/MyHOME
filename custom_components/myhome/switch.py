@@ -245,8 +245,8 @@ async def async_setup_entry(
         raw_icon_on = cfg.get(CONF_ICON_ON)
         icon_on = str(raw_icon_on) if raw_icon_on is not None else None
         device_class = cfg.get(CONF_DEVICE_CLASS) or cfg.get("device_class") or SwitchDeviceClass.SWITCH
-        manufacturer = str(cfg.get(CONF_MANUFACTURER, "BTicino"))
-        model = str(cfg.get(CONF_DEVICE_MODEL, "Thermo Actuator"))
+        manufacturer = str(cfg.get(CONF_MANUFACTURER) or "BTicino")
+        model = str(cfg.get(CONF_DEVICE_MODEL) or "Thermo Actuator")
         device_id = f"{norm_where}{BUS_ROUTING}{norm_if}" if norm_if else norm_where
         raw_sub_id = cfg.get("subentry_id")
         subentry_id = str(raw_sub_id) if raw_sub_id else None
