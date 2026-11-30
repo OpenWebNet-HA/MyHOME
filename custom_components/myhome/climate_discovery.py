@@ -248,7 +248,7 @@ def _calling_zones(message: Any) -> tuple[list[str], str | None]:
     if what in ("4001", "4002", 4001, 4002):
         if four_zone_central_where(message) is not None:
             return [], interface
-        if len(what_param) == 1:
+        if not zones and len(what_param) == 1:
             param_str = str(what_param[0])
             if param_str.isascii() and param_str.isdigit() and len(param_str) <= 2:
                 calling_zone = int(param_str)
@@ -341,6 +341,8 @@ def _thermo_switch_zones(
                 sw_cfg.get(CONF_WHERE), sw_cfg.get(CONF_BUS_INTERFACE)
             )
         except ValueError:
+            continue
+        if sw_zone == "0":
             continue
         zone_addr = Address(sw_zone, sw_if)
         zpad_addr = Address(f"0{sw_zone}", sw_if) if len(sw_zone) == 1 else None

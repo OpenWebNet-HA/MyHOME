@@ -31,6 +31,7 @@ from .const import (
 from .data import MyHOMEConfigEntry, MyHOMERuntimeData
 from .decoder_pool import decoder_pool_store
 from .device_health import DeviceHealth
+from .discovery import install_removed_entity_companion_pruner
 from .expose import ExposeManager
 from .gateway import MyHOMEGatewayHandler, command_session_limit
 from .legacy_yaml import load_legacy_myhome_yaml
@@ -372,6 +373,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> bo
     await runtime.expose_manager.async_start()
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    # Prune companions when any MyHOME entity (enabled or disabled) is manually deleted
+    install_removed_entity_companion_pruner(hass, entry)
 
     # Every platform is now subscribed to gateway messages, so discovery replies
     # can no longer be lost.  Queued from a task because the bounded command

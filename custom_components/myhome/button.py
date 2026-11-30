@@ -56,9 +56,11 @@ from .discovery import (
     Address,
     actuator_only_on_primary,
     parse_unique_id,
+    prune_entity,
     prune_orphaned_companions,
 )
 from .expose import is_exposed_on_bus
+from .ignored import IgnoredAddresses
 from .myhome_device import MyHOMEEntity
 from .repairs import (
     async_create_cover_cutoff_issue,
@@ -202,11 +204,15 @@ async def async_setup_entry(
 
     known_button_actuators: set[str] = set()
     known_calibration_covers: set[str] = set()
+    ignored_actuators = IgnoredAddresses.from_config_entry(config_entry)
 
     def _calibration_button_for_cover(device_id: str | int, name: str | None) -> list[ButtonEntity]:
         """One 'Calibrate travel time' button per timed cover, on the cover's device."""
         dev_str = str(device_id)
         if not dev_str or dev_str in known_calibration_covers:
+            return []
+        address = Address.from_device_id(dev_str)
+        if ignored_actuators.is_ignored(2, address.where, address.interface):
             return []
         if is_exposed_on_bus(hass, config_entry, 2, dev_str):
             return []
@@ -219,7 +225,6 @@ async def async_setup_entry(
                     reg.async_remove(old_entity_id)
             return []
         known_calibration_covers.add(dev_str)
-        address = Address.from_device_id(dev_str)
         return [
             CalibrateCoverButtonEntity(
                 hass=hass,
@@ -288,13 +293,17 @@ async def async_setup_entry(
         address = Address.from_config(str(dev_id), cfg)
         if not address.where or address.where.startswith("#"):
             return []  # groups / general have no lock
+        if ignored_actuators.is_ignored(int(who), address.where, address.interface):
+            return []
         if is_exposed_on_bus(hass, config_entry, who, address.key):
             return []
 
         actuator_key = f"{who}-{address.key}"
-        if actuator_key in known_button_actuators:
+        clean_actuator_key = f"{who}-{address.clean_key}"
+        if actuator_key in known_button_actuators or clean_actuator_key in known_button_actuators:
             return []
         known_button_actuators.add(actuator_key)
+        known_button_actuators.add(clean_actuator_key)
 
         common = dict(
             hass=hass,
@@ -340,15 +349,16 @@ async def async_setup_entry(
     registry = er.async_get(hass)
     registered_entries = er.async_entries_for_config_entry(registry, config_entry.entry_id)
     # Registry ids may carry the config entry's MAC spelling as well as the gateway's
-    mac_prefixes = (f"{gateway.mac}-", f"{config_entry.data.get(CONF_MAC, mac)}-")
+    entry_mac = str(config_entry.data.get(CONF_MAC, mac) or "")
 
     def _registered_id(registered: er.RegistryEntry) -> str:
-        if registered.platform == DOMAIN:
-            uid_lower = registered.unique_id.lower()
-            for prefix in mac_prefixes:
-                if uid_lower.startswith(prefix.lower()):
-                    return registered.unique_id[len(prefix) :]
-        return ""
+        if registered.platform != DOMAIN or not registered.unique_id:
+            return ""
+        who, dev_id = parse_unique_id(registered.unique_id, gateway.mac, entry_mac, mac)
+        if who is None:
+            return dev_id if dev_id != registered.unique_id else ""
+        rebuilt = f"{who}-{dev_id}"
+        return rebuilt if rebuilt != registered.unique_id else ""
 
     if prune_who14_lock_buttons(hass, config_entry, gateway):
         registered_entries = er.async_entries_for_config_entry(registry, config_entry.entry_id)
@@ -417,6 +427,27 @@ async def async_setup_entry(
             CONF_MANUFACTURER: getattr(device, "manufacturer", None) or "BTicino",
             CONF_DEVICE_MODEL: getattr(device, "model", None) or "Actuator",
         }))
+
+    # Prune registered lock/unlock and calibrate buttons whose address is explicitly
+    # ignored (without touching un-ignored buttons whose parent platform may load later).
+    for reg_entry in list(registered_entries):
+        if reg_entry.domain != "button" or not reg_entry.unique_id:
+            continue
+        reg_id = _registered_id(reg_entry)
+        if not reg_id:
+            continue
+        if reg_id.endswith(("-disable", "-enable")):
+            act_key = reg_id.rsplit("-", 1)[0]
+            if act_key.startswith(("1-", "2-")):
+                who_str, _, dev_str = act_key.partition("-")
+                where, _, iface = dev_str.partition("#4#")
+                if ignored_actuators.is_ignored(int(who_str), where, iface or None):
+                    prune_entity(hass, registry, reg_entry, config_entry.entry_id)
+        elif reg_id.endswith("-calibrate") and reg_id.startswith("2-"):
+            dev_str = reg_id[2 : -len("-calibrate")]
+            where, _, iface = dev_str.partition("#4#")
+            if dev_str and ignored_actuators.is_ignored(2, where, iface or None):
+                prune_entity(hass, registry, reg_entry, config_entry.entry_id)
 
     if _buttons:
         async_add_entities(_buttons)
