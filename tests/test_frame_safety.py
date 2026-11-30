@@ -860,6 +860,8 @@ def test_verdict_to_dict_and_active_gateway_protections() -> None:
         "*#18*51*52#2026#10##",
         "*#22*31##",
         "*1*1*12##*#13**10##",
+        "*#13**#0*12*00*00##",  # valid OWN frame rejected by _TRIGGER_COMMAND_RE (empty WHERE)
+        "*99*1*1##",  # matches _TRIGGER_COMMAND_RE, but OWNCommand.parse() returns None
     ],
 )
 def test_validate_thermo_trigger_command_rejects_crash_and_bypass_frames(bad_trigger: str) -> None:
