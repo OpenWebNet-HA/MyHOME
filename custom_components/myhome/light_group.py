@@ -32,7 +32,6 @@ from .const import (
     BUS_ROUTING,
     DOMAIN,
     eight_bits_to_min_percent,
-    eight_bits_to_percent,
     percent_to_eight_bits,
 )
 from .myhome_device import MyHOMEEntity, gateway_address_family
@@ -532,8 +531,6 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
         if ATTR_BRIGHTNESS in kwargs and ATTR_HS_COLOR not in kwargs:
             raw_u8 = max(0, min(255, int(kwargs[ATTR_BRIGHTNESS])))
             level = eight_bits_to_min_percent(raw_u8)
-            if raw_u8 > 0 and eight_bits_to_percent(raw_u8) == 0:
-                raw_u8 = percent_to_eight_bits(level)
             if self._is_zigbee_group:
                 cmd = OWNLightingCommand.set_brightness(
                     self._full_where,

@@ -623,10 +623,10 @@ async def test_zigbee_light_group_echo_ttl_poll_and_clear_edges(
     grp.entity_id = "light.zigbee_dimmer_group"
     grp.async_write_ha_state = MagicMock()
 
-    # 1/255 normalizes to percent_to_eight_bits(1) == 3
+    # 1/255 clamps level to 1% (WHAT 2) while preserving exact raw brightness 1
     await grp.async_turn_on(**{ATTR_BRIGHTNESS: 1})
-    assert grp.brightness == percent_to_eight_bits(1)
-    assert grp._retained_coarse_level == (2, 1, percent_to_eight_bits(1))
+    assert grp.brightness == 1
+    assert grp._retained_coarse_level == (2, 1, 1)
 
     # Set 32% (82) -> after TTL, status poll keeps 82 while unsolicited event updates to 30%
     await grp.async_turn_on(**{ATTR_BRIGHTNESS: 82})
