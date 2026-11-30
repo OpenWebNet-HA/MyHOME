@@ -59,6 +59,7 @@ from .gateway_sessions import (
     _cancel_written,
     _resolve_written,
     _session_is_open,
+    _sync_event_session_trace,
 )
 from .identity import (
     GatewayIdentityEvidence,
@@ -545,6 +546,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
     _auth_refused: bool = False
     _auth_refused_session: str | None = None
     _cancel_listener_handle: asyncio.Handle | None = None
+    _event_trace_open: bool = False
+    _event_trace_disconnects: int = 0
 
     def __init__(
         self,
@@ -1284,8 +1287,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 self._central_status_swept_at = 0.0
                 self.central_season = None
                 self.event_connections += 1
-                if (recorder := trace_recorder_of(self)) is not None:
-                    recorder.record_session("event", "event_connected")
+            _sync_event_session_trace(self, True)
             if not was_connected and self._initial_discovery_done.is_set():
                 runtime = getattr(self.config_entry, "runtime_data", None)
                 expose_mgr = getattr(runtime, "expose_manager", None)
@@ -1297,8 +1299,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                     self.request_zone_dimension(where, 20)
             return
 
-        if was_connected and (recorder := trace_recorder_of(self)) is not None:
-            recorder.record_session("event", "event_disconnected")
+        _sync_event_session_trace(self, False)
         self._event_session_ready.clear()
         if self._terminate_listener:
             return
@@ -1356,6 +1357,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             else:
                 self._cancel_listener(listener)
         # Nothing recovers without the user, so no reconnect grace period.
+        _sync_event_session_trace(self, False)
         self.is_connected = False
         self._event_runner.is_connected = False
         self._mark_unavailable(None, auth_refused=True)

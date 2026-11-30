@@ -764,10 +764,10 @@ async def test_diagnostics_scrubs_bus_monitor_recent_frames(hass: HomeAssistant)
     mock_entry.version = 1
     mock_entry.domain = DOMAIN
     mock_entry.title = "Casa Rossi"
-    mock_entry.data = {CONF_MAC: mac, "name": "MH200N"}
+    mock_entry.data = {CONF_MAC: mac, "name": "MH200N", CONF_PASSWORD: "4321"}
     mock_entry.options = {}
 
-    bus_mon = BusMonitor(maxlen=20)
+    bus_mon = BusMonitor(maxlen=25)
     bus_mon.record_frame(
         direction="rx",
         raw="*#13**10*192*168*42*99##",
@@ -796,6 +796,27 @@ async def test_diagnostics_scrubs_bus_monitor_recent_frames(hass: HomeAssistant)
         raw="*1*1*12##",
         parsed=OWNMessage.parse("*1*1*12##"),
     )
+    bus_mon.record_frame(
+        direction="tx",
+        raw="*#5##",
+        parsed=OWNMessage.parse("*#5##"),
+    )
+    bus_mon.record_frame(
+        direction="tx",
+        raw="*#1013##",
+    )
+    bus_mon.record_frame(
+        direction="tx",
+        raw="*5*36#654321*0##",
+    )
+    bus_mon.record_frame(
+        direction="rx",
+        raw="*#13**10*192*168*1*10*##",
+    )
+    bus_mon.record_frame(
+        direction="tx",
+        raw="*#4321##",
+    )
 
     mock_handler = MagicMock()
     mock_handler.gateway = None
@@ -816,6 +837,11 @@ async def test_diagnostics_scrubs_bus_monitor_recent_frames(hass: HomeAssistant)
         "*#1001*10*13*0##",
         "*#16*1*8*0##",
         "*1*1*12##",
+        "*#5##",
+        "*#1013##",
+        "*5*36#0*0##",
+        "*#13**10*0*0*0*0##",
+        "*#REDACTED##",
     ]
     assert recent[0]["who"] == "13"
     assert recent[0]["dimension"] == "10"
@@ -826,7 +852,20 @@ async def test_diagnostics_scrubs_bus_monitor_recent_frames(hass: HomeAssistant)
     assert recent[2]["is_ack"] is False
     assert recent[2]["is_nack"] is False
     assert (recent[7]["who"], recent[7]["where"], recent[7]["what"]) == ("1", "12", "1")
+    assert (recent[8]["who"], recent[8]["where"], recent[8]["what"]) == ("5", None, None)
+    assert recent[10]["what"] == "36#0"
     serialized = repr(diag["bus_monitor"])
-    for secret in ("192*168*42*99", "ab*cd*ef", "987654", "*98*2##", "72#79#83#84", "5234376", "82*65*68"):
+    for secret in (
+        "192*168*42*99",
+        "192*168*1*10",
+        "ab*cd*ef",
+        "987654",
+        "*98*2##",
+        "72#79#83#84",
+        "5234376",
+        "82*65*68",
+        "654321",
+        "*#4321##",
+    ):
         assert secret not in serialized
 

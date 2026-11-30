@@ -56,10 +56,13 @@ from custom_components.myhome.gateway import MyHOMEGatewayHandler
 from custom_components.myhome.services import async_setup_services
 from custom_components.myhome.trace_recorder import (
     _CAP_TRAILER_RESERVE_BYTES,
+    MAX_TRACE_DIR_BYTES,
     TRACE_SCHEMA_VERSION,
     TRACE_SUBDIR,
     BusTraceRecorder,
     _choose_segment_path_sync,
+    _create_new_segment_sync,
+    _ensure_safe_dir_sync,
     _extract_frame_semantics,
     _flush_batches_sync,
     _load_active_state_sync,
@@ -2282,4 +2285,443 @@ async def test_worker_id_what_param_mid_send_reconnect_and_exposed_nack(
     ]
     done_outcomes = [s["outcome"] for s in cmd_sessions if s["event"] == "cmd_done"]
     assert done_outcomes == ["ack", "nack", "ack"]
+
+
+@pytest.mark.asyncio
+async def test_bare_who_queries_who5_pin_and_trailing_star_redaction(
+    hass: HomeAssistant,
+) -> None:
+    """Verify [H3] bare WHO queries stay intact and [M1] WHO 5 PINs & trailing-* frames are scrubbed."""
+    # [H3] Bare standard & diagnostic WHO status queries are NEVER redacted
+    for bare_who, expected_who in (
+        ("*#1##", "1"),
+        ("*#4##", "4"),
+        ("*#5##", "5"),
+        ("*#13##", "13"),
+        ("*#18##", "18"),
+        ("*#1001##", "1001"),
+        ("*#1013##", "1013"),
+    ):
+        assert scrub_bus_frame(bare_who) == bare_who
+        assert scrub_bus_frame(bare_who, secrets=("1013", "4321")) == bare_who
+        assert _extract_frame_semantics(bare_who, None) == (
+            expected_who,
+            None,
+            None,
+            None,
+        )
+
+    # Truncated diagnostic prefixes (*#1001, *#1013) are preserved, whereas >=6-char auth prefixes redact
+    assert scrub_bus_frame("*#1001") == "*#1001"
+    assert scrub_bus_frame("*#1013") == "*#1013"
+    assert scrub_bus_frame("*#987654") == "*#REDACTED##"
+    assert scrub_bus_frame("*#a1b2c3") == "*#REDACTED##"
+    assert scrub_bus_frame("*#dead##") == "*#REDACTED##"
+
+    # [M1] WHO 5 password/PIN #<code> parameters & trailing-* WHO 13 / WHO 10xx frames
+    assert scrub_bus_frame("*5*36#123456*0##") == "*5*36#0*0##"
+    assert scrub_bus_frame("*5*50#123456*0##") == "*5*50#0*0##"
+    assert scrub_bus_frame("*5*50#123456#11100000*0##") == "*5*50#0#11100000*0##"
+    assert scrub_bus_frame("*#5*36#123456*0##") == "*#5*36#0*0##"
+    assert scrub_bus_frame("*5*36#123456") == "*#REDACTED##"
+    # Normal WHO 5 frames without #<code> on WHAT stay intact
+    assert scrub_bus_frame("*5*8*0##") == "*5*8*0##"
+    assert scrub_bus_frame("*5*11*#1##") == "*5*11*#1##"
+    assert scrub_bus_frame("*#5*#1##") == "*#5*#1##"
+
+    assert scrub_bus_frame("*#13**10*192*168*1*10*##") == "*#13**10*0*0*0*0##"
+    assert scrub_bus_frame("*#13**12*00*03*50*AA*BB*CC*##") == "*#13**12*0*0*0*0*0*0##"
+    assert scrub_bus_frame("*#13**50*192*168*1*1*##") == "*#13**50*0*0*0*0##"
+    assert scrub_bus_frame("*#1013**12*00*03*50*AA*BB*CC*##") == "*#1013**12*0*0*0*0*0*0##"
+    assert scrub_bus_frame("*#1001*10*13*5234376*##") == "*#1001*10*13*0##"
+
+    # Recorder-level check: configured 4-digit PIN (*#4321##) redacts while *#5## & *#1013## stay intact
+    entry = _build_entry(hass, password="4321")
+    handler = MyHOMEGatewayHandler(hass=hass, config_entry=entry)
+    rec = handler.trace_recorder
+    await rec.async_start(duration_hours=1.0, max_megabytes=5, redact=True)
+    rec.record_frame(channel="cmd", direction="tx", raw="*#5##")
+    rec.record_frame(channel="cmd", direction="tx", raw="*#1013##")
+    rec.record_frame(channel="cmd", direction="tx", raw="*#4321##")
+    rec.record_frame(channel="cmd", direction="tx", raw="*#7777##")
+    rec.record_frame(channel="cmd", direction="tx", raw="*5*36#123456*0##")
+    st = await rec.async_stop()
+
+    gz_file = Path(hass.config.path(TRACE_SUBDIR)) / st["current_file"]
+    frames = [r for r in _read_gzip_jsonl(gz_file) if r["type"] == "frame"]
+    assert [(f["raw"], f["who"], f["what"]) for f in frames] == [
+        ("*#5##", "5", None),
+        ("*#1013##", "1013", None),
+        ("*#REDACTED##", None, None),
+        ("*#7777##", None, None),
+        ("*5*36#0*0##", "5", "36#0"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_manual_stop_within_trailer_reserve_preserves_stop_reason(
+    hass: HomeAssistant,
+) -> None:
+    """Verify [M2]: manual/stopped/duration async_stop() within 256 B reserve never sets size_cap_reached."""
+    entry = _build_entry(hass)
+    handler = MyHOMEGatewayHandler(hass=hass, config_entry=entry)
+
+    # 1. Verbatim repro (+100 B < gzip trailer size): preserves stop_reason="manual" & disk <= _max_bytes
+    rec = BusTraceRecorder(handler, hass=hass)
+    handler.trace_recorder = rec
+    await rec.async_start(duration_hours=24.0, max_megabytes=5, redact=True)
+    rec.record_frame(channel="event", direction="rx", raw="*1*1*11##")
+    await rec.async_flush()
+    rec._max_bytes = rec.bytes_written + 100
+    st = await rec.async_stop(reason="manual")
+    assert st["active"] is False
+    assert st["stop_reason"] == "manual"
+    seg1 = Path(hass.config.path(TRACE_SUBDIR)) / st["current_file"]
+    assert seg1.stat().st_size <= rec._max_bytes
+    assert st["bytes_written"] == seg1.stat().st_size
+    assert all(r.get("event") != "size_cap_reached" for r in _read_gzip_jsonl(seg1))
+
+    # 2. Within 256 B reserve (+200 B, fits recording_stopped): writes recording_stopped cleanly
+    rec2 = BusTraceRecorder(handler, hass=hass)
+    handler.trace_recorder = rec2
+    await rec2.async_start(duration_hours=24.0, max_megabytes=5, redact=True)
+    await rec2.async_flush()
+    rec2._max_bytes = rec2.bytes_written + 200
+    st2 = await rec2.async_stop(reason="stopped")
+    assert st2["stop_reason"] == "stopped"
+    seg2 = Path(hass.config.path(TRACE_SUBDIR)) / st2["current_file"]
+    assert seg2.stat().st_size <= rec2._max_bytes
+    recs2 = _read_gzip_jsonl(seg2)
+    assert recs2[-1]["event"] == "recording_stopped"
+
+    # 3. Buffered frames + duration_reached stop exceeding max_bytes keeps prefix + duration_reached
+    rec3 = BusTraceRecorder(handler, hass=hass, flush_buffer_bytes=65536)
+    handler.trace_recorder = rec3
+    await rec3.async_start(duration_hours=24.0, max_megabytes=5, redact=True)
+    await rec3.async_flush()
+    for i in range(15):
+        rec3.record_frame(channel="event", direction="rx", raw=f"*#4*{i + 1}*0*0210##")
+    rec3._max_bytes = rec3.bytes_written + 220
+    st3 = await rec3.async_stop(reason="duration_reached")
+    assert st3["stop_reason"] == "duration_reached"
+    seg3 = Path(hass.config.path(TRACE_SUBDIR)) / st3["current_file"]
+    assert seg3.stat().st_size <= rec3._max_bytes
+    recs3 = _read_gzip_jsonl(seg3)
+    assert recs3[-1]["event"] == "duration_reached"
+
+
+@pytest.mark.asyncio
+async def test_atomic_segment_creation_fifo_refusal_and_partial_flush_oserror(
+    hass: HomeAssistant, tmp_path: Path
+) -> None:
+    """Verify [H2] O_CREAT|O_EXCL atomic creation, FIFO refusal, and [M6] partial mid-flush OSError."""
+    # 1. Symlinked trace_dir rejected directly by _ensure_safe_dir_sync
+    real_d = tmp_path / "real_d"
+    real_d.mkdir()
+    sym_d = tmp_path / "sym_d"
+    sym_d.symlink_to(real_d, target_is_directory=True)
+    with pytest.raises(OSError, match="symlink"):
+        _ensure_safe_dir_sync(sym_d)
+
+    # 2. [H2] _create_new_segment_sync retries atomically on FileExistsError and cleans up on write failure
+    seg_dir = tmp_path / "atomic_segs"
+    cand = seg_dir / "myhome_trace_abcd1234_20261130_120000.jsonl.gz"
+    seg_dir.mkdir()
+    cand.write_bytes(b"existing1")
+    created = _create_new_segment_sync(cand, b"payload2")
+    assert created.name == "myhome_trace_abcd1234_20261130_120000_2.jsonl.gz"
+    assert created.read_bytes() == b"payload2"
+
+    fail_cand = seg_dir / "myhome_trace_abcd1234_20261130_120500.jsonl.gz"
+
+    class _FailingWriter:
+        def __init__(self, real_fh):
+            self._fh = real_fh
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self._fh.close()
+
+        def fileno(self):
+            return self._fh.fileno()
+
+        def write(self, _data):
+            raise OSError("ENOSPC mid-create")
+
+        def flush(self):
+            pass
+
+    real_fdopen = os.fdopen
+    with (
+        patch("os.fdopen", side_effect=lambda fd, mode: _FailingWriter(real_fdopen(fd, mode))),
+        pytest.raises(OSError, match="ENOSPC mid-create"),
+    ):
+        _create_new_segment_sync(fail_cand, b"payload")
+    assert not fail_cand.exists()
+
+    # 3. [H2] Appending to a non-regular file (FIFO) refuses via stat.S_ISREG and disarms cleanly
+    entry = _build_entry(hass)
+    handler = MyHOMEGatewayHandler(hass=hass, config_entry=entry)
+    if hasattr(os, "mkfifo"):
+        rec_fifo = BusTraceRecorder(handler, hass=hass)
+        await rec_fifo.async_start(duration_hours=1.0, max_megabytes=5)
+        fifo_seg = Path(hass.config.path(TRACE_SUBDIR)) / rec_fifo.status()["current_file"]
+        fifo_seg.unlink()
+        os.mkfifo(fifo_seg)
+        # Open a non-blocking read end so os.open(O_WRONLY) on Linux succeeds and hits fstat S_ISREG!
+        r_fd = os.open(fifo_seg, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            rec_fifo.record_frame(channel="event", direction="rx", raw="*1*1*11##")
+            await rec_fifo.async_flush()
+        finally:
+            os.close(r_fd)
+            fifo_seg.unlink(missing_ok=True)
+        assert rec_fifo.is_recording is False
+        assert rec_fifo.status()["stop_reason"] == "io_error"
+
+    # 4. [M6] Partial mid-flush OSError: Batch 0 (Day 1) succeeds, Batch 1 (Day 2) raises OSError
+    rec_partial = BusTraceRecorder(handler, hass=hass, flush_buffer_bytes=65536)
+    handler.trace_recorder = rec_partial
+    await rec_partial.async_start(duration_hours=48.0, max_megabytes=5, redact=True)
+    day1_file = rec_partial.status()["current_file"]
+    assert day1_file is not None
+    bytes_after_start = rec_partial.bytes_written
+
+    # Queue Day 1 frames (Batch 0) + Day 2 header & frame (Batch 1)
+    rec_partial.record_frame(channel="event", direction="rx", raw="*1*1*11##")
+    rec_partial.record_frame(channel="cmd", direction="tx", raw="*1*0*11##", worker_id=0)
+    tomorrow = datetime.now(timezone.utc) + timedelta(days=1)
+    with patch("custom_components.myhome.trace_recorder.datetime") as mock_dt:
+        mock_dt.now.return_value = tomorrow
+        mock_dt.fromtimestamp = datetime.fromtimestamp
+        rec_partial.record_frame(channel="event", direction="rx", raw="*2*1*21##")
+
+    assert len(rec_partial._pending_batches) == 2
+
+    orig_create = _create_new_segment_sync
+    with patch(
+        "custom_components.myhome.trace_recorder._create_new_segment_sync",
+        side_effect=OSError(28, "No space left on device"),
+    ):
+        await rec_partial.async_flush()
+
+    st_p = rec_partial.status()
+    assert st_p["active"] is False
+    assert st_p["stop_reason"] == "io_error"
+    day1_disk_size = (Path(hass.config.path(TRACE_SUBDIR)) / day1_file).stat().st_size
+    assert day1_disk_size > bytes_after_start
+    assert st_p["bytes_written"] == day1_disk_size
+    assert st_p["files"] == [day1_file]
+    assert st_p["current_file"] == day1_file
+    # Batch 0's 2 frames (1 event_rx + 1 cmd_tx) WERE written; only Batch 1's 1 event_rx was subtracted!
+    assert st_p["event_rx_frames"] == 1
+    assert st_p["cmd_tx_frames"] == 1
+    assert st_p["frames_recorded"] == 2
+
+    # 5. [M6] OSError on cap-hitting write AND OSError on post-write _save_active_state_sync
+    rec_cap_io = BusTraceRecorder(handler, hass=hass, flush_buffer_bytes=65536)
+    await rec_cap_io.async_start(duration_hours=48.0, max_megabytes=5, redact=True)
+    rec_cap_io._max_bytes = rec_cap_io.bytes_written + 220
+    for i in range(10):
+        rec_cap_io.record_frame(channel="event", direction="rx", raw=f"*1*1*{i + 10}##")
+    with patch(
+        "custom_components.myhome.trace_recorder._append_existing_segment_sync",
+        side_effect=OSError("EIO on cap write"),
+    ):
+        await rec_cap_io.async_flush()
+    assert rec_cap_io.status()["stop_reason"] == "io_error"
+    assert rec_cap_io.status()["frames_recorded"] == 0
+
+    rec_state_io = BusTraceRecorder(handler, hass=hass, flush_buffer_bytes=65536)
+    await rec_state_io.async_start(duration_hours=24.0, max_megabytes=5, redact=True)
+    rec_state_io.record_frame(channel="event", direction="rx", raw="*1*1*44##")
+    with patch(
+        "custom_components.myhome.trace_recorder._save_active_state_sync",
+        side_effect=OSError("ENOSPC on state save"),
+    ):
+        await rec_state_io.async_flush(persist_state=True)
+    st_sio = rec_state_io.status()
+    assert st_sio["stop_reason"] == "io_error"
+    # The frame batch WAS written before state save failed, so frames_recorded == 1!
+    assert st_sio["frames_recorded"] == 1
+    assert _create_new_segment_sync is orig_create
+
+
+@pytest.mark.asyncio
+async def test_routine_event_reconnects_and_cmd_send_exception_outcomes(
+    hass: HomeAssistant,
+) -> None:
+    """Verify [M9]: routine EventSessionRunner reconnects and cmd_done on send() error/CancelledError."""
+    entry = _build_entry(hass)
+    handler = MyHOMEGatewayHandler(hass=hass, config_entry=entry)
+    recorder = handler.trace_recorder
+    await recorder.async_start(duration_hours=1.0, max_megabytes=5, redact=True)
+
+    # 1. EventSessionRunner: initial connect -> frame -> fast in-band reconnect (get_next -> None, still open)
+    #    -> drop (get_next -> None, closed) -> reconnect (get_next -> None, open) -> frame -> close
+    fake_ev = MagicMock()
+    fake_ev._stream_reader = object()
+    fake_ev._stream_writer = object()
+    fake_ev.connect = AsyncMock(return_value={"Success": True})
+    fake_ev.is_connected = True
+    fake_ev.last_error = None
+
+    step = 0
+
+    async def _ev_get_next():
+        nonlocal step
+        step += 1
+        if step == 1:
+            return OWNEvent.parse("*1*1*11##")
+        if step == 2:
+            # Routine fast reconnect inside OWNd get_next() (socket recycled without on_state_change(False))
+            fake_ev._stream_reader = object()
+            fake_ev._stream_writer = object()
+            return None
+        if step == 3:
+            # Unreachable drop
+            fake_ev._stream_reader = None
+            fake_ev._stream_writer = None
+            return None
+        if step == 4:
+            # Subsequent reconnect recovery
+            fake_ev._stream_reader = object()
+            fake_ev._stream_writer = object()
+            return None
+        if step == 5:
+            return OWNEvent.parse("*1*0*11##")
+        handler._event_runner.close()
+        return None
+
+    fake_ev.get_next = AsyncMock(side_effect=_ev_get_next)
+    fake_ev.close = AsyncMock()
+
+    with patch.object(handler, "_request_gateway_identity"), patch.object(
+        handler, "_process_message", new_callable=AsyncMock
+    ):
+        await handler._event_runner._read_event_session(fake_ev)
+    handler._on_event_connection_state_change(False)
+
+    # 2. CommandWorkerPool: send() raising RuntimeError ("error") and CancelledError ("cancelled")
+    handler._event_session_ready.set()
+    mock_cmd = MagicMock()
+    cancel_entered = asyncio.Event()
+
+    async def _cmd_connect():
+        mock_cmd._stream_reader = object()
+        mock_cmd._stream_writer = object()
+        return {"Success": True}
+
+    async def _cmd_close():
+        mock_cmd._stream_reader = None
+        mock_cmd._stream_writer = None
+
+    cmd_step = 0
+
+    async def _cmd_send(message, is_status_request=False):
+        nonlocal cmd_step
+        cmd_step += 1
+        if cmd_step == 1:
+            await _cmd_close()
+            raise RuntimeError("unexpected socket crash")
+        cancel_entered.set()
+        await asyncio.Future()
+
+    mock_cmd.connect = AsyncMock(side_effect=_cmd_connect)
+    mock_cmd.close = AsyncMock(side_effect=_cmd_close)
+    mock_cmd.send = AsyncMock(side_effect=_cmd_send)
+    mock_cmd.last_error = None
+
+    with patch("custom_components.myhome.gateway.OWNCommandSession", return_value=mock_cmd):
+        worker = asyncio.create_task(handler.sending_loop(1))
+        f_boom = await handler.send(OWNCommand.parse("*1*1*21##"))
+        await asyncio.wait({f_boom}, timeout=2)
+        assert f_boom.cancelled()
+
+        f_cancel = await handler.send(OWNCommand.parse("*1*0*21##"))
+        await cancel_entered.wait()
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await worker
+        assert f_cancel.cancelled()
+
+    st = await recorder.async_stop()
+    gz = Path(hass.config.path(TRACE_SUBDIR)) / st["current_file"]
+    records = _read_gzip_jsonl(gz)
+
+    ev_sessions = [r["event"] for r in records if r["type"] == "session" and r["channel"] == "event"]
+    assert ev_sessions == [
+        "event_connected",
+        "event_disconnected",
+        "event_connected",
+        "event_disconnected",
+        "event_connected",
+        "event_disconnected",
+    ]
+
+    cmd_done = [
+        r for r in records if r["type"] == "session" and r["channel"] == "cmd" and r["event"] == "cmd_done"
+    ]
+    assert [(c["tx_raw"], c["outcome"], c["worker_id"]) for c in cmd_done] == [
+        ("*1*1*21##", "error", 1),
+        ("*1*0*21##", "cancelled", 1),
+    ]
+    assert all(isinstance(c["latency_ms"], float) and c["latency_ms"] >= 0.0 for c in cmd_done)
+
+
+@pytest.mark.asyncio
+async def test_cross_session_trace_directory_quota_prunes_oldest_completed(
+    hass: HomeAssistant, tmp_path: Path
+) -> None:
+    """Verify [M4]: async_start prunes oldest completed segments while protecting active & symlink files."""
+    entry = _build_entry(hass)
+    handler = MyHOMEGatewayHandler(hass=hass, config_entry=entry)
+    recorder = BusTraceRecorder(handler, hass=hass)
+    handler.trace_recorder = recorder
+    assert recorder._max_dir_bytes == MAX_TRACE_DIR_BYTES
+
+    trace_dir = Path(hass.config.path(TRACE_SUBDIR))
+    trace_dir.mkdir(parents=True, exist_ok=True)
+
+    payload_half_mb = b"x" * (600 * 1024)
+    old_1 = trace_dir / "myhome_trace_aaaa1111_20261120_100000.jsonl.gz"
+    old_2 = trace_dir / "myhome_trace_aaaa1111_20261121_100000.jsonl.gz"
+    keep_3 = trace_dir / "myhome_trace_aaaa1111_20261122_100000.jsonl.gz"
+    other_active = trace_dir / "myhome_trace_bbbb2222_20261119_100000.jsonl.gz"
+
+    for idx, p in enumerate((other_active, old_1, old_2, keep_3)):
+        p.write_bytes(payload_half_mb)
+        mtime = 1_700_000_000 + idx * 100
+        os.utime(p, (mtime, mtime))
+
+    # Protect other_active via another gateway's .active_recording_*.json (even though it's oldest!)
+    other_state = trace_dir / ".active_recording_other_gateway.json"
+    other_state.write_text(
+        json.dumps({"files_created": [other_active.name]}), encoding="utf-8"
+    )
+
+    # Also place a symlink matching myhome_trace_*.jsonl.gz — must never be followed or unlinked
+    outside_target = tmp_path / "outside_archive.jsonl.gz"
+    outside_target.write_bytes(b"keep_outside")
+    sym_seg = trace_dir / "myhome_trace_aaaa1111_20261118_100000.jsonl.gz"
+    sym_seg.symlink_to(outside_target)
+
+    # Existing = 4 * 600 KiB = 2400 KiB; new session reserve = 1 MiB (1024 KiB).
+    # Set _max_dir_bytes = 2300 KiB so 2 completed files (old_1, old_2 = 1200 KiB) must be pruned,
+    # leaving other_active (600 KiB) + keep_3 (600 KiB) = 1200 KiB (+ 1024 KiB <= 2300 KiB)!
+    recorder._max_dir_bytes = 2300 * 1024
+    st = await recorder.async_start(duration_hours=1.0, max_megabytes=1, redact=True)
+    assert st["active"] is True
+
+    assert not old_1.exists()
+    assert not old_2.exists()
+    assert keep_3.is_file()
+    assert other_active.is_file()
+    assert sym_seg.is_symlink()
+    assert outside_target.is_file()
+
+    await recorder.async_stop()
+
 

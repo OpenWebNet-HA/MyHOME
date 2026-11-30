@@ -230,6 +230,25 @@ def _session_is_open(session: Any) -> bool:
     return getattr(session, "_stream_reader", None) is not None and getattr(session, "_stream_writer", None) is not None
 
 
+def _sync_event_session_trace(handler: Any, now_open: bool) -> None:
+    """Emit event_connected / event_disconnected on state transitions without duplicates."""
+    was_open = bool(getattr(handler, "_event_trace_open", False))
+    if now_open == was_open:
+        return
+    setattr(handler, "_event_trace_open", now_open)
+    if not now_open:
+        setattr(
+            handler,
+            "_event_trace_disconnects",
+            int(getattr(handler, "_event_trace_disconnects", 0)) + 1,
+        )
+    if (recorder := trace_recorder_of(handler)) is not None:
+        recorder.record_session(
+            "event",
+            "event_connected" if now_open else "event_disconnected",
+        )
+
+
 class EventSessionRunner:
     """Manages the persistent background monitor session for a MyHOME gateway."""
 
@@ -378,6 +397,7 @@ class EventSessionRunner:
                     await asyncio.shield(_event_session.close())
             finally:
                 self._closing_session = False
+            _sync_event_session_trace(self.handler, False)
         return not self._terminate_listener
 
     def _on_auth_error(self, error: Any) -> None:
@@ -401,6 +421,7 @@ class EventSessionRunner:
             and getattr(_event_session, "is_connected", True)
         ):
             self.handler._on_event_connection_state_change(True)
+            _sync_event_session_trace(self.handler, True)
             self.handler._request_gateway_identity()
             LOGGER.debug(
                 "%s Event session ready, command sessions can now start.",
@@ -415,6 +436,7 @@ class EventSessionRunner:
                     res.get("Message"),
                 )
                 self.handler._on_event_connection_state_change(False)
+                _sync_event_session_trace(self.handler, False)
                 if res.get("Message") in AUTH_REFUSALS:
                     self.handler._on_auth_refused(res.get("Message"), "event")
                 return
@@ -428,6 +450,8 @@ class EventSessionRunner:
 
         was_reachable = True
         while not self._terminate_listener:
+            was_open_before = bool(getattr(self.handler, "_event_trace_open", False))
+            disc_before = int(getattr(self.handler, "_event_trace_disconnects", 0))
             message = await _event_session.get_next()
             self._update_event_watchdog(progress=True)
             last_error = getattr(_event_session, "last_error", None)
@@ -435,10 +459,21 @@ class EventSessionRunner:
                 # The reconnect inside get_next() was refused for the password. Calling
                 # get_next() again would present it again (once per RECONNECT_PAUSE_FATAL,
                 # for as long as Home Assistant runs), so the listener ends here.
+                _sync_event_session_trace(self.handler, False)
                 self.handler._on_auth_refused(last_error.reason, "event")
                 return
             if message is None:
                 reachable = session_is_open(_event_session)
+                if not self._terminate_listener:
+                    if not reachable:
+                        _sync_event_session_trace(self.handler, False)
+                    else:
+                        disc_now = int(
+                            getattr(self.handler, "_event_trace_disconnects", 0)
+                        )
+                        if was_open_before and disc_now == disc_before:
+                            _sync_event_session_trace(self.handler, False)
+                        _sync_event_session_trace(self.handler, True)
                 if reachable != was_reachable:
                     LOGGER.info(
                         "%s Event session %s.",
@@ -1950,6 +1985,7 @@ class CommandWorkerPool:
                         or not getattr(_pre_wire_msg, "is_valid", False)
                         or isinstance(_pre_wire_msg, OWNSignaling)
                     )
+                    _cmd_tx_logged = False
                     if (
                         not _skip_cmd_tx_trace
                         and (recorder := trace_recorder_of(self.handler)) is not None
@@ -1961,6 +1997,7 @@ class CommandWorkerPool:
                             parsed=tx_parsed,
                             worker_id=worker_id,
                         )
+                        _cmd_tx_logged = True
                     self.bus_monitor.record_frame(
                         direction="tx",
                         raw=tx_raw_str,
@@ -1986,6 +2023,29 @@ class CommandWorkerPool:
                             message=task["message"],
                             is_status_request=task["is_status_request"] or is_exposed,
                         )
+                    except BaseException as send_exc:
+                        if not session_is_open(_command_session):
+                            _sync_cmd_session_trace(False)
+                        if _cmd_tx_logged and (
+                            recorder := trace_recorder_of(self.handler)
+                        ) is not None:
+                            cmd_latency_ms = (
+                                time.monotonic_ns() - tx_mono_ns
+                            ) / 1_000_000.0
+                            recorder.record_session(
+                                "cmd",
+                                "cmd_done",
+                                tx_raw=tx_raw_str,
+                                outcome=(
+                                    "cancelled"
+                                    if isinstance(send_exc, asyncio.CancelledError)
+                                    else "error"
+                                ),
+                                latency_ms=cmd_latency_ms,
+                                rx_frames=[],
+                                worker_id=worker_id,
+                            )
+                        raise
                     finally:
                         with contextlib.suppress(ValueError):
                             self._in_flight_messages.remove(task["message"])

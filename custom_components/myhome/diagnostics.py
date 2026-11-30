@@ -292,11 +292,18 @@ async def async_get_config_entry_diagnostics(
 
         bus_monitor = getattr(gateway_handler, "bus_monitor", None)
         if bus_monitor is not None:
+            entry_secrets = tuple(
+                str(val).strip()
+                for key in (CONF_PASSWORD, CONF_PIN_CODE, "pin", CONF_CODE)
+                if (val := entry.data.get(key)) is not None
+                and not isinstance(val, bool)
+                and str(val).strip()
+            )
             recent_frames: list[dict[str, Any]] = []
             for raw_frame in bus_monitor.get_recent_frames(limit=bus_monitor.maxlen):
                 frame_dict = dict(raw_frame)
                 orig_raw = str(frame_dict.get("raw", "")).strip()
-                scrubbed_raw = scrub_bus_frame(orig_raw)
+                scrubbed_raw = scrub_bus_frame(orig_raw, secrets=entry_secrets)
                 frame_dict["raw"] = scrubbed_raw
                 if scrubbed_raw != orig_raw:
                     who_s, where_s, what_s, dim_s = _extract_frame_semantics(

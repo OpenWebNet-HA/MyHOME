@@ -19,6 +19,7 @@ import json
 import math
 import os
 import re
+import stat
 import time
 from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timezone
@@ -64,31 +65,42 @@ MAX_DURATION_HOURS: float = 720.0
 DEFAULT_MAX_MEGABYTES: int = 50
 MIN_MAX_MEGABYTES: int = 1
 MAX_MAX_MEGABYTES: int = 500
+MAX_TRACE_DIR_BYTES: int = 500 * 1024 * 1024
 
 DEFAULT_REDACT: bool = True
 _CAP_TRAILER_RESERVE_BYTES: int = 256
+_fchmod: Callable[[int, int], None] | None = getattr(os, "fchmod", None)
 
 _FRAME_TOKEN_RE = re.compile(r"\*(?:(?!##).)*?##", re.DOTALL)
 _ASCII_BUS_FRAME_RE = re.compile(r"^\*(?:(?!##)[0-9*#])+##$", re.ASCII)
+_BARE_WHO_CODE_RE = re.compile(r"^(?:[0-9]{1,2}|10[0-9]{2})$", re.ASCII)
+_BARE_WHO_FRAME_RE = re.compile(r"^\*#([0-9]{1,2}|10[0-9]{2})##$", re.ASCII)
+_CANDIDATE_OPEN_SECRET_RE = re.compile(r"^\*#([0-9a-fA-F]+)##$", re.ASCII)
 _AUTH_NEGOTIATION_FRAME_RE = re.compile(r"^\*98\*[0-9*#]*##$", re.ASCII)
-_OPEN_AUTH_FRAME_RE = re.compile(r"^\*#[0-9a-fA-F]+##$", re.ASCII)
+_OPEN_AUTH_FRAME_RE = re.compile(
+    r"^\*#(?:(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{4,}|[0-9]{5,})##$",
+    re.ASCII,
+)
 _HMAC_PROOF_FRAME_RE = re.compile(
     r"^\*#[0-9a-fA-F]{16,}(?:\*[0-9a-fA-F]{16,})+##$", re.ASCII
 )
+_WHO5_CODE_PARAM_RE = re.compile(
+    r"^\*(#?5\*[^*#]+)#[^*#]+((?:#[^*]*)?(?:\*.*)?##)$"
+)
 _WHO13_NET_RE = re.compile(
-    r"^\*#13\*([^*]*)\*(#?)(10|11|12|13|50|51|52)((?:\*[^*#]+)+)##$"
+    r"^\*#13\*([^*]*)\*(#?)(10|11|12|13|50|51|52)((?:\*[^*#]+)+)\**##$"
 )
 _WHO13_HOSTNAME_RE = re.compile(
     r"^\*#13\*([^*]*)\*(#?)27\*(?=[A-Za-z0-9_ ])(?:(?!##).)+##$"
 )
 _WHO10XX_MAC_RE = re.compile(
-    r"^\*#(10[0-9]{2})\*([^*]*)\*(#?)12((?:\*[^*#]+)+)##$"
+    r"^\*#(10[0-9]{2})\*([^*]*)\*(#?)12((?:\*[^*#]+)+)\**##$"
 )
 _WHO10XX_DEVID_PARAM_RE = re.compile(
     r"^\*(#?10[0-9]{2}(?:\*[^*]*)?)#[0-9]{4,}((?:\*.*)?##)$"
 )
 _WHO10XX_DEVID_DIM_RE = re.compile(
-    r"^\*#(10[0-9]{2})\*([^*]*)\*(#?)13((?:\*[^*#]+)+)##$"
+    r"^\*#(10[0-9]{2})\*([^*]*)\*(#?)13((?:\*[^*#]+)+)\**##$"
 )
 _RDS_TEXT_RE = re.compile(
     r"^\*#(16\*[^*]*\*#?8|22\*[^*]*\*#?10)\*(?=[A-Za-z0-9_ \"'])(?:(?!##).)+##$"
@@ -96,7 +108,8 @@ _RDS_TEXT_RE = re.compile(
 _TRUNCATED_SENSITIVE_RE = re.compile(
     r"(?:"
     r"\*98\*[0-9*#]*"
-    r"|\*#[0-9a-fA-F]{4,}(?:\*[0-9a-fA-F]*)*"
+    r"|\*#(?:(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{6,}|[0-9]{6,})(?:\*[0-9a-fA-F]*)*"
+    r"|\*#?5\*[^*#]+#[^*#]+.*"
     r"|\*#(?:13|10[0-9]{2})\*[^*]*\*#?(?:10|11|12|13|27|50|51|52)\*.*"
     r"|\*#?10[0-9]{2}\*[^*#]*#[0-9]{4,}\*.*"
     r"|\*#(?:16\*[^*]*\*#?8|22\*[^*]*\*#?10)\*.*"
@@ -127,7 +140,9 @@ _COMPACT_MAC12_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{12}(?![0-9a-fA-F])"
 _SEGMENT_STEM_RE = re.compile(r"^(myhome_trace_.+_\d{8}_\d{6})(?:_\d+)?$")
 
 
-def _scrub_single_bus_frame(token: str) -> str:
+def _scrub_single_bus_frame(
+    token: str, secret_set: frozenset[str] = frozenset()
+) -> str:
     """Scrub a single `*...##` OpenWebNet frame token."""
     if (
         _AUTH_NEGOTIATION_FRAME_RE.fullmatch(token) is not None
@@ -135,6 +150,18 @@ def _scrub_single_bus_frame(token: str) -> str:
         or _HMAC_PROOF_FRAME_RE.fullmatch(token) is not None
     ):
         return "*#REDACTED##"
+
+    if secret_set and (m_cand := _CANDIDATE_OPEN_SECRET_RE.fullmatch(token)) is not None:
+        cand_inner = m_cand.group(1)
+        if (
+            _BARE_WHO_CODE_RE.fullmatch(cand_inner) is None
+            and cand_inner.lower() in secret_set
+        ):
+            return "*#REDACTED##"
+
+    m_who5 = _WHO5_CODE_PARAM_RE.fullmatch(token)
+    if m_who5 is not None:
+        return f"*{m_who5.group(1)}#0{m_who5.group(2)}"
 
     m_net = _WHO13_NET_RE.fullmatch(token)
     if m_net is not None:
@@ -177,13 +204,13 @@ def _scrub_single_bus_frame(token: str) -> str:
     ) is not None:
         prefix_part = token[: m_inner.start(1)]
         return _TRUNCATED_SENSITIVE_RE.sub("*#REDACTED##", prefix_part) + scrub_bus_frame(
-            m_inner.group(1)
+            m_inner.group(1), secrets=secret_set
         )
 
     return token
 
 
-def scrub_bus_frame(raw: str) -> str:
+def scrub_bus_frame(raw: str, *, secrets: Iterable[str] = ()) -> str:
     """Statelessly scrub sensitive OpenWebNet credentials, network, and identity frames.
 
     Splits concatenated `*...##*...##` streams and trailing truncated fragments
@@ -193,13 +220,17 @@ def scrub_bus_frame(raw: str) -> str:
     if not cleaned:
         return ""
 
+    secret_set = frozenset(
+        s.strip().lower() for s in secrets if isinstance(s, str) and s.strip()
+    )
+
     parts: list[str] = []
     pos = 0
     for match in _FRAME_TOKEN_RE.finditer(cleaned):
         if match.start() > pos:
             gap = cleaned[pos : match.start()]
             parts.append(_TRUNCATED_SENSITIVE_RE.sub("*#REDACTED##", gap))
-        parts.append(_scrub_single_bus_frame(match.group(0)))
+        parts.append(_scrub_single_bus_frame(match.group(0), secret_set))
         pos = match.end()
 
     if pos < len(cleaned):
@@ -222,6 +253,8 @@ def _extract_frame_semantics(
 
     who_raw = getattr(msg, "who", getattr(msg, "_who", None))
     who_str = str(who_raw) if who_raw is not None else None
+    if who_str is None and (m_bare_who := _BARE_WHO_FRAME_RE.fullmatch(raw)) is not None:
+        who_str = m_bare_who.group(1)
 
     where_str: str | None = None
     raw_where = getattr(msg, "where", getattr(msg, "_where", None))
@@ -262,6 +295,40 @@ def _is_header_line(line: str) -> bool:
     return isinstance(parsed, dict) and parsed.get("type") == "header"
 
 
+class _PartialFlushError(OSError):
+    """OSError wrapper carrying partial flush progress before failure."""
+
+    def __init__(
+        self,
+        cause: OSError,
+        *,
+        bytes_written_now: int,
+        written_basenames: list[str],
+        remapped_paths: dict[Path, Path],
+        unwritten_batches: list[tuple[Path, list[str]]],
+    ) -> None:
+        super().__init__(*cause.args)
+        self.cause = cause
+        self.bytes_written_now = bytes_written_now
+        self.written_basenames = written_basenames
+        self.remapped_paths = remapped_paths
+        self.unwritten_batches = unwritten_batches
+
+
+def _is_terminal_stop_line(line: str) -> bool:
+    """Return True if JSONL line is a recorder terminal stop session record."""
+    parsed: Any = None
+    with contextlib.suppress(ValueError, TypeError):
+        parsed = json.loads(line)
+    return (
+        isinstance(parsed, dict)
+        and parsed.get("type") == "session"
+        and parsed.get("channel") == "recorder"
+        and parsed.get("event")
+        in ("recording_stopped", "duration_reached", "size_cap_reached")
+    )
+
+
 def _ensure_safe_dir_sync(trace_dir: Path) -> None:
     """Ensure trace_dir exists as a real directory (not a symlink) with mode 0o700."""
     if trace_dir.is_symlink():
@@ -277,17 +344,77 @@ def _reject_symlink_sync(path: Path) -> None:
         raise OSError("Refusing symlink target")
 
 
-def _append_gzip_bytes_sync(file_path: Path, payload: bytes) -> None:
-    """Append compressed gzip bytes to file_path, refusing symlinks and setting 0o600."""
+def _create_new_segment_sync(candidate: Path, payload: bytes) -> Path:
+    """Atomically create a brand-new 0o600 segment file via O_CREAT | O_EXCL."""
+    _ensure_safe_dir_sync(candidate.parent)
+    stem = candidate.name.removesuffix(".jsonl.gz")
+    m_stem = _SEGMENT_STEM_RE.match(stem)
+    base_stem = m_stem.group(1) if m_stem is not None else stem
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | int(getattr(os, "O_NOFOLLOW", 0))
+    )
+    cur = candidate
+    idx = 2
+    while True:
+        try:
+            fd = os.open(cur, flags, 0o600)
+            break
+        except FileExistsError:
+            cur = candidate.parent / f"{base_stem}_{idx}.jsonl.gz"
+            idx += 1
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            if callable(_fchmod):
+                with contextlib.suppress(OSError):
+                    _fchmod(fh.fileno(), 0o600)
+            fh.write(payload)
+            fh.flush()
+    except BaseException:
+        with contextlib.suppress(OSError):
+            cur.unlink(missing_ok=True)
+        raise
+    return cur
+
+
+def _append_existing_segment_sync(file_path: Path, payload: bytes) -> None:
+    """Append compressed gzip bytes to an existing regular 0o600 segment file."""
     _ensure_safe_dir_sync(file_path.parent)
     _reject_symlink_sync(file_path)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | int(getattr(os, "O_NOFOLLOW", 0))
-    fd = os.open(file_path, flags, 0o600)
+    flags = os.O_WRONLY | os.O_APPEND | int(getattr(os, "O_NOFOLLOW", 0))
+    fd = os.open(file_path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("Refusing non-regular trace segment")
+        if callable(_fchmod):
+            with contextlib.suppress(OSError):
+                _fchmod(fd, 0o600)
+    except BaseException:
+        os.close(fd)
+        raise
     with os.fdopen(fd, "ab") as fh:
         fh.write(payload)
         fh.flush()
-    with contextlib.suppress(OSError):
-        os.chmod(file_path, 0o600)
+
+
+def _write_segment_payload_sync(
+    orig_path: Path,
+    file_path: Path,
+    payload: bytes,
+    *,
+    is_new_segment: bool,
+    path_remaps: dict[Path, Path],
+) -> Path:
+    """Create a new segment atomically or append to an existing regular segment."""
+    if is_new_segment:
+        actual = _create_new_segment_sync(file_path, payload)
+        if actual != orig_path:
+            path_remaps[orig_path] = actual
+        return actual
+    _append_existing_segment_sync(file_path, payload)
+    return file_path
 
 
 def _choose_segment_path_sync(trace_dir: Path, gw_tag: str, stamp: str) -> Path:
@@ -304,20 +431,53 @@ def _choose_segment_path_sync(trace_dir: Path, gw_tag: str, stamp: str) -> Path:
         idx += 1
 
 
-def _resolve_new_segment_path_sync(candidate: Path) -> Path:
-    """Return candidate if unused on disk, else choose next free `_<idx>.jsonl.gz`."""
-    _ensure_safe_dir_sync(candidate.parent)
-    if not (candidate.exists() or candidate.is_symlink()):
-        return candidate
-    stem = candidate.name.removesuffix(".jsonl.gz")
-    m_stem = _SEGMENT_STEM_RE.match(stem)
-    base_stem = m_stem.group(1) if m_stem is not None else stem
-    idx = 2
-    while True:
-        alt = candidate.parent / f"{base_stem}_{idx}.jsonl.gz"
-        if not (alt.exists() or alt.is_symlink()):
-            return alt
-        idx += 1
+def _enforce_trace_dir_quota_sync(
+    trace_dir: Path,
+    reserve_bytes: int,
+    max_dir_bytes: int,
+    exclude_state_name: str = "",
+) -> None:
+    """Prune oldest completed non-symlink trace segments until reserve fits in max_dir_bytes."""
+    if trace_dir.is_symlink():
+        raise OSError("Refusing symlinked trace directory")
+    if not trace_dir.is_dir():
+        return
+
+    protected_names: set[str] = set()
+    existing_bytes = 0
+    candidates: list[tuple[int, str, int, Path]] = []
+
+    for child in trace_dir.iterdir():
+        name = child.name
+        if child.is_symlink():
+            continue
+        if (
+            name.startswith(".active_recording_")
+            and name.endswith(".json")
+            and name != exclude_state_name
+        ):
+            with contextlib.suppress(OSError, ValueError, TypeError):
+                data = json.loads(child.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("files_created"), list):
+                    for item in data["files_created"]:
+                        if isinstance(item, str) and item:
+                            protected_names.add(item)
+        elif name.startswith("myhome_trace_") and name.endswith(".jsonl.gz"):
+            with contextlib.suppress(OSError):
+                st = child.lstat()
+                if stat.S_ISREG(st.st_mode):
+                    existing_bytes += st.st_size
+                    candidates.append((st.st_mtime_ns, name, st.st_size, child))
+
+    prunable = [c for c in candidates if c[1] not in protected_names]
+    prunable.sort(key=lambda item: (item[0], item[1]))
+
+    for _, _, fsize, fpath in prunable:
+        if existing_bytes + reserve_bytes <= max_dir_bytes:
+            break
+        with contextlib.suppress(OSError):
+            fpath.unlink()
+            existing_bytes = max(0, existing_bytes - fsize)
 
 
 def _existing_segment_names_sync(
@@ -494,12 +654,13 @@ def _flush_batches_sync(
     session_written_files: Iterable[str] = (),
     written_basenames_out: list[str] | None = None,
     remapped_paths_out: dict[Path, Path] | None = None,
+    is_stopping: bool = False,
 ) -> tuple[int, bool, tuple[int, int, int, int], int]:
     """Compress and append queued JSONL batches, enforcing max_bytes strictly.
 
-    Resolves disk filename collisions for brand-new header batches inside the
-    executor and populates `written_basenames_out` / `remapped_paths_out` when
-    provided so the caller can reconcile `files_created` without event-loop I/O.
+    Creates brand-new header segments atomically with `O_CREAT | O_EXCL` inside
+    the executor and populates `written_basenames_out` / `remapped_paths_out`
+    so the caller can reconcile `files_created` without event-loop I/O.
 
     Returns `(bytes_written_now, cap_reached, dropped_counts, final_seq)`.
     """
@@ -510,27 +671,36 @@ def _flush_batches_sync(
     known_written: set[str] = set(session_written_files)
     path_remaps: dict[Path, Path] = {}
     written_this_call: list[str] = []
+    effective_limit = max(
+        0, max_bytes if is_stopping else (max_bytes - _CAP_TRAILER_RESERVE_BYTES)
+    )
 
     for idx, (orig_path, lines) in enumerate(batches):
         if not lines:
             continue
         file_path = path_remaps.get(orig_path, orig_path)
-        _ensure_safe_dir_sync(file_path.parent)
-
-        starts_with_header = _is_header_line(lines[0])
-        if starts_with_header and file_path.name not in known_written:
-            resolved = _resolve_new_segment_path_sync(file_path)
-            if resolved != orig_path:
-                path_remaps[orig_path] = resolved
-            file_path = resolved
-        else:
-            _reject_symlink_sync(file_path)
+        is_new_segment = _is_header_line(lines[0]) and file_path.name not in known_written
 
         raw_payload = "".join(lines).encode("utf-8")
         compressed = gzip.compress(raw_payload, compresslevel=6)
 
-        if running_total + len(compressed) <= max(0, max_bytes - _CAP_TRAILER_RESERVE_BYTES):
-            _append_gzip_bytes_sync(file_path, compressed)
+        if running_total + len(compressed) <= effective_limit:
+            try:
+                file_path = _write_segment_payload_sync(
+                    orig_path,
+                    file_path,
+                    compressed,
+                    is_new_segment=is_new_segment,
+                    path_remaps=path_remaps,
+                )
+            except OSError as err:
+                raise _PartialFlushError(
+                    err,
+                    bytes_written_now=bytes_written_now,
+                    written_basenames=list(written_this_call),
+                    remapped_paths=dict(path_remaps),
+                    unwritten_batches=list(batches[idx:]),
+                ) from err
             known_written.add(file_path.name)
             if file_path.name not in written_this_call:
                 written_this_call.append(file_path.name)
@@ -539,26 +709,30 @@ def _flush_batches_sync(
             continue
 
         # Size cap reached on this batch: binary-search largest prefix that fits
-        # alongside the terminal size_cap_reached session line under max_bytes.
+        # alongside the terminal session trailer line under max_bytes.
         budget = max(0, max_bytes - running_total)
         cap_seq_base = next_seq
 
+        search_lines = (
+            lines[:-1]
+            if (is_stopping and idx == len(batches) - 1 and _is_terminal_stop_line(lines[-1]))
+            else lines
+        )
         header_idx = next(
-            (i for i, ln in enumerate(lines) if _is_header_line(ln)),
+            (i for i, ln in enumerate(search_lines) if _is_header_line(ln)),
             None,
         )
-        is_new_file = not (file_path.exists() or file_path.is_symlink())
-        min_k = (header_idx + 1) if (header_idx is not None and is_new_file) else 0
+        min_k = (header_idx + 1) if (header_idx is not None and is_new_segment) else 0
 
         lo = min_k
-        hi = len(lines)
+        hi = len(search_lines)
         best_compressed: bytes | None = None
         best_k = 0
         best_cap_seq = cap_seq_base
 
         while lo <= hi:
             mid = (lo + hi) // 2
-            kept = lines[:mid]
+            kept = search_lines[:mid]
             seq_for_cap = cap_seq_base
             for rev_line in reversed(kept):
                 with contextlib.suppress(ValueError, TypeError):
@@ -589,7 +763,22 @@ def _flush_batches_sync(
             unwritten_lines.extend(later_lines)
 
         if best_compressed is not None:
-            _append_gzip_bytes_sync(file_path, best_compressed)
+            try:
+                file_path = _write_segment_payload_sync(
+                    orig_path,
+                    file_path,
+                    best_compressed,
+                    is_new_segment=is_new_segment,
+                    path_remaps=path_remaps,
+                )
+            except OSError as err:
+                raise _PartialFlushError(
+                    err,
+                    bytes_written_now=bytes_written_now,
+                    written_basenames=list(written_this_call),
+                    remapped_paths=dict(path_remaps),
+                    unwritten_batches=list(batches[idx:]),
+                ) from err
             known_written.add(file_path.name)
             if file_path.name not in written_this_call:
                 written_this_call.append(file_path.name)
@@ -637,16 +826,25 @@ def _flush_batches_sync(
         written_basenames_out.extend(written_this_call)
 
     if state_path is not None and state_snapshot is not None:
-        updated_state = dict(state_snapshot)
-        updated_state["bytes_used_prior"] = running_total
-        raw_files = updated_state.get("files_created")
-        if isinstance(raw_files, list):
-            remap_by_name = {src.name: dst.name for src, dst in path_remaps.items()}
-            mapped_names = [remap_by_name.get(str(n), str(n)) for n in raw_files]
-            updated_state["files_created"] = _existing_segment_names_sync(
-                state_path.parent, mapped_names
-            )
-        _save_active_state_sync(state_path, updated_state)
+        try:
+            updated_state = dict(state_snapshot)
+            updated_state["bytes_used_prior"] = running_total
+            raw_files = updated_state.get("files_created")
+            if isinstance(raw_files, list):
+                remap_by_name = {src.name: dst.name for src, dst in path_remaps.items()}
+                mapped_names = [remap_by_name.get(str(n), str(n)) for n in raw_files]
+                updated_state["files_created"] = _existing_segment_names_sync(
+                    state_path.parent, mapped_names
+                )
+            _save_active_state_sync(state_path, updated_state)
+        except OSError as err:
+            raise _PartialFlushError(
+                err,
+                bytes_written_now=bytes_written_now,
+                written_basenames=list(written_this_call),
+                remapped_paths=dict(path_remaps),
+                unwritten_batches=[],
+            ) from err
 
     return bytes_written_now, False, (0, 0, 0, 0), final_seq
 
@@ -673,6 +871,7 @@ class BusTraceRecorder:
         self._duration_hours: float = DEFAULT_DURATION_HOURS
         self._max_megabytes: int = DEFAULT_MAX_MEGABYTES
         self._max_bytes: int = DEFAULT_MAX_MEGABYTES * 1024 * 1024
+        self._max_dir_bytes: int = MAX_TRACE_DIR_BYTES
 
         self._started_epoch: float | None = None
         self._end_epoch: float | None = None
@@ -906,13 +1105,34 @@ class BusTraceRecorder:
         scrubbed = _MAC_RE.sub("[REDACTED]", scrubbed)
         return scrubbed
 
+    def _auth_secret_tokens(self) -> tuple[str, ...]:
+        """Collect configured password and PIN values for frame-level OPEN auth redaction."""
+        cfg_entry = getattr(self.handler, "config_entry", None)
+        cfg_data = getattr(cfg_entry, "data", None)
+        gw = getattr(self.handler, "gateway", None)
+        tokens: list[str] = []
+        raw_vals: list[Any] = [getattr(gw, "password", None)]
+        if isinstance(cfg_data, Mapping):
+            for key in (CONF_PASSWORD, CONF_PIN_CODE, "pin"):
+                raw_vals.append(cfg_data.get(key))
+        for val in raw_vals:
+            if isinstance(val, bool) or val is None:
+                continue
+            if isinstance(val, (int, str)):
+                text = str(val).strip()
+                if text and text.lower() != "redacted":
+                    tokens.append(text)
+        return tuple(dict.fromkeys(tokens))
+
     def _scrub_raw(self, raw: str) -> str:
         """Scrub network/credential payloads when redact=True while preserving bus frames."""
         cleaned = str(raw).strip()
         if not self._redact or not cleaned:
             return cleaned
 
-        frame_scrubbed = scrub_bus_frame(cleaned)
+        frame_scrubbed = scrub_bus_frame(
+            cleaned, secrets=self._auth_secret_tokens()
+        )
         if (
             frame_scrubbed == "*#REDACTED##"
             or _ASCII_BUS_FRAME_RE.fullmatch(frame_scrubbed) is not None
@@ -1035,7 +1255,8 @@ class BusTraceRecorder:
         failed_batches: list[tuple[Path, list[str]]] | None = None,
     ) -> None:
         """Isolate disk I/O errors so gateway sessions, setup, and unload never crash."""
-        err_desc = err.strerror or type(err).__name__
+        raw_err = err.cause if isinstance(err, _PartialFlushError) else err
+        err_desc = raw_err.strerror or type(raw_err).__name__
         LOGGER.warning(
             "%s Bus trace recorder disk I/O error during %s (%s); disarming recorder.",
             getattr(self.handler, "log_id", "[MyHOME]"),
@@ -1044,6 +1265,17 @@ class BusTraceRecorder:
         )
         if failed_batches:
             self._subtract_unwritten_batches(failed_batches)
+            for _, b_lines in failed_batches:
+                first_unwritten_seq: int | None = None
+                for ln in b_lines:
+                    with contextlib.suppress(ValueError, TypeError):
+                        parsed_ln = json.loads(ln)
+                        if isinstance(parsed_ln.get("seq"), int):
+                            first_unwritten_seq = int(parsed_ln["seq"])
+                            break
+                if first_unwritten_seq is not None:
+                    self._seq = max(0, first_unwritten_seq - 1)
+                    break
         self._discard_pending_batches()
         self._active = False
         self._stop_reason = "io_error"
@@ -1444,11 +1676,18 @@ class BusTraceRecorder:
             self._apply_reconciled_files(list(self._confirmed_files))
 
     async def async_flush(
-        self, *, persist_state: bool = True, drain_all: bool = True
+        self,
+        *,
+        persist_state: bool = True,
+        drain_all: bool = True,
+        is_stopping: bool = False,
     ) -> None:
         """Flush pending JSONL lines to compressed .jsonl.gz blocks via executor."""
         async with self._flush_lock:
             self._cancel_flush_timer()
+            stopping_flush = is_stopping or (
+                not self._active and self._stop_reason is not None
+            )
             first_pass = True
             while self._pending_batches and (
                 first_pass
@@ -1461,12 +1700,20 @@ class BusTraceRecorder:
                 self._pending_batches.clear()
                 self._pending_raw_bytes = 0
 
+                trailer_event = (
+                    "duration_reached"
+                    if (stopping_flush and self._stop_reason == "duration_reached")
+                    else "recording_stopped"
+                    if (stopping_flush and self._stop_reason != "size_cap_reached")
+                    else "size_cap_reached"
+                )
+
                 def _make_cap_line(seq_num: int) -> str:
                     return self._build_session_line(
                         seq=seq_num,
                         mono_ns=time.monotonic_ns(),
                         channel="recorder",
-                        event="size_cap_reached",
+                        event=trailer_event,
                     )
 
                 state_path = (
@@ -1491,10 +1738,23 @@ class BusTraceRecorder:
                             known_session_files,
                             written_basenames,
                             remapped_paths,
+                            stopping_flush,
                         )
                     )
                 except OSError as err:
-                    await self._async_disarm_on_io_error(err, "flush", batches)
+                    if isinstance(err, _PartialFlushError):
+                        self._bytes_written_session += err.bytes_written_now
+                        self._reconcile_after_executor_write(
+                            err.written_basenames,
+                            err.remapped_paths,
+                            drop_unwritten_tentative=True,
+                        )
+                        unwritten_for_disarm = err.unwritten_batches
+                    else:
+                        unwritten_for_disarm = batches
+                    await self._async_disarm_on_io_error(
+                        err, "flush", unwritten_for_disarm
+                    )
                     return
 
                 self._bytes_written_session += written_now
@@ -1513,7 +1773,8 @@ class BusTraceRecorder:
                     self._discard_pending_batches()
                     self._seq = final_seq
                     self._active = False
-                    self._stop_reason = "size_cap_reached"
+                    if not stopping_flush:
+                        self._stop_reason = "size_cap_reached"
                     self._cancel_flush_timer()
                     self._cancel_duration_timer()
                     self._unregister_hass_stop_listener()
@@ -1521,12 +1782,13 @@ class BusTraceRecorder:
                         await self._async_run_in_executor(
                             _remove_active_state_sync, self._state_file_path()
                         )
-                    LOGGER.info(
-                        "%s Bus trace recording stopped automatically: %d MB size cap reached (%d bytes).",
-                        getattr(self.handler, "log_id", "[MyHOME]"),
-                        self._max_megabytes,
-                        self.bytes_written,
-                    )
+                    if not stopping_flush:
+                        LOGGER.info(
+                            "%s Bus trace recording stopped automatically: %d MB size cap reached (%d bytes).",
+                            getattr(self.handler, "log_id", "[MyHOME]"),
+                            self._max_megabytes,
+                            self.bytes_written,
+                        )
                     return
 
             if self._active and self._pending_batches:
@@ -1585,7 +1847,7 @@ class BusTraceRecorder:
             self._cancel_flush_timer()
             self._active = False
             self._stop_reason = reason
-            await self.async_flush(persist_state=False)
+            await self.async_flush(persist_state=False, is_stopping=True)
         elif reason == "stopped" and self._stop_reason == "suspended":
             self._stop_reason = "stopped"
 
@@ -1648,9 +1910,17 @@ class BusTraceRecorder:
                 self._pending_raw_bytes = 0
 
                 stamp = now_utc.strftime("%Y%m%d_%H%M%S")
+                trace_dir = self._trace_dir()
                 try:
+                    await self._async_run_in_executor(
+                        _enforce_trace_dir_quota_sync,
+                        trace_dir,
+                        self._max_bytes,
+                        self._max_dir_bytes,
+                        self._state_file_path().name,
+                    )
                     seg_path = await self._async_run_in_executor(
-                        _choose_segment_path_sync, self._trace_dir(), self.gw_tag, stamp
+                        _choose_segment_path_sync, trace_dir, self.gw_tag, stamp
                     )
                 except OSError as err:
                     await self._async_disarm_on_io_error(err, "start")
