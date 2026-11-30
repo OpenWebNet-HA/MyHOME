@@ -98,6 +98,8 @@ from .where_grammar import (
     thermo_event_actuator,
     thermo_event_interface,
     thermo_event_zone,
+    thermo_pump_call_info,
+    thermo_pump_dim20_target,
 )
 
 PLATFORM = Platform.SWITCH
@@ -224,6 +226,7 @@ async def async_setup_entry(
             ctx.address.clean_where,
             ctx.address.interface,
             subentry_id=getattr(entry, "config_subentry_id", None),
+            platform="switch",
         )
 
     def build_thermo(ctx: DeviceContext) -> MyHOMEThermoSwitch | None:
@@ -244,8 +247,8 @@ async def async_setup_entry(
         raw_icon_on = cfg.get(CONF_ICON_ON)
         icon_on = str(raw_icon_on) if raw_icon_on is not None else None
         device_class = cfg.get(CONF_DEVICE_CLASS) or cfg.get("device_class") or SwitchDeviceClass.SWITCH
-        manufacturer = str(cfg.get(CONF_MANUFACTURER, "BTicino"))
-        model = str(cfg.get(CONF_DEVICE_MODEL, "Thermo Actuator"))
+        manufacturer = str(cfg.get(CONF_MANUFACTURER) or "BTicino")
+        model = str(cfg.get(CONF_DEVICE_MODEL) or "Thermo Actuator")
         device_id = f"{norm_where}{BUS_ROUTING}{norm_if}" if norm_if else norm_where
         raw_sub_id = cfg.get("subentry_id")
         subentry_id = str(raw_sub_id) if raw_sub_id else None
@@ -270,9 +273,22 @@ async def async_setup_entry(
         )
 
     def thermo_known_keys(ctx: DeviceContext) -> list[str]:
-        _nw, zone, _act, iface = parse_thermo_actuator_where(
+        norm_where, zone, act, iface = parse_thermo_actuator_where(
             ctx.address.clean_where, ctx.address.interface
         )
+        if zone == "0" and act is not None:
+            pump_key = f"{norm_where}{BUS_ROUTING}{iface}" if iface else norm_where
+            return [
+                k
+                for k in (
+                    ctx.key,
+                    f"4-{ctx.address.clean_key}",
+                    ctx.config_id or "",
+                    f"thermo_switch:{pump_key}",
+                    f"thermo_pump_sw_bus:{iface or 'local'}",
+                )
+                if k
+            ]
         zone_key = f"{zone}{BUS_ROUTING}{iface}" if iface else zone
         return [
             k
@@ -286,18 +302,42 @@ async def async_setup_entry(
         ]
 
     def thermo_bus_address(message: Any) -> Address | None:
-        zone = thermo_event_zone(message)
-        if zone is None:
+        dim20_target = thermo_pump_dim20_target(message)
+        if dim20_target is not None:
+            return Address(f"4-0#{dim20_target[0]}", dim20_target[1])
+        call = thermo_pump_call_info(message)
+        if call is not None:
+            if call[2] is not None:
+                return Address(f"4-0#{call[2]}", call[3])
             return None
-        return Address(f"4-{zone}", thermo_event_interface(message))
+        zone = thermo_event_zone(message)
+        if zone is not None:
+            return Address(f"4-{zone}", thermo_event_interface(message))
+        return None
 
     def thermo_route_keys(message: Any, address: Address | None) -> list[str]:
+        dim20_target = thermo_pump_dim20_target(message)
+        if dim20_target is not None:
+            pump_id, iface = dim20_target
+            pump_key = f"0#{pump_id}{BUS_ROUTING}{iface}" if iface else f"0#{pump_id}"
+            return [f"thermo_switch:{pump_key}"]
+        call = thermo_pump_call_info(message)
+        if call is not None:
+            _active, _calling_zone, call_pump, call_iface = call
+            if call_pump is not None:
+                pump_key = (
+                    f"0#{call_pump}{BUS_ROUTING}{call_iface}"
+                    if call_iface
+                    else f"0#{call_pump}"
+                )
+                return [f"thermo_switch:{pump_key}"]
+            return [f"thermo_pump_sw_bus:{call_iface or 'local'}"]
         zone = thermo_event_zone(message)
-        if zone is None:
-            return []
-        iface = thermo_event_interface(message)
-        zone_key = f"{zone}{BUS_ROUTING}{iface}" if iface else zone
-        return [f"thermo_switch:{zone_key}"]
+        if zone is not None:
+            iface = thermo_event_interface(message)
+            zone_key = f"{zone}{BUS_ROUTING}{iface}" if iface else zone
+            return [f"thermo_switch:{zone_key}"]
+        return []
 
     startup_entities.extend(
         PlatformDiscovery(
@@ -309,6 +349,7 @@ async def async_setup_entry(
             event_type=None,
             build=build_thermo,
             announce=False,
+            general_is_device=True,
             accept=lambda ctx: ctx.source != "bus" and str(ctx.cfg.get(CONF_WHO) or "") == "4",
             registry_address=who4_registry_address,
             reject_registry_entry=stale_thermo_switch,
@@ -797,6 +838,7 @@ class MyHOMEThermoSwitch(MyHOMEEntity, SwitchEntity):
         # number 1: no actuator number is proven by it.
         self._aggregate_actuators: set[str] = set()
         self._actuator_levels: dict[str, int] = {}
+        self._requesting_zones: set[int] = set()
         self._zone_active = False
         self._active_source = "actuators"
         self._pending_direct_write: list[Any] | None = None
@@ -825,6 +867,9 @@ class MyHOMEThermoSwitch(MyHOMEEntity, SwitchEntity):
         attrs: dict[str, Any] = {"zone": int(self._zone)}
         if self._actuator is not None:
             attrs["actuator"] = int(self._actuator)
+            if self._zone == "0":
+                attrs["pump"] = int(self._actuator)
+                attrs["requesting_zones"] = sorted(self._requesting_zones)
             if self._actuator in self._actuator_levels:
                 attrs["output_level"] = self._actuator_levels[self._actuator]
         elif self._actuator_states:
@@ -878,6 +923,18 @@ class MyHOMEThermoSwitch(MyHOMEEntity, SwitchEntity):
                     self._aggregate_actuators.add(act)
                 else:
                     self._aggregate_actuators.discard(act)
+        if (
+            self._zone == "0"
+            and self._attr_is_on is True
+            and not self._requesting_zones
+        ):
+            raw_zones = last_state.attributes.get("requesting_zones")
+            if isinstance(raw_zones, (list, tuple)):
+                self._requesting_zones = {
+                    z
+                    for z in raw_zones
+                    if isinstance(z, int) and not isinstance(z, bool) and 1 <= z <= 99
+                }
         if (
             self._attr_is_on is not None
             and self._off_icon is not None
@@ -1123,9 +1180,77 @@ class MyHOMEThermoSwitch(MyHOMEEntity, SwitchEntity):
 
     @callback
     def handle_event(self, message: OWNHeatingEvent | OWNHeatingCommand) -> None:
-        """Update switch state from WHO=4 Dimension 20 events/writes or Dimension 19 events."""
+        """Update switch state from WHO=4 Dimension 20 events/writes, Dimension 19, or pump calls."""
         if getattr(message, "is_translation", None) is True:
             return
+        if self._zone == "0":
+            dim20_target = thermo_pump_dim20_target(message)
+            if dim20_target is not None:
+                pump_id, iface = dim20_target
+                if pump_id != self._actuator or iface != self._interface:
+                    return
+                dim20_active = thermo_dim20_is_active(message)
+                if dim20_active is None:
+                    return
+                dim20_level = thermo_dim20_level(message)
+                prev_on = self._attr_is_on
+                self._actuator_states[pump_id] = dim20_active
+                if dim20_level is not None:
+                    self._actuator_levels[pump_id] = dim20_level
+                elif pump_id in self._actuator_levels:
+                    if dim20_active:
+                        self._actuator_levels.pop(pump_id, None)
+                    else:
+                        self._actuator_levels[pump_id] = 0
+                if prev_on is True and not dim20_active:
+                    self._requesting_zones.clear()
+                self._active_source = "actuators"
+                self._bus_state_complete = True
+                LOGGER.debug(
+                    "%s %s",
+                    self._gateway_handler.log_id,
+                    message.human_readable_log,
+                )
+                self._attr_is_on = dim20_active
+                if self._off_icon is not None and self._on_icon is not None:
+                    self._attr_icon = self._on_icon if self._attr_is_on else self._off_icon
+                self._publish_state()
+                return
+
+            call = thermo_pump_call_info(message)
+            if call is None:
+                return
+            active, calling_zone, call_pump, call_iface = call
+            if call_iface != self._interface:
+                return
+            changed = False
+            if active:
+                if call_pump == self._actuator and calling_zone is not None:
+                    if calling_zone not in self._requesting_zones:
+                        self._requesting_zones.add(calling_zone)
+                        changed = True
+            else:
+                if call_pump is None and calling_zone is not None:
+                    if calling_zone in self._requesting_zones:
+                        self._requesting_zones.discard(calling_zone)
+                        changed = True
+                elif call_pump == self._actuator:
+                    if calling_zone is not None:
+                        if calling_zone in self._requesting_zones:
+                            self._requesting_zones.discard(calling_zone)
+                            changed = True
+                    elif self._requesting_zones:
+                        self._requesting_zones.clear()
+                        changed = True
+            if changed:
+                LOGGER.debug(
+                    "%s %s",
+                    self._gateway_handler.log_id,
+                    message.human_readable_log,
+                )
+                self._publish_state()
+            return
+
         if thermo_event_interface(message) != self._interface:
             return
         if thermo_event_zone(message) != self._zone:

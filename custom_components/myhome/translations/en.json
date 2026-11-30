@@ -272,26 +272,26 @@
     },
     "thermo_switch": {
       "initiate_flow": {
-        "user": "Add thermo actuator / towel-warmer switch (WHO 4)",
-        "reconfigure": "Reconfigure thermo actuator switch"
+        "user": "Add thermo actuator / pump / towel-warmer (WHO 4)",
+        "reconfigure": "Reconfigure thermo actuator / pump"
       },
-      "entry_type": "Thermo actuator switch",
+      "entry_type": "Thermo actuator / pump",
       "step": {
         "user": {
-          "title": "Add WHO=4 thermo actuator / towel-warmer switch",
-          "description": "Configure a probe-less thermoregulation relay (e.g. BTicino F430/2 or F430/4 towel warmer) as an on/off switch. Use Z#N (e.g. 7#1) to target one actuator channel without affecting a real thermostat on zone Z, or Z (e.g. 7) to claim the entire zone as a switch. Leave the trigger commands blank to send direct Dimension 20 writes (e.g. *#4*7#1*#20*1## and *#4*7#1*#20*0##; forwarded onto the SCS bus by F454, MH200N, F459, F460, F461, and MyHomeServer1, though listed as read-only in the public OpenWebNet specification). On MyHomeServer1 (Home + Project) 'Towel Warmer' objects, provide the paired CEN+ (e.g. *25*21#1*21## and *25*21#2*21##) or WHO=1 OpenWebNet frames linked to your Home + Project scenarios/automations.",
+          "title": "Add WHO=4 thermo actuator / pump / towel-warmer",
+          "description": "Configure a probe-less thermoregulation actuator (e.g. BTicino F430/2 or F430/4 towel warmer or zone-0 circulation pump). Use `Z#N` (e.g. `7#1`) to target one zone actuator without affecting a thermostat on zone `Z`, `Z` (e.g. `7`) to claim the entire zone as a switch, or `0#N` (e.g. `0#1`, `N=1..9`) for a zone-0 circulation pump (exposed as a read-only binary sensor tracking pump state and requesting zones, unless paired custom trigger commands are provided). For zones `1..99`, leave trigger commands blank to send direct Dimension 20 writes (e.g. `*#4*7#1*#20*1##` and `*#4*7#1*#20*0##`). On MyHomeServer1 (Home + Project) 'Towel Warmer' objects, provide paired CEN+ (e.g. `*25*21#1*21##` and `*25*21#2*21##`) or WHO=1 frames linked to your scenarios/automations.",
           "data": {
-            "where": "Thermo actuator WHERE address (e.g. 7#1, 7, or 7#1#4#01)",
+            "where": "Thermo actuator WHERE address (e.g. 7#1, 7, 0#1, or 7#1#4#01)",
             "name": "Friendly name (optional)",
             "turn_on_command": "Custom Turn ON OpenWebNet frame (optional, e.g. *25*21#1*21##)",
             "turn_off_command": "Custom Turn OFF OpenWebNet frame (optional, e.g. *25*21#2*21##)"
           }
         },
         "reconfigure": {
-          "title": "Reconfigure WHO=4 thermo actuator switch",
-          "description": "Update the WHERE address, friendly name, or custom OpenWebNet trigger commands for this probe-less thermo actuator switch.",
+          "title": "Reconfigure WHO=4 thermo actuator / pump",
+          "description": "Update the WHERE address, friendly name, or custom OpenWebNet trigger commands for this probe-less thermo actuator or zone-0 circulation pump.",
           "data": {
-            "where": "Thermo actuator WHERE address (e.g. 7#1, 7, or 7#1#4#01)",
+            "where": "Thermo actuator WHERE address (e.g. 7#1, 7, 0#1, or 7#1#4#01)",
             "name": "Friendly name (optional)",
             "turn_on_command": "Custom Turn ON OpenWebNet frame (optional, e.g. *25*21#1*21##)",
             "turn_off_command": "Custom Turn OFF OpenWebNet frame (optional, e.g. *25*21#2*21##)"
@@ -299,14 +299,14 @@
         }
       },
       "error": {
-        "where_required": "A WHO=4 zone or actuator WHERE address is required (e.g. 7#1 or 7).",
-        "invalid_where": "Invalid WHO=4 actuator WHERE address. Expected Z (1..99) or Z#N (N=1..9), optionally behind #4#IF (00..15).",
-        "paired_commands_required": "Provide both Turn ON and Turn OFF OpenWebNet commands together, or leave both blank for direct Dimension 20 control.",
+        "where_required": "A WHO=4 zone, actuator, or pump WHERE address is required (e.g. 7#1, 7, or 0#1).",
+        "invalid_where": "Invalid WHO=4 actuator WHERE address. Expected Z (1..99), Z#N (Z=1..99, N=1..9), or 0#N (pump, N=1..9), optionally behind #4#IF (00..15).",
+        "paired_commands_required": "Provide both Turn ON and Turn OFF OpenWebNet commands together, or leave both blank (direct Dimension 20 control for zones 1..99, or read-only running sensor for zone-0 pumps 0#1..0#9).",
         "invalid_command": "Invalid OpenWebNet command frame (must be a valid write/action frame such as *25*21#1*21## or *1*1*09##, not a status read or ACK).",
-        "already_configured": "A WHO=4 thermo actuator switch is already configured for this WHERE address."
+        "already_configured": "A WHO=4 thermo actuator or pump is already configured for this WHERE address."
       },
       "abort": {
-        "reconfigure_successful": "Thermo actuator switch updated successfully."
+        "reconfigure_successful": "Thermo actuator / pump updated successfully."
       }
     }
   },

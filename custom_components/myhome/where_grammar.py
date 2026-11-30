@@ -223,6 +223,7 @@ __all__ = [
     "is_probe",
     "is_pump",
     "is_split_unit",
+    "is_thermo_pump_where",
     "is_valid_hs_tuple",
     "is_valid_rgb_tuple",
     "normalize_expose_where",
@@ -240,6 +241,8 @@ __all__ = [
     "thermo_event_interface",
     "thermo_event_zone",
     "thermo_output_level",
+    "thermo_pump_call_info",
+    "thermo_pump_dim20_target",
     "thermo_zone_sensor_target",
     "validate_standalone_zones",
     "validate_thermo_trigger_command",
@@ -416,8 +419,8 @@ def is_external_probe(where: str) -> bool:
 
 
 def is_pump(message: Any) -> bool:
-    """WHERE ``0#N``: OWNd reports WHERE ``0`` with the pump number as a parameter."""
-    return str(getattr(message, "where", None)) == "0" and bool(where_param(message))
+    """WHERE ``0#N`` (or ``00#N``): OWNd reports WHERE ``0`` / ``00`` with the pump number as a parameter."""
+    return str(getattr(message, "where", None)) in ("0", "00") and bool(where_param(message))
 
 
 def is_split_unit(message: Any) -> bool:
@@ -896,7 +899,7 @@ def expose_message_where(message: Any) -> str:
 
 
 _THERMO_ACTUATOR_WHERE_RE = re.compile(
-    r"^(0?[1-9]|[1-9][0-9])(?:#([1-9]))?(?:#4#([0-9]{1,2}))?$"
+    r"^(?:(0?[1-9]|[1-9][0-9])(?:#([1-9]))?|(0?0)#([1-9]))(?:#4#([0-9]{1,2}))?$"
 )
 
 
@@ -905,10 +908,12 @@ def parse_thermo_actuator_where(
 ) -> tuple[str, str, str | None, str | None]:
     """Parse and normalize a WHO=4 thermo actuator WHERE address.
 
-    Accepts ``Z`` (``1``..``99``) or ``Z#N`` (``Z=1..99``, ``N=1..9``), with an
-    optional F422 bus routing suffix ``#4#IF`` (``00``..``15``) or ``interface``
-    parameter. Rejects central units (``#0`` / ``0``), pumps (``0#N``), and
-    temperature probes (``>= 100``).
+    Accepts ``Z`` (``1``..``99``), ``Z#N`` (``Z=1..99``, ``N=1..9``), or a zone-0
+    circulation pump ``0#N`` (``N=1..9``, also accepting ``00#N`` normalized to
+    ``0#N``), each with an optional F422 bus routing suffix ``#4#IF``
+    (``00``..``15``) or ``interface`` parameter. Rejects bare zone 0 (``0`` /
+    ``00``), all-actuators selectors (``0#0`` / ``Z#0``), central units
+    (``#0`` / ``#0#N``), and temperature probes (``>= 100``).
 
     Returns ``(normalized_where, zone_str, actuator_or_none, normalized_interface)``.
     """
@@ -919,9 +924,13 @@ def parse_thermo_actuator_where(
     if match is None:
         raise ValueError(f"Invalid WHO=4 thermo actuator WHERE address: {raw!r}")
 
-    zone_str = str(int(match.group(1)))
-    actuator = match.group(2)
-    emb_if_raw = match.group(3)
+    if match.group(3) is not None:
+        zone_str = "0"
+        actuator: str | None = match.group(4)
+    else:
+        zone_str = str(int(match.group(1)))
+        actuator = match.group(2)
+    emb_if_raw = match.group(5)
     emb_if: str | None = None
     if emb_if_raw is not None:
         emb_int = int(emb_if_raw)
@@ -944,6 +953,160 @@ def parse_thermo_actuator_where(
     norm_if = arg_if if arg_if is not None else emb_if
     norm_where = f"{zone_str}#{actuator}" if actuator is not None else zone_str
     return norm_where, zone_str, actuator, norm_if
+
+
+def is_thermo_pump_where(raw: str | int | None, interface: str | None = None) -> bool:
+    """Return True if ``raw`` is a valid WHO=4 zone-0 circulation pump address (``0#1``..``0#9``)."""
+    try:
+        _nw, zone_str, actuator, _if = parse_thermo_actuator_where(raw, interface)
+    except ValueError:
+        return False
+    return zone_str == "0" and actuator is not None
+
+
+def _extract_pump_where_target(message: Any) -> tuple[str, str | None] | None:
+    """Return ``(pump_num, interface)`` if ``message`` addresses pump ``0#1``..``0#9`` (optionally ``#4#IF``)."""
+    who = getattr(message, "who", None)
+    if isinstance(who, (int, str)) and str(who) != "4":
+        return None
+    if is_central_thermo_where(message) or not is_pump(message):
+        return None
+    raw_tail = [str(p) for p in where_param(message)]
+    if len(raw_tail) == 3 and raw_tail[1] == "4":
+        base_tail = [raw_tail[0]]
+        raw_if: str | None = raw_tail[2]
+    elif len(raw_tail) == 1:
+        base_tail = raw_tail
+        raw_if = None
+    else:
+        return None
+    pump_tok = base_tail[0]
+    if not _is_ascii_uint(pump_tok) or len(pump_tok) != 1 or not (1 <= int(pump_tok) <= 9):
+        return None
+    if raw_if is None:
+        iface = thermo_event_interface(message)
+        if iface is not None:
+            if not _is_ascii_uint(iface) or len(iface) > 2 or int(iface) > 15:
+                return None
+            return str(int(pump_tok)), f"{int(iface):02d}"
+        return str(int(pump_tok)), None
+    if not _is_ascii_uint(raw_if) or len(raw_if) > 2 or int(raw_if) > 15:
+        return None
+    return str(int(pump_tok)), f"{int(raw_if):02d}"
+
+
+def thermo_pump_dim20_target(message: Any) -> tuple[str, str | None] | None:
+    """Return ``(pump_num, interface)`` for a WHO=4 Dimension 20 pump frame (``0#1``..``0#9``).
+
+    Matches status reports (``*#4*0#1*20*1##``) and write echoes (``*#4*0#1*#20*1##``),
+    optionally behind an F422 bus interface (``*#4*0#1#4#01*20*1##``). Strictly rejects
+    central-unit addresses (``#0``, ``#0#1``), all-actuators selectors (``0#0``),
+    non-pump zone actuators (``1#1``..``99#9``), and out-of-range pumps or interfaces.
+    """
+    if getattr(message, "dimension", None) != 20:
+        return None
+    return _extract_pump_where_target(message)
+
+
+def thermo_pump_call_info(
+    message: Any,
+) -> tuple[bool, int | None, str | None, str | None] | None:
+    """Parse WHO=4 circulation-pump demand calls (``WHAT 4001`` / ``4002``).
+
+    Works on both OWNd 2.0.2 (raw ``_what`` / ``_what_param``) and OWNd#190+
+    (typed ``message_type == "pump_call"``).
+
+    Returns ``(active, calling_zone, pump, interface)`` or ``None`` if not a pump call:
+    - ``*4*4001#5*0#1##`` -> ``(True, 5, "1", None)``
+    - ``*4*4002#5*0#1##`` -> ``(False, 5, "1", None)``
+    - ``*4*4002*5##`` -> ``(False, 5, None, None)`` (zone-level release, all pumps on bus)
+    - ``*4*4002*0#1##`` -> ``(False, None, "1", None)`` (pump-level release)
+    - ``*4*4001#5*0#1#4#01##`` -> ``(True, 5, "1", "01")``
+    """
+    who = getattr(message, "who", None)
+    if isinstance(who, (int, str)) and str(who) != "4":
+        return None
+    if getattr(message, "dimension", None) is not None:
+        return None
+    if is_central_thermo_where(message):
+        return None
+
+    active: bool | None = None
+    msg_type = getattr(message, "message_type", None)
+    if msg_type == "pump_call":
+        raw_active = getattr(message, "pump_call_active", None)
+        if isinstance(raw_active, bool):
+            active = raw_active
+    if active is None:
+        raw_what = getattr(message, "what", None)
+        if raw_what is None:
+            raw_what = getattr(message, "_what", None)
+        what_str = str(raw_what) if raw_what is not None else ""
+        if what_str == "4001":
+            active = True
+        elif what_str == "4002":
+            active = False
+        else:
+            return None
+
+    pump: str | None = None
+    iface: str | None = None
+    pump_target = _extract_pump_where_target(message)
+    if pump_target is not None:
+        pump, iface = pump_target
+    elif is_pump(message):
+        # Frame explicitly addressed ``0#...`` but failed pump/interface validation (e.g. ``0#0`` or ``0#1#4#99``).
+        return None
+    else:
+        ok_if, iface = bus_interface_from_message(message)
+        if not ok_if:
+            return None
+        raw_pump = getattr(message, "pump", None)
+        if (
+            isinstance(raw_pump, int)
+            and not isinstance(raw_pump, bool)
+            and 1 <= raw_pump <= 9
+        ):
+            pump = str(raw_pump)
+
+    what_params = (
+        getattr(message, "what_param", None)
+        or getattr(message, "_what_param", None)
+        or []
+    )
+    if what_params and pump is None:
+        # Pump-addressed calls (``4001#Z`` / ``4002#Z``) require a valid pump WHERE (``0#1``..``0#9``);
+        # malformed frames like ``*4*4002#5*6##`` or ``*4*4002#5*0##`` must not become bus-wide releases.
+        return None
+    calling_zone: int | None = None
+    if hasattr(message, "calling_zone"):
+        raw_cz = message.calling_zone
+        if raw_cz is not None:
+            if not (isinstance(raw_cz, int) and not isinstance(raw_cz, bool) and 1 <= raw_cz <= 99):
+                return None
+            calling_zone = raw_cz
+        elif what_params:
+            # OWNd#190+ explicitly rejected a malformed WHAT parameter (e.g. ``4001#1#2`` or
+            # ``4001#001``) by leaving ``calling_zone = None``; reject the frame rather than
+            # falling back to ``what_params[0]`` or misreading ``4002`` as a pump-wide release.
+            return None
+    elif what_params:
+        if len(what_params) != 1:
+            return None
+        tok = str(what_params[0])
+        if not (_is_ascii_uint(tok) and len(tok) <= 2 and 1 <= int(tok) <= 99):
+            return None
+        calling_zone = int(tok)
+    elif pump is None and not active:
+        # Broadcast release form ``*4*4002*Z##`` (or ``*4*4002*Z#4#II##``) puts Z in WHERE;
+        # ``thermo_zone_sensor_target`` enforces the same 1-2 digit bare-zone grammar as OWNd#190+.
+        zone_target = thermo_zone_sensor_target(message)
+        if zone_target is not None:
+            calling_zone = int(zone_target[0])
+
+    if pump is None and (active or calling_zone is None):
+        return None
+    return active, calling_zone, pump, iface
 
 
 def thermo_event_interface(message: Any) -> str | None:

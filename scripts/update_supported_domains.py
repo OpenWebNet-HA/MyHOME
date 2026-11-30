@@ -96,7 +96,7 @@ DOMAIN_METADATA: dict[str, dict[str, str]] = {
         "label": "**`binary_sensor`**",
         "capabilities": (
             "Magnetic contacts, door/window sensors, PIR motion, AUX channels (1–9), "
-            "dry contacts (F482/3477), inverted contacts"
+            "dry contacts (F482/3477), zone-0 circulation pumps (`WHO=4` `0#1`..`0#9`), inverted contacts"
         ),
     },
     "sensor": {
