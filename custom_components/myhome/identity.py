@@ -405,7 +405,10 @@ class GatewayIdentityMixin:
         if dim in (0, 22) and dim_val:
             if len(dim_val) > 3 and str(dim_val[3]) == "999":
                 if self.config_entry:
-                    if self.model.strip().upper() == "F461" or self._who1013.get("code") == "134":
+                    if (
+                        _gw._resolve_model_key(self.model) in ("F461", "F460", "MYHOMESERVER1", "3488")
+                        or self._who1013.get("code") in ("134", "132", "67", "128")
+                    ):
                         _gw.async_delete_unconfigured_timezone_issue(self.hass, self.config_entry.entry_id)
                     else:
                         _gw.async_create_unconfigured_timezone_issue(
@@ -454,9 +457,20 @@ class GatewayIdentityMixin:
         self._resolve_identity()
 
     def _handle_gateway_identity_diagnostics(self, message: Any) -> None:
-        """Record a WHO=1013 dimension-1 (OBJECT_MODEL) reply and let the resolver decide."""
+        """Record a local WHO=1013 dimension-1 (OBJECT_MODEL) reply and let the resolver decide.
+
+        Ignores addressed remote SCS bus device replies (non-empty ``WHERE``) and
+        3-field ``libdiag.so`` ``s2o_basicDiagnostics`` (DIM 10 ``8E``) frames
+        that firmware mis-emits as ``DIM 1`` (all 11 ``libdiag.so`` Linux gateways).
+        Local gateway replies always carry empty ``WHERE`` (``*#1013**1*...##``)
+        with either 1 value (Gen 0 ``H4684``/``MH200``) or 4 values
+        (``OBJECT_MODEL*N_CONF*BRAND*LINE``).
+        """
+        where = getattr(message, "where", None)
+        if where not in (None, ""):
+            return
         dim_val = getattr(message, "dimension_value", [])
-        if not dim_val or not isinstance(dim_val, list):
+        if not isinstance(dim_val, (list, tuple)) or len(dim_val) not in (1, 4):
             return
         reading = read_who1013(str(dim_val[0]))
         self._who1013["code"] = reading.code
@@ -519,7 +533,10 @@ class GatewayIdentityMixin:
             _gw.async_delete_unknown_model_issue(self.hass, entry_id)
 
         model = resolution.model or configured
-        if ((model and model.strip().upper() == "F461") or self._who1013.get("code") == "134") and entry_id:
+        if (
+            (model and _gw._resolve_model_key(model) in ("F461", "F460", "MYHOMESERVER1", "3488"))
+            or self._who1013.get("code") in ("134", "132", "67", "128")
+        ) and entry_id:
             _gw.async_delete_unconfigured_timezone_issue(self.hass, entry_id)
         if model and model.lower() != configured.lower():
             reading = resolution.corrected_reading

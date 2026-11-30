@@ -124,14 +124,15 @@ async def test_initial_discovery_skips_non_delegated_on_secondary(hass: HomeAssi
     gw_primary.send_status_request = AsyncMock()
 
     await gw_primary.initial_discovery()
-    # Primary (MH201) queries WHO=1 (*#1*0##), WHO=2 (*#2*0##), WHO=16 (*#16*0*5##), WHO=18 (*#18*51*51##,
-    # *#18*51*113##); its firmware drops *#4*0##, so that request is left out (issue_466 sweep trace)
+    # Primary (MH201) queries WHO=1 (*#1*0##), WHO=2 (*#2*0##), WHO=4 (*#4*0#0*20## in place of
+    # dropped *#4*0##), WHO=18 (*#18*51*51##, *#18*51*113##); MH201 omits WHO 16 sound.
     assert gw_primary.send_status_request.call_count == 5
 
-    # Secondary with WHO=16 delegated only
+    # Secondary (MH200N, supports WHO 16) with WHO=16 delegated only
     _, gw_secondary = _create_mock_gateway(
         hass,
         "00:03:50:aa:bb:02",
+        name="MH200N",
         topology=TOPOLOGY_SHARED,
         role=ROLE_SECONDARY,
         primary_gateway="00:03:50:aa:bb:01",
@@ -347,9 +348,9 @@ async def test_services_multi_gateway(hass: HomeAssistant, fast_bus_pacing) -> N
     # 1. _get_gateway_handler prefers primary gateway when unspecified
     assert _get_gateway_handler(hass, None) == gw_a
 
-    # 2. sync_time without gateway parameter sets the clock once per bus (primaries only: datetime + time)
+    # 2. sync_time without gateway parameter sets the clock once per bus (primaries only; MH201 sends #22 only, skipping NACKed #0)
     await hass.services.async_call(DOMAIN, SERVICE_SYNC_TIME, {}, blocking=True)
-    assert gw_a.send.call_count == 2
+    assert gw_a.send.call_count == 1
     gw_b.send.assert_not_called()
 
     gw_a.send.reset_mock()
@@ -357,11 +358,11 @@ async def test_services_multi_gateway(hass: HomeAssistant, fast_bus_pacing) -> N
 
     # 3. sweep_bus filters queries: WHO=2/4/5/16/18 are delegated, so only the secondary sweeps them
     await hass.services.async_call(DOMAIN, SERVICE_SWEEP_BUS, {}, blocking=True)
-    # Primary sends RTC (*#13**0##), Model (*#13**15##), FW (*#13**16##), Kernel (*#13**23##), Distro (*#13**24##);
+    # Primary sends RTC (*#13**0##), Model (*#13**15##), FW (*#13**16##), Kernel (*#13**23##), Distro (*#13**24##), WHO 1013 (*#1013**1##);
     # covers/climate/audio/energy are delegated away, so its only general request is Lighting (*#1*0##). All are status requests.
     gw_a.send.assert_not_called()
     assert [str(c.args[0]) for c in gw_a.send_status_request.call_args_list] == [
-        "*#13**0##", "*#13**15##", "*#13**16##", "*#13**23##", "*#13**24##", "*#1013*0*1##", "*#1*0##",
+        "*#13**0##", "*#13**15##", "*#13**16##", "*#13**23##", "*#13**24##", "*#1013**1##", "*#1*0##",
     ]
     gw_b.send.assert_not_called()
     gw_b.send_status_request.assert_not_called()
@@ -377,15 +378,14 @@ async def test_services_multi_gateway(hass: HomeAssistant, fast_bus_pacing) -> N
     )
     gw_a.send.assert_not_called()
     gw_a.send_status_request.assert_not_called()
-    # Secondary sends RTC, Model, FW, Kernel, Distro, the delegated WHO=2 and 5 general requests
-    # (the MH202 firmware drops *#4*0## and *#16*0*5##, own-firmware-oracle, so the sweep leaves
-    # them out like the startup sweep does), plus the 36 delegated WHO=18 energy queries = 43
+    # Secondary (MH202) sends 6 gateway queries, delegated WHO=2, 5, and 16 general requests
+    # (MH202 drops *#4*0## but ships bt_difson WHO 16), plus the 36 delegated WHO=18 energy queries = 45
     gw_b.send.assert_not_called()
     calls_b = [str(c.args[0]) for c in gw_b.send_status_request.call_args_list]
-    assert len(calls_b) == 44
-    assert calls_b[:6] == ["*#13**0##", "*#13**15##", "*#13**16##", "*#13**23##", "*#13**24##", "*#1013*0*1##"]
-    assert calls_b[6:8] == ["*#2*0##", "*#5*0##"]
-    assert len(calls_b[8:]) == 36
+    assert len(calls_b) == 45
+    assert calls_b[:6] == ["*#13**0##", "*#13**15##", "*#13**16##", "*#13**23##", "*#13**24##", "*#1013**1##"]
+    assert calls_b[6:9] == ["*#2*0##", "*#5*0##", "*#16*0*5##"]
+    assert len(calls_b[9:]) == 36
 
     # 4. _get_gateway_handler falls back to next(iter(gateways.values())) if no primary
     hass.config_entries.async_update_entry(
@@ -435,6 +435,7 @@ async def test_options_flow_multi_gateway(hass: HomeAssistant) -> None:
     entry_sec, _ = _create_mock_gateway(
         hass,
         "00:03:50:aa:bb:02",
+        name="F454",
         topology=TOPOLOGY_STANDALONE,
         role=ROLE_PRIMARY,
     )
@@ -1029,6 +1030,7 @@ async def test_service_sweep_delegated_who16_dimension_5(hass: HomeAssistant, fa
     entry_sec, gw_sec = _create_mock_gateway(
         hass,
         "00:03:50:aa:bb:02",
+        name="MH200N",
         topology=TOPOLOGY_SHARED,
         role=ROLE_SECONDARY,
         primary_gateway="00:03:50:aa:bb:01",
@@ -1327,11 +1329,11 @@ async def test_standby_connected_creates_no_cen_devices(hass: HomeAssistant) -> 
 @pytest.mark.asyncio
 async def test_secondary_initial_discovery_delegated_who4(hass: HomeAssistant) -> None:
     """Test that a secondary gateway with delegated WHO=4 sweeps *#4*0## on initial discovery (#459)."""
-    # An MH200N: its firmware forwards *#4*0## (the default MH201 of this module drops it).
+    # An H4890: its profile leaves general heating status enabled (unmeasured), so *#4*0## is swept.
     _, gw_sec = _create_mock_gateway(
         hass,
         "00:03:50:aa:bb:02",
-        name="MH200N",
+        name="H4890",
         topology=TOPOLOGY_SHARED,
         role=ROLE_SECONDARY,
         primary_gateway="00:03:50:aa:bb:01",
@@ -1681,7 +1683,7 @@ def test_gateway_tier_and_capabilities() -> None:
     h4890_whos = gateway_supported_whos("H4890")
     mh202_whos = gateway_supported_whos("MH202")
 
-    assert 5 not in f454_whos
+    assert 5 in f454_whos
     assert 1 in f454_whos
     assert 2 in f454_whos
     assert 4 in f454_whos
@@ -1689,7 +1691,7 @@ def test_gateway_tier_and_capabilities() -> None:
     assert 22 in f454_whos
     assert 5 not in mhs1_whos
     assert 16 not in mhs1_whos
-    assert 22 not in mhs1_whos
+    assert 22 in mhs1_whos
     if 5 in h4890_whos:
         assert 5 in h4890_whos
     else:
@@ -1746,14 +1748,17 @@ def test_infer_shared_bus_topology_golden_pairings(hass: HomeAssistant) -> None:
     assert "unique subsystems" in rec2.rationale
 
     # Case 3: MH201 + MH200N (caiosweet, issue #453)
+    # Bare-metal MH201 omits WHO 5 (Alarm) and WHO 16/22 (Sound) and is RX-only on
+    # WHO 15 (CEN), while MH200N ships bt_alarm, full WHO 15 TX/RX, bt_difson, and
+    # bt_multi — so MH200N is delegated {5, 15, 16, 22}.
     mh201 = MockConfigEntry(domain=DOMAIN, title="MH201 Gateway", data={"name": "MH201", "mac": "00:03:50:00:02:01"})
     mh200n = MockConfigEntry(domain=DOMAIN, title="MH200N Gateway", data={"name": "MH200N", "mac": "00:03:50:00:02:00"})
     rec3 = infer_shared_bus_topology(mh201, mh200n)
     assert rec3.primary_mac == "00:03:50:00:02:01"
     assert rec3.secondary_mac == "00:03:50:00:02:00"
-    assert rec3.role == ROLE_STANDBY
-    assert rec3.delegated_whos == set()
-    assert "Warm Standby" in rec3.rationale
+    assert rec3.role == ROLE_SECONDARY
+    assert rec3.delegated_whos == {5, 15, 16, 22}
+    assert "unique subsystems" in rec3.rationale
 
     # Case 4: Identical models (e.g. MH201 + MH201)
     mh201_b = MockConfigEntry(domain=DOMAIN, title="MH201 B Gateway", data={"name": "MH201", "mac": "00:03:50:00:02:02"})
@@ -2261,6 +2266,7 @@ async def test_delegated_command_routing_to_secondary(hass: HomeAssistant) -> No
     entry_sec, gw_sec = _create_mock_gateway(
         hass,
         "00:03:50:aa:bb:02",
+        name="MH200N",
         topology=TOPOLOGY_SHARED,
         role=ROLE_SECONDARY,
         primary_gateway="00:03:50:aa:bb:01",
@@ -2483,6 +2489,7 @@ def test_validate_shared_bus_topology_scenarios(hass: HomeAssistant) -> None:
             CONF_PRIMARY_GATEWAY: "00:03:50:aa:bb:01",
             CONF_DELEGATED_WHOS: [16],  # entry2 already delegates 16
         },
+        model_override="MH200N",
     )
     assert errs[CONF_DELEGATED_WHOS] == "overlapping_delegated_whos"
 
@@ -2552,6 +2559,7 @@ def test_validate_shared_bus_topology_scenarios(hass: HomeAssistant) -> None:
             CONF_PRIMARY_GATEWAY: "00:03:50:aa:bb:01",
             CONF_DELEGATED_WHOS: [16],
         },
+        model_override="MH200N",
         target_primary_options={
             CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
             CONF_GATEWAY_ROLE: ROLE_PRIMARY,
@@ -2599,19 +2607,19 @@ def test_door_entry_who6_who8_capabilities_and_coupling(hass: HomeAssistant) -> 
         assert 8 in gateway_supported_whos(model) and 6 not in gateway_supported_whos(model)
         assert 8 in gateway_delegatable_whos(model) and 6 not in gateway_delegatable_whos(model)
 
-    # Single-bus MH scenario programmers with bt_vct (MH200, MH200N / 03565, MH202) accept explicit WHO 6/8
+    # Single-bus legacy bt_vct gateways (F453, H4684, MH200, MH200N / 03565, MH202) accept explicit WHO 6/8
     # delegation (when bridged via F422) without claiming an AV riser during automatic MH inference
-    for model in ("MH200", "MH200N", "BTicino 03565", "MH202", "BTicino MH202"):
+    for model in ("F453", "H4684", "MH200", "MH200N", "BTicino 03565", "MH202", "BTicino MH202"):
         assert 6 not in gateway_supported_whos(model) and 8 not in gateway_supported_whos(model)
         assert {6, 8} <= gateway_delegatable_whos(model), f"{model} should accept WHO 6/8 delegation"
 
-    # WHO 6-only MH gateways accept explicit WHO 6 delegation (via F422) without WHO 8
-    for model in ("F453", "H4684", "H4890", "MH201"):
+    # WHO 6-only gateways (H4890, L4686SDK) accept explicit WHO 6 delegation without WHO 8
+    for model in ("H4890", "L4686SDK"):
         delegatable = gateway_delegatable_whos(model)
         assert 6 in delegatable and 8 not in delegatable, f"{model} should accept WHO 6 only"
 
-    # Automation-only gateways omit bt_vct completely
-    for model in ("MyHomeServer1", "F455", "F461", "F450", "F460"):
+    # Automation-only gateways omit door-entry delegation (zero bt_vct / MH201 absent / F455 TX NACK bug)
+    for model in ("MyHomeServer1", "F455", "F461", "F450", "F460", "MH201"):
         assert 6 not in gateway_supported_whos(model) and 8 not in gateway_supported_whos(model)
         assert 6 not in gateway_delegatable_whos(model) and 8 not in gateway_delegatable_whos(model)
 
@@ -2635,7 +2643,7 @@ def test_door_entry_who6_who8_capabilities_and_coupling(hass: HomeAssistant) -> 
     assert gw_mh200n.profile_supports_who(6) is True and gw_mh200n.profile_supports_who(8) is True
     assert gw_03565.profile_supports_who(6) is True and gw_03565.profile_supports_who(8) is True
     assert gw_mh202.profile_supports_who(6) is True and gw_mh202.profile_supports_who(8) is True
-    assert gw_f453.profile_supports_who(6) is True and gw_f453.profile_supports_who(8) is False
+    assert gw_f453.profile_supports_who(6) is True and gw_f453.profile_supports_who(8) is True
     assert gw_mhs1.profile_supports_who(6) is False and gw_mhs1.profile_supports_who(8) is False
     assert gw_generic.profile_supports_who(6) is True and gw_generic.profile_supports_who(8) is True
 
@@ -2662,7 +2670,7 @@ def test_door_entry_who6_who8_capabilities_and_coupling(hass: HomeAssistant) -> 
     entry_f454.add_to_hass(hass)
     rec_role, rec_whos = recommend_follower(entry_mhs1, entry_f454)
     assert rec_role == ROLE_SECONDARY
-    assert rec_whos == {8, 16, 22}
+    assert rec_whos == {5, 8, 16, 22}
 
     # validate_shared_bus_topology accepts [8] (rejects [6, 8]) on F454; accepts [6, 8] on MH200N and
     # MH202; accepts [6] (rejects [8]) on F453; and rejects [6] on F455 / F461 / MyHomeServer1
@@ -2728,17 +2736,9 @@ def test_door_entry_who6_who8_capabilities_and_coupling(hass: HomeAssistant) -> 
         unique_id="00:03:50:aa:11:06",
     )
     entry_f453.add_to_hass(hass)
+    # F453 runs legacy Gen 1b bt_vct (<chi>6.7</chi> + WHO 8 call RX) and accepts both [6] and [6, 8];
+    # H4890 (WHO 6 only) accepts [6] and rejects [8].
     assert not validate_shared_bus_topology(
-        hass,
-        entry_f453,
-        {
-            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
-            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
-            CONF_PRIMARY_GATEWAY: "00:03:50:aa:11:01",
-            CONF_DELEGATED_WHOS: [6],
-        },
-    )
-    errs_f453_who8 = validate_shared_bus_topology(
         hass,
         entry_f453,
         {
@@ -2748,7 +2748,34 @@ def test_door_entry_who6_who8_capabilities_and_coupling(hass: HomeAssistant) -> 
             CONF_DELEGATED_WHOS: [6, 8],
         },
     )
-    assert errs_f453_who8[CONF_DELEGATED_WHOS] == "who_not_supported_by_gateway"
+    entry_h4890 = MockConfigEntry(
+        domain=DOMAIN,
+        title="H4890 Gateway",
+        data={CONF_NAME: "H4890", CONF_MAC: "00:03:50:aa:11:07"},
+        unique_id="00:03:50:aa:11:07",
+    )
+    entry_h4890.add_to_hass(hass)
+    assert not validate_shared_bus_topology(
+        hass,
+        entry_h4890,
+        {
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: "00:03:50:aa:11:01",
+            CONF_DELEGATED_WHOS: [6],
+        },
+    )
+    errs_h4890_who8 = validate_shared_bus_topology(
+        hass,
+        entry_h4890,
+        {
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: "00:03:50:aa:11:01",
+            CONF_DELEGATED_WHOS: [6, 8],
+        },
+    )
+    assert errs_h4890_who8[CONF_DELEGATED_WHOS] == "who_not_supported_by_gateway"
 
     entry_f455 = MockConfigEntry(
         domain=DOMAIN,
@@ -3351,8 +3378,9 @@ async def test_door_entry_generic_delegation_and_runtime_who13_resolution(
     # 1. Generic manual-IP gateway allows manual WHO 6/8 delegation without auto-inferring WHO 6/8
     assert {6, 8}.isdisjoint(gateway_supported_whos("Generic"))
     assert {6, 8} <= gateway_delegatable_whos("Generic")
-    # ...while its other subsystems still come from the conservative Generic profile
-    assert {5, 9}.isdisjoint(gateway_delegatable_whos("Generic"))
+    # ...while its other subsystems still come from the conservative Generic profile (WHO 9 AUX included, WHO 5 omitted)
+    assert 5 not in gateway_delegatable_whos("Generic")
+    assert 9 in gateway_delegatable_whos("Generic")
 
     entry_pri_check = MockConfigEntry(
         domain=DOMAIN,
@@ -3671,3 +3699,260 @@ async def test_failover_routed_sweep_uses_entity_owner_registry(hass):
     assert list(standby._resync_timers) == ["1#4#01"]
     await _advance(hass)
     assert _sent(standby) == ["*#1*11#4#01##", "*#1*12#4#01##"]
+
+
+def test_f460_blockwho_never_wins_primary_and_directional_tx_rx_routing(hass: HomeAssistant) -> None:
+    """Verify F460 remote BlockWho demotion and directional RX vs TX delegation for 3488/F453AV/H4684/MH201."""
+    from OWNd.message import OWNCommand, OWNLightingCommand, OWNLockCommand
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    from custom_components.myhome.topology import (
+        gateway_supported_whos,
+        gateway_tier,
+        infer_shared_bus_topology,
+        peer_handles_who,
+        peer_handles_who_tx,
+    )
+
+    # 1. F460 is Tier 3 with only WHO 25 available over remote LAN TCP
+    assert gateway_tier("F460") == 3
+    assert gateway_supported_whos("F460") == {25}
+    assert 9 not in gateway_supported_whos("H4684")
+    assert 15 not in gateway_supported_whos("MH201")
+    assert 8 in gateway_supported_whos("3488")
+
+    f460_entry = MockConfigEntry(domain=DOMAIN, title="F460 Gateway", data={"name": "F460", "mac": "00:03:50:00:04:60"})
+    for peer_model, peer_mac in (
+        ("F461", "00:03:50:00:04:61"),
+        ("3488", "00:03:50:00:34:88"),
+        ("MH202", "00:03:50:00:02:02"),
+        ("MH200N", "00:03:50:00:02:00"),
+        ("F453", "00:03:50:00:04:53"),
+    ):
+        peer_entry = MockConfigEntry(domain=DOMAIN, title=f"{peer_model} Gateway", data={"name": peer_model, "mac": peer_mac})
+        rec = infer_shared_bus_topology(f460_entry, peer_entry)
+        assert rec.primary_mac == peer_mac, f"F460 must not beat {peer_model} for Primary"
+        assert rec.secondary_mac == "00:03:50:00:04:60"
+
+    # 2. MyHomeServer1 + 3488 still delegates WHO 8 for RX doorbell notifications
+    mhs1_entry = MockConfigEntry(domain=DOMAIN, title="MyHomeServer1", data={"name": "MyHomeServer1", "mac": "00:03:50:aa:00:01"})
+    h3488_entry = MockConfigEntry(domain=DOMAIN, title="3488", data={"name": "3488", "mac": "00:03:50:aa:00:02"})
+    rec_bus2 = infer_shared_bus_topology(mhs1_entry, h3488_entry)
+    assert rec_bus2.primary_mac == "00:03:50:aa:00:01"
+    assert rec_bus2.delegated_whos == {8}
+
+    # 3. Directional peer_handles_who (RX) vs peer_handles_who_tx (TX)
+    _, mhs1_pri = _create_mock_gateway(hass, "000350aa0001", name="MyHomeServer1", topology=TOPOLOGY_SHARED, role=ROLE_PRIMARY)
+    _, gw_3488 = _create_mock_gateway(
+        hass, "000350aa0002", name="3488", topology=TOPOLOGY_SHARED, role=ROLE_SECONDARY,
+        primary_gateway=mhs1_pri.mac, delegated_whos=[8],
+    )
+    gw_3488.is_connected = True
+    assert peer_handles_who(gw_3488, 8) is True
+    assert peer_handles_who_tx(gw_3488, 8) is False
+    # Outbound *8*19*20## must NOT be delegated to 3488 (HlsNeeded=8 NACKs TX)
+    assert mhs1_pri._delegated_target(OWNLockCommand("*8*19*20##")) is None
+
+    # F454 and F459 DO handle WHO 8 TX
+    _, gw_f454 = _create_mock_gateway(hass, "000350aa0003", name="F454")
+    _, gw_f459 = _create_mock_gateway(hass, "000350aa0004", name="F459")
+    assert peer_handles_who_tx(gw_f454, 8) is True
+    assert peer_handles_who_tx(gw_f459, 8) is True
+
+    # H4684 WHO 9 and MH201 WHO 15 are RX-only (not TX)
+    _, gw_h4684 = _create_mock_gateway(hass, "000350aa0005", name="H4684")
+    assert peer_handles_who(gw_h4684, 9) is True
+    assert peer_handles_who_tx(gw_h4684, 9) is False
+    _, gw_mh201 = _create_mock_gateway(hass, "000350aa0006", name="MH201")
+    assert peer_handles_who(gw_mh201, 15) is True
+    assert peer_handles_who_tx(gw_mh201, 15) is False
+
+    # 4. Remote F460 standby rejects failover for BlockWho WHO 1, while localhost F460 accepts it
+    _, pri_f461 = _create_mock_gateway(hass, "000350bb0001", name="F461", topology=TOPOLOGY_SHARED, role=ROLE_PRIMARY)
+    _, sb_f460 = _create_mock_gateway(
+        hass, "000350bb0002", name="F460", topology=TOPOLOGY_SHARED, role=ROLE_STANDBY,
+        primary_gateway=pri_f461.mac,
+    )
+    pri_f461.is_connected = False
+    pri_f461._available = False
+    sb_f460.is_connected = True
+    sb_f460._available = True
+    sb_f460.gateway.host = "192.168.1.60"
+    assert pri_f461._failover_target(OWNLightingCommand("*1*1*11##")) is None
+    assert pri_f461.is_who_available(1) is False
+    assert pri_f461.is_who_available(25) is True
+    # Loopback F460 (SSH tunnel) bypasses BlockWho
+    sb_f460.gateway.host = "127.0.0.1"
+    assert pri_f461._failover_target(OWNLightingCommand("*1*1*11##")) is sb_f460
+    assert pri_f461.is_who_available(1) is True
+
+    # 5. End-to-end _delegated_target blocks TX to H4684 (WHO 9) and MH201 (WHO 15)
+    _, pri_aux = _create_mock_gateway(hass, "000350cc0001", name="F450", topology=TOPOLOGY_SHARED, role=ROLE_PRIMARY)
+    _, sec_h4684 = _create_mock_gateway(
+        hass, "000350cc0002", name="H4684", topology=TOPOLOGY_SHARED, role=ROLE_SECONDARY,
+        primary_gateway=pri_aux.mac, delegated_whos=[9],
+    )
+    sec_h4684.is_connected = True
+    assert pri_aux._delegated_target(OWNCommand.parse("*9*1*1##")) is None
+
+    _, pri_cen = _create_mock_gateway(hass, "000350dd0001", name="F455", topology=TOPOLOGY_SHARED, role=ROLE_PRIMARY)
+    _, sec_mh201 = _create_mock_gateway(
+        hass, "000350dd0002", name="MH201", topology=TOPOLOGY_SHARED, role=ROLE_SECONDARY,
+        primary_gateway=pri_cen.mac, delegated_whos=[15],
+    )
+    sec_mh201.is_connected = True
+    assert pri_cen._delegated_target(OWNCommand.parse("*15*01*01##")) is None
+
+
+def test_brand_prefixed_models_enforce_rx_only_and_remote_blocked_who_without_mutating_profile(
+    hass: HomeAssistant,
+) -> None:
+    """Review 6113063830: brand-prefixed / compound models keep GenericGatewayProfile yet enforce directional WHO & BlockWho."""
+    from OWNd.message import OWNLightingCommand
+    from OWNd.profiles import GenericGatewayProfile
+
+    from custom_components.myhome.topology import peer_handles_who, peer_handles_who_tx
+
+    # 1. HomeTouch 3488, BTicino H/L4684, BTicino F453AV: WHO 8 is RX-only
+    for model in ("HomeTouch 3488", "BTicino H/L4684", "BTicino F453AV"):
+        _, gw = _create_mock_gateway(hass, f"000350e1{abs(hash(model)) % 10000:04d}", name=model)
+        assert isinstance(gw.gateway.profile, GenericGatewayProfile), model
+        assert gw.profile_supports_who(8) is True, model
+        assert gw.profile_supports_who_tx(8) is False, model
+        assert peer_handles_who(gw, 8) is True, model
+        assert peer_handles_who_tx(gw, 8) is False, model
+
+    # 2. BTicino H/L4684: WHO 9 RX-only and firmware-aware WHO 22 (>= 6.0.0)
+    _, gw_hl4684 = _create_mock_gateway(hass, "000350e20001", name="BTicino H/L4684")
+    assert isinstance(gw_hl4684.gateway.profile, GenericGatewayProfile)
+    assert gw_hl4684.profile_supports_who(9) is True
+    assert gw_hl4684.profile_supports_who_tx(9) is False
+    assert peer_handles_who(gw_hl4684, 9) is True
+    assert peer_handles_who_tx(gw_hl4684, 9) is False
+    gw_hl4684.gateway.firmware = "2.0.54"
+    assert gw_hl4684.profile_supports_who(22) is False
+    gw_hl4684.gateway.firmware = "6.0.11"
+    assert gw_hl4684.profile_supports_who(22) is True
+
+    # 3. BTicino MH201: WHO 15 RX-only
+    _, gw_mh201 = _create_mock_gateway(hass, "000350e20002", name="BTicino MH201")
+    assert isinstance(gw_mh201.gateway.profile, GenericGatewayProfile)
+    assert gw_mh201.profile_supports_who(15) is True
+    assert gw_mh201.profile_supports_who_tx(15) is False
+    assert peer_handles_who(gw_mh201, 15) is True
+    assert peer_handles_who_tx(gw_mh201, 15) is False
+
+    # 4. BTicino F460 over remote LAN enforces BlockWho (and allows loopback)
+    _, pri_f461 = _create_mock_gateway(
+        hass, "000350e30001", name="F461", topology=TOPOLOGY_SHARED, role=ROLE_PRIMARY
+    )
+    _, sb_f460 = _create_mock_gateway(
+        hass,
+        "000350e30002",
+        name="BTicino F460",
+        topology=TOPOLOGY_SHARED,
+        role=ROLE_STANDBY,
+        primary_gateway=pri_f461.mac,
+    )
+    assert isinstance(sb_f460.gateway.profile, GenericGatewayProfile)
+    pri_f461.is_connected = False
+    pri_f461._available = False
+    sb_f460.is_connected = True
+    sb_f460._available = True
+    sb_f460.gateway.host = "192.168.1.50"
+    for blocked in (1, 2, 4, 9, 14, 15, 18, 22):
+        assert sb_f460.profile_supports_who(blocked) is False, blocked
+        assert sb_f460.profile_supports_who_tx(blocked) is False, blocked
+        assert peer_handles_who(sb_f460, blocked) is False, blocked
+        assert peer_handles_who_tx(sb_f460, blocked) is False, blocked
+    assert sb_f460.profile_supports_who(25) is True
+    assert sb_f460.profile_supports_who_tx(25) is True
+    assert pri_f461._failover_target(OWNLightingCommand("*1*1*11##")) is None
+    assert pri_f461.is_who_available(1) is False
+    assert pri_f461.is_who_available(25) is True
+
+    sb_f460.gateway.host = "127.0.0.1"
+    assert sb_f460.profile_supports_who(1) is True
+    assert sb_f460.profile_supports_who_tx(1) is True
+    assert peer_handles_who(sb_f460, 1) is True
+    assert peer_handles_who_tx(sb_f460, 1) is True
+    assert pri_f461._failover_target(OWNLightingCommand("*1*1*11##")) is sb_f460
+
+    # 5. Legrand 0 035 97 (F450): WHO 4 only
+    _, gw_f450 = _create_mock_gateway(hass, "000350e40001", name="Legrand 0 035 97")
+    assert isinstance(gw_f450.gateway.profile, GenericGatewayProfile)
+    assert gw_f450.profile_supports_who(4) is True
+    assert gw_f450.profile_supports_who_tx(4) is True
+    for unsupported in (1, 2, 5, 6, 8, 15, 16, 18, 22, 25):
+        assert gw_f450.profile_supports_who(unsupported) is False, unsupported
+        assert gw_f450.profile_supports_who_tx(unsupported) is False, unsupported
+
+
+def test_defined_callable_blocks_magicmock_auto_attribute_bypass_across_failover_and_peer_tx(
+    hass: HomeAssistant,
+) -> None:
+    """Review 6113063830: MagicMock standbys/peers/profiles configuring only RX check never synthesize truthy TX mocks."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from OWNd.message import OWNLightingCommand
+    from OWNd.profiles import F460Profile
+
+    from custom_components.myhome.topology import (
+        defined_callable,
+        effective_peer_profile,
+        gateway_supported_whos,
+        peer_handles_who_tx,
+    )
+
+    assert defined_callable(None, "_profile_supports_who") is None
+    non_callable = SimpleNamespace(_profile_supports_who="not_callable")
+    assert defined_callable(non_callable, "_profile_supports_who") is None
+
+    _, pri = _create_mock_gateway(
+        hass, "000350e50001", name="F461", topology=TOPOLOGY_SHARED, role=ROLE_PRIMARY
+    )
+    pri.is_connected = False
+    pri._available = False
+    pri._command_pool.claim_in_flight_dimension_where = MagicMock(return_value="primary_claim")
+
+    standby = MagicMock()
+    standby.is_connected = True
+    standby.available = True
+    standby._profile_supports_who = MagicMock(return_value=False)
+    standby._command_pool = MagicMock()
+    standby._command_pool.claim_in_flight_dimension_where = MagicMock(return_value="standby_claim")
+    standby.gateway = SimpleNamespace(profile=F460Profile())
+    pri._get_standby_gateway = MagicMock(return_value=standby)
+
+    assert effective_peer_profile(standby) is standby.gateway.profile
+    assert pri.is_who_available(1) is False
+    assert pri._failover_target(OWNLightingCommand("*1*1*11##")) is None
+    assert pri.claim_in_flight_dimension_where(4, 20) == "primary_claim"
+    standby._command_pool.claim_in_flight_dimension_where.assert_not_called()
+    assert peer_handles_who_tx(standby, 8) is False
+    assert peer_handles_who_tx(standby, 1) is False
+    assert "_profile_supports_who_tx" not in standby.__dict__
+
+    # gateway_supported_whos: MagicMock profile configuring only supports_who must not auto-create supports_who_tx
+    mock_profile = MagicMock()
+    mock_profile.supported_who = (1, 2, 4)
+    mock_profile.supports_who = MagicMock(side_effect=lambda w: w != 2)
+    with patch("custom_components.myhome.topology._profile_and_model", return_value=(mock_profile, "CUSTOM")):
+        assert gateway_supported_whos("CUSTOM") == {1, 4}
+    assert "supports_who_tx" not in mock_profile.__dict__
+
+    # peer_handles_who_tx(peer, 14) must defer to peer_handles_who(peer, 14) so TX failover/delegation
+    # cannot bypass WHO=14 refusals (e.g. F450/F455 from #1032) or remote F460 BlockWho.
+    assert peer_handles_who_tx(standby, 14) is False
+    assert "_profile_supports_who_tx" not in standby.__dict__
+    who14_refusing_peer = SimpleNamespace(
+        gateway=SimpleNamespace(profile=F460Profile()),
+        _profile_supports_who=lambda w: True,
+        _profile_supports_who_tx=lambda w: True,
+    )
+    with patch("custom_components.myhome.topology.peer_handles_who", return_value=False) as mock_rx:
+        assert peer_handles_who_tx(who14_refusing_peer, 14) is False
+        mock_rx.assert_called_once_with(who14_refusing_peer, 14)
+
+

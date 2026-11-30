@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
-from homeassistant.components.climate import HVACAction, HVACMode
+from homeassistant.components.climate import ClimateEntityFeature, HVACAction, HVACMode
 from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME, CONF_PASSWORD, CONF_PORT
 from homeassistant.core import State
 from homeassistant.helpers.dispatcher import async_dispatcher_send
@@ -867,14 +867,20 @@ async def test_season_moving_to_the_fan_coil_s_side_asks_the_fan_speed_once(hass
     zone = _zone(hass)
     _feed(zone, *F461_POLL_REPLY, "*#4*2#2*20*5##", "*#4*2*19*5*0##")  # heating season, cooling fan coil
     assert _dimension_requests(zone) == [("2", 19)]
-    assert zone.fan_mode == "auto"
+    assert zone._fan is True
+    assert zone.fan_mode is None
+    assert not (zone.supported_features & ClimateEntityFeature.FAN_MODE)
     _feed(zone, "*4*0*2##")  # the plant switches to the cooling season
+    assert zone.supported_features & ClimateEntityFeature.FAN_MODE
+    assert zone.fan_mode == "auto"
     assert _dimension_requests(zone) == [("2", 19), ("2", 11)]
     _feed(zone, "*4*0*2##", "*#4*2*12*0235*3##", "*4*0*2##")  # the next polls repeat the season
     assert _dimension_requests(zone) == [("2", 19), ("2", 11)]
     _feed(zone, "*#4*2*11*2##")
     assert zone.fan_mode == "medium"
-    _feed(zone, "*4*1*2##")  # back to the valve's season: nothing to ask
+    _feed(zone, "*4*1*2##")  # back to the valve's season: fan mode hidden again, nothing to ask
+    assert zone.fan_mode is None
+    assert not (zone.supported_features & ClimateEntityFeature.FAN_MODE)
     assert _dimension_requests(zone) == [("2", 19), ("2", 11)]
 
 
