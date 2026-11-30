@@ -685,9 +685,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
         return True
 
     def accept_impulse(ctx: DeviceContext) -> bool:
-        if ctx.source == "bus" or not ctx.cfg:
-            return False
-        return str(ctx.cfg.get(CONF_WHO, "2")) == "1"
+        return ctx.source != "bus" and str(ctx.cfg.get(CONF_WHO, "2")) == "1"
 
     configured_impulse_keys: set[str] = set()
     for dev_id, cfg in runtime.platforms.get(PLATFORM, {}).items():

@@ -878,15 +878,15 @@ def _resolve_binary_sensor_where(
             (dict(configured_bs[k]) for k in dry_contact_config_keys(bs_addr.key) if configured_bs.get(k)),
             {},
         )
-        if not bs_cfg and bs_addr.interface is not None:
+        if not bs_cfg:
             bs_cfg = _routed_symbolic_config(configured_bs, bs_addr, "25")
         return Address.from_config(bs_addr.key, bs_cfg).key if bs_cfg else bs_addr.key
     if bs_who == "9":
-        clean_cand = candidate.removeprefix("9-") if candidate.startswith("9-") else candidate
+        clean_cand = candidate.removeprefix("9-")
         bs_cfg = next(
             (
                 dict(configured_bs[k])
-                for k in (candidate, f"9-{candidate}", f"9-{clean_cand}", clean_cand)
+                for k in (f"9-{clean_cand}", f"9-{candidate}", candidate, clean_cand)
                 if configured_bs.get(k)
             ),
             {},
@@ -894,7 +894,7 @@ def _resolve_binary_sensor_where(
         return str(bs_cfg.get(CONF_WHERE, clean_cand or candidate))
     bs_addr = Address.from_device_id(candidate)
     bs_cfg = config_for(dict(configured_bs), bs_addr, f"1-{bs_addr.key}")
-    if not bs_cfg and bs_addr.interface is not None:
+    if not bs_cfg:
         bs_cfg = _routed_symbolic_config(configured_bs, bs_addr, "1")
     return Address.from_config(bs_addr.key, bs_cfg).key if bs_cfg else bs_addr.key
 
@@ -957,15 +957,20 @@ def _cleanup_removed_entity_state(
         from .cover import cleanup_removed_cover_state
 
         parsed_who, dev_id = parse_unique_id(unique_id, gw_mac, entry_mac, runtime_mac)
-        if parsed_who in ("2", None) and dev_id:
-            cleanup_removed_cover_state(hass, cfg_entry, dev_id)
+        if dev_id and parsed_who in ("1", "2", None):
+            if parsed_who in ("2", None):
+                cleanup_removed_cover_state(hass, cfg_entry, dev_id)
             if health is not None:
                 addr = Address.from_device_id(dev_id)
-                health.forget_address(2, addr.clean_key, owner=unique_id)
+                health.forget_address(int(parsed_who or "2"), addr.clean_key, owner=unique_id)
     elif entry.domain in ("light", "switch") and not kept_by_sibling and unique_id:
         if health is not None:
             parsed_who, dev_id = parse_unique_id(unique_id, gw_mac, entry_mac, runtime_mac)
-            who_str = parsed_who if parsed_who in ("1", "2") else ACTUATOR_DEFAULT_WHOS[entry.domain]
+            who_str = (
+                parsed_who
+                if parsed_who and parsed_who.isascii() and parsed_who.isdigit()
+                else ACTUATOR_DEFAULT_WHOS[entry.domain]
+            )
             if dev_id:
                 addr = Address.from_device_id(dev_id)
                 health.forget_address(int(who_str), addr.clean_key, owner=unique_id)
@@ -1167,6 +1172,7 @@ def prune_companions_for_removed_entity(entity: Any) -> None:
             entity_id=getattr(entity, "entity_id", None) or "",
             unique_id=unique_id,
             device_id=None,
+            original_device_class=getattr(entity, "_attr_device_class", None),
         )
     try:
         reg = er.async_get(target_hass)
@@ -1710,7 +1716,7 @@ class PlatformDiscovery:
                 ctx_cfg = dict(self.configured[who_prefixed])
             else:
                 ctx_cfg = config_for(self.configured, address)
-            if not ctx_cfg and address.interface is not None:
+            if not ctx_cfg:
                 ctx_cfg = _routed_symbolic_config(self.configured, address, self.who)
             ctx = DeviceContext(
                 address=address, who=self.who, source="registry", registry_entry=entry, device_id=device_id,

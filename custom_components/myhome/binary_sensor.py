@@ -165,6 +165,9 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
 
     ctx_discovery: dict[str, PlatformDiscovery] = {}
 
+    def _matching_who_cfg(cfg: dict[str, Any], who: str) -> dict[str, Any]:
+        return cfg if cfg and str(cfg.get(CONF_WHO, who)) == who else {}
+
     # ── WHO 25: dry contacts ────────────────────────────────────────────
     def build_dry_contact(ctx: DeviceContext) -> MyHOMEDryContact:
         if ctx.source == "yaml":
@@ -173,7 +176,9 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             name, model = cfg[CONF_NAME], "Dry Contact"
         elif ctx.source == "registry":
             candidate = ctx.address.key
-            cfg = ctx.cfg or _first_config(configured, *dry_contact_config_keys(candidate))
+            cfg = _matching_who_cfg(ctx.cfg, "25") or _first_config(
+                configured, *dry_contact_config_keys(candidate)
+            )
             where = Address.from_config(candidate, cfg).key if cfg else candidate
             norm_where, clean_norm = normalize_where(where), normalize_where(where.split("-")[-1])
             device_id = candidate if candidate in configured else (norm_where or clean_norm or where.split("-")[-1])
@@ -218,12 +223,12 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             device_class, name = cfg.get(CONF_DEVICE_CLASS) or cfg.get("device_class"), cfg[CONF_NAME]
         else:
             candidate = ctx.address.where
-            clean_candidate = candidate.removeprefix("9-") if candidate.startswith("9-") else candidate
-            cfg = ctx.cfg or _first_config(
-                configured, candidate, f"9-{candidate}", f"9-{clean_candidate}", clean_candidate
+            clean_candidate = candidate.removeprefix("9-")
+            cfg = _matching_who_cfg(ctx.cfg, "9") or _first_config(
+                configured, f"9-{clean_candidate}", f"9-{candidate}", candidate, clean_candidate
             )
             where = str(cfg.get(CONF_WHERE, clean_candidate or candidate))
-            clean_where = where.removeprefix("9-") if where.startswith("9-") else where
+            clean_where = where.removeprefix("9-")
             device_id = clean_where or clean_candidate or candidate
             device_class = cfg.get(CONF_DEVICE_CLASS) or getattr(ctx.registry_entry, "original_device_class", None)
             name = cfg.get(CONF_NAME, f"Auxiliary Channel {clean_where}")
@@ -252,7 +257,9 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
         elif ctx.source == "registry":
             raw = ctx.address.key
             norm_raw = binary_sensor_canonical_where("1", raw)
-            cfg = ctx.cfg or _first_config(configured, *_motion_config_keys(raw))
+            cfg = _matching_who_cfg(ctx.cfg, "1") or _first_config(
+                configured, *_motion_config_keys(raw)
+            )
             where = Address.from_config(raw, cfg).key if cfg else (norm_raw or raw)
             device_id = raw if raw in configured else (norm_raw or raw)
             reg_dev_id = getattr(ctx.registry_entry, "device_id", None)
@@ -302,9 +309,13 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
         keys = [ctx.key, ctx.config_id or "", *spellings(ctx.address.key)]
         if ctx.source != "bus":
             if ctx.source == "registry" and ctx.who == "25":
-                cfg = _first_config(configured, *dry_contact_config_keys(ctx.address.key))
+                cfg = _matching_who_cfg(ctx.cfg, "25") or _first_config(
+                    configured, *dry_contact_config_keys(ctx.address.key)
+                )
             elif ctx.source == "registry" and ctx.who == "1":
-                cfg = _first_config(configured, *_motion_config_keys(ctx.address.key))
+                cfg = _matching_who_cfg(ctx.cfg, "1") or _first_config(
+                    configured, *_motion_config_keys(ctx.address.key)
+                )
             else:
                 cfg = ctx.cfg
             if cfg.get(CONF_WHERE):

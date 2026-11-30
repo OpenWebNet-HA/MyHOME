@@ -2013,5 +2013,104 @@ async def test_pr1033_review_6113356154_major_and_minor_regressions(
         assert await button_mod.async_setup_entry(hass, entry, lambda _e: None) is True
         ent_reg.async_remove(wholess_reg.entity_id)
         ent_reg.async_remove(other_plat_reg.entity_id)
+
+        # - Disabled WHO=1 impulse cover and disabled WHO=4 thermo switch clear exact WHO health faults
+        imp_cov = ent_reg.async_get_or_create(
+            "cover", DOMAIN, f"{MAC}-1-12", config_entry=entry, disabled_by=er.RegistryEntryDisabler.USER
+        )
+        thermo_sw = ent_reg.async_get_or_create(
+            "switch", DOMAIN, f"{MAC}-4-1#1", config_entry=entry, disabled_by=er.RegistryEntryDisabler.USER
+        )
+        health.report(Fault(1, "12", FaultKind.UNMAPPED_STATUS, "99"), device="Impulse Gate")
+        health.report(Fault(4, "1#1", FaultKind.UNMAPPED_STATUS, "99"), device="Thermo Valve")
+        await hass.async_block_till_done()
+        ent_reg.async_remove(imp_cov.entity_id)
+        ent_reg.async_remove(thermo_sw.entity_id)
+        await hass.async_block_till_done()
+        assert iss_reg.async_get_issue(DOMAIN, fault_issue_id(entry.entry_id, FaultKind.UNMAPPED_STATUS, 1, "12")) is None
+        assert iss_reg.async_get_issue(DOMAIN, fault_issue_id(entry.entry_id, FaultKind.UNMAPPED_STATUS, 4, "1#1")) is None
+
+        # - prune_companions_for_removed_entity fallback stub preserves original_device_class for unprefixed binary_sensor
+        from homeassistant.components.binary_sensor import BinarySensorDeviceClass
+
+        from custom_components.myhome.discovery import prune_companions_for_removed_entity
+
+        unpref_inv = ent_reg.async_get_or_create("switch", DOMAIN, f"{MAC}-25-31-invert", config_entry=entry)
+        unpref_bs_stub = SimpleNamespace(
+            hass=hass,
+            _platform="binary_sensor",
+            unique_id=f"{MAC}-31-opening",
+            entity_id="binary_sensor.unprefixed_31",
+            registry_entry=None,
+            _attr_device_class=BinarySensorDeviceClass.OPENING,
+            _gateway_handler=SimpleNamespace(config_entry=entry, mac=MAC),
+        )
+        prune_companions_for_removed_entity(unpref_bs_stub)
+        assert ent_reg.async_get(unpref_inv.entity_id) is None
     finally:
         unsub()
+
+
+async def test_binary_sensor_routed_symbolic_known_keys_and_wrong_who_cfg_isolation(
+    hass: HomeAssistant,
+) -> None:
+    """Restored F422-routed symbolic binary sensors register bus WHERE in known_keys and never steal wrong-WHO cfg."""
+    from types import SimpleNamespace
+
+    from homeassistant.components.binary_sensor import BinarySensorDeviceClass
+    from homeassistant.helpers.dispatcher import async_dispatcher_send
+    from OWNd.message import OWNDryContactEvent
+
+    ent_reg = er.async_get(hass)
+    entry, gw = _make_gateway(hass)
+    entry.runtime_data.platforms["binary_sensor"] = {
+        "gate-31": {"who": 25, "where": "32#4#01", "name": "Routed Gate", "device_class": "opening"},
+        "hall-04": {"who": 1, "where": "04#4#01", "name": "Routed Hall PIR", "device_class": "motion"},
+        "0004": {"who": 25, "where": "0004", "name": "Contact 0004", "device_class": "opening"},
+        "1-04": {"who": 1, "where": "04", "name": "Motion 04", "device_class": "motion"},
+    }
+    ent_reg.async_get_or_create(
+        "binary_sensor",
+        DOMAIN,
+        f"{MAC}-25-gate-31#4#01-opening",
+        config_entry=entry,
+        original_device_class=BinarySensorDeviceClass.OPENING,
+    )
+    ent_reg.async_get_or_create(
+        "binary_sensor",
+        DOMAIN,
+        f"{MAC}-hall-04#4#01-motion",
+        config_entry=entry,
+        original_device_class=BinarySensorDeviceClass.MOTION,
+    )
+    ent_reg.async_get_or_create(
+        "binary_sensor",
+        DOMAIN,
+        f"{MAC}-1-0004-motion",
+        config_entry=entry,
+        original_device_class=BinarySensorDeviceClass.MOTION,
+    )
+
+    added: list[object] = []
+    await binary_sensor_mod.async_setup_entry(hass, entry, added.extend)
+
+    # Wrong-WHO isolation: restored {MAC}-1-0004-motion picks "1-04" ("Motion 04"), NOT "0004" ("Contact 0004")
+    mot_04 = next(e for e in added if e.unique_id == f"{MAC}-1-0004-motion")
+    assert mot_04._device_name == "Motion 04"
+
+    # Routed symbolic known_keys: live bus frames on 32#4#01 and 04#4#01 must NOT spawn duplicate entities
+    initial_count = len(added)
+    dc_evt = OWNDryContactEvent.parse("*25*21*32#4#01##")
+    mot_evt = SimpleNamespace(
+        who=1,
+        where="04#4#01",
+        interface="01",
+        motion=True,
+        message_type="motion",
+        _state=1,
+    )
+    async_dispatcher_send(hass, f"myhome_message_{MAC}", dc_evt)
+    async_dispatcher_send(hass, f"myhome_message_{MAC}", mot_evt)
+    await hass.async_block_till_done()
+    assert len(added) == initial_count
+

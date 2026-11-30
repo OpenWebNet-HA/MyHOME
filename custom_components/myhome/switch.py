@@ -388,7 +388,7 @@ async def async_setup_entry(
             bs_addr = Address.from_device_id(candidate)
             candidate = bs_addr.key
             bs_cfg = _bs_first_cfg(*dry_contact_config_keys(candidate))
-            if not bs_cfg and bs_addr.interface is not None:
+            if not bs_cfg:
                 bs_cfg = _routed_symbolic_config(configured_bs, bs_addr, "25")
             bs_where = Address.from_config(candidate, bs_cfg).key if bs_cfg else candidate
             norm_w = normalize_where(bs_where) or normalize_where(bs_where.split("-")[-1])
@@ -402,12 +402,12 @@ async def async_setup_entry(
             default_name = f"Dry Contact {Address(bs_norm_base, bs_where_addr.interface).suffix}"
             default_model = "Dry Contact Interface"
         else:
-            clean_cand = candidate.removeprefix("9-") if candidate.startswith("9-") else candidate
+            clean_cand = candidate.removeprefix("9-")
             bs_cfg = _bs_first_cfg(
-                candidate, f"9-{candidate}", f"9-{clean_cand}", clean_cand
+                f"9-{clean_cand}", f"9-{candidate}", candidate, clean_cand
             )
             bs_where = str(bs_cfg.get(CONF_WHERE, clean_cand or candidate))
-            clean_w = bs_where.removeprefix("9-") if bs_where.startswith("9-") else bs_where
+            clean_w = bs_where.removeprefix("9-")
             bs_dev_id = clean_w or clean_cand or candidate
             default_name = f"Auxiliary Channel {clean_w}"
             default_model = "Auxiliary Channel"
