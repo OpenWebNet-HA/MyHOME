@@ -85,6 +85,7 @@ from .const import (
 )
 from .data import get_runtime_data
 from .myhome_device import MyHOMEEntity
+from .topology import defined_callable, effective_peer_profile
 from .tuner_decode import FM_MAX_KHZ, FM_MIN_KHZ, decode_who22_tuner, rds_text
 
 if TYPE_CHECKING:
@@ -132,18 +133,28 @@ def source_address(source: int) -> str:
 
 def supports_who22(gateway: Any) -> bool:
     """Return True when the gateway profile advertises WHO=22 support."""
-    supports = getattr(gateway, "profile_supports_who", None)
-    if not callable(supports):
+    supports = defined_callable(gateway, "profile_supports_who")
+    if supports is None:
         return False
     return supports(22) is True
 
 
 def uses_who22_commands(gateway: Any) -> bool:
     """Return True on WHO=22-only gateways (MyHomeServer1, 3488, F460, F461)."""
-    supports = getattr(gateway, "profile_supports_who", None)
-    if not callable(supports):
+    supports = defined_callable(gateway, "profile_supports_who")
+    if supports is None:
         return False
-    return supports(16) is False and supports(22) is True
+    if supports(16) is not False:
+        return False
+    if supports(22) is True:
+        return True
+    # Remote LAN F460 blocks WHO 22 under BlockWho so profile_supports_who(22) is False
+    # even though F460 is intrinsically WHO=22-only (and may delegate WHO 22 to a secondary).
+    profile = effective_peer_profile(gateway)
+    supported_who = getattr(profile, "supported_who", None)
+    if isinstance(supported_who, (tuple, list, set, frozenset)):
+        return 16 not in supported_who and 22 in supported_who
+    return False
 
 
 def _seek_who22(where: str, what: int) -> OWNSoundDiffusionCommand:

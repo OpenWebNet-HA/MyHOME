@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import collections
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -156,6 +156,33 @@ DOOR_ENTRY_UNSUPPORTED_MODELS: frozenset[str] = frozenset(
 DELEGATABLE_WHOS: tuple[int, ...] = (1, 2, 4, 5, 6, 8, 9, 15, 16, 18, 22, 25)
 
 
+def defined_callable(obj: Any, *attrs: str) -> Callable[..., Any] | None:
+    """Return the first callable attribute explicitly defined on ``obj`` or its class.
+
+    Unlike bare ``getattr()``, this skips attributes synthesized on demand via
+    dynamic ``__getattr__`` proxies, keeping directional TX/RX fallback checks
+    symmetric across real handlers, profiles, and test doubles.
+    """
+    if obj is None:
+        return None
+    obj_dict = getattr(obj, "__dict__", ())
+    obj_type = type(obj)
+    for attr in attrs:
+        if hasattr(obj_type, attr) or attr in obj_dict:
+            cand: object = getattr(obj, attr, None)
+            if callable(cand):
+                return cand
+    return None
+
+
+def effective_peer_profile(peer: Any) -> Any:
+    """Return ``peer``'s effective OWNd profile without mutating ``peer.gateway.profile``."""
+    fn = defined_callable(peer, "_effective_profile")
+    if fn is not None:
+        return fn()
+    return getattr(getattr(peer, "gateway", None), "profile", None)
+
+
 def _profile_and_model(model: str | None, firmware: str | None = None) -> tuple[Any, str]:
     """Return ``(profile, canonical_model_name)`` for ``model``."""
     import OWNd.profiles as _ownd_profiles
@@ -192,16 +219,16 @@ def gateway_supported_whos(model: str | None, firmware: str | None = None) -> se
     model_name = ""
     try:
         profile, model_name = _profile_and_model(model, firmware)
-        supports_tx = getattr(profile, "supports_who_tx", None)
-        supports = getattr(profile, "supports_who", None)
+        supports_tx = defined_callable(profile, "supports_who_tx")
+        supports = defined_callable(profile, "supports_who")
         for w in getattr(profile, "supported_who", None) or ():
             who_int = int(w)
-            if callable(supports_tx):
+            if supports_tx is not None:
                 try:
                     ok = bool(supports_tx(who_int, remote=True))
                 except TypeError:
                     ok = bool(supports_tx(who_int))
-            elif callable(supports):
+            elif supports is not None:
                 ok = bool(supports(who_int))
             else:
                 ok = True
@@ -269,16 +296,14 @@ def peer_handles_who(peer: Any, who: int) -> bool:
     observe blocked subsystems on monitor sessions either.
     """
     if who not in DOOR_ENTRY_WHOS:
-        profile = getattr(getattr(peer, "gateway", None), "profile", None)
+        profile = effective_peer_profile(peer)
         remote_blocked = getattr(profile, "remote_blocked_who", ()) or ()
-        if who in remote_blocked:
-            fn = getattr(peer, "_profile_supports_who", None) or getattr(
-                peer, "profile_supports_who", None
-            )
-            return bool(fn(who)) if callable(fn) else True
+        if isinstance(remote_blocked, (tuple, list, set, frozenset)) and who in remote_blocked:
+            fn = defined_callable(peer, "_profile_supports_who", "profile_supports_who")
+            return bool(fn(who)) if fn is not None else True
         return True
-    fn = getattr(peer, "_profile_supports_who", None) or getattr(peer, "profile_supports_who", None)
-    return bool(fn(who)) if callable(fn) else True
+    fn = defined_callable(peer, "_profile_supports_who", "profile_supports_who")
+    return bool(fn(who)) if fn is not None else True
 
 
 def peer_handles_who_tx(peer: Any, who: int) -> bool:
@@ -288,16 +313,17 @@ def peer_handles_who_tx(peer: Any, who: int) -> bool:
     ``3488``/``F453AV``, WHO 9 on ``H4684``, WHO 15 on ``MH201``) and non-loopback
     ``BlockWho`` subsystems on ``F460``.
     """
-    fn_tx = getattr(peer, "_profile_supports_who_tx", None) or getattr(
-        peer, "profile_supports_who_tx", None
-    )
-    if callable(fn_tx):
+    fn_tx = defined_callable(peer, "_profile_supports_who_tx", "profile_supports_who_tx")
+    if fn_tx is not None:
         if who in DOOR_ENTRY_WHOS:
             return bool(fn_tx(who))
-        profile = getattr(getattr(peer, "gateway", None), "profile", None)
+        profile = effective_peer_profile(peer)
         rx_only = getattr(profile, "rx_only_who", ()) or ()
         remote_blocked = getattr(profile, "remote_blocked_who", ()) or ()
-        if who in rx_only or who in remote_blocked:
+        if (
+            (isinstance(rx_only, (tuple, list, set, frozenset)) and who in rx_only)
+            or (isinstance(remote_blocked, (tuple, list, set, frozenset)) and who in remote_blocked)
+        ):
             return bool(fn_tx(who))
         return True
     return peer_handles_who(peer, who)
@@ -659,16 +685,10 @@ class GatewayTopologyMixin:
         if standby is not None and standby.available:
             if who_int == 8:
                 return standby._profile_supports_who(8)
-            standby_dict = getattr(standby, "__dict__", ())
-            tx_check = (
-                getattr(standby, "_profile_supports_who_tx", None)
-                if (
-                    hasattr(type(standby), "_profile_supports_who_tx")
-                    or "_profile_supports_who_tx" in standby_dict
-                )
-                else getattr(standby, "_profile_supports_who", None)
+            tx_check = defined_callable(
+                standby, "_profile_supports_who_tx", "_profile_supports_who"
             )
-            if callable(tx_check):
+            if tx_check is not None:
                 if who_int == 14:
                     return bool(tx_check(1)) or bool(tx_check(2))
                 return bool(tx_check(who_int))
@@ -964,10 +984,10 @@ class GatewayTopologyMixin:
             return None
         if msg_who is not None:
             who_int = int(msg_who)
-            tx_check = getattr(standby, "_profile_supports_who_tx", None) or getattr(
-                standby, "_profile_supports_who", None
+            tx_check = defined_callable(
+                standby, "_profile_supports_who_tx", "_profile_supports_who"
             )
-            if callable(tx_check):
+            if tx_check is not None:
                 supports = (
                     bool(tx_check(1)) or bool(tx_check(2))
                     if who_int == 14

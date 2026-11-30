@@ -3802,3 +3802,143 @@ def test_f460_blockwho_never_wins_primary_and_directional_tx_rx_routing(hass: Ho
     )
     sec_mh201.is_connected = True
     assert pri_cen._delegated_target(OWNCommand.parse("*15*01*01##")) is None
+
+
+def test_brand_prefixed_models_enforce_rx_only_and_remote_blocked_who_without_mutating_profile(
+    hass: HomeAssistant,
+) -> None:
+    """Review 6113063830: brand-prefixed / compound models keep GenericGatewayProfile yet enforce directional WHO & BlockWho."""
+    from OWNd.message import OWNLightingCommand
+    from OWNd.profiles import GenericGatewayProfile
+
+    from custom_components.myhome.topology import peer_handles_who, peer_handles_who_tx
+
+    # 1. HomeTouch 3488, BTicino H/L4684, BTicino F453AV: WHO 8 is RX-only
+    for model in ("HomeTouch 3488", "BTicino H/L4684", "BTicino F453AV"):
+        _, gw = _create_mock_gateway(hass, f"000350e1{abs(hash(model)) % 10000:04d}", name=model)
+        assert isinstance(gw.gateway.profile, GenericGatewayProfile), model
+        assert gw.profile_supports_who(8) is True, model
+        assert gw.profile_supports_who_tx(8) is False, model
+        assert peer_handles_who(gw, 8) is True, model
+        assert peer_handles_who_tx(gw, 8) is False, model
+
+    # 2. BTicino H/L4684: WHO 9 RX-only and firmware-aware WHO 22 (>= 6.0.0)
+    _, gw_hl4684 = _create_mock_gateway(hass, "000350e20001", name="BTicino H/L4684")
+    assert isinstance(gw_hl4684.gateway.profile, GenericGatewayProfile)
+    assert gw_hl4684.profile_supports_who(9) is True
+    assert gw_hl4684.profile_supports_who_tx(9) is False
+    assert peer_handles_who(gw_hl4684, 9) is True
+    assert peer_handles_who_tx(gw_hl4684, 9) is False
+    gw_hl4684.gateway.firmware = "2.0.54"
+    assert gw_hl4684.profile_supports_who(22) is False
+    gw_hl4684.gateway.firmware = "6.0.11"
+    assert gw_hl4684.profile_supports_who(22) is True
+
+    # 3. BTicino MH201: WHO 15 RX-only
+    _, gw_mh201 = _create_mock_gateway(hass, "000350e20002", name="BTicino MH201")
+    assert isinstance(gw_mh201.gateway.profile, GenericGatewayProfile)
+    assert gw_mh201.profile_supports_who(15) is True
+    assert gw_mh201.profile_supports_who_tx(15) is False
+    assert peer_handles_who(gw_mh201, 15) is True
+    assert peer_handles_who_tx(gw_mh201, 15) is False
+
+    # 4. BTicino F460 over remote LAN enforces BlockWho (and allows loopback)
+    _, pri_f461 = _create_mock_gateway(
+        hass, "000350e30001", name="F461", topology=TOPOLOGY_SHARED, role=ROLE_PRIMARY
+    )
+    _, sb_f460 = _create_mock_gateway(
+        hass,
+        "000350e30002",
+        name="BTicino F460",
+        topology=TOPOLOGY_SHARED,
+        role=ROLE_STANDBY,
+        primary_gateway=pri_f461.mac,
+    )
+    assert isinstance(sb_f460.gateway.profile, GenericGatewayProfile)
+    pri_f461.is_connected = False
+    pri_f461._available = False
+    sb_f460.is_connected = True
+    sb_f460._available = True
+    sb_f460.gateway.host = "192.168.1.50"
+    for blocked in (1, 2, 4, 9, 14, 15, 18, 22):
+        assert sb_f460.profile_supports_who(blocked) is False, blocked
+        assert sb_f460.profile_supports_who_tx(blocked) is False, blocked
+        assert peer_handles_who(sb_f460, blocked) is False, blocked
+        assert peer_handles_who_tx(sb_f460, blocked) is False, blocked
+    assert sb_f460.profile_supports_who(25) is True
+    assert sb_f460.profile_supports_who_tx(25) is True
+    assert pri_f461._failover_target(OWNLightingCommand("*1*1*11##")) is None
+    assert pri_f461.is_who_available(1) is False
+    assert pri_f461.is_who_available(25) is True
+
+    sb_f460.gateway.host = "127.0.0.1"
+    assert sb_f460.profile_supports_who(1) is True
+    assert sb_f460.profile_supports_who_tx(1) is True
+    assert peer_handles_who(sb_f460, 1) is True
+    assert peer_handles_who_tx(sb_f460, 1) is True
+    assert pri_f461._failover_target(OWNLightingCommand("*1*1*11##")) is sb_f460
+
+    # 5. Legrand 0 035 97 (F450): WHO 4 only
+    _, gw_f450 = _create_mock_gateway(hass, "000350e40001", name="Legrand 0 035 97")
+    assert isinstance(gw_f450.gateway.profile, GenericGatewayProfile)
+    assert gw_f450.profile_supports_who(4) is True
+    assert gw_f450.profile_supports_who_tx(4) is True
+    for unsupported in (1, 2, 5, 6, 8, 15, 16, 18, 22, 25):
+        assert gw_f450.profile_supports_who(unsupported) is False, unsupported
+        assert gw_f450.profile_supports_who_tx(unsupported) is False, unsupported
+
+
+def test_defined_callable_blocks_magicmock_auto_attribute_bypass_across_failover_and_peer_tx(
+    hass: HomeAssistant,
+) -> None:
+    """Review 6113063830: MagicMock standbys/peers/profiles configuring only RX check never synthesize truthy TX mocks."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from OWNd.message import OWNLightingCommand
+    from OWNd.profiles import F460Profile
+
+    from custom_components.myhome.topology import (
+        defined_callable,
+        effective_peer_profile,
+        gateway_supported_whos,
+        peer_handles_who_tx,
+    )
+
+    assert defined_callable(None, "_profile_supports_who") is None
+    non_callable = SimpleNamespace(_profile_supports_who="not_callable")
+    assert defined_callable(non_callable, "_profile_supports_who") is None
+
+    _, pri = _create_mock_gateway(
+        hass, "000350e50001", name="F461", topology=TOPOLOGY_SHARED, role=ROLE_PRIMARY
+    )
+    pri.is_connected = False
+    pri._available = False
+    pri._command_pool.claim_in_flight_dimension_where = MagicMock(return_value="primary_claim")
+
+    standby = MagicMock()
+    standby.is_connected = True
+    standby.available = True
+    standby._profile_supports_who = MagicMock(return_value=False)
+    standby._command_pool = MagicMock()
+    standby._command_pool.claim_in_flight_dimension_where = MagicMock(return_value="standby_claim")
+    standby.gateway = SimpleNamespace(profile=F460Profile())
+    pri._get_standby_gateway = MagicMock(return_value=standby)
+
+    assert effective_peer_profile(standby) is standby.gateway.profile
+    assert pri.is_who_available(1) is False
+    assert pri._failover_target(OWNLightingCommand("*1*1*11##")) is None
+    assert pri.claim_in_flight_dimension_where(4, 20) == "primary_claim"
+    standby._command_pool.claim_in_flight_dimension_where.assert_not_called()
+    assert peer_handles_who_tx(standby, 8) is False
+    assert peer_handles_who_tx(standby, 1) is False
+    assert "_profile_supports_who_tx" not in standby.__dict__
+
+    # gateway_supported_whos: MagicMock profile configuring only supports_who must not auto-create supports_who_tx
+    mock_profile = MagicMock()
+    mock_profile.supported_who = (1, 2, 4)
+    mock_profile.supports_who = MagicMock(side_effect=lambda w: w != 2)
+    with patch("custom_components.myhome.topology._profile_and_model", return_value=(mock_profile, "CUSTOM")):
+        assert gateway_supported_whos("CUSTOM") == {1, 4}
+    assert "supports_who_tx" not in mock_profile.__dict__
+

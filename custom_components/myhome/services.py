@@ -30,6 +30,7 @@ from .const import (
     SERVICE_TURN_ON_TIMED,
 )
 from .data import get_runtime_data
+from .topology import defined_callable
 from .typing_compat import as_any
 
 if TYPE_CHECKING:
@@ -381,20 +382,14 @@ def _handler_refuses_frame(handler: MyHOMEGatewayHandler, frame: str) -> bool:
 
 def _handler_supports_who(handler: MyHOMEGatewayHandler, who: int) -> bool:
     """Return whether the gateway handler profile supports TX queries for a WHO subsystem."""
-    target = None
-    handler_dict = getattr(handler, "__dict__", ())
-    for attr in (
+    target = defined_callable(
+        handler,
         "profile_supports_who_tx",
         "_profile_supports_who_tx",
         "profile_supports_who",
         "_profile_supports_who",
-    ):
-        if hasattr(type(handler), attr) or attr in handler_dict:
-            cand = getattr(handler, attr, None)
-            if callable(cand):
-                target = cand
-                break
-    if callable(target):
+    )
+    if target is not None:
         try:
             return bool(target(who))
         except Exception:  # pragma: no cover - defensive against broken handler mocks

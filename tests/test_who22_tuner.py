@@ -467,4 +467,113 @@ def test_hl4684_empty_where_who22_frequency_frame_routes_to_sole_or_active_tuner
     assert tuner_b.extra_state_attributes == {"frequency": 96.5}
 
 
+async def test_remote_f460_uses_who22_commands_and_delegates_who22(hass):
+    """Review 6113063830: remote LAN F460 (including brand-prefixed) still uses WHO 22 commands even under BlockWho."""
+    from types import SimpleNamespace
+
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    from custom_components.myhome.button import TunerSeekUpButtonEntity
+    from custom_components.myhome.const import (
+        CONF_BUS_TOPOLOGY,
+        CONF_DELEGATED_WHOS,
+        CONF_GATEWAY_ROLE,
+        CONF_PRIMARY_GATEWAY,
+        DOMAIN,
+        ROLE_PRIMARY,
+        ROLE_SECONDARY,
+        TOPOLOGY_SHARED,
+    )
+    from custom_components.myhome.gateway import MyHOMEGatewayHandler
+    from custom_components.myhome.number import MyHOMETunerFrequencyNumber
+    from custom_components.myhome.sound_source import supports_who22, uses_who22_commands
+
+    for model in ("F460", "BTicino F460"):
+        entry = MockConfigEntry(
+            domain=DOMAIN,
+            title=f"{model} Gateway",
+            data={
+                "host": "192.168.1.50",
+                "port": 20000,
+                "mac": f"00:03:50:f4:60:{'01' if model == 'F460' else '02'}",
+                "name": model,
+            },
+            options={
+                CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+                CONF_GATEWAY_ROLE: ROLE_PRIMARY,
+            },
+        )
+        entry.add_to_hass(hass)
+        gw = MyHOMEGatewayHandler(hass, entry)
+        gw.gateway.host = "192.168.1.50"
+        gw.send = AsyncMock()
+        gw.send_status_request = AsyncMock()
+
+        # Remote BlockWho blocks local WHO 22 RX/TX on F460, yet F460 is intrinsically WHO 22-only.
+        assert gw.profile_supports_who(16) is False
+        assert gw.profile_supports_who(22) is False
+        assert uses_who22_commands(gw) is True
+
+        # Companion entities & MyHOMESoundSource emit WHO 22 frames (not WHO 16) and check WHO 22 availability.
+        tuner = _tuner(hass, gw, 1)
+        assert tuner._uses_who22_commands() is True
+        await tuner.async_turn_on()
+        assert [str(call.args[0]) for call in gw.send.call_args_list] == ["*22*1#4#1*2#1##"]
+
+        seek_btn = TunerSeekUpButtonEntity(hass, entry, "101", "Tuner 1 Seek Up", gw)
+        freq_num = MyHOMETunerFrequencyNumber(hass, entry, "101", "Tuner 1 Frequency", gw)
+        gw.is_who_available = MagicMock(side_effect=lambda who: str(who) == "22")
+        assert tuner.available is True
+        assert seek_btn.available is True
+        assert freq_num.available is True
+
+    # Non-WHO-22 gateways, dual WHO-16+22 gateways, and bare mocks must stay False.
+    for model in ("F455", "F450", "F454", "F459"):
+        entry = MockConfigEntry(
+            domain=DOMAIN,
+            title=f"{model} Gateway",
+            data={"host": "192.168.1.60", "port": 20000, "mac": f"00:03:50:aa:00:{model[-2:]}", "name": model},
+        )
+        entry.add_to_hass(hass)
+        gw = MyHOMEGatewayHandler(hass, entry)
+        assert uses_who22_commands(gw) is False, model
+
+    assert supports_who22(MagicMock()) is False
+    assert uses_who22_commands(MagicMock()) is False
+    no_profile_stub = SimpleNamespace(profile_supports_who=lambda _who: False)
+    assert uses_who22_commands(no_profile_stub) is False
+
+    # End-to-end delegation check: remote F460 primary delegates WHO 22 to a connected F461 secondary
+    pri_entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="F460 Primary",
+        data={"host": "192.168.1.50", "port": 20000, "mac": "00:03:50:f4:60:10", "name": "BTicino F460"},
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+    )
+    sec_entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="F461 Secondary",
+        data={"host": "192.168.1.51", "port": 20000, "mac": "00:03:50:f4:61:10", "name": "F461"},
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: "00:03:50:f4:60:10",
+            CONF_DELEGATED_WHOS: [22],
+        },
+    )
+    pri_entry.add_to_hass(hass)
+    sec_entry.add_to_hass(hass)
+    pri_gw = MyHOMEGatewayHandler(hass, pri_entry)
+    sec_gw = MyHOMEGatewayHandler(hass, sec_entry)
+    pri_gw.gateway.host = "192.168.1.50"
+    sec_gw.is_connected = True
+    pri_gw._get_secondary_for_who = MagicMock(side_effect=lambda w: sec_gw if w == 22 else None)
+    from OWNd.message import OWNSoundDiffusionCommand
+
+    assert pri_gw.delegated_away_whos == {22}
+    assert uses_who22_commands(pri_gw) is True
+    assert pri_gw._delegated_target(OWNSoundDiffusionCommand("*22*1#4#1*2#1##")) is sec_gw
+
+
+
 

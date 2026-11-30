@@ -84,6 +84,7 @@ from .topology import (
     DOOR_ENTRY_WHO6_ONLY_MODELS,
     DOOR_ENTRY_WHO8_ONLY_MODELS,
     GatewayTopologyMixin,
+    defined_callable,
     peer_handles_who_tx,
 )
 
@@ -1562,13 +1563,28 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         """Return whether this gateway's profile supports standard command TX for ``who``."""
         return self._profile_supports_who_tx(who)
 
+    def _effective_profile(self) -> Any:
+        """Return the effective OWNd profile without mutating ``self.gateway.profile``.
+
+        Brand-prefixed or compound model strings (e.g. ``"BTicino F460"``, ``"HomeTouch 3488"``,
+        ``"BTicino H/L4684"``, ``"Legrand 0 035 97"``) keep ``self.gateway.profile`` as a
+        ``GenericGatewayProfile`` while ``self._model_key`` resolves the canonical model key.
+        Resolve that canonical profile here so WHO support, ``rx_only_who``, and
+        ``remote_blocked_who`` checks stay aligned with ``topology._profile_and_model()``.
+        """
+        profile = getattr(self.gateway, "profile", None)
+        if isinstance(profile, GenericGatewayProfile) and self._model_key in _ZONE_REQUEST_MODELS:
+            fw = getattr(self.gateway, "firmware", None)
+            return _profile_for_model(self._model_key, fw if isinstance(fw, str) else None)
+        return profile
+
     def _profile_supports_who(self, who: int) -> bool:
         """Return whether the gateway profile advertises a WHO subsystem for RX/general use (True when unknown).
 
         The H4684's WHO 22 from firmware 6.0.0 comes from the firmware-aware OWNd profile
         (``_profile_for_model(model, firmware)``, refreshed on ``*#13**16*V*R*B##``).
         """
-        profile = getattr(self.gateway, "profile", None)
+        profile = self._effective_profile()
         if who in (6, 8):
             if self._model_key in DOOR_ENTRY_AV_MODELS or self._model_key in DOOR_ENTRY_MH_BRIDGE_AV_MODELS:
                 return True
@@ -1580,24 +1596,16 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 return False
             if isinstance(profile, GenericGatewayProfile):
                 return True
-        supports_rx = (
-            getattr(profile, "supports_who_rx", None)
-            if profile is not None
-            and (
-                hasattr(type(profile), "supports_who_rx")
-                or "supports_who_rx" in getattr(profile, "__dict__", ())
-            )
-            else None
-        )
-        if callable(supports_rx):
+        supports_rx = defined_callable(profile, "supports_who_rx")
+        if supports_rx is not None:
             try:
                 return bool(supports_rx(who, remote=self._is_remote_tcp()))
             except TypeError:  # pragma: no cover - tolerate mocks without remote kwarg
                 pass
             except Exception:  # pragma: no cover - defensive against foreign profile objects
                 return True
-        supports = getattr(profile, "supports_who", None)
-        if not callable(supports):
+        supports = defined_callable(profile, "supports_who")
+        if supports is None:
             return True
         try:
             return bool(supports(who))
@@ -1612,7 +1620,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         """
         if not self._profile_supports_who(who):
             return False
-        profile = getattr(self.gateway, "profile", None)
+        profile = self._effective_profile()
         rx_only = getattr(profile, "rx_only_who", ())
         if isinstance(rx_only, (tuple, list, set, frozenset)) and who in rx_only:
             return False
@@ -2061,10 +2069,10 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 return sec._command_pool.claim_in_flight_dimension_where(who, dimension)
         if who not in (13, 1013) and not self.is_connected:
             standby = self._get_standby_gateway()
-            tx_check = getattr(standby, "_profile_supports_who_tx", None) or getattr(
-                standby, "_profile_supports_who", None
+            tx_check = defined_callable(
+                standby, "_profile_supports_who_tx", "_profile_supports_who"
             )
-            if standby is not None and standby.is_connected and (not callable(tx_check) or tx_check(int(who))):
+            if standby is not None and standby.is_connected and (tx_check is None or tx_check(int(who))):
                 return standby._command_pool.claim_in_flight_dimension_where(who, dimension)
         return self._command_pool.claim_in_flight_dimension_where(who, dimension)
 
