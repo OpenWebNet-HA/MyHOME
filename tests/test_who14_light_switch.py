@@ -4952,6 +4952,55 @@ async def test_pr1032_audit_real_ha_secondary_lifecycle_model_change_disable_ree
         mock_sched.assert_called_once_with(pri.entry_id)
 
 
+def test_prune_who14_lock_buttons_handles_uninitialized_entity_registry_and_remote_blocked_who14() -> None:
+    """Cross-PR regressions (#1032 + #1039): uninitialized EntityRegistry & remote_blocked_who on WHO 14."""
+    from homeassistant.helpers import entity_registry as er
+
+    from custom_components.myhome.button import prune_who14_lock_buttons
+    from custom_components.myhome.topology import peer_handles_who
+
+    # 1. prune_who14_lock_buttons must return 0 cleanly when er.async_get(hass) lacks .entities
+    #    (reproduced when WHO=1013 identifies F450 on a partial hass before entity_registry loads).
+    entry = SimpleNamespace(entry_id="entry-f450", data={CONF_MAC: "00:03:50:f8:00:01"})
+    gw_f450 = SimpleNamespace(mac="00:03:50:f8:00:01", supports_who14_commands=False)
+    for bad_registry in (SimpleNamespace(), SimpleNamespace(entities=None)):
+        with patch.object(er, "async_get", return_value=bad_registry):
+            assert prune_who14_lock_buttons(MagicMock(), entry, gw_f450) == 0
+
+    # 2. peer_handles_who(peer, 14) enforces remote_blocked_who (e.g. F460 over LAN in #1039)
+    #    without mutating MagicMock peers, while allowing loopback / non-blocked peers.
+    f460_like_profile = SimpleNamespace(remote_blocked_who=(0, 1, 2, 4, 9, 14, 15, 18, 22, 29))
+    peer_lan_effective = SimpleNamespace(
+        _effective_profile=lambda: f460_like_profile,
+        _profile_supports_who=lambda w: False,
+        _own_supports_who14_commands=True,
+    )
+    assert peer_handles_who(peer_lan_effective, 14) is False
+
+    peer_lan_direct = SimpleNamespace(
+        gateway=SimpleNamespace(profile=f460_like_profile),
+        _profile_supports_who=None,
+        profile_supports_who=lambda w: False,
+        _own_supports_who14_commands=True,
+    )
+    assert peer_handles_who(peer_lan_direct, 14) is False
+
+    peer_loopback = SimpleNamespace(
+        _effective_profile=lambda: f460_like_profile,
+        _profile_supports_who=lambda w: True,
+        _own_supports_who14_commands=True,
+    )
+    assert peer_handles_who(peer_loopback, 14) is True
+
+    # MagicMock peer without _effective_profile / gateway must not synthesize those attributes
+    mock_peer = MagicMock()
+    mock_peer._own_supports_who14_commands = False
+    assert peer_handles_who(mock_peer, 14) is False
+    assert "_effective_profile" not in mock_peer.__dict__
+    assert "gateway" not in mock_peer.__dict__
+
+
+
 
 
 

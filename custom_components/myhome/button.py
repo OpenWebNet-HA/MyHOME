@@ -81,6 +81,8 @@ def prune_who14_lock_buttons(
     if getattr(gateway, "supports_who14_commands", True) is not False:
         return 0
     registry = er.async_get(hass)
+    if not hasattr(registry, "entities") or registry.entities is None:
+        return 0
     mac = str(getattr(gateway, "mac", "") or "")
     data = getattr(config_entry, "data", None)
     raw_mac = str(data.get(CONF_MAC, mac) if isinstance(data, Mapping) else mac)

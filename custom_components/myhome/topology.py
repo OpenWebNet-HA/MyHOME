@@ -241,10 +241,33 @@ def peer_handles_who(peer: Any, who: int) -> bool:
 
     Door-entry WHOs need the peer's firmware to route them (an F454 takes WHO 8
     but NACKs WHO 6); WHO 14 requires the peer itself to accept outbound lock
-    commands (F450 / F455 reject them before the bus); every other subsystem goes
-    where the topology says.
+    commands (F450 / F455 reject them before the bus) and not block WHO 14 over
+    remote TCP (e.g. F460 ``BlockWho``); every other subsystem goes where the
+    topology says.
     """
     if who == 14:
+        peer_dict = getattr(peer, "__dict__", ())
+        peer_type = type(peer)
+        eff_fn = (
+            getattr(peer, "_effective_profile", None)
+            if (hasattr(peer_type, "_effective_profile") or "_effective_profile" in peer_dict)
+            else None
+        )
+        if callable(eff_fn):
+            profile = eff_fn()
+        elif hasattr(peer_type, "gateway") or "gateway" in peer_dict:
+            profile = getattr(getattr(peer, "gateway", None), "profile", None)
+        else:
+            profile = None
+        remote_blocked = getattr(profile, "remote_blocked_who", ()) or ()
+        if isinstance(remote_blocked, (tuple, list, set, frozenset)) and 14 in remote_blocked:
+            for attr in ("_profile_supports_who", "profile_supports_who"):
+                if hasattr(peer_type, attr) or attr in peer_dict:
+                    fn = getattr(peer, attr, None)
+                    if callable(fn):
+                        if not bool(fn(14)):
+                            return False
+                        break
         own_who14 = getattr(peer, "_own_supports_who14_commands", None)
         if own_who14 is not None:
             return bool(own_who14)
