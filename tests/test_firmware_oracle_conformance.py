@@ -134,15 +134,17 @@ def test_emitted_own_frames_parseable_by_ownd():
     assert mh200_fw.firmware_version == "2.1.2"
 
 
-# On these firmwares scsserver reports a bus write as delivered only when a device
-# acknowledges it (PIC answer $00800 on the 3488/F460/F461 3-digit protocol, $08 in the
-# MyHomeServer1 2.82.06 "v8" PIC mode); otherwise it retries three times and the
-# command session replies NACK. The oracle's full suites run on an empty bus, so
-# their reply is NACK for almost every frame these gateways forward (3488/030205:
-# 346 nack/out rows; F460/F461/MyHomeServer1: 345 each). The verdict
-# (out vs silent) is the evidence there: live F461 2.0.11 traces ACK every frame the
-# oracle saw go out (see test_f461_live_trace_agrees_with_oracle). Documented in
-# own-firmware-oracle README.md and findings/pic-inbound-protocol.md.
+# On F460/F461 (3-digit RPMsg PIC answer $00800) and MyHomeServer1 2.82.06 ("v8"
+# PIC mode, answer $08), scsserver reports a bus write as delivered only when a
+# device acknowledges it; otherwise it retries three times and the command session
+# replies NACK. Similarly, on 3488/030205 scsserver emits Channel 1 UART $103/$104/
+# $106 frames that the empty-bus pic responder does not ACK, so openserver also
+# replies NACK. Because the oracle's full suites run on an empty bus, reply is NACK
+# for almost every frame these gateways forward (3488/030205: 346 nack/out rows;
+# F460/F461/MyHomeServer1: 345 each). The verdict (out vs silent) is the evidence
+# there: live F461 2.0.11 traces ACK every frame the oracle saw go out (see
+# test_f461_live_trace_agrees_with_oracle). Documented in own-firmware-oracle
+# README.md, findings/pic-inbound-protocol.md, and findings/bt-termo.md.
 EMPTY_BUS_NACK_GATEWAYS = frozenset({"3488", "F460", "F461", "MyHomeServer1"})
 
 
