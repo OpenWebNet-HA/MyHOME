@@ -1434,7 +1434,7 @@ def validate_thermo_trigger_command(raw: str | None) -> str:
         parsed = OWNCommand.parse(frame)
     except Exception as err:  # pragma: no cover - defensive against future OWNd changes
         raise ValueError(f"Invalid OpenWebNet command frame: {frame}") from err
-    if parsed is None:  # pragma: no cover - defensive against future OWNd changes
+    if parsed is None or not parsed.is_valid:
         raise ValueError(f"Invalid OpenWebNet command frame: {frame}")
     return frame
 

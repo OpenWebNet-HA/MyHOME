@@ -257,15 +257,43 @@ async def test_p0_4_inbound_dim14_on_f455_and_dim11_write_echoes(hass: HomeAssis
     "bad_frame",
     [
         "*#4*#*#14*0215*1##",
+        "*4*#*1##",
+        "*4*#*#0##",
+        "*4*###*1##",
+        "*4*12345678901234567890*1##",
+        "*4*312#0215#12345678901*#0##",
         "*#4*1*#14*0200##",
         "*#4*1*#14*00215*1##",
         "*#4*1*#7*1*1##",
+        "*#4*1*#7*1*4294967297##",
+        "*#4*1*#7**4294967297##",
+        "*#4*1*#7*0*4294967327##",
+        "*#4*1*#7*1*2147483648##",
+        "*#4*1*#7*1*999999999999999999999##",
         "*#4*1234567890*#11*1##",
     ],
 )
 def test_p1_9_trigger_validator_refuses_bt_termo_crash_frames(bad_frame: str) -> None:
     with pytest.raises(ValueError, match=r"Refusing .*OpenWebNet"):
         validate_thermo_trigger_command(bad_frame)
+
+
+def test_validate_thermo_trigger_command_rejects_invalid_parsed_frames(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Frames that pass regex syntax must still satisfy OWNCommand.parse().is_valid."""
+    from custom_components.myhome import services
+
+    # Bare '#' WHAT on WHO 1 passes _TRIGGER_COMMAND_RE but parses with is_valid=False.
+    with pytest.raises(ValueError, match=r"Invalid OpenWebNet command frame"):
+        validate_thermo_trigger_command("*1*#*11##")
+
+    # Even without OWNd#189's destructive_frame_reason, bare '#' WHAT on WHO 4 is rejected.
+    monkeypatch.setattr(services, "_ownd_destructive_frame_reason", None)
+    with pytest.raises(ValueError, match=r"Invalid OpenWebNet command frame"):
+        validate_thermo_trigger_command("*4*#*1##")
+    with pytest.raises(ValueError, match=r"Invalid OpenWebNet command frame"):
+        validate_thermo_trigger_command("*4*#*#0##")
 
 
 # ── P1-10 & P0-2: 3488, F460, and Gen B capability tables ──
