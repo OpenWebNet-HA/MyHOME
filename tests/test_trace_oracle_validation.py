@@ -578,7 +578,7 @@ def test_tier1_physical_only_frames_are_in_the_corpus_and_not_in_the_oracle():
         # WHO 1013 Diagnostic Object Model (*#1013*0*1##) on H4684 & MH200
         ("*#1013*0*1##", "H4684", "*#1013**1*19##"),
         ("*#1013*0*1##", "MH200", "*#1013**1*4##"),
-        # WHO 5 Burglar Alarm status on MH200N & MH200 (bt_alarm factory phantom 8-zone response)
+        # WHO 5 Burglar Alarm status on MH200N & MH200 (bt_alarm phantom 8-zone response)
         ("*#5*0##", "MH200N", "*5*0*##"),
         ("*#5*0##", "MH200", "*5*0*##"),
         # WHO 9 Auxiliary status on MH200N & MH200 (bt_alarm)

@@ -1,10 +1,13 @@
-"""Support for MyHome binary sensors (dry contacts and motion sensors)."""
+"""Support for MyHome binary sensors (dry contacts, auxiliary channels, motion sensors, and WHO=4 circulation pumps)."""
 from __future__ import annotations
 
+import inspect
+import types
 import typing
+from collections import defaultdict
 from collections.abc import Mapping
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 from homeassistant.components.binary_sensor import (  # type: ignore[attr-defined, unused-ignore]
     DOMAIN as PLATFORM,
@@ -19,7 +22,7 @@ from homeassistant.const import (
     CONF_NAME,
     STATE_ON,
 )
-from homeassistant.core import CALLBACK_TYPE, HassJob, HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, HassJob, HomeAssistant, State, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import (
     async_dispatcher_connect,
@@ -34,8 +37,11 @@ from OWNd.message import (
     MESSAGE_TYPE_MOTION_TIMEOUT,
     MESSAGE_TYPE_PIR_SENSITIVITY,
     OWNAuxEvent,
+    OWNCommand,
     OWNDryContactCommand,
     OWNDryContactEvent,
+    OWNHeatingCommand,
+    OWNHeatingEvent,
     OWNLightingCommand,
     OWNLightingEvent,
 )
@@ -45,6 +51,7 @@ from .const import (
     CONF_DEVICE_CLASS,
     CONF_DEVICE_MODEL,
     CONF_ENTITY_NAME,
+    CONF_ICON,
     CONF_INVERTED,
     CONF_INVERTED_BINARY_SENSORS,
     CONF_MANUFACTURER,
@@ -59,11 +66,17 @@ from .const import (
 from .discovery import Address, DeviceContext, PlatformDiscovery, is_motion_end
 from .gateway import MyHOMEGatewayHandler
 from .myhome_device import MyHOMEEntity
+from .thermo_switch import has_thermo_switch_subentry, load_thermo_switch_subentries
 from .where_grammar import (
     bus_interface_from_message,
     canonical_contact_where,
     contact_where_aliases,
     padded_contact_where,
+    parse_thermo_actuator_where,
+    thermo_dim20_is_active,
+    thermo_dim20_level,
+    thermo_pump_call_info,
+    thermo_pump_dim20_target,
     where_param,
 )
 
@@ -125,10 +138,21 @@ ALL_DEVICE_CLASS_SUFFIXES = tuple(
 )
 
 
+def _supports_config_subentry_id(cb: Any) -> bool:
+    """Return True if ``async_add_entities`` accepts ``config_subentry_id``."""
+    target = inspect.unwrap(getattr(cb, "func", cb))
+    code = getattr(target, "__code__", None)
+    if not isinstance(code, types.CodeType):
+        return False
+    n_args = code.co_argcount + code.co_kwonlyargcount
+    return "config_subentry_id" in code.co_varnames[:n_args]
+
+
 async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
     """Set up the binary sensors of a gateway: dry contacts (WHO=25), auxiliary
-    channels (WHO=9) and motion sensors (WHO=1), each restored from the registry,
-    then created from myhome.yaml, then discovered from the bus.
+    channels (WHO=9), motion sensors (WHO=1), and WHO=4 circulation pumps (``0#N``),
+    each restored from the registry, then created from myhome.yaml / subentries,
+    then discovered from the bus (WHO 1/25 only).
 
     Unique ids carry the device class (``{mac}-25-31-opening``), and the same
     contact may be spelled ``0031`` or ``31``: every entity is remembered under
@@ -138,6 +162,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
     answers to both.
     """
     runtime = config_entry.runtime_data
+    load_thermo_switch_subentries(config_entry, runtime.platforms)
     gateway = runtime.gateway
     mac = config_entry.data[CONF_MAC]
     configured = runtime.platforms.get(PLATFORM, {})
@@ -316,6 +341,115 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
         if isinstance(where, str) and where and any(k in ctx_discovery["1"].known for k in _spellings(where)):
             ctx_discovery["1"].route(message, Address.from_device_id(where))
 
+    # ── WHO 4: zone-0 circulation pump binary sensors (``0#1``..``0#9``) ──
+    def who4_pump_registry_address(entry: Any) -> Address | None:
+        classified = _classify_registry_entry(entry, gateway.mac, mac)
+        if classified is None or classified[0] != "4":
+            return None
+        base = Address.from_device_id(classified[1])
+        return Address(f"4-{base.clean_where}", base.interface)
+
+    def stale_thermo_pump(entry: Any, ctx: DeviceContext) -> bool:
+        if str(ctx.cfg.get(CONF_WHO) or "") == "4":
+            return False
+        return not has_thermo_switch_subentry(
+            config_entry,
+            ctx.address.clean_where,
+            ctx.address.interface,
+            subentry_id=getattr(entry, "config_subentry_id", None),
+            platform="binary_sensor",
+        )
+
+    def build_thermo_pump(ctx: DeviceContext) -> MyHOMEThermoPumpBinarySensor | None:
+        cfg = ctx.cfg
+        try:
+            norm_where, zone, actuator, norm_if = parse_thermo_actuator_where(
+                ctx.address.clean_where, ctx.address.interface
+            )
+        except ValueError:
+            return None
+        if zone != "0" or actuator is None:
+            return None
+        suffix = f"{norm_where}I{norm_if}" if norm_if else norm_where
+        name_val = cfg.get(CONF_NAME)
+        name = str(name_val) if name_val else f"Thermo Pump {suffix}"
+        raw_entity_name = cfg.get(CONF_ENTITY_NAME)
+        entity_name = str(raw_entity_name) if raw_entity_name is not None else None
+        raw_icon = cfg.get(CONF_ICON)
+        icon = str(raw_icon) if raw_icon is not None else None
+        device_class = (
+            cfg.get(CONF_DEVICE_CLASS)
+            or cfg.get("device_class")
+            or BinarySensorDeviceClass.RUNNING
+        )
+        manufacturer = str(cfg.get(CONF_MANUFACTURER) or "BTicino S.p.A.")
+        model = str(cfg.get(CONF_DEVICE_MODEL) or "Thermo Pump Actuator")
+        device_id = f"{norm_where}{BUS_ROUTING}{norm_if}" if norm_if else norm_where
+        raw_sub_id = cfg.get("subentry_id")
+        subentry_id = str(raw_sub_id) if raw_sub_id else None
+        return MyHOMEThermoPumpBinarySensor(
+            hass=hass,
+            name=name,
+            entity_name=entity_name,
+            icon=icon,
+            device_id=device_id,
+            where=norm_where,
+            actuator=actuator,
+            interface=norm_if,
+            device_class=str(device_class),
+            manufacturer=manufacturer,
+            model=model,
+            gateway=gateway,
+            subentry_id=subentry_id,
+        )
+
+    def thermo_pump_known_keys(ctx: DeviceContext) -> list[str]:
+        norm_where, _zone, _act, norm_if = parse_thermo_actuator_where(
+            ctx.address.clean_where, ctx.address.interface
+        )
+        pump_key = f"{norm_where}{BUS_ROUTING}{norm_if}" if norm_if else norm_where
+        bus_key = norm_if or "local"
+        return [
+            k
+            for k in (
+                ctx.key,
+                f"4-{ctx.address.clean_key}",
+                ctx.config_id or "",
+                f"thermo_pump:{pump_key}",
+                f"thermo_pump_bs_bus:{bus_key}",
+            )
+            if k
+        ]
+
+    def thermo_pump_bus_address(message: Any) -> Address | None:
+        dim20_target = thermo_pump_dim20_target(message)
+        if dim20_target is not None:
+            pump_id, iface = dim20_target
+            return Address(f"4-0#{pump_id}", iface)
+        call = thermo_pump_call_info(message)
+        if call is not None and call[2] is not None:
+            return Address(f"4-0#{call[2]}", call[3])
+        return None
+
+    def thermo_pump_route_keys(message: Any, address: Address | None) -> list[str]:
+        dim20_target = thermo_pump_dim20_target(message)
+        if dim20_target is not None:
+            pump_id, iface = dim20_target
+            pump_key = f"0#{pump_id}{BUS_ROUTING}{iface}" if iface else f"0#{pump_id}"
+            return [f"thermo_pump:{pump_key}"]
+        call = thermo_pump_call_info(message)
+        if call is not None:
+            _active, _calling_zone, call_pump, call_iface = call
+            if call_pump is not None:
+                pump_key = (
+                    f"0#{call_pump}{BUS_ROUTING}{call_iface}"
+                    if call_iface
+                    else f"0#{call_pump}"
+                )
+                return [f"thermo_pump:{pump_key}"]
+            return [f"thermo_pump_bs_bus:{call_iface or 'local'}"]
+        return []
+
     common = dict(hass=hass, config_entry=config_entry, async_add_entities=async_add_entities, platform=PLATFORM)
     ctx_discovery["25"] = PlatformDiscovery(
         who="25", event_type=OWNDryContactEvent, build=build_dry_contact,
@@ -335,12 +469,32 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
         known_keys=known_keys, route_keys=route_keys, address=_motion_address,
         on_general=anonymous_sensor_reply, **common,  # type: ignore
     )
+    ctx_discovery["4"] = PlatformDiscovery(
+        who="4", event_type=None, build=build_thermo_pump,
+        announce=False, general_is_device=True,
+        registry_address=who4_pump_registry_address, reject_registry_entry=stale_thermo_pump,
+        accept=lambda ctx: ctx.source != "bus" and str(ctx.cfg.get(CONF_WHO) or "") == "4",
+        known_keys=thermo_pump_known_keys, route_keys=thermo_pump_route_keys,
+        address=thermo_pump_bus_address,
+        yaml_device_id=lambda address: f"4-{address.clean_key}", **common,  # type: ignore
+    )
 
     entities: list[Entity] = []
     for discovery in ctx_discovery.values():
         entities.extend(discovery.start(listen=False, add=False))
     if entities:
-        async_add_entities(entities)
+        if _supports_config_subentry_id(async_add_entities):
+            by_subentry: defaultdict[str | None, list[Entity]] = defaultdict(list)
+            for ent in entities:
+                by_subentry[getattr(ent, "_subentry_id", None)].append(ent)
+            add_cb = cast(Any, async_add_entities)
+            for sub_id, group in by_subentry.items():
+                if sub_id is None:
+                    async_add_entities(group)
+                else:
+                    add_cb(group, config_subentry_id=sub_id)
+        else:
+            async_add_entities(entities)
 
     @callback
     def _handle_binary_sensor_message(msg: typing.Any) -> None:
@@ -512,11 +666,15 @@ def classify_binary_sensor_registry_entry(
 ) -> tuple[str, str] | None:
     """``(who, candidate id)`` of a registry entry, from its unique id or device class.
 
-    Auxiliary channels first (an aux channel may carry the motion class), then
-    dry contacts, then motion sensors.
+    WHO=4 zone-0 pumps (``4-0#N``) first, then auxiliary channels (an aux channel
+    may carry the motion class), then dry contacts, then motion sensors.
     """
     unique_id = str(entry.unique_id or "")
     after_mac = unique_id.replace(f"{gateway_mac}-", "", 1).replace(f"{entry_mac}-", "", 1)
+    if after_mac.startswith("4-0#"):
+        return "4", _strip_class_suffix(after_mac[2:])
+    if "-4-0#" in unique_id:
+        return "4", _strip_class_suffix("0#" + unique_id.split("-4-0#", 1)[1])
     if after_mac.startswith("9-") or "-9-" in unique_id:
         raw = after_mac.replace("9-", "", 1) if after_mac.startswith("9-") else after_mac
         return "9", _strip_class_suffix(raw)
@@ -1030,3 +1188,198 @@ class MyHOMEMotionSensor(MyHOMEEntity, BinarySensorEntity):
             if message.pir_sensitivity is not None and 0 <= message.pir_sensitivity < len(PIR_SENSITIVITY):
                 self._attr_extra_state_attributes["Sensitivity"] = PIR_SENSITIVITY[message.pir_sensitivity]
         self._write_motion_state(force_update=True)
+
+
+class MyHOMEThermoPumpBinarySensor(MyHOMEEntity, BinarySensorEntity):
+    """Read-only binary sensor for a WHO=4 zone-0 circulation pump actuator (``0#1``..``0#9``).
+
+    Tracks pump running state from Dimension 20 frames (``*#4*0#N*20*0/1##``) and
+    active calling zones from ``WHAT 4001`` / ``4002`` pump demand calls
+    (``*4*4001#Z*0#N##``, ``*4*4002#Z*0#N##``, ``*4*4002*Z##``, ``*4*4002*0#N##``).
+    """
+
+    _name_from_device_class = True
+    _unrecorded_attributes = frozenset({"output_level"})
+
+    def __init__(
+        self,
+        hass: HomeAssistant | None,
+        name: str,
+        entity_name: str | None,
+        icon: str | None,
+        device_id: str,
+        where: str,
+        actuator: str,
+        interface: str | None,
+        device_class: str | None,
+        manufacturer: str,
+        model: str,
+        gateway: MyHOMEGatewayHandler,
+        subentry_id: str | None = None,
+    ) -> None:
+        super().__init__(
+            hass=hass,
+            name=name,
+            platform=PLATFORM,
+            device_id=device_id,
+            who="4",
+            where=where,
+            manufacturer=manufacturer,
+            model=model,
+            gateway=gateway,
+            entity_name=entity_name,
+        )
+        self._actuator = actuator
+        self._interface = interface
+        self._subentry_id = subentry_id
+        self._full_where = (
+            f"{self._where}{BUS_ROUTING}{self._interface}"
+            if self._interface is not None
+            else self._where
+        )
+        self._requesting_zones: set[int] = set()
+        self._output_level: int | None = None
+        if device_class:
+            try:
+                self._attr_device_class = BinarySensorDeviceClass(device_class)
+            except ValueError:
+                self._attr_device_class = BinarySensorDeviceClass.RUNNING
+        else:
+            self._attr_device_class = BinarySensorDeviceClass.RUNNING
+        if icon is not None:
+            self._attr_icon = icon
+        self._attr_is_on = None
+        interface_refused = self._interface is not None and (
+            getattr(gateway, "interface_zone_request_refused", False) is True
+        )
+        self._poll_on_add = not interface_refused and not callable(
+            getattr(gateway, "watch_zone_actuators", None)
+        )
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return pump addressing, requesting zones, and optional proportional output."""
+        attrs: dict[str, Any] = {
+            "zone": 0,
+            "pump": int(self._actuator),
+            "actuator": int(self._actuator),
+            "requesting_zones": sorted(self._requesting_zones),
+        }
+        if self._output_level is not None:
+            attrs["output_level"] = self._output_level
+        if self._interface is not None:
+            attrs["Int"] = self._interface
+        return attrs
+
+    async def async_restore_last_state(self, last_state: State) -> None:
+        """Restore pump ON/OFF state and (while ON) active requesting zones across restarts."""
+        if (
+            self._attr_is_on is None
+            and last_state is not None
+            and last_state.state not in ("unknown", "unavailable")
+        ):
+            self._attr_is_on = last_state.state == STATE_ON
+            if self._attr_is_on and not self._requesting_zones:
+                raw_zones = last_state.attributes.get("requesting_zones")
+                if isinstance(raw_zones, (list, tuple)):
+                    self._requesting_zones = {
+                        z
+                        for z in raw_zones
+                        if isinstance(z, int) and not isinstance(z, bool) and 1 <= z <= 99
+                    }
+
+    async def async_added_to_hass(self) -> None:
+        """Subscribe to gateway Dimension 20 polling and reconnect resyncs."""
+        await super().async_added_to_hass()
+        watch = getattr(self._gateway_handler, "watch_zone_actuators", None)
+        interface_refused = self._interface is not None and (
+            getattr(self._gateway_handler, "interface_zone_request_refused", False)
+            is True
+        )
+        if callable(watch) and not interface_refused:
+            self.async_on_remove(watch(self._full_where))
+
+    async def async_update(self) -> None:
+        """Request Dimension 20 status of this pump (``*#4*0#N*20##``) when forwarded."""
+        read_refused = getattr(self._gateway_handler, "actuator_read_refused", None)
+        refused = read_refused(self._full_where) if callable(read_refused) else None
+        if not isinstance(refused, bool):
+            refused = getattr(self._gateway_handler, "actuator_request_refused", False) is True
+        if refused:
+            return
+        if (
+            self._interface is not None
+            and getattr(self._gateway_handler, "interface_zone_request_refused", False)
+            is True
+        ):
+            return
+        cmd = cast(OWNCommand, OWNCommand.parse(f"*#4*{self._full_where}*20##"))
+        await self._gateway_handler.send_status_request(cmd)
+
+    @callback
+    def handle_event(self, message: OWNHeatingEvent | OWNHeatingCommand) -> None:
+        """Update pump state from Dimension 20 frames or requesting zones from WHAT 4001/4002."""
+        if getattr(message, "is_translation", None) is True:
+            return
+
+        dim20_target = thermo_pump_dim20_target(message)
+        if dim20_target is not None:
+            pump_id, iface = dim20_target
+            if pump_id != self._actuator or iface != self._interface:
+                return
+            dim20_active = thermo_dim20_is_active(message)
+            if dim20_active is None:
+                return
+            dim20_level = thermo_dim20_level(message)
+            prev_on = self._attr_is_on
+            self._attr_is_on = dim20_active
+            if dim20_level is not None:
+                self._output_level = dim20_level
+            elif self._output_level is not None:
+                if dim20_active:
+                    self._output_level = None
+                else:
+                    self._output_level = 0
+            if prev_on is True and not dim20_active:
+                self._requesting_zones.clear()
+            self._bus_state_complete = True
+            LOGGER.debug(
+                "%s %s",
+                self._gateway_handler.log_id,
+                message.human_readable_log,
+            )
+            self._publish_state()
+            return
+
+        call = thermo_pump_call_info(message)
+        if call is None:
+            return
+        active, calling_zone, call_pump, call_iface = call
+        if call_iface != self._interface:
+            return
+        changed = False
+        if active:
+            if call_pump == self._actuator and calling_zone is not None:
+                if calling_zone not in self._requesting_zones:
+                    self._requesting_zones.add(calling_zone)
+                    changed = True
+        else:
+            if call_pump is None and calling_zone is not None:
+                if calling_zone in self._requesting_zones:
+                    self._requesting_zones.discard(calling_zone)
+                    changed = True
+            elif call_pump == self._actuator:
+                if calling_zone is not None:
+                    if calling_zone in self._requesting_zones:
+                        self._requesting_zones.discard(calling_zone)
+                        changed = True
+                elif self._requesting_zones:
+                    self._requesting_zones.clear()
+                    changed = True
+        if changed:
+            LOGGER.debug(
+                "%s %s",
+                self._gateway_handler.log_id,
+                message.human_readable_log,
+            )
+            self._publish_state()

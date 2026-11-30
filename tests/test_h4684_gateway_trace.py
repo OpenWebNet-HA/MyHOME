@@ -155,10 +155,10 @@ def test_lgrh4684_synthetic_identification_trace_replay():
          patch("custom_components.myhome.gateway.async_create_identity_corrected_issue") as corrected_issue:
         h = _create_mock_handler({"name": "LGRH4684"})
 
-        # Step 1: Gateway reports device type code 20 on WHO 13 (unmapped in WHO 13 tables)
+        # Step 1: Gateway reports device type code 20 on WHO 13 (Gen 1 bt_device table -> LGRH4684)
         h._handle_gateway_diagnostics(OWNEvent.parse("*#13**15*20##"))
         assert h._who13["code"] == "20"
-        assert h._who13["model"] is None
+        assert h._who13["model"] == "LGRH4684"
 
         # Step 2: Gateway reports WHO 1013 diagnostic object model 26 (settles model)
         h._handle_gateway_identity_diagnostics(OWNEvent.parse("*#1013**1*26*15*5*0##"))

@@ -91,16 +91,28 @@ def test_official_table_is_the_2006_document_verbatim():
     assert "MH200N" not in {GATEWAY_DEVICE_TYPE_MAP[c] for c in WHO13_OFFICIAL_DEVICE_TYPES}
     assert GATEWAY_DEVICE_TYPE_MAP["44"] == "MH200N"
     # code 200: observed on F454 (#370, #420), MyHOMEServer1 (#292 / #297, #420), MH202 (#420);
-    # reported for F461 (#370), observed on H4890 (#466), observed on MH201 (OWNd#116)
+    # reported for F461 (#370), observed on H4890 (#466), MH201 (OWNd#116), and 3488 (fw 3.2.5 live)
     assert WHO13_OBSERVED_DEVICE_TYPES == {
+        "12": ("F453AV",),
         "16": ("F453",),
+        "17": ("INTERF2FIP",),
+        "18": ("LGRF452", "F452"),
+        "19": ("LGRMH200", "MH200"),
+        "20": ("LGRH4684", "H4684", "H/L4684", "L4684"),
         "23": ("H4684", "H/L4684", "L4684"),
-        "200": ("F454", "MyHomeServer1", "MH202", "F461", "H4890", "MH201"),
+        "27": ("L4686SDK",),
+        "44": ("MH200N",),
+        "200": ("F454", "MyHomeServer1", "MH202", "F461", "H4890", "MH201", "3488", "F455", "F459"),
     }
     assert WHO13_SHARED_DEVICE_TYPES == {"200"}
     assert WHO13_SHARED_DEVICE_TYPES <= set(WHO13_OBSERVED_DEVICE_TYPES)
     # every model a shared WHO=13 code may stand for has a WHO=1013 code that settles it
-    who1013_families = {gateway_model_family(m) for models in WHO1013_OBJECT_MODELS.values() for m in models}
+    who1013_families = {
+        gateway_model_family(m)
+        for table in (WHO1013_OBJECT_MODELS, WHO1013_OBSERVED_OBJECT_MODELS)
+        for models in table.values()
+        for m in models
+    }
     for code in WHO13_SHARED_DEVICE_TYPES:
         for model in WHO13_OBSERVED_DEVICE_TYPES[code]:
             assert gateway_model_family(model) in who1013_families, (code, model)
@@ -111,7 +123,19 @@ def test_official_table_is_the_2006_document_verbatim():
             assert model not in seen, (model, seen.get(model), code)
             seen[model] = code
     assert not set(WHO1013_OBSERVED_OBJECT_MODELS) & set(WHO1013_OBJECT_MODELS)
-    assert WHO1013_OBSERVED_OBJECT_MODELS == {"16": ("F453",)}
+    assert WHO1013_OBSERVED_OBJECT_MODELS == {
+        "2": ("MHServer",),
+        "6": ("F452",),
+        "7": ("F452V",),
+        "11": ("MHServer2",),
+        "16": ("F453",),
+        "22": ("F453",),
+        "23": ("INTERF2FIP",),
+        "24": ("LGRF452", "F452"),
+        "25": ("LGRMH200", "MH200"),
+        "29": ("H4684_IP", "H4684", "H/L4684", "L4684"),
+        "128": ("3488", "067259"),
+    }
 
 
 # ── reading a code ───────────────────────────────────────────────────────
@@ -127,26 +151,31 @@ def test_third_party_table_is_the_nmap_device_table():
     tentative "F454 (new?)".
     """
     assert WHO13_THIRD_PARTY_DEVICE_TYPES == {
-        "12": ("F453AV",),
         "15": ("F427",),
-        "27": ("L4686SDK",),
-        "44": ("MH200N",),
         "51": ("F454",),
     }
     # the three tables never fight over a code
     assert not set(WHO13_THIRD_PARTY_DEVICE_TYPES) & set(WHO13_OFFICIAL_DEVICE_TYPES)
     assert not set(WHO13_THIRD_PARTY_DEVICE_TYPES) & set(WHO13_OBSERVED_DEVICE_TYPES)
-    # a code from it labels an unconfigured gateway but never contradicts a configured one
-    r = read_who13("12")
-    assert (r.canonical, r.certain, r.basis) == ("F453AV", False, "an independent implementation")
-    assert r.compatible_with("F453AV") is True
+    # a third-party code (51 -> F454) labels an unconfigured gateway but never contradicts a configured one
+    r = read_who13("51")
+    assert (r.canonical, r.certain, r.basis) == ("F454", False, "an independent implementation")
+    assert r.compatible_with("F454") is True
     assert r.compatible_with("MH200") is None
+    assert resolve(Evidence(who13_code="51")).model == "F454"
+    assert resolve(Evidence(manual="MH200", who13_code="51")).corrected_from is None
+    assert resolve(Evidence(technical="MH200", technical_source=IDENTIFICATION_SSDP, who13_code="51")).conflict is None
+    # ...and it is no longer reported as an unknown code asking for a trace
+    assert resolve(Evidence(who13_code="51")).unknown_code is None
+    # code 12 (F453AV) and code 16 (F453), originally from Nmap, are now promoted to field/firmware evidence
+    r12 = read_who13("12")
+    assert (r12.canonical, r12.certain, r12.basis) == ("F453AV", False, "field evidence")
+    assert r12.compatible_with("F453AV") is True
+    assert r12.compatible_with("MH200") is None
     assert resolve(Evidence(who13_code="12")).model == "F453AV"
     assert resolve(Evidence(manual="MH200", who13_code="12")).corrected_from is None
     assert resolve(Evidence(technical="MH200", technical_source=IDENTIFICATION_SSDP, who13_code="12")).conflict is None
-    # ...and it is no longer reported as an unknown code asking for a trace
     assert resolve(Evidence(who13_code="12")).unknown_code is None
-    # code 16 (F453), originally from Nmap, is now promoted to field evidence (Discussion #856)
     r16 = read_who13("16")
     assert (r16.canonical, r16.certain, r16.basis) == ("F453", False, "field evidence")
     assert r16.compatible_with("F453") is True
@@ -178,7 +207,7 @@ def test_who13_and_who1013_are_separate_identifier_spaces():
     differ = {m: (by_model_who13[m], by_model_who1013[m]) for m in by_model_who13.keys() & by_model_who1013.keys()
               if by_model_who13[m] != by_model_who1013[m]}
     agree = {m for m in by_model_who13.keys() & by_model_who1013.keys() if by_model_who13[m] == by_model_who1013[m]}
-    assert differ == {"F453": ("16", "42"), "H4684": ("23", "19")}
+    assert differ == {"F453": ("16", "42"), "H4684": ("23", "19"), "LGRH4684": ("20", "26")}
     assert agree == {"MH200", "F453AV", "MH200N", "F454"}
     # and the shared WHO=13 code has no counterpart at all in the WHO=1013 space
     assert "200" not in WHO1013_OBJECT_MODELS
@@ -519,7 +548,7 @@ def test_ssdp_model_never_relabelled_and_conflict_raises_repair(dev_reg, issues)
     ident = h.identification()
     assert ident["who13_code"] == "200"
     assert ident["who13_model_official"] is None
-    assert ident["who13_model_observed"] == "F454 / MyHomeServer1 / MH202 / F461 / H4890 / MH201"
+    assert ident["who13_model_observed"] == "F454 / MyHomeServer1 / MH202 / F461 / H4890 / MH201 / 3488 / F455 / F459"
     assert ident["conflict"] is None
     # ...and, the code being shared, WHO=1013 is asked to cross-check the announcement
     assert str(h._command_pool.send_buffer.get_nowait()["message"]) == "*#1013**1##"
@@ -548,7 +577,7 @@ def test_f454_and_mhs1_with_code_200_have_no_conflict(dev_reg, issues):
         corrected.assert_not_called()
         ident = h.identification()
         assert ident["who13_code"] == "200"
-        assert ident["who13_model_observed"] == "F454 / MyHomeServer1 / MH202 / F461 / H4890 / MH201"
+        assert ident["who13_model_observed"] == "F454 / MyHomeServer1 / MH202 / F461 / H4890 / MH201 / 3488 / F455 / F459"
         assert ident["conflict"] is None
 
 
@@ -583,7 +612,7 @@ def test_manual_model_with_unverified_observed_code_keeps_model_without_conflict
     create.assert_not_called()
     assert h._identity_conflict is None
     ident = h.identification()
-    assert ident["who13_model_official"] is None and ident["who13_model_observed"] == "F454 / MyHomeServer1 / MH202 / F461 / H4890 / MH201"
+    assert ident["who13_model_official"] is None and ident["who13_model_observed"] == "F454 / MyHomeServer1 / MH202 / F461 / H4890 / MH201 / 3488 / F455 / F459"
     assert ident["conflict"] is None
     assert ident["who1013_code"] is None and ident["who1013_model"] is None
     # the shared code is the cue to ask WHO=1013, whatever the source
@@ -643,7 +672,7 @@ def test_ssdp_model_with_unverified_observed_code_keeps_model_without_conflict(d
     create.assert_not_called()
     corrected.assert_not_called()
     ident = h.identification()
-    assert ident["who13_model_observed"] == "F454 / MyHomeServer1 / MH202 / F461 / H4890 / MH201"
+    assert ident["who13_model_observed"] == "F454 / MyHomeServer1 / MH202 / F461 / H4890 / MH201 / 3488 / F455 / F459"
     assert ident["conflict"] is None
     assert str(h._command_pool.send_buffer.get_nowait()["message"]) == "*#1013**1##"
 
@@ -1399,4 +1428,205 @@ def test_observed_who1013_f453_code_16_precedence_and_non_contradiction(dev_reg,
     assert res_certain_who1013.model == "F453"
     assert res_certain_who1013.corrected_from == "MH200"
     assert res_certain_who1013.corrected_reading == read_who1013("42")
+
+
+def test_who1013_ignores_remote_where_and_3field_8e_collision(dev_reg, issues):
+    """Remote bus WHO=1013 replies (non-empty WHERE) and 3-field libdiag.so 8E collisions do not overwrite gateway identity."""
+    h = _handler({"name": "F461"}, title="F461 Gateway")
+    h._handle_gateway_identity_diagnostics(OWNEvent.parse("*#1013**1*134*15*5*0##"))
+    assert h._who1013["code"] == "134"
+    assert h._who1013["model"] == "F461"
+
+    # Remote SCS bus device at address 260 replying to WHO 1013 DIM 1 must be ignored
+    h._handle_gateway_identity_diagnostics(OWNEvent.parse("*#1013*260*1*51*15*5*0##"))
+    assert h._who1013["code"] == "134"
+    assert h._who1013["model"] == "F461"
+
+    # Non-empty WHERE="0" remote/forwarded reply must also be ignored
+    h._handle_gateway_identity_diagnostics(OWNEvent.parse("*#1013*0*1*51*15*5*0##"))
+    assert h._who1013["code"] == "134"
+
+    # libdiag.so Firmware Bug 2 (s2o_basicDiagnostics 8E emitted as 3-field DIM 1) must be ignored
+    h._handle_gateway_identity_diagnostics(OWNEvent.parse("*#1013**1*51*15*5##"))
+    assert h._who1013["code"] == "134"
+    assert h._who1013["model"] == "F461"
+
+    # Gen 0 single-value local reply (*#1013**1*4##) is still accepted
+    h_gen0 = _handler({"name": "Generic"}, title="Generic Gateway")
+    h_gen0.gateway.model_name = "Generic"
+    h_gen0._handle_gateway_identity_diagnostics(OWNEvent.parse("*#1013**1*4##"))
+    assert h_gen0._who1013["code"] == "4"
+    assert h_gen0._who1013["model"] == "MH200"
+
+
+@pytest.mark.parametrize("model", ("F461", "F460", "MyHomeServer1", "3488"))
+def test_tz_999_suppressed_on_all_local_manage_time_gateways(dev_reg, issues, model):
+    """F461, F460, MyHomeServer1, and 3488 emit TZ 999 natively and must not raise a timezone repair."""
+    h = _handler({"name": model}, title=f"{model} Gateway")
+    with (
+        patch("custom_components.myhome.gateway.async_create_unconfigured_timezone_issue") as create_tz,
+        patch("custom_components.myhome.gateway.async_delete_unconfigured_timezone_issue") as delete_tz,
+    ):
+        h._handle_gateway_diagnostics(OWNEvent.parse("*#13**0*12*30*00*999##"))
+    create_tz.assert_not_called()
+    delete_tz.assert_called_once()
+
+
+def test_model_spellings_and_gateway_tiers():
+    """Verify newly added firmware/catalogue aliases resolve to canonical models and tiers."""
+    from OWNd.profiles import F450Profile, GenericGatewayProfile, L4686SDKProfile
+
+    from custom_components.myhome.const import WHO1013_OBJECT_MODELS
+    from custom_components.myhome.gateway import _profile_for_model, _resolve_model_key
+    from custom_components.myhome.topology import gateway_tier
+
+    for raw, expected in (
+        ("HW4890", "H4890"),
+        ("LN4890A", "H4890"),
+        ("LGRF452", "F452"),
+        ("LGRMH200", "MH200"),
+        ("H4684_IP", "H4684"),
+        ("003597", "F450"),
+        ("03597", "F450"),
+        ("003599", "F458"),
+        ("4686SDK", "L4686SDK"),
+        ("L4686USB", "L4686SDK"),
+        ("N4686SDK", "L4686SDK"),
+        ("NT4686SDK", "L4686SDK"),
+        ("3559", "L4686SDK"),
+        ("03559", "L4686SDK"),
+        ("003559", "L4686SDK"),
+        ("088230", "L4686SDK"),
+    ):
+        assert _resolve_model_key(raw) == expected, raw
+
+    # Spaced Legrand SKU formatting still resolves via _profile_for_model
+    assert isinstance(_profile_for_model("0 035 97"), F450Profile)
+    assert isinstance(_profile_for_model("0 882 30"), L4686SDKProfile)
+
+    # Delimiter-separated MAC/IP/date/version fragments must NOT bypass OWNd's delimiter guard
+    for non_model in (
+        "06:72:92",
+        "06.72.92",
+        "06-72-92",
+        "06 72 92",
+        "34:88",
+        "34-88",
+        "35:59",
+        "35-59",
+        "35/59",
+        "35_59",
+        "35 59",
+        "00-35-97",
+        "00:35:99",
+        "08-82-30",
+        "f4:54",
+    ):
+        assert isinstance(_profile_for_model(non_model), GenericGatewayProfile), non_model
+
+    # WHO 1013 modobj table includes F450 (52) and F460 (132)
+    assert WHO1013_OBJECT_MODELS["52"] == ("F450", "003597")
+    assert WHO1013_OBJECT_MODELS["132"] == ("F460",)
+
+    # F460 stays Tier 3 because stock fw 2.0.12 BlockWho blocks LAN TCP WHOs
+    assert gateway_tier("F459") == 1
+    assert gateway_tier("F460") == 3
+    assert gateway_tier("F455") == 1
+    assert gateway_tier("3488") == 2
+    assert gateway_tier("067259") == 2
+    assert gateway_tier("HW4890") == 2
+    assert gateway_tier("F450") == 3
+    assert gateway_tier("L4686SDK") == 3
+
+
+def test_who1013_code_52_and_132_identification_and_tz999_suppression(dev_reg, issues):
+    """WHO 1013 DIM 1 identifies F450 (code 52) and F460 (code 132) and suppresses F460 TZ=999."""
+    h_f450 = _handler({"name": "Generic"}, title="Generic Gateway")
+    h_f450.gateway.model_name = "Generic"
+    h_f450._handle_gateway_identity_diagnostics(OWNEvent.parse("*#1013**1*52*15*1*0##"))
+    assert h_f450._who1013["code"] == "52"
+    assert h_f450._who1013["model"] == "F450"
+
+    h_f460 = _handler({"name": "Generic"}, title="Generic Gateway")
+    h_f460.gateway.model_name = "Generic"
+    with (
+        patch("custom_components.myhome.gateway.async_create_unconfigured_timezone_issue") as create_tz,
+        patch("custom_components.myhome.gateway.async_delete_unconfigured_timezone_issue") as delete_tz,
+    ):
+        h_f460._handle_gateway_identity_diagnostics(OWNEvent.parse("*#1013**1*132*15*5*0##"))
+        assert h_f460._who1013["code"] == "132"
+        assert h_f460._who1013["model"] == "F460"
+        h_f460._handle_gateway_diagnostics(OWNEvent.parse("*#13**0*12*30*00*999##"))
+    create_tz.assert_not_called()
+    assert delete_tz.called
+
+
+def test_resolve_model_key_spaced_skus_hyphen_guard_and_tx_rx_symmetry():
+    """Cover spaced Legrand SKUs, digit-bound hyphen rejection, MagicMock safety, and TX/RX symmetry."""
+    from unittest.mock import MagicMock
+
+    from custom_components.myhome.gateway import (
+        SOUND_STATUS_REQUEST_REFUSED,
+        _resolve_model_key,
+    )
+    from custom_components.myhome.services import _handler_supports_who
+    from custom_components.myhome.topology import gateway_tier
+
+    # Spaced Legrand 6-digit SKUs resolve to canonical models and tiers
+    for raw, expected in (
+        ("0 035 98", "F454"),
+        ("Legrand 0 035 98", "F454"),
+        ("0 035 97", "F450"),
+        ("0 035 59", "L4686SDK"),
+        ("0 672 59", "3488"),
+        ("0 035 65", "MH200N"),
+        ("0 035 35", "MH202"),
+        ("0 035 94", "F455"),
+        ("BTicino-3488", "3488"),
+        ("3488-HomeTouch", "3488"),
+        ("MH-200", "MH200"),
+    ):
+        assert _resolve_model_key(raw) == expected, raw
+    assert gateway_tier("0 035 98") == 1
+
+    # Digit-bound hyphenated fragments never false-match models or numeric SKUs
+    for bad in ("3488-01", "01-3488", "34-88", "00-35-98", "00-35-97"):
+        assert _resolve_model_key(bad) not in ("3488", "F454", "F450"), bad
+    assert _resolve_model_key("00-35-98") == ""
+
+    # MagicMock profile mocking only supports_who=False must not be overridden by auto-created supports_who_rx
+    h_mock = _handler({"name": "Generic"}, title="Generic")
+    mock_prof = MagicMock()
+    mock_prof.supports_who = MagicMock(return_value=False)
+    h_mock.gateway.profile = mock_prof
+    assert h_mock._profile_supports_who(16) is False
+    assert h_mock._profile_supports_who_tx(16) is False
+
+    # Standby is_who_available uses TX for command subsystems (WHO 15 on MH201, WHO 14) and RX for WHO 8
+    h_pri = _handler({"name": "F461"}, title="Primary")
+    h_pri._available = False
+    h_mh201 = _handler({"name": "MH201"}, title="Standby MH201")
+    h_mh201._available = True
+    h_pri._get_standby_gateway = lambda: h_mh201  # type: ignore[method-assign]
+    assert h_pri.is_who_available(1) is True
+    assert h_pri.is_who_available(14) is True
+    assert h_pri.is_who_available(15) is False
+
+    h_3488 = _handler({"name": "3488"}, title="Standby 3488")
+    h_3488._available = True
+    h_pri._get_standby_gateway = lambda: h_3488  # type: ignore[method-assign]
+    assert h_pri.is_who_available(8) is True
+    assert h_pri.is_who_available(6) is False
+
+    # services._handler_supports_who prefers TX capability (remote F460 blocks WHO 1 over LAN)
+    h_f460 = _handler({"host": "192.168.1.50", "name": "F460"}, title="Remote F460")
+    assert _handler_supports_who(h_f460, 1) is False
+    h_f460_local = _handler({"host": "127.0.0.1", "name": "F460"}, title="Local F460")
+    assert _handler_supports_who(h_f460_local, 1) is True
+
+    # F455 has no WHO 16 and refuses *#16*0*5##
+    assert "F455" in SOUND_STATUS_REQUEST_REFUSED
+
+
+
 

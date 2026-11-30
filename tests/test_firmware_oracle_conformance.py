@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -58,31 +59,26 @@ def test_firmware_oracle_integrity():
     assert "MyHomeServer1 028206" in gateway_names
 
 
-# Oracle clock normalizer placeholders used in who13-clock*.tsv so verdicts stay
-# deterministic across wall-clock time; substitute valid concrete fields before parsing.
-_ORACLE_CLOCK_PLACEHOLDERS: tuple[tuple[str, str], ...] = (
-    ("{UTC}", "12"),
-    ("{M}", "34"),
-    ("{S}", "56"),
-    ("{W}", "03"),
-    ("{D}", "21"),
-    ("{MO}", "10"),
-    ("{Y}", "2026"),
-)
+_ORACLE_CLOCK_PLACEHOLDERS = {
+    "{UTC}": "12",
+    "{M}": "34",
+    "{S}": "56",
+    "{W}": "01",
+    "{D}": "15",
+    "{MO}": "06",
+    "{Y}": "2026",
+}
 
-# Deliberate non-standard / unconfigured WHO=13 firmware emissions recorded by
-# who13-clock and who13-identification suites that OWNd intentionally rejects
-# (invalid 4-digit/out-of-range TZ '0530'/'124' echoed back by firmware; empty
-# '#'-separated unconfigured Dim 27 model token on 3488/MH200/MH200N/MHS1).
-_KNOWN_UNPARSEABLE_ORACLE_EMITTED: frozenset[str] = frozenset(
+_EXPECTED_INVALID_TZ_CLOCK_FRAMES = frozenset(
     {
         "*#13**#0*14*30*00*0530##",
         "*#13**#0*14*30*00*124##",
         "*#13**#22*14*30*00*0530*03*21*10*2026##",
         "*#13**0*{UTC}*{M}*{S}*0530##",
-        "*#13**27*#*#*1##",
     }
 )
+
+_HEX_BUS_FRAME_RE = re.compile(r"^(?:[0-9a-fA-F]{2} )*[0-9a-fA-F]{2}$")
 
 
 def test_emitted_own_frames_parseable_by_ownd():
@@ -96,19 +92,26 @@ def test_emitted_own_frames_parseable_by_ownd():
     assert len(all_emitted) > 0, "Expected at least one emitted OpenWebNet frame in oracle"
 
     failures: list[str] = []
+    invalid_tz_seen: set[str] = set()
+    unparsed_seen: set[str] = set()
     for frame in sorted(all_emitted):
-        if frame in _KNOWN_UNPARSEABLE_ORACLE_EMITTED:
-            continue
         candidate = frame
-        for placeholder, concrete in _ORACLE_CLOCK_PLACEHOLDERS:
-            candidate = candidate.replace(placeholder, concrete)
+        for placeholder, sample in _ORACLE_CLOCK_PLACEHOLDERS.items():
+            candidate = candidate.replace(placeholder, sample)
+        if frame in _EXPECTED_INVALID_TZ_CLOCK_FRAMES:
+            with pytest.raises(ValueError):
+                OWNMessage.parse(candidate)
+            invalid_tz_seen.add(frame)
+            continue
         try:
             parsed = OWNMessage.parse(candidate)
             if parsed is None:
-                failures.append(f"Unparsed frame: {frame}")
+                unparsed_seen.add(frame)
         except Exception as exc:  # noqa: BLE001
             failures.append(f"Exception parsing {frame}: {type(exc).__name__}: {exc}")
 
+    assert invalid_tz_seen == _EXPECTED_INVALID_TZ_CLOCK_FRAMES
+    assert unparsed_seen == {"*#13**27*#*#*1##"}
     assert not failures, f"OWNd failed to parse {len(failures)} firmware-emitted frames:\n" + "\n".join(failures)
 
     # Verify semantic parsing of gateway identification frames for H4684 and MH200
@@ -200,17 +203,13 @@ KNOWN_GATEWAY_DISCREPANCIES: dict[tuple[str, str], set[str]] = {
     ("load.cmd.force.priority1", "MyHomeServer1"): {"nack"},
     ("sound.cmd.source.on.1", "3488"): {"nack"},
     ("sound.cmd.source.on.1", "F450"): {"nack"},
-    ("sound.cmd.source.on.1", "F459"): {"nack"},
     ("sound.cmd.source.on.1", "F460"): {"nack"},
     ("sound.cmd.source.on.1", "F461"): {"nack"},
-    ("sound.cmd.source.on.1", "MH202"): {"nack"},
     ("sound.cmd.source.on.1", "MyHomeServer1"): {"nack"},
     ("sound.cmd.source.on.2", "3488"): {"nack"},
     ("sound.cmd.source.on.2", "F450"): {"nack"},
-    ("sound.cmd.source.on.2", "F459"): {"nack"},
     ("sound.cmd.source.on.2", "F460"): {"nack"},
     ("sound.cmd.source.on.2", "F461"): {"nack"},
-    ("sound.cmd.source.on.2", "MH202"): {"nack"},
     ("sound.cmd.source.on.2", "MyHomeServer1"): {"nack"},
     ("sounddiff.cmd.turn_on_with_source.area1.point1.output_area1", "F450"): {"nack"},
     ("sounddiff.cmd.turn_on_with_source.area1.point1.output_area1", "H4684"): {"nack"},
@@ -337,15 +336,10 @@ def test_all_gateway_responses_conform_to_openwebnet_protocol():
     valid_verdicts = {"out", "silent", "timeout", "crash"}
 
     for inp, entries in ALL_VERDICTS.items():
-        if entries and all(e.get("direction") == "up" for e in entries):
-            # Inbound SCS bus stimulus (schema 1.2.0+, e.g. thermo-four-zone-central / who1-motion-detector)
-            tokens = inp.split()
-            assert len(tokens) > 0, f"Empty inbound bus stimulus: {inp}"
-            for token in tokens:
-                assert len(token) == 2, f"Invalid hex token '{token}' in inbound bus stimulus '{inp}'"
-                int(token, 16)
-        else:
-            assert inp.startswith("*") and inp.endswith("##"), f"Invalid input frame format: {inp}"
+        assert (
+            (inp.startswith("*") and inp.endswith("##"))
+            or bool(_HEX_BUS_FRAME_RE.match(inp))
+        ), f"Invalid input frame format: {inp}"
         for entry in entries:
             assert entry["reply"] in valid_replies, (
                 f"Invalid reply '{entry['reply']}' for {inp} on {entry['product']}"

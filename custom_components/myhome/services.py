@@ -30,6 +30,7 @@ from .const import (
     SERVICE_TURN_ON_TIMED,
 )
 from .data import get_runtime_data
+from .topology import defined_callable
 from .typing_compat import as_any
 
 if TYPE_CHECKING:
@@ -66,6 +67,7 @@ _WHO4_DIMENSIONLESS_STATUS_RE = re.compile(r"\*#4\*([^*]+)##", re.ASCII)
 _WHO13_NETWORK_DIM_CRASH_RE = re.compile(
     r"\*#13\*[^*]*\*#?1[012](?:\*[^#]*)?##", re.ASCII
 )
+_L4686SDK_CLOCK_RESET_RE = re.compile(r"\*#13\*0\*[01]##", re.ASCII)
 
 
 def is_valid_ascii_own_frame(frame: str) -> bool:
@@ -202,6 +204,12 @@ def gateway_crash_frame_reason(handler: Any, frame: str) -> str | None:
         return (
             f"WHO 13 network dimensions 10, 11 and 12 crash the gateway daemon on {model_key} "
             "(own-firmware-oracle who13-identification)"
+        )
+    if model_key == "L4686SDK" and _L4686SDK_CLOCK_RESET_RE.fullmatch(clean) is not None:
+        return (
+            "WHO 13 time/date read (*#13*0*0## / *#13*0*1##) ignores the '#' write flag on "
+            "L4686SDK (4686SDK_012001.HEX 0xA92C..0xAB58) and broadcasts 00:00:00 / 00/00/0000 "
+            "onto the SCS bus"
         )
     if clean.startswith("*#4*") and _effective_who4_model_key(handler, model_key) == "MH202":
         if _is_mh202_who4_crash_frame(clean):
@@ -373,11 +381,15 @@ def _handler_refuses_frame(handler: MyHOMEGatewayHandler, frame: str) -> bool:
 
 
 def _handler_supports_who(handler: MyHOMEGatewayHandler, who: int) -> bool:
-    """Return whether the gateway handler profile advertises a WHO subsystem."""
-    target = getattr(handler, "profile_supports_who", None) or getattr(
-        handler, "_profile_supports_who", None
+    """Return whether the gateway handler profile supports TX queries for a WHO subsystem."""
+    target = defined_callable(
+        handler,
+        "profile_supports_who_tx",
+        "_profile_supports_who_tx",
+        "profile_supports_who",
+        "_profile_supports_who",
     )
-    if callable(target):
+    if target is not None:
         try:
             return bool(target(who))
         except Exception:  # pragma: no cover - defensive against broken handler mocks
@@ -421,10 +433,18 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
         async def _send_time_sync(gw_handler: Any, cmd_dt: Any, cmd_t: Any) -> None:
             await gw_handler.send(cmd_dt)
-            # MyHomeServer1 and 3488 are silent on WHO 13 DIM 0 (*#13**#0*...##)
-            # while ACKing DIM 22 (*#13**#22*...##, which already writes date + time):
+            # MyHomeServer1 and 3488 are silent on WHO 13 DIM #0 (*#13**#0*...##) when NTP is
+            # enabled while ACKing DIM #22 (*#13**#22*...##, which already writes date + time):
             # oracle results/{MyHomeServer1/028206,3488/030205}/oracle/full/who13-clock.tsv:16-32.
-            if _handler_model_key(gw_handler) not in ("MYHOMESERVER1", "3488"):
+            # Bare-metal MH201 (030644, 0x080296c2) and F455 (010102, 0x08010f78) implement local
+            # write #22 only and NACK empty-WHERE #0; L4686SDK (012001) requires WHERE=0 for #0.
+            if _handler_model_key(gw_handler) not in (
+                "MYHOMESERVER1",
+                "3488",
+                "MH201",
+                "F455",
+                "L4686SDK",
+            ):
                 await gw_handler.send(cmd_t)
 
         if gateway is None:
@@ -551,10 +571,13 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             _LOGGER.warning("No active MyHOME gateways found to sweep.")
             return
 
+        # DIM 51 = total active energy; DIM 113 = instantaneous active power (WHO 18 PDF &
+        # bt_supervisione / F455 / MH201 backtrace; *#18*W*1200## is a read-NACKed write-only
+        # subscription form, #1200).
         energy_queries = [
             query
             for addr in (*(f"5{i}" for i in range(1, 10)), *(f"7{i}#0" for i in range(1, 10)))
-            for query in (f"*#18*{addr}*51##", f"*#18*{addr}*1200##")
+            for query in (f"*#18*{addr}*51##", f"*#18*{addr}*113##")
         ]
 
         force = bool(call.data.get("force", False))
@@ -567,7 +590,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 "*#13**16##",    # Gateway firmware version
                 "*#13**23##",    # Gateway kernel version (modern Linux gateways; NACK ignored on older)
                 "*#13**24##",    # Gateway distribution version (modern Linux gateways; NACK ignored on older)
-                "*#1013*0*1##",  # Gateway diagnostic OBJECT_MODEL
+                "*#1013**1##",   # Gateway diagnostic OBJECT_MODEL (empty WHERE required on F455/MH201)
             ]
             general_queries = ((1, "*#1*0##"), (2, "*#2*0##"), (4, "*#4*0##"), (5, "*#5*0##"), (16, "*#16*0*5##"))
 

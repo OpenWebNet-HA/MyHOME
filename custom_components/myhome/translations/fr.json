@@ -5,7 +5,7 @@
     "step": {
       "user": {
         "title": "Choisisez votre serveur \"MyHome\"",
-        "description": "MyHOME garde ouverte une connexion permanente pour les événements, plus une connexion par worker de commande (1 par défaut). Une passerelle n'accepte qu'un petit nombre de connexions OpenWebNet simultanées (5 sur une F455, moins sur une MH200N), partagées avec tout ce qui s'y connecte : l'application Legrand/BTicino Home+Project, d'autres instances Home Assistant, d'autres intégrations. Si les connexions sont épuisées, MyHOME ou l'autre client est refusé ou déconnecté. Fermez les clients inutiles et gardez un nombre de workers de commande faible.",
+        "description": "MyHOME garde ouverte une connexion permanente pour les événements, plus une connexion par worker de commande (1 par défaut). Une passerelle n'accepte qu'un petit nombre de connexions OpenWebNet simultanées (4 sur une MH201, environ 10 sur une F455), partagées avec tout ce qui s'y connecte : l'application Legrand/BTicino Home+Project, d'autres instances Home Assistant, d'autres intégrations. Si les connexions sont épuisées, MyHOME ou l'autre client est refusé ou déconnecté. Fermez les clients inutiles et gardez un nombre de workers de commande faible.",
         "data": {
           "host": "Adresse IP"
         }
@@ -26,7 +26,7 @@
       },
       "custom": {
         "title": "Ajout manuel d'un serveur",
-        "description": "Remplissez les informations de votre serveur\n\nMyHOME garde ouverte une connexion permanente pour les événements, plus une connexion par worker de commande (1 par défaut). Une passerelle n'accepte qu'un petit nombre de connexions OpenWebNet simultanées (5 sur une F455, moins sur une MH200N), partagées avec tout ce qui s'y connecte : l'application Legrand/BTicino Home+Project, d'autres instances Home Assistant, d'autres intégrations. Si les connexions sont épuisées, MyHOME ou l'autre client est refusé ou déconnecté. Fermez les clients inutiles et gardez un nombre de workers de commande faible.",
+        "description": "Remplissez les informations de votre serveur\n\nMyHOME garde ouverte une connexion permanente pour les événements, plus une connexion par worker de commande (1 par défaut). Une passerelle n'accepte qu'un petit nombre de connexions OpenWebNet simultanées (4 sur une MH201, environ 10 sur une F455), partagées avec tout ce qui s'y connecte : l'application Legrand/BTicino Home+Project, d'autres instances Home Assistant, d'autres intégrations. Si les connexions sont épuisées, MyHOME ou l'autre client est refusé ou déconnecté. Fermez les clients inutiles et gardez un nombre de workers de commande faible.",
         "data": {
           "address": "Adresse IP",
           "port": "Port"
@@ -42,7 +42,7 @@
       },
       "discovery_confirm": {
         "title": "Passerelle MyHOME découverte",
-        "description": "Voulez-vous configurer la passerelle {name} ({host}) ?\n\nMyHOME garde ouverte une connexion permanente pour les événements, plus une connexion par worker de commande (1 par défaut). Une passerelle n'accepte qu'un petit nombre de connexions OpenWebNet simultanées (5 sur une F455, moins sur une MH200N), partagées avec tout ce qui s'y connecte : l'application Legrand/BTicino Home+Project, d'autres instances Home Assistant, d'autres intégrations. Si les connexions sont épuisées, MyHOME ou l'autre client est refusé ou déconnecté. Fermez les clients inutiles et gardez un nombre de workers de commande faible."
+        "description": "Voulez-vous configurer la passerelle {name} ({host}) ?\n\nMyHOME garde ouverte une connexion permanente pour les événements, plus une connexion par worker de commande (1 par défaut). Une passerelle n'accepte qu'un petit nombre de connexions OpenWebNet simultanées (4 sur une MH201, environ 10 sur une F455), partagées avec tout ce qui s'y connecte : l'application Legrand/BTicino Home+Project, d'autres instances Home Assistant, d'autres intégrations. Si les connexions sont épuisées, MyHOME ou l'autre client est refusé ou déconnecté. Fermez les clients inutiles et gardez un nombre de workers de commande faible."
       },
       "reconfigure": {
         "title": "Reconfigurer la passerelle MyHome {name}",
@@ -272,26 +272,26 @@
     },
     "thermo_switch": {
       "initiate_flow": {
-        "user": "Ajouter un actionneur thermique / sèche-serviettes (WHO 4)",
-        "reconfigure": "Reconfigurer l'interrupteur d'actionneur thermique"
+        "user": "Ajouter un actionneur thermique / pompe / sèche-serviettes (WHO 4)",
+        "reconfigure": "Reconfigurer l'actionneur thermique / pompe"
       },
-      "entry_type": "Interrupteur d'actionneur thermique",
+      "entry_type": "Actionneur thermique / pompe",
       "step": {
         "user": {
-          "title": "Ajouter un actionneur thermique / sèche-serviettes WHO=4",
-          "description": "Configurer un relais de thermorégulation sans sonde (par ex. sèche-serviettes BTicino F430/2 ou F430/4) comme interrupteur marche/arrêt. Utilisez Z#N (ex. 7#1) pour cibler un canal d'actionneur sans affecter un thermostat réel sur la zone Z, ou Z (ex. 7) pour attribuer toute la zone comme interrupteur. Laissez les commandes vides pour envoyer des écritures directes de Dimension 20 (*#4*7#1*#20*1## et *#4*7#1*#20*0##). Sur MyHomeServer1 (Home + Project) pour les objets 'Sèche-serviettes', renseignez la paire de trames OpenWebNet CEN+ (ex. *25*21#1*21## et *25*21#2*21##) ou WHO=1 associées à vos scénarios/automatisations Home + Project.",
+          "title": "Ajouter un actionneur thermique / pompe / sèche-serviettes WHO=4",
+          "description": "Configurer un relais de thermorégulation sans sonde (par ex. sèche-serviettes BTicino F430/2 ou F430/4 ou pompe de circulation en zone 0). Utilisez `Z#N` (ex. `7#1`) pour cibler un canal d'actionneur sans affecter un thermostat sur la zone `Z`, `Z` (ex. `7`) pour attribuer toute la zone comme interrupteur, ou `0#N` (ex. `0#1`, `N=1..9`) pour une pompe de circulation en zone 0 (exposée comme capteur binaire en lecture seule avec l'état de la pompe et les zones demandeuses, sauf si des commandes personnalisées sont renseignées). Pour les zones `1..99`, laissez les commandes vides pour envoyer des écritures directes de Dimension 20 (`*#4*7#1*#20*1##` et `*#4*7#1*#20*0##`). Sur MyHomeServer1 (Home + Project), renseignez la paire de trames CEN+ (ex. `*25*21#1*21##` et `*25*21#2*21##`) ou WHO=1 associées à vos scénarios/automatisations.",
           "data": {
-            "where": "Adresse WHERE de l'actionneur thermique (ex. 7#1, 7 ou 7#1#4#01)",
+            "where": "Adresse WHERE de l'actionneur thermique (ex. 7#1, 7, 0#1 ou 7#1#4#01)",
             "name": "Nom convivial (optionnel)",
             "turn_on_command": "Trame OpenWebNet marche personnalisée (optionnel, ex. *25*21#1*21##)",
             "turn_off_command": "Trame OpenWebNet arrêt personnalisée (optionnel, ex. *25*21#2*21##)"
           }
         },
         "reconfigure": {
-          "title": "Reconfigurer l'interrupteur d'actionneur thermique WHO=4",
-          "description": "Mettre à jour l'adresse WHERE, le nom convivial ou les trames OpenWebNet personnalisées de cet actionneur thermique sans sonde.",
+          "title": "Reconfigurer l'actionneur thermique / pompe WHO=4",
+          "description": "Mettre à jour l'adresse WHERE, le nom convivial ou les trames OpenWebNet personnalisées de cet actionneur thermique sans sonde ou de cette pompe de circulation.",
           "data": {
-            "where": "Adresse WHERE de l'actionneur thermique (ex. 7#1, 7 ou 7#1#4#01)",
+            "where": "Adresse WHERE de l'actionneur thermique (ex. 7#1, 7, 0#1 ou 7#1#4#01)",
             "name": "Nom convivial (optionnel)",
             "turn_on_command": "Trame OpenWebNet marche personnalisée (optionnel, ex. *25*21#1*21##)",
             "turn_off_command": "Trame OpenWebNet arrêt personnalisée (optionnel, ex. *25*21#2*21##)"
@@ -299,14 +299,14 @@
         }
       },
       "error": {
-        "where_required": "Une adresse WHERE de zone ou d'actionneur WHO=4 est requise (ex. 7#1 ou 7).",
-        "invalid_where": "Adresse WHERE d'actionneur WHO=4 non valide. Attendu : Z (1..99) ou Z#N (N=1..9), éventuellement derrière #4#IF (00..15).",
-        "paired_commands_required": "Renseignez les deux commandes OpenWebNet marche et arrêt ensemble, ou laissez les deux vides pour le contrôle direct par Dimension 20.",
+        "where_required": "Une adresse WHERE de zone, d'actionneur ou de pompe WHO=4 est requise (ex. 7#1, 7 ou 0#1).",
+        "invalid_where": "Adresse WHERE d'actionneur WHO=4 non valide. Attendu : Z (1..99), Z#N (Z=1..99, N=1..9) ou 0#N (pompe, N=1..9), éventuellement derrière #4#IF (00..15).",
+        "paired_commands_required": "Renseignez les deux commandes OpenWebNet marche et arrêt ensemble, ou laissez les deux vides (contrôle direct par Dimension 20 pour les zones 1..99, ou capteur d'état en lecture seule pour les pompes de zone 0, 0#1..0#9).",
         "invalid_command": "Trame de commande OpenWebNet non valide (doit être une trame d'action ou d'écriture valide telle que *25*21#1*21## ou *1*1*09##, et non une lecture d'état ou un ACK).",
-        "already_configured": "Un interrupteur d'actionneur thermique WHO=4 est déjà configuré pour cette adresse WHERE."
+        "already_configured": "Un actionneur thermique ou une pompe WHO=4 est déjà configuré pour cette adresse WHERE."
       },
       "abort": {
-        "reconfigure_successful": "Interrupteur d'actionneur thermique mis à jour avec succès."
+        "reconfigure_successful": "Actionneur thermique / pompe mis à jour avec succès."
       }
     }
   },
