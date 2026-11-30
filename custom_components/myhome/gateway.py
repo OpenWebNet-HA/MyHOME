@@ -86,9 +86,11 @@ from .topology import (
     GatewayTopologyMixin,
     peer_handles_who,
 )
+from .trace_recorder import BusTraceRecorder, trace_recorder_of
 
 __all__ = [
     "AVAILABILITY_GRACE",
+    "BusTraceRecorder",
     "COMMAND_SESSION_IDLE_TIMEOUT",
     "COVER_PRE_MOVE_STOP_EMITTED",
     "COVER_PRE_MOVE_STOP_OMITTED",
@@ -584,6 +586,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._cancel_listener_handle: asyncio.Handle | None = None
         self.listening_worker: asyncio.Task[None] | None = None
         self.bus_monitor = BusMonitor()
+        self.trace_recorder = BusTraceRecorder(self)
         self.device_health = DeviceHealth(self)
         self.device_registry_id = None
         self.broadcast_resync = broadcast_resync
@@ -1281,6 +1284,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 self._central_status_swept_at = 0.0
                 self.central_season = None
                 self.event_connections += 1
+                if (recorder := trace_recorder_of(self)) is not None:
+                    recorder.record_session("event", "event_connected")
             if not was_connected and self._initial_discovery_done.is_set():
                 runtime = getattr(self.config_entry, "runtime_data", None)
                 expose_mgr = getattr(runtime, "expose_manager", None)
@@ -1292,6 +1297,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                     self.request_zone_dimension(where, 20)
             return
 
+        if was_connected and (recorder := trace_recorder_of(self)) is not None:
+            recorder.record_session("event", "event_disconnected")
         self._event_session_ready.clear()
         if self._terminate_listener:
             return
@@ -1811,6 +1818,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
 
         self._event_runner.close()
         self._command_pool.close()
+        if (recorder := trace_recorder_of(self)) is not None:
+            await recorder.async_suspend()
         return True
 
     async def send(self, message: OWNCommand, *, is_cancel: bool = False) -> asyncio.Future[float]:

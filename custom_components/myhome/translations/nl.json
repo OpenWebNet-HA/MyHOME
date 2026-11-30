@@ -562,6 +562,48 @@
     "acknowledge_cover_fault": {
       "name": "Bevestig en herstel poort- of garagedeurstoring",
       "description": "Wist de vergrendelde storing wanneer een poort of garagedeur niet de verwachte status bereikte na een impuls (mogelijk obstakel of omkering). Alleen een geautoriseerde gebruiker die thuis is kan dit bevestigen; tot die tijd blijft sluiten vanuit Home Assistant geblokkeerd."
+    },
+    "start_bus_recording": {
+      "name": "Bustrace-opname starten",
+      "description": "Start een verliesvrije, dagelijks geroteerde gecomprimeerde JSONL-bustrace-opname (myhome_bus_trace_v1) onder myhome_traces/ via bestaande gatewaysessies zonder extra sockets, met behoud van snelle herhalingen en opdrachtresultaten over herstarts van Home Assistant heen.",
+      "fields": {
+        "gateway": {
+          "name": "Gateway",
+          "description": "Het MAC-adres van de gateway (optioneel; standaard de primaire gateway)."
+        },
+        "duration_hours": {
+          "name": "Tijdsduur",
+          "description": "Opnameduur in uren vóór automatisch stoppen (0,1–720, standaard 168 = 7 dagen)."
+        },
+        "max_megabytes": {
+          "name": "Maximale schijfruimte",
+          "description": "Harde schijflimiet in megabytes over alle gecomprimeerde tracesegmenten (1–500 MB, standaard 50 MB)."
+        },
+        "redact": {
+          "name": "Netwerkidentiteit anonimiseren",
+          "description": "Hasht de MAC-tag van de gateway en verwijdert netwerk- en wachtwoordgegevens uit tracebestanden (aanbevolen)."
+        }
+      }
+    },
+    "stop_bus_recording": {
+      "name": "Bustrace-opname stoppen",
+      "description": "Stopt een actieve verliesvrije OpenWebNet-bustrace-opname, schrijft resterende gebufferde frames naar schijf en verwijdert het statusbestand voor automatisch hervatten.",
+      "fields": {
+        "gateway": {
+          "name": "Gateway",
+          "description": "Het MAC-adres van de gateway (optioneel; standaard alle actieve gateways)."
+        }
+      }
+    },
+    "bus_recording_status": {
+      "name": "Status bustrace-opname opvragen",
+      "description": "Retourneert de status van de actieve of meest recente verliesvrije bustrace-opname, segmentbestandsnamen, schijfgebruik en frametellers.",
+      "fields": {
+        "gateway": {
+          "name": "Gateway",
+          "description": "Het MAC-adres van de gateway (optioneel; standaard de primaire gateway)."
+        }
+      }
     }
   },
   "issues": {

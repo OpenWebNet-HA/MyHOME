@@ -11,7 +11,13 @@ import OWNd.connection.command_session as _ownd_command_session
 import OWNd.message as _ownd_message
 import voluptuous as vol
 from homeassistant.const import CONF_MAC, CONF_NAME
-from homeassistant.core import HomeAssistant, ServiceCall, callback
+from homeassistant.core import (
+    HomeAssistant,
+    ServiceCall,
+    ServiceResponse,
+    SupportsResponse,
+    callback,
+)
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
@@ -25,11 +31,24 @@ from .const import (
     ATTR_MESSAGE,
     ATTR_WHERE,
     DOMAIN,
+    SERVICE_BUS_RECORDING_STATUS,
     SERVICE_SEND_SCENARIO_PLUS_COMMAND,
+    SERVICE_START_BUS_RECORDING,
+    SERVICE_STOP_BUS_RECORDING,
     SERVICE_STOP_COVER_CALIBRATION,
     SERVICE_TURN_ON_TIMED,
 )
 from .data import get_runtime_data
+from .trace_recorder import (
+    DEFAULT_DURATION_HOURS,
+    DEFAULT_MAX_MEGABYTES,
+    DEFAULT_REDACT,
+    MAX_DURATION_HOURS,
+    MAX_MAX_MEGABYTES,
+    MIN_DURATION_HOURS,
+    MIN_MAX_MEGABYTES,
+    ensure_trace_recorder,
+)
 from .typing_compat import as_any
 
 if TYPE_CHECKING:
@@ -241,6 +260,33 @@ SEND_SCENARIO_PLUS_COMMAND_SCHEMA = vol.Schema(
         vol.Optional(ATTR_WHERE): vol.Any(cv.string, int, None),
         vol.Optional(ATTR_ACTION): vol.Any(cv.string, None),
         vol.Optional(ATTR_GATEWAY): vol.Any(cv.string, None),
+    },
+    extra=vol.PREVENT_EXTRA,
+)
+START_BUS_RECORDING_SCHEMA = vol.Schema(
+    {
+        vol.Optional(ATTR_GATEWAY): cv.string,
+        vol.Optional("duration_hours", default=DEFAULT_DURATION_HOURS): vol.All(
+            vol.Coerce(float),
+            vol.Range(min=MIN_DURATION_HOURS, max=MAX_DURATION_HOURS),
+        ),
+        vol.Optional("max_megabytes", default=DEFAULT_MAX_MEGABYTES): vol.All(
+            vol.Coerce(int),
+            vol.Range(min=MIN_MAX_MEGABYTES, max=MAX_MAX_MEGABYTES),
+        ),
+        vol.Optional("redact", default=DEFAULT_REDACT): cv.boolean,
+    },
+    extra=vol.PREVENT_EXTRA,
+)
+STOP_BUS_RECORDING_SCHEMA = vol.Schema(
+    {
+        vol.Optional(ATTR_GATEWAY): cv.string,
+    },
+    extra=vol.PREVENT_EXTRA,
+)
+BUS_RECORDING_STATUS_SCHEMA = vol.Schema(
+    {
+        vol.Optional(ATTR_GATEWAY): cv.string,
     },
     extra=vol.PREVENT_EXTRA,
 )
@@ -702,6 +748,47 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
         await handler.send(cmd)
 
+    async def handle_start_bus_recording(call: ServiceCall) -> ServiceResponse:
+        """Start lossless OpenWebNet bus trace recording."""
+        gateway = call.data.get(ATTR_GATEWAY, None)
+        handler = _require_gateway_handler(hass, gateway)
+        recorder = ensure_trace_recorder(handler, hass)
+        status = await recorder.async_start(
+            duration_hours=float(call.data.get("duration_hours", DEFAULT_DURATION_HOURS)),
+            max_megabytes=int(call.data.get("max_megabytes", DEFAULT_MAX_MEGABYTES)),
+            redact=bool(call.data.get("redact", DEFAULT_REDACT)),
+        )
+        return status if call.return_response else None
+
+    async def handle_stop_bus_recording(call: ServiceCall) -> ServiceResponse:
+        """Stop active lossless OpenWebNet bus trace recording."""
+        gateway = call.data.get(ATTR_GATEWAY, None)
+        if gateway is None:
+            gateways = _loaded_gateways(hass)
+            if not gateways:
+                raise _no_gateway_error()
+            primary = _require_gateway_handler(hass, None)
+            primary_status: dict[str, Any] | None = None
+            for gw_handler in gateways.values():
+                recorder = ensure_trace_recorder(gw_handler, hass)
+                if recorder.is_recording or gw_handler is primary:
+                    st = await recorder.async_stop(reason="stopped")
+                    if gw_handler is primary:
+                        primary_status = st
+            return primary_status if call.return_response else None
+
+        handler = _require_gateway_handler(hass, gateway)
+        recorder = ensure_trace_recorder(handler, hass)
+        status = await recorder.async_stop(reason="stopped")
+        return status if call.return_response else None
+
+    async def handle_bus_recording_status(call: ServiceCall) -> ServiceResponse:
+        """Return runtime status of the lossless OpenWebNet bus trace recorder."""
+        gateway = call.data.get(ATTR_GATEWAY, None)
+        handler = _require_gateway_handler(hass, gateway)
+        recorder = ensure_trace_recorder(handler, hass)
+        return recorder.status()
+
     hass.services.async_register(DOMAIN, SERVICE_SYNC_TIME, handle_sync_time, schema=as_any(SYNC_TIME_SCHEMA))
     hass.services.async_register(DOMAIN, SERVICE_SEND_MESSAGE, handle_send_message, schema=as_any(SEND_MESSAGE_SCHEMA))
     hass.services.async_register(DOMAIN, SERVICE_SWEEP_BUS, handle_sweep_bus, schema=as_any(SWEEP_BUS_SCHEMA))
@@ -716,5 +803,26 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         SERVICE_SEND_SCENARIO_PLUS_COMMAND,
         handle_send_scenario_plus_command,
         schema=as_any(SEND_SCENARIO_PLUS_COMMAND_SCHEMA),
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_START_BUS_RECORDING,
+        handle_start_bus_recording,
+        schema=as_any(START_BUS_RECORDING_SCHEMA),
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_STOP_BUS_RECORDING,
+        handle_stop_bus_recording,
+        schema=as_any(STOP_BUS_RECORDING_SCHEMA),
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_BUS_RECORDING_STATUS,
+        handle_bus_recording_status,
+        schema=as_any(BUS_RECORDING_STATUS_SCHEMA),
+        supports_response=SupportsResponse.ONLY,
     )
     async_register_turn_on_timed_service(hass)

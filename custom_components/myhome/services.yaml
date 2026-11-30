@@ -360,3 +360,73 @@ acknowledge_cover_fault:
     entity:
       domain: cover
       integration: myhome
+
+start_bus_recording:
+  name: Start bus trace recording
+  description: >-
+    Starts a lossless, daily-rotated gzipped JSONL bus trace capture (myhome_bus_trace_v1)
+    under myhome_traces/ using existing gateway sessions without opening extra sockets,
+    preserving rapid repeats and command outcomes across Home Assistant restarts.
+  fields:
+    gateway:
+      name: Gateway
+      description: The gateway's MAC address (optional; defaults to primary gateway).
+      example: "00:03:50:00:00:01"
+      selector:
+        text:
+    duration_hours:
+      name: Duration
+      description: Recording duration in hours before automatic stop (0.1–720, default 168 = 7 days).
+      default: 168
+      example: 168
+      selector:
+        number:
+          min: 0.1
+          max: 720
+          step: 0.1
+          unit_of_measurement: h
+          mode: box
+    max_megabytes:
+      name: Maximum disk size
+      description: Hard disk cap in megabytes across compressed trace segments (1–500 MB, default 50 MB).
+      default: 50
+      example: 50
+      selector:
+        number:
+          min: 1
+          max: 500
+          step: 1
+          unit_of_measurement: MB
+          mode: box
+    redact:
+      name: Redact network identity
+      description: Hash gateway MAC tag and scrub network/credential payloads from trace files (recommended).
+      default: true
+      selector:
+        boolean:
+
+stop_bus_recording:
+  name: Stop bus trace recording
+  description: >-
+    Stops an active lossless OpenWebNet bus trace recording, flushes remaining buffered
+    frames to disk, and clears the auto-resume state file.
+  fields:
+    gateway:
+      name: Gateway
+      description: The gateway's MAC address (optional; defaults to all active gateways).
+      example: "00:03:50:00:00:01"
+      selector:
+        text:
+
+bus_recording_status:
+  name: Get bus trace recording status
+  description: >-
+    Returns the active or most recent lossless bus trace recording status, segment
+    filenames, byte usage, and frame counters.
+  fields:
+    gateway:
+      name: Gateway
+      description: The gateway's MAC address (optional; defaults to primary gateway).
+      example: "00:03:50:00:00:01"
+      selector:
+        text:

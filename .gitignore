@@ -160,3 +160,7 @@ venv/
 .venv/
 quality_scale.json
 site/
+
+# Bus trace captures
+myhome_traces/
+*.trace.jsonl*

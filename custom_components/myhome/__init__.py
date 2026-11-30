@@ -37,6 +37,7 @@ from .migrate import migrate_entry_and_registries, prune_stale_devices
 from .services import async_setup_services
 from .thermo_switch import load_thermo_switch_subentries
 from .topology import async_check_primary_links
+from .trace_recorder import async_cleanup_entry_trace_state, trace_recorder_of
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
@@ -354,6 +355,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> bo
         "bus_monitor": runtime.bus_monitor,
     }
     async_check_primary_links(hass)
+    if (recorder := trace_recorder_of(gateway)) is not None:
+        await recorder.async_resume_if_needed()
 
     # Start consumers before the platforms enqueue their initial status
     # requests.  With a bounded command queue, forwarding a large plant before
@@ -411,6 +414,7 @@ async def async_remove_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> N
     """Drop what a removed gateway leaves behind: its store, its repair issues, and
     flag the secondary/standby gateways it was the primary of (#453)."""
     await decoder_pool_store(hass, entry.entry_id).async_remove()
+    await async_cleanup_entry_trace_state(hass, entry.entry_id)
     issue_registry = ir.async_get(hass)
     for domain, issue_id in list(issue_registry.issues):
         if domain == DOMAIN and (issue_id.endswith(f"_{entry.entry_id}") or f"_{entry.entry_id}_" in issue_id):

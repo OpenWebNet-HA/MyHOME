@@ -96,6 +96,15 @@
     },
     "acknowledge_cover_fault": {
       "service": "mdi:shield-check-outline"
+    },
+    "start_bus_recording": {
+      "service": "mdi:record-circle-outline"
+    },
+    "stop_bus_recording": {
+      "service": "mdi:stop-circle-outline"
+    },
+    "bus_recording_status": {
+      "service": "mdi:clipboard-pulse-outline"
     }
   }
 }

@@ -26,6 +26,7 @@ from .const import LOGGER, area_of_where, is_apl_address
 from .expose import is_exposed_on_bus
 from .gateway_confirm import echo_watchdog_of
 from .gateway_events import GatewayEventDispatcher
+from .trace_recorder import trace_recorder_of
 from .where_grammar import (
     canonical_point_spelling,
     expose_message_where,
@@ -447,10 +448,18 @@ class EventSessionRunner:
                     )
                 was_reachable = reachable
                 continue
+            parsed_msg = message if isinstance(message, OWNMessage) else None
+            if (recorder := trace_recorder_of(self.handler)) is not None:
+                recorder.record_frame(
+                    channel="event",
+                    direction="rx",
+                    raw=str(message),
+                    parsed=parsed_msg,
+                )
             self.bus_monitor.record_frame(
                 direction="rx",
                 raw=str(message),
-                parsed=message if isinstance(message, OWNMessage) else None,
+                parsed=parsed_msg,
             )
             LOGGER.debug("%s Message received: `%s`", self.log_id, message)
             try:
@@ -1793,6 +1802,18 @@ class CommandWorkerPool:
                 logger=LOGGER,
                 on_auth_error=self._on_auth_error,
             )
+        cmd_logged_open = False
+
+        def _sync_cmd_session_trace(now_open: bool) -> None:
+            nonlocal cmd_logged_open
+            if now_open == cmd_logged_open:
+                return
+            cmd_logged_open = now_open
+            if (recorder := trace_recorder_of(self.handler)) is not None:
+                recorder.record_session(
+                    "cmd", "cmd_connected" if now_open else "cmd_disconnected"
+                )
+
         self._active_worker_loops += 1
         try:
             try:
@@ -1810,6 +1831,10 @@ class CommandWorkerPool:
 
             if self._terminate_sender or self._auth_refused or self._connect_refused(res, worker_id):
                 return
+            _sync_cmd_session_trace(
+                session_is_open(_command_session)
+                or (isinstance(res, dict) and bool(res.get("Success")))
+            )
 
             while not self._terminate_sender:
                 idle_timeout = self.command_session_idle_timeout
@@ -1831,6 +1856,7 @@ class CommandWorkerPool:
                             idle_timeout,
                         )
                         await _command_session.close()
+                        _sync_cmd_session_trace(False)
                     continue
 
                 sent_to_session = False
@@ -1864,6 +1890,7 @@ class CommandWorkerPool:
                     # re-queuing so non-idempotent commands whose ACK was lost are
                     # never replayed.
                     if not session_is_open(_command_session):
+                        _sync_cmd_session_trace(False)
                         res = await _command_session.connect()
                         if (
                             self._terminate_sender
@@ -1880,6 +1907,7 @@ class CommandWorkerPool:
                             )
                             _cancel_written(task, not_written=True)
                             continue
+                        _sync_cmd_session_trace(True)
                         if isinstance(written, asyncio.Future) and written.cancelled():
                             # Re-check after `connect()`: OWNd's 5-attempt retry loop
                             # (~13.3 s + handshake latency) can outlast LOCK_WRITE_TIMEOUT,
@@ -1891,14 +1919,24 @@ class CommandWorkerPool:
                             )
                             continue
                     task_start = time.time()
+                    tx_raw_str = str(task["message"])
+                    tx_parsed = (
+                        task["message"]
+                        if isinstance(task["message"], OWNMessage)
+                        else None
+                    )
+                    tx_mono_ns = time.monotonic_ns()
+                    if (recorder := trace_recorder_of(self.handler)) is not None:
+                        recorder.record_frame(
+                            channel="cmd",
+                            direction="tx",
+                            raw=tx_raw_str,
+                            parsed=tx_parsed,
+                        )
                     self.bus_monitor.record_frame(
                         direction="tx",
-                        raw=str(task["message"]),
-                        parsed=(
-                            task["message"]
-                            if isinstance(task["message"], OWNMessage)
-                            else None
-                        ),
+                        raw=tx_raw_str,
+                        parsed=tx_parsed,
                     )
                     written_at = time.monotonic()
                     is_exposed = self._is_exposed_target(task)
@@ -1911,6 +1949,7 @@ class CommandWorkerPool:
                             (self.handler, getattr(self.handler, "event_connections", None)),
                         )
                     sent_to_session = True
+                    had_open_streams = session_is_open(_command_session)
                     self._in_flight_messages.append(task["message"])
                     collected: Any = None
                     try:
@@ -1932,6 +1971,59 @@ class CommandWorkerPool:
                         ):
                             self._recent_who2_polls.append((time.monotonic(), sent_msg))
                     last_error = getattr(_command_session, "last_error", None)
+                    bleed_zones = (
+                        _mismatched_who4_reply_zones(task["message"], collected)
+                        if task["is_status_request"]
+                        else None
+                    )
+                    now_still_open = session_is_open(_command_session) or (
+                        not had_open_streams
+                        and cmd_logged_open
+                        and not (
+                            collected is None
+                            and getattr(last_error, "reason", None)
+                            in ("command_timeout", "connection_lost", "session_crash")
+                        )
+                    )
+                    _sync_cmd_session_trace(now_still_open)
+                    if (recorder := trace_recorder_of(self.handler)) is not None:
+                        cmd_latency_ms = (time.monotonic_ns() - tx_mono_ns) / 1_000_000.0
+                        raw_cmd_replies: list[Any] = (
+                            collected
+                            if isinstance(collected, list)
+                            else list(getattr(last_error, "responses", None) or [])
+                            if collected is None
+                            else []
+                        )
+                        for cmd_resp in raw_cmd_replies:
+                            recorder.record_frame(
+                                channel="cmd",
+                                direction="rx",
+                                raw=str(cmd_resp),
+                                parsed=cmd_resp if isinstance(cmd_resp, OWNMessage) else None,
+                            )
+                        if collected is None and isinstance(last_error, OWNAuthError):
+                            cmd_outcome = str(getattr(last_error, "reason", None) or "password_error")
+                        elif bleed_zones is not None:
+                            cmd_outcome = "fifo_desync"
+                        elif collected is None and not (is_exposed and session_is_open(_command_session)):
+                            err_reason = getattr(last_error, "reason", None)
+                            if isinstance(err_reason, str) and err_reason:
+                                cmd_outcome = err_reason
+                            elif type(last_error).__name__ == "OWNNackError":
+                                cmd_outcome = "nack"
+                            else:
+                                cmd_outcome = "error"
+                        else:
+                            cmd_outcome = "ack"
+                        recorder.record_session(
+                            "cmd",
+                            "cmd_done",
+                            tx_raw=tx_raw_str,
+                            outcome=cmd_outcome,
+                            latency_ms=cmd_latency_ms,
+                            rx_frames=[str(r) for r in raw_cmd_replies],
+                        )
                     if collected is None and isinstance(last_error, OWNAuthError):
                         # OWNd reopened the socket inside send() and the gateway refused the
                         # password: the frame was not written. The next frame would open the
@@ -1946,11 +2038,6 @@ class CommandWorkerPool:
                         _cancel_written(task, not_written=True)
                         self.handler._on_auth_refused(last_error.reason, "command")
                         return
-                    bleed_zones = (
-                        _mismatched_who4_reply_zones(task["message"], collected)
-                        if task["is_status_request"]
-                        else None
-                    )
                     if bleed_zones is not None:
                         LOGGER.warning(
                             "%s Gateway FIFO desync on `%s`: command session returned delayed replies for zone(s) %s instead of target zone; backing off status queue.",
@@ -2110,6 +2197,7 @@ class CommandWorkerPool:
                     echo_watchdog.cancel_all()
             with contextlib.suppress(Exception):
                 await asyncio.shield(_command_session.close())
+            _sync_cmd_session_trace(False)
             LOGGER.debug("%s Destroying sending worker %s", self.log_id, worker_id)
 
     def _pause_status_after_desync(self) -> None:

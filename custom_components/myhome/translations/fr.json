@@ -562,6 +562,48 @@
     "acknowledge_cover_fault": {
       "name": "Acquitter le défaut de portail ou de porte de garage",
       "description": "Efface le défaut verrouillé lorsqu'un portail ou une porte de garage n'a pas atteint l'état attendu après une impulsion (obstacle ou inversion possible). Seul un utilisateur autorisé présent au domicile peut l'acquitter ; jusque-là, la fermeture depuis Home Assistant reste bloquée."
+    },
+    "start_bus_recording": {
+      "name": "Démarrer l'enregistrement de trace du bus",
+      "description": "Démarre une capture sans perte de traces JSONL compressées avec rotation quotidienne (myhome_bus_trace_v1) sous myhome_traces/ via les sessions existantes sans ouvrir de sockets supplémentaires, tout en survivant aux redémarrages de Home Assistant.",
+      "fields": {
+        "gateway": {
+          "name": "Passerelle",
+          "description": "L'adresse MAC de la passerelle (facultatif ; passerelle principale par défaut)."
+        },
+        "duration_hours": {
+          "name": "Durée",
+          "description": "Durée d'enregistrement en heures avant arrêt automatique (0,1–720, par défaut 168 = 7 jours)."
+        },
+        "max_megabytes": {
+          "name": "Taille disque maximale",
+          "description": "Limite stricte d'espace disque en mégaoctets sur l'ensemble des segments compressés (1–500 Mo, par défaut 50 Mo)."
+        },
+        "redact": {
+          "name": "Anonymiser l'identité réseau",
+          "description": "Hache l'identifiant MAC de la passerelle et expurge les données réseau ou d'authentification des fichiers de trace (recommandé)."
+        }
+      }
+    },
+    "stop_bus_recording": {
+      "name": "Arrêter l'enregistrement de trace du bus",
+      "description": "Arrête l'enregistrement sans perte de trace du bus OpenWebNet en cours, écrit les trames restantes sur disque et supprime l'état de reprise automatique.",
+      "fields": {
+        "gateway": {
+          "name": "Passerelle",
+          "description": "L'adresse MAC de la passerelle (facultatif ; toutes les passerelles actives par défaut)."
+        }
+      }
+    },
+    "bus_recording_status": {
+      "name": "État de l'enregistrement de trace du bus",
+      "description": "Renvoie l'état de l'enregistrement de trace du bus actif ou le plus récent, les noms des segments, l'utilisation disque et les compteurs de trames.",
+      "fields": {
+        "gateway": {
+          "name": "Passerelle",
+          "description": "L'adresse MAC de la passerelle (facultatif ; passerelle principale par défaut)."
+        }
+      }
     }
   },
   "issues": {

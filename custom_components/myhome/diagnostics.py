@@ -32,6 +32,7 @@ from .const import (
 from .data import MyHOMERuntimeData, get_runtime_data
 from .device_health import DeviceHealth
 from .legacy_yaml import CONF_MIGRATED_YAML_PLATFORMS
+from .trace_recorder import trace_recorder_of
 
 # A diagnostics download is meant to be attached to a public issue. Secrets go
 # without saying; the rest identifies a household - where the gateway lives on
@@ -242,6 +243,7 @@ async def async_get_config_entry_diagnostics(
     profile_info: dict[str, Any] = {}
     queue_info: dict[str, Any] = {}
     bus_monitor_info: dict[str, Any] = {}
+    trace_recorder_info: dict[str, Any] = {}
 
     if gateway_handler is not None:
         gw = getattr(gateway_handler, "gateway", None)
@@ -296,6 +298,10 @@ async def async_get_config_entry_diagnostics(
                 "recent_frames": bus_monitor.get_recent_frames(limit=bus_monitor.maxlen),
             }
 
+        trace_recorder = trace_recorder_of(gateway_handler)
+        if trace_recorder is not None:
+            trace_recorder_info = trace_recorder.as_diagnostics()
+
     # Configured devices per platform (``runtime.entities`` is never filled)
     platforms_info: dict[str, int] = {}
     for platform_name, devices in (runtime.platforms if runtime is not None else {}).items():
@@ -330,6 +336,7 @@ async def async_get_config_entry_diagnostics(
         ),
         "audio": _build_audio_diagnostics(hass, entry, runtime),
         "bus_monitor": bus_monitor_info,
+        "trace_recorder": trace_recorder_info,
         "topology_inference": topology_inference,
     }
 

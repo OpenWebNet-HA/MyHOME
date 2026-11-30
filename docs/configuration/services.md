@@ -26,6 +26,9 @@ This document provides a comprehensive reference for all custom services registe
 | [`myhome.acknowledge_cover_fault`](#15-myhomeacknowledge_cover_fault) | `cover` | Clears the fault latched when a gate or garage door did not reach the expected state after a pulse (possible obstacle or reversal). Only an allowed user who is at home may acknowledge it; until then closing from Home Assistant stays blocked. |
 | [`myhome.tuner_set_frequency`](#16-myhometuner_set_frequency) | `media_player` | Tune directly to a manual FM radio frequency (87.50–108.00 MHz) on an F500 / F500N tuner source. |
 | [`myhome.tuner_store_station`](#17-myhometuner_store_station) | `media_player` | Memorise the currently tuned FM radio frequency into a preset station slot (1–15) on an F500 / F500N tuner source. |
+| [`myhome.start_bus_recording`](#18-myhomestart_bus_recording) | Gateway | Starts a lossless, daily-rotated gzipped JSONL bus trace capture (myhome_bus_trace_v1) under myhome_traces/ using existing gateway sessions without opening extra sockets, preserving rapid repeats and command outcomes across Home Assistant restarts. |
+| [`myhome.stop_bus_recording`](#19-myhomestop_bus_recording) | Gateway | Stops an active lossless OpenWebNet bus trace recording, flushes remaining buffered frames to disk, and clears the auto-resume state file. |
+| [`myhome.bus_recording_status`](#20-myhomebus_recording_status) | Gateway | Returns the active or most recent lossless bus trace recording status, segment filenames, byte usage, and frame counters. |
 <!-- SERVICES_TABLE_END -->
 
 ---
@@ -400,4 +403,62 @@ target:
   entity_id: media_player.audio_source_1
 data:
   station: 5
+```
+
+---
+
+## 18. `myhome.start_bus_recording`
+
+Starts an in-band, lossless, daily-rotated gzipped JSONL bus trace recording (`myhome_bus_trace_v1`) under `<config>/myhome_traces/` without opening any extra TCP sockets on the gateway. Both the persistent event session (`channel: "event"`) and the command worker pool (`channel: "cmd"` TX, RX replies, connect/disconnect transitions, and `cmd_done` latency/outcomes) are tapped **before** `BusMonitor`'s 200 ms deduplication window so rapid scene bursts, dimmer steps, and cross-session echoes are preserved intact.
+
+Buffered records are flushed off the event loop in compressed gzip blocks every 30 seconds (or at 64 KiB), and active multi-day recordings automatically resume across Home Assistant restarts until `duration_hours` elapses or `max_megabytes` is reached.
+
+### Fields
+| Parameter | Type | Required | Description | Example |
+| :--- | :---: | :---: | :--- | :--- |
+| `gateway` | string | No | Target gateway MAC address (defaults to primary gateway). | `"00:03:50:00:00:01"` |
+| `duration_hours` | float | No | Recording duration in hours (`0.1`–`720`, default `168` = 7 days). | `168` |
+| `max_megabytes` | integer | No | Hard disk cap in megabytes across compressed trace segments (`1`–`500` MB, default `50` MB). | `50` |
+| `redact` | boolean | No | Hash gateway MAC tag (`8`-hex SHA-256) and scrub network/credential payloads from trace files (default `true`). | `true` |
+
+### Example YAML Call
+```yaml
+action: myhome.start_bus_recording
+data:
+  duration_hours: 168
+  max_megabytes: 50
+  redact: true
+```
+
+---
+
+## 19. `myhome.stop_bus_recording`
+
+Stops an active lossless OpenWebNet bus trace recording, flushes any remaining buffered frames to the `.jsonl.gz` segment on disk, and removes the auto-resume state file.
+
+### Fields
+| Parameter | Type | Required | Description | Example |
+| :--- | :---: | :---: | :--- | :--- |
+| `gateway` | string | No | Target gateway MAC address (defaults to all active gateways). | `"00:03:50:00:00:01"` |
+
+### Example YAML Call
+```yaml
+action: myhome.stop_bus_recording
+```
+
+---
+
+## 20. `myhome.bus_recording_status`
+
+Returns the runtime status of the lossless bus trace recorder (`SupportsResponse.ONLY`), including whether recording is active, segment basenames, compressed bytes written, remaining duration, and per-channel frame counters.
+
+### Fields
+| Parameter | Type | Required | Description | Example |
+| :--- | :---: | :---: | :--- | :--- |
+| `gateway` | string | No | Target gateway MAC address (defaults to primary gateway). | `"00:03:50:00:00:01"` |
+
+### Example YAML Call
+```yaml
+action: myhome.bus_recording_status
+response_variable: trace_status
 ```
