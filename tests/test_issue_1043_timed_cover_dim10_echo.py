@@ -23,6 +23,7 @@ from homeassistant.util import dt as dt_util
 from OWNd.message import OWNAutomationEvent, OWNMessage
 
 from custom_components.myhome.cover import MyHOMECover
+from custom_components.myhome.cover_motion import ECHO_WINDOW, WRITE_TIMEOUT
 from custom_components.myhome.cover_scope import CoverFamily, CoverScope, MyHOMEScopeCover
 from scripts.anonymize_plant_fixture import findings
 
@@ -87,6 +88,9 @@ def _build_timed_cover(
     slat_tilt: bool = False,
     slat_time: float = 1.4,
     advanced: bool = False,
+    strategy_name: str | None = None,
+    allow_auto_advanced: bool = False,
+    stop_before_move: bool | None = None,
 ) -> MyHOMECover:
     cal = (
         calibration
@@ -98,6 +102,7 @@ def _build_timed_cover(
             "source": "manual",
         }
     )
+    use_cal = cal if (not advanced and strategy_name != "simple") else None
     with patch("custom_components.myhome.myhome_device.Entity.__init__", return_value=None):
         cover = MyHOMECover(
             hass=hass,
@@ -112,19 +117,21 @@ def _build_timed_cover(
             model="Shutter / Cover",
             gateway=gateway,  # type: ignore[arg-type]
             travel_time=travel_time,
-            calibration=cal if not advanced else None,
+            calibration=use_cal,
             min_motor_pulse=min_motor_pulse,
             slat_tilt=slat_tilt,
             slat_time=slat_time,
-            allow_auto_advanced=False,
+            strategy_name=strategy_name,
+            allow_auto_advanced=allow_auto_advanced,
+            stop_before_move=stop_before_move,
         )
     cover.hass = hass
     cover.entity_id = f"cover.cover_{where}"
     cover.async_write_ha_state = MagicMock()
     cover.async_schedule_update_ha_state = MagicMock()
-    if position is not None:
+    if position is not None and not cover._strategy.assumed_state:
         cover._attr_current_cover_position = position
-        if not advanced:
+        if not cover._advanced:
             cover._start_position = position
         cover._attr_is_closed = position == 0
     return cover
@@ -526,3 +533,936 @@ async def test_timed_cover_dim10_terminal_stop_lock_scope_un_echoed_stops_and_ve
     finally:
         _cleanup_cover(cover)
         _cleanup_cover(venetian)
+
+
+def _install_controlled_sleep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[tuple[float, asyncio.Event]], object]:
+    """Patch cover.asyncio.sleep so delays > 0.05 s park on deterministic events."""
+    sleep_waiters: list[tuple[float, asyncio.Event]] = []
+    real_sleep = asyncio.sleep
+
+    async def _controlled_sleep(delay: float) -> None:
+        if delay <= 0.05:
+            await real_sleep(0)
+            return
+        wake = asyncio.Event()
+        sleep_waiters.append((delay, wake))
+        await wake.wait()
+
+    fake_asyncio = SimpleNamespace(
+        sleep=_controlled_sleep,
+        Event=asyncio.Event,
+        Future=asyncio.Future,
+        Lock=asyncio.Lock,
+        Task=asyncio.Task,
+        CancelledError=asyncio.CancelledError,
+        FIRST_COMPLETED=asyncio.FIRST_COMPLETED,
+        create_task=asyncio.create_task,
+        current_task=asyncio.current_task,
+        gather=asyncio.gather,
+        shield=asyncio.shield,
+        wait=asyncio.wait,
+        wait_for=asyncio.wait_for,
+    )
+    monkeypatch.setattr("custom_components.myhome.cover.asyncio", fake_asyncio)
+    return sleep_waiters, real_sleep
+
+
+@pytest.mark.asyncio
+async def test_paired_stop_echo_both_orders_reversal_duration_and_single_use_guards(
+    hass: HomeAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 1: paired *2*0* <-> Dim 10 stop echoes in both orders, reversal timing, and guards."""
+    clock = _Clock(4000.0)
+    monkeypatch.setattr("custom_components.myhome.cover.time", clock)
+    monkeypatch.setattr("custom_components.myhome.cover_scope.time", clock)
+    sleep_waiters, real_sleep = _install_controlled_sleep(monkeypatch)
+    assert callable(real_sleep)
+
+    gateway = _FakeGateway("MH201")
+    gateway.emits_cover_pre_move_stop = False
+    cover = _build_timed_cover(
+        hass,
+        gateway,
+        where="0013",
+        travel_time=23,
+        position=100,
+        stop_before_move=True,
+    )
+    try:
+        # 1. Move 100% -> 50% on MH201 (stop_before_move=True):
+        move_50 = asyncio.create_task(cover.async_set_cover_position(**{ATTR_POSITION: 50}))
+        await real_sleep(0)
+        cmd_pre, pre_fut = gateway.deliveries[-1]
+        assert cmd_pre == "*2*0*0013##"
+        pre_fut.set_result(clock.now)
+        await real_sleep(0)
+        await real_sleep(0)
+        clock.now += 0.03
+        cover.handle_event(_parse_event("*2*0*0013##"))
+        clock.now += 0.08
+        cover.handle_event(_parse_event("*#2*0013*10*10*100*000*0##"))
+        assert len(sleep_waiters) == 1
+        pre_delay, wake_pre = sleep_waiters.pop(0)
+        assert pre_delay == pytest.approx(0.6, abs=0.02)
+        clock.now += 0.6
+        wake_pre.set()
+        await move_50
+
+        cmd_down, down_fut = gateway.deliveries[-1]
+        assert cmd_down == "*2*2*0013##"
+        down_fut.set_result(clock.now)
+        await real_sleep(0)
+        clock.now += 0.04
+        t_start = clock.now
+        cover.handle_event(_parse_event("*#2*0013*10*12*100*000*0##"))
+        cover.handle_event(_parse_event("*2*2*0013##"))
+        await real_sleep(0)
+        assert len(sleep_waiters) == 1
+        delay_50, wake_50 = sleep_waiters.pop(0)
+        assert delay_50 == pytest.approx(11.5, abs=0.05)
+
+        # Auto-stop fires at +11.5 s (50%), and *2*0*0013## arrives BEFORE *#2*0013*10*10*65*000*0## (+80 ms)
+        clock.now = t_start + 11.5
+        wake_50.set()
+        await real_sleep(0)
+        await real_sleep(0)
+        cmd_stop, stop_fut = gateway.deliveries[-1]
+        assert cmd_stop == "*2*0*0013##"
+        clock.now = t_start + 11.52
+        stop_fut.set_result(clock.now)
+        await real_sleep(0)
+        gen_stop_1 = cover._run_generation
+
+        clock.now = t_start + 11.55
+        cover.handle_event(_parse_event("*2*0*0013##"))
+        assert cover._stop_pair_until is not None
+        assert cover._stop_pair_seen == {"plain"}
+
+        clock.now = t_start + 11.63  # +80 ms later: companion Dim 10 @ 65%
+        cover.handle_event(_parse_event("*#2*0013*10*10*65*000*0##"))
+        assert cover.current_cover_position == 50
+        assert cover._start_position == 50
+        assert cover._run_generation == gen_stop_1
+        assert cover._stop_pair_until is None
+
+        # 2. Subsequent stop_before_move reversal 50% -> 80% on 23 s cover runs full 6.90 s (30% * 23 s), NOT 3.45 s!
+        rev_80 = asyncio.create_task(cover.async_set_cover_position(**{ATTR_POSITION: 80}))
+        await real_sleep(0)
+        cmd_rev_pre, rev_pre_fut = gateway.deliveries[-1]
+        assert cmd_rev_pre == "*2*0*0013##"
+        rev_pre_fut.set_result(clock.now)
+        await real_sleep(0)
+        await real_sleep(0)
+        # Pre-move stop on MH201 also elicits *2*0* -> Dim 10 @ 65% (+80 ms) during the 0.6 s settle delay:
+        clock.now += 0.03
+        cover.handle_event(_parse_event("*2*0*0013##"))
+        clock.now += 0.08
+        cover.handle_event(_parse_event("*#2*0013*10*10*65*000*0##"))
+        assert cover.current_cover_position == 50
+        assert len(sleep_waiters) == 1
+        rev_pre_delay, wake_rev_pre = sleep_waiters.pop(0)
+        assert rev_pre_delay == pytest.approx(0.6, abs=0.02)
+        clock.now += 0.6
+        wake_rev_pre.set()
+        await rev_80
+
+        cmd_up, up_fut = gateway.deliveries[-1]
+        assert cmd_up == "*2*1*0013##"
+        assert cover._expected_run_duration == pytest.approx(6.90, abs=0.05)
+        up_fut.set_result(clock.now)
+        await real_sleep(0)
+        clock.now += 0.04
+        t_rev_start = clock.now
+        cover.handle_event(_parse_event("*#2*0013*10*11*65*000*0##"))
+        cover.handle_event(_parse_event("*2*1*0013##"))
+        await real_sleep(0)
+        assert len(sleep_waiters) == 1
+        delay_80, wake_80 = sleep_waiters.pop(0)
+        assert delay_80 == pytest.approx(6.90, abs=0.05)
+
+        # 3. Dim 10 -> *2*0* order (+49 ms) consumes companion *2*0* without bumping _run_generation:
+        clock.now = t_rev_start + 6.90
+        wake_80.set()
+        await real_sleep(0)
+        await real_sleep(0)
+        _, stop_fut_2 = gateway.deliveries[-1]
+        clock.now = t_rev_start + 6.92
+        stop_fut_2.set_result(clock.now)
+        await real_sleep(0)
+        gen_stop_2 = cover._run_generation
+
+        clock.now = t_rev_start + 6.95
+        cover.handle_event(_parse_event("*#2*0013*10*10*72*000*0##"))
+        assert cover._stop_pair_until is not None
+        assert cover._stop_pair_seen == {"dim10"}
+        clock.now += 0.049
+        cover.handle_event(_parse_event("*2*0*0013##"))
+        assert cover.current_cover_position == 80
+        assert cover._run_generation == gen_stop_2
+        assert cover._stop_pair_until is None
+
+        # 4a. Second same-kind stop frame is NOT swallowed by companion guard:
+        clock.now += 2.0
+        await cover.async_stop_cover()
+        _, s_fut = gateway.deliveries[-1]
+        s_fut.set_result(clock.now)
+        await real_sleep(0)
+        clock.now += 0.02
+        cover.handle_event(_parse_event("*2*0*0013##"))
+        assert cover._stop_pair_until is not None
+        gen_before_dup = cover._run_generation
+        clock.now += 0.03
+        cover.handle_event(_parse_event("*2*0*0013##"))
+        assert cover._stop_pair_until is None
+        assert cover._run_generation == gen_before_dup + 1
+        clock.now += 0.02
+        cover.handle_event(_parse_event("*#2*0013*10*10*65*000*0##"))
+        assert cover.current_cover_position == 65
+
+        # 4b. Stop arriving AFTER ECHO_WINDOW expiry is NOT swallowed:
+        cover._attr_current_cover_position = 50
+        cover._start_position = 50
+        clock.now += 2.0
+        await cover.async_stop_cover()
+        _, s_fut2 = gateway.deliveries[-1]
+        s_fut2.set_result(clock.now)
+        await real_sleep(0)
+        clock.now += 0.02
+        cover.handle_event(_parse_event("*2*0*0013##"))
+        assert cover._stop_pair_until is not None
+        clock.now += ECHO_WINDOW + 0.05
+        cover.handle_event(_parse_event("*#2*0013*10*10*62*000*0##"))
+        assert cover._stop_pair_until is None
+        assert cover.current_cover_position == 62
+
+        # 4c. Moving frame, translation frame, and new _begin_command clear _stop_pair_until:
+        clock.now += 2.0
+        await cover.async_stop_cover()
+        gateway.deliveries[-1][1].set_result(clock.now)
+        await real_sleep(0)
+        clock.now += 0.02
+        cover.handle_event(_parse_event("*2*0*0013##"))
+        assert cover._stop_pair_until is not None
+        clock.now += 0.02
+        cover.handle_event(_parse_event("*2*1*0013##"))  # moving frame clears pair
+        assert cover._stop_pair_until is None
+        clock.now += 1.0
+        cover.handle_event(_parse_event("*#2*0013*10*10*70*000*0##"))
+        assert cover.current_cover_position == 70
+
+        clock.now += 2.0
+        await cover.async_stop_cover()
+        gateway.deliveries[-1][1].set_result(clock.now)
+        await real_sleep(0)
+        clock.now += 0.02
+        cover.handle_event(_parse_event("*2*0*0013##"))
+        assert cover._stop_pair_until is not None
+        clock.now += 0.02
+        cover.handle_event(_parse_event("*2*1000#1*0013##"))  # translation frame clears pair
+        assert cover._stop_pair_until is None
+
+        clock.now += 2.0
+        await cover.async_stop_cover()
+        gateway.deliveries[-1][1].set_result(clock.now)
+        await real_sleep(0)
+        clock.now += 0.02
+        cover.handle_event(_parse_event("*2*0*0013##"))
+        assert cover._stop_pair_until is not None
+        await cover.async_stop_cover()  # _begin_command clears pair
+        assert cover._stop_pair_until is None
+    finally:
+        _cleanup_cover(cover)
+
+
+@pytest.mark.asyncio
+async def test_dim10_stop_run_generation_in_flight_repairs_idle_poll_promotion_and_scope_pre_move(
+    hass: HomeAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 2: _run_generation incremented on active/in-flight Dim 10 stops; idle & promotion preserved."""
+    clock = _Clock(5000.0)
+    monkeypatch.setattr("custom_components.myhome.cover.time", clock)
+    monkeypatch.setattr("custom_components.myhome.cover_scope.time", clock)
+    sleep_waiters, real_sleep = _install_controlled_sleep(monkeypatch)
+    assert callable(real_sleep)
+
+    gateway = _FakeGateway("MH201")
+    gateway.emits_cover_pre_move_stop = False
+    cover = _build_timed_cover(hass, gateway, where="0013", travel_time=20, position=80)
+    promo_cover = _build_timed_cover(
+        hass,
+        gateway,
+        where="0017",
+        travel_time=20,
+        position=80,
+        allow_auto_advanced=True,
+    )
+    pre_cover = _build_timed_cover(
+        hass,
+        gateway,
+        where="0012",
+        travel_time=20,
+        position=80,
+        stop_before_move=True,
+    )
+    family = CoverFamily()
+    family.add(cover)
+    family.add(pre_cover)
+    with patch("custom_components.myhome.myhome_device.Entity.__init__", return_value=None):
+        area_00 = MyHOMEScopeCover(
+            hass=hass,
+            name="Area 00",
+            entity_name=None,  # type: ignore[arg-type]
+            device_id="00",
+            who="2",
+            where="00",
+            interface=None,  # type: ignore[arg-type]
+            advanced=False,
+            manufacturer="BTicino",
+            model="Shutter",
+            gateway=gateway,  # type: ignore[arg-type]
+            travel_time=20,
+            scope=CoverScope.of("00", None),
+        )
+    area_00.hass = hass
+    area_00.entity_id = "cover.area_00"
+    area_00.async_write_ha_state = MagicMock()
+    area_00.async_schedule_update_ha_state = MagicMock()
+    family.add(area_00)
+
+    try:
+        # Scope cover receiving its own *2*0*00## stop echo does NOT arm _stop_pair_until:
+        await area_00.async_stop_cover()
+        gateway.deliveries[-1][1].set_result(clock.now)
+        await real_sleep(0)
+        clock.now += 0.01
+        area_00.handle_event(_parse_event("*2*0*00##"))
+        assert area_00._stop_pair_until is None
+
+        # 1a. External Area 00 stationary Dim 10 stop arriving while await _async_move() is pending:
+        orig_send = gateway.send
+        captured_gens: list[int] = []
+
+        async def _send_with_area_stop(command: object, **kw: object) -> asyncio.Future[float]:
+            fut = await orig_send(command, **kw)
+            if str(command) == "*2*2*0013##":
+                captured_gens.append(cover._run_generation)
+                clock.now += 0.01
+                cover.handle_event(_parse_event("*#2*00*10*10*60*000*0##"))
+            return fut
+
+        gateway.send = _send_with_area_stop  # type: ignore[method-assign]
+        await cover.async_set_cover_position(**{ATTR_POSITION: 40})
+        gateway.send = orig_send  # type: ignore[method-assign]
+
+        assert len(captured_gens) == 1
+        assert cover._run_generation == captured_gens[0] + 1
+        assert cover._stop_task is None
+        assert cover.is_closing is False
+        assert cover.current_cover_position == 60
+        assert cover._echo_until is None
+        # Resolving fut afterwards in _on_written must NOT re-open _echo_until:
+        clock.now += 0.02
+        gateway.deliveries[-1][1].set_result(clock.now)
+        await real_sleep(0)
+        assert cover._echo_until is None
+
+        # 1b. P2P stationary Dim 10 stop arriving while await _async_move() is pending after echo expiry:
+        captured_gens.clear()
+
+        async def _send_with_expired_p2p_stop(command: object, **kw: object) -> asyncio.Future[float]:
+            fut = await orig_send(command, **kw)
+            if str(command) == "*2*2*0013##":
+                captured_gens.append(cover._run_generation)
+                clock.now += WRITE_TIMEOUT + ECHO_WINDOW + 0.1
+                cover.handle_event(_parse_event("*#2*0013*10*10*55*000*0##"))
+            return fut
+
+        gateway.send = _send_with_expired_p2p_stop  # type: ignore[method-assign]
+        await cover.async_set_cover_position(**{ATTR_POSITION: 40})
+        gateway.send = orig_send  # type: ignore[method-assign]
+
+        assert len(captured_gens) == 1
+        assert cover._run_generation == captured_gens[0] + 1
+        assert cover._stop_task is None
+        assert cover.current_cover_position == 55
+        clock.now += 0.02
+        gateway.deliveries[-1][1].set_result(clock.now)
+        await real_sleep(0)
+        assert cover._echo_until is None
+
+        # 1c. Area 00 stationary Dim 10 stop while async_stop_cover() is pending in gateway.send
+        # (_handle_echo L4703 clears _pending_cmd before returning False, so had_pending_cmd must
+        # be captured BEFORE _handle_echo to invalidate _track_stop_write._on_written):
+        captured_gens.clear()
+
+        async def _send_stop_with_area_dim10(command: object, **kw: object) -> asyncio.Future[float]:
+            fut = await orig_send(command, **kw)
+            if str(command) == "*2*0*0013##":
+                captured_gens.append(cover._run_generation)
+                clock.now += 0.01
+                cover.handle_event(_parse_event("*#2*00*10*10*45*000*0##"))
+            return fut
+
+        gateway.send = _send_stop_with_area_dim10  # type: ignore[method-assign]
+        await cover.async_stop_cover()
+        gateway.send = orig_send  # type: ignore[method-assign]
+        assert len(captured_gens) == 1
+        assert cover._run_generation == captured_gens[0] + 1
+        assert cover.current_cover_position == 45
+        clock.now += 0.02
+        gateway.deliveries[-1][1].set_result(clock.now)
+        await real_sleep(0)
+        assert cover._echo_until is None
+
+        # 2. Guided Repairs manual timing interrupted by external stationary Dim 10 stop outside echo window:
+        owner = object()
+        assert cover.begin_manual_timing(owner) is True
+        await cover.async_close_cover()
+        _, close_fut = gateway.deliveries[-1]
+        close_fut.set_result(clock.now)
+        await real_sleep(0)
+        clock.now += 0.04
+        cover.handle_event(_parse_event("*#2*0013*10*12*55*000*0##"))
+        cover.handle_event(_parse_event("*2*2*0013##"))
+        expected_gen = cover._run_generation
+        clock.now += ECHO_WINDOW + 2.0
+        cover.handle_event(_parse_event("*#2*0013*10*10*30*000*0##"))
+        assert cover.is_closing is False
+        assert cover._run_generation != expected_gen
+        cover.end_manual_timing(owner)
+
+        # 3. Completely idle stationary Dim 10 status poll does NOT increment _run_generation (repairs.py:1132):
+        clock.now += 2.0
+        assert cover.is_opening is False and cover.is_closing is False and cover._pending_cmd is None
+        open_stopped_gen = cover._run_generation
+        cover.handle_event(_parse_event("*#2*0013*10*10*50*000*0##"))
+        assert cover.current_cover_position == 50
+        assert cover._run_generation == open_stopped_gen
+
+        # Mid-move auto-promotion (allow_auto_advanced=True, promoted=True) preserves hand_off_gen
+        # so _handoff_timed_target() sends native Dimension 11 target (not invalidated by a second bump):
+        await promo_cover.async_set_cover_position(**{ATTR_POSITION: 40})
+        gateway.deliveries[-1][1].set_result(clock.now)
+        await real_sleep(0)
+        clock.now += ECHO_WINDOW + 0.2
+        gen_before_promo = promo_cover._run_generation
+        promo_cover.handle_event(_parse_event("*#2*0017*10*10*65*000*0##"))
+        assert promo_cover._advanced is True
+        assert promo_cover.current_cover_position == 65
+        assert promo_cover._run_generation == gen_before_promo + 1  # only _promote_to_native_strategy's bump!
+        await real_sleep(0)
+        await real_sleep(0)
+        assert gateway.deliveries[-1][0] == "*#2*17*#11#001*40##"
+
+        # 4. Scope Dim 10 stop during _pre_move_stop_gen (not own_pre_move_stop) increments _run_generation
+        # and supersedes _async_stop_before_move:
+        sleep_waiters.clear()
+        pre_move_task = asyncio.create_task(
+            pre_cover.async_set_cover_position(**{ATTR_POSITION: 40})
+        )
+        await real_sleep(0)
+        cmd_pre_stop, pre_stop_fut = gateway.deliveries[-1]
+        assert cmd_pre_stop == "*2*0*0012##"
+        pre_stop_fut.set_result(clock.now)
+        await real_sleep(0)
+        await real_sleep(0)
+        assert pre_cover._pre_move_stop_gen == pre_cover._run_generation
+        pre_gen = pre_cover._run_generation
+        deliveries_before = len(gateway.deliveries)
+
+        # Own P2P stop echo pair during pre-move settle does NOT supersede _async_stop_before_move:
+        clock.now += 0.02
+        pre_cover.handle_event(_parse_event("*2*0*0012##"))
+        clock.now += 0.03
+        pre_cover.handle_event(_parse_event("*#2*0012*10*10*80*000*0##"))
+        assert pre_cover._run_generation == pre_gen
+
+        # External Area 00 stationary Dim 10 stop during _pre_move_stop_gen DOES supersede it:
+        clock.now += 0.05
+        pre_cover.handle_event(_parse_event("*#2*00*10*10*60*000*0##"))
+        assert pre_cover._run_generation == pre_gen + 1
+        assert pre_cover.current_cover_position == 60
+
+        assert len(sleep_waiters) == 1
+        _, wake_pre_settle = sleep_waiters.pop(0)
+        wake_pre_settle.set()
+        await pre_move_task
+        assert len(gateway.deliveries) == deliveries_before  # no *2*2*0012## sent!
+        assert pre_cover._stop_task is None
+    finally:
+        _cleanup_cover(cover)
+        _cleanup_cover(promo_cover)
+        _cleanup_cover(pre_cover)
+        _cleanup_cover(area_00)
+
+
+@pytest.mark.asyncio
+async def test_timed_venetian_blind_f461_pre_move_and_pulse_stop_vs_mh201_takeover(
+    hass: HomeAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 3: timed Venetian blind on F461 ignores pre-move & paired pulse-stop Dim 10; MH201 keeps #868."""
+    clock = _Clock(6000.0)
+    monkeypatch.setattr("custom_components.myhome.cover.time", clock)
+    monkeypatch.setattr("custom_components.myhome.cover_scope.time", clock)
+    sleep_waiters, real_sleep = _install_controlled_sleep(monkeypatch)
+    assert callable(real_sleep)
+
+    f461 = _FakeGateway("F461")
+    f461.emits_cover_pre_move_stop = True
+    venetian = _build_timed_cover(
+        hass,
+        f461,
+        where="0014",
+        travel_time=23,
+        position=50,
+        slat_tilt=True,
+        slat_time=1.4,
+    )
+
+    mh201 = _FakeGateway("MH201")
+    mh201.emits_cover_pre_move_stop = False
+    mh_venetian = _build_timed_cover(
+        hass,
+        mh201,
+        where="0014",
+        travel_time=23,
+        position=0,
+        slat_tilt=True,
+        slat_time=1.4,
+    )
+    try:
+        # 1a. F461 timed Venetian: pre-move Dim 10 + *2*0* ignored, then stop_in_flight (Dim 10 before stop_written):
+        venetian._attr_current_cover_tilt_position = 0
+        await venetian.async_set_cover_tilt_position(**{ATTR_TILT_POSITION: 50})
+        await real_sleep(0)
+        cmd_up, up_written = f461.deliveries[-1]
+        assert cmd_up == "*2*1*0014##"
+        assert venetian._is_tilting is True
+        assert venetian._stop_task is not None and not venetian._stop_task.done()
+
+        # Pre-move STOP translation + uncalibrated Dim 10 @ 65% + plain *2*0*:
+        clock.now += 0.04
+        venetian.handle_event(_parse_event("*2*1000#0*0014##"))
+        clock.now += 0.03
+        venetian.handle_event(_parse_event("*#2*0014*10*10*65*000*0##"))
+        assert venetian._move_confirmed is False
+        assert venetian._is_tilting is True
+        assert venetian._stop_task is not None and not venetian._stop_task.done()
+        assert venetian.current_cover_position == 50
+        clock.now += 0.04
+        venetian.handle_event(_parse_event("*2*0*0014##"))
+        assert venetian._is_tilting is True
+        assert venetian.current_cover_position == 50
+
+        # UP translation + write completion + motor-start Dim 10 STATUS=11 @ 65% + companion *2*1*:
+        clock.now += 0.04
+        venetian.handle_event(_parse_event("*2*1000#1*0014##"))
+        up_written.set_result(clock.now)
+        await real_sleep(0)
+        clock.now += 0.03
+        t_pulse_a = clock.now
+        venetian.handle_event(_parse_event("*#2*0014*10*11*65*000*0##"))
+        assert venetian._move_confirmed is True
+        assert venetian._tilt_start_time == pytest.approx(t_pulse_a)
+        assert venetian.current_cover_position == 50
+        clock.now += 0.04
+        venetian.handle_event(_parse_event("*2*1*0014##"))
+        await real_sleep(0)
+        assert venetian.current_cover_position == 50
+        assert len(sleep_waiters) == 1
+        pulse_delay_a, wake_pulse_a = sleep_waiters.pop(0)
+        assert pulse_delay_a == pytest.approx(0.66, abs=0.06)
+
+        # Wake pulse auto-stop at +0.70 s -> queues *2*0*0014## (stop_written unresolved -> stop_in_flight):
+        clock.now = t_pulse_a + 0.70
+        wake_pulse_a.set()
+        await real_sleep(0)
+        await real_sleep(0)
+        cmd_stop_a, stop_written_a = f461.deliveries[-1]
+        assert cmd_stop_a == "*2*0*0014##"
+        assert not stop_written_a.done()
+
+        # Dim 10 arrives BEFORE stop_written_a resolves, followed by companion *2*0*:
+        clock.now = t_pulse_a + 0.72
+        venetian.handle_event(_parse_event("*#2*0014*10*10*65*000*0##"))
+        assert venetian._is_tilting is False
+        assert venetian.current_cover_position == 50
+        assert venetian.current_cover_tilt_position == pytest.approx(51, abs=2)
+        gen_after_in_flight = venetian._run_generation
+        clock.now = t_pulse_a + 0.76
+        venetian.handle_event(_parse_event("*2*0*0014##"))
+        assert venetian.current_cover_position == 50
+        assert venetian._run_generation == gen_after_in_flight
+        assert venetian._stop_pair_until is None
+        stop_written_a.set_result(t_pulse_a + 0.73)
+        await real_sleep(0)
+        assert venetian.current_cover_position == 50
+
+        # 1a-ii. stop_in_flight with *2*0* arriving BEFORE stop_written resolves, followed by Dim 10:
+        clock.now += 2.0
+        venetian._attr_current_cover_tilt_position = 0
+        await venetian.async_set_cover_tilt_position(**{ATTR_TILT_POSITION: 50})
+        await real_sleep(0)
+        _, up_written_a2 = f461.deliveries[-1]
+        up_written_a2.set_result(clock.now)
+        await real_sleep(0)
+        clock.now += 0.03
+        t_pulse_a2 = clock.now
+        venetian.handle_event(_parse_event("*#2*0014*10*11*65*000*0##"))
+        venetian.handle_event(_parse_event("*2*1*0014##"))
+        await real_sleep(0)
+        _, wake_pulse_a2 = sleep_waiters.pop(0)
+        clock.now = t_pulse_a2 + 0.70
+        wake_pulse_a2.set()
+        await real_sleep(0)
+        await real_sleep(0)
+        _, stop_written_a2 = f461.deliveries[-1]
+        assert not stop_written_a2.done()
+
+        clock.now = t_pulse_a2 + 0.72
+        venetian.handle_event(_parse_event("*2*0*0014##"))
+        assert venetian._is_tilting is False
+        assert venetian._stop_pair_seen == {"plain"}
+        gen_after_plain_a2 = venetian._run_generation
+        clock.now = t_pulse_a2 + 0.80
+        venetian.handle_event(_parse_event("*#2*0014*10*10*65*000*0##"))
+        assert venetian._stop_pair_until is None
+        assert venetian.current_cover_position == 50
+        assert venetian._run_generation == gen_after_plain_a2
+        stop_written_a2.set_result(t_pulse_a2 + 0.75)
+        await real_sleep(0)
+
+        # 1b-i. Post-write pulse stop (stop_written resolves FIRST), then Dim 10 -> *2*0*:
+        clock.now += 2.0
+        venetian._attr_current_cover_tilt_position = 0
+        await venetian.async_set_cover_tilt_position(**{ATTR_TILT_POSITION: 50})
+        await real_sleep(0)
+        _, up_written_b1 = f461.deliveries[-1]
+        clock.now += 0.03
+        venetian.handle_event(_parse_event("*#2*0014*10*10*65*000*0##"))
+        venetian.handle_event(_parse_event("*2*0*0014##"))
+        up_written_b1.set_result(clock.now)
+        await real_sleep(0)
+        clock.now += 0.03
+        t_pulse_b1 = clock.now
+        venetian.handle_event(_parse_event("*#2*0014*10*11*65*000*0##"))
+        venetian.handle_event(_parse_event("*2*1*0014##"))
+        await real_sleep(0)
+        _, wake_pulse_b1 = sleep_waiters.pop(0)
+        clock.now = t_pulse_b1 + 0.70
+        wake_pulse_b1.set()
+        await real_sleep(0)
+        await real_sleep(0)
+        _, stop_written_b1 = f461.deliveries[-1]
+        stop_written_b1.set_result(clock.now)
+        await real_sleep(0)
+        assert venetian._is_tilting is False
+        assert venetian.current_cover_tilt_position == 50
+        assert venetian._stop_pair_until is not None
+        gen_b1 = venetian._run_generation
+
+        clock.now += 0.03
+        venetian.handle_event(_parse_event("*#2*0014*10*10*65*000*0##"))
+        assert venetian._stop_pair_until is not None  # waiting for companion *2*0*
+        clock.now += 0.045
+        venetian.handle_event(_parse_event("*2*0*0014##"))
+        assert venetian._stop_pair_until is None
+        assert venetian.current_cover_position == 50
+        assert venetian.current_cover_tilt_position == 50
+        assert venetian._run_generation == gen_b1
+
+        # 1b-ii. Post-write pulse stop (stop_written resolves FIRST), then *2*0* -> Dim 10:
+        clock.now += 2.0
+        venetian._attr_current_cover_tilt_position = 0
+        await venetian.async_set_cover_tilt_position(**{ATTR_TILT_POSITION: 50})
+        await real_sleep(0)
+        _, up_written_b2 = f461.deliveries[-1]
+        up_written_b2.set_result(clock.now)
+        await real_sleep(0)
+        clock.now += 0.03
+        t_pulse_b2 = clock.now
+        venetian.handle_event(_parse_event("*#2*0014*10*11*65*000*0##"))
+        venetian.handle_event(_parse_event("*2*1*0014##"))
+        await real_sleep(0)
+        _, wake_pulse_b2 = sleep_waiters.pop(0)
+        clock.now = t_pulse_b2 + 0.70
+        wake_pulse_b2.set()
+        await real_sleep(0)
+        await real_sleep(0)
+        _, stop_written_b2 = f461.deliveries[-1]
+        stop_written_b2.set_result(clock.now)
+        await real_sleep(0)
+        gen_b2 = venetian._run_generation
+
+        clock.now += 0.03
+        venetian.handle_event(_parse_event("*2*0*0014##"))
+        assert venetian._stop_pair_until is not None  # waiting for companion Dim 10
+        clock.now += 0.08
+        venetian.handle_event(_parse_event("*#2*0014*10*10*65*000*0##"))
+        assert venetian._stop_pair_until is None
+        assert venetian.current_cover_position == 50
+        assert venetian.current_cover_tilt_position == 50
+        assert venetian._run_generation == gen_b2
+
+        # 2. MH201 (emits_cover_pre_move_stop = False): external stationary Dim 10 jump 0 -> 50
+        # during pulse echo window STILL cancels tilt pulse via _end_pulse_for_takeover() (#868):
+        mh_venetian._attr_current_cover_tilt_position = 0
+        await mh_venetian.async_set_cover_tilt_position(**{ATTR_TILT_POSITION: 50})
+        await real_sleep(0)
+        mh201.deliveries[-1][1].set_result(clock.now)
+        await real_sleep(0)
+        assert mh_venetian._is_tilting is True
+        clock.now += 0.01
+        mh_venetian.handle_event(_parse_event("*#2*0014*10*10*50*000*0##"))
+        assert mh_venetian._is_tilting is False
+        assert mh_venetian.current_cover_position == 50
+    finally:
+        _cleanup_cover(venetian)
+        _cleanup_cover(mh_venetian)
+
+
+@pytest.mark.asyncio
+async def test_simple_strategy_assumed_state_invariance_on_stationary_dim10_frames(
+    hass: HomeAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 4: SimpleUpDownStopStrategy keeps position/start/drift None across all Dim 10 stop branches."""
+    clock = _Clock(7000.0)
+    monkeypatch.setattr("custom_components.myhome.cover.time", clock)
+    monkeypatch.setattr("custom_components.myhome.cover_scope.time", clock)
+
+    gateway = _FakeGateway("MH201")
+    gateway.emits_cover_pre_move_stop = False
+    simple = _build_timed_cover(
+        hass,
+        gateway,
+        where="0015",
+        position=None,
+        strategy_name="simple",
+    )
+    adv_venetian = _build_timed_cover(
+        hass,
+        gateway,
+        where="0016",
+        position=50,
+        slat_tilt=True,
+        advanced=True,
+    )
+    cal_venetian = _build_timed_cover(
+        hass,
+        gateway,
+        where="0019",
+        position=50,
+        slat_tilt=True,
+    )
+    try:
+        assert simple._strategy.assumed_state is True
+        assert simple.assumed_state is True
+        assert simple._attr_current_cover_position is None
+
+        # (a) dim10_info == 14 refusal while moving unconfirmed (75 -> open, 0 -> closed):
+        await simple.async_close_cover()
+        clock.now += 0.01
+        simple.handle_event(_parse_event("*#2*0015*10*10*75*000*14##"))
+        assert simple.is_closing is False
+        assert simple._attr_current_cover_position is None
+        assert simple._start_position is None
+        assert simple._position_drift_bound is None
+        assert simple.is_closed is False
+
+        clock.now += 1.0
+        await simple.async_close_cover()
+        clock.now += 0.01
+        simple.handle_event(_parse_event("*#2*0015*10*10*0*000*14##"))
+        assert simple._attr_current_cover_position is None
+        assert simple._start_position is None
+        assert simple._position_drift_bound is None
+        assert simple.is_closed is True
+
+        # Also verify dim10_info == 14 on tilting, advanced=True, and _calibrating=True covers:
+        cal_venetian._is_tilting = True
+        cal_venetian._move_confirmed = False
+        cal_venetian.handle_event(_parse_event("*#2*0019*10*10*50*000*14##"))
+        assert cal_venetian._is_tilting is False
+
+        adv_venetian._attr_is_closing = True
+        adv_venetian._move_confirmed = False
+        adv_venetian.handle_event(_parse_event("*#2*0016*10*10*75*000*14##"))
+        assert adv_venetian.current_cover_position == 75
+
+        cal_venetian._calibrating = True
+        cal_venetian._attr_is_closing = True
+        cal_venetian._move_confirmed = False
+        cal_venetian._position_drift_bound = 1.5
+        cal_venetian.handle_event(_parse_event("*#2*0019*10*10*75*000*14##"))
+        assert cal_venetian.current_cover_position == 75
+        assert cal_venetian._position_drift_bound == 1.5
+        cal_venetian._calibrating = False
+
+        # (b) _is_tilting else-branch on assumed_state=True (and advanced/calibrating/timed unchanged poll):
+        simple._is_tilting = True
+        simple._tilt_direction = "open"
+        simple.handle_event(_parse_event("*#2*0015*10*10*75*000*0##"))
+        assert simple._attr_current_cover_position is None
+        assert simple._start_position is None
+        assert simple._position_drift_bound is None
+        assert simple.is_closed is False
+
+        # Message without explicit is_closed falls back to position == 0 while keeping position None:
+        raw_no_is_closed = SimpleNamespace(
+            where="0015",
+            current_position=0,
+            dimension=10,
+            _what=10,
+            is_opening=False,
+            is_closing=False,
+            is_closed=None,
+        )
+        simple.handle_event(raw_no_is_closed)  # type: ignore[arg-type]
+        assert simple._attr_current_cover_position is None
+        assert simple.is_closed is True
+        simple._is_tilting = False
+
+        adv_venetian._attr_current_cover_position = 50
+        adv_venetian._is_tilting = True
+        adv_venetian._tilt_direction = "open"
+        adv_venetian.handle_event(_parse_event("*#2*0016*10*10*50*000*0##"))
+        assert adv_venetian.current_cover_position == 50
+        adv_venetian.handle_event(_parse_event("*2*0*0016##"))
+        assert adv_venetian._is_tilting is False
+        assert adv_venetian._stop_pair_until is None
+
+        cal_venetian._attr_current_cover_position = 50
+        cal_venetian._calibrating = True
+        cal_venetian._is_tilting = True
+        cal_venetian._tilt_direction = "open"
+        cal_venetian._position_drift_bound = 1.5
+        cal_venetian.handle_event(_parse_event("*#2*0019*10*10*50*000*0##"))
+        assert cal_venetian._position_drift_bound == 1.5
+        cal_venetian._calibrating = False
+        cal_venetian.handle_event(_parse_event("*#2*0019*10*10*50*000*0##"))
+        assert cal_venetian._position_drift_bound == 0.0
+        cal_venetian._is_tilting = False
+
+        # (c) Main stationary `if position is not None:` branch (idle 75 & 0, no-is_closed fallback, moving run):
+        clock.now += 2.0
+        simple.handle_event(_parse_event("*#2*0015*10*10*75*000*0##"))
+        assert simple._attr_current_cover_position is None
+        assert simple._start_position is None
+        assert simple._position_drift_bound is None
+        assert simple.is_closed is False
+
+        simple.handle_event(raw_no_is_closed)  # type: ignore[arg-type]
+        assert simple._attr_current_cover_position is None
+        assert simple.is_closed is True
+
+        clock.now += 1.0
+        simple.handle_event(_parse_event("*#2*0015*10*10*0*000*0##"))
+        assert simple._attr_current_cover_position is None
+        assert simple._start_position is None
+        assert simple._position_drift_bound is None
+        assert simple.is_closed is True
+
+        t_move = clock.now + 1.0
+        clock.now = t_move
+        simple.handle_event(_parse_event("*#2*0015*10*12*75*000*0##"))
+        assert simple.is_closing is True
+        clock.now = t_move + 5.0
+        simple.handle_event(_parse_event("*#2*0015*10*10*0*000*0##"))
+        assert simple.is_closing is False
+        assert simple._last_run["seconds"] == pytest.approx(5.0, abs=0.01)
+        assert simple._attr_current_cover_position is None
+        assert simple._start_position is None
+        assert simple._position_drift_bound is None
+        assert simple.is_closed is True
+    finally:
+        _cleanup_cover(simple)
+        _cleanup_cover(adv_venetian)
+        _cleanup_cover(cal_venetian)
+
+
+@pytest.mark.asyncio
+async def test_unknown_timed_cover_at_physical_limit_learns_endpoint_without_false_stop_before_move(
+    hass: HomeAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 5: unknown timed cover at 100%/0% learns endpoint from Dim 10 stop without learning stop_before_move."""
+    clock = _Clock(8000.0)
+    monkeypatch.setattr("custom_components.myhome.cover.time", clock)
+    monkeypatch.setattr("custom_components.myhome.cover_scope.time", clock)
+    monkeypatch.setattr("custom_components.myhome.cover.ECHO_WINDOW", 0.05)
+
+    unprofiled = _FakeGateway("UnprofiledGW")
+    unprofiled.emits_cover_pre_move_stop = None  # type: ignore[assignment]
+
+    cov_open = _build_timed_cover(hass, unprofiled, where="0013", travel_time=20, position=None)
+    cov_close = _build_timed_cover(hass, unprofiled, where="0014", travel_time=20, position=None)
+    cov_mid = _build_timed_cover(hass, unprofiled, where="0015", travel_time=20, position=None)
+    try:
+        # 1. async_open_cover() when already physically at 100%:
+        assert cov_open.current_cover_position is None
+        assert cov_open.is_closed is None
+        await cov_open.async_open_cover()
+        unprofiled.deliveries[-1][1].set_result(clock.now)
+        await asyncio.sleep(0)
+        clock.now += 0.01
+        cov_open.handle_event(_parse_event("*#2*0013*10*10*100*000*0##"))
+        clock.now += 0.01
+        cov_open.handle_event(_parse_event("*2*0*0013##"))
+        assert cov_open._stop_task is not None
+        await asyncio.wait_for(cov_open._stop_task, timeout=2.0)
+
+        assert cov_open.is_opening is False
+        assert cov_open.current_cover_position == 100
+        assert cov_open._start_position == 100
+        assert cov_open.is_closed is False
+        assert cov_open._position_drift_bound == 0.0
+        assert cov_open._learned_stop_before_move is False
+
+        # 2. async_close_cover() when already physically at 0%:
+        clock.now += 1.0
+        await cov_close.async_close_cover()
+        unprofiled.deliveries[-1][1].set_result(clock.now)
+        await asyncio.sleep(0)
+        clock.now += 0.01
+        cov_close.handle_event(_parse_event("*#2*0014*10*10*0*000*0##"))
+        clock.now += 0.01
+        cov_close.handle_event(_parse_event("*2*0*0014##"))
+        assert cov_close._stop_task is not None
+        await asyncio.wait_for(cov_close._stop_task, timeout=2.0)
+
+        assert cov_close.is_closing is False
+        assert cov_close.current_cover_position == 0
+        assert cov_close._start_position == 0
+        assert cov_close.is_closed is True
+        assert cov_close._position_drift_bound == 0.0
+        assert cov_close._learned_stop_before_move is False
+
+        # 3. Contrast: unfollowed mid-travel stop (stop_pos = 50 on open) DOES learn _learned_stop_before_move:
+        clock.now += 1.0
+        await cov_mid.async_open_cover()
+        unprofiled.deliveries[-1][1].set_result(clock.now)
+        await asyncio.sleep(0)
+        clock.now += 0.01
+        cov_mid.handle_event(_parse_event("*#2*0015*10*10*50*000*0##"))
+        clock.now += 0.01
+        cov_mid.handle_event(_parse_event("*2*0*0015##"))
+        assert cov_mid._stop_task is not None
+        await asyncio.wait_for(cov_mid._stop_task, timeout=2.0)
+
+        assert cov_mid.is_opening is False
+        assert cov_mid.current_cover_position == 50
+        assert cov_mid._start_position == 50
+        assert cov_mid.is_closed is False
+        assert cov_mid._position_drift_bound == 0.0
+        assert cov_mid._learned_stop_before_move is True
+    finally:
+        _cleanup_cover(cov_open)
+        _cleanup_cover(cov_close)
+        _cleanup_cover(cov_mid)
+
