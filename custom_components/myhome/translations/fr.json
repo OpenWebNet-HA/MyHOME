@@ -809,6 +809,7 @@
           "save_failed": "Échec de l'enregistrement des temps de course de l'ouvrant."
         },
         "error": {
+          "panel_timing_managed": "Les temps de course sont gérés par le panneau MyHOME. Terminez la mesure et retirez le profil attribué avant d’utiliser les services de temporisation natifs.",
           "invalid_travel_time": "Veuillez saisir des temps de course valides dans la plage autorisée."
         }
       }
@@ -906,12 +907,16 @@
           "save_failed": "Échec de l'enregistrement des temps de course de l'ouvrant."
         },
         "error": {
+          "panel_timing_managed": "Les temps de course sont gérés par le panneau MyHOME. Terminez la mesure et retirez le profil attribué avant d’utiliser les services de temporisation natifs.",
           "invalid_travel_time": "Veuillez saisir des temps de course valides dans la plage autorisée."
         }
       }
     }
   },
   "exceptions": {
+    "panel_timing_managed": {
+      "message": "Les temps de course sont gérés par le panneau MyHOME. Terminez la mesure et retirez le profil attribué avant d’utiliser les services de temporisation natifs."
+    },
     "alarm_read_only": {
       "message": "{name} est en lecture seule : armez et désarmez via les commandes AUX programmées sur la centrale"
     },

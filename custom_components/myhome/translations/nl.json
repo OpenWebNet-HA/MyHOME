@@ -809,6 +809,7 @@
           "save_failed": "Opslaan van de looptijden van de raambedekking is mislukt."
         },
         "error": {
+          "panel_timing_managed": "Het MyHOME-paneel beheert de looptijden. Rond de meting af en verwijder het toegewezen profiel voordat je de ingebouwde timingdiensten gebruikt.",
           "invalid_travel_time": "Voer geldige looptijden binnen het toegestane bereik in."
         }
       }
@@ -906,12 +907,16 @@
           "save_failed": "Opslaan van de looptijden van de raambedekking is mislukt."
         },
         "error": {
+          "panel_timing_managed": "Het MyHOME-paneel beheert de looptijden. Rond de meting af en verwijder het toegewezen profiel voordat je de ingebouwde timingdiensten gebruikt.",
           "invalid_travel_time": "Voer geldige looptijden binnen het toegestane bereik in."
         }
       }
     }
   },
   "exceptions": {
+    "panel_timing_managed": {
+      "message": "Het MyHOME-paneel beheert de looptijden. Rond de meting af en verwijder het toegewezen profiel voordat je de ingebouwde timingdiensten gebruikt."
+    },
     "alarm_read_only": {
       "message": "{name} is alleen-lezen: in- en uitschakelen gebeurt via de AUX-opdrachten waarvoor de centrale is geprogrammeerd"
     },

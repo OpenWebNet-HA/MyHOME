@@ -199,9 +199,9 @@ test("async feedback and button completion use the current language without inse
   view.hass.callService = async () => { throw new Error('<img src=x onerror="bad()">'); };
   await view._handleSweepBus(); assert.match(root.getElementById("feedback-banner").textContent, /Scansione bus non riuscita/);
   assert.equal(root.getElementById("feedback-banner").querySelector("img"), null);
-  let alertText; context.mock.method(globalThis, "alert", (text) => { alertText = text; });
+
   root.getElementById("send-frame").value = "*1*0*11##";
-  view.hass.callWS = async () => { throw new Error("offline"); }; view._toggleArmed(true); await view._sendCustomFrame(); assert.match(alertText, /Errore durante l’invio: offline/);
+  view.hass.callWS = async ({type}) => { if (type.endsWith("/check_frame")) return {blocked: false}; throw new Error("offline"); }; view._toggleArmed(true); await view._sendCustomFrame(); assert.match(root.getElementById("send-safety-notice").textContent, /offline/);
 });
 
 test("monitor text catalogs have matching keys and fallback, and diagnostics keep the support format", async () => {

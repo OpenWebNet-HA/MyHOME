@@ -809,6 +809,7 @@
           "save_failed": "Impossibile salvare i tempi di corsa della tapparella."
         },
         "error": {
+          "panel_timing_managed": "I tempi di corsa sono gestiti dal pannello MyHOME. Termina la misurazione e rimuovi il profilo assegnato prima di usare i servizi di temporizzazione nativi.",
           "invalid_travel_time": "Inserisci tempi di corsa validi entro l'intervallo consentito."
         }
       }
@@ -906,12 +907,16 @@
           "save_failed": "Impossibile salvare i tempi di corsa della tapparella."
         },
         "error": {
+          "panel_timing_managed": "I tempi di corsa sono gestiti dal pannello MyHOME. Termina la misurazione e rimuovi il profilo assegnato prima di usare i servizi di temporizzazione nativi.",
           "invalid_travel_time": "Inserisci tempi di corsa validi entro l'intervallo consentito."
         }
       }
     }
   },
   "exceptions": {
+    "panel_timing_managed": {
+      "message": "I tempi di corsa sono gestiti dal pannello MyHOME. Termina la misurazione e rimuovi il profilo assegnato prima di usare i servizi di temporizzazione nativi."
+    },
     "alarm_read_only": {
       "message": "{name} è di sola lettura: inserisci e disinserisci l'allarme con i comandi AUX programmati sulla centrale"
     },

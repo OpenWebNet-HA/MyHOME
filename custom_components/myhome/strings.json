@@ -809,6 +809,7 @@
           "save_failed": "Failed to save cover travel times."
         },
         "error": {
+          "panel_timing_managed": "Travel times are managed by the MyHOME panel. Finish its measurement and remove the assigned travel profile before using native timing services.",
           "invalid_travel_time": "Enter valid travel times within the allowed range."
         }
       }
@@ -906,6 +907,7 @@
           "save_failed": "Failed to save cover travel times."
         },
         "error": {
+          "panel_timing_managed": "Travel times are managed by the MyHOME panel. Finish its measurement and remove the assigned travel profile before using native timing services.",
           "invalid_travel_time": "Enter valid travel times within the allowed range."
         }
       }

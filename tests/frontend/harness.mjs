@@ -65,7 +65,6 @@ function makeElement(id) {
     focus() {},
     click() {},
   };
-  Object.defineProperty(element, "textContent", {get() {return this.innerHTML;}, set(value) {this.innerHTML = String(value);}});
   return element;
 }
 

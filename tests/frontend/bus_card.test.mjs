@@ -11,7 +11,7 @@ import { loadCard, frame, CARD_PATH } from "./harness.mjs";
 
 const { create, el, downloads } = loadCard();
 
-const labels = () => [el("btn-trace").innerHTML, el("btn-export").innerHTML, el("btn-report").innerHTML];
+const labels = () => [el("btn-trace").textContent, el("btn-export").textContent, el("btn-report").textContent];
 
 test("idle card is a live trace: default labels and kind", () => {
   const card = create();
@@ -30,7 +30,7 @@ test("Start Trace clears, records (REC badge) and toggles to Stop Trace", async 
   assert.equal(card._frames.length, 0);
   assert.equal(card._tracing, true);
   assert.equal(card._isPaused, false);
-  assert.equal(el("btn-trace").innerHTML, "⏹ Stop Trace");
+  assert.equal(el("btn-trace").textContent, "⏹ Stop Trace");
   assert.equal(el("badge").textContent, "● REC");
   assert.equal(card._captureKind(), "trace");
 });
@@ -43,7 +43,7 @@ test("Stop Trace freezes the buffer (paused) and keeps the frames for export", a
   assert.equal(card._tracing, false);
   assert.equal(card._isPaused, true);
   assert.equal(card._frames.length, 1);
-  assert.equal(el("btn-trace").innerHTML, "🔴 Start Trace");
+  assert.equal(el("btn-trace").textContent, "🔴 Start Trace");
   assert.equal(el("badge").textContent, "PAUSED");
   assert.equal(el("btn-pause").textContent, "Resume");
 });

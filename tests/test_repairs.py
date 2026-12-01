@@ -524,7 +524,6 @@ async def test_cover_manual_calibration_repair_flow_guided_start_stop(hass: Home
     from homeassistant.components import persistent_notification
     from OWNd.message import OWNEvent
 
-    from custom_components.myhome.const import CONF_COVER_TRAVEL_TIMES
     from custom_components.myhome.repairs import (
         ISSUE_COVER_CALIBRATION_CUTOFF,
         CoverManualCalibrationRepairFlow,
@@ -681,7 +680,7 @@ async def test_cover_manual_calibration_repair_flow_guided_start_stop(hass: Home
         assert done["type"] == "create_entry"
         assert any(call.args[1] == notif_id for call in mock_dismiss.call_args_list)
 
-    saved = entry.options[CONF_COVER_TRAVEL_TIMES]["22#4#02"]
+    saved = cover.native_cover_fallback()
     assert saved["source"] == "manual"
     assert saved["down"] == pytest.approx(38.4)
     assert saved["up"] == pytest.approx(61.0)
@@ -915,7 +914,6 @@ async def test_cover_manual_calibration_repair_flow_interruptions_bounds_repeats
 @pytest.mark.asyncio
 async def test_cover_manual_calibration_repair_flow_manual_and_reset(hass: HomeAssistant) -> None:
     """Manual entry & reset drive a real MyHOMECover, ignore 61s cutoff prefill, surface custom error keys, and reject unloaded entities."""
-    from homeassistant.exceptions import ServiceValidationError
 
     from custom_components.myhome.const import CONF_COVER_TRAVEL_TIMES, DEFAULT_TRAVEL_TIME
     from custom_components.myhome.repairs import (
@@ -974,16 +972,7 @@ async def test_cover_manual_calibration_repair_flow_manual_and_reset(hass: HomeA
     assert too_high["type"] == "form"
     assert too_high["errors"] == {"base": "invalid_travel_time"}
 
-    # #374 bridge: custom ServiceValidationError translation_key surfaces directly
-    with patch.object(
-        cover,
-        "async_set_travel_time",
-        side_effect=ServiceValidationError(
-            "Managed by panel",
-            translation_domain=DOMAIN,
-            translation_key="panel_timing_managed",
-        ),
-    ):
+    with patch.object(cover, "_active_cover_profile", {"id": "assigned"}):
         custom_err = await flow.async_step_manual_entry(
             user_input={"travel_time_down": 30.0, "travel_time_up": 30.0}
         )
@@ -994,9 +983,9 @@ async def test_cover_manual_calibration_repair_flow_manual_and_reset(hass: HomeA
         user_input={"travel_time_down": 35.0, "travel_time_up": 37.5}
     )
     assert done["type"] == "create_entry"
-    assert entry.options[CONF_COVER_TRAVEL_TIMES]["21"]["source"] == "manual"
-    assert entry.options[CONF_COVER_TRAVEL_TIMES]["21"]["down"] == pytest.approx(35.0)
-    assert entry.options[CONF_COVER_TRAVEL_TIMES]["21"]["up"] == pytest.approx(37.5)
+    assert cover.native_cover_fallback()["source"] == "manual"
+    assert cover.native_cover_fallback()["down"] == pytest.approx(35.0)
+    assert cover.native_cover_fallback()["up"] == pytest.approx(37.5)
     assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None
 
     # Reset to default path on real MyHOMECover (works even if gateway is temporarily offline)
@@ -1013,7 +1002,7 @@ async def test_cover_manual_calibration_repair_flow_manual_and_reset(hass: HomeA
     assert confirm["type"] == "form" and confirm["step_id"] == "reset_default"
     done_reset = await flow_reset.async_step_reset_default(user_input={})
     assert done_reset["type"] == "create_entry"
-    assert "21" not in entry.options.get(CONF_COVER_TRAVEL_TIMES, {})
+    assert cover.native_cover_fallback() is None
     assert cover._travel_time_down == float(DEFAULT_TRAVEL_TIME)
     assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None
 
