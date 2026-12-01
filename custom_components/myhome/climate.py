@@ -702,6 +702,14 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         # it was only a prelude, the timer that applies it otherwise, and the frame being applied.
         self._generic_zone_frame_unsub: Any = None
         self._generic_zone_frame_release: object | None = None
+        # True when the current hvac_mode has only been inferred from a central-unit broadcast
+        # (``_handle_central_mode_update``) or a seasonless generic central-unit zone frame
+        # (``*4*304/310/311*#Z##``), with no live mode/season report for this zone yet. On an
+        # F455 with a central unit, ``#0`` broadcasts its season to every zone and the gateway
+        # also synthesizes ``*4*311*#Z##`` right after ``*#4*Z*13##`` even for a standalone
+        # thermostat; neither proves this zone's own state, so neither may suppress ``*#4*Z*12##``
+        # in the silent-zone poll.
+        self._mode_inferred: bool = False
 
         self._attr_hvac_mode: HVACMode | None = None
         self._attr_hvac_action: HVACAction | None = None
@@ -2276,7 +2284,11 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         temperature_known = self._attr_native_current_temperature is not None and not self._current_temperature_restored
         shown_known = self.native_target_temperature is not None and not self._target_temperature_restored
         setpoint_known = self._commanded_setpoint_known()
-        mode_known = self._attr_hvac_mode is not None and not self._hvac_mode_restored
+        mode_known = (
+            self._attr_hvac_mode is not None
+            and not self._hvac_mode_restored
+            and not getattr(self, "_mode_inferred", False)
+        )
         knob_missing = not self._local_offset_reported and not is_probe(self._where)
         silent = not temperature_known or not setpoint_known or not mode_known
         reads: list[str] = []
@@ -2351,14 +2363,18 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         if frame.endswith("*13##"):
             return self._local_offset_reported
         setpoint_known = self.native_target_temperature is not None and not self._target_temperature_restored
+        mode_known = (
+            self._attr_hvac_mode is not None
+            and not self._hvac_mode_restored
+            and not getattr(self, "_mode_inferred", False)
+        )
         if frame.endswith("*14##"):
             # The commanded setpoint itself, or a setpoint in force once the mode is known: one in
             # force that came before the mode can be the protection setpoint of a zone that turns
             # out to be in protection, and that zone is asked for its commanded one.
-            mode_known = self._attr_hvac_mode is not None and not self._hvac_mode_restored
             return self._commanded_setpoint_reported() or (mode_known and self._commanded_setpoint_known())
         if frame.endswith("*12##"):
-            return setpoint_known and self._attr_hvac_mode is not None and not self._hvac_mode_restored
+            return setpoint_known and mode_known
         if frame.endswith("*19##"):
             # An answer an actuator's report has overtaken since is not the one the poll's last
             # read is after (``_ask_what_is_missing``).
@@ -2970,6 +2986,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             if season_mode in self._configured_hvac_modes():
                 self._attr_hvac_mode = season_mode
                 self._hvac_mode_restored = False
+                self._mode_inferred = False
                 if self._attr_hvac_action == HVACAction.OFF:
                     # Left by the central unit's off (``_handle_central_mode_update``): a zone
                     # that runs is idle until its actuators report, as on every other way out of off.
@@ -3275,8 +3292,11 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             return  # found not to be run by the central unit: its own frames say what it does
         self._check_season_against_central()
         prev_mode = self._attr_hvac_mode
+        mode_was_unconfirmed = prev_mode is None or self._hvac_mode_restored or getattr(self, "_mode_inferred", False)
         if master_mode == HVACMode.OFF:
             self._attr_hvac_mode = HVACMode.OFF
+            if mode_was_unconfirmed:
+                self._mode_inferred = True
             self._seasonless_auto = False
             self._seasonless_manual = False
             self._attr_hvac_action = HVACAction.OFF
@@ -3286,6 +3306,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         elif master_mode in (HVACMode.HEAT, HVACMode.COOL):
             if self._attr_hvac_mode != HVACMode.OFF:
                 self._attr_hvac_mode = master_mode
+                if mode_was_unconfirmed:
+                    self._mode_inferred = True
                 self._seasonless_auto = False
         self._hydrate_nominal_from_local(prev_mode)
         self._refresh_hvac_modes()
@@ -4714,11 +4736,14 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self._display_name,
             )
             return
+        generic_central_applied = False
         if message is self._generic_zone_frame_release:
             self._generic_zone_frame_release = None
+            generic_central_applied = True
         elif self._is_generic_central_zone_frame(message):
             if self._hold_generic_zone_frame(message):
                 return
+            generic_central_applied = True
         elif message.message_type in (
             MESSAGE_TYPE_MODE,
             MESSAGE_TYPE_MODE_TARGET,
@@ -4726,6 +4751,13 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             MESSAGE_TYPE_ZONE_STATE,
         ):
             self._cancel_generic_zone_frame()
+            self._mode_inferred = False
+        if generic_central_applied and (
+            self._attr_hvac_mode is None
+            or self._hvac_mode_restored
+            or getattr(self, "_mode_inferred", False)
+        ):
+            self._mode_inferred = True
         if message.message_type == MESSAGE_TYPE_MAIN_TEMPERATURE:
             if self._matches_zone_sensor_event(message):
                 LOGGER.debug(
