@@ -188,21 +188,35 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
                 register_fn(self._full_where, self._declared_members)
                 self.async_on_remove(lambda: register_fn(self._full_where, []))
             member_uids = {uid for _, uid in self._declared_member_unique_ids()}
-            self._refresh_member_tracking(warn_missing=True, update_state=True)
+            self._refresh_member_tracking(
+                warn_missing=not self._has_been_removed, update_state=True
+            )
             self.async_on_remove(self._unsub_member_tracker)
 
             @callback
             def _handle_registry_updated(event: Event[Any]) -> None:
                 data = event.data
                 action = data.get("action")
+                entity_id = str(data.get("entity_id") or "")
+                if action == "remove":
+                    if entity_id not in self._member_entity_ids:
+                        return
+                    self._refresh_member_tracking(warn_missing=False, update_state=True)
+                    if not self._member_entity_ids:
+                        self._attr_available = True
+                    self.async_write_ha_state()
+                    return
                 if action not in ("create", "update") or (
                     action == "update" and "old_entity_id" not in data
                 ):
                     return
-                reg_entry = er.async_get(self.hass).async_get(data["entity_id"])
+                reg_entry = er.async_get(self.hass).async_get(entity_id)
                 if reg_entry is None or reg_entry.unique_id not in member_uids:
                     return
-                self._refresh_member_tracking(warn_missing=False, update_state=False)
+                has_state = self.hass.states.get(entity_id) is not None
+                self._refresh_member_tracking(warn_missing=False, update_state=has_state)
+                if has_state:
+                    self.async_write_ha_state()
 
             self.async_on_remove(
                 self.hass.bus.async_listen(

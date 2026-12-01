@@ -709,3 +709,159 @@ async def test_round_trip_rename_preserves_live_state_and_skips_redundant_polls(
     finally:
         for p in patches:
             p.stop()
+
+
+@pytest.mark.asyncio
+async def test_light_group_handles_member_removal_and_prepopulated_create(
+    hass: HomeAssistant, tmp_path
+) -> None:
+    """Deleting a member cleans _member_entity_ids & falls back; late create with existing state syncs."""
+    yaml_text = f"""
+{MAC}:
+  light:
+    l1:
+      where: "11"
+      name: "Spot 11"
+    l2:
+      where: "12"
+      name: "Spot 12"
+    l_other:
+      where: "15"
+      name: "Other 15"
+    lg:
+      where: "#1"
+      name: "Living Group"
+      members:
+        - "11"
+        - "12"
+        - "19"
+"""
+    (tmp_path / "myhome.yaml").write_text(yaml_text, encoding="utf-8")
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_HOST: "1.2.3.4",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: "p",
+            CONF_MAC: MAC,
+            "name": "F461",
+        },
+        options={"file_path": str(tmp_path / "myhome.yaml")},
+        unique_id=MAC,
+    )
+    await _setup_entry(hass, entry)
+
+    ent_reg = er.async_get(hass)
+    grp_ent = hass.data["entity_components"]["light"].get_entity("light.living_group")
+    assert grp_ent is not None
+    assert grp_ent._member_entity_ids == ["light.spot_11", "light.spot_12"]
+
+    _deliver(hass, "*1*1*11##")
+    _deliver(hass, "*1*0*12##")
+    await hass.async_block_till_done()
+    assert hass.states.get("light.living_group").state == "on"
+
+    # Removing an unrelated entity does not disturb member tracking
+    ent_reg.async_remove("light.other_15")
+    await hass.async_block_till_done()
+    assert grp_ent._member_entity_ids == ["light.spot_11", "light.spot_12"]
+    assert hass.states.get("light.living_group").state == "on"
+
+    # Removing the ON member recalculates the group state from the remaining OFF member
+    ent_reg.async_remove("light.spot_11")
+    await hass.async_block_till_done()
+    assert grp_ent._member_entity_ids == ["light.spot_12"]
+    assert hass.states.get("light.living_group").state == "off"
+
+    # Removing the last member clears _member_entity_ids, keeps the group available, and
+    # restores assumed-state group bus handling instead of sticking unavailable forever.
+    ent_reg.async_remove("light.spot_12")
+    await hass.async_block_till_done()
+    assert grp_ent._member_entity_ids == []
+    assert hass.states.get("light.living_group").state != STATE_UNAVAILABLE
+
+    # A late-created member whose state ALREADY exists in hass.states when the
+    # registry-update callback runs syncs group state immediately without waiting
+    # for a subsequent state_changed event.
+    created = ent_reg.async_get_or_create(
+        "light",
+        DOMAIN,
+        f"{MAC}-1-19",
+        suggested_object_id="late_preexisting_19",
+        config_entry=entry,
+    )
+    await hass.async_block_till_done()
+    assert grp_ent._member_entity_ids == ["light.late_preexisting_19"]
+    grp_ent._unsub_member_tracker()
+    grp_ent._member_entity_ids = []
+    grp_ent._attr_is_on = False
+    grp_ent.async_write_ha_state()
+    hass.states.async_set(created.entity_id, "on")
+    hass.bus.async_fire(
+        er.EVENT_ENTITY_REGISTRY_UPDATED,
+        {"action": "create", "entity_id": created.entity_id},
+    )
+    await hass.async_block_till_done()
+    assert grp_ent._member_entity_ids == ["light.late_preexisting_19"]
+    assert hass.states.get("light.living_group").state == "on"
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+@pytest.mark.asyncio
+async def test_lock_rename_while_unlocked_rearms_auto_relock_timer(
+    hass: HomeAssistant, tmp_path
+) -> None:
+    """Renaming a MyHOMELock while unlocked re-arms its auto-relock timer so it does not stick open."""
+    import asyncio
+
+    yaml_text = f"""
+{MAC}:
+  lock:
+    gate:
+      where: "21"
+      name: "Front Gate"
+      pulse_duration: 0.1
+"""
+    (tmp_path / "myhome.yaml").write_text(yaml_text, encoding="utf-8")
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_HOST: "1.2.3.4",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: "p",
+            CONF_MAC: MAC,
+            "name": "F461",
+        },
+        options={"file_path": str(tmp_path / "myhome.yaml")},
+        unique_id=MAC,
+    )
+    await _setup_entry(hass, entry)
+
+    lock_ent = hass.data["entity_components"]["lock"].get_entity("lock.front_gate")
+    assert lock_ent is not None
+    assert lock_ent.is_locked is True
+
+    # Simulate bus-observed unlock (arms auto-relock timer)
+    _deliver(hass, "*6*10*21##")
+    await hass.async_block_till_done()
+    assert lock_ent.is_locked is False
+    assert lock_ent._relock_unsub is not None
+
+    # Rename while unlocked: auto-relock timer must be re-armed on the renamed entity
+    ent_reg = er.async_get(hass)
+    ent_reg.async_update_entity("lock.front_gate", new_entity_id="lock.front_gate_renamed")
+    await hass.async_block_till_done()
+    assert lock_ent.entity_id == "lock.front_gate_renamed"
+    assert lock_ent.is_locked is False
+    assert lock_ent._relock_unsub is not None
+
+    # Wait for the re-armed auto-relock timer to fire naturally
+    await asyncio.sleep(0.15)
+    await hass.async_block_till_done()
+    assert hass.states.get("lock.front_gate_renamed").state == "locked"
+    assert lock_ent._relock_unsub is None
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
