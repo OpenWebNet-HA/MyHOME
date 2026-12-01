@@ -710,6 +710,12 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         # thermostat; neither proves this zone's own state, so neither may suppress ``*#4*Z*12##``
         # in the silent-zone poll.
         self._mode_inferred: bool = False
+        # True while the current mode came from a seasonless generic central-unit zone frame
+        # (``*4*304/310/311*#Z##``) and has not yet been replaced by a real mode/season/Dim 7
+        # transition. Survives a trailing ``MESSAGE_TYPE_SEASON`` (which clears ``_mode_inferred``
+        # once ``*#4*Z*12##`` answers) so restoring ``standalone_detected=True`` or receiving a
+        # later season frame on a standalone zone never mistakes synthetic AUTO for live Dim 7.
+        self._generic_central_mode_active: bool = False
 
         self._attr_hvac_mode: HVACMode | None = None
         self._attr_hvac_action: HVACAction | None = None
@@ -1081,23 +1087,53 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         """Restore climate state from HA storage."""
         if (
             last_state is not None
-            and getattr(self, "_mode_inferred", False)
+            and (
+                getattr(self, "_mode_inferred", False)
+                or getattr(self, "_generic_central_mode_active", False)
+            )
             and last_state.attributes.get("standalone_detected") is True
             and not self._central
             and self._standalone_config is None
             and not self._central_zone_seen
         ):
-            # A pre-restore ``#0`` broadcast or synthetic ``*4*311*#Z##`` ran before
-            # ``standalone_detected`` was restored below: discard that inferred mode
-            # (and any central-OFF action/flag) so saved standalone state is not clobbered.
-            self._attr_hvac_mode = None
+            # A pre-restore ``#0`` broadcast or synthetic ``*4*304/310/311*#Z##`` ran before
+            # ``standalone_detected`` was restored below: discard that inferred mode (and any
+            # central-OFF action/flag) so saved standalone state is not clobbered. When the
+            # zone's own plain-Z OFF or season frame ALSO arrived before restore, recover that
+            # live state rather than overwriting it with stale saved state.
             self._mode_inferred = False
+            self._generic_central_mode_active = False
             self._zone_operation = None
-            if self._attr_hvac_action == HVACAction.OFF:
-                self._attr_hvac_action = None
+            if self._own_off is True:
+                self._attr_hvac_mode = HVACMode.OFF
+                self._attr_hvac_action = HVACAction.OFF
+            elif (
+                self._own_off is False
+                and self._season_reported
+                and self._season is not None
+                and (
+                    live_season_mode := (
+                        HVACMode.HEAT if self._season == SEASON_HEATING else HVACMode.COOL
+                    )
+                )
+                in self._configured_hvac_modes()
+            ):
+                self._attr_hvac_mode = live_season_mode
+                if self._attr_hvac_action == HVACAction.OFF:
+                    self._attr_hvac_action = HVACAction.IDLE
+            else:
+                self._attr_hvac_mode = None
+                if self._attr_hvac_action == HVACAction.OFF:
+                    self._attr_hvac_action = None
             if self._actuators_off_by_central:
                 self._actuators_off_by_central = False
-                self._actuators_assumed_off.clear()
+                if self._actuators_assumed_off:
+                    self._actuators_assumed_off.clear()
+                    self._actuator_states.clear()
+                    self._actuator_levels.clear()
+                    self._actuator_fan_speeds.clear()
+                    self._zone_active = None
+                    self._running_fan_speed = None
         # What the zone or central unit reported before it was added (the frames
         # ``ZoneDiscovery.build`` replays) is live and stays over the saved state.
         mode_live = self._attr_hvac_mode is not None
@@ -3016,6 +3052,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self._attr_hvac_mode = season_mode
                 self._hvac_mode_restored = False
                 self._mode_inferred = False
+                self._generic_central_mode_active = False
                 if self._attr_hvac_action == HVACAction.OFF:
                     # Left by the central unit's off (``_handle_central_mode_update``): a zone
                     # that runs is idle until its actuators report, as on every other way out of off.
@@ -3287,9 +3324,15 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         goes to 0 % when the central unit switches its zones off; not for a zone it does not run.
         """
         self._standalone_detected = detected
-        if detected and self._zone_operation == "automatic":
-            # Clear central-program operation left by an F455's made-up ``*4*311*#Z##``
-            # before standalone detection settled.
+        if detected and (
+            self._zone_operation == "automatic"
+            or (
+                getattr(self, "_generic_central_mode_active", False)
+                and self._zone_operation in ("manual", "timed_manual")
+            )
+        ):
+            # Clear central-program / generic operation left by an F455's made-up
+            # ``*4*304/310/311*#Z##`` before standalone detection settled.
             self._zone_operation = None
         shared = getattr(self._gateway_handler, "standalone_detected_zones", None)
         zone = canonical_thermo_zone(self._where)
@@ -3324,6 +3367,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         mode_was_unconfirmed = prev_mode is None or self._hvac_mode_restored or getattr(self, "_mode_inferred", False)
         if master_mode == HVACMode.OFF:
             self._attr_hvac_mode = HVACMode.OFF
+            self._generic_central_mode_active = False
             if mode_was_unconfirmed:
                 self._mode_inferred = True
             self._seasonless_auto = False
@@ -3335,6 +3379,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         elif master_mode in (HVACMode.HEAT, HVACMode.COOL):
             if self._attr_hvac_mode != HVACMode.OFF:
                 self._attr_hvac_mode = master_mode
+                self._generic_central_mode_active = False
                 if mode_was_unconfirmed:
                     self._mode_inferred = True
                 self._seasonless_auto = False
@@ -4221,6 +4266,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             self._attr_hvac_mode = HVACMode.OFF
             self._hvac_mode_restored = False
             self._mode_inferred = False
+            self._generic_central_mode_active = False
             self._seasonless_auto = False
             self._attr_hvac_action = HVACAction.OFF
             self._mark_actuators_off()
@@ -4236,6 +4282,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             self._attr_hvac_mode = mode
             self._hvac_mode_restored = False  # the zone reported the mode it runs in
             self._mode_inferred = False
+            self._generic_central_mode_active = False
             self._seasonless_auto = False
             if self._attr_hvac_action == HVACAction.OFF:
                 self._attr_hvac_action = HVACAction.IDLE
@@ -4277,6 +4324,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self._attr_hvac_mode = fallback
                 self._hvac_mode_restored = False
                 self._mode_inferred = False
+                self._generic_central_mode_active = False
                 self._seasonless_auto = seasonless_fallback
                 if self._attr_hvac_action == HVACAction.OFF:
                     self._attr_hvac_action = HVACAction.IDLE
@@ -4769,6 +4817,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             )
             return
         was_mode_inferred = getattr(self, "_mode_inferred", False)
+        was_generic_central_mode = getattr(self, "_generic_central_mode_active", False)
         generic_central_applied = False
         if message is self._generic_zone_frame_release:
             self._generic_zone_frame_release = None
@@ -4784,8 +4833,6 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             MESSAGE_TYPE_ZONE_STATE,
         ):
             self._cancel_generic_zone_frame()
-            if message.message_type != MESSAGE_TYPE_ZONE_STATE:
-                self._mode_inferred = False
         if generic_central_applied and (
             self._attr_hvac_mode is None
             or self._hvac_mode_restored
@@ -4793,6 +4840,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             or not self._central_zone_seen
         ):
             self._mode_inferred = True
+            self._generic_central_mode_active = True
         if message.message_type == MESSAGE_TYPE_MAIN_TEMPERATURE:
             if self._matches_zone_sensor_event(message):
                 LOGGER.debug(
@@ -5096,6 +5144,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     self._attr_hvac_mode == HVACMode.AUTO
                     and not self._hvac_mode_restored
                     and not was_mode_inferred
+                    and not was_generic_central_mode
                 )
                 or self._seasonless_auto
                 or (
@@ -5121,8 +5170,13 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 )
                 or (
                     self._standalone
-                    and self._zone_operation == "manual"
-                    and (self._seasonless_manual or self._hvac_mode_restored)
+                    and self._zone_operation in ("manual", "timed_manual")
+                    and (
+                        self._seasonless_manual
+                        or self._hvac_mode_restored
+                        or was_mode_inferred
+                        or was_generic_central_mode
+                    )
                 )
             ):
                 # A zone in protection (102 / 202) or a preset (107 / 108 / 207 / 208) reports
@@ -5130,22 +5184,39 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 # live F461 captures f461_live_2026-10-24 and f461_presets_live_2026-10-24):
                 # the season frame (*4*1*Z## / *4*0*Z##) returning says it left protection or
                 # the preset and is running a normal setpoint again. On a standalone zone,
-                # returning from seasonless 410 / 510 (manual) via *4*1*Z## / *4*0*Z## also
-                # leaves manual operation (normal *4*110*Z## / DIM 7 manual and central-managed
-                # *4*110*#Z## keep "manual" across trailing *4*1*Z## season frames).
+                # returning from seasonless 410 / 510 (manual) or synthetic *4*304/310*#Z##
+                # via *4*1*Z## / *4*0*Z## also leaves manual/timed_manual operation (normal
+                # *4*110*Z## / DIM 7 manual and central-managed *4*110*#Z## keep "manual"
+                # across trailing *4*1*Z## season frames).
                 self._zone_operation = None
             was_seasonless_auto = self._seasonless_auto
             self._seasonless_auto = False
             self._seasonless_manual = False
             season_mode = HVACMode.HEAT if message.season == SEASON_HEATING else HVACMode.COOL
             prev_mode = self._attr_hvac_mode
-            # A HEAT / COOL that Home Assistant restored, not one the zone reported since the
-            # restart, cannot stand against the zone's own season frame: zone 2 answered
-            # *#4*2## with *4*0*2## (conditioning) and stayed "heat" with hvac_action cooling
-            # (local F461 instance, 2026-11-18 02:52:02). A mode the zone reported is kept as
-            # before, and so is a restored AUTO (the program has no season of its own).
-            restored_off_season = (
-                self._hvac_mode_restored
+            # A non-standalone zone on a plant whose central unit currently holds the opposite
+            # season must not flip on a single opposite-season frame (issue #453: a central zone
+            # can lag a central season change by 0.66 s; standalone zones are confirmed after
+            # STANDALONE_SEASON_CONFIRM_DELAY via _confirm_season_against_central). Keep
+            # _mode_inferred True while the inferred mode contradicts the zone's own season frame.
+            central_season = getattr(self._gateway_handler, "central_season", None)
+            central_holds_opposite_season = (
+                not self._standalone
+                and getattr(self._gateway_handler, "has_central_unit", False) is True
+                and isinstance(central_season, str)
+                and self._season_side(central_season) != self._season_side(message.season)
+            )
+            # A HEAT / COOL that Home Assistant restored, or inferred when no opposing central
+            # season is holding it pending confirmation, cannot stand against the zone's own
+            # season frame: zone 2 answered *#4*2## with *4*0*2## (conditioning) and stayed
+            # "heat" with hvac_action cooling (local F461 instance, 2026-11-18 02:52:02). A mode
+            # the zone reported is kept as before, and so is a restored AUTO (the program has no
+            # season of its own).
+            unconfirmed_off_season = (
+                (
+                    self._hvac_mode_restored
+                    or (was_mode_inferred and not central_holds_opposite_season)
+                )
                 and self._attr_hvac_mode in (HVACMode.HEAT, HVACMode.COOL)
                 and self._attr_hvac_mode != season_mode
             )
@@ -5154,17 +5225,21 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 or standalone_mode
                 or was_seasonless_auto
                 or self._attr_hvac_mode in (None, HVACMode.OFF)
-                or restored_off_season
+                or unconfirmed_off_season
             ):
                 if season_mode in self._attr_hvac_modes:
                     LOGGER.debug("%s %s", self._gateway_handler.log_id, message.human_readable_log)
                     self._attr_hvac_mode = season_mode
                     self._hvac_mode_restored = False
+                    self._mode_inferred = False
+                    self._generic_central_mode_active = False
                     if self._attr_hvac_action == HVACAction.OFF:
                         self._attr_hvac_action = HVACAction.IDLE
-                    if restored_off_season or prev_mode != self._attr_hvac_mode:
+                    if unconfirmed_off_season or prev_mode != self._attr_hvac_mode:
                         self._refresh_hvac_modes()  # any restored or inferred mode leaves the list
             else:
+                if season_mode in self._attr_hvac_modes and not central_holds_opposite_season:
+                    self._mode_inferred = False
                 LOGGER.debug(
                     "%s %s (season only, zone stays %s)",
                     self._gateway_handler.log_id,
@@ -5262,6 +5337,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self._zone_operation = _ZONE_OPERATION.get(raw_what)
                 self._dim7_automatic_preset = False
                 self._seasonless_manual = raw_what in ("410", "510")
+            mode_applied = False
             if protection is not None:
                 # *4*102*#0## / *4*202*#0## is the central unit in antifreeze / thermal
                 # protection (WHO 4 p. 5, p. 64): the plant keeps its season and holds the
@@ -5274,6 +5350,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     self._apply_pending_master_dim12_for_idle()
                 if protection[1] in self._attr_hvac_modes:
                     self._attr_hvac_mode = protection[1]
+                    mode_applied = True
                 if self._attr_hvac_action == HVACAction.OFF:
                     self._attr_hvac_action = HVACAction.IDLE
             elif message.mode == CLIMATE_MODE_AUTO:
@@ -5313,6 +5390,11 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 elif HVACMode.COOL in self._attr_hvac_modes:
                     self._attr_hvac_mode = HVACMode.COOL
                 if (
+                    not generic_central_applied
+                    and self._attr_hvac_mode in (HVACMode.AUTO, HVACMode.HEAT, HVACMode.COOL)
+                ):
+                    mode_applied = True
+                if (
                     self._attr_hvac_mode != HVACMode.OFF
                     and self._attr_hvac_action == HVACAction.OFF
                 ):
@@ -5325,6 +5407,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 )
                 self._seasonless_auto = False
                 self._attr_hvac_mode = HVACMode.COOL
+                mode_applied = True
                 if self._attr_hvac_action == HVACAction.OFF:
                     self._attr_hvac_action = HVACAction.IDLE
             elif message.mode == CLIMATE_MODE_HEAT and HVACMode.HEAT in self._attr_hvac_modes:
@@ -5335,6 +5418,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 )
                 self._seasonless_auto = False
                 self._attr_hvac_mode = HVACMode.HEAT
+                mode_applied = True
                 if self._attr_hvac_action == HVACAction.OFF:
                     self._attr_hvac_action = HVACAction.IDLE
             elif message.mode == CLIMATE_MODE_OFF:
@@ -5350,6 +5434,10 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self._attr_hvac_mode = HVACMode.OFF
                 self._attr_hvac_action = HVACAction.OFF
                 self._mark_actuators_off()
+                mode_applied = True
+            if mode_applied:
+                self._mode_inferred = False
+                self._generic_central_mode_active = False
             self._hydrate_nominal_from_local(prev_mode)
             if self._attr_hvac_mode != HVACMode.OFF and self._central_operation is None:
                 leaving_idle = prev_mode == HVACMode.OFF or prev_central_op is not None
@@ -5416,6 +5504,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self._zone_operation = _ZONE_OPERATION.get(raw_what.split("#", 1)[0])
                 self._dim7_automatic_preset = False
                 self._seasonless_manual = False
+            mode_applied = False
             if message.mode == CLIMATE_MODE_AUTO and HVACMode.AUTO in self._attr_hvac_modes:
                 LOGGER.debug(
                     "%s %s",
@@ -5424,6 +5513,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 )
                 self._seasonless_auto = False
                 self._attr_hvac_mode = HVACMode.AUTO
+                mode_applied = True
                 if self._attr_hvac_action == HVACAction.OFF:
                     self._attr_hvac_action = HVACAction.IDLE
             elif message.mode == CLIMATE_MODE_COOL and HVACMode.COOL in self._attr_hvac_modes:
@@ -5434,6 +5524,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 )
                 self._seasonless_auto = False
                 self._attr_hvac_mode = HVACMode.COOL
+                mode_applied = True
                 if self._attr_hvac_action == HVACAction.OFF:
                     self._attr_hvac_action = HVACAction.IDLE
             elif message.mode == CLIMATE_MODE_HEAT and HVACMode.HEAT in self._attr_hvac_modes:
@@ -5444,6 +5535,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 )
                 self._seasonless_auto = False
                 self._attr_hvac_mode = HVACMode.HEAT
+                mode_applied = True
                 if self._attr_hvac_action == HVACAction.OFF:
                     self._attr_hvac_action = HVACAction.IDLE
             elif message.mode == CLIMATE_MODE_OFF:
@@ -5457,6 +5549,10 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self._attr_hvac_mode = HVACMode.OFF
                 self._attr_hvac_action = HVACAction.OFF
                 self._mark_actuators_off()
+                mode_applied = True
+            if mode_applied:
+                self._mode_inferred = False
+                self._generic_central_mode_active = False
             if message.set_temperature is not None and message.set_temperature >= 0:
                 if self._is_four_zone_central:
                     self._clear_master_dim12_pairing()

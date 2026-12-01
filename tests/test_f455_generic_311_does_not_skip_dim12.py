@@ -646,3 +646,185 @@ async def test_central_mode_update_preserves_confirmed_mode_provenance(hass) -> 
     zone3._handle_central_mode_update(HVACMode.OFF)
     assert zone3.hvac_mode == HVACMode.OFF
     assert zone3._mode_inferred is False
+
+
+async def test_opposite_season_frame_preserves_inferred_provenance_until_confirmed_or_restored(
+    hass,
+) -> None:
+    """Opposite-season *4*0/1*Z## keeps _mode_inferred=True while #0 holds the opposite season,
+    so restore recovers the live standalone season instead of trapping #0's mode; and replaces
+    stale inferred mode immediately when no opposing central season holds it."""
+    handler = _handler(hass, "F455")
+    _mark_central_season(handler, "heating")
+
+    # 1. Central #0 holds heating; standalone zone 2 (not yet restored) answers *4*0*2##.
+    #    Mode stays HEAT on the single frame (guarding #453), but _mode_inferred stays True so
+    #    restoring standalone_detected=True recovers live COOL instead of trapping HEAT forever.
+    zone2 = _zone(hass, handler, "2", cooling=None, attached=False)
+    zone2._handle_central_mode_update(HVACMode.HEAT)
+    assert zone2.hvac_mode == HVACMode.HEAT
+    assert zone2._mode_inferred is True
+
+    zone2.handle_event(OWNHeatingEvent("*4*0*2##"))
+    assert zone2.hvac_mode == HVACMode.HEAT
+    assert zone2._mode_inferred is True
+
+    await zone2.async_restore_last_state(
+        State("climate.climate_zone_2", "heat", {"standalone_detected": True})
+    )
+    assert zone2._standalone_detected is True
+    assert zone2.hvac_mode == HVACMode.COOL
+    assert zone2._mode_inferred is False
+    assert zone2._hvac_mode_restored is False
+    assert HVACMode.AUTO not in zone2.hvac_modes
+
+    # 2. When no opposing central season holds the zone (e.g. central_season unknown/cleared),
+    #    an inferred opposite-season mode is replaced immediately by the zone's season frame.
+    handler_no_season = _handler(hass, "F455")
+    zone3 = _zone(hass, handler_no_season, "3", cooling=None, attached=False)
+    zone3._handle_central_mode_update(HVACMode.COOL)
+    assert zone3.hvac_mode == HVACMode.COOL
+    assert zone3._mode_inferred is True
+
+    zone3.handle_event(OWNHeatingEvent("*4*1*3##"))
+    assert zone3.hvac_mode == HVACMode.HEAT
+    assert zone3._mode_inferred is False
+    assert HVACMode.COOL not in zone3.hvac_modes
+
+
+async def test_restore_recovers_live_mode_and_clears_clobbered_actuators_for_standalone_zone(
+    hass,
+) -> None:
+    """Pre-restore *4*311*#Z## + live plain-Z frames (either order) and #0 OFF actuator clobber."""
+    handler = _handler(hass, "F455")
+    _mark_central_season(handler, "heating")
+
+    # Order A: *4*311*#2## then *4*1*2## before restore (trailing season cleared _mode_inferred
+    # while leaving _generic_central_mode_active=True).
+    zone_a = _zone(hass, handler, "2", cooling=None, attached=False)
+    zone_a.handle_event(OWNHeatingEvent("*4*311*#2##"))
+    zone_a.handle_event(OWNHeatingEvent("*4*1*2##"))
+    assert zone_a.hvac_mode == HVACMode.AUTO
+    assert zone_a._mode_inferred is False
+    assert zone_a._generic_central_mode_active is True
+
+    await zone_a.async_restore_last_state(
+        State("climate.climate_zone_2", "cool", {"standalone_detected": True, "cooling_seen": True})
+    )
+    assert zone_a._standalone_detected is True
+    assert zone_a.hvac_mode == HVACMode.HEAT
+    assert zone_a._hvac_mode_restored is False
+    assert zone_a._generic_central_mode_active is False
+    assert HVACMode.AUTO not in zone_a.hvac_modes
+
+    # Order B: live *4*1*2## then synthetic *4*311*#2## before restore; live HEAT wins over stale saved cool.
+    zone_b = _zone(hass, handler, "3", cooling=None, attached=False)
+    zone_b.handle_event(OWNHeatingEvent("*4*1*3##"))
+    zone_b.handle_event(OWNHeatingEvent("*4*311*#3##"))
+    assert zone_b.hvac_mode == HVACMode.AUTO
+    assert zone_b._mode_inferred is True
+
+    await zone_b.async_restore_last_state(
+        State("climate.climate_zone_3", "cool", {"standalone_detected": True, "cooling_seen": True})
+    )
+    assert zone_b.hvac_mode == HVACMode.HEAT
+    assert zone_b._hvac_mode_restored is False
+    assert zone_b._mode_inferred is False
+
+    # Order C: live *4*303*4## (OFF) then synthetic *4*311*#4##; live OFF wins over stale saved heat.
+    zone_c = _zone(hass, handler, "4", cooling=None, attached=False)
+    zone_c.handle_event(OWNHeatingEvent("*4*303*4##"))
+    zone_c.handle_event(OWNHeatingEvent("*4*311*#4##"))
+    assert zone_c.hvac_mode == HVACMode.AUTO
+    assert zone_c._mode_inferred is True
+
+    await zone_c.async_restore_last_state(
+        State("climate.climate_zone_4", "heat", {"standalone_detected": True})
+    )
+    assert zone_c.hvac_mode == HVACMode.OFF
+    assert zone_c.hvac_action == HVACAction.OFF
+    assert zone_c._hvac_mode_restored is False
+
+    # Order D: live actuator activity + live *4*1*5## clobbered by pre-restore #0 OFF ->
+    # restore recovers live HEAT / IDLE and resets forced-off actuator state so Dim 20 re-polls.
+    zone_d = _zone(hass, handler, "5", cooling=None, attached=False)
+    zone_d.handle_event(OWNHeatingEvent("*#4*5#1*20*8##"))
+    zone_d.handle_event(OWNHeatingEvent("*#4*5*19*0*1##"))
+    zone_d.handle_event(OWNHeatingEvent("*4*1*5##"))
+    zone_d._mode_inferred = True  # simulate inferred mode before #0 OFF arrived
+    zone_d._handle_central_mode_update(HVACMode.OFF)
+    assert zone_d._actuators_off_by_central is True
+    assert zone_d._actuators_assumed_off == {"1"}
+    assert zone_d._actuator_states == {"1": False}
+    assert zone_d._zone_active is False
+
+    await zone_d.async_restore_last_state(
+        State("climate.climate_zone_5", "cool", {"standalone_detected": True})
+    )
+    assert zone_d.hvac_mode == HVACMode.HEAT
+    assert zone_d.hvac_action == HVACAction.IDLE
+    assert zone_d._actuators_off_by_central is False
+    assert zone_d._actuators_assumed_off == set()
+    assert zone_d._zone_active is None
+    assert zone_d._actuator_states == {}
+
+
+@pytest.mark.parametrize(
+    ("frame", "expected_op"),
+    [
+        ("*4*310*#2##", "manual"),
+        ("*4*304*#2##", "timed_manual"),
+    ],
+)
+async def test_synthetic_310_and_304_operation_cleared_on_standalone_and_season(
+    hass, frame: str, expected_op: str
+) -> None:
+    """Synthetic F455 *4*310*#Z## / *4*304*#Z## must not leave stale manual/timed_manual on standalone."""
+    handler = _handler(hass, "F455")
+    _mark_central_season(handler, "heating")
+
+    # 1. Cleared when standalone detection settles via _set_standalone_detected(True).
+    zone2 = _zone(hass, handler, "2", cooling=None, attached=False)
+    zone2.handle_event(OWNHeatingEvent(frame))
+    assert zone2.extra_state_attributes.get("zone_operation") == expected_op
+    assert zone2._generic_central_mode_active is True
+
+    zone2._set_standalone_detected(True)
+    assert zone2.extra_state_attributes.get("zone_operation") is None
+
+    # 2. Trailing *4*1*2## on a standalone zone holding synthetic 310/304 exits AUTO and clears op.
+    zone3 = _zone(hass, handler, "3", cooling=None, attached=False)
+    zone3.handle_event(OWNHeatingEvent(frame))
+    zone3._standalone_detected = True  # simulate already standalone without calling setter
+    zone3._refresh_hvac_modes()
+    zone3.handle_event(OWNHeatingEvent("*4*1*3##"))
+    assert zone3.hvac_mode == HVACMode.HEAT
+    assert zone3.extra_state_attributes.get("zone_operation") is None
+    assert zone3._generic_central_mode_active is False
+
+
+async def test_unsupported_season_or_mode_frame_preserves_mode_inferred(hass) -> None:
+    """Rejected/unsupported season, mode, or mode_target frames must not clear _mode_inferred."""
+    handler = _handler(hass, "F455")
+    _mark_central_season(handler, "heating")
+    zone2 = _zone(hass, handler, "2", cooling=False)
+    zone2._handle_central_mode_update(HVACMode.HEAT)
+    assert zone2._mode_inferred is True
+
+    # Cooling is explicitly disabled: conditioning season/mode/mode_target cannot confirm mode.
+    zone2.handle_event(OWNHeatingEvent("*4*0*2##"))
+    assert zone2.hvac_mode == HVACMode.HEAT
+    assert zone2._mode_inferred is True
+
+    zone2.handle_event(OWNHeatingEvent("*4*210*#2##"))
+    assert zone2.hvac_mode == HVACMode.HEAT
+    assert zone2._mode_inferred is True
+
+    zone2.handle_event(OWNHeatingEvent("*4*210#0210*#2##"))
+    assert zone2.hvac_mode == HVACMode.HEAT
+    assert zone2._mode_inferred is True
+
+    # A valid heating mode_target frame confirms the mode and clears _mode_inferred.
+    zone2.handle_event(OWNHeatingEvent("*4*110#0210*#2##"))
+    assert zone2.hvac_mode == HVACMode.HEAT
+    assert zone2._mode_inferred is False
