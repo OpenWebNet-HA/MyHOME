@@ -94,7 +94,7 @@ show_error_codes = true
 files = ["custom_components/myhome"]
 
 [tool.ruff]
-target-version = "py312"
+target-version = "py314"
 line-length = 100
 exclude = [
     ".venv",

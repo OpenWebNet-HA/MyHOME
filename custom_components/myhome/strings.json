@@ -79,7 +79,12 @@
       "primary_gateway_not_found": "The selected primary gateway could not be found.",
       "overlapping_delegated_whos": "One or more of the selected WHOs are already delegated to another secondary gateway on this bus.",
       "who_not_supported_by_gateway": "One or more of the selected WHOs are not supported by this gateway model's profile.",
-      "multiple_standbys": "This primary gateway already has a standby configured. Only one standby is allowed per primary."
+      "multiple_standbys": "This primary gateway already has a standby configured. Only one standby is allowed per primary.",
+      "invalid_primary_gateway": "Cannot select this gateway itself as the primary gateway.",
+      "circular_gateway_reference": "Circular reference: the selected primary gateway already points to this gateway.",
+      "primary_gateway_not_shared_primary": "The selected gateway must first be configured with bus topology Shared and role Primary.",
+      "secondary_requires_shared_topology": "Secondary and warm standby roles require the bus topology to be set to Shared.",
+      "gateway_has_dependents": "Other gateways use this gateway as their primary. Point them at another primary (or make them standalone) first."
     },
     "abort": {
       "discovery_timeout": "Unable to discover MyHome gateways",
@@ -409,7 +414,7 @@
   "services": {
     "sync_time": {
       "name": "Synchronize time",
-      "description": "Synchronize gateway's time to HA local time.",
+      "description": "Synchronize gateway's time to HA local time (administrators only).",
       "fields": {
         "gateway": {
           "name": "Gateway",
@@ -487,7 +492,7 @@
     },
     "sweep_bus": {
       "name": "Sweep bus status",
-      "description": "Triggers an active read-only status query across all bus subsystems (lighting, covers, thermoregulation, clock, and gateway diagnostics) to populate the diagnostic bus monitor ring buffer.",
+      "description": "Triggers an active read-only status query across all bus subsystems (lighting, covers, thermoregulation, clock, and gateway diagnostics) to populate the diagnostic bus monitor ring buffer (administrators only).",
       "fields": {
         "gateway": {
           "name": "Gateway",
@@ -711,7 +716,8 @@
           }
         },
         "abort": {
-          "gateway_missing": "One of the gateways is no longer configured."
+          "gateway_missing": "One of the gateways is no longer configured.",
+          "invalid_topology": "The recommended shared-bus topology could not be validated against the current gateway configuration. Configure each gateway's bus topology manually under Options."
         }
       }
     },
@@ -838,7 +844,8 @@
           "save_failed": "Failed to save cover travel times."
         },
         "error": {
-          "invalid_travel_time": "Enter valid travel times within the allowed range."
+          "invalid_travel_time": "Enter valid travel times within the allowed range.",
+          "cover_reports_position": "This cover reports its position natively; travel-time calibration does not apply."
         }
       }
     },
@@ -935,7 +942,8 @@
           "save_failed": "Failed to save cover travel times."
         },
         "error": {
-          "invalid_travel_time": "Enter valid travel times within the allowed range."
+          "invalid_travel_time": "Enter valid travel times within the allowed range.",
+          "cover_reports_position": "This cover reports its position natively; travel-time calibration does not apply."
         }
       }
     }

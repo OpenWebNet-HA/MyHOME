@@ -79,7 +79,12 @@
       "primary_gateway_not_found": "Il gateway primario selezionato non è stato trovato.",
       "overlapping_delegated_whos": "Uno o più sottosistemi WHO selezionati sono già delegati a un altro gateway secondario su questo bus.",
       "who_not_supported_by_gateway": "Uno o più sottosistemi WHO selezionati non sono supportati dal profilo di questo modello di gateway.",
-      "multiple_standbys": "Questo gateway primario ha già un gateway di riserva configurato. È consentito un solo gateway di riserva per ciascun primario."
+      "multiple_standbys": "Questo gateway primario ha già un gateway di riserva configurato. È consentito un solo gateway di riserva per ciascun primario.",
+      "invalid_primary_gateway": "Questo gateway non può essere il proprio gateway primario.",
+      "circular_gateway_reference": "Riferimento circolare: il gateway primario selezionato punta già a questo gateway.",
+      "primary_gateway_not_shared_primary": "Il gateway selezionato deve prima essere configurato con topologia del bus Condiviso e ruolo Primario.",
+      "secondary_requires_shared_topology": "I ruoli secondario e di riserva richiedono che la topologia del bus sia impostata su Condiviso.",
+      "gateway_has_dependents": "Altri gateway usano questo gateway come primario. Prima falli puntare a un altro primario (o rendili autonomi)."
     },
     "abort": {
       "discovery_timeout": "Impossibile trovare il gateway MyHome",
@@ -409,7 +414,7 @@
   "services": {
     "sync_time": {
       "name": "Sincronizza l'ora",
-      "description": "Sincronizza l'ora del gateway con l'ora locale di Home Assistant.",
+      "description": "Sincronizza l'ora del gateway con l'ora locale di Home Assistant (solo amministratori).",
       "fields": {
         "gateway": {
           "name": "Gateway",
@@ -487,7 +492,7 @@
     },
     "sweep_bus": {
       "name": "Scansione stato bus",
-      "description": "Esegue una richiesta di stato in sola lettura su tutti i sottosistemi del bus (luci, tapparelle, termoregolazione, orologio e diagnostica del gateway) per popolare il buffer circolare di diagnostica.",
+      "description": "Esegue una richiesta di stato in sola lettura su tutti i sottosistemi del bus (luci, tapparelle, termoregolazione, orologio e diagnostica del gateway) per popolare il buffer circolare di diagnostica (solo amministratori).",
       "fields": {
         "gateway": {
           "name": "Gateway",
@@ -729,7 +734,8 @@
           }
         },
         "abort": {
-          "gateway_missing": "Uno dei gateway non è più configurato."
+          "gateway_missing": "Uno dei gateway non è più configurato.",
+          "invalid_topology": "Impossibile convalidare la topologia del bus condiviso consigliata rispetto alla configurazione attuale dei gateway. Configura manualmente la topologia del bus di ciascun gateway nelle Opzioni."
         }
       }
     },
@@ -838,7 +844,8 @@
           "save_failed": "Impossibile salvare i tempi di corsa della tapparella."
         },
         "error": {
-          "invalid_travel_time": "Inserisci tempi di corsa validi entro l'intervallo consentito."
+          "invalid_travel_time": "Inserisci tempi di corsa validi entro l'intervallo consentito.",
+          "cover_reports_position": "Questa tapparella segnala nativamente la propria posizione; la calibrazione del tempo di corsa non si applica."
         }
       }
     },
@@ -935,7 +942,8 @@
           "save_failed": "Impossibile salvare i tempi di corsa della tapparella."
         },
         "error": {
-          "invalid_travel_time": "Inserisci tempi di corsa validi entro l'intervallo consentito."
+          "invalid_travel_time": "Inserisci tempi di corsa validi entro l'intervallo consentito.",
+          "cover_reports_position": "Questa tapparella segnala nativamente la propria posizione; la calibrazione del tempo di corsa non si applica."
         }
       }
     }
