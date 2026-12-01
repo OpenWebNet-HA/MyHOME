@@ -103,6 +103,7 @@ You can adjust integration runtime parameters at any time without re-adding the 
 | **Dimmer Transition Mode** | `transition_mode` | Select | `software_stepped` | `software_stepped`, `native`, `auto` | Home Assistant software-stepped fade interpolation vs native hardware speed parameter (`auto` aliases `software_stepped`). |
 | **Event Bus Broadcasting** | `generate_events` | Boolean | `False` | All gateways | Emits raw OpenWebNet bus frames onto the Home Assistant event bus as `myhome_message_event`. |
 | **Broadcast Re-sync** | `broadcast_resync` | Boolean | `True` | All gateways | Sweeps group (`#G`), area, and general (`WHERE = 0`) light addresses for status after a debounced silence window. |
+| **Re-apply Actuator Locks on Reconnect** | `reapply_actuator_locks` | Boolean | `False` | `WHO = 14` TX-capable primary / standalone gateways (excludes standalone `F450`, `F455`, `L4686SDK`, and remote-LAN `F460`; inherited by shared-bus followers) | Re-sends `*14*0*<WHERE>##` on startup (before the initial bus sweep) and every event-session reconnect for actuators tracked as locked in Home Assistant (restores volatile actuator RAM locks cleared by SCS bus power cuts). |
 | **Gateway Host Address** | `address` *(writes `entry.data["host"]`)* | IPv4 String | Current `host` | Valid IPv4 | In-place update of the gateway IPv4 address (`host`) without deleting the config entry. |
 | **Gateway Password** | `password` *(writes `entry.data["password"]`)* | String | Current `password` | OPEN numeric / HMAC-SHA1 (F455) / HMAC-SHA256 | In-place update of the OpenWebNet password without deleting the config entry. |
 | **Gateway Hardware Model** | `name` *(writes `entry.data["name"]` / model)* | Select | Current model | `SUPPORTED_GATEWAY_MODELS` | In-place override of the gateway hardware model and active OWNd profile (`model_source = "manual"`). |
@@ -144,12 +145,17 @@ You can adjust integration runtime parameters at any time without re-adding the 
 - Boolean switch (Default: `True`).
 - When enabled, detecting group (`#G`), area, or general (`WHERE = 0`) light broadcast commands arms a **500 ms** (`RESYNC_DEBOUNCE_S = 0.5`) debounce window and sweeps only addresses whose actuators did not echo spontaneously.
 
-### 5. Multi-Room Audio Routing, Tuners & Dynamic Proxy Decoders (`WHO = 16` / `WHO = 22`)
+### 5. Re-apply Actuator Locks on Reconnect (`reapply_actuator_locks`)
+- Boolean switch (Default: `False`; shown on standalone and shared-bus primary gateways, and inherited automatically by `secondary` and `standby` followers).
+- Because BTicino/Legrand actuators store `WHO = 14` locks in volatile RAM and gateways do not support `*#14*<WHERE>##` status queries (`F461`, `MH200`, `MH201`, `MH200N`, `F450`, and `F455` return `*#*0##` `NACK`, while `MH202` silently stalls for `~8 s` without replying), cutting SCS bus power clears physical locks without notifying Home Assistant.
+- When enabled on a gateway with `WHO = 14` command TX support (standalone `F450`, `F455`, `L4686SDK`, and non-loopback `F460` under `BlockWho` refuse outbound `WHO = 14` and never emit NACK bursts unless delegated to a capable shared-bus secondary), the integration re-sends `*14*0*<WHERE>##` on startup (before the initial bus sweep) and on every event-session reconnect for every non-exposed actuator tracked as `actuator_locked: true` (idempotent when the actuator stayed locked across a gateway-only restart, and re-locks actuators that lost power). Leave off if external clients unlock actuators while Home Assistant is disconnected.
+
+### 6. Multi-Room Audio Routing, Tuners & Dynamic Proxy Decoders (`WHO = 16` / `WHO = 22`)
 - **Audio Source Names & Tuner Flags (`source_1_name`..`source_4_name`, `source_1_tuner`..`source_4_tuner`)**: Assign friendly names for the physical inputs on the F441/F441M audio matrix (e.g. "Living Room HiFi", "FM Tuner"). Enable `source_1_tuner`..`source_4_tuner` on F500/F500N inputs so FM frequency, preset, and RDS controls are created across `WHO = 16` and `WHO = 22` (including `WHO = 22`-only gateways).
 - **Default Source per Environment (`default_source_env_1`..`default_source_env_9`)**: Declares which matrix input (`S1`–`S4`) is selected when a two-digit `WHO = 16` amplifier in that environment is switched on.
 - **Dynamic Proxy Decoders (`decoder_1_entity`..`decoder_4_entity`, `decoder_1_source`..`decoder_4_source`, `decoder_1_pre_gain`..`decoder_4_pre_gain`, `decoder_1_companion`..`decoder_4_companion`)**: Map external streaming players (e.g. Music Assistant, Squeezelite, WiiM, DLNA DMR) to physical matrix inputs (`WHO = 16`), with integer pre-gain trim (`0–100%`).
 
-### 6. Reconfigure vs Configure (Options Flow)
+### 7. Reconfigure vs Configure (Options Flow)
 - **Reconfigure (`⋮ → Reconfigure`)**: Updates connection transport settings in place — `host` (IPv4), `port`, and `password` — verifying connectivity before saving.
 - **Configure (`Configure` button / Options Flow)**: Changes the gateway hardware **model** (`name`), runtime worker/fade/audio options, shared-bus topology, or `address` / `password` in place without deleting devices or breaking entity IDs.
 

@@ -20,6 +20,7 @@ from .const import (
     CONF_EXPOSE,
     CONF_GENERATE_EVENTS,
     CONF_PLATFORMS,
+    CONF_REAPPLY_ACTUATOR_LOCKS,
     CONF_WORKER_COUNT,
     DATA_OWND_VERSION,
     DOMAIN,
@@ -259,6 +260,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> bo
         entry.options.get(CONF_GENERATE_EVENTS, False)
     )
     _broadcast_resync = entry.options.get(CONF_BROADCAST_RESYNC, True)
+    _reapply_actuator_locks = entry.options.get(CONF_REAPPLY_ACTUATOR_LOCKS, False)
 
     # Migrations for config entry, entity registry, and device registry
     migrate_entry_and_registries(hass, entry, configured_platforms)
@@ -268,6 +270,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> bo
         config_entry=entry,
         generate_events=_generate_events,
         broadcast_resync=_broadcast_resync,
+        reapply_actuator_locks=_reapply_actuator_locks,
     )
     runtime = MyHOMERuntimeData(
         gateway=gateway,

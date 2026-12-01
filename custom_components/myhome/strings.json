@@ -330,6 +330,7 @@
           "command_worker_count": "Number of concurrent command sessions",
           "generate_events": "Generate events in Home Assistant for each message received",
           "broadcast_resync": "Sweep group/area/general light addresses for status after a debounced silence window",
+          "reapply_actuator_locks": "Re-apply active actuator locks (WHO 14) on gateway reconnect",
           "transition_mode": "Brightness transition method",
           "decoder_1_entity": "Decoder 1 — Media player entity (e.g. media_player.cambridge_audio_cxn)",
           "decoder_1_source": "Decoder 1 — BTicino source input number (1–4)",
@@ -372,7 +373,8 @@
           "ignored_addresses": "Permanently ignore listed addresses (e.g. 1/74, 1/74#4#01): skips discovery, entities and fault tracking. Separate multiple entries with newlines or commas.",
           "standalone_zones": "Thermostat zones (1-99, e.g. 2, 7) that are not managed by the central unit although the plant has one: their setpoint and mode are written to the thermostat itself (`*#4*Z*#14*...`) instead of through the central unit (`*#4*#Z*#14*...`). Leave empty to let the integration find out from the bus. Same as `standalone: true` in myhome.yaml.",
           "tuner_pictures": "One MHz=URL per line (e.g. 96.2=/local/radio/one.png): the picture shown while a tuner is on that frequency. Your own images; none are bundled.",
-          "command_worker_count": "Recommended for the {model}: {session_default}. It accepts at most {session_limit} command session(s), and each one plus the event session uses one of its few connections, which the Legrand/BTicino app and other clients need too. Raise it only if commands queue up."
+          "command_worker_count": "Recommended for the {model}: {session_default}. It accepts at most {session_limit} command session(s), and each one plus the event session uses one of its few connections, which the Legrand/BTicino app and other clients need too. Raise it only if commands queue up.",
+          "reapply_actuator_locks": "Re-send `*14*0*WHERE##` on startup (before the initial bus sweep) and every event-session reconnect for actuators tracked as locked in Home Assistant. Useful when SCS bus power cuts clear volatile actuator RAM locks; leave off if external clients unlock actuators while Home Assistant is disconnected."
         }
       }
     },

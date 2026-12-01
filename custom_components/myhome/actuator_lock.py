@@ -464,6 +464,19 @@ class ActuatorLockManager:
                     ent.handle_actuator_lock(locked)
                 elif getattr(ent, "_actuator_locked", None) is not locked:
                     apply_actuator_lock_state(ent, locked)
+        if any(
+            self._locks.get(key) is True and key not in self._observed_keys
+            for key in touched_keys
+        ):
+            self._notify_secondary_startup_catchup()
+
+    def _notify_secondary_startup_catchup(self) -> None:
+        """Trigger secondary startup lock catch-up when primary already finished discovery."""
+        init_done = getattr(self.handler, "_initial_discovery_done", None)
+        if init_done is not None and init_done.is_set():
+            catchup_fn = getattr(self.handler, "_schedule_secondary_startup_lock_catchup", None)
+            if callable(catchup_fn):
+                catchup_fn()
 
     def evacuate_secondary_entities(self) -> None:
         """Re-home still-loaded secondary entities and bus locks before primary unload."""
@@ -503,11 +516,31 @@ class ActuatorLockManager:
             for entry in entries
         )
 
-    def _apply_observed_key(self, key: tuple[str, str | None], locked: bool) -> None:
+    def _discard_deferred_startup_lock(self, key: tuple[str, str | None]) -> None:
+        """Discard ``key`` from deferred startup lock re-application across this bus."""
+        own_deferred = getattr(self.handler, "_deferred_startup_lock_keys", None)
+        if isinstance(own_deferred, set):
+            own_deferred.discard(key)
+        for entry in self._bus_config_entries():
+            rt = get_runtime_data(entry)
+            gw = getattr(rt, "gateway", None) if rt is not None else None
+            deferred = getattr(gw, "_deferred_startup_lock_keys", None)
+            if isinstance(deferred, set):
+                deferred.discard(key)
+
+    def _apply_observed_key(
+        self,
+        key: tuple[str, str | None],
+        locked: bool,
+        *,
+        explicit_unlock: bool = False,
+    ) -> None:
         """Record a live bus lock observation on ``key`` and notify registered entities."""
         self._locks[key] = locked
         self._lock_seq[key] = next(_LOCK_SEQ)
         self._observed_keys.add(key)
+        if explicit_unlock and not locked:
+            self._discard_deferred_startup_lock(key)
         for entity in list(self._entities.get(key, ())):
             entity.handle_actuator_lock(locked)
 
@@ -655,7 +688,7 @@ class ActuatorLockManager:
             applied = False
             for key in self._tracked_keys_on_iface(iface):
                 if not self._is_key_exposed(key):
-                    self._apply_observed_key(key, locked)
+                    self._apply_observed_key(key, locked, explicit_unlock=not locked)
                     applied = True
             return applied
 
@@ -663,7 +696,7 @@ class ActuatorLockManager:
             applied = False
             for key in self._tracked_keys_on_iface(iface):
                 if _point_area(key[0]) == base and not self._is_key_exposed(key):
-                    self._apply_observed_key(key, locked)
+                    self._apply_observed_key(key, locked, explicit_unlock=not locked)
                     applied = True
             return applied
 
@@ -674,14 +707,14 @@ class ActuatorLockManager:
             applied = False
             for key in self._resolve_group_keys(group_where, iface):
                 if not self._is_key_exposed(key):
-                    self._apply_observed_key(key, locked)
+                    self._apply_observed_key(key, locked, explicit_unlock=not locked)
                     applied = True
             return applied
 
         key = _split_point_key(base, iface)
         if not key[0] or self._is_key_exposed(key):
             return False
-        self._apply_observed_key(key, locked)
+        self._apply_observed_key(key, locked, explicit_unlock=not locked)
         return True
 
     @callback
@@ -707,6 +740,8 @@ class ActuatorLockManager:
             for entity in list(self._entities.get(key, ())):
                 if getattr(entity, "_actuator_locked", None) is None:
                     apply_actuator_lock_state(entity, lock_state)
+            if lock_state:
+                self._notify_secondary_startup_catchup()
             return
 
         self._apply_observed_key(key, lock_state)
@@ -721,6 +756,7 @@ class ActuatorLockManager:
         self._locks[key] = False
         self._lock_seq[key] = next(_LOCK_SEQ)
         self._observed_keys.add(key)
+        self._discard_deferred_startup_lock(key)
         for entity in list(self._entities.get(key, ())):
             changed = False
             if getattr(entity, "_actuator_locked", None) is True:
@@ -728,9 +764,12 @@ class ActuatorLockManager:
                 changed = True
             if getattr(entity, "_actuation_unconfirmed", False) is True:
                 setattr(entity, "_actuation_unconfirmed", False)
-                setattr(entity, "_scope_run_active_until", None)
                 changed = True
             if changed:
+                if hasattr(entity, "_clear_scope_run_window"):
+                    entity._clear_scope_run_window()
+                elif hasattr(entity, "_scope_run_active_until"):
+                    setattr(entity, "_scope_run_active_until", None)
                 entity._publish_state()
 
     def is_locked(self, where: Any, interface: Any = None) -> bool | None:
@@ -740,6 +779,59 @@ class ActuatorLockManager:
         if not key[0]:
             return None
         return self._locks.get(key)
+
+    def locked_keys(
+        self,
+        *,
+        whos: frozenset[int] | set[int] | None = None,
+        include_unregistered: bool = True,
+    ) -> list[tuple[str, str | None]]:
+        """Return non-exposed ``(where, iface)`` keys currently tracked as locked."""
+        self._sync_secondary_gateways()
+        who_strs = {str(w) for w in whos} if whos is not None else None
+        result: list[tuple[str, str | None]] = []
+        for key, locked in sorted(
+            self._locks.items(), key=lambda item: (item[0][1] or "", item[0][0])
+        ):
+            if locked is not True or self._is_key_exposed(key):
+                continue
+            ents = self._entities.get(key)
+            if ents:
+                if who_strs is not None and not any(
+                    str(getattr(ent, "_who", "")) in who_strs for ent in ents
+                ):
+                    continue
+            else:
+                if not include_unregistered:
+                    continue
+                if who_strs is not None and not ({"1", "2"} & who_strs):
+                    continue
+            result.append(key)
+        return result
+
+    def dim10_lock_poll_targets(self) -> list[tuple[str, str | None]]:
+        """Return locked ``WHO = 2`` Dimension 10 cover keys whose lock can be re-read via ``*#2*WHERE*10##``."""
+        self._sync_secondary_gateways()
+        targets: list[tuple[str, str | None]] = []
+        for key, locked in sorted(
+            self._locks.items(), key=lambda item: (item[0][1] or "", item[0][0])
+        ):
+            if locked is not True or self._is_key_exposed(key):
+                continue
+            ents = self._entities.get(key)
+            if not ents:
+                continue
+            if any(
+                str(getattr(ent, "_who", "")) == "2"
+                and getattr(ent, "_platform", None) == "cover"
+                and (
+                    getattr(ent, "_advanced", False) is True
+                    or getattr(ent, "_dim10_seen", False) is True
+                )
+                for ent in ents
+            ):
+                targets.append(key)
+        return targets
 
     def clear(self) -> None:
         """Clear all cached lock states, observed keys, and registered entities."""
