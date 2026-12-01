@@ -6,8 +6,8 @@ measurement of the Repairs, and two kinds of bus frames it reads before the cove
 - `MyHOMECover.is_calibrating` holds while the panel's session is active on the cover, and only then.
 - The panel's session and the Repairs' guided measurement exclude each other.
 - With WHO 14 tracking a command translation standing for a missing status (#1054) still reaches the session.
-- The Dimension 10 stop frames of a timed cover neither refuse a run as "already there" nor date its end (in a run
-  they end it as a foreign frame, `unexpected_stop`, as upstream pins).
+- The Dimension 10 stop frames of a timed cover (#1043) neither end, date nor interrupt a run: the stop status that comes
+  with them decides.
 """
 import asyncio
 from types import SimpleNamespace
@@ -26,6 +26,7 @@ from tests.test_cover_calibration_base import (
     STOP,
     act,
     bus,
+    fire,
     homing,
     opening,
     runs,
@@ -413,16 +414,109 @@ async def test_a_still_covers_dimension_10_stop_changes_nothing_while_waiting(ba
 
 
 @pytest.mark.parametrize("seconds", [0.5, 21.8], ids=["right_after_the_start", "at_the_end_stop"])
-async def test_a_dimension_10_stop_in_a_run_is_never_already_there_nor_its_end(base, seconds):
-    """Its status is 10, never the stop status (0) that `already_there` and the run's end read. Today the run ends
-    as for any foreign frame (`unexpected_stop`, as `test_a_stop_that_is_not_a_stop_status_still_interrupts`)."""
+async def test_a_dimension_10_stop_in_a_run_changes_nothing_the_stop_status_decides(base, seconds):
+    """Its status is 10, not the stop status (0): it is neither «already there», nor the run's end, nor foreign. The
+    stop status that follows it decides: at once after the start the cover was already there, at the end stop the run
+    is over."""
     cal = base
     await opening(cal)
     cal.clock[0] += seconds
     bus(cal, DIM10_STOP)
-    assert cal.session.reason != "already_at_end" and cal.session.phase != "confirm_closed"
-    assert "opening_time" not in cal.session.values and not cal.session.motor_stopped
-    assert (cal.session.phase, cal.session.reason) == ("interrupted", "unexpected_stop")
+    assert (cal.session.phase, cal.session.reason, cal.session.motor_stopped) == ("opening", None, False)
+    assert "opening_time" not in cal.session.values
+    cal.clock[0] += .065
+    bus(cal, STOP)
+    if seconds < 2:
+        assert (cal.session.phase, cal.session.reason) == ("confirm_closed", "already_at_end")
+    else:
+        assert cal.session.phase == "confirm_open"
+        assert cal.session.values["opening_time"] == pytest.approx(21.865, abs=.01), "dated by the stop status"
+
+
+async def test_a_dimension_10_stop_without_its_stop_status_ends_the_run_at_its_deadline(base):
+    """No stop status after it: as in any run without one, the run's deadline ends it (`travel_timeout`)."""
+    cal = base
+    await opening(cal)
+    cal.clock[0] += 21.8
+    bus(cal, DIM10_STOP)
+    deadline = cal.session.deadline
+    assert cal.session.phase == "opening" and not deadline.cancelled()
+    assert deadline._args == (cal.session.travel_reason,) == ("travel_timeout",)
+    fire(deadline)
+    assert (cal.session.phase, cal.session.reason, cal.session.values) == ("interrupted", "travel_timeout", {})
+
+
+async def test_the_basic_calibration_succeeds_with_the_frames_of_issue_1043(base):
+    """The exact sequence of the #1043 trace (F461, a timed cover whose actuator speaks Dimension 10), at the start
+    and at the end of a run, each frame at its own offset from the command: the ascent mirrored, the descent as
+    captured."""
+    cal = base
+
+    def replay(sent_at, frames):
+        for offset, raw in frames:
+            cal.clock[0] = sent_at + offset
+            bus(cal, raw)
+
+    await act(cal, "open")
+    assert written(cal) == RISE
+    sent_at = cal.clock[0]
+    replay(sent_at, [(.065, "*2*1000#0*11##"), (.090, "*#2*11*10*10*0*000*0##"), (.139, STOP), (.186, "*2*1000#1*11##"),
+            (.226, "*#2*11*10*11*0*000*0##"), (.299, RISE)])
+    assert cal.session.phase == "opening"
+    started = cal.session.started_at
+    replay(sent_at, [(33.512, "*#2*11*10*10*100*000*0##"), (33.577, STOP)])
+    assert cal.session.phase == "confirm_open"
+    assert started == pytest.approx(sent_at + .226), "dated by the first movement, in Dimension 10"
+    await act(cal, "close")
+    assert written(cal) == LOWER
+    sent_at = cal.clock[0]
+    replay(sent_at, [(.065, "*2*1000#0*11##"), (.090, "*#2*11*10*10*100*000*0##"), (.139, STOP), (.186, "*2*1000#2*11##"),
+            (.226, "*#2*11*10*12*100*000*0##"), (.299, LOWER)])
+    assert cal.session.phase == "closing"
+    started = cal.session.started_at
+    replay(sent_at, [(33.512, "*#2*11*10*10*0*000*0##"), (33.577, STOP)])
+    assert (cal.session.phase, cal.session.reason) == ("confirm_lift", None)
+    assert started == pytest.approx(sent_at + .226)
+    # The actuator's own stop status ends each run: 33.577 - 0.226 s after the command, as in the trace.
+    assert cal.session.values == {"opening_time": pytest.approx(33.35, abs=.01), "closing_time": pytest.approx(33.35, abs=.01)}
+    assert {d: cal.session.provenance[d]["ended_by"] for d in ("opening", "closing")} == {
+        "opening": "bus_stop", "closing": "bus_stop"}
+
+
+@pytest.mark.parametrize(("run", "outcome"), [
+    ("opening", ("interrupted", "unexpected_movement")),  # The other direction.
+    ("closing", ("closing", None)),  # Its own direction: the run goes on.
+])
+async def test_a_dimension_10_closing_status_in_a_run_is_a_movement_never_a_lock(base, run, outcome):
+    """`*#2*WHERE*10*12*…##` is «closing» (its status field, #1043); a lock is the info field, the last (12/13, #1052).
+    The session reads the status as any movement; the lock reaches it only through `handle_actuator_lock`."""
+    cal = base
+    await opening(cal)
+    if run == "closing":
+        cal.clock[0] += 21.8
+        bus(cal, STOP)
+        await act(cal, "close")
+        assert written(cal) == LOWER
+        cal.clock[0] += 1
+        bus(cal, LOWER)
+    cal.clock[0] += 5
+    bus(cal, "*#2*11*10*12*40*000*0##")
+    assert (cal.session.phase, cal.session.reason) == outcome
+    assert cal.cover.actuator_locked is not True
+
+
+async def test_a_dimension_10_lock_in_a_run_ends_it_as_a_lock(base):
+    """The info field 13 (locked, #1052) on a Dimension 10 stop: the frame itself changes nothing in the session, the
+    lock the cover reads from it ends the run (`actuator_locked`)."""
+    cal = base
+    locks(cal.cover)
+    await opening(cal)
+    cal.clock[0] += 5
+    since = len(cal.queue)
+    bus(cal, "*#2*11*10*10*40*000*13##")
+    assert cal.cover.actuator_locked is True
+    assert (cal.session.phase, cal.session.reason) == ("interrupted", "actuator_locked")
+    assert sent(cal, since) == [STOP]
 
 
 async def test_a_guided_run_is_dated_by_the_plain_stop_only(hass, plant):

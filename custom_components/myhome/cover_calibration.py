@@ -607,7 +607,7 @@ class CalibrationSession:
 
     def bus_event(self, event: Any) -> None:
         self.reservation.observe(event)
-        if self.closed:
+        if self.closed or self.dimension_10_stop(event):
             return
         if self.phase in BACK:
             self.back_event(event)
@@ -668,6 +668,16 @@ class CalibrationSession:
                     self.motor_stop()
             else:
                 self.interrupt("unexpected_stop")
+
+    @staticmethod
+    def dimension_10_stop(event: Any) -> bool:
+        """`*#2*WHERE*10*10*LEVEL*…##`: an actuator that speaks Dimension 10 reports each stop this way too, next to the
+        stop status `*2*0*WHERE##` (#1043: the Dimension 10 one first, the other 65 ms later). On the timed cover a
+        session measures, that stop status decides: this frame neither ends, dates nor interrupts a run, and without
+        the stop status the run ends as any run that has none. Its info field (a lock, #1052) reaches the session only
+        through the cover's `handle_actuator_lock`."""
+        return (str(getattr(event, "dimension", None)) == "10"
+                and not (getattr(event, "is_opening", False) or getattr(event, "is_closing", False)))
 
     def status_requested(self, message: Any) -> None:
         """A status request of ours (WHO 2) is queued for the gateway: it counts from now (never after its write, which
