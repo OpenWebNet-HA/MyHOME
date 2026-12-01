@@ -788,6 +788,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._startup_reapplied_keys: set[tuple[str, str | None]] = set()
         self._awaiting_startup_event_session: bool = False
         self._startup_reapply_in_progress: bool = False
+        self._startup_catchup_abort: asyncio.Event = asyncio.Event()
         self._startup_sweep_in_progress: bool = False
         self._startup_sweep_disconnected: bool = False
         self._failover_locks_resynced: bool = False
@@ -1315,10 +1316,6 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         await self._wait_for_write(written, cmd)
         if not isinstance(written, asyncio.Future):
             return None  # a gateway double without delivery information
-        if not written.done():
-            # Still queued or unanswered: withdrawn, so it does not go out next to the read
-            # the caller repeats (the sender skips a cancelled frame).
-            written.cancel()
         if written.done() and not written.cancelled() and written.exception() is None:
             await self._wait_for_bus_quiet(time.monotonic())
             return True
@@ -1540,6 +1537,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                     "%s Primary gateway reconnected; warm standby failover deactivated, returning to primary gateway.",
                     self.log_id,
                 )
+            self._startup_catchup_abort.clear()
             self._event_session_ready.set()
             self._who1013["pending"] = False
             self._who13["pending_code"] = False
@@ -1583,6 +1581,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
 
         _sync_event_session_trace(self, False)
         self._event_session_ready.clear()
+        self._startup_catchup_abort.set()
         if was_connected and self._startup_sweep_in_progress:
             self._startup_sweep_disconnected = True
         lock_resync_task = getattr(self, "_lock_resync_task", None)
@@ -1671,6 +1670,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         _sync_event_session_trace(self, False)
         self.is_connected = False
         self._event_runner.is_connected = False
+        self._startup_catchup_abort.set()
         self._mark_unavailable(None, auth_refused=True)
         entry = getattr(self, "config_entry", None)
         if entry is None or entry.state is ConfigEntryState.UNLOAD_IN_PROGRESS:
@@ -1912,6 +1912,9 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             return
         await asyncio.wait({written}, timeout=PACED_WRITE_TIMEOUT)
         if not written.done():
+            # Withdraw the queued frame so a worker that has not started on it skips it
+            # (matching command_delivery.async_confirm_delivery).
+            written.cancel()
             LOGGER.warning(
                 "%s `%s` not written after %.0fs; sending the next request anyway",
                 self.log_id,
@@ -2169,33 +2172,44 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             if self._terminate_listener:
                 self._deferred_startup_lock_keys.clear()
                 return
-            if self.is_connected:
-                self._startup_reapply_in_progress = True
-                try:
-                    prev = self._lock_resync_task
-                    if prev is not None and not prev.done():
-                        prev.cancel()
-                    resync_task = self.hass.async_create_task(
-                        self.async_resync_actuator_locks(startup=True)
-                    )
-                    self._lock_resync_task = resync_task
-                    while (
-                        not self._terminate_listener
-                        and self.is_connected
-                        and self._lock_resync_task is not None
-                        and not self._lock_resync_task.done()
-                    ):
-                        resync_task = self._lock_resync_task
-                        try:
-                            await asyncio.wait({resync_task})
-                        except asyncio.CancelledError:
-                            if not resync_task.done():
-                                resync_task.cancel()
-                            raise
-                finally:
-                    self._startup_reapply_in_progress = False
-        if self.is_primary and not self._terminate_listener:
-            await self._await_secondary_startup_lock_catchup(mgr)
+        resync_task: asyncio.Task[None] | None = None
+        self._startup_reapply_in_progress = self.is_connected
+        try:
+            if startup_keys and self.is_connected:
+                prev = self._lock_resync_task
+                if prev is not None and not prev.done():
+                    prev.cancel()
+                resync_task = self.hass.async_create_task(
+                    self.async_resync_actuator_locks(startup=True)
+                )
+                self._lock_resync_task = resync_task
+            while True:
+                while (
+                    not self._terminate_listener
+                    and self.is_connected
+                    and self._lock_resync_task is not None
+                    and not self._lock_resync_task.done()
+                ):
+                    resync_task = self._lock_resync_task
+                    await asyncio.wait({resync_task})
+                if self.is_primary and not self._terminate_listener:
+                    await self._await_secondary_startup_lock_catchup(mgr)
+                if (
+                    self._terminate_listener
+                    or not self.is_connected
+                    or self._lock_resync_task is None
+                    or self._lock_resync_task.done()
+                ):
+                    break
+        except asyncio.CancelledError:
+            if resync_task is not None and not resync_task.done():
+                resync_task.cancel()
+            current = self._lock_resync_task
+            if current is not None and not current.done():
+                current.cancel()
+            raise
+        finally:
+            self._startup_reapply_in_progress = False
 
     def _loaded_secondaries(self) -> list[MyHOMEGatewayHandler]:
         """Return loaded shared-bus secondary gateways bound to this primary."""
@@ -2253,9 +2267,30 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self, mgr: ActuatorLockManager
     ) -> None:
         """Await startup lock catch-up tasks on already-discovered shared-bus secondaries."""
-        tasks = self._prepare_secondary_startup_catchup(mgr)
-        if tasks:
-            await asyncio.wait(tasks)
+        self._prepare_secondary_startup_catchup(mgr)
+        while not self._terminate_listener and self.is_connected:
+            active_tasks = [
+                sec._lock_resync_task
+                for sec in self._loaded_secondaries()
+                if not sec._terminate_listener
+                and sec.is_connected
+                and sec._lock_resync_task is not None
+                and not sec._lock_resync_task.done()
+            ]
+            if not active_tasks:
+                return
+            self._startup_catchup_abort.clear()
+            abort_task = asyncio.create_task(self._startup_catchup_abort.wait())
+            try:
+                await asyncio.wait(
+                    [*active_tasks, abort_task],
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                if not abort_task.done():
+                    abort_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await abort_task
 
     @callback
     def _schedule_secondary_startup_lock_catchup(self) -> None:
@@ -2573,6 +2608,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._zone_requests.clear()
         self._unavailable_timer = None
         self.is_connected = False
+        self._startup_catchup_abort.set()
         self._available = False
         self._clear_failover()
         self._active_sweeps = 0
