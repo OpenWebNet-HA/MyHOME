@@ -48,7 +48,7 @@ EXPECTED_ABORT_REASONS = {
     "cover_reports_position",
     "save_failed",
 }
-EXPECTED_ERRORS = {"invalid_travel_time"}
+EXPECTED_ERRORS = {"invalid_travel_time", "panel_timing_managed"}
 
 
 def _flatten(node: Any, prefix: str = "") -> dict[str, str]:
