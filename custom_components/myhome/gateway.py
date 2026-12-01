@@ -342,7 +342,7 @@ KNOB_READ_IN_SILENT_ZONE_POLL = frozenset({"F455"})
 # Zones behind an F422 bus interface (WHERE Z#4#II): zero of the thirteen emulated gateways in
 # own-firmware-oracle (findings/thermo-zone-requests.md) emit $06EC / $06E4 interface-routed SCS
 # frames for WHO 4. Gateways either NACK/drop Z#4#II queries, truncate Z#4#II at # and cross-poll
-# local main-bus zone Z (F450, F454, F459, F460, F461, H4684, MH200, MyHomeServer1), or on MH202
+# local main-bus zone Z (3488, F450, F454, F459, F460, F461, H4684, MH200, MyHomeServer1), or on MH202
 # 010024 misparse trailing #4#01 as local zone 4 actuator 1 and crash coso with SIGSEGV on
 # *#4*Z#4#01## (including while the profile is still Generic). ``interface_zone_request_refused``
 # therefore defaults to True across all models unless ``profile.supports_interface_zone_requests``
@@ -350,7 +350,7 @@ KNOB_READ_IN_SILENT_ZONE_POLL = frozenset({"F455"})
 
 # Gateways whose firmware drops the per-zone actuator request (``*#4*Z*20##``) instead of
 # forwarding it to the bus: own-firmware-oracle ``results/<P>/<V>/oracle/full/thermo-actuator.tsv``
-# (``*#4*1*20##`` "silent" on these six, "out" on F450, F454, F459, F460, F461, MyHomeServer1).
+# (``*#4*1*20##`` "silent" on these six, "out" on 3488, F450, F454, F459, F460, F461, MyHomeServer1).
 # Read from the OWNd profile first (``supports_heating_actuator_status``, OWNd#168 in 2.0.0b14);
 # this table is the fallback for ``GenericGatewayProfile`` / brand-prefixed model strings and
 # ``None`` (unverified) profile flags.
