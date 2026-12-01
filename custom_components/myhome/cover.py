@@ -67,7 +67,6 @@ from .access_policy import (
 )
 from .actuator_lock import actuator_locks_of, apply_actuator_lock_state, split_point_key
 from .const import (
-    CONF_COVER_TRAVEL_TIMES,
     BUS_ROUTING,
     CALIBRATION_MAX_MOTOR_PULSE,
     CALIBRATION_MAX_RUN,
@@ -79,6 +78,7 @@ from .const import (
     CONF_ADVANCED_COVERS,
     CONF_ADVANCED_SHUTTER,
     CONF_COVER_MIN_POSITION_DELTAS,
+    CONF_COVER_TRAVEL_TIMES,
     CONF_DEVICE_CLASS,
     CONF_DEVICE_MODEL,
     CONF_ENTITY_NAME,

@@ -39,7 +39,6 @@ from .const import (
     CALIBRATION_CUTOFFS,
     CONF_COVER_TRAVEL_TIMES,
     DOMAIN,
-    LOGGER,
 )
 from .cover_calibration_reservation import CalibrationReservation
 from .cover_geometry import UNKNOWN
