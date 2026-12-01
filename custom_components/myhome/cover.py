@@ -5164,6 +5164,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         # translation. With WHO 14 tracking this is not proof of physical motion:
         # the upstream echo/probe path must decide whether the actuator moved.
         if getattr(message, "translated", False) is True and self._has_lock_tracking():
+            # The panel's measurement still reads it: its run starts on it when no status follows (#1054).
+            if self._calibration is not None:
+                self._calibration.on_event(message)
             return
         own_point = self._is_own_point_message(message)
         if not own_point and self._is_scope_excluded():
