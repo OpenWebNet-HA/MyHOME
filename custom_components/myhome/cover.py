@@ -67,7 +67,13 @@ from .access_policy import (
     Intent,
     PulseOutcome,
 )
-from .actuator_lock import actuator_locks_of, apply_actuator_lock_state, split_point_key
+from .actuator_lock import (
+    actuator_locks_of,
+    apply_actuator_lock_state,
+    is_who1_status_poll_reply,
+    split_point_key,
+    who1_bus_gateways,
+)
 from .const import (
     BUS_ROUTING,
     CALIBRATION_MAX_MOTOR_PULSE,
@@ -4622,8 +4628,23 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         )
 
     def _cover_poll_targets_self(self, sent: Any) -> bool:
-        """Return True when a WHO=2 status/dimension query ``sent`` addresses this cover."""
-        if getattr(sent, "who", None) != 2 or not (
+        """Return True when a WHO=2 (or general WHO=1 ``*#1*0##`` / ``*#1*0#4#II##``) status query ``sent`` covers this cover."""
+        sent_who = getattr(sent, "who", None)
+        if sent_who == 1:
+            if getattr(sent, "is_status_request", False) is not True:
+                return False
+            raw_where = expose_message_where(sent)
+            if raw_where == "0":
+                return True
+            base, sep, sent_iface_raw = raw_where.rpartition("#4#")
+            if sep and base.strip() == "0":
+                sent_iface = _normalize_bus_interface(sent_iface_raw)
+                return (
+                    sent_iface is not None
+                    and sent_iface == _normalize_bus_interface(self._interface)
+                )
+            return False
+        if sent_who != 2 or not (
             getattr(sent, "is_status_request", False) is True
             or getattr(sent, "is_dimension_request", False) is True
         ):
@@ -4669,14 +4690,18 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         root = pri_gw if pri_gw is not None else gw
         sec_fn = getattr(root, "_get_secondary_for_who", None)
         stb_fn = getattr(root, "_get_standby_gateway", None)
-        for h in (
+        candidates: list[Any] = [
             gw,
             pri_gw,
             sec_fn(2) if callable(sec_fn) else None,
             stb_fn() if callable(stb_fn) else None,
-        ):
-            if h is None:
+            *who1_bus_gateways(gw),
+        ]
+        seen_ids: set[int] = set()
+        for h in candidates:
+            if h is None or id(h) in seen_ids:
                 continue
+            seen_ids.add(id(h))
             if getattr(h, "sweep_active", False) is True:
                 return True
             pool = getattr(h, "_command_pool", None)
@@ -4696,6 +4721,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         """
         # Slat pulses rely on their auto-stop on every cover, advanced or not.
         if (self._advanced and not self._is_tilting) or not self._in_echo_window(now) or self._pending_cmd is None:
+            return False
+        if self.actuator_locked is True and self._is_from_cover_poll(message):
             return False
         is_opening = bool(getattr(message, "is_opening", False))
         is_closing = bool(getattr(message, "is_closing", False))
@@ -5052,7 +5079,11 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     self._attr_is_closed = None
                 self._finish_handle_event(promoted)
                 return
+            from_cover_poll = self._is_from_cover_poll(message)
             if moving:
+                if self.actuator_locked is True and from_cover_poll:
+                    self._finish_handle_event(promoted)
+                    return
                 self._actuation_unconfirmed = False
                 self._scope_run_started_at = None
                 self._scope_run_active_until = None
@@ -5064,7 +5095,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 and not (self._attr_is_opening or self._attr_is_closing)
                 and not (self._pending_cmd == "stop" and self._in_echo_window(now))
                 and getattr(message, "_what", getattr(message, "what", None)) in (0, 10, "0", "10")
-                and not self._is_from_cover_poll(message)
+                and not from_cover_poll
             ):
                 if (
                     self._scope_run_started_at is not None
@@ -6402,6 +6433,13 @@ class MyHOMEImpulseCover(MyHOMEEntity, CoverEntity):
         if not own_point and self.actuator_locked is True:
             return
         now = time.monotonic()
+        from_status_poll = is_who1_status_poll_reply(
+            self,
+            message,
+            is_own_point=self._is_own_impulse_event,
+        )
+        if from_status_poll:
+            return
         if own_point and self.actuator_locked is True:
             self._clear_actuator_lock()
             if self._locked_pulse_echo is not None:

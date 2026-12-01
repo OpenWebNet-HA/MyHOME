@@ -1535,6 +1535,7 @@ class CommandWorkerPool:
         self.sending_workers: list[asyncio.Task[None]] = []
         self._active_worker_loops: int = 0
         self._in_flight_messages: list[Any] = []
+        self._recent_who1_polls: collections.deque[tuple[float, Any]] = collections.deque(maxlen=32)
         self._recent_who2_polls: collections.deque[tuple[float, Any]] = collections.deque(maxlen=16)
         # Set once the gateway refused the password: nothing is queued any more.
         self._auth_refused: bool = False
@@ -1927,26 +1928,40 @@ class CommandWorkerPool:
                             (self.handler, getattr(self.handler, "event_connections", None)),
                         )
                     sent_to_session = True
-                    self._in_flight_messages.append(task["message"])
+                    sent_msg = task["message"]
+                    if not task["is_status_request"]:
+                        tx_who = getattr(sent_msg, "who", None)
+                        if tx_who == 1:
+                            self._recent_who1_polls.clear()
+                        elif tx_who == 2:
+                            self._recent_who2_polls.clear()
+                    self._in_flight_messages.append(sent_msg)
                     collected: Any = None
                     try:
                         collected = await _command_session.send(
-                            message=task["message"],
+                            message=sent_msg,
                             is_status_request=task["is_status_request"] or is_exposed,
                         )
                     finally:
                         with contextlib.suppress(ValueError):
-                            self._in_flight_messages.remove(task["message"])
-                        sent_msg = task["message"]
-                        if (
-                            collected is True
-                            and getattr(sent_msg, "who", None) == 2
-                            and (
-                                getattr(sent_msg, "is_status_request", False) is True
-                                or getattr(sent_msg, "is_dimension_request", False) is True
-                            )
+                            self._in_flight_messages.remove(sent_msg)
+                        if (collected is True or isinstance(collected, list)) and (
+                            getattr(sent_msg, "is_status_request", False) is True
+                            or getattr(sent_msg, "is_dimension_request", False) is True
                         ):
-                            self._recent_who2_polls.append((time.monotonic(), sent_msg))
+                            done_at = time.monotonic()
+                            poll_who = getattr(sent_msg, "who", None)
+                            if poll_who == 2:
+                                self._recent_who2_polls.append((done_at, sent_msg))
+                            elif poll_who == 1:
+                                self._recent_who1_polls.append((done_at, sent_msg))
+                                if getattr(sent_msg, "is_status_request", False) is True:
+                                    raw_where = expose_message_where(sent_msg)
+                                    if (
+                                        raw_where == "0"
+                                        or raw_where.partition("#4#")[0].strip() == "0"
+                                    ):
+                                        self._recent_who2_polls.append((done_at, sent_msg))
                     last_error = getattr(_command_session, "last_error", None)
                     if collected is None and isinstance(last_error, OWNAuthError):
                         # OWNd reopened the socket inside send() and the gateway refused the
@@ -2190,6 +2205,7 @@ class CommandWorkerPool:
             self.send_buffer._in_flight_status = 0
             self.send_buffer.clear_status_pause()
         self._in_flight_messages.clear()
+        self._recent_who1_polls.clear()
         self._recent_who2_polls.clear()
 
         for _ in range(max(1, len(self.sending_workers))):

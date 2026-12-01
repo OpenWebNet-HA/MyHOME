@@ -475,12 +475,21 @@ COVER_PRE_MOVE_STOP_EMITTED = frozenset(
     {"3488", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461", "H4684", "MH200", "MH200N", "MYHOMESERVER1"}
 )
 COVER_PRE_MOVE_STOP_OMITTED = frozenset({"L4686SDK", "MH201", "MH202"})
+# Gateways confirmed to reject outbound WHO=14 actuator lock/unlock commands (*14*0/1*W##)
+# before the bus:
+# - F450 (020010): nack silent on *14*0*32##, *14*1*32##, *14*0*31#4#01##, *14*0*31#4#02##
+#   (own-firmware-oracle results/F450/020010/oracle/full/trace-corpus.tsv:67-68 and
+#   interface-routing.tsv:18-19; the other 12 emulated gateways forward WHO 14 onto the bus).
+# - F455 (1.0.76): NACK (*#*0## in 4 ms) on live *14*0*05## and *14*1*05## (2026-11-27),
+#   while still receiving *14*0/1*W## passively on the event session.
+WHO14_COMMANDS_REFUSED = frozenset({"F450", "F455"})
 # The models the tables know, longest first so ``MH200N`` is not read as ``MH200``.
 _ZONE_REQUEST_MODELS = sorted(
     KNOWN_GATEWAY_MODELS | ACTUATOR_REQUEST_REFUSED | HUMIDITY_REQUEST_REFUSED | set(ALL_ZONE_REQUESTS)
     | GENERAL_ZONE_REQUEST_REFUSED | SOUND_STATUS_REQUEST_REFUSED | ZONE_TEMPERATURE_POLL
     | KNOB_READ_IN_SILENT_ZONE_POLL
     | ZONE_ACTUATOR_REQUEST_REFUSED
+    | WHO14_COMMANDS_REFUSED
     | COVER_PRE_MOVE_STOP_EMITTED
     | COVER_PRE_MOVE_STOP_OMITTED,
     key=len,
@@ -780,6 +789,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._resync_manager = LightingResyncManager(self)
         self._echo_watchdog = LightEchoWatchdog(self)
         self._actuator_locks = ActuatorLockManager(self)
+        self._who14_buttons_enabled: bool | None = None
         self._event_runner = EventSessionRunner(self)
         self._command_pool = CommandWorkerPool(
             self,
@@ -1348,6 +1358,20 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         if not self._profile_supports_who_tx(16):
             return True
         return self._model_key in SOUND_STATUS_REQUEST_REFUSED
+
+    @property
+    def _own_supports_who14_commands(self) -> bool:
+        """Whether this gateway itself accepts outbound WHO=14 lock/unlock commands."""
+        return self._model_key not in WHO14_COMMANDS_REFUSED
+
+    @property
+    def supports_who14_commands(self) -> bool:
+        """Whether this gateway (or a capable shared-bus secondary) accepts outbound WHO=14 lock/unlock commands."""
+        if self._who14_secondary() is not None:
+            return True
+        if self._own_supports_who14_commands:
+            return True
+        return self._has_pending_who14_secondary()
 
     @property
     def zone_actuator_request_refused(self) -> bool:
@@ -2078,7 +2102,10 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             if primary is not None and not primary._available:
                 primary._evaluate_failover()
                 async_dispatcher_send(self.hass, primary.availability_signal)
-        elif self.is_secondary and self.delegated_whos:
+        elif self.is_secondary and (
+            self.delegated_whos
+            or getattr(self, "_own_supports_who14_commands", True) is True
+        ):
             primary = self._get_primary_gateway()
             if primary is not None:
                 async_dispatcher_send(self.hass, primary.availability_signal)

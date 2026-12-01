@@ -11,6 +11,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_MAC, CONF_NAME
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
@@ -129,7 +130,7 @@ DOOR_ENTRY_UNSUPPORTED_MODELS: frozenset[str] = frozenset(
     {"F450", "F455", "F460", "F461", "MH201", "MYHOMESERVER1"}
 )
 #: Subsystems eligible for shared-bus delegation.
-DELEGATABLE_WHOS: tuple[int, ...] = (1, 2, 4, 5, 6, 8, 9, 15, 16, 18, 22, 25)
+DELEGATABLE_WHOS: tuple[int, ...] = (1, 2, 4, 5, 6, 8, 9, 14, 15, 16, 18, 22, 25)
 
 
 def defined_callable(obj: Any, *attrs: str) -> Callable[..., Any] | None:
@@ -238,17 +239,21 @@ def gateway_delegatable_whos(model: str | None, firmware: str | None = None) -> 
     """Subsystems ``model`` can accept when explicitly delegated on a shared bus.
 
     Includes :func:`gateway_supported_whos` plus the door-entry WHOs that ``MH``
-    gateways route to ``bt_vct`` when the door-entry riser reaches their bus, and
+    gateways route to ``bt_vct`` when the door-entry riser reaches their bus,
     WHO 6 / 8 for un-identified ``Generic`` gateways (their other subsystems still
-    come from the conservative profile).
+    come from the conservative profile), and WHO 14 (actuator lock) for models that
+    accept outbound WHO 14 commands (omitted on ``F450`` / ``F455``).
     """
     whos = set(gateway_supported_whos(model, firmware))
     norm = (model or "").strip().upper()
+    profile_ok = False
+    profile: Any = None
     try:
         import OWNd.profiles as _ownd_profiles
 
         profile, model_name = _profile_and_model(model, firmware)
         is_generic = isinstance(profile, _ownd_profiles.GenericGatewayProfile)
+        profile_ok = True
     except Exception:
         model_name, is_generic = "", False
     if model_name in DOOR_ENTRY_MH_BRIDGE_AV_MODELS:
@@ -261,6 +266,16 @@ def gateway_delegatable_whos(model: str | None, firmware: str | None = None) -> 
         and not any(k in norm for k in DOOR_ENTRY_UNSUPPORTED_MODELS)
     ):
         whos |= set(DOOR_ENTRY_WHOS)
+    if profile_ok:
+        from .gateway import WHO14_COMMANDS_REFUSED, _resolve_model_key
+
+        resolved_key = model_name or _resolve_model_key(model, profile=profile)
+        if (
+            resolved_key not in WHO14_COMMANDS_REFUSED
+            and not any(k in norm for k in WHO14_COMMANDS_REFUSED)
+            and (({1, 2} & whos) or is_generic)
+        ):
+            whos.add(14)
     return whos
 
 
@@ -268,9 +283,39 @@ def peer_handles_who(peer: Any, who: int) -> bool:
     """Whether a delegated or standby peer can receive/handle ``who`` (RX/general).
 
     Door-entry WHOs need the peer's firmware to route them (an F454 takes WHO 8
-    but NACKs WHO 6); remote ``BlockWho`` gateways (``F460`` over LAN) cannot
-    observe blocked subsystems on monitor sessions either.
+    but NACKs WHO 6); WHO 14 requires the peer itself to accept outbound lock
+    commands (F450 / F455 reject them before the bus) and not block WHO 14 over
+    remote TCP (e.g. F460 ``BlockWho``); remote ``BlockWho`` gateways (``F460``
+    over LAN) cannot observe blocked subsystems on monitor sessions either.
     """
+    if who == 14:
+        peer_dict = getattr(peer, "__dict__", ())
+        peer_type = type(peer)
+        eff_fn = (
+            getattr(peer, "_effective_profile", None)
+            if (hasattr(peer_type, "_effective_profile") or "_effective_profile" in peer_dict)
+            else None
+        )
+        if callable(eff_fn):
+            profile = eff_fn()
+        elif hasattr(peer_type, "gateway") or "gateway" in peer_dict:
+            profile = getattr(getattr(peer, "gateway", None), "profile", None)
+        else:
+            profile = None
+        remote_blocked = getattr(profile, "remote_blocked_who", ()) or ()
+        if isinstance(remote_blocked, (tuple, list, set, frozenset)) and 14 in remote_blocked:
+            for attr in ("_profile_supports_who", "profile_supports_who"):
+                if hasattr(peer_type, attr) or attr in peer_dict:
+                    fn = getattr(peer, attr, None)
+                    if callable(fn):
+                        if not bool(fn(14)):
+                            return False
+                        break
+        own_who14 = getattr(peer, "_own_supports_who14_commands", None)
+        if own_who14 is not None:
+            return bool(own_who14)
+        sup = getattr(peer, "supports_who14_commands", None)
+        return True if sup is None else bool(sup)
     if who not in DOOR_ENTRY_WHOS:
         profile = effective_peer_profile(peer)
         remote_blocked = getattr(profile, "remote_blocked_who", ()) or ()
@@ -648,9 +693,141 @@ class GatewayTopologyMixin:
         standby = self._get_standby_gateway()
         return bool(standby is not None and standby.available)
 
+    def _who14_secondary(
+        self,
+        *,
+        connected_only: bool = False,
+        available_only: bool = False,
+    ) -> MyHOMEGatewayHandler | None:
+        """Return the capable secondary gateway responsible for WHO=14 lock commands, if delegated.
+
+        Never returns a secondary that refuses outbound WHO 14 commands (``F450`` / ``F455``).
+
+        Precedence:
+        1. Explicit WHO 14 delegation (``14 in delegated_away_whos``) when the target accepts WHO 14.
+        2. Implicit WHO 14 delegation when WHO 1 and WHO 2 are both delegated away (or the
+           primary supports neither) — picking a WHO 14-capable secondary for WHO 1 or WHO 2.
+        3. Refusing primary (``_own_supports_who14_commands is False``, e.g. ``F455`` / ``F450``):
+           any WHO 14-capable shared-bus secondary on the same bus that supports WHO 1 or WHO 2,
+           preferring a secondary delegating WHO 1 or WHO 2 (partial ``[1]``/``[2]`` delegation)
+           and falling back to any other capable secondary (e.g. ``recommend_follower`` ``{22}``).
+        """
+        if self.is_follower:
+            return None
+
+        def _capable_who14(peer: Any) -> bool:
+            if peer is None or peer is self or not peer_handles_who_tx(peer, 14):
+                return False
+            return bool(peer._profile_supports_who_tx(1) or peer._profile_supports_who_tx(2))
+
+        def _ready(peer: Any) -> bool:
+            if connected_only and not peer.is_connected:
+                return False
+            if available_only and not peer.available:
+                return False
+            return True
+
+        if 14 in self.delegated_away_whos:
+            sec = self._get_secondary_for_who(14)
+            if _capable_who14(sec):
+                assert sec is not None
+                return sec if _ready(sec) else None
+
+        if (
+            not (self._profile_supports_who_tx(1) or self._profile_supports_who_tx(2))
+            or {1, 2}.issubset(self.delegated_away_whos)
+        ):
+            for cand_who in (1, 2):
+                if cand_who not in self.delegated_away_whos:
+                    continue
+                sec_lock = self._get_secondary_for_who(cand_who)
+                if (
+                    sec_lock is not None
+                    and _capable_who14(sec_lock)
+                    and _ready(sec_lock)
+                    and peer_handles_who_tx(sec_lock, cand_who)
+                ):
+                    return sec_lock
+            if getattr(self, "_own_supports_who14_commands", True) is not False:
+                return None
+
+        if (
+            getattr(self, "_own_supports_who14_commands", True) is False
+            and getattr(self, "hass", None) is not None
+        ):
+            for cand_who in (1, 2):
+                if cand_who not in self.delegated_away_whos:
+                    continue
+                sec_lock = self._get_secondary_for_who(cand_who)
+                if (
+                    sec_lock is not None
+                    and _capable_who14(sec_lock)
+                    and _ready(sec_lock)
+                    and peer_handles_who_tx(sec_lock, cand_who)
+                ):
+                    return sec_lock
+            for dep in dependents(self.hass, self.mac):
+                if entry_role(dep) != ROLE_SECONDARY:
+                    continue
+                gw: MyHOMEGatewayHandler | None = getattr(
+                    getattr(dep, "runtime_data", None), "gateway", None
+                )
+                if gw is not None and _capable_who14(gw) and _ready(gw):
+                    return gw
+        return None
+
+    def _has_pending_who14_secondary(self) -> bool:
+        """Return True when an unloaded, enabled shared-bus secondary can supply outbound WHO=14."""
+        if self.is_follower or getattr(self, "hass", None) is None:
+            return False
+        from .gateway import WHO14_COMMANDS_REFUSED, _resolve_model_key
+
+        own_supports = getattr(self, "_own_supports_who14_commands", True) is not False
+        delegated = self.delegated_away_whos
+        for dep in dependents(self.hass, self.mac):
+            if entry_role(dep) != ROLE_SECONDARY:
+                continue
+            if getattr(dep, "disabled_by", None) is not None:
+                continue
+            if getattr(dep, "state", None) is ConfigEntryState.SETUP_ERROR:
+                continue
+            if getattr(getattr(dep, "runtime_data", None), "gateway", None) is not None:
+                continue
+            dep_model = entry_model(dep)
+            if _resolve_model_key(dep_model) in WHO14_COMMANDS_REFUSED:
+                continue
+            dep_profile, _ = _profile_and_model(dep_model, entry_firmware(dep))
+            supports_fn = getattr(dep_profile, "supports_who", None)
+            if callable(supports_fn) and not (supports_fn(1) or supports_fn(2)):
+                continue
+            dep_whos = entry_delegated_whos(dep)
+            if 14 in dep_whos:
+                return True
+            if (
+                not (self._profile_supports_who(1) or self._profile_supports_who(2))
+                or {1, 2}.issubset(delegated)
+            ) and (1 in dep_whos or 2 in dep_whos):
+                return True
+            if not own_supports:
+                return True
+        return False
+
     def is_who_available(self, who: str | int) -> bool:
         """Return True if this gateway (or its delegated/standby peer) can currently handle the given WHO."""
         who_int = int(who)
+        if who_int == 14:
+            if self._who14_secondary(available_only=True) is not None:
+                return True
+            if self._available and getattr(self, "_own_supports_who14_commands", True) is True:
+                return True
+            standby = self._get_standby_gateway()
+            return bool(
+                not self._available
+                and standby is not None
+                and standby.available
+                and (standby._profile_supports_who(1) or standby._profile_supports_who(2))
+                and peer_handles_who(standby, 14)
+            )
         if who_int in DOOR_ENTRY_WHOS and who_int in self.delegated_away_whos:
             sec = self._get_secondary_for_who(who_int)
             if sec is not None and sec.available and peer_handles_who(sec, who_int):
@@ -667,8 +844,6 @@ class GatewayTopologyMixin:
                 standby, "_profile_supports_who_tx", "_profile_supports_who"
             )
             if tx_check is not None:
-                if who_int == 14:
-                    return (bool(tx_check(1)) or bool(tx_check(2))) and peer_handles_who_tx(standby, 14)
                 return bool(tx_check(who_int))
             return True
         return False
@@ -691,7 +866,7 @@ class GatewayTopologyMixin:
     @property
     def is_follower(self) -> bool:
         """Return True if this gateway is a secondary or standby gateway on a shared bus."""
-        return entry_is_follower(self.config_entry)
+        return entry_is_follower(getattr(self, "config_entry", None))
 
     @property
     def is_standby(self) -> bool:
@@ -871,7 +1046,10 @@ class GatewayTopologyMixin:
             if primary is not None and not primary._available:
                 primary._evaluate_failover()
                 _gw.async_dispatcher_send(self.hass, primary.availability_signal)
-        elif self.is_secondary and self.delegated_whos:
+        elif self.is_secondary and (
+            self.delegated_whos
+            or getattr(self, "_own_supports_who14_commands", True) is True
+        ):
             primary = self._get_primary_gateway()
             if primary is not None:
                 _gw.async_dispatcher_send(self.hass, primary.availability_signal)
@@ -935,20 +1113,14 @@ class GatewayTopologyMixin:
         if msg_who in (13, 1013) or msg_who is None:
             return None, None
         who_int = int(msg_who)
-        if who_int == 14 and (
-            not (self._profile_supports_who_tx(1) or self._profile_supports_who_tx(2))
-            or {1, 2}.issubset(self.delegated_away_whos)
-        ):
-            for cand_who in (1, 2):
-                if cand_who in self.delegated_away_whos:
-                    sec_lock = self._get_secondary_for_who(cand_who)
-                    if (
-                        sec_lock is not None
-                        and sec_lock.is_connected
-                        and peer_handles_who_tx(sec_lock, cand_who)
-                        and peer_handles_who_tx(sec_lock, 14)
-                    ):
-                        return sec_lock, cand_who
+        if who_int == 14:
+            sec_lock = self._who14_secondary(connected_only=True)
+            if sec_lock is not None:
+                return sec_lock, 14
+            if getattr(self, "_own_supports_who14_commands", True) is False:
+                sec_grace = self._who14_secondary(available_only=True)
+                if sec_grace is not None:
+                    return sec_grace, 14
             return None, None
         if who_int not in self.delegated_away_whos:
             return None, None
@@ -968,13 +1140,19 @@ class GatewayTopologyMixin:
         if target is None or matched_who is None:
             return None
         msg_who = int(getattr(message, "who", getattr(message, "_who", matched_who)))
-        if msg_who == 14 and matched_who in (1, 2):
-            LOGGER.debug(
-                "%s Subsystem WHO=14 routed through WHO=%s secondary gateway %s.",
-                self.log_id,
-                matched_who,
-                target.log_id,
-            )
+        if msg_who == 14:
+            if target.is_connected:
+                LOGGER.debug(
+                    "%s Subsystem WHO=14 routed through secondary gateway %s.",
+                    self.log_id,
+                    target.log_id,
+                )
+            else:
+                LOGGER.debug(
+                    "%s Subsystem WHO=14 queued on reconnecting secondary gateway %s (primary refuses WHO=14).",
+                    self.log_id,
+                    target.log_id,
+                )
         else:
             LOGGER.debug(
                 "%s Subsystem WHO=%s is delegated; sending `%s` through secondary gateway %s.",
