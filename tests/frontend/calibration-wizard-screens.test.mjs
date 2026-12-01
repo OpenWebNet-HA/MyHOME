@@ -47,7 +47,8 @@ describe("the medium dialog", async () => {
     assert.match(cascadeCss, /\.wiz-field \{ display: grid; gap: 6px; max-width: none; \}/, "the notes the content's width");
     assert.match(cascadeCss, /\.wiz-field \.input-suffix \{ display: block; box-sizing: border-box; width: 128px; max-width: 100%; \}/);
     assert.doesNotMatch(cascadeCss, /\.wiz-main \.wiz-field \{ max-width: none; \}/, "GM2's full-width field is gone");
-    assert.match(cascadeCss, /\.wiz-illustration \{ display: block; width: auto; max-width: 100%; height: auto; max-height: max\(120px, 40cqh\); margin: 0; \}/);
+    // 40 % of the area as the most the drawing's height may take, through its width: the box keeps the drawing's ratio.
+    assert.match(cascadeCss, /\.wiz-illustration \{ --wiz-drawing-max-h: max\(120px, 40cqh\); display: block; align-self: flex-start; justify-self: start;\s+width: min\(100%, calc\(var\(--wiz-drawing-w\) \* 1px\), calc\(var\(--wiz-drawing-max-h\) \* var\(--wiz-drawing-ratio\)\)\); max-width: 100%; height: auto; margin: 0; \}/);
     assert.match(cascadeCss, /\.wiz \.wiz-main \{ container: wizcontent \/ size; \}[^@]*@container wizcontent \(max-height: 299px\) \{ \.wiz-illustration \{ display: none; \} \}/);
   });
 
@@ -142,7 +143,7 @@ describe("fields, drawings and the action rule", async () => {
     assert.deepEqual(order, ["wiz-title", "wiz-illustration", "wiz-body", "wiz-field"], "title → drawing → text → field");
     assert.equal(main.querySelectorAll(".wiz-illustration").length, 1);
     assert.equal(main.querySelector(".wiz-illustration.is-small"), null, "only A-08's is smaller");
-    assert.match(cascadeCss, /\.wiz-illustration\.is-small \{ max-height: min\(160px, max\(96px, 30cqh\)\); \}/);
+    assert.match(cascadeCss, /\.wiz-illustration\.is-small \{ --wiz-drawing-max-h: min\(160px, max\(96px, 30cqh\)\); \}/);
   });
 
   test("four «Misure» on two rows get 16 px between the rows (4 more); four in one row are unchanged", () => {

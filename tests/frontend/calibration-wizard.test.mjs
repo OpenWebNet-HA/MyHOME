@@ -249,7 +249,9 @@ test("path A runs the live geometry session from the first close to Save, one me
   await move(backend, { seconds: 4 });
   assert.equal(wiz().querySelector(".wiz-stopwatch").hidden, false);
   assert.equal(wiz().querySelector(".wiz-stopwatch-label").textContent, "Motor");
-  assert.equal(wiz().querySelector(".wiz-stopwatch").getAttribute("style"), "--wiz-stopwatch-width: 560px", "as wide as the drawing under it");
+  assert.equal(wiz().querySelector(".wiz-stopwatch").getAttribute("style"), null, "no width of its own: not tied to the drawing under it");
+  assert.match(panelCss, /\.wiz-stopwatch \{ box-sizing: border-box; width: 100%; display: flex;/, "as wide as the content's column, always");
+  assert.doesNotMatch(panelCss, /--wiz-stopwatch-width/, "no width taken from the drawing");
   assert.match(wiz().querySelector(".wiz-stopwatch-value").textContent, /^moving for \d+(\.\d)? s$/);
   assert.equal(wiz().querySelector('[data-wiz="next"]').disabled, true, "① stays, off once it started the run");
   await press("lift");
@@ -2023,7 +2025,11 @@ test("every drawing a screen can pick is a themed inline SVG, and A-09 has none"
     }
   }
   const bytes = statSync(new URL("panel-calibration-illustrations-svg.js", panel)).size;
-  assert.ok(bytes <= 110 * 1024, `${bytes} bytes of drawings`);
+  // 150 KB (it was 110): twenty drawings since 28 Nov, the four new touch versions with the hand on the ①/② pill and
+  // the pill outlined in every sequence, at the same precision (a tenth of a unit) and already the shortest markup.
+  // 160 KB since the one line weight (28 Nov): a thick Figma line drawn thinner keeps its outer edge with a second
+  // shape under the fill, so the cover's parts still meet.
+  assert.ok(bytes <= 160 * 1024, `${bytes} bytes of drawings`);
   assert.match(table, /"05": \["window-closed"/);
   assert.doesNotMatch(table, /"09":/, "A-09 has no drawing");
   const t = (key) => translations.en[key] || key;
@@ -2133,15 +2139,41 @@ test("the drawings' palette follows Home Assistant's dark mode", async () => {
   assert.equal(wiz().dataset.theme, "dark");
   panel.hass = { ...backend.hass, themes: { darkMode: false } }; await tick();
   assert.equal(wiz().dataset.theme, "light");
-  const css = panelCss;
-  assert.match(css, /\.wiz\[data-theme="dark"\] \{[^}]*--wiz-ill-cover-border: #606060/);
+  // The palette is Home Assistant's theme (its light defaults as the fallbacks): no colours of its own, no dark copy.
+  const css = panelCss.replace(/\/\*[\s\S]*?\*\//g, "");
+  const light = css.match(/\.wiz \{[^}]*--wiz-ill-surface[^}]*\}/)[0];
+  const palette = Object.fromEntries([...light.matchAll(/(--wiz-ill-[a-z0-9-]+): ([^;]+);/g)].map((match) => [match[1], match[2]]));
+  assert.deepEqual(palette, {
+    "--wiz-ill-surface": "var(--primary-background-color, #fafafa)", "--wiz-ill-cover-skeleton": "var(--panel-surface)",
+    "--wiz-ill-cover-border": "var(--primary-text-color, #141414)", "--wiz-ill-cover-slats": "var(--disabled-text-color, #bdbdbd)",
+    "--wiz-ill-slat-border": "var(--wiz-ill-cover-border)", "--wiz-ill-open-slat-border": "var(--wiz-ill-cover-border)",
+    "--wiz-ill-open-last-slat-border": "var(--wiz-ill-cover-border)", "--wiz-ill-cover-last-slat": "var(--secondary-text-color, #5e5e5e)", "--wiz-ill-text": "var(--primary-text-color, #141414)",
+    "--wiz-ill-text-2": "var(--secondary-text-color, #5e5e5e)", "--wiz-ill-accent": "var(--panel-accent)", "--wiz-ill-text-on-accent": "var(--text-primary-color, #fff)",
+  });
+  assert.equal([...css.matchAll(/--wiz-ill-surface:/g)].length, 1, "set once, for both themes");
+  // Two exceptions (28 Nov): the digit on the pill and the tick go near-black in dark, where the accent is lighter; the
+  // slats' edge takes the background, as in Figma's dark mode.
+  const dark = [...css.matchAll(/\.wiz\[data-theme="dark"\][^{]*\{([^}]*--wiz-ill-[^}]*)\}/g)].map((match) => match[1].trim());
+  assert.deepEqual(dark.map((rule) => rule.replace(/\s+/g, " ")), ["--wiz-ill-text-on-accent: var(--primary-background-color, #111111); --wiz-ill-slat-border: var(--wiz-ill-surface); "
+    + "--wiz-ill-cover-border: color-mix(in srgb, var(--primary-text-color, #e1e1e1) 40%, var(--wiz-ill-surface)); "
+    + "--wiz-ill-open-slat-border: var(--wiz-ill-cover-slats); --wiz-ill-open-last-slat-border: var(--wiz-ill-cover-last-slat);"],
+    "no dark copy but the digit, the slats' edges and the frame's grey line");
+  // Every slat's edge is that property, never the frame's line.
+  const { SVG } = await import("../../custom_components/myhome/frontend/panel/panel-calibration-illustration.js");
+  for (const [id, svg] of Object.entries(SVG)) {
+    assert.doesNotMatch(svg, /fill="var\(--wiz-ill-cover-(?:slats|last-slat),#[0-9A-F]+\)"[^>]*stroke="var\(--wiz-ill-cover-border/, `${id}: a slat edged with the frame's line`);
+  }
+  // Slats drawn apart (the cover rising, the slats open) have the open edge; closed ones keep theirs.
+  assert.match(SVG["two-runs"], /--wiz-ill-open-slat-border/);
+  assert.doesNotMatch(SVG["window-closed"], /--wiz-ill-open-slat-border/);
 });
 
 test("the drawing is one inline SVG at its design size, placed by its position, and gone where the mockup has none", async () => {
-  const { ILLUSTRATIONS } = await import("../../custom_components/myhome/frontend/panel/panel-calibration-illustration.js");
+  const { ILLUSTRATIONS, illustrationMarkup } = await import("../../custom_components/myhome/frontend/panel/panel-calibration-illustration.js");
   assert.deepEqual(Object.keys(ILLUSTRATIONS).sort(), ["ascent-sequence", "ascent-sequence-no-slats", "check", "curtain-open-tape", "curtain-partial-tape",
-    "curtain-tape-half", "curtain-tape-quarter", "curtain-tape-quarter-ascent", "curtain-tape-three-quarters", "descent-sequence", "descent-sequence-no-slats",
-    "lift-sequence", "lift-sequence-mobile", "lift-zoom", "two-runs", "window-closed"]);
+    "curtain-tape-half", "curtain-tape-quarter", "curtain-tape-three-quarters", "descent-sequence", "descent-sequence-no-slats",
+    "lift-sequence", "lift-sequence-mobile", "lift-zoom", "two-runs", "window-closed",
+    "ascent-sequence-mobile", "descent-sequence-mobile", "descent-sequence-no-slats-mobile", "two-runs-mobile"].sort());
   assert.ok(Object.values(ILLUSTRATIONS).every((size) => size.width <= 564), "never wider than the instruction column");
   const { backend, wiz, code, press, startFor } = await mount();
   await startFor("cover.living_one");
@@ -2153,8 +2185,26 @@ test("the drawing is one inline SVG at its design size, placed by its position, 
   assert.equal(figure.dataset.illustration, "window-closed");
   assert.equal(figure.getAttribute("aria-label"), "Step diagram");
   assert.deepEqual([figure.getAttribute("width"), figure.getAttribute("height"), figure.getAttribute("viewBox")], ["259", "250", "0 0 540 521"], "the master's own size, drawn at 259 × 250");
-  // Its width follows the height the content's area allows (the stylesheet's max-height), the ratio kept.
-  assert.equal(figure.getAttribute("style"), "max-width: min(100%, 259px); aspect-ratio: 259 / 250", "the ratio is kept when the column is narrower");
+  // Its box has the drawing's own ratio (the viewBox's): the stylesheet narrows it with the height allowed, so no
+  // empty band is ever inside it; pinned top left, so a shrunk drawing keeps its left edge on the text's.
+  assert.equal(figure.getAttribute("style"), "--wiz-drawing-w: 259; --wiz-drawing-ratio: 540 / 521; aspect-ratio: 540 / 521", "the ratio is kept when the column is narrower or the height limited");
+  assert.equal(figure.getAttribute("preserveAspectRatio"), "xMinYMin meet", "never centred in its box");
+  // Every drawing: the box's ratio is its viewBox's; an export at 1× is shown at its own size (scale 1, Figma's
+  // strokes); only the window's masters (540 and 320 wide) are drawn at their instance's size in the mockups.
+  const host = document.createElement("div");
+  for (const [id, size] of Object.entries(ILLUSTRATIONS)) {
+    host.innerHTML = illustrationMarkup(id, "Step diagram", (value) => value);
+    const svg = host.firstElementChild, [, , vw, vh] = svg.getAttribute("viewBox").split(" ").map(Number);
+    assert.match(svg.getAttribute("style"), new RegExp(`--wiz-drawing-w: ${size.width}; --wiz-drawing-ratio: ${vw} / ${vh}; aspect-ratio: ${vw} / ${vh}$`), id);
+    if (vw < 540 && vw !== 320) assert.deepEqual([size.width, size.height], [vw, vh], `${id} at scale 1`);
+  }
+  // The stylesheet: the width is the smallest of the Figma width, the column's and what the allowed height leaves
+  // (the height follows the ratio); no max-height that would cut the height alone; its own start, never stretched.
+  const drawing = panelCss.replace(/\/\*[\s\S]*?\*\//g, "").match(/\.wiz-illustration \{([^}]*)\}/)[1];
+  assert.match(drawing, /width: min\(100%, calc\(var\(--wiz-drawing-w\) \* 1px\), calc\(var\(--wiz-drawing-max-h\) \* var\(--wiz-drawing-ratio\)\)\);/);
+  assert.match(drawing, /height: auto;/);
+  assert.match(drawing, /align-self: flex-start; justify-self: start;/);
+  assert.doesNotMatch(panelCss, /\.wiz-illustration[^{]*\{[^}]*max-height/, "the height is limited through the width only");
   assert.equal(figure.previousElementSibling.className, "wiz-result-notices", "after the title (its stopwatch and notices), before the text");
   assert.ok(figure.compareDocumentPosition(figure.parentElement.querySelector(".wiz-title")) & dom.window.Node.DOCUMENT_POSITION_PRECEDING, "the title first");
   assert.equal(wiz().querySelector(".wiz-frame .cal-visual"), null, "the maintainer's small scene is not used by the wizard");
@@ -3783,25 +3833,54 @@ test("a missed heartbeat is a calm status, and the panel reconnects when the pag
   assert.match(notices().textContent, /Connection or command failed/);
 });
 
-test("A-07 carries its phone drawing beside the wide one; the stylesheet shows one per width", async () => {
-  const { illustrationMarkup, PHONE_VERSION, SVG } = await import("../../custom_components/myhome/frontend/panel/panel-calibration-illustration.js");
-  assert.deepEqual(PHONE_VERSION, { "lift-sequence": "lift-sequence-mobile" });
+test("the sequences carry their touch drawing beside the wide one; the stylesheet shows the touch one on a touch screen or a narrow window", async () => {
+  const { illustrationMarkup, ILLUSTRATIONS, PHONE_VERSION, SVG } = await import("../../custom_components/myhome/frontend/panel/panel-calibration-illustration.js");
+  assert.deepEqual(PHONE_VERSION, {
+    "two-runs": "two-runs-mobile", "lift-sequence": "lift-sequence-mobile",
+    "ascent-sequence": "ascent-sequence-mobile", "ascent-sequence-no-slats": "ascent-sequence-mobile",
+    "descent-sequence": "descent-sequence-mobile", "descent-sequence-no-slats": "descent-sequence-no-slats-mobile",
+  });
   const host = document.createElement("div");
-  host.innerHTML = illustrationMarkup("lift-sequence", "Step diagram", (value) => value);
-  const drawings = [...host.querySelectorAll("svg")];
-  assert.deepEqual(drawings.map((svg) => [svg.dataset.illustration, svg.getAttribute("class")]),
-    [["lift-sequence", "wiz-illustration wiz-ill-wide"], ["lift-sequence-mobile", "wiz-illustration wiz-ill-phone"]]);
-  assert.equal(drawings[1].getAttribute("viewBox"), "0 0 358 228");
-  // The "②" stays live text in the panel's font, its colour themed like the rest.
-  const label = drawings[1].querySelector("text");
-  assert.equal(label.textContent, "②");
-  assert.deepEqual([label.getAttribute("font-family"), label.getAttribute("font-weight"), label.getAttribute("fill")], ["inherit", "600", "var(--wiz-ill-surface,#fff)"]);
-  assert.doesNotMatch(SVG["lift-sequence-mobile"], /#(?:009AC7|BDBDBD|2E2E2E)"/i, "no raw paint colour left");
+  for (const [id, touch] of Object.entries(PHONE_VERSION)) {
+    assert.ok(SVG[touch] && ILLUSTRATIONS[touch]?.width > 0 && ILLUSTRATIONS[touch]?.height > 0, `${touch} exists and has a size`);
+    host.innerHTML = illustrationMarkup(id, "Step diagram", (value) => value);
+    const drawings = [...host.querySelectorAll("svg")];
+    assert.deepEqual(drawings.map((svg) => [svg.dataset.illustration, svg.getAttribute("class")]),
+      [[id, "wiz-illustration wiz-ill-wide"], [touch, "wiz-illustration wiz-ill-phone"]], id);
+    assert.deepEqual([drawings[1].getAttribute("width"), drawings[1].getAttribute("height")], [String(ILLUSTRATIONS[touch].width), String(ILLUSTRATIONS[touch].height)]);
+    // The ① and ② of the pill are outlines (no font of their own), every paint a palette property.
+    assert.equal(drawings[1].querySelector("text"), null, `${touch}: no live text`);
+    assert.doesNotMatch(SVG[touch], /#(?:009AC7|BDBDBD|2E2E2E|282828|9B9B9B)"/i, `${touch}: no raw paint colour left`);
+  }
+  // The digit on the pill (①/②) is text on the accent, white in both themes: never the cover's white or the
+  // background's, which are dark in a dark theme. Every pill that carries a digit (the wide «Due corse» has none).
+  const pill = /<rect[^>]*rx="[^"]*" fill="var\(--wiz-ill-accent,#009AC7\)"\/>(?:<path[^>]*fill="var\(--wiz-ill-accent,#009AC7\)"\/>)*<path[^>]*fill="var\(([a-z0-9-]+),#fff\)"\/>/g;
+  const digits = Object.entries(SVG).flatMap(([id, markup]) => [...markup.matchAll(pill)].map((match) => [id, match[1]]));
+  assert.deepEqual(digits.map(([id]) => id).sort(), ["ascent-sequence", "ascent-sequence-mobile", "ascent-sequence-no-slats", "descent-sequence", "descent-sequence-mobile",
+    "descent-sequence-no-slats", "descent-sequence-no-slats-mobile", "lift-sequence", "lift-sequence-mobile"]);
+  for (const [id, property] of digits) assert.equal(property, "--wiz-ill-text-on-accent", `${id}: the digit on the pill`);
   host.innerHTML = illustrationMarkup("lift-zoom", "Step diagram", (value) => value);
   assert.equal(host.querySelectorAll("svg").length, 1, "other drawings are one SVG");
+  // The rule: the wide drawing by default; the touch one where the window is narrow (the phone's layout: the tendina,
+  // the 480 px dialog) or the main pointer is a finger. Evaluated here for the four cases.
   const css = panelCss;
-  assert.match(css, /@media \(max-width: 1023px\) \{\s*\.wiz-illustration\.wiz-ill-wide \{ display: none; \}/,
-    "the phone's drawing wherever the phone's layout is (the tendina, the 480 px dialog); the medium dialog keeps the wide one");
+  const rule = /@media ([^{]+) \{\s*\.wiz-illustration\.wiz-ill-wide \{ display: none; \}\s*\.wiz-illustration\.wiz-ill-phone \{ display: block; \}\s*\}/g;
+  assert.match(css, /\.wiz-illustration\.wiz-ill-phone \{ display: none; \}/, "the wide one by default");
+  const queries = [...css.matchAll(rule)].map((match) => match[1].trim());
+  assert.deepEqual(queries, ["(max-width: 1023px)", "(hover: none) and (pointer: coarse)"], "the narrow window's threshold is unchanged");
+  const holds = (env) => queries.some((query) => query.split(/\s+and\s+/).every((feature) => {
+    const [, name, value] = feature.match(/^\(([a-z-]+):\s*([^)]+)\)$/);
+    if (name === "max-width") return env.width <= parseInt(value, 10);
+    return env[name] === value;
+  }));
+  const shown = (env) => (holds(env) ? "touch" : "wide");
+  assert.equal(shown({ width: 1280, hover: "hover", pointer: "fine" }), "wide", "a computer with a mouse");
+  assert.equal(shown({ width: 1180, hover: "none", pointer: "coarse" }), "touch", "a tablet in the medium dialog");
+  assert.equal(shown({ width: 800, hover: "hover", pointer: "fine" }), "touch", "a narrow window with a mouse");
+  assert.equal(shown({ width: 390, hover: "none", pointer: "coarse" }), "touch", "a phone");
+  assert.equal(shown({ width: 1366, hover: "hover", pointer: "fine" }), "wide", "a touch laptop or an iPad with its mouse or trackpad");
+  // Where the content's area is too low no drawing is shown, the touch one included.
+  assert.match(css, /@container wizcontent \(max-height: 299px\) \{ \.wiz-illustration\.wiz-ill-phone \{ display: none; \} \}/);
 });
 
 test("our texts name the shell's tabs with the shell's own labels, and never call a window a dialog in Italian", async () => {
@@ -4860,7 +4939,7 @@ test("the buttons' icons are boxes of their own, the 2/2 leg mirrored, the drawi
   const css = panelCss.replace(/\/\*[\s\S]*?\*\//g, "");
   assert.match(css, /:where\(\.wiz, \.cal-tab, \.cal-page, dialog\.cal-dialog\) button > ha-icon \{ display: inline-flex; align-items: center; justify-content: center; line-height: 0; \}/);
   assert.match(css, /\.wiz-wait-stages li:nth-child\(2\)\[data-step-state="current"\] > ha-icon \{ transform: scaleX\(-1\); \}/);
-  assert.match(css, /\.wiz, \.wiz\[data-theme="dark"\] \{ --wiz-ill-surface: var\(--primary-background-color\); \}/);
+  assert.match(css, /\.wiz \{ --wiz-ill-surface: var\(--primary-background-color, #fafafa\);/, "the drawings on the content's page background");
 });
 
 test("the hold drops a tap begun before the change or a double tap, takes a fresh one; Stop never waits; nothing drawn off", async () => {

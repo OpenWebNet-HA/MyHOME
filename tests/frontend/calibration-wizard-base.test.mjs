@@ -1054,6 +1054,61 @@ describe("Stop, the close and who ended a run", async () => {
     assert.match(current(wiz), /Salita/);
   });
 
+  test("C-04 of the first close offers «È già chiusa, avanti» over the red Stop, at every stage; pressed, the ascent is ready", async () => {
+    const context = await mount({ language: "it", slowHome: true });
+    const { backend, wiz, code, press, actions } = context;
+    await toBasic(context);
+    await press("begin");
+    const bar = () => [...wiz().querySelectorAll(".wiz-actions .wiz-action")].map((button) => [button.dataset.wiz, button.className.replace("wiz-action ", ""), button.textContent]);
+    const shown = [["already-closed", "secondary", "È già chiusa, avanti"], ["stop", "stop", it.wiz_T028]];
+    assert.deepEqual([backend.session.back_stage, code(), bar()], ["stopping", "C-04", shown], "from the start, before the cover moves: the button, then Stop");
+    assert.equal(wiz().querySelector('[data-wiz="already-closed"]').disabled, false);
+    backend.session.back_stage = "starting"; backend.emit(); await tick();
+    assert.deepEqual(bar(), shown, "after the pause, before the movement");
+    backend.backRunning(); backend.tick(4); backend.emit(); await tick();
+    assert.deepEqual(bar(), shown, "while it closes");
+    await settle();
+    await press("already-closed");
+    assert.equal(actions().at(-1), "endpoint", "Home Assistant's `endpoint` in `rehoming`");
+    assert.deepEqual([backend.session.phase, code(), wiz().querySelector('[data-wiz="run:open"]').disabled], ["confirm_closed", "C-11", false]);
+  });
+
+  test("«È già chiusa, avanti» is only the first close's: never in a repeat's close back, nor in the other runs back; its English text", () => {
+    for (const [label, path, view, local = {}] of MOVEMENTS) {
+      const screen = buildScreen({ t, language: "it", stage: "session", path, local, cover, view, elapsed: view.elapsed, previews: false });
+      const ids = screen.actions.map((action) => action.id);
+      const first = label.startsWith("Base: the close before the first ascent");
+      assert.deepEqual(ids.includes("already-closed"), first, `${label} (${screen.code})`);
+      if (first) assert.deepEqual(ids, ["already-closed", "stop"], `${label}: the button, then Stop`);
+    }
+    const starting = buildScreen({ t, language: "it", stage: "session", path: "base", cover, view: { ...guided, phase: "rehoming", back_stage: "starting", rehome_seconds: 27.5, elapsed: null }, previews: false });
+    assert.deepEqual(starting.actions.map((action) => [action.id, action.kind]), [["already-closed", "secondary"], ["stop", "stop"]], "`starting` too");
+    const reader = buildScreen({ t, language: "it", stage: "session", path: "base", cover, view: { ...guided, phase: "rehoming", rehome_seconds: 27.5, owner: false, read_only: true }, previews: false });
+    assert.deepEqual(reader.actions.map((action) => action.id), ["stop"], "a reader keeps Stop alone");
+    const english = (key) => translations.en[key] || key;
+    const en = buildScreen({ t: english, language: "en", stage: "session", path: "base", cover, view: { ...guided, phase: "rehoming", rehome_seconds: 27.5 }, previews: false });
+    assert.equal(en.actions[0].label, "It is already closed, continue");
+    assert.equal(it.wiz_T726, "È già chiusa, avanti");
+    assert.notEqual(it.wiz_T726, it.wiz_T032, "a key of its own");
+  });
+
+  test("in the medium dialog (1024 px and more) C-04 keeps the same order: the button in the footer row, Stop in its slot after it", async () => {
+    const original = globalThis.matchMedia;
+    globalThis.matchMedia = () => ({ matches: false });
+    try {
+      const context = await mount({ language: "it", slowHome: true });
+      const { wiz, code, press } = context;
+      await toBasic(context);
+      await press("begin");
+      assert.equal(code(), "C-04");
+      const column = wiz().querySelector(".wiz-actions");
+      assert.ok(column.classList.contains("is-footer"), "the footer row");
+      assert.deepEqual([...column.querySelectorAll(".wiz-action")].map((button) => button.dataset.wiz), ["already-closed", "stop"]);
+      assert.ok(column.querySelector('.wiz-footer-main [data-wiz="already-closed"]'));
+      assert.ok(column.querySelector('.wiz-stop-slot [data-wiz="stop"]'));
+    } finally { globalThis.matchMedia = original; }
+  });
+
   test("the close before a repeated ascent fills its bar too", async () => {
     const context = await mount({ language: "it" });
     const { backend, wiz, code, press } = context;

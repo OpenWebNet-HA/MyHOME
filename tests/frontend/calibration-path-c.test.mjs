@@ -245,6 +245,39 @@ test("times only first closes an open cover, as path A does, then starts on «ch
   assert.equal(third.backend.hass.services.some((call) => call.service === "close_cover"), false, "no close of the panel's own");
 });
 
+for (const [label, still] of [["open at 55", { state: "open", attributes: { current_position: 55 } }],
+  ["closed at 0 right after the Stop", { state: "closed", attributes: { current_position: 0 } }]]) {
+test(`«It is already closed, continue» on the close before times only: Home Assistant's one Stop, then the session once the cover is still and the echo window is over (${label})`, async () => {
+  const context = await mount();
+  const { backend, wiz, code, press, panel } = context;
+  await toTimesOnly(context);
+  backend.hass.states["cover.kitchen_two"] = { state: "open", attributes: { current_position: 100 } };
+  await press("begin");
+  assert.equal(code(), "C-04");
+  const bar = () => [...wiz().querySelectorAll(".wiz-actions .wiz-action")].map((button) => [button.dataset.wiz, button.className.replace("wiz-action ", ""), button.textContent]);
+  assert.deepEqual(bar(), [["already-closed", "secondary", "It is already closed, continue"], ["stop", "stop", "Stop the cover"]], "the button, then Stop");
+  const wizard = panel._calibrationTab._wizard, homing = wizard._local.homing;
+  const started = () => backend.subscriptions.some((message) => message.type === "myhome/cover_calibration/start");
+  const stops = () => backend.hass.services.filter((call) => call.service === "stop_cover").length;
+  backend.hass.states["cover.kitchen_two"] = { state: "closing", attributes: { current_position: 60 } };
+  wizard.updateHass(backend.hass); await tick(4);
+  await settle();
+  await press("already-closed");
+  assert.deepEqual([stops(), started(), code()], [1, false, "C-04"], "the close stopped; no session on a cover still moving");
+  assert.equal(wiz().querySelector('[data-wiz="already-closed"]').disabled, true, "pressed once");
+  wiz().querySelector('[data-wiz="already-closed"]').click(); await tick(4);
+  assert.equal(stops(), 1, "one Stop");
+  // Still, but within the echo window of the press: its late statuses come first, a «closed» one too.
+  backend.hass.states["cover.kitchen_two"] = still;
+  wizard.updateHass(backend.hass); await tick(4);
+  assert.deepEqual([started(), code()], [false, "C-04"], "no session inside the echo window");
+  homing.early = Date.now() - 1600;
+  wizard.updateHass(backend.hass); await tick(6);
+  assert.deepEqual([started(), stops(), code()], [true, 1, "C-11"], "then as when the close is over: «check that it is fully closed»");
+  assert.equal(wiz().querySelector('[data-wiz="run:open"]').disabled, false);
+});
+}
+
 test("the close before times only is over at its estimated closing time and margin, not at a stop status that comes at the actuator's timer", async () => {
   const context = await mount();
   const { backend, wiz, code, press, panel } = context;

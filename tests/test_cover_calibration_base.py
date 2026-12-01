@@ -1293,6 +1293,156 @@ async def test_a_timer_actuator_still_ends_the_close_to_the_rest_at_its_limit(ba
     assert cal.session.phase == "confirm_closed"
 
 
+def frames(cal, since):
+    """The commands queued from index `since` on."""
+    return [str(item[0]) for item in cal.queue[since:]]
+
+
+async def at_rest_after_the_press(cal):
+    """«It is already closed, continue» ended the close to the rest: 0 %, the ascent ready, nothing pending."""
+    assert (cal.session.phase, cal.session.reason, cal.session.back_stage) == ("confirm_closed", None, None)
+    assert cal.cover._attr_current_cover_position == 0 and cal.cover._attr_is_closed
+    assert cal.session.settle is None or cal.session.settle.cancelled()
+    assert cal.session.view()["back_stage"] is None
+
+
+@pytest.mark.parametrize("base", [{"slats": True, "home": True}], indirect=True)
+async def test_already_closed_while_the_stop_before_the_close_is_on_its_way(base):
+    """`endpoint` in `rehoming` before its Stop is written: that Stop is the only one, no close ever follows; its late
+    stop status changes nothing, and the ascent starts from `open`."""
+    cal = base
+    commands = len(cal.queue)
+    assert cal.session.back_stage == "stopping" and frames(cal, commands - 1) == [STOP]
+    await act(cal, "endpoint")
+    await at_rest_after_the_press(cal)
+    assert len(cal.queue) == commands, "no second Stop"
+    assert written(cal) == STOP
+    await asyncio.sleep(0)
+    assert cal.session.settle is None and cal.session.deadline.cancelled(), "nothing follows the Stop"
+    cal.clock[0] += .1
+    bus(cal, STOP)
+    assert cal.session.phase == "confirm_closed"
+    assert frames(cal, commands) == [], "no close"
+    await opening(cal)
+    assert frames(cal, commands) == [RISE]
+
+
+@pytest.mark.parametrize("base", [{"slats": True, "home": True}], indirect=True)
+async def test_already_closed_whose_stop_never_reaches_the_bus_still_ends_the_session(base):
+    """The Stop before the close keeps its check after the press: never written, the session ends (`not_delivered`)."""
+    cal = base
+    await act(cal, "endpoint")
+    cal.queue[-1][3].cancel()
+    await asyncio.sleep(0)
+    assert (cal.session.phase, cal.session.reason) == ("interrupted", "not_delivered")
+
+
+@pytest.mark.parametrize("base", [{"slats": True, "home": True}], indirect=True)
+async def test_already_closed_in_the_pause_after_the_stop(base):
+    """The Stop written, the pause running: the pause is cancelled, no close and no other Stop."""
+    cal = base
+    assert written(cal) == STOP
+    await asyncio.sleep(0)
+    settle, commands = cal.session.settle, len(cal.queue)
+    assert settle is not None and cal.session.back_stage == "stopping"
+    await act(cal, "endpoint")
+    await at_rest_after_the_press(cal)
+    assert settle.cancelled() and len(cal.queue) == commands
+
+
+@pytest.mark.parametrize("base", [{"slats": True, "home": True}], indirect=True)
+@pytest.mark.parametrize("armed", [False, True])
+async def test_already_closed_once_the_close_is_queued(base, armed):
+    """`starting`: the close queued (not yet written, or written with no movement on the bus yet). The close never goes
+    out if not written; one Stop follows it; its late movement and stop statuses change nothing."""
+    cal = base
+    assert written(cal) == STOP
+    await asyncio.sleep(0)
+    fire(cal.session.settle)
+    assert cal.session.back_stage == "starting"
+    close = cal.queue[-1]
+    assert str(close[0]) == LOWER
+    if armed:
+        assert written(cal) == LOWER
+    commands = len(cal.queue)
+    await act(cal, "endpoint")
+    await at_rest_after_the_press(cal)
+    assert frames(cal, commands) == [STOP], "one Stop"
+    if not armed:
+        assert not close[1](), "the close never goes out"
+    assert written(cal) == STOP
+    cal.clock[0] += .6
+    bus(cal, LOWER)  # The close's own movement, written just before the press.
+    cal.clock[0] += .3
+    bus(cal, STOP)
+    assert (cal.session.phase, cal.session.reason) == ("confirm_closed", None)
+    assert frames(cal, commands) == [STOP]
+    await opening(cal)
+    assert cal.session.phase == "opening"
+
+
+@pytest.mark.parametrize("base", [{"slats": True, "home": True}], indirect=True)
+async def test_already_closed_while_the_close_runs(base):
+    """`running`: one Stop, 0 %, `confirm_closed`; its deadline cancelled; the stop and a late movement status of the
+    close change nothing."""
+    cal = base
+    await homing(cal)
+    deadline, commands = cal.session.deadline, len(cal.queue)
+    cal.clock[0] += 6
+    await act(cal, "endpoint")
+    await at_rest_after_the_press(cal)
+    assert deadline.cancelled() and frames(cal, commands) == [STOP]
+    assert written(cal) == STOP
+    cal.clock[0] += .2
+    bus(cal, LOWER)
+    bus(cal, STOP)
+    assert (cal.session.phase, cal.session.reason) == ("confirm_closed", None)
+    assert frames(cal, commands) == [STOP]
+
+
+@pytest.mark.parametrize("base", [{"slats": True, "home": True}], indirect=True)
+async def test_already_closed_sent_against_an_earlier_view_of_the_same_close(base):
+    """A press made as the stage moved on (the view of `stopping` still on screen while the close started) still ends
+    the close to the rest; one from before the close started is refused."""
+    cal = base
+    shown = cal.session.sequence
+    await homing(cal)
+    assert cal.session.sequence > shown
+    with pytest.raises(ProfileError, match="calibration_step"):
+        await cal.session.action({"action": "endpoint", "sequence": shown - 1})
+    await cal.session.action({"action": "endpoint", "sequence": shown})
+    await at_rest_after_the_press(cal)
+
+
+async def test_already_closed_in_the_close_back_of_a_repeated_ascent(base):
+    """The backend does not know the first close from a repeat's: `endpoint` in `rehoming` ends it there too (the panel
+    offers it only before the first ascent)."""
+    cal = base
+    await opening(cal)
+    cal.clock[0] += 21.8
+    await act(cal, "endpoint")
+    bus(cal, STOP)
+    await act(cal, "repeat", direction="opening")
+    assert cal.session.phase == "rehoming"
+    await act(cal, "endpoint")
+    await at_rest_after_the_press(cal)
+    assert "opening_time" not in cal.session.values
+
+
+async def test_endpoint_outside_a_close_to_the_rest_keeps_todays_rules(base):
+    """At rest, and in the other runs back (`reopening`, `reclosing`), `endpoint` is still refused."""
+    cal = base
+    with pytest.raises(ProfileError, match="calibration_step"):
+        await act(cal, "endpoint")
+    assert cal.session.phase == "confirm_closed"
+    await runs(cal)
+    await act(cal, "repeat", direction="closing")
+    assert cal.session.phase == "reopening"
+    with pytest.raises(ProfileError, match="calibration_step"):
+        await act(cal, "endpoint")
+    assert cal.session.phase == "reopening"
+
+
 async def test_the_run_back_of_a_repeat_ends_at_an_early_stop_too(base):
     """A repeat on the descent: the session opens the cover back; an actuator stop 0.3 s after the start (the cover
     was at the top already) ends the run back at once, as the close to the rest."""

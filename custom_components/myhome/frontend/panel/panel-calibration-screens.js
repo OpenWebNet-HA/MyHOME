@@ -405,7 +405,9 @@ export function buildScreen(ctx) {
     Object.assign(screen, { code: "C-04", phase: "prep", title: t("wiz_T027"),
       // The bar ends when the close counts as done (at the Stop).
       wait: { text: tx("wiz_T029", values), stages: [], progress: seconds > 0 ? { value: done / seconds, remaining: done >= seconds ? null : Math.max(1, Math.ceil(seconds - done - 0.001)) } : { value: null, remaining: null } },
-      actions: [{ id: "stop", label: t("wiz_T028"), kind: "stop" }] });
+      // «È già chiusa, avanti» over the red Stop, as the steps' own buttons over theirs: the close is stopped and the
+      // step goes on as when it is over (off once pressed, until the cover is still).
+      actions: [alreadyClosed(t, !!local.homing.early), { id: "stop", label: t("wiz_T028"), kind: "stop" }] });
     return finish();
   }
   // ---- A session (live or preview). ----
@@ -938,7 +940,10 @@ function guidedScreen(screen, ctx, tx, n, values, stop) {
   // sta posizionando», its bar on Home Assistant's `rehome_seconds`, the red Stop; the stepper still on «Preparazione».
   if (phase === "rehoming") {
     const first = !local.ackAscent && view.values?.opening_time == null && !local.rehomeRepeat;
-    return backScreen(screen, ctx, first ? { code: "C-04", phase: "prep", title: "wiz_T027", lead: tx("wiz_T604", values), seconds: view.rehome_seconds, text: "wiz_T605" }
+    // Only the first close offers «È già chiusa, avanti» (the session ends the close at once, as at its stop); a
+    // repeat's close back keeps the red Stop alone.
+    return backScreen(screen, ctx, first ? { code: "C-04", phase: "prep", title: "wiz_T027", lead: tx("wiz_T604", values), seconds: view.rehome_seconds, text: "wiz_T605",
+      actions: [alreadyClosed(t)] }
       : { phase: "ascent", title: "wiz_T682", seconds: view.rehome_seconds }, stop);
   }
   // The run stopped as it started: the cover was already at the end stop it was sent to; nothing was
@@ -1029,11 +1034,20 @@ function liftStep(screen, ctx, n, stop) {
  * once the cover is back that step is ready to start as the first time. No drawing, as every positioning (A-04, A-09):
  * C-40 is a code of its own, outside the drawings' table.
  */
-function backScreen(screen, ctx, { code = "C-40", phase, title, seconds, text = "wiz_T683", lead = "" }, stop) {
+function backScreen(screen, ctx, { code = "C-40", phase, title, seconds, text = "wiz_T683", lead = "", actions = [] }, stop) {
   const { t, view, elapsed } = ctx;
   return Object.assign(screen, { code, phase, title: t(title), body: "", stopwatch: null,
     wait: { lead, text: t(text), stages: [], progress: waitBar(view, view.back_stage === "running" ? elapsed : null, seconds) },
-    actions: [{ ...stop, pinned: true }] });
+    actions: [...actions, { ...stop, pinned: true }] });
+}
+
+/**
+ * C-04's «È già chiusa, avanti» (the first close only: the session's before the first ascent, Home Assistant's
+ * before «Solo i tempi»): for the user who sees the cover already closed. Outlined in the accent colour, over the red
+ * Stop, from the start of the close to its end.
+ */
+function alreadyClosed(t, pressed = false) {
+  return { id: "already-closed", label: t("wiz_T726"), kind: "secondary", ...(pressed ? { disabled: true } : {}) };
 }
 
 /** Simulated steps: fine-tuning (A, C), tape readings only (C) and path B. */

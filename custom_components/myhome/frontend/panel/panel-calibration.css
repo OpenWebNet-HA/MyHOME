@@ -641,8 +641,8 @@ li[data-step-state="current"] > .wiz-step-label { font-weight: 600; }
   background: color-mix(in srgb, var(--panel-warning) 14%, var(--panel-surface)); border: 1px dashed color-mix(in srgb, var(--panel-warning) 60%, transparent); }
 .wiz-body p { margin: 0 0 10px; line-height: 1.55; }
 .wiz-body p:last-child { margin-bottom: 0; }
-/* The motor bar is as wide as the drawing under it (at most 564 px), left-aligned; its value at the right end. */
-.wiz-stopwatch { box-sizing: border-box; width: min(100%, var(--wiz-stopwatch-width, 564px)); display: flex; justify-content: space-between; gap: 12px; padding: 10px 16px; border-radius: var(--cal-btn-radius); background: var(--panel-accent-soft); font-variant-numeric: tabular-nums; }
+/* The motor bar is as wide as the content's column, whatever the drawing under it; its value at the right end. */
+.wiz-stopwatch { box-sizing: border-box; width: 100%; display: flex; justify-content: space-between; gap: 12px; padding: 10px 16px; border-radius: var(--cal-btn-radius); background: var(--panel-accent-soft); font-variant-numeric: tabular-nums; }
 /* Label/value pairs follow the tab's blocks: the label regular, the value bold. */
 .wiz-stopwatch-label { font-weight: 400; color: var(--panel-text-2); }
 /* Live values keep their width: tabular digits and a minimum width, so the label never moves while they count. */
@@ -944,26 +944,51 @@ dialog.cal-dialog .dialog-head { justify-content: space-between; padding-block: 
 .wiz-leave { color: var(--cal-red-ink); border: 1px solid var(--cal-red-ink); background: transparent; box-shadow: none; }
 @media (hover: hover) { .wiz-leave:hover { background: color-mix(in srgb, var(--panel-error) 8%, transparent); } }
 .wiz-leave:active { background: color-mix(in srgb, var(--panel-error) 12%, transparent); }
-/* Drawings of the steps: Figma size, never wider than the column. */
-/* A drawing is as high as 40 % of the content's area at most (120 px at least), its ratio kept, and goes
-   where the area is too low for it (under 300 px: a landscape phone): never fixed, never pushing a field under the fold. */
-.wiz-illustration { display: block; width: auto; max-width: 100%; height: auto; max-height: max(120px, 40cqh); margin: 0; }
+/* Drawings of the steps: Figma size (scale 1) where there is room, never wider than the column, the drawing's left
+   edge on the text's. A drawing is as high as 40 % of the content's area at most (120 px at least) and goes
+   where the area is too low for it (under 300 px: a landscape phone): never fixed, never pushing a field under the fold.
+   Its box always has the drawing's ratio (`--wiz-drawing-w`, `--wiz-drawing-ratio` from the markup): the width is the smallest
+   of the Figma width, the column's and the width the allowed height leaves, the height follows; no empty band inside
+   the box, no centring of a shrunk drawing. Its own start, not stretched across the column. */
+.wiz-illustration { --wiz-drawing-max-h: max(120px, 40cqh); display: block; align-self: flex-start; justify-self: start;
+  width: min(100%, calc(var(--wiz-drawing-w) * 1px), calc(var(--wiz-drawing-max-h) * var(--wiz-drawing-ratio))); max-width: 100%; height: auto; margin: 0; }
 .wiz .wiz-main { container: wizcontent / size; }
 /* A-08's drawing a little smaller than the others (about a tape drawing's size), the field in view. */
-.wiz-illustration.is-small { max-height: min(160px, max(96px, 30cqh)); }
+.wiz-illustration.is-small { --wiz-drawing-max-h: min(160px, max(96px, 30cqh)); }
 @container wizcontent (max-height: 299px) { .wiz-illustration { display: none; } }
-/* A-07 has a drawing of its own on phones; only one of the two is shown: the phone's own wherever
-   the phone's layout is (the tendina, the 480 px dialog), the wide one in the medium dialog. */
+/* The sequences (A-06, A-07, A-11, A-14) have a touch version (the hand on the ①/② pill); only one of the two is
+   shown: the touch one wherever the phone's layout is (the tendina, the 480 px dialog) and on a touch screen
+   (a finger as the main pointer: a tablet in the medium dialog too), the wide one with a mouse in the medium dialog.
+   An iPad with a trackpad or a touch laptop used with its mouse stays «computer». */
 .wiz-illustration.wiz-ill-phone { display: none; }
 @media (max-width: 1023px) {
   .wiz-illustration.wiz-ill-wide { display: none; }
   .wiz-illustration.wiz-ill-phone { display: block; }
 }
-/* The drawings' palette (Figma "v2 panel" variables): light, and dark with the Home Assistant theme. */
-.wiz { --wiz-ill-surface: #FFFFFF; --wiz-ill-cover-skeleton: #FFFFFF; --wiz-ill-text-on-accent: #FFFFFF; --wiz-ill-cover-border: #2E2E2E;
-  --wiz-ill-cover-slats: #BDBDBD; --wiz-ill-cover-last-slat: #939393; --wiz-ill-text: #141414; --wiz-ill-text-2: #5E5E5E; --wiz-ill-accent: #009AC7; }
-.wiz[data-theme="dark"] { --wiz-ill-surface: #1C1C1C; --wiz-ill-cover-skeleton: #242424; --wiz-ill-text-on-accent: #FFFFFF; --wiz-ill-cover-border: #606060;
-  --wiz-ill-cover-slats: #6D6D6D; --wiz-ill-cover-last-slat: #535353; --wiz-ill-text: #E1E1E1; --wiz-ill-text-2: #9B9B9B; --wiz-ill-accent: #009AC7; }
+@media (hover: none) and (pointer: coarse) {
+  .wiz-illustration.wiz-ill-wide { display: none; }
+  .wiz-illustration.wiz-ill-phone { display: block; }
+}
+/* …and the touch version goes too where the area is too low (the rule above is more specific than the one for all). */
+@container wizcontent (max-height: 299px) { .wiz-illustration.wiz-ill-phone { display: none; } }
+/* The drawings' palette: Home Assistant's own theme colours, as the rest of the panel (no palette of their own), so
+   light, dark and a user's theme follow by themselves; each fallback is Home Assistant's default light value.
+   The surface is the content's page background the drawing sits on; the cover's white is what is white in light (the
+   cards' surface: a step lighter than that page in an overlay on a dark theme); the digit on the pill is the text on
+   the primary colour, white in both themes. */
+.wiz { --wiz-ill-surface: var(--primary-background-color, #fafafa); --wiz-ill-cover-skeleton: var(--panel-surface);
+  --wiz-ill-cover-border: var(--primary-text-color, #141414); --wiz-ill-cover-slats: var(--disabled-text-color, #bdbdbd);
+  --wiz-ill-slat-border: var(--wiz-ill-cover-border);
+  --wiz-ill-open-slat-border: var(--wiz-ill-cover-border); --wiz-ill-open-last-slat-border: var(--wiz-ill-cover-border); --wiz-ill-cover-last-slat: var(--secondary-text-color, #5e5e5e); --wiz-ill-text: var(--primary-text-color, #141414);
+  --wiz-ill-text-2: var(--secondary-text-color, #5e5e5e); --wiz-ill-accent: var(--panel-accent); --wiz-ill-text-on-accent: var(--text-primary-color, #fff); }
+/* The digit on the ①/② pill and the tick: white on the accent in light, the page's near-black in dark (the accent
+   is lighter there). The slats' edge in dark: closed slats, the background (a faint line between them); open slats
+   (a gap between them), the slat's own colour, so the gap is not widened. In light both are the frame's line. The
+   frame's line in dark: a grey (the text 40 % into the background, #646464 on the default theme), as in Figma's dark
+   mode, not the text's near-white. */
+.wiz[data-theme="dark"] { --wiz-ill-text-on-accent: var(--primary-background-color, #111111); --wiz-ill-slat-border: var(--wiz-ill-surface);
+  --wiz-ill-cover-border: color-mix(in srgb, var(--primary-text-color, #e1e1e1) 40%, var(--wiz-ill-surface));
+  --wiz-ill-open-slat-border: var(--wiz-ill-cover-slats); --wiz-ill-open-last-slat-border: var(--wiz-ill-cover-last-slat); }
 /* The shell: the phone's frame of the wizard (header bar, the content that
    scrolls, the action bar) in the dialog that holds it on every window, a landscape phone included (no page and no
    landscape layout of their own any more). */
@@ -1322,9 +1347,6 @@ details.cal-card-tail > summary:focus-visible { outline: 2px solid var(--panel-a
    single run has no mark, so its bar and time left start at the box's edge too. */
 .wiz-wait-stages.is-single .wiz-wait-meter { padding-inline-start: 0; }
 .wiz-wait-stages li:nth-child(2)[data-step-state="current"] > ha-icon { transform: scaleX(-1); }
-/* The drawings on the content's page background, phone and dialog (their backdrop and the shapes that hide what is
-   behind them). */
-.wiz, .wiz[data-theme="dark"] { --wiz-ill-surface: var(--primary-background-color); }
 /* Scroll edges: the content itself fades out at the edge it goes on past, a mask on the scrolling box
    (`has-above` once scrolled, `has-more` while there is more below), so the bar's hairline and the page's background
    stay as they are; no coloured patch over them. The phone's pages: the wizard, a cover's page and the
@@ -1387,8 +1409,10 @@ dialog.cal-dialog .cal-assign-intro { margin: 0; font-size: var(--cal-fs-14); li
    never changed between steps nor within one: the content starts at the top and scrolls, the footer and Stop never move.
    The free height around the centred dialogs is shared 48:92 above and below. Inside, the phone's shell (above). */
 dialog.cal-flow { position: fixed; inset: 0; z-index: 9; display: flex; flex-direction: column; align-items: center; box-sizing: border-box; width: 100%;
-  max-width: none; height: 100%; max-height: none; margin: 0; padding: 0 24px; border: 0; background: transparent; color: var(--primary-text-color);
+  max-width: none; height: 100%; max-height: none; margin: 0; padding: 0 24px; border: 0; border-radius: 0; background: transparent; color: var(--primary-text-color);
   overflow: hidden; overflow: clip; --cal-flow-safe-top: var(--cal-safe-top); --cal-flow-safe-bottom: var(--cal-safe-bottom); }
+/* Square: the frame is the whole window and clips what it holds, so the shell's 18 px dialog corners (`dialog`) cut the
+   corners of a box that touches the window's edge (the tendina's bottom corners); the boxes draw their own corners. */
 /* `clip`, not only `hidden`: a dialog with hidden overflow can still be scrolled by the browser, and WebKit
    (Safari, the Home Assistant app) scrolled it to its focused box while that box slid in from under the window (its
    transform overflowing the dialog), so the sheet showed far higher, then fell into place when the slide ended. A dialog
