@@ -2610,9 +2610,8 @@ class MyHOMEActuatorOutputSensor(MyHOMEEntity, SensorEntity):
             self._interface is not None
             and getattr(who4_target, "interface_zone_request_refused", False) is True
         )
-        watch = getattr(self._gateway_handler, "watch_zone_actuators", None)
-        if callable(watch) and not interface_refused:
-            self.async_on_remove(watch(self._full_where))
+        if not interface_refused:
+            self._watch_zone_actuators(self._full_where)
 
     async def async_update(self) -> None:
         """Request Dimension 20 status for this actuator on gateways that forward it."""

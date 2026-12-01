@@ -688,12 +688,19 @@ async def test_round_trip_rename_preserves_live_state_and_skips_redundant_polls(
 
         send_mock.reset_mock()
         status_mock.reset_mock()
-        ent_reg.async_update_entity("light.assumed_group", new_entity_id="light.assumed_group_renamed")
-        ent_reg.async_update_entity(clim_ent.entity_id, new_entity_id="climate.living_fan_renamed")
-        ent_reg.async_update_entity(sound_source.entity_id, new_entity_id="media_player.tuner_renamed")
-        ent_reg.async_update_entity(audio_ent.entity_id, new_entity_id="media_player.audio_zone_renamed")
-        ent_reg.async_update_entity(alarm_ent.entity_id, new_entity_id="alarm_control_panel.alarm_renamed")
-        await hass.async_block_till_done()
+        with patch.object(
+            runtime.gateway,
+            "request_zone_dimension",
+            wraps=runtime.gateway.request_zone_dimension,
+        ) as req_dim_mock:
+            ent_reg.async_update_entity("light.assumed_group", new_entity_id="light.assumed_group_renamed")
+            ent_reg.async_update_entity(clim_ent.entity_id, new_entity_id="climate.living_fan_renamed")
+            ent_reg.async_update_entity(sound_source.entity_id, new_entity_id="media_player.tuner_renamed")
+            ent_reg.async_update_entity(audio_ent.entity_id, new_entity_id="media_player.audio_zone_renamed")
+            ent_reg.async_update_entity(alarm_ent.entity_id, new_entity_id="alarm_control_panel.alarm_renamed")
+            await hass.async_block_till_done()
+            assert req_dim_mock.call_count == 0
+        assert runtime.gateway._actuator_zones.get("2") == 1
         assert send_mock.call_count == 0
         assert status_mock.call_count == 0
 

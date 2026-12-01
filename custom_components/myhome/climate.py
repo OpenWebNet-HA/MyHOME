@@ -2209,16 +2209,12 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             and (master_zone := four_zone_central_zone(self._where)) is not None
             and not self._master_zone_polling_blocked(master_zone)
         ):
-            watch = getattr(self._gateway_handler, "watch_zone_actuators", None)
-            if callable(watch):
-                self.async_on_remove(watch(master_zone))
+            self._watch_zone_actuators(master_zone)
         if zone_requests and _ZONE_WHERE.fullmatch(self._request_where):
             # hvac_action needs the actuators (dimension 20); without asking, it stays unknown
             # until one of them switches. The gateway asks again after a reconnect. A secondary
             # probe (WHERE >= 100) or 3-token split address (3#Z#N) is not a Dimension 20 target.
-            watch = getattr(self._gateway_handler, "watch_zone_actuators", None)
-            if callable(watch):
-                self.async_on_remove(watch(self._request_where))
+            self._watch_zone_actuators(self._request_where)
             # The silent-zone poll (#466, #932) runs on every gateway that serves its zones.
             # Whether this one does is decided inside the task, once the startup sweep and the
             # grace period are over: the roles on a shared bus can still settle after the

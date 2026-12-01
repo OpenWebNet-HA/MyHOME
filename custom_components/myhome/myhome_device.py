@@ -435,6 +435,17 @@ class MyHOMEEntity(RestoreEntity):
         self._restore_actuator_lock(last_state, extra_record)
 
     @callback
+    def _watch_zone_actuators(self, where: str) -> None:
+        """Register a WHO=4 Dimension 20 actuator watch without re-polling on rename."""
+        watch = getattr(self._gateway_handler, "watch_zone_actuators", None)
+        if not callable(watch):
+            return
+        if self._has_been_removed:
+            self.async_on_remove(watch(where, poll=False))
+        else:
+            self.async_on_remove(watch(where))
+
+    @callback
     def _handle_availability_update(self) -> None:
         """Write state when the gateway availability changes."""
         self.async_write_ha_state()

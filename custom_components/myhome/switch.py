@@ -954,13 +954,12 @@ class MyHOMEThermoSwitch(MyHOMEEntity, SwitchEntity):
     async def async_added_to_hass(self) -> None:
         """Subscribe to gateway Dimension 20 polling and reconnect resyncs."""
         await super().async_added_to_hass()
-        watch = getattr(self._gateway_handler, "watch_zone_actuators", None)
         interface_refused = self._interface is not None and (
             getattr(self._gateway_handler, "interface_zone_request_refused", False)
             is True
         )
-        if callable(watch) and not interface_refused:
-            self.async_on_remove(watch(self._full_where))
+        if not interface_refused:
+            self._watch_zone_actuators(self._full_where)
 
     async def async_update(self) -> None:
         """Request Dimension 20 actuator status from gateways that forward it."""
