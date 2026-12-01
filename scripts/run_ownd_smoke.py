@@ -84,6 +84,17 @@ def is_pypi_released(package: str, version: str) -> bool:
     return False
 
 
+_SAFE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+
+
+def _sanitize_git_ref(raw_ref: str | None) -> str:
+    """Return ``raw_ref`` when it is a safe git ref name, else ``'master'``."""
+    candidate = (raw_ref or "").strip()
+    if not candidate or ".." in candidate or not _SAFE_REF_RE.fullmatch(candidate):
+        return "master"
+    return candidate
+
+
 def _ha_constraint_args() -> List[str]:
     """Return ['-c', path] when Home Assistant package_constraints.txt exists."""
     try:
@@ -127,16 +138,44 @@ def install_target(target: str, pinned_version: str, dev_ref: str = None) -> Tup
         res = run_cmd(cmd, check=False)
         return res.returncode == 0, False
     elif target == "dev":
-        ref = dev_ref or os.environ.get("OWND_REF") or os.environ.get("GITHUB_HEAD_REF") or os.environ.get("GITHUB_REF_NAME") or "master"
-        # Try installing from matching branch/ref first if available
-        run_cmd([sys.executable, "-m", "pip", "install", *constraint_args, "aiohttp", "defusedxml", "serialx>=1.8.2"], check=False)
+        raw_ref = (
+            dev_ref
+            or os.environ.get("OWND_REF")
+            or os.environ.get("GITHUB_HEAD_REF")
+            or os.environ.get("GITHUB_REF_NAME")
+        )
+        ref = _sanitize_git_ref(raw_ref)
+        deps_res = run_cmd(
+            [sys.executable, "-m", "pip", "install", *constraint_args, "aiohttp", "defusedxml", "serialx>=1.8.2"],
+            check=False,
+        )
+        if deps_res.returncode != 0:
+            return False, False
         print(f"Attempting to install OWNd@{ref}...")
-        cmd = [sys.executable, "-m", "pip", "install", *constraint_args, "--force-reinstall", "--no-deps", f"git+https://github.com/OpenWebNet-HA/OWNd.git@{ref}"]
+        cmd = [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            *constraint_args,
+            "--force-reinstall",
+            "--no-deps",
+            f"git+https://github.com/OpenWebNet-HA/OWNd.git@{ref}",
+        ]
         res = run_cmd(cmd, check=False)
-        if res.returncode == 0:
-            return True, False
+        if res.returncode == 0 or ref == "master":
+            return res.returncode == 0, False
         print(f"[WARN] Failed to install OWNd@{ref}, falling back to master branch...")
-        cmd = [sys.executable, "-m", "pip", "install", *constraint_args, "--force-reinstall", "--no-deps", "git+https://github.com/OpenWebNet-HA/OWNd.git@master"]
+        cmd = [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            *constraint_args,
+            "--force-reinstall",
+            "--no-deps",
+            "git+https://github.com/OpenWebNet-HA/OWNd.git@master",
+        ]
         res = run_cmd(cmd, check=False)
         return res.returncode == 0, False
     else:

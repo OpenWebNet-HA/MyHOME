@@ -96,8 +96,11 @@ jobs:
         run: |
           has_paired_ownd_branch() {
             case "$OWND_REF" in
-              ""|"master"|"main"|*[*?\[]*) return 1 ;;
+              ""|"master"|"main"|*..*|*[*?\[]*) return 1 ;;
             esac
+            if [[ ! "$OWND_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+              return 1
+            fi
             local out
             out=$(git ls-remote --heads https://github.com/OpenWebNet-HA/OWNd.git -- "refs/heads/${OWND_REF}" 2>/dev/null) || return 1
             printf '%s\n' "$out" | cut -f2 | grep -Fx -- "refs/heads/${OWND_REF}" >/dev/null

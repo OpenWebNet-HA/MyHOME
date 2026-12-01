@@ -91,10 +91,15 @@ jobs:
               shutil.rmtree(ownd_dir)
 
           repo_url = "https://github.com/OpenWebNet-HA/OWNd.git"
+          raw_ref = (os.environ.get("OWND_REF") or "").strip()
+          safe_ref = (
+              raw_ref
+              if raw_ref and ".." not in raw_ref and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", raw_ref)
+              else "master"
+          )
           refs_to_try: list[str] = []
           if target == "dev":
-              ref = os.environ.get("OWND_REF") or "master"
-              refs_to_try = [ref, "master"] if ref != "master" else ["master"]
+              refs_to_try = [safe_ref, "master"] if safe_ref != "master" else ["master"]
           elif target == "pinned":
               manifest = json.loads(Path("custom_components/myhome/manifest.json").read_text(encoding="utf-8"))
               pinned = next(r.split("==", 1)[1] for r in manifest["requirements"] if r.startswith("OWNd=="))
@@ -103,8 +108,7 @@ jobs:
                   sys.exit(0)
               hyphen_tag = re.sub(r"([0-9])(a|b|rc)([0-9]+)$", r"\1-\2\3", f"v{pinned}")
               tag_refs = [hyphen_tag, f"v{pinned}"] if hyphen_tag != f"v{pinned}" else [f"v{pinned}"]
-              ref = os.environ.get("OWND_REF") or "master"
-              dev_refs = [ref, "master"] if ref != "master" else ["master"]
+              dev_refs = [safe_ref, "master"] if safe_ref != "master" else ["master"]
               tag_check = subprocess.run(
                   ["git", "ls-remote", "--tags", repo_url, *[f"refs/tags/{t}" for t in tag_refs]],
                   capture_output=True,
