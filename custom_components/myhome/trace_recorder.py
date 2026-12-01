@@ -118,7 +118,7 @@ _TRUNCATED_SENSITIVE_RE = re.compile(
 )
 
 _URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
-_SERIAL_BY_ID_RE = re.compile(r"/dev/serial/by-id/[^\s\"'<>]+")
+_SERIAL_BY_ID_RE = re.compile(r"/dev/serial/by-(?:id|path)/[^\s\"'<>]+")
 _WIN_USER_PATH_RE = re.compile(r"[A-Za-z]:[\\/]+Users[\\/]+[^\s\"'<>]+", re.IGNORECASE)
 _POSIX_USER_PATH_RE = re.compile(r"/(?:home|Users)/[A-Za-z0-9_.-]+(?:/[^\s\"'<>]*)?")
 _ULID_RE = re.compile(r"(?<![A-Za-z0-9])01[A-Z0-9]{24}(?![A-Za-z0-9])", re.IGNORECASE)
@@ -134,10 +134,30 @@ _IPV6_RE = re.compile(
 )
 _IPV4_RE = re.compile(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])")
 _MAC_RE = re.compile(
-    r"(?<![0-9a-fA-F:-])(?:[0-9a-fA-F]{2}[:-]){5,7}[0-9a-fA-F]{2}(?![0-9a-fA-F:-])"
+    r"(?<![0-9a-fA-F:-])(?:(?:[0-9a-fA-F]{2}[:-]){7}|(?:[0-9a-fA-F]{2}[:-]){5})[0-9a-fA-F]{2}(?![0-9a-fA-F:-])"
 )
-_COMPACT_MAC12_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{12}(?![0-9a-fA-F])")
+_COMPACT_MAC12_RE = re.compile(
+    r"(?<![0-9a-fA-F])(?:[0-9a-fA-F]{16}|[0-9a-fA-F]{12})(?![0-9a-fA-F])"
+)
+_HEX_MAC_OR_EUI64_RE = re.compile(r"^[0-9a-fA-F]{12}(?:[0-9a-fA-F]{4})?$", re.ASCII)
 _SEGMENT_STEM_RE = re.compile(r"^(myhome_trace_.+_\d{8}_\d{6})(?:_\d+)?$")
+
+
+def _format_mac_or_eui64(raw: str) -> str:
+    """Normalize a 6-octet MAC or 8-octet IEEE EUI-64 to lowercase ``xx:xx:...``."""
+    text = "".join(raw.split())
+    candidate = text
+    for sep in (":", "-", "."):
+        if sep in candidate:
+            parts = candidate.split(sep)
+            if len(parts) in (6, 8) and all(1 <= len(p) <= 2 for p in parts):
+                candidate = "".join(p.zfill(2) for p in parts)
+            break
+    stripped = re.sub(r"[.:-]", "", candidate)
+    if _HEX_MAC_OR_EUI64_RE.fullmatch(stripped) is not None:
+        lower = stripped.lower()
+        return ":".join(lower[i : i + 2] for i in range(0, len(lower), 2))
+    return dr.format_mac(text).lower()
 
 
 def _scrub_single_bus_frame(
@@ -944,8 +964,7 @@ class BusTraceRecorder:
                 raw_mac = cfg_data.get(CONF_MAC)
         if not isinstance(raw_mac, str) or not raw_mac.strip():
             return ""
-        formatted = dr.format_mac(raw_mac.strip())
-        return formatted if formatted else raw_mac.strip().lower()
+        return _format_mac_or_eui64(raw_mac.strip())
 
     def _hashed_gw_tag(self) -> str:
         """Return 8-hex SHA-256 gateway tag (never exposes raw MAC)."""
@@ -2182,8 +2201,7 @@ async def async_cleanup_entry_trace_state(
         return
     tags: set[str] = {hashlib.sha256(safe_id.encode("utf-8")).hexdigest()[:8]}
     if isinstance(mac, str) and mac.strip():
-        formatted = dr.format_mac(mac.strip())
-        norm_mac = formatted if formatted else mac.strip().lower()
+        norm_mac = _format_mac_or_eui64(mac.strip())
         tags.add(hashlib.sha256(norm_mac.encode("utf-8")).hexdigest()[:8])
         compact_mac = re.sub(r"[^0-9a-fA-F]", "", norm_mac).lower()
         if compact_mac:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
 import sys
@@ -368,6 +369,18 @@ def _handler_supports_who(handler: MyHOMEGatewayHandler, who: int) -> bool:
     return True
 
 
+def _is_zigbee_sync_unsupported(gw_handler: Any) -> bool:
+    """Return True for OpenZigBee / 3578 gateways that lack WHO 13 clock dimensions."""
+    if _handler_model_key(gw_handler) == "3578":
+        return True
+    if getattr(gw_handler, "is_zigbee_address_family", False) is True:
+        return True
+    profile = getattr(gw_handler, "profile", None) or getattr(
+        getattr(gw_handler, "gateway", None), "profile", None
+    )
+    return getattr(profile, "address_family", None) == "zigbee"
+
+
 def _build_time_sync_commands(timezone: str) -> tuple[Any, Any]:
     """Build the WHO 13 datetime and time frames for ``timezone``.
 
@@ -452,13 +465,29 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             ]
             if not primaries:
                 raise _no_gateway_error()
+            syncable = [
+                gw_handler
+                for gw_handler in primaries
+                if not _is_zigbee_sync_unsupported(gw_handler)
+            ]
+            if not syncable:
+                _LOGGER.debug(
+                    "Skipping sync_time: OpenZigBee gateways do not support WHO 13 clock writes"
+                )
+                return
             cmd_datetime, cmd_time = _build_time_sync_commands(timezone)
             # Once per bus: a secondary/standby shares its primary's bus
-            for gw_handler in primaries:
+            for gw_handler in syncable:
                 await _send_time_sync(gw_handler, cmd_datetime, cmd_time)
             return
 
         handler = _require_gateway_handler(hass, gateway)
+        if _is_zigbee_sync_unsupported(handler):
+            _LOGGER.debug(
+                "Skipping sync_time on OpenZigBee gateway %s (WHO 13 clock writes unsupported)",
+                _redact_gateway_log_id(gateway),
+            )
+            return
         cmd_datetime, cmd_time = _build_time_sync_commands(timezone)
         await _send_time_sync(handler, cmd_datetime, cmd_time)
 
@@ -622,18 +651,25 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                     if isinstance(bg_tasks, set):
                         bg_tasks.add(sweep_task)
                         sweep_task.add_done_callback(bg_tasks.discard)
-                    on_unload = getattr(
-                        getattr(handler, "config_entry", None), "async_on_unload", None
-                    )
+                    cfg_entry = getattr(handler, "config_entry", None)
+                    on_unload = getattr(cfg_entry, "async_on_unload", None)
                     if callable(on_unload):
+                        task_ref: list[asyncio.Task[None] | None] = [sweep_task]
 
-                        def _cancel_sweep_on_unload(
-                            task: asyncio.Task[None] = sweep_task,
-                        ) -> None:
-                            if not task.done():
-                                task.cancel()
+                        def _cancel_sweep_on_unload() -> None:
+                            active = task_ref[0]
+                            if active is not None and not active.done():
+                                active.cancel()
+
+                        def _cleanup_sweep_unload(_done: asyncio.Task[None]) -> None:
+                            task_ref[0] = None
+                            unload_list = getattr(cfg_entry, "_on_unload", None)
+                            if isinstance(unload_list, list):
+                                with contextlib.suppress(ValueError):
+                                    unload_list.remove(_cancel_sweep_on_unload)
 
                         on_unload(_cancel_sweep_on_unload)
+                        sweep_task.add_done_callback(_cleanup_sweep_unload)
                 continue
             gateway_queries = [
                 "*#13**0##",     # Gateway real-time clock

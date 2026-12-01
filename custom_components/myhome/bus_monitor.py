@@ -21,13 +21,19 @@ _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_RING_BUFFER_SIZE = 500
 _WHO13_IPV4_FULL_RE = re.compile(
-    r"\*#13\*(?P<where>[^*]*)\*(?P<hash>#?)(?P<dim>10|13|50|51|52)(?:\*\d{1,3}){4}\**##"
+    r"\*#13\*(?P<where>[^*]*)\*(?P<hash>#?)(?P<dim>10|11|13|50|51|52)(?:\*\d{1,3}){4}\**##"
 )
 _WHO13_MAC_FULL_RE = re.compile(
     r"\*#13\*(?P<where>[^*]*)\*(?P<hash>#?)12(?P<octets>(?:\*[0-9a-fA-F]{1,3}){4,8})\**##"
 )
+_WHO13_HOSTNAME_FULL_RE = re.compile(
+    r"\*#13\*(?P<where>[^*]*)\*(?P<hash>#?)27\*(?:(?!##|\*#).)+##",
+    re.DOTALL,
+)
 _WHO13_SENSITIVE_TRUNC_RE = re.compile(
-    r"^\*#13\*(?P<where>[^*]*)\*(?P<hash>#?)(?P<dim>10|11|12|13|27|50|51|52)\*(?!.*##$).+$",
+    r"\*#13\*(?P<where>[^*]*)\*(?P<hash>#?)(?P<dim>10|11|12|13|27|50|51|52)\*"
+    r"(?!(?:0\*)*0##|REDACTED(?:##|$|\*#))"
+    r"(?:(?!##|\*#).)*(?P<term>##)?",
     re.DOTALL,
 )
 _HEX_EUI64_RE = re.compile(
@@ -36,7 +42,7 @@ _HEX_EUI64_RE = re.compile(
 
 
 def _redact_raw_bus_frame(raw: str) -> str:
-    """Redact gateway IPv4, MAC/EUI-64 (DIM 10/12/...), and truncated prefixes in BusMonitor."""
+    """Redact gateway IPv4/netmask, MAC/EUI-64, hostname, and truncated/glued prefixes in BusMonitor."""
     out = raw
     if "*#13*" in out:
         out = _WHO13_IPV4_FULL_RE.sub(
@@ -50,14 +56,23 @@ def _redact_raw_bus_frame(raw: str) -> str:
             ),
             out,
         )
-        if m_trunc := _WHO13_SENSITIVE_TRUNC_RE.match(out):
-            out = (
-                f"*#13*{m_trunc.group('where')}*{m_trunc.group('hash')}"
-                f"{m_trunc.group('dim')}*REDACTED"
-            )
+        out = _WHO13_HOSTNAME_FULL_RE.sub(
+            lambda m: f"*#13*{m.group('where')}*{m.group('hash')}27*0##",
+            out,
+        )
+        out = _WHO13_SENSITIVE_TRUNC_RE.sub(
+            lambda m: (
+                f"*#13*{m.group('where')}*{m.group('hash')}"
+                f"{m.group('dim')}*REDACTED{m.group('term') or ''}"
+            ),
+            out,
+        )
     if ":" in out or "-" in out:
         out = _HEX_EUI64_RE.sub("**REDACTED**", out)
     return out
+
+
+redact_raw_bus_frame = _redact_raw_bus_frame
 
 
 class BusFrame:

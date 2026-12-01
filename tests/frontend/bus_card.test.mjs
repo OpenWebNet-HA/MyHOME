@@ -1327,3 +1327,65 @@ test("Sweep Bus forwards configured gateway mac, stamps started_at before comple
   assert.equal(card._captureKind(), "trace");
   assert.equal(card._lastSweepAt, null);
 });
+
+test("serial connection_type preserves consecutive identical frames < 1.0s while TCP suppresses them", async () => {
+  const serialCard = create({ model: "3578" });
+  serialCard._gatewayInfo = {
+    model: "3578",
+    model_key: "3578",
+    connection_type: "serial",
+    context: "zigbee",
+  };
+  serialCard._onNewFrame(frame("*#*1##", { timestamp: 10.0, direction: "rx" }));
+  serialCard._onNewFrame(frame("*#*1##", { timestamp: 10.05, direction: "rx" }));
+  serialCard._onNewFrame(frame("*#*6##", { timestamp: 10.10, direction: "rx" }));
+  serialCard._onNewFrame(frame("*#*6##", { timestamp: 10.12, direction: "rx" }));
+  assert.equal(serialCard._frames.length, 4);
+  assert.equal(serialCard._stats.total_rx, 4);
+
+  await serialCard._handleExportTrace();
+  const { payload } = downloads.at(-1);
+  assert.deepEqual(
+    payload.frames.map((f) => f.raw),
+    ["*#*1##", "*#*1##", "*#*6##", "*#*6##"]
+  );
+
+  const tcpCard = create({ model: "F454" });
+  tcpCard._gatewayInfo = {
+    model: "F454",
+    model_key: "F454",
+    connection_type: "tcp",
+    context: "scs",
+  };
+  tcpCard._onNewFrame(frame("*#*1##", { timestamp: 20.0, direction: "rx" }));
+  tcpCard._onNewFrame(frame("*#*1##", { timestamp: 20.2, direction: "rx" }));
+  assert.equal(tcpCard._frames.length, 1);
+  assert.equal(tcpCard._stats.total_rx, 1);
+});
+
+test("3578 is recognized as a known gateway model in _updateStats and CARD_VERSION matches manifest.json", async () => {
+  const { resolve } = await import("node:path");
+  const manifest = JSON.parse(readFileSync(resolve(CARD_PATH, "../../manifest.json"), "utf8"));
+  const cardSource = readFileSync(CARD_PATH, "utf8");
+  const versionMatch = cardSource.match(/const CARD_VERSION = "([^"]+)";/);
+  assert.ok(versionMatch, "CARD_VERSION constant must exist");
+  assert.equal(versionMatch[1], manifest.version);
+
+  const card = create({ model: "3578" });
+  card._gatewayInfo = {
+    model: "Legrand 3578",
+    model_key: "3578",
+    firmware: "1.2.3",
+    crash_protections: {
+      model_key: "3578",
+      model_known: false,
+      blanket_rule_count: 13,
+      gateway_rules: [],
+      delegated_peers: [],
+    },
+  };
+  card._updateStats();
+  assert.equal(el("stat-gateway").textContent, "3578 (1.2.3)");
+  assert.match(el("stat-gateway-wrap").title, /13 blanket crash guards active$/);
+  assert.doesNotMatch(el("stat-gateway-wrap").title, /model unknown/i);
+});

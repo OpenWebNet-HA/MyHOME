@@ -6,10 +6,15 @@
  */
 
 // Fallback only: the live value comes from the backend (bus_monitor/info -> integration_version).
-const CARD_VERSION = "2.0.2";
+const CARD_VERSION = "2.1.0b3";
 // Default display buffer = the backend ring (bus_monitor.DEFAULT_RING_BUFFER_SIZE), so a
 // backfill after an HA restart keeps the whole startup status sweep (#429).
 const DEFAULT_MAX_FRAMES = 500;
+const KNOWN_GATEWAY_MODELS = new Set([
+  "3488", "3578", "F450", "F452", "F452V", "F453", "F453AV", "F454", "F455",
+  "F459", "F460", "F461", "H4684", "H4890", "L4686SDK", "MH200", "MH200N",
+  "MH201", "MH202", "MYHOMESERVER1",
+]);
 
 const WHO_CATALOG = {
   "0": { name: "Scenarios (Basic)", short: "Scenario", class: "who-cen" },
@@ -485,9 +490,12 @@ class MyHomeBusCard extends HTMLElement {
     }
     if (this._isPaused) return;
 
-    // Suppress immediate duplicate frames within 1.0s window (e.g. concurrent session echoes)
+    // Suppress immediate duplicate frames within 1.0s window on TCP (e.g. concurrent session echoes).
+    // Serial gateways set backend dedup_window=0.0 so back-to-back ACKs/NACKs/BUSY pairs are preserved.
+    const isSerial = Boolean(this._gatewayInfo && this._gatewayInfo.connection_type === "serial");
     const last = this._frames[this._frames.length - 1];
     if (
+      !isSerial &&
       last &&
       last.direction === frame.direction &&
       last.raw === frame.raw &&
@@ -1544,8 +1552,15 @@ class MyHomeBusCard extends HTMLElement {
     if (queue) queue.textContent = gw.queue_depth != null ? gw.queue_depth : 0;
     if (gwEl || gwWrap) {
       const cp = gw.crash_protections;
+      const modelCandidates = [cp && cp.model_key, gw.model_key, gw.model]
+        .filter((v) => v != null)
+        .map((v) => String(v).trim().toUpperCase().replace(/^(?:LEGRAND|BTICINO)\s+/, ""));
+      const isModelKnown = Boolean(
+        (cp && cp.model_known) ||
+        modelCandidates.some((m) => KNOWN_GATEWAY_MODELS.has(m))
+      );
       const knownKey =
-        (!cp || cp.model_known !== false) &&
+        (!cp || isModelKnown) &&
         gw.model_key &&
         String(gw.model_key).trim();
       const rawModel = this._formatModelName(
@@ -1563,7 +1578,7 @@ class MyHomeBusCard extends HTMLElement {
         const totalGuards = blanketCount + gwRules.length;
         if (gwRules.length > 0) {
           gwTooltip += ` — ${totalGuards} crash guards active (${blanketCount} blanket, ${gwRules.length} ${rawModel}-specific)`;
-        } else if (cp.model_known) {
+        } else if (isModelKnown) {
           gwTooltip += ` — ${blanketCount} blanket crash guards active`;
         } else {
           gwTooltip += ` — ${blanketCount} blanket crash guards active (gateway model unknown; model-specific crash frames warn)`;

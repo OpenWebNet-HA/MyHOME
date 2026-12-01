@@ -406,8 +406,9 @@ async def ws_bus_monitor_check_frame(
         )
         return
 
+    is_admin = getattr(getattr(connection, "user", None), "is_admin", False) is True
     verdict = evaluate_frame_safety(gateway, msg["frame"])
-    connection.send_result(msg["id"], verdict.to_dict())
+    connection.send_result(msg["id"], verdict.to_dict(redact_eui64=not is_admin))
 
 
 @require_admin

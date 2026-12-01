@@ -127,6 +127,9 @@ _L4686SDK_MODELS: tuple[str, ...] = ("L4686SDK",)
 _MH202_MODELS: tuple[str, ...] = ("MH202",)
 _NOREPLY_WHO1_WHAT19_MODELS: tuple[str, ...] = ("H4684", "MH200")
 _NOREPLY_WHO13_DIM27_MODELS: tuple[str, ...] = ("3488", "MH200", "MH200N", "MYHOMESERVER1")
+_ZIGBEE_SERIAL_GATEWAYS: frozenset[str] = frozenset({"3578"})
+_ZIGBEE_WHO13_CAUTION_MODELS: tuple[str, ...] = ("3578",)
+_EUI64_COMPACT_RE = re.compile(r"^[0-9a-fA-F]{16}$", re.ASCII)
 
 # Blanket WHO 22 bare WHAT values (zero gateways forward these without #params).
 # MH202 drops {0, 1, 2, 21, 22, 23} cleanly (nack, silent in sound-who22-bare-power.tsv
@@ -180,6 +183,22 @@ _PLACEHOLDER_MODEL_KEYS: frozenset[str] = frozenset(
 )
 
 
+def _redact_eui64_oui(mac: str) -> str:
+    """Redact an 8-octet IEEE EUI-64 down to its 3-octet OUI prefix (``xx:xx:xx``)."""
+    if not mac:
+        return ""
+    stripped = re.sub(r"[.:-]", "", "".join(mac.split()))
+    if _EUI64_COMPACT_RE.fullmatch(stripped) is not None:
+        lower = stripped.lower()
+        return f"{lower[0:2]}:{lower[2:4]}:{lower[4:6]}"
+    for sep in (":", "-"):
+        if sep in mac:
+            parts = mac.strip().split(sep)
+            if len(parts) == 8 and all(1 <= len(p) <= 2 for p in parts):
+                return ":".join(p.lower().zfill(2) for p in parts[:3])
+    return mac
+
+
 @dataclass(frozen=True, slots=True)
 class FrameSafetyVerdict:
     """Structured verdict for an OpenWebNet frame evaluated against a target gateway."""
@@ -196,7 +215,7 @@ class FrameSafetyVerdict:
     affected_models: tuple[str, ...] = ()
     oracle_ref: str | None = None
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, redact_eui64: bool = False) -> dict[str, Any]:
         """Return a JSON-serializable dictionary representation of this verdict."""
         return {
             "valid": self.valid,
@@ -206,7 +225,9 @@ class FrameSafetyVerdict:
             "reason": self.reason,
             "scope": self.scope,
             "target_model": self.target_model,
-            "target_mac": self.target_mac,
+            "target_mac": (
+                _redact_eui64_oui(self.target_mac) if redact_eui64 else self.target_mac
+            ),
             "delegated_from": self.delegated_from,
             "affected_models": list(self.affected_models),
             "oracle_ref": self.oracle_ref,
@@ -361,7 +382,9 @@ def _handler_model_key(handler: Any) -> str:
     from .gateway import _ZONE_REQUEST_MODELS, _resolve_model_key
 
     direct = getattr(handler, "_model_key", None)
-    if isinstance(direct, str) and direct in _ZONE_REQUEST_MODELS:
+    if isinstance(direct, str) and (
+        direct in _ZONE_REQUEST_MODELS or direct in _ZIGBEE_SERIAL_GATEWAYS
+    ):
         return direct
 
     raw_gw = getattr(handler, "gateway", None)
@@ -388,7 +411,7 @@ def _handler_model_key(handler: Any) -> str:
             resolved = _resolve_model_key(candidate, profile=cand_profile)
             if _is_placeholder_model_key(resolved, candidate):
                 continue
-            if resolved in _ZONE_REQUEST_MODELS:
+            if resolved in _ZONE_REQUEST_MODELS or resolved in _ZIGBEE_SERIAL_GATEWAYS:
                 return resolved
             if allow_fallback and not fallback_key:
                 fallback_key = resolved
@@ -1425,6 +1448,93 @@ def _evaluate_noreply_warnings(
     return None
 
 
+def _evaluate_zigbee_caution_warnings(
+    clean: str,
+    parsed: Any,
+    *,
+    target_handler: Any,
+    target_model: str,
+    target_mac: str,
+    delegated_from: str | None,
+) -> FrameSafetyVerdict | None:
+    """Evaluate non-blocking warnings for destructive OpenZigBee WHO 13 network/reset commands."""
+    (
+        is_dim_frame,
+        who,
+        what,
+        what_params,
+        _dim,
+        _dim_values,
+        where_params,
+        raw_where,
+        _raw_dim_token,
+    ) = _extract_frame_fields(clean, parsed)
+    if is_dim_frame or who != 13 or what_params:
+        return None
+    is_zigbee_target = (
+        target_model in ("3578", "")
+        or getattr(target_handler, "is_zigbee_address_family", False) is True
+    )
+    if what == 30 and not raw_where and is_zigbee_target:
+        return FrameSafetyVerdict(
+            valid=True,
+            blocked=False,
+            severity="warning",
+            rule_id="zigbee_who13_create_network",
+            reason=(
+                "WHO 13 WHAT 30 (*13*30*##) creates a new ZigBee PAN, wiping the existing "
+                "network and leaving it open."
+            ),
+            scope="gateway",
+            target_model=target_model,
+            target_mac=target_mac,
+            delegated_from=delegated_from,
+            affected_models=_ZIGBEE_WHO13_CAUTION_MODELS,
+            oracle_ref="openwebnet-zigbee-v4.0/who13-network",
+        )
+    if (
+        what == 34
+        and (not raw_where or "9" in where_params)
+        and (is_zigbee_target or "9" in where_params)
+    ):
+        reason = (
+            f"WHO 13 WHAT 34 ({clean}) ejects the addressed ZigBee product from the PAN."
+            if raw_where
+            else "WHO 13 WHAT 34 (*13*34*##) instructs the OpenZigBee coordinator to leave the PAN."
+        )
+        return FrameSafetyVerdict(
+            valid=True,
+            blocked=False,
+            severity="warning",
+            rule_id="zigbee_who13_leave_network",
+            reason=reason,
+            scope="gateway",
+            target_model=target_model,
+            target_mac=target_mac,
+            delegated_from=delegated_from,
+            affected_models=_ZIGBEE_WHO13_CAUTION_MODELS,
+            oracle_ref="openwebnet-zigbee-v4.0/who13-network",
+        )
+    if what == 22 and not raw_where and is_zigbee_target:
+        return FrameSafetyVerdict(
+            valid=True,
+            blocked=False,
+            severity="warning",
+            rule_id="zigbee_who13_reset_interface",
+            reason=(
+                "WHO 13 WHAT 22 (*13*22*##) resets the OpenZigBee USB interface and clears "
+                "Supervisor mode."
+            ),
+            scope="gateway",
+            target_model=target_model,
+            target_mac=target_mac,
+            delegated_from=delegated_from,
+            affected_models=_ZIGBEE_WHO13_CAUTION_MODELS,
+            oracle_ref="openwebnet-zigbee-v4.0/who13-reset",
+        )
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class _RawFrameStub:
     """Wire-token fallback representation for ASCII frames rejected by OWNMessage.parse."""
@@ -1648,7 +1758,11 @@ def evaluate_frame_safety(
                 affected_models=affected_models,
                 oracle_ref=oracle_ref,
             )
-        if is_valid and target_model not in ALL_EMULATED_GATEWAYS:
+        if (
+            is_valid
+            and target_model not in ALL_EMULATED_GATEWAYS
+            and target_model not in _ZIGBEE_SERIAL_GATEWAYS
+        ):
             model_desc = format_gateway_model(target_model) or "unknown"
             affected_desc = ", ".join(format_gateway_model(m) for m in affected_models)
             return FrameSafetyVerdict(
@@ -1670,6 +1784,17 @@ def evaluate_frame_safety(
 
     if not is_valid:
         return _invalid_format_verdict(clean, base_model=base_model, base_mac=base_mac)
+
+    zigbee_caution = _evaluate_zigbee_caution_warnings(
+        clean,
+        parsed,
+        target_handler=target_handler,
+        target_model=target_model,
+        target_mac=target_mac,
+        delegated_from=delegated_from,
+    )
+    if zigbee_caution is not None:
+        return zigbee_caution
 
     noreply = _evaluate_noreply_warnings(
         clean,
@@ -1702,8 +1827,9 @@ def active_gateway_protections(handler: Any) -> dict[str, Any]:
     """Return a JSON-serializable summary of active crash protections for ``handler``."""
     from .gateway import KNOWN_GATEWAY_MODELS
 
+    known_models = KNOWN_GATEWAY_MODELS | _ZIGBEE_SERIAL_GATEWAYS
     model_key = _handler_model_key(handler)
-    model_known = bool(model_key and model_key in KNOWN_GATEWAY_MODELS)
+    model_known = bool(model_key and model_key in known_models)
     gateway_rules = [
         {
             "rule_id": rule.rule_id,
@@ -1740,7 +1866,7 @@ def active_gateway_protections(handler: Any) -> dict[str, Any]:
                 delegated_peers.append(
                     {
                         "role": "secondary",
-                        "model_key": peer_key if peer_key in KNOWN_GATEWAY_MODELS else "",
+                        "model_key": peer_key if peer_key in known_models else "",
                         "mac": _handler_mac(peer),
                         "whos": sorted(set(whos)),
                     }
@@ -1757,7 +1883,7 @@ def active_gateway_protections(handler: Any) -> dict[str, Any]:
                 delegated_peers.append(
                     {
                         "role": "standby",
-                        "model_key": standby_key if standby_key in KNOWN_GATEWAY_MODELS else "",
+                        "model_key": standby_key if standby_key in known_models else "",
                         "mac": _handler_mac(standby),
                         "active": getattr(handler, "failover_active", False) is True,
                     }

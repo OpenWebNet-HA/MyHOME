@@ -106,11 +106,12 @@ jobs:
             printf '%s\n' "$out" | cut -f2 | grep -Fx -- "refs/heads/${OWND_REF}" >/dev/null
           }
           python -m pip install --upgrade pip
-          if ! pip install ".[test]" homeassistant python-dateutil pytz pytest-socket pytest-freezer; then
+          pip install homeassistant
+          HA_CONSTRAINTS=$(python -c "import homeassistant, os; print(os.path.join(os.path.dirname(homeassistant.__file__), 'package_constraints.txt'))")
+          if [ -f "$HA_CONSTRAINTS" ]; then export PIP_CONSTRAINT="$HA_CONSTRAINTS"; echo "PIP_CONSTRAINT=$HA_CONSTRAINTS" >> "$GITHUB_ENV"; fi
+          if ! pip install ".[test]" python-dateutil pytz pytest-socket pytest-freezer; then
             python -c 'import pathlib, sys, tomllib; p = tomllib.load(open("pyproject.toml", "rb"))["project"]; deps = [d for d in [*p.get("dependencies", ()), *p.get("optional-dependencies", {}).get("test", ())] if not d.lower().startswith("ownd")]; pathlib.Path(sys.argv[1]).write_text("\n".join(deps) + "\n", encoding="utf-8")' "$RUNNER_TEMP/test-reqs.txt"
-            pip install -r "$RUNNER_TEMP/test-reqs.txt" homeassistant python-dateutil pytz pytest-socket pytest-freezer
-            HA_CONSTRAINTS=$(python -c "import homeassistant, os; print(os.path.join(os.path.dirname(homeassistant.__file__), 'package_constraints.txt'))")
-            if [ -f "$HA_CONSTRAINTS" ]; then export PIP_CONSTRAINT="$HA_CONSTRAINTS"; echo "PIP_CONSTRAINT=$HA_CONSTRAINTS" >> "$GITHUB_ENV"; fi
+            pip install -r "$RUNNER_TEMP/test-reqs.txt" python-dateutil pytz pytest-socket pytest-freezer
             if has_paired_ownd_branch; then
               pip install --upgrade --force-reinstall "git+https://github.com/OpenWebNet-HA/OWNd.git@${OWND_REF}"
             else
@@ -118,8 +119,6 @@ jobs:
             fi
             pip install --no-deps .
           elif has_paired_ownd_branch; then
-            HA_CONSTRAINTS=$(python -c "import homeassistant, os; print(os.path.join(os.path.dirname(homeassistant.__file__), 'package_constraints.txt'))")
-            if [ -f "$HA_CONSTRAINTS" ]; then export PIP_CONSTRAINT="$HA_CONSTRAINTS"; echo "PIP_CONSTRAINT=$HA_CONSTRAINTS" >> "$GITHUB_ENV"; fi
             pip install --upgrade --force-reinstall "git+https://github.com/OpenWebNet-HA/OWNd.git@${OWND_REF}"
           fi
           python -c "import OWNd, importlib.metadata as m; print('OWNd', m.version('OWNd'), 'from', OWNd.__file__)"

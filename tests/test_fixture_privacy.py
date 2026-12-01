@@ -128,7 +128,7 @@ def test_cli_writes_the_mapping(tmp_path, capsys):
     assert main([str(plant), "--mapping", str(mapping)]) == 0
     assert "issue_297_f454" in capsys.readouterr().out
     written = json.loads(mapping.read_text(encoding="utf-8"))["issue_297_f454"]
-    assert set(written) == {"entity_ids", "ips", "macs"}
+    assert set(written) == {"entity_ids", "ips", "macs", "eui64s", "zigbee_addresses"}
     # already synthetic: running it again changes nothing
     assert (plant / "myhome.yaml").read_text(encoding="utf-8") == (src / "myhome.yaml").read_text(encoding="utf-8")
 
@@ -308,4 +308,143 @@ def test_oracle_qemu_who13_frames_exempt_only_in_firmware_oracle():
         "LAN address"
     ]
 
+
+def test_anonymizer_and_check_zigbee_product_decimal_addresses(tmp_path, capsys):
+    """Real ZigBee 32-bit PRODUCT_DECIMAL addresses are rewritten and caught by --check while SCS #9 tokens stay intact."""
+    plant = tmp_path / "issue_233_3578"
+    plant.mkdir()
+    (plant / "myhome.yaml").write_text(
+        "legrand_3578:\n"
+        '  mac: "00:12:4b:00:01:02:03:04"\n'
+        "  light:\n"
+        "    kitchen_dimmer_1:\n"
+        '      where: "766835801#9"\n'
+        '      name: "Kitchen Dimmer 1"\n'
+        "    kitchen_dimmer_2:\n"
+        '      where: "766835802#9"\n'
+        '      name: "Kitchen Dimmer 2"\n',
+        encoding="utf-8",
+    )
+    raw_diag = {
+        "home_assistant": {"timezone": "Europe/Paris"},
+        "data": {
+            "config_entry": {
+                "entry_id": "01REALULIDFROMTHEUSERSHOME",
+                "data": {
+                    "serial_port": "/dev/serial/by-path/pci-0000:00:14.0-usb-0:1:1.0-port0",
+                    "mac": "00:12:4b:00:01:02:03:04",
+                },
+            },
+            "platforms": {
+                "light": {
+                    "766835801#9": {
+                        "where": "766835801#9",
+                        "name": "ZigBee 7668358",
+                        "entity_id": "light.zigbee_7668358_unit_1",
+                    }
+                }
+            },
+            "zigbee_inventory": {
+                "eui64": "00:12:4b:00:01:02:03:04",
+                "products": {
+                    "7668358": {
+                        "addr": "7668358",
+                        "reachable": True,
+                        "units": {"01": {"where": "766835801#9"}},
+                    },
+                    "7893098": {
+                        "address": 7893098,
+                        "reachable": False,
+                        "units": {"01": {"where": "789309801#9"}},
+                    },
+                    "42": {
+                        "addr": 42,
+                        "reachable": True,
+                        "units": {},
+                    },
+                },
+            },
+            "bus_monitor": {
+                "recent_frames": [
+                    {"raw": "*1*1*766835801#9##"},
+                    {"raw": "*#13*766835800#9*66*0*258##"},
+                    {"raw": "*#4*26#9*20*0##"},
+                    {"raw": "*4*4001#9*0#1##"},
+                    {"raw": "*1*1*#25#9##"},
+                    {"raw": "*1*0*0#01#9##"},
+                ]
+            },
+        },
+    }
+    (plant / "diagnostic_summary.json").write_text(json.dumps(raw_diag, indent=2), encoding="utf-8")
+
+    # Before anonymization, --check detects non-synthetic ZigBee addresses
+    assert "non-synthetic ZigBee address" in findings(
+        (plant / "myhome.yaml").read_text(encoding="utf-8")
+    )
+    assert "non-synthetic ZigBee address" in findings(
+        (plant / "diagnostic_summary.json").read_text(encoding="utf-8")
+    )
+    assert findings('{"zigbee_inventory": {"products": {"42": {"reachable": true}}}}') == [
+        "non-synthetic ZigBee address"
+    ]
+    assert findings('{"zigbee_inventory": {"products": {"700001": {"addr": 99}}}}') == [
+        "non-synthetic ZigBee address"
+    ]
+    assert findings('{"address": "7668358"}') == ["non-synthetic ZigBee address"]
+    assert findings('{"note": "ZigBee 7668358"}') == ["non-synthetic ZigBee address"]
+
+    mapping_path = tmp_path / "zb_mapping.json"
+    assert main([str(plant), "--mapping", str(mapping_path)]) == 0
+    capsys.readouterr()
+
+    written_map = json.loads(mapping_path.read_text(encoding="utf-8"))["issue_233_3578"]
+    assert written_map["eui64s"] == {"00:12:4b:00:01:02:03:04": "00:03:50:00:00:00:02:33"}
+    assert written_map["zigbee_addresses"] == {
+        "7668358": "7000233",
+        "7893098": "7000234",
+        "42": "7000235",
+    }
+
+    yaml_after = (plant / "myhome.yaml").read_text(encoding="utf-8")
+    diag_after_text = (plant / "diagnostic_summary.json").read_text(encoding="utf-8")
+    diag_after = json.loads(diag_after_text)
+
+    assert "7668358" not in yaml_after and "7668358" not in diag_after_text
+    assert "7893098" not in diag_after_text
+    assert "700023301#9" in yaml_after and "700023302#9" in yaml_after
+    assert diag_after["data"]["zigbee_inventory"]["products"]["7000233"]["addr"] == "7000233"
+    assert diag_after["data"]["zigbee_inventory"]["products"]["7000234"]["address"] == 7000234
+    assert diag_after["data"]["zigbee_inventory"]["products"]["7000235"]["addr"] == 7000235
+    plat_light = diag_after["data"]["platforms"]["light"]["700023301#9"]
+    assert plat_light["name"] == "ZigBee 7000233"
+    assert plat_light["entity_id"] == "light.zigbee_7000233_unit_1"
+
+    # Wired SCS #9 tokens, ZigBee groups, and broadcasts are untouched
+    frames_after = [f["raw"] for f in diag_after["data"]["bus_monitor"]["recent_frames"]]
+    assert frames_after == [
+        "*1*1*700023301#9##",
+        "*#13*700023300#9*66*0*258##",
+        "*#4*26#9*20*0##",
+        "*4*4001#9*0#1##",
+        "*1*1*#25#9##",
+        "*1*0*0#01#9##",
+    ]
+
+    assert findings(yaml_after) == []
+    assert findings(diag_after_text) == []
+    assert check([plant]) == 0
+
+    # Idempotent when run a second time on already-anonymized plant
+    anonymize(plant)
+    assert (plant / "myhome.yaml").read_text(encoding="utf-8") == yaml_after
+    assert (plant / "diagnostic_summary.json").read_text(encoding="utf-8") == diag_after_text
+
+    # Out-of-uint32-range (>4294967295) tokens pass through untouched
+    b = Anonymizer("issue_233_3578")
+    assert b.zigbee_addr("not_digits") == "not_digits"
+    assert b.zigbee_addr("9999999999") == "9999999999"
+    assert b.scrub_text("*1*1*999999999901#9## ZigBee 9999999999 {\"addr\": \"9999999999\"}") == (
+        "*1*1*999999999901#9## ZigBee 9999999999 {\"addr\": \"9999999999\"}"
+    )
 

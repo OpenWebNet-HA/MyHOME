@@ -598,3 +598,420 @@ async def test_unparsed_raw_frames_truncated_eui64_redaction_and_conftest_constr
     assert "-c" in calls[0] and "/tmp/package_constraints.txt" in calls[0]
 
 
+async def test_slice_b_audit_redaction_frame_safety_websocket_services_diagnostics_and_traces(
+    hass: HomeAssistant, tmp_path, attach_gateway
+) -> None:
+    """Comprehensive Slice B audit regression suite across bus_monitor, frame_safety, websocket, services, diagnostics, trace_recorder, and smoke imports."""
+    import asyncio
+    import hashlib
+    from pathlib import Path
+
+    from custom_components.myhome.bus_monitor import _redact_raw_bus_frame, redact_raw_bus_frame
+    from custom_components.myhome.diagnostics import _build_topology_inference_diagnostics
+    from custom_components.myhome.frame_safety import (
+        FrameSafetyVerdict,
+        _handler_model_key,
+        _redact_eui64_oui,
+        active_gateway_protections,
+        evaluate_frame_safety,
+    )
+    from custom_components.myhome.services import async_setup_services
+    from custom_components.myhome.trace_recorder import (
+        BusTraceRecorder,
+        _format_mac_or_eui64,
+        async_cleanup_entry_trace_state,
+    )
+    from custom_components.myhome.websocket import WS_TYPE_CHECK_FRAME, ws_bus_monitor_check_frame
+    from scripts import run_ownd_smoke
+
+    # 1. bus_monitor.py: leading UART noise, dropped ## glued to next frame, DIM 11 netmask & DIM 27 hostname
+    assert redact_raw_bus_frame is _redact_raw_bus_frame
+    assert (
+        _redact_raw_bus_frame("garbage*#13**12*0*18*75*0*1*2*3*4")
+        == "garbage*#13**12*REDACTED"
+    )
+    assert (
+        _redact_raw_bus_frame("*#13**12*0*18*75*0*1*2*3*4*#*1##")
+        == "*#13**12*REDACTED*#*1##"
+    )
+    assert _redact_raw_bus_frame("*#13**11*255*255*255*0##") == "*#13**11*0*0*0*0##"
+    assert _redact_raw_bus_frame("*#13**27*MyGatewayHost##") == "*#13**27*0##"
+    assert (
+        _redact_raw_bus_frame("*#13**27*MyGatewayHost*#*1##")
+        == "*#13**27*REDACTED*#*1##"
+    )
+    assert _redact_raw_bus_frame("*#13**11##") == "*#13**11##"
+    assert _redact_raw_bus_frame("*#13**27##") == "*#13**27##"
+    assert (
+        _redact_raw_bus_frame("*#13**12*REDACTED*#*1##")
+        == "*#13**12*REDACTED*#*1##"
+    )
+
+    # 2. frame_safety.py & websocket.py: 3578 model recognition, WHO 13 destructive warnings, non-admin EUI-64 redaction
+    zb_handler = SimpleNamespace(
+        _model_key="3578",
+        mac="00:12:4b:00:01:02:03:04",
+        is_zigbee_address_family=True,
+        profile=Legrand3578Profile("1.2.3"),
+        gateway=SimpleNamespace(
+            model_name="3578",
+            model="3578",
+            profile=Legrand3578Profile("1.2.3"),
+        ),
+        config_entry=SimpleNamespace(data={"name": "Legrand 3578"}, title="Legrand 3578"),
+    )
+    zb_cfg_only = SimpleNamespace(
+        gateway=None,
+        config_entry=SimpleNamespace(data={"name": "Legrand 3578"}, title="Legrand 3578"),
+    )
+    assert _handler_model_key(zb_handler) == "3578"
+    assert _handler_model_key(zb_cfg_only) == "3578"
+    prot = active_gateway_protections(zb_handler)
+    assert prot["model_known"] is True
+    assert prot["model_key"] == "3578"
+
+    # *#13**12## on 3578 must NOT emit unknown_gateway_model_specific
+    v_dim12 = evaluate_frame_safety(zb_handler, "*#13**12##")
+    assert v_dim12.valid is True
+    assert v_dim12.blocked is False
+    assert v_dim12.severity is None
+    assert v_dim12.rule_id is None
+
+    # Destructive ZigBee WHO 13 commands emit amber warnings
+    for cmd_frame, expected_rule in (
+        ("*13*30*##", "zigbee_who13_create_network"),
+        ("*13*34*##", "zigbee_who13_leave_network"),
+        ("*13*34*700023300#9##", "zigbee_who13_leave_network"),
+        ("*13*22*##", "zigbee_who13_reset_interface"),
+    ):
+        verdict = evaluate_frame_safety(zb_handler, cmd_frame)
+        assert verdict.valid is True
+        assert verdict.blocked is False
+        assert verdict.severity == "warning"
+        assert verdict.rule_id == expected_rule
+        assert verdict.affected_models == ("3578",)
+
+    # Benign ZigBee WHO 13 commands and non-WHO-13 frames do not warn
+    for ok_frame in ("*13*60*##", "*13*65*##", "*13*66*##", "*13*67*##", "*1*1*12##"):
+        v_ok = evaluate_frame_safety(zb_handler, ok_frame)
+        assert v_ok.blocked is False
+        assert v_ok.severity is None
+
+    # EUI-64 OUI redaction helper & ws_bus_monitor_check_frame non-admin vs admin
+    assert _redact_eui64_oui("") == ""
+    assert _redact_eui64_oui("00:12:4b:00:01:02:03:04") == "00:12:4b"
+    assert _redact_eui64_oui("00-12-4B-00-01-02-03-04") == "00:12:4b"
+    assert _redact_eui64_oui("00124B0001020304") == "00:12:4b"
+    assert _redact_eui64_oui("0:12:4b:0:1:2:3:4") == "00:12:4b"
+    assert _redact_eui64_oui("00:03:50:aa:bb:cc") == "00:03:50:aa:bb:cc"
+    assert _redact_eui64_oui("bad:token:with:eight:non:hex:parts:here") == (
+        "bad:token:with:eight:non:hex:parts:here"
+    )
+    assert (
+        FrameSafetyVerdict(valid=True, blocked=False, target_mac="00:12:4b:00:01:02:03:04").to_dict(
+            redact_eui64=True
+        )["target_mac"]
+        == "00:12:4b"
+    )
+
+    attach_gateway("00:12:4b:00:01:02:03:04", zb_handler)
+    non_admin_conn = MagicMock(spec=websocket_api.ActiveConnection)
+    non_admin_conn.user.is_admin = False
+    non_admin_conn.send_result = MagicMock()
+    non_admin_conn.send_error = MagicMock()
+    ws_bus_monitor_check_frame(
+        hass,
+        non_admin_conn,
+        {"id": 10, "type": WS_TYPE_CHECK_FRAME, "frame": "*13*30*##"},
+    )
+    await hass.async_block_till_done()
+    _, non_admin_res = non_admin_conn.send_result.call_args[0]
+    assert non_admin_res["target_mac"] == "00:12:4b"
+    assert non_admin_res["rule_id"] == "zigbee_who13_create_network"
+
+    admin_conn = MagicMock(spec=websocket_api.ActiveConnection)
+    admin_conn.user.is_admin = True
+    admin_conn.send_result = MagicMock()
+    admin_conn.send_error = MagicMock()
+    ws_bus_monitor_check_frame(
+        hass,
+        admin_conn,
+        {"id": 11, "type": WS_TYPE_CHECK_FRAME, "frame": "*13*30*##"},
+    )
+    await hass.async_block_till_done()
+    _, admin_res = admin_conn.send_result.call_args[0]
+    assert admin_res["target_mac"] == "00:12:4b:00:01:02:03:04"
+
+    # 3. services.py: sync_time skips 3578/ZigBee gateways; sweep_bus cleans up entry._on_unload
+    await async_setup_services(hass)
+    zb_handler.send = AsyncMock()
+    zb_handler.is_follower = False
+
+    # Alone: sync_time with no gateway and explicit gateway both skip 3578 without sending
+    await hass.services.async_call(DOMAIN, "sync_time", {}, blocking=True)
+    await hass.services.async_call(
+        DOMAIN, "sync_time", {"gateway": "00:12:4b:00:01:02:03:04"}, blocking=True
+    )
+    zb_handler.send.assert_not_awaited()
+
+    # Profile-only ZigBee stub (without model="3578" or is_zigbee_address_family=True) also skipped
+    zb_profile_only = SimpleNamespace(
+        mac="00:12:4b:00:99:88:77:66",
+        is_follower=False,
+        is_zigbee_address_family=False,
+        profile=Legrand3578Profile(),
+        gateway=None,
+        config_entry=None,
+        send=AsyncMock(),
+    )
+    attach_gateway("00:12:4b:00:99:88:77:66", zb_profile_only)
+    await hass.services.async_call(
+        DOMAIN, "sync_time", {"gateway": "00:12:4b:00:99:88:77:66"}, blocking=True
+    )
+    zb_profile_only.send.assert_not_awaited()
+
+    # Mixed fleet: TCP primary gets synced while 3578 is skipped
+    tcp_primary = SimpleNamespace(
+        _model_key="F454",
+        mac="00:03:50:00:04:54",
+        is_follower=False,
+        is_zigbee_address_family=False,
+        profile=F454Profile(),
+        gateway=SimpleNamespace(model_name="F454", profile=F454Profile()),
+        config_entry=None,
+        send=AsyncMock(),
+    )
+    attach_gateway("00:03:50:00:04:54", tcp_primary)
+    await hass.services.async_call(DOMAIN, "sync_time", {}, blocking=True)
+    assert tcp_primary.send.await_count == 2
+    zb_handler.send.assert_not_awaited()
+
+    # sweep_bus unregisters _cancel_sweep_on_unload on task completion (zero leaked closures)
+    sweep_entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_SERIAL_PORT: "/dev/ttyUSB0", CONF_MAC: "00:03:50:00:00:00:09:56"},
+        unique_id="00:03:50:00:00:00:09:56",
+    )
+    sweep_entry.add_to_hass(hass)
+    sweep_gate = asyncio.Event()
+    bg_set: set[asyncio.Task[None]] = set()
+
+    async def _slow_scan(*, include_diagnostic_probes: bool = False) -> None:
+        assert include_diagnostic_probes is True
+        await sweep_gate.wait()
+
+    sweep_gw = SimpleNamespace(
+        mac="00:03:50:00:00:00:09:56",
+        is_zigbee_address_family=True,
+        config_entry=sweep_entry,
+        zigbee_inventory=SimpleNamespace(_bg_tasks=bg_set, async_run_scan=_slow_scan),
+    )
+    attach_runtime(hass, sweep_entry, "00:03:50:00:00:00:09:56", sweep_gw)
+    baseline_unload_len = len(sweep_entry._on_unload or ())
+
+    await hass.services.async_call(
+        DOMAIN, "sweep_bus", {"gateway": "00:03:50:00:00:00:09:56"}, blocking=True
+    )
+    assert len(sweep_entry._on_unload or ()) == baseline_unload_len + 1
+    sweep_gate.set()
+    await hass.async_block_till_done()
+    assert len(sweep_entry._on_unload or ()) == baseline_unload_len
+    assert len(bg_set) == 0
+
+    # Calling a stale _cancel_sweep_on_unload after task completion is a safe no-op
+    sweep_gate.clear()
+    captured_cbs: list[object] = []
+    custom_entry = SimpleNamespace(async_on_unload=captured_cbs.append)
+    sweep_gw.config_entry = custom_entry
+    await hass.services.async_call(
+        DOMAIN, "sweep_bus", {"gateway": "00:03:50:00:00:00:09:56"}, blocking=True
+    )
+    assert len(captured_cbs) == 1
+    sweep_gate.set()
+    await hass.async_block_till_done()
+    captured_cbs[0]()  # task_ref[0] is None -> safe no-op
+
+    # 4. diagnostics.py: get_summary() fallback & topology inference serial/ZigBee exclusion
+    summary_inv = SimpleNamespace(
+        get_summary=lambda: {
+            "eui64": "00:12:4b:00:01:02:03:04",
+            "product_count": 1,
+            "reachable_count": 1,
+            "unreachable_count": 0,
+            "last_scan_at": "2026-12-01T00:00:00+00:00",
+            "products": {"7000233": {"index": 0, "reachable": True, "unit_count": 1}},
+        }
+    )
+    diag_from_summary = _build_zigbee_inventory_diagnostics(summary_inv)
+    assert diag_from_summary is not None
+    assert diag_from_summary["eui64"] == REDACTED
+    assert diag_from_summary["products"]["7000233"]["index"] == 0
+
+    tcp_entry_a = MockConfigEntry(
+        domain=DOMAIN,
+        title="F454 Gateway",
+        data={"host": "192.0.2.10", CONF_MAC: "00:03:50:00:00:10", "name": "F454"},
+    )
+    tcp_entry_b = MockConfigEntry(
+        domain=DOMAIN,
+        title="MH202 Gateway",
+        data={"host": "192.0.2.11", CONF_MAC: "00:03:50:00:00:11", "name": "MH202"},
+    )
+    zb_model_only_entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Legrand 3578",
+        data={CONF_MAC: "00:12:4b:00:aa:bb:cc:dd", "name": "3578"},
+    )
+    zb_rt_entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="USB Stick",
+        data={CONF_MAC: "00:12:4b:00:11:22:33:44", "name": "Generic"},
+    )
+    tcp_entry_a.add_to_hass(hass)
+    tcp_entry_b.add_to_hass(hass)
+    zb_model_only_entry.add_to_hass(hass)
+    zb_rt_entry.add_to_hass(hass)
+    attach_runtime(
+        hass,
+        zb_rt_entry,
+        "00:12:4b:00:11:22:33:44",
+        SimpleNamespace(is_serial_transport=True, is_zigbee_address_family=True),
+    )
+
+    # Serial/ZigBee target entry gets 0 shared-bus peer evaluations
+    topo_serial = _build_topology_inference_diagnostics(
+        hass,
+        sweep_entry,
+        {"transport_type": "serial", "address_family": "zigbee"},
+    )
+    assert topo_serial["peer_count"] == 0
+    assert topo_serial["evaluations"] == []
+
+    topo_prof_only = _build_topology_inference_diagnostics(
+        hass,
+        tcp_entry_a,
+        {"transport_type": "serial", "address_family": "zigbee"},
+    )
+    assert topo_prof_only["peer_count"] == 0
+
+    # TCP entry evaluates only TCP peers (MH202), excluding all serial/3578 entries
+    topo_tcp = _build_topology_inference_diagnostics(
+        hass,
+        tcp_entry_a,
+        {"transport_type": "tcp", "address_family": "scs"},
+    )
+    peer_models = [ev["peer_model"] for ev in topo_tcp["evaluations"]]
+    assert "MH202" in peer_models
+    assert "3578" not in peer_models
+    assert all(ev["peer_model"] != "Generic" for ev in topo_tcp["evaluations"])
+
+    # 5. trace_recorder.py: /dev/serial/by-path/, 8-octet _MAC_RE, and canonical EUI-64 gw_tag
+    canonical = "00:12:4b:00:01:02:03:04"
+    expected_tag = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:8]
+    for variant in (
+        "00:12:4b:00:01:02:03:04",
+        "00-12-4B-00-01-02-03-04",
+        "00124B0001020304",
+        "0:12:4b:0:1:2:3:4",
+    ):
+        assert _format_mac_or_eui64(variant) == canonical
+        rec_stub = SimpleNamespace(
+            mac=variant,
+            config_entry=SimpleNamespace(entry_id="01PLANTTRACE00000000000000", data={}),
+            hass=hass,
+        )
+        recorder = BusTraceRecorder(rec_stub, hass=hass)
+        assert recorder._normalized_mac() == canonical
+        assert recorder.gw_tag == expected_tag
+
+    assert _format_mac_or_eui64("Custom-Gateway-ID") == "custom-gateway-id"
+
+    rec_handler = SimpleNamespace(
+        mac="00-12-4B-00-01-02-03-04",
+        config_entry=SimpleNamespace(entry_id="01PLANTTRACE00000000000000", data={}),
+        hass=hass,
+    )
+    recorder = BusTraceRecorder(rec_handler, hass=hass)
+    scrubbed_note = recorder._scrub_non_frame_text(
+        "opened /dev/serial/by-path/pci-0000:00:14.0-usb-0:2:1.0-port0 "
+        "and /dev/serial/by-id/usb-Legrand_3578-if00 "
+        "eui_dash=aa-bb-cc-dd-ee-ff-00-11 eui_colon=aa:bb:cc:dd:ee:ff:00:11 "
+        "mac6=00:03:50:11:22:33"
+    )
+    assert "/dev/serial" not in scrubbed_note
+    assert "aa-bb-cc" not in scrubbed_note
+    assert "aa:bb:cc" not in scrubbed_note
+    assert "00:03:50" not in scrubbed_note
+
+    # 16-hex compact EUI-64 in trace filenames is masked in as_diagnostics() and cleaned up on entry delete
+    trace_dir = Path(hass.config.path("myhome_traces"))
+    trace_dir.mkdir(parents=True, exist_ok=True)
+    unredacted_trace = trace_dir / "myhome_trace_00124b0001020304_20261201_120000.jsonl.gz"
+    hashed_trace = trace_dir / f"myhome_trace_{expected_tag}_20261201_120100.jsonl.gz"
+    other_eui_trace = trace_dir / "myhome_trace_aabbccddeeff0011_20261201_120200.jsonl.gz"
+    unredacted_trace.write_bytes(b"x")
+    hashed_trace.write_bytes(b"y")
+    other_eui_trace.write_bytes(b"z")
+
+    with patch.object(
+        recorder,
+        "status",
+        return_value={
+            "recording": False,
+            "gw_tag": "00124b0001020304",
+            "current_file": unredacted_trace.name,
+            "files": [unredacted_trace.name, other_eui_trace.name],
+        },
+    ):
+        rec_diag = recorder.as_diagnostics()
+    assert "00124b0001020304" not in json.dumps(rec_diag)
+    assert "aabbccddeeff0011" not in json.dumps(rec_diag)
+
+    # Cleanup using uppercase hyphenated EUI-64 removes both compact and canonical-hashed files!
+    await async_cleanup_entry_trace_state(
+        hass, "01PLANTTRACE00000000000000", mac="00-12-4B-00-01-02-03-04"
+    )
+    assert not unredacted_trace.exists()
+    assert not hashed_trace.exists()
+    other_eui_trace.unlink(missing_ok=True)
+
+    # 6. scripts/run_ownd_smoke.py: verify_platform_imports covers all 21 modules cleanly
+    ok_imports, msg_imports = run_ownd_smoke.verify_platform_imports()
+    assert ok_imports is True, msg_imports
+    assert "21 integration platforms" in msg_imports
+
+    # 7. Remaining helper edge branches for 100% statement coverage across all 6 touched modules
+    from homeassistant.exceptions import ServiceValidationError
+
+    from custom_components.myhome.const import CONF_ADVANCED_SHUTTER
+    from custom_components.myhome.diagnostics import _redact_yaml_device_config
+    from custom_components.myhome.services import (
+        _build_time_sync_commands,
+        _get_gateway_handler,
+        _is_zigbee_sync_unsupported,
+    )
+    from custom_components.myhome.websocket import _matches_filter
+
+    assert _is_zigbee_sync_unsupported(SimpleNamespace(is_zigbee_address_family=True)) is True
+    with pytest.raises(ServiceValidationError):
+        _build_time_sync_commands("Asia/Kolkata")
+    with patch(
+        "custom_components.myhome.services._loaded_gateways",
+        return_value={"00:03:50:00:00:01": SimpleNamespace(is_primary=False)},
+    ):
+        assert _get_gateway_handler(hass, None) is not None
+
+    assert "advanced_shutter" not in _redact_yaml_device_config(
+        {CONF_ADVANCED_SHUTTER: True, "advanced_shutter": False}
+    )
+    ident_info = _extract_gateway_info(
+        SimpleNamespace(
+            identification=lambda: {"model": "3578", "ssdp_location": "http://192.0.2.1"}
+        )
+    )
+    assert ident_info["identification"] == {"model": "3578"}
+    assert _matches_filter({"direction": "rx", "is_ack": False, "is_nack": False}, direction="ack") is False
+    assert _matches_filter({"direction": "rx", "is_ack": False, "is_nack": False}, direction="nack") is False
+
+
+

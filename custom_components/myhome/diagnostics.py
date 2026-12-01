@@ -123,9 +123,11 @@ def _build_zigbee_inventory_diagnostics(inventory: Any) -> dict[str, Any] | None
     """Summarize ZigBee node inventory for diagnostics with gateway EUI-64 redacted."""
     if inventory is None:
         return None
-    as_diag = getattr(inventory, "as_diagnostics", None)
-    if callable(as_diag):
-        diag_res = as_diag()
+    diag_fn = getattr(inventory, "as_diagnostics", None)
+    if not callable(diag_fn):
+        diag_fn = getattr(inventory, "get_summary", None)
+    if callable(diag_fn):
+        diag_res = diag_fn()
         if isinstance(diag_res, Mapping):
             return async_redact_data(dict(diag_res), TO_REDACT)
     raw_data = getattr(inventory, "data", None)
@@ -792,7 +794,9 @@ def _build_topology_inference_diagnostics(
     profile_info: dict[str, Any],
 ) -> dict[str, Any]:
     """Assemble structured topology inference audit data."""
+    from .gateway import _resolve_model_key
     from .topology import (
+        _is_serial_entry,
         entry_delegated_whos,
         entry_firmware,
         entry_mac,
@@ -805,6 +809,25 @@ def _build_topology_inference_diagnostics(
         gateway_tier,
         infer_shared_bus_topology,
     )
+
+    def _is_serial_or_zigbee_entry(
+        cand_entry: Any, cand_profile: Mapping[str, Any] | None = None
+    ) -> bool:
+        if _is_serial_entry(cand_entry):
+            return True
+        if cand_profile is not None and (
+            cand_profile.get("transport_type") == "serial"
+            or cand_profile.get("address_family") == "zigbee"
+        ):
+            return True
+        rt = get_runtime_data(cand_entry)
+        if rt is not None and (
+            getattr(rt.gateway, "is_serial_transport", False) is True
+            or getattr(rt.gateway, "is_zigbee_address_family", False) is True
+        ):
+            return True
+        cand_model = entry_model(cand_entry)
+        return bool(cand_model and _resolve_model_key(cand_model) == "3578")
 
     my_mac = entry_mac(entry) or ""
     my_model = entry_model(entry)
@@ -831,7 +854,14 @@ def _build_topology_inference_diagnostics(
     }
 
     evaluations: list[dict[str, Any]] = []
-    peer_entries = [e for e in hass.config_entries.async_entries(DOMAIN) if e.entry_id != entry.entry_id]
+    if _is_serial_or_zigbee_entry(entry, profile_info):
+        peer_entries: list[ConfigEntry] = []
+    else:
+        peer_entries = [
+            e
+            for e in hass.config_entries.async_entries(DOMAIN)
+            if e.entry_id != entry.entry_id and not _is_serial_or_zigbee_entry(e)
+        ]
 
     for peer in peer_entries:
         peer_mac = entry_mac(peer) or ""

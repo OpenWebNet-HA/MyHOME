@@ -252,10 +252,12 @@ def verify_golden_corpus() -> Tuple[bool, str]:
 def verify_platform_imports() -> Tuple[bool, str]:
     """Gate 3: Verify integration platform import cleanliness."""
     platforms = [
-        "myhome", "myhome.const", "myhome.gateway", "myhome.light", "myhome.switch",
-        "myhome.cover", "myhome.climate", "myhome.sensor", "myhome.binary_sensor",
-        "myhome.button", "myhome.number", "myhome.alarm_control_panel", "myhome.media_player",
-        "myhome.diagnostics", "myhome.websocket",
+        "myhome", "myhome.const", "myhome.gateway", "myhome.gateway_serial",
+        "myhome.zigbee_inventory", "myhome.trace_recorder", "myhome.frame_safety",
+        "myhome.services", "myhome.light", "myhome.switch", "myhome.cover",
+        "myhome.climate", "myhome.sensor", "myhome.binary_sensor", "myhome.button",
+        "myhome.number", "myhome.lock", "myhome.alarm_control_panel",
+        "myhome.media_player", "myhome.diagnostics", "myhome.websocket",
     ]
     sys.path.insert(0, str(REPO_ROOT))
     for p in platforms:
