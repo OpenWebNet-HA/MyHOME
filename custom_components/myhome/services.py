@@ -612,11 +612,28 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                         if callable(end_sweep):
                             end_sweep(epoch)
 
-                hass.async_create_task(
+                sweep_task = hass.async_create_task(
                     _run_zigbee_sweep(handler, zigbee_inv),
-                    name=f"myhome_{_gw_mac}_sweep_bus",
+                    name=f"myhome_{_redact_gateway_log_id(_gw_mac)}_sweep_bus",
                     eager_start=True,
                 )
+                if not sweep_task.done():
+                    bg_tasks = getattr(zigbee_inv, "_bg_tasks", None)
+                    if isinstance(bg_tasks, set):
+                        bg_tasks.add(sweep_task)
+                        sweep_task.add_done_callback(bg_tasks.discard)
+                    on_unload = getattr(
+                        getattr(handler, "config_entry", None), "async_on_unload", None
+                    )
+                    if callable(on_unload):
+
+                        def _cancel_sweep_on_unload(
+                            task: asyncio.Task[None] = sweep_task,
+                        ) -> None:
+                            if not task.done():
+                                task.cancel()
+
+                        on_unload(_cancel_sweep_on_unload)
                 continue
             gateway_queries = [
                 "*#13**0##",     # Gateway real-time clock

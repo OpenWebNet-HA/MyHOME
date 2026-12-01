@@ -1145,6 +1145,9 @@ async def test_zigbee_motion_illuminance_switch_cover_scope_and_service_eui64(
 
     sweep_states: list[bool] = []
     scan_release = asyncio.Event()
+    bg_tasks: set[asyncio.Task[None]] = set()
+    gw.config_entry = entry
+    gw.zigbee_inventory._bg_tasks = bg_tasks
     gw._begin_sweep = lambda: (setattr(gw, "sweep_active", True) or 7)
     gw._end_sweep = lambda epoch=None: setattr(gw, "sweep_active", False)
 
@@ -1155,7 +1158,7 @@ async def test_zigbee_motion_illuminance_switch_cover_scope_and_service_eui64(
 
     gw.zigbee_inventory.async_run_scan = AsyncMock(side_effect=_observe_sweep)
     await async_setup_services(hass)
-    # R1-C: sweep_bus returns immediately while long RF scan continues in background with sweep_active=True!
+    # R1-C + P2 polish: sweep_bus returns immediately, redacts EUI-64 in task name, and tracks _bg_tasks
     await hass.services.async_call(
         DOMAIN,
         "sweep_bus",
@@ -1164,9 +1167,34 @@ async def test_zigbee_motion_illuminance_switch_cover_scope_and_service_eui64(
     )
     assert sweep_states == [True]
     assert gw.sweep_active is True
+    assert len(bg_tasks) == 1
+    first_task = next(iter(bg_tasks))
+    assert first_task.get_name() == "myhome_00:03:50:xx:xx:xx:xx:xx_sweep_bus"
     scan_release.set()
     await hass.async_block_till_done()
     assert gw.sweep_active is False
+    assert len(bg_tasks) == 0
+
+    # Unloading the config entry cancels an in-flight manual sweep_bus scan and resets sweep_active
+    scan_release.clear()
+    await hass.services.async_call(
+        DOMAIN,
+        "sweep_bus",
+        {"gateway": EUI64_MAC},
+        blocking=True,
+    )
+    assert len(bg_tasks) == 1
+    inflight_task = next(iter(bg_tasks))
+    assert gw.sweep_active is True
+    from contextlib import suppress
+
+    await entry._async_process_on_unload(hass)
+    with suppress(asyncio.CancelledError):
+        await inflight_task
+    await asyncio.sleep(0)
+    assert inflight_task.cancelled() is True
+    assert gw.sweep_active is False
+    assert len(bg_tasks) == 0
 
     # Missing EUI-64 gateway logs redacted prefix without crashing
     await hass.services.async_call(
