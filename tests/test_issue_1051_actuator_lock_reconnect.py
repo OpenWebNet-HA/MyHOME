@@ -24,6 +24,7 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -624,18 +625,20 @@ async def test_reapply_actuator_locks_on_reconnect_startup_and_concurrency_guard
     handler._actuator_locks.set_point_lock("06", None, True, observed=True)
     handler._actuator_locks.set_point_lock("62", None, True, observed=True)
     gate = asyncio.Event()
+    entered_06 = asyncio.Event()
 
     async def _slow_send(cmd: Any, **_kw: Any) -> None:
         sent_cmds.append(str(cmd))
         if str(cmd) == "*14*0*06##":
             # User unlocks 62 while *14*0*06## is being sent
             handler._actuator_locks.set_point_lock("62", None, False, observed=True)
+            entered_06.set()
             await gate.wait()
 
     handler.send = AsyncMock(side_effect=_slow_send)
     handler._on_event_connection_state_change(False)
     handler._on_event_connection_state_change(True)
-    await asyncio.sleep(0)
+    await asyncio.wait_for(entered_06.wait(), timeout=5.0)
     assert sent_cmds == ["*14*0*06##"]
     gate.set()
     await hass.async_block_till_done()
@@ -646,9 +649,11 @@ async def test_reapply_actuator_locks_on_reconnect_startup_and_concurrency_guard
     handler._actuator_locks.set_point_lock("06", None, True, observed=True)
     handler._actuator_locks.set_point_lock("62", None, True, observed=True)
     block = asyncio.Event()
+    send_entered = asyncio.Event()
 
     async def _blocking_send(cmd: Any, **_kw: Any) -> None:
         sent_cmds.append(str(cmd))
+        send_entered.set()
         await block.wait()
 
     handler.send = AsyncMock(side_effect=_blocking_send)
@@ -656,23 +661,27 @@ async def test_reapply_actuator_locks_on_reconnect_startup_and_concurrency_guard
     handler._on_event_connection_state_change(True)
     first_task = handler._lock_resync_task
     assert first_task is not None
-    await asyncio.sleep(0)
+    await asyncio.wait_for(send_entered.wait(), timeout=5.0)
     # Disconnect and reconnect again -> cancels first_task; re-scheduling while connected cancels second_task
+    send_entered.clear()
     handler._on_event_connection_state_change(False)
     handler._on_event_connection_state_change(True)
     second_task = handler._lock_resync_task
     assert second_task is not None and second_task is not first_task
-    await asyncio.sleep(0)
+    await asyncio.gather(first_task, return_exceptions=True)
     assert first_task.cancelled()
+    await asyncio.wait_for(send_entered.wait(), timeout=5.0)
 
+    send_entered.clear()
     handler._schedule_actuator_lock_resync(startup=False)
     third_task = handler._lock_resync_task
     assert third_task is not None and third_task is not second_task
-    await asyncio.sleep(0)
+    await asyncio.gather(second_task, return_exceptions=True)
     assert second_task.cancelled()
+    await asyncio.wait_for(send_entered.wait(), timeout=5.0)
 
     await handler.close_listener()
-    await asyncio.sleep(0)
+    await asyncio.gather(third_task, return_exceptions=True)
     assert third_task.cancelled()
 
 
@@ -1351,6 +1360,8 @@ async def test_real_command_worker_pool_resync_ordering_nack_and_disconnect_with
     handler._actuator_locks.set_point_lock("21", None, True, observed=True)
 
     wire_events: list[str] = []
+    connected_workers = 0
+    workers_ready = asyncio.Event()
 
     class _FakeCommandSession:
         def __init__(self, **_kwargs: Any) -> None:
@@ -1359,8 +1370,12 @@ async def test_real_command_worker_pool_resync_ordering_nack_and_disconnect_with
             self.last_error: Any = None
 
         async def connect(self) -> dict[str, Any]:
+            nonlocal connected_workers
             self._stream_reader = object()
             self._stream_writer = MagicMock(is_closing=MagicMock(return_value=False))
+            connected_workers += 1
+            if connected_workers >= 2:
+                workers_ready.set()
             return {"Success": True}
 
         async def close(self) -> None:
@@ -1370,7 +1385,8 @@ async def test_real_command_worker_pool_resync_ordering_nack_and_disconnect_with
         async def send(self, *, message: Any, is_status_request: bool = False) -> Any:
             raw = str(message)
             wire_events.append(f"start:{raw}")
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
             wire_events.append(f"end:{raw}")
             if raw == "*14*0*06##":
                 self.last_error = MagicMock(reason="nack", responses=[])
@@ -1384,7 +1400,7 @@ async def test_real_command_worker_pool_resync_ordering_nack_and_disconnect_with
         w0 = asyncio.create_task(handler.sending_loop(0))
         w1 = asyncio.create_task(handler.sending_loop(1))
         try:
-            await asyncio.sleep(0.01)
+            await asyncio.wait_for(workers_ready.wait(), timeout=5.0)
             handler._on_event_connection_state_change(False)
             handler._on_event_connection_state_change(True)
             resync_task = handler._lock_resync_task
@@ -1405,14 +1421,21 @@ async def test_real_command_worker_pool_resync_ordering_nack_and_disconnect_with
 
     # Mid-flight disconnect cancels _lock_resync_task and withdraws pending Future cleanly
     pending_fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
-    handler.send = AsyncMock(return_value=pending_fut)
+    send_called = asyncio.Event()
+
+    async def _return_pending_fut(*_args: Any, **_kwargs: Any) -> asyncio.Future[float]:
+        send_called.set()
+        return pending_fut
+
+    handler.send = AsyncMock(side_effect=_return_pending_fut)
     handler._on_event_connection_state_change(False)
     handler._on_event_connection_state_change(True)
     task = handler._lock_resync_task
     assert task is not None
+    await asyncio.wait_for(send_called.wait(), timeout=5.0)
     await asyncio.sleep(0)
     handler._on_event_connection_state_change(False)
-    await asyncio.sleep(0)
+    await asyncio.gather(task, return_exceptions=True)
     assert task.cancelled()
     assert pending_fut.cancelled()
 
@@ -1592,7 +1615,8 @@ async def test_startup_reapply_locks_before_sweep_and_explicit_unlock_precedence
     handler.send_paced = AsyncMock(side_effect=_fake_send_paced)
 
     discovery_task = asyncio.create_task(handler.initial_discovery())
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(0)
+    assert handler._awaiting_startup_event_session is True
     assert timeline == []
 
     handler._on_event_connection_state_change(True)
@@ -1698,7 +1722,7 @@ async def test_startup_reapply_locks_before_sweep_and_explicit_unlock_precedence
     disc_task3.cancel()
     with pytest.raises(asyncio.CancelledError):
         await disc_task3
-    await asyncio.sleep(0)
+    await asyncio.gather(inner_resync, return_exceptions=True)
     assert inner_resync.cancelled()
     assert hang_fut.cancelled()
 
@@ -1712,6 +1736,8 @@ async def test_real_ownd_event_session_inband_reconnect_triggers_lock_resync(
     """Exercise the real pinned OWNd OWNEventSession over loopback TCP to prove an in-band
     socket drop + reconnect keeps is_connected=True yet fires lock re-apply and Dim 10 polls."""
     connections_seen = 0
+    conn1_established = asyncio.Event()
+    drop_conn1 = asyncio.Event()
     reconnected_event = asyncio.Event()
     release_second_conn = asyncio.Event()
 
@@ -1729,7 +1755,8 @@ async def test_real_ownd_event_session_inband_reconnect_triggers_lock_resync(
             writer.write(b"*#*1##")
             await writer.drain()
             if conn_num == 1:
-                await asyncio.sleep(0.02)
+                conn1_established.set()
+                await asyncio.wait_for(drop_conn1.wait(), timeout=5.0)
                 writer.close()
                 await writer.wait_closed()
                 return
@@ -1738,6 +1765,8 @@ async def test_real_ownd_event_session_inband_reconnect_triggers_lock_resync(
         finally:
             if not writer.is_closing():
                 writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
 
     server = await asyncio.start_server(_handle_client, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
@@ -1757,7 +1786,8 @@ async def test_real_ownd_event_session_inband_reconnect_triggers_lock_resync(
     await _setup_covers(hass, entry, handler)
     handler._actuator_locks.set_point_lock("62", None, True, observed=True)
     handler._actuator_locks.set_point_lock("21", None, True, observed=True)
-    handler._initial_discovery_done.set()
+    handler._initial_discovery_done.clear()
+    handler._event_session_ready.clear()
 
     sent_cmds: list[str] = []
     sent_reqs: list[str] = []
@@ -1785,6 +1815,7 @@ async def test_real_ownd_event_session_inband_reconnect_triggers_lock_resync(
 
     handler._on_event_connection_state_change = _spy_state_change  # type: ignore[method-assign]
     handler.is_connected = False
+    handler._event_runner.is_connected = False
 
     real_gw = OWNGateway({"address": "127.0.0.1", "port": port, "password": ""})
     session = OWNEventSession(
@@ -1797,21 +1828,43 @@ async def test_real_ownd_event_session_inband_reconnect_triggers_lock_resync(
 
     read_task = asyncio.create_task(runner._read_event_session(session))
     disconnect_flips_during_reconnect = -1
+    connections_during_test = 0
     try:
+        await asyncio.wait_for(conn1_established.wait(), timeout=5.0)
+        await asyncio.wait_for(handler._event_session_ready.wait(), timeout=5.0)
+        await hass.async_block_till_done()
+        assert connections_seen == 1
+        assert handler.is_connected is True
+        assert handler.event_connections == 1
+        assert disconnect_flips == 0
+        assert sent_cmds == []
+        assert sent_reqs == []
+        assert handler._lock_resync_task is None
+
+        handler._initial_discovery_done.set()
+        drop_conn1.set()
+
         await asyncio.wait_for(reconnected_event.wait(), timeout=5.0)
         await asyncio.wait_for(resync_done.wait(), timeout=5.0)
+        resync_task = handler._lock_resync_task
+        assert resync_task is not None
+        await asyncio.wait_for(resync_task, timeout=5.0)
         await hass.async_block_till_done()
         disconnect_flips_during_reconnect = disconnect_flips
+        connections_during_test = connections_seen
+        assert handler.is_connected is True
+        assert handler.event_connections == 1
     finally:
         runner._terminate_listener = True
+        read_task.cancel()
+        drop_conn1.set()
         release_second_conn.set()
         await session.close()
-        read_task.cancel()
         await asyncio.gather(read_task, return_exceptions=True)
         server.close()
         await server.wait_closed()
 
-    assert connections_seen >= 2
+    assert connections_during_test == 2
     assert disconnect_flips_during_reconnect == 0
     assert sent_cmds == ["*14*0*21##", "*14*0*62##"]
     assert sent_reqs == ["*#2*21*10##"]
@@ -1893,7 +1946,8 @@ async def test_startup_reapply_timeout_defers_locks_across_sweep_and_unload_canc
     handler._event_session_ready.clear()
     handler.send_paced = AsyncMock(return_value=[])
     disc_task2 = asyncio.create_task(handler.initial_discovery())
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(0)
+    assert handler._awaiting_startup_event_session is True
     await handler.close_listener()
     await asyncio.wait_for(disc_task2, timeout=2.0)
     assert sent_cmds == []
@@ -2188,7 +2242,7 @@ async def test_secondary_startup_reapply_and_secondary_before_primary_boot_race(
     pri_gw._schedule_secondary_startup_lock_catchup()
 
     # Now add a new WHO=2 key "24" while secondary has an unfinished _lock_resync_task -> cancels old task!
-    never_done_sec = asyncio.create_task(asyncio.sleep(60))
+    never_done_sec = asyncio.create_task(asyncio.Event().wait())
     secondary._lock_resync_task = never_done_sec
     cov24_ent = MagicMock(
         spec=[
@@ -2209,15 +2263,15 @@ async def test_secondary_startup_reapply_and_secondary_before_primary_boot_race(
     cov24_ent._attr_extra_state_attributes = {}
     pri_gw._actuator_locks.register(cov24_ent)
     pri_gw._actuator_locks.set_point_lock("24", None, True, observed=False)
-    await asyncio.sleep(0)
+    await asyncio.gather(never_done_sec, return_exceptions=True)
     assert never_done_sec.cancelled()
     await hass.async_block_till_done()
 
     # Also cover pre-existing unfinished _lock_resync_task on pri_gw when _run_startup_lock_reapply starts
-    never_done_pri = asyncio.create_task(asyncio.sleep(60))
+    never_done_pri = asyncio.create_task(asyncio.Event().wait())
     pri_gw._lock_resync_task = never_done_pri
     await pri_gw._run_startup_lock_reapply()
-    await asyncio.sleep(0)
+    await asyncio.gather(never_done_pri, return_exceptions=True)
     assert never_done_pri.cancelled()
 
     await undis_sec2.close_listener()
