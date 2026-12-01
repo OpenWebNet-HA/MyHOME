@@ -2532,10 +2532,11 @@ async def test_legacy_cutoff_sync_guards_native_scope_zero_padded_and_registry_r
     assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_05") is not None
     assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_06") is not None
 
-    # M3: Saving manual travel time on 05 pops stale '0005' alias so issue stays cleared
+    # Saving through the panel store supersedes the stale legacy option.
     await cover_05.async_set_travel_time(travel_time_down=18.0, travel_time_up=19.0)
-    assert "0005" not in entry.options[CONF_COVER_TRAVEL_TIMES]
-    assert entry.options[CONF_COVER_TRAVEL_TIMES]["05"]["source"] == "manual"
+    assert "0005" in entry.options[CONF_COVER_TRAVEL_TIMES]
+    assert cover_05.native_cover_fallback()["source"] == "manual"
+    async_sync_cover_calibration_issues(hass, entry)
     assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_05") is None
 
     # M4: Deleting cover 06 from registry cleans CONF_COVER_TRAVEL_TIMES, pops runtime entity, and clears issue
