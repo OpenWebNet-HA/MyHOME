@@ -150,7 +150,9 @@ from .where_grammar import (
     canonical_central_zone,
     canonical_point_spelling,
     canonical_thermo_zone,
+    is_four_zone_central_where,
     parse_thermo_actuator_where,
+    split_zone_routing,
     validate_thermo_trigger_command,
 )
 
@@ -379,35 +381,40 @@ class MyHomeDeviceSchema(Schema):
             if CONF_WHERE in data[device]:
                 _rekeyed_data[f"{data[device][CONF_WHO]}-{data[device][CONF_WHERE]}{routing}"] = data[device]
             elif CONF_ZONE in data[device]:
-                _new_key = f"{data[device][CONF_WHO]}-{data[device][CONF_ZONE]}{routing}"
+                raw_base, raw_routing = split_zone_routing(str(data[device][CONF_ZONE]), routing)
+                _new_key = f"{data[device][CONF_WHO]}-{raw_base}{raw_routing}"
                 zone = str(data[device][CONF_ZONE])
-                if data[device][CONF_CENTRAL]:
-                    # 0, #0 and #0#0 are the 99-zone central unit (#0); #0#N is the 4-zone one
-                    # already; an interface written inside the zone (0#4#01) stays behind it.
+                if data[device][CONF_CENTRAL] or is_four_zone_central_where(zone):
+                    # 0, #0 and #0#0 are the 99-zone central unit (#0); #0#N / #0#0N is the
+                    # 4-zone one (canonicalized and marked central even when ``central: true``
+                    # is omitted); an interface written inside the zone (0#4#01) stays behind it.
                     zone = canonical_central_zone(zone)
-                data[device][CONF_ZONE] = zone
+                    data[device][CONF_CENTRAL] = True
+                base_zone, eff_routing = split_zone_routing(zone, routing)
+                full_zone = f"{base_zone}{eff_routing}"
+                data[device][CONF_ZONE] = base_zone if routing else full_zone
                 data[device][CONF_NAME] = (
                     data[device][CONF_NAME] if CONF_NAME in data[device] else "Central unit" if data[device][CONF_ZONE].startswith("#0") else f"Zone {data[device][CONF_ZONE]}"
                 )
                 _rekeyed_data[str(device)] = data[device]
-                clean_zone = str(data[device][CONF_ZONE]).split("#")[-1]
-                _rekeyed_data[f"{data[device][CONF_ZONE]}{routing}"] = data[device]
-                _zone_aliases = [_new_key, f"{clean_zone}{routing}"]
-                if not routing:
+                clean_zone = base_zone.split("#")[-1]
+                _rekeyed_data[full_zone] = data[device]
+                _zone_aliases = [_new_key, f"{clean_zone}{eff_routing}"]
+                if not eff_routing:
                     _zone_aliases.append(f"zone_{clean_zone}")
-                if str(data[device][CONF_ZONE]).startswith("#0#"):
+                if base_zone.startswith("#0#"):
                     _central_aliases.extend((alias, data[device]) for alias in _zone_aliases)
                 else:
                     _rekeyed_data.update(dict.fromkeys(_zone_aliases, data[device]))
                     # ``1``, ``01`` and ``#1`` are zone 1; ``001`` is all the probes of zone 1, another address.
                     if (
-                        (digits := zone.removeprefix("#")).isdigit()
+                        (digits := base_zone.removeprefix("#")).isdigit()
                         and len(digits) <= 2
-                        and (canon := canonical_thermo_zone(zone)) is not None
+                        and (canon := canonical_thermo_zone(base_zone)) is not None
                     ):
-                        _bare = f"{canon}{routing}"
+                        _bare = f"{canon}{eff_routing}"
                         _numbers = [_bare, f"{data[device][CONF_WHO]}-{_bare}"]
-                        if not routing:
+                        if not eff_routing:
                             _numbers.append(f"zone_{canon}")
                         _zone_numbers.extend((alias, _bare, data[device]) for alias in _numbers if alias not in _zone_aliases)
             if CONF_DEVICE_MODEL not in data[device]:
@@ -536,7 +543,7 @@ def _validate_switch_entry(entry: dict[str, typing.Any]) -> dict[str, typing.Any
         return entry
 
     try:
-        norm_where, _zone, _act, norm_if = parse_thermo_actuator_where(
+        norm_where, zone, _act, norm_if = parse_thermo_actuator_where(
             entry[CONF_WHERE], entry.get(CONF_BUS_INTERFACE)
         )
     except ValueError as err:
@@ -550,6 +557,11 @@ def _validate_switch_entry(entry: dict[str, typing.Any]) -> dict[str, typing.Any
     if bool(on_cmd) != bool(off_cmd):
         raise Invalid(
             "turn_on_command and turn_off_command must both be provided together"
+        )
+    if zone == "0" and not (on_cmd and off_cmd):
+        raise Invalid(
+            "WHO=4 zone-0 circulation pumps (0#1..0#9) under 'switch:' require paired "
+            "'turn_on_command' and 'turn_off_command'; use 'binary_sensor:' for read-only pump monitoring"
         )
     if on_cmd is not None and off_cmd is not None:
         try:
@@ -750,7 +762,7 @@ def _validate_impulse_covers(data: dict[str, typing.Any]) -> dict[str, typing.An
         is_impulse = str(cfg.get(CONF_WHO)) == "1"
         cover_type = cfg.get(CONF_TYPE)
         if cover_type == TYPE_IMPULSE_RELAY and not is_impulse:
-            raise Invalid(f"{device}: type: {TYPE_IMPULSE_RELAY} needs who: 1 (a WHO 2 shutter has no impulse relay)")
+            raise Invalid(f"{device}: type: {TYPE_IMPULSE_RELAY} needs who: 1 (a WHO 2 cover has no impulse relay)")
         if is_impulse and cover_type in ("shutter", "standard"):
             raise Invalid(f"{device}: who: 1 is an impulse relay; type: {cover_type} only applies to who: 2")
         if is_impulse:
@@ -791,9 +803,34 @@ def _canonical_who1_point(device: dict[str, typing.Any]) -> dict[str, typing.Any
 
 
 def _validate_binary_sensor_entry(device: dict[str, typing.Any]) -> dict[str, typing.Any]:
-    """Validate binary sensor WHERE, optional F422 bus routing, and WHO=1 canonical point."""
+    """Validate binary sensor WHERE, optional F422 bus routing, WHO=4 pumps, and WHO=1 canonical point."""
     who = str(device.get(CONF_WHO, "25"))
     device[CONF_WHO] = who
+    if who == "4":
+        try:
+            norm_where, zone, actuator, norm_if = parse_thermo_actuator_where(
+                device[CONF_WHERE], device.get(CONF_BUS_INTERFACE)
+            )
+        except ValueError as err:
+            raise Invalid(str(err)) from err
+        if zone != "0" or actuator is None:
+            raise Invalid(
+                "WHO=4 binary sensors only support zone-0 circulation pump actuators "
+                "(0#1..0#9), optionally behind #4#IF (00..15)."
+            )
+        if device.get(CONF_INVERTED):
+            raise Invalid("WHO=4 pump binary sensors do not support inverted state.")
+        # MyHomeDeviceSchema defaults CONF_DEVICE_CLASS to SwitchDeviceClass.SWITCH;
+        # normalize omitted/switch default to RUNNING so WHO=4 YAML pump sensors never
+        # crash MyHOMEThermoPumpBinarySensor with ValueError("switch is not a valid BinarySensorDeviceClass").
+        raw_cls = device.get(CONF_DEVICE_CLASS) or device.get("device_class")
+        if raw_cls is None or raw_cls == SwitchDeviceClass.SWITCH:
+            device[CONF_DEVICE_CLASS] = BinarySensorDeviceClass.RUNNING
+        device[CONF_WHERE] = norm_where
+        if norm_if is not None:
+            device[CONF_BUS_INTERFACE] = norm_if
+        return device
+
     raw_where = str(device[CONF_WHERE])
     inline_iface: str | None = None
     if BUS_ROUTING in raw_where:
@@ -825,7 +862,7 @@ def _validate_binary_sensor_entry(device: dict[str, typing.Any]) -> dict[str, ty
 binary_sensor_schema = MyHomeDeviceSchema(
     {
         Required(str): All({
-            Optional(CONF_WHO, default="25"): All(Coerce(str), In(["1", "9", "25"])),
+            Optional(CONF_WHO, default="25"): All(Coerce(str), In(["1", "4", "9", "25"])),
             Required(CONF_WHERE): Coerce(str),
             Optional(CONF_BUS_INTERFACE): All(Coerce(str), BusInterface()),  # type: ignore
             Required(CONF_NAME): str,
@@ -852,6 +889,7 @@ binary_sensor_schema = MyHomeDeviceSchema(
                     BinarySensorDeviceClass.POWER,
                     BinarySensorDeviceClass.PRESENCE,
                     BinarySensorDeviceClass.PROBLEM,
+                    BinarySensorDeviceClass.RUNNING,
                     BinarySensorDeviceClass.SAFETY,
                     BinarySensorDeviceClass.SMOKE,
                     BinarySensorDeviceClass.SOUND,
@@ -880,6 +918,7 @@ binary_sensor_schema = MyHomeDeviceSchema(
                     BinarySensorDeviceClass.POWER,
                     BinarySensorDeviceClass.PRESENCE,
                     BinarySensorDeviceClass.PROBLEM,
+                    BinarySensorDeviceClass.RUNNING,
                     BinarySensorDeviceClass.SAFETY,
                     BinarySensorDeviceClass.SMOKE,
                     BinarySensorDeviceClass.SOUND,

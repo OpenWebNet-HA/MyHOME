@@ -81,7 +81,7 @@ class ConfigFlowTopologyMixin:
 
             primary_mac = dr.format_mac(str(user_input.get(CONF_PRIMARY_GATEWAY) or ""))
             primary = entry_for_mac(self.hass, primary_mac) if primary_mac else None
-            role = user_input.get(CONF_GATEWAY_ROLE, ROLE_SECONDARY)
+            role = user_input.get(CONF_GATEWAY_ROLE) or ROLE_SECONDARY
             follower_options = {
                 **options,
                 CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
@@ -91,7 +91,7 @@ class ConfigFlowTopologyMixin:
             if role == ROLE_SECONDARY:
                 follower_options[CONF_DELEGATED_WHOS] = sorted(
                     int(w)
-                    for w in user_input.get(CONF_DELEGATED_WHOS, [])
+                    for w in (user_input.get(CONF_DELEGATED_WHOS) or [])
                     if str(w).isdigit()
                 )
             # A standalone gateway becomes the shared bus's primary.
@@ -168,7 +168,7 @@ class ConfigFlowTopologyMixin:
                     ),
                     Required(
                         CONF_GATEWAY_ROLE,
-                        default=(user_input or {}).get(CONF_GATEWAY_ROLE, role),
+                        default=(user_input or {}).get(CONF_GATEWAY_ROLE) or role,
                     ): selector.SelectSelector(
                         selector.SelectSelectorConfig(
                             options=[ROLE_SECONDARY, ROLE_STANDBY],
@@ -179,9 +179,15 @@ class ConfigFlowTopologyMixin:
                     vol.Optional(
                         CONF_DELEGATED_WHOS,
                         description={
-                            "suggested_value": (user_input or {}).get(
-                                CONF_DELEGATED_WHOS,
-                                [str(w) for w in sorted(delegated)],
+                            "suggested_value": (
+                                [
+                                    str(w)
+                                    for w in (
+                                        user_input.get(CONF_DELEGATED_WHOS) or []
+                                    )
+                                ]
+                                if user_input is not None
+                                else [str(w) for w in sorted(delegated)]
                             )
                         },
                     ): selector.SelectSelector(
@@ -210,14 +216,29 @@ class OptionsFlowTopologyMixin:
         self, user_input: dict[str, typing.Any], errors: dict[str, str]
     ) -> None:
         """Validate the shared-bus settings (#453) and store them in the options."""
+        other_gateways = self._other_gateways()
+        effective_input = user_input
+        if other_gateways:
+            # When the form displays all topology fields (other_gateways non-empty),
+            # ha-form omits optional SelectSelector keys when cleared by the user.
+            # Normalize cleared/omitted topology, role, and primary_gateway explicitly
+            # so neither validate_shared_bus_topology nor persistence silently falls
+            # back to stale self.options values.
+            effective_input = {
+                **user_input,
+                CONF_BUS_TOPOLOGY: user_input.get(CONF_BUS_TOPOLOGY)
+                or TOPOLOGY_STANDALONE,
+                CONF_GATEWAY_ROLE: user_input.get(CONF_GATEWAY_ROLE) or ROLE_PRIMARY,
+                CONF_PRIMARY_GATEWAY: user_input.get(CONF_PRIMARY_GATEWAY) or "",
+            }
         top_errors = validate_shared_bus_topology(
             self.hass,
             self.config_entry,
-            user_input,
+            effective_input,
             model_override=user_input.get(CONF_NAME),
         )
         if top_errors:
-            if CONF_PRIMARY_GATEWAY in top_errors and not self._other_gateways():
+            if CONF_PRIMARY_GATEWAY in top_errors and not other_gateways:
                 # The form of the last MyHOME entry has no primary gateway field
                 # (``_append_topology_schema``): an error on it would not be shown. It goes on
                 # the one topology field that form has.
@@ -226,14 +247,14 @@ class OptionsFlowTopologyMixin:
             return
 
         assert self.options is not None
-        in_topo = user_input.get(
+        in_topo = effective_input.get(
             CONF_BUS_TOPOLOGY,
             self.options.get(CONF_BUS_TOPOLOGY, TOPOLOGY_STANDALONE),
         )
-        in_role = user_input.get(
+        in_role = effective_input.get(
             CONF_GATEWAY_ROLE, self.options.get(CONF_GATEWAY_ROLE, ROLE_PRIMARY)
         )
-        in_pri = user_input.get(
+        in_pri = effective_input.get(
             CONF_PRIMARY_GATEWAY, self.options.get(CONF_PRIMARY_GATEWAY)
         )
         shared = in_topo == TOPOLOGY_SHARED
@@ -252,7 +273,7 @@ class OptionsFlowTopologyMixin:
         if follower and in_role == ROLE_SECONDARY:
             delegated = [
                 int(w)
-                for w in user_input.get(CONF_DELEGATED_WHOS, [])
+                for w in (effective_input.get(CONF_DELEGATED_WHOS) or [])
                 if str(w).isdigit()
             ]
             self.options[CONF_DELEGATED_WHOS] = delegated
@@ -273,7 +294,9 @@ class OptionsFlowTopologyMixin:
         ]
 
     def _append_topology_schema(
-        self, schema_dict: dict[typing.Any, typing.Any]
+        self,
+        schema_dict: dict[typing.Any, typing.Any],
+        user_input: dict[str, typing.Any] | None = None,
     ) -> None:
         """Append shared-bus topology fields when multiple gateways exist.
 
@@ -287,10 +310,15 @@ class OptionsFlowTopologyMixin:
         other_gateways = self._other_gateways()
         if not other_gateways:
             if entry_is_follower(self.config_entry):
+                orphaned_topo = (
+                    user_input.get(CONF_BUS_TOPOLOGY) or TOPOLOGY_SHARED
+                    if user_input is not None
+                    else TOPOLOGY_SHARED
+                )
                 schema_dict[
                     vol.Optional(
                         CONF_BUS_TOPOLOGY,
-                        description={"suggested_value": TOPOLOGY_SHARED},
+                        description={"suggested_value": orphaned_topo},
                     )
                 ] = selector.SelectSelector(
                     selector.SelectSelectorConfig(
@@ -308,14 +336,15 @@ class OptionsFlowTopologyMixin:
             )
             for e in other_gateways
         ]
+        submitted_topo = (
+            (user_input.get(CONF_BUS_TOPOLOGY) or TOPOLOGY_STANDALONE)
+            if user_input is not None
+            else self.options.get(CONF_BUS_TOPOLOGY, TOPOLOGY_STANDALONE)
+        )
         schema_dict[
             vol.Optional(
                 CONF_BUS_TOPOLOGY,
-                description={
-                    "suggested_value": self.options.get(
-                        CONF_BUS_TOPOLOGY, TOPOLOGY_STANDALONE
-                    )
-                },
+                description={"suggested_value": submitted_topo},
             )
         ] = selector.SelectSelector(
             selector.SelectSelectorConfig(
@@ -324,12 +353,32 @@ class OptionsFlowTopologyMixin:
                 translation_key=CONF_BUS_TOPOLOGY,
             )
         )
-        suggested_role = self.options.get(CONF_GATEWAY_ROLE)
-        suggested_whos = [str(w) for w in self.options.get(CONF_DELEGATED_WHOS, [])]
-        selected_pri = self.options.get(CONF_PRIMARY_GATEWAY)
+        suggested_role = (
+            (user_input.get(CONF_GATEWAY_ROLE) or ROLE_PRIMARY)
+            if user_input is not None
+            else self.options.get(CONF_GATEWAY_ROLE)
+        )
+        suggested_whos = [
+            str(w)
+            for w in (
+                (user_input.get(CONF_DELEGATED_WHOS) or [])
+                if user_input is not None
+                else (self.options.get(CONF_DELEGATED_WHOS) or [])
+            )
+        ]
+        _pri_val = (
+            (user_input.get(CONF_PRIMARY_GATEWAY) or None)
+            if user_input is not None
+            else (self.options.get(CONF_PRIMARY_GATEWAY) or None)
+        )
+        selected_pri = _pri_val
         if not selected_pri and gw_options:
             selected_pri = gw_options[0]["value"]
-        if selected_pri and (suggested_role is None or not suggested_whos):
+        if (
+            user_input is None
+            and selected_pri
+            and (suggested_role is None or not suggested_whos)
+        ):
             from .topology import infer_shared_bus_topology
 
             pri_entry = entry_for_mac(self.hass, selected_pri)
@@ -372,7 +421,7 @@ class OptionsFlowTopologyMixin:
         schema_dict[
             vol.Optional(
                 CONF_PRIMARY_GATEWAY,
-                description={"suggested_value": self.options.get(CONF_PRIMARY_GATEWAY)},
+                description={"suggested_value": _pri_val} if _pri_val else None,
             )
         ] = selector.SelectSelector(
             selector.SelectSelectorConfig(

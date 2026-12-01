@@ -211,15 +211,19 @@ __all__ = [
     "encode_apl_where",
     "expose_message_where",
     "four_zone_central_where",
+    "four_zone_central_zone",
     "is_actuator_where",
     "is_actuator_status",
     "is_apl_address",
     "is_central_thermo_where",
     "is_central_unit_actuator_status",
     "is_central_unit_report",
+    "is_four_zone_central_where",
+    "is_four_zone_controlled_zone_where",
     "is_probe",
     "is_pump",
     "is_split_unit",
+    "is_thermo_pump_where",
     "is_valid_hs_tuple",
     "is_valid_rgb_tuple",
     "normalize_expose_where",
@@ -227,6 +231,7 @@ __all__ = [
     "padded_contact_where",
     "parse_apl_where",
     "parse_thermo_actuator_where",
+    "split_zone_routing",
     "thermo_dim19_status",
     "thermo_dim20_actuator_target",
     "thermo_dim20_is_active",
@@ -236,6 +241,8 @@ __all__ = [
     "thermo_event_interface",
     "thermo_event_zone",
     "thermo_output_level",
+    "thermo_pump_call_info",
+    "thermo_pump_dim20_target",
     "thermo_zone_sensor_target",
     "validate_standalone_zones",
     "validate_thermo_trigger_command",
@@ -248,7 +255,7 @@ def is_actuator_where(where: str) -> bool:
     """Whether ``where`` addresses a WHO 4 actuator or split unit rather than a zone or central unit.
 
     Covers ``Z#N`` / ``Z#0`` / ``0#N`` / ``0#0`` and 3-token ``3#Z#N`` / ``A#B#C`` addresses
-    (with or without a trailing ``#4#II`` interface suffix). ``#0#1``..``#0#4`` is a 4-zone
+    (with or without a trailing ``#4#II`` interface suffix). ``#0#1``..``#0#99`` is a 4-zone
     central unit, not an actuator, and ``Z#4#II`` is a routed zone (note that a 1-digit
     shorthand ``3#4#1``..``3#4#9`` is normalized as zone 3 behind interface ``01``..``09``;
     wire frames always write two-digit ``#4#01``..``#4#15``). Dimensionless ``*#4*Z#N##``
@@ -259,9 +266,9 @@ def is_actuator_where(where: str) -> bool:
     """
     clean = (where or "").strip().removeprefix("4-")
     base, routing, iface = clean.rpartition("#4#")
-    if routing and iface.isdigit() and 1 <= len(iface) <= 2:
+    if routing and _is_f422_interface(iface):
         clean = base
-    if clean in ("#0#1", "#0#2", "#0#3", "#0#4"):
+    if is_four_zone_central_where(clean):
         return False
     parts = clean.removeprefix("#").split("#")
     if len(parts) in (2, 3):
@@ -291,24 +298,36 @@ def canonical_thermo_zone(where: str) -> str | None:
 def canonical_central_zone(zone: str) -> str:
     """The WHERE of a ``central: true`` entry of ``myhome.yaml``, from its ``zone`` as typed or as stored.
 
-    ``0``, ``#0`` and ``#0#0`` are the 99-zone central unit ``#0``; ``N`` and ``#0#N`` are zone
-    ``N`` of a 4-zone central unit, ``#0#N`` (WHO 4 WHERE table: ``#0`` Central Unit, ``#0#1`` to
-    ``#0#4``). An interface written inside the zone (``0#4#01``) is kept behind the address.
-    2.0.0 put ``#0#`` in front of whatever was typed but ``#0``; what it stored for an address
-    typed with the prefix (``#0##0#1``, ``#0#0``) is read back to the same address.
+    ``0``, ``00``, ``#0`` and ``#0#0`` are the 99-zone central unit ``#0``; ``N``, ``0N``, ``#N``,
+    ``#0#N`` and ``#0#0N`` are a 4-zone central unit at ``#0#N`` (``#0`` 99-zone Central Unit in
+    WHO 4; ``#0#1`` to ``#0#96`` on BTicino 4695 hardware per Technical Guide ``U1809C`` pp. 54-55
+    and ``LH4695_AM5875_010103.fwz`` ROM, ``#0#1`` to ``#0#99`` in OpenWebNet gateways). An interface written inside the zone (``0#4#01``) is kept
+    behind the address (zero-padded to two digits). 2.0.0 put ``#0#`` in front of whatever was typed but ``#0``; what it stored
+    for an address typed with the prefix (``#0##0#1``, ``#0##1``, ``#0#01``, ``#0#0``) is read back
+    to the same address.
     """
     base, routing, interface = str(zone).rpartition("#4#")
-    if routing and base and interface.isdigit() and 1 <= len(interface) <= 2:
-        suffix = f"#4#{interface}"
+    if routing and base and _is_f422_interface(interface):
+        suffix = f"#4#{interface.zfill(2)}"
     else:
         base, suffix = str(zone), ""
     while base.startswith("#0##0"):
         base = base[len("#0#") :]
-    if base in ("0", "#0", "#0#0"):
-        base = "#0"
-    elif not base.startswith("#0#"):
-        base = f"#0#{base}"
+    tail = base[len("#0#") :].removeprefix("#") if base.startswith("#0#") else base.removeprefix("#")
+    if tail.isascii() and tail.isdigit():
+        num = int(tail)
+        base = "#0" if num == 0 else f"#0#{num}"
+    else:
+        base = base if base.startswith("#0#") else f"#0#{base}"
     return f"{base}{suffix}"
+
+
+def split_zone_routing(zone: str, routing: str) -> tuple[str, str]:
+    """Separate an inline ``#4#II`` F422 routing suffix from ``zone``."""
+    base, sep, iface = zone.rpartition("#4#")
+    if sep and base and _is_f422_interface(iface):
+        return base, routing or f"#4#{iface.zfill(2)}"
+    return zone, routing
 
 
 def validate_standalone_zones(raw: Any) -> tuple[list[str], bool]:
@@ -400,32 +419,37 @@ def is_external_probe(where: str) -> bool:
 
 
 def is_pump(message: Any) -> bool:
-    """WHERE ``0#N``: OWNd reports WHERE ``0`` with the pump number as a parameter."""
-    return str(getattr(message, "where", None)) == "0" and bool(where_param(message))
+    """WHERE ``0#N`` (or ``00#N``): OWNd reports WHERE ``0`` / ``00`` with the pump number as a parameter."""
+    return str(getattr(message, "where", None)) in ("0", "00") and bool(where_param(message))
 
 
 def is_split_unit(message: Any) -> bool:
-    """WHERE ``3#Z#N`` under DIMENSION 22: split unit ``N`` of zone ``Z``, not zone 3.
+    """WHERE ``3#Z#N`` or ``Z#N`` under DIMENSION 22: split unit ``N`` of zone ``Z``, not a heating zone.
 
     "Where= 3#<where actuators>, Where actuators= Z#N = [0-99]#[1-9]" (WHO 4 PDF 1.10.1 /
-    1.10.2, kb/sources/text/openwebnet-who-4.txt:3206-3212, 3265-3266; Encyclopedia
-    functional/who-4-temperature-control/addressing.md "Split control uses the additional
-    prefix ``3#Z#N`` under ``DIMENSION 22``"). OWNd reports WHERE ``3`` with the parameters
-    ``[Z, N]`` and, on a status frame, zone 3: read as that zone's, a split unit's report
-    created a "Zone 3" on a plant without one. The frame carries the split unit's mode, set
-    point, fan speed and swing, nothing of a heating zone. ``3#4#N`` is split unit ``N`` of
-    zone 4 here, not zone 3 behind interface ``N`` (:func:`is_actuator_where`). No capture
-    of the form exists in the trace corpus (2026-11-18); the reading rests on the published
-    grammar.
+    1.10.2; Encyclopedia functional/who-4-temperature-control/addressing.md "Split control uses
+    the additional prefix ``3#Z#N`` under ``DIMENSION 22``"). OWNd reports ``3#Z#N`` as WHERE
+    ``3`` with parameters ``[Z, N]`` and zone 3: read as that zone's, a split unit's report
+    created a "Zone 3" on a plant without one. Historical BTicino touchscreens and MH202
+    (``010024``, own-firmware-oracle ``findings/thermo-dim22.md:90-93``; Encyclopedia
+    ``dimensions.md`` "Historical partial split writes") also use the prefix-less ``Z#N``
+    2-token form (e.g. ``*#4*45#1*#22*3**1*1##``), emitting the same SCS ``D1`` telegram on
+    MH202; functional WHO 4 DIMENSION 22 is split-unit control only. ``3#4#N`` is split unit
+    ``N`` of zone 4 here, not zone 3 behind interface ``N`` (:func:`is_actuator_where`).
     """
+    if getattr(message, "dimension", None) != 22:
+        return False
+    where = str(getattr(message, "where", None) or "")
     params = [str(param) for param in where_param(message)]
-    if len(params) == 4 and params[2] == "4":  # ``3#Z#N#4#II``: behind an F422
-        params = params[:2]
+    if len(params) >= 3 and params[-2] == "4" and _is_ascii_uint(params[-1]):
+        params = params[:-2]
+    if where == "3" and len(params) == 2 and all(_is_ascii_uint(param) for param in params):
+        return True
     return (
-        getattr(message, "dimension", None) == 22
-        and str(getattr(message, "where", None)) == "3"
-        and len(params) == 2
-        and all(_is_ascii_uint(param) for param in params)
+        _is_ascii_uint(where)
+        and 1 <= int(where) <= 99
+        and len(params) == 1
+        and _is_ascii_uint(params[0])
     )
 
 
@@ -442,21 +466,50 @@ def _where_params(message: Any) -> list[str]:
     return [str(param) for param in params] if isinstance(params, (list, tuple)) else []
 
 
+def _is_f422_interface(value: str) -> bool:
+    """Whether ``value`` is a valid F422 bus interface number (``0``..``15`` / ``00``..``15``)."""
+    return _is_ascii_uint(value) and 1 <= len(value) <= 2 and int(value) <= 15
+
+
+def four_zone_central_zone(where: str) -> str | None:
+    """Return master zone ``"1"``..``"99"`` for a 4-zone central unit WHERE (``#0#N`` / ``#0#N#4#II``), else ``None``.
+
+    A BTicino 4695 4-zone central unit is configured with base zone ``N`` (``1``..``96`` on
+    physical hardware; OpenWebNet gateways accept ``1``..``99``), reporting at ``#0#N``.
+    ``#0`` and ``#0#4#II`` (99-zone central unit behind interface ``II``) return ``None``.
+    """
+    clean = (where or "").strip().removeprefix("4-")
+    base, routing, iface = clean.rpartition("#4#")
+    if routing and _is_f422_interface(iface):
+        clean = base
+    if not clean.startswith("#0#"):
+        return None
+    tail = clean[3:]
+    if _is_ascii_uint(tail) and 1 <= int(tail) <= 99:
+        return str(int(tail))
+    return None
+
+
+def is_four_zone_central_where(where: str) -> bool:
+    """Whether ``where`` addresses a 4-zone central unit (``#0#1``..``#0#99``, optionally ``#4#II``)."""
+    return four_zone_central_zone(where) is not None
+
+
 def four_zone_central_where(message: Any) -> str | None:
-    """``#0#N`` when a frame is addressed to zone ``N`` (1-4) of a 4-zone central unit, else ``None``.
+    """``#0#N`` when a frame is addressed to a 4-zone central unit (``N`` 1-99), else ``None``.
 
     OWNd reports ``*4*303*#0#1##`` as WHERE ``#0`` with the parameter ``1`` (and zone 1), so
     the frame's own WHERE read ``#0``: the 99-zone central unit's. ``#0#N#4#II`` is the same
-    zone behind an F422 interface (parameters ``N``, ``4``, ``II``). ``#0#4#II`` (two
+    central unit behind an F422 interface (parameters ``N``, ``4``, ``II``). ``#0#4#II`` (two
     parameters) is not one of them: it is the 99-zone central unit behind interface ``II``.
     """
     if str(getattr(message, "where", None)) != "#0":
         return None
     params = _where_params(message)
-    if len(params) == 3 and params[1] == "4":
+    if len(params) == 3 and params[1] == "4" and _is_f422_interface(params[2]):
         params = params[:1]
-    if len(params) == 1 and params[0] in ("1", "2", "3", "4"):
-        return f"#0#{params[0]}"
+    if len(params) == 1 and _is_ascii_uint(params[0]) and 1 <= int(params[0]) <= 99:
+        return f"#0#{int(params[0])}"
     return None
 
 
@@ -472,17 +525,20 @@ def central_unit_where(message: Any) -> str | None:
     params = _where_params(message)
     if not params:
         return "#0"
-    if len(params) == 2 and params[0] == "4" and _is_ascii_uint(params[1]) and len(params[1]) <= 2:
-        return f"#0#4#{params[1]}"
+    if len(params) == 2 and params[0] == "4" and _is_f422_interface(params[1]):
+        return f"#0#4#{params[1].zfill(2)}"
     return None
 
 
-# Zone operation mode by central unit with its season (WHO 4 p. 65, 1.9.4; p. 9): 110 / 210
-# manual, 111 / 211 automatic, 103 / 203 off, 102 / 202 protection. The generic 310 / 311
-# (p. 9 lists them on the monitor session too) are also the command text, and an F455
-# makes up *4*311*#Z## for a standalone thermostat; the live 3550 reported its zone 4 as
-# *4*210*#4##, also in its quarter-hour push, so a central unit is still found.
-_CENTRAL_ZONE_STATUS_WHATS = frozenset({"110", "210", "111", "211", "103", "203", "102", "202"})
+# Zone operation mode by central unit with its season (WHO 4 p. 65, 1.9.4; p. 9; bt_termo
+# D2 04 C2 19/29): 110 / 210 manual, 104 / 204 timed manual, 111 / 211 automatic, 103 / 203 off,
+# 102 / 202 protection. The generic 304 / 310 / 311 (p. 9 lists them on the monitor session too)
+# are also the command text, and an F455 makes up *4*311*#Z## for a standalone thermostat; the
+# live 3550 reported its zone 4 as *4*210*#4##, also in its quarter-hour push, so a central unit
+# is still found.
+_CENTRAL_ZONE_STATUS_WHATS = frozenset(
+    {"110", "210", "104", "204", "111", "211", "103", "203", "102", "202"}
+)
 
 
 def is_actuator_status(message: Any) -> bool:
@@ -499,20 +555,17 @@ def is_actuator_status(message: Any) -> bool:
 
 
 def is_central_unit_actuator_status(message: Any) -> bool:
-    """An actuator status with WHERE ``#0``: ``*#4*#0*20*V##`` (#944).
+    """An actuator status with WHERE ``#0`` or ``#0#N``: ``*#4*#0*20*V##``, ``*#4*#0#1*20*V##`` (#944, #994).
 
-    It names no zone and no actuator (OWNd falls back to actuator 1), and the central unit has
+    It names no zone and no actuator (OWNd falls back to actuator 1), and a central unit has
     no actuator status of its own: the WHERE of dimension 20 is ``Z#N``, ``Z#0`` or ``0#0``
     (WHO 4 p. 22, p. 62). So it discovers nothing and is delivered to no entity, like the pump
     frames ``0#N``. The same frame from behind an interface (built, no capture holds one:
-    ``*#4*#0#4#01*20*1##``, where the WHERE's tail is the interface and not a zone of a
-    4-zone central unit) is the same thing.
+    ``*#4*#0#4#01*20*1##``, ``*#4*#0#1#4#01*20*1##``) is the same thing.
     """
-    where = str(getattr(message, "where", None) or "").strip().removeprefix("4-")
-    tail = [str(part) for part in where_param(message)]
-    interface = thermo_event_interface(message)
-    routed_only = interface is not None and len(tail) == 2 and tail[0] == "4" and tail[1].zfill(2) == interface
-    return where == "#0" and (not tail or routed_only) and is_actuator_status(message)
+    return (
+        central_unit_where(message) is not None or four_zone_central_where(message) is not None
+    ) and is_actuator_status(message)
 
 
 def is_central_unit_report(message: Any) -> bool:
@@ -535,7 +588,16 @@ def is_central_unit_report(message: Any) -> bool:
         return False
     raw = str(getattr(message, "where", None) or "").strip().removeprefix("4-")
     if raw.removeprefix("#").split("#", 1)[0] == "0":
-        return True
+        return (
+            central_unit_where(message) is not None
+            or four_zone_central_where(message) is not None
+        )
+    params = _where_params(message)
+    if params and not (
+        (len(params) == 2 and params[0] == "4" and _is_f422_interface(params[1]))
+        or is_four_zone_controlled_zone_where(message)
+    ):
+        return False
     frame = str(message)
     if not frame.startswith("*4*"):
         return True
@@ -559,14 +621,42 @@ def central_unit_season(message: Any) -> str | None:
     return season if isinstance(season, str) else None
 
 
+def is_four_zone_controlled_zone_where(message: Any) -> bool:
+    """Whether ``message`` addresses a zone under a 4-zone central unit (``#Z#C`` / ``#Z#C#4#II``).
+
+    OWNd parses ``*4*110*#3#1##`` and ``*#4*#3#1*14*0180*1##`` as ``where="#3"``,
+    ``where_param=["1"]``. The 4695 implements ``#Z#C`` (SCS ``C2``) read-only and drops all
+    ``#Z#C`` / ``#Z`` writes (``plant-cu4695.tsv:27,35-36``), so a ``#Z#C`` report must never
+    flip ``has_central_unit`` or mark zone ``Z`` as controlled by a 99-zone central unit (#994).
+    """
+    return four_zone_controlled_zone(message) is not None
+
+
+def four_zone_controlled_zone(message: Any) -> str | None:
+    """Return canonical zone ``"1"``..``"99"`` for a ``#Z#C`` / ``#Z#C#4#II`` frame, else ``None``."""
+    raw = str(getattr(message, "where", None) or "").strip().removeprefix("4-")
+    if not raw.startswith("#"):
+        return None
+    zone_digits = raw[1:]
+    if not (_is_ascii_uint(zone_digits) and 1 <= int(zone_digits) <= 99):
+        return None
+    params = _where_params(message)
+    if len(params) == 3 and params[1] == "4" and _is_f422_interface(params[2]):
+        params = params[:1]
+    if len(params) == 1 and _is_ascii_uint(params[0]) and 1 <= int(params[0]) <= 99:
+        return str(int(zone_digits))
+    return None
+
+
 def central_report_zone(message: Any) -> str | None:
-    """The zone (``"1"``..``"99"``) a central unit's own report is about, else ``None``.
+    """The zone (``"1"``..``"99"``) a 99-zone central unit's own report is about, else ``None``.
 
     For a frame :func:`is_central_unit_report` accepts whose WHERE is ``#Z``: ``*4*110*#3##``
-    and ``*#4*#3*14*0250*1##`` give ``"3"``. ``#0`` / ``#0#N`` (the central unit itself) and the
-    generic ``*4*310*#Z##`` / ``*4*311*#Z##`` give ``None``.
+    and ``*#4*#3*14*0250*1##`` give ``"3"``. ``#0`` / ``#0#N`` (a central unit itself),
+    4-zone controlled-zone reports (``#Z#C``, e.g. ``*4*110*#3#1##``), and the generic
+    ``*4*310*#Z##`` / ``*4*311*#Z##`` give ``None``.
     """
-    if not is_central_unit_report(message):
+    if not is_central_unit_report(message) or is_four_zone_controlled_zone_where(message):
         return None
     return canonical_thermo_zone(str(getattr(message, "where", None) or "").strip())
 
@@ -809,7 +899,7 @@ def expose_message_where(message: Any) -> str:
 
 
 _THERMO_ACTUATOR_WHERE_RE = re.compile(
-    r"^(0?[1-9]|[1-9][0-9])(?:#([1-9]))?(?:#4#([0-9]{1,2}))?$"
+    r"^(?:(0?[1-9]|[1-9][0-9])(?:#([1-9]))?|(0?0)#([1-9]))(?:#4#([0-9]{1,2}))?$"
 )
 
 
@@ -818,10 +908,12 @@ def parse_thermo_actuator_where(
 ) -> tuple[str, str, str | None, str | None]:
     """Parse and normalize a WHO=4 thermo actuator WHERE address.
 
-    Accepts ``Z`` (``1``..``99``) or ``Z#N`` (``Z=1..99``, ``N=1..9``), with an
-    optional F422 bus routing suffix ``#4#IF`` (``00``..``15``) or ``interface``
-    parameter. Rejects central units (``#0`` / ``0``), pumps (``0#N``), and
-    temperature probes (``>= 100``).
+    Accepts ``Z`` (``1``..``99``), ``Z#N`` (``Z=1..99``, ``N=1..9``), or a zone-0
+    circulation pump ``0#N`` (``N=1..9``, also accepting ``00#N`` normalized to
+    ``0#N``), each with an optional F422 bus routing suffix ``#4#IF``
+    (``00``..``15``) or ``interface`` parameter. Rejects bare zone 0 (``0`` /
+    ``00``), all-actuators selectors (``0#0`` / ``Z#0``), central units
+    (``#0`` / ``#0#N``), and temperature probes (``>= 100``).
 
     Returns ``(normalized_where, zone_str, actuator_or_none, normalized_interface)``.
     """
@@ -832,9 +924,13 @@ def parse_thermo_actuator_where(
     if match is None:
         raise ValueError(f"Invalid WHO=4 thermo actuator WHERE address: {raw!r}")
 
-    zone_str = str(int(match.group(1)))
-    actuator = match.group(2)
-    emb_if_raw = match.group(3)
+    if match.group(3) is not None:
+        zone_str = "0"
+        actuator: str | None = match.group(4)
+    else:
+        zone_str = str(int(match.group(1)))
+        actuator = match.group(2)
+    emb_if_raw = match.group(5)
     emb_if: str | None = None
     if emb_if_raw is not None:
         emb_int = int(emb_if_raw)
@@ -859,10 +955,164 @@ def parse_thermo_actuator_where(
     return norm_where, zone_str, actuator, norm_if
 
 
+def is_thermo_pump_where(raw: str | int | None, interface: str | None = None) -> bool:
+    """Return True if ``raw`` is a valid WHO=4 zone-0 circulation pump address (``0#1``..``0#9``)."""
+    try:
+        _nw, zone_str, actuator, _if = parse_thermo_actuator_where(raw, interface)
+    except ValueError:
+        return False
+    return zone_str == "0" and actuator is not None
+
+
+def _extract_pump_where_target(message: Any) -> tuple[str, str | None] | None:
+    """Return ``(pump_num, interface)`` if ``message`` addresses pump ``0#1``..``0#9`` (optionally ``#4#IF``)."""
+    who = getattr(message, "who", None)
+    if isinstance(who, (int, str)) and str(who) != "4":
+        return None
+    if is_central_thermo_where(message) or not is_pump(message):
+        return None
+    raw_tail = [str(p) for p in where_param(message)]
+    if len(raw_tail) == 3 and raw_tail[1] == "4":
+        base_tail = [raw_tail[0]]
+        raw_if: str | None = raw_tail[2]
+    elif len(raw_tail) == 1:
+        base_tail = raw_tail
+        raw_if = None
+    else:
+        return None
+    pump_tok = base_tail[0]
+    if not _is_ascii_uint(pump_tok) or len(pump_tok) != 1 or not (1 <= int(pump_tok) <= 9):
+        return None
+    if raw_if is None:
+        iface = thermo_event_interface(message)
+        if iface is not None:
+            if not _is_ascii_uint(iface) or len(iface) > 2 or int(iface) > 15:
+                return None
+            return str(int(pump_tok)), f"{int(iface):02d}"
+        return str(int(pump_tok)), None
+    if not _is_ascii_uint(raw_if) or len(raw_if) > 2 or int(raw_if) > 15:
+        return None
+    return str(int(pump_tok)), f"{int(raw_if):02d}"
+
+
+def thermo_pump_dim20_target(message: Any) -> tuple[str, str | None] | None:
+    """Return ``(pump_num, interface)`` for a WHO=4 Dimension 20 pump frame (``0#1``..``0#9``).
+
+    Matches status reports (``*#4*0#1*20*1##``) and write echoes (``*#4*0#1*#20*1##``),
+    optionally behind an F422 bus interface (``*#4*0#1#4#01*20*1##``). Strictly rejects
+    central-unit addresses (``#0``, ``#0#1``), all-actuators selectors (``0#0``),
+    non-pump zone actuators (``1#1``..``99#9``), and out-of-range pumps or interfaces.
+    """
+    if getattr(message, "dimension", None) != 20:
+        return None
+    return _extract_pump_where_target(message)
+
+
+def thermo_pump_call_info(
+    message: Any,
+) -> tuple[bool, int | None, str | None, str | None] | None:
+    """Parse WHO=4 circulation-pump demand calls (``WHAT 4001`` / ``4002``).
+
+    Works on both OWNd 2.0.2 (raw ``_what`` / ``_what_param``) and OWNd#190+
+    (typed ``message_type == "pump_call"``).
+
+    Returns ``(active, calling_zone, pump, interface)`` or ``None`` if not a pump call:
+    - ``*4*4001#5*0#1##`` -> ``(True, 5, "1", None)``
+    - ``*4*4002#5*0#1##`` -> ``(False, 5, "1", None)``
+    - ``*4*4002*5##`` -> ``(False, 5, None, None)`` (zone-level release, all pumps on bus)
+    - ``*4*4002*0#1##`` -> ``(False, None, "1", None)`` (pump-level release)
+    - ``*4*4001#5*0#1#4#01##`` -> ``(True, 5, "1", "01")``
+    """
+    who = getattr(message, "who", None)
+    if isinstance(who, (int, str)) and str(who) != "4":
+        return None
+    if getattr(message, "dimension", None) is not None:
+        return None
+    if is_central_thermo_where(message):
+        return None
+
+    active: bool | None = None
+    msg_type = getattr(message, "message_type", None)
+    if msg_type == "pump_call":
+        raw_active = getattr(message, "pump_call_active", None)
+        if isinstance(raw_active, bool):
+            active = raw_active
+    if active is None:
+        raw_what = getattr(message, "what", None)
+        if raw_what is None:
+            raw_what = getattr(message, "_what", None)
+        what_str = str(raw_what) if raw_what is not None else ""
+        if what_str == "4001":
+            active = True
+        elif what_str == "4002":
+            active = False
+        else:
+            return None
+
+    pump: str | None = None
+    iface: str | None = None
+    pump_target = _extract_pump_where_target(message)
+    if pump_target is not None:
+        pump, iface = pump_target
+    elif is_pump(message):
+        # Frame explicitly addressed ``0#...`` but failed pump/interface validation (e.g. ``0#0`` or ``0#1#4#99``).
+        return None
+    else:
+        ok_if, iface = bus_interface_from_message(message)
+        if not ok_if:
+            return None
+        raw_pump = getattr(message, "pump", None)
+        if (
+            isinstance(raw_pump, int)
+            and not isinstance(raw_pump, bool)
+            and 1 <= raw_pump <= 9
+        ):
+            pump = str(raw_pump)
+
+    what_params = (
+        getattr(message, "what_param", None)
+        or getattr(message, "_what_param", None)
+        or []
+    )
+    if what_params and pump is None:
+        # Pump-addressed calls (``4001#Z`` / ``4002#Z``) require a valid pump WHERE (``0#1``..``0#9``);
+        # malformed frames like ``*4*4002#5*6##`` or ``*4*4002#5*0##`` must not become bus-wide releases.
+        return None
+    calling_zone: int | None = None
+    if hasattr(message, "calling_zone"):
+        raw_cz = message.calling_zone
+        if raw_cz is not None:
+            if not (isinstance(raw_cz, int) and not isinstance(raw_cz, bool) and 1 <= raw_cz <= 99):
+                return None
+            calling_zone = raw_cz
+        elif what_params:
+            # OWNd#190+ explicitly rejected a malformed WHAT parameter (e.g. ``4001#1#2`` or
+            # ``4001#001``) by leaving ``calling_zone = None``; reject the frame rather than
+            # falling back to ``what_params[0]`` or misreading ``4002`` as a pump-wide release.
+            return None
+    elif what_params:
+        if len(what_params) != 1:
+            return None
+        tok = str(what_params[0])
+        if not (_is_ascii_uint(tok) and len(tok) <= 2 and 1 <= int(tok) <= 99):
+            return None
+        calling_zone = int(tok)
+    elif pump is None and not active:
+        # Broadcast release form ``*4*4002*Z##`` (or ``*4*4002*Z#4#II##``) puts Z in WHERE;
+        # ``thermo_zone_sensor_target`` enforces the same 1-2 digit bare-zone grammar as OWNd#190+.
+        zone_target = thermo_zone_sensor_target(message)
+        if zone_target is not None:
+            calling_zone = int(zone_target[0])
+
+    if pump is None and (active or calling_zone is None):
+        return None
+    return active, calling_zone, pump, iface
+
+
 def thermo_event_interface(message: Any) -> str | None:
     """Return normalized 2-digit F422 interface from a WHO=4 event, or ``None``."""
     raw_if = getattr(message, "interface", None)
-    if not raw_if:
+    if not isinstance(raw_if, (str, int)) or isinstance(raw_if, bool) or not str(raw_if):
         return None
     if_str = str(raw_if)
     return if_str.zfill(2) if if_str.isdigit() else if_str
@@ -1189,7 +1439,7 @@ def thermo_dim20_whole_zone_target(message: Any) -> bool:
 
 def thermo_dim19_status(
     message: Any,
-) -> tuple[bool, bool, bool, bool | None, bool | None, int | None] | None:
+) -> tuple[bool | None, bool | None, bool | None, bool | None, bool | None, int | None] | None:
     """Return ``(cooling_active, heating_active, zone_active, cooling_fan_on, heating_fan_on, fan_speed)``.
 
     Decodes WHO=4 Dimension 19 (``*#4*WHERE*19*CV*HV##``) directly via
@@ -1199,11 +1449,16 @@ def thermo_dim19_status(
     ``10..13`` and ``17..22`` follow the ``MyHomeServer1`` ``bt_thermo_manager``
     bitmask in alignment with ``OWNd#178`` (``549da04``; older ``OWNd``
     ``b2a1f9ee`` returned ``None``), and active fan speed is preserved across both
-    the heating (``HV``) and cooling (``CV``) sides. Frames with an empty field
-    (such as ``*#4*1*19*0*##``, emitted by emulated ``MyHomeServer1`` ``028206``
-    and ``F461`` ``020011`` for out-of-table SCS bytes) stay untyped in ``OWNd``
-    and return ``None``. Falls back to ``message.is_active()`` only for
-    unit-test mocks without a ``dimension_value`` sequence.
+    the heating (``HV``) and cooling (``CV``) sides.
+
+    When ``bt_termo`` emits a single empty field for an unmapped SCS byte
+    (``*#4*Z*19**1##`` or ``*#4*Z*19*0*##``, ``findings/bt-termo.md`` QUIRK-03),
+    the populated side is decoded independently while the empty side stays ``None``;
+    ``zone_active`` is ``True`` if the populated side is active and ``None``
+    otherwise (never claiming the zone is idle while the other side is unknown).
+    Both-empty frames or an explicit unrecognized non-empty code still return
+    ``None``. Falls back to ``message.is_active()`` only for unit-test mocks
+    without a ``dimension_value`` sequence.
     """
     who = getattr(message, "who", None)
     if isinstance(who, (int, str)) and str(who) != "4":
@@ -1215,31 +1470,59 @@ def thermo_dim19_status(
         return None
     vals = getattr(message, "dimension_value", None)
     if isinstance(vals, (list, tuple)):
-        if (
-            len(vals) < 2
-            or not _is_ascii_uint(str(vals[0]))
-            or not _is_ascii_uint(str(vals[1]))
-        ):
+        if len(vals) < 2:
             return None
-        c_dec = _decode_thermo_output_code(int(str(vals[0])))
-        h_dec = _decode_thermo_output_code(int(str(vals[1])))
-        if c_dec is None or h_dec is None:
-            return None
-        fan_speed = (
-            h_dec[2]
-            if h_dec[1] is True
-            else c_dec[2]
-            if c_dec[1] is True
-            else None
-        )
-        return (
-            c_dec[0],
-            h_dec[0],
-            bool(c_dec[0] or h_dec[0]),
-            c_dec[1],
-            h_dec[1],
-            fan_speed,
-        )
+        raw_c = str(vals[0])
+        raw_h = str(vals[1])
+        c_is_uint = _is_ascii_uint(raw_c)
+        h_is_uint = _is_ascii_uint(raw_h)
+        if c_is_uint and h_is_uint:
+            c_dec = _decode_thermo_output_code(int(raw_c))
+            h_dec = _decode_thermo_output_code(int(raw_h))
+            if c_dec is None or h_dec is None:
+                return None
+            fan_speed = (
+                h_dec[2]
+                if h_dec[1] is True
+                else c_dec[2]
+                if c_dec[1] is True
+                else None
+            )
+            return (
+                c_dec[0],
+                h_dec[0],
+                bool(c_dec[0] or h_dec[0]),
+                c_dec[1],
+                h_dec[1],
+                fan_speed,
+            )
+        if raw_c == "" and h_is_uint:
+            h_dec = _decode_thermo_output_code(int(raw_h))
+            if h_dec is None:
+                return None
+            fan_speed = h_dec[2] if h_dec[1] is True else None
+            return (
+                None,
+                h_dec[0],
+                True if h_dec[0] else None,
+                None,
+                h_dec[1],
+                fan_speed,
+            )
+        if raw_h == "" and c_is_uint:
+            c_dec = _decode_thermo_output_code(int(raw_c))
+            if c_dec is None:
+                return None
+            fan_speed = c_dec[2] if c_dec[1] is True else None
+            return (
+                c_dec[0],
+                None,
+                True if c_dec[0] else None,
+                c_dec[1],
+                None,
+                fan_speed,
+            )
+        return None
     if callable(getattr(message, "is_active", None)):
         raw_cfan = getattr(message, "cooling_fan_on", None)
         raw_hfan = getattr(message, "fan_on", None)
@@ -1282,33 +1565,34 @@ def validate_thermo_trigger_command(raw: str | None) -> str:
         raise ValueError(
             "OpenWebNet status request cannot be used as a write/trigger command"
         )
-    if frame.startswith("*#4*") and "*#22*" in frame:
-        # Dimension 22 (split control) is read/write, but every spelling without
-        # an actuator token crashes the thermostat daemon; only the published
-        # ``*#4*3#Z#N*#22*MOD*SP*VEL*SWING##`` write may be a trigger, and only
-        # with an OWNd that knows the safe form (services.is_refused_dimension_22).
-        from .services import is_refused_dimension_22, services_has_dimension_22_detector
+    from .frame_safety import evaluate_blanket_crash_safety
+    from .services import services_has_dimension_22_detector
 
-        if is_refused_dimension_22(frame):
-            if services_has_dimension_22_detector():
-                detail = "only the split-unit write *#4*3#Z#N*#22*MOD*SP*VEL*SWING## is accepted"
-            else:
-                detail = (
-                    "the installed OWNd (< 2.0.0b12) cannot tell the split-unit write "
-                    "*#4*3#Z#N*#22*MOD*SP*VEL*SWING## from the crash forms, so every "
-                    "Dimension 22 write is refused"
+    verdict = evaluate_blanket_crash_safety(frame)
+    if verdict.blocked or not verdict.valid:
+        if verdict.severity == "crash":
+            if verdict.rule_id == "who4_dim22_no_actuator":
+                if services_has_dimension_22_detector():
+                    detail = "only the split-unit write *#4*3#Z#N*#22*MOD*SP*VEL*SWING## is accepted"
+                else:
+                    detail = (
+                        "the installed OWNd (< 2.0.0b12) cannot tell the split-unit write "
+                        "*#4*3#Z#N*#22*MOD*SP*VEL*SWING## from the crash forms, so every "
+                        "Dimension 22 write is refused"
+                    )
+                raise ValueError(
+                    "WHO=4 Dimension 22 in this form crashes the gateway's thermostat daemon; "
+                    + detail
                 )
-            raise ValueError(
-                "WHO=4 Dimension 22 in this form crashes the gateway's thermostat daemon; "
-                + detail
-            )
+            raise ValueError(f"Refusing OpenWebNet trigger command {frame}: {verdict.reason}")
+        raise ValueError(f"Invalid OpenWebNet command frame: {frame}")
     if not _TRIGGER_COMMAND_RE.fullmatch(frame):
         raise ValueError(f"Invalid OpenWebNet command frame: {frame}")
     try:
         parsed = OWNCommand.parse(frame)
     except Exception as err:  # pragma: no cover - defensive against future OWNd changes
         raise ValueError(f"Invalid OpenWebNet command frame: {frame}") from err
-    if parsed is None:  # pragma: no cover - defensive against future OWNd changes
+    if parsed is None or not parsed.is_valid:
         raise ValueError(f"Invalid OpenWebNet command frame: {frame}")
     return frame
 

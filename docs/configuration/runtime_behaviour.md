@@ -12,9 +12,9 @@ After the event session is up, the integration sends a small set of general stat
 | :--- | :--- | :--- |
 | `*#1*0##` | Lighting | All gateways |
 | `*#2*0##` | Automation / covers | All gateways |
-| `*#4*0##` | Thermoregulation | All gateways except F450, F454, F455, F459, F460, F461, H4684, MH200, MH201, MH202 and MyHomeServer1, whose firmware drops it (firmware oracle; the MH201 from a physical sweep trace, `tests/fixtures/traces/issue_466`; a physical F455 1.0.76 acknowledged it after about 9 s with no frame). In its place the sweep asks every actuator's status, `*#4*0#0*20##`, on F450, F454, F455, F459, F460, F461 and MyHomeServer1, and the central unit's status, `*#4*#0##`, on F461 and MyHomeServer1. F454, MH202, F460, F461 and MyHomeServer1 poll `*#4*<WHERE>##` per zone (#629, #649, #714, #866), and the zones of the remaining SCS-only models (F450, F455, F459, H4684, MH200, MH201) ask `*#4*<WHERE>*0##` |
+| `*#4*0##` | Thermoregulation | All gateways except 3488, F450, F453, F453AV, F454, F455, F459, F460, F461, H4684, MH200, MH200N, MH201, MH202 and MyHomeServer1, whose firmware drops or misroutes it (firmware oracle; Gen B F453/F453AV/MH200N misroute `*#4*0##` to non-existent zone 0 per QUIRK-15; the MH201 from a physical sweep trace, `tests/fixtures/traces/issue_466`; a physical F455 1.0.76 acknowledged it after about 9 s with no frame). In its place the sweep asks every actuator's status, `*#4*0#0*20##`, on 3488, F450, F453, F453AV, F454, F455, F459, F460, F461, MH200N and MyHomeServer1, and the central unit's status, `*#4*#0##`, on F461 and MyHomeServer1. 3488, F454, MH202, F460, F461 and MyHomeServer1 poll `*#4*<WHERE>##` per zone (#629, #649, #714, #866), and the zones of the remaining SCS-only models (F450, F453, F453AV, F455, F459, H4684, MH200, MH200N, MH201) ask `*#4*<WHERE>*0##` |
 | `*#5*0##` | Burglar alarm | MH202, H4890 |
-| `*#16*0*5##` | Sound system (dimension 5; lists every amplifier) | Gateways whose profile advertises WHO 16, except F450, F459, F460, F461, MH202 and MyHomeServer1, whose firmware drops it (firmware oracle) |
+| `*#16*0*5##` | Sound system (dimension 5; lists every amplifier) | Gateways whose profile advertises WHO 16, except 3488, F450, F459, F460, F461, MH202 and MyHomeServer1, whose firmware drops it (firmware oracle) |
 | `*#18*51*51##` | Energy management (meter 51 total energy) | F454, F455, MH201, MH202, MyHomeServer1, H4890 |
 | `*#18*51*113##` | Energy management (meter 51 active power) | F454, F455, MH201, MH202, MyHomeServer1, H4890 |
 
@@ -143,7 +143,7 @@ If the gateway refuses the password while the entry is loaded (the gateway's pas
 
 ## 🌡️ Zones that have not reported ask once, 30 s after the sweep
 
-What a zone is asked when it is added depends on the gateway: the zone status request `*#4*<WHERE>##` (F454, F460, F461, MH202, MyHomeServer1 and any model that is in no table), its temperature and its knob (F450, F459, H4684, MH200, MH201), its knob only (F452, F453, F453AV, F458, MH200N), or nothing (F455). Where none of that brings the setpoint, nothing else asked for it: a standalone thermostat on an F455 could stay `unknown` for hours (#466), and the zones of an MH201 had no `temperature` after every restart until a thermostat published a change (#932). Whether a gateway answers `*#4*0##` or `*#4*<WHERE>##` with the state of a zone is known for the models in the request tables and unknown for any other, so the delayed poll has no model list.
+What a zone is asked when it is added depends on the gateway: the zone status request `*#4*<WHERE>##` (3488, F454, F460, F461, MH202, MyHomeServer1 and any model that is in no table), its temperature and its knob (F450, F453, F453AV, F459, H4684, MH200, MH200N, MH201), its knob only (F452, F458), or nothing (F455). Where none of that brings the setpoint, nothing else asked for it: a standalone thermostat on an F455 could stay `unknown` for hours (#466), and the zones of an MH201 had no `temperature` after every restart until a thermostat published a change (#932). Whether a gateway answers `*#4*0##` or `*#4*<WHERE>##` with the state of a zone is known for the models in the request tables and unknown for any other, so the delayed poll has no model list.
 
 Behaviour, on every gateway:
 
@@ -182,36 +182,36 @@ A dimension 15 frame whose sensor field and temperature are all zeros is **not a
 
 ---
 
-## 🌡️ Central heating units (`#0` / `#0#1`) are broadcast event-driven
+## 🌡️ Central heating units (`#0` / `#0#N`) are broadcast event-driven
 
-Central thermoregulation units (such as the BTicino **3550** at address `#0` and the **4695** 4-zone unit at `#0#1`) manage subordinate zones and set plant-wide seasonal modes (heating, cooling, off, auto).
+Central thermoregulation units (such as the BTicino **3550** at address `#0` and the **4695** 4-zone unit at `#0#N`, `1..96`) manage subordinate zones and set plant-wide seasonal modes (heating, cooling, off, auto).
 
 Central units handle status updates differently from subordinate zones (`1..99`):
 
 - **Dimension 14 queries rejected**: Gateways reject Dimension 14 status queries (`*#4*#0*14##`) with fast NACK, as Dimension 14 status queries are only defined for zone thermostats `1..99` (#629).
-- **Plain status requests supported**: Authentic physical gateway traces (#629) confirm that 99-zone central units (`#0`) reliably answer the plain status request `*#4*#0##` within ~0.17 s, returning their operating mode (`*4*202*#0##` for conditional OFF) and status flags (`*4*21*#0##`, `*4*22*#0##`, `*4*24*#0##`).
-- **Startup Polling**: On startup, and when an update of the entity is asked for (`homeassistant.update_entity`), the integration queries central unit `#0` with `*#4*#0##`; Home Assistant does not poll the entity on an interval. Answering populates the seasonal mode and coordinates subordinate zones. This poll is informational: an unanswered `*#4*#0##` never raises an `unresponsive_zone` repair (captured on an F454 and an F455 so far). 4-zone central units (`#0#1`) remain exempt to prevent gateway timeouts.
+- **Plain status requests supported**: Authentic physical gateway traces confirm that 99-zone central units (`#0`, #629) answer `*#4*#0##` within ~0.17 s and 4-zone central units (`#0#N`, #994) answer `*#4*#0#N##` within ~0.14 s, returning their operating mode and status flags (`*4*21*...`, `*4*31*...`, etc.).
+- **Startup Polling**: On startup, and when an update of the entity is asked for (`homeassistant.update_entity`), the integration queries `#0` with `*#4*#0##` and `#0#N` with `*#4*#0#N##` (plus master zone temperature `*#4*N*0##` on gateways that drop `*#4*0##` when unified `#0#N` has no live temperature yet); Home Assistant does not poll central units on an interval. This poll is informational: an unanswered central-unit poll never raises an `unresponsive_zone` repair.
 
 Central units coordinate with the plant as follows:
 
-1. **Startup Hydration & Polling**: On restart, the central unit entity is restored from its previous state (`async_restore_last_state()`) and sends canonical status request `*#4*#0##`, updating its mode and subordinate zones upon answer.
+1. **Startup Hydration & Polling**: On restart, the central unit entity is restored from its previous state (`async_restore_last_state()`) and sends its canonical status request (`*#4*#0##` for `#0`, `*#4*#0#N##` for `#0#N`), updating its mode (and, for `#0`, subordinate zones) upon answer.
 2. **Outbound Mode Commands**: When commanded from Home Assistant, the central unit receives canonical seasonal mode commands (`OWNHeatingCommand.set_central_mode`):
 
-    - `*4*303*#0##` (Central unit OFF command)
-    - `*4*1*#0##` (Heating season command)
-    - `*4*0*#0##` (Conditioning season command)
-    - `*4*3100*#0##` (Auto / restore scheduled programming command)
-    - `*#4*#0*#14*<temp>*<mode>##` (Target temperature setpoint command)
+    - `*4*303*#0##` / `*4*303*#0#N##` (Central unit OFF command)
+    - `*4*1*#0##` / `*4*1*#0#N##` (Heating season command)
+    - `*4*0*#0##` / `*4*0*#0#N##` (Conditioning season command)
+    - `*4*3100*#0##` / `*4*3100*#0#N##` (Auto / restore scheduled programming command)
+    - `*#4*#0*#14*<temp>*3##` / `*#4*#0#N*#14*<temp>*3##` (Target temperature setpoint command, `5.0..40.0 °C` on `#0` and `5.0..35.0 °C` on `#0#N`)
 
-    *(Note: Home Assistant's mode switch on `#0` does not send `WHAT = 103` or `102` — Heating OFF and Antifreeze protection — it sends the frames listed above; they reach it as status reports from thermostats/central units on the bus.)*
+    *(Note: Home Assistant's mode switch on `#0` / `#0#N` does not send `WHAT = 103` or `102` — Heating OFF and Antifreeze protection — it sends the frames listed above; they reach it as status reports from thermostats/central units on the bus.)*
 3. **Inbound Operating Mode & Status Broadcasts**: The physical central unit broadcasts events across the bus whenever its state changes:
 
     - Operating mode status: `*4*110*#0##` (Manual Heating status), `*4*210*#0##` (Manual Cooling / Conditioning status), `*4*311*#0##` (Programmed/automatic generic status; mapped to `HVACMode.AUTO` in Home Assistant), `*4*303*#0##` / `*4*103*#0##` (OFF status), `*4*202*#0##` (thermal protection status, conditioning season), `*4*102*#0##` (antifreeze status, heating season). Thermal protection and antifreeze are not OFF: the central unit keeps its season and holds the protection setpoint, so the entity shows `cool` / `heat` with the attribute `central_operation` (`thermal_protection` / `antifreeze`). A `3550` answers a season frame with that season's protection and stays there, or answers nothing when it is already in that season, in protection or off; that is why `heat` / `cool` on `#0` follow the season frame with `*4*3100*#0##` when the central unit has reported protection, off or the other season (live F461 + F455, 2026-11-18).
     - Target temperature setpoints: `*4*110#<temp>*#0##` (Heating setpoint), `*4*210#<temp>*#0##` (Cooling setpoint).
     - Remote control / local adjustments: `*4*20*#0##`, `*4*21*#0##`, `*4*40*#0##`.
     - Programs & scenarios: `*4*1101*#0##` .. `*4*1103*#0##` (Weekly heating programs 1..3), `*4*1201*#0##` .. `*4*1216*#0##` (Scenarios 1..16).
-4. **Canonical Status Polling**: Central unit `#0` is queried with plain status request `*#4*#0##`, avoiding the rejected Dimension 14 query (`*#4*#0*14##`) while ensuring the central unit's initial state is populated at startup.
-5. **Subordinate Coordination**: When the central unit changes seasonal mode (either via command or inbound broadcast event), it dispatches an internal event (`myhome_central_mode_<mac>`) so non-standalone subordinate zones synchronize their operating mode immediately.
+4. **Canonical Status Polling**: Central units are queried with plain status requests (`*#4*#0##` for `#0`, `*#4*#0#N##` for `#0#N`), avoiding the rejected Dimension 14 query (`*#4*#0*14##`) while ensuring initial state is populated at startup.
+5. **Subordinate Coordination (`#0` only)**: When a 99-zone central unit (`#0`) changes seasonal mode (either via command or inbound broadcast event), it dispatches an internal event (`myhome_central_mode_<mac>`) so non-standalone subordinate zones synchronize their operating mode immediately. A 4-zone central unit (`#0#N`) never dispatches `myhome_central_mode_<mac>`: its subordinate zones (`N+1..N+3`) follow their own direct bus reports.
 6. **Bus Discovery Isolation**: All broadcast frames emitted by a 3550 central unit carry address `#0`. They never resolve to or invent phantom zone `99` (commercial name *"Centrale termoregolazione 99 zone"*). If an installation physically includes a Zone 99 thermostat, on-wire frames directed to zone 99 (`*4*...*99##`) will discover and manage it normally.
 
 *(#582, #629)*
@@ -222,12 +222,13 @@ Central units coordinate with the plant as follows:
 
 Several BTicino / Legrand gateway firmwares deterministically NACK, drop, or crash on specific `WHO = 4` requests. The runtime enforces model-specific protocol guards in `gateway.py`, `climate.py`, and `services.py` before any frame reaches the TCP command queue:
 
-- **`GENERAL_ZONE_REQUEST_REFUSED`**: Broadcast `*#4*0##` status sweeps are suppressed on `F450`, `F454`, `F455`, `F459`, `F460`, `F461`, `H4684`, `MH200`, `MH201`, `MH202`, and `MyHomeServer1`, where firmware returns immediate NACK or silent timeout (a physical `F455` 1.0.76: an ACK after about 9 s and no frame).
+- **`GENERAL_ZONE_REQUEST_REFUSED`**: Broadcast `*#4*0##` status sweeps are suppressed on `3488`, `F450`, `F453`, `F453AV`, `F454`, `F455`, `F459`, `F460`, `F461`, `H4684`, `MH200`, `MH200N`, `MH201`, `MH202`, and `MyHomeServer1`, where firmware returns immediate NACK, stalls on non-existent zone 0 (Gen B QUIRK-15), or times out silently (a physical `F455` 1.0.76: an ACK after about 9 s and no frame).
 - **`ZONE_ACTUATOR_REQUEST_REFUSED` (`F455`)**: On `F455`, `*#4*0##` returns nothing, `*#4*<zone>*20##` is refused immediately, and unanswered `*#4*<zone>##` polls stall the command socket for ~9 s. Climate zones skip startup polling and zone-wide `*#4*<zone>*20##` watches.
 - **`KNOB_READ_IN_SILENT_ZONE_POLL` (`F455`)**: The delayed sequential direct-read recovery described above (30 s after the sweep: `*#4*<zone>*0##`, `*13##`, `*14##`, `*12##`, `*#4*<zone>#<N>*20##` for each actuator the zone had reported before the restart, or for actuator 1 when there is none, and on `F455` `*#4*<zone>*19##` last, for what a zone has not reported) runs on every gateway and has no model table. Only on `F455` is the knob read `*#4*<zone>*13##` part of that sequence instead of being sent when the zone is added (#466, #674).
 - **Local-bus `#4#II` write refusal**: Gateway translators do not implement `#4#<interface>` sub-bus routing on `WHO = 4` thermoregulation writes; outbound `WHO = 4` frames carrying `#4#II` are refused rather than stalling or NACKing on the gateway.
 - **`HUMIDITY_REQUEST_REFUSED`**: Explicit Dimension 60 (`*#4*<zone>*60##`) humidity polls are suppressed on `F450`, `F453`, `F453AV`, `F454`, `F455`, `H4684`, `MH200`, `MH200N`, and `MH202` (zones still decode unsolicited Dimension 60 reports whenever broadcast on the bus).
 - **`ACTUATOR_REQUEST_REFUSED`**: Explicit Dimension 20 (`*#4*<zone>*20##`) actuator status polls are suppressed on `F453`, `F453AV`, `H4684`, `MH200`, `MH200N`, and `MH202`. The actuator form (`*#4*<zone>#<N>*20##`: a thermo actuator switch, and actuator 1 in the silent-zone poll) is suppressed only on `H4684` and `MH200` (`ACTUATOR_FORM_REQUEST_REFUSED`).
+- **`PUMP_ACTUATOR_REQUEST_REFUSED`**: Direct zone-0 circulation-pump Dimension 20 polls (`*#4*0#N*20##`) are dropped before the bus on `F450`, `F454`, `F459`, `H4684`, and `MH200`. On `F450`, `F454`, and `F459`, local `0#N` watches fall back to the plant-wide `*#4*0#0*20##` sweep without coalescing regular zone queries; on `H4684` and `MH200`, direct Dimension 20 pump polls are suppressed.
 - **Non-split Dimension 22 crash guard (`is_refused_dimension_22`)**: Non-split `WHO = 4` Dimension 22 queries such as `*#4*1*22##` or `*#4*0*22##` crash the thermostat daemon on `F461`, `F454`, and `MH200N` and are refused in `myhome.send_message` (split addressing `*#4*3#Z#N*22##` remains permitted).
 
 ---

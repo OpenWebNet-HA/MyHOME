@@ -130,8 +130,6 @@ class MyhomeOptionsFlowHandler(
             parsed_ignored, is_valid = validate_ignored_addresses(ignored_raw)
             if not is_valid:
                 errors[CONF_IGNORED_ADDRESSES] = "invalid_ignored_address"
-            else:
-                self.options[CONF_IGNORED_ADDRESSES] = parsed_ignored
 
             # As for the ignored addresses: a cleared field is left out of user_input.
             standalone_zones, zones_valid = validate_standalone_zones(
@@ -139,10 +137,21 @@ class MyhomeOptionsFlowHandler(
             )
             if not zones_valid:
                 errors[CONF_STANDALONE_ZONES] = "invalid_standalone_zone"
-            else:
-                self.options[CONF_STANDALONE_ZONES] = standalone_zones
+
+            normalized_host: str | None = None
+            try:
+                normalized_host = str(
+                    ipaddress.IPv4Address(user_input.get(CONF_ADDRESS))
+                )
+            except ipaddress.AddressValueError:
+                errors[CONF_ADDRESS] = "invalid_ip"
 
             if not errors:
+                self._apply_topology(user_input, errors)
+
+            if not errors:
+                self.options[CONF_IGNORED_ADDRESSES] = parsed_ignored
+                self.options[CONF_STANDALONE_ZONES] = standalone_zones
                 self.options.update({CONF_WORKER_COUNT: user_input[CONF_WORKER_COUNT]})
                 self.options.update(
                     {CONF_GENERATE_EVENTS: user_input[CONF_GENERATE_EVENTS]}
@@ -158,7 +167,6 @@ class MyhomeOptionsFlowHandler(
                 )
 
                 self._persist_audio_options(user_input)
-                self._apply_topology(user_input, errors)
 
                 _model_update = False
                 if CONF_NAME in user_input and user_input[CONF_NAME] != self.data.get(
@@ -170,59 +178,82 @@ class MyhomeOptionsFlowHandler(
                     self.data["model_source"] = IDENTIFICATION_MANUAL
                     _model_update = True
 
+                normalized_password = user_input.get(CONF_OWN_PASSWORD) or None
                 _data_update = (
                     not (
-                        self.data.get(CONF_HOST) == user_input.get(CONF_ADDRESS)
-                        and self.data.get(CONF_PASSWORD)
-                        == user_input.get(CONF_OWN_PASSWORD)
+                        self.data.get(CONF_HOST) == normalized_host
+                        and (self.data.get(CONF_PASSWORD) or None)
+                        == normalized_password
                     )
                     or _model_update
                 )
-                self.data.update({CONF_HOST: user_input.get(CONF_ADDRESS)})
-                self.data.update({CONF_PASSWORD: user_input.get(CONF_OWN_PASSWORD)})
+                self.data.update({CONF_HOST: normalized_host})
+                self.data.update({CONF_PASSWORD: normalized_password})
 
-                try:
-                    self.data[CONF_HOST] = str(
-                        ipaddress.IPv4Address(self.data[CONF_HOST])
+                if _data_update:
+                    update_kwargs: dict[str, typing.Any] = {"data": self.data}
+                    if _model_update and self.config_entry.title.endswith("Gateway"):
+                        update_kwargs["title"] = f"{user_input[CONF_NAME]} Gateway"
+                    self.hass.config_entries.async_update_entry(
+                        self.config_entry, **update_kwargs
                     )
-                except ipaddress.AddressValueError:
-                    errors[CONF_ADDRESS] = "invalid_ip"
-
-                if not errors:
-                    if _data_update:
-                        update_kwargs: dict[str, typing.Any] = {"data": self.data}
-                        if _model_update and self.config_entry.title.endswith("Gateway"):
-                            update_kwargs["title"] = f"{user_input[CONF_NAME]} Gateway"
-                        self.hass.config_entries.async_update_entry(
-                            self.config_entry, **update_kwargs
+                    # OptionsFlowWithReload only schedules a reload when entry.options
+                    # change. When only connection data changed (host, password, model)
+                    # and options remain identical, schedule reload explicitly so the
+                    # integration restarts with the new connection parameters.
+                    if self.config_entry.options == self.options:
+                        self.hass.config_entries.async_schedule_reload(
+                            self.config_entry.entry_id
                         )
-                        # OptionsFlowWithReload only schedules a reload when entry.options
-                        # change. When only connection data changed (host, password, model)
-                        # and options remain identical, schedule reload explicitly so the
-                        # integration restarts with the new connection parameters.
-                        if self.config_entry.options == self.options:
-                            self.hass.config_entries.async_schedule_reload(
-                                self.config_entry.entry_id
-                            )
 
-                    return self.async_create_entry(title="", data=self.options)
+                return self.async_create_entry(title="", data=self.options)
 
         # ── Build form schema ─────────────────────────────────────────────
+        submitted = user_input if (errors and user_input is not None) else None
         model_options = [m for m in SUPPORTED_GATEWAY_MODELS]
         current_model = self.data.get(CONF_NAME, "MyHomeServer1")
+        if submitted and submitted.get(CONF_NAME):
+            current_model = submitted[CONF_NAME]
         if current_model not in model_options:
             model_options.insert(0, current_model)
         # An entry that never finished setup since upgrading still stores a count
         # above its gateway's limit; do not offer it back only to reject it.
-        suggested_workers = int(self.options.get(CONF_WORKER_COUNT, 1))
+        suggested_workers = int(
+            submitted[CONF_WORKER_COUNT]
+            if submitted and CONF_WORKER_COUNT in submitted
+            else self.options.get(CONF_WORKER_COUNT, 1)
+        )
         current_limit = command_session_limit(current_model)
         if current_limit is not None:
             suggested_workers = min(suggested_workers, current_limit)
 
+        suggested_ignored = (
+            str(submitted.get(CONF_IGNORED_ADDRESSES) or "")
+            if submitted is not None
+            else (
+                "\n".join(self.options.get(CONF_IGNORED_ADDRESSES, []))
+                if isinstance(self.options.get(CONF_IGNORED_ADDRESSES), list)
+                else str(self.options.get(CONF_IGNORED_ADDRESSES) or "")
+            )
+        )
+        suggested_standalone = (
+            str(submitted.get(CONF_STANDALONE_ZONES) or "")
+            if submitted is not None
+            else ", ".join(
+                str(zone) for zone in self.options.get(CONF_STANDALONE_ZONES) or []
+            )
+        )
+
         schema_dict: dict[typing.Any, typing.Any] = {
             Required(
                 CONF_ADDRESS,
-                description={"suggested_value": self.data.get(CONF_HOST) or ""},
+                description={
+                    "suggested_value": (
+                        submitted.get(CONF_ADDRESS, "")
+                        if submitted is not None
+                        else (self.data.get(CONF_HOST) or "")
+                    )
+                },
             ): str,
             vol.Optional(
                 CONF_NAME,
@@ -230,7 +261,13 @@ class MyhomeOptionsFlowHandler(
             ): vol.Any(In(model_options), cv.string),
             vol.Optional(
                 CONF_OWN_PASSWORD,
-                description={"suggested_value": self.data.get(CONF_PASSWORD) or ""},
+                description={
+                    "suggested_value": (
+                        submitted.get(CONF_OWN_PASSWORD) or ""
+                        if submitted is not None
+                        else (self.data.get(CONF_PASSWORD) or "")
+                    )
+                },
             ): vol.Maybe(str),
             Required(
                 CONF_WORKER_COUNT,
@@ -239,21 +276,33 @@ class MyhomeOptionsFlowHandler(
             Required(
                 CONF_GENERATE_EVENTS,
                 description={
-                    "suggested_value": self.options.get(CONF_GENERATE_EVENTS, False)
+                    "suggested_value": (
+                        submitted.get(CONF_GENERATE_EVENTS, False)
+                        if submitted is not None
+                        else self.options.get(CONF_GENERATE_EVENTS, False)
+                    )
                 },
             ): bool,
             vol.Optional(
                 CONF_BROADCAST_RESYNC,
                 description={
-                    "suggested_value": self.options.get(CONF_BROADCAST_RESYNC, True)
+                    "suggested_value": (
+                        submitted.get(CONF_BROADCAST_RESYNC, True)
+                        if submitted is not None
+                        else self.options.get(CONF_BROADCAST_RESYNC, True)
+                    )
                 },
                 default=True,
             ): bool,
             vol.Optional(
                 CONF_TRANSITION_MODE,
                 description={
-                    "suggested_value": self.options.get(
-                        CONF_TRANSITION_MODE, DEFAULT_TRANSITION_MODE
+                    "suggested_value": (
+                        submitted.get(CONF_TRANSITION_MODE, DEFAULT_TRANSITION_MODE)
+                        if submitted is not None
+                        else self.options.get(
+                            CONF_TRANSITION_MODE, DEFAULT_TRANSITION_MODE
+                        )
                     )
                 },
             ): selector.SelectSelector(
@@ -278,37 +327,38 @@ class MyhomeOptionsFlowHandler(
             vol.Optional(
                 CONF_AUTO_JOIN_STREAMING,
                 description={
-                    "suggested_value": self.options.get(
-                        CONF_AUTO_JOIN_STREAMING, DEFAULT_AUTO_JOIN_STREAMING
+                    "suggested_value": (
+                        submitted.get(
+                            CONF_AUTO_JOIN_STREAMING, DEFAULT_AUTO_JOIN_STREAMING
+                        )
+                        if submitted is not None
+                        else self.options.get(
+                            CONF_AUTO_JOIN_STREAMING, DEFAULT_AUTO_JOIN_STREAMING
+                        )
                     )
                 },
                 default=DEFAULT_AUTO_JOIN_STREAMING,
             ): selector.BooleanSelector(),
             vol.Optional(
                 CONF_IGNORED_ADDRESSES,
-                description={
-                    "suggested_value": "\n".join(
-                        self.options.get(CONF_IGNORED_ADDRESSES, [])
-                    )
-                    if isinstance(self.options.get(CONF_IGNORED_ADDRESSES), list)
-                    else str(self.options.get(CONF_IGNORED_ADDRESSES) or "")
-                },
+                description={"suggested_value": suggested_ignored},
             ): vol.Maybe(
                 selector.TextSelector(selector.TextSelectorConfig(multiline=True))
             ),
             vol.Optional(
                 CONF_STANDALONE_ZONES,
-                description={
-                    "suggested_value": ", ".join(
-                        str(zone) for zone in self.options.get(CONF_STANDALONE_ZONES) or []
-                    )
-                },
+                description={"suggested_value": suggested_standalone},
             ): vol.Maybe(selector.TextSelector()),
             vol.Optional(
                 CONF_TUNER_PICTURES,
                 description={
                     "suggested_value": str(
-                        self.options.get(CONF_TUNER_PICTURES) or ""
+                        (
+                            submitted.get(CONF_TUNER_PICTURES)
+                            if submitted is not None
+                            else self.options.get(CONF_TUNER_PICTURES)
+                        )
+                        or ""
                     )
                 },
             ): vol.Maybe(
@@ -316,8 +366,8 @@ class MyhomeOptionsFlowHandler(
             ),
         }
 
-        self._append_audio_schema(schema_dict)
-        self._append_topology_schema(schema_dict)
+        self._append_audio_schema(schema_dict, user_input=submitted)
+        self._append_topology_schema(schema_dict, user_input=submitted)
 
         return self.async_show_form(
             step_id="user",

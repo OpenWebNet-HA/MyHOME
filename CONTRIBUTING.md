@@ -112,13 +112,17 @@ Reproduce the issue, download the full log (**Settings ➔ System ➔ Logs ➔ D
 
 To maintain production stability and protect our release pipelines, this repository enforces a **Strict PR-Only Workflow**:
 
-- **No Direct Commits to Main/Master:** Direct pushes to `master`, `main`, or active release branches are blocked by branch protection rules for all contributors and maintainers.
-- **Pull Request Required:** All changes—no matter how small—must arrive via a Pull Request opened against `master` (or the targeted milestone branch).
+- **No Direct Commits to Protected Branches (`bypass_actors: []`):** Direct pushes, force-pushes, and branch deletions on `master`, `main`, `v2-*`, `release/*`, and `chore/release-*` are blocked by zero-bypass Repository Rulesets for all contributors and Organization Owners alike. All Git tags are similarly protected against deletion and force-updates (`release-tags`).
+- **Pull Request Required:** All changes—no matter how small—must arrive via a Pull Request opened against `master` (or the targeted milestone/release branch).
 - **Mandatory Passing CI:** A PR cannot be merged unless all required GitHub Actions checks pass:
-    - `validate` (Home Assistant Marketplace / HACS schema and repository validation)
+    - `validate` (Home Assistant Marketplace / HACS schema and `hassfest` validation)
     - `Validate PyPI Packaging Standards` (`build`, `twine check --strict`, `check-wheel-contents`)
-    - `test-coverage` (Pytest suite execution and 100% coverage enforcement)
-- **Review Approvals:** At least one maintainer review approval is required prior to merge.
+    - `Run Pytest Suite & Coverage (Python 3.14)` and `test-coverage` (Pytest suite execution and 100% coverage enforcement)
+    - `mypy-ratchet`, `Audit quality_scale.yaml`, and `OWNd (pinned / Py3.14)`
+- **Compulsory Non-Author Owner Audit (`@OpenWebNet-HA/owners`):**
+    - Every Pull Request requires at least **1 approving review** from a member of `@OpenWebNet-HA/owners` (`.github/CODEOWNERS` + required reviewer ruleset) who is **neither the PR author nor the author of the most recent push** (`require_last_push_approval: true`).
+    - Any new commit pushed to a PR branch automatically dismisses prior approvals (`dismiss_stale_reviews_on_push: true`), and every review comment thread must be resolved before merging (`required_review_thread_resolution: true`).
+    - AI coding agents may push topic branches (`feat/*`, `fix/*`, `docs/*`, `test/*`), open/update PRs, and post `COMMENT` or `REQUEST_CHANGES` review notes, **never** approve or merge a co-owner's PR without explicit human instruction or bypass repository rulesets.
 
 ### Recommended Git Workflow
 

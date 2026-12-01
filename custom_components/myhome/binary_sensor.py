@@ -1,10 +1,14 @@
-"""Support for MyHome binary sensors (dry contacts and motion sensors)."""
+"""Support for MyHome binary sensors (dry contacts, auxiliary channels, motion sensors, and WHO=4 circulation pumps)."""
 from __future__ import annotations
 
+import inspect
+import re
+import types
 import typing
+from collections import defaultdict
 from collections.abc import Mapping
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 from homeassistant.components.binary_sensor import (  # type: ignore[attr-defined, unused-ignore]
     DOMAIN as PLATFORM,
@@ -19,7 +23,7 @@ from homeassistant.const import (
     CONF_NAME,
     STATE_ON,
 )
-from homeassistant.core import CALLBACK_TYPE, HassJob, HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, HassJob, HomeAssistant, State, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import (
     async_dispatcher_connect,
@@ -34,8 +38,11 @@ from OWNd.message import (
     MESSAGE_TYPE_MOTION_TIMEOUT,
     MESSAGE_TYPE_PIR_SENSITIVITY,
     OWNAuxEvent,
+    OWNCommand,
     OWNDryContactCommand,
     OWNDryContactEvent,
+    OWNHeatingCommand,
+    OWNHeatingEvent,
     OWNLightingCommand,
     OWNLightingEvent,
 )
@@ -45,6 +52,7 @@ from .const import (
     CONF_DEVICE_CLASS,
     CONF_DEVICE_MODEL,
     CONF_ENTITY_NAME,
+    CONF_ICON,
     CONF_INVERTED,
     CONF_INVERTED_BINARY_SENSORS,
     CONF_MANUFACTURER,
@@ -56,14 +64,27 @@ from .const import (
     SIGNAL_NEW_BINARY_SENSOR,
     normalize_where,
 )
-from .discovery import Address, DeviceContext, PlatformDiscovery, is_motion_end
+from .discovery import (
+    Address,
+    DeviceContext,
+    PlatformDiscovery,
+    is_motion_end,
+    prune_companions_for_removed_entity,
+)
 from .gateway import MyHOMEGatewayHandler
 from .myhome_device import MyHOMEEntity
+from .thermo_switch import has_thermo_switch_subentry, load_thermo_switch_subentries
 from .where_grammar import (
     bus_interface_from_message,
     canonical_contact_where,
+    canonical_point_spelling,
     contact_where_aliases,
     padded_contact_where,
+    parse_thermo_actuator_where,
+    thermo_dim20_is_active,
+    thermo_dim20_level,
+    thermo_pump_call_info,
+    thermo_pump_dim20_target,
     where_param,
 )
 
@@ -125,10 +146,21 @@ ALL_DEVICE_CLASS_SUFFIXES = tuple(
 )
 
 
+def _supports_config_subentry_id(cb: Any) -> bool:
+    """Return True if ``async_add_entities`` accepts ``config_subentry_id``."""
+    target = inspect.unwrap(getattr(cb, "func", cb))
+    code = getattr(target, "__code__", None)
+    if not isinstance(code, types.CodeType):
+        return False
+    n_args = code.co_argcount + code.co_kwonlyargcount
+    return "config_subentry_id" in code.co_varnames[:n_args]
+
+
 async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
     """Set up the binary sensors of a gateway: dry contacts (WHO=25), auxiliary
-    channels (WHO=9) and motion sensors (WHO=1), each restored from the registry,
-    then created from myhome.yaml, then discovered from the bus.
+    channels (WHO=9), motion sensors (WHO=1), and WHO=4 circulation pumps (``0#N``),
+    each restored from the registry, then created from myhome.yaml / subentries,
+    then discovered from the bus (WHO 1/25 only).
 
     Unique ids carry the device class (``{mac}-25-31-opening``), and the same
     contact may be spelled ``0031`` or ``31``: every entity is remembered under
@@ -138,13 +170,14 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
     answers to both.
     """
     runtime = config_entry.runtime_data
+    load_thermo_switch_subentries(config_entry, runtime.platforms)
     gateway = runtime.gateway
     mac = config_entry.data[CONF_MAC]
     configured = runtime.platforms.get(PLATFORM, {})
 
     def registry_address(who: str):  # type: ignore
         def address_of(entry) -> Address | None:  # type: ignore
-            classified = _classify_registry_entry(entry, gateway.mac, mac)
+            classified = _classify_registry_entry(entry, gateway.mac, mac, configured=configured)
             if classified is None or classified[0] != who:
                 return None
             return Address.from_device_id(classified[1])
@@ -157,6 +190,9 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
 
     ctx_discovery: dict[str, PlatformDiscovery] = {}
 
+    def _matching_who_cfg(cfg: dict[str, Any], who: str) -> dict[str, Any]:
+        return cfg if cfg and str(cfg.get(CONF_WHO, who)) == who else {}
+
     # ── WHO 25: dry contacts ────────────────────────────────────────────
     def build_dry_contact(ctx: DeviceContext) -> MyHOMEDryContact:
         if ctx.source == "yaml":
@@ -165,7 +201,9 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             name, model = cfg[CONF_NAME], "Dry Contact"
         elif ctx.source == "registry":
             candidate = ctx.address.key
-            cfg = _first_config(configured, *dry_contact_config_keys(candidate))
+            cfg = _matching_who_cfg(ctx.cfg, "25") or _first_config(
+                configured, *dry_contact_config_keys(candidate)
+            )
             where = Address.from_config(candidate, cfg).key if cfg else candidate
             norm_where, clean_norm = normalize_where(where), normalize_where(where.split("-")[-1])
             device_id = candidate if candidate in configured else (norm_where or clean_norm or where.split("-")[-1])
@@ -210,10 +248,12 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             device_class, name = cfg.get(CONF_DEVICE_CLASS) or cfg.get("device_class"), cfg[CONF_NAME]
         else:
             candidate = ctx.address.where
-            clean_candidate = candidate.split("-")[-1]
-            cfg = _first_config(configured, f"9-{candidate}", f"9-{clean_candidate}", candidate, clean_candidate)
+            clean_candidate = candidate.removeprefix("9-")
+            cfg = _matching_who_cfg(ctx.cfg, "9") or _first_config(
+                configured, f"9-{clean_candidate}", f"9-{candidate}", candidate, clean_candidate
+            )
             where = str(cfg.get(CONF_WHERE, clean_candidate or candidate))
-            clean_where = where.split("-")[-1]
+            clean_where = where.removeprefix("9-")
             device_id = clean_where or clean_candidate or candidate
             device_class = cfg.get(CONF_DEVICE_CLASS) or getattr(ctx.registry_entry, "original_device_class", None)
             name = cfg.get(CONF_NAME, f"Auxiliary Channel {clean_where}")
@@ -241,12 +281,12 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             name = cfg[CONF_NAME]
         elif ctx.source == "registry":
             raw = ctx.address.key
-            clean_raw = raw.split("-")[-1]
             norm_raw = binary_sensor_canonical_where("1", raw)
-            clean_norm = binary_sensor_canonical_where("1", clean_raw)
-            cfg = _first_config(configured, f"1-{norm_raw}", f"1-{raw}", norm_raw, raw, clean_norm, clean_raw)
+            cfg = _matching_who_cfg(ctx.cfg, "1") or _first_config(
+                configured, *_motion_config_keys(raw)
+            )
             where = Address.from_config(raw, cfg).key if cfg else (norm_raw or raw)
-            device_id = raw if raw in configured else (norm_raw or clean_norm or clean_raw)
+            device_id = raw if raw in configured else (norm_raw or raw)
             reg_dev_id = getattr(ctx.registry_entry, "device_id", None)
             if isinstance(reg_dev_id, str) and reg_dev_id:
                 existing_dev = dr.async_get(hass).async_get(reg_dev_id)
@@ -255,7 +295,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
                         if dom == DOMAIN and "-1-" in ident:
                             device_id = ident.split("-1-", 1)[1]
                             break
-            default_label = ctx.address.suffix if ctx.address.interface else (clean_norm or clean_raw)
+            default_label = Address.from_device_id(norm_raw or raw).suffix
             name = cfg.get(CONF_NAME, f"Motion Sensor {default_label}")
         else:
             cfg, where, device_id = {}, ctx.address.key, ctx.address.key
@@ -293,11 +333,16 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
         spellings = _spellings_for(ctx.who)
         keys = [ctx.key, ctx.config_id or "", *spellings(ctx.address.key)]
         if ctx.source != "bus":
-            cfg = (
-                _first_config(configured, *dry_contact_config_keys(ctx.address.key))
-                if ctx.source == "registry" and ctx.who == "25"
-                else ctx.cfg
-            )
+            if ctx.source == "registry" and ctx.who == "25":
+                cfg = _matching_who_cfg(ctx.cfg, "25") or _first_config(
+                    configured, *dry_contact_config_keys(ctx.address.key)
+                )
+            elif ctx.source == "registry" and ctx.who == "1":
+                cfg = _matching_who_cfg(ctx.cfg, "1") or _first_config(
+                    configured, *_motion_config_keys(ctx.address.key)
+                )
+            else:
+                cfg = ctx.cfg
             if cfg.get(CONF_WHERE):
                 keys.extend(spellings(Address.from_config(ctx.key, cfg).key))
         return [k for k in keys if k]
@@ -313,8 +358,117 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             return
         claim = getattr(gateway, "claim_in_flight_dimension_where", None)
         where = claim(1, dimension) if callable(claim) else None
-        if isinstance(where, str) and where and any(k in ctx_discovery["1"].known for k in _spellings(where)):
+        if isinstance(where, str) and where and any(k in ctx_discovery["1"].known for k in _motion_spellings(where)):
             ctx_discovery["1"].route(message, Address.from_device_id(where))
+
+    # ── WHO 4: zone-0 circulation pump binary sensors (``0#1``..``0#9``) ──
+    def who4_pump_registry_address(entry: Any) -> Address | None:
+        classified = _classify_registry_entry(entry, gateway.mac, mac)
+        if classified is None or classified[0] != "4":
+            return None
+        base = Address.from_device_id(classified[1])
+        return Address(f"4-{base.clean_where}", base.interface)
+
+    def stale_thermo_pump(entry: Any, ctx: DeviceContext) -> bool:
+        if str(ctx.cfg.get(CONF_WHO) or "") == "4":
+            return False
+        return not has_thermo_switch_subentry(
+            config_entry,
+            ctx.address.clean_where,
+            ctx.address.interface,
+            subentry_id=getattr(entry, "config_subentry_id", None),
+            platform="binary_sensor",
+        )
+
+    def build_thermo_pump(ctx: DeviceContext) -> MyHOMEThermoPumpBinarySensor | None:
+        cfg = ctx.cfg
+        try:
+            norm_where, zone, actuator, norm_if = parse_thermo_actuator_where(
+                ctx.address.clean_where, ctx.address.interface
+            )
+        except ValueError:
+            return None
+        if zone != "0" or actuator is None:
+            return None
+        suffix = f"{norm_where}I{norm_if}" if norm_if else norm_where
+        name_val = cfg.get(CONF_NAME)
+        name = str(name_val) if name_val else f"Thermo Pump {suffix}"
+        raw_entity_name = cfg.get(CONF_ENTITY_NAME)
+        entity_name = str(raw_entity_name) if raw_entity_name is not None else None
+        raw_icon = cfg.get(CONF_ICON)
+        icon = str(raw_icon) if raw_icon is not None else None
+        device_class = (
+            cfg.get(CONF_DEVICE_CLASS)
+            or cfg.get("device_class")
+            or BinarySensorDeviceClass.RUNNING
+        )
+        manufacturer = str(cfg.get(CONF_MANUFACTURER) or "BTicino S.p.A.")
+        model = str(cfg.get(CONF_DEVICE_MODEL) or "Thermo Pump Actuator")
+        device_id = f"{norm_where}{BUS_ROUTING}{norm_if}" if norm_if else norm_where
+        raw_sub_id = cfg.get("subentry_id")
+        subentry_id = str(raw_sub_id) if raw_sub_id else None
+        return MyHOMEThermoPumpBinarySensor(
+            hass=hass,
+            name=name,
+            entity_name=entity_name,
+            icon=icon,
+            device_id=device_id,
+            where=norm_where,
+            actuator=actuator,
+            interface=norm_if,
+            device_class=str(device_class),
+            manufacturer=manufacturer,
+            model=model,
+            gateway=gateway,
+            subentry_id=subentry_id,
+        )
+
+    def thermo_pump_known_keys(ctx: DeviceContext) -> list[str]:
+        norm_where, _zone, _act, norm_if = parse_thermo_actuator_where(
+            ctx.address.clean_where, ctx.address.interface
+        )
+        pump_key = f"{norm_where}{BUS_ROUTING}{norm_if}" if norm_if else norm_where
+        bus_key = norm_if or "local"
+        return [
+            k
+            for k in (
+                ctx.key,
+                f"4-{ctx.address.clean_key}",
+                ctx.config_id or "",
+                f"thermo_pump:{pump_key}",
+                f"thermo_pump_bs_bus:{bus_key}",
+            )
+            if k
+        ]
+
+    def thermo_pump_bus_address(message: Any) -> Address | None:
+        dim20_target = thermo_pump_dim20_target(message)
+        if dim20_target is not None:
+            pump_id, iface = dim20_target
+            return Address(f"4-0#{pump_id}", iface)
+        call = thermo_pump_call_info(message)
+        if call is not None and call[2] is not None:
+            return Address(f"4-0#{call[2]}", call[3])
+        return None
+
+    def thermo_pump_route_keys(message: Any, address: Address | None) -> list[str]:
+        dim20_target = thermo_pump_dim20_target(message)
+        if dim20_target is not None:
+            pump_id, iface = dim20_target
+            pump_key = f"0#{pump_id}{BUS_ROUTING}{iface}" if iface else f"0#{pump_id}"
+            return [f"thermo_pump:{pump_key}"]
+        call = thermo_pump_call_info(message)
+        if call is not None:
+            _active, _calling_zone, call_pump, call_iface = call
+            if call_pump is not None:
+                pump_key = (
+                    f"0#{call_pump}{BUS_ROUTING}{call_iface}"
+                    if call_iface
+                    else f"0#{call_pump}"
+                )
+                return [f"thermo_pump:{pump_key}"]
+            return [f"thermo_pump_bs_bus:{call_iface or 'local'}"]
+        return []
 
     common = dict(hass=hass, config_entry=config_entry, async_add_entities=async_add_entities, platform=PLATFORM)
     ctx_discovery["25"] = PlatformDiscovery(
@@ -333,14 +487,35 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
         registry_address=registry_address("1"), reject_registry_entry=duplicate,
         accept=yaml_who(1, BinarySensorDeviceClass.MOTION),
         known_keys=known_keys, route_keys=route_keys, address=_motion_address,
+        peer_spellings=_motion_peer_spellings,
         on_general=anonymous_sensor_reply, **common,  # type: ignore
+    )
+    ctx_discovery["4"] = PlatformDiscovery(
+        who="4", event_type=None, build=build_thermo_pump,
+        announce=False, general_is_device=True,
+        registry_address=who4_pump_registry_address, reject_registry_entry=stale_thermo_pump,
+        accept=lambda ctx: ctx.source != "bus" and str(ctx.cfg.get(CONF_WHO) or "") == "4",
+        known_keys=thermo_pump_known_keys, route_keys=thermo_pump_route_keys,
+        address=thermo_pump_bus_address,
+        yaml_device_id=lambda address: f"4-{address.clean_key}", **common,  # type: ignore
     )
 
     entities: list[Entity] = []
     for discovery in ctx_discovery.values():
         entities.extend(discovery.start(listen=False, add=False))
     if entities:
-        async_add_entities(entities)
+        if _supports_config_subentry_id(async_add_entities):
+            by_subentry: defaultdict[str | None, list[Entity]] = defaultdict(list)
+            for ent in entities:
+                by_subentry[getattr(ent, "_subentry_id", None)].append(ent)
+            add_cb = cast(Any, async_add_entities)
+            for sub_id, group in by_subentry.items():
+                if sub_id is None:
+                    async_add_entities(group)
+                else:
+                    add_cb(group, config_subentry_id=sub_id)
+        else:
+            async_add_entities(entities)
 
     @callback
     def _handle_binary_sensor_message(msg: typing.Any) -> None:
@@ -356,7 +531,8 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
 
 def _spellings(where: str) -> list[str]:
     """``0031`` may also appear as ``31``, ``04#4#1`` as ``04#4#01``, and a legacy ``25-0031`` as either."""
-    clean = where.split("-")[-1]
+    head, dash, tail = where.partition("-")
+    clean = tail if dash and head.isascii() and head.isdigit() and "-" not in tail else where
     base, sep, iface = clean.partition(BUS_ROUTING)
     norm_clean = normalize_where(clean)
     if sep:
@@ -410,9 +586,69 @@ def _contact_peer_spellings(unique_id: str) -> list[str]:
     return list(dict.fromkeys(peers))
 
 
+def _motion_peer_spellings(unique_id: str) -> list[str]:
+    """Symmetric peer spellings for WHO 1 motion sensors (``0004`` <-> ``04``, with or without ``-1-``)."""
+    stem = _strip_class_suffix(unique_id)
+    head, sep, where = stem.rpartition("-")
+    if not sep or not head:
+        return []
+    if head.endswith("-1"):
+        mac_part = head[:-2]
+        if not mac_part or "-" in mac_part:
+            return []
+        alt_heads = (head, mac_part)
+    elif "-" not in head:
+        alt_heads = (head, f"{head}-1")
+    else:
+        return []
+    aliases = _motion_spellings(where)
+    suffix = unique_id[len(stem) :]
+    return list(
+        dict.fromkeys(
+            f"{h}-{alias}{suffix}"
+            for h in alt_heads
+            for alias in aliases
+            if f"{h}-{alias}{suffix}" != unique_id
+        )
+    )
+
+
+def _motion_spellings(where: str) -> list[str]:
+    """Spellings of a WHO 1 motion address, unifying Area-00 ``0001..0009`` with ``01..09``
+    and symmetric ``#4#01`` <-> ``#4#1`` F422 interface spellings."""
+    head, sep, _tail = where.rpartition("-")
+    if sep and head != "1":
+        return [where]
+    keys = _spellings(where)
+    extra: list[str] = []
+    for key in keys:
+        clean = key.split("-")[-1]
+        base, has_iface, iface = clean.partition(BUS_ROUTING)
+        iface_forms: tuple[str, ...] = ("",)
+        if has_iface:
+            if iface.isascii() and iface.isdigit() and 1 <= len(iface) <= 2 and int(iface) <= 15:
+                iface_forms = tuple(dict.fromkeys((iface, iface.zfill(2), str(int(iface)))))
+            else:
+                iface_forms = (iface,)
+        base_forms = [base]
+        if base.isascii() and base.isdigit():
+            if len(base) == 4 and base.startswith("000") and base[3] != "0":
+                base_forms.append(base[2:])
+            elif len(base) == 2 and base.startswith("0") and base[1] != "0":
+                base_forms.append(f"00{base}")
+        for b in base_forms:
+            for iff in iface_forms:
+                extra.append(f"{b}{BUS_ROUTING}{iff}" if has_iface else b)
+    return list(dict.fromkeys([*keys, *extra]))
+
+
 def _spellings_for(who: str) -> typing.Callable[[str], list[str]]:
-    """The spellings of an address of ``who``: only a WHO 25 contact has a padded one."""
-    return _contact_spellings if str(who) == "25" else _spellings
+    """The spellings of an address of ``who``: contacts carry 301/31 aliases and motion carries 0001..0009/01..09."""
+    if str(who) == "25":
+        return _contact_spellings
+    if str(who) == "1":
+        return _motion_spellings
+    return _spellings
 
 
 def dry_contact_config_keys(candidate: str) -> tuple[str, ...]:
@@ -451,6 +687,19 @@ def _first_config(configured: dict[str, Any], *keys: str) -> dict[str, Any]:
     return {}
 
 
+def _motion_config_keys(candidate: str) -> tuple[str, ...]:
+    """Config lookup keys for a WHO 1 motion sensor across canonical and raw spellings."""
+    norm = binary_sensor_canonical_where("1", candidate)
+    return tuple(
+        dict.fromkeys(
+            k
+            for s in (norm, candidate, *_motion_spellings(candidate))
+            if s
+            for k in (f"1-{s}", s)
+        )
+    )
+
+
 def binary_sensor_canonical_where(who: str, where: str) -> str:
     """Return canonical WHERE key for binary sensor options without normalizing WHO=9."""
     raw = str(where).removeprefix(f"{who}-")
@@ -461,6 +710,8 @@ def binary_sensor_canonical_where(who: str, where: str) -> str:
         norm_base = base.lstrip("0") or "0"
     else:
         norm_base = normalize_where(base) or base
+        if str(who) == "1":
+            norm_base = canonical_point_spelling(norm_base)
     if sep:
         norm_iface = (
             iface.zfill(2)
@@ -507,22 +758,72 @@ def _strip_class_suffix(candidate: str) -> str:
     return candidate
 
 
+def _strip_mac_prefix(unique_id: str, *macs: str) -> str:
+    """Strip a leading ``{mac}-`` prefix case-insensitively (colon or compact hex form)."""
+    uid_lower = unique_id.lower()
+    candidates: list[str] = []
+    for m in macs:
+        if not m:
+            continue
+        candidates.append(m)
+        compact = m.replace(":", "").replace("-", "")
+        if compact and compact != m:
+            candidates.append(compact)
+    for mac_cand in candidates:
+        prefix = f"{mac_cand.lower()}-"
+        if uid_lower.startswith(prefix):
+            return unique_id[len(prefix) :]
+    return unique_id
+
+
+_FOREIGN_MAC_PREFIX_RE = re.compile(
+    r"^(?:[0-9a-f]{2}(?::[0-9a-f]{2}){5}|[0-9a-f]{2}(?:-[0-9a-f]{2}){5}|[0-9a-f]{12})-",
+    re.ASCII | re.IGNORECASE,
+)
+
+
+def _is_configured_symbolic_who_key(
+    who: str,
+    raw_with_who: str,
+    configured: Mapping[str, Any] | None,
+) -> bool:
+    """Return True when ``"{who}-{rem}"`` is a symbolic (non-numeric) key present in ``configured``."""
+    if not configured or not raw_with_who.startswith(f"{who}-"):
+        return False
+    rem = raw_with_who[len(who) + 1 :]
+    rem_where = Address.from_device_id(rem).where
+    if not rem_where or (rem_where.isascii() and rem_where.isdigit()):
+        return False
+    addr = Address.from_device_id(raw_with_who)
+    return raw_with_who in configured or addr.where in configured
+
+
 def classify_binary_sensor_registry_entry(
-    entry: Any, gateway_mac: str, entry_mac: str
+    entry: Any,
+    gateway_mac: str,
+    entry_mac: str,
+    *,
+    configured: Mapping[str, Any] | None = None,
 ) -> tuple[str, str] | None:
     """``(who, candidate id)`` of a registry entry, from its unique id or device class.
 
-    Auxiliary channels first (an aux channel may carry the motion class), then
-    dry contacts, then motion sensors.
+    WHO=4 zone-0 pumps (``4-0#N``) first, then auxiliary channels (an aux channel
+    may carry the motion class), then dry contacts, then motion sensors.
     """
     unique_id = str(entry.unique_id or "")
-    after_mac = unique_id.replace(f"{gateway_mac}-", "", 1).replace(f"{entry_mac}-", "", 1)
-    if after_mac.startswith("9-") or "-9-" in unique_id:
-        raw = after_mac.replace("9-", "", 1) if after_mac.startswith("9-") else after_mac
-        return "9", _strip_class_suffix(raw)
+    after_mac = _strip_mac_prefix(unique_id, gateway_mac, entry_mac)
+    if (gateway_mac or entry_mac) and after_mac == unique_id and _FOREIGN_MAC_PREFIX_RE.match(unique_id):
+        return None
+    if after_mac.startswith("4-0#"):
+        return "4", _strip_class_suffix(after_mac[2:])
+    if after_mac.startswith("9-"):
+        clean_rem = _strip_class_suffix(after_mac[2:])
+        full_cand = f"9-{clean_rem}"
+        if _is_configured_symbolic_who_key("9", full_cand, configured):
+            return "9", full_cand
+        return "9", clean_rem
     if (
         after_mac.startswith("25-")
-        or "-25-" in unique_id
         or entry.original_device_class in (
             BinarySensorDeviceClass.OPENING,
             BinarySensorDeviceClass.DOOR,
@@ -532,12 +833,18 @@ def classify_binary_sensor_registry_entry(
         )
         or any(unique_id.endswith(s) for s in ALL_DEVICE_CLASS_SUFFIXES if s != "-motion")
     ):
-        raw = after_mac.replace("25-", "", 1) if after_mac.startswith("25-") else after_mac
-        return "25", _strip_class_suffix(raw)
-    if "-motion" in unique_id or entry.original_device_class == BinarySensorDeviceClass.MOTION:
-        where = after_mac.replace("-motion", "")
-        parts = where.split("-", 1)
-        return "1", parts[-1] if len(parts) > 1 else where
+        if after_mac.startswith("25-"):
+            clean_rem = _strip_class_suffix(after_mac[3:])
+            full_cand = f"25-{clean_rem}"
+            if _is_configured_symbolic_who_key("25", full_cand, configured):
+                return "25", full_cand
+            return "25", clean_rem
+        return "25", _strip_class_suffix(after_mac)
+    if unique_id.endswith("-motion") or entry.original_device_class == BinarySensorDeviceClass.MOTION:
+        where = after_mac.removesuffix("-motion")
+        if where.startswith("1-") and not _is_configured_symbolic_who_key("1", where, configured):
+            return "1", where[2:]
+        return "1", where
     return None
 
 
@@ -592,7 +899,7 @@ def _motion_address(message) -> Address | None:  # type: ignore
     valid_iface, interface = _bus_interface_from_message(message)
     if not valid_iface:
         return None
-    return Address(_primary(where_str), interface)
+    return Address(canonical_point_spelling(_primary(where_str)), interface)
 
 
 async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:  # type: ignore
@@ -605,6 +912,43 @@ async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> 
 
     for _binary_sensor in list(_configured_binary_sensors.keys()):
         del runtime.platforms[PLATFORM][_binary_sensor]
+
+
+def cleanup_removed_binary_sensor_options(
+    hass: HomeAssistant | None,
+    entry: ConfigEntry | None,
+    who: str,
+    where: str,
+) -> None:
+    """Idempotently drop persisted polarity option for a deleted dry contact or aux channel."""
+    if (
+        entry is None
+        or not isinstance(getattr(entry, "entry_id", None), str)
+        or hass is None
+        or not hasattr(hass, "config_entries")
+        or str(who) not in ("25", "9")
+    ):
+        return
+    options = dict(getattr(entry, "options", None) or {})
+    stored = options.get(CONF_INVERTED_BINARY_SENSORS)
+    if not isinstance(stored, Mapping):
+        return
+    opt_key = binary_sensor_option_key(str(who), str(where))
+    keys_to_drop = {opt_key}
+    if str(who) == "25":
+        padded = padded_contact_where(binary_sensor_canonical_where("25", str(where)))
+        keys_to_drop.add(f"25-{padded}")
+    if any(k in stored for k in keys_to_drop):
+        updated = {k: v for k, v in stored.items() if k not in keys_to_drop}
+        if updated:
+            options[CONF_INVERTED_BINARY_SENSORS] = updated
+        else:
+            options.pop(CONF_INVERTED_BINARY_SENSORS, None)
+        if (
+            not callable(getattr(hass.config_entries, "async_get_entry", None))
+            or hass.config_entries.async_get_entry(entry.entry_id) is not None
+        ):
+            hass.config_entries.async_update_entry(entry, options=options)
 
 
 class _MyHOMEInvertibleBinarySensor(MyHOMEEntity, BinarySensorEntity):
@@ -675,6 +1019,14 @@ class _MyHOMEInvertibleBinarySensor(MyHOMEEntity, BinarySensorEntity):
     async def async_will_remove_from_hass(self) -> None:
         """When entity is removed from hass."""
         self._unregister_entity_ref(self._attr_device_class)  # type: ignore
+
+    async def async_removed_from_registry(self) -> None:
+        """Drop device fault issues, inverted option, and companion invert switch on manual deletion."""
+        await super().async_removed_from_registry()
+        entry = getattr(self._gateway_handler, "config_entry", None)
+        target_hass = self.hass or self._hass
+        cleanup_removed_binary_sensor_options(target_hass, entry, self._who, self._where)
+        prune_companions_for_removed_entity(self)
 
     @callback
     def handle_event(self, message: typing.Any) -> None:
@@ -1030,3 +1382,198 @@ class MyHOMEMotionSensor(MyHOMEEntity, BinarySensorEntity):
             if message.pir_sensitivity is not None and 0 <= message.pir_sensitivity < len(PIR_SENSITIVITY):
                 self._attr_extra_state_attributes["Sensitivity"] = PIR_SENSITIVITY[message.pir_sensitivity]
         self._write_motion_state(force_update=True)
+
+
+class MyHOMEThermoPumpBinarySensor(MyHOMEEntity, BinarySensorEntity):
+    """Read-only binary sensor for a WHO=4 zone-0 circulation pump actuator (``0#1``..``0#9``).
+
+    Tracks pump running state from Dimension 20 frames (``*#4*0#N*20*0/1##``) and
+    active calling zones from ``WHAT 4001`` / ``4002`` pump demand calls
+    (``*4*4001#Z*0#N##``, ``*4*4002#Z*0#N##``, ``*4*4002*Z##``, ``*4*4002*0#N##``).
+    """
+
+    _name_from_device_class = True
+    _unrecorded_attributes = frozenset({"output_level"})
+
+    def __init__(
+        self,
+        hass: HomeAssistant | None,
+        name: str,
+        entity_name: str | None,
+        icon: str | None,
+        device_id: str,
+        where: str,
+        actuator: str,
+        interface: str | None,
+        device_class: str | None,
+        manufacturer: str,
+        model: str,
+        gateway: MyHOMEGatewayHandler,
+        subentry_id: str | None = None,
+    ) -> None:
+        super().__init__(
+            hass=hass,
+            name=name,
+            platform=PLATFORM,
+            device_id=device_id,
+            who="4",
+            where=where,
+            manufacturer=manufacturer,
+            model=model,
+            gateway=gateway,
+            entity_name=entity_name,
+        )
+        self._actuator = actuator
+        self._interface = interface
+        self._subentry_id = subentry_id
+        self._full_where = (
+            f"{self._where}{BUS_ROUTING}{self._interface}"
+            if self._interface is not None
+            else self._where
+        )
+        self._requesting_zones: set[int] = set()
+        self._output_level: int | None = None
+        if device_class:
+            try:
+                self._attr_device_class = BinarySensorDeviceClass(device_class)
+            except ValueError:
+                self._attr_device_class = BinarySensorDeviceClass.RUNNING
+        else:
+            self._attr_device_class = BinarySensorDeviceClass.RUNNING
+        if icon is not None:
+            self._attr_icon = icon
+        self._attr_is_on = None
+        interface_refused = self._interface is not None and (
+            getattr(gateway, "interface_zone_request_refused", False) is True
+        )
+        self._poll_on_add = not interface_refused and not callable(
+            getattr(gateway, "watch_zone_actuators", None)
+        )
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return pump addressing, requesting zones, and optional proportional output."""
+        attrs: dict[str, Any] = {
+            "zone": 0,
+            "pump": int(self._actuator),
+            "actuator": int(self._actuator),
+            "requesting_zones": sorted(self._requesting_zones),
+        }
+        if self._output_level is not None:
+            attrs["output_level"] = self._output_level
+        if self._interface is not None:
+            attrs["Int"] = self._interface
+        return attrs
+
+    async def async_restore_last_state(self, last_state: State) -> None:
+        """Restore pump ON/OFF state and (while ON) active requesting zones across restarts."""
+        if (
+            self._attr_is_on is None
+            and last_state is not None
+            and last_state.state not in ("unknown", "unavailable")
+        ):
+            self._attr_is_on = last_state.state == STATE_ON
+            if self._attr_is_on and not self._requesting_zones:
+                raw_zones = last_state.attributes.get("requesting_zones")
+                if isinstance(raw_zones, (list, tuple)):
+                    self._requesting_zones = {
+                        z
+                        for z in raw_zones
+                        if isinstance(z, int) and not isinstance(z, bool) and 1 <= z <= 99
+                    }
+
+    async def async_added_to_hass(self) -> None:
+        """Subscribe to gateway Dimension 20 polling and reconnect resyncs."""
+        await super().async_added_to_hass()
+        watch = getattr(self._gateway_handler, "watch_zone_actuators", None)
+        interface_refused = self._interface is not None and (
+            getattr(self._gateway_handler, "interface_zone_request_refused", False)
+            is True
+        )
+        if callable(watch) and not interface_refused:
+            self.async_on_remove(watch(self._full_where))
+
+    async def async_update(self) -> None:
+        """Request Dimension 20 status of this pump (``*#4*0#N*20##``) when forwarded."""
+        read_refused = getattr(self._gateway_handler, "actuator_read_refused", None)
+        refused = read_refused(self._full_where) if callable(read_refused) else None
+        if not isinstance(refused, bool):
+            refused = getattr(self._gateway_handler, "actuator_request_refused", False) is True
+        if refused:
+            return
+        if (
+            self._interface is not None
+            and getattr(self._gateway_handler, "interface_zone_request_refused", False)
+            is True
+        ):
+            return
+        cmd = cast(OWNCommand, OWNCommand.parse(f"*#4*{self._full_where}*20##"))
+        await self._gateway_handler.send_status_request(cmd)
+
+    @callback
+    def handle_event(self, message: OWNHeatingEvent | OWNHeatingCommand) -> None:
+        """Update pump state from Dimension 20 frames or requesting zones from WHAT 4001/4002."""
+        if getattr(message, "is_translation", None) is True:
+            return
+
+        dim20_target = thermo_pump_dim20_target(message)
+        if dim20_target is not None:
+            pump_id, iface = dim20_target
+            if pump_id != self._actuator or iface != self._interface:
+                return
+            dim20_active = thermo_dim20_is_active(message)
+            if dim20_active is None:
+                return
+            dim20_level = thermo_dim20_level(message)
+            prev_on = self._attr_is_on
+            self._attr_is_on = dim20_active
+            if dim20_level is not None:
+                self._output_level = dim20_level
+            elif self._output_level is not None:
+                if dim20_active:
+                    self._output_level = None
+                else:
+                    self._output_level = 0
+            if prev_on is True and not dim20_active:
+                self._requesting_zones.clear()
+            self._bus_state_complete = True
+            LOGGER.debug(
+                "%s %s",
+                self._gateway_handler.log_id,
+                message.human_readable_log,
+            )
+            self._publish_state()
+            return
+
+        call = thermo_pump_call_info(message)
+        if call is None:
+            return
+        active, calling_zone, call_pump, call_iface = call
+        if call_iface != self._interface:
+            return
+        changed = False
+        if active:
+            if call_pump == self._actuator and calling_zone is not None:
+                if calling_zone not in self._requesting_zones:
+                    self._requesting_zones.add(calling_zone)
+                    changed = True
+        else:
+            if call_pump is None and calling_zone is not None:
+                if calling_zone in self._requesting_zones:
+                    self._requesting_zones.discard(calling_zone)
+                    changed = True
+            elif call_pump == self._actuator:
+                if calling_zone is not None:
+                    if calling_zone in self._requesting_zones:
+                        self._requesting_zones.discard(calling_zone)
+                        changed = True
+                elif self._requesting_zones:
+                    self._requesting_zones.clear()
+                    changed = True
+        if changed:
+            LOGGER.debug(
+                "%s %s",
+                self._gateway_handler.log_id,
+                message.human_readable_log,
+            )
+            self._publish_state()
