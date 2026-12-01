@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -177,6 +177,7 @@ from .discovery import (
     config_for,
     default_known_keys,
     parse_unique_id,
+    prune_companions_for_removed_entity,
 )
 from .gateway import (
     FrameScheduler,
@@ -277,13 +278,25 @@ _TIMED_TRAVEL_ATTR_KEYS: tuple[str, ...] = (
 )
 
 
+def _ordered_cover_option_keys(device_id: str) -> tuple[str, ...]:
+    """Return ordered option-storage keys for a cover ``device_id`` (exact, unprefixed, prefixed, canonical/legacy 000X)."""
+    raw = str(device_id)
+    dev_str = raw[2:] if raw.startswith("2-") else raw
+    candidates: list[str] = [raw, dev_str, f"2-{dev_str}"]
+    if (canonical := _canonical_from_zero_padded(dev_str)) is not None:
+        candidates.extend((canonical, f"2-{canonical}"))
+    if (legacy := _legacy_zero_padded_key(dev_str)) is not None:
+        candidates.extend((legacy, f"2-{legacy}"))
+    return tuple(dict.fromkeys(candidates))
+
+
 def _is_stored_advanced_cover(config_entry: Any, device_id: str) -> bool:
     """Return True when this cover was previously auto-detected as Dimension 10 native."""
     options = getattr(config_entry, "options", None) or {}
     stored = options.get(CONF_ADVANCED_COVERS)
     if not isinstance(stored, Mapping):
         return False
-    return stored.get(str(device_id)) is True
+    return any(stored.get(k) is True for k in _ordered_cover_option_keys(device_id))
 
 
 def _normalize_bus_interface(raw: Any) -> str | None:
@@ -360,13 +373,14 @@ def resolve_cover_min_position_delta(
     options = getattr(config_entry, "options", None) or {}
     stored = options.get(CONF_COVER_MIN_POSITION_DELTAS)
     if isinstance(stored, Mapping):
-        raw = stored.get(str(device_id))
-        if (
-            isinstance(raw, int)
-            and not isinstance(raw, bool)
-            and MIN_MIN_POSITION_DELTA <= raw <= MAX_MIN_POSITION_DELTA
-        ):
-            return raw
+        for key in _ordered_cover_option_keys(device_id):
+            raw = stored.get(key)
+            if (
+                isinstance(raw, int)
+                and not isinstance(raw, bool)
+                and MIN_MIN_POSITION_DELTA <= raw <= MAX_MIN_POSITION_DELTA
+            ):
+                return raw
     if isinstance(cfg, Mapping) and CONF_MIN_POSITION_DELTA in cfg:
         try:
             return max(
@@ -401,6 +415,8 @@ def is_native_point_cover(
             for mac in dict.fromkeys(m for m in (gateway_mac, entry_mac) if m):
                 entity_id = ent_reg.async_get_entity_id(
                     "cover", DOMAIN, f"{mac}-2-{device_id}"
+                ) or ent_reg.async_get_entity_id(
+                    "cover", DOMAIN, f"{mac}-{device_id}"
                 )
                 if entity_id is not None:
                     break
@@ -442,6 +458,57 @@ def _canonical_from_zero_padded(device_id: str) -> str | None:
     if len(base) == 4 and base.startswith("00") and base[2] == "0" and base[3] != "0":
         return f"{base[2:]}{sep}{rest}"
     return None
+
+
+def cleanup_removed_cover_state(
+    hass: HomeAssistant | None,
+    entry: ConfigEntry | None,
+    device_id: str,
+) -> None:
+    """Idempotently drop persisted per-cover options and calibration repair issues on deletion."""
+    if (
+        entry is None
+        or not isinstance(getattr(entry, "entry_id", None), str)
+        or hass is None
+        or not hasattr(hass, "config_entries")
+    ):
+        return
+    key = str(device_id)
+    dev_str = key[2:] if key.startswith("2-") else key
+    keys_to_drop = set(_ordered_cover_option_keys(key))
+    options = dict(getattr(entry, "options", None) or {})
+    changed = False
+    for option_key in (
+        CONF_ADVANCED_COVERS,
+        CONF_COVER_MIN_POSITION_DELTAS,
+        CONF_COVER_TRAVEL_TIMES,
+    ):
+        stored = options.get(option_key)
+        if isinstance(stored, Mapping) and any(k in stored for k in keys_to_drop):
+            updated = {k: v for k, v in stored.items() if k not in keys_to_drop}
+            if updated:
+                options[option_key] = updated
+            else:
+                options.pop(option_key, None)
+            changed = True
+    if changed and (
+        not callable(getattr(hass.config_entries, "async_get_entry", None))
+        or hass.config_entries.async_get_entry(entry.entry_id) is not None
+    ):
+        hass.config_entries.async_update_entry(entry, options=options)
+    issue_keys = dict.fromkeys(
+        k
+        for k in (
+            key,
+            dev_str,
+            _canonical_from_zero_padded(dev_str),
+            _legacy_zero_padded_key(dev_str),
+        )
+        if k
+    )
+    for issue_key in issue_keys:
+        async_delete_cover_cutoff_issue(hass, entry.entry_id, issue_key)
+    async_sync_cover_calibration_issues(hass, entry)
 
 
 def async_sync_cover_calibration_issues(
@@ -618,9 +685,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
         return True
 
     def accept_impulse(ctx: DeviceContext) -> bool:
-        if ctx.source == "bus" or not ctx.cfg:
-            return False
-        return str(ctx.cfg.get(CONF_WHO, "2")) == "1"
+        return ctx.source != "bus" and str(ctx.cfg.get(CONF_WHO, "2")) == "1"
 
     configured_impulse_keys: set[str] = set()
     for dev_id, cfg in runtime.platforms.get(PLATFORM, {}).items():
@@ -809,6 +874,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
     _unconfirmed_move_task: asyncio.Task[None] | None = None
     _manual_timing_failsafe_unsub: CALLBACK_TYPE | None = None
     _manual_timing_owner: object | None = None
+    _echo_stop_position: int | None = None
+    _stop_pair_until: float | None = None
+    _stop_pair_translation_seen: bool = False
 
     def __init__(  # type: ignore
         self,
@@ -929,6 +997,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._stopped_event: asyncio.Event = asyncio.Event()
         self._last_stop_at: float | None = None
         self._live_position_seen: bool = False
+        self._tilt_assumed_from_end: bool = False
+        self._restored_tilt_level: int | None = None
         # Set once a real curtain run or slat pulse finishes (never by a static
         # *2*0*WHERE## poll reply while idle, nor by an aborted write).
         self._ran_since_start: bool = False
@@ -1038,7 +1108,11 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._motor_started: asyncio.Event = asyncio.Event()
         self._stop_translation_seen: bool = False
         self._echo_stop_at: float | None = None
+        self._echo_stop_position: int | None = None
         self._echo_stop_unsub: CALLBACK_TYPE | None = None
+        self._stop_pair_until: float | None = None
+        self._stop_pair_seen: set[str] = set()
+        self._stop_pair_translation_seen: bool = False
         self._run_generation: int = 0
         self._run_start_position: int | None = None
         self._run_start_tilt: int | None = None
@@ -1481,6 +1555,59 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             if task is not current and not task.done():
                 task.cancel()
 
+    @staticmethod
+    def _stop_frame_kind(message: OWNMessage) -> str:
+        """Classify a stationary WHO=2 status frame as ``'dim10'`` or ``'plain'``."""
+        dimension = getattr(message, "dimension", getattr(message, "_dimension", None))
+        if (
+            dimension in (10, "10")
+            or getattr(message, "current_position", None) is not None
+            or getattr(message, "is_position_unknown", False) is True
+        ):
+            return "dim10"
+        return "plain"
+
+    def _arm_stop_pair(self, now: float, seen: Iterable[str] = ()) -> None:
+        """Arm the paired-stop companion window for ``*2*0*`` <-> ``Dim 10``."""
+        self._stop_pair_until = now + ECHO_WINDOW
+        self._stop_pair_seen = set(seen)
+        self._stop_pair_translation_seen = False
+
+    def _clear_stop_pair(self) -> None:
+        """Clear any armed paired-stop companion window."""
+        self._stop_pair_until = None
+        self._stop_pair_seen = set()
+        self._stop_pair_translation_seen = False
+
+    def _consume_stop_pair_translation(self, now: float) -> bool:
+        """Consume a single pre-status ``*2*1000#0*`` stop translation for an armed stop pair."""
+        until = self._stop_pair_until
+        if (
+            until is not None
+            and now <= until
+            and not self._stop_pair_seen
+            and not self._stop_pair_translation_seen
+        ):
+            self._stop_pair_translation_seen = True
+            return True
+        return False
+
+    def _consume_stop_pair_companion(
+        self, message: OWNMessage, now: float, *, own_point: bool
+    ) -> bool:
+        """Consume the companion frame of a paired ``*2*0*`` <-> ``Dim 10`` stop echo."""
+        until = self._stop_pair_until
+        if until is None or not own_point or self._advanced or self.scope is not None:
+            return False
+        kind = self._stop_frame_kind(message)
+        if now <= until and kind not in self._stop_pair_seen:
+            self._stop_pair_seen.add(kind)
+            if len(self._stop_pair_seen) >= 2:
+                self._clear_stop_pair()
+            return True
+        self._clear_stop_pair()
+        return False
+
     def _begin_command(self, cmd: str) -> None:
         """Open an echo window for a command we are about to queue.
 
@@ -1491,12 +1618,14 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         """
         self._cancel_echo_stop_timer()
         self._cancel_unconfirmed_move_unsub()
+        self._clear_stop_pair()
         self._run_generation += 1
         self._pending_cmd = cmd
         self._echo_until = time.monotonic() + WRITE_TIMEOUT + ECHO_WINDOW
         self._motor_started = asyncio.Event()
         self._stop_translation_seen = False
         self._echo_stop_at = None
+        self._echo_stop_position = None
 
     def _track_write(self, written) -> None:  # type: ignore
         """Anchor the echo window (and the clock) on the real write time."""
@@ -1590,6 +1719,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._pending_stop_context = None
         self._stop_translation_seen = False
         self._echo_stop_at = None
+        self._echo_stop_position = None
 
     def _tracks_own_live_refresh(self) -> bool:
         """Whether this entity runs its own 1 s position-refresh ticker during a timed run."""
@@ -1699,6 +1829,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._attr_current_cover_tilt_position = self._strategy.turn_slats_after(
             self._attr_current_cover_tilt_position, run_duration, direction
         )
+        self._tilt_assumed_from_end = False
+        self._restored_tilt_level = None
 
     @staticmethod
     def _is_unwritten_move(move_written: asyncio.Future[Any] | None) -> bool:
@@ -1865,6 +1997,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._cancel_stop_task()
         self._cancel_unconfirmed_move_timer()
         self._end_echo_window()
+        self._clear_stop_pair()
         if self._run_started_at is not None:
             self._strategy.on_run_ended(self, "abort", self._attr_current_cover_position, time.monotonic())
         self._move_written = None
@@ -1933,8 +2066,24 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
     def _apply_echo_window_stop(self) -> None:
         """Settle an unfollowed *2*0*WHERE## inside ECHO_WINDOW as a terminal stop (#959)."""
         stop_at = self._echo_stop_at if self._echo_stop_at is not None else time.monotonic()
-        if self._gateway_emits_pre_move_stop() is None:
+        stop_pos = self._echo_stop_position
+        pending_cmd = self._pending_cmd
+        at_target_limit = (pending_cmd == "open" and stop_pos == 100) or (
+            pending_cmd == "close" and stop_pos == 0
+        )
+        if self._gateway_emits_pre_move_stop() is None and not at_target_limit:
             self._learned_stop_before_move = True
+        if (
+            stop_pos is not None
+            and self._attr_current_cover_position is None
+            and not self._strategy.assumed_state
+        ):
+            self._attr_current_cover_position = stop_pos
+            self._start_position = stop_pos
+            self._attr_is_closed = stop_pos == 0
+            self._position_drift_bound = 0.0
+            if stop_pos in (0, 100):
+                self._strategy.on_position_confirmed(self, stop_pos, "end_stop")
         self._clear_relay_hold()
         self._run_generation += 1
         self._last_stop_at = stop_at
@@ -2229,12 +2378,74 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             self._attr_extra_state_attributes["min_position_delta"] = clamped
             self._publish_state()
 
+    def _restore_tilt_from_state(
+        self,
+        last_state: Any,
+        record: Mapping[str, Any],
+        *,
+        saved_unavailable: bool,
+    ) -> None:
+        """Restore saved slat tilt unless live motion already moved the slats since startup."""
+        if not (
+            self._slat_tilt
+            and not self._ran_since_start
+            and (self._attr_current_cover_tilt_position is None or self._tilt_assumed_from_end)
+        ):
+            return
+        last_tilt = last_state.attributes.get(ATTR_CURRENT_TILT_POSITION)
+        if last_tilt is None and saved_unavailable:
+            last_tilt = record.get("tilt")
+        if last_tilt is None:
+            return
+        try:
+            restored_tilt = max(0, min(100, int(round(float(last_tilt)))))
+        except (ValueError, TypeError, OverflowError):
+            return
+        restored_level: int | None = None
+        compare_level = self._advanced or self._live_position_seen
+        if compare_level:
+            raw_level = (
+                None
+                if saved_unavailable
+                else last_state.attributes.get(ATTR_CURRENT_POSITION)
+            )
+            if raw_level is None:
+                if self._advanced:
+                    raw_level = record.get("tilt_level")
+                    if raw_level is None:
+                        raw_level = record.get("position")
+                else:
+                    raw_level = record.get("position")
+            if raw_level is not None:
+                try:
+                    restored_level = max(0, min(100, int(round(float(raw_level)))))
+                except (ValueError, TypeError, OverflowError):
+                    pass
+        self._attr_current_cover_tilt_position = restored_tilt
+        self._tilt_assumed_from_end = False
+        if compare_level and restored_level is not None:
+            if self._attr_current_cover_position is None:
+                self._restored_tilt_level = restored_level
+            elif self._attr_current_cover_position != restored_level:
+                # A stopped Dim 10 frame arrived before restore and already shows a
+                # different height than before restart: slats moved with the curtain.
+                self._turn_slats_for_run(
+                    time.monotonic(),
+                    None,
+                    self._attr_current_cover_position > restored_level,
+                    self._attr_current_cover_position < restored_level,
+                )
+
     async def async_restore_last_state(self, last_state: Any) -> None:
         """Restore cover position and closure state."""
         self._restored_in_add = True
         record = await self._async_last_restore_record()
         await self._async_restore_actuator_lock(last_state, record)
         if self._advanced:
+            saved_unavailable = last_state.state == STATE_UNAVAILABLE
+            self._restore_tilt_from_state(
+                last_state, record, saved_unavailable=saved_unavailable
+            )
             self._restore_last_run(record)
             self._restore_strategy_state(record)
             return
@@ -2301,15 +2512,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 if moving_on_add:
                     self._run_start_position = self._start_position
 
-        if self._slat_tilt and not ran_since_start and not self._live_position_seen:
-            last_tilt = last_state.attributes.get(ATTR_CURRENT_TILT_POSITION)
-            if last_tilt is None and saved_unavailable and self._attr_current_cover_tilt_position is None:
-                last_tilt = record.get("tilt")
-            if last_tilt is not None:
-                try:
-                    self._attr_current_cover_tilt_position = max(0, min(100, int(round(float(last_tilt)))))
-                except (ValueError, TypeError):
-                    pass
+        self._restore_tilt_from_state(last_state, record, saved_unavailable=saved_unavailable)
         if (
             not self._advanced
             and not ran_since_start
@@ -2384,8 +2587,6 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 data["is_closed"] = position == 0
             elif not (self.is_opening or self.is_closing) and (is_closed := self.is_closed) is not None:
                 data["is_closed"] = is_closed
-            if self._slat_tilt and (tilt := self.current_cover_tilt_position) is not None:
-                data["tilt"] = tilt
             if self._motion_started_at:
                 data["motion_started_at"] = self._motion_started_at
                 if self.is_opening or self.is_closing:
@@ -2402,6 +2603,18 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     data["relay_hold_direction"] = "open" if self._relay_hold_opening else "close"
             elif self._relay_hold_cleared and (self._last_run or self._motion_started_at):
                 data["relay_hold_until"] = None
+        if self._slat_tilt and (tilt := self.current_cover_tilt_position) is not None:
+            # WHO=2 Dimension 10 reports curtain height only, never slat angle; persist
+            # slat tilt for both timed and advanced (Dim 10) Venetian blinds.
+            data["tilt"] = tilt
+            if self._advanced:
+                level = (
+                    self.current_cover_position
+                    if self.current_cover_position is not None
+                    else self._restored_tilt_level
+                )
+                if level is not None:
+                    data["tilt_level"] = level
         if self._last_run:
             data["last_run"] = dict(self._last_run)
         if self._actuator_locked is not None and self.scope is None:
@@ -2437,6 +2650,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._run_generation += 1  # a run in flight must not act on a removed entity
         self._cancel_echo_stop_timer()
         self._cancel_unconfirmed_move_timer()
+        self._clear_stop_pair()
         self._cancel_manual_timing_failsafe()
         self._manual_timing_owner = None
         self._settles_on_timer = True
@@ -2472,27 +2686,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             cover_entities = runtime.entities.get(PLATFORM)
             if isinstance(cover_entities, dict) and cover_entities.get(key) is self:
                 cover_entities.pop(key, None)
-        options = dict(getattr(entry, "options", None) or {})
-        legacy_key = _legacy_zero_padded_key(key)
-        keys_to_drop = {key} | ({legacy_key} if legacy_key is not None else set())
-        changed = False
-        for option_key in (
-            CONF_ADVANCED_COVERS,
-            CONF_COVER_MIN_POSITION_DELTAS,
-            CONF_COVER_TRAVEL_TIMES,
-        ):
-            stored = options.get(option_key)
-            if isinstance(stored, Mapping) and any(k in stored for k in keys_to_drop):
-                updated = {k: v for k, v in stored.items() if k not in keys_to_drop}
-                if updated:
-                    options[option_key] = updated
-                else:
-                    options.pop(option_key, None)
-                changed = True
-        if changed:
-            hass.config_entries.async_update_entry(entry, options=options)
-        async_delete_cover_cutoff_issue(hass, entry.entry_id, key)
-        async_sync_cover_calibration_issues(hass, entry)
+        cleanup_removed_cover_state(hass, entry, key)
+        prune_companions_for_removed_entity(self)
 
 
     # ── Calibration ──────────────────────────────────────────────────────
@@ -2908,8 +3103,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
 
     def _end_run_on_reversal(self, now: float) -> None:
         """Tell the strategy the opposite direction on the bus ended the running run."""
-        if not self._advanced and self._run_started_at is not None:
+        if self._run_started_at is not None:
             self._ran_since_start = True
+        if not self._advanced and self._run_started_at is not None:
             self._accumulate_position_drift(
                 max(0.0, now - self._run_started_at),
                 bool(self._attr_is_opening),
@@ -3263,6 +3459,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         member's motor-start echo too)."""
         self._stop_live_refresh()
         self._cancel_stop_task()
+        self._clear_stop_pair()
         self._move_written = None
         self._provisional_write_ts = None
         self._move_confirmed = False
@@ -3960,6 +4157,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
     def _abort_tilt(self) -> None:
         """Forget a tilt pulse that never reached the bus; the tilt angle stays as it was."""
         self._end_echo_window()
+        self._clear_stop_pair()
         self._is_tilting = False
         self._move_confirmed = False
         self._tilt_start_time = None
@@ -4003,20 +4201,32 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         pulse interrupted locally ahead of a new direction frame (wiped on abort).
         """
         failed = self._pulse_direction_failed() if direction_failed is None else direction_failed
+        stopped_at = at if at is not None else time.monotonic()
+        arm_pair = (
+            record_end
+            and not unstopped
+            and not failed
+            and self._tilt_direction is not None
+            and not self._advanced
+            and self.scope is None
+        )
         if record_end and not failed and self._tilt_direction is not None:
-            self._pulse_ended_at = at if at is not None else time.monotonic()
+            self._pulse_ended_at = stopped_at
             self._pulse_ended_direction = self._tilt_direction
             self._pulse_ended_unstopped = unstopped
         else:
             self._clear_pulse_end()
         if self._tilt_start_time is not None:
-            stopped_at = at if at is not None else time.monotonic()
             self._attr_current_cover_tilt_position = self._interpolated_tilt(stopped_at)
             self._carry_overshoot_into_curtain(stopped_at)
         if not failed and self._tilt_direction is not None:
             self._ran_since_start = True
+            self._tilt_assumed_from_end = False
+            self._restored_tilt_level = None
         # The pulse is over: a direction frame from now on is a keypad press, not its echo.
         self._end_echo_window()
+        if arm_pair:
+            self._arm_stop_pair(stopped_at)
         self._is_tilting = False
         self._move_confirmed = False
         self._tilt_start_time = None
@@ -4119,6 +4329,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             self._apply_tilt_stop(time.monotonic(), record_end=False)
         # A curtain or level command ends any claim of an earlier pulse.
         self._clear_pulse_end()
+        self._clear_stop_pair()
 
     def _end_curtain_for_takeover(self, now: float) -> None:
         """Settle an in-progress curtain run's position and slat angle when a new command takes over."""
@@ -4534,6 +4745,14 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                         and not self._motor_started.is_set()
                     ):
                         self._echo_stop_at = now
+                        raw_pos = getattr(message, "current_position", None)
+                        if (
+                            isinstance(raw_pos, int)
+                            and not isinstance(raw_pos, bool)
+                            and 0 <= raw_pos <= 100
+                            and getattr(message, "is_position_unknown", False) is not True
+                        ):
+                            self._echo_stop_position = raw_pos
                         self._arm_echo_stop_timer(now)
                 LOGGER.debug("%s Ignoring stop echo for %s.", self._gateway_handler.log_id, self._full_where)
                 return True
@@ -4585,6 +4804,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     self._freeze_position(now)
                     self._motor_started.set()
             self._end_echo_window()
+            if not self._advanced and self.scope is None and self._is_own_point_message(message):
+                self._arm_stop_pair(now, (self._stop_frame_kind(message),))
             self._auto_stop_duration = None
             self._last_stop_at = now
             self._stopped_event.set()
@@ -4645,6 +4866,13 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         is_translation = getattr(message, "is_translation", None) is True
         if is_translation:
             effective_what = getattr(message, "effective_what", None)
+            if effective_what in (0, 10):
+                now = time.monotonic()
+                if self._consume_stop_pair_translation(now):
+                    self._last_stop_at = now
+                    self._stopped_event.set()
+                    return
+            self._clear_stop_pair()
             if effective_what not in (0, 10):
                 if self._pending_cmd == "stop" and effective_what in (1, 2, 11, 12, 13, 14):
                     self._end_echo_window()
@@ -4750,6 +4978,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         )
         now = time.monotonic()
         moving = bool(is_opening or is_closing)
+        if moving:
+            self._clear_stop_pair()
         if own_point and not is_translation:
             dim10_info = automation_dim10_info(message)
             if (
@@ -4759,6 +4989,13 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 and position != self._attr_current_cover_position
                 and (position > self._attr_current_cover_position)
                 == (self._tilt_direction == "open")
+                and not (
+                    not moving
+                    and not self._advanced
+                    and self._pending_cmd in ("open", "close")
+                    and not self._move_confirmed
+                    and self._gateway_emits_pre_move_stop() is True
+                )
             ):
                 self._move_confirmed = True
             if dim10_info in (12, 13):
@@ -4784,17 +5021,34 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     self._run_generation += 1
                     self._abort_motion()
                 if position is not None:
-                    self._attr_current_cover_position = position
-                    if not self._advanced:
-                        self._start_position = position
-                        if not self._calibrating:
-                            self._position_drift_bound = 0.0
+                    if (
+                        self._advanced
+                        and self._slat_tilt
+                        and self._attr_current_cover_position is None
+                        and self._restored_tilt_level is not None
+                        and position != self._restored_tilt_level
+                    ):
+                        self._turn_slats_for_run(
+                            now,
+                            None,
+                            position > self._restored_tilt_level,
+                            position < self._restored_tilt_level,
+                        )
+                        self._ran_since_start = True
+                    self._restored_tilt_level = None
+                    if not self._strategy.assumed_state:
+                        self._attr_current_cover_position = position
+                        if not self._advanced:
+                            self._start_position = position
+                            if not self._calibrating:
+                                self._position_drift_bound = 0.0
                     if (is_closed := getattr(message, "is_closed", None)) is not None:
                         self._attr_is_closed = bool(is_closed)
                     else:
                         self._attr_is_closed = position == 0
                 elif position_unknown and self._advanced:
                     self._attr_current_cover_position = None
+                    self._restored_tilt_level = None
                     self._attr_is_closed = None
                 self._finish_handle_event(promoted)
                 return
@@ -4825,14 +5079,66 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             # (*#2*0112*10*12*25*…## until *#2*0112*10*10*0*…##): the status
             # decides, and the level is only the last known position.
             if self._advanced:
+                if (
+                    self._slat_tilt
+                    and not self._is_tilting
+                    and self._attr_current_cover_position is None
+                    and self._restored_tilt_level is not None
+                    and position != self._restored_tilt_level
+                ):
+                    self._turn_slats_for_run(
+                        now,
+                        None,
+                        position > self._restored_tilt_level,
+                        position < self._restored_tilt_level,
+                    )
+                    self._ran_since_start = True
                 self._attr_current_cover_position = position
+                self._restored_tilt_level = None
             position = None
-        if position is None and self._handle_echo(message, now):
+        # A timed cover (not self._advanced) whose actuator speaks Dimension 10 still
+        # gets *#2*WHERE*10*10*LEVEL*…## on the gateway's pre-move STOP and on our own
+        # timed STOP (#1043): consume it as an echo like *2*0*WHERE##; slat pulses on
+        # pre-move-STOP gateways also consume pre-move Dim 10 stops here, while pulses
+        # otherwise keep level-aware handling under `if self._is_tilting:` below.
+        had_pending_cmd = self._pending_cmd in ("open", "close") or (
+            self._pending_cmd == "stop" and is_in_echo_window(self._echo_until, now)
+        )
+        if (
+            position is None
+            or (
+                not self._advanced
+                and (
+                    not self._is_tilting
+                    or (
+                        self._pending_cmd in ("open", "close")
+                        and not self._move_confirmed
+                        and self._gateway_emits_pre_move_stop() is True
+                    )
+                )
+            )
+        ) and self._handle_echo(message, now):
             self._publish_state()
+            return
+        if (
+            not moving
+            and not is_translation
+            and self._consume_stop_pair_companion(message, now, own_point=own_point)
+        ):
+            self._last_stop_at = now
+            self._stopped_event.set()
+            self._finish_handle_event(promoted)
             return
         if position is not None:
             previous_position = self._attr_current_cover_position
+            restored_level = self._restored_tilt_level
+            self._restored_tilt_level = None
+            was_tilting_on_entry = self._is_tilting
             if self._is_tilting:
+                # Never substitute pre-restart _restored_tilt_level into previous_position
+                # while a slat pulse is active: a pre-move Dim 10 frame whose level differs
+                # from the pre-restart height would otherwise cancel _stop_task and leave
+                # the motor running unstopped.
                 level_changed = previous_position is not None and position != previous_position
                 # A blind that follows a scope cover's pulse is stopped by the scope's stop frame.
                 stop_leader = self._tilt_follows if self._tilt_follows is not None else self
@@ -4845,6 +5151,16 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                         and stop_inflight_gen == getattr(stop_leader, "_run_generation", None)
                     )
                 )
+                if not self._advanced and stop_in_flight and own_point:
+                    self._apply_tilt_stop(now)
+                    self._arm_stop_pair(now, ("dim10",))
+                    self._attr_is_closed = (
+                        self._attr_current_cover_position == 0
+                        if self._attr_current_cover_position is not None
+                        else self._attr_is_closed
+                    )
+                    self._finish_handle_event(promoted)
+                    return
                 if (
                     level_changed
                     and previous_position is not None  # (narrowing for the type checker)
@@ -4868,31 +5184,82 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     # An unchanged level, or the previous pulse's own stopped level, late.
                     # Routine status/poll reply during a slat pulse: update position
                     # but preserve active pulse state and auto-stop task.
+                    if (
+                        self._slat_tilt
+                        and previous_position is None
+                        and restored_level is not None
+                        and position != restored_level
+                        and not self._move_confirmed
+                        and self._tilt_start_time is None
+                    ):
+                        rebased_tilt = 100 if position > restored_level else 0
+                        self._tilt_initial_position = rebased_tilt
+                        self._attr_current_cover_tilt_position = rebased_tilt
+                        self._tilt_assumed_from_end = False
+                        self._ran_since_start = True
                     if level_changed:
                         self._clear_pulse_end()  # that pulse's level has come: the next one is not its own
-                    self._attr_current_cover_position = position
-                    if not self._advanced:
-                        self._start_position = position
-                        if not self._calibrating:
-                            self._position_drift_bound = 0.0
+                    if not self._strategy.assumed_state:
+                        self._attr_current_cover_position = position
+                        if not self._advanced:
+                            self._start_position = position
+                            if not self._calibrating:
+                                self._position_drift_bound = 0.0
                     if (is_closed := getattr(message, "is_closed", None)) is not None:
                         self._attr_is_closed = bool(is_closed)
                     else:
-                        self._attr_is_closed = (self._attr_current_cover_position == 0)
+                        self._attr_is_closed = position == 0
                     self._finish_handle_event(promoted)
                     return
 
+            if previous_position is None and restored_level is not None:
+                previous_position = restored_level
+            was_opening = bool(self._attr_is_opening)
+            was_closing = bool(self._attr_is_closing)
+            stop_where, _stop_general = self._format_where_and_scope(
+                getattr(message, "where", None), message
+            )
+            own_pre_move_stop = (
+                not is_translation
+                and not was_opening
+                and not was_closing
+                and (own_point if self.scope is None else stop_where == self._full_where)
+                and self._pre_move_stop_gen == self._run_generation
+            )
             self._stop_live_refresh()
             self._cancel_stop_task()
             self._end_echo_window()
-            was_opening = bool(self._attr_is_opening)
-            was_closing = bool(self._attr_is_closing)
-            self._attr_current_cover_position = position
+            if (
+                not promoted
+                and not was_tilting_on_entry
+                and not own_pre_move_stop
+                and (
+                    was_opening
+                    or was_closing
+                    or had_pending_cmd
+                    or self._pre_move_stop_gen == self._run_generation
+                )
+            ):
+                self._run_generation += 1
+            if not self._strategy.assumed_state:
+                self._attr_current_cover_position = position
             if not self._advanced:
                 self._clear_relay_hold()
-                self._start_position = position
-                if not self._calibrating:
-                    self._position_drift_bound = 0.0
+                if not self._strategy.assumed_state:
+                    self._start_position = position
+                    if not self._calibrating:
+                        self._position_drift_bound = 0.0
+                self._move_written = None
+                self._run_start_position = None
+                self._run_start_tilt = None
+                self._run_lead = self._move_lead = 0.0
+                self._auto_stop_duration = None
+                self._expected_run_duration = None
+                self._full_run_to_end = False
+                self._provisional_write_ts = None
+                self._move_confirmed = False
+                self._probing_p2p_direction = None
+                self._following_scope = False
             self._move_start_time = None
             self._attr_is_opening = False
             self._attr_is_closing = False
@@ -4907,16 +5274,20 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                         pass
                     elif position < previous_position:
                         self._turn_slats_for_run(now, None, False, True)
+                        self._ran_since_start = True
                     else:
                         self._turn_slats_for_run(now, None, True, False)
+                        self._ran_since_start = True
                 elif (
                     position != previous_position
                     and position in (0, 100)
+                    and self._attr_current_cover_tilt_position is None
                     and (self._pulse_ended_at is None or now - self._pulse_ended_at > ECHO_WINDOW)
                 ):
-                    # The first level known is an end: the slats are at that end too. Not right
-                    # after our own slat pulse, which left them at its angle.
+                    # The first level known is an end, and no tilt is known yet: assume slats
+                    # are at that end until restored state or a real move says otherwise.
                     self._attr_current_cover_tilt_position = position
+                    self._tilt_assumed_from_end = True
             if own_point and not self._is_tilting:
                 # A pulse's claim is for one stopped level: a later jump is an external move.
                 self._clear_pulse_end()
@@ -4924,19 +5295,29 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 self._last_stop_at = now
                 self._ran_since_start = True
                 self._stopped_event.set()
-                if self._advanced and self._run_started_at is not None:
+                if self._run_started_at is not None:
                     self._last_run = {
                         "seconds": round(max(0.0, now - self._run_started_at), 2),
                         "direction": "open" if was_opening else "close",
                         "ended_at": dt_util.utcnow().isoformat(timespec="milliseconds"),
                     }
+                    if not self._advanced:
+                        reported_pos = None if self._strategy.assumed_state else position
+                        self._strategy.on_run_ended(
+                            self,
+                            "end_stop" if reported_pos in (0, 100) else "stop",
+                            reported_pos,
+                            now,
+                        )
+                        if reported_pos is not None and reported_pos in (0, 100):
+                            self._strategy.on_position_confirmed(self, reported_pos, "end_stop")
                 self._motion_started_at = None
                 self._run_started_at = None
                 self._refresh_travel_attributes()
             if (is_closed := getattr(message, "is_closed", None)) is not None:
                 self._attr_is_closed = bool(is_closed)
             else:
-                self._attr_is_closed = (self._attr_current_cover_position == 0)
+                self._attr_is_closed = position == 0
         elif is_opening:
             if not own_point and self._opposite_relay_energized_for_scope(now, incoming_opening=True):
                 self._apply_scope_interlock_stop(now)
@@ -5157,6 +5538,10 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             stop_at = now + MOTOR_STOP_DELAY if is_translation else now
             if was_tilting:
                 self._apply_tilt_stop(stop_at)
+                if self._stop_pair_until is not None and not is_translation and own_point:
+                    self._arm_stop_pair(stop_at, ("plain",))
+                elif self._stop_pair_until is not None and is_translation:
+                    self._stop_pair_translation_seen = True
             elif not self._advanced:
                 stop_ctx: dict[str, Any] | None = None
                 if is_translation and (was_opening or was_closing):
@@ -5175,6 +5560,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     self._motor_started.set()
             else:
                 self._turn_slats_for_run(now, self._run_started_at, was_opening, was_closing)
+                if was_opening or was_closing:
+                    self._ran_since_start = True
+                    self._restored_tilt_level = None
                 if self._advanced and (was_opening or was_closing) and self._run_started_at is not None:
                     self._last_run = {
                         "seconds": round(max(0.0, now - self._run_started_at), 2),
@@ -5206,6 +5594,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         if position_unknown and self._advanced:
             # The actuator itself does not know where it is: stop showing a stale level.
             self._attr_current_cover_position = None
+            self._restored_tilt_level = None
             if not (self._attr_is_opening or self._attr_is_closing):
                 self._attr_is_closed = None
 
@@ -5392,6 +5781,11 @@ class MyHOMEImpulseCover(MyHOMEEntity, CoverEntity):
         if self._actuator_locked is not None:
             data["actuator_locked"] = self._actuator_locked
         return RestoredExtraData(data) if data else None
+
+    async def async_removed_from_registry(self) -> None:
+        """Drop device fault issues and companion WHO=14 lock/unlock buttons on manual deletion."""
+        await super().async_removed_from_registry()
+        prune_companions_for_removed_entity(self)
 
     async def async_added_to_hass(self) -> None:
         """Register listeners when added to Home Assistant."""
