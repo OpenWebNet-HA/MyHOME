@@ -158,6 +158,7 @@ async def test_audio_fields_preserved_on_duplicate_decoder_source_and_non_audio_
     )
 
     init = await hass.config_entries.options.async_init(entry.entry_id)
+    init = await hass.config_entries.options.async_configure(init["flow_id"], {"next_step_id": "user"})
     assert init["type"] == FlowResultType.FORM
 
     # Case 1: Audio validation error (duplicate_decoder_source).
@@ -290,6 +291,7 @@ async def test_audio_companion_without_decoder_and_direct_edge_values(
 
     # Via HA options flow: clear decoder_1_entity (omit key) while keeping companion -> companion_without_decoder
     init = await hass.config_entries.options.async_init(entry.entry_id)
+    init = await hass.config_entries.options.async_configure(init["flow_id"], {"next_step_id": "user"})
     rejected = await hass.config_entries.options.async_configure(
         init["flow_id"],
         user_input={
@@ -382,6 +384,7 @@ async def test_topology_delegated_whos_empty_omitted_and_none_not_clobbered(
 
     # Initial form (user_input is None) still populates inferred smart defaults.
     init = await hass.config_entries.options.async_init(follower.entry_id)
+    init = await hass.config_entries.options.async_configure(init["flow_id"], {"next_step_id": "user"})
     assert init["type"] == FlowResultType.FORM
     init_whos = _field_by_name(init["data_schema"], CONF_DELEGATED_WHOS).description[
         "suggested_value"
@@ -487,6 +490,7 @@ async def test_orphaned_follower_preserves_standalone_choice_on_error(
     orphaned.add_to_hass(hass)
 
     init = await hass.config_entries.options.async_init(orphaned.entry_id)
+    init = await hass.config_entries.options.async_configure(init["flow_id"], {"next_step_id": "user"})
     assert init["type"] == FlowResultType.FORM
     assert (
         _field_by_name(init["data_schema"], CONF_BUS_TOPOLOGY).description["suggested_value"]
@@ -565,6 +569,7 @@ async def test_options_data_only_change_after_rejection_schedules_reload(
     entry.add_to_hass(hass)
 
     init = await hass.config_entries.options.async_init(entry.entry_id)
+    init = await hass.config_entries.options.async_configure(init["flow_id"], {"next_step_id": "user"})
     assert init["type"] == FlowResultType.FORM
 
     # Submit 1 fails with invalid_ip while editing host, password, and model only.
@@ -767,6 +772,7 @@ async def test_topology_cleared_primary_gateway_not_resurrected_and_rejected_on_
     follower.add_to_hass(hass)
 
     init = await hass.config_entries.options.async_init(follower.entry_id)
+    init = await hass.config_entries.options.async_configure(init["flow_id"], {"next_step_id": "user"})
     assert init["type"] == FlowResultType.FORM
     init_ser = _serialized_fields(init["data_schema"])
     assert (
@@ -1044,6 +1050,7 @@ async def test_options_clearing_password_via_omitted_or_empty_string_persists_no
             entry, data={**entry.data, CONF_PASSWORD: "12345"}
         )
         init = await hass.config_entries.options.async_init(entry.entry_id)
+        init = await hass.config_entries.options.async_configure(init["flow_id"], {"next_step_id": "user"})
         rejected = await hass.config_entries.options.async_configure(
             init["flow_id"],
             user_input={
@@ -1102,6 +1109,7 @@ async def test_options_f454_to_mh200n_submit2_recovery(
     entry.add_to_hass(hass)
 
     init = await hass.config_entries.options.async_init(entry.entry_id)
+    init = await hass.config_entries.options.async_configure(init["flow_id"], {"next_step_id": "user"})
     assert init["type"] == FlowResultType.FORM
 
     rejected = await hass.config_entries.options.async_configure(
@@ -1243,6 +1251,7 @@ async def test_topology_secondary_none_delegated_whos_and_cleared_dropdowns(
         },
     )
     init = await hass.config_entries.options.async_init(follower.entry_id)
+    init = await hass.config_entries.options.async_configure(init["flow_id"], {"next_step_id": "user"})
     cleared_topo_only = await hass.config_entries.options.async_configure(
         init["flow_id"],
         user_input={

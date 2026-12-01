@@ -1887,9 +1887,9 @@ class CommandWorkerPool:
                         if not session_is_open(_command_session):
                             res = await _command_session.connect()
                             if (
-                                self._connect_refused(res, worker_id)
+                                self._terminate_sender
                                 or self._auth_refused
-                                or self._terminate_sender
+                                or self._connect_refused(res, worker_id)
                             ):
                                 _cancel_written(task, not_written=True)
                                 return
@@ -1969,7 +1969,7 @@ class CommandWorkerPool:
                                 last_error.reason,
                                 worker_id,
                             )
-                            _cancel_written(task)
+                            _cancel_written(task, not_written=True)
                             self.handler._on_auth_refused(last_error.reason, "command")
                             return
                         bleed_zones = (

@@ -3599,6 +3599,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         if entry is None or hass is None:
             return
         await write_native_timing(hass, entry, self, result)
+        if result is None or {"up", "down"} <= result.keys():
+            async_delete_cover_cutoff_issue(hass, entry.entry_id, str(self._device_id))
         async_sync_cover_calibration_issues(hass, entry)
 
     def _persist_advanced_cover(self) -> None:

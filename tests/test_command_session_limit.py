@@ -198,6 +198,7 @@ async def test_options_form_keeps_the_chosen_model_after_a_rejected_submit(
     entry.add_to_hass(hass)
 
     result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(result["flow_id"], {"next_step_id": "user"})
     assert result["type"] == FlowResultType.FORM
 
     rejected = await hass.config_entries.options.async_configure(
@@ -239,6 +240,7 @@ async def test_options_submit2_persists_model_host_password_after_invalid_ip_rej
     entry.add_to_hass(hass)
 
     init = await hass.config_entries.options.async_init(entry.entry_id)
+    init = await hass.config_entries.options.async_configure(init["flow_id"], {"next_step_id": "user"})
     assert init["type"] == FlowResultType.FORM
 
     rejected = await hass.config_entries.options.async_configure(
@@ -309,6 +311,7 @@ async def test_options_submit2_persists_data_after_topology_rejection(
     follower.add_to_hass(hass)
 
     init = await hass.config_entries.options.async_init(follower.entry_id)
+    init = await hass.config_entries.options.async_configure(init["flow_id"], {"next_step_id": "user"})
     assert init["type"] == FlowResultType.FORM
 
     rejected = await hass.config_entries.options.async_configure(

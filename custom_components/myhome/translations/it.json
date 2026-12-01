@@ -1064,9 +1064,6 @@
     "seek_not_supported": {
       "message": "{entity_id}: la ricerca di frequenza è supportata solo sulle entità sintonizzatore"
     },
-    "cover_position_unknown": {
-      "message": "{name}: esegui un’apertura o una chiusura completa prima di impostare una posizione intermedia."
-    },
     "tuner_only_operation": {
       "message": "{entity_id}: questa azione è supportata solo sulle entità sorgente sintonizzatore"
     },

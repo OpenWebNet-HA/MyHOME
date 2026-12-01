@@ -2260,7 +2260,7 @@ async def test_calibrate_persists_source_measured(hass, gateway, clock, fake_tim
     result = await asyncio.wait_for(task, 5)
 
     assert result["source"] == "measured"
-    stored = entry.options[CONF_COVER_TRAVEL_TIMES]["21"]
+    stored = cover.native_cover_fallback()
     assert stored["source"] == "measured"
     assert stored["down"] == pytest.approx(19.2, abs=0.01)
     assert stored["up"] == pytest.approx(20.4, abs=0.01)
@@ -2826,7 +2826,8 @@ async def test_button_readiness_helpers_and_batch_interruption_edge_cases(hass, 
     # Third: async_reset_travel_time pops legacy 0007 key even when canonical 07 is absent from stored
     cov_07 = _make_cover(hass, gw2, device_id="07", where="07", name="Cover 07")
     await cov_07.async_reset_travel_time()
-    assert "0007" not in entry_live.options[CONF_COVER_TRAVEL_TIMES]
+    assert cov_07.native_cover_fallback() is None
+    assert "0007" not in cov_07._profile_store.data["native_fallbacks"]
 
 
 
