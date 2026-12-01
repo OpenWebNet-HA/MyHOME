@@ -763,25 +763,52 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         self._manual_timing_cover: Any | None = None
         self._pre_run_snapshot: dict[str, Any] | None = None
 
-    def _resolve_live_cover(self) -> tuple[Any | None, str | None]:
-        """Resolve the live loaded cover entity and its entity_id."""
-        cover: Any | None = None
-        entry = (
-            self.hass.config_entries.async_get_entry(self._entry_id)
-            if self._entry_id
-            else None
-        )
-        runtime = get_runtime_data(entry) if entry is not None else None
-        if runtime is not None and self._device_id:
-            cover = (runtime.entities.get("cover") or {}).get(self._device_id)
+    def _cover_matches_target(self, cover: Any) -> bool:
+        """Return True if a live cover matches this flow's config entry, WHO=2, and bus address."""
+        if str(getattr(cover, "_who", "")) != "2":
+            return False
+        if str(getattr(cover, "_device_id", "")) != self._device_id:
+            return False
+        gw_entry = getattr(getattr(cover, "_gateway_handler", None), "config_entry", None)
+        gw_entry_id = getattr(gw_entry, "entry_id", None)
+        reg_entry = getattr(cover, "registry_entry", None)
+        reg_entry_id = getattr(reg_entry, "config_entry_id", None)
+        if gw_entry_id is not None and str(gw_entry_id) != self._entry_id:
+            return False
+        if reg_entry_id is not None and str(reg_entry_id) != self._entry_id:
+            return False
+        return gw_entry_id is not None or reg_entry_id is not None
 
-        entity_id: str | None = getattr(cover, "entity_id", None) or self._entity_id or None
-        if cover is None and self._entry_id and self._device_id:
+    def _owns_manual_timing(self, cover: Any | None) -> bool:
+        """Return True if this flow still owns the cover's manual timing run."""
+        if cover is None:
+            return False
+        if hasattr(cover, "begin_manual_timing"):
+            return getattr(cover, "_manual_timing_owner", None) is self
+        return self._manual_timing_cover is cover
+
+    def _resolve_live_cover(self) -> tuple[Any | None, str | None]:
+        """Resolve the live loaded WHO=2 cover for this config entry and bus address."""
+        if not self._entry_id or not self._device_id:
+            return None, None
+        entry = self.hass.config_entries.async_get_entry(self._entry_id)
+        if entry is None:
+            return None, None
+
+        cover: Any | None = None
+        matched_entity_id: str | None = None
+        runtime = get_runtime_data(entry)
+        if runtime is not None:
+            candidate = (runtime.entities.get("cover") or {}).get(self._device_id)
+            if candidate is not None and self._cover_matches_target(candidate):
+                cover = candidate
+
+        if cover is None:
             ent_reg = er.async_get(self.hass)
             gw_mac = runtime.mac if runtime is not None else ""
             entry_mac_val = (
                 str(entry.data.get(CONF_MAC, gw_mac))
-                if entry is not None and isinstance(getattr(entry, "data", None), Mapping)
+                if isinstance(getattr(entry, "data", None), Mapping)
                 else gw_mac
             )
             for reg_entry in er.async_entries_for_config_entry(ent_reg, self._entry_id):
@@ -793,18 +820,20 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
                     continue
                 who, dev_id = parse_unique_id(reg_entry.unique_id, gw_mac, entry_mac_val)
                 if (who is None or who == "2") and dev_id == self._device_id:
-                    entity_id = reg_entry.entity_id
+                    matched_entity_id = reg_entry.entity_id
                     break
 
-        if cover is None and entity_id:
-            entity_comp = self.hass.data.get(DATA_INSTANCES, {}).get("cover")
-            if entity_comp is not None and hasattr(entity_comp, "get_entity"):
-                cover = entity_comp.get_entity(entity_id)
+            if matched_entity_id:
+                entity_comp = self.hass.data.get(DATA_INSTANCES, {}).get("cover")
+                if entity_comp is not None and hasattr(entity_comp, "get_entity"):
+                    candidate = entity_comp.get_entity(matched_entity_id)
+                    if candidate is not None and self._cover_matches_target(candidate):
+                        cover = candidate
 
         if cover is None:
             return None, None
 
-        resolved_id = getattr(cover, "entity_id", None) or entity_id
+        resolved_id = getattr(cover, "entity_id", None) or matched_entity_id
         if resolved_id:
             self._entity_id = resolved_id
         return cover, resolved_id
@@ -994,19 +1023,17 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
             self._restore_manual_timing()
             raise
         expected_flag = "is_closing" if direction == "close" else "is_opening"
+        owns_timing = self._owns_manual_timing(cover)
         started_ok = (
-            bool(getattr(cover, expected_flag, False))
+            owns_timing
+            and bool(getattr(cover, expected_flag, False))
             and not bool(getattr(cover, "_is_tilting", False))
-            and (
-                not hasattr(cover, "begin_manual_timing")
-                or getattr(cover, "_manual_timing_owner", None) is self
-            )
         )
         if not started_ok:
             self._moving = False
             self._run_started_at = None
             try:
-                if _cover_is_moving_or_settling(cover):
+                if owns_timing and _cover_is_moving_or_settling(cover):
                     await cover.async_stop_cover()
             finally:
                 self._restore_manual_timing()
@@ -1026,11 +1053,9 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         expected_gen = self._expected_run_gen
         self._expected_run_gen = None
         expected_flag = "is_closing" if direction == "close" else "is_opening"
+        owns_timing = self._owns_manual_timing(cover)
         continuous_motion = (
-            (
-                not hasattr(cover, "begin_manual_timing")
-                or getattr(cover, "_manual_timing_owner", None) is self
-            )
+            owns_timing
             and (expected_gen is None or getattr(cover, "_run_generation", None) == expected_gen)
             and bool(getattr(cover, expected_flag, False))
             and not bool(getattr(cover, "_is_tilting", False))
@@ -1038,7 +1063,7 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         )
         try:
             if not continuous_motion:
-                if _cover_is_moving_or_settling(cover):
+                if owns_timing and _cover_is_moving_or_settling(cover):
                     await cover.async_stop_cover()
                 return None
 
@@ -1440,10 +1465,11 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         self._run_started_at = None
         hass: HomeAssistant | None = getattr(self, "hass", None)
         cover = self._manual_timing_cover
+        owns_run = self._owns_manual_timing(cover)
         self._manual_timing_cover = None
         if cover is not None and hasattr(cover, "end_manual_timing"):
             cover.end_manual_timing(self)
-        if hass is None:
+        if hass is None or not owns_run:
             return
         if (
             cover is not None
