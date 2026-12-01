@@ -1375,6 +1375,11 @@ def ready_cover(hass: Any, store: Any, entry_id: str, entity_id: str) -> Any:
     if not view["writable"]:
         raise ProfileError(view["reason"])
     cover = store.covers[entity.unique_id]
+    if cover.actuator_locked is True:
+        # Locked (WHO 14, or the info of a Dimension 10 status): the actuator ignores Up and Down until it is unlocked.
+        # Decided on the lock state the cover already has, never on a status request: a locked actuator answers one as
+        # if it were closing.
+        raise ProfileError("actuator_locked")
     if cover.native_calibration_busy():
         raise ProfileError("calibration_busy")
     if (cover._attr_is_opening or cover._attr_is_closing or cover._move_start_time is not None

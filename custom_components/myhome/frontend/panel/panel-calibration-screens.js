@@ -1521,8 +1521,12 @@ function assignScreen(screen, ctx) {
  * a published `problem` keeps the earlier measurements and repeats only the step. */
 function problemScreen(screen, ctx, reason, step = false) {
   const { t } = ctx;
+  // A lock always ends the session (the cover ignores Up and Down until it is unlocked): never a step's repetition.
+  if (reason === "actuator_locked") step = false;
   const family = { unexpected_movement: ["S-01", "wiz_T240", "wiz_T241", "wiz_T243"], external_command: ["S-01", "wiz_T240", "wiz_T241", "wiz_T243"],
     unexpected_stop: ["S-01", "wiz_T240", "wiz_T241", "wiz_T243"], stopped: ["S-01", "wiz_T240", "wiz_T241", "wiz_T243"],
+    // A lock (WHO 14) during the step: S-01 in its own words, «Motore: bloccato».
+    actuator_locked: ["S-01", "wiz_T727", "wiz_T728", "wiz_T261"],
     not_delivered: ["S-02", "wiz_T244", "wiz_T245", "wiz_T247"], start_timeout: ["S-02", "wiz_T244", "wiz_T245", "wiz_T247"], no_echo: ["S-02", "wiz_T244", "wiz_T245", "wiz_T247"],
     not_stopped: ["S-03", "wiz_T248", "wiz_T249", "wiz_T251"], stop_queue_full: ["S-03", "wiz_T248", "wiz_T249", "wiz_T251"],
     invalid_measurement: ["S-04", "wiz_T252", "wiz_T253", "wiz_T243"], bad_point: ["S-04", "wiz_T252", "wiz_T253", "wiz_T243"],
@@ -1563,6 +1567,12 @@ function problemScreen(screen, ctx, reason, step = false) {
       : reason === "unexpected_stop" ? t("wiz_T577")
         : t(key) === key ? t("calPhase_interrupted") : t(key);
     screen.actions = [{ id: "start-over", label: t("wiz_T261"), kind: "primary" }, { id: "close", label: t("wiz_T390"), kind: "secondary" }];
+    if (reason === "actuator_locked") {
+      // A lock ended the session: its own words, with «Motore: bloccato», and «Ricomincia» as every ended session;
+      // a cover still locked is refused at the start, with its line (`actuator_locked`).
+      screen.body = t(body);
+      screen.status = [t("wiz_T729")];
+    }
     // A session interrupted (a Stop from another tab, say) stays open in Home Assistant, holding the cover, until
     // it is cancelled: S-01 says how, in red; «Start over» cancels it too before starting again.
     if (ctx.view && !ctx.view.preview && ctx.view.phase === "interrupted" && ctx.view.recoverable) screen.actions.push({ id: "abort", label: t("wiz_T533"), kind: "danger-outline" });

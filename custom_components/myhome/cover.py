@@ -1215,6 +1215,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             apply_actuator_lock_state(self, lock_state)
         if lock_state:
             self._clear_relay_hold()
+            if self._calibration is not None:
+                # The panel's measurement ends with its Stop (as every interruption); the unlock restarts nothing.
+                self._calibration.interrupt("actuator_locked")
             calibrating_interrupted = False
             if self._calibrating:
                 self._interrupt_calibration("actuator locked (WHO=14)")
