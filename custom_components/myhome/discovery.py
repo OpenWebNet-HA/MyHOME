@@ -662,6 +662,36 @@ def _prune_climate_companions(
 
 
 @callback
+def _prune_empty_devices(
+    hass: HomeAssistant,
+    registry: er.EntityRegistry,
+    device_ids: Iterable[str],
+    config_entry_id: str,
+) -> None:
+    """Remove empty devices owned solely by ``config_entry_id``."""
+    dev_reg = dr.async_get(hass)
+    for dev_id in device_ids:
+        dev = dev_reg.async_get(dev_id)
+        if dev is None or er.async_entries_for_device(
+            registry, dev_id, include_disabled_entities=True
+        ):
+            continue
+        if getattr(dev, "is_composite_device", False):
+            continue
+        owner_entry_id = getattr(dev, "config_entry_id", None)
+        if owner_entry_id is not None:
+            if owner_entry_id != config_entry_id:
+                continue
+        else:
+            entries = getattr(dev, "config_entries", None)
+            if isinstance(entries, (set, frozenset)) and not (
+                entries <= {config_entry_id}
+            ):
+                continue
+        dev_reg.async_remove_device(dev_id)
+
+
+@callback
 def prune_climate_companions_for_removed(
     hass: HomeAssistant,
     registry: er.EntityRegistry,
@@ -685,12 +715,7 @@ def prune_climate_companions_for_removed(
         devices_to_check.add(device_id)
     devices_to_check -= protected_devices
     if devices_to_check:
-        dev_reg = dr.async_get(hass)
-        for dev_id in devices_to_check:
-            if dev_reg.async_get(dev_id) is not None and not er.async_entries_for_device(
-                registry, dev_id, include_disabled_entities=True
-            ):
-                dev_reg.async_remove_device(dev_id)
+        _prune_empty_devices(hass, registry, devices_to_check, config_entry_id)
 
 
 @callback
@@ -1102,12 +1127,20 @@ def prune_companions_for_removed_entry(
                 registry, entry.device_id, include_disabled_entities=True
             )
             has_sibling_bs = any(
-                e.domain == "binary_sensor" and e.entity_id != entry.entity_id
+                e.domain == "binary_sensor"
+                and e.platform == DOMAIN
+                and e.config_entry_id == config_entry_id
+                and e.entity_id != entry.entity_id
                 for e in remaining
             )
             if not has_sibling_bs:
                 for e in list(remaining):
-                    if e.domain == "switch" and (e.unique_id or "").endswith("-invert"):
+                    if (
+                        e.domain == "switch"
+                        and e.platform == DOMAIN
+                        and e.config_entry_id == config_entry_id
+                        and (e.unique_id or "").endswith("-invert")
+                    ):
                         _remove_companion(e.entity_id)
         elif entry.unique_id:
             cfg_entry = hass.config_entries.async_get_entry(config_entry_id)
@@ -1172,12 +1205,7 @@ def prune_companions_for_removed_entry(
         devices_to_check.discard(entry.device_id)
     devices_to_check -= protected_devices
     if devices_to_check:
-        dev_reg = dr.async_get(hass)
-        for dev_id in devices_to_check:
-            if dev_reg.async_get(dev_id) is not None and not er.async_entries_for_device(
-                registry, dev_id, include_disabled_entities=True
-            ):
-                dev_reg.async_remove_device(dev_id)
+        _prune_empty_devices(hass, registry, devices_to_check, config_entry_id)
     if cleanup_state:
         _cleanup_removed_entity_state(
             hass,

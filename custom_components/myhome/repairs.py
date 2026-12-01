@@ -411,9 +411,7 @@ class IncompatibleDecoderRepairFlow(RepairsFlow):
             if entry and self._companion_id:
                 # We do not rewrite the slot; we just reload the entry so the dynamic
                 # bridge discovers the companion during setup.
-                self.hass.async_create_task(
-                    self.hass.config_entries.async_reload(self._entry_id)
-                )
+                self.hass.config_entries.async_schedule_reload(self._entry_id)
             return self.async_create_entry(data={})
 
         return self.async_show_form(
@@ -508,12 +506,8 @@ class SharedBusRepairFlow(RepairsFlow):
                 raise
 
             # Reload both entries
-            self.hass.async_create_task(
-                self.hass.config_entries.async_reload(pri_entry.entry_id)
-            )
-            self.hass.async_create_task(
-                self.hass.config_entries.async_reload(sec_entry.entry_id)
-            )
+            self.hass.config_entries.async_schedule_reload(pri_entry.entry_id)
+            self.hass.config_entries.async_schedule_reload(sec_entry.entry_id)
 
             async_delete_shared_bus_issue(self.hass, self._mac_a, self._mac_b)
             _LOGGER.info(
@@ -1098,6 +1092,8 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         self, cover: Any, entity_id: str | None, direction: str
     ) -> float | None:
         """Stop a continuously moving run and capture valid duration, or return None to retry."""
+        was_moving = self._moving
+        prev_cover = self._manual_timing_cover
         self._moving = False
         started_at = self._run_started_at
         self._run_started_at = None
@@ -1105,6 +1101,13 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         self._expected_run_gen = None
         expected_flag = "is_closing" if direction == "close" else "is_opening"
         owns_timing = self._owns_manual_timing(cover)
+        reloaded_idle_cover = (
+            was_moving
+            and prev_cover is not None
+            and cover is not prev_cover
+            and getattr(cover, "_manual_timing_owner", None) is None
+            and not _cover_is_moving_or_settling(cover)
+        )
         continuous_motion = (
             owns_timing
             and (expected_gen is None or getattr(cover, "_run_generation", None) == expected_gen)
@@ -1114,7 +1117,7 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         )
         try:
             if not continuous_motion:
-                if owns_timing and _cover_is_moving_or_settling(cover):
+                if (owns_timing and _cover_is_moving_or_settling(cover)) or reloaded_idle_cover:
                     await cover.async_stop_cover()
                 return None
 
@@ -1521,40 +1524,61 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         self._manual_timing_cover = None
         if cover is not None and hasattr(cover, "end_manual_timing"):
             cover.end_manual_timing(self)
-        if hass is None or not owns_run:
+        if hass is None:
             return
-        if (
-            cover is not None
+        live_cover, _ = self._resolve_live_cover() if cover is not None else (None, None)
+        reloaded_target = (
+            live_cover
+            if live_cover is not None
+            and live_cover is not cover
+            and hasattr(live_cover, "async_stop_cover")
+            and getattr(live_cover, "_manual_timing_owner", None) is None
+            and not _cover_is_moving_or_settling(live_cover)
+            else None
+        )
+        if reloaded_target is not None:
+            target_cover: Any = reloaded_target
+            run_gen: int | None = getattr(reloaded_target, "_run_generation", None)
+            expect_moving = False
+        elif (
+            owns_run
+            and cover is not None
             and hasattr(cover, "async_stop_cover")
             and _cover_is_moving_or_settling(cover)
         ):
+            target_cover = cover
+            run_gen = expected_gen
+            expect_moving = True
+        else:
+            return
 
-            async def _stop_if_still_our_run(
-                target_cover: Any = cover,
-                run_gen: int | None = expected_gen,
-            ) -> None:
-                if (
-                    run_gen is not None
-                    and getattr(target_cover, "_run_generation", None) != run_gen
-                ):
-                    return
-                if getattr(target_cover, "_manual_timing_owner", None) is not None:
-                    return
-                if _cover_is_moving_or_settling(target_cover):
-                    try:
-                        await target_cover.async_stop_cover()
-                    except HomeAssistantError as err:
-                        _LOGGER.warning(
-                            "Failed stopping cover %s after calibration dialog dismissal: %s",
-                            getattr(
-                                target_cover,
-                                "entity_id",
-                                self._entity_id or self._device_id,
-                            ),
-                            err,
-                        )
+        async def _stop_if_still_our_run(
+            stop_cover: Any = target_cover,
+            stop_gen: int | None = run_gen,
+            require_moving: bool = expect_moving,
+        ) -> None:
+            if (
+                stop_gen is not None
+                and getattr(stop_cover, "_run_generation", None) != stop_gen
+            ):
+                return
+            if getattr(stop_cover, "_manual_timing_owner", None) is not None:
+                return
+            if _cover_is_moving_or_settling(stop_cover) is require_moving:
+                try:
+                    await stop_cover.async_stop_cover()
+                except HomeAssistantError as err:
+                    _LOGGER.warning(
+                        "Failed stopping cover %s after calibration dialog dismissal: %s",
+                        getattr(
+                            stop_cover,
+                            "entity_id",
+                            self._entity_id or self._device_id,
+                        ),
+                        err,
+                    )
 
-            hass.async_create_task(_stop_if_still_our_run())
+        hass.async_create_task(_stop_if_still_our_run())
 
 
 async def async_create_fix_flow(

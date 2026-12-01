@@ -2503,4 +2503,220 @@ async def test_cover_manual_calibration_repair_flow_audit_polish_guards(
     await point_cover.async_will_remove_from_hass()
 
 
+@pytest.mark.asyncio
+async def test_cover_manual_calibration_repair_flow_mid_run_reload_stops_reloaded_cover(
+    hass: HomeAssistant,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Mid-run config-entry reload stops the freshly reloaded idle cover on Submit and Dismiss."""
+    from typing import Any
+    from unittest.mock import AsyncMock
 
+    from homeassistant.exceptions import HomeAssistantError
+    from homeassistant.helpers import entity_registry as er
+
+    from custom_components.myhome.cover import MyHOMECover
+    from custom_components.myhome.repairs import (
+        ISSUE_COVER_CALIBRATION_CUTOFF,
+        async_create_fix_flow,
+    )
+
+    def _spawn_reloaded_cover(
+        entry: Any, gw: Any, reg_entry: Any, platform: Any
+    ) -> MyHOMECover:
+        reloaded = MyHOMECover(
+            hass=hass,
+            name="Reloaded Shutter",
+            entity_name=None,
+            device_id="47",
+            who="2",
+            where="47",
+            interface=None,
+            advanced=False,
+            manufacturer="BTicino",
+            model="Shutter / Cover",
+            gateway=gw,
+            travel_time=25,
+        )
+        reloaded.hass = hass
+        reloaded.entity_id = reg_entry.entity_id
+        reloaded.registry_entry = reg_entry
+        reloaded.platform = platform
+        entry.runtime_data.entities["cover"] = {"47": reloaded}
+        return reloaded
+
+    entry, gw_old, cover_old = _make_real_cover_repair_env(
+        hass,
+        mac="00:03:50:00:00:16",
+        device_id="47",
+        where="47",
+        interface=None,
+        name="Reloaded Shutter",
+        object_id="reloaded_shutter",
+    )
+    reg_entry = er.async_get(hass).async_get(cover_old.entity_id)
+    assert reg_entry is not None
+    orig_platform = cover_old.platform
+
+    # 1. Submit on timed_close_stop after mid-run config-entry reload stops the reloaded cover.
+    flow_submit = await async_create_fix_flow(
+        hass,
+        f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_47",
+        {"entry_id": entry.entry_id, "device_id": "47", "entity_id": cover_old.entity_id},
+    )
+    assert (await flow_submit.async_step_timed_close_ready(user_input={}))["step_id"] == "timed_close_stop"
+    assert cover_old.is_closing is True
+
+    # Simulate entry reload: old cover removed, new gateway & idle cover loaded
+    await cover_old.async_will_remove_from_hass()
+    gw_old.deliveries.clear()
+    gw_new = _make_real_cover_repair_env(
+        hass,
+        mac="00:03:50:00:00:17",
+        device_id="99",
+        where="99",
+        interface=None,
+        name="Dummy",
+        object_id="dummy_reloaded",
+    )[1]
+    gw_new.config_entry = entry
+    gw_new.mac = gw_old.mac
+    cover_new = _spawn_reloaded_cover(entry, gw_new, reg_entry, orig_platform)
+    assert cover_new.is_closing is False
+    assert cover_new._manual_timing_owner is None
+
+    res_submit = await flow_submit.async_step_timed_close_stop(user_input={})
+    assert res_submit["type"] == "menu"
+    assert res_submit["step_id"] == "timed_close_retry"
+    assert gw_old.deliveries == []
+    assert any(frame == "*2*0*47##" for frame, _ in gw_new.deliveries)
+
+    # 2. HomeAssistantError while stopping reloaded cover on Submit aborts save_failed cleanly.
+    gw_new.deliveries.clear()
+    flow_submit_err = await async_create_fix_flow(
+        hass,
+        f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_47",
+        {"entry_id": entry.entry_id, "device_id": "47", "entity_id": cover_new.entity_id},
+    )
+    assert (await flow_submit_err.async_step_timed_close_ready(user_input={}))["step_id"] == "timed_close_stop"
+    await cover_new.async_will_remove_from_hass()
+    cover_new_2 = _spawn_reloaded_cover(entry, gw_new, reg_entry, orig_platform)
+    with patch.object(
+        cover_new_2, "async_stop_cover", AsyncMock(side_effect=HomeAssistantError("Bus down"))
+    ):
+        res_err = await flow_submit_err.async_step_timed_close_stop(user_input={})
+    assert res_err["type"] == "abort"
+    assert res_err["reason"] == "save_failed"
+
+    # 3. Dismiss (async_remove) after mid-run reload stops the freshly reloaded idle cover.
+    gw_new.deliveries.clear()
+    flow_dismiss = await async_create_fix_flow(
+        hass,
+        f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_47",
+        {"entry_id": entry.entry_id, "device_id": "47", "entity_id": cover_new_2.entity_id},
+    )
+    assert (await flow_dismiss.async_step_timed_open_ready(user_input={}))["step_id"] == "timed_open_stop"
+    await cover_new_2.async_will_remove_from_hass()
+    gw_new.deliveries.clear()
+    cover_new_3 = _spawn_reloaded_cover(entry, gw_new, reg_entry, orig_platform)
+
+    flow_dismiss.async_remove()
+    await hass.async_block_till_done()
+    assert any(frame == "*2*0*47##" for frame, _ in gw_new.deliveries)
+
+    # 4. Reloaded cover already claimed by Session B or already moving MUST NOT be stopped
+    #    on either Submit or Dismiss (preserving #1060 session-ownership guarantees).
+    for guard_mode in ("session_b", "already_moving"):
+        gw_new.deliveries.clear()
+        flow_guard_submit = await async_create_fix_flow(
+            hass,
+            f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_47",
+            {"entry_id": entry.entry_id, "device_id": "47", "entity_id": cover_new_3.entity_id},
+        )
+        assert (await flow_guard_submit.async_step_timed_close_ready(user_input={}))["step_id"] == "timed_close_stop"
+        await cover_new_3.async_will_remove_from_hass()
+        cover_new_3 = _spawn_reloaded_cover(entry, gw_new, reg_entry, orig_platform)
+        gw_new.deliveries.clear()
+
+        session_b = object()
+        if guard_mode == "session_b":
+            assert cover_new_3.begin_manual_timing(session_b) is True
+        else:
+            cover_new_3._attr_is_opening = True
+
+        res_guard = await flow_guard_submit.async_step_timed_close_stop(user_input={})
+        assert res_guard["step_id"] == "timed_close_retry"
+        assert gw_new.deliveries == []
+
+        if guard_mode == "session_b":
+            cover_new_3.end_manual_timing(session_b)
+        else:
+            cover_new_3._attr_is_opening = False
+
+        # Same guard on Dismiss (async_remove)
+        flow_guard_dismiss = await async_create_fix_flow(
+            hass,
+            f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_47",
+            {"entry_id": entry.entry_id, "device_id": "47", "entity_id": cover_new_3.entity_id},
+        )
+        assert (await flow_guard_dismiss.async_step_timed_close_ready(user_input={}))["step_id"] == "timed_close_stop"
+        await cover_new_3.async_will_remove_from_hass()
+        cover_new_3 = _spawn_reloaded_cover(entry, gw_new, reg_entry, orig_platform)
+        gw_new.deliveries.clear()
+        if guard_mode == "session_b":
+            assert cover_new_3.begin_manual_timing(session_b) is True
+        else:
+            cover_new_3._attr_is_opening = True
+
+        flow_guard_dismiss.async_remove()
+        await hass.async_block_till_done()
+        assert gw_new.deliveries == []
+        if guard_mode == "session_b":
+            cover_new_3.end_manual_timing(session_b)
+        else:
+            cover_new_3._attr_is_opening = False
+
+    # 5. Dismiss race on reloaded cover: deferred stop skips if cover starts moving before task runs,
+    #    and catches HomeAssistantError cleanly when reloaded stop fails.
+    gw_new.deliveries.clear()
+    flow_race = await async_create_fix_flow(
+        hass,
+        f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_47",
+        {"entry_id": entry.entry_id, "device_id": "47", "entity_id": cover_new_3.entity_id},
+    )
+    assert (await flow_race.async_step_timed_close_ready(user_input={}))["step_id"] == "timed_close_stop"
+    await cover_new_3.async_will_remove_from_hass()
+    cover_new_3 = _spawn_reloaded_cover(entry, gw_new, reg_entry, orig_platform)
+    gw_new.deliveries.clear()
+
+    deferred_coros = []
+    with patch.object(
+        hass, "async_create_task", side_effect=lambda coro, *a, **kw: deferred_coros.append(coro)
+    ):
+        flow_race.async_remove()
+    assert len(deferred_coros) == 1
+    cover_new_3._attr_is_opening = True
+    await deferred_coros[0]
+    assert gw_new.deliveries == []
+    cover_new_3._attr_is_opening = False
+
+    # HomeAssistantError on reloaded dismiss stop
+    flow_dismiss_err = await async_create_fix_flow(
+        hass,
+        f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_47",
+        {"entry_id": entry.entry_id, "device_id": "47", "entity_id": cover_new_3.entity_id},
+    )
+    assert (await flow_dismiss_err.async_step_timed_close_ready(user_input={}))["step_id"] == "timed_close_stop"
+    await cover_new_3.async_will_remove_from_hass()
+    cover_new_3 = _spawn_reloaded_cover(entry, gw_new, reg_entry, orig_platform)
+    with (
+        caplog.at_level("WARNING"),
+        patch.object(
+            cover_new_3, "async_stop_cover", AsyncMock(side_effect=HomeAssistantError("Reloaded bus offline"))
+        ),
+    ):
+        flow_dismiss_err.async_remove()
+        await hass.async_block_till_done()
+    assert "Reloaded bus offline" in caplog.text
+
+    await cover_new_3.async_will_remove_from_hass()
