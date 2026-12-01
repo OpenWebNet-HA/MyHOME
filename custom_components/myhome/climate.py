@@ -1079,6 +1079,25 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
 
     async def async_restore_last_state(self, last_state: State | None) -> None:
         """Restore climate state from HA storage."""
+        if (
+            last_state is not None
+            and getattr(self, "_mode_inferred", False)
+            and last_state.attributes.get("standalone_detected") is True
+            and not self._central
+            and self._standalone_config is None
+            and not self._central_zone_seen
+        ):
+            # A pre-restore ``#0`` broadcast or synthetic ``*4*311*#Z##`` ran before
+            # ``standalone_detected`` was restored below: discard that inferred mode
+            # (and any central-OFF action/flag) so saved standalone state is not clobbered.
+            self._attr_hvac_mode = None
+            self._mode_inferred = False
+            self._zone_operation = None
+            if self._attr_hvac_action == HVACAction.OFF:
+                self._attr_hvac_action = None
+            if self._actuators_off_by_central:
+                self._actuators_off_by_central = False
+                self._actuators_assumed_off.clear()
         # What the zone or central unit reported before it was added (the frames
         # ``ZoneDiscovery.build`` replays) is live and stays over the saved state.
         mode_live = self._attr_hvac_mode is not None
@@ -1650,7 +1669,11 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         """Whether live temperature, operating mode, and setpoint (when running) arrived on the bus."""
         if not self._temperature_reported():
             return False
-        if self._attr_hvac_mode is None or self._hvac_mode_restored:
+        if (
+            self._attr_hvac_mode is None
+            or self._hvac_mode_restored
+            or getattr(self, "_mode_inferred", False)
+        ):
             return False
         if self._attr_hvac_mode == HVACMode.OFF:
             return True
@@ -2310,9 +2333,9 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             # method), and a zone that answered *#4*Z## with everything but a knob is not asked
             # for one.
             reads.append(f"*#4*{zone}{routing}*13##")
-        if not setpoint_known or (self._hvac_mode_restored and self._nominal_from_dim12):
-            # Also for a setpoint in force that was read as the commanded one only because the
-            # mode Home Assistant restored says the zone runs: it is the protection setpoint if
+        if not setpoint_known or (not mode_known and self._nominal_from_dim12):
+            # Also for a setpoint in force that was read as the commanded one only because a
+            # restored or inferred mode says the zone runs: it is the protection setpoint if
             # the zone turns out to be in protection. The read is skipped when the zone's own
             # mode has arrived by the time it would go out (``_silent_read_answered``).
             reads.append(f"*#4*{zone}{routing}*14##")
@@ -2625,10 +2648,14 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self._own_off = False
 
     def _is_off(self) -> bool:
-        """Off by the zone's own last frame. While none has come: by the mode shown, and a mode
-        Home Assistant restored says nothing about a thermostat that may have been switched off."""
+        """Off by the zone's own last frame. While none has come: by the mode shown, and a
+        restored or inferred mode says nothing about a thermostat that may have been switched off."""
         if self._own_off is None:
-            return self._attr_hvac_mode == HVACMode.OFF or self._hvac_mode_restored
+            return (
+                self._attr_hvac_mode == HVACMode.OFF
+                or self._hvac_mode_restored
+                or getattr(self, "_mode_inferred", False)
+            )
         return self._own_off
 
     def _asleep(self) -> bool:
@@ -2974,7 +3001,9 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             and (
                 not self._own_off
                 if self._own_off is not None
-                else self._attr_hvac_mode != HVACMode.OFF or self._hvac_mode_restored
+                else self._attr_hvac_mode != HVACMode.OFF
+                or self._hvac_mode_restored
+                or getattr(self, "_mode_inferred", False)
             )
         ):
             # A standalone thermostat's season frame is its mode (#880): the mode shown so far
@@ -4191,6 +4220,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             self._restore_nominal_before_protection()
             self._attr_hvac_mode = HVACMode.OFF
             self._hvac_mode_restored = False
+            self._mode_inferred = False
             self._seasonless_auto = False
             self._attr_hvac_action = HVACAction.OFF
             self._mark_actuators_off()
@@ -4205,6 +4235,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         if mode is not None and mode in self._attr_hvac_modes:
             self._attr_hvac_mode = mode
             self._hvac_mode_restored = False  # the zone reported the mode it runs in
+            self._mode_inferred = False
             self._seasonless_auto = False
             if self._attr_hvac_action == HVACAction.OFF:
                 self._attr_hvac_action = HVACAction.IDLE
@@ -4245,6 +4276,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             if fallback is not None:
                 self._attr_hvac_mode = fallback
                 self._hvac_mode_restored = False
+                self._mode_inferred = False
                 self._seasonless_auto = seasonless_fallback
                 if self._attr_hvac_action == HVACAction.OFF:
                     self._attr_hvac_action = HVACAction.IDLE
@@ -4736,6 +4768,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self._display_name,
             )
             return
+        was_mode_inferred = getattr(self, "_mode_inferred", False)
         generic_central_applied = False
         if message is self._generic_zone_frame_release:
             self._generic_zone_frame_release = None
@@ -4751,11 +4784,13 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             MESSAGE_TYPE_ZONE_STATE,
         ):
             self._cancel_generic_zone_frame()
-            self._mode_inferred = False
+            if message.message_type != MESSAGE_TYPE_ZONE_STATE:
+                self._mode_inferred = False
         if generic_central_applied and (
             self._attr_hvac_mode is None
             or self._hvac_mode_restored
             or getattr(self, "_mode_inferred", False)
+            or not self._central_zone_seen
         ):
             self._mode_inferred = True
         if message.message_type == MESSAGE_TYPE_MAIN_TEMPERATURE:
@@ -5057,7 +5092,11 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             # seasonless 4xx/5xx fallback AUTO must return to its season mode rather than stay
             # trapped in AUTO (while a real DIM 7 automatic mode such as *#4*Z*7*3*0## stays AUTO).
             standalone_mode = self._standalone and (
-                not (self._attr_hvac_mode == HVACMode.AUTO and not self._hvac_mode_restored)
+                not (
+                    self._attr_hvac_mode == HVACMode.AUTO
+                    and not self._hvac_mode_restored
+                    and not was_mode_inferred
+                )
                 or self._seasonless_auto
                 or (
                     self._zone_operation in (*_ZONE_PROTECTION_OPERATIONS, "comfort", "eco")
@@ -5123,8 +5162,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     self._hvac_mode_restored = False
                     if self._attr_hvac_action == HVACAction.OFF:
                         self._attr_hvac_action = HVACAction.IDLE
-                    if restored_off_season:
-                        self._refresh_hvac_modes()  # the restored mode leaves the list
+                    if restored_off_season or prev_mode != self._attr_hvac_mode:
+                        self._refresh_hvac_modes()  # any restored or inferred mode leaves the list
             else:
                 LOGGER.debug(
                     "%s %s (season only, zone stays %s)",
