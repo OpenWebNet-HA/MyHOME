@@ -1193,3 +1193,75 @@ async def test_diagnostics_scrubs_bus_monitor_recent_frames(hass: HomeAssistant)
     ):
         assert secret not in serialized
 
+
+@pytest.mark.asyncio
+async def test_diagnostics_redacts_expose_entity_ids_and_subentry_ids(
+    hass: HomeAssistant,
+) -> None:
+    """Expose diagnostics anonymize user-named entity_ids and redact subentry_ids."""
+    from custom_components.myhome.expose import ExposeBinding
+
+    mac = "00:03:50:aa:bb:cc"
+    mock_entry = MagicMock()
+    mock_entry.entry_id = "01J8EXPOSEDIAGTESTENTRY000"
+    mock_entry.version = 1
+    mock_entry.domain = DOMAIN
+    mock_entry.title = "Villa Rossi"
+    mock_entry.data = {CONF_MAC: mac, "name": "F461"}
+    mock_entry.options = {}
+
+    handler = MagicMock()
+    handler.gateway = None
+    handler.send_buffer = None
+    handler.bus_monitor = None
+    handler.device_health = None
+    runtime = attach_runtime(hass, mock_entry, mac, handler)
+
+    # Raw/mock expose_manager payload exercises _redact_expose_diagnostics defense-in-depth,
+    # while ExposeBinding.as_diagnostics_dict() exercises source-level anonymization too.
+    binding_clock = ExposeBinding(who=13, where="", entity_id=None, source="subentry", subentry_id="sub_clock_secret")
+    binding_empty_where = ExposeBinding(who=13, where="", entity_id="sensor.rossi_clock", source="yaml", subentry_id=None)
+    raw_mgr = MagicMock()
+    raw_mgr.as_diagnostics.return_value = [
+        {
+            "who": 1,
+            "where": "99",
+            "entity_id": "light.rossi_master_bedroom",
+            "source": "subentry",
+            "subentry_id": "01J8SUBENTRYSECRETID00001",
+        },
+        {
+            "who": 4,
+            "where": "50",
+            "entity_id": "sensor.villa_rossi_outdoor",
+            "source": "yaml",
+            "subentry_id": None,
+        },
+        binding_clock.as_diagnostics_dict(hass),
+        binding_empty_where.as_diagnostics_dict(hass),
+    ]
+    runtime.expose_manager = raw_mgr
+
+    diag = await async_get_config_entry_diagnostics(hass, mock_entry)
+    expose = diag["expose"]
+    assert len(expose) == 4
+    assert expose[0]["entity_id"] == "light.exposed_who1_99"
+    assert expose[0]["subentry_id"] == "**REDACTED**"
+    assert expose[1]["entity_id"] == "sensor.exposed_who4_50"
+    assert expose[1]["subentry_id"] is None
+    assert expose[2]["entity_id"] is None
+    assert expose[2]["subentry_id"] == "**REDACTED**"
+    assert expose[3]["entity_id"] == "sensor.exposed_who13"
+    assert expose[3]["subentry_id"] is None
+
+    serialized = repr(diag)
+    for leak in (
+        "rossi",
+        "master_bedroom",
+        "outdoor",
+        "01J8SUBENTRYSECRETID00001",
+        "sub_clock_secret",
+    ):
+        assert leak not in serialized.lower()
+
+

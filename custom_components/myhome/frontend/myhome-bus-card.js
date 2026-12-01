@@ -35,6 +35,21 @@ const WHO_CATALOG = {
   "1013": { name: "Gateway Diagnostics", short: "Diag Gateway", class: "who-diag" },
 };
 
+const EXPORT_FRAME_TOKEN_RE = /\*(?:(?!##).)*?##/gs;
+const EXPORT_ASCII_BUS_FRAME_RE = /^\*(?:(?!##)[0-9*#])+##$/;
+const EXPORT_AUTH_NEGOTIATION_RE = /^\*0*98\*[0-9*#]*##$/;
+const EXPORT_OPEN_AUTH_RE = /^\*#(?:(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{4,}|[0-9]{5,})##$/;
+const EXPORT_HMAC_PROOF_RE = /^\*#[0-9a-fA-F]{16,}(?:\*[0-9a-fA-F]{16,})+##$/;
+const EXPORT_WHO5_CODE_PARAM_RE = /^\*(#?0*5\*[^*#]+)#[^*#]+((?:#[^*]*)?(?:\*.*)?##)$/;
+const EXPORT_WHO13_NET_RE = /^\*#0*13\*([^*]*)\*(#?)0*(10|11|12|13|50|51|52)((?:\*[^*#]+)+)\**##$/;
+const EXPORT_WHO13_HOSTNAME_RE = /^\*#0*13\*([^*]*)\*(#?)0*27\*(?=[^*#])(?:(?!##).)+##$/;
+const EXPORT_WHO10XX_MAC_RE = /^\*#0*(10[0-9]{2})\*([^*]*)\*(#?)0*12((?:\*[^*#]+)+)\**##$/;
+const EXPORT_WHO10XX_DEVID_PARAM_RE = /^\*(#?0*10[0-9]{2}(?:\*[^*]*)?)#[0-9]{4,}((?:\*.*)?##)$/;
+const EXPORT_WHO10XX_DEVID_DIM_RE = /^\*#0*(10[0-9]{2})\*([^*]*)\*(#?)0*13((?:\*[^*#]+)+)\**##$/;
+const EXPORT_RDS_TEXT_RE = /^\*#(0*16\*[^*]*\*#?0*8|0*22\*[^*]*\*#?0*10)\*(?=[A-Za-z0-9_ "'])(?:(?!##).)+##$/;
+const EXPORT_TRUNCATED_SENSITIVE_RE =
+  /(?:\*0*98\*[0-9*#]*|\*#(?:(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{6,}|[0-9]{6,})(?:\*[0-9a-fA-F]*)*|\*#?0*5\*[^*#]+#[^*#]+.*|\*#0*(?:13|10[0-9]{2})\*[^*]*\*#?0*(?:10|11|12|13|27|50|51|52)\*.*|\*#?0*10[0-9]{2}\*[^*#]*#[0-9]{4,}\*.*|\*#0*(?:16\*[^*]*\*#?0*8|22\*[^*]*\*#?0*10)\*.*)/gs;
+
 class MyHomeBusCard extends HTMLElement {
   constructor() {
     super();
@@ -1050,7 +1065,7 @@ class MyHomeBusCard extends HTMLElement {
   _setTracing(on) {
     this._tracing = !!on;
     const btn = this.shadowRoot && this.shadowRoot.getElementById("btn-trace");
-    if (btn) btn.innerHTML = this._tracing ? "⏹ Stop Trace" : "🔴 Start Trace";
+    if (btn) btn.textContent = this._tracing ? "⏹ Stop Trace" : "🔴 Start Trace";
     this._updateBadge();
   }
 
@@ -1586,6 +1601,99 @@ class MyHomeBusCard extends HTMLElement {
     }
   }
 
+  _scrubSingleExportFrame(token) {
+    if (
+      EXPORT_AUTH_NEGOTIATION_RE.test(token) ||
+      EXPORT_OPEN_AUTH_RE.test(token) ||
+      EXPORT_HMAC_PROOF_RE.test(token)
+    ) {
+      return "*#REDACTED##";
+    }
+
+    const mWho5 = EXPORT_WHO5_CODE_PARAM_RE.exec(token);
+    if (mWho5) {
+      return `*${mWho5[1]}#0${mWho5[2]}`;
+    }
+
+    const mNet = EXPORT_WHO13_NET_RE.exec(token);
+    if (mNet) {
+      const arity = (mNet[4].match(/\*/g) || []).length;
+      return `*#13*${mNet[1]}*${mNet[2]}${mNet[3]}${"*0".repeat(arity)}##`;
+    }
+
+    const mHost = EXPORT_WHO13_HOSTNAME_RE.exec(token);
+    if (mHost) {
+      return `*#13*${mHost[1]}*${mHost[2]}27*0##`;
+    }
+
+    const mDiagMac = EXPORT_WHO10XX_MAC_RE.exec(token);
+    if (mDiagMac) {
+      const arity = (mDiagMac[4].match(/\*/g) || []).length;
+      return `*#${mDiagMac[1]}*${mDiagMac[2]}*${mDiagMac[3]}12${"*0".repeat(arity)}##`;
+    }
+
+    let cur = token;
+    let mDevParam;
+    while ((mDevParam = EXPORT_WHO10XX_DEVID_PARAM_RE.exec(cur)) !== null) {
+      cur = `*${mDevParam[1]}#0${mDevParam[2]}`;
+    }
+
+    const mDevDim = EXPORT_WHO10XX_DEVID_DIM_RE.exec(cur);
+    if (mDevDim) {
+      const arity = (mDevDim[4].match(/\*/g) || []).length;
+      return `*#${mDevDim[1]}*${mDevDim[2]}*${mDevDim[3]}13${"*0".repeat(arity)}##`;
+    }
+
+    if (cur !== token) {
+      return cur;
+    }
+
+    const mRds = EXPORT_RDS_TEXT_RE.exec(token);
+    if (mRds) {
+      return `*#${mRds[1]}*0##`;
+    }
+
+    if (!EXPORT_ASCII_BUS_FRAME_RE.test(token)) {
+      const mInner = /\s+(\*.+##)$/s.exec(token);
+      if (mInner) {
+        const prefixPart = token.slice(0, mInner.index + mInner[0].length - mInner[1].length);
+        return (
+          prefixPart.replace(EXPORT_TRUNCATED_SENSITIVE_RE, "*#REDACTED##") +
+          this._scrubExportFrame(mInner[1])
+        );
+      }
+    }
+
+    return token;
+  }
+
+  _scrubExportFrame(raw) {
+    const cleaned = String(raw ?? "").trim();
+    if (!cleaned) return "";
+
+    const parts = [];
+    let pos = 0;
+    for (const match of cleaned.matchAll(EXPORT_FRAME_TOKEN_RE)) {
+      if (match.index > pos) {
+        parts.push(
+          cleaned
+            .slice(pos, match.index)
+            .replace(EXPORT_TRUNCATED_SENSITIVE_RE, "*#REDACTED##")
+        );
+      }
+      parts.push(this._scrubSingleExportFrame(match[0]));
+      pos = match.index + match[0].length;
+    }
+
+    if (pos < cleaned.length) {
+      parts.push(
+        cleaned.slice(pos).replace(EXPORT_TRUNCATED_SENSITIVE_RE, "*#REDACTED##")
+      );
+    }
+
+    return parts.join("");
+  }
+
   _generateDiagnosticPayload() {
     const haVersion =
       (this._hass && this._hass.config && this._hass.config.version) ||
@@ -1629,7 +1737,7 @@ class MyHomeBusCard extends HTMLElement {
     const frameLines = visible.map((f) => {
       const timeStr = this._formatFrameTime(f);
       const dir = (f.direction || "rx").toUpperCase();
-      return `[${timeStr}] [${dir}] ${f.raw || ""}`;
+      return `[${timeStr}] [${dir}] ${this._scrubExportFrame(f.raw || "")}`;
     });
 
     const framesText =
@@ -1673,9 +1781,9 @@ ${framesText}
 
   async _handleSweepBus() {
     const btn = this.shadowRoot.getElementById("btn-sweep");
-    const origText = btn ? btn.innerHTML : "🧹 Sweep Bus";
+    const origText = btn ? btn.textContent : "🧹 Sweep Bus";
     if (btn) {
-      btn.innerHTML = "⏳ Sweeping...";
+      btn.textContent = "⏳ Sweeping...";
       btn.disabled = true;
     }
 
@@ -1720,7 +1828,7 @@ ${framesText}
 
     setTimeout(() => {
       if (btn) {
-        btn.innerHTML = origText;
+        btn.textContent = origText;
         btn.disabled = false;
       }
     }, 3000);
@@ -1766,15 +1874,15 @@ ${framesText}
     if (!root) return;
     const kind = this._captureKind();
     const btn = root.getElementById("btn-export");
-    if (btn) btn.innerHTML = kind === "sweep" ? "💾 Export Sweep" : "💾 Export Trace";
+    if (btn) btn.textContent = kind === "sweep" ? "💾 Export Sweep" : "💾 Export Trace";
     const reportBtn = root.getElementById("btn-report");
-    if (reportBtn) reportBtn.innerHTML = kind === "sweep" ? "📋 Copy Sweep" : "📋 Copy Trace";
+    if (reportBtn) reportBtn.textContent = kind === "sweep" ? "📋 Copy Sweep" : "📋 Copy Trace";
   }
 
   async _handleExportTrace() {
     const btn = this.shadowRoot.getElementById("btn-export");
-    const origText = btn ? btn.innerHTML : "💾 Export Trace";
-    if (btn) btn.innerHTML = "⏳ Exporting...";
+    const origText = btn ? btn.textContent : "💾 Export Trace";
+    if (btn) btn.textContent = "⏳ Exporting...";
 
     const configSeq = this._configSeq;
     if (this._hass) {
@@ -1852,18 +1960,24 @@ ${framesText}
         buffer_depth: this._maxDisplayFrames,
         queue_depth: this._stats.queue_depth || 0,
       },
-      frames: frames.map((f) => ({
-        timestamp: f.timestamp,
-        iso_time: f.iso_time || null,
-        direction: f.direction || null,
-        raw: f.raw,
-        who: f.who,
-        what: f.what,
-        where: f.where,
-        dimension: f.dimension != null ? f.dimension : null,
-        is_ack: !!f.is_ack,
-        is_nack: !!f.is_nack,
-      })),
+      frames: frames.map((f) => {
+        const origRaw = String(f.raw ?? "").trim();
+        const scrubbedRaw = this._scrubExportFrame(origRaw);
+        const changed = scrubbedRaw !== origRaw;
+        const redactedAuth = changed && scrubbedRaw === "*#REDACTED##";
+        return {
+          timestamp: f.timestamp,
+          iso_time: f.iso_time || null,
+          direction: f.direction || null,
+          raw: scrubbedRaw,
+          who: redactedAuth ? null : f.who,
+          what: changed ? null : f.what,
+          where: changed ? null : f.where,
+          dimension: redactedAuth ? null : (f.dimension != null ? f.dimension : null),
+          is_ack: redactedAuth ? false : !!f.is_ack,
+          is_nack: redactedAuth ? false : !!f.is_nack,
+        };
+      }),
     };
 
     const blob = new Blob([JSON.stringify(tracePayload, null, 2)], { type: "application/json" });
@@ -1899,9 +2013,9 @@ ${framesText}
     }
 
     if (btn) {
-      btn.innerHTML = "✅ Exported!";
+      btn.textContent = "✅ Exported!";
       setTimeout(() => {
-        if (btn) btn.innerHTML = origText;
+        if (btn) btn.textContent = origText;
         this._refreshExportLabel();
       }, 3000);
     }
@@ -1909,8 +2023,8 @@ ${framesText}
 
   async _handleReportIssue() {
     const btn = this.shadowRoot.getElementById("btn-report");
-    const origText = btn ? btn.innerHTML : "📋 Copy Trace";
-    if (btn) btn.innerHTML = "⏳ Generating...";
+    const origText = btn ? btn.textContent : "📋 Copy Trace";
+    if (btn) btn.textContent = "⏳ Generating...";
 
     // Try fetching the freshest gateway & buffer telemetry from backend
     const reportConfigSeq = this._configSeq;
@@ -1979,10 +2093,10 @@ ${framesText}
     }
 
     if (btn) {
-      btn.innerHTML = copied ? "✅ Copied & Opened!" : "⚠️ Check Console";
+      btn.textContent = copied ? "✅ Copied & Opened!" : "⚠️ Check Console";
       // label follows the capture kind again once the confirmation fades
       setTimeout(() => {
-        if (btn) btn.innerHTML = origText;
+        if (btn) btn.textContent = origText;
         this._refreshExportLabel();
       }, 3000);
     }

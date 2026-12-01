@@ -1930,6 +1930,24 @@ async def test_expanded_redaction_frames_secrets_ipv6_ulid_paths_and_oserror_log
     assert scrub_bus_frame("*#22*5#2#1*10*Hits#1##") == "*#22*5#2#1*10*0##"
     assert scrub_bus_frame("*#22*#1*10##") == "*#22*#1*10##"
 
+    # Leading-zero WHO/dimension variants, leading-punctuation hostnames, and truncated leading-zero fragments
+    assert scrub_bus_frame("*098*2##") == "*#REDACTED##"
+    assert scrub_bus_frame("*05*36#9876*0##") == "*05*36#0*0##"
+    assert scrub_bus_frame("*#05*36#9876*0##") == "*#05*36#0*0##"
+    assert scrub_bus_frame("*#013**10*192*168*1*50##") == "*#13**10*0*0*0*0##"
+    assert scrub_bus_frame("*#13**010*192*168*1*50##") == "*#13**10*0*0*0*0##"
+    assert scrub_bus_frame("*#013**#012*0*3*80*17*34*51##") == "*#13**#12*0*0*0*0*0*0##"
+    assert scrub_bus_frame("*#013**027*-myhost##") == "*#13**27*0##"
+    assert scrub_bus_frame("*#13**27*.local##") == "*#13**27*0##"
+    assert scrub_bus_frame("*#01001*1*012*0*3*80*17*34*51##") == "*#1001*1*12*0*0*0*0*0*0##"
+    assert scrub_bus_frame("*#01001*10*013*5234376##") == "*#1001*10*13*0##"
+    assert scrub_bus_frame("*01001*11#5234376*0##") == "*01001*11#0*0##"
+    assert scrub_bus_frame("*#016*1*08*LocalRadio##") == "*#016*1*08*0##"
+    assert scrub_bus_frame("*#022*#1*010*LocalFM##") == "*#022*#1*010*0##"
+    assert scrub_bus_frame("*#013**010*192*168") == "*#REDACTED##"
+    assert scrub_bus_frame("*05*36#9876") == "*#REDACTED##"
+    assert scrub_bus_frame("*098*2") == "*#REDACTED##"
+
     # Non-frame scrubbing: integer password/PIN, bool ignored, Path file_path, case-insensitive,
     # IPv6 SLAAC EUI-64, ULID, serial_port, OS user paths, and mixed text + frame tokens
     mac = "00:03:50:ab:cd:ef"
@@ -1967,6 +1985,7 @@ async def test_expanded_redaction_frames_secrets_ipv6_ulid_paths_and_oserror_log
         r"win=C:\Users\rossi\AppData\myhome.yaml "
         "posix=/home/rossi/.homeassistant/myhome.yaml macos=/Users/rossi/Documents/x "
         "opt=/opt/custom_opt_cfg/myhome.yaml "
+        "eui64_dash=00-03-50-ff-fe-11-22-33 eui64_colon=00:03:50:ff:fe:44:55:66 "
         "*1*1*12## *nonascii_ip_192.168.42.99## *#987654##"
     )
     scrubbed = recorder._scrub_raw(mixed_line)
@@ -1986,6 +2005,8 @@ async def test_expanded_redaction_frames_secrets_ipv6_ulid_paths_and_oserror_log
         "custom_opt_cfg",
         "192.168.42.99",
         "987654",
+        "00-03-50-ff-fe-11-22-33",
+        "00:03:50:ff:fe:44:55:66",
     ):
         assert secret not in scrubbed.lower(), f"{secret!r} leaked in {scrubbed!r}"
     await recorder.async_stop()
