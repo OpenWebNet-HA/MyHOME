@@ -100,7 +100,7 @@ def prune_who14_lock_buttons(
                 reg_id = registered.unique_id[len(prefix) :]
                 break
         if reg_id.startswith(("1-", "2-")) and reg_id.endswith(("-disable", "-enable")):
-            registry.async_remove(registered.entity_id)
+            prune_entity(hass, registry, registered, config_entry.entry_id)
             removed += 1
     return removed
 
@@ -511,8 +511,6 @@ class DisableCommandButtonEntity(ButtonEntity, MyHOMEEntity):
             gateway=gateway,
             translation_key="lock",
         )
-        self._attr_icon = "mdi:lock-alert"
-
         self._attr_entity_category = EntityCategory.CONFIG
 
         self._attr_unique_id = f"{gateway.mac}-{self._who}-{self._device_id}-disable"
@@ -579,8 +577,6 @@ class EnableCommandButtonEntity(ButtonEntity, MyHOMEEntity):
             gateway=gateway,
             translation_key="unlock",
         )
-        self._attr_icon = "mdi:lock-open-variant-outline"
-
         self._attr_entity_category = EntityCategory.CONFIG
 
         self._attr_unique_id = f"{gateway.mac}-{self._who}-{self._device_id}-enable"
@@ -647,7 +643,6 @@ class CalibrateCoverButtonEntity(ButtonEntity, MyHOMEEntity):
             gateway=gateway,
             translation_key="calibrate_travel_time",
         )
-        self._attr_icon = "mdi:ruler-square-compass"
         self._attr_entity_category = EntityCategory.CONFIG
         self._attr_unique_id = f"{gateway.mac}-2-{device_id}-calibrate"
         self._interface = interface
@@ -809,7 +804,6 @@ class CalibrateAllCoversButtonEntity(ButtonEntity):
 
     _attr_has_entity_name = True
     _attr_translation_key = "calibrate_all_covers"
-    _attr_icon = "mdi:window-shutter-settings"
     _attr_entity_category = EntityCategory.CONFIG
     _attr_should_poll = False
 

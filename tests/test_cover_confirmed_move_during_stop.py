@@ -671,3 +671,142 @@ async def test_unconfirmed_stop_without_bus_confirmation_still_has_zero_drift(
     assert cov.is_opening is False
     assert cov.current_cover_position == 41  # still 0% drift when never confirmed!
     assert cov.extra_state_attributes["last_run_seconds"] is None
+
+
+@pytest.mark.asyncio
+async def test_failed_stop_write_rearms_wall_settle(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancelled/failed stop write re-arms wall settle so a timed cover never sticks moving."""
+    clock = _Clock(5000.0)
+    monkeypatch.setattr("custom_components.myhome.cover.time.monotonic", clock)
+
+    gw = _make_f461_gateway(with_lock_tracking=False)
+    cov = _make_cover(hass, gw, where="06", travel_time=10.0, pos=0)
+    cov.hass = hass
+
+    await cov.async_open_cover()
+    _, fut_open = gw.sent[-1]
+    fut_open.set_result(5000.1)
+    await _yield_loop()
+    assert cov.is_opening is True
+    assert cov._stop_task is not None and not cov._stop_task.done()
+
+    clock.now = 5002.0
+    await cov.async_stop_cover()
+    _, fut_stop = gw.sent[-1]
+    assert cov._stop_task is None
+    assert cov._wall_settle_unsub is None
+
+    fut_stop.cancel()
+    await _yield_loop()
+
+    assert cov.is_opening is True
+    assert cov._pending_cmd is None
+    assert cov._wall_settle_unsub is not None
+    assert cov._full_run_to_end is True
+    await cov.async_will_remove_from_hass()
+    assert cov._wall_settle_unsub is None
+
+
+@pytest.mark.asyncio
+async def test_failed_stop_write_after_probe_confirm_rearms_wall_settle(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed stop write after probe-confirmed motion during stop window re-arms wall settle."""
+    clock = _Clock(5100.0)
+    monkeypatch.setattr("custom_components.myhome.cover.time.monotonic", clock)
+
+    gw = _make_f461_gateway(with_lock_tracking=True)
+    cov = _make_cover(hass, gw, where="06", travel_time=10.0, pos=0)
+    cov.hass = hass
+
+    await cov.async_open_cover()
+    _, fut_open = gw.sent[-1]
+    fut_open.set_result(5100.0)
+    await _yield_loop()
+
+    clock.now = 5101.6
+    await cov.async_stop_cover()
+    _, fut_stop = gw.sent[-1]
+
+    # Probe reply arrives confirming the move while stop is still queued, then stop fails to write.
+    clock.now = 5101.7
+    cov.handle_event(OWNEvent.parse("*2*1*06##"))
+    fut_stop.set_exception(RuntimeError("stop NACKed"))
+    await _yield_loop()
+
+    assert cov.is_opening is True
+    assert cov._pending_cmd is None
+    assert cov._wall_settle_unsub is not None
+    assert cov._full_run_to_end is True
+    await cov.async_will_remove_from_hass()
+    assert cov._wall_settle_unsub is None
+
+
+@pytest.mark.asyncio
+async def test_restore_non_advanced_cover_handles_infinite_position(
+    hass: HomeAssistant,
+) -> None:
+    """Restoring a corrupt float('inf') position catches OverflowError cleanly."""
+    from homeassistant.core import State
+
+    gw = _make_f461_gateway(with_lock_tracking=False)
+    cov = _make_cover(hass, gw, where="06", travel_time=10.0, pos=None)
+    cov._attr_current_cover_position = None
+    cov._start_position = None
+    cov._attr_is_closed = None
+
+    await cov.async_restore_last_state(
+        State("cover.cover_06", "open", {"current_position": float("inf")})
+    )
+
+    assert cov.current_cover_position is None
+    assert cov.is_closed is False
+
+
+@pytest.mark.asyncio
+async def test_cover_setup_does_not_register_shadowed_stop_calibration_entity_service(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """cover.async_setup_entry must not register the shadowed stop_cover_calibration entity service."""
+    from homeassistant.helpers import entity_platform
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    from custom_components.myhome import cover as cover_mod
+    from custom_components.myhome.const import (
+        DOMAIN,
+        SERVICE_ACKNOWLEDGE_COVER_FAULT,
+        SERVICE_CALIBRATE_COVER,
+        SERVICE_CANCEL_COVER_REQUEST,
+        SERVICE_RESET_COVER_TRAVEL_TIME,
+        SERVICE_SET_COVER_TRAVEL_TIME,
+        SERVICE_STOP_COVER_CALIBRATION,
+    )
+    from tests.conftest import attach_runtime
+
+    gw = _make_f461_gateway(with_lock_tracking=False)
+    entry = MockConfigEntry(domain=DOMAIN, data={"mac": gw.mac})
+    entry.add_to_hass(hass)
+    hass.data.setdefault(DOMAIN, {})[gw.mac] = {
+        "entity": gw,
+        "platforms": {"cover": {}},
+    }
+    attach_runtime(hass, entry)
+
+    fake_platform = MagicMock()
+    token = entity_platform.current_platform.set(fake_platform)
+    try:
+        await cover_mod.async_setup_entry(hass, entry, lambda _ents: None)
+    finally:
+        entity_platform.current_platform.reset(token)
+
+    registered = [call.args[0] for call in fake_platform.async_register_entity_service.call_args_list]
+    assert SERVICE_STOP_COVER_CALIBRATION not in registered
+    assert set(registered) == {
+        SERVICE_CALIBRATE_COVER,
+        SERVICE_SET_COVER_TRAVEL_TIME,
+        SERVICE_RESET_COVER_TRAVEL_TIME,
+        SERVICE_CANCEL_COVER_REQUEST,
+        SERVICE_ACKNOWLEDGE_COVER_FAULT,
+    }

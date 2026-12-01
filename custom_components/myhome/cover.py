@@ -124,7 +124,6 @@ from .const import (
     SERVICE_CANCEL_COVER_REQUEST,
     SERVICE_RESET_COVER_TRAVEL_TIME,
     SERVICE_SET_COVER_TRAVEL_TIME,
-    SERVICE_STOP_COVER_CALIBRATION,
     SIGNAL_COVER_MIN_POSITION_DELTA,
 )
 from .cover_calibration import (
@@ -832,7 +831,6 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
     platform = entity_platform.current_platform.get()
     if platform is not None:
         platform.async_register_entity_service(SERVICE_CALIBRATE_COVER, {}, "async_calibrate")
-        platform.async_register_entity_service(SERVICE_STOP_COVER_CALIBRATION, {}, "async_stop_calibration")
         platform.async_register_entity_service(
             SERVICE_SET_COVER_TRAVEL_TIME,
             SCHEMA_SET_COVER_TRAVEL_TIME,  # type: ignore
@@ -1753,6 +1751,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     self._abort_motion(cancel_stop_task=not has_stop_task)
                 else:
                     self._end_echo_window()
+                    self._recompute_active_settle()
                 return
             write_ts = fut.result()
             self._echo_until = write_ts + ECHO_WINDOW
@@ -2578,7 +2577,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                         self._start_position = self._attr_current_cover_position
                         self._attr_is_closed = False if moving_on_add else (self._attr_current_cover_position == 0)
                         restored = True
-                    except (ValueError, TypeError):
+                    except (ValueError, TypeError, OverflowError):
                         restored = False
                 if not restored:
                     was_closed: bool | None = None

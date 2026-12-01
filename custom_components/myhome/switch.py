@@ -1351,7 +1351,6 @@ class MyHOMEInvertSwitch(MyHOMEEntity, SwitchEntity):
     _poll_on_add = False
     _attr_entity_category = EntityCategory.CONFIG
     _attr_device_class = None
-    _attr_icon = "mdi:swap-horizontal"
 
     def __init__(
         self,
