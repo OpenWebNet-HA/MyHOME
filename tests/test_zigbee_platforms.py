@@ -768,11 +768,19 @@ async def test_zigbee_dimmer_curve_900ms_debounce_1pct_status_and_dynamic_promot
     gw.send_status_request.side_effect = None
     gw.send_status_request.reset_mock()
 
-    # After async_update() returns (even without emitting a status frame), a physical wall tap
-    # (*1*1*..., is_status_reply=False) must NOT be consumed as 1%; it must arm the 900ms poll!
+    # After async_update() enqueues on send_buffer without a synchronous reply,
+    # _zigbee_awaiting_status_until stays active until the asynchronous status reply
+    # arrives (consuming untagged *1*1*... as 1% without re-arming 900ms debounce),
+    # and once consumed, a subsequent physical wall tap arms the 900ms poll!
     dim_ent._apply_brightness_state(60, is_on=True)
+    dim_ent._retained_coarse_level = None
     await dim_ent.async_update()
+    assert dim_ent._zigbee_awaiting_status_until > 0.0
+    dim_ent.handle_event(tap_ev)
+    assert dim_ent._attr_brightness_pct == 1
     assert dim_ent._zigbee_awaiting_status_until == 0.0
+    assert dim_ent._zigbee_what1_debounce_unsub is None
+    dim_ent._apply_brightness_state(60, is_on=True)
     dim_ent.handle_event(tap_ev)
     assert dim_ent._attr_brightness_pct == 60
     assert dim_ent._zigbee_what1_debounce_unsub is not None
@@ -1041,10 +1049,11 @@ async def test_zigbee_motion_illuminance_switch_cover_scope_and_service_eui64(
     ) is False
     zb_sw.handle_event(OWNMessage.parse("*1*1*700555501#9##", gateway=profile))
     assert zb_sw.is_on is True
-    zb_sw.handle_event(OWNMessage.parse("*1*32*700555501#9##", gateway=profile))
-    assert zb_sw.is_on is False
+    # WHAT 32 toggle events are ignored on ZigBee switches (authoritative *1*0/1*...## states only)
     zb_sw.handle_event(OWNMessage.parse("*1*32*700555501#9##", gateway=profile))
     assert zb_sw.is_on is True
+    zb_sw.handle_event(OWNMessage.parse("*1*0*700555501#9##", gateway=profile))
+    assert zb_sw.is_on is False
 
     # 2. ZigBee Motion Sensor: discovered via *1*34*..., preserves device-class naming, skips DIM 5/7
     assert _motion_address(OWNMessage.parse("*1*34*0#9##", gateway=profile)) is None

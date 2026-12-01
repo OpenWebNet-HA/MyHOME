@@ -2530,9 +2530,10 @@ class MyHOMEIlluminanceSensor(MyHOMESensorEntity):
 
         Only used by the generic entity update service.
         """
-        await self._gateway_handler.send_status_request(
-            OWNLightingCommand.get_illuminance(self._where)
-        )
+        if not self._is_zigbee:
+            await self._gateway_handler.send_status_request(
+                OWNLightingCommand.get_illuminance(self._where)
+            )
 
     @callback
     def handle_event(self, message: OWNLightingEvent) -> None:

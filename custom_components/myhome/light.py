@@ -29,6 +29,7 @@ from homeassistant.const import (
     CONF_NAME,
 )
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, State, callback
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_call_later
@@ -98,16 +99,19 @@ from .light_group import MyHOMELightGroup, _color_modes_from_flags
 from .myhome_device import MyHOMEEntity, extra_where_attributes, gateway_address_family
 from .services import async_register_turn_on_timed_service
 from .where_grammar import (
+    ZIGBEE_BROADCAST_WHERE_RE,
     bus_interface_from_message,
     canonical_point_spelling,
     expose_message_where,
     is_valid_hs_tuple,
     is_valid_rgb_tuple,
     parse_zigbee_group_where,
+    parse_zigbee_where,
 )
 
 PARALLEL_UPDATES = 0
 _UNSET = object()
+_ZIGBEE_MOTION_DEV_IDS: frozenset[int] = frozenset({259, 268, 269, 270})
 
 
 def _is_zigbee_toggle(message: Any) -> bool:
@@ -115,6 +119,26 @@ def _is_zigbee_toggle(message: Any) -> bool:
     return (
         getattr(message, "is_toggle", False) is True
         or getattr(message, "what", None) == 32
+    )
+
+
+def _is_zigbee_motion_detector(gateway: Any, where: str) -> bool:
+    """Return True when ZigBee inventory identifies ``where`` as a motion detector (259/268/269/270)."""
+    zb_parts = parse_zigbee_where(
+        where, address_family=gateway_address_family(gateway)
+    )
+    if zb_parts is None:
+        return False
+    products = getattr(getattr(gateway, "zigbee_inventory", None), "products", None)
+    units = (
+        products.get(zb_parts[0], {}).get("units")
+        if isinstance(products, dict)
+        else None
+    )
+    unit_rec = units.get(zb_parts[1]) if isinstance(units, dict) else None
+    return (
+        isinstance(unit_rec, dict)
+        and unit_rec.get("dev_id") in _ZIGBEE_MOTION_DEV_IDS
     )
 
 
@@ -198,7 +222,18 @@ async def async_setup_entry(
                 where,
                 address_family=gateway_address_family(gateway),
             )
-            group = zb_group if zb_group is not None else int(where[1:])
+            if zb_group is not None:
+                group = zb_group
+            else:
+                raw_group = where[1:]
+                if not (raw_group.isascii() and raw_group.isdigit()):
+                    LOGGER.warning(
+                        "Refusing to create a light group for invalid group WHERE %s on gateway %s",
+                        where,
+                        gateway.log_id,
+                    )
+                    return None
+                group = int(raw_group)
             members = cfg.get(CONF_MEMBERS, [])
             return MyHOMELightGroup(
                 hass,
@@ -216,7 +251,10 @@ async def async_setup_entry(
                 raw_where=where,
             )
 
-        if where in ("0", "00", "1", "2", "3", "4", "5", "6", "7", "8", "9", "100"):
+        if (
+            where in ("0", "00", "1", "2", "3", "4", "5", "6", "7", "8", "9", "100")
+            or ZIGBEE_BROADCAST_WHERE_RE.fullmatch(where) is not None
+        ):
             # Matches validate.py's General()/Area() validators exactly: a yaml
             # `where` this loose is a broadcast address, not a light - never an
             # auto-discovered entity for a group, area or general address (#368).
@@ -318,9 +356,15 @@ async def async_setup_entry(
         sensor platforms themselves; switches do not listen to the bus, so
         their frames are published from here.
         """
-        if _is_zigbee_toggle(message) and address.key not in known:
-            # Wireless ZigBee toggle senders (WHAT 32, ownkb:record:r000288 /
-            # openwebnet4j) are event-only: never auto-discover or poll them.
+        if _is_zigbee_toggle(message):
+            # Wireless ZigBee toggle senders (WHAT 32, ownkb:chunk:r000288) are
+            # event-only for lights/switches: never auto-discover or poll them, and
+            # mark ZigBee motion detectors (259/268/269/270) whose keepalives are
+            # routed directly by binary_sensor.py.
+            if _is_zigbee_motion_detector(gateway, address.where):
+                foreign.mark_sensor(address)
+                if not foreign.is_configured_light(address):
+                    known.discard(address.key)
             return True
         if _is_zigbee_non_actuator(gateway, address.where) and not foreign.is_configured_light(
             address
@@ -672,11 +716,12 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
         self._attr_supported_color_modes = modes
         self._attr_color_mode = color_mode
 
-        if modes == {ColorMode.ONOFF}:
-            # Plain on/off light: flash is the only extra it can do.
-            self._attr_supported_features |= LightEntityFeature.FLASH
-        elif not self._is_zigbee:
-            self._attr_supported_features |= LightEntityFeature.TRANSITION
+        if not self._is_zigbee:
+            if modes == {ColorMode.ONOFF}:
+                # Plain on/off light: flash is the only extra it can do.
+                self._attr_supported_features |= LightEntityFeature.FLASH
+            else:
+                self._attr_supported_features |= LightEntityFeature.TRANSITION
 
         self._attr_min_color_temp_kelvin = 2000
         self._attr_max_color_temp_kelvin = 6535
@@ -828,7 +873,9 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
             self._attr_supported_features |= add_feat
             self._attr_supported_features &= ~rm_feat
             if self._is_zigbee:
-                self._attr_supported_features &= ~LightEntityFeature.TRANSITION
+                self._attr_supported_features &= ~(
+                    LightEntityFeature.TRANSITION | LightEntityFeature.FLASH
+                )
 
     def _maybe_promote_zigbee_dimmer(self) -> bool:
         """Promote this ZigBee light to BRIGHTNESS when DIM 66 identifies a dimmer."""
@@ -884,17 +931,32 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
         return active
 
     async def _async_poll_zigbee_status(self) -> None:
-        if (
+        armed = (
             ColorMode.BRIGHTNESS in self._attr_supported_color_modes
             and not self._has_real_serial_transport()
-        ):
+        )
+        if armed:
             self._arm_zigbee_awaiting_status_reply()
         try:
-            await self._gateway_handler.send_status_request(
+            written: Any = await self._gateway_handler.send_status_request(
                 OWNLightingCommand.status(self._full_where)
             )
-        finally:
-            self._zigbee_awaiting_status_until = 0.0
+        except BaseException:
+            if armed:
+                self._zigbee_awaiting_status_until = 0.0
+            raise
+        if armed:
+            if written is False:
+                self._zigbee_awaiting_status_until = 0.0
+            elif isinstance(written, asyncio.Future):
+                def _on_status_written(fut: asyncio.Future[Any]) -> None:
+                    if fut.cancelled() or fut.exception() is not None:
+                        self._zigbee_awaiting_status_until = 0.0
+
+                if written.done():
+                    _on_status_written(written)
+                else:
+                    written.add_done_callback(_on_status_written)
 
     def _schedule_zigbee_what1_debounce_poll(self) -> None:
         self._cancel_zigbee_what1_debounce()
@@ -1222,6 +1284,7 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
             )
             if (
                 self._attr_is_on is True
+                and self._pending_coarse_level is None
                 and self._retained_coarse_level is not None
                 and self._retained_coarse_level[0] == expected_what
             ):
@@ -1307,7 +1370,8 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
             return
         mapped_u8 = percent_to_eight_bits(mapped_pct)
         self._retained_coarse_level = (preset, mapped_pct, mapped_u8)
-        self._clear_coarse_echo_window()
+        if pending is None:
+            self._clear_coarse_echo_window()
         self._apply_brightness_state(
             mapped_pct, is_on=True, raw_brightness=mapped_u8
         )
@@ -1491,6 +1555,19 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
         brightness_pct: int | None = None,
     ) -> None:
         """Turn on light with a hardware-offloaded bus timer."""
+        cmd = build_timed_turn_on_command(
+            self._full_where,
+            duration=duration,
+            hours=hours,
+            minutes=minutes,
+            seconds=seconds,
+        )
+        if self._is_zigbee and getattr(cmd, "dimension", None) == 2:
+            raise ServiceValidationError(
+                f"{self._display_name}: ZigBee timed turn-on supports only fixed presets "
+                "(0.5s, 30s, 1m, 2m, 3m, 4m, 5m, 15m; WHO=1 WHAT 11..18); "
+                "variable SCS Dimension 2 timers are not supported"
+            )
         self._cancel_zigbee_what1_debounce()
         self._zigbee_awaiting_status_until = 0.0
         await self._cancel_fade_robustly()
@@ -1527,13 +1604,6 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
         else:
             self._clear_pending_coarse_level()
 
-        cmd = build_timed_turn_on_command(
-            self._full_where,
-            duration=duration,
-            hours=hours,
-            minutes=minutes,
-            seconds=seconds,
-        )
         written_timed = await self._send_switch_on(cmd)
         if not sent_timed_brightness and self._retained_coarse_level is not None:
             self._anchor_coarse_window(written_timed, clear_pending=True)

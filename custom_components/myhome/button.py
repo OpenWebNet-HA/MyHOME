@@ -69,7 +69,7 @@ from .repairs import (
     resolve_cover_label,
 )
 from .sound_source import source_address, tuner_source, uses_who22_commands
-from .where_grammar import is_zigbee_where
+from .where_grammar import is_zigbee_where, parse_zigbee_where
 
 PARALLEL_UPDATES = 0
 PLATFORM = Platform.BUTTON
@@ -112,6 +112,58 @@ def _valid_device_address(address: str, address_family: str | None = "zigbee") -
         re.fullmatch(r"[0-9]+(?:#4#[0-9]+)?", address) is not None
         or is_zigbee_where(address, address_family=address_family)
     )
+
+
+def _is_multi_unit_zigbee_cover(
+    hass: HomeAssistant | None,
+    config_entry: MyHOMEConfigEntry | None,
+    gateway: Any,
+    zb_addr: str,
+    zb_unit: str,
+) -> bool:
+    """Return True when ZigBee node ``zb_addr`` hosts multiple shutter units."""
+    if int(zb_unit) > 1:
+        return True
+    products = getattr(getattr(gateway, "zigbee_inventory", None), "products", None)
+    units = products.get(zb_addr, {}).get("units") if isinstance(products, dict) else None
+    if isinstance(units, dict) and len([u for u in units if u != "00"]) > 1:
+        return True
+    runtime = (
+        get_runtime_data(config_entry)
+        if isinstance(config_entry, ConfigEntry)
+        else None
+    )
+    if runtime is not None:
+        cov_units = {
+            parts[1]
+            for key, cfg in runtime.platforms.get("cover", {}).items()
+            for parts in (
+                parse_zigbee_where(
+                    str(cfg.get(CONF_WHERE, key))
+                    if isinstance(cfg, Mapping)
+                    else str(key),
+                    address_family="zigbee",
+                ),
+            )
+            if parts is not None and parts[0] == zb_addr
+        }
+        if len(cov_units) > 1:
+            return True
+    if hass is not None and isinstance(config_entry, ConfigEntry):
+        reg = er.async_get(hass)
+        entry_mac = str(config_entry.data.get(CONF_MAC, getattr(gateway, "mac", "")))
+        gw_mac = str(getattr(gateway, "mac", ""))
+        reg_units = {
+            parts[1]
+            for e in er.async_entries_for_config_entry(reg, config_entry.entry_id)
+            if e.domain == "cover" and e.unique_id
+            for _who, dev in (parse_unique_id(e.unique_id, gw_mac, entry_mac),)
+            for parts in (parse_zigbee_where(dev, address_family="zigbee"),)
+            if parts is not None and parts[0] == zb_addr
+        }
+        if len(reg_units) > 1:
+            return True
+    return False
 
 
 def _is_non_calibratable_cover(
@@ -208,6 +260,7 @@ async def async_setup_entry(
 
     known_button_actuators: set[str] = set()
     known_calibration_covers: set[str] = set()
+    zb_calibration_buttons: dict[str, list[CalibrateCoverButtonEntity]] = {}
     ignored_actuators = IgnoredAddresses.from_config_entry(config_entry)
 
     @callback
@@ -230,6 +283,8 @@ async def async_setup_entry(
                 for p in prefixes
             ):
                 known_calibration_covers.discard(cov_dev)
+                for btns in zb_calibration_buttons.values():
+                    btns[:] = [b for b in btns if b._device_id != cov_dev]
 
     def _calibration_button_for_cover(device_id: str | int, name: str | None) -> list[ButtonEntity]:
         """One 'Calibrate travel time' button per timed cover, on the cover's device."""
@@ -260,6 +315,12 @@ async def async_setup_entry(
             gateway=gateway,
             config_entry=config_entry,
         )
+        if cal_btn._zb_parts is not None:
+            siblings = zb_calibration_buttons.setdefault(cal_btn._zb_parts[0], [])
+            siblings.append(cal_btn)
+            if len(siblings) > 1:
+                for btn in siblings:
+                    btn._qualify_zigbee_unit()
         cal_btn.async_on_registry_remove(_prune_deleted_button_keys)
         return [cal_btn]
 
@@ -680,7 +741,14 @@ class CalibrateCoverButtonEntity(ButtonEntity, MyHOMEEntity):
         name: str,
         gateway: MyHOMEGatewayHandler,
         config_entry: MyHOMEConfigEntry | None = None,
+        *,
+        qualify_unit: bool = False,
     ) -> None:
+        default_mfg = (
+            "Legrand / BTicino"
+            if gateway_address_family(gateway) == "zigbee"
+            else "BTicino"
+        )
         super().__init__(
             hass=hass,
             name=name,
@@ -688,7 +756,7 @@ class CalibrateCoverButtonEntity(ButtonEntity, MyHOMEEntity):
             device_id=device_id,
             who="2",
             where=where,
-            manufacturer="BTicino",
+            manufacturer=default_mfg,
             model="Shutter / Cover",
             gateway=gateway,
             translation_key="calibrate_travel_time",
@@ -700,6 +768,31 @@ class CalibrateCoverButtonEntity(ButtonEntity, MyHOMEEntity):
         self._config_entry: MyHOMEConfigEntry | None = (
             config_entry if config_entry is not None else getattr(gateway, "config_entry", None)
         )
+        if self._zb_parts is not None and (
+            qualify_unit
+            or _is_multi_unit_zigbee_cover(
+                hass,
+                self._config_entry,
+                gateway,
+                self._zb_parts[0],
+                self._zb_parts[1],
+            )
+        ):
+            self._qualify_zigbee_unit()
+
+    def _qualify_zigbee_unit(self) -> None:
+        """Qualify button name with ``Unit N`` on multi-unit ZigBee shutters."""
+        if self._zb_parts is None:
+            return
+        qualified = f"Calibrate travel time (Unit {int(self._zb_parts[1])})"
+        if getattr(self, "_attr_name", None) == qualified:
+            return
+        self._attr_name = qualified
+        self.__dict__.pop("name", None)
+        if self.hass is not None and self.entity_id:
+            reg = er.async_get(self.hass)
+            if reg.async_get(self.entity_id) is not None:
+                reg.async_update_entity(self.entity_id, original_name=qualified)
 
     @property
     def available(self) -> bool:

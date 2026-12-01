@@ -202,7 +202,9 @@ from .where_grammar import (
     canonical_point_spelling,
     effective_message_where,
     expose_message_where,
+    is_zigbee_where,
     normalize_where,
+    parse_zigbee_group_where,
 )
 
 if TYPE_CHECKING:
@@ -804,7 +806,8 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             min_cycle_time=float(cfg.get(CONF_MIN_CYCLE_TIME, cfg.get("min_cycle_time", DEFAULT_MIN_CYCLE_TIME))),
             pin_code=str(cfg[CONF_PIN_CODE]) if CONF_PIN_CODE in cfg else (str(cfg["pin_code"]) if "pin_code" in cfg else None),
             state_sensor=str(cfg[CONF_STATE_SENSOR]) if CONF_STATE_SENSOR in cfg else (str(cfg["state_sensor"]) if "state_sensor" in cfg else None),
-            manufacturer=cfg.get(CONF_MANUFACTURER) or "BTicino",
+            manufacturer=cfg.get(CONF_MANUFACTURER)
+            or ("Legrand / BTicino" if is_zb_gw else "BTicino"),
             model=cfg.get(CONF_DEVICE_MODEL) or "Impulse Cover",
             gateway=runtime.gateway,
             access_config=cfg.get(CONF_ACCESS),
@@ -814,7 +817,12 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
     def relay_general(message) -> None:  # type: ignore
         """A general command (WHERE=0 or ZigBee 0#9 / 0#<UNIT>#9) moves matching covers."""
         interface = getattr(message, "interface", None)
-        eff_where = effective_message_where(message) or ""
+        eff_where = (
+            effective_message_where(
+                message, address_family="zigbee" if is_zb_gw else None
+            )
+            or ""
+        )
         zb_bcast = ZIGBEE_BROADCAST_WHERE_RE.fullmatch(eff_where)
         if zb_bcast is not None and (zb_bcast.group(1) or "00") != "00":
             keys = [eff_where, *family.keys_moved_by(eff_where, None)]
@@ -952,6 +960,10 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             gateway=gateway,
             entity_name=entity_name,
         )
+        if not self._is_zigbee and is_zigbee_where(
+            self._where, address_family=gateway_address_family(gateway)
+        ):
+            self._is_zigbee = True
 
         self._interface = interface
         pt_canon, iface_canon = split_point_key(self._where, self._interface)
@@ -3217,7 +3229,14 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 else:
                     arm_echo = True
                     command = OWNAutomationCommand.set_shutter_level(
-                        self._full_where, quantized
+                        self._full_where,
+                        quantized,
+                        zigbee=self._is_zigbee,
+                        gateway=getattr(
+                            self._gateway_handler,
+                            "profile",
+                            getattr(self._gateway_handler, "gateway_profile", None),
+                        ),
                     )
                     self._echo_until = time.monotonic() + self._echo_window
 
@@ -4029,7 +4048,14 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 self._echo_until = now + self._echo_window
                 await self._gateway_handler.send(
                     OWNAutomationCommand.set_shutter_level(
-                        self._full_where, target_position
+                        self._full_where,
+                        target_position,
+                        zigbee=self._is_zigbee,
+                        gateway=getattr(
+                            self._gateway_handler,
+                            "profile",
+                            getattr(self._gateway_handler, "gateway_profile", None),
+                        ),
                     )
                 )
             return
@@ -4818,14 +4844,17 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         ):
             return False
         raw_where = getattr(message, "where", None)
-        eff_where = effective_message_where(message) or (
+        addr_family = "zigbee" if self._is_zigbee else None
+        eff_where = effective_message_where(
+            message, address_family=addr_family
+        ) or (
             str(raw_where)
             if isinstance(raw_where, (str, int)) and not isinstance(raw_where, bool) and str(raw_where)
             else None
         )
         if eff_where is None:
             return False
-        raw_str = str(raw_where)
+        raw_str = str(raw_where) if raw_where is not None else eff_where
         if not raw_str or raw_str == "0" or raw_str.startswith("#"):
             return False
         if ZIGBEE_BROADCAST_WHERE_RE.fullmatch(eff_where) is not None:
@@ -4871,20 +4900,30 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             return False
         if self._is_own_point_message(sent):
             return True
+        addr_family = "zigbee" if self._is_zigbee else None
+        eff_sent = effective_message_where(sent, address_family=addr_family)
+        raw_full = expose_message_where(sent)
+        sent_base, sep, sent_iface_str = raw_full.rpartition("#4#")
+        sent_where = sent_base if sep else (eff_sent or raw_full)
+        sent_iface = _normalize_bus_interface(
+            sent_iface_str if sep else getattr(sent, "interface", None)
+        )
+        is_zb_scope = self._is_zigbee and (
+            ZIGBEE_BROADCAST_WHERE_RE.fullmatch(sent_where) is not None
+            or parse_zigbee_group_where(sent_where, address_family="zigbee") is not None
+        )
         if not (
-            getattr(sent, "is_general", False) is True
+            is_zb_scope
+            or getattr(sent, "is_general", False) is True
             or getattr(sent, "is_area", False) is True
             or getattr(sent, "is_group", False) is True
         ):
             return False
+        sent_full = f"{sent_where}{BUS_ROUTING}{sent_iface}" if sent_iface else sent_where
+        if self.scope is not None and sent_full == self._full_where:
+            return True
         from .cover_scope import CoverScope
 
-        raw_full = expose_message_where(sent)
-        sent_base, sep, sent_iface_str = raw_full.rpartition("#4#")
-        sent_where = sent_base if sep else raw_full
-        sent_iface = _normalize_bus_interface(
-            sent_iface_str if sep else getattr(sent, "interface", None)
-        )
         sent_scope = CoverScope.of(sent_where, sent_iface)
         if sent_scope is None:
             return False
@@ -4897,7 +4936,10 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
 
     def _is_from_cover_poll(self, message: Any) -> bool:
         """Return True when ``message`` is a reply to a WHO=2 status/dimension poll or sweep."""
-        if getattr(message, "_from_status_request", False) is True:
+        if (
+            getattr(message, "_from_status_request", False) is True
+            or getattr(message, "is_status_reply", False) is True
+        ):
             return True
         now = time.monotonic()
         gw = self._gateway_handler
@@ -5009,7 +5051,10 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         # Pending stop command:
         raw_where = getattr(message, "where", None)
         msg_where, is_general = self._format_where_and_scope(
-            effective_message_where(message) or raw_where,
+            effective_message_where(
+                message, address_family="zigbee" if self._is_zigbee else None
+            )
+            or raw_where,
             message,
         )
         is_translation = getattr(message, "is_translation", None) is True
@@ -5526,8 +5571,13 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 previous_position = restored_level
             was_opening = bool(self._attr_is_opening)
             was_closing = bool(self._attr_is_closing)
+            raw_stop_where = getattr(message, "where", None)
             stop_where, _stop_general = self._format_where_and_scope(
-                getattr(message, "where", None), message
+                effective_message_where(
+                    message, address_family="zigbee" if self._is_zigbee else None
+                )
+                or raw_stop_where,
+                message,
             )
             own_pre_move_stop = (
                 not is_translation
@@ -5861,8 +5911,13 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             # echo arriving after the cover is already stopped must not bump
             # _run_generation and cancel the pending direction command; General/Area
             # stops and command-translation stops still supersede it.
+            raw_stop_where = getattr(message, "where", None)
             stop_where, _stop_general = self._format_where_and_scope(
-                getattr(message, "where", None), message
+                effective_message_where(
+                    message, address_family="zigbee" if self._is_zigbee else None
+                )
+                or raw_stop_where,
+                message,
             )
             own_pre_move_stop = (
                 not is_translation
@@ -5886,8 +5941,14 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             elif not self._advanced:
                 stop_ctx: dict[str, Any] | None = None
                 if is_translation and (was_opening or was_closing):
+                    raw_msg_where = getattr(message, "where", None)
                     msg_where, is_general = self._format_where_and_scope(
-                        getattr(message, "where", None), message
+                        effective_message_where(
+                            message,
+                            address_family="zigbee" if self._is_zigbee else None,
+                        )
+                        or raw_msg_where,
+                        message,
                     )
                     stop_ctx = self._capture_stop_context(
                         scope_where=msg_where if (is_general and msg_where) else None

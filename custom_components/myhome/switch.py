@@ -21,7 +21,7 @@ from homeassistant.const import (
     Platform,
 )
 from homeassistant.core import HomeAssistant, State, callback
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import (
     async_dispatcher_connect,
@@ -737,6 +737,12 @@ class MyHOMESwitch(MyHOMEEntity, SwitchEntity):
             minutes=minutes,
             seconds=seconds,
         )
+        if self._is_zigbee and getattr(cmd, "dimension", None) == 2:
+            raise ServiceValidationError(
+                f"{self._display_name}: ZigBee timed turn-on supports only fixed presets "
+                "(0.5s, 30s, 1m, 2m, 3m, 4m, 5m, 15m; WHO=1 WHAT 11..18); "
+                "variable SCS Dimension 2 timers are not supported"
+            )
         await self._gateway_handler.send(cmd)
 
     async def async_turn_on(self, **kwargs: Any) -> None:  # pylint: disable=unused-argument
@@ -752,7 +758,10 @@ class MyHOMESwitch(MyHOMEEntity, SwitchEntity):
         """Handle an event message."""
         if getattr(message, "is_translation", None) is True:
             return
-        if getattr(message, "what", None) in (30, 31, "30", "31"):
+        if (
+            getattr(message, "what", None) in (30, 31, 32, "30", "31", "32")
+            or getattr(message, "is_toggle", False) is True
+        ):
             return
         if self._actuator_locked is True and (
             getattr(message, "is_general", False) is True
@@ -782,16 +791,6 @@ class MyHOMESwitch(MyHOMEEntity, SwitchEntity):
         was_bus_confirmed = self._bus_state_complete
         if message.is_on is not None:
             self._attr_is_on = message.is_on
-            self._bus_state_complete = True
-        elif (
-            self._is_zigbee
-            and (
-                getattr(message, "is_toggle", False) is True
-                or getattr(message, "what", None) == 32
-            )
-            and self._attr_is_on is not None
-        ):
-            self._attr_is_on = not self._attr_is_on
             self._bus_state_complete = True
         from_status_poll = is_who1_status_poll_reply(
             self,

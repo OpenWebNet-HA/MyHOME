@@ -109,6 +109,12 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
     ) -> None:
         """Initialize the group."""
         base_where = raw_where if raw_where is not None else f"#{group}"
+        is_zigbee_group = (
+            parse_zigbee_group_where(
+                base_where, address_family=gateway_address_family(gateway)
+            )
+            is not None
+        )
         super().__init__(
             hass=hass,
             name=name,
@@ -116,7 +122,7 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
             device_id=device_id,
             who="1",
             where=base_where,
-            manufacturer="BTicino S.p.A.",
+            manufacturer="Legrand / BTicino" if is_zigbee_group else "BTicino S.p.A.",
             model="Lighting Group",
             gateway=gateway,
         )
@@ -148,12 +154,9 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
             raw_iface.zfill(2) if raw_iface.isdigit() else (raw_iface or None)
         )
         self._full_where = f"{base_where}{BUS_ROUTING}{self._interface}" if self._interface else base_where
-        self._is_zigbee_group: bool = (
-            parse_zigbee_group_where(
-                base_where, address_family=gateway_address_family(gateway)
-            )
-            is not None
-        )
+        self._is_zigbee_group: bool = is_zigbee_group
+        if is_zigbee_group:
+            self._is_zigbee = True
         # Last known brightness (0-100%), used as HSV "value" when only hue/saturation
         # are being set so a colour change never silently zeroes the group's level.
         # For groups with declared members the displayed brightness is derived from

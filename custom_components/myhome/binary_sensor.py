@@ -80,8 +80,10 @@ from .where_grammar import (
     canonical_contact_where,
     canonical_point_spelling,
     contact_where_aliases,
+    effective_message_where,
     padded_contact_where,
     parse_thermo_actuator_where,
+    parse_zigbee_where,
     thermo_dim20_is_active,
     thermo_dim20_level,
     thermo_pump_call_info,
@@ -90,6 +92,7 @@ from .where_grammar import (
 )
 
 PARALLEL_UPDATES = 0
+ZIGBEE_MOTION_DEV_IDS: frozenset[int] = frozenset({259, 268, 269, 270})
 
 # Grace margin above the detector's reported DIMENSION 7 timeout so continuous
 # motion re-triggers (e.g. K4659 in Scenarios mode, ~0.55 s jitter) do not flap.
@@ -486,6 +489,22 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             return [f"thermo_pump_bs_bus:{call_iface or 'local'}"]
         return []
 
+    def motion_bus_address(message: Any) -> Address | None:
+        if _is_zigbee_motion_keepalive(message):
+            zb_where = effective_message_where(message, address_family="zigbee") or ""
+            if (
+                zb_where
+                and not is_broadcast_where(zb_where)
+                and not zb_where.startswith("#")
+                and (
+                    any(k in ctx_discovery["1"].known for k in _motion_spellings(zb_where))
+                    or _is_zigbee_inventory_motion_sensor(gateway, zb_where)
+                )
+            ):
+                return Address(zb_where, None)
+            return None
+        return _motion_address(message)
+
     common = dict(hass=hass, config_entry=config_entry, async_add_entities=async_add_entities, platform=PLATFORM)
     ctx_discovery["25"] = PlatformDiscovery(
         who="25", event_type=OWNDryContactEvent, build=build_dry_contact,
@@ -503,7 +522,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
         registry_address=registry_address("1"), reject_registry_entry=duplicate,
         accept=yaml_who(1, BinarySensorDeviceClass.MOTION),
         known_keys=known_keys, subscribe_keys=motion_subscribe_keys,
-        route_keys=motion_route_keys, address=_motion_address,
+        route_keys=motion_route_keys, address=motion_bus_address,
         peer_spellings=_motion_peer_spellings,
         on_general=anonymous_sensor_reply, **common,  # type: ignore
     )
@@ -896,6 +915,32 @@ def _aux_address(message) -> Address | None:  # type: ignore
     return Address(str(message.channel))
 
 
+def _is_zigbee_motion_keepalive(message: Any) -> bool:
+    """Return True when ``message`` is a ZigBee WHO=1 WHAT 32 occupancy keepalive."""
+    return getattr(message, "is_zigbee", False) is True and (
+        getattr(message, "is_toggle", False) is True
+        or getattr(message, "what", None) in (32, "32")
+    )
+
+
+def _is_zigbee_inventory_motion_sensor(gateway: Any, zb_where: str) -> bool:
+    """Return True when ``gateway.zigbee_inventory`` marks ``zb_where`` as 259/268/269/270."""
+    zb_parts = parse_zigbee_where(zb_where, address_family="zigbee")
+    if zb_parts is None:
+        return False
+    products = getattr(getattr(gateway, "zigbee_inventory", None), "products", None)
+    units = (
+        products.get(zb_parts[0], {}).get("units")
+        if isinstance(products, dict)
+        else None
+    )
+    unit_rec = units.get(zb_parts[1]) if isinstance(units, dict) else None
+    return (
+        isinstance(unit_rec, dict)
+        and unit_rec.get("dev_id") in ZIGBEE_MOTION_DEV_IDS
+    )
+
+
 def _motion_address(message) -> Address | None:  # type: ignore
     """Motion / PIR frames of a WHO=1 sensor; ``None`` for anything else on WHO=1."""
     # Do not check ``message.is_sensor`` here: OWNLightingEvent.is_sensor is also True
@@ -1223,8 +1268,9 @@ class MyHOMEMotionSensor(MyHOMEEntity, BinarySensorEntity):
         self._attr_extra_state_attributes = {
             **addr_attrs,
             "Timeout": self._timeout.total_seconds(),
-            "Sensitivity": PIR_SENSITIVITY[1],
         }
+        if not self._is_zigbee:
+            self._attr_extra_state_attributes["Sensitivity"] = PIR_SENSITIVITY[1]
 
     @property
     def _effective_timeout(self) -> timedelta:
@@ -1388,11 +1434,20 @@ class MyHOMEMotionSensor(MyHOMEEntity, BinarySensorEntity):
     def handle_event(self, message: OWNLightingEvent) -> None:
         """Handle an event message."""
         motion_end = is_motion_end(message)
-        if not motion_end and message.message_type not in [
-            MESSAGE_TYPE_MOTION,
-            MESSAGE_TYPE_MOTION_TIMEOUT,
-            MESSAGE_TYPE_PIR_SENSITIVITY,
-        ]:
+        motion_keepalive = self._is_zigbee and (
+            getattr(message, "is_toggle", False) is True
+            or getattr(message, "what", None) in (32, "32")
+        )
+        if (
+            not motion_end
+            and not motion_keepalive
+            and message.message_type
+            not in [
+                MESSAGE_TYPE_MOTION,
+                MESSAGE_TYPE_MOTION_TIMEOUT,
+                MESSAGE_TYPE_PIR_SENSITIVITY,
+            ]
+        ):
             return True  # type: ignore
 
         LOGGER.debug(
@@ -1409,10 +1464,13 @@ class MyHOMEMotionSensor(MyHOMEEntity, BinarySensorEntity):
             self._cleared_by_timeout_at = None
             self._attr_is_on = self._inverted
             self._last_updated = now
-        elif message.message_type == MESSAGE_TYPE_MOTION and message.motion:
+        elif motion_keepalive or (
+            message.message_type == MESSAGE_TYPE_MOTION and message.motion
+        ):
+            is_active = True if motion_keepalive else bool(message.motion)
             self._maybe_adapt_stale_timeout(now)
             self._cleared_by_timeout_at = None
-            self._attr_is_on = message.motion != self._inverted
+            self._attr_is_on = is_active != self._inverted
             self._last_updated = now
             self._last_motion_at = now
             self._schedule_timeout_timer()
