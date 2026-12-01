@@ -194,12 +194,14 @@ class MacAddress(object):
 
 
 class General(object):
-    def __init__(self, msg=None):  # type: ignore
+    def __init__(self, msg=None, allow_zigbee=True):  # type: ignore
         self.msg = msg
+        self.allow_zigbee = allow_zigbee
 
     def __call__(self, v):  # type: ignore
         if isinstance(v, str) and (
-            v == "0" or ZIGBEE_BROADCAST_WHERE_RE.fullmatch(v) is not None
+            v == "0"
+            or (self.allow_zigbee and ZIGBEE_BROADCAST_WHERE_RE.fullmatch(v) is not None)
         ):
             return v
         raise Invalid(f"Invalid General WHERE {v}, it must be 0.")
@@ -495,7 +497,7 @@ light_schema = MyHomeDeviceSchema(
         Required(str): {
             Optional(CONF_WHO, default="1"): All(Coerce(str), In(["1"])),
             Required(CONF_WHERE): All(
-                Coerce(str), Any(General(), Area(), Group(), PointToPoint(), msg="Invalid <WHERE>, expecting a valid General, Area, Group or Point-to-Point <WHERE>")  # type: ignore
+                Coerce(str), Any(General(allow_zigbee=False), Area(), Group(), PointToPoint(), msg="Invalid <WHERE>, expecting a valid General, Area, Group or Point-to-Point <WHERE>")  # type: ignore
             ),
             Optional(CONF_BUS_INTERFACE): All(Coerce(str), BusInterface()),  # type: ignore
             Required(CONF_NAME): str,

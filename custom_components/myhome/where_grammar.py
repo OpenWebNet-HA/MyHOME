@@ -317,18 +317,26 @@ def is_zigbee_where(
     )
 
 
-def effective_message_where(message: Any) -> str | None:
-    """Context-gated WHERE of a message: ``zigbee_where`` when ``is_zigbee``, else ``message.where``."""
+def effective_message_where(
+    message: Any,
+    *,
+    address_family: str | None = None,
+) -> str | None:
+    """Context-gated WHERE of a message: ``zigbee_where`` when ZigBee, else ``message.where``."""
     if getattr(message, "is_zigbee", False) is True:
         zb_where = getattr(message, "zigbee_where", None)
         if isinstance(zb_where, str) and zb_where:
             return zb_where
     raw = getattr(message, "where", None)
-    return (
-        str(raw)
-        if isinstance(raw, (str, int)) and not isinstance(raw, bool) and str(raw)
-        else None
-    )
+    if not (isinstance(raw, (str, int)) and not isinstance(raw, bool) and str(raw)):
+        return None
+    raw_str = str(raw)
+    if address_family == "zigbee" and getattr(message, "who", None) in (1, 2, 13):
+        wp = where_param(message)
+        candidate = f"{raw_str}#{'#'.join(str(p) for p in wp)}" if wp else raw_str
+        if is_zigbee_where(candidate, address_family="zigbee"):
+            return candidate
+    return raw_str
 
 
 def is_actuator_where(where: str) -> bool:

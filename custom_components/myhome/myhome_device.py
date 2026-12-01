@@ -66,6 +66,19 @@ def bind_entity_lifecycle(
         entity.async_on_remove(unsub)
 
 
+_AUTO_ZIGBEE_NAME_PREFIXES = (
+    "Light ",
+    "Cover ",
+    "Gate ",
+    "Switch ",
+    "Motion Sensor ",
+    "Dry Contact ",
+    "Auxiliary Channel ",
+    "Illuminance ",
+    "Energy Meter ",
+)
+
+
 def gateway_address_family(gateway: Any) -> str | None:
     """Return ``'zigbee'`` when ``gateway`` explicitly selects OpenZigBee addressing."""
     if gateway is None:
@@ -173,8 +186,13 @@ class MyHOMEEntity(RestoreEntity):
         self._is_zigbee: bool = zb_parts is not None
         self._zb_addr: str | None = zb_parts[0] if zb_parts is not None else None
         if zb_parts is not None:
-            zb_addr, zb_unit = zb_parts
-            device_name = f"ZigBee {zb_addr}"
+            zb_addr, _zb_unit = zb_parts
+            name_clean = str(name).strip() if isinstance(name, str) else ""
+            is_auto_name = not name_clean or (
+                name_clean.startswith(_AUTO_ZIGBEE_NAME_PREFIXES)
+                and str(self._where) in name_clean
+            )
+            device_name = f"ZigBee {zb_addr}" if is_auto_name else name_clean
             identifiers = {(DOMAIN, f"{gateway.mac}-zigbee-{zb_addr}")}
             inventory = getattr(gateway, "zigbee_inventory", None)
             if inventory is not None:
@@ -194,14 +212,21 @@ class MyHOMEEntity(RestoreEntity):
         self._device_name = device_name
         if translation_key:
             self._attr_translation_key = translation_key
-        elif zb_parts is not None and not entity_name and not self._name_from_device_class:
-            self._attr_translation_key = "zigbee_unit"
-            self._attr_translation_placeholders = {"unit": str(int(zb_parts[1]))}
+        elif zb_parts is not None and not self._name_from_device_class:
+            if entity_name:
+                self._attr_name = entity_name
+            else:
+                self._attr_translation_key = "zigbee_unit"
+                self._attr_translation_placeholders = {"unit": str(int(zb_parts[1]))}
         elif not self._name_from_device_class:
             # The entity is the device: light, switch, cover, climate, audio zone, alarm
             # panel. entity_name has never named these and is ignored.
             self._attr_name = None
-        elif entity_name and entity_name.strip().lower() == str(name).strip().lower():
+        elif (
+            zb_parts is None
+            and entity_name
+            and entity_name.strip().lower() == str(name).strip().lower()
+        ):
             # Sensors / binary sensors with entity_name equal to the device name (the
             # old "same name twice" habit): the entity is the device.
             self._attr_name = None

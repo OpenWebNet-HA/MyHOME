@@ -125,8 +125,10 @@ def test_effective_message_where_and_expose_guards() -> None:
     assert normalize_expose_where(4, "012#9") == "012#9"
     assert normalize_expose_where(1, "0004#9") == "04#9"
 
-    zb_0004 = OWNMessage.parse("*1*1*0004#9##", gateway=zb)
-    assert expose_message_where(zb_0004) == "0004#9"
+    zb_00104 = OWNMessage.parse("*1*1*00104#9##", gateway=zb)
+    assert expose_message_where(zb_00104) == "00104#9"
+    assert expose_message_where(SimpleNamespace(who=1, is_zigbee=True, where="0004", where_param=["9"])) == "0004#9"
+    assert expose_message_where(OWNMessage.parse("*1*1*0004#9##")) == "04#9"
     assert expose_message_where(OWNMessage.parse("*4*1*012#9##")) == "012#9"
     assert expose_message_where(OWNMessage.parse("*1*1*#9##", gateway=zb)) == "#9"
 
@@ -226,10 +228,10 @@ def test_validate_eui64_and_zigbee_where_validators() -> None:
                 "light": {
                     "lamp": {"where": "32818401#9", "name": "ZigBee Lamp"},
                     "grp": {"where": "#25#9", "name": "ZigBee Group", "members": ["32818401#9"]},
-                    "all": {"where": "0#00#9", "name": "All ZigBee"},
                 },
                 "cover": {
                     "blind": {"where": "702053501#9", "name": "ZigBee Blind"},
+                    "all": {"where": "0#00#9", "name": "All ZigBee Covers"},
                 },
             }
         }
@@ -238,6 +240,10 @@ def test_validate_eui64_and_zigbee_where_validators() -> None:
     assert "1-32818401#9" in cfg[expected_eui][CONF_PLATFORMS]["light"]
     assert "1-#25#9" in cfg[expected_eui][CONF_PLATFORMS]["light"]
     assert "2-702053501#9" in cfg[expected_eui][CONF_PLATFORMS]["cover"]
+    assert "2-0#00#9" in cfg[expected_eui][CONF_PLATFORMS]["cover"]
+    for bad_light_bcast in ("0#00#9", "0#01#9", "0#9"):
+        with pytest.raises(Invalid):
+            light_schema({"bcast": {"where": bad_light_bcast, "name": "Bad Light Broadcast"}})
     assert light_schema({"l": {"where": "32818401#9", "name": "L"}})["1-32818401#9"]["where"] == "32818401#9"
     assert cover_schema({"c": {"where": "702053501#9", "name": "C"}})["2-702053501#9"]["where"] == "702053501#9"
 

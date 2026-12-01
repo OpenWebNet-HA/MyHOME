@@ -272,7 +272,9 @@ def gateway_delegatable_whos(model: str | None, firmware: str | None = None) -> 
 
         resolved_key = model_name or _resolve_model_key(model, profile=profile)
         if (
-            resolved_key not in WHO14_COMMANDS_REFUSED
+            getattr(profile, "address_family", None) != "zigbee"
+            and resolved_key != "3578"
+            and resolved_key not in WHO14_COMMANDS_REFUSED
             and not any(k in norm for k in WHO14_COMMANDS_REFUSED)
             and (({1, 2} & whos) or is_generic)
         ):
@@ -290,6 +292,8 @@ def peer_handles_who(peer: Any, who: int) -> bool:
     over LAN) cannot observe blocked subsystems on monitor sessions either.
     """
     if who == 14:
+        if getattr(peer, "is_zigbee_address_family", False) is True:
+            return False
         peer_dict = getattr(peer, "__dict__", ())
         peer_type = type(peer)
         eff_fn = (
@@ -301,8 +305,12 @@ def peer_handles_who(peer: Any, who: int) -> bool:
             profile = eff_fn()
         elif hasattr(peer_type, "gateway") or "gateway" in peer_dict:
             profile = getattr(getattr(peer, "gateway", None), "profile", None)
+        elif hasattr(peer_type, "profile") or "profile" in peer_dict:
+            profile = getattr(peer, "profile", None)
         else:
             profile = None
+        if getattr(profile, "address_family", None) == "zigbee":
+            return False
         remote_blocked = getattr(profile, "remote_blocked_who", ()) or ()
         if isinstance(remote_blocked, (tuple, list, set, frozenset)) and 14 in remote_blocked:
             remote_fn = (
@@ -819,6 +827,8 @@ class GatewayTopologyMixin:
             if _resolve_model_key(dep_model) in WHO14_COMMANDS_REFUSED:
                 continue
             dep_profile, _ = _profile_and_model(dep_model, entry_firmware(dep))
+            if getattr(dep_profile, "address_family", None) == "zigbee":
+                continue
             supports_fn = getattr(dep_profile, "supports_who", None)
             if callable(supports_fn) and not (supports_fn(1) or supports_fn(2)):
                 continue
@@ -838,6 +848,8 @@ class GatewayTopologyMixin:
         """Return True if this gateway (or its delegated/standby peer) can currently handle the given WHO."""
         who_int = int(who)
         if who_int == 14:
+            if getattr(self, "is_zigbee_address_family", False) is True:
+                return False
             if self._who14_secondary(available_only=True) is not None:
                 return True
             if self._available and peer_handles_who(self, 14):

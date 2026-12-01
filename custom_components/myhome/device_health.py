@@ -49,6 +49,7 @@ from homeassistant.helpers.issue_registry import (
 from .const import DOMAIN, LOGGER
 from .ignored import IgnoredAddresses
 from .where_grammar import (
+    ZIGBEE_BROADCAST_WHERE_RE,
     central_unit_where,
     four_zone_central_where,
     thermo_event_interface,
@@ -405,6 +406,11 @@ class DeviceHealth:
             return
         where = message_where(message)
         if where is None or self.is_ignored(1, where):
+            return
+        if (
+            getattr(message, "is_zigbee", False) is True
+            or getattr(self._handler, "is_zigbee_address_family", False) is True
+        ) and ZIGBEE_BROADCAST_WHERE_RE.fullmatch(where) is not None:
             return
         unknown = getattr(message, "unknown_state", None)
         if isinstance(unknown, int) and not isinstance(unknown, bool):

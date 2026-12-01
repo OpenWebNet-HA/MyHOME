@@ -31,7 +31,6 @@ import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from functools import partial
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -1737,6 +1736,8 @@ class PlatformDiscovery:
         self.mac: str = str(config_entry.data.get(CONF_MAC) or self.runtime.mac)
         self.known = KnownDevices()
         self._keys_by_unique_id: dict[str, tuple[str, ...]] = {}
+        self._registered_unique_ids: set[str] = set()
+        self._unsub_by_unique_id: dict[str, list[Callable[[], None]]] = {}
         self.router = self.runtime.router
         is_zb_gw = gateway_address_family(getattr(self.runtime, "gateway", None)) == "zigbee"
         self.configured: dict[str, Any] = (
@@ -1994,13 +1995,22 @@ class PlatformDiscovery:
         )
         key_tuple = tuple(keys)
         for entity in created:
-            bind_entity_lifecycle(
-                entity,
-                partial(self.router.subscribe, self.who, sub_keys, entity.handle_event),
-            )
             uid = getattr(entity, "unique_id", None)
-            if isinstance(uid, str) and uid:
-                self._keys_by_unique_id[uid] = key_tuple
+            uid_str = uid if isinstance(uid, str) and uid else None
+
+            def _attach_router(
+                _entity: Any = entity, _uid: str | None = uid_str
+            ) -> Callable[[], None]:
+                unsub = self.router.subscribe(self.who, sub_keys, _entity.handle_event)
+                if _uid is not None:
+                    self._unsub_by_unique_id[_uid] = [unsub]
+                return unsub
+
+            bind_entity_lifecycle(entity, _attach_router)
+            if uid_str is not None:
+                self._keys_by_unique_id[uid_str] = key_tuple
+                if ctx.registry_entry is not None:
+                    self._registered_unique_ids.add(uid_str)
             on_reg_remove = getattr(entity, "async_on_registry_remove", None)
             if callable(on_reg_remove):
                 on_reg_remove(lambda u=uid: self._sync_removed_registry_entries(u))
@@ -2014,22 +2024,56 @@ class PlatformDiscovery:
             for e in self.registry_entries()[1]
             if e.domain == self.platform and e.unique_id and e.unique_id != removed_unique_id
         }
+        self._registered_unique_ids.update(active_uids & self._keys_by_unique_id.keys())
+        evicted_uids = [
+            u
+            for u in self._keys_by_unique_id
+            if u not in active_uids and (u == removed_unique_id or u in self._registered_unique_ids)
+        ]
+        if not evicted_uids:
+            return
+        for uid in evicted_uids:
+            self._registered_unique_ids.discard(uid)
+            for unsub in self._unsub_by_unique_id.pop(uid, ()):
+                unsub()
+        evicted_keys = [
+            key
+            for uid in evicted_uids
+            for key in self._keys_by_unique_id.pop(uid)
+        ]
         still_owned = {
             k
-            for uid, uid_keys in self._keys_by_unique_id.items()
-            if uid in active_uids
+            for uid_keys in self._keys_by_unique_id.values()
             for k in uid_keys
         }
-        for uid in [u for u in self._keys_by_unique_id if u not in active_uids]:
-            for key in self._keys_by_unique_id.pop(uid):
-                if key not in still_owned:
-                    self.known.discard(key)
+        for key in evicted_keys:
+            if key not in still_owned:
+                self.known.discard(key)
 
     @callback
     def _on_registry_updated(self, event: Any) -> None:
-        """Forget keys of entities deleted while disabled or not currently loaded."""
+        """Track registered entities and forget keys of deleted ones."""
         data = getattr(event, "data", None)
-        if isinstance(data, dict) and data.get("action") == "remove":
+        if not isinstance(data, dict):
+            return
+        action = data.get("action")
+        entity_id = data.get("entity_id")
+        if isinstance(entity_id, str) and not entity_id.startswith(f"{self.platform}."):
+            return
+        if action in ("create", "update"):
+            registry, _ = self.registry_entries()
+            entry = (
+                registry.async_get(entity_id)
+                if registry is not None and isinstance(entity_id, str)
+                else None
+            )
+            if (
+                entry is not None
+                and entry.config_entry_id == self.config_entry.entry_id
+                and entry.unique_id in self._keys_by_unique_id
+            ):
+                self._registered_unique_ids.add(entry.unique_id)
+        elif action == "remove":
             self._sync_removed_registry_entries()
 
     # ── bus ─────────────────────────────────────────────────────────────
@@ -2111,13 +2155,13 @@ class PlatformDiscovery:
 
     def start(self, *, listen: bool = True, add: bool = True) -> list[Entity]:
         """Restore, configure, add the result (unless the platform adds it), and start discovery."""
-        entities = self.restore() + self.configure()
-        if entities and add:
-            self.async_add_entities(entities)
         if hasattr(self.hass, "bus") and hasattr(self.config_entry, "async_on_unload"):
             self.config_entry.async_on_unload(
                 self.hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, self._on_registry_updated)
             )
+        entities = self.restore() + self.configure()
+        if entities and add:
+            self.async_add_entities(entities)
         if listen:
             self.listen()
             if add and hasattr(self.config_entry, "async_on_unload"):

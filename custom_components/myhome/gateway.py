@@ -472,7 +472,7 @@ HUMIDITY_REQUEST_REFUSED = frozenset(
 # and not left as the whole string. The same key on every table of #792 / #793 / #794.
 KNOWN_GATEWAY_MODELS = frozenset(
     {
-        "3488", "F450", "F452", "F452V", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461",
+        "3488", "3578", "F450", "F452", "F452V", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461",
         "H4684", "H4890", "L4686SDK", "MH200", "MH200N", "MH201", "MH202", "MYHOMESERVER1",
     }
 )
@@ -1444,7 +1444,11 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
     @property
     def _own_supports_who14_commands(self) -> bool:
         """Whether this gateway itself accepts outbound WHO=14 lock/unlock commands."""
-        if self._model_key in WHO14_COMMANDS_REFUSED:
+        if (
+            self._model_key == "3578"
+            or self._model_key in WHO14_COMMANDS_REFUSED
+            or getattr(self, "is_zigbee_address_family", False) is True
+        ):
             return False
         profile = self._effective_profile()
         remote_blocked = getattr(profile, "remote_blocked_who", ())

@@ -309,9 +309,11 @@ class LightingResyncManager:
         area_map: dict[str, set[str]] = {}
         is_zigbee = getattr(self.handler, "is_zigbee_address_family", False) is True
         inv = getattr(self.handler, "zigbee_inventory", None) if is_zigbee else None
+        handler_ignored = IgnoredAddresses.from_config_entry(getattr(self.handler, "config_entry", None))
         if is_zigbee and inv is not None:
             for zb_where in inv.reachable_light_wheres():
-                area_map.setdefault(zb_where, set()).add(zb_where)
+                if not handler_ignored.is_ignored(1, zb_where):
+                    area_map.setdefault(zb_where, set()).add(zb_where)
         # A warm standby or WHO=1-delegated secondary carrying the primary's traffic
         # reads the primary's lights too: entities discovered before delegation stay on
         # the primary's config entry (discovery.py).
@@ -322,7 +324,8 @@ class LightingResyncManager:
                 owners.append(primary)
         registry: er.EntityRegistry | None = None
         seen_entries: set[str] = set()
-        handler_ignored = IgnoredAddresses.from_config_entry(getattr(self.handler, "config_entry", None))
+        disabled_zb_wheres: set[str] = set()
+        enabled_zb_wheres: set[str] = set()
         for owner in owners:
             config_entry = getattr(owner, "config_entry", None)
             entry_id = getattr(config_entry, "entry_id", None) if config_entry is not None else None
@@ -346,7 +349,10 @@ class LightingResyncManager:
             raw_entry_mac = entry_data.get(CONF_MAC) if isinstance(entry_data, Mapping) else None
             entry_mac = raw_entry_mac if isinstance(raw_entry_mac, str) else None
             for entry in er.async_entries_for_config_entry(registry, entry_id):
-                if entry.domain not in ("light", "switch") or getattr(entry, "disabled", False) is True:
+                if entry.domain not in ("light", "switch"):
+                    continue
+                is_disabled = getattr(entry, "disabled", False) is True
+                if is_disabled and not is_zigbee:
                     continue
                 who, key = parse_unique_id(entry.unique_id, str(owner.mac), entry_mac)
                 if not key or (who is not None and who.isdigit() and who != "1"):
@@ -355,10 +361,17 @@ class LightingResyncManager:
                     parsed_zb = parse_zigbee_where(key, address_family="zigbee")
                     if parsed_zb is None:
                         continue
-                    addr, _unit = parsed_zb
+                    addr, unit = parsed_zb
+                    zb_key = f"{addr}{unit}#9"
+                    if is_disabled:
+                        disabled_zb_wheres.add(zb_key)
+                        continue
+                    if any(ig.is_ignored(1, zb_key) for ig in ignored_for_owner):
+                        continue
                     if inv is not None and addr in inv.products and not inv.is_reachable(addr):
                         continue
-                    area_map.setdefault(key, set()).add(key)
+                    enabled_zb_wheres.add(zb_key)
+                    area_map.setdefault(zb_key, set()).add(zb_key)
                     continue
                 address = Address.from_device_id(key)
                 clean_where = normalize_where(address.clean_where)
@@ -374,6 +387,8 @@ class LightingResyncManager:
                     continue
                 scope = self._area_scope(area, address.interface)
                 area_map.setdefault(scope, set()).add(ptp_where)
+        for disabled_zb in disabled_zb_wheres - enabled_zb_wheres:
+            area_map.pop(disabled_zb, None)
         return area_map
 
     def known_light_areas(self) -> list[str]:

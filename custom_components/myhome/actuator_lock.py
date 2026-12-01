@@ -23,7 +23,9 @@ from .where_grammar import (
     canonical_point_spelling,
     effective_message_where,
     expose_message_where,
+    is_zigbee_where,
     parse_zigbee_group_where,
+    parse_zigbee_where,
 )
 
 if TYPE_CHECKING:
@@ -248,10 +250,18 @@ def who1_poll_targets_entity(
     )
     if callable(own_check) and own_check(sent):
         return True
-    is_zb = getattr(entity, "_is_zigbee", False) is True
+    handler = getattr(entity, "_gateway_handler", None)
+    is_zigbee = (
+        getattr(entity, "_is_zigbee", False) is True
+        or getattr(entity, "_is_zigbee_group", False) is True
+        or getattr(handler, "is_zigbee_address_family", False) is True
+    )
+    eff_where = effective_message_where(
+        sent, address_family="zigbee" if is_zigbee else None
+    )
     raw_where = (
-        (effective_message_where(sent) or expose_message_where(sent))
-        if is_zb
+        eff_where
+        if is_zigbee and eff_where is not None and is_zigbee_where(eff_where, address_family="zigbee")
         else expose_message_where(sent)
     )
     if not raw_where:
@@ -276,20 +286,34 @@ def who1_poll_targets_entity(
     if scope_where == "0":
         return True
     entity_where = str(getattr(entity, "_where", ""))
-    handler = getattr(entity, "_gateway_handler", None)
-    if is_zb:
+    if is_zigbee:
         zb_bcast = ZIGBEE_BROADCAST_WHERE_RE.fullmatch(scope_where)
         if zb_bcast is not None:
             bcast_unit = zb_bcast.group(1) or "00"
-            zb_parts = getattr(entity, "_zb_parts", None)
+            zb_parts = getattr(entity, "_zb_parts", None) or parse_zigbee_where(
+                entity_where, address_family="zigbee"
+            )
             return bcast_unit == "00" or (zb_parts is not None and zb_parts[1] == bcast_unit)
-        if parse_zigbee_group_where(scope_where, address_family="zigbee") is not None:
+        zb_grp = parse_zigbee_group_where(scope_where, address_family="zigbee")
+        if zb_grp is not None:
+            canon_grp = f"#{zb_grp}#9"
+            if parse_zigbee_group_where(entity_where, address_family="zigbee") == zb_grp:
+                return True
             return any(
                 entity_where
                 in (getattr(getattr(h, "_resync_manager", None), "group_members", None) or {}).get(
-                    scope_where, ()
+                    canon_grp, ()
                 )
                 for h in who1_bus_gateways(handler)
+            )
+        sent_zb = parse_zigbee_where(scope_where, address_family="zigbee")
+        if sent_zb is not None:
+            zb_parts = getattr(entity, "_zb_parts", None) or parse_zigbee_where(
+                entity_where, address_family="zigbee"
+            )
+            return zb_parts is not None and sent_zb[0] == zb_parts[0] and sent_zb[1] in (
+                "00",
+                zb_parts[1],
             )
         return False
     if scope_where in _AREA_WHERES:
