@@ -481,6 +481,9 @@ def test_zigbee_context_parsing_in_shape_gate(
     )
     assert covered.ok, shape_gate.format_audit_failures(covered)
 
+    empty_corpus = tmp_path / "empty_corpus.json"
+    empty_corpus.write_text("[]", encoding="utf-8")
+    monkeypatch.setattr(shape_gate, "GOLDEN_CORPUS_JSON", empty_corpus)
     assert shape_gate.suggest_for_trace(zb_trace) == 0
     out = capsys.readouterr().out
     parsed_yaml = yaml.safe_load(

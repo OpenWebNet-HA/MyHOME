@@ -73,8 +73,8 @@
     },
     "scope": {
       "type": "string",
-      "enum": ["general", "area", "group", "point"],
-      "description": "WHO 1/2 addressing class of WHERE (OWNd is_general / is_area / is_group); a scope command ends with frames from the objects it moved, never one for the scope itself (WHO_2.pdf 3.0.1)."
+      "enum": ["general", "area", "group", "broadcast", "point"],
+      "description": "WHO 1/2 addressing class of WHERE (OWNd is_general / is_area / is_group / ZigBee unit broadcast); a scope command ends with frames from the objects it moved, never one for the scope itself (WHO_2.pdf 3.0.1)."
     },
     "interface": {
       "type": ["string", "null"],

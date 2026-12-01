@@ -393,6 +393,8 @@ def test_anonymizer_and_check_zigbee_product_decimal_addresses(tmp_path, capsys)
     ]
     assert findings('{"address": "7668358"}') == ["non-synthetic ZigBee address"]
     assert findings('{"note": "ZigBee 7668358"}') == ["non-synthetic ZigBee address"]
+    assert findings('{"raw": "*1*2*10000101#9##"}') == []
+    assert findings('{"raw": "*1*2*10012301#9##"}') == ["non-synthetic ZigBee address"]
 
     mapping_path = tmp_path / "zb_mapping.json"
     assert main([str(plant), "--mapping", str(mapping_path)]) == 0

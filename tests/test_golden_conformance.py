@@ -28,7 +28,7 @@ from OWNd.message import (
     _ensure_all_subsystems_registered,
 )
 from OWNd.message.base import _COMMAND_DISPATCH, _EVENT_DISPATCH
-from OWNd.profiles import Legrand3578Profile
+from OWNd.profiles import Legrand3578Profile, get_gateway_profile
 
 _ensure_all_subsystems_registered()
 
@@ -241,6 +241,8 @@ def test_golden_frame_parsing(fixture: dict[str, Any]) -> None:
             if parsed.is_area
             else "group"
             if parsed.is_group
+            else "broadcast"
+            if (parsed.is_zigbee and parsed.where == "0")
             else "point"
         )
         assert actual_scope == expected_scope, (
@@ -327,7 +329,16 @@ def test_golden_frame_builder_parity(fixture: dict[str, Any]) -> None:
     assert method is not None, f"Method {builder['method']} not found on {cls.__name__}"
 
     args = coerce_builder_args(cls, builder["method"], builder["args"])
-    kwargs = builder.get("kwargs") or {}
+    kwargs = dict(builder.get("kwargs") or {})
+    if isinstance(kwargs.get("gateway"), str):
+        kwargs["gateway"] = get_gateway_profile(kwargs["gateway"])
+    elif (
+        fixture.get("context") == "zigbee"
+        and "gateway" not in kwargs
+        and "zigbee" not in kwargs
+        and "gateway" in inspect.signature(method).parameters
+    ):
+        kwargs["gateway"] = Legrand3578Profile()
     built_message = method(*args, **kwargs)
     assert str(built_message) == fixture["frame"], (
         f"Builder {builder['class']}.{builder['method']}({builder['args']}, {kwargs}) produced "

@@ -67,7 +67,7 @@ ZIGBEE_DEVICE_LABEL = re.compile(r"\b(ZigBee\s+|zigbee_)([1-9]\d{4,9})(?=_|\b)")
 ZIGBEE_JSON_ADDR_FIELD = re.compile(
     r'("(?:addr|address)"\s*:\s*"?)([1-9]\d{4,9})("?)(?=\s*[,}\]])'
 )
-SYNTHETIC_ZIGBEE_ADDR = re.compile(r"^700\d{3,6}$")
+SYNTHETIC_ZIGBEE_ADDR = re.compile(r"^(?:700\d{3,6}|1000\d{2})$")
 SERIAL_BY_ID = re.compile(r"/dev/serial/by-(?:id|path)/[^\s\"',]+")
 SYNTHETIC_SERIAL_BY_ID = "/dev/serial/by-id/usb-0000_0000-if00"
 YAML_KEY = re.compile(r"^(\s*)([^\s#][^:]*):(\s*)(.*)$")
