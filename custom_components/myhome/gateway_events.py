@@ -637,6 +637,29 @@ class GatewayEventDispatcher:
                         where,
                     )
                     self.handler.request_zone_dimension(where, 11)
+        elif isinstance(message, OWNHeatingCommand):
+            # Other WHO=4 commands seen on the event session — such as Gen D
+            # actuator ``#20`` writes (``*#4*3#2*#20*1##``), schedule ``#7``
+            # writes, local-control ``#5`` writes, holiday ``#30``-``#32``
+            # writes, standby ``#11``/``#14`` writes, or echoed dimension
+            # requests — have already been dispatched via ``myhome_message_<mac>``
+            # above (consumed by thermo switch / pump binary_sensor entities
+            # where applicable) and need no follow-up zone poll.
+            human_log = getattr(message, "human_readable_log", None)
+            if isinstance(human_log, str) and human_log and human_log != str(message):
+                self._logger.debug("%s %s", self.handler.log_id, human_log)
+            elif bool(getattr(message, "is_dimension_writing", False)):
+                self._logger.debug(
+                    "%s Heating dimension write: `%s`",
+                    self.handler.log_id,
+                    message,
+                )
+            else:
+                self._logger.debug(
+                    "%s Heating command: `%s`",
+                    self.handler.log_id,
+                    message,
+                )
         elif isinstance(message, OWNCENPlusEvent):
             event = None
             if message.is_short_pressed:
