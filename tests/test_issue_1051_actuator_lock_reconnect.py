@@ -2990,7 +2990,7 @@ async def test_failed_cancelled_and_timed_out_send_preserves_deferred_startup_lo
         if failure_mode == "timeout_future":
             with patch("custom_components.myhome.gateway.PACED_WRITE_TIMEOUT", 0.005):
                 await handler.async_resync_actuator_locks(startup=True)
-            assert timed_out_fut is not None and not timed_out_fut.done()
+            assert timed_out_fut is not None and timed_out_fut.cancelled()
         else:
             await handler.async_resync_actuator_locks(startup=True)
 
@@ -3024,5 +3024,534 @@ async def test_failed_cancelled_and_timed_out_send_preserves_deferred_startup_lo
         assert key in handler._startup_reapplied_keys, failure_mode
         assert key not in handler._deferred_startup_lock_keys, failure_mode
         assert mgr.is_locked("62") is True, failure_mode
+
+    await handler.close_listener()
+
+
+@pytest.mark.asyncio
+async def test_secondary_catchup_inband_reconnect_and_disconnect_abort_windows(
+    hass: HomeAssistant,
+) -> None:
+    """Review #6137358866 Note 1:
+    1. `_startup_reapply_in_progress` stays `True` across `_await_secondary_startup_lock_catchup()`,
+       and if primary suffers an in-band reconnect while awaiting secondary catch-up, primary loops
+       to await its own replacement `startup=True` `_lock_resync_task` before `send_paced(frames)`.
+    2. If a shared-bus secondary suffers an in-band reconnect mid-catchup (replacing
+       `sec._lock_resync_task`), `_await_secondary_startup_lock_catchup()` awaits the replacement
+       `sec._lock_resync_task` to completion before primary starts `send_paced(frames)`.
+    3. Secondary disconnect, primary disconnect, or primary termination during secondary catch-up
+       exits immediately without hanging."""
+    pri_mac = "00:03:50:10:52:70"
+    sec_mac = "00:03:50:10:52:71"
+
+    pri_entry, pri_gw = _make_gateway(
+        hass,
+        model="F461",
+        mac=pri_mac,
+        reapply_actuator_locks=True,
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_PRIMARY,
+            CONF_REAPPLY_ACTUATOR_LOCKS: True,
+        },
+        platforms={
+            COVER_PLATFORM: {
+                "21": {CONF_WHERE: "21", CONF_NAME: "Pri Dim10 21", CONF_ADVANCED_SHUTTER: True},
+                "22": {CONF_WHERE: "22", CONF_NAME: "Pri Shutter 22", CONF_TRAVEL_TIME: 25},
+            }
+        },
+    )
+    _sec_entry, sec_gw = _make_gateway(
+        hass,
+        model="F461",
+        mac=sec_mac,
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: pri_mac,
+            CONF_DELEGATED_WHOS: [2],
+        },
+    )
+    await _setup_covers(hass, pri_entry, pri_gw)
+    _make_light(hass, pri_entry, pri_gw, "06")
+    mgr = pri_gw._actuator_locks
+    loop = asyncio.get_running_loop()
+
+    # --- Part A: Primary in-band reconnect while awaiting secondary startup catch-up ---
+    pri_gw._initial_discovery_done.clear()
+    sec_gw._initial_discovery_done.set()
+    sec_gw._startup_reapplied_keys = {("21", None)}
+    mgr.set_point_lock("06", None, True, observed=False)
+    mgr.set_point_lock("21", None, True, observed=True)
+    mgr.set_point_lock("22", None, True, observed=False)
+
+    timeline_a: list[str] = []
+    pri_attempts = 0
+    pri_second_entered = asyncio.Event()
+    pri_fut_2: asyncio.Future[float] = loop.create_future()
+    sec_entered_a = asyncio.Event()
+    sec_fut_a: asyncio.Future[float] = loop.create_future()
+
+    async def _pri_send_a(cmd: Any, **_kw: Any) -> asyncio.Future[float]:
+        nonlocal pri_attempts
+        pri_attempts += 1
+        timeline_a.append(f"pri{pri_attempts}:{cmd}")
+        if pri_attempts == 1:
+            ok: asyncio.Future[float] = loop.create_future()
+            ok.set_result(1.0)
+            return ok
+        pri_second_entered.set()
+        return pri_fut_2
+
+    async def _sec_send_a(cmd: Any, **_kw: Any) -> asyncio.Future[float]:
+        timeline_a.append(f"sec:{cmd}")
+        sec_entered_a.set()
+        return sec_fut_a
+
+    async def _pri_sweep_a(frames: Any, **_kw: Any) -> list[str]:
+        frame_list = list(frames)
+        timeline_a.append(f"sweep:{','.join(frame_list)}")
+        return frame_list
+
+    pri_gw.send = AsyncMock(side_effect=_pri_send_a)
+    pri_gw.send_paced = AsyncMock(side_effect=_pri_sweep_a)
+    pri_gw.send_status_request = AsyncMock()
+    sec_gw.send = AsyncMock(side_effect=_sec_send_a)
+    sec_gw.send_status_request = AsyncMock()
+
+    disc_a = asyncio.create_task(pri_gw.initial_discovery())
+    await asyncio.wait_for(sec_entered_a.wait(), timeout=5.0)
+    await asyncio.sleep(0)
+
+    # Primary finished its initial *14*0*06## task and is now awaiting secondary catch-up:
+    # _startup_reapply_in_progress MUST still be True!
+    assert pri_gw._lock_resync_task is not None and pri_gw._lock_resync_task.done()
+    assert pri_gw._startup_reapply_in_progress is True
+    assert pri_gw._startup_sweep_in_progress is False
+    assert pri_gw._startup_reapplied_keys == {("06", None)}
+    assert timeline_a == ["pri1:*14*0*06##", "sec:*14*0*22##"]
+
+    # Primary experiences in-band reconnect while blocked in _await_secondary_startup_lock_catchup
+    pri_gw._on_event_inband_reconnect()
+    assert pri_gw._startup_reapplied_keys == set()
+    pri_replacement = pri_gw._lock_resync_task
+    assert pri_replacement is not None and not pri_replacement.done()
+    await asyncio.wait_for(pri_second_entered.wait(), timeout=5.0)
+
+    # Secondary catch-up finishes FIRST while primary's replacement task is STILL pending:
+    # initial_discovery() MUST NOT advance to send_paced yet!
+    sec_fut_a.set_result(1.0)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert not disc_a.done()
+    assert pri_gw._startup_reapply_in_progress is True
+    assert pri_gw.send_paced.call_count == 0
+
+    pri_fut_2.set_result(1.0)
+    await asyncio.wait_for(disc_a, timeout=5.0)
+    assert pri_gw._startup_reapply_in_progress is False
+    assert pri_gw._startup_reapplied_keys == {("06", None)}
+    assert sec_gw._startup_reapplied_keys == {("21", None), ("22", None)}
+    assert timeline_a[:3] == ["pri1:*14*0*06##", "sec:*14*0*22##", "pri2:*14*0*06##"]
+    assert timeline_a[3].startswith("sweep:")
+
+    # --- Part B: Secondary in-band reconnect replacing sec._lock_resync_task mid-catchup ---
+    pri_gw._initial_discovery_done.clear()
+    sec_gw._initial_discovery_done.set()
+    sec_gw._startup_reapplied_keys = {("21", None)}
+    sec_gw._deferred_startup_lock_keys.clear()
+    mgr.set_point_lock("06", None, False, observed=True)
+    mgr.set_point_lock("21", None, True, observed=True)
+    mgr.set_point_lock("22", None, True, observed=False)
+
+    timeline_b: list[str] = []
+    sec_reqs_b: list[str] = []
+    sec_b_attempts = 0
+    sec_b_first_entered = asyncio.Event()
+    sec_b_second_entered = asyncio.Event()
+    sec_b_fut_1: asyncio.Future[float] = loop.create_future()
+    sec_b_fut_2: asyncio.Future[float] = loop.create_future()
+
+    async def _sec_send_b(cmd: Any, **_kw: Any) -> asyncio.Future[float]:
+        nonlocal sec_b_attempts
+        raw = str(cmd)
+        timeline_b.append(f"sec:{raw}")
+        if raw == "*14*0*21##":
+            ok: asyncio.Future[float] = loop.create_future()
+            ok.set_result(1.0)
+            return ok
+        assert raw == "*14*0*22##"
+        sec_b_attempts += 1
+        if sec_b_attempts == 1:
+            sec_b_first_entered.set()
+            return sec_b_fut_1
+        sec_b_second_entered.set()
+        return sec_b_fut_2
+
+    async def _sec_req_b(req: Any) -> asyncio.Future[float]:
+        sec_reqs_b.append(str(req))
+        ok: asyncio.Future[float] = loop.create_future()
+        ok.set_result(1.0)
+        return ok
+
+    async def _pri_sweep_b(frames: Any, **_kw: Any) -> list[str]:
+        frame_list = list(frames)
+        timeline_b.append(f"sweep:{','.join(frame_list)}")
+        return frame_list
+
+    pri_gw.send = AsyncMock()
+    pri_gw.send_paced = AsyncMock(side_effect=_pri_sweep_b)
+    sec_gw.send = AsyncMock(side_effect=_sec_send_b)
+    sec_gw.send_status_request = AsyncMock(side_effect=_sec_req_b)
+
+    disc_b = asyncio.create_task(pri_gw.initial_discovery())
+    await asyncio.wait_for(sec_b_first_entered.wait(), timeout=5.0)
+    await asyncio.sleep(0)
+
+    sec_initial_task = sec_gw._lock_resync_task
+    assert sec_initial_task is not None and not sec_initial_task.done()
+    assert pri_gw._startup_reapply_in_progress is True
+
+    # Secondary suffers in-band reconnect mid-catchup -> swaps sec._lock_resync_task!
+    sec_gw._on_event_inband_reconnect()
+    sec_replacement_task = sec_gw._lock_resync_task
+    assert sec_replacement_task is not None and sec_replacement_task is not sec_initial_task
+    await asyncio.gather(sec_initial_task, return_exceptions=True)
+    assert sec_initial_task.cancelled()
+    assert sec_b_fut_1.cancelled()
+
+    await asyncio.wait_for(sec_b_second_entered.wait(), timeout=5.0)
+    await asyncio.sleep(0)
+    assert not disc_b.done()
+    assert pri_gw.send_paced.call_count == 0
+
+    sec_b_fut_2.set_result(1.0)
+    await asyncio.wait_for(disc_b, timeout=5.0)
+    assert sec_replacement_task.done() and not sec_replacement_task.cancelled()
+    assert sec_reqs_b == ["*#2*21*10##"]
+    assert timeline_b == [
+        "sec:*14*0*22##",
+        "sec:*14*0*21##",
+        "sec:*14*0*22##",
+        f"sweep:{','.join(pri_gw._discovery_frames())}",
+    ]
+
+    # --- Part C1: Secondary disconnect during catch-up exits immediately & preserves deferral ---
+    pri_gw._initial_discovery_done.clear()
+    sec_gw._startup_reapplied_keys = {("21", None)}
+    sec_gw._deferred_startup_lock_keys.clear()
+    sec_c1_entered = asyncio.Event()
+    sec_c1_fut: asyncio.Future[float] = loop.create_future()
+
+    async def _sec_send_c1(_cmd: Any, **_kw: Any) -> asyncio.Future[float]:
+        sec_c1_entered.set()
+        return sec_c1_fut
+
+    sec_gw.send = AsyncMock(side_effect=_sec_send_c1)
+    pri_gw.send_paced = AsyncMock(return_value=[])
+
+    disc_c1 = asyncio.create_task(pri_gw.initial_discovery())
+    await asyncio.wait_for(sec_c1_entered.wait(), timeout=5.0)
+    sec_gw._on_event_connection_state_change(False)
+    await asyncio.wait_for(disc_c1, timeout=2.0)
+    assert sec_c1_fut.cancelled()
+    assert sec_gw._deferred_startup_lock_keys == {("22", None)}
+
+    # --- Part C2: Primary disconnect while connected secondary catch-up is still blocked ---
+    sec_gw._on_event_connection_state_change(True)
+    await hass.async_block_till_done()
+    pri_gw._initial_discovery_done.clear()
+    sec_gw._startup_reapplied_keys = {("21", None)}
+    sec_gw._deferred_startup_lock_keys.clear()
+    sec_c2_entered = asyncio.Event()
+    sec_c2_fut: asyncio.Future[float] = loop.create_future()
+
+    async def _sec_send_c2(_cmd: Any, **_kw: Any) -> asyncio.Future[float]:
+        sec_c2_entered.set()
+        return sec_c2_fut
+
+    sec_gw.send = AsyncMock(side_effect=_sec_send_c2)
+    disc_c2 = asyncio.create_task(pri_gw.initial_discovery())
+    await asyncio.wait_for(sec_c2_entered.wait(), timeout=5.0)
+    await asyncio.sleep(0)
+
+    # Primary disconnects while sec_c2_fut is STILL pending -> wakes via _startup_catchup_abort!
+    pri_gw._on_event_connection_state_change(False)
+    await asyncio.wait_for(disc_c2, timeout=2.0)
+    assert not sec_c2_fut.done()
+    sec_c2_fut.set_result(1.0)
+    await hass.async_block_till_done()
+
+    # --- Part C3: Primary close_listener() while connected secondary catch-up is blocked ---
+    pri_gw._on_event_connection_state_change(True)
+    pri_gw._initial_discovery_done.clear()
+    sec_gw._startup_reapplied_keys = {("21", None)}
+    sec_gw._deferred_startup_lock_keys.clear()
+    sec_c3_entered = asyncio.Event()
+    sec_c3_fut: asyncio.Future[float] = loop.create_future()
+
+    async def _sec_send_c3(_cmd: Any, **_kw: Any) -> asyncio.Future[float]:
+        sec_c3_entered.set()
+        return sec_c3_fut
+
+    sec_gw.send = AsyncMock(side_effect=_sec_send_c3)
+    disc_c3 = asyncio.create_task(pri_gw.initial_discovery())
+    await asyncio.wait_for(sec_c3_entered.wait(), timeout=5.0)
+    await asyncio.sleep(0)
+
+    await pri_gw.close_listener()
+    await asyncio.wait_for(disc_c3, timeout=2.0)
+    sec_c3_fut.set_result(1.0)
+    await sec_gw.close_listener()
+
+
+@pytest.mark.asyncio
+async def test_direct_initial_discovery_cancellation_cancels_swapped_resync_task(
+    hass: HomeAssistant,
+) -> None:
+    """Review #6137358866 Note 2:
+    1. When `_on_event_inband_reconnect()` swaps `self._lock_resync_task` in the same tick that
+       `initial_discovery()` is directly cancelled, BOTH the prior `resync_task` and the newly
+       swapped `self._lock_resync_task` are cancelled before `CancelledError` propagates.
+    2. Also covers cancellation when `resync_task` already completed before `CancelledError`
+       resumes, and when `resync_task` / `self._lock_resync_task` are `None` during secondary
+       catch-up."""
+    entry, handler = _make_gateway(
+        hass,
+        model="MH201",
+        mac="00:03:50:10:52:75",
+        reapply_actuator_locks=True,
+        platforms={
+            COVER_PLATFORM: {
+                "62": {CONF_WHERE: "62", CONF_NAME: "Shutter 62", CONF_TRAVEL_TIME: 25},
+            }
+        },
+    )
+    await _setup_covers(hass, entry, handler)
+    mgr = handler._actuator_locks
+    loop = asyncio.get_running_loop()
+
+    # 1. Same-tick _on_event_inband_reconnect() swap + disc_task.cancel() while task_1 not done
+    handler._initial_discovery_done.clear()
+    mgr.set_point_lock("62", None, True, observed=False)
+    fut_1: asyncio.Future[float] = loop.create_future()
+    fut_2: asyncio.Future[float] = loop.create_future()
+    entered_1 = asyncio.Event()
+    calls_1 = 0
+
+    async def _blocking_send_1(_cmd: Any, **_kw: Any) -> asyncio.Future[float]:
+        nonlocal calls_1
+        calls_1 += 1
+        if calls_1 == 1:
+            entered_1.set()
+            return fut_1
+        return fut_2
+
+    handler.send = AsyncMock(side_effect=_blocking_send_1)
+    handler.send_paced = AsyncMock(return_value=[])
+
+    disc_task = asyncio.create_task(handler.initial_discovery())
+    await asyncio.wait_for(entered_1.wait(), timeout=5.0)
+    await asyncio.sleep(0)
+
+    task_1 = handler._lock_resync_task
+    assert task_1 is not None and not task_1.done()
+
+    # Same tick: swap self._lock_resync_task via in-band reconnect AND cancel disc_task!
+    handler._on_event_inband_reconnect()
+    task_2 = handler._lock_resync_task
+    assert task_2 is not None and task_2 is not task_1
+    disc_task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await disc_task
+    await asyncio.gather(task_1, task_2, return_exceptions=True)
+    assert task_1.cancelled()
+    assert task_2.cancelled()
+    assert fut_1.cancelled()
+    assert handler._startup_reapply_in_progress is False
+
+    # 2. Same-tick cancellation when initial resync_task already finished right as disc_task cancels
+    handler._initial_discovery_done.clear()
+    handler._deferred_startup_lock_keys.clear()
+    handler._startup_reapplied_keys.clear()
+    mgr.set_point_lock("62", None, True, observed=False)
+    fut_2a: asyncio.Future[float] = loop.create_future()
+    fut_2b: asyncio.Future[float] = loop.create_future()
+    entered_2a = asyncio.Event()
+    calls_2 = 0
+
+    async def _blocking_send_2(_cmd: Any, **_kw: Any) -> asyncio.Future[float]:
+        nonlocal calls_2
+        calls_2 += 1
+        if calls_2 == 1:
+            entered_2a.set()
+            return fut_2a
+        return fut_2b
+
+    handler.send = AsyncMock(side_effect=_blocking_send_2)
+    disc_task2 = asyncio.create_task(handler.initial_discovery())
+    await asyncio.wait_for(entered_2a.wait(), timeout=5.0)
+    await asyncio.sleep(0)
+
+    task_2a = handler._lock_resync_task
+    assert task_2a is not None
+    # As soon as task_2a completes, swap self._lock_resync_task and cancel disc_task2
+    # before disc_task2's asyncio.wait step resumes:
+    task_2a.add_done_callback(
+        lambda _t: (handler._on_event_inband_reconnect(), disc_task2.cancel())
+    )
+    fut_2a.set_result(1.0)
+
+    with pytest.raises(asyncio.CancelledError):
+        await disc_task2
+    task_2b = handler._lock_resync_task
+    assert task_2a.done() and not task_2a.cancelled()
+    assert task_2b is not None and task_2b is not task_2a
+    await asyncio.gather(task_2b, return_exceptions=True)
+    assert task_2b.cancelled()
+    assert handler._startup_reapply_in_progress is False
+    await handler.close_listener()
+
+    # 3. Cancellation when resync_task is None & self._lock_resync_task is None (F455 primary
+    #    awaiting secondary catch-up)
+    f455_mac = "00:03:50:10:52:76"
+    pri_entry, f455_pri = _make_gateway(
+        hass,
+        model="F455",
+        mac=f455_mac,
+        reapply_actuator_locks=True,
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_PRIMARY,
+            CONF_REAPPLY_ACTUATOR_LOCKS: True,
+        },
+    )
+    _sec_entry, tier3_sec = _make_gateway(
+        hass,
+        model="F461",
+        mac="00:03:50:10:52:77",
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: f455_mac,
+            CONF_DELEGATED_WHOS: [22],
+        },
+    )
+    _make_light(hass, pri_entry, f455_pri, "11")
+    f455_pri._actuator_locks.set_point_lock("11", None, True, observed=False)
+    f455_pri._initial_discovery_done.clear()
+    tier3_sec._initial_discovery_done.set()
+
+    sec_entered_3 = asyncio.Event()
+    sec_fut_3: asyncio.Future[float] = loop.create_future()
+
+    async def _sec_send_3(_cmd: Any, **_kw: Any) -> asyncio.Future[float]:
+        sec_entered_3.set()
+        return sec_fut_3
+
+    tier3_sec.send = AsyncMock(side_effect=_sec_send_3)
+    f455_pri.send_paced = AsyncMock(return_value=[])
+
+    pri_disc = asyncio.create_task(f455_pri.initial_discovery())
+    await asyncio.wait_for(sec_entered_3.wait(), timeout=5.0)
+    await asyncio.sleep(0)
+    assert f455_pri._lock_resync_task is None
+
+    pri_disc.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pri_disc
+    assert f455_pri._startup_reapply_in_progress is False
+    sec_fut_3.set_result(1.0)
+    await tier3_sec.close_listener()
+    await f455_pri.close_listener()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_write_timeout_cancels_queued_future_in_command_pool(
+    hass: HomeAssistant,
+) -> None:
+    """Review #6137358866 Note 3:
+    When `_wait_for_write()` times out waiting for a queued command write in `_command_pool`,
+    it cancels `written` (matching `command_delivery.async_confirm_delivery`) so a late worker
+    skips sending the stale frame while keeping `delivered_ok == False` and preserving deferral."""
+    entry, handler = _make_gateway(
+        hass,
+        model="MH201",
+        mac="00:03:50:10:52:78",
+        reapply_actuator_locks=True,
+        platforms={
+            COVER_PLATFORM: {
+                "62": {CONF_WHERE: "62", CONF_NAME: "Shutter 62", CONF_TRAVEL_TIME: 25},
+            }
+        },
+    )
+    await _setup_covers(hass, entry, handler)
+    mgr = handler._actuator_locks
+    key = ("62", None)
+
+    mgr.set_point_lock("62", None, False, observed=True)
+    handler._startup_reapplied_keys.clear()
+    handler._deferred_startup_lock_keys = {key}
+    handler.is_connected = True
+    handler._terminate_listener = False
+
+    # 1. Real MyHOMEGatewayHandler.send() queues into handler._command_pool with no worker yet:
+    #    timeout inside _wait_for_write cancels the queued Future while keeping key deferred.
+    with patch("custom_components.myhome.gateway.PACED_WRITE_TIMEOUT", 0.005):
+        await handler.async_resync_actuator_locks(startup=True)
+
+    assert handler.send_buffer.qsize() == 1
+    queued_envelope = handler.send_buffer._queue[0]
+    queued_fut = queued_envelope["written"]
+    assert isinstance(queued_fut, asyncio.Future)
+    assert queued_fut.cancelled()
+    assert key not in handler._startup_reapplied_keys
+    assert key in handler._deferred_startup_lock_keys
+
+    # 2. Start a real CommandWorkerPool sending_loop worker: the withdrawn envelope is skipped
+    #    without transmitting *14*0*62##, and a subsequent reconnect sends *14*0*62## cleanly.
+    sent_on_wire: list[str] = []
+    wire_sent_event = asyncio.Event()
+
+    class _FakeCommandSession:
+        def __init__(self, **_kwargs: Any) -> None:
+            self._stream_reader = object()
+            self._stream_writer = object()
+            self.last_error = None
+
+        async def connect(self, **_kwargs: Any) -> dict[str, Any]:
+            return {"Success": True, "Message": "ok"}
+
+        async def send(self, *, message: Any, is_status_request: bool = False) -> Any:
+            sent_on_wire.append(str(message))
+            wire_sent_event.set()
+            return [] if is_status_request else True
+
+        async def close(self) -> None:
+            self._stream_reader = None
+            self._stream_writer = None
+
+    with patch("custom_components.myhome.gateway.OWNCommandSession", _FakeCommandSession):
+        worker_task = asyncio.create_task(handler._command_pool.sending_loop(0))
+        try:
+            await handler.send_buffer.join()
+            assert handler.send_buffer.qsize() == 0
+            assert sent_on_wire == []
+
+            handler._on_event_connection_state_change(False)
+            handler._on_event_connection_state_change(True)
+            retry_task = handler._lock_resync_task
+            assert retry_task is not None
+            await asyncio.wait_for(wire_sent_event.wait(), timeout=5.0)
+            await asyncio.wait_for(retry_task, timeout=5.0)
+
+            assert sent_on_wire == ["*14*0*62##"]
+            assert key in handler._startup_reapplied_keys
+            assert key not in handler._deferred_startup_lock_keys
+        finally:
+            handler._command_pool.close()
+            worker_task.cancel()
+            await asyncio.gather(worker_task, return_exceptions=True)
 
     await handler.close_listener()
