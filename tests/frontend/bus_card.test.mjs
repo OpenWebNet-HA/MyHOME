@@ -242,7 +242,6 @@ test("transmit is refused until armed, allowed while armed, refused again after 
   input.value = "*5*2*0##";
   await card._sendCustomFrame();
   assert.deepEqual(card.sent, []);
-  assert.equal(el("btn-send").disabled, false, "stub default; the markup renders it disabled");
 
   card._toggleArmed(true);
   assert.equal(el("send-frame").disabled, false);

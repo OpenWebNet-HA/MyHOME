@@ -122,6 +122,20 @@ test("old history and callbacks cannot enter a replacement connection, and clear
   await other.view._clearBuffer(); pending.resolve({ frames: [frame(1)] }); await tick(); assert.equal(other.view._frames.length, 0);
 });
 
+test("removing the monitor while a frame check is pending cancels the send", async () => {
+  const pending = deferred();
+  const { view, root, calls } = mount({ call: async ({ type }) =>
+    type.endsWith("/check_frame") ? pending.promise : {} });
+  await tick();
+  view._toggleArmed(true);
+  root.getElementById("send-frame").value = "*1*0*11##";
+  const sending = view._sendCustomFrame();
+  view.remove();
+  pending.resolve({ valid: true, blocked: false });
+  await sending;
+  assert.equal(calls.some(({ type }) => type?.endsWith("/send")), false);
+});
+
 test("gateway reconfiguration resets capture and late export cannot download after removal", async (context) => {
   const pending = deferred(); const { view, streams } = mount({ call: (request) => request.type.endsWith("/info") ? pending.promise : { frames: [] } }); await tick();
   streams[0].callback(frame(1)); view.configure({ mac: "00:03:50:00:00:02", title: "Other" }); await tick();

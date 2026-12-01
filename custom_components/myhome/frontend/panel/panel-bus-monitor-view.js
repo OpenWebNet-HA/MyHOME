@@ -164,6 +164,9 @@ export class BusMonitorView extends HTMLElement {
       this._subscribeStream();
     } else if (oldHass && hass && oldHass.connection !== hass.connection) {
       this._subscriptionGeneration++;
+      this._configSeq++;
+      this._isSending = false;
+      this._toggleArmed(false);
       this._streamSeq++;
       if (this._unsub) {
         try { this._unsub(); } catch (e) {}
@@ -224,6 +227,9 @@ export class BusMonitorView extends HTMLElement {
 
   disconnectedCallback() {
     this._subscriptionGeneration++;
+    this._configSeq++;
+    this._isSending = false;
+    this._toggleArmed(false);
     this._unwatchReconnect();
     for (const timer of this._timers) clearTimeout(timer);
     this._timers.clear();
@@ -333,7 +339,6 @@ export class BusMonitorView extends HTMLElement {
   async _subscribeStream() {
     if (this.isConnected === false || !this._hass || this._unsub || this._isSubscribing) return;
     const streamSeq = this._streamSeq;
-    const generation = this._subscriptionGeneration;
     this._isSubscribing = true;
     this._updateConnectionStatus("connecting");
 
@@ -368,7 +373,7 @@ export class BusMonitorView extends HTMLElement {
       this._watchReconnect(this._hass.connection);
       this._loadHistory();
     } catch (err) {
-      if (this.isConnected === false || generation !== this._subscriptionGeneration) return;
+      if (this.isConnected === false) return;
       this._isSubscribing = false;
       if (streamSeq !== this._streamSeq) {
         if (
