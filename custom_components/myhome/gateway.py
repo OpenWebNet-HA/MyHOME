@@ -781,6 +781,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._deferred_startup_lock_keys: set[tuple[str, str | None]] = set()
         self._startup_reapplied_keys: set[tuple[str, str | None]] = set()
         self._awaiting_startup_event_session: bool = False
+        self._startup_reapply_in_progress: bool = False
         self._startup_sweep_in_progress: bool = False
         self._startup_sweep_disconnected: bool = False
         self._failover_locks_resynced: bool = False
@@ -1609,6 +1610,13 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         """Handle an in-band OWNd event-session reconnect where ``is_connected`` stayed True."""
         if self._initial_discovery_done.is_set() or self._startup_sweep_in_progress:
             self._schedule_actuator_lock_resync(startup=False)
+        elif not self._awaiting_startup_event_session and (
+            self._startup_reapply_in_progress
+            or bool(self._deferred_startup_lock_keys)
+            or (self._lock_resync_task is not None and not self._lock_resync_task.done())
+        ):
+            self._startup_reapplied_keys.clear()
+            self._schedule_actuator_lock_resync(startup=True)
 
     @callback
     def _on_auth_refused(self, reason: str | None, session: str) -> None:
@@ -2153,19 +2161,30 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 self._deferred_startup_lock_keys.clear()
                 return
             if self.is_connected:
-                prev = self._lock_resync_task
-                if prev is not None and not prev.done():
-                    prev.cancel()
-                resync_task = self.hass.async_create_task(
-                    self.async_resync_actuator_locks(startup=True)
-                )
-                self._lock_resync_task = resync_task
+                self._startup_reapply_in_progress = True
                 try:
-                    await asyncio.wait({resync_task})
-                except asyncio.CancelledError:
-                    if not resync_task.done():
-                        resync_task.cancel()
-                    raise
+                    prev = self._lock_resync_task
+                    if prev is not None and not prev.done():
+                        prev.cancel()
+                    resync_task = self.hass.async_create_task(
+                        self.async_resync_actuator_locks(startup=True)
+                    )
+                    self._lock_resync_task = resync_task
+                    while (
+                        not self._terminate_listener
+                        and self.is_connected
+                        and self._lock_resync_task is not None
+                        and not self._lock_resync_task.done()
+                    ):
+                        resync_task = self._lock_resync_task
+                        try:
+                            await asyncio.wait({resync_task})
+                        except asyncio.CancelledError:
+                            if not resync_task.done():
+                                resync_task.cancel()
+                            raise
+                finally:
+                    self._startup_reapply_in_progress = False
         if self.is_primary and not self._terminate_listener:
             await self._await_secondary_startup_lock_catchup(mgr)
 
@@ -2452,9 +2471,15 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                     full_where,
                     "startup" if startup else "reconnect",
                 )
+                delivered_ok = False
                 try:
                     written: Any = await self.send(cmd)
                     await self._await_resync_write(written, cmd)
+                    delivered_ok = not isinstance(written, asyncio.Future) or (
+                        written.done()
+                        and not written.cancelled()
+                        and written.exception() is None
+                    )
                 except Exception as err:
                     LOGGER.debug(
                         "%s Failed to re-apply WHO=14 lock to %s: %s",
@@ -2464,8 +2489,9 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                     )
                 if not self._can_resync_actuator_locks():
                     return
-                self._startup_reapplied_keys.add(key)
-                self._deferred_startup_lock_keys.discard(key)
+                if delivered_ok:
+                    self._startup_reapplied_keys.add(key)
+                    self._deferred_startup_lock_keys.discard(key)
         if not startup and self._can_poll_dim10_locks():
             for where, iface in mgr.dim10_lock_poll_targets():
                 if not self._can_resync_actuator_locks():
@@ -2531,6 +2557,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._deferred_startup_lock_keys.clear()
         self._startup_reapplied_keys.clear()
         self._awaiting_startup_event_session = False
+        self._startup_reapply_in_progress = False
         self._startup_sweep_in_progress = False
         self._startup_sweep_disconnected = False
         self._failover_locks_resynced = False
