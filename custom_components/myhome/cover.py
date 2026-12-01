@@ -2198,11 +2198,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 self._abort_motion()
                 raise _MoveSuperseded
             self._move_confirmed = True
-            if self._move_start_time is None:
-                anchor_ts = (write_ts + MOTOR_START_DELAY) if write_ts is not None else time.monotonic()
-                self._anchor_run(anchor_ts)
-                self._publish_state()
-            return self._move_start_time  # type: ignore[return-value]
+            return self._move_start_time if self._move_start_time is not None else time.monotonic()
         finally:
             if generation == self._run_generation:
                 self._probing_p2p_direction = None
@@ -3977,7 +3973,25 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
 
         self._stop_task = asyncio.create_task(_auto_stop())
 
-    def _capture_stop_context(self, *, scope_where: str | None = None) -> dict[str, Any]:
+    def _should_anchor_confirmed_move(self) -> bool:
+        """Return True when a newly confirmed run still needs its real motor-start anchor."""
+        return self._move_start_time is None or (
+            self._provisional_write_ts is not None
+            and self._move_start_time == self._provisional_write_ts
+        )
+
+    def _confirmed_move_anchor(self, now: float) -> float:
+        """Return the clamped motor-start anchor for a late or stop-window move confirmation."""
+        if self._provisional_write_ts is None:
+            return now
+        return min(self._provisional_write_ts + MOTOR_START_DELAY, now)
+
+    def _capture_stop_context(
+        self,
+        *,
+        scope_where: str | None = None,
+        probing_direction: str | None = None,
+    ) -> dict[str, Any]:
         """Snapshot the active run state for stop-echo re-anchoring."""
         is_opening = bool(self._attr_is_opening)
         is_closing = bool(self._attr_is_closing)
@@ -3992,6 +4006,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         }
         if scope_where is not None:
             ctx["scope_where"] = scope_where
+        if probing_direction in ("open", "close"):
+            ctx["probing_direction"] = probing_direction
         return ctx
 
     def _begin_stop(self, *, scope_where: str | None = None) -> None:
@@ -4000,6 +4016,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._cancel_unconfirmed_move_timer()
         # HA asked for the stop: its status is never the end stop, whenever it arrives.
         self._full_run_to_end = False
+        probing_direction = self._probing_p2p_direction
         self._probing_p2p_direction = None
         if scope_where is None:
             self._scope_run_started_at = None
@@ -4012,7 +4029,10 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         # The estimate keeps running until the stop frame is actually
         # written (_track_write freezes it then); if delivery never
         # happens the next status frame will correct us.
-        self._pending_stop_context = self._capture_stop_context(scope_where=scope_where)
+        self._pending_stop_context = self._capture_stop_context(
+            scope_where=scope_where,
+            probing_direction=probing_direction,
+        )
         self._begin_command("stop")
 
     def _track_stop_write(self, written: Any) -> None:
@@ -4860,6 +4880,47 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             self._last_stop_at = now
             self._stopped_event.set()
             return True
+        probing_direction = ctx.get("probing_direction") if ctx is not None else None
+        matches_open = is_opening and (
+            self._attr_is_opening or probing_direction == "open"
+        )
+        matches_close = is_closing and (
+            self._attr_is_closing or probing_direction == "close"
+        )
+        matches_same_target = (
+            self._is_own_point_message(message)
+            or (self.scope is not None and msg_where == self._full_where)
+            or (ctx is not None and bool(msg_where) and msg_where == ctx.get("scope_where"))
+        )
+        if (
+            not is_translation
+            and not is_stop
+            and not self._is_tilting
+            and not self._motor_started.is_set()
+            and matches_same_target
+            and (matches_open or matches_close)
+        ):
+            # A delayed motor-start echo, duplicate same-direction moving frame, or
+            # in-flight *#2*WHERE## probe reply arrived after stop_cover() was queued
+            # (before the stop reached the bus), confirming the run we are stopping
+            # actually moved. Keep the stop echo window open so the pending stop freezes
+            # the real elapsed travel instead of rolling back or sticking is_opening/closing.
+            was_confirmed = self._move_confirmed
+            self._move_confirmed = True
+            if not (self._attr_is_opening or self._attr_is_closing):
+                self._attr_is_opening = matches_open
+                self._attr_is_closing = matches_close
+                self._attr_is_closed = False
+            if not was_confirmed and self._should_anchor_confirmed_move():
+                self._anchor_run(self._confirmed_move_anchor(now))
+                if ctx is not None:
+                    ctx["is_opening"] = bool(self._attr_is_opening)
+                    ctx["is_closing"] = bool(self._attr_is_closing)
+                    ctx["lead"] = self._run_lead
+                    ctx["run_started_at"] = self._run_started_at
+                    if self._run_start_tilt is not None:
+                        ctx["run_start_tilt"] = self._run_start_tilt
+            return True
         # Opposite or external command during stop echo window: end window and handle externally.
         self._end_echo_window()
         return False
@@ -5390,6 +5451,12 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                         and (own_point or self.scope is not None or self._following_scope)
                     ):
                         self._move_confirmed = True
+                        if (
+                            not self._advanced
+                            and not self._is_tilting
+                            and self._should_anchor_confirmed_move()
+                        ):
+                            self._anchor_run(self._confirmed_move_anchor(now))
                         self._motor_started.set()
                 else:
                     self._move_confirmed = True
@@ -5451,6 +5518,12 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                         and (own_point or self.scope is not None or self._following_scope)
                     ):
                         self._move_confirmed = True
+                        if (
+                            not self._advanced
+                            and not self._is_tilting
+                            and self._should_anchor_confirmed_move()
+                        ):
+                            self._anchor_run(self._confirmed_move_anchor(now))
                         self._motor_started.set()
                 else:
                     self._move_confirmed = True
