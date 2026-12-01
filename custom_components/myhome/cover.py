@@ -237,6 +237,10 @@ IMPULSE_ECHO_MARGIN = 0.5
 
 _clamp_slat_time = clamp_slat_time
 
+# Minimum elapsed seconds before an uncalibrated / M=0-capped actuator's per-actuator
+# stop (*2*0*WHERE##) after a scope move counts as a genuine ~60 s M=0 relay cutoff.
+_SCOPE_END_STOP_M0_MIN_ELAPSED: float = 55.0
+
 
 class _MoveSuperseded(Exception):
     """An in-flight pre-move stop or echo-window wait ended without starting motion."""
@@ -875,7 +879,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
     _actuation_unconfirmed: bool = False
     _following_scope: bool = False
     _expected_run_duration: float | None = None
+    _scope_run_started_at: float | None = None
     _scope_run_active_until: float | None = None
+    _scope_run_opening: bool | None = None
     _unconfirmed_move_unsub: CALLBACK_TYPE | None = None
     _unconfirmed_move_task: asyncio.Task[None] | None = None
     _manual_timing_failsafe_unsub: CALLBACK_TYPE | None = None
@@ -1139,6 +1145,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._expected_run_duration = None
         self._scope_run_started_at: float | None = None
         self._scope_run_active_until = None
+        self._scope_run_opening = None
         self._unconfirmed_move_unsub = None
         self._unconfirmed_move_task = None
 
@@ -1167,8 +1174,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         already_same = self._actuator_locked is lock_state
         was_unconfirmed = self._actuation_unconfirmed
         self._actuation_unconfirmed = False
-        self._scope_run_started_at = None
-        self._scope_run_active_until = None
+        self._clear_scope_run_window()
         if not already_same:
             apply_actuator_lock_state(self, lock_state)
         if lock_state:
@@ -1241,13 +1247,91 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         travel = self._travel_for(opening)
         return 0 < travel <= ECHO_WINDOW
 
+    def _clear_scope_run_window(self) -> None:
+        """Disarm any open post-scope end-stop self-healing window."""
+        self._scope_run_started_at = None
+        self._scope_run_active_until = None
+        self._scope_run_opening = None
+
     def _note_scope_run_for_unconfirmed(self, now: float, opening: bool) -> None:
-        """Arm a window in which a per-actuator end-stop (*2*0*W##) clears _actuation_unconfirmed."""
-        if not self._actuation_unconfirmed:
+        """Arm a window in which a delayed per-actuator end-stop (*2*0*W##) self-heals scope exclusion."""
+        if not self._is_scope_excluded():
             return
         travel = self._travel_for(opening) if not self._advanced else 0.0
         self._scope_run_started_at = now
+        self._scope_run_opening = bool(opening)
         self._scope_run_active_until = now + max(M0_RELAY_HOLD_WINDOW, travel + END_SETTLE_MARGIN)
+
+    def _scope_end_stop_min_elapsed(self, opening: bool) -> float:
+        """Return minimum elapsed seconds for a per-actuator stop to prove end-of-travel / M=0 cutoff."""
+        travel = self._travel_for(opening) if not self._advanced else 0.0
+        if travel > 0:
+            return max(
+                ECHO_WINDOW,
+                min(float(travel) - END_STOP_TOLERANCE, _SCOPE_END_STOP_M0_MIN_ELAPSED),
+            )
+        return _SCOPE_END_STOP_M0_MIN_ELAPSED
+
+    def _reconcile_position_from_scope_end_stop(
+        self, now: float, started_at: float, opening: bool
+    ) -> None:
+        """Reconcile a timed or simple cover's state after a delayed end-stop proved it ran with a scope move."""
+        if self._advanced:
+            return
+        travel = self._travel_for(opening)
+        if not self._strategy.assumed_state and travel <= 0:
+            return
+        elapsed = max(0.0, now - started_at)
+        self._last_stop_at = now
+        self._ran_since_start = True
+        self._last_run = {
+            "seconds": round(elapsed, 2),
+            "direction": "open" if opening else "close",
+            "ended_at": dt_util.utcnow().isoformat(timespec="milliseconds"),
+        }
+        if self._strategy.assumed_state:
+            self._attr_is_closed = not opening
+            self._strategy.on_run_ended(self, "stop", None, now)
+            self._refresh_travel_attributes()
+            return
+        end_stop = elapsed + END_STOP_TOLERANCE >= travel
+        if end_stop:
+            end_pos = 100 if opening else 0
+            self._attr_current_cover_position = end_pos
+            self._start_position = end_pos
+            self._attr_is_closed = not opening
+            self._position_drift_bound = 0.0
+            if self._slat_tilt and not self._is_tilting:
+                self._turn_slats_for_run(
+                    max(now, started_at + self._slat_time), started_at, opening, not opening
+                )
+            self._strategy.on_run_ended(self, "end_stop", end_pos, now)
+            self._strategy.on_position_confirmed(self, end_pos, "end_stop")
+        else:
+            base = self._attr_current_cover_position
+            if base is not None:
+                lead = self._slat_lead_time(opening, not opening)
+                new_pos: int | None = self._strategy.position_after(
+                    base,
+                    elapsed,
+                    "open" if opening else "close",
+                    entity=self,
+                    lead=lead,
+                )
+            else:
+                new_pos = None
+            self._attr_current_cover_position = new_pos
+            self._start_position = new_pos
+            if new_pos is not None:
+                self._attr_is_closed = new_pos == 0
+                self._accumulate_position_drift(elapsed, opening)
+            else:
+                self._attr_is_closed = None
+                self._position_drift_bound = None
+            if self._slat_tilt and not self._is_tilting:
+                self._turn_slats_for_run(now, started_at, opening, not opening)
+            self._strategy.on_run_ended(self, "stop", new_pos, now)
+        self._refresh_travel_attributes()
 
     @property
     def _settles_on_timer(self) -> bool:
@@ -3472,8 +3556,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._probing_p2p_direction = None
         self._following_scope = False
         self._expected_run_duration = None
-        self._scope_run_started_at = None
-        self._scope_run_active_until = None
+        self._clear_scope_run_window()
         self._end_run_from_unknown = False
         self._full_run_to_end = False
         if not is_tilting or self._tilt_follows is not None:
@@ -4002,8 +4085,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._full_run_to_end = False
         self._probing_p2p_direction = None
         if scope_where is None:
-            self._scope_run_started_at = None
-            self._scope_run_active_until = None
+            self._clear_scope_run_window()
         if self._is_tilting:
             return
         if self._advanced:
@@ -4877,21 +4959,28 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         """
         own_point = self._is_own_point_message(message)
         if not own_point and self._is_scope_excluded():
-            if (
-                self._actuation_unconfirmed
-                and getattr(message, "is_translation", None) is not True
-                and (
-                    bool(getattr(message, "is_opening", False))
-                    or bool(getattr(message, "is_closing", False))
-                )
-            ):
-                self._note_scope_run_for_unconfirmed(
-                    time.monotonic(), bool(getattr(message, "is_opening", False))
-                )
+            if getattr(message, "is_translation", None) is not True:
+                scope_opening = bool(getattr(message, "is_opening", False))
+                scope_closing = bool(getattr(message, "is_closing", False))
+                if scope_opening or scope_closing:
+                    self._note_scope_run_for_unconfirmed(time.monotonic(), scope_opening)
+                elif getattr(message, "_what", getattr(message, "what", None)) in (
+                    0,
+                    10,
+                    "0",
+                    "10",
+                ):
+                    # A scope STOP (e.g. *2*0*6##) can trigger an immediate *2*0*W## reply
+                    # from a locked actuator; disarm the window so that reply never unlocks.
+                    self._clear_scope_run_window()
+            elif getattr(message, "effective_what", None) in (0, 10):
+                self._clear_scope_run_window()
             return
 
         is_translation = getattr(message, "is_translation", None) is True
         if is_translation:
+            if self._scope_run_active_until is not None:
+                self._clear_scope_run_window()
             effective_what = getattr(message, "effective_what", None)
             if effective_what in (0, 10):
                 now = time.monotonic()
@@ -5085,26 +5174,35 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     self._finish_handle_event(promoted)
                     return
                 self._actuation_unconfirmed = False
-                self._scope_run_started_at = None
-                self._scope_run_active_until = None
+                self._clear_scope_run_window()
                 if self.actuator_locked is True and dim10_info not in (12, 13):
                     self._clear_actuator_lock()
             elif (
-                self._actuation_unconfirmed
+                self._is_scope_excluded()
                 and self._scope_run_active_until is not None
                 and not (self._attr_is_opening or self._attr_is_closing)
-                and not (self._pending_cmd == "stop" and self._in_echo_window(now))
+                and not (self._pending_cmd is not None and self._in_echo_window(now))
                 and getattr(message, "_what", getattr(message, "what", None)) in (0, 10, "0", "10")
+                and dim10_info not in (12, 13)
                 and not from_cover_poll
             ):
+                started_at = self._scope_run_started_at
+                active_until = self._scope_run_active_until
+                run_opening = self._scope_run_opening
+                self._clear_scope_run_window()
                 if (
-                    self._scope_run_started_at is not None
-                    and now - self._scope_run_started_at >= ECHO_WINDOW
+                    started_at is not None
+                    and run_opening is not None
+                    and now <= active_until
+                    and now - started_at >= self._scope_end_stop_min_elapsed(run_opening)
                 ):
-                    if now <= self._scope_run_active_until:
-                        self._actuation_unconfirmed = False
-                    self._scope_run_started_at = None
-                    self._scope_run_active_until = None
+                    was_locked = self.actuator_locked is True
+                    self._actuation_unconfirmed = False
+                    self._reconcile_position_from_scope_end_stop(
+                        now, started_at, run_opening
+                    )
+                    if was_locked:
+                        self._clear_actuator_lock()
         if moving and position is not None:
             # While the motor runs the actuator repeats the level it started from
             # (*#2*0112*10*12*25*…## until *#2*0112*10*10*0*…##): the status

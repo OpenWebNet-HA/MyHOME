@@ -315,9 +315,29 @@ class MyHOMEScopeCover(MyHOMECover):
                 if member._run_generation == m_gen and not member._is_scope_excluded() and not member._advanced:
                     member._abort_motion()
             return written
-        now_scope = time.monotonic()
-        for member in self._members():
-            member._note_scope_run_for_unconfirmed(now_scope, opening)
+        scope_gen = gen_box[0]
+        if isinstance(written, asyncio.Future):
+
+            @callback
+            def _on_scope_written(fut: asyncio.Future[Any]) -> None:
+                if fut.cancelled() or fut.exception() is not None:
+                    return
+                if self._run_generation != scope_gen:
+                    return
+                res = fut.result()
+                write_ts = (
+                    float(res)
+                    if isinstance(res, (int, float)) and not isinstance(res, bool)
+                    else time.monotonic()
+                )
+                for member in self._members():
+                    member._note_scope_run_for_unconfirmed(write_ts, opening)
+
+            written.add_done_callback(_on_scope_written)
+        else:
+            now_scope = time.monotonic()
+            for member in self._members():
+                member._note_scope_run_for_unconfirmed(now_scope, opening)
         for member, m_gen in follower_gens:
             if (
                 member._run_generation == m_gen
@@ -357,6 +377,7 @@ class MyHOMEScopeCover(MyHOMECover):
                 if member._is_scope_excluded() and not (
                     member._attr_is_opening or member._attr_is_closing
                 ):
+                    member._clear_scope_run_window()
                     continue
                 # Cancel each member's end-of-run settle and track the scope stop write
                 # so known members freeze (even without relayed stop frames or inside
@@ -364,6 +385,7 @@ class MyHOMEScopeCover(MyHOMECover):
                 member._begin_stop(scope_where=self._full_where)
                 follower_gens.append((member, member._run_generation))
             else:
+                member._clear_scope_run_window()
                 member._cancel_stop_task()
         for leader, leader_gen in tilting_leaders:
             leader._pulse_stop_inflight_gen = leader_gen

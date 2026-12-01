@@ -1664,9 +1664,16 @@ async def test_audit_items_6_8_9_10_area0_canonical_advanced_restore_short_runs_
             cov_short.handle_event(OWNEvent.parse("*2*1*0##"))
             assert cov_short._scope_run_active_until is not None
             # Immediate *2*0*W## inside ECHO_WINDOW (e.g. locked L4671/2 64 answering *2*2*6## on MH201)
-            # must NOT clear _actuation_unconfirmed!
+            # must NOT clear _actuation_unconfirmed and disarms the scope window so a later stray stop
+            # cannot falsely self-heal that rejected run!
             cov_short.handle_event(OWNEvent.parse("*2*0*35##"))
             assert cov_short._actuation_unconfirmed is True
+            assert cov_short._scope_run_active_until is None
+            # A subsequent scope move where the now-unlocked actuator stays silent through ECHO_WINDOW
+            # ignores sweep/poll stops and self-heals on the real delayed per-actuator end-stop.
+            cov_short._travel_time_up = 0.55
+            cov_short.handle_event(OWNEvent.parse("*2*1*0##"))
+            assert cov_short._scope_run_active_until is not None
             await asyncio.sleep(0.06)
             handler._active_sweeps = 1
             cov_short.handle_event(OWNEvent.parse("*2*0*35##"))
@@ -1678,7 +1685,11 @@ async def test_audit_items_6_8_9_10_area0_canonical_advanced_restore_short_runs_
             assert cov_short._actuation_unconfirmed is True
             cov_short.handle_event(OWNEvent.parse("*2*0*35##"))
             assert cov_short._actuation_unconfirmed is False
+            assert cov_short.current_cover_position == 100
             assert "actuation_unconfirmed" not in cov_short.extra_state_attributes
+            cov_short._travel_time_up = 10.0
+            cov_short._attr_current_cover_position = 0
+            cov_short._start_position = 0
 
             # When a cover already has _actuator_locked == False (e.g. from a prior Unlock or
             # RestoreEntity) and is then locked externally by an un-relayed wall scenario on MH201,
@@ -2799,7 +2810,7 @@ async def test_premerge_audit_cover_scope_unavailable_probe_autostop_venetian_di
             m_a.handle_event(OWNEvent.parse("*2*0*71##"))
             assert m_a._actuation_unconfirmed is True
 
-            m_a._note_scope_run_for_unconfirmed(time.monotonic() - 2.0, True)
+            m_a._note_scope_run_for_unconfirmed(time.monotonic() - 10.0, True)
             fake_bad_scope_poll = SimpleNamespace(
                 who=2,
                 is_status_request=True,
@@ -2824,7 +2835,7 @@ async def test_premerge_audit_cover_scope_unavailable_probe_autostop_venetian_di
                 handler._command_pool._in_flight_messages.clear()
             assert m_a._actuation_unconfirmed is True
 
-            m_a._note_scope_run_for_unconfirmed(time.monotonic() - 2.0, True)
+            m_a._note_scope_run_for_unconfirmed(time.monotonic() - 10.0, True)
             handler._command_pool._in_flight_messages.append(OWNMessage.parse("*#2*#7##"))
             try:
                 m_a.handle_event(OWNEvent.parse("*2*0*71##"))
@@ -2832,7 +2843,7 @@ async def test_premerge_audit_cover_scope_unavailable_probe_autostop_venetian_di
                 handler._command_pool._in_flight_messages.clear()
             assert m_a._actuation_unconfirmed is True
 
-            m_a._note_scope_run_for_unconfirmed(time.monotonic() - 2.0, True)
+            m_a._note_scope_run_for_unconfirmed(time.monotonic() - 10.0, True)
             sess_sc._responder = lambda _raw, _is_req: True
             poll_fut = await handler.send_status_request(OWNMessage.parse("*#2*0##"))
             await asyncio.wait_for(poll_fut, timeout=2.0)
