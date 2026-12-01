@@ -137,6 +137,7 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
             if callable(register_fn):
                 register_fn(self._full_where, self._declared_members)
                 self.async_on_remove(lambda: register_fn(self._full_where, []))
+            self._member_entity_ids = []
             registry = er.async_get(self.hass)
             for w in self._declared_members:
                 member_key = (

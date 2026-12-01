@@ -19,7 +19,7 @@ from homeassistant.const import (
     Platform,
     UnitOfTemperature,
 )
-from homeassistant.core import HomeAssistant, State, callback
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, State, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
@@ -96,7 +96,7 @@ from .gateway import (
     MyHOMEGatewayHandler,
 )
 from .gateway_events import note_central_unit_report
-from .myhome_device import MyHOMEEntity
+from .myhome_device import MyHOMEEntity, bind_entity_lifecycle
 from .poll_health import PollHealth
 from .thermo_switch import load_thermo_switch_subentries
 from .where_grammar import (
@@ -384,14 +384,21 @@ async def async_setup_entry(
             elif ent._central and (master := four_zone_central_zone(ent._where)) is not None:
                 zkey = f"#0#{master}{BUS_ROUTING}{ent._interface}" if ent._interface else f"#0#{master}"
             if zkey is not None:
-                runtime.entities.setdefault(PLATFORM, {})[zkey] = ent
 
                 @callback
-                def _untrack_climate(key: str = zkey, tracked: MyHOMEClimate = ent) -> None:
-                    if runtime.entities.get(PLATFORM, {}).get(key) is tracked:
-                        runtime.entities[PLATFORM].pop(key, None)
+                def _attach_climate(
+                    key: str = zkey, tracked: MyHOMEClimate = ent
+                ) -> CALLBACK_TYPE:
+                    runtime.entities.setdefault(PLATFORM, {})[key] = tracked
 
-                ent.async_on_remove(_untrack_climate)
+                    @callback
+                    def _untrack_climate() -> None:
+                        if runtime.entities.get(PLATFORM, {}).get(key) is tracked:
+                            runtime.entities[PLATFORM].pop(key, None)
+
+                    return _untrack_climate
+
+                bind_entity_lifecycle(ent, _attach_climate)
         async_add_entities(entity_list, *args, **kwargs)
 
     zones = ZoneDiscovery(hass, config_entry, runtime, build)
@@ -2174,6 +2181,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                         self._handle_central_season_update,
                     )
                 )
+                if self._standalone_detected:
+                    self._set_standalone_detected(True)
                 self.async_on_remove(self._forget_standalone_detected)
         zone_requests = not self._central and not is_probe(self._where)
         if zone_requests and self._fan:

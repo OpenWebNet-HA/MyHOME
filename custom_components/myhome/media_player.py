@@ -91,6 +91,7 @@ import math
 import time
 from collections.abc import Mapping
 from datetime import datetime
+from functools import partial
 from typing import Any
 
 import voluptuous as vol
@@ -143,6 +144,7 @@ from .media_player_routing import (
     who22_routing_listener,
     zone_environment,
 )
+from .myhome_device import bind_entity_lifecycle
 from .sound_source import (
     MyHOMESoundSource,
     parse_station_slot,
@@ -225,8 +227,9 @@ async def async_setup_entry(
         (f"{runtime.gateway.mac}-", f"{mac}-"),
     )
     for source in sound_sources:
-        source.async_on_remove(
-            runtime.router.subscribe("16", [source.device_key], source.handle_event)
+        bind_entity_lifecycle(
+            source,
+            partial(runtime.router.subscribe, "16", [source.device_key], source.handle_event),
         )
     if sound_sources:
         async_add_entities(sound_sources)

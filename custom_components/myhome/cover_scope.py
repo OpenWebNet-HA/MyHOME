@@ -14,6 +14,7 @@ from homeassistant.helpers.event import async_call_later, async_track_state_chan
 from OWNd.message import OWNMessage
 
 from .const import BUS_ROUTING, DOMAIN, PACED_FANOUT_DELAY, area_of_where
+from .myhome_device import bind_entity_lifecycle
 from .where_grammar import canonical_point_spelling, normalize_where
 
 if TYPE_CHECKING:
@@ -91,16 +92,22 @@ class CoverFamily:
         self._covers: list[MyHOMECover] = []
 
     def add(self, cover: MyHOMECover) -> None:
-        self._covers.append(cover)
         cover._family = self
 
         @callback
-        def _removed() -> None:
-            if cover in self._covers:
-                self._covers.remove(cover)
-            self.membership_changed()
+        def _attach() -> CALLBACK_TYPE:
+            if cover not in self._covers:
+                self._covers.append(cover)
 
-        cover.async_on_remove(_removed)
+            @callback
+            def _removed() -> None:
+                if cover in self._covers:
+                    self._covers.remove(cover)
+                self.membership_changed()
+
+            return _removed
+
+        bind_entity_lifecycle(cover, _attach)
 
     def members(self, scope: CoverScope) -> list[MyHOMECover]:
         return [c for c in self._covers if scope.contains(c)]

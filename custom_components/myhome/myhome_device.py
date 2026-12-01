@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Hashable, Mapping
+from collections.abc import Callable, Hashable, Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .gateway import MyHOMEGatewayHandler
 
 from homeassistant.const import STATE_UNAVAILABLE
-from homeassistant.core import Event, HomeAssistant, State, callback
+from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, State, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
@@ -29,7 +30,33 @@ from .device_health import DeviceHealth, Fault, FaultKind
 from .migrate import preserve_legacy_compat_name
 from .typing_compat import UNDEFINED
 
-__all__ = ["Entity", "MyHOMEEntity"]
+__all__ = ["Entity", "MyHOMEEntity", "bind_entity_lifecycle"]
+
+
+@dataclass
+class _LifecycleBinding:
+    """Platform-level binding attached at build time and re-attached after an entity_id rename."""
+
+    attach: Callable[[], CALLBACK_TYPE | None]
+    unsub: CALLBACK_TYPE | None = None
+    active: bool = False
+
+
+def bind_entity_lifecycle(
+    entity: Any,
+    attach: Callable[[], CALLBACK_TYPE | None],
+) -> None:
+    """Attach a platform resource to ``entity`` so it detaches on remove and re-attaches on rename.
+
+    Falls back to immediate attach + ``async_on_remove`` for lightweight test doubles
+    that do not inherit from :class:`MyHOMEEntity`.
+    """
+    if isinstance(entity, MyHOMEEntity):
+        entity.bind_lifecycle(attach)
+        return
+    unsub = attach()
+    if unsub is not None and hasattr(entity, "async_on_remove"):
+        entity.async_on_remove(unsub)
 
 
 class MyHOMEEntity(RestoreEntity):
@@ -53,8 +80,10 @@ class MyHOMEEntity(RestoreEntity):
     # Sensors / binary sensors: let Home Assistant name the entity after its device class.
     _name_from_device_class: bool = False
     _legacy_compat_name: str | None = None
+    _legacy_compat_name_applied: bool = False
     _actuator_locked: bool | None = None
     _actuator_lock_registered: bool = False
+    _lifecycle_bindings: list[_LifecycleBinding] | None = None
 
     _attr_has_entity_name = True
 
@@ -86,6 +115,7 @@ class MyHOMEEntity(RestoreEntity):
         self._model = model
         self._gateway_handler = gateway
         self._availability_listener_registered = False
+        self._lifecycle_bindings = None
         self._device_name = name
         if translation_key:
             self._attr_translation_key = translation_key
@@ -286,8 +316,56 @@ class MyHOMEEntity(RestoreEntity):
             mgr.clear_lock_from_actuation(self._where, getattr(self, "_interface", None))
 
     @callback
+    def bind_lifecycle(self, attach: Callable[[], CALLBACK_TYPE | None]) -> None:
+        """Attach a platform resource now and re-attach it if HA removes and re-adds this entity.
+
+        Home Assistant renames an entity's ``entity_id`` by calling
+        ``async_remove(force_remove=True)`` (running every ``async_on_remove``
+        callback) and then re-adding the same entity instance via
+        ``platform.async_add_entities([self])``. Platform-level bindings installed
+        at construction time (such as ``PlatformDiscovery``'s router subscription)
+        stay active immediately for the triggering discovery frame, detach cleanly
+        on real removal, and re-attach when the same entity is re-added after a
+        rename.
+        """
+        binding = _LifecycleBinding(attach=attach)
+        if self._lifecycle_bindings is None:
+            self._lifecycle_bindings = []
+        self._lifecycle_bindings.append(binding)
+        self._activate_lifecycle_binding(binding)
+
+    @callback
+    def _activate_lifecycle_binding(self, binding: _LifecycleBinding) -> None:
+        """Activate a detached lifecycle binding and register its remove hook."""
+        if binding.active:
+            return
+        binding.unsub = binding.attach()
+        binding.active = True
+
+        @callback
+        def _detach() -> None:
+            if not binding.active:
+                return
+            binding.active = False
+            unsub = binding.unsub
+            binding.unsub = None
+            if unsub is not None:
+                unsub()
+
+        self.async_on_remove(_detach)
+
+    @callback
+    def _reattach_lifecycle_bindings(self) -> None:
+        """Re-attach any platform bindings detached by a prior removal (e.g. entity_id rename)."""
+        if not self._lifecycle_bindings:
+            return
+        for binding in self._lifecycle_bindings:
+            if not binding.active:
+                self._activate_lifecycle_binding(binding)
+
+    @callback
     def _register_actuator_lock(self) -> None:
-        """Register WHO=1/2 point actuator entities with the gateway lock manager once."""
+        """Register WHO=1/2 point actuator entities with the gateway lock manager."""
         if self._actuator_lock_registered:
             return
         target_hass = self.hass or self._hass
@@ -299,6 +377,7 @@ class MyHOMEEntity(RestoreEntity):
 
             @callback
             def _unsub_all() -> None:
+                self._actuator_lock_registered = False
                 own_mgr = getattr(self._gateway_handler, "_actuator_locks", None)
                 if isinstance(own_mgr, ActuatorLockManager):
                     own_mgr.unregister(self)
@@ -362,7 +441,8 @@ class MyHOMEEntity(RestoreEntity):
 
     @callback
     def _register_availability_listener(self) -> None:
-        """Register the gateway availability listener once."""
+        """Register gateway availability, actuator lock, and platform bindings on add."""
+        self._reattach_lifecycle_bindings()
         self._register_actuator_lock()
         if self._availability_listener_registered:
             return
@@ -374,21 +454,31 @@ class MyHOMEEntity(RestoreEntity):
         # and before add_to_platform_finish() writes the initial state. Placing this
         # here covers subclasses (media_player, advanced covers, alarm, sound_source)
         # that override async_added_to_hass() without calling super().
-        if self._legacy_compat_name and self.entity_id:
+        if (
+            self._legacy_compat_name
+            and not self._legacy_compat_name_applied
+            and self.entity_id
+        ):
             self.registry_entry = preserve_legacy_compat_name(
                 target_hass,
                 self.entity_id,
                 self.registry_entry,
                 self._legacy_compat_name,
             )
+            self._legacy_compat_name_applied = True
             self._cached_friendly_name = None
-        self.async_on_remove(
-            async_dispatcher_connect(
-                target_hass,
-                self._gateway_handler.availability_signal,
-                self._handle_availability_update,
-            )
+        unsub_avail = async_dispatcher_connect(
+            target_hass,
+            self._gateway_handler.availability_signal,
+            self._handle_availability_update,
         )
+
+        @callback
+        def _unsub_availability() -> None:
+            self._availability_listener_registered = False
+            unsub_avail()
+
+        self.async_on_remove(_unsub_availability)
         self._availability_listener_registered = True
 
     @callback
