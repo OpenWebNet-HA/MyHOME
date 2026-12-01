@@ -400,12 +400,15 @@ def test_calibration_event_is_skipped_without_hass(gateway):
 # ── button entities ──────────────────────────────────────────────────────
 
 
-async def test_calibrate_button_calls_the_service_for_its_cover(hass, gateway):
+@pytest.mark.parametrize("with_config_entry", [True, False])
+async def test_calibrate_button_calls_the_service_for_its_cover(hass, gateway, with_config_entry):
     from homeassistant.helpers import entity_registry as er
 
     from custom_components.myhome.button import CalibrateCoverButtonEntity
     from custom_components.myhome.const import DOMAIN
 
+    if not with_config_entry:
+        gateway.config_entry = None
     registry = er.async_get(hass)
     registry.async_get_or_create("cover", DOMAIN, f"{gateway.mac}-2-21", suggested_object_id="bedroom_shutter")
 
