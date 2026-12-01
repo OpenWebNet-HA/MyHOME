@@ -1,10 +1,11 @@
 """WebSocket API for MyHOME OpenWebNet integration.
 
 Provides real-time bus streaming, historical frame inspection, and diagnostic
-injection for the Lovelace bus monitor card.
+injection for the administrator-only MyHOME panel and bus monitor card.
 """
 from __future__ import annotations
 
+import inspect
 import logging
 from collections.abc import Mapping
 from typing import Any, Optional
@@ -27,7 +28,7 @@ from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME, CONF_PORT
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
-from OWNd.message import OWNMessage, OWNSignaling
+from OWNd.message import OWNMessage
 
 from .bus_monitor import BusFrame, BusMonitor
 from .const import (
@@ -38,13 +39,19 @@ from .const import (
     INTEGRATION_VERSION,
 )
 from .data import get_runtime_data
-from .services import is_refused_dimension_22
+from .frame_safety import (
+    active_gateway_protections,
+    evaluate_frame_safety,
+    format_gateway_model,
+    parse_sendable_frame,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
 WS_TYPE_HISTORY = "myhome/bus_monitor/history"
 WS_TYPE_STREAM = "myhome/bus_monitor/stream"
 WS_TYPE_SEND = "myhome/bus_monitor/send"
+WS_TYPE_CHECK_FRAME = "myhome/bus_monitor/check_frame"
 WS_TYPE_CLEAR = "myhome/bus_monitor/clear"
 WS_TYPE_INFO = "myhome/bus_monitor/info"
 WS_TYPE_CALIBRATION_TRACE = "myhome/cover/calibration_trace"
@@ -78,6 +85,12 @@ SCHEMA_WS_STREAM: dict[Any, Any] = {
 
 SCHEMA_WS_SEND: dict[Any, Any] = {
     vol.Required("type"): WS_TYPE_SEND,
+    vol.Required("frame"): cv.string,
+    vol.Optional("mac"): vol.Any(cv.string, None),
+}
+
+SCHEMA_WS_CHECK_FRAME: dict[Any, Any] = {
+    vol.Required("type"): WS_TYPE_CHECK_FRAME,
     vol.Required("frame"): cv.string,
     vol.Optional("mac"): vol.Any(cv.string, None),
 }
@@ -185,8 +198,11 @@ def _extract_gateway_info(gw: Optional[Any], ownd_version: str = "unknown") -> d
         except Exception:  # pragma: no cover - defensive against mocks
             identification = {}
 
+    protections = active_gateway_protections(gw)
+
     return {
-        "model": model,
+        "model": format_gateway_model(model),
+        "model_key": protections["model_key"] if protections["model_known"] else "",
         "manufacturer": manufacturer,
         "firmware": firmware,
         "host": host,
@@ -197,6 +213,7 @@ def _extract_gateway_info(gw: Optional[Any], ownd_version: str = "unknown") -> d
         "queue_depth": queue_depth,
         "is_connected": is_connected,
         "identification": identification,
+        "crash_protections": protections,
         "integration_version": INTEGRATION_VERSION,
         "ownd_version": ownd_version,
     }
@@ -211,6 +228,7 @@ def _get_gateway_and_monitor(
     ``mac`` is given only that gateway is returned, never a substitute.
     """
     wanted = dr.format_mac(mac) if mac else None
+    fallback: tuple[Any, BusMonitor | None] | None = None
 
     for entry in hass.config_entries.async_entries(DOMAIN):
         if wanted and dr.format_mac(entry.data.get(CONF_MAC, "")) != wanted:
@@ -218,9 +236,12 @@ def _get_gateway_and_monitor(
         runtime = get_runtime_data(entry)
         if runtime is None:
             continue
-        return runtime.gateway, runtime.bus_monitor
+        if wanted or getattr(runtime.gateway, "is_follower", False) is not True:
+            return runtime.gateway, runtime.bus_monitor
+        if fallback is None:
+            fallback = (runtime.gateway, runtime.bus_monitor)
 
-    return None, None
+    return fallback if fallback is not None else (None, None)
 
 
 def _cached_ownd_version(hass: HomeAssistant) -> str:
@@ -265,6 +286,7 @@ def _matches_filter(
 
 
 @websocket_command(SCHEMA_WS_HISTORY)
+@require_admin
 @async_response
 async def ws_bus_monitor_history(
     hass: HomeAssistant,
@@ -306,6 +328,7 @@ async def ws_bus_monitor_history(
 
 
 @websocket_command(SCHEMA_WS_STREAM)
+@require_admin
 @async_response
 async def ws_bus_monitor_stream(
     hass: HomeAssistant,
@@ -338,8 +361,30 @@ async def ws_bus_monitor_stream(
     connection.send_result(msg["id"])
 
 
+@websocket_command(SCHEMA_WS_CHECK_FRAME)
+@async_response
+async def ws_bus_monitor_check_frame(
+    hass: HomeAssistant,
+    connection: ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Evaluate an OpenWebNet frame against blanket and target-gateway safety rules."""
+    gateway, _ = _get_gateway_and_monitor(hass, msg.get("mac"))
+    if gateway is None:
+        connection.send_error(
+            msg["id"],
+            ERR_NOT_FOUND,
+            "No active MyHOME gateway found",
+        )
+        return
+
+    verdict = evaluate_frame_safety(gateway, msg["frame"])
+    connection.send_result(msg["id"], verdict.to_dict())
+
+
 @require_admin
 @websocket_command(SCHEMA_WS_SEND)
+@require_admin
 @async_response
 async def ws_bus_monitor_send(
     hass: HomeAssistant,
@@ -357,41 +402,51 @@ async def ws_bus_monitor_send(
         return
 
     frame_str = msg["frame"].strip()
-    if not (frame_str.startswith("*") and frame_str.endswith("##")):
-        connection.send_error(
-            msg["id"],
-            ERR_INVALID_FORMAT,
-            f"Invalid OpenWebNet frame format: {frame_str}",
-        )
-        return
-
-    # Safety guard: a WHO 4 dimension 22 frame whose WHERE carries no actuator token
-    # (zone, general, central unit) crashes the thermostat daemon on F461 / F454 /
-    # MH200N-class gateways; a live F461 rebooted ~3 minutes later
-    # (tests/fixtures/traces/f461_live_2026-10-15). The published split form
-    # *#4*3#Z#N*22## passes once the installed OWNd can tell the forms apart
-    # (services.is_refused_dimension_22).
-    if is_refused_dimension_22(frame_str):
-        connection.send_error(
-            msg["id"],
-            ERR_INVALID_FORMAT,
-            "WHO 4 dimension 22 in this form crashes the gateway's thermostat daemon "
-            "and is blocked for safety",
-        )
-        return
-
-    try:
-        parsed = OWNMessage.parse(frame_str)
-        if parsed is None:
-            parsed = OWNMessage(frame_str)
-        if isinstance(parsed, OWNSignaling) or not getattr(parsed, "is_valid", False):
+    verdict = evaluate_frame_safety(gateway, frame_str)
+    if verdict.blocked:
+        if verdict.severity == "invalid":
             connection.send_error(
                 msg["id"],
                 ERR_INVALID_FORMAT,
                 f"Invalid OpenWebNet frame format: {frame_str}",
             )
             return
-        await gateway.send(parsed)
+        if verdict.rule_id == "who4_dim22_no_actuator":
+            connection.send_error(
+                msg["id"],
+                ERR_INVALID_FORMAT,
+                "WHO 4 dimension 22 in this form crashes the gateway's thermostat daemon "
+                "and is blocked for safety",
+            )
+            return
+        target_desc = format_gateway_model(verdict.target_model) or "gateway"
+        if verdict.delegated_from:
+            target_desc = f"{target_desc} (routed via {format_gateway_model(verdict.delegated_from)})"
+        connection.send_error(
+            msg["id"],
+            ERR_INVALID_FORMAT,
+            f"Refusing to send {frame_str} on {target_desc}: {verdict.reason}",
+        )
+        return
+
+    try:
+        parsed = parse_sendable_frame(frame_str, parse_fn=OWNMessage.parse)
+        if parsed is None:  # pragma: no cover - validated by evaluate_frame_safety
+            connection.send_error(
+                msg["id"],
+                ERR_INVALID_FORMAT,
+                f"Invalid OpenWebNet frame format: {frame_str}",
+            )
+            return
+        is_read = bool(
+            getattr(parsed, "is_status_request", False)
+            or getattr(parsed, "is_dimension_request", False)
+        )
+        send_status = getattr(gateway, "send_status_request", None)
+        if is_read and inspect.iscoroutinefunction(send_status):
+            await send_status(parsed)
+        else:
+            await gateway.send(parsed)
     except Exception as ex:  # pylint: disable=broad-except
         _LOGGER.error("Failed to transmit frame %s via WebSocket: %s", frame_str, ex)
         connection.send_error(
@@ -407,8 +462,8 @@ async def ws_bus_monitor_send(
     )
 
 
-@require_admin
 @websocket_command(SCHEMA_WS_CLEAR)
+@require_admin
 @async_response
 async def ws_bus_monitor_clear(
     hass: HomeAssistant,
@@ -430,6 +485,7 @@ async def ws_bus_monitor_clear(
 
 
 @websocket_command(SCHEMA_WS_INFO)
+@require_admin
 @async_response
 async def ws_bus_monitor_info(
     hass: HomeAssistant,
@@ -495,6 +551,7 @@ def async_setup_websocket_api(hass: HomeAssistant) -> None:
 
     websocket_api.async_register_command(hass, ws_bus_monitor_history)
     websocket_api.async_register_command(hass, ws_bus_monitor_stream)
+    websocket_api.async_register_command(hass, ws_bus_monitor_check_frame)
     websocket_api.async_register_command(hass, ws_bus_monitor_send)
     websocket_api.async_register_command(hass, ws_bus_monitor_clear)
     websocket_api.async_register_command(hass, ws_bus_monitor_info)

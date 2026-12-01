@@ -331,7 +331,7 @@ async def test_gateway_initial_discovery_profile_unsupported(gateway_handler, fa
 
 @pytest.mark.asyncio
 async def test_gateway_initial_discovery_profiles_who5_who18(mock_config_entry, fast_bus_pacing):
-    """Profile-specific discovery sends WHO 5 on MH202, WHO 18 on F454, neither on MH200N (#681)."""
+    """Profile-specific discovery sends WHO 5 on MH202, WHO 18 on F454 and MH200N, and omits both on MH200 (#681, OWNd 184)."""
     mock_hass = MagicMock()
     mock_hass.data = {}
 
@@ -345,21 +345,36 @@ async def test_gateway_initial_discovery_profiles_who5_who18(mock_config_entry, 
     assert "*#18*51*51##" in frames_mh202
     assert "*#18*51*113##" in frames_mh202
 
-    # F454: supports WHO 1, 2, 4, 16, 18, but NOT WHO 5
+    # F454: supports WHO 1, 2, 4, 5 (cosoai), 16, 18
     h_f454 = MyHOMEGatewayHandler(mock_hass, mock_config_entry)
     h_f454.gateway.profile = get_gateway_profile("F454")
     frames_f454 = h_f454._discovery_frames()
-    assert "*#5*0##" not in frames_f454
+    assert "*#5*0##" in frames_f454
     assert "*#18*51*51##" in frames_f454
     assert "*#18*51*113##" in frames_f454
 
-    # MH200N: supports WHO 1, 2, 4, 16, but NOT WHO 5 or WHO 18
+    # MH200N: supports WHO 1, 2, 4, 5 (bt_alarm), 16, 18. A physical MH200N 1.1.8 answers
+    # *#18*51*51## (tests/fixtures/traces/issue_466); OWNd lists WHO 18 for it from OWNd 184 on.
     h_mh200n = MyHOMEGatewayHandler(mock_hass, mock_config_entry)
     h_mh200n.gateway.profile = get_gateway_profile("MH200N")
     frames_mh200n = h_mh200n._discovery_frames()
-    assert "*#5*0##" not in frames_mh200n
-    assert "*#18*51*51##" not in frames_mh200n
-    assert "*#18*51*113##" not in frames_mh200n
+    assert "*#5*0##" in frames_mh200n
+    assert "*#18*51*51##" in frames_mh200n
+    assert "*#18*51*113##" in frames_mh200n
+
+    # MH200 (020102): ships bt_alarm (WHO 5) and bt_energia (WHO 3 only) without bt_supervisione — omits WHO 18.
+    h_mh200 = MyHOMEGatewayHandler(mock_hass, mock_config_entry)
+    h_mh200.gateway.profile = get_gateway_profile("MH200")
+    frames_mh200 = h_mh200._discovery_frames()
+    assert "*#5*0##" in frames_mh200
+    assert "*#18*51*51##" not in frames_mh200
+
+    # F461 / MyHomeServer1 / MH201: omit WHO 5 (no alarm daemon)
+    for no_alarm_model in ("F461", "MyHomeServer1", "MH201"):
+        h_na = MyHOMEGatewayHandler(mock_hass, mock_config_entry)
+        h_na.gateway.profile = get_gateway_profile(no_alarm_model)
+        assert "*#5*0##" not in h_na._discovery_frames()
+    assert "*#18*51*113##" not in frames_mh200
 
     # F455: supports WHO 1, 2, 4, 18, but NOT WHO 5 or WHO 16
     h_f455 = MyHOMEGatewayHandler(mock_hass, mock_config_entry)
@@ -1370,7 +1385,9 @@ async def test_sending_loop_collected_responses_and_pacing(gateway_handler):
         resp_raw = "*#1*0##"
         concurrent_raw = "*#1*1##"
 
-        async def mock_send_with_concurrent_event(message, is_status_request):
+        async def mock_send_with_concurrent_event(
+            message, is_status_request
+        ):
             gateway_handler.bus_monitor.record_frame(direction="rx", raw=concurrent_raw, parsed=None)
             return [resp_msg, concurrent_raw, resp_raw]
 
@@ -2284,7 +2301,7 @@ async def test_replay_f461_who14_live_2026_10_18_gateway_identity(gateway_handle
     gateway_handler.config_entry.data[CONF_NAME] = "Generic"
     gateway_handler.config_entry.data[CONF_UDN] = ""
     gateway_handler.gateway.model_name = "Generic"
-    for raw in [*who13_frames, "*#1013*200*1*134*15*5*0##"]:
+    for raw in [*who13_frames, "*#1013**1*134*15*5*0##"]:
         msg = OWNMessage.parse(raw)
         assert msg is not None
         await gateway_handler._process_message(msg)
@@ -2306,3 +2323,88 @@ async def test_replay_f461_who14_live_2026_10_18_gateway_identity(gateway_handle
 
 
 
+
+
+
+async def test_calibration_jobs_recheck_guard_after_worker_lock(gateway_handler):
+    """A cancelled queued movement never reaches the wire, even after a lock wait."""
+    gateway_handler._event_session_ready.set()
+    command_lock = asyncio.Lock()
+    await command_lock.acquire()
+    allowed = [True]
+    movement = MagicMock(spec=OWNCommand)
+    stop = MagicMock(spec=OWNCommand)
+    movement_written = gateway_handler.async_queue_calibration(movement, lambda: allowed[0], command_lock)
+    stop_written = gateway_handler.async_queue_calibration(stop, lambda: True, command_lock)
+    gateway_handler.send_buffer.put_nowait(None)
+    with patch("custom_components.myhome.gateway.OWNCommandSession") as factory:
+        session = factory.return_value
+        session.connect = AsyncMock(return_value={"Success": True})
+        session.close = AsyncMock()
+        session.send = AsyncMock(return_value=[])
+        worker = asyncio.create_task(gateway_handler.sending_loop(0))
+        await asyncio.sleep(0)
+        allowed[0] = False
+        command_lock.release()
+        await worker
+    assert movement_written.cancelled()
+    assert isinstance(stop_written.result(), float)
+    session.send.assert_awaited_once_with(message=stop, is_status_request=False)
+    assert gateway_handler.send_buffer.empty()
+
+
+async def test_panel_job_cancelled_during_reconnect_never_reaches_bus(gateway_handler):
+    """A lease can expire while the updated v2 worker awaits a new socket."""
+    gateway_handler._event_session_ready.set()
+    allowed = [True]
+    gateway_handler.async_queue_calibration(MagicMock(spec=OWNCommand), lambda: allowed[0], asyncio.Lock())
+    gateway_handler.send_buffer.put_nowait(None)
+    attempts = []
+
+    async def connect():
+        attempts.append(True)
+        if len(attempts) == 2:
+            allowed[0] = False
+        return {"Success": True}
+
+    with patch("custom_components.myhome.gateway.OWNCommandSession") as factory, \
+         patch("custom_components.myhome.gateway._session_is_open", side_effect=[False, True]):
+        session = factory.return_value
+        session.connect = AsyncMock(side_effect=connect)
+        session.close = AsyncMock()
+        session.send = AsyncMock()
+        await gateway_handler.sending_loop(0)
+        session.send.assert_not_awaited()
+    assert len(attempts) == 2
+    assert gateway_handler.send_buffer.empty()
+
+
+async def test_delivery_cancelled_while_waiting_for_panel_command_lock(gateway_handler):
+    """A withdrawn frame must not be sent after a calibration lock is released."""
+    gateway_handler._event_session_ready.set()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class HeldLock:
+        async def __aenter__(self):
+            entered.set()
+            await release.wait()
+
+        async def __aexit__(self, *exc):
+            pass
+
+    written = gateway_handler.async_queue_calibration(
+        MagicMock(spec=OWNCommand), lambda: True, HeldLock())
+    gateway_handler.send_buffer.put_nowait(None)
+    with patch("custom_components.myhome.gateway.OWNCommandSession") as factory:
+        session = factory.return_value
+        session.connect = AsyncMock(return_value={"Success": True})
+        session.close = AsyncMock()
+        session.send = AsyncMock()
+        worker = asyncio.create_task(gateway_handler.sending_loop(0))
+        await asyncio.wait_for(entered.wait(), 2)
+        written.cancel()
+        release.set()
+        await asyncio.wait_for(worker, 2)
+    session.send.assert_not_awaited()
+    assert written.cancelled()
+    assert gateway_handler.send_buffer.empty()

@@ -2,9 +2,11 @@
 from unittest.mock import MagicMock
 
 import pytest
-from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.auth.const import GROUP_ID_ADMIN, GROUP_ID_USER
+from homeassistant.core import Context, HomeAssistant
+from homeassistant.exceptions import ServiceValidationError, Unauthorized, UnknownUser
 
+from custom_components.myhome import services
 from custom_components.myhome.const import (
     ATTR_GATEWAY,
     ATTR_MESSAGE,
@@ -167,21 +169,21 @@ async def test_sweep_bus_queries_sent(hass: HomeAssistant, attach_gateway) -> No
 
     sent_raw = [str(call.args[0]) for call in mock_handler.send_status_request.await_args_list]
     assert sent_raw[:6] == [
-        "*#13**0##", "*#13**15##", "*#13**16##", "*#13**23##", "*#13**24##", "*#1013*0*1##",
+        "*#13**0##", "*#13**15##", "*#13**16##", "*#13**23##", "*#13**24##", "*#1013**1##",
     ]
     assert not any(raw.startswith(("*#1*", "*#2*", "*#4*", "*#5*", "*#16*")) for raw in sent_raw)
     mock_handler.send.assert_not_called()
-    # Energy Management (WHO 18) F520 discovery queries
+    # Energy Management (WHO 18) F520 discovery queries (DIM 51 total energy + DIM 113 instant power)
     assert "*#18*51*51##" in sent_raw
-    assert "*#18*51*1200##" in sent_raw
+    assert "*#18*51*113##" in sent_raw
     assert "*#18*52*51##" in sent_raw
-    assert "*#18*52*1200##" in sent_raw
+    assert "*#18*52*113##" in sent_raw
     assert "*#18*59*51##" in sent_raw
-    assert "*#18*59*1200##" in sent_raw
+    assert "*#18*59*113##" in sent_raw
     assert "*#18*71#0*51##" in sent_raw
-    assert "*#18*71#0*1200##" in sent_raw
+    assert "*#18*71#0*113##" in sent_raw
     assert "*#18*79#0*51##" in sent_raw
-    assert "*#18*79#0*1200##" in sent_raw
+    assert "*#18*79#0*113##" in sent_raw
 
 
 async def test_sweep_bus_profile_gating_and_force(hass: HomeAssistant, attach_gateway) -> None:
@@ -250,7 +252,7 @@ async def test_sweep_bus_follower_delegated_who1(hass: HomeAssistant, attach_gat
 
     mock_handler.send_paced.assert_awaited_once_with(["*#1*0##"])
     sent_raw = [str(call.args[0]) for call in mock_handler.send_status_request.await_args_list]
-    assert sent_raw == ["*#13**0##", "*#13**15##", "*#13**16##", "*#13**23##", "*#13**24##", "*#1013*0*1##"]
+    assert sent_raw == ["*#13**0##", "*#13**15##", "*#13**16##", "*#13**23##", "*#13**24##", "*#1013**1##"]
     mock_handler.send.assert_not_called()
 
 
@@ -395,8 +397,8 @@ async def test_sweep_bus_discovers_f520_active_power_sensor(hass: HomeAssistant,
             blocking=True,
         )
 
-        # 1. Verify sweep_bus sent Dimension 1200 query for address 52
-        assert "*#18*52*1200##" in sent_frames
+        # 1. Verify sweep_bus sent Dimension 113 instantaneous power query for address 52
+        assert "*#18*52*113##" in sent_frames
         assert "*#18*52*51##" in sent_frames
 
         # 2. In response to Dimension 1200 query, F520 reports active power on Dimension 113
@@ -705,3 +707,275 @@ def test_send_message_and_sync_time_have_selectors() -> None:
         for name, field in services[service]["fields"].items():
             assert "selector" in field, f"{service}.{name}"
     assert services[SERVICE_SEND_MESSAGE]["fields"][ATTR_MESSAGE]["required"] is True
+
+
+# ── send_message / sync_time tell the caller when nothing was sent (#805 follow-up) ──
+
+
+@pytest.fixture
+async def sending_gateway(hass: HomeAssistant, attach_gateway):
+    """One loaded gateway whose queue methods record what the actions hand over."""
+    from unittest.mock import AsyncMock
+
+    await async_setup_services(hass)
+    handler = MagicMock()
+    handler.log_id = "[F461]"
+    handler.send = AsyncMock()
+    handler.send_status_request = AsyncMock()
+    attach_gateway("00:03:50:aa:bb:cc", handler)
+    return handler
+
+
+def test_send_message_schema_refuses_an_empty_message() -> None:
+    """An empty frame is a missing one: refused by the registration schema, like `None` (#805 review)."""
+    import voluptuous as vol
+
+    from custom_components.myhome.services import SEND_MESSAGE_SCHEMA
+
+    with pytest.raises(vol.Invalid):
+        SEND_MESSAGE_SCHEMA({ATTR_MESSAGE: ""})
+    assert SEND_MESSAGE_SCHEMA({ATTR_MESSAGE: "*1*1*12##"}) == {ATTR_MESSAGE: "*1*1*12##"}
+
+
+@pytest.mark.parametrize("frame", ["garbage", "*1*1*", " ", "*1*1*12#", "*##", "*1*1##"])
+async def test_send_message_raises_for_a_frame_that_does_not_parse(
+    hass: HomeAssistant, sending_gateway, frame: str, caplog
+) -> None:
+    """B7-3: `garbage` / `*1*1*` used to log an ERROR and return success (local F461 HA, 2026-11-18)."""
+    with pytest.raises(ServiceValidationError) as err:
+        await hass.services.async_call(DOMAIN, SERVICE_SEND_MESSAGE, {ATTR_MESSAGE: frame}, blocking=True)
+    assert err.value.translation_key == "send_message_invalid_frame"
+    assert err.value.translation_domain == DOMAIN
+    assert err.value.translation_placeholders == {"message": frame}
+    assert f"Could not parse message `{frame}`, not sending it." in caplog.text
+    sending_gateway.send.assert_not_awaited()
+    sending_gateway.send_status_request.assert_not_awaited()
+
+
+async def test_send_message_and_sync_time_raise_for_an_unknown_gateway(hass: HomeAssistant, sending_gateway) -> None:
+    """A MAC that matches no loaded gateway sends nothing: the caller gets `gateway_not_found`."""
+    for service, data in (
+        (SERVICE_SEND_MESSAGE, {ATTR_GATEWAY: "00:03:50:99:99:99", ATTR_MESSAGE: "*1*1*12##"}),
+        (SERVICE_SYNC_TIME, {ATTR_GATEWAY: "00:03:50:99:99:99"}),
+    ):
+        with pytest.raises(ServiceValidationError) as err:
+            await hass.services.async_call(DOMAIN, service, data, blocking=True)
+        assert err.value.translation_key == "gateway_not_found"
+        assert err.value.translation_placeholders == {"gateway": "00:03:50:99:99:99"}
+    sending_gateway.send.assert_not_awaited()
+
+
+async def test_send_message_and_sync_time_raise_when_no_gateway_is_set_up(hass: HomeAssistant) -> None:
+    """With no loaded entry both actions raise `no_gateway_loaded` instead of logging and returning."""
+    await async_setup_services(hass)
+    for service, data in ((SERVICE_SEND_MESSAGE, {ATTR_MESSAGE: "*1*1*12##"}), (SERVICE_SYNC_TIME, {})):
+        with pytest.raises(ServiceValidationError) as err:
+            await hass.services.async_call(DOMAIN, service, data, blocking=True)
+        assert err.value.translation_key == "no_gateway_loaded"
+
+
+async def test_valid_calls_still_queue_their_frames(hass: HomeAssistant, sending_gateway) -> None:
+    """The error paths change nothing for a valid call: one command, one request, two clock frames."""
+    await hass.services.async_call(DOMAIN, SERVICE_SEND_MESSAGE, {ATTR_MESSAGE: "*1*1*12##"}, blocking=True)
+    assert [str(c.args[0]) for c in sending_gateway.send.await_args_list] == ["*1*1*12##"]
+    await hass.services.async_call(DOMAIN, SERVICE_SEND_MESSAGE, {ATTR_MESSAGE: "*#13**15##"}, blocking=True)
+    assert [str(c.args[0]) for c in sending_gateway.send_status_request.await_args_list] == ["*#13**15##"]
+    sending_gateway.send.reset_mock()
+    sending_gateway.is_follower = False
+    await hass.services.async_call(DOMAIN, SERVICE_SYNC_TIME, {}, blocking=True)
+    await hass.services.async_call(DOMAIN, SERVICE_SYNC_TIME, {ATTR_GATEWAY: "00:03:50:aa:bb:cc"}, blocking=True)
+    frames = [str(c.args[0]) for c in sending_gateway.send.await_args_list]
+    assert len(frames) == 4
+    assert all(f.startswith(("*#13**#22*", "*#13**#0*")) for f in frames)
+
+
+@pytest.mark.parametrize("model", ("MyHomeServer1", "3488", "MH201", "F455", "L4686SDK"))
+async def test_sync_time_skips_dim0_write_on_dim22_only_gateways(
+    hass: HomeAssistant, attach_gateway, model: str
+) -> None:
+    """MyHomeServer1, 3488, MH201, F455, and L4686SDK skip empty-WHERE *#13**#0*...## in sync_time."""
+    from unittest.mock import AsyncMock
+
+    await async_setup_services(hass)
+    gw = MagicMock()
+    gw.is_follower = False
+    gw.model = model
+    gw._model_key = model.upper()
+    gw.send = AsyncMock()
+    gw_mac = f"00:03:50:aa:cc:{len(model):02d}"
+    attach_gateway(gw_mac, gw)
+
+    await hass.services.async_call(
+        DOMAIN, SERVICE_SYNC_TIME, {ATTR_GATEWAY: gw_mac}, blocking=True
+    )
+    sent = [str(call.args[0]) for call in gw.send.await_args_list]
+    assert len(sent) == 1
+    assert sent[0].startswith("*#13**#22*")
+
+
+async def test_newline_after_frame(hass, sending_gateway):
+    # Deliberately invalid service input: published frame (test_services.py:777) plus a pasted newline.
+    with pytest.raises(ServiceValidationError) as exc:
+        await hass.services.async_call(
+            DOMAIN, SERVICE_SEND_MESSAGE, {ATTR_MESSAGE: "*1*1*12##" + "\n"}, blocking=True
+        )
+    assert exc.value.translation_key == "send_message_invalid_frame"
+    sending_gateway.send.assert_not_awaited()
+
+
+async def test_non_ascii_digits_not_sent(hass, sending_gateway):
+    # Localized decimal WHERE substituted into the good service example (tests/test_services.py:777).
+    message = "*1*1*12##".replace("12", "\u0661\u0662")
+    with pytest.raises(ServiceValidationError) as exc:
+        await hass.services.async_call(
+            DOMAIN, SERVICE_SEND_MESSAGE, {ATTR_MESSAGE: message}, blocking=True
+        )
+    assert exc.value.translation_key == "send_message_invalid_frame"
+    sending_gateway.send.assert_not_awaited()
+
+
+async def test_truncated_time_is_invalid(hass, sending_gateway):
+    frame = "*#13**#0*15*00##"  # ownd/tests/test_message_protocol.py:256
+    try:
+        await hass.services.async_call(
+            DOMAIN, SERVICE_SEND_MESSAGE, {ATTR_MESSAGE: frame}, blocking=True
+        )
+    except Exception as exc:
+        assert isinstance(exc, ServiceValidationError), repr(exc)
+        assert exc.translation_key == "send_message_invalid_frame"
+        assert exc.translation_placeholders == {"message": frame}
+    else:
+        pytest.fail("accepted truncated clock")
+    sending_gateway.send.assert_not_awaited()
+    sending_gateway.send_status_request.assert_not_awaited()
+
+
+@pytest.mark.parametrize("frame", ["*#18*51*52#2026#10##", "*22*1*1##"])
+async def test_send_message_refuses_all_ownd_destructive_crash_frames(
+    hass, sending_gateway, frame: str
+) -> None:
+    """WHO 18 dim 52 crash forms and bare WHO 22 power frames are refused before queueing."""
+    with pytest.raises(ServiceValidationError) as err:
+        await hass.services.async_call(
+            DOMAIN, SERVICE_SEND_MESSAGE, {ATTR_MESSAGE: frame}, blocking=True
+        )
+    assert err.value.translation_key == "send_message_refused_frame"
+    sending_gateway.send.assert_not_awaited()
+    sending_gateway.send_status_request.assert_not_awaited()
+
+
+async def test_send_message_rejects_signaling_nonce_frame(hass, sending_gateway) -> None:
+    """OWNSignaling NONCE frames (*#123456789##) are rejected instead of sent as status requests."""
+    with pytest.raises(ServiceValidationError) as err:
+        await hass.services.async_call(
+            DOMAIN, SERVICE_SEND_MESSAGE, {ATTR_MESSAGE: "*#123456789##"}, blocking=True
+        )
+    assert err.value.translation_key == "send_message_invalid_frame"
+    sending_gateway.send.assert_not_awaited()
+    sending_gateway.send_status_request.assert_not_awaited()
+
+
+async def test_gateway_not_found_preserves_caller_input(hass, sending_gateway) -> None:
+    """Unknown non-MAC gateway strings are echoed verbatim in gateway_not_found placeholders."""
+    with pytest.raises(ServiceValidationError) as err:
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_SEND_MESSAGE,
+            {ATTR_GATEWAY: "not-a-mac", ATTR_MESSAGE: "*1*1*12##"},
+            blocking=True,
+        )
+    assert err.value.translation_key == "gateway_not_found"
+    assert err.value.translation_placeholders == {"gateway": "not-a-mac"}
+
+
+async def test_precautionary_refusal_is_not_a_confirmed_firmware_fault(
+    hass, sending_gateway, monkeypatch
+):
+    # Safe split read from tests/test_dimension22_guard.py:43-48, intentionally blocked when the detector is absent.
+    monkeypatch.setattr(services, "_is_dimension_22_crash_form", None)
+    frame = "*#4*3#2#1*22##"
+    with pytest.raises(ServiceValidationError) as err:
+        await hass.services.async_call(
+            DOMAIN, SERVICE_SEND_MESSAGE, {ATTR_MESSAGE: frame}, blocking=True
+        )
+    sending_gateway.send.assert_not_awaited()
+    sending_gateway.send_status_request.assert_not_awaited()
+    assert "crashes the thermostat service" not in str(err.value), (
+        "precautionary compatibility refusal presented as a confirmed crash"
+    )
+
+
+def test_destructive_frame_reason_returns_none_without_ownd_classifier(monkeypatch) -> None:
+    """When running against an older OWNd without destructive_frame_reason, helper returns None."""
+    monkeypatch.setattr(services, "_ownd_destructive_frame_reason", None)
+    assert services.destructive_frame_reason("*22*1*1##") is None
+
+
+async def test_send_message_requires_admin_user(hass: HomeAssistant, sending_gateway) -> None:
+    """myhome.send_message rejects non-admin and unknown users while allowing admins and system contexts."""
+    # HA marks the very first created user as owner (always admin), so create
+    # the owner before non-owner admin and regular users.
+    owner_user = await hass.auth.async_create_user("Owner", group_ids=[GROUP_ID_ADMIN])
+    admin_user = await hass.auth.async_create_user("Admin User", group_ids=[GROUP_ID_ADMIN])
+    regular_user = await hass.auth.async_create_user("Regular User", group_ids=[GROUP_ID_USER])
+    assert owner_user.is_owner is True
+    assert admin_user.is_owner is False
+    assert admin_user.is_admin is True
+    assert regular_user.is_admin is False
+
+    # Non-admin user is refused before dispatching commands or status requests
+    for frame in ("*1*1*12##", "*#13**15##"):
+        with pytest.raises(Unauthorized):
+            await hass.services.async_call(
+                DOMAIN,
+                SERVICE_SEND_MESSAGE,
+                {ATTR_MESSAGE: frame},
+                blocking=True,
+                context=Context(user_id=regular_user.id),
+            )
+    sending_gateway.send.assert_not_awaited()
+    sending_gateway.send_status_request.assert_not_awaited()
+
+    # Unknown user_id is also refused without sending anything
+    with pytest.raises(UnknownUser):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_SEND_MESSAGE,
+            {ATTR_MESSAGE: "*1*1*12##"},
+            blocking=True,
+            context=Context(user_id="nonexistent-user-id"),
+        )
+    sending_gateway.send.assert_not_awaited()
+
+    # Admin user succeeds for both commands and status requests
+    await hass.services.async_call(
+        DOMAIN,
+        SERVICE_SEND_MESSAGE,
+        {ATTR_MESSAGE: "*1*1*12##"},
+        blocking=True,
+        context=Context(user_id=admin_user.id),
+    )
+    assert [str(c.args[0]) for c in sending_gateway.send.await_args_list] == ["*1*1*12##"]
+
+    await hass.services.async_call(
+        DOMAIN,
+        SERVICE_SEND_MESSAGE,
+        {ATTR_MESSAGE: "*#13**15##"},
+        blocking=True,
+        context=Context(user_id=admin_user.id),
+    )
+    assert [str(c.args[0]) for c in sending_gateway.send_status_request.await_args_list] == [
+        "*#13**15##"
+    ]
+
+    # System context (no user_id, e.g., automations) continues to succeed
+    sending_gateway.send.reset_mock()
+    await hass.services.async_call(
+        DOMAIN,
+        SERVICE_SEND_MESSAGE,
+        {ATTR_MESSAGE: "*1*0*12##"},
+        blocking=True,
+        context=Context(),
+    )
+    assert [str(c.args[0]) for c in sending_gateway.send.await_args_list] == ["*1*0*12##"]
+

@@ -10,13 +10,17 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 
+import { busText, busLanguage } from "../../custom_components/myhome/frontend/panel/panel-bus-translations.js";
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const CARD_PATH = path.resolve(here, "../../custom_components/myhome/frontend/myhome-bus-card.js");
 
 function makeElement(id) {
   const classes = new Set();
-  return {
+  const element = {
     id,
+    dataset: {},
+    setAttribute(name, value) {this[name] = value;},
     innerHTML: "",
     textContent: "",
     className: "",
@@ -37,11 +41,31 @@ function makeElement(id) {
     scrollHeight: 0,
     querySelector: () => null,
     addEventListener() {},
-    appendChild(child) { this.children.push(child); this.firstElementChild = this.children[0]; },
-    removeChild(child) { this.children = this.children.filter((c) => c !== child); this.firstElementChild = this.children[0] || null; },
+    appendChild(child) {
+      this.children.push(child);
+      if (this.id === "filter-who") this.options.push(child);
+      this.firstElementChild = this.children[0];
+    },
+    insertBefore(child, ref) {
+      const idx = this.children.indexOf(ref);
+      if (idx >= 0) this.children.splice(idx, 0, child);
+      else this.children.push(child);
+      if (this.id === "filter-who") {
+        const optIdx = this.options.indexOf(ref);
+        if (optIdx >= 0) this.options.splice(optIdx, 0, child);
+        else this.options.push(child);
+      }
+      this.firstElementChild = this.children[0];
+    },
+    removeChild(child) {
+      this.children = this.children.filter((c) => c !== child);
+      if (this.id === "filter-who") this.options = this.options.filter((c) => c !== child);
+      this.firstElementChild = this.children[0] || null;
+    },
     focus() {},
     click() {},
   };
+  return element;
 }
 
 /**
@@ -98,7 +122,11 @@ export function loadCard() {
   const realConsole = globalThis.console;
   globalThis.console = { ...realConsole, ...silence };
   try {
-    new Function(readFileSync(CARD_PATH, "utf8"))();
+    const shared = readFileSync(path.join(path.dirname(CARD_PATH), "panel/panel-bus-monitor-view.js"), "utf8")
+      .replace(/const textsUrl[\s\S]*?await import\(textsUrl.href\);/, "")
+      .replace("export class BusMonitorView", "class BusMonitorView");
+    const adapter = readFileSync(CARD_PATH, "utf8").replace(/^import .*;$/m, "");
+    new Function("busText", "busLanguage", shared + "\n" + adapter)(busText, busLanguage);
   } finally {
     globalThis.console = realConsole;
   }

@@ -23,7 +23,7 @@ ATTR_GATEWAY = "gateway"
 ATTR_MESSAGE = "message"
 ATTR_WHERE = "where"
 ATTR_ACTION = "action"
-INTEGRATION_VERSION = "2.0.0"
+INTEGRATION_VERSION = "2.0.2"
 # hass.data[DOMAIN] key holding the OWNd version resolved off the event loop
 DATA_OWND_VERSION = "_ownd_version"
 
@@ -115,6 +115,8 @@ CONF_INVERTED = "inverted"
 CONF_INVERTED_BINARY_SENSORS = "inverted_binary_sensors"
 SIGNAL_NEW_BINARY_SENSOR = "myhome_new_binary_sensor_{}"
 SIGNAL_BINARY_SENSOR_INVERTED = "myhome_binary_sensor_inverted_{}"
+SIGNAL_NEW_CLIMATE_ZONE = "myhome_new_climate_zone_{}"
+SIGNAL_CLIMATE_HUMIDITY = "myhome_climate_humidity_{}"
 CONF_ADVANCED_SHUTTER = "advanced"
 CONF_SLAT_TILT = "slat_tilt"
 CONF_SLAT_TIME = "slat_time"
@@ -128,6 +130,9 @@ CONF_COOLING_SUPPORT = "cool"
 CONF_FAN_SUPPORT = "fan"
 CONF_HUMIDITY_SUPPORT = "humidity"
 CONF_STANDALONE = "standalone"
+# Entry option (UI): the thermostat zones (1-99, local bus) that are standalone although the
+# plant has a central unit. Same meaning as ``standalone: true`` of a ``myhome.yaml`` zone.
+CONF_STANDALONE_ZONES = "standalone_zones"
 CONF_SDOMOTICA_COMPAT = "sdomotica_compat"
 CONF_CENTRAL = "central"
 CONF_SHORT_PRESS = "pushbutton_short_press"
@@ -148,6 +153,7 @@ CONF_MIN_MOTOR_PULSE = "min_motor_pulse"
 DEFAULT_MIN_MOTOR_PULSE = 0.4
 # Smallest level change (%) sent to an advanced cover; default MIN_POSITION_DELTA in cover_motion.py.
 CONF_MIN_POSITION_DELTA = "min_position_delta"
+MIN_MIN_POSITION_DELTA = 1
 MAX_MIN_POSITION_DELTA = 5
 
 # Impulse cover / access controls (gates, garage doors, impulse relays)
@@ -179,8 +185,11 @@ SERVICE_ACKNOWLEDGE_COVER_FAULT = "acknowledge_cover_fault"
 # Cover calibration (timed covers measure their own travel times on the bus)
 CONF_COVER_TRAVEL_TIMES = "cover_travel_times"  # config entry option: {device_id: {...}}
 CONF_ADVANCED_COVERS = "advanced_covers"          # config entry option: {device_id: True}
+CONF_COVER_MIN_POSITION_DELTAS = "cover_min_position_deltas"  # config entry option: {device_id: int}
+SIGNAL_COVER_MIN_POSITION_DELTA = "myhome_cover_min_position_delta_{}"
 CONF_EXPLICIT_KINEMATICS = "_explicit_kinematics"
 CONF_EXPLICIT_TRAVEL_TIME = "_explicit_travel_time"
+CONF_STOP_BEFORE_MOVE = "stop_before_move"
 EXPLICIT_COVER_KINEMATICS_KEYS: tuple[str, ...] = (
     CONF_ADVANCED_SHUTTER,
     "advanced_shutter",
@@ -190,6 +199,7 @@ EXPLICIT_COVER_KINEMATICS_KEYS: tuple[str, ...] = (
     CONF_SLAT_TIME,
     CONF_MIN_MOTOR_PULSE,
     CONF_MIN_POSITION_DELTA,
+    CONF_STOP_BEFORE_MOVE,
 )
 SERVICE_CALIBRATE_COVER = "calibrate_cover"
 SERVICE_STOP_COVER_CALIBRATION = "stop_cover_calibration"
@@ -275,6 +285,18 @@ SOFTWARE_TRANSITION_MAX_STEPS = 25
 # Debounce window for reactive group / area / general broadcast re-sync (issue #368)
 RESYNC_DEBOUNCE_S = 0.5
 RESYNC_LEADING_WINDOW_S = 1.5
+# A status request answers with `*1*<status>*<where>##` on the command and the event
+# session (WHO 1 PDF, 3.3.1), so the reply to a sweep can carry the scope's own WHERE:
+# a physical F461 / F455 answered `*#1*00##` with `*1*0*00##` next to the point
+# statuses. That is the frame of a real area command too. Scope frames for a scope this
+# gateway is asking about, up to this long after the request is closed, are its answer.
+RESYNC_REPLY_GRACE_S = 0.5
+# Sweeps of one scope, for one commanded state, inside the window before the scope is
+# held: it then gets one more sweep once it has been quiet for the window, and nothing
+# else until then. Bounds what any reply-shaped frame can cost (another client's
+# sweep answered on a shared bus, a gateway quirk not seen yet).
+RESYNC_STORM_SWEEPS = 3
+RESYNC_STORM_WINDOW_S = 30.0
 
 # Pacing delay between member commands during scope cover fan-out (prevents F422 buffer overflow)
 PACED_FANOUT_DELAY = 0.3
@@ -355,7 +377,9 @@ PRESET_TIMERS: dict[float, int] = {
 SUPPORTED_GATEWAY_MODELS = [
     "MyHomeServer1",
     "F454",
+    "F459",
     "F455",
+    "F450",
     "MH202",
     "MH200N",
     "MH200",
@@ -364,10 +388,14 @@ SUPPORTED_GATEWAY_MODELS = [
     "F453",
     "F452",
     "F452V",
+    "F460",
     "F461",
+    "3488",
+    "067259",
     "AM4890",
     "H4890",
     "LN4890",
+    "LN4890A",
     "067292",
     "573958",
     "078479",
@@ -399,20 +427,42 @@ WHO13_OFFICIAL_DEVICE_TYPES = {
 #        MyHOMEServer1 (PR #420 trace, firmware 2.87.13; earlier in issue
 #        #292/#297), H4890 (issue #466 sweep, firmware 4.0.15), F461 (issue
 #        #466 comment 5870342995 sweep, firmware 2.0.11; reported without
-#        diagnostics in issue #370), and MH201 (firmware 3.3.6, 3.6.27; OWNd#116).
-#        Shared across modern gateway families (not all Linux-based, e.g. MH201),
+#        diagnostics in issue #370), MH201 (firmware 3.3.6, 3.6.27; OWNd#116),
+#        3488 (live capture, firmware 3.2.5; also emulated 3488/030205), F455
+#        (live firmware 1.0.76, corpus issue #466; also bare-metal 1.1.2
+#        0x080116b6), and F459 (live firmware 2.1.5, corpus; also emulated
+#        F459/020105). Emulated F450/020010 and F460/020012 also hardcode `200`
+#        via `<object_model_15_not_managed>1</object_model_15_not_managed>`,
+#        but stay out of this tuple until a physical capture supplies their
+#        WHO=1013 OBJECT_MODEL codes.
+#        Shared across modern gateway families (not all Linux-based, e.g. F455/MH201),
 #        so it identifies none of them (see WHO13_SHARED_DEVICE_TYPES).
 #        It contradicts legacy gateways (e.g. MH200/F452), but only as field evidence.
+#    12: Confirmed on physical BTicino F453AV firmware 3.0.14 (corpus issue #619)
+#        and Gen 1 bt_device hardcoded table (H4684 0x20031a8 / MH200 0xb0d0).
 #    16: Confirmed on physical BTicino F453 gateway (Discussion #856 comment
 #        19587072, firmware 2.0.10, kernel 2.3.8, distro 3.0.1; UPnP modelName
-#        `F453`).
+#        `F453`) and Gen 1 bt_device table.
+#    17..20: Confirmed in Gen 1 bt_device hardcoded `<machine>` table
+#        (H4684 0x20031a8 / MH200 0xb0d0); code 20 (LGRH4684) also in corpus.
 #    23: Confirmed on physical BTicino H/L4684 touchscreen gateway (issue #466
 #        comment 6398442412, firmware 6.0.11, kernel 2.6.2, distro 6.0.0; UPnP
-#        modelName `H/L4684`, distinct from 2006 spec code `13` on FW 2.0.54).
+#        modelName `H/L4684`, distinct from 2006 spec code `13` on FW 2.0.54;
+#        also `H4684_IP` in MH200 0xb0d0).
+#    27: Confirmed in bare-metal L4686SDK firmware 1.20.1 (`*#13*0*15##` ->
+#        `*#13**15*27##`, 0xA8D4..0xABE5).
+#    44: Confirmed on physical BTicino MH200N firmware 1.1.8 (corpus issue #466).
 WHO13_OBSERVED_DEVICE_TYPES: dict[str, tuple[str, ...]] = {
+    "12": ("F453AV",),
     "16": ("F453",),
+    "17": ("INTERF2FIP",),
+    "18": ("LGRF452", "F452"),
+    "19": ("LGRMH200", "MH200"),
+    "20": ("LGRH4684", "H4684", "H/L4684", "L4684"),
     "23": ("H4684", "H/L4684", "L4684"),
-    "200": ("F454", "MyHomeServer1", "MH202", "F461", "H4890", "MH201"),
+    "27": ("L4686SDK",),
+    "44": ("MH200N",),
+    "200": ("F454", "MyHomeServer1", "MH202", "F461", "H4890", "MH201", "3488", "F455", "F459"),
 }
 # Codes from an independent implementation: the `device` table of Nmap's
 # openwebnet-discovery.nse, whose `device_dimension["Device Type"] = "15"` is this
@@ -423,22 +473,13 @@ WHO13_OBSERVED_DEVICE_TYPES: dict[str, tuple[str, ...]] = {
 # https://github.com/nmap/nmap/blob/master/scripts/openwebnet-discovery.nse
 #
 # Its table also carries the six official 2006 codes unchanged, plus `51 -> F454`
-# and `200 -> "F454 (new?)"`. That `51` is the entry that matters here: it is
-# independent of the OpenWebNet device database @anotherjulien quoted in #420, so
-# two unrelated sources agree an F454 can answer 51, even though no capture of
-# `*#13**15*51##` exists and no firmware version has ever been tied to it.
-#
-# A theory, explicitly unproven (#420): the F454 may straddle two identification
-# schemes - early/1.x firmware answering the concrete `51`, later/2.x firmware
-# answering the generic `200` and leaving the specific identity to WHO=1013
-# OBJECT_MODEL 51. Nmap labelling 200 "F454 (new?)" in 2017 fits, but only a dated
-# capture tying each value to a firmware version would settle it. Nothing in the
-# code depends on the theory being true.
+# and `200 -> "F454 (new?)"`. F454 firmware 2.0.51 sets
+# `<object_model_15_not_managed>1</object_model_15_not_managed>` in
+# `stack_open.xml:301` so bt_device hardcodes `200` and leaves specific identity
+# to WHO=1013 OBJECT_MODEL `51`; when that flag is `0`, bt_device falls back to
+# `hal_get_code()` (`51`), explaining Nmap's historical `51 -> F454` entry.
 WHO13_THIRD_PARTY_DEVICE_TYPES: dict[str, tuple[str, ...]] = {
-    "12": ("F453AV",),
     "15": ("F427",),  # Nmap: "F427 (Gateway Open-KNX)"
-    "27": ("L4686SDK",),
-    "44": ("MH200N",),
     "51": ("F454",),
 }
 # Codes answered by several distinct models. Such a code is not evidence of any
@@ -478,8 +519,10 @@ WHO13_SHARED_DEVICE_TYPES: frozenset[str] = frozenset({"200"})
 #
 #     *#1013**1*OBJECT_MODEL*N_CONF*BRAND*LINE##
 #
-# Modern 200-class gateways traced so far answer `*15*5*0`: N_CONF 15, BRAND 5
-# (Legrand BTicino), LINE 0 (undefined), whereas the legacy ETLinux 3.0.1 F453
+# Most modern 200-class gateways traced so far answer `*15*5*0`: N_CONF 15,
+# BRAND 5 (Legrand BTicino), LINE 0 (undefined); physical 3488 fw 3.2.5 answers
+# `*#1013**1*128*15*1*0##` (N_CONF 15, BRAND 1 BTicino, LINE 0), whereas the
+# legacy ETLinux 3.0.1 F453
 # (firmware 2.0.10, Discussion #856) answers `*#1013**1*16*0*1*0##` (N_CONF 0,
 # BRAND 1 BTicino, LINE 0). N_CONF 15 sits outside the ordinary 0..12 physical
 # configurator range and looks like the 0xF sentinel, so its gateway-specific
@@ -500,33 +543,62 @@ WHO1013_OBJECT_MODELS: dict[str, tuple[str, ...]] = {
     "42": ("F453",),
     "44": ("MH200N", "003565"),
     "51": ("F454", "003598"),
+    "52": ("F450", "003597"),
     "54": ("MH4892", "MH4893", "067267", "067268"),
     "55": ("MH4892C", "MH4893C", "067228", "067219"),
     "65": ("F459",),
     "67": ("MyHomeServer1",),
     "105": ("F458", "003599"),
+    "132": ("F460",),
     "134": ("F461",),
 }
-# WHO=1013 dimension 1 OBJECT_MODEL values observed on physical hardware outside
-# MHCatalogue.db's Integration Functions table (id_system = 26).
+# WHO=1013 dimension 1 OBJECT_MODEL values confirmed on physical hardware that are kept
+# out of ``WHO1013_OBJECT_MODELS`` (either absent from MHCatalogue.db's Integration
+# Functions table, or kept non-overriding so manual ``MyHomeServer1`` entries stay intact).
 #    16: Confirmed on physical BTicino F453 firmware 2.0.10 (Discussion #856
 #        comment 19587072, kernel 2.3.8, ETLinux 3.0.1): on `myhome.sweep_bus`,
 #        `*#1013*0*1##` answered `*#1013**1*16*0*1*0##`, echoing its WHO=13
 #        device type `16` with N_CONF `0`, BRAND `1` (BTicino), LINE `0`
 #        rather than MHCatalogue.db's `42`.
+#   128: Present in MHCatalogue.db Integration Functions (`AS_ITEM_SYSTEM`, `OWN-DEV-0156`,
+#        HOME TOUCH 7 `3488` / `067259`) and confirmed on physical BTicino 3488 firmware
+#        3.2.5 (live bus 2 capture, 2026-11-27): `*#13**15##` answered `*#13**15*200##`,
+#        `*#13**27##` answered `*#13**27*51#52#56#56##` (ASCII "3488"), and `*#1013**1##`
+#        answered `*#1013**1*128*15*1*0##` (N_CONF 15, BRAND 1 = BTicino, LINE 0).
+#        Kept here rather than ``WHO1013_OBJECT_MODELS`` so an explicit manual
+#        ``MyHomeServer1`` config entry is not silently overwritten.
+#   Gen 0 `bt_device` hardcoded diagnostic table (H4684 0x2003194, MH200 0xb0c8):
+#        2 MHServer, 6 F452, 7 F452V, 11 MHServer2, 22 F453, 23 INTERF2FIP,
+#        24 LGRF452, 25 LGRMH200, 29 H4684_IP (4 MH200, 12 F453AV, 19 H4684,
+#        and 26 LGRH4684 are already in ``WHO1013_OBJECT_MODELS``).
 WHO1013_OBSERVED_OBJECT_MODELS: dict[str, tuple[str, ...]] = {
+    "2": ("MHServer",),
+    "6": ("F452",),
+    "7": ("F452V",),
+    "11": ("MHServer2",),
     "16": ("F453",),
+    "22": ("F453",),
+    "23": ("INTERF2FIP",),
+    "24": ("LGRF452", "F452"),
+    "25": ("LGRMH200", "MH200"),
+    "29": ("H4684_IP", "H4684", "H/L4684", "L4684"),
+    "128": ("3488", "067259"),
 }
 # WHO=1013 dimension 1, third value: BRAND (MHCatalogue.db EN_BRAND.brand_modobj).
-# Only values observed on real hardware are listed:
-#   1 -> BTicino (physical F453 fw 2.0.10, Discussion #856: *#1013**1*16*0*1*0##)
+# Only values whose catalogue labels are confirmed are listed; physical F455
+# (`*#1013**1*8*15*0*5##`), MH201 (`*#1013**1*10*15*0*5##`), and MH200N
+# (`*#1013**1*44*15*0*0##`) also return BRAND `"0"`, which stays unlabelled
+# (reported raw as `"0"`) until verified against EN_BRAND:
+#   1 -> BTicino (physical F453 fw 2.0.10, Discussion #856: *#1013**1*16*0*1*0##;
+#        physical 3488 fw 3.2.5: *#1013**1*128*15*1*0##)
 #   5 -> Legrand BTicino (F454, MH202, MyHomeServer1, F461: *15*5*0##; covers both houses)
 WHO1013_BRANDS: dict[str, str] = {
     "1": "BTicino",
     "5": "Legrand BTicino",
 }
-# WHO=1013 dimension 1, fourth value: LINE (product line). Same rule: only what
-# has actually been observed.
+# WHO=1013 dimension 1, fourth value: LINE (product line). Same rule: only values
+# whose catalogue labels are confirmed are listed; physical F455 and MH201 also
+# return LINE `"5"` (`*15*0*5##`), reported raw until verified against EN_LINE.
 WHO1013_LINES: dict[str, str] = {
     "0": "Undefined",
 }
@@ -545,6 +617,15 @@ IDENTIFICATION_SSDP = "ssdp"        # the gateway announced its modelName over U
 IDENTIFICATION_MANUAL = "manual"    # the user picked the model in the config flow
 IDENTIFICATION_WHO13 = "who13"      # no model configured; labelled from WHO=13 dimension 15
 IDENTIFICATION_UNKNOWN = "unknown"
+
+
+def central_mode_signal(mac: str, interface: str | None) -> str:
+    """The dispatcher signal on which a 99-zone central unit passes its mode to its zones.
+
+    One per bus: the central unit behind an F422 interface runs the zones behind that
+    interface, not the zones of the local bus (zone numbers repeat on every bus, #408).
+    """
+    return f"myhome_central_mode_{mac}_{interface}" if interface else f"myhome_central_mode_{mac}"
 
 
 def gateway_model_family(model: str | None) -> str:

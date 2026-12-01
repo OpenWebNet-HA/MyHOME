@@ -5,7 +5,7 @@
     "step": {
       "user": {
         "title": "Choisisez votre serveur \"MyHome\"",
-        "description": "MyHOME garde ouverte une connexion permanente pour les événements, plus une connexion par worker de commande (1 par défaut). Une passerelle n'accepte qu'un petit nombre de connexions OpenWebNet simultanées (5 sur une F455, moins sur une MH200N), partagées avec tout ce qui s'y connecte : l'application Legrand/BTicino Home+Project, d'autres instances Home Assistant, d'autres intégrations. Si les connexions sont épuisées, MyHOME ou l'autre client est refusé ou déconnecté. Fermez les clients inutiles et gardez un nombre de workers de commande faible.",
+        "description": "MyHOME garde ouverte une connexion permanente pour les événements, plus une connexion par worker de commande (1 par défaut). Une passerelle n'accepte qu'un petit nombre de connexions OpenWebNet simultanées (4 sur une MH201, environ 10 sur une F455), partagées avec tout ce qui s'y connecte : l'application Legrand/BTicino Home+Project, d'autres instances Home Assistant, d'autres intégrations. Si les connexions sont épuisées, MyHOME ou l'autre client est refusé ou déconnecté. Fermez les clients inutiles et gardez un nombre de workers de commande faible.",
         "data": {
           "host": "Adresse IP"
         }
@@ -26,7 +26,7 @@
       },
       "custom": {
         "title": "Ajout manuel d'un serveur",
-        "description": "Remplissez les informations de votre serveur\n\nMyHOME garde ouverte une connexion permanente pour les événements, plus une connexion par worker de commande (1 par défaut). Une passerelle n'accepte qu'un petit nombre de connexions OpenWebNet simultanées (5 sur une F455, moins sur une MH200N), partagées avec tout ce qui s'y connecte : l'application Legrand/BTicino Home+Project, d'autres instances Home Assistant, d'autres intégrations. Si les connexions sont épuisées, MyHOME ou l'autre client est refusé ou déconnecté. Fermez les clients inutiles et gardez un nombre de workers de commande faible.",
+        "description": "Remplissez les informations de votre serveur\n\nMyHOME garde ouverte une connexion permanente pour les événements, plus une connexion par worker de commande (1 par défaut). Une passerelle n'accepte qu'un petit nombre de connexions OpenWebNet simultanées (4 sur une MH201, environ 10 sur une F455), partagées avec tout ce qui s'y connecte : l'application Legrand/BTicino Home+Project, d'autres instances Home Assistant, d'autres intégrations. Si les connexions sont épuisées, MyHOME ou l'autre client est refusé ou déconnecté. Fermez les clients inutiles et gardez un nombre de workers de commande faible.",
         "data": {
           "address": "Adresse IP",
           "port": "Port"
@@ -42,7 +42,7 @@
       },
       "discovery_confirm": {
         "title": "Passerelle MyHOME découverte",
-        "description": "Voulez-vous configurer la passerelle {name} ({host}) ?\n\nMyHOME garde ouverte une connexion permanente pour les événements, plus une connexion par worker de commande (1 par défaut). Une passerelle n'accepte qu'un petit nombre de connexions OpenWebNet simultanées (5 sur une F455, moins sur une MH200N), partagées avec tout ce qui s'y connecte : l'application Legrand/BTicino Home+Project, d'autres instances Home Assistant, d'autres intégrations. Si les connexions sont épuisées, MyHOME ou l'autre client est refusé ou déconnecté. Fermez les clients inutiles et gardez un nombre de workers de commande faible."
+        "description": "Voulez-vous configurer la passerelle {name} ({host}) ?\n\nMyHOME garde ouverte une connexion permanente pour les événements, plus une connexion par worker de commande (1 par défaut). Une passerelle n'accepte qu'un petit nombre de connexions OpenWebNet simultanées (4 sur une MH201, environ 10 sur une F455), partagées avec tout ce qui s'y connecte : l'application Legrand/BTicino Home+Project, d'autres instances Home Assistant, d'autres intégrations. Si les connexions sont épuisées, MyHOME ou l'autre client est refusé ou déconnecté. Fermez les clients inutiles et gardez un nombre de workers de commande faible."
       },
       "reconfigure": {
         "title": "Reconfigurer la passerelle MyHome {name}",
@@ -76,7 +76,10 @@
       "password_retry": "Le serveur refuse la négociation, attendez 60s avant de réessayer.",
       "password_error": "Mot de passe invalide",
       "primary_gateway_required": "Une passerelle principale doit être sélectionnée pour les rôles secondaire ou de secours sur un bus partagé.",
-      "primary_gateway_not_found": "La passerelle principale sélectionnée est introuvable."
+      "primary_gateway_not_found": "La passerelle principale sélectionnée est introuvable.",
+      "overlapping_delegated_whos": "Un ou plusieurs des sous-systèmes WHO sélectionnés sont déjà délégués à une autre passerelle secondaire sur ce bus.",
+      "who_not_supported_by_gateway": "Un ou plusieurs des sous-systèmes WHO sélectionnés ne sont pas pris en charge par le profil de ce modèle de passerelle.",
+      "multiple_standbys": "Cette passerelle principale dispose déjà d'une passerelle de secours configurée. Une seule passerelle de secours est autorisée par passerelle principale."
     },
     "abort": {
       "discovery_timeout": "Impossible de découvrir des serveurs MyHome",
@@ -108,70 +111,158 @@
       "step": {
         "user": {
           "title": "Exposer une entité Home Assistant sur le bus SCS",
-          "description": "Émuler un appareil OpenWebNet virtuel sur le bus SCS piloté par une entité Home Assistant.",
+          "description": "Sélectionnez le sous-système OpenWebNet WHO à émuler sur le bus SCS. L'étape suivante affiche uniquement les champs d'adressage et de contrôle correspondants.",
           "data": {
-            "who": "Sous-système WHO",
-            "where": "Adresse WHERE",
-            "entity_id": "Entité source",
-            "attribute": "Attribut d'état (optionnel)",
-            "dimension": "Dimension OpenWebNet (optionnel)",
-            "cooldown": "Délai minimal entre envois (secondes)",
-            "min_delta": "Seuil minimal de variation (optionnel)",
-            "periodic_send": "Intervalle de diffusion périodique (secondes)",
-            "respond_to_read": "Répondre aux requêtes d'état/dimension du bus",
-            "bidirectional": "Bidirectionnel (agir sur les commandes reçues du bus)",
-            "brightness_step_pct": "Pas de luminosité par appui variateur (%)",
-            "on_states": "États 'on' personnalisés (séparés par des virgules, optionnel)",
-            "value_template": "Modèle de valeur (Jinja2, optionnel)",
-            "turn_on_action": "Action d'allumage / montée (optionnel)",
-            "turn_off_action": "Action d'extinction / descente (optionnel)",
-            "step_up_action": "Action d'incrément variateur (optionnel)",
-            "step_down_action": "Action de décrément variateur (optionnel)"
+            "who": "Sous-système WHO"
           },
           "data_description": {
-            "turn_on_action": "Pris en charge uniquement pour WHO 1 (éclairage/interrupteur) et WHO 2 (volet/automatisme).",
-            "turn_off_action": "Pris en charge uniquement pour WHO 1 (éclairage/interrupteur) et WHO 2 (volet/automatisme).",
-            "step_up_action": "Pris en charge uniquement pour WHO 1 (éclairage/variateur).",
-            "step_down_action": "Pris en charge uniquement pour WHO 1 (éclairage/variateur)."
+            "who": "WHO 1 (éclairage/interrupteur) et WHO 2 (ouvrants) proposent des sélecteurs A / PL ainsi qu'un champ WHERE brut optionnel ; WHO 4, 13 et 18 n'affichent que leurs propres champs."
           }
         },
         "reconfigure": {
           "title": "Reconfigurer l'entité exposée",
-          "description": "Mettre à jour l'adresse OpenWebNet, l'entité source, les paramètres de régulation ou les actions personnalisées de cette exposition.",
+          "description": "Confirmez ou modifiez le sous-système OpenWebNet WHO pour cette liaison, puis mettez à jour son adresse, son entité source ou ses actions à l'étape suivante.",
           "data": {
-            "who": "Sous-système WHO",
-            "where": "Adresse WHERE",
+            "who": "Sous-système WHO"
+          },
+          "data_description": {
+            "who": "Basculer entre WHO 1 et WHO 2 conserve votre adresse A / PL ; basculer vers un autre WHO ouvre les champs de ce sous-système."
+          }
+        },
+        "who_1": {
+          "title": "WHO 1 — Éclairage / Interrupteur / Actionneur virtuel",
+          "description": "Choisissez la Zone (A) et le Point (PL) configurés dans MyHOME_Suite (ex. A = 8, PL = 8 ou A = 8, PL = 12), ou laissez-les vides pour saisir une adresse WHERE OpenWebNet brute ci-dessous.",
+          "data": {
+            "area": "Zone (A, 0–10)",
+            "point": "Point (PL, 1–15)",
+            "interface": "Interface bus local (optionnel)",
+            "where": "Adresse WHERE brute (optionnel)",
             "entity_id": "Entité source",
             "attribute": "Attribut d'état (optionnel)",
-            "dimension": "Dimension OpenWebNet (optionnel)",
             "cooldown": "Délai minimal entre envois (secondes)",
-            "min_delta": "Seuil minimal de variation (optionnel)",
             "periodic_send": "Intervalle de diffusion périodique (secondes)",
             "respond_to_read": "Répondre aux requêtes d'état/dimension du bus",
             "bidirectional": "Bidirectionnel (agir sur les commandes reçues du bus)",
             "brightness_step_pct": "Pas de luminosité par appui variateur (%)",
             "on_states": "États 'on' personnalisés (séparés par des virgules, optionnel)",
             "value_template": "Modèle de valeur (Jinja2, optionnel)",
-            "turn_on_action": "Action d'allumage / montée (optionnel)",
-            "turn_off_action": "Action d'extinction / descente (optionnel)",
+            "turn_on_action": "Action d'allumage (optionnel)",
+            "turn_off_action": "Action d'extinction (optionnel)",
             "step_up_action": "Action d'incrément variateur (optionnel)",
             "step_down_action": "Action de décrément variateur (optionnel)"
           },
           "data_description": {
-            "turn_on_action": "Pris en charge uniquement pour WHO 1 (éclairage/interrupteur) et WHO 2 (volet/automatisme).",
-            "turn_off_action": "Pris en charge uniquement pour WHO 1 (éclairage/interrupteur) et WHO 2 (volet/automatisme).",
-            "step_up_action": "Pris en charge uniquement pour WHO 1 (éclairage/variateur).",
-            "step_down_action": "Pris en charge uniquement pour WHO 1 (éclairage/variateur)."
+            "area": "Zone / Ambiente MyHOME_Suite (A = 0–10). Ignoré si une adresse WHERE brute est renseignée.",
+            "point": "Point lumineux MyHOME_Suite (l'exposition applique la plage de spécification OpenWebNet PL = 1–15).",
+            "interface": "Interface de bus local F422 optionnelle (#4#01–#4#09 ou #4#11–#4#15) pour le routage vers un bus local.",
+            "where": "Champ optionnel pour utilisateurs avancés (ex. 88, 08, 0812, 0012, 1008 ou 88#4#01). Lorsqu'il est renseigné, il remplace A, PL et Interface.",
+            "entity_id": "Entité source Home Assistant (optionnelle si au moins une action personnalisée est configurée ci-dessous).",
+            "attribute": "Attribut optionnel tel que 'brightness' pour refléter les niveaux de variation.",
+            "turn_on_action": "Séquence d'actions personnalisée exécutée lors d'une commande ON reçue du bus.",
+            "turn_off_action": "Séquence d'actions personnalisée exécutée lors d'une commande OFF reçue du bus.",
+            "step_up_action": "Séquence d'actions personnalisée exécutée lors d'un appui long d'augmentation du variateur.",
+            "step_down_action": "Séquence d'actions personnalisée exécutée lors d'un appui long de diminution du variateur."
+          }
+        },
+        "who_2": {
+          "title": "WHO 2 — Automatisme / Ouvrant",
+          "description": "Choisissez la Zone (A) et le Point (PL) configurés dans MyHOME_Suite (ex. A = 3, PL = 1 ou A = 8, PL = 12), ou laissez-les vides pour saisir une adresse WHERE OpenWebNet brute ci-dessous.",
+          "data": {
+            "area": "Zone (A, 0–10)",
+            "point": "Point (PL, 1–15)",
+            "interface": "Interface bus local (optionnel)",
+            "where": "Adresse WHERE brute (optionnel)",
+            "entity_id": "Entité source",
+            "attribute": "Attribut d'état (optionnel)",
+            "cooldown": "Délai minimal entre envois (secondes)",
+            "periodic_send": "Intervalle de diffusion périodique (secondes)",
+            "respond_to_read": "Répondre aux requêtes d'état/dimension du bus",
+            "bidirectional": "Bidirectionnel (agir sur les commandes reçues du bus)",
+            "value_template": "Modèle de valeur (Jinja2, optionnel)",
+            "turn_on_action": "Action de montée / ouverture (optionnel)",
+            "turn_off_action": "Action de descente / fermeture (optionnel)"
+          },
+          "data_description": {
+            "area": "Zone / Ambiente MyHOME_Suite (A = 0–10). Ignoré si une adresse WHERE brute est renseignée.",
+            "point": "Point MyHOME_Suite (l'exposition applique la plage de spécification OpenWebNet PL = 1–15).",
+            "interface": "Interface de bus local F422 optionnelle (#4#01–#4#09 ou #4#11–#4#15) pour le routage vers un bus local.",
+            "where": "Champ optionnel pour utilisateurs avancés (ex. 31, 08, 0812, 0012, 1008 ou 31#4#01). Lorsqu'il est renseigné, il remplace A, PL et Interface.",
+            "entity_id": "Entité cover source Home Assistant (optionnelle si des actions personnalisées sont configurées ci-dessous).",
+            "attribute": "Attribut optionnel tel que 'current_position' pour refléter la position de l'ouvrant.",
+            "turn_on_action": "Séquence d'actions personnalisée exécutée lors d'une commande MONTÉE / ouverture reçue du bus.",
+            "turn_off_action": "Séquence d'actions personnalisée exécutée lors d'une commande DESCENTE / fermeture reçue du bus."
+          }
+        },
+        "who_4": {
+          "title": "WHO 4 — Sonde de température (Dimension 0)",
+          "description": "Publiez un capteur de température Home Assistant sur une adresse de sonde OpenWebNet inutilisée (sonde maître de zone 1–99, sonde externe 100–900 ou PZZ 101–899 ; 1–99 requis sur passerelles F461 / bt_termo).",
+          "data": {
+            "where": "Adresse WHERE de la sonde",
+            "entity_id": "Entité de température source",
+            "attribute": "Attribut d'état (optionnel)",
+            "cooldown": "Délai minimal entre envois (secondes)",
+            "min_delta": "Seuil minimal de variation (optionnel)",
+            "periodic_send": "Intervalle de diffusion périodique (secondes)",
+            "respond_to_read": "Répondre aux requêtes de température du bus",
+            "value_template": "Modèle de valeur (Jinja2, optionnel)"
+          },
+          "data_description": {
+            "where": "Adresse de sonde maître de zone inutilisée (1–99, ex. 50) ou adresse de sonde (100–900 / 101–899)."
+          }
+        },
+        "who_13": {
+          "title": "WHO 13 — Horloge du bus et heure d'été",
+          "description": "Synchronisez les écrans muraux et thermostats SCS avec l'heure locale, la date et l'heure d'été de Home Assistant.",
+          "data": {
+            "dimension": "Dimension d'horloge",
+            "periodic_send": "Intervalle de diffusion périodique (secondes)",
+            "respond_to_read": "Répondre aux requêtes d'horloge du bus"
+          },
+          "data_description": {
+            "periodic_send": "Laissez vide pour une synchronisation quotidienne (86400 s), définissez par ex. 3600 pour un envoi horaire, ou 0 pour répondre uniquement aux requêtes."
+          }
+        },
+        "who_18": {
+          "title": "WHO 18 — Compteur d'énergie / puissance",
+          "description": "Exposez un capteur Home Assistant de puissance (W / kW) ou d'énergie (Wh / kWh) sur une adresse de compteur OpenWebNet inutilisée (5N ou 7N#0 avec N = 1–255, c.-à-d. 51–59, 510–599, 5100–5255 ou 71#0–79#0, 710#0–799#0, 7100#0–7255#0).",
+          "data": {
+            "where": "Adresse WHERE du compteur",
+            "dimension": "Dimension énergie/puissance OpenWebNet",
+            "entity_id": "Entité énergie/puissance source",
+            "attribute": "Attribut d'état (optionnel)",
+            "cooldown": "Délai minimal entre envois (secondes)",
+            "min_delta": "Seuil minimal de variation (optionnel)",
+            "periodic_send": "Intervalle de diffusion périodique (secondes)",
+            "respond_to_read": "Répondre aux requêtes de compteur du bus",
+            "value_template": "Modèle de valeur (Jinja2, optionnel)"
+          },
+          "data_description": {
+            "where": "Adresse de compteur inutilisée au format 5N ou 7N#0 (N = 1–255, ex. 51, 512, 5255 ou 71#0)."
           }
         }
       },
       "error": {
         "invalid_who": "Sous-système WHO non pris en charge (pris en charge : 1, 2, 4, 13, 18).",
+        "area_required": "Sélectionnez la Zone (A, 0–10) ou saisissez une adresse WHERE brute.",
+        "point_required": "Sélectionnez le Point (PL, 1–15) ou saisissez une adresse WHERE brute.",
+        "invalid_area": "La Zone (A) doit être comprise entre 0 et 10.",
+        "invalid_point": "Le Point (PL) doit être compris entre 1 et 15.",
+        "invalid_bus_interface": "L'interface de bus local doit être 'Bus SCS principal', 01–09 ou 11–15.",
         "where_required": "Une adresse WHERE est requise pour ce sous-système WHO.",
+        "invalid_where_use_2_digits": "\"{raw}\" utilise 4 chiffres, ce qui n'est valide que lorsque A = 10 ou PL = 10–15. Pour A = {area}, PL = {point}, utilisez \"{suggested}\" (2 chiffres).",
+        "invalid_where_use_4_digits": "\"{raw}\" utilise 3 chiffres, ce qui n'est pas valide en OpenWebNet. Pour A = {area}, PL = {point}, utilisez \"{suggested}\" (4 chiffres avec zéro initial).",
+        "invalid_where_pl_zero": "\"{raw}\" indique PL = 0 ; l'exposition applique la plage de spécification OpenWebNet PL = 1–15 (PL = 0 est la valeur par défaut non configurée dans MyHOME_Suite).",
+        "invalid_where_apl_range": "\"{raw}\" est en dehors de la plage point à point valide (A = 0–10, PL = 1–15).",
+        "invalid_where_group_or_scope": "L'exposition exige une adresse point à point A / PL ; les adresses générales ('0'), de zone ('00', '1'..'9', '100') et de groupe ('#N') ne sont pas autorisées.",
+        "invalid_where_interface": "Suffixe d'interface bus local non valide. Attendu : #4#01–#4#09 ou #4#11–#4#15 (ex. 88#4#01 ou 0812#4#01).",
+        "invalid_where_apl": "Adresse WHERE point à point non valide. Sélectionnez A (0–10) et PL (1–15) ci-dessus, ou saisissez une adresse WHERE canonique telle que 88, 08, 0812, 0012, 1008 ou 88#4#01.",
+        "invalid_where_who4": "Adresse WHERE de sonde WHO 4 non valide. Attendu : sonde maître de zone 1–99 (ex. 50), sonde externe 100–900 ou PZZ 101–899.",
+        "invalid_where_who18": "Adresse WHERE de compteur WHO 18 non valide. Attendu : 5N ou 7N#0 avec N = 1–255 (c.-à-d. 51–59, 510–599, 5100–5255 ou 71#0–79#0, 710#0–799#0, 7100#0–7255#0).",
         "entity_required": "Une entité Home Assistant source (ou une action personnalisée pour WHO 1 / WHO 2) est requise.",
         "action_not_supported_for_who": "Les actions personnalisées ne sont prises en charge que pour WHO 1 (allumage/extinction et pas +/-) et WHO 2 (allumage/extinction uniquement) ; effacez les actions non prises en charge ou modifiez le WHO.",
         "invalid_dimension": "Dimension non valide pour le sous-système WHO sélectionné.",
-        "invalid_expose": "Configuration non valide ou liaison WHO/WHERE/dimension déjà existante.",
+        "already_configured": "Une liaison exposée avec ce WHO, ce WHERE et cette dimension est déjà configurée sur cette passerelle.",
+        "invalid_expose": "Configuration d'exposition non valide.",
         "who_injection_unsupported": "Le firmware de cette passerelle ne permet pas d'injecter des trames pour le sous-système WHO sélectionné sur le bus SCS (pris en charge sur toutes les passerelles : WHO 1, 2, 13).",
         "who4_probe_where_unsupported": "Cette passerelle ne traduit les écritures de température WHO 4 #0 que sur les adresses maîtres de zone inutilisées 1..99 (ex. 50) ; les adresses de sonde à 3 chiffres (100..900) sont rejetées par le firmware."
       },
@@ -181,26 +272,26 @@
     },
     "thermo_switch": {
       "initiate_flow": {
-        "user": "Ajouter un actionneur thermique / sèche-serviettes (WHO 4)",
-        "reconfigure": "Reconfigurer l'interrupteur d'actionneur thermique"
+        "user": "Ajouter un actionneur thermique / pompe / sèche-serviettes (WHO 4)",
+        "reconfigure": "Reconfigurer l'actionneur thermique / pompe"
       },
-      "entry_type": "Interrupteur d'actionneur thermique",
+      "entry_type": "Actionneur thermique / pompe",
       "step": {
         "user": {
-          "title": "Ajouter un actionneur thermique / sèche-serviettes WHO=4",
-          "description": "Configurer un relais de thermorégulation sans sonde (par ex. sèche-serviettes BTicino F430/2 ou F430/4) comme interrupteur marche/arrêt. Utilisez Z#N (ex. 7#1) pour cibler un canal d'actionneur sans affecter un thermostat réel sur la zone Z, ou Z (ex. 7) pour attribuer toute la zone comme interrupteur. Laissez les commandes vides pour envoyer des écritures directes de Dimension 20 (*#4*7#1*#20*1## et *#4*7#1*#20*0##). Sur MyHomeServer1 (Home + Project) pour les objets 'Sèche-serviettes', renseignez la paire de trames OpenWebNet CEN+ (ex. *25*21#1*21## et *25*21#2*21##) ou WHO=1 associées à vos scénarios/automatisations Home + Project.",
+          "title": "Ajouter un actionneur thermique / pompe / sèche-serviettes WHO=4",
+          "description": "Configurer un relais de thermorégulation sans sonde (par ex. sèche-serviettes BTicino F430/2 ou F430/4 ou pompe de circulation en zone 0). Utilisez `Z#N` (ex. `7#1`) pour cibler un canal d'actionneur sans affecter un thermostat sur la zone `Z`, `Z` (ex. `7`) pour attribuer toute la zone comme interrupteur, ou `0#N` (ex. `0#1`, `N=1..9`) pour une pompe de circulation en zone 0 (exposée comme capteur binaire en lecture seule avec l'état de la pompe et les zones demandeuses, sauf si des commandes personnalisées sont renseignées). Pour les zones `1..99`, laissez les commandes vides pour envoyer des écritures directes de Dimension 20 (`*#4*7#1*#20*1##` et `*#4*7#1*#20*0##`). Sur MyHomeServer1 (Home + Project), renseignez la paire de trames CEN+ (ex. `*25*21#1*21##` et `*25*21#2*21##`) ou WHO=1 associées à vos scénarios/automatisations.",
           "data": {
-            "where": "Adresse WHERE de l'actionneur thermique (ex. 7#1, 7 ou 7#1#4#01)",
+            "where": "Adresse WHERE de l'actionneur thermique (ex. 7#1, 7, 0#1 ou 7#1#4#01)",
             "name": "Nom convivial (optionnel)",
             "turn_on_command": "Trame OpenWebNet marche personnalisée (optionnel, ex. *25*21#1*21##)",
             "turn_off_command": "Trame OpenWebNet arrêt personnalisée (optionnel, ex. *25*21#2*21##)"
           }
         },
         "reconfigure": {
-          "title": "Reconfigurer l'interrupteur d'actionneur thermique WHO=4",
-          "description": "Mettre à jour l'adresse WHERE, le nom convivial ou les trames OpenWebNet personnalisées de cet actionneur thermique sans sonde.",
+          "title": "Reconfigurer l'actionneur thermique / pompe WHO=4",
+          "description": "Mettre à jour l'adresse WHERE, le nom convivial ou les trames OpenWebNet personnalisées de cet actionneur thermique sans sonde ou de cette pompe de circulation.",
           "data": {
-            "where": "Adresse WHERE de l'actionneur thermique (ex. 7#1, 7 ou 7#1#4#01)",
+            "where": "Adresse WHERE de l'actionneur thermique (ex. 7#1, 7, 0#1 ou 7#1#4#01)",
             "name": "Nom convivial (optionnel)",
             "turn_on_command": "Trame OpenWebNet marche personnalisée (optionnel, ex. *25*21#1*21##)",
             "turn_off_command": "Trame OpenWebNet arrêt personnalisée (optionnel, ex. *25*21#2*21##)"
@@ -208,14 +299,14 @@
         }
       },
       "error": {
-        "where_required": "Une adresse WHERE de zone ou d'actionneur WHO=4 est requise (ex. 7#1 ou 7).",
-        "invalid_where": "Adresse WHERE d'actionneur WHO=4 non valide. Attendu : Z (1..99) ou Z#N (N=1..9), éventuellement derrière #4#IF (00..15).",
-        "paired_commands_required": "Renseignez les deux commandes OpenWebNet marche et arrêt ensemble, ou laissez les deux vides pour le contrôle direct par Dimension 20.",
+        "where_required": "Une adresse WHERE de zone, d'actionneur ou de pompe WHO=4 est requise (ex. 7#1, 7 ou 0#1).",
+        "invalid_where": "Adresse WHERE d'actionneur WHO=4 non valide. Attendu : Z (1..99), Z#N (Z=1..99, N=1..9) ou 0#N (pompe, N=1..9), éventuellement derrière #4#IF (00..15).",
+        "paired_commands_required": "Renseignez les deux commandes OpenWebNet marche et arrêt ensemble, ou laissez les deux vides (contrôle direct par Dimension 20 pour les zones 1..99, ou capteur d'état en lecture seule pour les pompes de zone 0, 0#1..0#9).",
         "invalid_command": "Trame de commande OpenWebNet non valide (doit être une trame d'action ou d'écriture valide telle que *25*21#1*21## ou *1*1*09##, et non une lecture d'état ou un ACK).",
-        "already_configured": "Un interrupteur d'actionneur thermique WHO=4 est déjà configuré pour cette adresse WHERE."
+        "already_configured": "Un actionneur thermique ou une pompe WHO=4 est déjà configuré pour cette adresse WHERE."
       },
       "abort": {
-        "reconfigure_successful": "Interrupteur d'actionneur thermique mis à jour avec succès."
+        "reconfigure_successful": "Actionneur thermique / pompe mis à jour avec succès."
       }
     }
   },
@@ -243,15 +334,19 @@
           "decoder_1_entity": "Décodeur 1 — entité lecteur multimédia (par ex. media_player.cambridge_audio_cxn)",
           "decoder_1_source": "Décodeur 1 — numéro d'entrée de source BTicino (1–4)",
           "decoder_1_pre_gain": "Décodeur 1 — correction de pré-gain % (0 = Cambridge avec Pre-Amp OFF, 20 = squeezelite)",
+          "decoder_1_companion": "Décodeur 1 — compagnon de streaming (optionnel ; laisser vide pour la détection automatique)",
           "decoder_2_entity": "Décodeur 2 — entité lecteur multimédia",
           "decoder_2_source": "Décodeur 2 — numéro d'entrée de source BTicino (1–4)",
           "decoder_2_pre_gain": "Décodeur 2 — correction de pré-gain %",
+          "decoder_2_companion": "Décodeur 2 — compagnon de streaming (optionnel ; laisser vide pour la détection automatique)",
           "decoder_3_entity": "Décodeur 3 — entité lecteur multimédia",
           "decoder_3_source": "Décodeur 3 — numéro d'entrée de source BTicino (1–4)",
           "decoder_3_pre_gain": "Décodeur 3 — correction de pré-gain %",
+          "decoder_3_companion": "Décodeur 3 — compagnon de streaming (optionnel ; laisser vide pour la détection automatique)",
           "decoder_4_entity": "Décodeur 4 — entité lecteur multimédia",
           "decoder_4_source": "Décodeur 4 — numéro d'entrée de source BTicino (1–4)",
           "decoder_4_pre_gain": "Décodeur 4 — correction de pré-gain %",
+          "decoder_4_companion": "Décodeur 4 — compagnon de streaming (optionnel ; laisser vide pour la détection automatique)",
           "default_source_env_1": "Source par défaut pour l'environnement 1 — utilisée lorsqu'une zone de cette pièce est allumée depuis Home Assistant",
           "default_source_env_2": "Source par défaut pour l'environnement 2 — utilisée lorsqu'une zone de cette pièce est allumée depuis Home Assistant",
           "default_source_env_3": "Source par défaut pour l'environnement 3 — utilisée lorsqu'une zone de cette pièce est allumée depuis Home Assistant",
@@ -265,36 +360,62 @@
           "gateway_role": "Rôle de la passerelle",
           "primary_gateway": "Passerelle principale",
           "delegated_whos": "Sous-systèmes délégués",
+          "auto_join_streaming": "Rejoindre automatiquement les groupes de streaming",
           "ignored_addresses": "Adresses ignorées",
+          "standalone_zones": "Thermostats autonomes",
           "tuner_pictures": "Images des tuners"
         },
         "data_description": {
           "decoder_1_pre_gain": "Calibrez à partir du matériel, pas au jugé : si la sortie ligne de ce décodeur alimente un module BTicino Ingresso RCA (L/N/NT4560) ou Controllo Stereo (L4561), augmentez le Pre-Gain pendant la lecture jusqu'à ce que la led de signal de ce module clignote en orange — ni fixe vert (signal trop faible) ni fixe rouge/orange (écrêtage). Câblez toujours la sortie ligne fixe (« OUT ») du décodeur, jamais une sortie casque/AUX dépendante du volume : un second étage de gain incontrôlé à cet endroit provoque exactement la distorsion contre laquelle le guide de dépannage BTicino met en garde.",
           "delegated_whos": "Rôle secondaire uniquement : sous-systèmes dont cette passerelle découvre les nouveaux appareils. Les appareils que la principale possède déjà restent sur la principale.",
+          "auto_join_streaming": "Rejoint automatiquement un groupe de streaming actif lors de l'allumage d'une pièce ou du réglage du volume depuis une commande murale physique.",
           "ignored_addresses": "Ignore définitivement les adresses indiquées (ex. 1/74, 1/74#4#01) : ignore la découverte, supprime les entités et désactive le suivi des pannes. Séparez les entrées par des retours à la ligne ou des virgules.",
+          "standalone_zones": "Zones de thermostat (1-99, ex. 2, 7) qui ne sont pas gérées par la centrale bien que l'installation en possède une : leur consigne et leur mode sont écrits directement sur le thermostat (`*#4*Z*#14*...`) au lieu de passer par la centrale (`*#4*#Z*#14*...`). Laissez vide pour que l'intégration le détecte depuis le bus. Équivalent à `standalone: true` dans myhome.yaml.",
           "tuner_pictures": "Une entrée MHz=URL par ligne (ex. 96.2=/local/radio/one.png) : l'image affichée tant qu'un tuner est sur cette fréquence. Vos propres images ; aucune n'est fournie.",
           "command_worker_count": "Recommandé pour la {model} : {session_default}. Elle accepte au plus {session_limit} session(s) de commande, et chacune, avec la session d'événements, occupe l'une de ses rares connexions, dont l'application Legrand/BTicino et d'autres clients ont aussi besoin. N'augmentez que si les commandes s'accumulent."
+        }
+      },
+      "init": {
+        "title": "MyHOME",
+        "menu_options": {
+          "panel": "Panneau MyHOME",
+          "user": "Paramètres de la passerelle"
+        }
+      },
+      "panel": {
+        "title": "Panneau MyHOME",
+        "description": "[Ouvrir le panneau MyHOME]({panel_url}) pour cette passerelle.\n\nLa visibilité dans la barre latérale est partagée par toutes les passerelles et tous les administrateurs. Le panneau reste accessible par ce lien lorsque le raccourci est masqué.",
+        "data": {
+          "show_sidebar": "Afficher MyHOME dans la barre latérale"
         }
       }
     },
     "error": {
       "invalid_ip": "Adresse IP invalide",
-      "invalid_worker_count": "Workers must be between 1 and 10",
+      "invalid_worker_count": "Le nombre de workers doit être compris entre 1 et 10",
       "worker_count_above_gateway_limit": "Le {model} accepte au maximum {session_limit} session(s) de commande simultanée(s) ; au-delà, il cesse de répondre.",
+      "invalid_standalone_zone": "Les thermostats autonomes doivent être des numéros de zone compris entre 1 et 99, séparés par des virgules (ex. 2, 7).",
       "invalid_config_path": "Fichier de configuration inexistant à ce chemin",
       "invalid_password": "Mot de passe invalide",
       "password_error": "Mot de passe invalide",
       "not_a_media_player": "Doit être une entité media_player (par ex. media_player.cambridge_audio_cxn)",
+      "companion_same_as_decoder": "Le compagnon de streaming doit être une entité différente du décodeur lui-même.",
+      "companion_without_decoder": "Un compagnon de streaming ne peut être configuré que pour un emplacement disposant d'une entité décodeur.",
       "mass_entity_not_allowed": "Protection contre les boucles infinies : ne sélectionnez pas de clones Music Assistant ! Sélectionnez plutôt l'entité matérielle d'origine.",
+      "myhome_entity_not_allowed": "Ne sélectionnez pas de zones audio MyHOME comme décodeurs ! Sélectionnez plutôt le lecteur de streaming physique sous-jacent.",
       "primary_gateway_required": "Une passerelle principale doit être sélectionnée pour les rôles secondaire ou de secours sur un bus partagé.",
       "invalid_primary_gateway": "Cette passerelle ne peut pas être sa propre passerelle principale.",
       "primary_gateway_not_found": "La passerelle principale sélectionnée est introuvable.",
       "circular_gateway_reference": "Référence circulaire : la passerelle principale sélectionnée pointe déjà vers cette passerelle.",
       "primary_gateway_not_shared_primary": "La passerelle sélectionnée doit d'abord être configurée avec la topologie de bus Partagé et le rôle Principale.",
       "gateway_has_dependents": "D'autres passerelles utilisent cette passerelle comme principale. Faites-les d'abord pointer vers une autre principale (ou rendez-les autonomes).",
+      "overlapping_delegated_whos": "Un ou plusieurs des sous-systèmes WHO sélectionnés sont déjà délégués à une autre passerelle secondaire sur ce bus.",
+      "who_not_supported_by_gateway": "Un ou plusieurs des sous-systèmes WHO sélectionnés ne sont pas pris en charge par le profil de ce modèle de passerelle.",
+      "multiple_standbys": "Cette passerelle principale dispose déjà d'une passerelle de secours configurée. Une seule passerelle de secours est autorisée par passerelle principale.",
       "secondary_requires_shared_topology": "Les rôles secondaire et veille active nécessitent que la topologie du bus soit définie sur Partagé.",
       "multiple_shared_primaries": "Une autre passerelle est déjà configurée comme passerelle principale pour ce bus partagé. Sélectionnez Secondaire ou Veille active.",
       "duplicate_decoder_source": "Chaque décodeur doit être connecté à une entrée source de matrice différente.",
+      "panel_save_failed": "Impossible d’enregistrer la préférence. Réessayez.",
       "invalid_ignored_address": "Format d'adresse ignorée invalide (attendu 'WHO/WHERE', ex. '1/74' ou '1/74#4#01')"
     }
   },
@@ -311,7 +432,7 @@
     },
     "send_message": {
       "name": "Envoyer un message",
-      "description": "Envoyer un message OpenWebNet arbitraire (mais valide) au serveur.",
+      "description": "Envoyer un message OpenWebNet arbitraire (mais valide) au serveur (administrateurs uniquement).",
       "fields": {
         "gateway": {
           "name": "Serveur",
@@ -379,7 +500,7 @@
     },
     "sweep_bus": {
       "name": "Balayage de l'état du bus",
-      "description": "Déclenche une interrogation en lecture seule de tous les sous-systèmes du bus (éclairage, volets, régulation thermique, horloge et diagnostic de la passerelle) pour alimenter le tampon circulaire de diagnostic.",
+      "description": "Déclenche une interrogation en lecture seule de tous les sous-systèmes du bus (éclairage, ouvrants, régulation thermique, horloge et diagnostic de la passerelle) pour alimenter le tampon circulaire de diagnostic.",
       "fields": {
         "gateway": {
           "name": "Passerelle",
@@ -419,13 +540,31 @@
         }
       }
     },
+    "send_scenario_plus_command": {
+      "name": "Envoyer une commande scénario plus",
+      "description": "Envoyer une commande scénario plus WHO 25 (on, off, increase, decrease, stop) à un objet scénario plus adressé.",
+      "fields": {
+        "gateway": {
+          "name": "Passerelle",
+          "description": "Adresse MAC de la passerelle (facultatif ; passerelle principale par défaut)."
+        },
+        "where": {
+          "name": "Adresse WHERE",
+          "description": "Adresse de l'objet scénario plus sur le bus."
+        },
+        "action": {
+          "name": "Action",
+          "description": "Action scénario plus à exécuter (on, off, increase, decrease ou stop ; le pas et la vitesse pour increase/decrease sont fixés par le protocole)."
+        }
+      }
+    },
     "calibrate_cover": {
-      "name": "Calibrer le temps de course du volet",
-      "description": "Mesure les temps de course en montée et en descente d'un volet temporisé sur le bus SCS et les enregistre : le volet est entièrement monté, puis entièrement descendu (chronométré), puis de nouveau entièrement monté (chronométré). Les volets sont calibrés un par un pour chaque passerelle."
+      "name": "Calibrer le temps de course de l'ouvrant",
+      "description": "Mesure les temps de course en ouverture et en fermeture d'un ouvrant temporisé sur le bus SCS et les enregistre : l'ouvrant est amené en fin de course haute, puis fermé complètement (mesuré), puis ouvert complètement (mesuré). Les ouvrants sont calibrés un par un pour chaque passerelle."
     },
     "stop_cover_calibration": {
-      "name": "Arrêter la calibration des volets",
-      "description": "Arrête la calibration du temps de course en cours et annule celles en attente ; le volet en mouvement est arrêté et rien n'est enregistré.",
+      "name": "Arrêter la calibration des ouvrants",
+      "description": "Arrête la calibration du temps de course en cours et annule celles en attente ; l'ouvrant en mouvement est arrêté et rien n'est enregistré.",
       "fields": {
         "gateway": {
           "name": "Passerelle",
@@ -434,8 +573,8 @@
       }
     },
     "set_cover_travel_time": {
-      "name": "Définir le temps de course du volet",
-      "description": "Enregistre manuellement les temps de course physiques d'un volet temporisé au lieu de les calibrer sur le bus.",
+      "name": "Définir le temps de course de l'ouvrant",
+      "description": "Enregistre manuellement les temps de course physiques d'un ouvrant temporisé au lieu de les calibrer sur le bus.",
       "fields": {
         "travel_time": {
           "name": "Temps de course",
@@ -451,11 +590,11 @@
         },
         "slat_time": {
           "name": "Temps d'orientation des lames",
-          "description": "Secondes nécessaires aux lames d'un store vénitien pour une rotation complète (0.5-10). Utilisé uniquement par les volets ayant slat_tilt activé."
+          "description": "Secondes nécessaires aux lames d'un store vénitien pour une rotation complète (0.5-10). Utilisé uniquement par les ouvrants ayant slat_tilt activé."
         },
         "copied_from": {
           "name": "Copié depuis",
-          "description": "Le volet dont ces temps ont été repris ; la source est alors indiquée comme \"copied\" au lieu de \"manual\"."
+          "description": "L'ouvrant dont ces temps ont été repris ; la source est alors indiquée comme \"copied\" au lieu de \"manual\"."
         },
         "min_motor_pulse": {
           "name": "Seuil de démarrage du moteur",
@@ -464,7 +603,7 @@
       }
     },
     "reset_cover_travel_time": {
-      "name": "Réinitialiser le temps de course du volet",
+      "name": "Réinitialiser le temps de course de l'ouvrant",
       "description": "Oublie les temps de course mesurés ou définis manuellement et revient au travel_time de myhome.yaml ou à la valeur par défaut de 25 s."
     },
     "cancel_cover_request": {
@@ -477,16 +616,47 @@
     }
   },
   "issues": {
+    "invalid_decoder": {
+      "title": "Le décodeur {decoder} est une entité {platform} et est ignoré",
+      "description": "L'emplacement de décodeur pointe vers `{decoder}`, qui appartient à l'intégration `{platform}`. Un décodeur doit être le lecteur de streaming physique raccordé à la matrice ; une zone MyHOME ou un lecteur Music Assistant renverrait l'audio sur lui-même, c'est pourquoi MyHOME ignore cet emplacement.\n\nOuvrez Configurer sur la passerelle et sélectionnez l'entité matérielle réelle (Squeezelite, WiiM, Cambridge Audio, Cast, ...)."
+    },
+    "ambiguous_companion": {
+      "title": "Plusieurs compagnons de streaming trouvés pour {decoder}",
+      "description": "`{decoder}` nécessite un moteur de rendu DLNA / UPnP / Cast du même appareil pour accepter les URL de flux, mais plusieurs appareils correspondent : {candidates}.\n\nMyHOME ne devine pas. Ouvrez Configurer sur la passerelle et définissez le *compagnon de streaming* de cet emplacement de décodeur sur la bonne entité."
+    },
+    "multiple_audio_gateways": {
+      "title": "Plusieurs passerelles gèrent des zones audio",
+      "description": "Des zones audio sont configurées sur plusieurs passerelles ({gateways}). L'adressage audio ne transporte pas encore l'interface de bus, de sorte que les zones de deux matrices audio peuvent entrer en collision sur le même numéro de pièce, la même entité et le même environnement (ticket #426).\n\nConservez la matrice audio sur une seule passerelle jusqu'à la résolution de ce problème."
+    },
+    "unresponsive_zone": {
+      "title": "La zone de chauffage {device} ne répond plus ({gateway})",
+      "description": "La zone de chauffage {device} sur {gateway} n'a pas répondu à sa demande d'état lors de deux redémarrages consécutifs ; MyHOME a donc cessé de l'interroger au démarrage (chaque requête sans réponse bloque la file de commandes de la passerelle pendant plusieurs secondes). Si la zone n'existe plus, supprimez son appareil ou son entité dans Home Assistant. Si elle existe toujours, ce problème disparaîtra dès qu'elle émettra une trame, et elle sera de nouveau interrogée au bout d'une semaine."
+    },
     "unconfigured_timezone": {
-      "title": "Unconfigured timezone on MyHOME gateway ({gateway})",
-      "description": "The MyHOME gateway {gateway} is reporting an unconfigured timezone (999). This will cause incorrect timestamps in the bus monitor and potentially alarm logs.\\n\\nPlease log into the gateway web UI or MyHOME Suite and configure a valid timezone, then restart the gateway."
+      "title": "Fuseau horaire non configuré sur la passerelle MyHOME ({gateway})",
+      "description": "La passerelle MyHOME {gateway} signale un fuseau horaire non configuré (code par défaut « 999 »). Cela peut provoquer des erreurs d'analyse de la date et de l'heure ou la perte de messages de diagnostic de la passerelle.\n\nVeuillez vous connecter à l'interface web de la passerelle ou à MyHOME Suite pour configurer un fuseau horaire valide, puis redémarrez la passerelle."
     },
     "unknown_gateway_model": {
       "title": "Code de type d'appareil de passerelle inconnu ({code})",
       "description": "La passerelle a signalé un code de type d'appareil matériel ({code}) inconnu pour l'intégration MyHOME. Veuillez cliquer sur « En savoir plus » pour ouvrir un ticket GitHub et joindre une trace de diagnostic afin que nous puissions ajouter la prise en charge de ce modèle."
     },
     "incompatible_decoder_platform": {
-      "title": "Le décodeur {decoder} utilise une intégration non prise en charge ({platform})"
+      "title": "Le décodeur {decoder} utilise une intégration non prise en charge ({platform})",
+      "fix_flow": {
+        "step": {
+          "confirm_companion": {
+            "title": "Utiliser le compagnon de streaming DLNA",
+            "description": "Le décodeur configuré `{decoder}` ({platform}) ne prend pas en charge les URL de flux HTTP directes. Cependant, une entité DLNA Digital Media Renderer compatible a été détectée pour cet appareil : `{companion}`.\n\nCliquez sur **Valider** pour mettre à jour automatiquement la configuration de votre décodeur MyHOME afin d'utiliser `{companion}`."
+          },
+          "missing_companion": {
+            "title": "Moteur de rendu DLNA introuvable",
+            "description": "Le décodeur configuré `{decoder}` ({platform}) nécessite l'intégration DLNA Digital Media Renderer pour accepter les URL de flux provenant de Music Assistant.\n\nHome Assistant n'a pas encore configuré DLNA pour cet appareil. Veuillez accéder à **Paramètres → Appareils et services**, ajouter l'intégration **DLNA Digital Media Renderer** pour votre appareil, puis cliquer sur **Valider** pour terminer."
+          }
+        },
+        "abort": {
+          "companion_still_missing": "Aucune entité DLNA Digital Media Renderer n'a été trouvée pour cet appareil. Veuillez configurer DLNA et réessayer."
+        }
+      }
     },
     "gateway_authentication_failed": {
       "title": "Échec de l'authentification de la passerelle MyHOME {gateway}",
@@ -494,11 +664,11 @@
     },
     "central_remote_control_disabled": {
       "title": "Contrôle à distance désactivé sur la centrale de chauffage {device} ({gateway})",
-      "description": "La centrale 99 zones {device} (WHO {who}, adresse `{where}`) sur {gateway} a signalé l'état OpenWebNet `*4*20*#0##` (`Remote control disabled` / *Telegestione disabilitata*).\n\nTant que le contrôle à distance est désactivé sur la centrale physique (ex. BTicino 3550), la passerelle acquitte les commandes OpenWebNet avec `*#*1##`, mais la centrale ignore les modifications de consigne et de mode envoyées par Home Assistant.\n\nActivez le **Contrôle à distance** (*Telegestione*) dans le menu des paramètres de la centrale physique. Ce problème se résout automatiquement dès que la centrale signale `*4*21*#0##` (`Remote control enabled`)."
+      "description": "La centrale {device} (WHO {who}, adresse `{where}`) sur {gateway} a signalé l'état OpenWebNet `*4*20*{where}##` (`Remote control disabled` / *Telegestione disabilitata*).\n\nTant que le contrôle à distance est désactivé sur la centrale physique (ex. BTicino 3550 / 4695), la passerelle acquitte les commandes OpenWebNet avec `*#*1##`, mais la centrale ignore les modifications de consigne et de mode envoyées par Home Assistant.\n\nActivez le **Contrôle à distance** (*Telegestione*) dans le menu des paramètres de la centrale physique. Ce problème se résout automatiquement dès que la centrale signale `*4*21*{where}##` (`Remote control enabled`)."
     },
     "central_battery_fault": {
       "title": "Défaut de batterie de secours sur la centrale de chauffage {device} ({gateway})",
-      "description": "La centrale 99 zones {device} (WHO {who}, adresse `{where}`) sur {gateway} a signalé l'état OpenWebNet `*4*31*#0##` (`Central unit battery KO`).\n\nVérifiez ou remplacez la batterie de secours de la centrale physique (ex. BTicino 3550) afin de préserver les programmes hebdomadaires et l'horloge en cas de coupure de courant. Ce problème se résout automatiquement au prochain rapport d'état (`*#4*#0##`) lorsque `*4*31*#0##` n'est plus émis."
+      "description": "La centrale {device} (WHO {who}, adresse `{where}`) sur {gateway} a signalé l'état OpenWebNet `*4*31*{where}##` (`Central unit battery KO`).\n\nVérifiez ou remplacez la batterie de secours de la centrale physique (ex. BTicino 3550 / 4695) afin de préserver les programmes hebdomadaires et l'horloge en cas de coupure de courant. Ce problème se résout automatiquement au prochain rapport d'état (`*#4*{where}##`) lorsque `*4*31*{where}##` n'est plus émis."
     },
     "unmapped_device_status": {
       "title": "{device} signale un état non documenté",
@@ -545,17 +715,246 @@
     "legacy_yaml_imported": {
       "title": "Configuration myhome.yaml importée pour {gateway}",
       "description": "La configuration des appareils de `myhome.yaml` pour {gateway} a été copiée dans les options de l'entrée de configuration Home Assistant. Tant que `myhome.yaml` existe, il reste la référence et la copie suit ses modifications. Si le fichier est supprimé ou devient illisible, les appareils conservent la configuration de la dernière copie."
+    },
+    "cover_calibration_cutoff": {
+      "title": "{name} : l'actionneur s'est arrêté à la limite de {limit} s",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Définir le temps de course de l'ouvrant",
+            "description": "La calibration automatique s'est arrêtée après {seconds} s à la limite de temps de marche de {limit} s de l'actionneur plutôt qu'en butée physique.\n\nChoisissez comment calibrer **{name}** :",
+            "menu_options": {
+              "timed_close_ready": "Mesure guidée Démarrer → Arrêter",
+              "manual_entry": "Saisir les temps de course manuellement",
+              "reset_default": "Réinitialiser au temps de course par défaut"
+            }
+          },
+          "timed_close_ready": {
+            "title": "Étape 1 sur 2 : prêt à mesurer la fermeture",
+            "description": "Assurez-vous que l'ouvrant **{name}** est complètement ouvert, puis cliquez sur **Valider** pour lancer la fermeture. Préparez-vous à cliquer de nouveau sur **Valider** dès que la butée basse est atteinte."
+          },
+          "timed_close_stop": {
+            "title": "Étape 1 sur 2 : fermeture en cours — cliquez sur Valider en butée",
+            "description": "**{name}** se ferme. Cliquez sur **Valider** dès que la butée basse est atteinte (fermer cette fenêtre arrête immédiatement le moteur)."
+          },
+          "timed_close_retry": {
+            "title": "Étape 1 sur 2 : mesure de fermeture écartée",
+            "description": "**{name}** s'est arrêté avant que vous ne cliquiez sur **Valider** (par exemple à la limite de temps de marche de l'actionneur ou à la suite d'une commande externe), ou la durée mesurée était hors de la plage valide de 1 à 300 s ; cette course a donc été écartée.\n\nAssurez-vous que **{name}** est complètement ouvert et à l'arrêt, puis répétez la mesure de fermeture ou saisissez les temps manuellement :",
+            "menu_options": {
+              "timed_close_ready": "Répéter la mesure de fermeture",
+              "manual_entry": "Saisir les temps de course manuellement"
+            }
+          },
+          "timed_close_check": {
+            "title": "Étape 1 sur 2 : confirmer la butée basse",
+            "description": "Temps de fermeture enregistré pour **{name}** : **{down} s**.\n\nL'ouvrant **{name}** a-t-il physiquement atteint sa butée **complètement fermée** au moment précis où vous avez cliqué sur **Valider** ?",
+            "menu_options": {
+              "timed_open_ready": "Oui — passer à la mesure d'ouverture",
+              "timed_close_ready": "Non — répéter la mesure de fermeture",
+              "manual_entry": "Saisir les temps de course manuellement"
+            }
+          },
+          "timed_open_ready": {
+            "title": "Étape 2 sur 2 : prêt à mesurer l'ouverture",
+            "description": "Temps de fermeture confirmé pour **{name}** : **{down} s**. L'ouverture est mesurée séparément car soulever le poids de l'ouvrant contre la gravité est généralement plus lent.\n\nAssurez-vous que **{name}** est complètement fermé, puis cliquez sur **Valider** pour lancer l'ouverture. Préparez-vous à cliquer de nouveau sur **Valider** dès que la butée haute est atteinte."
+          },
+          "timed_open_stop": {
+            "title": "Étape 2 sur 2 : ouverture en cours — cliquez sur Valider en butée",
+            "description": "**{name}** s'ouvre. Cliquez sur **Valider** dès que la butée haute est atteinte (fermer cette fenêtre arrête immédiatement le moteur)."
+          },
+          "timed_open_retry": {
+            "title": "Étape 2 sur 2 : mesure d'ouverture écartée",
+            "description": "**{name}** s'est arrêté avant que vous ne cliquiez sur **Valider** (par exemple à la limite de temps de marche de l'actionneur ou à la suite d'une commande externe), ou la durée mesurée était hors de la plage valide de 1 à 300 s ; cette course a donc été écartée.\n\nAssurez-vous que **{name}** est complètement fermé et à l'arrêt, puis répétez la mesure d'ouverture ou saisissez les temps manuellement :",
+            "menu_options": {
+              "timed_open_ready": "Répéter la mesure d'ouverture",
+              "manual_entry": "Saisir les temps de course manuellement"
+            }
+          },
+          "timed_open_check": {
+            "title": "Étape 2 sur 2 : confirmer la butée haute",
+            "description": "Temps d'ouverture enregistré pour **{name}** : **{up} s**.\n\nL'ouvrant **{name}** a-t-il physiquement atteint sa butée **complètement ouverte** au moment précis où vous avez cliqué sur **Valider** ?",
+            "menu_options": {
+              "confirm_save": "Oui — vérifier et enregistrer les temps de course",
+              "timed_open_ready": "Non — répéter la mesure d'ouverture",
+              "manual_entry": "Saisir les temps de course manuellement"
+            }
+          },
+          "manual_entry": {
+            "title": "Saisir les temps de course de l'ouvrant",
+            "description": "Saisissez les temps complets de fermeture et d'ouverture (en secondes) pour **{name}**.",
+            "data": {
+              "travel_time_down": "Temps de course en fermeture (secondes)",
+              "travel_time_up": "Temps de course en ouverture (secondes)"
+            }
+          },
+          "confirm_save": {
+            "title": "Vérifier et enregistrer les temps de course",
+            "description": "Temps de course mesurés pour **{name}** : fermeture **{down} s**, ouverture **{up} s**.\n\nAjustez si nécessaire puis cliquez sur **Valider** pour enregistrer.",
+            "data": {
+              "travel_time_down": "Temps de course en fermeture (secondes)",
+              "travel_time_up": "Temps de course en ouverture (secondes)"
+            }
+          },
+          "reset_default": {
+            "title": "Réinitialiser le temps de course de l'ouvrant",
+            "description": "Cliquez sur **Valider** pour effacer les temps de course enregistrés pour **{name}** et revenir à `myhome.yaml` ou à la valeur par défaut de 25 s."
+          }
+        },
+        "abort": {
+          "cover_missing": "L'entité de l'ouvrant n'est plus disponible.",
+          "cover_unavailable": "L'ouvrant ou sa passerelle est actuellement indisponible. Rétablissez la connexion de la passerelle et réessayez.",
+          "cover_locked": "L'actionneur de l'ouvrant est actuellement verrouillé (WHO=14). Déverrouillez-le avant de lancer une mesure guidée.",
+          "calibration_in_progress": "Une autre calibration ou session de mesure guidée est déjà en cours pour cet ouvrant ou cette passerelle.",
+          "cover_reports_position": "Cet ouvrant signale nativement sa position ; la calibration du temps de course ne s'applique pas et l'entrée obsolète a été supprimée.",
+          "save_failed": "Échec de l'enregistrement des temps de course de l'ouvrant."
+        },
+        "error": {
+          "panel_timing_managed": "Les temps de course sont gérés par le panneau MyHOME. Terminez la mesure et retirez le profil attribué avant d’utiliser les services de temporisation natifs.",
+          "invalid_travel_time": "Veuillez saisir des temps de course valides dans la plage autorisée."
+        }
+      }
+    },
+    "cover_legacy_calibration_cutoff": {
+      "title": "{name} : le temps de course enregistré correspond à une limite de l'actionneur",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Définir le temps de course de l'ouvrant",
+            "description": "Les temps de course enregistrés sont de {down} s (fermeture) et {up} s (ouverture), ce qui correspond à une limite de l'actionneur.\n\nChoisissez comment calibrer **{name}** :",
+            "menu_options": {
+              "timed_close_ready": "Mesure guidée Démarrer → Arrêter",
+              "manual_entry": "Saisir les temps de course manuellement",
+              "reset_default": "Réinitialiser au temps de course par défaut"
+            }
+          },
+          "timed_close_ready": {
+            "title": "Étape 1 sur 2 : prêt à mesurer la fermeture",
+            "description": "Assurez-vous que l'ouvrant **{name}** est complètement ouvert, puis cliquez sur **Valider** pour lancer la fermeture. Préparez-vous à cliquer de nouveau sur **Valider** dès que la butée basse est atteinte."
+          },
+          "timed_close_stop": {
+            "title": "Étape 1 sur 2 : fermeture en cours — cliquez sur Valider en butée",
+            "description": "**{name}** se ferme. Cliquez sur **Valider** dès que la butée basse est atteinte (fermer cette fenêtre arrête immédiatement le moteur)."
+          },
+          "timed_close_retry": {
+            "title": "Étape 1 sur 2 : mesure de fermeture écartée",
+            "description": "**{name}** s'est arrêté avant que vous ne cliquiez sur **Valider** (par exemple à la limite de temps de marche de l'actionneur ou à la suite d'une commande externe), ou la durée mesurée était hors de la plage valide de 1 à 300 s ; cette course a donc été écartée.\n\nAssurez-vous que **{name}** est complètement ouvert et à l'arrêt, puis répétez la mesure de fermeture ou saisissez les temps manuellement :",
+            "menu_options": {
+              "timed_close_ready": "Répéter la mesure de fermeture",
+              "manual_entry": "Saisir les temps de course manuellement"
+            }
+          },
+          "timed_close_check": {
+            "title": "Étape 1 sur 2 : confirmer la butée basse",
+            "description": "Temps de fermeture enregistré pour **{name}** : **{down} s**.\n\nL'ouvrant **{name}** a-t-il physiquement atteint sa butée **complètement fermée** au moment précis où vous avez cliqué sur **Valider** ?",
+            "menu_options": {
+              "timed_open_ready": "Oui — passer à la mesure d'ouverture",
+              "timed_close_ready": "Non — répéter la mesure de fermeture",
+              "manual_entry": "Saisir les temps de course manuellement"
+            }
+          },
+          "timed_open_ready": {
+            "title": "Étape 2 sur 2 : prêt à mesurer l'ouverture",
+            "description": "Temps de fermeture confirmé pour **{name}** : **{down} s**. L'ouverture est mesurée séparément car soulever le poids de l'ouvrant contre la gravité est généralement plus lent.\n\nAssurez-vous que **{name}** est complètement fermé, puis cliquez sur **Valider** pour lancer l'ouverture. Préparez-vous à cliquer de nouveau sur **Valider** dès que la butée haute est atteinte."
+          },
+          "timed_open_stop": {
+            "title": "Étape 2 sur 2 : ouverture en cours — cliquez sur Valider en butée",
+            "description": "**{name}** s'ouvre. Cliquez sur **Valider** dès que la butée haute est atteinte (fermer cette fenêtre arrête immédiatement le moteur)."
+          },
+          "timed_open_retry": {
+            "title": "Étape 2 sur 2 : mesure d'ouverture écartée",
+            "description": "**{name}** s'est arrêté avant que vous ne cliquiez sur **Valider** (par exemple à la limite de temps de marche de l'actionneur ou à la suite d'une commande externe), ou la durée mesurée était hors de la plage valide de 1 à 300 s ; cette course a donc été écartée.\n\nAssurez-vous que **{name}** est complètement fermé et à l'arrêt, puis répétez la mesure d'ouverture ou saisissez les temps manuellement :",
+            "menu_options": {
+              "timed_open_ready": "Répéter la mesure d'ouverture",
+              "manual_entry": "Saisir les temps de course manuellement"
+            }
+          },
+          "timed_open_check": {
+            "title": "Étape 2 sur 2 : confirmer la butée haute",
+            "description": "Temps d'ouverture enregistré pour **{name}** : **{up} s**.\n\nL'ouvrant **{name}** a-t-il physiquement atteint sa butée **complètement ouverte** au moment précis où vous avez cliqué sur **Valider** ?",
+            "menu_options": {
+              "confirm_save": "Oui — vérifier et enregistrer les temps de course",
+              "timed_open_ready": "Non — répéter la mesure d'ouverture",
+              "manual_entry": "Saisir les temps de course manuellement"
+            }
+          },
+          "manual_entry": {
+            "title": "Saisir les temps de course de l'ouvrant",
+            "description": "Saisissez les temps complets de fermeture et d'ouverture (en secondes) pour **{name}**.",
+            "data": {
+              "travel_time_down": "Temps de course en fermeture (secondes)",
+              "travel_time_up": "Temps de course en ouverture (secondes)"
+            }
+          },
+          "confirm_save": {
+            "title": "Vérifier et enregistrer les temps de course",
+            "description": "Temps de course mesurés pour **{name}** : fermeture **{down} s**, ouverture **{up} s**.\n\nAjustez si nécessaire puis cliquez sur **Valider** pour enregistrer.",
+            "data": {
+              "travel_time_down": "Temps de course en fermeture (secondes)",
+              "travel_time_up": "Temps de course en ouverture (secondes)"
+            }
+          },
+          "reset_default": {
+            "title": "Réinitialiser le temps de course de l'ouvrant",
+            "description": "Cliquez sur **Valider** pour effacer les temps de course enregistrés pour **{name}** et revenir à `myhome.yaml` ou à la valeur par défaut de 25 s."
+          }
+        },
+        "abort": {
+          "cover_missing": "L'entité de l'ouvrant n'est plus disponible.",
+          "cover_unavailable": "L'ouvrant ou sa passerelle est actuellement indisponible. Rétablissez la connexion de la passerelle et réessayez.",
+          "cover_locked": "L'actionneur de l'ouvrant est actuellement verrouillé (WHO=14). Déverrouillez-le avant de lancer une mesure guidée.",
+          "calibration_in_progress": "Une autre calibration ou session de mesure guidée est déjà en cours pour cet ouvrant ou cette passerelle.",
+          "cover_reports_position": "Cet ouvrant signale nativement sa position ; la calibration du temps de course ne s'applique pas et l'entrée obsolète a été supprimée.",
+          "save_failed": "Échec de l'enregistrement des temps de course de l'ouvrant."
+        },
+        "error": {
+          "panel_timing_managed": "Les temps de course sont gérés par le panneau MyHOME. Terminez la mesure et retirez le profil attribué avant d’utiliser les services de temporisation natifs.",
+          "invalid_travel_time": "Veuillez saisir des temps de course valides dans la plage autorisée."
+        }
+      }
     }
   },
   "exceptions": {
+    "panel_timing_managed": {
+      "message": "Les temps de course sont gérés par le panneau MyHOME. Terminez la mesure et retirez le profil attribué avant d’utiliser les services de temporisation natifs."
+    },
     "alarm_read_only": {
       "message": "{name} est en lecture seule : armez et désarmez via les commandes AUX programmées sur la centrale"
     },
     "fan_speed_zone_only": {
       "message": "{name} n'a pas de vitesse de ventilation propre : seule une zone (1-99) peut en avoir une"
     },
+    "fan_speed_no_fancoil_in_heating_season": {
+      "message": "{name} n'a pas de ventilo-convecteur en saison de chauffage"
+    },
+    "fan_speed_no_fancoil_in_cooling_season": {
+      "message": "{name} n'a pas de ventilo-convecteur en saison de climatisation"
+    },
     "auto_standalone_zone": {
       "message": "{name} est un thermostat autonome : la centrale n'a pas de programme pour lui"
+    },
+    "setpoint_not_taken": {
+      "message": "{name} n'a pas pris en compte la consigne de {temperature} °C, ni via la centrale ni directement : il signale toujours {reported} °C"
+    },
+    "setpoint_refused": {
+      "message": "{name} : la passerelle a refusé l'écriture de la consigne ({frame})"
+    },
+    "zone_no_setpoint_known": {
+      "message": "{name} n'a pas encore signalé de consigne : définissez d'abord une température"
+    },
+    "zone_command_refused": {
+      "message": "{name} : la passerelle a refusé {frame}"
+    },
+    "central_command_refused": {
+      "message": "{name} : la passerelle a refusé {frame}"
+    },
+    "central_command_not_written": {
+      "message": "{name} : la passerelle n'a pas écrit {frame} dans les 15 secondes ; la commande a été retirée"
+    },
+    "central_command_unconfirmed": {
+      "message": "{name} : la passerelle n'a pas confirmé {frame} ; la commande a peut-être tout de même atteint la centrale"
+    },
+    "setpoint_not_taken_via_central": {
+      "message": "{name} n'a pas pris en compte la consigne de {temperature} °C envoyée via la centrale ({frame}) : il signale toujours {reported} °C. S'il s'agit d'un thermostat autonome, ajoutez sa zone dans « Thermostats autonomes » dans les options de la passerelle (ou définissez `standalone: true` dans myhome.yaml)"
     },
     "zone_heat_in_conditioning_season": {
       "message": "{name} suit la centrale, qui est en saison de climatisation : changez la saison sur la centrale"
@@ -579,10 +978,10 @@
       "message": "{name} : aucun état d'arrêt de l'actionneur dans les {timeout} s - il ne signale peut-être pas son état ; définissez travel_time manuellement"
     },
     "calibration_actuator_cutoff_open": {
-      "message": "{name} : la course d'ouverture s'est terminée après {seconds} s, à la limite de temps de marche de {limit} s de l'actionneur, pas en butée ; l'actionneur ne peut pas mesurer ce volet - utilisez le chronomètre (Stop & Save) ou définissez travel_time manuellement"
+      "message": "{name} : la course d'ouverture s'est terminée après {seconds} s, à la limite de temps de marche de {limit} s de l'actionneur, pas en butée ; l'actionneur ne peut pas mesurer cet ouvrant automatiquement — utilisez le flux guidé de mesure manuelle dans Paramètres -> Système -> Réparations, ou mesurez une course manuellement (last_run_seconds) et enregistrez-la avec myhome.set_cover_travel_time"
     },
     "calibration_actuator_cutoff_close": {
-      "message": "{name} : la course de fermeture s'est terminée après {seconds} s, à la limite de temps de marche de {limit} s de l'actionneur, pas en butée ; l'actionneur ne peut pas mesurer ce volet - utilisez le chronomètre (Stop & Save) ou définissez travel_time manuellement"
+      "message": "{name} : la course de fermeture s'est terminée après {seconds} s, à la limite de temps de marche de {limit} s de l'actionneur, pas en butée ; l'actionneur ne peut pas mesurer cet ouvrant automatiquement — utilisez le flux guidé de mesure manuelle dans Paramètres -> Système -> Réparations, ou mesurez une course manuellement (last_run_seconds) et enregistrez-la avec myhome.set_cover_travel_time"
     },
     "cover_reports_position": {
       "message": "{name} signale sa position (Dimension 10 / advanced: true) ; la calibration du temps de course ne s'y applique pas. S'il s'agit d'un actionneur temporisé standard (ex. F411) qui ne prend pas en charge la dimension 10, définissez advanced: false ou retirez advanced: true dans myhome.yaml."
@@ -597,7 +996,7 @@
       "message": "{name} : course d'ouverture invraisemblable de {seconds} s ; non enregistrée"
     },
     "travel_time_missing": {
-      "message": "Au moins travel_time, travel_time_down/up ou min_motor_pulse doit être indiqué"
+      "message": "Au moins travel_time, travel_time_down/up, slat_time ou min_motor_pulse doit être indiqué"
     },
     "travel_time_out_of_range": {
       "message": "{field} doit être compris entre {min} s et {max} s"
@@ -607,6 +1006,12 @@
     },
     "cover_busy_calibrating": {
       "message": "{entity_id} est en cours de calibration ; réessayez lorsqu'elle sera terminée"
+    },
+    "cover_position_unknown": {
+      "message": "{name} : la position est inconnue tant que l'ouvrant n'a pas été complètement ouvert ou fermé au moins une fois"
+    },
+    "cover_tilt_position_unknown": {
+      "message": "{name} : l'inclinaison des lames est inconnue tant que les lames n'ont pas été orientées en ouverture ou en fermeture complète au moins une fois"
     },
     "cover_busy_moving": {
       "message": "{name} est en mouvement ; arrêtez-le avant d'orienter les lames"
@@ -647,6 +1052,15 @@
     "decoder_wake_timeout": {
       "message": "{entity_id}: le décodeur {decoder} ne s'est pas réveillé dans les 5 secondes"
     },
+    "unknown_station": {
+      "message": "{entity_id} : station inconnue « {station} »"
+    },
+    "frequency_out_of_range": {
+      "message": "{entity_id} : {frequency} MHz est en dehors de la bande FM"
+    },
+    "invalid_tuner_media": {
+      "message": "{entity_id} : « {media_id} » n'est ni une station ni une fréquence"
+    },
     "seek_not_supported": {
       "message": "{entity_id} : la recherche de fréquence n'est prise en charge que sur les entités tuner"
     },
@@ -659,8 +1073,29 @@
     "volume_not_finite": {
       "message": "{entity_id} : le niveau de volume {volume} n'est pas un nombre fini valide"
     },
+    "scenario_plus_gateway_not_found": {
+      "message": "Passerelle « {gateway} » introuvable pour la commande scénario plus"
+    },
+    "scenario_plus_no_gateway": {
+      "message": "Aucune passerelle MyHOME active trouvée"
+    },
+    "scenario_plus_missing_where": {
+      "message": "Aucune adresse WHERE ou aucun objet spécifié pour la commande scénario plus"
+    },
+    "scenario_plus_unknown_action": {
+      "message": "Action scénario plus inconnue « {action} »"
+    },
+    "scenario_plus_command_invalid": {
+      "message": "Impossible de construire la commande scénario plus pour l'adresse WHERE « {where} » et l'action « {action} »"
+    },
     "thermo_switch_no_timer": {
       "message": "{name} est un actionneur thermique WHO=4 et ne prend pas en charge les temporisations matérielles sur bus WHO=1 ; utilisez plutôt un délai d'automatisation Home Assistant."
+    },
+    "thermo_switch_interface_write_refused": {
+      "message": "{name} se trouve derrière l'interface de bus {interface} et cette passerelle n'achemine pas le WHO 4 à travers elle : écrire `{where}` commuterait un actionneur du bus local. Configurez plutôt une commande marche et une commande arrêt pour cet interrupteur."
+    },
+    "thermo_switch_write_refused": {
+      "message": "{name} : la passerelle a refusé {frames}"
     },
     "invert_switch_no_timer": {
       "message": "{name} est un interrupteur de configuration de capteur binaire et ne prend pas en charge les temporisations matérielles sur bus WHO=1."
@@ -671,11 +1106,53 @@
     "lock_command_rejected": {
       "message": "{name} : la passerelle {gateway} a refusé ou ignoré la commande d'ouverture WHO=6 ({frame})"
     },
+    "impulse_pulse_not_sent": {
+      "message": "{name} : l'impulsion n'a pas été envoyée (dans le délai de garde de {deadband} s, ou une autre impulsion est en cours d'écriture)"
+    },
+    "impulse_pulse_send_failed": {
+      "message": "{name} : l'impulsion n'a pas été envoyée ({error})"
+    },
+    "impulse_pulse_unconfirmed": {
+      "message": "{name} : l'impulsion n'a pas été confirmée par la passerelle ({error}) ; le relais a pu commuter ou non : vérifiez la porte avant de réessayer"
+    },
+    "impulse_relay_not_released": {
+      "message": "{name} : l'impulsion n'a pas été envoyée : le relais de l'impulsion précédente n'a pas pu être relâché"
+    },
+    "impulse_stop_not_sent": {
+      "message": "{name} : l'impulsion d'arrêt n'a pas été envoyée"
+    },
+    "impulse_stop_unconfirmed": {
+      "message": "{name} : l'impulsion d'arrêt n'a pas été confirmée par la passerelle ; la porte est peut-être encore en mouvement : vérifiez-la"
+    },
     "lock_command_timeout": {
       "message": "{name} : la commande d'ouverture portier n'a pas été confirmée dans un délai de {timeout} s ; elle a été retirée si elle n'avait pas encore été envoyée"
     },
     "lock_command_failed": {
       "message": "{name} : échec de la commande d'ouverture portier : {error}"
+    },
+    "command_rejected": {
+      "message": "{name} : la passerelle {gateway} a rejeté la commande ({frame}) avec NACK"
+    },
+    "command_not_delivered": {
+      "message": "{name} : la commande ({frame}) n'a pas pu être envoyée à la passerelle {gateway}, ou la connexion a été perdue avant sa réponse ; elle a peut-être été exécutée"
+    },
+    "command_not_confirmed": {
+      "message": "{name} : la passerelle {gateway} n'a pas confirmé la commande ({frame}) à temps ; elle a peut-être été exécutée"
+    },
+    "gateway_not_found": {
+      "message": "Passerelle « {gateway} » introuvable"
+    },
+    "no_gateway_loaded": {
+      "message": "Aucune passerelle MyHOME n'est configurée"
+    },
+    "send_message_invalid_frame": {
+      "message": "« {message} » n'est pas une trame OpenWebNet valide ; rien n'a été envoyé"
+    },
+    "send_message_refused_frame": {
+      "message": "Refus d'envoyer « {message} » : cette trame est bloquée par mesure de sécurité ; rien n'a été envoyé"
+    },
+    "sync_time_unsupported_offset": {
+      "message": "Impossible de synchroniser l'horloge de la passerelle pour le fuseau horaire « {timezone} » : {error}. OpenWebNet ne prend en charge que les décalages UTC d'heures entières."
     }
   },
   "entity": {
@@ -690,7 +1167,7 @@
         "name": "Calibrer le temps de course"
       },
       "calibrate_all_covers": {
-        "name": "Calibrer tous les volets"
+        "name": "Calibrer tous les ouvrants"
       },
       "tuner_seek_up": {
         "name": "Recherche avant"
@@ -702,6 +1179,9 @@
     "number": {
       "tuner_frequency": {
         "name": "Fréquence"
+      },
+      "min_position_delta": {
+        "name": "Pas de position minimal"
       }
     },
     "sensor": {
@@ -710,6 +1190,9 @@
       },
       "energy_month": {
         "name": "Énergie (mois en cours)"
+      },
+      "actuator_output_level": {
+        "name": "Niveau de sortie actionneur {actuator}"
       }
     },
     "switch": {
@@ -735,7 +1218,7 @@
     "delegated_whos": {
       "options": {
         "1": "1 - Éclairage",
-        "2": "2 - Volets / stores",
+        "2": "2 - Automatisme / ouvrants",
         "4": "4 - Thermorégulation",
         "5": "5 - Alarme anti-intrusion",
         "6": "6 - Portier",
@@ -747,6 +1230,100 @@
         "22": "22 - Diffusion sonore (matrice audio)",
         "25": "25 - Scénarios CEN+"
       }
+    },
+    "expose_who": {
+      "options": {
+        "1": "WHO 1 — Éclairage / Interrupteur / Actionneur virtuel",
+        "2": "WHO 2 — Automatisme / Ouvrant",
+        "4": "WHO 4 — Sonde de température (Dimension 0)",
+        "13": "WHO 13 — Horloge du bus et heure d'été",
+        "18": "WHO 18 — Compteur d'énergie / puissance"
+      }
+    },
+    "expose_bus_interface": {
+      "options": {
+        "none": "Bus SCS principal (sans interface F422)",
+        "01": "Interface 01 (#4#01)",
+        "02": "Interface 02 (#4#02)",
+        "03": "Interface 03 (#4#03)",
+        "04": "Interface 04 (#4#04)",
+        "05": "Interface 05 (#4#05)",
+        "06": "Interface 06 (#4#06)",
+        "07": "Interface 07 (#4#07)",
+        "08": "Interface 08 (#4#08)",
+        "09": "Interface 09 (#4#09)",
+        "11": "Interface 11 (#4#11)",
+        "12": "Interface 12 (#4#12)",
+        "13": "Interface 13 (#4#13)",
+        "14": "Interface 14 (#4#14)",
+        "15": "Interface 15 (#4#15)"
+      }
+    },
+    "expose_who13_dimension": {
+      "options": {
+        "22": "22 - Heure, date et calendrier (recommandé)",
+        "0": "0 - Heure uniquement",
+        "1": "1 - Date uniquement"
+      }
+    },
+    "expose_who18_dimension": {
+      "options": {
+        "113": "113 - Puissance active (W)",
+        "51": "51 - Énergie totale (Wh)",
+        "52": "52 - Totalisateur d'énergie mensuel (Wh)",
+        "53": "53 - Énergie partielle du mois en cours (Wh)",
+        "54": "54 - Énergie partielle du jour en cours (Wh)"
+      }
+    }
+  },
+  "device_automation": {
+    "trigger_type": {
+      "pushbutton_short_press": "« {subtype} » appuyé",
+      "pushbutton_short_release": "« {subtype} » relâché après un appui court",
+      "pushbutton_long_press": "« {subtype} » maintenu enfoncé",
+      "pushbutton_long_press_repeat": "« {subtype} » maintenu enfoncé (répétition)",
+      "pushbutton_long_release": "« {subtype} » relâché après un appui long",
+      "rotary_cw_slow": "« {subtype} » tourné lentement dans le sens horaire",
+      "rotary_cw_fast": "« {subtype} » tourné rapidement dans le sens horaire",
+      "rotary_ccw_slow": "« {subtype} » tourné lentement dans le sens antihoraire",
+      "rotary_ccw_fast": "« {subtype} » tourné rapidement dans le sens antihoraire",
+      "centralized_shutter_open": "Commande centralisée d'OUVERTURE des ouvrants reçue",
+      "centralized_shutter_close": "Commande centralisée de FERMETURE des ouvrants reçue",
+      "centralized_shutter_stop": "Commande centralisée d'ARRÊT des ouvrants reçue"
+    },
+    "trigger_subtype": {
+      "button_0": "Bouton 0",
+      "button_1": "Bouton 1",
+      "button_2": "Bouton 2",
+      "button_3": "Bouton 3",
+      "button_4": "Bouton 4",
+      "button_5": "Bouton 5",
+      "button_6": "Bouton 6",
+      "button_7": "Bouton 7",
+      "button_8": "Bouton 8",
+      "button_9": "Bouton 9",
+      "button_10": "Bouton 10",
+      "button_11": "Bouton 11",
+      "button_12": "Bouton 12",
+      "button_13": "Bouton 13",
+      "button_14": "Bouton 14",
+      "button_15": "Bouton 15",
+      "button_16": "Bouton 16",
+      "button_17": "Bouton 17",
+      "button_18": "Bouton 18",
+      "button_19": "Bouton 19",
+      "button_20": "Bouton 20",
+      "button_21": "Bouton 21",
+      "button_22": "Bouton 22",
+      "button_23": "Bouton 23",
+      "button_24": "Bouton 24",
+      "button_25": "Bouton 25",
+      "button_26": "Bouton 26",
+      "button_27": "Bouton 27",
+      "button_28": "Bouton 28",
+      "button_29": "Bouton 29",
+      "button_30": "Bouton 30",
+      "button_31": "Bouton 31"
     }
   }
 }

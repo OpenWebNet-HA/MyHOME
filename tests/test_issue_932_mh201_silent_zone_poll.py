@@ -41,7 +41,7 @@ PUSHED_SETPOINT_IN_FORCE = "*#4*2*12*0205*3##"
 KNOB = "*#4*2*13*00##"  # the zones of the issue showed ``knob_pos``
 
 ON_ADD = ["*#4*2*0##", "*#4*2*13##"]
-MH201_READS = ["*#4*2*14##", "*#4*2*12##", "*#4*2#1*20##"]
+MH201_READS = ["*#4*2*14##", "*#4*2*12##", "*#4*2#1*20##", "*#4*2*19##"]
 
 
 def test_mh201_runs_the_silent_zone_poll_and_keeps_its_other_gates(hass) -> None:

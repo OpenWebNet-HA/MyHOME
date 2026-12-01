@@ -176,8 +176,8 @@ def _sound_row_cells(profile_name: str) -> str:
     from OWNd.profiles import get_gateway_profile
 
     if get_gateway_profile(profile_name).supports_who(16):
-        return "WHO 1, 2, 4, 16, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`, `*#16*0*5##`)"
-    return "WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`)"
+        return "WHO 1, 2, 4, 16, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`, `*#16*0*5##`; `*#4*#0##`, `*#4*0#0*20##` sent in place of `*#4*0##`)"
+    return "WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; `*#4*#0##`, `*#4*0#0*20##` sent in place of `*#4*0##`)"
 
 
 def test_generate_gateway_discovery_table_and_verify_oracle():
@@ -186,13 +186,18 @@ def test_generate_gateway_discovery_table_and_verify_oracle():
     assert ugp.DISCOVERY_START_MARKER in block
     assert ugp.DISCOVERY_END_MARKER in block
     # Rows whose profile has not changed between OWNd releases: the literal cells.
-    assert "| **F454** | WHO 1, 2, 4, 16, 18 | WHO 1, 2, 16, 18 (firmware drops `*#4*0##`) |" in block
-    assert "| **F452 / F453 / F453AV** | WHO 1, 2, 4, 16, 18 | WHO 1, 2, 4, 16, 18 |" in block
-    assert "| **F455** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`) |" in block
-    assert "| **MH200** *(Legacy)* | WHO 1, 2, 4, 16 | WHO 1, 2, 16 (firmware drops `*#4*0##`) |" in block
-    assert "| **MH200N** | WHO 1, 2, 4, 16 | WHO 1, 2, 4, 16 |" in block
-    assert "| **MH201** | WHO 1, 2, 4, 16, 18 | WHO 1, 2, 16, 18 (firmware drops `*#4*0##`) |" in block
-    assert "| **H4684 / H/L4684** | WHO 1, 2, 4, 16, 18 | WHO 1, 2, 16, 18 (firmware drops `*#4*0##`) |" in block
+    assert "| **F454** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 16, 18 (firmware drops `*#4*0##`; `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
+    assert "| **F459** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 16, 18 (firmware drops `*#4*0##`; `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
+    assert "| **F452 / F452V** | WHO 1, 2, 4, 16, 18 | WHO 1, 2, 4, 16, 18 |" in block
+    assert "| **F453 / F453AV** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 16, 18 (firmware drops `*#4*0##`; `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
+    assert "| **3488 / 067259** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; `*#4*#0##`, `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
+    assert "| **F460** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; `*#4*#0##`, `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
+    assert "| **F455** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
+    assert "| **F450** | WHO 4 | none (firmware drops `*#4*0##`; `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
+    assert "| **MH200** *(Legacy)* | WHO 1, 2, 4, 5, 16 | WHO 1, 2, 5, 16 (firmware drops `*#4*0##`) |" in block
+    assert "| **MH200N** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 16, 18 (firmware drops `*#4*0##`; `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
+    assert "| **MH201** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; `*#4*0#0*20##` sent in place of `*#4*0##`) |" in block
+    assert "| **H4684 / H/L4684** | WHO 1, 2, 4, 5, 16 | WHO 1, 2, 5, 16 (firmware drops `*#4*0##`) |" in block
     # Rows that follow the OWNd profile (WHO 16 on the F461 / MyHomeServer1 is being dropped
     # in OWNd): derived from the installed profile, so the test is right before and after.
     assert f"| **F461** | {_sound_row_cells('F461')} |" in block
@@ -266,16 +271,16 @@ def test_discovery_row_drops_who16_when_the_profile_does(monkeypatch: pytest.Mon
         assert ugp.sweep_whos(rows[model]) == [1, 2, 18]
         assert "WHO 22 only" in str(rows[model]["notes"])
         assert "notes_without_who16" not in rows[model]
-    assert rows["**F454**"]["queried_whos"] == [1, 2, 4, 16, 18]
+    assert rows["**F454**"]["queried_whos"] == [1, 2, 4, 5, 16, 18]
     assert rows["**F454**"]["sweep_omits"] == ["*#4*0##"]
     assert "bt_difson" in str(rows["**F454**"]["notes"])
-    assert rows["**MH202**"]["sweep_omits"] == ["*#4*0##", "*#16*0*5##"]
+    assert rows["**MH202**"]["sweep_omits"] == ["*#4*0##"]
     block = ugp.build_discovery_block()
     assert (
-        "| **F461** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`) | "
+        "| **F461** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; `*#4*#0##`, `*#4*0#0*20##` sent in place of `*#4*0##`) | "
         "Lighting, cover, and energy meter 51 queries. Sound is WHO 22 only"
     ) in block
-    assert "| **MyHomeServer1** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`) | " in block
+    assert "| **MyHomeServer1** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; `*#4*#0##`, `*#4*0#0*20##` sent in place of `*#4*0##`) | " in block
 
 
 def test_discovery_table_without_ownd_uses_the_pinned_rows(monkeypatch: pytest.MonkeyPatch):
@@ -291,7 +296,7 @@ def test_discovery_table_without_ownd_uses_the_pinned_rows(monkeypatch: pytest.M
     # Whether the F461 / MyHomeServer1 rows carry WHO 16 is the pin's business (the committed
     # docs pin it, see the next test), not this test's: it stays right across the pin bump.
     assert all(row["queried_whos"] for row in rows.values())
-    assert "none" not in ugp.generate_gateway_discovery_table()
+    assert "| none |" not in ugp.generate_gateway_discovery_table()
 
 
 def test_discovery_table_without_ownd_matches_the_committed_docs(monkeypatch: pytest.MonkeyPatch):
@@ -407,24 +412,24 @@ def test_oracle_check_rejects_a_pin_that_disagrees_with_the_installed_profile(mo
     f455["pinned_whos"] = [1, 2, 4, 16, 18]  # the F455 profile has no WHO 16, and no notes_without_who16
     f455["sweep_omits"] = ["*#16*0*5##"]
     f454 = next(row for row in rows if row["profile_name"] == "F454")
-    f454["pinned_whos"] = [1, 2, 16, 18]  # lost WHO 4, which the profile advertises
+    f454["pinned_whos"] = [1, 2, 5, 16, 18]  # lost WHO 4, which the profile advertises
     mh202 = next(row for row in rows if row["profile_name"] == "MH202")
     mh202["pinned_whos"] = "1, 2, 4"
     h4890 = next(row for row in rows if row["profile_name"] == "H4890")
     h4890["pinned_whos"] = [1, 1, 2, 4, 5, 16, 18]  # a repeated WHO
     mh201 = next(row for row in rows if row["profile_name"] == "MH201")
-    mh201["pinned_whos"] = [2, 1, 4, 16, 18]  # reordered
+    mh201["pinned_whos"] = [2, 1, 4, 18]  # reordered
     for name in ("F461", "MyHomeServer1"):
         next(row for row in rows if row["profile_name"] == name)["pinned_whos"] = [1, 2, 4, 18]
     monkeypatch.setattr(ugp, "GATEWAY_DISCOVERY_METADATA", rows)
     violations = ugp.verify_profiles_against_oracle()
     assert [v for v in violations if "**F455** pinned_whos=[1, 2, 4, 16, 18] disagrees with the installed F455 profile [1, 2, 4, 18]." in v]
     assert [v for v in violations if "**F455** sweep_omits=" in v] == []  # 16 is in the (wrong) pin; the pin itself is flagged
-    assert [v for v in violations if "**F454** pinned_whos=[1, 2, 16, 18] disagrees with the installed F454 profile [1, 2, 4, 16, 18]." in v]
+    assert [v for v in violations if "**F454** pinned_whos=[1, 2, 5, 16, 18] disagrees with the installed F454 profile [1, 2, 4, 5, 16, 18]." in v]
     assert [v for v in violations if "**MH202** pinned_whos='1, 2, 4' is not a list of WHO numbers." in v]
     assert [v for v in violations if "**MH202** sweep_omits=" in v]  # an unreadable pin advertises nothing
     assert [v for v in violations if "**H4890 / AM4890** pinned_whos=[1, 1, 2, 4, 5, 16, 18] is not in startup sweep order [1, 2, 4, 5, 16, 18]" in v]
-    assert [v for v in violations if "**MH201** pinned_whos=[2, 1, 4, 16, 18] is not in startup sweep order [1, 2, 4, 16, 18]" in v]
+    assert [v for v in violations if "**MH201** pinned_whos=[2, 1, 4, 18] is not in startup sweep order [1, 2, 4, 18]" in v]
     assert [v for v in violations if ("**H4890 / AM4890**" in v or "**MH201**" in v) and "disagrees" in v] == []
     assert [v for v in violations if "**F461**" in v or "**MyHomeServer1**" in v] == [
         v for v in violations if "sweep_omits='*#16*0*5##'" in v and ("**F461**" in v or "**MyHomeServer1**" in v)
@@ -492,11 +497,11 @@ def test_discovery_table_without_ownd_follows_the_pinned_rows_at_the_pin_bump(mo
         assert calibrated[model]["sweep_omits"] == ["*#4*0##"]
         assert "WHO 22 only" in str(calibrated[model]["notes"])
     assert calibrated["**MH202**"]["queried_whos"] == [1, 2, 4, 5, 16, 18]
-    assert calibrated["**MH202**"]["sweep_omits"] == ["*#4*0##", "*#16*0*5##"]
+    assert calibrated["**MH202**"]["sweep_omits"] == ["*#4*0##"]
     monkeypatch.setattr(ugp, "GATEWAY_DISCOVERY_METADATA", rows)
     block = ugp.build_discovery_block()
-    assert "| **F461** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`) | Lighting, cover, and energy meter 51 queries. Sound is WHO 22 only" in block
-    assert "| **MH202** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 18 (firmware drops `*#4*0##`, `*#16*0*5##`) |" in block
+    assert "| **F461** | WHO 1, 2, 4, 18 | WHO 1, 2, 18 (firmware drops `*#4*0##`; `*#4*#0##`, `*#4*0#0*20##` sent in place of `*#4*0##`) | Lighting, cover, and energy meter 51 queries. Sound is WHO 22 only" in block
+    assert "| **MH202** | WHO 1, 2, 4, 5, 16, 18 | WHO 1, 2, 5, 16, 18 (firmware drops `*#4*0##`) |" in block
 
 
 def test_oracle_check_rejects_patched_profile_instance():
@@ -633,12 +638,12 @@ def test_oracle_check_enforces_who16_pin_now_that_manifest_pins_ownd_2_0_0b13(
 
 
 def test_generate_gateway_options_table_introspects_and_validates_parity(tmp_path: Path):
-    """Options table introspects all 47 Options Flow keys and raises ValueError on any drift."""
+    """Options table introspects all 48 Options Flow keys and raises ValueError on any drift."""
     import json
 
     flow_keys = ugp.extract_options_flow_keys()
     strings_keys = ugp.extract_strings_options_keys()
-    assert len(flow_keys) == 47
+    assert len(flow_keys) == 48
     assert flow_keys == strings_keys
 
     table = ugp.generate_gateway_options_table()

@@ -1,0 +1,3 @@
+# Compulsory non-author Organization Owner audit across all code, packaging, docs, and CI workflows.
+*         @OpenWebNet-HA/owners
+/.github/ @OpenWebNet-HA/owners

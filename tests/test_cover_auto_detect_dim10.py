@@ -1808,7 +1808,8 @@ async def test_queued_calibration_promoted_while_waiting_on_lock_aborts_cleanly(
             assert cover_0111 in cover_0110.calibration_hub.queued_covers
 
             # Promote 0111 while it sits queued on calibration_hub.lock (do NOT call _feed / async_block_till_done
-            # while task_0110 is parked on proceed_0110.wait()).
+            # while task_0110 is parked on proceed_0110.wait()), also verifying stale _calibration_interrupted is cleared.
+            cover_0111._calibration_interrupted = "stale_interrupt"
             msg_0111 = OWNMessage.parse("*#2*0111*10*10*60*001*0##")
             assert msg_0111 is not None
             async_dispatcher_send(hass, f"myhome_message_{MAC}", msg_0111)
@@ -1821,19 +1822,20 @@ async def test_queued_calibration_promoted_while_waiting_on_lock_aborts_cleanly(
             with pytest.raises(HomeAssistantError) as batch_exc:
                 await asyncio.wait_for(task_0111, timeout=5.0)
             assert batch_exc.value.translation_key == "cover_reports_position"
+            assert cover_0111._calibration_interrupted is None
             await hass.async_block_till_done()
 
             # 0110 completed and saved travel times; 0111 NEVER swept its motor and NEVER wrote travel times.
             assert [w for w, _ in swept_covers] == ["0110", "0110", "0110"]
-            assert set(entry.options.get(CONF_COVER_TRAVEL_TIMES, {}).keys()) == {"0110"}
+            assert set(cover_0110._profile_store.data["native_fallbacks"]) == {"0110"}
             assert cover_0110.calibration_hub.queued_covers == set()
             assert any(
                 e.get("entity_id") == "cover.cover_0111" and e.get("phase") == "failed"
                 for e in cal_events
             )
 
-            # 2. Queued async_calibrate on 0112 via CalibrateAllCoversButtonEntity,
-            # also verifying stale _calibration_interrupted is cleared and pre-lock check raises cleanly.
+            # 2. Sequential batch via CalibrateAllCoversButtonEntity: 0110 waits on lock while
+            # 0112 promotes to Dim 10 before its turn; 0112 never sweeps and pre-lock check raises cleanly.
             swept_covers.clear()
             async with cover_0112.calibration_hub.lock:
                 await hass.services.async_call(
@@ -1843,27 +1845,28 @@ async def test_queued_calibration_promoted_while_waiting_on_lock_aborts_cleanly(
                     blocking=True,
                 )
                 for _ in range(20):
-                    if cover_0112 in cover_0112.calibration_hub.queued_covers:
+                    if cover_0110 in cover_0110.calibration_hub.queued_covers:
                         break
                     await asyncio.sleep(0.01)
-                assert cover_0112 in cover_0112.calibration_hub.queued_covers
-                cover_0112._calibration_interrupted = "stale_interrupt"
+                assert cover_0110 in cover_0110.calibration_hub.queued_covers
                 msg_0112 = OWNMessage.parse("*#2*0112*10*10*45*001*0##")
                 assert msg_0112 is not None
                 async_dispatcher_send(hass, f"myhome_message_{MAC}", msg_0112)
                 await asyncio.sleep(0)
 
-            await asyncio.sleep(0.05)
+            for _ in range(50):
+                if (
+                    len(swept_covers) >= 3
+                    and not cover_0110.calibration_hub.is_calibrating
+                    and cover_0110.calibration_hub._active_batch_gen is None
+                ):
+                    break
+                await asyncio.sleep(0.01)
             await hass.async_block_till_done()
             assert "0112" not in [w for w, _ in swept_covers]
             assert [w for w, _ in swept_covers] == ["0110", "0110", "0110"]
             assert "0112" not in entry.options.get(CONF_COVER_TRAVEL_TIMES, {})
-            assert cover_0112._calibration_interrupted is None
             assert cover_0112.calibration_hub.queued_covers == set()
-            assert any(
-                e.get("entity_id") == "cover.cover_0112" and e.get("phase") == "failed"
-                for e in cal_events
-            )
 
             # Calling calibrate_cover on an already-promoted cover fails immediately at entry.
             with pytest.raises(HomeAssistantError) as pre_lock_exc:
@@ -2114,5 +2117,159 @@ async def test_midmove_promotion_handoff_failure_and_delivery_paths(
     assert str(gw_none.send.await_args_list[1].args[0]) == "*#2*0770*#11#001*40##"
     assert gw_none.send.await_args_list[1].kwargs == {"is_cancel": True}
     assert _relevant_logs() == []
+
+
+@pytest.mark.asyncio
+async def test_calibrated_standard_covers_skip_post_sweep_poll_and_preserve_restored_height(
+    hass: HomeAssistant,
+) -> None:
+    """Calibrated covers answered during *#1*0## / *#2*0## skip redundant *#2*WHERE## polls while keeping restored height."""
+    from custom_components.myhome.discovery import message_has_state
+
+    harness = MockGatewayHarness()
+    port = await harness.start()
+    entry = _make_entry(
+        port,
+        options={
+            CONF_COVER_TRAVEL_TIMES: {
+                "11#4#02": {"down": 28.3, "up": 30.2, "source": "manual"},
+                "12#4#02": {"down": 28.3, "up": 30.2, "source": "manual"},
+                "85": {"down": 61.62, "up": 61.03, "source": "measured"},
+            }
+        },
+    )
+    entry.add_to_hass(hass)
+
+    mock_restore_cache(
+        hass,
+        [
+            State("cover.cover_11i02", "open", {"current_position": 65}),
+            State("cover.cover_12i02", "closed", {"current_position": 0}),
+            State("cover.cover_85", "open", {"current_position": 40}),
+        ],
+    )
+
+    registry = er.async_get(hass)
+    for dev_id, obj_id in (
+        ("11#4#02", "cover_11i02"),
+        ("12#4#02", "cover_12i02"),
+        ("85", "cover_85"),
+    ):
+        registry.async_get_or_create(
+            domain="cover",
+            platform=DOMAIN,
+            unique_id=f"{MAC}-2-{dev_id}",
+            config_entry=entry,
+            suggested_object_id=obj_id,
+        )
+
+    sweep_proceed = asyncio.Event()
+    real_initial_discovery = MyHOMEGatewayHandler.initial_discovery
+
+    async def controlled_initial_discovery(self: MyHOMEGatewayHandler) -> None:
+        await sweep_proceed.wait()
+        await real_initial_discovery(self)
+
+    try:
+        with (
+            patch(
+                "custom_components.myhome.gateway.OWNSession.test_connection",
+                return_value={"Success": True, "Message": None},
+            ),
+            patch("custom_components.myhome.gateway.MyHOMEGatewayHandler.listening_loop"),
+            patch.object(MyHOMEGatewayHandler, "initial_discovery", controlled_initial_discovery),
+        ):
+            setup_task = asyncio.create_task(hass.config_entries.async_setup(entry.entry_id))
+            for _ in range(50):
+                if hass.data.get(DOMAIN, {}).get(MAC) and hass.states.get("cover.cover_11i02"):
+                    break
+                await asyncio.sleep(0.05)
+
+            handler: MyHOMEGatewayHandler = hass.data[DOMAIN][MAC][CONF_ENTITY]
+            handler._on_event_connection_state_change(True)
+
+            # During the sweep, 11#4#02 and 85 report *2*0*WHERE##; 12#4#02 stays silent.
+            await _feed(hass, "*2*0*11#4#02##")
+            await _feed(hass, "*2*0*85##")
+
+            sweep_proceed.set()
+            await setup_task
+            await handler.wait_for_initial_discovery(timeout=5.0)
+            await asyncio.sleep(0.2)
+            await hass.async_block_till_done()
+
+            sent = _drain_sent(handler, harness)
+            assert "*#2*11#4#02##" not in sent
+            assert "*#2*85##" not in sent
+            assert "*#2*12#4#02##" in sent
+
+            # Restored heights remain intact after plain *2*0*WHERE## sweep frames
+            assert hass.states.get("cover.cover_11i02").attributes.get("current_position") == 65
+            assert hass.states.get("cover.cover_85").attributes.get("current_position") == 40
+
+            # Unit verification: plain *2*0*WHERE## BEFORE async_restore_last_state still restores height & tilt,
+            # while a live Dimension 10 position BEFORE async_restore_last_state takes precedence.
+            cov_early = MyHOMECover(
+                hass=hass,
+                name="Cover 91",
+                entity_name=None,
+                device_id="91",
+                who="2",
+                where="91",
+                interface=None,
+                advanced=False,
+                allow_auto_advanced=False,
+                slat_tilt=True,
+                slat_time=1.5,
+                strategy_name="venetian",
+                manufacturer="BTicino",
+                model="F411/2",
+                gateway=handler,
+                travel_time=30,
+            )
+            stop_msg = OWNAutomationEvent.parse("*2*0*91##")
+            assert stop_msg is not None
+            assert message_has_state(cov_early, stop_msg) is True
+            cov_early.handle_event(stop_msg)
+            assert cov_early._bus_state_complete is True
+            assert cov_early._live_position_seen is False
+            await cov_early.async_restore_last_state(
+                State("cover.cover_91", "open", {"current_position": 55, "current_tilt_position": 35})
+            )
+            assert cov_early.current_cover_position == 55
+            assert cov_early.current_cover_tilt_position == 35
+
+            cov_live_pos = MyHOMECover(
+                hass=hass,
+                name="Cover 92",
+                entity_name=None,
+                device_id="92",
+                who="2",
+                where="92",
+                interface=None,
+                advanced=False,
+                allow_auto_advanced=False,
+                slat_tilt=True,
+                slat_time=1.5,
+                strategy_name="venetian",
+                manufacturer="BTicino",
+                model="F411/2",
+                gateway=handler,
+                travel_time=30,
+            )
+            dim10_msg = OWNAutomationEvent.parse("*#2*92*10*10*80*000*0##")
+            assert dim10_msg is not None
+            cov_live_pos.handle_event(dim10_msg)
+            assert cov_live_pos._live_position_seen is True
+            await cov_live_pos.async_restore_last_state(
+                State("cover.cover_92", "open", {"current_position": 20, "current_tilt_position": 10})
+            )
+            assert cov_live_pos.current_cover_position == 80
+    finally:
+        sweep_proceed.set()
+        await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
+        await harness.stop()
+
 
 

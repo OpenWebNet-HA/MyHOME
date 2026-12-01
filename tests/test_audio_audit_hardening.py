@@ -435,6 +435,7 @@ async def test_ma_member_volume_zero_is_not_mute_and_can_be_raised(hass, mock_ga
 async def test_options_flow_validates_and_keeps_the_companion(hass):
     from custom_components.myhome.config_flow import MyhomeOptionsFlowHandler
     from custom_components.myhome.const import (
+        CONF_ADDRESS,
         CONF_GENERATE_EVENTS,
         CONF_TRANSITION_MODE,
         CONF_WORKER_COUNT,
@@ -452,7 +453,9 @@ async def test_options_flow_validates_and_keeps_the_companion(hass):
     entry.add_to_hass(hass)
     flow = MyhomeOptionsFlowHandler(entry)
     flow.hass = hass
-    form = await flow.async_step_init()
+    menu = await flow.async_step_init()
+    assert menu["type"] == "menu"
+    form = await flow.async_step_user()
     schema_keys = {str(key) for key in form["data_schema"].schema}
     assert CONF_DECODER_COMPANION.format(1) in schema_keys
 
@@ -463,6 +466,7 @@ async def test_options_flow_validates_and_keeps_the_companion(hass):
     def submit(companion):
         return flow.async_step_user(
             {
+                CONF_ADDRESS: "192.168.1.50",
                 CONF_WORKER_COUNT: 1,
                 CONF_GENERATE_EVENTS: False,
                 CONF_TRANSITION_MODE: "software",
@@ -481,6 +485,7 @@ async def test_options_flow_validates_and_keeps_the_companion(hass):
     # Companion without decoder entity is rejected
     res_no_decoder = await flow.async_step_user(
         {
+            CONF_ADDRESS: "192.168.1.50",
             CONF_WORKER_COUNT: 1,
             CONF_GENERATE_EVENTS: False,
             CONF_TRANSITION_MODE: "software",
@@ -492,13 +497,15 @@ async def test_options_flow_validates_and_keeps_the_companion(hass):
     assert res_no_decoder["errors"][key] == "companion_without_decoder"
 
     with patch.object(flow, "_apply_topology"), patch.object(hass.config_entries, "async_update_entry"):
-        await submit("media_player.box_dmr")
+        res_saved = await submit("media_player.box_dmr")
+    assert res_saved["type"] == "create_entry"
     assert flow.options[key] == "media_player.box_dmr"
 
     # Clearing decoder entity also clears companion in options
     with patch.object(flow, "_apply_topology"), patch.object(hass.config_entries, "async_update_entry"):
-        await flow.async_step_user(
+        res_cleared = await flow.async_step_user(
             {
+                CONF_ADDRESS: "192.168.1.50",
                 CONF_WORKER_COUNT: 1,
                 CONF_GENERATE_EVENTS: False,
                 CONF_TRANSITION_MODE: "software",
@@ -507,4 +514,5 @@ async def test_options_flow_validates_and_keeps_the_companion(hass):
                 CONF_DECODER_COMPANION.format(1): "",
             }
         )
+    assert res_cleared["type"] == "create_entry"
     assert flow.options[key] == ""

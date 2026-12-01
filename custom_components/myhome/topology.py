@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import collections
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -36,6 +36,7 @@ from .const import (
 if TYPE_CHECKING:
     from OWNd.message import OWNCommand
 
+    from .actuator_lock import ActuatorLockManager
     from .device_health import DeviceHealth
     from .gateway import MyHOMEGatewayHandler
 
@@ -73,25 +74,19 @@ def entry_firmware(entry: Any) -> str | None:
 
 
 def gateway_tier(model: str | None) -> int:
-    """Return performance tier for a gateway model (1 = Linux fast, 2 = Modern scenario/Touch, 3 = Legacy)."""
-    norm = (model or "").strip().upper()
-    if any(k in norm for k in ("F454", "MYHOMESERVER1", "F455", "F461")):
+    """Return performance tier for a gateway model (1 = Linux fast, 2 = Modern scenario/Touch, 3 = Legacy).
+
+    ``F460`` is intentionally kept in Tier 3 (not Tier 1): although it ships the same
+    AArch64 binary as ``F461``, stock ``fw 2.0.12`` ``cfg/openserver`` sets
+    ``BlockWho=0,1,2,9,4,14,15,18,22,29`` for all non-loopback LAN TCP clients, so it
+    must never win Primary election over a working gateway on a shared bus.
+    """
+    from .gateway import _resolve_model_key
+
+    key = _resolve_model_key(model)
+    if key in ("F454", "F455", "F459", "F461", "MYHOMESERVER1"):
         return 1
-    if any(
-        k in norm
-        for k in (
-            "MH201",
-            "MH202",
-            "H4890",
-            "AM4890",
-            "LN4890",
-            "067292",
-            "67292",
-            "573958",
-            "078479",
-            "78479",
-        )
-    ):
+    if key in ("3488", "MH201", "MH202", "H4890"):
         return 2
     return 3
 
@@ -99,74 +94,122 @@ def gateway_tier(model: str | None) -> int:
 #: Door entry (WHO 6) and video door entry / intercom (WHO 8): the subsystems whose support
 #: depends on the gateway's firmware routing them to ``bt_vct``.
 DOOR_ENTRY_WHOS: tuple[int, ...] = (6, 8)
-#: A/V gateways assumed to route both WHO 6 and WHO 8. Unverified: F453AV ships ``bt_vct``
-#: (oracle target ``030014``) but its ``stack_open.xml`` routing has not been inspected, and
-#: F452 / F452V are listed by product line.
+#: Dedicated A/V gateways that route WHO 6 and relay WHO 8 calls on monitor sessions: ``F453AV``
+#: ``030014`` ``stack_open.xml:104-113`` routes ``<chi>6.7</chi>`` to ``bt_vct`` (inbound WHO 8
+#: commands are NACKed by ``openserver``, while monitor WHO 8 call notifications are emitted) and
+#: ``bt_audiovideo``; ``F452`` / ``F452V`` are listed by product line.
 DOOR_ENTRY_AV_MODELS: frozenset[str] = frozenset({"F452", "F452V", "F453AV"})
 #: A/V gateways that route WHO 8 but not WHO 6: the F454 ``020051`` ``stack_open.xml`` gives
-#: ``bt_vct`` ``<chi>8</chi>`` and no program ``6``; the F459 ships the same image
-#: (``art.xml.F459``). They hear doorbells but NACK ``*6*10*WHERE##`` unlocks.
-DOOR_ENTRY_WHO8_ONLY_MODELS: frozenset[str] = frozenset({"F454", "F459"})
-#: ``MH`` scenario programmers that route WHO 6 to ``bt_vct`` (``<chi>6.7</chi>`` on MH202
-#: ``010024``, WHO 6/7 on MH200 ``020102``) and pass WHO 6 / WHO 8 bus frames to the event
-#: session when the door-entry riser reaches their bus, e.g. through an ``F422`` (inferred:
-#: neither capture documents one). Captures: ``mh202_sound_intercom_ducking`` (MH202 1.0: WHO 8
-#: call, WHO 6 lock release) and ``issue_667`` (MH200 2.1.0: WHO 8 call, ``*6*9##``). MH200N is
-#: listed because its OWNd profile advertises WHO 6/8; there is no capture or firmware data.
-DOOR_ENTRY_MH_BRIDGE_AV_MODELS: frozenset[str] = frozenset({"MH200", "MH200N", "MH202"})
-#: Gateways that may route WHO 6 without a captured WHO 8 relay: F453 (``bt_vct`` WHO 6/7),
-#: H4684 (ships ``bt_vct``, routing not inspected). H4890 and MH201 are unmeasured and kept
-#: permissive so their locks raise no false warning.
-DOOR_ENTRY_WHO6_ONLY_MODELS: frozenset[str] = frozenset({"F453", "H4684", "H4890", "MH201"})
-#: Gateways that route neither WHO 6 nor WHO 8: no ``bt_vct`` in the MyHomeServer1 ``028206``
-#: or F450 ``020010`` ``stack_open.xml`` nor in the F455 / F460 oracle targets, and the F461
-#: NACKs both in ~55 ms (``issue_667``).
+#: ``bt_vct`` ``<chi>8</chi>`` and no program ``6``; the F459 ``020105`` ships the same
+#: ``bt_vct`` routing; and the 3488 HOMETOUCH ``030205`` ``bt_vct`` routes WHO 8 monitor events
+#: only (``HlsNeeded=8`` NACKs inbound ``*8*...##`` command TX, matching ``F453AV``;
+#: ``own-firmware-oracle/findings/3488/README.md``). They hear doorbells but NACK ``*6*10*WHERE##``.
+DOOR_ENTRY_WHO8_ONLY_MODELS: frozenset[str] = frozenset({"3488", "F454", "F459"})
+#: Single-bus legacy ``bt_vct`` gateways that route ``<chi>6.7</chi>`` (bidirectional WHO 6)
+#: and emit WHO 8 incoming calls (``*8*1#...##``, ``*8*9#...##``) on the event session when
+#: the door-entry riser reaches their bus (e.g. through an ``F422``). Binary-verified across
+#: all five firmware images: ``H4684`` ``020054`` (Gen 1a), ``MH200`` ``020102`` (Gen 1a),
+#: ``F453`` ``010100`` (Gen 1b), ``MH200N`` ``010108`` (Gen 1b), and ``MH202`` ``010024``
+#: (Gen 1b). Captures: ``mh202_sound_intercom_ducking`` (MH202), ``issue_667`` (MH200), and
+#: ``issue_466`` (H/L4684).
+DOOR_ENTRY_MH_BRIDGE_AV_MODELS: frozenset[str] = frozenset(
+    {"F453", "H4684", "MH200", "MH200N", "MH202"}
+)
+#: Gateways that accept WHO 6 without WHO 8: bare-metal ``L4686SDK`` ``012001`` (binary-verified
+#: native WHO 6 TX/RX, zero WHO 8; note ``WHAT 10/11/12`` returns a synchronous NACK followed by
+#: async bus-completion ACK at ``0xCEB4``/``0xD56E``) and ``H4890`` (unmeasured firmware, kept
+#: permissive so locks raise no false warning).
+DOOR_ENTRY_WHO6_ONLY_MODELS: frozenset[str] = frozenset({"H4890", "L4686SDK"})
+#: Gateways that cannot delegate WHO 6 or WHO 8: ``F450`` ``020010``, ``F460`` ``020012``,
+#: ``F461`` ``020011``, ``MyHomeServer1`` ``028206``, and bare-metal ``MH201`` ``030644``
+#: have zero WHO 6 / WHO 8 handlers; bare-metal ``F455`` ``010102`` omits WHO 8 and its
+#: WHO 6 TX handler (``0x08021ca0``) returns ``r4=0xFF`` (NACK) on ``WHAT 10/11/12`` even
+#: after queuing the SCS frame.
 DOOR_ENTRY_UNSUPPORTED_MODELS: frozenset[str] = frozenset(
-    {"F450", "F455", "F460", "F461", "MYHOMESERVER1"}
+    {"F450", "F455", "F460", "F461", "MH201", "MYHOMESERVER1"}
 )
 #: Subsystems eligible for shared-bus delegation.
 DELEGATABLE_WHOS: tuple[int, ...] = (1, 2, 4, 5, 6, 8, 9, 15, 16, 18, 22, 25)
 
 
+def defined_callable(obj: Any, *attrs: str) -> Callable[..., Any] | None:
+    """Return the first callable attribute explicitly defined on ``obj`` or its class.
+
+    Unlike bare ``getattr()``, this skips attributes synthesized on demand via
+    dynamic ``__getattr__`` proxies, keeping directional TX/RX fallback checks
+    symmetric across real handlers, profiles, and test doubles.
+    """
+    if obj is None:
+        return None
+    obj_dict = getattr(obj, "__dict__", ())
+    obj_type = type(obj)
+    for attr in attrs:
+        if hasattr(obj_type, attr) or attr in obj_dict:
+            cand: object = getattr(obj, attr, None)
+            if callable(cand):
+                return cand
+    return None
+
+
+def effective_peer_profile(peer: Any) -> Any:
+    """Return ``peer``'s effective OWNd profile without mutating ``peer.gateway.profile``."""
+    fn = defined_callable(peer, "_effective_profile")
+    if fn is not None:
+        return fn()
+    return getattr(getattr(peer, "gateway", None), "profile", None)
+
+
 def _profile_and_model(model: str | None, firmware: str | None = None) -> tuple[Any, str]:
     """Return ``(profile, canonical_model_name)`` for ``model``."""
-    import re
-
     import OWNd.profiles as _ownd_profiles
 
-    from .gateway import _ZONE_REQUEST_MODELS, _alnum, _profile_for_model, _resolved_model
+    from .gateway import _ZONE_REQUEST_MODELS, _profile_for_model, _resolve_model_key
 
     raw = model or ""
     profile = _profile_for_model(raw, firmware, lookup=_ownd_profiles.get_gateway_profile)
     if isinstance(profile, _ownd_profiles.GenericGatewayProfile) and raw:
-        for word in re.findall(r"[A-Za-z0-9]+", raw):
-            resolved = _resolved_model(word)
-            if resolved is not None:
-                profile = _profile_for_model(
-                    resolved, firmware, lookup=_ownd_profiles.get_gateway_profile
-                )
-                break
+        resolved = _resolve_model_key(raw, profile=profile)
+        if resolved in _ZONE_REQUEST_MODELS:
+            profile = _profile_for_model(
+                resolved, firmware, lookup=_ownd_profiles.get_gateway_profile
+            )
+            model_name = str(getattr(profile, "model_name", "") or "").upper()
+            if isinstance(profile, _ownd_profiles.GenericGatewayProfile):
+                model_name = resolved
+            return profile, model_name
     model_name = str(getattr(profile, "model_name", "") or "").upper()
-    if isinstance(profile, _ownd_profiles.GenericGatewayProfile):
-        normalized = _alnum(raw)
-        for candidate in _ZONE_REQUEST_MODELS:
-            if candidate in normalized:
-                model_name = candidate
-                break
     return profile, model_name
 
 
 def gateway_supported_whos(model: str | None, firmware: str | None = None) -> set[int]:
-    """Retrieve intrinsic supported WHO set from OWNd profile for topology inference."""
+    """Retrieve intrinsic supported WHO set from OWNd profile for topology inference.
+
+    Uses ``supports_who_tx(w, remote=True)`` when provided by OWNd so non-loopback
+    ``BlockWho`` subsystems (e.g. ``F460`` ``fw 2.0.12``) and RX-only command
+    subsystems (e.g. ``MH201`` WHO 15, ``H4684`` WHO 9) are excluded from Primary
+    coverage and delegated to capable peers, while ``DOOR_ENTRY_AV_MODELS`` /
+    ``DOOR_ENTRY_WHO8_ONLY_MODELS`` still advertise WHO 8 for RX doorbell delegation.
+    """
     whos: set[int] = set()
     norm = (model or "").strip().upper()
     model_name = ""
     try:
         profile, model_name = _profile_and_model(model, firmware)
-        supports = getattr(profile, "supports_who", None)
+        supports_tx = defined_callable(profile, "supports_who_tx")
+        supports = defined_callable(profile, "supports_who")
         for w in getattr(profile, "supported_who", None) or ():
-            if not callable(supports) or supports(int(w)):
-                whos.add(int(w))
+            who_int = int(w)
+            if supports_tx is not None:
+                try:
+                    ok = bool(supports_tx(who_int, remote=True))
+                except TypeError:
+                    ok = bool(supports_tx(who_int))
+            elif supports is not None:
+                ok = bool(supports(who_int))
+            else:
+                ok = True
+            if ok:
+                whos.add(who_int)
         if model_name in DOOR_ENTRY_AV_MODELS:
             whos |= {6, 8}
         elif model_name in DOOR_ENTRY_WHO8_ONLY_MODELS:
@@ -182,9 +225,10 @@ def gateway_supported_whos(model: str | None, firmware: str | None = None) -> se
         LOGGER.debug("No WHO set from the OWNd profile for %r: %s", model, err)
         model_name = ""
     # Model-specific hardware capability constraints:
-    # MyHomeServer1 firmware omits audio (WHO 16/22), burglar alarm (WHO 5), and door entry (WHO 6/8).
+    # MyHomeServer1 omits WHO 16 (bt_difson), burglar alarm (WHO 5), and door entry (WHO 6/8);
+    # WHO 22 (bt_multi) is supported (cfg/openserver:32-38 client_06=bt_multi, live who22_myhomeserver1_f500_h4562).
     if model_name == "MYHOMESERVER1" or "MYHOMESERVER1" in norm:
-        whos -= {5, 6, 8, 16, 22}
+        whos -= {5, 6, 8, 16}
     if model_name in DOOR_ENTRY_UNSUPPORTED_MODELS or any(k in norm for k in DOOR_ENTRY_UNSUPPORTED_MODELS):
         whos -= {6, 8}
     return {w for w in whos if w in DELEGATABLE_WHOS}
@@ -221,15 +265,46 @@ def gateway_delegatable_whos(model: str | None, firmware: str | None = None) -> 
 
 
 def peer_handles_who(peer: Any, who: int) -> bool:
-    """Whether a delegated or standby peer can take ``who``.
+    """Whether a delegated or standby peer can receive/handle ``who`` (RX/general).
 
     Door-entry WHOs need the peer's firmware to route them (an F454 takes WHO 8
-    but NACKs WHO 6); every other subsystem goes where the topology says.
+    but NACKs WHO 6); remote ``BlockWho`` gateways (``F460`` over LAN) cannot
+    observe blocked subsystems on monitor sessions either.
     """
     if who not in DOOR_ENTRY_WHOS:
+        profile = effective_peer_profile(peer)
+        remote_blocked = getattr(profile, "remote_blocked_who", ()) or ()
+        if isinstance(remote_blocked, (tuple, list, set, frozenset)) and who in remote_blocked:
+            fn = defined_callable(peer, "_profile_supports_who", "profile_supports_who")
+            return bool(fn(who)) if fn is not None else True
         return True
-    fn = getattr(peer, "_profile_supports_who", None) or getattr(peer, "profile_supports_who", None)
-    return bool(fn(who)) if callable(fn) else True
+    fn = defined_callable(peer, "_profile_supports_who", "profile_supports_who")
+    return bool(fn(who)) if fn is not None else True
+
+
+def peer_handles_who_tx(peer: Any, who: int) -> bool:
+    """Whether a delegated or standby peer can transmit standard commands for ``who``.
+
+    Rejects RX-only subsystems (e.g. WHO 8 on ``HlsNeeded=8`` gateways such as
+    ``3488``/``F453AV``, WHO 9 on ``H4684``, WHO 15 on ``MH201``), non-loopback
+    ``BlockWho`` subsystems on ``F460``, and peers that cannot handle WHO 14.
+    """
+    if who == 14 and not peer_handles_who(peer, 14):
+        return False
+    fn_tx = defined_callable(peer, "_profile_supports_who_tx", "profile_supports_who_tx")
+    if fn_tx is not None:
+        if who in DOOR_ENTRY_WHOS:
+            return bool(fn_tx(who))
+        profile = effective_peer_profile(peer)
+        rx_only = getattr(profile, "rx_only_who", ()) or ()
+        remote_blocked = getattr(profile, "remote_blocked_who", ()) or ()
+        if (
+            (isinstance(rx_only, (tuple, list, set, frozenset)) and who in rx_only)
+            or (isinstance(remote_blocked, (tuple, list, set, frozenset)) and who in remote_blocked)
+        ):
+            return bool(fn_tx(who))
+        return True
+    return peer_handles_who(peer, who)
 
 
 def _follower_delegation(pri_whos: set[int], sec_whos: set[int]) -> tuple[str, set[int], bool]:
@@ -475,7 +550,7 @@ def validate_shared_bus_topology(
 
         if in_role == ROLE_SECONDARY and CONF_PRIMARY_GATEWAY not in errors:
             delegated: list[int] = []
-            for w in user_input.get(CONF_DELEGATED_WHOS, []):
+            for w in (user_input.get(CONF_DELEGATED_WHOS) or []):
                 try:
                     delegated.append(int(w))
                 except (ValueError, TypeError):
@@ -552,6 +627,7 @@ class GatewayTopologyMixin:
     _failover_active: bool
     _setup_at: float
     device_health: DeviceHealth
+    _actuator_locks: ActuatorLockManager
 
     if TYPE_CHECKING:
         @property
@@ -561,6 +637,7 @@ class GatewayTopologyMixin:
         @property
         def log_id(self) -> str: ...
         def _profile_supports_who(self, who: int) -> bool: ...
+        def _profile_supports_who_tx(self, who: int) -> bool: ...
         def _natively_hears_who(self, who: int) -> bool: ...
 
     @property
@@ -584,7 +661,16 @@ class GatewayTopologyMixin:
             return True
         standby = self._get_standby_gateway()
         if standby is not None and standby.available:
-            return standby._profile_supports_who(who_int)
+            if who_int == 8:
+                return standby._profile_supports_who(8)
+            tx_check = defined_callable(
+                standby, "_profile_supports_who_tx", "_profile_supports_who"
+            )
+            if tx_check is not None:
+                if who_int == 14:
+                    return (bool(tx_check(1)) or bool(tx_check(2))) and peer_handles_who_tx(standby, 14)
+                return bool(tx_check(who_int))
+            return True
         return False
 
     @property
@@ -707,6 +793,19 @@ class GatewayTopologyMixin:
             return primary_gw.device_health
         return self.device_health
 
+    def actuator_lock_owner(self) -> ActuatorLockManager | None:
+        """The tracker that owns WHO=14 actuator lock state for this gateway's bus."""
+        if self.is_standby:
+            primary_gw = self._get_primary_gateway()
+            if primary_gw is None or primary_gw.is_connected or primary_gw._get_standby_gateway() is not self:
+                return None
+            return getattr(primary_gw, "_actuator_locks", None)
+        if self.is_secondary:
+            primary_gw = self._get_primary_gateway()
+            if primary_gw is not None:
+                return getattr(primary_gw, "_actuator_locks", None)
+        return getattr(self, "_actuator_locks", None)
+
     @property
     def ignored_addresses(self) -> Any:
         """Addresses configured to be ignored on this gateway."""
@@ -828,27 +927,97 @@ class GatewayTopologyMixin:
 
             async_create_shared_bus_issue(self.hass, pair_key[0], pair_key[1])
 
-    def _delegated_target(self, message: OWNCommand) -> MyHOMEGatewayHandler | None:
-        """The connected secondary gateway that owns the delegated WHO subsystem."""
+    def _peek_delegated_target_with_who(
+        self, message: OWNCommand
+    ) -> tuple[MyHOMEGatewayHandler | None, int | None]:
+        """Return ``(secondary_handler, matched_who)`` for TX without logging or side effects."""
         msg_who = getattr(message, "who", getattr(message, "_who", None))
-        if msg_who in (13, 1013) or msg_who is None or msg_who not in self.delegated_away_whos:
-            return None
-        sec = self._get_secondary_for_who(msg_who)
-        if sec is None or not sec.is_connected or not peer_handles_who(sec, int(msg_who)):
-            return None
-        LOGGER.debug("%s Subsystem WHO=%s is delegated; sending `%s` through secondary gateway %s.", self.log_id, msg_who, message, sec.log_id)
-        return sec
+        if msg_who in (13, 1013) or msg_who is None:
+            return None, None
+        who_int = int(msg_who)
+        if who_int == 14 and (
+            not (self._profile_supports_who_tx(1) or self._profile_supports_who_tx(2))
+            or {1, 2}.issubset(self.delegated_away_whos)
+        ):
+            for cand_who in (1, 2):
+                if cand_who in self.delegated_away_whos:
+                    sec_lock = self._get_secondary_for_who(cand_who)
+                    if (
+                        sec_lock is not None
+                        and sec_lock.is_connected
+                        and peer_handles_who_tx(sec_lock, cand_who)
+                        and peer_handles_who_tx(sec_lock, 14)
+                    ):
+                        return sec_lock, cand_who
+            return None, None
+        if who_int not in self.delegated_away_whos:
+            return None, None
+        sec = self._get_secondary_for_who(who_int)
+        if sec is None or not sec.is_connected or not peer_handles_who_tx(sec, who_int):
+            return None, None
+        return sec, who_int
 
-    def _failover_target(self, message: OWNCommand) -> MyHOMEGatewayHandler | None:
-        """The connected warm standby to send through while this primary is disconnected."""
+    def _peek_delegated_target(self, message: OWNCommand) -> MyHOMEGatewayHandler | None:
+        """Return the delegated secondary gateway without logging or side effects."""
+        target, _ = GatewayTopologyMixin._peek_delegated_target_with_who(self, message)
+        return target
+
+    def _delegated_target(self, message: OWNCommand) -> MyHOMEGatewayHandler | None:
+        """The connected secondary gateway that owns the delegated WHO subsystem for TX."""
+        target, matched_who = GatewayTopologyMixin._peek_delegated_target_with_who(self, message)
+        if target is None or matched_who is None:
+            return None
+        msg_who = int(getattr(message, "who", getattr(message, "_who", matched_who)))
+        if msg_who == 14 and matched_who in (1, 2):
+            LOGGER.debug(
+                "%s Subsystem WHO=14 routed through WHO=%s secondary gateway %s.",
+                self.log_id,
+                matched_who,
+                target.log_id,
+            )
+        else:
+            LOGGER.debug(
+                "%s Subsystem WHO=%s is delegated; sending `%s` through secondary gateway %s.",
+                self.log_id,
+                matched_who,
+                message,
+                target.log_id,
+            )
+        return target
+
+    def _peek_failover_target(self, message: OWNCommand) -> MyHOMEGatewayHandler | None:
+        """Return the warm standby target without mutating failover/repair state or logging."""
         msg_who = getattr(message, "who", getattr(message, "_who", None))
         if msg_who in (13, 1013) or self.is_connected:
             return None
         standby = self._get_standby_gateway()
         if standby is None or not standby.is_connected:
             return None
-        if msg_who is not None and not standby._profile_supports_who(int(msg_who)):
+        if msg_who is not None:
+            who_int = int(msg_who)
+            tx_check = defined_callable(
+                standby, "_profile_supports_who_tx", "_profile_supports_who"
+            )
+            if tx_check is not None:
+                supports = (
+                    (bool(tx_check(1)) or bool(tx_check(2))) and peer_handles_who_tx(standby, 14)
+                    if who_int == 14
+                    else bool(tx_check(who_int))
+                )
+                if not supports:
+                    return None
+        return standby
+
+    def _failover_target(self, message: OWNCommand) -> MyHOMEGatewayHandler | None:
+        """The connected warm standby to send through while this primary is disconnected."""
+        standby = GatewayTopologyMixin._peek_failover_target(self, message)
+        if standby is None:
             return None
-        LOGGER.debug("%s Primary gateway is disconnected; sending `%s` through standby gateway %s.", self.log_id, message, standby.log_id)
+        LOGGER.debug(
+            "%s Primary gateway is disconnected; sending `%s` through standby gateway %s.",
+            self.log_id,
+            message,
+            standby.log_id,
+        )
         self._evaluate_failover()
         return standby

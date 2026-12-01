@@ -65,11 +65,15 @@ from tests.conftest import attach_runtime, bind_entity
 
 
 @pytest.fixture
-def mock_gateway():
+def mock_gateway(hass):
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
     gw = MagicMock()
     gw.mac = "00:03:50:00:12:34"
     gw.unique_id = "00:03:50:00:12:34"
     gw.log_id = "[Test Gateway]"
+    gw.config_entry = MockConfigEntry(domain=DOMAIN, data={"mac": gw.mac})
+    gw.config_entry.add_to_hass(hass)
     gw.send = AsyncMock()
     gw.send_status_request = AsyncMock()
     return gw
@@ -1078,20 +1082,26 @@ class TestMyHOMECoverEntity:
         await basic_cover.async_added_to_hass()
         assert basic_cover.current_cover_position == 50
 
-        # 3. Advanced cover does not restore stale state and requests live hardware status
+        # 3. Advanced cover does not restore stale position and requests live hardware status,
+        # while still soft-restoring WHO=14 actuator_locked state.
         advanced_cover._attr_current_cover_position = 50
         advanced_cover.async_get_last_state = AsyncMock(
-            return_value=State("cover.advanced_shutter", "open", {ATTR_CURRENT_POSITION: 80})
+            return_value=State(
+                "cover.advanced_shutter",
+                "open",
+                {ATTR_CURRENT_POSITION: 80, "actuator_locked": True},
+            )
         )
         advanced_cover._gateway_handler.send_status_request.reset_mock()
         await advanced_cover.async_added_to_hass()
-        advanced_cover.async_get_last_state.assert_not_called()
+        advanced_cover.async_get_last_state.assert_awaited_once()
         advanced_cover._gateway_handler.send_status_request.assert_awaited_once()
         assert (
             str(advanced_cover._gateway_handler.send_status_request.call_args[0][0])
             == "*#2*22#4#02*10##"
         )
         assert advanced_cover._attr_current_cover_position == 50
+        assert advanced_cover.actuator_locked is True
 
     def test_cover_slat_tilt_attributes_and_features(self, tilt_cover):
         """Test slat tilt attributes, device class, and supported features."""
@@ -1616,12 +1626,10 @@ class TestTiltAuditRegressions:
 
     @staticmethod
     def _wire_options(cover, hass, options):
-        entry = MagicMock()
-        entry.options = options
+        from pytest_homeassistant_custom_component.common import MockConfigEntry
+        entry = MockConfigEntry(domain=DOMAIN, data={"mac": cover._gateway_handler.mac}, options=options)
+        entry.add_to_hass(hass)
         cover._gateway_handler.config_entry = entry
-        hass.config_entries.async_update_entry = MagicMock(
-            side_effect=lambda e, options: setattr(e, "options", options)
-        )
         return entry
 
     def test_dimension11_leaves_no_dead_state(self, cover):
@@ -1635,26 +1643,28 @@ class TestTiltAuditRegressions:
     @pytest.mark.asyncio
     async def test_slat_time_only_does_not_store_travel_calibration(self, cover, hass):
         """Finding 2: a slat-only call must not turn the defaults into a stored calibration."""
-        entry = self._wire_options(cover, hass, {})
+        self._wire_options(cover, hass, {})
         await cover.async_set_travel_time(slat_time=3.5)
-        stored = entry.options["cover_travel_times"]["31"]
+        stored = cover.native_cover_fallback()
         assert stored == {"slat_time": 3.5}
 
     @pytest.mark.asyncio
     async def test_slat_time_only_keeps_existing_travel_record(self, cover, hass):
-        entry = self._wire_options(
+        self._wire_options(
             cover, hass, {"cover_travel_times": {"31": {"down": 20.0, "up": 22.0, "source": "measured"}}}
         )
         await cover.async_set_travel_time(slat_time=1.5)
-        assert entry.options["cover_travel_times"]["31"] == {
+        assert cover.native_cover_fallback() == {
             "down": 20.0, "up": 22.0, "source": "measured", "slat_time": 1.5,
+            "provenance": {direction: {"source": "measured", "recorded_at": None, "origin_unique_id": None}
+                           for direction in ("opening", "closing")},
         }
 
     @pytest.mark.asyncio
     async def test_travel_time_call_stores_slat_time_with_it(self, cover, hass):
-        entry = self._wire_options(cover, hass, {})
+        self._wire_options(cover, hass, {})
         await cover.async_set_travel_time(travel_time=30, slat_time=2.5)
-        stored = entry.options["cover_travel_times"]["31"]
+        stored = cover.native_cover_fallback()
         assert stored["down"] == 30 and stored["slat_time"] == 2.5
 
     def test_stored_slat_time_is_restored(self, make_cover):
@@ -2284,12 +2294,12 @@ class TestTiltAuditRegressions:
     @pytest.mark.asyncio
     async def test_reset_on_advanced_blind_restores_the_slat_time(self, make_cover, hass):
         cover = make_cover(advanced=True)
-        entry = self._wire_options(cover, hass, {"cover_travel_times": {"31": {"slat_time": 4.0}}})
+        self._wire_options(cover, hass, {"cover_travel_times": {"31": {"slat_time": 4.0}}})
         cover._slat_time = 4.0
         with patch.object(cover, "_device_config", return_value={"slat_time": 1.5}):
             await cover.async_reset_travel_time()
         assert cover._slat_time == 1.5
-        assert "31" not in entry.options["cover_travel_times"]
+        assert cover.native_cover_fallback() is None
         assert "travel_time" not in cover._attr_extra_state_attributes
 
     @pytest.mark.asyncio
@@ -2339,13 +2349,13 @@ class TestTiltAuditRegressions:
 
     @pytest.mark.asyncio
     async def test_reset_restores_the_configured_slat_time(self, cover, hass):
-        entry = self._wire_options(cover, hass, {"cover_travel_times": {"31": {"slat_time": 4.0}}})
+        self._wire_options(cover, hass, {"cover_travel_times": {"31": {"slat_time": 4.0}}})
         cover._slat_time = 4.0
         with patch.object(cover, "_device_config", return_value={"slat_time": 1.5}):
             await cover.async_reset_travel_time()
         assert cover._slat_time == 1.5
         assert cover._attr_extra_state_attributes["slat_time"] == 1.5
-        assert "31" not in entry.options["cover_travel_times"]
+        assert cover.native_cover_fallback() is None
 
     def test_non_numeric_slat_time_is_a_schema_error(self):
         """Finding 7: a bad slat_time is rejected as a schema error, never a bare ValueError."""
@@ -2424,7 +2434,7 @@ class TestTiltAuditRegressions:
     @pytest.mark.asyncio
     async def test_calibrate_preserves_stored_slat_time(self, cover, hass):
         """Review: async_calibrate must not drop a previously stored slat_time."""
-        entry = self._wire_options(cover, hass, {"cover_travel_times": {"31": {"slat_time": 3.5}}})
+        self._wire_options(cover, hass, {"cover_travel_times": {"31": {"slat_time": 3.5}}})
         with (
             patch.object(cover, "_calibration_run", AsyncMock(side_effect=[20.0, 21.0, 22.0])),
             patch("asyncio.sleep", new=AsyncMock()),
@@ -2433,7 +2443,7 @@ class TestTiltAuditRegressions:
         assert res["down"] == 21.0
         assert res["up"] == 22.0
         assert res["slat_time"] == 3.5
-        assert entry.options["cover_travel_times"]["31"]["slat_time"] == 3.5
+        assert cover.native_cover_fallback()["slat_time"] == 3.5
 
     @pytest.mark.asyncio
     async def test_slat_time_rejected_without_slat_tilt(self, make_cover):
@@ -3528,22 +3538,32 @@ async def test_cover_slat_tilt_setup_entry_config(hass, mock_gateway):
 
 @pytest.mark.asyncio
 async def test_yaml_cover_restores_a_service_set_slat_time(hass, mock_gateway):
-    """A slat time stored by myhome.set_cover_travel_time wins over myhome.yaml after a restart."""
+    """A slat-only record stored by myhome.set_cover_travel_time keeps YAML travel times across starts."""
     mac = mock_gateway.mac
     hass.data = {
         DOMAIN: {
             mac: {
                 "entity": mock_gateway,
                 CONF_PLATFORMS: {
-                    PLATFORM: {"41": {CONF_WHERE: "41", CONF_NAME: "Blind 41", CONF_SLAT_TILT: True, "slat_time": 2.0}},
+                    PLATFORM: {
+                        "41": {CONF_WHERE: "41", CONF_NAME: "Blind 41", CONF_SLAT_TILT: True, "slat_time": 2.0},
+                        "42": {
+                            CONF_WHERE: "42",
+                            CONF_NAME: "Blind 42",
+                            CONF_SLAT_TILT: True,
+                            "slat_time": 2.0,
+                            "travel_time": 18,
+                        },
+                    },
                 },
             }
         }
     }
-    config_entry = MagicMock()
-    config_entry.data = {"mac": mac}
-    config_entry.entry_id = "test_entry"
-    config_entry.options = {"cover_travel_times": {"41": {"down": 40.0, "up": 40.0, "slat_time": 3.5}}}
+    config_entry = MockConfigEntry(
+        domain=DOMAIN, data={"mac": mac}, entry_id="test_entry",
+        options={"cover_travel_times": {"41": {"slat_time": 3.5}, "42": {"slat_time": 3.2}}},
+    )
+    config_entry.add_to_hass(hass)
 
     added = []
     with patch("homeassistant.helpers.entity_registry.async_entries_for_config_entry", return_value=[]), \
@@ -3551,11 +3571,14 @@ async def test_yaml_cover_restores_a_service_set_slat_time(hass, mock_gateway):
         attach_runtime(hass, config_entry)
         await async_setup_entry(hass, config_entry, added.extend)
 
-    assert len(added) == 1
-    assert added[0]._slat_time == 3.5
-    # yaml covers keep their configured travel time
-    assert added[0]._travel_time_down == 25.0
-    assert added[0]._calibration_source == "default"
+    assert len(added) == 2
+    by_where = {e._where: e for e in added}
+    assert by_where["41"]._slat_time == 3.5
+    assert by_where["41"]._travel_time_down == 25.0
+    assert by_where["41"]._calibration_source == "default"
+    assert by_where["42"]._slat_time == 3.2
+    assert by_where["42"]._travel_time_down == 18.0
+    assert by_where["42"]._calibration_source == "yaml"
 
 
 class TestLivePositionRefreshTicker:

@@ -9,10 +9,10 @@ name: workflow-lint
 
 on:
   push:
-    branches: [main, master, "v2-*"]
-    paths: [".github/**"]
+    branches: [main, master, "v2-*", "release/*", "chore/release-*"]
+    paths: [".github/**", "scripts/verify_repo_governance.py", "custom_components/myhome/manifest.json"]
   pull_request:
-    paths: [".github/**"]
+    paths: [".github/**", "scripts/verify_repo_governance.py", "custom_components/myhome/manifest.json"]
 
 permissions:
   contents: read
@@ -29,9 +29,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
+      - name: Verify compulsory non-author Owner governance invariants
+        run: python scripts/verify_repo_governance.py
       - name: zizmor
         run: |
           pip install zizmor==1.30.1

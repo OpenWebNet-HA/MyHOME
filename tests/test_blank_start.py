@@ -413,8 +413,8 @@ async def test_restored_registry_entities_hold_polls_until_sweep_completes(hass:
             assert all_processed == [
                 "*#1*0##",
                 "*#2*0##",
-                # no *#4*0##: the MH201 firmware drops it (issue_466 sweep trace)
-                "*#16*0*5##",
+                # MH201 drops *#4*0## (asks *#4*0#0*20## instead) and has no WHO 16 sound daemon
+                "*#4*0#0*20##",
                 "*#18*51*51##",
                 "*#18*51*113##",
                 "*#1*16##",
@@ -513,8 +513,8 @@ async def test_incomplete_state_bus_entity_retains_poll_and_defers(hass: HomeAss
             assert processed() == [
                 "*#1*0##",
                 "*#2*0##",
-                # no *#4*0##: the MH201 firmware drops it (issue_466 sweep trace)
-                "*#16*0*5##",
+                # MH201 drops *#4*0## (asks *#4*0#0*20## instead) and has no WHO 16 sound daemon
+                "*#4*0#0*20##",
                 "*#18*51*51##",
                 "*#18*51*113##",
                 "*#2*19##",
@@ -591,6 +591,7 @@ async def test_blank_start_ignores_broadcast_and_area_frames(hass: HomeAssistant
         assert hass.states.get("light.light_0_4_01") is None
         assert hass.states.get("climate.climate_zone_00") is None
         assert hass.states.get("climate.climate_zone_0") is None
+        assert hass.states.get("climate.central_unit_0") is None
         assert hass.states.get("climate.climate_zone_00_01") is None
         assert hass.states.get("climate.climate_zone_00_4_01") is None
         assert hass.states.get("sensor.zone_00") is None

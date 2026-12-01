@@ -1,8 +1,8 @@
-# Binary Sensors & Contacts (WHO = 25, WHO = 1, WHO = 9)
+# Binary Sensors & Contacts (WHO = 25, WHO = 1, WHO = 9, WHO = 4)
 
-The **MyHOME** integration provides monitoring for dry contact interfaces, PIR motion sensors, and security auxiliary contacts across OpenWebNet **WHO = 25**, **WHO = 1**, and **WHO = 9**.
+The **MyHOME** integration provides monitoring for dry contact interfaces, PIR motion sensors, security auxiliary contacts, and zone-0 thermoregulation circulation pump actuators across OpenWebNet **WHO = 25**, **WHO = 1**, **WHO = 9**, and **WHO = 4**.
 
-`WHO = 25` dry contacts (`3xxx`) and `WHO = 1` motion detectors are **automatically discovered from SCS bus traffic**, whereas `WHO = 9` auxiliary channels (`WHERE = 0..9`) require declaration in `/config/myhome.yaml`. Device presentation (such as choosing between a door sensor, window contact, or motion detector) can be configured directly in Home Assistant's UI settings.
+`WHO = 25` dry contacts (`3xxx`) and `WHO = 1` motion detectors are **automatically discovered from SCS bus traffic**, whereas `WHO = 9` auxiliary channels (`WHERE = 0..9`) require declaration in `/config/myhome.yaml` and `WHO = 4` zone-0 circulation pumps (`WHERE = 0#1`..`0#9`) are configured via the UI subentry flow or `/config/myhome.yaml`. Device presentation (such as choosing between a door sensor, window contact, or motion detector) can be configured directly in Home Assistant's UI settings.
 
 ---
 
@@ -12,6 +12,7 @@ The **MyHOME** integration provides monitoring for dry contact interfaces, PIR m
 * **Hardware**: BTicino `3477` / `F428` / `3480` contact interfaces, magnetic reed switches, mechanical window switches, technical alarm contacts.
 * **Addresses**: `WHERE = 31` through `3201` (or `3<A><PL>` alarm/IR contacts).
 * **Auto-Discovery**: Automatically discovered from SCS bus events and registered `3xxx` startup sweeps (`*#25*3xxx##`).
+* **Address spelling**: an F455 (firmware 1.0.76) writes contacts 1 and 2 as `301` / `302` where an F461 (firmware 2.0.11) on the same bus and the WHO 25 specification write `31` / `32`; captures of an F454, an MH200N and an MH202 carry the short form, and the other gateway models have no capture of these contacts. `30N` is read as `3N`: new contacts are created as `31`, and a contact an F455 registered earlier as `301` keeps its entity and follows both spellings. On a shared bus a standby F455 therefore updates the primary's contact during a failover, and a follower's `301` that duplicates the primary's `31` is pruned at startup like any other duplicate. The status request is always written with the short spelling (`*#25*31##`), because the F461 answered the padded one with NACK while the F455 relays the short one.
 
 ### 2. Motion / PIR Sensors (WHO = 1)
 * **Hardware**: Legrand `048822` / `067226`, BTicino `BMSE1001` / `K4659`, or standard SCS ceiling/wall motion sensors.
@@ -34,6 +35,21 @@ binary_sensor:
     where: "1"
     name: Utility Water Leak
     class: moisture
+```
+
+### 4. Zone-0 Circulation Pump Actuators (WHO = 4 — UI Subentry or `myhome.yaml`)
+* **Hardware**: BTicino `F430/2` (`OWN-DEV-0147`, which supports physical zone `00` circulation-pump configuration with interlocking excluded) or `F430/4` (`OWN-DEV-0148`) thermoregulation actuators configured on zone `0` (`0#1`..`0#9`) as central circulation pumps or boiler enable relays requested by zone thermostats via `WHAT 4001` / `4002`. *(Note per OpenWebNet Encyclopedia `OWN-DEV-0148` / `ST-00000903-EN`: `F430/4` physical `ZA=0, ZB=0` zone-`00` configurators are prohibited in the technical sheet; MyHOME_Suite software configuration is separate from physical configurator setup.)*
+* **Addresses**: `WHERE = 0#1` through `0#9` (optionally behind an F422 bus interface: `0#1#4#01`).
+* **Configuration**: Add via **Settings → Devices & Services → MyHOME → Add thermo actuator / pump / towel-warmer (WHO 4)** with `WHERE = 0#1` and blank trigger commands (creates a read-only `binary_sensor` with `device_class: running`, live Dimension 20 state, and `requesting_zones` attribute), or declare under `binary_sensor:` in `/config/myhome.yaml`:
+
+```yaml
+# /config/myhome.yaml
+binary_sensor:
+  heating_pump:
+    who: "4"
+    where: "0#1"
+    name: Heating Pump
+    class: running
 ```
 
 ---
@@ -75,4 +91,4 @@ Every WHO = 25 dry contact and WHO = 9 auxiliary device exposes a per-device **I
 ## 🔄 Legacy YAML Note
 
 > [!NOTE]
-> `WHO = 25` dry contacts and `WHO = 1` motion sensors are discovered dynamically from the SCS bus, while `WHO = 9` auxiliary channels are declared under `binary_sensor:` in `/config/myhome.yaml` (and cached into the gateway's config entry options on startup). For migrating pre-v0.9 `configuration.yaml` files, see the [Legacy YAML Migration Guide](../migration/legacy-yaml.md).
+> `WHO = 25` dry contacts and `WHO = 1` motion sensors are discovered dynamically from the SCS bus, `WHO = 9` auxiliary channels are declared under `binary_sensor:` in `/config/myhome.yaml` (and cached into the gateway's config entry options on startup), and `WHO = 4` zone-0 circulation pumps (`0#1`..`0#9`) are added via the UI subentry flow or under `binary_sensor:` in `/config/myhome.yaml`. For migrating pre-v0.9 `configuration.yaml` files, see the [Legacy YAML Migration Guide](../migration/legacy-yaml.md).

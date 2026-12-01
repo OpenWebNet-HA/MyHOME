@@ -7,6 +7,7 @@ import re
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
+import OWNd.connection.command_session as _ownd_command_session
 import OWNd.message as _ownd_message
 import voluptuous as vol
 from homeassistant.const import CONF_MAC
@@ -29,6 +30,27 @@ from .const import (
     SERVICE_TURN_ON_TIMED,
 )
 from .data import get_runtime_data
+from .frame_safety import (
+    _MH202_ALL_PROBES_CRASH_RE as _MH202_ALL_PROBES_CRASH_RE,
+)
+from .frame_safety import (
+    _handler_model_key as _handler_model_key,
+)
+from .frame_safety import (
+    _is_mh202_who4_crash_frame as _is_mh202_who4_crash_frame,
+)
+from .frame_safety import (
+    evaluate_frame_safety,
+    format_gateway_model,
+    parse_sendable_frame,
+)
+from .frame_safety import (
+    gateway_crash_frame_reason as gateway_crash_frame_reason,
+)
+from .frame_safety import (
+    is_valid_ascii_own_frame as is_valid_ascii_own_frame,
+)
+from .topology import defined_callable
 from .typing_compat import as_any
 
 if TYPE_CHECKING:
@@ -46,11 +68,14 @@ SERVICE_SEND_MESSAGE = "send_message"
 # the twelve emulated gateways. OWNd >= 2.0.0b12 tells the two apart
 # (``is_who4_dimension_22_crash_form``); with an older OWNd no form is known to be
 # safe, so every dimension 22 frame stays refused. Used by handle_send_message,
-# the bus-monitor WebSocket and the thermo switch trigger validation.
-_WHO4_DIMENSION_22 = re.compile(r"^\*#4\*[^*]*\*#?22(\*[^#]*)?##$")
+# the bus-monitor WebSocket, frame_safety, and thermo switch trigger validation.
+_WHO4_DIMENSION_22 = re.compile(r"^\*#0*4\*[^*]*\*#?0*22(\*[^#]*)?##$", re.ASCII)
 # None on OWNd < 2.0.0b12, where no sendable dimension 22 form is known.
 _is_dimension_22_crash_form: Callable[[object], bool] | None = getattr(
     _ownd_message, "is_who4_dimension_22_crash_form", None
+)
+_ownd_destructive_frame_reason: Callable[[str], str | None] | None = getattr(
+    _ownd_command_session, "destructive_frame_reason", None
 )
 
 
@@ -67,15 +92,25 @@ def is_refused_dimension_22(frame: str) -> bool:
     return _WHO4_DIMENSION_22.match(frame) is not None
 
 
+def destructive_frame_reason(frame: str) -> str | None:
+    """Return a refusal reason if OWNd classifies ``frame`` as destructive (WHO 18 dim 52, bare WHO 22, etc.)."""
+    if _ownd_destructive_frame_reason is None:
+        return None
+    reason = _ownd_destructive_frame_reason(str(frame).strip())
+    return str(reason) if reason is not None else None
+
+
 SERVICE_SWEEP_BUS = "sweep_bus"
 
 # Closed schemas: a misspelt key such as `gw_mac` (#189) raises instead of being
 # dropped and the frame going to the default gateway.
 SYNC_TIME_SCHEMA = vol.Schema({vol.Optional(ATTR_GATEWAY): cv.string})
+# An empty `message` is refused here like a missing one (#805 review follow-up); a
+# frame that does not parse is refused by the handler with a ServiceValidationError.
 SEND_MESSAGE_SCHEMA = vol.Schema(
     {
         vol.Optional(ATTR_GATEWAY): cv.string,
-        vol.Required(ATTR_MESSAGE): cv.string,
+        vol.Required(ATTR_MESSAGE): vol.All(cv.string, vol.Length(min=1)),
     }
 )
 SWEEP_BUS_SCHEMA = vol.Schema(
@@ -185,6 +220,35 @@ def _get_gateway_handler(hass: HomeAssistant, gateway_identifier: str | None) ->
     return None
 
 
+def _no_gateway_error() -> ServiceValidationError:
+    """The error of an action called while no MyHOME gateway is set up."""
+    return ServiceValidationError(
+        "No MyHOME gateway is set up",
+        translation_domain=DOMAIN,
+        translation_key="no_gateway_loaded",
+    )
+
+
+def _require_gateway_handler(hass: HomeAssistant, gateway: str | None) -> MyHOMEGatewayHandler:
+    """Return the handler for ``gateway`` (or the default one), or raise so the caller is told.
+
+    An action that finds no gateway sent nothing: it must not return success with only a
+    log line (Home Assistant's action-exceptions rule; the pattern of
+    ``myhome.send_scenario_plus_command``).
+    """
+    handler = _get_gateway_handler(hass, gateway)
+    if handler is not None:
+        return handler
+    if gateway is None:
+        raise _no_gateway_error()
+    raise ServiceValidationError(
+        f"Gateway '{gateway}' not found",
+        translation_domain=DOMAIN,
+        translation_key="gateway_not_found",
+        translation_placeholders={"gateway": str(gateway)},
+    )
+
+
 def _handler_refuses_frame(handler: MyHOMEGatewayHandler, frame: str) -> bool:
     """Return whether the gateway firmware drops a general request (``*#4*0##`` on an F461)."""
     target = getattr(handler, "_refused_by_gateway", None)
@@ -197,11 +261,15 @@ def _handler_refuses_frame(handler: MyHOMEGatewayHandler, frame: str) -> bool:
 
 
 def _handler_supports_who(handler: MyHOMEGatewayHandler, who: int) -> bool:
-    """Return whether the gateway handler profile advertises a WHO subsystem."""
-    target = getattr(handler, "profile_supports_who", None) or getattr(
-        handler, "_profile_supports_who", None
+    """Return whether the gateway handler profile supports TX queries for a WHO subsystem."""
+    target = defined_callable(
+        handler,
+        "profile_supports_who_tx",
+        "_profile_supports_who_tx",
+        "profile_supports_who",
+        "_profile_supports_who",
     )
-    if callable(target):
+    if target is not None:
         try:
             return bool(target(who))
         except Exception:  # pragma: no cover - defensive against broken handler mocks
@@ -241,51 +309,63 @@ async def async_setup_services(hass: HomeAssistant) -> None:
     async def handle_sync_time(call: ServiceCall) -> None:
         """Handle time synchronization service call."""
         gateway = call.data.get(ATTR_GATEWAY, None)
+        timezone = hass.config.as_dict().get("time_zone", "UTC")
+
+        async def _send_time_sync(gw_handler: Any, cmd_dt: Any, cmd_t: Any) -> None:
+            await gw_handler.send(cmd_dt)
+            # MyHomeServer1 and 3488 are silent on WHO 13 DIM #0 (*#13**#0*...##) when NTP is
+            # enabled while ACKing DIM #22 (*#13**#22*...##, which already writes date + time):
+            # oracle results/{MyHomeServer1/028206,3488/030205}/oracle/full/who13-clock.tsv:16-32.
+            # Bare-metal MH201 (030644, 0x080296c2) and F455 (010102, 0x08010f78) implement local
+            # write #22 only and NACK empty-WHERE #0; L4686SDK (012001) requires WHERE=0 for #0.
+            if _handler_model_key(gw_handler) not in (
+                "MYHOMESERVER1",
+                "3488",
+                "MH201",
+                "F455",
+                "L4686SDK",
+            ):
+                await gw_handler.send(cmd_t)
+
         if gateway is None:
             gateways = _loaded_gateways(hass)
-            if not gateways:
-                _LOGGER.error("No MyHOME gateways found, cannot sync time.")
-                return
-            timezone = hass.config.as_dict().get("time_zone", "UTC")
+            primaries = [
+                gw_handler
+                for gw_handler in gateways.values()
+                if getattr(gw_handler, "is_follower", False) is not True
+            ]
+            if not primaries:
+                raise _no_gateway_error()
             cmd_datetime, cmd_time = _build_time_sync_commands(timezone)
             # Once per bus: a secondary/standby shares its primary's bus
-            for gw_handler in gateways.values():
-                if getattr(gw_handler, "is_follower", False) is not True:
-                    await gw_handler.send(cmd_datetime)
-                    await gw_handler.send(cmd_time)
+            for gw_handler in primaries:
+                await _send_time_sync(gw_handler, cmd_datetime, cmd_time)
             return
 
-        gateway = dr.format_mac(gateway)
-        timezone = hass.config.as_dict().get("time_zone", "UTC")
-        handler = _get_gateway_handler(hass, gateway)
-        if handler is not None:
-            cmd_datetime, cmd_time = _build_time_sync_commands(timezone)
-            await handler.send(cmd_datetime)
-            await handler.send(cmd_time)
-            return
-
-        _LOGGER.error(
-            "Gateway `%s` not found, could not send time synchronisation message.",
-            gateway,
-        )
-        return
+        handler = _require_gateway_handler(hass, gateway)
+        cmd_datetime, cmd_time = _build_time_sync_commands(timezone)
+        await _send_time_sync(handler, cmd_datetime, cmd_time)
 
     async def handle_send_message(call: ServiceCall) -> None:
         """Handle sending an arbitrary OpenWebNet message."""
         gateway = call.data.get(ATTR_GATEWAY, None)
         message: str = call.data[ATTR_MESSAGE]  # required by SEND_MESSAGE_SCHEMA
-        if gateway is None:
-            if not _loaded_gateways(hass):
-                _LOGGER.error("No MyHOME gateways found, cannot send message `%s`.", message)
-                return
-        else:
-            gateway = dr.format_mac(gateway)
 
         _LOGGER.debug("Handling message `%s` to be sent to `%s`", message, gateway)
-        handler = _get_gateway_handler(hass, gateway)
-        if handler is not None:
-            from OWNd.message import OWNCommand
-            if is_refused_dimension_22(message):
+        handler = _require_gateway_handler(hass, gateway)
+
+        def _invalid_frame() -> ServiceValidationError:
+            _LOGGER.error("Could not parse message `%s`, not sending it.", message)
+            return ServiceValidationError(
+                f"`{message}` is not a valid OpenWebNet frame; nothing was sent",
+                translation_domain=DOMAIN,
+                translation_key="send_message_invalid_frame",
+                translation_placeholders={"message": message},
+            )
+
+        verdict = evaluate_frame_safety(handler, message)
+        if verdict.blocked and verdict.severity == "crash":
+            if verdict.rule_id == "who4_dim22_no_actuator":
                 _LOGGER.error(
                     "%s Refusing to send `%s`: every WHO 4 dimension 22 spelling other than the "
                     "published split forms *#4*3#Z#N*22## and *#4*3#Z#N*#22*MOD*SP*VEL*SWING## "
@@ -299,31 +379,59 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                     else "; the installed OWNd (< 2.0.0b12) cannot tell the split forms apart, "
                     "so every dimension 22 frame is refused",
                 )
-                return
-            own_message = OWNCommand.parse(message)
-            if own_message is not None and own_message.is_valid:
-                _LOGGER.debug(
-                    "%s Sending valid OpenWebNet Message: `%s`",
-                    handler.log_id,
-                    own_message,
+                raise ServiceValidationError(
+                    f'Refusing to send "{message}": WHO 4 dimension 22 frames are blocked as a '
+                    "precaution unless they are one of the published split forms this installation "
+                    "can recognise; nothing was sent",
+                    translation_domain=DOMAIN,
+                    translation_key="send_message_refused_frame",
+                    translation_placeholders={"message": message},
                 )
-                if own_message.is_status_request or own_message.is_dimension_request:
-                    # A status or dimension request goes out as one: a NACK then means
-                    # "no such device" (DEBUG, not retried) instead of a failed command
-                    # logged as ERROR and sent twice (#777: *#1*52*5## on an F454).
-                    await handler.send_status_request(own_message)
-                else:
-                    await handler.send(own_message)
-                return
             _LOGGER.error(
-                "Could not parse message `%s`, not sending it.", message
+                "%s Refusing to send crash frame `%s` on %s (%s, %s): %s",
+                handler.log_id,
+                message,
+                format_gateway_model(verdict.target_model) or "gateway",
+                verdict.rule_id,
+                verdict.oracle_ref or "oracle",
+                verdict.reason,
             )
-            return
+            raise ServiceValidationError(
+                f'Refusing to send "{message}": {verdict.reason}; nothing was sent',
+                translation_domain=DOMAIN,
+                translation_key="send_message_refused_frame",
+                translation_placeholders={"message": message},
+            )
 
-        _LOGGER.error(
-            "Gateway `%s` not found, could not send message `%s`.", gateway, message
+        # A frame is made of 0-9, * and # only, starts with * and ends with ##
+        # (OpenWebNet introduction, "Syntax of an OPEN message"); checked as typed, nothing
+        # stripped.
+        if verdict.blocked or not is_valid_ascii_own_frame(message):
+            raise _invalid_frame()
+        own_message = parse_sendable_frame(message)
+        if own_message is None:  # pragma: no cover - validated by evaluate_frame_safety
+            raise _invalid_frame()
+        if verdict.severity == "warning" and verdict.reason:
+            _LOGGER.warning(
+                "%s Caution sending `%s` on %s (%s): %s",
+                handler.log_id,
+                message,
+                format_gateway_model(verdict.target_model) or "gateway",
+                verdict.rule_id,
+                verdict.reason,
+            )
+        _LOGGER.debug(
+            "%s Sending valid OpenWebNet Message: `%s`",
+            handler.log_id,
+            own_message,
         )
-        return
+        if own_message.is_status_request or own_message.is_dimension_request:
+            # A status or dimension request goes out as one: a NACK then means
+            # "no such device" (DEBUG, not retried) instead of a failed command
+            # logged as ERROR and sent twice (#777: *#1*52*5## on an F454).
+            await handler.send_status_request(own_message)
+        else:
+            await handler.send(own_message)
 
     async def handle_sweep_bus(call: ServiceCall) -> None:
         """Trigger an active status query sweep across bus subsystems to populate the bus monitor."""
@@ -345,10 +453,13 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             _LOGGER.warning("No active MyHOME gateways found to sweep.")
             return
 
+        # DIM 51 = total active energy; DIM 113 = instantaneous active power (WHO 18 PDF &
+        # bt_supervisione / F455 / MH201 backtrace; *#18*W*1200## is a read-NACKed write-only
+        # subscription form, #1200).
         energy_queries = [
             query
             for addr in (*(f"5{i}" for i in range(1, 10)), *(f"7{i}#0" for i in range(1, 10)))
-            for query in (f"*#18*{addr}*51##", f"*#18*{addr}*1200##")
+            for query in (f"*#18*{addr}*51##", f"*#18*{addr}*113##")
         ]
 
         force = bool(call.data.get("force", False))
@@ -361,7 +472,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 "*#13**16##",    # Gateway firmware version
                 "*#13**23##",    # Gateway kernel version (modern Linux gateways; NACK ignored on older)
                 "*#13**24##",    # Gateway distribution version (modern Linux gateways; NACK ignored on older)
-                "*#1013*0*1##",  # Gateway diagnostic OBJECT_MODEL
+                "*#1013**1##",   # Gateway diagnostic OBJECT_MODEL (empty WHERE required on F455/MH201)
             ]
             general_queries = ((1, "*#1*0##"), (2, "*#2*0##"), (4, "*#4*0##"), (5, "*#5*0##"), (16, "*#16*0*5##"))
 
@@ -497,7 +608,13 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         await handler.send(cmd)
 
     hass.services.async_register(DOMAIN, SERVICE_SYNC_TIME, handle_sync_time, schema=as_any(SYNC_TIME_SCHEMA))
-    hass.services.async_register(DOMAIN, SERVICE_SEND_MESSAGE, handle_send_message, schema=as_any(SEND_MESSAGE_SCHEMA))
+    service_helper.async_register_admin_service(
+        hass,
+        DOMAIN,
+        SERVICE_SEND_MESSAGE,
+        handle_send_message,
+        schema=as_any(SEND_MESSAGE_SCHEMA),
+    )
     hass.services.async_register(DOMAIN, SERVICE_SWEEP_BUS, handle_sweep_bus, schema=as_any(SWEEP_BUS_SCHEMA))
     hass.services.async_register(
         DOMAIN,

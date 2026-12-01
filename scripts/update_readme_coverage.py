@@ -21,13 +21,36 @@ START_MARKER = "<!-- START_COVERAGE_TABLE -->"
 END_MARKER = "<!-- END_COVERAGE_TABLE -->"
 
 COMPONENT_NOTES = {
+    "custom_components/myhome/cover_calibration_automatic.py": "Automatic open/close/open measurement within an owned panel calibration session",
+    "custom_components/myhome/cover_calibration_batch.py": "Sequential multi-cover measurement with a reviewed atomic profile save",
+    "custom_components/myhome/cover_calibration_check.py": "Measured-height verification runs using the active cover motion model",
+    "custom_components/myhome/cover_calibration_fit.py": "Slat and roll geometry fitting from timed travel and tape measurements",
+    "custom_components/myhome/cover_calibration_geometry.py": "Guided slat and roll measurement phases and geometry review",
+    "custom_components/myhome/cover_calibration_recovery.py": "Live calibration recovery across panel tabs and connection changes",
+    "custom_components/myhome/cover_calibration_reservation.py": "Gateway calibration ownership independent of client connection lifetime",
+    "custom_components/myhome/cover_calibration_save.py": "Reviewed measurement persistence into local values or shared profiles",
+    "custom_components/myhome/cover_geometry.py": "Validated profile geometry and nonlinear motion model resolution",
+    "custom_components/myhome/cover_motion_runtime.py": "Motor-anchored nonlinear position tracking and remaining travel calculation",
+    "custom_components/myhome/cover_profile_assignment.py": "Atomic multi-cover profile assignment with revision-bound previews",
+    "custom_components/myhome/cover_profile_catalogue.py": "Gateway-scoped profile catalogue management without motor commands",
+    "custom_components/myhome/cover_profile_export.py": "Versioned export of committed profiles and per-cover settings",
+    "custom_components/myhome/cover_profile_mutations.py": "Per-cover overrides and confirmed shared-profile changes",
+    "custom_components/myhome/cover_profile_provenance.py": "Backend-owned provenance and measurement evidence for cover settings",
+    "custom_components/myhome/cover_profiles.py": "Gateway-scoped profile storage, atomic transactions and runtime snapshots",
+    "custom_components/myhome/cover_settings.py": "Per-key resolution of native timings, profiles, overrides and geometry",
+    "custom_components/myhome/cover_settings_api.py": "Registry-backed gateway overview for cover positioning settings",
+    "custom_components/myhome/cover_translation.py": "Delayed movement fallback for command translations without a bus status",
+    "custom_components/myhome/panel.py": "Native MyHOME administration panel registration, assets and sidebar settings",
     "custom_components/myhome/__init__.py": "Setup/unload lifecycle, static Lovelace card registration & cleanup, and migrations",
     "custom_components/myhome/access_policy.py": "Human-in-the-loop approval, pre-warning, and watchdog policy for impulse gates/doors",
+    "custom_components/myhome/actuator_lock.py": "Bidirectional WHO=14 and WHO=2 Dimension 10 actuator lock state tracker with scope resolution",
     "custom_components/myhome/alarm_control_panel.py": "Read-only WHO=5 burglar alarm central unit status (3485/3486) and broadcast sync",
     "custom_components/myhome/binary_sensor.py": "WHO=1 PIR motion, WHO=9 AUX channels, and WHO=25 dry contacts with state inversion",
     "custom_components/myhome/bus_monitor.py": "In-band 500-frame circular ring buffer tap (0 extra gateway sockets)",
     "custom_components/myhome/button.py": "WHO=14 actuator lock/unlock, WHO=2 cover calibration, and WHO=16/22 FM tuner seek",
     "custom_components/myhome/climate.py": "WHO=4 zone thermostats, 4-pipe/fancoil controls, and Central Unit 3550/4695 sync",
+    "custom_components/myhome/climate_discovery.py": "WHO=4 zone discovery: registry, myhome.yaml and bus frames, held actuator-only frames (#785), and the thermostat reads at start",
+    "custom_components/myhome/command_delivery.py": "Delivery confirmation for entity actions: translated errors on gateway NACK, lost or unconfirmed commands",
     "custom_components/myhome/config_flow.py": "Gateway onboarding, manual/SSDP setup, and subentry flow registration",
     "custom_components/myhome/config_flow_audio.py": "Audio matrix sources, FM tuner flags, environment defaults, and decoder slot options",
     "custom_components/myhome/config_flow_discovery.py": "SSDP discovery, connection probing, reauthentication, and reconfiguration steps",
@@ -55,7 +78,9 @@ COMPONENT_NOTES = {
     "custom_components/myhome/diagnostics.py": "Sanitized config-entry diagnostics export with credential, IP, and MAC redaction",
     "custom_components/myhome/discovery.py": "Shared entity restore, YAML overlay merge, dynamic bus discovery, and dispatcher",
     "custom_components/myhome/expose.py": "Virtual OpenWebNet responder projecting HA entities and system clock onto SCS",
+    "custom_components/myhome/frame_safety.py": "Firmware-Oracle-backed OpenWebNet crash guard, target delegation resolver, and caution evaluator",
     "custom_components/myhome/gateway.py": "Gateway coordinator, profile capability gates, startup sweeps, and bus lifecycle",
+    "custom_components/myhome/gateway_confirm.py": "Point-to-point WHO=1 status read-back when a light's status does not follow an acknowledged command",
     "custom_components/myhome/gateway_events.py": "Inbound OpenWebNet frame classification, event bus emission, and doorbell routing",
     "custom_components/myhome/gateway_resync.py": "Debounced lighting status resync sweeps after group, area, and general broadcasts",
     "custom_components/myhome/gateway_sessions.py": "Persistent event session watchdog, priority command queue, and paced worker pool",
@@ -194,6 +219,23 @@ def normalize_coverage_filename(fn: str) -> str:
     return fn
 
 
+def _collapse_line_ranges(line_numbers: list[str]) -> str:
+    """Convert string line numbers into compact human-readable ranges (e.g. '667-668, 670')."""
+    if not line_numbers:
+        return ""
+    nums = sorted({int(n) for n in line_numbers})
+    ranges: list[str] = []
+    start = prev = nums[0]
+    for n in nums[1:]:
+        if n == prev + 1:
+            prev = n
+        else:
+            ranges.append(f"{start}-{prev}" if start != prev else f"{start}")
+            start = prev = n
+    ranges.append(f"{start}-{prev}" if start != prev else f"{start}")
+    return ", ".join(ranges)
+
+
 def update_readme_and_svg():
     if not os.path.exists(COVERAGE_XML):
         print(f"Error: {COVERAGE_XML} not found. Run pytest with --cov-report=xml first.")
@@ -204,6 +246,7 @@ def update_readme_and_svg():
 
     # ── 1. Collect per-component coverage & enforce strict 100% ─────────────
     file_rates = {}
+    file_missed_lines: dict[str, list[str]] = {}
     for p in root.findall(".//package"):
         for c in p.findall(".//class"):
             raw_fn = c.attrib.get("filename", "")
@@ -212,16 +255,29 @@ def update_readme_and_svg():
             if fn in ("custom_components/myhome/ownd/__main__.py", "custom_components/myhome/ownd/__init__.py"):
                 continue
             cr = float(c.attrib.get("line-rate", 0)) * 100
+            missed = [
+                ln.attrib["number"]
+                for ln in c.findall(".//line")
+                if int(ln.attrib.get("hits", "1")) == 0 and "number" in ln.attrib
+            ]
             file_rates[fn] = cr
+            if missed:
+                file_missed_lines[fn] = missed
 
-    # Fail immediately if any module dropped below 100% coverage
-    failing = [(fn, rate) for fn, rate in file_rates.items() if rate < 100.0]
+    # Fail immediately if any module dropped below 100% coverage or missed any line
+    failing = [
+        (fn, rate, file_missed_lines.get(fn, []))
+        for fn, rate in file_rates.items()
+        if rate < 100.0 or fn in file_missed_lines
+    ]
     if failing:
         print("\n" + "=" * 78)
         print("[CRITICAL] COVERAGE ENFORCEMENT ERROR: Test coverage dropped below strict 100.0%!")
         print("=" * 78)
-        for fn, rate in failing:
-            print(f"  [MISS] {fn}: {rate:.1f}%")
+        for fn, rate, missed in failing:
+            shown_rate = min(rate, 99.99)
+            suffix = f" (missing lines: {_collapse_line_ranges(missed)})" if missed else ""
+            print(f"  [MISS] {fn}: {shown_rate:.2f}%{suffix}")
         print("=" * 78)
         print("Refusing to commit degraded coverage table or badge to Git repository.")
         print("Failing CI step immediately.")

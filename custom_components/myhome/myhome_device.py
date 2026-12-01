@@ -3,18 +3,26 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Hashable
+from collections.abc import Hashable, Mapping
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .gateway import MyHOMEGatewayHandler
 
-from homeassistant.core import HomeAssistant, State, callback
+from homeassistant.const import STATE_UNAVAILABLE
+from homeassistant.core import Event, HomeAssistant, State, callback
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.restore_state import RestoreEntity
 
+from .actuator_lock import (
+    ActuatorLockManager,
+    actuator_locks_of,
+    apply_actuator_lock_state,
+    is_lockable_entity,
+)
 from .const import CONF_ENTITIES, DOMAIN, LOGGER
 from .data import get_runtime_data
 from .device_health import DeviceHealth, Fault, FaultKind
@@ -45,6 +53,8 @@ class MyHOMEEntity(RestoreEntity):
     # Sensors / binary sensors: let Home Assistant name the entity after its device class.
     _name_from_device_class: bool = False
     _legacy_compat_name: str | None = None
+    _actuator_locked: bool | None = None
+    _actuator_lock_registered: bool = False
 
     _attr_has_entity_name = True
 
@@ -113,14 +123,40 @@ class MyHOMEEntity(RestoreEntity):
                 model=self._model,
             )
 
+    def _resolve_device_name(self, dev_entry: Any) -> str:
+        """Return the live user-facing name from ``dev_entry``, or ``_device_name``."""
+        if dev_entry is not None:
+            for attr in ("name_by_user", "name"):
+                candidate = getattr(dev_entry, attr, None)
+                if isinstance(candidate, str) and candidate:
+                    return candidate
+        return self._device_name
+
+    @property
+    def _live_device_name(self) -> str:
+        """Return the device's current registry name, falling back to ``_device_name``."""
+        return self._resolve_device_name(getattr(self, "device_entry", None))
+
     @property
     def _display_name(self) -> str:
         """Device name plus entity name, for log lines and error messages.
 
-        Mirrors the friendly name Home Assistant builds; before the platform's
-        translations are loaded the entity part falls back to the translation
-        key or device class it will be named after.
+        Mirrors the friendly name Home Assistant builds across HA 2026.8 through
+        2026.12+: user-assigned entity names (and HA 2026.11+ ``compat_name``)
+        take precedence, followed by live device registry names
+        (``name_by_user`` / ``name``), falling back to ``_device_name``. Before
+        the platform's translations are loaded the entity part falls back to the
+        translation key or device class it will be named after.
         """
+        if (reg_entry := getattr(self, "registry_entry", None)) is not None:
+            reg_name = getattr(reg_entry, "name", None)
+            if isinstance(reg_name, str) and reg_name:
+                return reg_name
+            compat_name = getattr(reg_entry, "compat_name", None)
+            if isinstance(compat_name, str) and compat_name:
+                return compat_name
+
+        device_name = self._live_device_name
         try:
             own = self.name
         except AttributeError:  # translation lookup needs a platform; not added yet
@@ -130,7 +166,7 @@ class MyHOMEEntity(RestoreEntity):
             device_class = getattr(self, "device_class", None) if self._name_from_device_class else None
             raw = key or (str(device_class) if device_class else None)
             own = raw.replace("_", " ").capitalize() if raw else None
-        return f"{self._device_name} {own}" if own else self._device_name
+        return f"{device_name} {own}" if own else device_name
 
     def _publish_state(self) -> None:
         """Write the entity state once the entity is live in Home Assistant.
@@ -221,9 +257,103 @@ class MyHOMEEntity(RestoreEntity):
         return self._gateway_handler.is_who_available(self._who)
 
     @callback
-    def handle_event(self, msg: Any) -> None:
+    def handle_event(self, msg: Any) -> bool | None:
         """Handle a message routed from the gateway bus."""
         raise NotImplementedError  # pragma: no cover
+
+    @property
+    def actuator_locked(self) -> bool | None:
+        """Return WHO=14 / Dimension 10 actuator lock state, or ``None`` if unseen."""
+        return self._actuator_locked
+
+    @callback
+    def handle_actuator_lock(self, locked: bool) -> None:
+        """Apply an observed WHO=14 / Dimension 10 actuator lock state idempotently."""
+        lock_state = bool(locked)
+        if self._actuator_locked is lock_state:
+            return
+        apply_actuator_lock_state(self, lock_state)
+        self._publish_state()
+
+    @callback
+    def _clear_actuator_lock(self) -> None:
+        """Clear a known actuator lock after genuine physical actuation is observed."""
+        if self._actuator_locked is not True:
+            return
+        apply_actuator_lock_state(self, False)
+        mgr = actuator_locks_of(self._gateway_handler)
+        if mgr is not None:
+            mgr.clear_lock_from_actuation(self._where, getattr(self, "_interface", None))
+
+    @callback
+    def _register_actuator_lock(self) -> None:
+        """Register WHO=1/2 point actuator entities with the gateway lock manager once."""
+        if self._actuator_lock_registered:
+            return
+        target_hass = self.hass or self._hass
+        mgr = actuator_locks_of(self._gateway_handler)
+        if (target_hass is None and mgr is None) or not is_lockable_entity(self):
+            return
+        if mgr is not None:
+            mgr.register(self)
+
+            @callback
+            def _unsub_all() -> None:
+                own_mgr = getattr(self._gateway_handler, "_actuator_locks", None)
+                if isinstance(own_mgr, ActuatorLockManager):
+                    own_mgr.unregister(self)
+                cur_mgr = actuator_locks_of(self._gateway_handler)
+                if cur_mgr is not None and cur_mgr is not own_mgr:
+                    cur_mgr.unregister(self)
+
+            self.async_on_remove(_unsub_all)
+        self._actuator_lock_registered = True
+
+    @callback
+    def _restore_actuator_lock(
+        self, last_state: State, extra_record: Mapping[str, Any] | None = None
+    ) -> None:
+        """Soft-restore ``actuator_locked`` from ``last_state`` or ``extra_record`` when unseen live."""
+        if not self._actuator_lock_registered or self._actuator_locked is not None:
+            return
+        restored_lock = last_state.attributes.get("actuator_locked")
+        if (
+            not isinstance(restored_lock, bool)
+            and last_state.state == STATE_UNAVAILABLE
+            and extra_record is not None
+        ):
+            restored_lock = extra_record.get("actuator_locked")
+        if not isinstance(restored_lock, bool):
+            return
+        mgr = actuator_locks_of(self._gateway_handler)
+        if mgr is not None:
+            mgr.set_point_lock(
+                self._where,
+                getattr(self, "_interface", None),
+                restored_lock,
+                observed=False,
+            )
+        if self._actuator_locked is None:
+            apply_actuator_lock_state(self, restored_lock)
+
+    async def _async_restore_actuator_lock(
+        self, last_state: State, extra_record: Mapping[str, Any] | None = None
+    ) -> None:
+        """Soft-restore ``actuator_locked``, falling back to extra restore data when ``unavailable``."""
+        if not self._actuator_lock_registered or self._actuator_locked is not None:
+            return
+        if (
+            extra_record is None
+            and not isinstance(last_state.attributes.get("actuator_locked"), bool)
+            and last_state.state == STATE_UNAVAILABLE
+        ):
+            try:
+                extra = await self.async_get_last_extra_data()
+                raw_dict = extra.as_dict() if extra is not None else None
+                extra_record = raw_dict if isinstance(raw_dict, Mapping) else {}
+            except Exception:
+                extra_record = {}
+        self._restore_actuator_lock(last_state, extra_record)
 
     @callback
     def _handle_availability_update(self) -> None:
@@ -233,6 +363,7 @@ class MyHOMEEntity(RestoreEntity):
     @callback
     def _register_availability_listener(self) -> None:
         """Register the gateway availability listener once."""
+        self._register_actuator_lock()
         if self._availability_listener_registered:
             return
         target_hass = self.hass or self._hass
@@ -260,12 +391,59 @@ class MyHOMEEntity(RestoreEntity):
         )
         self._availability_listener_registered = True
 
+    @callback
+    def _register_device_rename_listener(self, initial_name: str) -> None:
+        """Keep ``DeviceHealth`` address names synced with live device registry renames."""
+        target_hass = self.hass or self._hass
+        dev_entry = getattr(self, "device_entry", None)
+        device_id = getattr(dev_entry, "id", None)
+        bus = getattr(target_hass, "bus", None)
+        async_listen = getattr(bus, "async_listen", None)
+        if (
+            target_hass is None
+            or not isinstance(device_id, str)
+            or not device_id
+            or not callable(async_listen)
+        ):
+            return
+
+        last_name = initial_name
+
+        @callback
+        def _handle_device_registry_updated(event: Event[Any]) -> None:
+            nonlocal last_name
+            data = getattr(event, "data", None)
+            if not isinstance(data, Mapping):
+                return
+            if data.get("action") != "update" or data.get("device_id") != device_id:
+                return
+            try:
+                dev_reg = dr.async_get(target_hass)
+                updated_device = dev_reg.async_get(device_id) if dev_reg is not None else None
+            except Exception:
+                return
+            if updated_device is None:
+                return
+            new_name = self._resolve_device_name(updated_device)
+            if new_name == last_name:
+                return
+            last_name = new_name
+            health, address = self._device_health(), self._health_address
+            if health is not None and address is not None:
+                health.name_address(*address, new_name, owner=self._health_owner)
+
+        unsub = async_listen(dr.EVENT_DEVICE_REGISTRY_UPDATED, _handle_device_registry_updated)
+        if callable(unsub):
+            self.async_on_remove(unsub)
+
     async def async_added_to_hass(self) -> None:
         """When entity is added to hass."""
         self._register_availability_listener()
         health, address = self._device_health(), self._health_address
         if health is not None and address is not None:
-            health.name_address(*address, self._device_name, owner=self._health_owner)
+            live_name = self._live_device_name
+            health.name_address(*address, live_name, owner=self._health_owner)
+            self._register_device_rename_listener(live_name)
         await super().async_added_to_hass()
         try:
             last_state = await self.async_get_last_state()
@@ -279,13 +457,7 @@ class MyHOMEEntity(RestoreEntity):
         """Poll initial status if requested, deferring until any active discovery sweep finishes."""
         if not self._poll_on_add:
             return
-        if (
-            hasattr(self._gateway_handler, "wait_for_initial_discovery")
-            and (
-                getattr(self._gateway_handler, "sweep_active", False) is True
-                or getattr(self._gateway_handler, "initial_discovery_pending", False) is True
-            )
-        ):
+        if self._poll_on_add_waits():
             target_hass = self.hass or self._hass
             if target_hass is not None:
                 poll_task = target_hass.async_create_background_task(
@@ -300,6 +472,13 @@ class MyHOMEEntity(RestoreEntity):
                 self.async_on_remove(_cancel_poll)
                 return
         await self.async_update()
+
+    def _poll_on_add_waits(self) -> bool:
+        """Whether the poll on add is left to ``_async_poll_after_discovery``; platforms extend."""
+        return hasattr(self._gateway_handler, "wait_for_initial_discovery") and (
+            getattr(self._gateway_handler, "sweep_active", False) is True
+            or getattr(self._gateway_handler, "initial_discovery_pending", False) is True
+        )
 
     async def _async_poll_after_discovery(self) -> None:
         """Poll device status once initial discovery has completed."""
@@ -317,6 +496,7 @@ class MyHOMEEntity(RestoreEntity):
 
     async def async_restore_last_state(self, last_state: State) -> None:
         """Hook for entities to restore specific attributes and modes."""
+        await self._async_restore_actuator_lock(last_state)
         if hasattr(self, "_attr_is_on") and getattr(self, "_attr_is_on") is None:
             if last_state.state == "on":
                 setattr(self, "_attr_is_on", True)

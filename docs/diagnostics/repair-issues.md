@@ -30,7 +30,7 @@ OpenWebNet gateways maintain an internal real-time clock (RTC) queried via WHO=1
     - Navigate to **System Configuration** → **Date & Time** (or **Device Settings** → **Clock**).
     - Set the local timezone and enable NTP network time synchronization (e.g. `pool.ntp.org`).
     - Save and reboot.
-2. **MyHOME_Suite / TiMyHome (MH200N, MH201, MH202, F452)**:
+2. **MyHOME_Suite / MyHotelSuite / TiMyHome (MH200N, MH201, MH202, F452)** *(use **MyHotelSuite** for MH201 firmware updates)*:
     - Connect to the gateway via USB or Ethernet.
     - Open **Gateway Settings** → **Date & Time**.
     - Configure local time, timezone, and automatic DST.
@@ -94,10 +94,11 @@ No action is required unless the correction was incorrect. If your physical hard
 ### What it means
 The gateway rejected the OpenWebNet password or HMAC SHA-negotiation credentials.
 
+This also happens while Home Assistant runs: the gateway's password was changed, or the gateway refuses the stored one on a reconnect. Then both sessions (event and command) stop, every entity of the gateway becomes unavailable, no command is sent, and the password is not presented again until you enter one.
+
 ### How to resolve
-1. Open **Settings → Devices & Services → MyHOME**.
-2. Click **Reconfigure** on the gateway card.
-3. Enter the correct OpenWebNet numeric password or HMAC secret.
+1. Open the **Reauthentication required** prompt of the gateway entry (**Settings → Devices & Services → MyHOME**) and enter the OpenWebNet numeric password or HMAC secret configured on the gateway. The entry reloads by itself.
+2. Or open **Settings → Devices & Services → MyHOME**, click **Reconfigure** on the gateway card and enter the correct password. A Reconfigure dialog that is already open takes the place of the prompt (Home Assistant starts no reauth while one is open): finish it with the right password, or close it and reload the entry.
 
 ---
 
@@ -123,14 +124,14 @@ If the zone no longer exists (for example a leftover entity), remove its device 
 **Fixable via UI**: No
 
 ### What it means
-A 99-zone thermoregulation central unit (`WHERE = #0`, such as a BTicino `3550`, `MyHOME_Screen 10`, or `MyHOME_Screen 3.5`) reported OpenWebNet status `*4*20*#0##` (`Remote control disabled` / *Telegestione disabilitata*).
+A thermoregulation central unit (99-zone `WHERE = #0` such as a BTicino `3550`, `MyHOME_Screen 10`, or `MyHOME_Screen 3.5`, or 4-zone `WHERE = #0#N` such as a BTicino `4695`) reported OpenWebNet status `*4*20*<where>##` (`Remote control disabled` / *Telegestione disabilitata*).
 
-When *Telegestione* (Remote Control) is disabled in the physical central unit's settings menu, the OpenWebNet gateway still acknowledges central-unit commands (`*4*1*#0##`, `*4*311*#0##`, `*#4*#0*#14*...##`) with `*#*1##` at the TCP command session layer, **but the central unit itself ignores remote mode and setpoint writes from Home Assistant**.
+When *Telegestione* (Remote Control) is disabled in the physical central unit's settings menu, the OpenWebNet gateway still acknowledges central-unit commands (`*4*1*<where>##`, `*4*3100*<where>##`, `*#4*<where>*#14*...##`) with `*#*1##` at the TCP command session layer, **but the central unit itself ignores remote mode and setpoint writes from Home Assistant**.
 
 ### How to resolve
-1. On the physical BTicino `3550` (or central unit display panel), open the **Settings / Impostazioni** menu.
+1. On the physical BTicino `3550` / `4695` (or central unit display panel), open the **Settings / Impostazioni** menu.
 2. Set **Remote Control / Telegestione** to **Enabled / Abilitata**.
-3. The central unit will emit `*4*21*#0##` (`Remote control enabled`) on the next status query or mode broadcast, and this repair issue will clear automatically.
+3. The central unit will emit `*4*21*<where>##` (`Remote control enabled`) on the next status query or mode broadcast, and this repair issue will clear automatically.
 
 ---
 
@@ -142,11 +143,14 @@ When *Telegestione* (Remote Control) is disabled in the physical central unit's 
 **Fixable via UI**: No
 
 ### What it means
-A 99-zone thermoregulation central unit (`WHERE = #0`, such as a BTicino `3550`) reported OpenWebNet status `*4*31*#0##` (`Central unit battery KO`) during its status report burst (`*#4*#0##`).
+A thermoregulation central unit (99-zone `WHERE = #0` such as a BTicino `3550`, or 4-zone `WHERE = #0#N` such as a BTicino `4695`) reported OpenWebNet status `*4*31*<where>##` (`Central unit battery KO`) during its status report burst (`*#4*<where>##`).
 
 ### How to resolve
-1. Check or replace the backup battery inside the physical central unit (`3550`) so weekly programs and internal clock settings are preserved across mains power interruptions.
-2. Once the battery fault is resolved on the hardware, the central unit omits `*4*31*#0##` from its next status burst (`*#4*#0##`), and this repair issue clears automatically.
+1. Check or replace the backup battery inside the physical central unit (`3550` / `4695`) so weekly programs and internal clock settings are preserved across mains power interruptions.
+2. Once the battery fault is resolved on the hardware, the central unit omits `*4*31*<where>##` from its next status burst (`*#4*<where>##`), and this repair issue clears automatically, one second after the burst's remote-control frame (`*4*20*<where>##` / `*4*21*<where>##`).
+
+### If the central unit has no backup battery
+A central unit fitted without a battery repeats `*4*31*<where>##` in every status burst. Use **Ignore** on the repair: the issue is left untouched while the flag keeps coming, so the Ignore holds through every burst and every reload until Home Assistant restarts: the first burst after a restart shows the repair again, as a reminder, and it can be ignored again. The repair itself ends only when a burst arrives without the flag.
 
 ---
 
@@ -177,7 +181,7 @@ You can leave a faulty actuator in the cabinet and stop seeing it in Home Assist
 | Goal | What to do | What to expect |
 | --- | --- | --- |
 | Remove it from cards and dashboards | Open the device's entity settings and **disable** the entity. Do not delete it. | A disabled entity is kept in the entity registry, so discovery treats the address as known and does not create it again. A *deleted* entity is created again by the next frame from that address. |
-| Stop the repair issue for now | Use **Ignore** on the repair. | Only temporary. The ignore is forgotten when the issue clears (any on, off or level frame for the address, for example a wall-button press) and at every restart or reload, and the next odd status raises the issue again. |
+| Stop the repair issue for now | Use **Ignore** on the repair. | Only temporary. The ignore is forgotten when the issue clears (any on, off or level frame for the address, for example a wall-button press), and the next odd status raises the issue again. A reload or restart alone keeps it. |
 | Stop the repair issue and silence the device for good | Add the address (e.g. `1/74` or `1/74#4#01`) to **Ignored addresses** in the gateway's **Configure** dialog (**Settings → Devices & Services → MyHOME**). | Permanent. The integration deletes any existing entities and button helpers from the registry, clears existing repair issues, and ignores any future status or autodiagnostic frames from that address completely. |
 
 Disabling the entity is the simple option if you still want to retain the entity entry in disabled state. When you want to completely silence a faulty device, configuring **Ignored addresses** in the gateway options permanently suppresses discovery, prunes the entity registry, and stops fault tracking. When the hardware is eventually fixed or replaced, removing the address restores normal discovery.
@@ -385,4 +389,53 @@ The first time the integration reads a valid `myhome.yaml` section for a gateway
 
 ### How to resolve
 This notice is informational. Once you have verified your entities in Home Assistant, you can archive or remove `myhome.yaml` and dismiss the notice.
+
+---
+
+## Cover Actuator Run-Time Cutoff
+
+**Repair Key**: `cover_calibration_cutoff`  
+**Severity**: `WARNING`  
+**Auto-Resolving**: Yes (clears automatically once travel times are saved, reset, or re-calibrated)  
+**Fixable via UI**: Yes (Guided Start → Stop Repair Flow)
+
+### What it means
+During automated on-bus travel-time calibration (`button.<cover>_calibrate_travel_time`, `button.<gateway>_calibrate_all_covers`, or `myhome.calibrate_cover`), the cover actuator did not report a stop frame at the physical end stop and instead ran until its hardware run-time cutoff timer expired (for example `~60 s` at factory default `M=0`, `~120 s` at `M=1`, or another whole-minute configurator step).
+
+Because saving the actuator's relay cutoff as the cover's travel time would produce inaccurate position estimates, MyHOME rejects the measurement, logs a clean warning, posts a persistent notification, and creates this fixable Repair Issue.
+
+### How to resolve
+1. **Guided Start → Stop Repair Flow (Recommended)**:
+   - Open **Settings → System → Repairs** and click **Fix** on the issue card.
+   - Choose one of three options:
+     - **Guided Start → Stop measurement**: Verifies the cover is available, unlocked (`WHO = 14`), and not already calibrating (including queued or sequential batch runs), then times **closing and opening separately** (because lifting the cover's weight against gravity is usually slower than closing): first driving the cover closed and then driving it back open (disabling early timer settle under a `330 s` — `CALIBRATION_MAX_RUN + 30 s` — failsafe so tall covers up to `300 s` never settle prematurely, while automatically stopping the motor if the dialog is abandoned). Each timed run stops immediately when you click **Submit** at the physical end stop; if the cover stops on its own before **Submit** (for example at its `60 s` / `120 s` actuator run-time cutoff or due to an external command) or the measured duration falls outside `1.0–300.0 s`, the run is automatically discarded into a retry prompt. After each valid run, the wizard asks you to confirm that the cover physically reached its end stop before keeping the time, then lets you review and save both durations (`1.0–300.0 s`, `calibration_source: manual`) and anchors the cover at `100 %` open. Closing the dialog mid-run automatically stops the motor.
+     - **Enter travel times manually**: Enter known `travel_time_down` and `travel_time_up` values (`1.0–300.0 s`).
+     - **Reset to default**: Clears stored calibration and returns to `myhome.yaml` or the `25 s` default.
+2. **Manual Service Action**:
+   - Time a closing and opening run manually using the cover's `last_run_seconds` attribute and call `myhome.set_cover_travel_time` (see [Covers → Method 3](../configuration/covers.md#method-3-set-explicit-travel-time-via-service-action)).
+
+### How it clears
+Automatically deleted (along with the cover's calibration persistent notification) as soon as travel times are saved via the Repair Flow or `myhome.set_cover_travel_time`, reset via `myhome.reset_cover_travel_time`, or replaced by a subsequent successful calibration.
+
+---
+
+## Legacy Cover Cutoff Travel Time Detected
+
+**Repair Key**: `cover_legacy_calibration_cutoff`  
+**Severity**: `WARNING`  
+**Auto-Resolving**: Yes (clears automatically once travel times are saved, reset, or re-calibrated)  
+**Fixable via UI**: Yes (Guided Start → Stop Repair Flow)
+
+### What it means
+At startup or entry reload, MyHOME inspects persisted `cover_travel_times` entries whose `source` is unset (saved by an older release before the cutoff guard) or `"measured"`. When a stored closing (`down`) or opening (`up`) duration matches a whole-minute actuator cutoff window (such as `59–65 s` for factory `M=0` `60 s` or `119–130 s` for `M=1` `120 s`), the saved duration is likely the actuator's hardware relay timer rather than the cover's real physical travel time.
+
+Entries saved with `source: "manual"` or `source: "copied"`, native `Dimension 10` position-reporting covers, disabled or deleted entities, ignored addresses, and `slat_time`- or `min_motor_pulse`-only records are never flagged.
+
+### How to resolve
+1. Open **Settings → System → Repairs** and click **Fix** on the issue card to launch the interactive **Guided Start → Stop** Repair Flow (times closing and opening separately under a `330 s` failsafe with pre-Submit cutoff/interruption rejection, post-run end-stop confirmation, `WHO = 14` actuator lock and active/queued calibration checks, and `100 %` open anchoring on save — or lets you enter exact manual travel times or reset to default).
+2. Alternatively, call `myhome.set_cover_travel_time` with the cover's measured travel times or `myhome.reset_cover_travel_time`.
+
+### How it clears
+Automatically deleted (and any calibration persistent notification dismissed) as soon as the cover's travel times are saved manually (`source: "manual"`), re-calibrated cleanly, reset to default, or when the cover entity is removed, promoted to native `Dimension 10` positioning, or added to **Ignored addresses**.
+
 

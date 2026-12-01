@@ -30,6 +30,7 @@ from .const import (
 from .data import MyHOMEConfigEntry, MyHOMERuntimeData
 from .decoder_pool import decoder_pool_store
 from .device_health import DeviceHealth
+from .discovery import install_removed_entity_companion_pruner
 from .expose import ExposeManager
 from .gateway import MyHOMEGatewayHandler, command_session_limit
 from .legacy_yaml import load_legacy_myhome_yaml
@@ -186,6 +187,9 @@ async def _async_register_frontend(hass: HomeAssistant) -> None:
                 from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
                 hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _on_ha_started)
             domain_data["_lovelace_listener_registered"] = True
+
+    from .panel import async_setup_panel
+    await async_setup_panel(hass, versioned_url)
 
 
 async def _async_resolve_ownd_version(hass: HomeAssistant) -> str:
@@ -372,6 +376,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> bo
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
+    # Prune companions when any MyHOME entity (enabled or disabled) is manually deleted
+    install_removed_entity_companion_pruner(hass, entry)
+
     # Every platform is now subscribed to gateway messages, so discovery replies
     # can no longer be lost.  Queued from a task because the bounded command
     # queue may still be full of the platforms' own status requests.
@@ -422,6 +429,12 @@ async def async_remove_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> N
         domain_data.pop("_lovelace_listener_registered", None)
         await _async_unregister_lovelace_resource(hass)
 
+    from .cover_profiles import remove_entry
+    from .panel import async_remove_panel_if_last_entry
+
+    async_remove_panel_if_last_entry(hass, entry)
+    await remove_entry(hass, entry.entry_id)
+
 
 async def async_unload_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> bool:
     """Unload a config entry."""
@@ -445,9 +458,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> b
         return True
 
     gateway_handler = runtime.gateway
-    # Device faults are re-raised by the next setup if still there (device_health.py).
+    # Device faults are re-raised by the next setup if still there (device_health.py). An
+    # issue the owner ignored stays, so that a reload does not bring it back as a new one.
     health = getattr(gateway_handler, "device_health", None)
     if isinstance(health, DeviceHealth):
-        health.clear_all()
+        health.clear_all(keep_ignored=True)
 
     return await gateway_handler.close_listener()

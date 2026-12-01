@@ -199,9 +199,9 @@ async def test_primary_leaves_a_delegated_who_to_its_secondary(hass: HomeAssista
 
     gw_p.send_status_request = AsyncMock()
     await gw_p.initial_discovery()
-    # no *#4*0##: the MH201 firmware drops it (issue_466 sweep trace); WHO 1 and 2 are delegated away
+    # MH201 omits *#4*0## (asks *#4*0#0*20## instead) and has no WHO 16; WHO 1 and 2 are delegated away
     assert [str(c.args[0]) for c in gw_p.send_status_request.await_args_list] == [
-        "*#16*0*5##",
+        "*#4*0#0*20##",
         "*#18*51*51##",
         "*#18*51*113##",
     ]
@@ -382,6 +382,7 @@ async def test_role_change_reloads_once_the_options_are_saved(hass: HomeAssistan
         await _set_up(hass, SB, "192.168.0.36", {})
         with patch.object(hass.config_entries, "async_reload", return_value=True) as reload:
             form = await hass.config_entries.options.async_init(entry.entry_id)
+            form = await hass.config_entries.options.async_configure(form["flow_id"], {"next_step_id": "user"})
             assert form["type"] == FlowResultType.FORM
             result = await hass.config_entries.options.async_configure(
                 form["flow_id"],
@@ -449,3 +450,99 @@ def test_primary_links_skip_the_entry_being_removed(hass: HomeAssistant) -> None
     assert _issue(hass, f"{ISSUE_PRIMARY_GATEWAY_MISSING}_{entry_s.entry_id}") is None
     async_check_primary_links(hass)  # its primary does not exist
     assert _issue(hass, f"{ISSUE_PRIMARY_GATEWAY_MISSING}_{entry_s.entry_id}") is not None
+
+
+def test_gateway_tier_and_slash_delimiter_guards_and_who14_tx_routing(hass: HomeAssistant) -> None:
+    """PR #1039 regressions: gateway_tier rejects IP/hyphen fragments, slash delimiter guard, and WHO 14 TX routing."""
+    from types import SimpleNamespace
+
+    from custom_components.myhome.gateway import _resolve_model_key
+    from custom_components.myhome.topology import gateway_tier
+
+    # gateway_tier delegates solely to _resolve_model_key (never raw substring match)
+    assert gateway_tier("fe80::f461") == 3
+    assert gateway_tier("0-067292") == 3
+    assert gateway_tier("192.168.1.1:67259") == 3
+    assert gateway_tier("BTicino F461") == 1
+    assert gateway_tier("3488 HOMETOUCH") == 2
+    # Digit-bound slash delimiter guarded alongside hyphen (never false-matches H4890 or 3488)
+    assert _resolve_model_key("0/067292") != "H4890"
+    assert _resolve_model_key("1/3488") != "3488"
+    assert gateway_tier("0/067292") == 3
+    assert gateway_tier("1/3488") == 3
+
+    # WHO=14 delegation, failover, and is_who_available must consult peer_handles_who_tx(peer, 14)
+    _, pri = _create_mock_gateway(hass, PRI, topology=TOPOLOGY_SHARED, role=ROLE_PRIMARY)
+    pri._available = False
+    pri.is_connected = False
+    f460_who14_blocked = SimpleNamespace(
+        available=True,
+        is_connected=True,
+        log_id="[blocked-14]",
+        _effective_profile=lambda: SimpleNamespace(remote_blocked_who=(14,), rx_only_who=()),
+        _profile_supports_who=lambda w: w != 14,
+        _profile_supports_who_tx=lambda w: w != 14,
+    )
+    pri._get_standby_gateway = lambda: f460_who14_blocked
+    assert pri.is_who_available(14) is False
+    assert pri._failover_target(SimpleNamespace(who=14)) is None
+
+    pri.is_connected = True
+    pri._profile_supports_who_tx = lambda w: False
+    pri._get_secondary_for_who = lambda w: f460_who14_blocked
+    with patch.object(type(pri), "delegated_away_whos", new_callable=lambda: property(lambda self: {1, 2})):
+        assert pri._delegated_target(SimpleNamespace(who=14)) is None
+
+
+def test_profile_who_support_ipv6_door_entry_and_fallback_stubs(hass: HomeAssistant) -> None:
+    """Cover bracketed IPv6 loopback check, WHO 6-only models, remote_blocked_who fallback, and minimal profile/standby stubs."""
+    from types import SimpleNamespace
+
+    from custom_components.myhome.topology import gateway_supported_whos
+
+    _, gw = _create_mock_gateway(hass, PRI, topology=TOPOLOGY_STANDALONE)
+    # Bracketed IPv6 host normalization in _is_remote_tcp
+    gw.gateway.host = "[::1]"
+    assert gw._is_remote_tcp() is False
+    gw.gateway.host = "[fd00::1]"
+    assert gw._is_remote_tcp() is True
+
+    # DOOR_ENTRY_WHO6_ONLY_MODELS (e.g. L4686SDK): WHO 6 allowed, WHO 8 rejected
+    with patch.object(type(gw), "_model_key", new_callable=lambda: property(lambda self: "L4686SDK")):
+        assert gw._profile_supports_who(6) is True
+        assert gw._profile_supports_who(8) is False
+
+    # remote_blocked_who fallback in _profile_supports_who_tx when profile has supports_who but not supports_who_rx
+    gw.gateway.host = "192.168.1.50"
+    gw.gateway.profile = SimpleNamespace(
+        supports_who=lambda w: True,
+        rx_only_who=(),
+        remote_blocked_who=(18,),
+    )
+    with patch.object(type(gw), "_model_key", new_callable=lambda: property(lambda self: "F460")):
+        assert gw._profile_supports_who_tx(18) is False
+        gw.gateway.host = "127.0.0.1"
+        assert gw._profile_supports_who_tx(18) is True
+
+    # gateway_supported_whos with 1-arg supports_who_tx (TypeError fallback) and bare profile (no supports_* methods)
+    one_arg_profile = SimpleNamespace(supported_who=(1, 2), supports_who_tx=lambda w: w == 1)
+    with patch(
+        "custom_components.myhome.topology._profile_and_model",
+        return_value=(one_arg_profile, "CUSTOM"),
+    ):
+        assert gateway_supported_whos("CUSTOM") == {1}
+
+    bare_profile = SimpleNamespace(supported_who=(1, 2))
+    with patch(
+        "custom_components.myhome.topology._profile_and_model",
+        return_value=(bare_profile, "CUSTOM"),
+    ):
+        assert gateway_supported_whos("CUSTOM") == {1, 2}
+
+    # is_who_available when standby stub defines neither _profile_supports_who_tx nor _profile_supports_who
+    _, pri = _create_mock_gateway(hass, PRI, topology=TOPOLOGY_SHARED, role=ROLE_PRIMARY)
+    pri._available = False
+    pri._get_standby_gateway = lambda: SimpleNamespace(available=True)
+    assert pri.is_who_available(1) is True
+
+

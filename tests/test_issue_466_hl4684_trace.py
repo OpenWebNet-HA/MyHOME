@@ -29,7 +29,8 @@ from OWNd.message import (
 from OWNd.profiles import GenericGatewayProfile
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.myhome.climate import MyHOMEClimate, _zone_address
+from custom_components.myhome.climate import MyHOMEClimate
+from custom_components.myhome.climate_discovery import _zone_address
 from custom_components.myhome.const import (
     CONF_DEVICE_TYPE,
     CONF_ENTITY,
@@ -178,13 +179,16 @@ def test_hl4684_ssdp_profile_identity_and_fw6_who22(hass: HomeAssistant) -> None
     assert command_session_limit("H/L4684") == 1
     assert command_session_default("H/L4684") == 1
 
-    # Before firmware is known (or on 2.0.54), WHO 22 is False; WHO 16 is True; WHO 5/25 are False
+    # Before firmware is known (or on 2.0.54), WHO 22 is False; WHO 5/16 are True; WHO 9 is RX-only; WHO 18/25 are False
     assert handler.profile_supports_who(16) is True
     assert handler.profile_supports_who(22) is False
-    assert handler.profile_supports_who(5) is False
+    assert handler.profile_supports_who(5) is True
+    assert handler.profile_supports_who(9) is True
+    assert handler.profile_supports_who_tx(9) is False
+    assert handler.profile_supports_who(18) is False
     assert handler.profile_supports_who(25) is False
-    assert gateway_supported_whos("H/L4684", "6.0.11") == {1, 2, 4, 15, 16, 18, 22}
-    assert gateway_supported_whos("H/L4684", "2.0.54") == {1, 2, 4, 15, 16, 18}
+    assert gateway_supported_whos("H/L4684", "6.0.11") == {1, 2, 4, 5, 15, 16, 22}
+    assert gateway_supported_whos("H/L4684", "2.0.54") == {1, 2, 4, 5, 15, 16}
     # The pinned OWNd (2.0.0b13, OWNd#147) aliases the SSDP spellings itself: no MyHOME shim.
     for spelling in ("H/L4684", "HL4684", "HC4684"):
         assert _profile_for_model(spelling, "6.0.11").model_name == "H4684"
