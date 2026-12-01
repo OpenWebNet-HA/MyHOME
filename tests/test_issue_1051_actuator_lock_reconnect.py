@@ -1748,20 +1748,21 @@ async def test_real_ownd_event_session_inband_reconnect_triggers_lock_resync(
         connections_seen += 1
         conn_num = connections_seen
         try:
-            writer.write(b"*#*1##")
-            await writer.drain()
-            data = await asyncio.wait_for(reader.readuntil(b"##"), timeout=5.0)
-            assert data == b"*99*1##"
-            writer.write(b"*#*1##")
-            await writer.drain()
-            if conn_num == 1:
-                conn1_established.set()
-                await asyncio.wait_for(drop_conn1.wait(), timeout=5.0)
-                writer.close()
-                await writer.wait_closed()
-                return
-            reconnected_event.set()
-            await asyncio.wait_for(release_second_conn.wait(), timeout=5.0)
+            with contextlib.suppress(ConnectionError, asyncio.IncompleteReadError):
+                writer.write(b"*#*1##")
+                await writer.drain()
+                data = await asyncio.wait_for(reader.readuntil(b"##"), timeout=5.0)
+                assert data == b"*99*1##"
+                writer.write(b"*#*1##")
+                await writer.drain()
+                if conn_num == 1:
+                    conn1_established.set()
+                    await asyncio.wait_for(drop_conn1.wait(), timeout=5.0)
+                    writer.close()
+                    await writer.wait_closed()
+                    return
+                reconnected_event.set()
+                await asyncio.wait_for(release_second_conn.wait(), timeout=5.0)
         finally:
             if not writer.is_closing():
                 writer.close()
@@ -1814,6 +1815,16 @@ async def test_real_ownd_event_session_inband_reconnect_triggers_lock_resync(
         orig_state_change(connected)
 
     handler._on_event_connection_state_change = _spy_state_change  # type: ignore[method-assign]
+
+    inband_reconnect_calls = 0
+    orig_inband_reconnect = handler._on_event_inband_reconnect
+
+    def _spy_inband_reconnect() -> None:
+        nonlocal inband_reconnect_calls
+        inband_reconnect_calls += 1
+        orig_inband_reconnect()
+
+    handler._on_event_inband_reconnect = _spy_inband_reconnect  # type: ignore[method-assign]
     handler.is_connected = False
     handler._event_runner.is_connected = False
 
@@ -1829,6 +1840,7 @@ async def test_real_ownd_event_session_inband_reconnect_triggers_lock_resync(
     read_task = asyncio.create_task(runner._read_event_session(session))
     disconnect_flips_during_reconnect = -1
     connections_during_test = 0
+    inband_calls_during_reconnect = -1
     try:
         await asyncio.wait_for(conn1_established.wait(), timeout=5.0)
         await asyncio.wait_for(handler._event_session_ready.wait(), timeout=5.0)
@@ -1837,6 +1849,7 @@ async def test_real_ownd_event_session_inband_reconnect_triggers_lock_resync(
         assert handler.is_connected is True
         assert handler.event_connections == 1
         assert disconnect_flips == 0
+        assert inband_reconnect_calls == 0
         assert sent_cmds == []
         assert sent_reqs == []
         assert handler._lock_resync_task is None
@@ -1852,6 +1865,7 @@ async def test_real_ownd_event_session_inband_reconnect_triggers_lock_resync(
         await hass.async_block_till_done()
         disconnect_flips_during_reconnect = disconnect_flips
         connections_during_test = connections_seen
+        inband_calls_during_reconnect = inband_reconnect_calls
         assert handler.is_connected is True
         assert handler.event_connections == 1
     finally:
@@ -1866,6 +1880,8 @@ async def test_real_ownd_event_session_inband_reconnect_triggers_lock_resync(
 
     assert connections_during_test == 2
     assert disconnect_flips_during_reconnect == 0
+    assert inband_calls_during_reconnect == 1
+    assert inband_reconnect_calls == 1
     assert sent_cmds == ["*14*0*21##", "*14*0*62##"]
     assert sent_reqs == ["*#2*21*10##"]
 
@@ -2728,3 +2744,285 @@ async def test_who14_tx_capability_dim10_model_gates_remote_blocked_and_multi_ga
 
     await sdk_sec.close_listener()
     await sp_pri.close_listener()
+
+
+@pytest.mark.asyncio
+async def test_inband_reconnect_during_startup_lock_reapply_and_deferred_state(
+    hass: HomeAssistant,
+) -> None:
+    """Review #6134863327 Item 3:
+    1. Cold-start `_on_event_inband_reconnect()` before `initial_discovery()` with empty
+       `_deferred_startup_lock_keys` does nothing.
+    2. Mid-flight `_on_event_inband_reconnect()` during `initial_discovery()` ->
+       `_run_startup_lock_reapply()` (after `*14*0*06##` resolved and while `*14*0*62##` is
+       blocked on an unresolved `Future`) cancels the initial task and `62`'s pending `Future`
+       immediately, clears `_startup_reapplied_keys`, re-sends BOTH `*14*0*06##` and `*14*0*62##`
+       on a replacement `startup=True` task, and holds `send_paced` (`*#1*0##` / `*#2*0##`) until
+       the replacement task finishes.
+    3. `_on_event_inband_reconnect()` when `_startup_reapply_in_progress`, `_initial_discovery_done`,
+       and `_startup_sweep_in_progress` are all `False` while `_deferred_startup_lock_keys` is
+       non-empty schedules `startup=True` resync (unless `_awaiting_startup_event_session` is True)."""
+    entry, handler = _make_gateway(
+        hass,
+        model="F461",
+        mac="00:03:50:10:52:60",
+        reapply_actuator_locks=True,
+        platforms={
+            COVER_PLATFORM: {
+                "62": {CONF_WHERE: "62", CONF_NAME: "Shutter 62", CONF_TRAVEL_TIME: 25},
+                "21": {CONF_WHERE: "21", CONF_NAME: "Dim10 21", CONF_ADVANCED_SHUTTER: True},
+            }
+        },
+    )
+    await _setup_covers(hass, entry, handler)
+    _make_light(hass, entry, handler, "06")
+    mgr = handler._actuator_locks
+
+    # 1. Cold-start before discovery with empty _deferred_startup_lock_keys -> no-op
+    handler._initial_discovery_done.clear()
+    mgr.clear()
+    mgr.set_point_lock("06", None, True, observed=False)
+    mgr.set_point_lock("62", None, True, observed=False)
+    assert handler._startup_reapply_in_progress is False
+    assert handler._startup_sweep_in_progress is False
+    assert handler._deferred_startup_lock_keys == set()
+    assert handler._lock_resync_task is None
+
+    handler._on_event_inband_reconnect()
+    assert handler._lock_resync_task is None
+
+    # 2. Mid-flight in-band reconnect during initial_discovery() -> _run_startup_lock_reapply()
+    loop = asyncio.get_running_loop()
+    timeline: list[str] = []
+    sent_reqs: list[str] = []
+    first_62_fut: asyncio.Future[float] = loop.create_future()
+    second_62_fut: asyncio.Future[float] = loop.create_future()
+    first_62_entered = asyncio.Event()
+    second_62_entered = asyncio.Event()
+    attempts_62 = 0
+
+    async def _staged_startup_send(cmd: Any, **_kw: Any) -> asyncio.Future[float]:
+        nonlocal attempts_62
+        raw = str(cmd)
+        if raw == "*14*0*06##":
+            timeline.append("send:*14*0*06##")
+            ok_fut: asyncio.Future[float] = loop.create_future()
+            ok_fut.set_result(1.0)
+            return ok_fut
+        assert raw == "*14*0*62##"
+        attempts_62 += 1
+        timeline.append(f"send{attempts_62}:*14*0*62##")
+        if attempts_62 == 1:
+            first_62_entered.set()
+            return first_62_fut
+        second_62_entered.set()
+        return second_62_fut
+
+    async def _record_sweep(frames: Any, **_kw: Any) -> list[str]:
+        frame_list = list(frames)
+        timeline.append(f"sweep:{','.join(frame_list)}")
+        return frame_list
+
+    handler.send = AsyncMock(side_effect=_staged_startup_send)
+    handler.send_paced = AsyncMock(side_effect=_record_sweep)
+    handler.send_status_request = AsyncMock(side_effect=lambda r: sent_reqs.append(str(r)))
+
+    disc_task = asyncio.create_task(handler.initial_discovery())
+    await asyncio.wait_for(first_62_entered.wait(), timeout=5.0)
+    await asyncio.sleep(0)
+
+    # At this point *14*0*06## succeeded and *14*0*62## is blocked on first_62_fut
+    assert handler._startup_reapply_in_progress is True
+    assert handler._startup_sweep_in_progress is False
+    assert handler._startup_reapplied_keys == {("06", None)}
+    assert handler._deferred_startup_lock_keys == {("62", None)}
+    initial_task = handler._lock_resync_task
+    assert initial_task is not None and not initial_task.done()
+    assert not first_62_fut.done()
+    assert timeline == ["send:*14*0*06##", "send1:*14*0*62##"]
+
+    # Fire in-band reconnect mid-flight!
+    handler._on_event_inband_reconnect()
+    assert handler._startup_reapplied_keys == set()
+    replacement_task = handler._lock_resync_task
+    assert replacement_task is not None and replacement_task is not initial_task
+
+    await asyncio.gather(initial_task, return_exceptions=True)
+    assert initial_task.cancelled()
+    assert first_62_fut.cancelled()
+
+    # Replacement startup=True task re-sends BOTH *14*0*06## and *14*0*62##;
+    # send_paced (*#1*0## / *#2*0##) MUST NOT start while replacement_task is still running!
+    await asyncio.wait_for(second_62_entered.wait(), timeout=5.0)
+    await asyncio.sleep(0)
+    assert not replacement_task.done()
+    assert not disc_task.done()
+    assert handler._startup_reapply_in_progress is True
+    assert handler._startup_sweep_in_progress is False
+    assert handler.send_paced.call_count == 0
+    assert timeline == [
+        "send:*14*0*06##",
+        "send1:*14*0*62##",
+        "send:*14*0*06##",
+        "send2:*14*0*62##",
+    ]
+
+    second_62_fut.set_result(1.0)
+    await asyncio.wait_for(disc_task, timeout=5.0)
+
+    assert replacement_task.done() and not replacement_task.cancelled()
+    assert handler._startup_reapply_in_progress is False
+    assert handler._startup_reapplied_keys == {("06", None), ("62", None)}
+    assert handler._deferred_startup_lock_keys == set()
+    assert sent_reqs == []
+    assert len(timeline) == 5 and timeline[4].startswith("sweep:")
+    assert "*#1*0##" in timeline[4] and "*#2*0##" in timeline[4]
+
+    # 3. _on_event_inband_reconnect() with _startup_reapply_in_progress=False,
+    #    _initial_discovery_done=False, _startup_sweep_in_progress=False, and non-empty
+    #    _deferred_startup_lock_keys schedules startup=True resync.
+    deferred_cmds: list[str] = []
+    sent_reqs.clear()
+    handler.send = AsyncMock(side_effect=lambda c, **_kw: deferred_cmds.append(str(c)))
+
+    handler._initial_discovery_done.clear()
+    handler._startup_sweep_in_progress = False
+    handler._startup_reapply_in_progress = False
+    handler._lock_resync_task = None
+    mgr.set_point_lock("21", None, True, observed=True)
+    mgr.set_point_lock("62", None, False, observed=True)
+    handler._startup_reapplied_keys = {("06", None)}
+    handler._deferred_startup_lock_keys = {("62", None)}
+
+    scheduled_startup_flags: list[bool] = []
+    orig_schedule = handler._schedule_actuator_lock_resync
+
+    def _spy_schedule(*, startup: bool = False) -> None:
+        scheduled_startup_flags.append(startup)
+        orig_schedule(startup=startup)
+
+    handler._schedule_actuator_lock_resync = _spy_schedule  # type: ignore[method-assign]
+
+    # Guard: while _awaiting_startup_event_session is True, in-band reconnect does not schedule
+    handler._awaiting_startup_event_session = True
+    handler._on_event_inband_reconnect()
+    assert scheduled_startup_flags == []
+    assert handler._lock_resync_task is None
+    assert handler._startup_reapplied_keys == {("06", None)}
+
+    # Once not awaiting startup session, non-empty _deferred_startup_lock_keys schedules startup=True
+    handler._awaiting_startup_event_session = False
+    handler._on_event_inband_reconnect()
+    assert scheduled_startup_flags == [True]
+    deferred_task = handler._lock_resync_task
+    assert deferred_task is not None
+    await asyncio.wait_for(deferred_task, timeout=5.0)
+    assert deferred_cmds == ["*14*0*06##", "*14*0*21##", "*14*0*62##"]
+    assert sent_reqs == []
+    assert handler._deferred_startup_lock_keys == set()
+    assert handler._startup_reapplied_keys == {("06", None), ("21", None), ("62", None)}
+
+    await handler.close_listener()
+
+
+@pytest.mark.asyncio
+async def test_failed_cancelled_and_timed_out_send_preserves_deferred_startup_locks(
+    hass: HomeAssistant,
+) -> None:
+    """Review #6134863327 Item 4:
+    When `_can_resync_actuator_locks()` stays `True` during `async_resync_actuator_locks()`,
+    any undelivered send (`OSError`, cancelled `Future`, exception `Future`, or timed-out
+    `Future` after `_await_resync_write`) must NOT add `key` to `_startup_reapplied_keys` or
+    discard `key` from `_deferred_startup_lock_keys`, so the next reconnect retries it."""
+    entry, handler = _make_gateway(
+        hass,
+        model="MH201",
+        mac="00:03:50:10:52:61",
+        reapply_actuator_locks=True,
+        platforms={
+            COVER_PLATFORM: {
+                "62": {CONF_WHERE: "62", CONF_NAME: "Shutter 62", CONF_TRAVEL_TIME: 25},
+            }
+        },
+    )
+    await _setup_covers(hass, entry, handler)
+    mgr = handler._actuator_locks
+    loop = asyncio.get_running_loop()
+    key = ("62", None)
+
+    for failure_mode in (
+        "raise_oserror",
+        "cancelled_future",
+        "exception_future",
+        "timeout_future",
+    ):
+        sent_cmds: list[str] = []
+        timed_out_fut: asyncio.Future[float] | None = None
+
+        # Clear live lock state in mgr so retry relies strictly on _deferred_startup_lock_keys
+        mgr.set_point_lock("62", None, False, observed=True)
+        handler._startup_reapplied_keys.clear()
+        handler._deferred_startup_lock_keys = {key}
+        handler.is_connected = True
+        handler._terminate_listener = False
+
+        async def _failing_send(
+            cmd: Any,
+            *,
+            _mode: str = failure_mode,
+            _cmds: list[str] = sent_cmds,
+        ) -> asyncio.Future[float]:
+            nonlocal timed_out_fut
+            _cmds.append(str(cmd))
+            if _mode == "raise_oserror":
+                raise OSError("send failed")
+            fut: asyncio.Future[float] = loop.create_future()
+            if _mode == "cancelled_future":
+                fut.cancel()
+            elif _mode == "exception_future":
+                fut.set_exception(RuntimeError("write error"))
+            else:
+                assert _mode == "timeout_future"
+                timed_out_fut = fut
+            return fut
+
+        handler.send = AsyncMock(side_effect=_failing_send)
+        if failure_mode == "timeout_future":
+            with patch("custom_components.myhome.gateway.PACED_WRITE_TIMEOUT", 0.005):
+                await handler.async_resync_actuator_locks(startup=True)
+            assert timed_out_fut is not None and not timed_out_fut.done()
+        else:
+            await handler.async_resync_actuator_locks(startup=True)
+
+        assert handler._can_resync_actuator_locks() is True, failure_mode
+        assert sent_cmds == ["*14*0*62##"], failure_mode
+        assert key not in handler._startup_reapplied_keys, failure_mode
+        assert key in handler._deferred_startup_lock_keys, failure_mode
+
+        # Subsequent reconnect with a succeeding Future retries *14*0*62## and clears deferral
+        sent_cmds.clear()
+
+        async def _succeeding_send(
+            cmd: Any,
+            *,
+            _cmds: list[str] = sent_cmds,
+        ) -> asyncio.Future[float]:
+            _cmds.append(str(cmd))
+            mgr.observe(cmd)
+            ok_fut: asyncio.Future[float] = loop.create_future()
+            ok_fut.set_result(1.0)
+            return ok_fut
+
+        handler.send = AsyncMock(side_effect=_succeeding_send)
+        handler._on_event_connection_state_change(False)
+        handler._on_event_connection_state_change(True)
+        retry_task = handler._lock_resync_task
+        assert retry_task is not None, failure_mode
+        await asyncio.wait_for(retry_task, timeout=5.0)
+
+        assert sent_cmds == ["*14*0*62##"], failure_mode
+        assert key in handler._startup_reapplied_keys, failure_mode
+        assert key not in handler._deferred_startup_lock_keys, failure_mode
+        assert mgr.is_locked("62") is True, failure_mode
+
+    await handler.close_listener()
