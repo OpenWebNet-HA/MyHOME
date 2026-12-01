@@ -62,6 +62,7 @@ from .gateway_sessions import (
     _cancel_written,
     _resolve_written,
     _session_is_open,
+    _sync_event_session_trace,
 )
 from .identity import (
     GatewayIdentityEvidence,
@@ -91,9 +92,11 @@ from .topology import (
     entry_for_mac,
     peer_handles_who_tx,
 )
+from .trace_recorder import BusTraceRecorder, trace_recorder_of
 
 __all__ = [
     "AVAILABILITY_GRACE",
+    "BusTraceRecorder",
     "COMMAND_SESSION_IDLE_TIMEOUT",
     "COVER_PRE_MOVE_STOP_EMITTED",
     "COVER_PRE_MOVE_STOP_OMITTED",
@@ -731,6 +734,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
     _auth_refused: bool = False
     _auth_refused_session: str | None = None
     _cancel_listener_handle: asyncio.Handle | None = None
+    _event_trace_open: bool = False
+    _event_trace_disconnects: int = 0
 
     def __init__(
         self,
@@ -773,6 +778,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._cancel_listener_handle: asyncio.Handle | None = None
         self.listening_worker: asyncio.Task[None] | None = None
         self.bus_monitor = BusMonitor()
+        self.trace_recorder = BusTraceRecorder(self)
         self.device_health = DeviceHealth(self)
         self.device_registry_id = None
         self.broadcast_resync = broadcast_resync
@@ -1553,6 +1559,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 self._central_status_swept_at = 0.0
                 self.central_season = None
                 self.event_connections += 1
+            _sync_event_session_trace(self, True)
             if not was_connected and self._initial_discovery_done.is_set():
                 runtime = getattr(self.config_entry, "runtime_data", None)
                 expose_mgr = getattr(runtime, "expose_manager", None)
@@ -1573,6 +1580,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 self._schedule_actuator_lock_resync(startup=not reconnected_mid_sweep)
             return
 
+        _sync_event_session_trace(self, False)
         self._event_session_ready.clear()
         if was_connected and self._startup_sweep_in_progress:
             self._startup_sweep_disconnected = True
@@ -1652,6 +1660,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             else:
                 self._cancel_listener(listener)
         # Nothing recovers without the user, so no reconnect grace period.
+        _sync_event_session_trace(self, False)
         self.is_connected = False
         self._event_runner.is_connected = False
         self._mark_unavailable(None, auth_refused=True)
@@ -2558,6 +2567,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
 
         self._event_runner.close()
         self._command_pool.close()
+        if (recorder := trace_recorder_of(self)) is not None:
+            await recorder.async_suspend()
         return True
 
     async def send(self, message: OWNCommand, *, is_cancel: bool = False) -> asyncio.Future[float]:

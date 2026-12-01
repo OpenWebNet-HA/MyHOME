@@ -1744,9 +1744,12 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             if fut.cancelled() or fut.exception() is not None:
                 # The frame never reached the bus: abort motion if this was an open/close
                 # command so the entity does not stay stuck in an opening/closing state.
+                # Keep an active _stop_task alive so _await_motion_anchor() can surface
+                # the delivery failure instead of swallowing it as a task cancellation.
                 # A slat pulse's own auto-stop task settles a failed pulse.
                 if self._pending_cmd in ("open", "close") and not self._is_tilting:
-                    self._abort_motion()
+                    has_stop_task = self._stop_task is not None and not self._stop_task.done()
+                    self._abort_motion(cancel_stop_task=not has_stop_task)
                 else:
                     self._end_echo_window()
                 return
@@ -2081,10 +2084,11 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._refresh_travel_attributes()
         self._motor_started.set()
 
-    def _abort_motion(self) -> None:
+    def _abort_motion(self, *, cancel_stop_task: bool = True) -> None:
         """Abort motion state when a command frame failed to reach the bus."""
         self._stop_live_refresh()
-        self._cancel_stop_task()
+        if cancel_stop_task:
+            self._cancel_stop_task()
         self._cancel_unconfirmed_move_timer()
         self._end_echo_window()
         self._clear_stop_pair()
@@ -2298,9 +2302,11 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         motor_started = self._motor_started
         write_ts: float | None = None
         if isinstance(written, asyncio.Future):
-            try:
-                write_ts = await asyncio.wait_for(asyncio.shield(written), WRITE_TIMEOUT)
-            except TimeoutError as err:
+            # asyncio.wait() only raises CancelledError when *this* task is cancelled
+            # (never when `written` itself is cancelled by drop_superseded / NACK / shutdown),
+            # and never cancels `written` on timeout.
+            done, _ = await asyncio.wait({written}, timeout=WRITE_TIMEOUT)
+            if not done:
                 if generation == self._run_generation:
                     self._abort_motion()
                 raise HomeAssistantError(
@@ -2308,10 +2314,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     translation_domain=DOMAIN,
                     translation_key="command_delivery_timeout",
                     translation_placeholders={"name": self._display_name, "timeout": f"{WRITE_TIMEOUT:.0f}"},
-                ) from err
-            except asyncio.CancelledError:
-                if not written.cancelled():
-                    raise  # our own task was cancelled (new command, entity removed): stop here
+                )
+            if written.cancelled():
                 if generation == self._run_generation:
                     self._abort_motion()
                 raise HomeAssistantError(
@@ -2320,6 +2324,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     translation_key="command_delivery_cancelled",
                     translation_placeholders={"name": self._display_name},
                 )
+            try:
+                write_ts = written.result()
             except Exception as err:
                 if generation == self._run_generation:
                     self._abort_motion()
@@ -4416,13 +4422,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         pending = self._pulse_stop_written
         if pending is None or pending.done():
             return
-        try:
-            await asyncio.wait_for(asyncio.shield(pending), WRITE_TIMEOUT)
-        except asyncio.CancelledError:
-            if not pending.cancelled():
-                raise
-        except Exception:  # noqa: BLE001 - timeout or failed delivery: _settle_pulse_on_write reports it
-            pass
+        done, _ = await asyncio.wait({pending}, timeout=WRITE_TIMEOUT)
+        if done and not pending.cancelled():
+            pending.exception()  # _settle_pulse_on_write reports any delivery failure
 
     async def _async_wait_pulse_end(self) -> None:
         """Wait until the running slat pulse has stopped and its stop is on the bus."""
@@ -4598,18 +4600,20 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             try:
                 write_ts: float | None = None
                 if isinstance(written, asyncio.Future):
-                    try:
-                        write_ts = await asyncio.wait_for(asyncio.shield(written), WRITE_TIMEOUT)
-                    except asyncio.CancelledError:
-                        if not written.cancelled():
-                            raise  # this task was superseded: never go on to stop the new run
-                        write_ts = None
-                        failure: Exception | None = HomeAssistantError("tilt command was cancelled before reaching the bus")
-                    except Exception as err:  # noqa: BLE001 - timeout or delivery failure
-                        write_ts = None
-                        failure = err
+                    # asyncio.wait() only raises CancelledError when *this* task is cancelled
+                    # (never when `written` itself is cancelled), so an intentional stop that
+                    # both cancels _stop_task and drops the queued tilt frame exits silently.
+                    done, _ = await asyncio.wait({written}, timeout=WRITE_TIMEOUT)
+                    failure: Exception | None = None
+                    if not done:
+                        failure = TimeoutError(f"tilt command was not delivered within {WRITE_TIMEOUT:.0f} s")
+                    elif written.cancelled():
+                        failure = HomeAssistantError("tilt command was cancelled before reaching the bus")
                     else:
-                        failure = None
+                        try:
+                            write_ts = written.result()
+                        except Exception as err:  # noqa: BLE001 - delivery failure
+                            failure = err
                     if failure is not None:
                         # The motor never started: nothing to stop, nothing moved.
                         if generation == self._run_generation:

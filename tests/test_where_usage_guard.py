@@ -52,6 +52,7 @@ REVIEWED: dict[str, str] = {
     "bus_monitor.py::BusFrame.__init__": "diagnostics record",
     "config_flow_discovery.py::identify_gateway": "WHO 1013: local gateway identity replies carry empty WHERE (reject remote bus devices)",
     "identity.py::GatewayIdentityMixin._handle_gateway_identity_diagnostics": "WHO 1013: local gateway identity replies carry empty WHERE (reject remote bus devices)",
+    "trace_recorder.py::_extract_frame_semantics": "diagnostics trace record",
     "websocket.py::_matches_filter": "diagnostics filter",
 }
 

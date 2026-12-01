@@ -600,6 +600,48 @@
     "acknowledge_cover_fault": {
       "name": "Acknowledge gate or garage door fault",
       "description": "Clears the fault latched when a gate or garage door did not reach the expected state after a pulse (possible obstacle or reversal). Only an allowed user who is at home may acknowledge it; until then closing from Home Assistant stays blocked."
+    },
+    "start_bus_recording": {
+      "name": "Start bus trace recording",
+      "description": "Starts a lossless, daily-rotated gzipped JSONL bus trace capture (myhome_bus_trace_v1) under myhome_traces/ using existing gateway sessions without opening extra sockets, preserving rapid repeats and command outcomes across Home Assistant restarts.",
+      "fields": {
+        "gateway": {
+          "name": "Gateway",
+          "description": "The gateway's MAC address (optional; defaults to primary gateway)."
+        },
+        "duration_hours": {
+          "name": "Duration",
+          "description": "Recording duration in hours before automatic stop (0.1–720, default 168 = 7 days)."
+        },
+        "max_megabytes": {
+          "name": "Maximum disk size",
+          "description": "Hard disk cap in megabytes across compressed trace segments (1–500 MB, default 50 MB)."
+        },
+        "redact": {
+          "name": "Redact network identity",
+          "description": "Hash the gateway MAC tag and scrub network, credential, hostname, RDS, and hardware-serial payloads from trace files while preserving timestamped household bus activity (alarm, door locks, occupancy/motion, power load, and WHO 13 timezone offset); trace files under myhome_traces/ are included in Home Assistant backups until deleted."
+        }
+      }
+    },
+    "stop_bus_recording": {
+      "name": "Stop bus trace recording",
+      "description": "Stops an active lossless OpenWebNet bus trace recording, flushes remaining buffered frames to disk, and clears the auto-resume state file.",
+      "fields": {
+        "gateway": {
+          "name": "Gateway",
+          "description": "The gateway's MAC address (optional; defaults to all active gateways)."
+        }
+      }
+    },
+    "bus_recording_status": {
+      "name": "Get bus trace recording status",
+      "description": "Returns the active or most recent lossless bus trace recording status, segment filenames, byte usage, and frame counters.",
+      "fields": {
+        "gateway": {
+          "name": "Gateway",
+          "description": "The gateway's MAC address (optional; defaults to primary gateway)."
+        }
+      }
     }
   },
   "issues": {
@@ -1135,6 +1177,9 @@
     },
     "lock_command_failed": {
       "message": "{name}: door-entry unlock command failed: {error}"
+    },
+    "bus_recording_io_error": {
+      "message": "Failed to start bus trace recording due to a disk I/O error; check storage permissions and available disk space"
     }
   },
   "entity": {

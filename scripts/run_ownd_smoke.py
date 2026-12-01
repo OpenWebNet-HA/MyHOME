@@ -49,10 +49,18 @@ def get_pinned_version() -> str:
     return pins[0].split("==", 1)[1]
 
 
-def run_cmd(cmd: List[str], check: bool = True) -> subprocess.CompletedProcess:
+def run_cmd(
+    cmd: List[str],
+    check: bool = True,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess:
     """Execute command with formatted logging."""
     print(f"[EXEC] {' '.join(cmd)}")
-    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT), "OWND_SMOKE_TEST": "1"}
+    existing_pp = os.environ.get("PYTHONPATH", "")
+    pythonpath = f"{REPO_ROOT}{os.pathsep}{existing_pp}" if existing_pp else str(REPO_ROOT)
+    env = {**os.environ, "PYTHONPATH": pythonpath, "OWND_SMOKE_TEST": "1"}
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(cmd, check=check, text=True, cwd=str(REPO_ROOT), env=env)
 
 
@@ -252,7 +260,7 @@ async def run_loopback_async() -> Tuple[bool, str]:
         await harness.stop()
 
 
-def verify_firmware_oracle() -> Tuple[bool, str]:
+def verify_firmware_oracle(target: str = "pinned") -> Tuple[bool, str]:
     """Gate 5: Run Firmware Oracle Conformance Suite."""
     cmd = [
         sys.executable,
@@ -268,7 +276,7 @@ def verify_firmware_oracle() -> Tuple[bool, str]:
         "tests/test_firmware_oracle_conformance.py",
         "-q",
     ]
-    res = run_cmd(cmd, check=False)
+    res = run_cmd(cmd, check=False, extra_env={"OWND_SMOKE_TARGET": target})
     if res.returncode != 0:
         return False, "test_firmware_oracle_conformance.py failed against installed OWNd"
     try:
@@ -305,7 +313,7 @@ def run_smoke_suite(target: str, skip_install: bool = False, dev_ref: str = None
         ("Gate 2: Golden Corpus Conformance", verify_golden_corpus),
         ("Gate 3: Platform Import Cleanliness", verify_platform_imports),
         ("Gate 4: Mock Gateway TCP Handshake & Loopback", lambda: asyncio.run(run_loopback_async())),
-        ("Gate 5: Firmware Oracle Conformance", verify_firmware_oracle),
+        ("Gate 5: Firmware Oracle Conformance", lambda: verify_firmware_oracle(target=target)),
     ]
 
     all_passed = True

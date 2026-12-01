@@ -92,6 +92,7 @@ COMPONENT_NOTES = {
     "custom_components/myhome/switch.py": "WHO=1 relay/outlet switches, WHO=4 thermo actuator switches, and WHO=9/25 invert switches",
     "custom_components/myhome/thermo_switch.py": "Runtime helpers and subentry sync for WHO=4 probe-less thermo actuator switches",
     "custom_components/myhome/topology.py": "Shared-bus role validation, WHO delegation rules, and warm-standby failover logic",
+    "custom_components/myhome/trace_recorder.py": "Lossless gzipped JSONL bus trace recorder with daily rotation, redaction, and restart resume",
     "custom_components/myhome/tuner_decode.py": "Pure WHO=16 and WHO=22 FM frequency, preset, and RDS text frame decoders",
     "custom_components/myhome/typing_compat.py": "Cross-version Home Assistant typing compatibility shims for strict mypy",
     "custom_components/myhome/validate.py": "Voluptuous schemas for myhome.yaml devices, canonical WHERE rules, and access policies",

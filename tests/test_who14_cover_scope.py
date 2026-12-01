@@ -845,6 +845,7 @@ async def test_s5_offline_power_cycle_self_heal_curtain_tilt_and_impulse(
             assert sup_task is not None
             await asyncio.sleep(0)
             await asyncio.sleep(0)
+            await asyncio.sleep(0)
             blind_31._run_generation += 1
             ev_sup.set()
             await asyncio.wait_for(sup_task, timeout=2.0)
@@ -1508,6 +1509,7 @@ async def test_f422_scope_fan_out_and_local_venetian_pulse_exclude_locked_member
         assert loc21._tilt_follows is None
         assert loc22._is_tilting is True
         assert loc22._tilt_follows is area_2
+        area_2._motor_started.set()
         if area_2._stop_task is not None:
             await area_2._stop_task
     assert loc21.current_cover_tilt_position == 0

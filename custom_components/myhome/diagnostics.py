@@ -36,6 +36,7 @@ from .data import MyHOMERuntimeData, get_runtime_data
 from .device_health import DeviceHealth
 from .discovery import COMPANION_SUFFIXES, Address, parse_unique_id
 from .legacy_yaml import CONF_MIGRATED_YAML_PLATFORMS
+from .trace_recorder import _extract_frame_semantics, scrub_bus_frame, trace_recorder_of
 from .where_grammar import (
     canonical_central_zone,
     canonical_contact_where,
@@ -466,6 +467,7 @@ async def async_get_config_entry_diagnostics(
     profile_info: dict[str, Any] = {}
     queue_info: dict[str, Any] = {}
     bus_monitor_info: dict[str, Any] = {}
+    trace_recorder_info: dict[str, Any] = {}
 
     if gateway_handler is not None:
         gw = getattr(gateway_handler, "gateway", None)
@@ -514,11 +516,40 @@ async def async_get_config_entry_diagnostics(
 
         bus_monitor = getattr(gateway_handler, "bus_monitor", None)
         if bus_monitor is not None:
+            entry_secrets = tuple(
+                str(val).strip()
+                for key in (CONF_PASSWORD, CONF_PIN_CODE, "pin", CONF_CODE)
+                if (val := entry.data.get(key)) is not None
+                and not isinstance(val, bool)
+                and str(val).strip()
+            )
+            recent_frames: list[dict[str, Any]] = []
+            for raw_frame in bus_monitor.get_recent_frames(limit=bus_monitor.maxlen):
+                frame_dict = dict(raw_frame)
+                orig_raw = str(frame_dict.get("raw", "")).strip()
+                scrubbed_raw = scrub_bus_frame(orig_raw, secrets=entry_secrets)
+                frame_dict["raw"] = scrubbed_raw
+                if scrubbed_raw != orig_raw:
+                    who_s, where_s, what_s, dim_s = _extract_frame_semantics(
+                        scrubbed_raw, None
+                    )
+                    frame_dict["who"] = who_s
+                    frame_dict["where"] = where_s
+                    frame_dict["what"] = what_s
+                    frame_dict["dimension"] = dim_s
+                    if scrubbed_raw == "*#REDACTED##":
+                        frame_dict["is_ack"] = False
+                        frame_dict["is_nack"] = False
+                recent_frames.append(frame_dict)
             bus_monitor_info = {
                 "stats": bus_monitor.get_stats(),
                 # The whole ring: the startup status sweep alone can exceed 100 frames
-                "recent_frames": bus_monitor.get_recent_frames(limit=bus_monitor.maxlen),
+                "recent_frames": recent_frames,
             }
+
+        trace_recorder = trace_recorder_of(gateway_handler)
+        if trace_recorder is not None:
+            trace_recorder_info = trace_recorder.as_diagnostics()
 
     platforms_info = _build_platforms_diagnostics(hass, entry, runtime)
 
@@ -547,6 +578,7 @@ async def async_get_config_entry_diagnostics(
         ),
         "audio": _build_audio_diagnostics(hass, entry, runtime),
         "bus_monitor": bus_monitor_info,
+        "trace_recorder": trace_recorder_info,
         "topology_inference": topology_inference,
     }
 
