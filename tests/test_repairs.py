@@ -2046,3 +2046,298 @@ async def test_cover_manual_calibration_repair_flow_expired_session_does_not_sto
     await cover.async_will_remove_from_hass()
 
 
+@pytest.mark.asyncio
+async def test_cover_manual_calibration_repair_flow_canonical_ids_disabled_shadowing_and_dismiss_race(
+    hass: HomeAssistant,
+) -> None:
+    """Cover canonical bus IDs, disabled runtime covers, registry shadowing, mid-run reuse, and dismiss race."""
+    from types import SimpleNamespace
+
+    from homeassistant.helpers import entity_registry as er
+    from homeassistant.helpers.entity_component import DATA_INSTANCES
+    from OWNd.message import OWNEvent
+
+    from custom_components.myhome.cover import MyHOMECover
+    from custom_components.myhome.repairs import (
+        ISSUE_COVER_CALIBRATION_CUTOFF,
+        async_create_fix_flow,
+    )
+
+    ent_reg = er.async_get(hass)
+
+    # 1. Legacy "2-" prefixed _device_id ("2-22") and zero-padded "0004" / "04" resolve cleanly,
+    #    while bare "2-" or unrelated bus addresses still abort cover_missing.
+    entry, gw, prefixed_cover = _make_real_cover_repair_env(
+        hass,
+        mac="00:03:50:00:00:13",
+        device_id="2-22",
+        where="22",
+        interface=None,
+        name="Prefixed Cover",
+        object_id="prefixed_shutter",
+    )
+    flow_prefixed = await async_create_fix_flow(
+        hass,
+        f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_22",
+        {
+            "entry_id": entry.entry_id,
+            "device_id": "22",
+            "entity_id": prefixed_cover.entity_id,
+        },
+    )
+    assert (await flow_prefixed.async_step_init())["type"] == "menu"
+
+    # Also verify registry + DATA_INSTANCES path with "2-22" cover and "22" issue
+    entry.runtime_data.entities["cover"].clear()
+    hass.data.setdefault(DATA_INSTANCES, {})["cover"] = SimpleNamespace(
+        get_entity=lambda eid: prefixed_cover if eid == prefixed_cover.entity_id else None
+    )
+    try:
+        flow_prefixed_reg = await async_create_fix_flow(
+            hass,
+            f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_22",
+            {
+                "entry_id": entry.entry_id,
+                "device_id": "22",
+                "entity_id": "",
+            },
+        )
+        assert (await flow_prefixed_reg.async_step_init())["type"] == "menu"
+
+        flow_empty_prefix = await async_create_fix_flow(
+            hass,
+            f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_empty",
+            {"entry_id": entry.entry_id, "device_id": "2-", "entity_id": prefixed_cover.entity_id},
+        )
+        res_empty = await flow_empty_prefix.async_step_init()
+        assert res_empty["type"] == "abort" and res_empty["reason"] == "cover_missing"
+    finally:
+        hass.data[DATA_INSTANCES].pop("cover", None)
+
+    # Zero-padded "0004#4#01" issue resolves live "04#4#01" cover (and vice versa)
+    padded_reg = ent_reg.async_get_or_create(
+        "cover", DOMAIN, f"{gw.mac}-2-04#4#01", suggested_object_id="routed_04", config_entry=entry
+    )
+    padded_cover = MyHOMECover(
+        hass=hass,
+        name="Routed 04",
+        entity_name=None,
+        device_id="04#4#01",
+        who="2",
+        where="04",
+        interface="01",
+        advanced=False,
+        manufacturer="BTicino",
+        model="Shutter / Cover",
+        gateway=gw,
+        travel_time=25,
+    )
+    padded_cover.hass = hass
+    padded_cover.entity_id = padded_reg.entity_id
+    padded_cover.registry_entry = padded_reg
+    entry.runtime_data.entities["cover"] = {"04#4#01": padded_cover}
+
+    flow_padded = await async_create_fix_flow(
+        hass,
+        f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_0004_4_01",
+        {"entry_id": entry.entry_id, "device_id": "0004#4#01", "entity_id": ""},
+    )
+    assert (await flow_padded.async_step_init())["type"] == "menu"
+    # Different interface must NOT match
+    flow_diff_iface = await async_create_fix_flow(
+        hass,
+        f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_0004_4_02",
+        {"entry_id": entry.entry_id, "device_id": "0004#4#02", "entity_id": padded_cover.entity_id},
+    )
+    res_diff_iface = await flow_diff_iface.async_step_init()
+    assert res_diff_iface["type"] == "abort" and res_diff_iface["reason"] == "cover_missing"
+    await padded_cover.async_will_remove_from_hass()
+
+    # 2. Stale/unloaded legacy registry entry ordered before the live WHO=2 entry must not shadow it
+    entry.runtime_data.entities["cover"].clear()
+    stale_legacy_reg = ent_reg.async_get_or_create(
+        "cover", DOMAIN, f"{gw.mac}-45", suggested_object_id="stale_45", config_entry=entry
+    )
+    live_45_reg = ent_reg.async_get_or_create(
+        "cover", DOMAIN, f"{gw.mac}-2-45", suggested_object_id="live_45", config_entry=entry
+    )
+    live_45 = MyHOMECover(
+        hass=hass,
+        name="Live 45",
+        entity_name=None,
+        device_id="45",
+        who="2",
+        where="45",
+        interface=None,
+        advanced=False,
+        manufacturer="BTicino",
+        model="Shutter / Cover",
+        gateway=gw,
+        travel_time=25,
+    )
+    live_45.hass = hass
+    live_45.entity_id = live_45_reg.entity_id
+    live_45.registry_entry = live_45_reg
+    hass.data.setdefault(DATA_INSTANCES, {})["cover"] = SimpleNamespace(
+        get_entity=lambda eid: live_45 if eid == live_45_reg.entity_id else None
+    )
+    try:
+        assert stale_legacy_reg.entity_id != live_45_reg.entity_id
+        flow_shadow = await async_create_fix_flow(
+            hass,
+            f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_45",
+            {"entry_id": entry.entry_id, "device_id": "45", "entity_id": ""},
+        )
+        res_shadow = await flow_shadow.async_step_init()
+        assert res_shadow["type"] == "menu"
+        assert flow_shadow._entity_id == live_45_reg.entity_id
+    finally:
+        hass.data[DATA_INSTANCES].pop("cover", None)
+
+    # 3. Disabled cover or non-cover domain still present in runtime.entities["cover"] is rejected
+    entry.runtime_data.entities["cover"] = {"45": live_45}
+    ent_reg.async_update_entity(live_45_reg.entity_id, disabled_by=er.RegistryEntryDisabler.USER)
+    # Note: live_45.registry_entry still holds the stale pre-disable snapshot!
+    flow_disabled = await async_create_fix_flow(
+        hass,
+        f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_45",
+        {"entry_id": entry.entry_id, "device_id": "45", "entity_id": live_45_reg.entity_id},
+    )
+    res_disabled = await flow_disabled.async_step_init()
+    assert res_disabled["type"] == "abort" and res_disabled["reason"] == "cover_missing"
+
+    non_cover_stub = SimpleNamespace(
+        _who="2",
+        _device_id="45",
+        _gateway_handler=gw,
+        registry_entry=SimpleNamespace(
+            domain="light",
+            disabled_by=None,
+            config_entry_id=entry.entry_id,
+        ),
+        entity_id="light.not_a_cover",
+    )
+    entry.runtime_data.entities["cover"] = {"45": non_cover_stub}
+    flow_non_cover = await async_create_fix_flow(
+        hass,
+        f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_45",
+        {"entry_id": entry.entry_id, "device_id": "45", "entity_id": "light.not_a_cover"},
+    )
+    res_non_cover = await flow_non_cover.async_step_init()
+    assert res_non_cover["type"] == "abort" and res_non_cover["reason"] == "cover_missing"
+
+    # Re-enable for tests 4 & 5
+    entry.runtime_data.entities["cover"] = {"45": live_45}
+    live_45.registry_entry = ent_reg.async_update_entity(live_45_reg.entity_id, disabled_by=None)
+
+    # 4. Dismiss race (non-eager task scheduling): active A is dismissed via async_remove(), releasing
+    #    ownership and scheduling STOP; before A's deferred stop coroutine runs:
+    #    (a) Session B claims ownership -> A's deferred stop must NOT stop B.
+    #    (b) _run_generation advances -> A's deferred stop must NOT stop the newer movement.
+    #    (c) Cover already stopped -> A's deferred stop sends no redundant STOP.
+    for race_mode in ("new_owner", "new_gen", "already_stopped"):
+        gw.deliveries.clear()
+        flow_a = await async_create_fix_flow(
+            hass,
+            f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_45",
+            {"entry_id": entry.entry_id, "device_id": "45", "entity_id": live_45.entity_id},
+        )
+        await flow_a.async_step_timed_close_ready(user_input={})
+        assert live_45._manual_timing_owner is flow_a
+        assert live_45.is_closing is True
+
+        gw.deliveries.clear()
+        deferred_coros = []
+        with patch.object(
+            hass, "async_create_task", side_effect=lambda coro, *a, **kw: deferred_coros.append(coro)
+        ):
+            flow_a.async_remove()
+        assert len(deferred_coros) == 1
+        assert live_45._manual_timing_owner is None
+
+        flow_b = None
+        if race_mode == "new_owner":
+            flow_b = await async_create_fix_flow(
+                hass,
+                f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_45",
+                {"entry_id": entry.entry_id, "device_id": "45", "entity_id": live_45.entity_id},
+            )
+            assert live_45.begin_manual_timing(flow_b) is True
+        elif race_mode == "new_gen":
+            live_45._run_generation += 1
+        else:
+            live_45._attr_is_closing = False
+
+        await deferred_coros[0]
+        assert gw.deliveries == []
+        if flow_b is not None:
+            assert live_45._manual_timing_owner is flow_b
+            assert live_45.is_closing is True
+            live_45.end_manual_timing(flow_b)
+        if live_45.is_closing:
+            live_45.handle_event(OWNEvent.parse("*2*2*45##"))
+            live_45.handle_event(OWNEvent.parse("*2*0*45##"))
+
+    # 5. Mid-run entity_id reuse on timed_close_stop: original cover removed and another cover reuses its
+    #    entity_id while Session A is already on timed_close_stop -> Stop aborts cover_missing without stopping
+    #    the replacement cover, and dismissing A also sends no STOP.
+    gw.deliveries.clear()
+    saved_eid = live_45.entity_id
+    flow_mid = await async_create_fix_flow(
+        hass,
+        f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_45",
+        {"entry_id": entry.entry_id, "device_id": "45", "entity_id": saved_eid},
+    )
+    step_mid = await flow_mid.async_step_timed_close_ready(user_input={})
+    assert step_mid["step_id"] == "timed_close_stop"
+
+    await live_45.async_will_remove_from_hass()
+    ent_reg.async_remove(saved_eid)
+    hass.states.async_remove(saved_eid)
+    ent_reg.async_remove(stale_legacy_reg.entity_id)
+
+    replacement_reg = ent_reg.async_get_or_create(
+        "cover", DOMAIN, f"{gw.mac}-2-46", suggested_object_id="live_45", config_entry=entry
+    )
+    assert replacement_reg.entity_id == saved_eid
+    replacement_cover = MyHOMECover(
+        hass=hass,
+        name="Replacement 46",
+        entity_name=None,
+        device_id="46",
+        who="2",
+        where="46",
+        interface=None,
+        advanced=False,
+        manufacturer="BTicino",
+        model="Shutter / Cover",
+        gateway=gw,
+        travel_time=25,
+    )
+    replacement_cover.hass = hass
+    replacement_cover.entity_id = replacement_reg.entity_id
+    replacement_cover.registry_entry = replacement_reg
+    replacement_cover._attr_is_closing = True
+    entry.runtime_data.entities["cover"] = {"46": replacement_cover}
+
+    gw.deliveries.clear()
+    hass.data.setdefault(DATA_INSTANCES, {})["cover"] = SimpleNamespace(
+        get_entity=lambda eid: replacement_cover if eid == saved_eid else None
+    )
+    try:
+        res_mid_stop = await flow_mid.async_step_timed_close_stop(user_input={})
+        assert res_mid_stop["type"] == "abort" and res_mid_stop["reason"] == "cover_missing"
+        assert gw.deliveries == []
+        assert replacement_cover.is_closing is True
+
+        flow_mid.async_remove()
+        await hass.async_block_till_done()
+        assert gw.deliveries == []
+        assert replacement_cover.is_closing is True
+    finally:
+        hass.data[DATA_INSTANCES].pop("cover", None)
+
+    await replacement_cover.async_will_remove_from_hass()
+    await prefixed_cover.async_will_remove_from_hass()
+
+
