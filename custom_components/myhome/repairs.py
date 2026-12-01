@@ -54,6 +54,7 @@ from .topology import (
     validate_shared_bus_topology,
 )
 from .typing_compat import flow_schema
+from .where_grammar import canonical_point_address
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -702,10 +703,7 @@ def _canonical_cover_device_id(device_id: str) -> str:
     dev = str(device_id)
     if dev.startswith("2-"):
         dev = dev[2:]
-    base, sep, rest = dev.partition("#")
-    if len(base) == 4 and base.startswith("00") and base[2] == "0" and base[3] != "0":
-        return f"{base[2:]}{sep}{rest}"
-    return dev
+    return canonical_point_address(dev)
 
 
 def resolve_cover_label(
@@ -783,6 +781,8 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         """Return True if a live cover matches this flow's config entry, WHO=2, and bus address."""
         if str(getattr(cover, "_who", "")) != "2":
             return False
+        if getattr(cover, "scope", None) is not None:
+            return False
         if _canonical_cover_device_id(str(getattr(cover, "_device_id", ""))) != target_dev_id:
             return False
         gw_entry = getattr(getattr(cover, "_gateway_handler", None), "config_entry", None)
@@ -855,11 +855,12 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
             entity_comp = self.hass.data.get(DATA_INSTANCES, {}).get("cover")
             if entity_comp is not None and hasattr(entity_comp, "get_entity"):
                 gw_mac = runtime.mac if runtime is not None else ""
-                entry_mac_val = (
-                    str(entry.data.get(CONF_MAC, gw_mac))
+                raw_entry_mac = (
+                    entry.data.get(CONF_MAC)
                     if isinstance(getattr(entry, "data", None), Mapping)
-                    else gw_mac
+                    else None
                 )
+                entry_mac_val = str(raw_entry_mac) if raw_entry_mac else gw_mac
                 for reg_entry in er.async_entries_for_config_entry(ent_reg, self._entry_id):
                     if (
                         reg_entry.domain != "cover"
@@ -1540,7 +1541,18 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
                 if getattr(target_cover, "_manual_timing_owner", None) is not None:
                     return
                 if _cover_is_moving_or_settling(target_cover):
-                    await target_cover.async_stop_cover()
+                    try:
+                        await target_cover.async_stop_cover()
+                    except HomeAssistantError as err:
+                        _LOGGER.warning(
+                            "Failed stopping cover %s after calibration dialog dismissal: %s",
+                            getattr(
+                                target_cover,
+                                "entity_id",
+                                self._entity_id or self._device_id,
+                            ),
+                            err,
+                        )
 
             hass.async_create_task(_stop_if_still_our_run())
 

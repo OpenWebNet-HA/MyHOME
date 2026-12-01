@@ -2341,3 +2341,166 @@ async def test_cover_manual_calibration_repair_flow_canonical_ids_disabled_shado
     await prefixed_cover.async_will_remove_from_hass()
 
 
+@pytest.mark.asyncio
+async def test_cover_manual_calibration_repair_flow_audit_polish_guards(
+    hass: HomeAssistant,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Cover stale failsafe timeout callback, canonical parity, scope/CONF_MAC=None guards, and dismiss error handling."""
+    from types import SimpleNamespace
+    from typing import Any
+    from unittest.mock import AsyncMock
+
+    from homeassistant.const import CONF_MAC
+    from homeassistant.exceptions import HomeAssistantError
+    from homeassistant.helpers import entity_registry as er
+    from homeassistant.helpers.entity_component import DATA_INSTANCES
+    from homeassistant.util import dt as dt_util
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    from custom_components.myhome.cover import MyHOMEScopeCover
+    from custom_components.myhome.cover_scope import CoverScope
+    from custom_components.myhome.repairs import (
+        ISSUE_COVER_CALIBRATION_CUTOFF,
+        _canonical_cover_device_id,
+        async_create_fix_flow,
+    )
+
+    # 1. _canonical_cover_device_id delegates to canonical_point_address (numeric 0001..0009 only)
+    assert _canonical_cover_device_id("2-0004#4#01") == "04#4#01"
+    assert _canonical_cover_device_id("000a") == "000a"
+    assert _canonical_cover_device_id("2-0000") == "0000"
+
+    # 2. Scope covers (scope is not None) are rejected even when WHO=2 and device_id matches
+    entry, gw, point_cover = _make_real_cover_repair_env(
+        hass,
+        mac="00:03:50:00:00:14",
+        device_id="1",
+        where="1",
+        interface=None,
+        name="Area 1 Scope",
+        object_id="area_1_scope",
+    )
+    area_scope = CoverScope.of("1")
+    assert area_scope is not None
+    scope_cover = MyHOMEScopeCover(
+        hass=hass,
+        name="Area 1 Scope",
+        entity_name=None,
+        device_id="1",
+        who="2",
+        where="1",
+        interface=None,
+        advanced=False,
+        manufacturer="BTicino",
+        model="Shutter / Cover",
+        gateway=gw,
+        travel_time=25,
+        scope=area_scope,
+    )
+    scope_cover.hass = hass
+    scope_cover.entity_id = point_cover.entity_id
+    scope_cover.registry_entry = point_cover.registry_entry
+    assert scope_cover.scope == area_scope
+    entry.runtime_data.entities["cover"] = {"1": scope_cover}
+    flow_scope = await async_create_fix_flow(
+        hass,
+        f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_1",
+        {"entry_id": entry.entry_id, "device_id": "1", "entity_id": scope_cover.entity_id},
+    )
+    res_scope = await flow_scope.async_step_init()
+    assert res_scope["type"] == "abort" and res_scope["reason"] == "cover_missing"
+
+    # 3. Entry with explicit CONF_MAC=None and runtime=None does not stringify "None"
+    ent_reg = er.async_get(hass)
+    none_mac_entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: None})
+    none_mac_entry.add_to_hass(hass)
+    none_mac_reg = ent_reg.async_get_or_create(
+        "cover", DOMAIN, "2-55", suggested_object_id="no_mac_cover", config_entry=none_mac_entry
+    )
+    none_mac_cover = SimpleNamespace(
+        _who="2",
+        _device_id="55",
+        _gateway_handler=SimpleNamespace(config_entry=none_mac_entry),
+        entity_id=none_mac_reg.entity_id,
+        registry_entry=none_mac_reg,
+        _advanced=False,
+    )
+    hass.data.setdefault(DATA_INSTANCES, {})["cover"] = SimpleNamespace(
+        get_entity=lambda eid: none_mac_cover if eid == none_mac_reg.entity_id else None
+    )
+    try:
+        flow_none_mac = await async_create_fix_flow(
+            hass,
+            f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{none_mac_entry.entry_id}_55",
+            {"entry_id": none_mac_entry.entry_id, "device_id": "55", "entity_id": ""},
+        )
+        res_none_mac = await flow_none_mac.async_step_init()
+        assert res_none_mac["type"] == "menu"
+        assert flow_none_mac._entity_id == none_mac_reg.entity_id
+    finally:
+        hass.data[DATA_INSTANCES].pop("cover", None)
+
+    # 4. Stale _restore_on_timeout callback from owner A must not affect owner B's run/timer
+    entry2, gw2, cover2 = _make_real_cover_repair_env(
+        hass,
+        mac="00:03:50:00:00:15",
+        device_id="51",
+        where="51",
+        interface=None,
+        name="Study Shutter",
+        object_id="study_shutter",
+    )
+    captured_jobs: list[Any] = []
+
+    def _capture_call_later(_hass: Any, _delay: Any, action: Any) -> Any:
+        captured_jobs.append(action)
+        return lambda: None
+
+    owner_a = object()
+    owner_b = object()
+    with patch("custom_components.myhome.cover.async_call_later", side_effect=_capture_call_later):
+        assert cover2.begin_manual_timing(owner_a) is True
+        stale_cb = captured_jobs[0].target
+        cover2._manual_timing_owner = owner_b
+        assert cover2.begin_manual_timing(owner_b) is True
+        b_unsub = cover2._manual_timing_failsafe_unsub
+        cover2._attr_is_closing = True
+        gw2.deliveries.clear()
+
+        stale_cb(dt_util.utcnow())
+        await hass.async_block_till_done()
+
+    assert cover2._manual_timing_owner is owner_b
+    assert cover2._manual_timing_failsafe_unsub is b_unsub
+    assert cover2._settles_on_timer is False
+    assert cover2.is_closing is True
+    assert gw2.deliveries == []
+    cover2.end_manual_timing(owner_b)
+    cover2._attr_is_closing = False
+
+    # 5. HomeAssistantError during async_remove() deferred stop task is caught and logged cleanly
+    flow_err = await async_create_fix_flow(
+        hass,
+        f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry2.entry_id}_51",
+        {"entry_id": entry2.entry_id, "device_id": "51", "entity_id": cover2.entity_id},
+    )
+    step_stop = await flow_err.async_step_timed_close_ready(user_input={})
+    assert step_stop["step_id"] == "timed_close_stop"
+    with (
+        caplog.at_level("WARNING"),
+        patch.object(
+            cover2, "async_stop_cover", AsyncMock(side_effect=HomeAssistantError("Gateway offline"))
+        ),
+    ):
+        flow_err.async_remove()
+        await hass.async_block_till_done()
+    assert "Failed stopping cover" in caplog.text
+    assert "Gateway offline" in caplog.text
+
+    await cover2.async_will_remove_from_hass()
+    await scope_cover.async_will_remove_from_hass()
+    await point_cover.async_will_remove_from_hass()
+
+
+
