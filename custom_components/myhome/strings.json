@@ -1253,6 +1253,9 @@
     "switch": {
       "invert_state": {
         "name": "Invert state"
+      },
+      "zigbee_unit": {
+        "name": "Unit {unit}"
       }
     },
     "light": {

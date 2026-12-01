@@ -936,3 +936,243 @@ async def test_zigbee_dimmer_curve_900ms_debounce_1pct_status_and_dynamic_promot
     assert "#25#9" in resync._resync_timers
     resync.cancel_all()
 
+
+async def test_zigbee_motion_illuminance_switch_cover_scope_and_service_eui64(
+    hass: HomeAssistant,
+    freezer,
+) -> None:
+    """Verify P1-2 (motion, illuminance, switch, zigbee_unit) & P2-2 (EUI-64 services, cover scope)."""
+    import asyncio
+    from datetime import timedelta
+
+    from homeassistant.helpers.dispatcher import async_dispatcher_send
+    from homeassistant.util import dt as dt_util
+
+    from custom_components.myhome import binary_sensor, cover, light, sensor, switch
+    from custom_components.myhome.binary_sensor import MyHOMEMotionSensor, _motion_address
+    from custom_components.myhome.cover import MyHOMECover
+    from custom_components.myhome.cover_scope import CoverScope, MyHOMEScopeCover
+    from custom_components.myhome.sensor import MyHOMEIlluminanceSensor
+    from custom_components.myhome.services import (
+        _redact_gateway_log_id,
+        async_setup_services,
+        normalize_gateway_mac,
+    )
+    from custom_components.myhome.switch import MyHOMESwitch
+
+    profile = Legrand3578Profile()
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: EUI64_MAC})
+    entry.add_to_hass(hass)
+
+    non_actuators = {"700333301#9", "700444401#9"}
+    gw = SimpleNamespace(
+        mac=EUI64_MAC,
+        unique_id=EUI64_MAC,
+        log_id="[3578]",
+        profile=profile,
+        is_zigbee_address_family=True,
+        is_serial_transport=True,
+        is_primary=True,
+        is_follower=False,
+        device_registry_id="gw-zb-dev",
+        availability_signal=f"myhome_{EUI64_MAC}_avail",
+        available=True,
+        is_who_available=lambda _w: True,
+        send=AsyncMock(return_value=True),
+        send_status_request=AsyncMock(return_value=True),
+        sweep_active=False,
+        initial_discovery_pending=False,
+        zigbee_inventory=SimpleNamespace(
+            products={},
+            get_node_model=lambda _a: None,
+            is_dimmer_where=lambda _w: False,
+            is_non_actuator_where=lambda w: w in non_actuators,
+            async_run_scan=AsyncMock(),
+        ),
+    )
+
+    hass.data.setdefault(DOMAIN, {})[EUI64_MAC] = {
+        "entity": gw,
+        CONF_PLATFORMS: {
+            "light": {},
+            "cover": {
+                "700920901#9": {CONF_WHERE: "700920901#9", CONF_WHO: "2"},
+                "700920902#9": {CONF_WHERE: "700920902#9", CONF_WHO: "2"},
+                "0#01#9": {CONF_WHERE: "0#01#9", CONF_WHO: "2"},
+            },
+            "switch": {
+                "700555501#9": {CONF_WHERE: "700555501#9", CONF_WHO: "1"},
+            },
+            "binary_sensor": {},
+            "sensor": {},
+        },
+    }
+    attach_runtime(hass, entry, EUI64_MAC, gw)
+
+    added_lights: list[object] = []
+    added_covers: list[object] = []
+    added_switches: list[object] = []
+    added_bs: list[object] = []
+    added_sensors: list[object] = []
+
+    await light.async_setup_entry(hass, entry, added_lights.extend)
+    await cover.async_setup_entry(hass, entry, added_covers.extend)
+    await switch.async_setup_entry(hass, entry, added_switches.extend)
+    await binary_sensor.async_setup_entry(hass, entry, added_bs.extend)
+    await sensor.async_setup_entry(hass, entry, added_sensors.extend)
+
+    # 1. ZigBee Switch: zigbee_unit translation, Legrand / BTicino manufacturer, toggle WHAT=32
+    zb_sw = next(e for e in added_switches if isinstance(e, MyHOMESwitch))
+    zb_sw.hass = hass
+    zb_sw.entity_id = "switch.zigbee_7005555_unit_1"
+    zb_sw.async_write_ha_state = MagicMock()
+    assert zb_sw._attr_translation_key == "zigbee_unit"
+    assert zb_sw._attr_translation_placeholders == {"unit": "1"}
+    assert zb_sw._manufacturer == "Legrand / BTicino"
+    assert zb_sw.extra_state_attributes == {
+        "zigbee_device_id": "7005555",
+        "zigbee_unit": "01",
+    }
+    assert zb_sw._is_own_point_event(
+        OWNMessage.parse("*1*1*700555501#9##", gateway=profile)
+    ) is True
+    assert zb_sw._is_own_point_event(
+        OWNMessage.parse("*1*1*700555502#9##", gateway=profile)
+    ) is False
+    zb_sw.handle_event(OWNMessage.parse("*1*1*700555501#9##", gateway=profile))
+    assert zb_sw.is_on is True
+    zb_sw.handle_event(OWNMessage.parse("*1*32*700555501#9##", gateway=profile))
+    assert zb_sw.is_on is False
+    zb_sw.handle_event(OWNMessage.parse("*1*32*700555501#9##", gateway=profile))
+    assert zb_sw.is_on is True
+
+    # 2. ZigBee Motion Sensor: discovered via *1*34*..., preserves device-class naming, skips DIM 5/7
+    assert _motion_address(OWNMessage.parse("*1*34*0#9##", gateway=profile)) is None
+    assert _motion_address(OWNMessage.parse("*1*34*#25#9##", gateway=profile)) is None
+    mot_ev = OWNMessage.parse("*1*34*700333301#9##", gateway=profile)
+    async_dispatcher_send(hass, f"myhome_message_{EUI64_MAC}", mot_ev)
+    await hass.async_block_till_done()
+    zb_mot = next(e for e in added_bs if isinstance(e, MyHOMEMotionSensor))
+    zb_mot.hass = hass
+    zb_mot.entity_id = "binary_sensor.zigbee_7003333_motion"
+    zb_mot.async_write_ha_state = MagicMock()
+    assert getattr(zb_mot, "_attr_translation_key", None) is None
+    assert zb_mot._manufacturer == "Legrand / BTicino"
+    assert zb_mot.extra_state_attributes["zigbee_device_id"] == "7003333"
+    assert zb_mot.extra_state_attributes["zigbee_unit"] == "01"
+    assert "A" not in zb_mot.extra_state_attributes
+    gw.send_status_request.reset_mock()
+    await zb_mot.async_added_to_hass()
+    gw.send_status_request.assert_not_awaited()
+
+    # Post-clear retrigger adapts timeout locally without sending SCS DIM 7 query
+    now_dt = dt_util.utcnow()
+    zb_mot._last_motion_at = now_dt - timedelta(seconds=310)
+    zb_mot._cleared_by_timeout_at = now_dt - timedelta(seconds=5)
+    zb_mot._maybe_adapt_stale_timeout(now_dt)
+    gw.send_status_request.assert_not_awaited()
+    await zb_mot.async_will_remove_from_hass()
+
+    # 3. ZigBee Illuminance Sensor: discovered via *#1*700444401#9*6*150##, preserves device-class naming
+    async_dispatcher_send(
+        hass,
+        f"myhome_message_{EUI64_MAC}",
+        OWNMessage.parse("*#1*0#9*6*150##", gateway=profile),
+    )
+    async_dispatcher_send(
+        hass,
+        f"myhome_message_{EUI64_MAC}",
+        OWNMessage.parse("*#1*#25#9*6*150##", gateway=profile),
+    )
+    lux_ev = OWNMessage.parse("*#1*700444401#9*6*150##", gateway=profile)
+    async_dispatcher_send(hass, f"myhome_message_{EUI64_MAC}", lux_ev)
+    await hass.async_block_till_done()
+    zb_lux = next(e for e in added_sensors if isinstance(e, MyHOMEIlluminanceSensor))
+    assert getattr(zb_lux, "_attr_translation_key", None) is None
+    assert zb_lux._manufacturer == "Legrand / BTicino"
+    assert zb_lux.extra_state_attributes == {
+        "zigbee_device_id": "7004444",
+        "zigbee_unit": "01",
+    }
+    assert zb_lux.native_value == 150
+
+    # 4. ZigBee Cover broadcast unit scoping (0#01#9 vs 0#9) & manufacturer default
+    cov_u1 = next(
+        e for e in added_covers if isinstance(e, MyHOMECover) and e._where == "700920901#9"
+    )
+    cov_u2 = next(
+        e for e in added_covers if isinstance(e, MyHOMECover) and e._where == "700920902#9"
+    )
+    cov_scope_u1 = next(
+        e for e in added_covers if isinstance(e, MyHOMEScopeCover) and e._where == "0#01#9"
+    )
+    for c, eid in (
+        (cov_u1, "cover.zb_u1"),
+        (cov_u2, "cover.zb_u2"),
+        (cov_scope_u1, "cover.zb_scope_u1"),
+    ):
+        c.hass = hass
+        c.entity_id = eid
+        c.async_write_ha_state = MagicMock()
+    assert cov_u1._manufacturer == "Legrand / BTicino"
+    assert CoverScope.of("0#01#9").contains(cov_u1) is True  # type: ignore[union-attr]
+    assert CoverScope.of("0#01#9").contains(cov_u2) is False  # type: ignore[union-attr]
+    assert CoverScope.of("0#9").contains(cov_u1) is True  # type: ignore[union-attr]
+    assert CoverScope.of("0#9").contains(cov_u2) is True  # type: ignore[union-attr]
+
+    bcast_u1_up = OWNMessage.parse("*2*1*0#01#9##", gateway=profile)
+    assert MyHOMECover._format_where_and_scope("0#01#9", bcast_u1_up) == ("0#01#9", True)
+    async_dispatcher_send(hass, f"myhome_message_{EUI64_MAC}", bcast_u1_up)
+    assert cov_u1.is_opening is True
+    assert cov_u2.is_opening is not True
+
+    bcast_all_up = OWNMessage.parse("*2*1*0#9##", gateway=profile)
+    async_dispatcher_send(hass, f"myhome_message_{EUI64_MAC}", bcast_all_up)
+    assert cov_u2.is_opening is True
+    for c in (cov_u1, cov_u2, cov_scope_u1):
+        c._cancel_stop_task()
+        c._stop_live_refresh()
+
+    # 5. Services EUI-64 normalization, redaction, and sweep_active bracketing
+    assert normalize_gateway_mac(None) is None
+    assert normalize_gateway_mac("   ") is None
+    assert normalize_gateway_mac("0003500000010203") == EUI64_MAC
+    assert normalize_gateway_mac("00-03-50-00-00-01-02-03") == EUI64_MAC
+    assert normalize_gateway_mac("0:3:50:0:0:1:2:3") == EUI64_MAC
+    assert normalize_gateway_mac("mock-gw") == "mock-gw"
+    assert _redact_gateway_log_id("0003500000010203") == "00:03:50:xx:xx:xx:xx:xx"
+    assert _redact_gateway_log_id("00:03:50:aa:bb:cc") == "00:03:50:aa:bb:cc"
+
+    sweep_states: list[bool] = []
+    scan_release = asyncio.Event()
+    gw._begin_sweep = lambda: (setattr(gw, "sweep_active", True) or 7)
+    gw._end_sweep = lambda epoch=None: setattr(gw, "sweep_active", False)
+
+    async def _observe_sweep(*, include_diagnostic_probes: bool = False) -> None:
+        assert include_diagnostic_probes is True
+        sweep_states.append(gw.sweep_active)
+        await scan_release.wait()
+
+    gw.zigbee_inventory.async_run_scan = AsyncMock(side_effect=_observe_sweep)
+    await async_setup_services(hass)
+    # R1-C: sweep_bus returns immediately while long RF scan continues in background with sweep_active=True!
+    await hass.services.async_call(
+        DOMAIN,
+        "sweep_bus",
+        {"gateway": "00-03-50-00-00-01-02-03"},
+        blocking=True,
+    )
+    assert sweep_states == [True]
+    assert gw.sweep_active is True
+    scan_release.set()
+    await hass.async_block_till_done()
+    assert gw.sweep_active is False
+
+    # Missing EUI-64 gateway logs redacted prefix without crashing
+    await hass.services.async_call(
+        DOMAIN,
+        "sweep_bus",
+        {"gateway": "00124b0099999999"},
+        blocking=True,
+    )
+

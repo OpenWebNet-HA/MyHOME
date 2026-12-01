@@ -1253,6 +1253,9 @@
     "switch": {
       "invert_state": {
         "name": "Status omkeren"
+      },
+      "zigbee_unit": {
+        "name": "Eenheid {unit}"
       }
     },
     "light": {

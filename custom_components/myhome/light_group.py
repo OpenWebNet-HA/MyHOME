@@ -35,11 +35,17 @@ from .const import (
     percent_to_eight_bits,
 )
 from .myhome_device import MyHOMEEntity, gateway_address_family
-from .where_grammar import is_valid_hs_tuple, parse_zigbee_group_where
+from .where_grammar import (
+    ZIGBEE_BROADCAST_WHERE_RE,
+    expose_message_where,
+    is_valid_hs_tuple,
+    parse_zigbee_group_where,
+)
 
 LOGGER = logging.getLogger(__name__)
 _GROUP_COARSE_ECHO_TTL_S = 8.0
 _GROUP_CMD_QUEUE_MAX_S = 30.0
+_UNSET = object()
 
 
 def _is_restored_unavailable(state: Any) -> bool:
@@ -162,19 +168,34 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
         self._coarse_echo_until = 0.0
         self._coarse_echo_token = None
 
-    def _anchor_coarse_window(self, written: Any) -> None:
+    def _anchor_coarse_window(
+        self,
+        written: Any,
+        *,
+        rollback_retained: Any = _UNSET,
+        rollback_state: tuple[bool | None, int | None, int] | None = None,
+    ) -> None:
         token: list[Any] = [written]
         self._coarse_echo_until = time.monotonic() + _GROUP_CMD_QUEUE_MAX_S
         self._coarse_echo_token = token
 
         def _on_written(_: Any = None) -> None:
-            if self._coarse_echo_token is not token:
-                return
             failed = isinstance(written, asyncio.Future) and (
                 written.cancelled() or written.exception() is not None
             )
+            if self._coarse_echo_token is not token:
+                return
             if failed:
                 self._clear_coarse_echo_window()
+                if rollback_retained is not _UNSET:
+                    self._retained_coarse_level = rollback_retained
+                if rollback_state is not None:
+                    prev_is_on, prev_bri, prev_pct = rollback_state
+                    self._attr_is_on = prev_is_on
+                    self._attr_brightness = prev_bri
+                    self._last_brightness_pct = prev_pct
+                    if self.hass is not None:
+                        self.async_schedule_update_ha_state()
                 return
             write_ts = written.result() if isinstance(written, asyncio.Future) else None
             anchor = (
@@ -189,6 +210,17 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
         else:
             _on_written()
 
+    def _poll_targets_group(self, sent: Any) -> bool:
+        sent_where = expose_message_where(sent)
+        if not sent_where or sent_where == "0":
+            return sent_where == "0"
+        if sent_where == self._full_where:
+            return True
+        if self._interface is not None:
+            return sent_where == f"0{BUS_ROUTING}{self._interface}"
+        bcast = ZIGBEE_BROADCAST_WHERE_RE.fullmatch(sent_where)
+        return bcast is not None and (bcast.group(1) or "00") == "00"
+
     def _is_from_poll(self, msg: Any) -> bool:
         if getattr(msg, "is_status_reply", False) is True:
             return True
@@ -199,9 +231,13 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
             return True
         in_flight = getattr(getattr(gw, "_command_pool", None), "_in_flight_messages", ())
         for sent in tuple(in_flight):
-            if getattr(sent, "who", None) == 1 and (
-                getattr(sent, "is_status_request", False) is True
-                or getattr(sent, "is_dimension_request", False) is True
+            if (
+                getattr(sent, "who", None) == 1
+                and (
+                    getattr(sent, "is_status_request", False) is True
+                    or getattr(sent, "is_dimension_request", False) is True
+                )
+                and self._poll_targets_group(sent)
             ):
                 return True
         return False
@@ -540,7 +576,15 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
                 )
             else:
                 cmd = OWNLightingCommand.set_brightness(self._full_where, level)
+            prev_state = (
+                self._attr_is_on,
+                self._attr_brightness,
+                self._last_brightness_pct,
+            )
+            prev_retained = self._retained_coarse_level
             written = await self._gateway_handler.send(cmd)
+            if level > 0:
+                self._last_brightness_pct = level
             if not self._member_entity_ids:
                 self._attr_brightness = raw_u8
                 self._attr_is_on = True
@@ -550,9 +594,11 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
                         level,
                         raw_u8,
                     )
-                    self._anchor_coarse_window(written)
-            if level > 0:
-                self._last_brightness_pct = level
+                    self._anchor_coarse_window(
+                        written,
+                        rollback_retained=prev_retained,
+                        rollback_state=prev_state,
+                    )
         elif ATTR_COLOR_TEMP_KELVIN not in kwargs and ATTR_HS_COLOR not in kwargs:
             # Plain switch on only if no color or brightness command was sent
             written_plain = await self._gateway_handler.send(

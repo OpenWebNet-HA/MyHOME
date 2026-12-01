@@ -750,6 +750,11 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
         configured_advanced = bool(cfg.get(CONF_ADVANCED_SHUTTER, cfg.get("advanced_shutter", False)))
         stored_advanced = allow_auto_advanced and _is_stored_advanced_cover(config_entry, ctx.key)
         detected_on_build = allow_auto_advanced and _message_has_calibrated_dim10(ctx.message)
+        default_mfg = (
+            "Legrand / BTicino"
+            if gateway_address_family(runtime.gateway) == "zigbee"
+            else "BTicino"
+        )
         cover = cls(
             hass=hass,
             name=cfg.get(CONF_NAME) or f"Cover {ctx.suffix}",
@@ -763,7 +768,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             slat_tilt=bool(cfg.get(CONF_SLAT_TILT, False)),
             slat_time=_clamp_slat_time(cfg.get(CONF_SLAT_TIME)),
             strategy_name=cfg.get(CONF_STRATEGY),
-            manufacturer=cfg.get(CONF_MANUFACTURER) or "BTicino",
+            manufacturer=cfg.get(CONF_MANUFACTURER) or default_mfg,
             model=cfg.get(CONF_DEVICE_MODEL) or "Shutter / Cover",
             gateway=runtime.gateway,
             travel_time=int(cfg.get(CONF_TRAVEL_TIME, DEFAULT_TRAVEL_TIME)),
@@ -807,9 +812,14 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
 
     @callback
     def relay_general(message) -> None:  # type: ignore
-        """A general command (WHERE=0) moves every cover, scoped to its interface if behind an F422."""
+        """A general command (WHERE=0 or ZigBee 0#9 / 0#<UNIT>#9) moves matching covers."""
         interface = getattr(message, "interface", None)
-        if interface:
+        eff_where = effective_message_where(message) or ""
+        zb_bcast = ZIGBEE_BROADCAST_WHERE_RE.fullmatch(eff_where)
+        if zb_bcast is not None and (zb_bcast.group(1) or "00") != "00":
+            keys = [eff_where, *family.keys_moved_by(eff_where, None)]
+            runtime.router.publish("2", keys, message)
+        elif interface:
             keys = [f"0{BUS_ROUTING}{interface}", *family.keys_moved_by("0", interface)]
             runtime.router.publish("2", keys, message)
         else:
@@ -1243,9 +1253,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._publish_state()
 
     def _run_may_finish_in_echo_window(self) -> bool:
-        """Return True when the active run could physically reach its target within ECHO_WINDOW."""
+        """Return True when the active run could physically reach its target within the echo window."""
         if self._expected_run_duration is not None:
-            return self._expected_run_duration <= ECHO_WINDOW
+            return self._expected_run_duration <= self._echo_window
         if self._advanced or self._strategy.assumed_state:
             return False
         opening = (
@@ -1257,9 +1267,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             rem = self._strategy.remaining_travel_for(
                 self._start_position, opening, entity=self
             )
-            return rem is not None and rem <= ECHO_WINDOW
+            return rem is not None and rem <= self._echo_window
         travel = self._travel_for(opening)
-        return 0 < travel <= ECHO_WINDOW
+        return 0 < travel <= self._echo_window
 
     def _clear_scope_run_window(self) -> None:
         """Disarm any open post-scope end-stop self-healing window."""
@@ -2167,7 +2177,10 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         if self.hass is None or (self._stop_task is not None and not self._stop_task.done()):
             return
         generation = self._run_generation
-        delay = max(0.0, (self._echo_until - now) if self._echo_until is not None else ECHO_WINDOW)
+        delay = max(
+            0.0,
+            (self._echo_until - now) if self._echo_until is not None else self._echo_window,
+        )
 
         @callback
         def _on_echo_stop_expired(_now: Any) -> None:
@@ -2236,7 +2249,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             return
         generation = self._run_generation
         motor_started = self._motor_started
-        delay = max(0.0, (write_ts + ECHO_WINDOW) - time.monotonic())
+        delay = max(0.0, (write_ts + self._echo_window) - time.monotonic())
 
         async def _probe_unconfirmed() -> None:
             try:
@@ -4459,7 +4472,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         for one stopped level (handle_event clears it).
         """
         ended, direction = self._pulse_ended_at, self._pulse_ended_direction
-        if ended is None or direction is None or now - ended > ECHO_WINDOW:
+        if ended is None or direction is None or now - ended > self._echo_window:
             return False
         return (position > previous) == (direction == "open")
 
@@ -4711,7 +4724,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 if generation != self._run_generation:
                     return
                 if self._is_scope_excluded() and not motor_started.is_set():
-                    deadline = (write_ts if write_ts is not None else time.monotonic()) + ECHO_WINDOW
+                    deadline = (
+                        write_ts if write_ts is not None else time.monotonic()
+                    ) + self._echo_window
                     wait_locked = deadline - time.monotonic()
                     if wait_locked > 0:
                         try:
@@ -4789,6 +4804,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             or getattr(message, "is_area", False)
             or getattr(message, "is_group", False)
             or str(raw_where) == "0"
+            or ZIGBEE_BROADCAST_WHERE_RE.fullmatch(str(raw_where)) is not None
         )
         return msg_where, is_general
 

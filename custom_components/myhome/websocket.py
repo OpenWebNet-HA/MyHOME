@@ -254,11 +254,11 @@ def _get_gateway_and_monitor(
     Only entries that are set up (``entry.runtime_data`` present) qualify. When
     ``mac`` is given only that gateway is returned, never a substitute.
     """
-    wanted = dr.format_mac(mac) if mac else None
+    wanted = normalize_gateway_mac(mac) if mac else None
     fallback: tuple[Any, BusMonitor | None] | None = None
 
     for entry in hass.config_entries.async_entries(DOMAIN):
-        if wanted and dr.format_mac(entry.data.get(CONF_MAC, "")) != wanted:
+        if wanted and normalize_gateway_mac(entry.data.get(CONF_MAC, "")) != wanted:
             continue
         runtime = get_runtime_data(entry)
         if runtime is None:
@@ -571,7 +571,8 @@ async def ws_cover_calibration_trace(
             "No active MyHOME gateway found",
         )
         return
-    mac = dr.format_mac(str(getattr(gw, "mac", "") or ""))
+    raw_gw_mac = str(getattr(gw, "mac", "") or "")
+    mac = normalize_gateway_mac(raw_gw_mac) or dr.format_mac(raw_gw_mac)
     connection.send_result(
         msg["id"],
         {"mac": mac, "frames": trace_fn(gateway_mac=mac, hass=hass)},

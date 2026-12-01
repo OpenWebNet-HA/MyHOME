@@ -68,11 +68,12 @@ from .discovery import (
     Address,
     DeviceContext,
     PlatformDiscovery,
+    is_broadcast_where,
     is_motion_end,
     prune_companions_for_removed_entity,
 )
 from .gateway import MyHOMEGatewayHandler
-from .myhome_device import MyHOMEEntity
+from .myhome_device import MyHOMEEntity, extra_where_attributes, gateway_address_family
 from .thermo_switch import has_thermo_switch_subentry, load_thermo_switch_subentries
 from .where_grammar import (
     bus_interface_from_message,
@@ -300,6 +301,11 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
         else:
             cfg, where, device_id = {}, ctx.address.key, ctx.address.key
             name = f"Motion Sensor {ctx.address.suffix}"
+        default_mfg = (
+            "Legrand / BTicino"
+            if gateway_address_family(gateway) == "zigbee"
+            else "BTicino"
+        )
         motion = MyHOMEMotionSensor(
             hass=hass,
             device_id=device_id,
@@ -309,7 +315,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             entity_name=cfg.get(CONF_ENTITY_NAME),
             inverted=cfg.get(CONF_INVERTED, False),
             device_class=BinarySensorDeviceClass.MOTION,
-            manufacturer=cfg.get(CONF_MANUFACTURER, "BTicino"),
+            manufacturer=cfg.get(CONF_MANUFACTURER) or default_mfg,
             model=cfg.get(CONF_DEVICE_MODEL, "Motion Sensor"),
             gateway=gateway,
         )
@@ -904,6 +910,17 @@ def _motion_address(message) -> Address | None:  # type: ignore
         or is_motion_end(message)
     )
     raw_where = getattr(message, "where", None)
+    if getattr(message, "is_zigbee", False) is True:
+        zb_where = getattr(message, "zigbee_where", None)
+        zb_str = str(zb_where).strip() if isinstance(zb_where, str) and zb_where else ""
+        if (
+            not is_motion
+            or not zb_str
+            or is_broadcast_where(zb_str)
+            or zb_str.startswith("#")
+        ):
+            return None
+        return Address(zb_str, None)
     where_str = str(raw_where).strip() if raw_where is not None else ""
     if not is_motion or not where_str:
         return None
@@ -1195,13 +1212,16 @@ class MyHOMEMotionSensor(MyHOMEEntity, BinarySensorEntity):
         self._attr_unique_id = f"{gateway.mac}-{self._device_id}-{self._attr_device_class}"
         self._attr_should_poll = False
         self._attr_is_on = False
-        where_str = str(self._where).partition(BUS_ROUTING)[0]
-        half = len(where_str) // 2
-        a_val = where_str[:half] if half > 0 else "0"
-        pl_val = where_str[half:] if half > 0 else where_str
+        if self._is_zigbee:
+            addr_attrs = extra_where_attributes(self._where, None, gateway)
+        else:
+            where_str = str(self._where).partition(BUS_ROUTING)[0]
+            half = len(where_str) // 2
+            a_val = where_str[:half] if half > 0 else "0"
+            pl_val = where_str[half:] if half > 0 else where_str
+            addr_attrs = {"A": a_val, "PL": pl_val}
         self._attr_extra_state_attributes = {
-            "A": a_val,
-            "PL": pl_val,
+            **addr_attrs,
             "Timeout": self._timeout.total_seconds(),
             "Sensitivity": PIR_SENSITIVITY[1],
         }
@@ -1308,9 +1328,14 @@ class MyHOMEMotionSensor(MyHOMEEntity, BinarySensorEntity):
         if self._has_been_removed:
             self._sync_active_timeout(dt_util.utcnow(), schedule_on_expire=True)
             return
-        await self._gateway_handler.send_status_request(OWNLightingCommand.get_pir_sensitivity(self._where))
-        await self._gateway_handler.send_status_request(OWNLightingCommand.get_motion_timeout(self._where))
-        self._last_timeout_query_at = dt_util.utcnow()
+        if not self._is_zigbee:
+            await self._gateway_handler.send_status_request(
+                OWNLightingCommand.get_pir_sensitivity(self._where)
+            )
+            await self._gateway_handler.send_status_request(
+                OWNLightingCommand.get_motion_timeout(self._where)
+            )
+            self._last_timeout_query_at = dt_util.utcnow()
 
     async def async_will_remove_from_hass(self) -> None:
         """When entity is removed from hass."""
@@ -1344,9 +1369,13 @@ class MyHOMEMotionSensor(MyHOMEEntity, BinarySensorEntity):
                 self._timeout.total_seconds(),
             )
             target_hass = self.hass or self._hass
-            if target_hass is not None and (
-                self._last_timeout_query_at is None
-                or (now - self._last_timeout_query_at) >= STALE_TIMEOUT_RETRIGGER_WINDOW
+            if (
+                not self._is_zigbee
+                and target_hass is not None
+                and (
+                    self._last_timeout_query_at is None
+                    or (now - self._last_timeout_query_at) >= STALE_TIMEOUT_RETRIGGER_WINDOW
+                )
             ):
                 self._last_timeout_query_at = now
                 target_hass.async_create_task(

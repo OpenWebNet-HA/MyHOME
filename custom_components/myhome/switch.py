@@ -82,7 +82,7 @@ from .discovery import (
 from .expose import is_exposed_on_bus
 from .gateway import MyHOMEGatewayHandler
 from .ignored import IgnoredAddresses
-from .myhome_device import MyHOMEEntity
+from .myhome_device import MyHOMEEntity, extra_where_attributes, gateway_address_family
 from .services import async_register_turn_on_timed_service
 from .thermo_switch import has_thermo_switch_subentry, load_thermo_switch_subentries
 from .typing_compat import device_info_to_dict
@@ -166,7 +166,12 @@ async def async_setup_entry(
         raw_icon_on = cfg.get(CONF_ICON_ON)
         icon_on = str(raw_icon_on) if raw_icon_on is not None else None
         device_class = cfg.get(CONF_DEVICE_CLASS) or cfg.get("device_class") or SwitchDeviceClass.SWITCH
-        manufacturer = str(cfg.get(CONF_MANUFACTURER, "BTicino"))
+        default_mfg = (
+            "Legrand / BTicino"
+            if gateway_address_family(runtime.gateway) == "zigbee"
+            else "BTicino"
+        )
+        manufacturer = str(cfg.get(CONF_MANUFACTURER) or default_mfg)
         model = str(cfg.get(CONF_DEVICE_MODEL, "Switch / Relay"))
         return MyHOMESwitch(
             hass=hass,
@@ -248,7 +253,12 @@ async def async_setup_entry(
         raw_icon_on = cfg.get(CONF_ICON_ON)
         icon_on = str(raw_icon_on) if raw_icon_on is not None else None
         device_class = cfg.get(CONF_DEVICE_CLASS) or cfg.get("device_class") or SwitchDeviceClass.SWITCH
-        manufacturer = str(cfg.get(CONF_MANUFACTURER) or "BTicino")
+        default_mfg = (
+            "Legrand / BTicino"
+            if gateway_address_family(runtime.gateway) == "zigbee"
+            else "BTicino"
+        )
+        manufacturer = str(cfg.get(CONF_MANUFACTURER) or default_mfg)
         model = str(cfg.get(CONF_DEVICE_MODEL) or "Thermo Actuator")
         device_id = f"{norm_where}{BUS_ROUTING}{norm_if}" if norm_if else norm_where
         raw_sub_id = cfg.get("subentry_id")
@@ -640,12 +650,9 @@ class MyHOMESwitch(MyHOMEEntity, SwitchEntity):
         self._interface = interface
         self._full_where = f"{self._where}#4#{self._interface}" if self._interface is not None else self._where
 
-        self._attr_extra_state_attributes = {
-            "A": where[: len(where) // 2],
-            "PL": where[len(where) // 2 :],
-        }
-        if self._interface is not None:
-            self._attr_extra_state_attributes["Int"] = self._interface
+        self._attr_extra_state_attributes = extra_where_attributes(
+            where, self._interface, gateway
+        )
         if self._actuator_locked is not None:
             self._attr_extra_state_attributes["actuator_locked"] = self._actuator_locked
 
@@ -695,6 +702,8 @@ class MyHOMESwitch(MyHOMEEntity, SwitchEntity):
             if self._interface is not None:
                 return False
             target_pt = msg_where
+        if self._is_zigbee:
+            return target_pt == self._where
         own_canon = canonical_point_spelling(normalize_where(self._where) or self._where)
         msg_canon = canonical_point_spelling(normalize_where(target_pt) or target_pt)
         return bool(own_canon) and msg_canon == own_canon
@@ -773,6 +782,16 @@ class MyHOMESwitch(MyHOMEEntity, SwitchEntity):
         was_bus_confirmed = self._bus_state_complete
         if message.is_on is not None:
             self._attr_is_on = message.is_on
+            self._bus_state_complete = True
+        elif (
+            self._is_zigbee
+            and (
+                getattr(message, "is_toggle", False) is True
+                or getattr(message, "what", None) == 32
+            )
+            and self._attr_is_on is not None
+        ):
+            self._attr_is_on = not self._attr_is_on
             self._bus_state_complete = True
         from_status_poll = is_who1_status_poll_reply(
             self,

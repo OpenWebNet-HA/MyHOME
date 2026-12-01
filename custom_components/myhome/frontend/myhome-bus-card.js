@@ -1823,11 +1823,12 @@ ${framesText}
     }
 
     if (this._hass) {
+      const prevMode = this._captureMode;
+      const prevSweepAt = this._lastSweepAt;
       try {
         await this._clearBuffer();
         // A stopped trace leaves the stream paused; the sweep replies must be captured.
         if (this._isPaused) this._togglePause();
-        await this._hass.callService("myhome", "sweep_bus", {});
         this._lastSweepAt = Date.now() / 1000;
         this._setCaptureMode("sweep");
         if (banner) {
@@ -1840,7 +1841,18 @@ ${framesText}
             if (banner) banner.style.display = "none";
           }, 6000);
         }
+        const sweepData = {};
+        if (this._config && this._config.mac != null && String(this._config.mac).trim() !== "") {
+          sweepData.gateway = String(this._config.mac).trim();
+        }
+        await this._hass.callService("myhome", "sweep_bus", sweepData);
       } catch (err) {
+        if (this._bannerTimeout) {
+          clearTimeout(this._bannerTimeout);
+          this._bannerTimeout = null;
+        }
+        this._lastSweepAt = prevSweepAt;
+        this._setCaptureMode(prevMode);
         console.error("MyHOME Bus Monitor: Error triggering sweep_bus service", err);
         if (banner) {
           banner.className = "feedback-banner banner-warning";

@@ -1290,3 +1290,40 @@ test("diagnostic payload connection fallback handles explicit tcp, legacy host, 
   assert.equal(payload.context, "scs");
   assert.equal(payload.gateway.connection_type, "tcp");
 });
+
+test("Sweep Bus forwards configured gateway mac, stamps started_at before completion, and rolls back on failure", async () => {
+  const card = create({ model: "3578" });
+  card.setConfig({ title: "Serial ZigBee", mac: " 00:12:4b:00:01:02:03:04 " });
+  const calls = [];
+  let modeDuringCall = null;
+  let sweepAtDuringCall = null;
+  let bannerDuringCall = null;
+  card._hass.callService = async (domain, service, data) => {
+    calls.push({ domain, service, data });
+    modeDuringCall = card._captureKind();
+    sweepAtDuringCall = card._lastSweepAt;
+    bannerDuringCall = el("feedback-banner").innerHTML;
+    return data;
+  };
+  await card._handleSweepBus();
+  assert.deepEqual(calls, [
+    {
+      domain: "myhome",
+      service: "sweep_bus",
+      data: { gateway: "00:12:4b:00:01:02:03:04" },
+    },
+  ]);
+  assert.equal(modeDuringCall, "sweep");
+  assert.ok(sweepAtDuringCall > 0);
+  assert.match(bannerDuringCall, /Bus sweep started/);
+
+  // Failure rolls back capture mode and previous _lastSweepAt
+  await card._clearBuffer();
+  assert.equal(card._captureKind(), "trace");
+  card._hass.callService = async () => {
+    throw new Error("serial busy");
+  };
+  await card._handleSweepBus();
+  assert.equal(card._captureKind(), "trace");
+  assert.equal(card._lastSweepAt, null);
+});

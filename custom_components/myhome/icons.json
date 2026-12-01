@@ -42,6 +42,9 @@
     "switch": {
       "invert_state": {
         "default": "mdi:swap-horizontal"
+      },
+      "zigbee_unit": {
+        "default": "mdi:toggle-switch"
       }
     },
     "light": {

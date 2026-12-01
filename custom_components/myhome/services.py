@@ -72,6 +72,7 @@ from .trace_recorder import (
     MIN_DURATION_HOURS,
     MIN_MAX_MEGABYTES,
     ensure_trace_recorder,
+    scrub_bus_frame,
 )
 from .typing_compat import as_any
 
@@ -244,6 +245,38 @@ def async_register_turn_on_timed_service(hass: HomeAssistant) -> None:
     )
 
 
+_HEX_MAC_OR_EUI64_RE = re.compile(r"^[0-9a-fA-F]{12}(?:[0-9a-fA-F]{4})?$", re.ASCII)
+
+
+def normalize_gateway_mac(raw: object) -> str | None:
+    """Normalize a 6-octet MAC or 8-octet IEEE EUI-64 to lowercase ``xx:xx:...``."""
+    if not isinstance(raw, str):
+        return None
+    text = "".join(raw.split())
+    if not text:
+        return None
+    candidate = text
+    for sep in (":", "-", "."):
+        if sep in candidate:
+            parts = candidate.split(sep)
+            if len(parts) in (6, 8) and all(1 <= len(p) <= 2 for p in parts):
+                candidate = "".join(p.zfill(2) for p in parts)
+            break
+    stripped = re.sub(r"[.:-]", "", candidate)
+    if _HEX_MAC_OR_EUI64_RE.fullmatch(stripped) is not None:
+        lower = stripped.lower()
+        return ":".join(lower[i : i + 2] for i in range(0, len(lower), 2))
+    return dr.format_mac(text)
+
+
+def _redact_gateway_log_id(gateway: object) -> object:
+    """Redact full 8-octet IEEE EUI-64 identifiers in log output."""
+    norm = normalize_gateway_mac(gateway)
+    if norm is not None and norm.count(":") == 7:
+        return f"{norm[:8]}:xx:xx:xx:xx:xx"
+    return gateway
+
+
 def _loaded_gateways(hass: HomeAssistant) -> dict[str, MyHOMEGatewayHandler]:
     """Return {mac: gateway handler} for every config entry that is set up."""
     gateways: dict[str, MyHOMEGatewayHandler] = {}
@@ -269,10 +302,10 @@ def _get_gateway_handler(hass: HomeAssistant, gateway_identifier: str | None) ->
     if gateway_identifier in gateways:
         return gateways[gateway_identifier]
 
-    mac = dr.format_mac(gateway_identifier)
+    mac = normalize_gateway_mac(gateway_identifier)
     if mac is not None:
         for known_mac, handler in gateways.items():
-            if known_mac.lower() == mac.lower():
+            if (normalize_gateway_mac(known_mac) or known_mac).lower() == mac.lower():
                 return handler
 
     return None
@@ -434,7 +467,11 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         gateway = call.data.get(ATTR_GATEWAY, None)
         message: str = call.data[ATTR_MESSAGE]  # required by SEND_MESSAGE_SCHEMA
 
-        _LOGGER.debug("Handling message `%s` to be sent to `%s`", message, gateway)
+        _LOGGER.debug(
+            "Handling message `%s` to be sent to `%s`",
+            scrub_bus_frame(message),
+            _redact_gateway_log_id(gateway),
+        )
         handler = _require_gateway_handler(hass, gateway)
 
         def _invalid_frame() -> ServiceValidationError:
@@ -508,7 +545,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         _LOGGER.debug(
             "%s Sending valid OpenWebNet Message: `%s`",
             handler.log_id,
-            own_message,
+            scrub_bus_frame(str(own_message)),
         )
         if own_message.is_status_request or own_message.is_dimension_request:
             # A status or dimension request goes out as one: a NACK then means
@@ -524,12 +561,15 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         gateways = _loaded_gateways(hass)
         target_gateways: dict[str, MyHOMEGatewayHandler] = {}
         if gateway is not None:
-            mac = dr.format_mac(gateway)
+            mac = normalize_gateway_mac(gateway)
             handler = _get_gateway_handler(hass, mac) if mac else None
-            if handler is not None:
+            if handler is not None and mac is not None:
                 target_gateways[mac] = handler
             else:
-                _LOGGER.error("Gateway `%s` not found for sweep_bus.", gateway)
+                _LOGGER.error(
+                    "Gateway `%s` not found for sweep_bus.",
+                    _redact_gateway_log_id(gateway),
+                )
                 return
         else:
             target_gateways = {mac: hw for mac, hw in gateways.items() if not hw.is_follower}
@@ -560,7 +600,23 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 getattr(handler, "is_zigbee_address_family", False) is True
                 and zigbee_inv is not None
             ):
-                await zigbee_inv.async_run_scan(include_diagnostic_probes=True)
+                async def _run_zigbee_sweep(
+                    gw_handler: MyHOMEGatewayHandler, inv: Any
+                ) -> None:
+                    begin_sweep = getattr(gw_handler, "_begin_sweep", None)
+                    end_sweep = getattr(gw_handler, "_end_sweep", None)
+                    epoch = begin_sweep() if callable(begin_sweep) else None
+                    try:
+                        await inv.async_run_scan(include_diagnostic_probes=True)
+                    finally:
+                        if callable(end_sweep):
+                            end_sweep(epoch)
+
+                hass.async_create_task(
+                    _run_zigbee_sweep(handler, zigbee_inv),
+                    name=f"myhome_{_gw_mac}_sweep_bus",
+                    eager_start=True,
+                )
                 continue
             gateway_queries = [
                 "*#13**0##",     # Gateway real-time clock
@@ -643,7 +699,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         """Handle sending a scenario plus command."""
         gateway = call.data.get(ATTR_GATEWAY, None)
         if gateway is not None:
-            gateway = dr.format_mac(gateway)
+            gateway = normalize_gateway_mac(gateway) or str(gateway)
         handler = _get_gateway_handler(hass, gateway)
         if handler is None:
             if gateway is not None:

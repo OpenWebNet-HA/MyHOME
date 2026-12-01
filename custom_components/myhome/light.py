@@ -107,6 +107,7 @@ from .where_grammar import (
 )
 
 PARALLEL_UPDATES = 0
+_UNSET = object()
 
 
 def _is_zigbee_toggle(message: Any) -> bool:
@@ -833,12 +834,19 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
         """Promote this ZigBee light to BRIGHTNESS when DIM 66 identifies a dimmer."""
         if not self._is_zigbee or self._is_mode_forbidden(ColorMode.BRIGHTNESS):
             return False
-        if ColorMode.BRIGHTNESS in self._attr_supported_color_modes:
+        if self._attr_supported_color_modes & {
+            ColorMode.BRIGHTNESS,
+            ColorMode.COLOR_TEMP,
+            ColorMode.HS,
+            ColorMode.RGB,
+        }:
             return False
         inv = getattr(self._gateway_handler, "zigbee_inventory", None)
         is_dim = getattr(inv, "is_dimmer_where", None)
         if callable(is_dim) and is_dim(self._where) is True:
             self._promote_color_mode(ColorMode.BRIGHTNESS)
+            if self._attr_is_on is True and self._attr_brightness is None:
+                self._bus_state_complete = False
             return True
         return False
 
@@ -1145,8 +1153,15 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
         self._retained_coarse_level = None
         self._clear_coarse_echo_window()
 
-    def _anchor_coarse_window(self, written: Any, *, clear_pending: bool) -> None:
-        """Anchor the coarse echo TTL on socket delivery and clear on NACK/cancel."""
+    def _anchor_coarse_window(
+        self,
+        written: Any,
+        *,
+        clear_pending: bool,
+        rollback_retained: Any = _UNSET,
+        rollback_state: tuple[bool | None, int | None, int | None] | None = None,
+    ) -> None:
+        """Anchor the coarse echo TTL on socket delivery and clear/rollback on NACK/cancel."""
         ttl = _ZIGBEE_STATUS_REPLY_WINDOW_S if self._is_zigbee else _SCS_COARSE_ECHO_TTL_S
         token: list[Any] = [written]
         queue_deadline = time.monotonic() + _PENDING_CMD_QUEUE_MAX_S
@@ -1165,6 +1180,15 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
                     self._clear_pending_coarse_level()
                 if self._coarse_echo_token is token:
                     self._clear_coarse_echo_window()
+                    if rollback_retained is not _UNSET:
+                        self._retained_coarse_level = rollback_retained
+                    if rollback_state is not None:
+                        prev_is_on, prev_pct, prev_u8 = rollback_state
+                        self._attr_is_on = prev_is_on
+                        self._attr_brightness_pct = prev_pct
+                        self._attr_brightness = prev_u8
+                        if self.hass is not None:
+                            self.async_schedule_update_ha_state()
                 return
             write_ts = written.result() if isinstance(written, asyncio.Future) else None
             anchor = (
@@ -1201,13 +1225,24 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
                 and self._retained_coarse_level is not None
                 and self._retained_coarse_level[0] == expected_what
             ):
+                prev_retained: tuple[int, int, int] | None = self._retained_coarse_level
+                prev_state: tuple[bool | None, int | None, int | None] = (
+                    self._attr_is_on,
+                    self._attr_brightness_pct,
+                    self._attr_brightness,
+                )
                 self._clear_pending_coarse_level()
                 self._retained_coarse_level = (expected_what, target_pct, raw_u8)
-                self._anchor_coarse_window(written, clear_pending=True)
                 self._apply_brightness_state(
                     target_pct, is_on=True, raw_brightness=raw_u8
                 )
                 self.async_schedule_update_ha_state()
+                self._anchor_coarse_window(
+                    written,
+                    clear_pending=True,
+                    rollback_retained=prev_retained,
+                    rollback_state=prev_state,
+                )
             else:
                 self._pending_coarse_level = (expected_what, target_pct, raw_u8)
                 self._anchor_coarse_window(written, clear_pending=False)
@@ -1218,11 +1253,22 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
             return
         if self._coarse_speed_seen or cmd.is_coarse_dimmer:
             scs_what = cmd.brightness_preset or percent_to_brightness_preset(target_pct)
+            prev_retained = self._retained_coarse_level
+            prev_state = (
+                self._attr_is_on,
+                self._attr_brightness_pct,
+                self._attr_brightness,
+            )
             self._clear_pending_coarse_level()
             self._retained_coarse_level = (scs_what, target_pct, raw_u8)
-            self._anchor_coarse_window(written, clear_pending=True)
             self._apply_brightness_state(target_pct, is_on=True, raw_brightness=raw_u8)
             self.async_schedule_update_ha_state()
+            self._anchor_coarse_window(
+                written,
+                clear_pending=True,
+                rollback_retained=prev_retained,
+                rollback_state=prev_state,
+            )
             return
         if not self._exact_level_seen:
             scs_what = cmd.brightness_preset or percent_to_brightness_preset(target_pct)
@@ -1297,9 +1343,14 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
             )
         ):
             scs_what = cmd.brightness_preset or percent_to_brightness_preset(clamped_pct)
+            prev_retained = self._retained_coarse_level
             self._clear_pending_coarse_level()
             self._retained_coarse_level = (scs_what, clamped_pct, raw_u8)
-            self._anchor_coarse_window(written, clear_pending=True)
+            self._anchor_coarse_window(
+                written,
+                clear_pending=True,
+                rollback_retained=prev_retained,
+            )
         return written
 
     async def _maybe_instant_brightness(
@@ -1808,6 +1859,12 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
                             fallback_last_on_cancel=combined_ct_brightness,
                         )
                         return
+                    prev_retained_inst = self._retained_coarse_level
+                    prev_state_inst = (
+                        self._attr_is_on,
+                        self._attr_brightness_pct,
+                        self._attr_brightness,
+                    )
                     try:
                         handled_inst = await self._maybe_instant_brightness(
                             start_pct, clamped_target, is_on=True
@@ -1842,13 +1899,16 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
                             else:
                                 self._clear_coarse_retention()
                         else:
+                            state_mutated = False
                             if self._coarse_speed_seen:
                                 self._apply_brightness_state(
                                     clamped_target, is_on=True, raw_brightness=raw_u8
                                 )
                                 self.async_schedule_update_ha_state()
+                                state_mutated = True
                             elif self._attr_is_on is True and not self._exact_level_seen:
                                 self._attr_brightness = raw_u8
+                                state_mutated = True
                             if not self._exact_level_seen or self._coarse_speed_seen:
                                 self._clear_pending_coarse_level()
                                 self._retained_coarse_level = (
@@ -1856,7 +1916,12 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
                                     clamped_target,
                                     raw_u8,
                                 )
-                                self._anchor_coarse_window(written_inst, clear_pending=True)
+                                self._anchor_coarse_window(
+                                    written_inst,
+                                    clear_pending=True,
+                                    rollback_retained=prev_retained_inst,
+                                    rollback_state=prev_state_inst if state_mutated else None,
+                                )
                             else:
                                 self._clear_coarse_retention()
                             tok_inst_br: list[Any] = [_PENDING_UNSENT]
@@ -2465,8 +2530,13 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
                 if getattr(message, "is_status_reply", False) is True or awaited:
                     self._cancel_zigbee_what1_debounce()
                     self._zigbee_awaiting_status_until = 0.0
-                    self._clear_pending_coarse_level()
-                    self._clear_coarse_echo_window()
+                    if (
+                        self._pending_coarse_level is not None
+                        and time.monotonic() > self._pending_coarse_level_until
+                    ):
+                        self._clear_pending_coarse_level()
+                    if self._pending_coarse_level is None:
+                        self._clear_coarse_echo_window()
                     if (
                         self._retained_coarse_level is not None
                         and self._retained_coarse_level[0] == 1

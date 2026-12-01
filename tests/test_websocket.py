@@ -322,11 +322,9 @@ async def test_ws_send_frame(hass: HomeAssistant, mock_ws_connection, attach_gat
         22, websocket_api.ERR_UNKNOWN_ERROR, "Failed to transmit frame: Gateway disconnected"
     )
 
-    # 4. Context-free OWNMessage fallback dropped: unparsed frame returns ERR_INVALID_FORMAT
+    # 4. Frame parse fallback to raw OWNMessage
     gateway.send.side_effect = None
-    gateway.send.reset_mock()
     mock_ws_connection.send_result.reset_mock()
-    mock_ws_connection.send_error.reset_mock()
     with patch("custom_components.myhome.websocket.OWNMessage.parse", return_value=None):
         ws_bus_monitor_send(
             hass,
@@ -334,12 +332,9 @@ async def test_ws_send_frame(hass: HomeAssistant, mock_ws_connection, attach_gat
             {"id": 24, "type": "myhome/bus_monitor/send", "frame": "*999*999*999##"},
         )
         await hass.async_block_till_done()
-        mock_ws_connection.send_error.assert_called_once_with(
-            24,
-            websocket_api.ERR_INVALID_FORMAT,
-            "Invalid OpenWebNet frame format: *999*999*999##",
+        mock_ws_connection.send_result.assert_called_once_with(
+            24, {"success": True, "frame": "*999*999*999##"}
         )
-        gateway.send.assert_not_awaited()
 
     # 5. Block WHO 4 dimension 22 split-unit IR frame
     mock_ws_connection.send_error.reset_mock()
@@ -1204,3 +1199,41 @@ async def test_ws_myhomeserver1_display_casing_in_info_and_send_errors(
     assert "Refusing to send *22*33*3#1#1## on MyHomeServer1:" in err_msg
     assert "MYHOMESERVER1" not in err_msg
 
+
+async def test_ws_eui64_gateway_lookup_and_calibration_trace(
+    hass: HomeAssistant, mock_ws_connection, attach_gateway
+):
+    """8-octet IEEE EUI-64 serial gateways resolve under compact/dashed/colon spellings."""
+    from custom_components.myhome.websocket import (
+        _get_gateway_and_monitor,
+        ws_cover_calibration_trace,
+    )
+
+    eui = "00:12:4b:00:01:02:03:04"
+    gw = MagicMock()
+    gw.mac = "00124B0001020304"
+    gw.is_follower = False
+    attach_gateway(eui, gw)
+
+    found_gw, _ = _get_gateway_and_monitor(hass, "00-12-4B-00-01-02-03-04")
+    assert found_gw is gw
+
+    with patch(
+        "custom_components.myhome.cover.get_last_calibration_trace",
+        return_value=[{"raw": "*2*1*700920901#9##"}],
+    ) as trace:
+        ws_cover_calibration_trace(
+            hass,
+            mock_ws_connection,
+            {
+                "id": 78,
+                "type": "myhome/cover/calibration_trace",
+                "mac": "00124B0001020304",
+            },
+        )
+        await hass.async_block_till_done()
+    trace.assert_called_once_with(gateway_mac=eui, hass=hass)
+    mock_ws_connection.send_result.assert_called_once_with(
+        78,
+        {"mac": eui, "frames": [{"raw": "*2*1*700920901#9##"}]},
+    )

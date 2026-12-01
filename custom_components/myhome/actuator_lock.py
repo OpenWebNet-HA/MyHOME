@@ -18,7 +18,13 @@ from OWNd.message import (
 from .const import CONF_BUS_INTERFACE, CONF_MEMBERS, CONF_WHERE, DOMAIN
 from .data import get_runtime_data
 from .expose import is_exposed_on_bus
-from .where_grammar import canonical_point_spelling, expose_message_where
+from .where_grammar import (
+    ZIGBEE_BROADCAST_WHERE_RE,
+    canonical_point_spelling,
+    effective_message_where,
+    expose_message_where,
+    parse_zigbee_group_where,
+)
 
 if TYPE_CHECKING:
     from .gateway import MyHOMEGatewayHandler
@@ -242,7 +248,12 @@ def who1_poll_targets_entity(
     )
     if callable(own_check) and own_check(sent):
         return True
-    raw_where = expose_message_where(sent)
+    is_zb = getattr(entity, "_is_zigbee", False) is True
+    raw_where = (
+        (effective_message_where(sent) or expose_message_where(sent))
+        if is_zb
+        else expose_message_where(sent)
+    )
     if not raw_where:
         return False
     # Unrouted General '0' addresses the complete Lighting system (main bus + #4#II local buses;
@@ -265,12 +276,27 @@ def who1_poll_targets_entity(
     if scope_where == "0":
         return True
     entity_where = str(getattr(entity, "_where", ""))
+    handler = getattr(entity, "_gateway_handler", None)
+    if is_zb:
+        zb_bcast = ZIGBEE_BROADCAST_WHERE_RE.fullmatch(scope_where)
+        if zb_bcast is not None:
+            bcast_unit = zb_bcast.group(1) or "00"
+            zb_parts = getattr(entity, "_zb_parts", None)
+            return bcast_unit == "00" or (zb_parts is not None and zb_parts[1] == bcast_unit)
+        if parse_zigbee_group_where(scope_where, address_family="zigbee") is not None:
+            return any(
+                entity_where
+                in (getattr(getattr(h, "_resync_manager", None), "group_members", None) or {}).get(
+                    scope_where, ()
+                )
+                for h in who1_bus_gateways(handler)
+            )
+        return False
     if scope_where in _AREA_WHERES:
         own_canon = canonical_point_spelling(normalize_where(entity_where) or entity_where)
         return _is_valid_point_where(own_canon) and _point_area(own_canon) == scope_where
     grp = _parse_hash_group(scope_where)
     if grp is not None:
-        handler = getattr(entity, "_gateway_handler", None)
         mgr = actuator_locks_of(handler)
         if mgr is not None and _entity_key(entity) in mgr._resolve_group_keys(grp, sent_iface):
             return True

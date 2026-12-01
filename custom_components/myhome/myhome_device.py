@@ -194,7 +194,7 @@ class MyHOMEEntity(RestoreEntity):
         self._device_name = device_name
         if translation_key:
             self._attr_translation_key = translation_key
-        elif zb_parts is not None and not entity_name:
+        elif zb_parts is not None and not entity_name and not self._name_from_device_class:
             self._attr_translation_key = "zigbee_unit"
             self._attr_translation_placeholders = {"unit": str(int(zb_parts[1]))}
         elif not self._name_from_device_class:

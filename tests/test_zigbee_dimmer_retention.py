@@ -654,3 +654,314 @@ async def test_zigbee_light_group_echo_ttl_poll_and_clear_edges(
 
     await grp.async_turn_on(**{ATTR_HS_COLOR: (120.0, 50.0), ATTR_BRIGHTNESS: 82})
     assert grp._retained_coarse_level is None
+
+
+async def test_zigbee_dimmer_same_bucket_nack_rollback_and_timed_turn_on(
+    hass: HomeAssistant,
+    freezer,
+) -> None:
+    """Same-bucket NACK rolls back optimistic level/state; plain timed turn_on anchors echo window."""
+    ent, gw = _make_zigbee_dimmer(hass)
+    echo_5 = OWNMessage.parse("*1*5*700920901#9##", gateway=gw.profile)
+    assert isinstance(echo_5, OWNLightingEvent)
+
+    # Establish ON at 32% (82) in WHAT=5
+    await ent.async_turn_on(**{ATTR_BRIGHTNESS: 82})
+    ent.handle_event(echo_5)
+    assert ent._retained_coarse_level == (5, 32, 82)
+    assert ent.brightness == 82
+
+    # Plain timed turn_on without brightness anchors coarse echo window (light.py:1550)
+    ent._clear_coarse_echo_window()
+    assert ent._coarse_echo_until == 0.0
+    await ent.async_turn_on_timed(seconds=30)
+    assert ent._coarse_echo_until > 0.0
+    ent.handle_event(echo_5)
+    assert ent.brightness == 82
+
+    # Same-bucket nudge 32% -> 34% (87) whose write Future fails with NACK rolls back to 32% / 82
+    loop = asyncio.get_running_loop()
+    nack_fut: asyncio.Future[float] = loop.create_future()
+    gw.send.return_value = nack_fut
+    await ent.async_turn_on(**{ATTR_BRIGHTNESS: 87})
+    assert ent.brightness == 87
+    assert ent._retained_coarse_level == (5, 34, 87)
+    nack_fut.set_exception(RuntimeError("NACK"))
+    await asyncio.sleep(0)
+    assert ent._retained_coarse_level == (5, 32, 82)
+    assert ent._attr_brightness_pct == 32
+    assert ent.brightness == 82
+
+    # Detached entity (hass=None) rollback branch also works without scheduling error
+    ent.hass = None
+    nack_fut2: asyncio.Future[float] = loop.create_future()
+    gw.send.return_value = nack_fut2
+    await ent.async_turn_on(**{ATTR_BRIGHTNESS: 87})
+    nack_fut2.cancel()
+    await asyncio.sleep(0)
+    assert ent._retained_coarse_level == (5, 32, 82)
+    assert ent.brightness == 82
+    ent.hass = hass
+    gw.send.return_value = True
+
+    # SCS coarse dimmer NACK rollback across native, _set_brightness_instant, and software instant
+    scs_nat, scs_gw = _make_scs_dimmer(hass, transition_mode=TRANSITION_MODE_NATIVE)
+    scs_nat._coarse_speed_seen = True
+    await scs_nat.async_turn_on(**{ATTR_BRIGHTNESS: 82})
+    assert scs_nat._retained_coarse_level == (5, 32, 82)
+
+    scs_nack: asyncio.Future[float] = loop.create_future()
+    scs_gw.send.return_value = scs_nack
+    await scs_nat.async_turn_on(**{ATTR_BRIGHTNESS: 87})
+    scs_nack.set_exception(RuntimeError("NACK"))
+    await asyncio.sleep(0)
+    assert scs_nat._retained_coarse_level == (5, 32, 82)
+    assert scs_nat.brightness == 82
+
+    scs_inst_nack: asyncio.Future[float] = loop.create_future()
+    scs_gw.send.return_value = scs_inst_nack
+    await scs_nat._set_brightness_instant(45)
+    assert scs_nat._retained_coarse_level == (6, 45, percent_to_eight_bits(45))
+    scs_inst_nack.set_exception(RuntimeError("NACK"))
+    await asyncio.sleep(0)
+    assert scs_nat._retained_coarse_level == (5, 32, 82)
+    scs_gw.send.return_value = True
+
+    scs_sw, sw_gw = _make_scs_dimmer(hass, transition_mode=TRANSITION_MODE_SOFTWARE)
+    scs_sw._coarse_speed_seen = True
+    await scs_sw.async_turn_on(**{ATTR_BRIGHTNESS: 82})
+    assert scs_sw._retained_coarse_level == (5, 32, 82)
+    sw_nack: asyncio.Future[float] = loop.create_future()
+    sw_gw.send.return_value = sw_nack
+    await scs_sw.async_turn_on(**{ATTR_BRIGHTNESS: 84, ATTR_TRANSITION: 1.0})
+    sw_nack.set_exception(RuntimeError("NACK"))
+    await asyncio.sleep(0)
+    assert scs_sw._retained_coarse_level == (5, 32, 82)
+    assert scs_sw.brightness == 82
+    clear_coarse_dimmer_wheres()
+
+
+async def test_zigbee_what1_stale_poll_broadcast_poll_scope_and_dimmer_promotion(
+    hass: HomeAssistant,
+    freezer,
+) -> None:
+    """Stale WHAT=1 poll preserves pending cross-bucket cmd; _poll_targets_self & promotion edge cases."""
+    ent, gw = _make_zigbee_dimmer(hass, where="700920901#9")
+    unit2, _ = _make_zigbee_dimmer(hass, where="700920902#9")
+    unit2._gateway_handler = gw
+
+    # 1. Stale *1*1*... status reply while cross-bucket 62% (WHAT=8) is pending keeps pending intact
+    await ent.async_turn_on(**{ATTR_BRIGHTNESS: 158})
+    assert ent._pending_coarse_level == (8, 62, 158)
+    stale_what1 = OWNMessage.parse(
+        "*1*1*700920901#9##", gateway=gw.profile, is_status_reply=True
+    )
+    assert isinstance(stale_what1, OWNLightingEvent)
+    ent.handle_event(stale_what1)
+    assert ent._attr_brightness_pct == 1
+    assert ent._pending_coarse_level == (8, 62, 158)
+    assert ent._coarse_echo_until > 0.0
+
+    # Genuine echo *1*8*... arrives right after -> promotes 62% / 158 instead of snapping to 60%!
+    echo_8 = OWNMessage.parse("*1*8*700920901#9##", gateway=gw.profile)
+    assert isinstance(echo_8, OWNLightingEvent)
+    ent.handle_event(echo_8)
+    assert ent._attr_brightness_pct == 62
+    assert ent.brightness == 158
+
+    # Expired pending command IS cleared when a later *1*1*... status reply arrives
+    ent._pending_coarse_level = (5, 32, 82)
+    ent._pending_coarse_level_until = time.monotonic() - 1.0
+    ent.handle_event(stale_what1)
+    assert ent._pending_coarse_level is None
+    assert ent._coarse_echo_until == 0.0
+    assert ent._attr_brightness_pct == 1
+
+    # 2. _poll_targets_self matches ZigBee broadcast 0#9, unit-scoped 0#01#9, and group #25#9
+    gw._resync_manager = SimpleNamespace(
+        group_members={"#25#9": {"700920901#9"}}
+    )
+    gw._command_pool = SimpleNamespace(_in_flight_messages=[])
+    await ent.async_turn_on(**{ATTR_BRIGHTNESS: 82})
+    echo_5 = OWNMessage.parse("*1*5*700920901#9##", gateway=gw.profile)
+    assert isinstance(echo_5, OWNLightingEvent)
+    ent.handle_event(echo_5)
+    freezer.tick(timedelta(seconds=10))
+
+    for poll_frame, matches_u1, matches_u2 in (
+        ("*#1*0#9##", True, True),
+        ("*#1*0#00#9##", True, True),
+        ("*#1*0#01#9##", True, False),
+        ("*#1*#25#9##", True, False),
+        ("*#1*1##", False, False),
+    ):
+        parsed_poll = OWNMessage.parse(poll_frame, gateway=gw.profile)
+        assert ent._poll_targets_self(parsed_poll) is matches_u1
+        assert unit2._poll_targets_self(parsed_poll) is matches_u2
+
+    # In-flight broadcast *#1*0#9## keeps 32% / 82 across untagged unicast *1*5*700920901#9## reply!
+    gw._command_pool._in_flight_messages.append(
+        OWNMessage.parse("*#1*0#9##", gateway=gw.profile)
+    )
+    ent.handle_event(echo_5)
+    assert ent.brightness == 82
+    gw._command_pool._in_flight_messages.clear()
+
+    # 3. _maybe_promote_zigbee_dimmer guards COLOR_TEMP and resets _bus_state_complete when ON without brightness
+    ct_light = MyHOMELight(
+        hass=hass,
+        name="CT ZigBee",
+        entity_name=None,
+        icon=None,
+        icon_on=None,
+        device_id="700920901#9",
+        who="1",
+        where="700920901#9",
+        interface=None,
+        dimmable=True,
+        color_temp=True,
+        manufacturer="Legrand / BTicino",
+        model="Dimmer",
+        gateway=gw,
+    )
+    assert ct_light._maybe_promote_zigbee_dimmer() is False
+    assert ct_light.supported_color_modes == {ColorMode.COLOR_TEMP}
+
+    onoff_light = MyHOMELight(
+        hass=hass,
+        name="Cold Power-On",
+        entity_name=None,
+        icon=None,
+        icon_on=None,
+        device_id="700920901#9",
+        who="1",
+        where="700920901#9",
+        interface=None,
+        dimmable=False,
+        manufacturer="Legrand / BTicino",
+        model="Switch",
+        gateway=gw,
+    )
+    onoff_light._attr_is_on = True
+    onoff_light._attr_brightness = None
+    onoff_light._bus_state_complete = True
+    assert onoff_light._maybe_promote_zigbee_dimmer() is True
+    assert onoff_light.supported_color_modes == {ColorMode.BRIGHTNESS}
+    assert onoff_light._bus_state_complete is False
+
+
+async def test_zigbee_light_group_nack_rollback_superseded_token_and_poll_scoping(
+    hass: HomeAssistant,
+    freezer,
+) -> None:
+    """Cover superseded _on_written token, NACK state rollback, and _is_from_poll / _poll_targets_group."""
+    _, gw = _make_zigbee_dimmer(hass)
+    gw._command_pool = SimpleNamespace(_in_flight_messages=[])
+    grp = MyHOMELightGroup(
+        hass=hass,
+        name="ZigBee Group 25",
+        device_id="#25#9",
+        group=25,
+        gateway=gw,
+        members=[],
+        dimmable=True,
+        color_temp=False,
+        rgb=False,
+        hs=False,
+        raw_where="#25#9",
+    )
+    grp.hass = hass
+    grp.entity_id = "light.zigbee_group_25"
+    grp.async_write_ha_state = MagicMock()
+    grp.async_schedule_update_ha_state = MagicMock()
+
+    # 1. Superseded Future token returns early without mutating newer command's window (light_group.py:160)
+    loop = asyncio.get_running_loop()
+    fut1: asyncio.Future[float] = loop.create_future()
+    fut2: asyncio.Future[float] = loop.create_future()
+    gw.send.return_value = fut1
+    await grp.async_turn_on(**{ATTR_BRIGHTNESS: 82})
+    gw.send.return_value = fut2
+    await grp.async_turn_on(**{ATTR_BRIGHTNESS: 158})
+    fut1.set_exception(RuntimeError("superseded NACK"))
+    await asyncio.sleep(0)
+    assert grp._retained_coarse_level == (8, 62, 158)
+    fut2.set_result(time.monotonic())
+    await asyncio.sleep(0)
+    assert grp._coarse_echo_until > 0.0
+
+    # 2. Failed write rolls back _retained_coarse_level, _attr_is_on, _attr_brightness, and _last_brightness_pct
+    fut3: asyncio.Future[float] = loop.create_future()
+    gw.send.return_value = fut3
+    await grp.async_turn_on(**{ATTR_BRIGHTNESS: 82})
+    assert grp._retained_coarse_level == (5, 32, 82)
+    fut3.set_exception(RuntimeError("NACK"))
+    await asyncio.sleep(0)
+    assert grp._retained_coarse_level == (8, 62, 158)
+    assert grp.brightness == 158
+    assert grp._last_brightness_pct == 62
+    grp.async_schedule_update_ha_state.assert_called()
+
+    # Detached group (hass=None) rollback branch
+    grp.hass = None
+    fut4: asyncio.Future[float] = loop.create_future()
+    gw.send.return_value = fut4
+    await grp.async_turn_on(**{ATTR_BRIGHTNESS: 82})
+    fut4.cancel()
+    await asyncio.sleep(0)
+    assert grp._retained_coarse_level == (8, 62, 158)
+    grp.hass = hass
+    gw.send.return_value = True
+
+    # 3. _is_from_poll branches: _from_status_request, sweep_active, and scoped _in_flight_messages
+    untagged = OWNMessage.parse("*1*8*#25#9##", gateway=gw.profile)
+    tagged_internal = SimpleNamespace(_from_status_request=True)
+    assert grp._is_from_poll(tagged_internal) is True
+
+    gw.sweep_active = True
+    assert grp._is_from_poll(untagged) is True
+    gw.sweep_active = False
+
+    for frame_str, expected in (
+        ("*#1*0##", True),
+        ("*#1*#25#9##", True),
+        ("*#1*0#9##", True),
+        ("*#1*0#00#9##", True),
+        ("*#1*0#01#9##", False),
+        ("*#1*700053501#9##", False),
+    ):
+        gw._command_pool._in_flight_messages = [
+            OWNMessage.parse(frame_str, gateway=gw.profile)
+        ]
+        assert grp._is_from_poll(untagged) is expected
+
+    # Empty/None WHERE in in-flight message returns False
+    gw._command_pool._in_flight_messages = [
+        SimpleNamespace(who=1, is_status_request=True, where=None)
+    ]
+    assert grp._is_from_poll(untagged) is False
+
+    # Routed SCS group (#5#4#02) matches 0#4#02 and rejects 0#4#03
+    _, scs_gw = _make_scs_dimmer(hass)
+    scs_gw.sweep_active = False
+    scs_grp = MyHOMELightGroup(
+        hass=hass,
+        name="Routed Group 5",
+        device_id="#5#4#02",
+        group=5,
+        gateway=scs_gw,
+        members=[],
+        dimmable=True,
+        color_temp=False,
+        rgb=False,
+        hs=False,
+        raw_where="#5",
+    )
+    scs_gw._command_pool = SimpleNamespace(
+        _in_flight_messages=[OWNMessage.parse("*#1*0#4#02##", gateway=scs_gw.profile)]
+    )
+    assert scs_grp._is_from_poll(OWNMessage.parse("*1*5*#5#4#02##")) is True
+    scs_gw._command_pool._in_flight_messages = [
+        OWNMessage.parse("*#1*0#4#03##", gateway=scs_gw.profile)
+    ]
+    assert scs_grp._is_from_poll(OWNMessage.parse("*1*5*#5#4#02##")) is False
