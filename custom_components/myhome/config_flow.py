@@ -166,6 +166,27 @@ async def _async_list_serial_options(
     return await hass.async_add_executor_job(_fallback_list_serial_ports_sync)
 
 
+_PORT_BUSY_ERRNOS: frozenset[int] = frozenset(
+    code
+    for name in ("EBUSY", "EAGAIN", "EWOULDBLOCK")
+    if isinstance((code := getattr(errno, name, None)), int)
+)
+
+
+def _is_port_busy_error(err: BaseException) -> bool:
+    """Return True if ``err`` or its cause/context reflects exclusive serial lock contention."""
+    for candidate in (
+        err,
+        getattr(err, "__cause__", None),
+        getattr(err, "__context__", None),
+    ):
+        if isinstance(candidate, BlockingIOError) or (
+            getattr(candidate, "errno", None) in _PORT_BUSY_ERRNOS
+        ):
+            return True
+    return False
+
+
 async def _async_probe_zigbee_serial(
     hass: HomeAssistant,
     serial_port: str,
@@ -185,13 +206,13 @@ async def _async_probe_zigbee_serial(
     try:
         try:
             ok = await transport.connect()
-        except (SerialException, TimeoutError):
+        except TimeoutError:
             return None, None, "cannot_connect"
-        except OSError as err:
+        except (SerialException, OSError) as err:
             return (
                 None,
                 None,
-                "port_busy" if err.errno == errno.EBUSY else "cannot_connect",
+                "port_busy" if _is_port_busy_error(err) else "cannot_connect",
             )
 
         if not ok:

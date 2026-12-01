@@ -422,7 +422,7 @@ async def test_run_scan_dim67_dim66_polling_and_supervisor_finally(hass) -> None
         patch.object(mgr, "_send_lowest_tier", side_effect=_fake_send_lowest) as spy_send,
         patch(
             "custom_components.myhome.zigbee_inventory.effective_message_where",
-            side_effect=lambda e: "700555501#9" if e is fallback_ev else None,
+            side_effect=lambda e, **_kw: "700555501#9" if e is fallback_ev else None,
         ),
     ):
         await mgr.async_run_scan(include_diagnostic_probes=True)
@@ -1074,11 +1074,11 @@ async def test_watchdog_45s_replug_t0_passive_enrich_and_what33_what34(hass) -> 
         # 1. Healthy online echo arriving at +2.4 s MUST cancel the 4.5 s watchdog!
         tx_on = OWNMessage.parse("*1*1*700309801#9##", gateway=profile)
         mgr.note_unicast_command_sent(tx_on, time.monotonic())
-        assert "7003098" in mgr._echo_timers
+        assert "700309801#9" in mgr._echo_timers
         async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=2.4))
         rx_echo = OWNMessage.parse("*1*1*700309801#9##", gateway=profile)
         async_dispatcher_send(hass, f"myhome_message_{TEST_EUI64}", rx_echo)
-        assert "7003098" not in mgr._echo_timers
+        assert "700309801#9" not in mgr._echo_timers
         async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=6.0))
         await hass.async_block_till_done()
         assert "*#13**66*1##" not in sent_low
@@ -1086,22 +1086,22 @@ async def test_watchdog_45s_replug_t0_passive_enrich_and_what33_what34(hass) -> 
         # Post-RX race: written_at older than _last_rx_monotonic OR rx_seq changed skips watchdog;
         # same-tick written_at == _last_rx_monotonic (and unchanged rx_seq) MUST arm watchdog!
         mgr.note_unicast_command_sent(tx_on, time.monotonic() - 1.0)
-        assert "7003098" not in mgr._echo_timers
+        assert "700309801#9" not in mgr._echo_timers
         seq_before = mgr.snapshot_rx_seq(tx_on)
         mgr.mark_reachable("7003098")
         mgr.note_unicast_command_sent(tx_on, time.monotonic(), rx_seq_before=seq_before)
-        assert "7003098" not in mgr._echo_timers
+        assert "700309801#9" not in mgr._echo_timers
 
-        same_tick = mgr._last_rx_monotonic["7003098"]
+        same_tick = mgr._last_rx_monotonic["700309801#9"]
         seq_same = mgr.snapshot_rx_seq(tx_on)
         mgr.note_unicast_command_sent(tx_on, same_tick, rx_seq_before=seq_same)
-        assert "7003098" in mgr._echo_timers
-        mgr._cancel_echo_watchdog("7003098")
+        assert "700309801#9" in mgr._echo_timers
+        mgr._cancel_echo_watchdog("700309801#9")
 
         # 2. Unplugged 503-box: 4.5 s expires -> probes *#13**66*1## -> NACK -> Unavailable!
         box_unplugged = True
         tx_off = OWNMessage.parse("*1*0*700309801#9##", gateway=profile)
-        mgr.note_unicast_command_sent(tx_off, mgr._last_rx_monotonic["7003098"])
+        mgr.note_unicast_command_sent(tx_off, mgr._last_rx_monotonic["700309801#9"])
         async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=12.0))
         await hass.async_block_till_done()
         assert "*#13**66*1##" in sent_low
@@ -1890,9 +1890,22 @@ async def test_who13_dim73_reachability_delete_scan_epoch_and_disconnect_abort(
         return _TierSendOutcome(True, False, False, False, [])
 
     with patch.object(inv, "_send_lowest_tier", side_effect=_fresh_scan_send):
-        assert inv._ingest_dim66_event(
-            OWNMessage.parse("*#13*700559601#9*66*0*256##", gateway=profile)  # type: ignore[arg-type]
-        ) is True
+        # Untagged op_epoch=None DIM 66 reply stays suppressed while forgotten (High #4),
+        # whereas an explicit post-forget op_epoch clears _forgotten_at_epoch cleanly!
+        assert (
+            inv._ingest_dim66_event(
+                OWNMessage.parse("*#13*700559601#9*66*0*256##", gateway=profile)  # type: ignore[arg-type]
+            )
+            is False
+        )
+        assert "7005596" in inv._forgotten_at_epoch
+        assert (
+            inv._ingest_dim66_event(
+                OWNMessage.parse("*#13*700559601#9*66*0*256##", gateway=profile),  # type: ignore[arg-type]
+                op_epoch=inv._op_epoch,
+            )
+            is True
+        )
         await hass.async_block_till_done()
         assert "7005596" not in inv._forgotten_at_epoch
         await inv.async_forget_product("7005596")

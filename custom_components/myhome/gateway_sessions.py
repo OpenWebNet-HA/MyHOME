@@ -35,6 +35,7 @@ from .where_grammar import (
     expose_message_where,
     is_zigbee_where,
     normalize_where,
+    parse_zigbee_where,
     where_param,
 )
 from .zigbee_inventory import zigbee_frame_proves_reachability
@@ -630,6 +631,16 @@ def _wheres_overlap(first: str, second: str) -> bool:
     base_a, if_a = _split_where(first)
     base_b, if_b = _split_where(second)
     compatible = if_a is None or if_b is None or if_a == if_b
+    zb_a = parse_zigbee_where(base_a, address_family="zigbee") if if_a is None else None
+    zb_b = parse_zigbee_where(base_b, address_family="zigbee") if if_b is None else None
+    if (
+        zb_a is not None
+        and zb_b is not None
+        and zb_a[0] != "0"
+        and zb_a[0] == zb_b[0]
+        and "00" in (zb_a[1], zb_b[1])
+    ):
+        return True
 
     def _is_scope(base: str) -> bool:
         return (
@@ -648,10 +659,12 @@ def _wheres_overlap(first: str, second: str) -> bool:
                 bcast_unit = zb_bcast.group(1)
                 if bcast_unit in (None, "00"):
                     return True
+                other_zb = parse_zigbee_where(other, address_family="zigbee")
                 if (
                     other in ("0#9", "0#00#9")
                     or other.startswith("#")
                     or other.endswith(f"{bcast_unit}#9")
+                    or (other_zb is not None and other_zb[1] == "00")
                 ):
                     return True
             continue
@@ -2418,7 +2431,16 @@ class CommandWorkerPool:
                             None,
                         )
                     if responses_to_dispatch and isinstance(responses_to_dispatch, list):
+                        task_epoch = task.get("op_epoch")
+                        owned_dim66 = task.get("zigbee_owned_dim66") is True
                         for resp in responses_to_dispatch:
+                            if isinstance(resp, OWNMessage):
+                                if isinstance(task_epoch, int) and not isinstance(
+                                    task_epoch, bool
+                                ):
+                                    setattr(resp, "_op_epoch", task_epoch)
+                                if owned_dim66:
+                                    setattr(resp, "_zigbee_owned_dim66", True)
                             if is_serial:
                                 if isinstance(resp, OWNMessage):
                                     self._dispatch_collected_message(
