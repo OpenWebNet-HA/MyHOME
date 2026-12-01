@@ -1063,6 +1063,11 @@ async def test_actuator_lock_resync_and_reconcile_edge_guards(
     assert sent_cmds == []
     assert sent_reqs == []
 
+    # Transport exceptions inside send / send_status_request are caught and logged without aborting
+    gw.send = AsyncMock(side_effect=RuntimeError("boom"))
+    gw.send_status_request = AsyncMock(side_effect=RuntimeError("boom"))
+    await gw.async_resync_actuator_locks()
+
     # Disconnect mid-reapply loop (after first key)
     async def _send_then_disconnect(msg: Any) -> None:
         sent_cmds.append(str(msg))
@@ -1270,6 +1275,10 @@ async def test_warm_standby_active_failover_lock_resync_and_simultaneous_outage_
 
     stb_cmds: list[str] = []
     stb_reqs: list[str] = []
+    pri_gw.send = AsyncMock()
+    pri_gw.send_status_request = AsyncMock()
+    sec_gw.send = AsyncMock()
+    sec_gw.send_status_request = AsyncMock()
     stb_gw.send = AsyncMock(side_effect=lambda cmd, **_kw: stb_cmds.append(str(cmd)))
     stb_gw.send_status_request = AsyncMock(side_effect=lambda req: stb_reqs.append(str(req)))
 
@@ -1296,6 +1305,7 @@ async def test_warm_standby_active_failover_lock_resync_and_simultaneous_outage_
 
     # 3. Primary reconnects -> clears failover state; cold-offline _record_failover_active triggers standby resync
     pri_gw._on_event_connection_state_change(True)
+    await hass.async_block_till_done()
     sec_gw.is_connected = True
     stb_cmds.clear()
     stb_reqs.clear()

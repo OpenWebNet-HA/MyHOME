@@ -2455,7 +2455,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 try:
                     written: Any = await self.send(cmd)
                     await self._await_resync_write(written, cmd)
-                except Exception as err:  # pragma: no cover - defensive
+                except Exception as err:
                     LOGGER.debug(
                         "%s Failed to re-apply WHO=14 lock to %s: %s",
                         self.log_id,
@@ -2484,7 +2484,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 try:
                     written = await self.send_status_request(req)
                     await self._await_resync_write(written, req)
-                except Exception as err:  # pragma: no cover - defensive
+                except Exception as err:
                     LOGGER.debug(
                         "%s Failed to re-read Dimension 10 for %s: %s",
                         self.log_id,
