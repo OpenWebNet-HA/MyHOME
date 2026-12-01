@@ -95,16 +95,27 @@ TO_REDACT = {
 }
 
 _SERIAL_PATH_RE = re.compile(r"/dev/serial/by-(?:id|path)/[^\s\"']+")
+_EUI64_HEX_RE = re.compile(
+    r"(?<![0-9a-fA-F:-])(?:[0-9a-fA-F]{2}[:-]){7}[0-9a-fA-F]{2}(?![0-9a-fA-F:-])"
+)
 
 
-def _redact_serial_paths(obj: Any) -> Any:
-    """Replace ``/dev/serial/by-(id|path)/...`` substrings anywhere in diagnostics."""
+def _redact_serial_paths(obj: Any, *, extra_tokens: tuple[str, ...] = ()) -> Any:
+    """Replace ``/dev/serial/by-(id|path)/...`` and 8-octet EUI-64s anywhere in diagnostics."""
     if isinstance(obj, str):
-        return _SERIAL_PATH_RE.sub(REDACTED, obj)
+        out = _SERIAL_PATH_RE.sub(REDACTED, obj)
+        out = _EUI64_HEX_RE.sub(REDACTED, out)
+        for token in extra_tokens:
+            if token:
+                out = re.sub(re.escape(token), REDACTED, out, flags=re.IGNORECASE)
+        return out
     if isinstance(obj, list):
-        return [_redact_serial_paths(item) for item in obj]
+        return [_redact_serial_paths(item, extra_tokens=extra_tokens) for item in obj]
     if isinstance(obj, Mapping):
-        return {k: _redact_serial_paths(v) for k, v in obj.items()}
+        return {
+            k: _redact_serial_paths(v, extra_tokens=extra_tokens)
+            for k, v in obj.items()
+        }
     return obj
 
 
@@ -619,15 +630,15 @@ async def async_get_config_entry_diagnostics(
         if isinstance(health, DeviceHealth):
             gw_info["device_faults"] = health.faults
 
+        entry_secrets = tuple(
+            str(val).strip()
+            for key in (CONF_PASSWORD, CONF_PIN_CODE, "pin", CONF_CODE)
+            if (val := entry.data.get(key)) is not None
+            and not isinstance(val, bool)
+            and str(val).strip()
+        )
         bus_monitor = getattr(gateway_handler, "bus_monitor", None)
         if bus_monitor is not None:
-            entry_secrets = tuple(
-                str(val).strip()
-                for key in (CONF_PASSWORD, CONF_PIN_CODE, "pin", CONF_CODE)
-                if (val := entry.data.get(key)) is not None
-                and not isinstance(val, bool)
-                and str(val).strip()
-            )
             recent_frames: list[dict[str, Any]] = []
             for raw_frame in bus_monitor.get_recent_frames(limit=bus_monitor.maxlen):
                 frame_dict = dict(raw_frame)
@@ -665,7 +676,10 @@ async def async_get_config_entry_diagnostics(
             else None
         )
         if isinstance(raw_unparsed, (collections.deque, list, tuple)):
-            unparsed_raw_frames = [str(f) for f in raw_unparsed]
+            unparsed_raw_frames = [
+                scrub_bus_frame(str(f).strip(), secrets=entry_secrets)
+                for f in raw_unparsed
+            ]
 
     platforms_info = _build_platforms_diagnostics(hass, entry, runtime)
 
@@ -701,7 +715,11 @@ async def async_get_config_entry_diagnostics(
         result["zigbee_inventory"] = zigbee_inventory_info
     if unparsed_raw_frames is not None:
         result["unparsed_raw_frames"] = unparsed_raw_frames
-    return dict(_redact_serial_paths(result))
+    raw_entry_mac = str(entry.data.get("mac") or "").replace(":", "").replace("-", "").strip()
+    extra_eui_tokens: tuple[str, ...] = (
+        (raw_entry_mac,) if len(raw_entry_mac) == 16 else ()
+    )
+    return dict(_redact_serial_paths(result, extra_tokens=extra_eui_tokens))
 
 
 def _build_audio_diagnostics(

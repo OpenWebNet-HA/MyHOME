@@ -258,7 +258,7 @@ __all__ = [
 ]
 
 
-ZIGBEE_UNICAST_WHERE_RE = re.compile(r"^(\d+)(\d{2})#9$", re.ASCII)
+ZIGBEE_UNICAST_WHERE_RE = re.compile(r"^(\d{1,10})(\d{2})#9$", re.ASCII)
 ZIGBEE_GROUP_WHERE_RE = re.compile(r"^#([1-9]\d*)#9$", re.ASCII)
 ZIGBEE_BROADCAST_WHERE_RE = re.compile(r"^0(?:#(\d{2}))?#9$", re.ASCII)
 

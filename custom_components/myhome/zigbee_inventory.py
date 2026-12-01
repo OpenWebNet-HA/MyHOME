@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypedDict
 
 from homeassistant.const import CONF_MAC
-from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, HassJob, HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
@@ -57,6 +57,7 @@ __all__ = [
     "ZigbeeProductRecord",
     "ZigbeeUnitRecord",
     "dev_id_to_who",
+    "zigbee_frame_proves_reachability",
     "zigbee_inventory_store",
     "zigbee_inventory_store_key",
 ]
@@ -79,7 +80,6 @@ _SAVE_DELAY = 1.0
 
 DIAGNOSTIC_PROBE_FRAMES: tuple[str, ...] = (
     "*#13**16##",
-    "*#13**15##",
     "*#13**17##",
     "*#13**26##",
     "*#13**71##",
@@ -102,6 +102,40 @@ def dev_id_to_who(dev_id: int | None) -> int | None:
     if dev_id in ZIGBEE_WHO2_ACTUATOR_DEV_IDS:
         return 2
     return None
+
+
+def zigbee_frame_proves_reachability(message: Any) -> str | None:
+    """Return ZigBee node ``<ADDR>`` iff ``message`` proves live RF reachability.
+
+    Excludes client-originated commands/requests, ``WHO 13 WHAT 34`` leave
+    events, ``WHAT 61`` identify frames, unreachable ``DIM 66`` replies, and
+    ``WHO 13`` local gateway database lookups such as ``DIM 73``
+    (``*#13*<ADDR>00#9*73#<IDX>*<VAL>##``, Encyclopedia ``ownkb:chunk:r000351``).
+    """
+    if (
+        getattr(message, "is_zigbee", False) is not True
+        or getattr(message, "is_zigbee_product_unreachable", False) is True
+        or isinstance(message, OWNCommand)
+        or getattr(message, "is_request", False) is True
+        or getattr(message, "is_command", False) is True
+    ):
+        return None
+    addr = getattr(message, "zigbee_device_id", None)
+    if not (isinstance(addr, str) and addr):
+        parsed = parse_zigbee_where(
+            effective_message_where(message), address_family="zigbee"
+        )
+        addr = parsed[0] if parsed is not None else None
+    if not (isinstance(addr, str) and addr):
+        return None
+    if getattr(message, "who", None) == 13:
+        if getattr(message, "is_zigbee_leave", False) is True:
+            return None
+        dim = getattr(message, "dimension", None)
+        if dim is not None:
+            return addr if dim == 66 else None
+        return addr if getattr(message, "what", None) in (32, 33, 66) else None
+    return addr
 
 
 class ZigbeeUnitRecord(TypedDict):
@@ -200,7 +234,39 @@ class ZigbeeInventoryManager:
         self._last_rx_monotonic: dict[str, float] = {}
         self._node_rx_seq: dict[str, int] = {}
         self._last_supervisor_at: float = -SUPERVISOR_MIN_INTERVAL_S
+        self._op_epoch: int = 0
+        self._active_scan_epoch: int | None = None
+        self._forgotten_at_epoch: dict[str, int] = {}
+        self._enrich_epochs: dict[str, int] = {}
+        self._pending_supervisor_restore: bool = False
         self._ensure_subscribed()
+
+    def _scan_aborted(self, started_connected: bool) -> bool:
+        """Return True when the inventory was cancelled or a live link disconnected."""
+        if (
+            self._unsub_bus is None
+            or getattr(self.handler, "_terminate_listener", False) is True
+        ):
+            return True
+        return started_connected and getattr(self.handler, "is_connected", True) is False
+
+    @property
+    def _task_prefix(self) -> str:
+        """Return an EUI-64-free prefix for asyncio background task names."""
+        entry_id = getattr(getattr(self.handler, "config_entry", None), "entry_id", None)
+        if isinstance(entry_id, str) and entry_id:
+            return f"myhome_{entry_id}_zigbee"
+        return "myhome_serial_zigbee"
+
+    def _is_stale_for_forgotten(self, addr: str, op_epoch: int | None) -> bool:
+        """Return True when ``op_epoch`` predates ``async_forget_product(addr)``."""
+        forgotten_ep = self._forgotten_at_epoch.get(addr)
+        if forgotten_ep is None:
+            return False
+        if op_epoch is not None and op_epoch < forgotten_ep:
+            return True
+        self._forgotten_at_epoch.pop(addr, None)
+        return False
 
     def _ensure_subscribed(self) -> None:
         """Subscribe once to ``myhome_message_{mac}`` when a Home Assistant instance is attached."""
@@ -347,7 +413,7 @@ class ZigbeeInventoryManager:
         product = self._data["products"].get(str(addr))
         return bool(product.get("reachable", False)) if product else False
 
-    def mark_reachable(self, addr: str) -> None:
+    def mark_reachable(self, addr: str, *, source_message: Any = None) -> None:
         """Mark node ``addr`` reachable upon receiving a live RF frame."""
         addr_str = str(addr)
         self._last_rx_monotonic[addr_str] = time.monotonic()
@@ -362,6 +428,30 @@ class ZigbeeInventoryManager:
         if not was_reachable:
             self._schedule_save()
             self._notify_availability()
+            is_join = source_message is not None and (
+                getattr(source_message, "is_zigbee_join", False) is True
+                or (
+                    getattr(source_message, "who", None) == 13
+                    and getattr(source_message, "what", None) == 33
+                )
+            )
+            if source_message is not None and not is_join:
+                self._request_supervisor_restore()
+                source_where = (
+                    effective_message_where(source_message)
+                    if getattr(source_message, "who", None) == 1
+                    and getattr(source_message, "is_on", None) is not None
+                    and not getattr(source_message, "is_toggle", False)
+                    else None
+                )
+                for unit_rec in product["units"].values():
+                    who = unit_rec.get("who")
+                    if (
+                        unit_rec["unit"] != "00"
+                        and who in (1, 2)
+                        and unit_rec["where"] != source_where
+                    ):
+                        self._enqueue_unit_poll(who, unit_rec["where"])
 
     def mark_unreachable(self, addr: str) -> None:
         """Mark node ``addr`` unreachable and notify subscribed entities."""
@@ -464,7 +554,7 @@ class ZigbeeInventoryManager:
             return None
         self._refresh_task = hass.async_create_background_task(
             self.async_run_scan(include_diagnostic_probes=False),
-            name=f"myhome_{self._eui64}_zigbee_refresh",
+            name=f"{self._task_prefix}_refresh",
         )
         return self._refresh_task
 
@@ -490,6 +580,10 @@ class ZigbeeInventoryManager:
         self._pending_join_addrs.clear()
         self._pending_enrich_addrs.clear()
         self._pending_unit_polls.clear()
+        self._forgotten_at_epoch.clear()
+        self._enrich_epochs.clear()
+        self._active_scan_epoch = None
+        self._pending_supervisor_restore = False
 
     async def _send_lowest_tier(
         self, cmd: OWNCommand, *, timeout: float = PRODUCT_INFO_TIMEOUT
@@ -575,6 +669,7 @@ class ZigbeeInventoryManager:
 
     async def _restore_supervisor(self) -> None:
         """Restore OpenZigBee supervisor mode (``*13*66*##``, KB ``c001825``) with bounded retry."""
+        self._pending_supervisor_restore = False
         for attempt in range(_SUPERVISOR_MAX_ATTEMPTS):
             if not getattr(self.handler, "is_connected", False):
                 return
@@ -615,10 +710,19 @@ class ZigbeeInventoryManager:
             self._supervisor_timer = None
             self._spawn_bg_task(
                 self._restore_supervisor(),
-                name=f"myhome_{self._eui64}_zigbee_supervisor",
+                name=f"{self._task_prefix}_supervisor",
             )
 
-        self._supervisor_timer = async_call_later(hass, delay, _fire)
+        self._supervisor_timer = async_call_later(
+            hass, delay, HassJob(_fire, cancel_on_shutdown=True)
+        )
+
+    def _request_supervisor_restore(self) -> None:
+        """Schedule ``*13*66*##`` now, or defer to post-scan drain if a scan holds ``_scan_lock``."""
+        if self._scan_lock.locked():
+            self._pending_supervisor_restore = True
+        else:
+            self._schedule_supervisor_restore()
 
     @staticmethod
     def _extract_zigbee_addr(message: Any) -> str | None:
@@ -635,16 +739,21 @@ class ZigbeeInventoryManager:
         if not self._scan_lock.locked() and not self._drain_polls_active:
             self._spawn_bg_task(
                 self._drain_pending_unit_polls(),
-                name=f"myhome_{self._eui64}_zigbee_unit_polls",
+                name=f"{self._task_prefix}_unit_polls",
             )
 
     async def _drain_pending_unit_polls(self) -> None:
         """Poll queued WHO 1/2 actuator endpoints to trigger discovery and sync state."""
         if self._drain_polls_active:
             return
+        started_connected = bool(getattr(self.handler, "is_connected", True))
         self._drain_polls_active = True
+        timed_out_addrs: list[str] = []
+        alive_addrs: set[str] = set()
         try:
             while self._pending_unit_polls:
+                if self._scan_aborted(started_connected):
+                    break
                 who, where = self._pending_unit_polls.pop(0)
                 parsed = parse_zigbee_where(where, address_family="zigbee")
                 if parsed is not None and not self.is_reachable(parsed[0]):
@@ -657,8 +766,21 @@ class ZigbeeInventoryManager:
                 outcome = await self._send_lowest_tier(
                     unit_cmd, timeout=UNIT_POLL_TIMEOUT
                 )
-                if outcome.timed_out and parsed is not None:
-                    self.mark_unreachable(parsed[0])
+                if outcome.busy and not self._scan_aborted(started_connected):
+                    await asyncio.sleep(_SUPERVISOR_RETRY_DELAY_S)
+                    outcome = await self._send_lowest_tier(
+                        unit_cmd, timeout=UNIT_POLL_TIMEOUT
+                    )
+                if parsed is not None:
+                    if outcome.timed_out:
+                        if parsed[0] not in timed_out_addrs:
+                            timed_out_addrs.append(parsed[0])
+                    else:
+                        alive_addrs.add(parsed[0])
+            if not self._scan_aborted(started_connected):
+                for addr in timed_out_addrs:
+                    if addr not in alive_addrs:
+                        self.mark_unreachable(addr)
         finally:
             self._drain_polls_active = False
 
@@ -668,19 +790,34 @@ class ZigbeeInventoryManager:
         *,
         fallback_index: int | None = None,
         now_iso: str | None = None,
+        op_epoch: int | None = None,
     ) -> bool:
         """Ingest one online or offline Dimension 66 ``OWNGatewayEvent``."""
         if getattr(ev, "dimension", None) != 66:
             return False
+        effective_epoch = self._active_scan_epoch if op_epoch is None else op_epoch
         ev_idx = getattr(ev, "zigbee_product_index", None)
+        dim_vals = getattr(ev, "dimension_value", None)
+        if not (isinstance(ev_idx, int) and not isinstance(ev_idx, bool)) and isinstance(
+            dim_vals, (list, tuple)
+        ) and dim_vals and str(dim_vals[0]).isascii() and str(dim_vals[0]).isdigit():
+            ev_idx = int(str(dim_vals[0]))
         index = (
             ev_idx
             if isinstance(ev_idx, int) and not isinstance(ev_idx, bool)
             else fallback_index
         )
-        if getattr(ev, "is_zigbee_product_unreachable", False):
+        is_spec_empty_offline = (
+            not effective_message_where(ev)
+            and isinstance(dim_vals, (list, tuple))
+            and len(dim_vals) >= 2
+            and str(dim_vals[-1]) == ""
+        )
+        if getattr(ev, "is_zigbee_product_unreachable", False) or is_spec_empty_offline:
             addr = self._extract_zigbee_addr(ev)
             if isinstance(addr, str) and addr:
+                if self._is_stale_for_forgotten(addr, effective_epoch):
+                    return False
                 existing = self._data["products"].get(addr)
                 if existing is None:
                     self._data["products"][addr] = {
@@ -716,6 +853,8 @@ class ZigbeeInventoryManager:
                 return False
             addr, unit = parsed_zb
             zb_where = f"{addr}{unit}#9"
+        if self._is_stale_for_forgotten(addr, effective_epoch):
+            return False
         dev_id = getattr(ev, "zigbee_device_type_code", None)
         if not isinstance(dev_id, int) or isinstance(dev_id, bool):
             return False
@@ -753,6 +892,13 @@ class ZigbeeInventoryManager:
         platforms = getattr(runtime, "platforms", None)
         if isinstance(platforms, dict):
             self.seed_configured_platforms(platforms)
+            hass = getattr(self.handler, "hass", None)
+            if who in (1, 2) and isinstance(hass, HomeAssistant):
+                async_dispatcher_send(
+                    hass,
+                    f"myhome_reconfigure_{self.handler.mac}",
+                    "light" if who == 1 else "cover",
+                )
 
         self._update_device_registry_model(addr, model)
         if who is None:
@@ -766,20 +912,27 @@ class ZigbeeInventoryManager:
         return True
 
     def _ingest_dim66_frames(
-        self, index: int, responses: list[Any], now_iso: str
+        self,
+        index: int,
+        responses: list[Any],
+        now_iso: str,
+        *,
+        op_epoch: int | None = None,
     ) -> bool:
         """Process collected Dimension 66 frames for product ``index``."""
         updated = False
         for ev in responses:
             if not isinstance(ev, OWNGatewayEvent) or getattr(ev, "dimension", None) != 66:
                 continue
-            if self._ingest_dim66_event(ev, fallback_index=index, now_iso=now_iso):
+            if self._ingest_dim66_event(
+                ev, fallback_index=index, now_iso=now_iso, op_epoch=op_epoch
+            ):
                 updated = True
         return updated
 
     def _schedule_passive_enrich(self, addr: str, index: int | None) -> None:
-        """Passively query ``*#13**66*<index>##`` for an online node with empty cached units."""
-        if addr in self._enriching_addrs:
+        """Passively query ``*#13**66*<index>##`` for an online unenriched or newly seen node."""
+        if addr in self._enriching_addrs or getattr(self.handler, "is_connected", True) is False:
             return
         valid_index = isinstance(index, int) and not isinstance(index, bool)
         if self._scan_lock.locked():
@@ -790,19 +943,33 @@ class ZigbeeInventoryManager:
                 self._pending_join_addrs.append(addr)
             return
         self._enriching_addrs.add(addr)
+        self._enrich_epochs[addr] = self._op_epoch
         if not valid_index:
-            self._spawn_bg_task(
-                self._async_discover_joined_node(addr),
-                name=f"myhome_{self._eui64}_zigbee_join_{addr}",
-            )
+            if (
+                self._spawn_bg_task(
+                    self._async_discover_joined_node(addr),
+                    name=f"{self._task_prefix}_join_{addr}",
+                )
+                is None
+            ):
+                self._enriching_addrs.discard(addr)
+                self._enrich_epochs.pop(addr, None)
             return
         assert isinstance(index, int)
-        self._spawn_bg_task(
-            self._async_passive_enrich(addr, index),
-            name=f"myhome_{self._eui64}_zigbee_enrich_{addr}",
-        )
+        if (
+            self._spawn_bg_task(
+                self._async_passive_enrich(addr, index),
+                name=f"{self._task_prefix}_enrich_{addr}",
+            )
+            is None
+        ):
+            self._enriching_addrs.discard(addr)
+            self._enrich_epochs.pop(addr, None)
 
-    async def _async_passive_enrich(self, addr: str, index: int) -> None:
+    async def _async_passive_enrich(
+        self, addr: str, index: int, *, op_epoch: int | None = None
+    ) -> None:
+        eff_epoch = self._enrich_epochs.pop(addr, None) if op_epoch is None else op_epoch
         try:
             now_iso = dt_util.utcnow().isoformat()
             outcome = await self._send_lowest_tier(
@@ -810,12 +977,17 @@ class ZigbeeInventoryManager:
                 timeout=PRODUCT_INFO_TIMEOUT,
             )
             if outcome.responses:
-                self._ingest_dim66_frames(index, outcome.responses, now_iso)
+                self._ingest_dim66_frames(
+                    index, outcome.responses, now_iso, op_epoch=eff_epoch
+                )
         finally:
             self._enriching_addrs.discard(addr)
 
-    async def _async_discover_joined_node(self, addr: str) -> None:
+    async def _async_discover_joined_node(
+        self, addr: str, *, op_epoch: int | None = None
+    ) -> None:
         """Query ``*#13**67##`` and tail ``DIM 66`` indices for a brand-new ``WHAT 33`` node."""
+        eff_epoch = self._enrich_epochs.pop(addr, None) if op_epoch is None else op_epoch
         try:
             old_count = int(self._data.get("product_count") or 0)
             count_outcome = await self._send_lowest_tier(
@@ -841,12 +1013,16 @@ class ZigbeeInventoryManager:
                 idx for idx in range(new_count) if idx not in tail_indices
             ]
             for idx in [*tail_indices, *fallback_indices]:
+                if self._is_stale_for_forgotten(addr, eff_epoch):
+                    return
                 info_outcome = await self._send_lowest_tier(
                     OWNGatewayCommand.get_product_info(idx),
                     timeout=PRODUCT_INFO_TIMEOUT,
                 )
                 if info_outcome.responses:
-                    self._ingest_dim66_frames(idx, info_outcome.responses, now_iso)
+                    self._ingest_dim66_frames(
+                        idx, info_outcome.responses, now_iso, op_epoch=eff_epoch
+                    )
                 if addr in self._data["products"] and self._data["products"][addr]["units"]:
                     break
         finally:
@@ -854,10 +1030,10 @@ class ZigbeeInventoryManager:
 
     def _handle_zigbee_join(self, addr: str | None) -> None:
         """Handle ``WHO 13 WHAT 33`` join announcement (KB ``c001825``)."""
-        if not self._scan_lock.locked():
-            self._schedule_supervisor_restore()
+        self._request_supervisor_restore()
         if not addr:
             return
+        self._forgotten_at_epoch.pop(addr, None)
         product = self._data["products"].get(addr)
         if product is not None:
             self.mark_reachable(addr)
@@ -869,17 +1045,7 @@ class ZigbeeInventoryManager:
                     if unit_rec["unit"] != "00" and who in (1, 2):
                         self._enqueue_unit_poll(who, unit_rec["where"])
             return
-        if addr in self._enriching_addrs:
-            return
-        if self._scan_lock.locked():
-            if addr not in self._pending_join_addrs:
-                self._pending_join_addrs.append(addr)
-            return
-        self._enriching_addrs.add(addr)
-        self._spawn_bg_task(
-            self._async_discover_joined_node(addr),
-            name=f"myhome_{self._eui64}_zigbee_join_{addr}",
-        )
+        self._schedule_passive_enrich(addr, None)
 
     @callback
     def _on_bus_message(self, message: Any) -> None:
@@ -894,8 +1060,7 @@ class ZigbeeInventoryManager:
                 count = getattr(message, "network_product_count", None)
                 if isinstance(count, int) and not isinstance(count, bool):
                     self._data["product_count"] = count
-                if not self._scan_lock.locked():
-                    self._schedule_supervisor_restore()
+                self._request_supervisor_restore()
                 return
             if getattr(message, "is_zigbee_join", False) is True or what == 33:
                 self._handle_zigbee_join(self._extract_zigbee_addr(message))
@@ -906,15 +1071,20 @@ class ZigbeeInventoryManager:
                     self.mark_unreachable(addr)
                 return
 
-        if getattr(message, "is_zigbee", False) is True and not getattr(
-            message, "is_zigbee_product_unreachable", False
-        ):
-            addr = self._extract_zigbee_addr(message)
-            if addr:
-                self.mark_reachable(addr)
-                product = self._data["products"].get(addr)
-                if product is not None and not product["units"]:
-                    self._schedule_passive_enrich(addr, product["index"])
+        addr = zigbee_frame_proves_reachability(message)
+        if addr:
+            if not getattr(message, "_from_status_request", False) and not getattr(
+                message, "is_status_reply", False
+            ):
+                self._forgotten_at_epoch.pop(addr, None)
+            if addr in self._forgotten_at_epoch:
+                return
+            self.mark_reachable(addr, source_message=message)
+            product = self._data["products"].get(addr)
+            if product is None:
+                self._schedule_passive_enrich(addr, None)
+            elif not product["units"]:
+                self._schedule_passive_enrich(addr, product["index"])
 
     def snapshot_rx_seq(self, message: Any) -> int | None:
         """Return the current inbound frame sequence for ``message``'s ZigBee node."""
@@ -962,7 +1132,7 @@ class ZigbeeInventoryManager:
             self._echo_timers.pop(addr, None)
             self._spawn_bg_task(
                 self._verify_missing_echo(addr, int(who), zb_where),
-                name=f"myhome_{self._eui64}_zigbee_watchdog_{addr}",
+                name=f"{self._task_prefix}_watchdog_{addr}",
             )
 
         self._echo_timers[addr] = async_call_later(
@@ -980,6 +1150,8 @@ class ZigbeeInventoryManager:
             )
             if info_outcome.responses:
                 self._ingest_dim66_frames(product["index"], info_outcome.responses, now_iso)
+            if info_outcome.busy:
+                return
             if (
                 info_outcome.nacked
                 or info_outcome.timed_out
@@ -998,11 +1170,14 @@ class ZigbeeInventoryManager:
             else OWNAutomationCommand.status(zb_where)
         )
         poll_outcome = await self._send_lowest_tier(poll_cmd, timeout=UNIT_POLL_TIMEOUT)
-        if poll_outcome.timed_out or poll_outcome.nacked:
+        if poll_outcome.timed_out or (poll_outcome.nacked and not poll_outcome.busy):
             self.mark_unreachable(addr)
 
     def _drain_post_scan_queues(self) -> None:
-        """Drain ``WHAT 33`` joins and passive enrichments queued while ``_scan_lock`` was held."""
+        """Drain ``WHAT 33`` joins, supervisor restore, and passive enrichments queued mid-scan."""
+        if self._pending_supervisor_restore:
+            self._pending_supervisor_restore = False
+            self._schedule_supervisor_restore()
         pending_enrich = dict(self._pending_enrich_addrs)
         self._pending_enrich_addrs.clear()
         for addr in pending_enrich:
@@ -1018,19 +1193,20 @@ class ZigbeeInventoryManager:
                 if not product["units"]:
                     self._schedule_passive_enrich(addr, product["index"])
                 continue
-            if addr not in self._enriching_addrs:
-                self._enriching_addrs.add(addr)
-                self._spawn_bg_task(
-                    self._async_discover_joined_node(addr),
-                    name=f"myhome_{self._eui64}_zigbee_join_{addr}",
-                )
+            self._schedule_passive_enrich(addr, None)
 
     async def async_run_scan(
         self, *, include_diagnostic_probes: bool = False
     ) -> None:
         """Run a yield-aware ZigBee network scan and poll reachable actuator units."""
         self._ensure_subscribed()
+        scan_epoch = self._op_epoch
+        started_connected = bool(getattr(self.handler, "is_connected", True))
         async with self._scan_lock:
+            self._active_scan_epoch = scan_epoch
+            for f_addr, f_ep in list(self._forgotten_at_epoch.items()):
+                if f_ep <= scan_epoch:
+                    self._forgotten_at_epoch.pop(f_addr, None)
             count_event = asyncio.Event()
             product_count_box: list[int] = []
 
@@ -1092,29 +1268,54 @@ class ZigbeeInventoryManager:
                     self._data["last_scan_at"] = now_iso
                     self._data["firmware"] = self.handler.firmware
                     for p in range(product_count):
+                        if self._scan_aborted(started_connected):
+                            break
                         info_outcome = await self._send_lowest_tier(
                             OWNGatewayCommand.get_product_info(p),
                             timeout=PRODUCT_INFO_TIMEOUT,
                         )
                         has_live = (
-                            self._ingest_dim66_frames(p, info_outcome.responses, now_iso)
+                            self._ingest_dim66_frames(
+                                p, info_outcome.responses, now_iso, op_epoch=scan_epoch
+                            )
                             if info_outcome.responses
                             else False
                         )
+                        if (
+                            info_outcome.busy
+                            and not has_live
+                            and not self._scan_aborted(started_connected)
+                        ):
+                            await asyncio.sleep(_SUPERVISOR_RETRY_DELAY_S)
+                            info_outcome = await self._send_lowest_tier(
+                                OWNGatewayCommand.get_product_info(p),
+                                timeout=PRODUCT_INFO_TIMEOUT,
+                            )
+                            if info_outcome.responses:
+                                has_live = self._ingest_dim66_frames(
+                                    p, info_outcome.responses, now_iso, op_epoch=scan_epoch
+                                )
+                        if info_outcome.busy and not has_live:
+                            continue
                         if (
                             info_outcome.timed_out
                             or info_outcome.nacked
                             or not info_outcome.written_ok
                         ):
-                            self._mark_index_unreachable(p)
+                            if not self._scan_aborted(started_connected):
+                                self._mark_index_unreachable(p)
                             continue
                         if not has_live and not any(
-                            prod.get("index") == p and prod.get("reachable")
+                            prod.get("index") == p
+                            and prod.get("reachable")
+                            and isinstance((ls := prod.get("last_seen")), str)
+                            and ls >= now_iso
                             for prod in self._data["products"].values()
                         ):
                             self._mark_index_unreachable(p)
                     self._schedule_save()
             finally:
+                self._active_scan_epoch = None
                 unsub()
                 if not supervisor_restored:
                     await self._restore_supervisor()
@@ -1122,24 +1323,48 @@ class ZigbeeInventoryManager:
             if product_count is not None:
                 polled_wheres: set[str] = set()
                 for product in list(self._data["products"].values()):
-                    if not product.get("reachable"):
+                    if self._scan_aborted(started_connected):
+                        break
+                    if not product.get("reachable") or product["addr"] in self._forgotten_at_epoch:
                         continue
+                    any_polled = False
+                    all_timed_out = True
                     for unit_rec in list(product["units"].values()):
+                        if self._scan_aborted(started_connected):
+                            break
                         who = unit_rec.get("who")
                         where = unit_rec["where"]
+                        if unit_rec["unit"] == "00":
+                            continue
                         if who == 1:
                             unit_cmd: OWNCommand = OWNLightingCommand.status(where)
                         elif who == 2:
                             unit_cmd = OWNAutomationCommand.status(where)
                         else:
                             continue
-                        polled_wheres.add(where)
                         poll_outcome = await self._send_lowest_tier(
                             unit_cmd, timeout=UNIT_POLL_TIMEOUT
                         )
-                        if poll_outcome.timed_out:
-                            self.mark_unreachable(product["addr"])
-                            break
+                        if poll_outcome.busy and not self._scan_aborted(started_connected):
+                            await asyncio.sleep(_SUPERVISOR_RETRY_DELAY_S)
+                            poll_outcome = await self._send_lowest_tier(
+                                unit_cmd, timeout=UNIT_POLL_TIMEOUT
+                            )
+                        if poll_outcome.busy:
+                            if (who, where) not in self._pending_unit_polls:
+                                self._pending_unit_polls.append((who, where))
+                            all_timed_out = False
+                            continue
+                        any_polled = True
+                        polled_wheres.add(where)
+                        if not poll_outcome.timed_out:
+                            all_timed_out = False
+                    if (
+                        any_polled
+                        and all_timed_out
+                        and not self._scan_aborted(started_connected)
+                    ):
+                        self.mark_unreachable(product["addr"])
                 if self._pending_unit_polls:
                     self._pending_unit_polls = [
                         item
@@ -1149,6 +1374,8 @@ class ZigbeeInventoryManager:
 
             if include_diagnostic_probes:
                 for raw_probe in DIAGNOSTIC_PROBE_FRAMES:
+                    if self._scan_aborted(started_connected):
+                        break
                     probe_cmd = OWNCommand.parse(
                         raw_probe, gateway=self.handler.profile
                     )
@@ -1165,8 +1392,14 @@ class ZigbeeInventoryManager:
     async def async_forget_product(self, zb_addr: str) -> set[str]:
         """Remove cached ZigBee product ``zb_addr``, persist ``.storage``, and return its unit WHEREs."""
         addr_str = str(zb_addr)
+        self._op_epoch += 1
+        self._forgotten_at_epoch[addr_str] = self._op_epoch
+        for task in tuple(self._bg_tasks):
+            if not task.done() and task.get_name().endswith(f"_{addr_str}"):
+                task.cancel()
         self._cancel_echo_watchdog(addr_str)
         self._enriching_addrs.discard(addr_str)
+        self._enrich_epochs.pop(addr_str, None)
         self._pending_join_addrs = [a for a in self._pending_join_addrs if a != addr_str]
         self._pending_enrich_addrs.pop(addr_str, None)
         self._last_rx_monotonic.pop(addr_str, None)

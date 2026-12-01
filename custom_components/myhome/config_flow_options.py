@@ -177,8 +177,6 @@ class MyhomeOptionsFlowHandler(
                 self.options[CONF_TRANSITION_MODE] = user_input.get(
                     CONF_TRANSITION_MODE, DEFAULT_TRANSITION_MODE
                 )
-                if is_serial:
-                    return self.async_create_entry(title="", data=self.options)
 
                 self.options[CONF_AUTO_JOIN_STREAMING] = user_input.get(
                     CONF_AUTO_JOIN_STREAMING, DEFAULT_AUTO_JOIN_STREAMING
@@ -370,19 +368,26 @@ class MyhomeOptionsFlowHandler(
                             )
                         )
                     },
-                    {
-                        "value": "native",
-                        "label": "native (pass through hardware speed param - only if your dimmers support it)",
-                    },
-                    {
-                        "value": "auto",
-                        "label": "auto (alias for software_stepped)",
-                    },
-                ],
-                mode=selector.SelectSelectorMode.DROPDOWN,
+                )
+            ] = selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=[  # type: ignore
+                        {
+                            "value": "software_stepped",
+                            "label": "software_stepped (recommended - reliable stepped fades)",
+                        },
+                        {
+                            "value": "native",
+                            "label": "native (pass through hardware speed param - only if your dimmers support it)",
+                        },
+                        {
+                            "value": "auto",
+                            "label": "auto (alias for software_stepped)",
+                        },
+                    ],
+                    mode=selector.SelectSelectorMode.DROPDOWN,
+                )
             )
-        )
-        if not is_serial:
             schema_dict[
                 vol.Optional(
                     CONF_AUTO_JOIN_STREAMING,

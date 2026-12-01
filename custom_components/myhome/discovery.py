@@ -2100,6 +2100,15 @@ class PlatformDiscovery:
 
     # ── the whole cycle ─────────────────────────────────────────────────
 
+    @callback
+    def _on_reconfigure(self, platform: str | None = None) -> None:
+        """Create newly seeded configured entities at runtime without waiting for reload."""
+        if platform is not None and platform != self.platform:
+            return
+        entities = self.configure()
+        if entities:
+            self.async_add_entities(entities)
+
     def start(self, *, listen: bool = True, add: bool = True) -> list[Entity]:
         """Restore, configure, add the result (unless the platform adds it), and start discovery."""
         entities = self.restore() + self.configure()
@@ -2111,6 +2120,14 @@ class PlatformDiscovery:
             )
         if listen:
             self.listen()
+            if add and hasattr(self.config_entry, "async_on_unload"):
+                self.config_entry.async_on_unload(
+                    async_dispatcher_connect(
+                        self.hass,
+                        f"myhome_reconfigure_{self.mac}",
+                        self._on_reconfigure,
+                    )
+                )
         raw_log_id = getattr(getattr(self.runtime, "gateway", None), "log_id", None)
         log_id = raw_log_id if isinstance(raw_log_id, str) and raw_log_id else "MyHOME"
         LOGGER.debug(

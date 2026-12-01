@@ -448,7 +448,7 @@ async def test_serial_options_flow_and_topology_exclusions(hass) -> None:
     assert CONF_WORKER_COUNT not in schema_keys
     assert CONF_GENERATE_EVENTS in schema_keys
     assert CONF_BROADCAST_RESYNC in schema_keys
-    assert CONF_TRANSITION_MODE in schema_keys
+    assert CONF_TRANSITION_MODE not in schema_keys
     assert CONF_IGNORED_ADDRESSES in schema_keys
 
     with patch("custom_components.myhome.async_setup_entry", return_value=True):

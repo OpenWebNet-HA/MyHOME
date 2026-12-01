@@ -50,7 +50,7 @@ class SharedSerialRuntime:
             "gateway": handler.profile,
             "on_state_change": self._fanout_state_change,
             "raw_frame_callback": self._on_raw_frame,
-            "busy_retry": False,
+            "busy_retry": True,
         }
         if "auto_restore_supervisor" in inspect.signature(AsyncSerialTransport).parameters:
             transport_kwargs["auto_restore_supervisor"] = False
@@ -69,17 +69,29 @@ class SharedSerialRuntime:
             self.unparsed_raw_frames.append(raw)
         self.handler.bus_monitor.record_frame(direction=direction, raw=raw, parsed=parsed)
 
-    async def acquire(self, *, adopt_preflight: bool = False) -> bool:
+    async def acquire(
+        self, *, adopt_preflight: bool = False, already_held: bool = False
+    ) -> bool:
         """Acquire a reference to the shared serial transport, connecting if closed."""
         async with self._lock:
+            if already_held:
+                if self.transport.is_connected:
+                    return True
+                rt = getattr(self.transport, "_reconnect_task", None)
+                if rt is not None and not rt.done():
+                    return False
+                return await self.transport.connect()
             if adopt_preflight and self._preflight_held:
                 self._preflight_held = False
                 if self.transport.is_connected:
                     return True
-                self._refcount = 0
+                self._refcount = max(0, self._refcount - 1)
             if self.transport.is_connected:
                 self._refcount += 1
                 return True
+            rt = getattr(self.transport, "_reconnect_task", None)
+            if rt is not None and not rt.done():
+                return False
             ok = await self.transport.connect()
             if ok:
                 self._refcount += 1
@@ -109,14 +121,19 @@ class SharedSerialRuntime:
         async with self._lock:
             if self.transport.is_connected:
                 return {"Success": True, "Message": "connected"}
+            was_preflight = self._preflight_held
             ok = await self.transport.connect()
             if not ok:
+                if was_preflight:
+                    self._preflight_held = False
+                    self._refcount = max(0, self._refcount - 1)
                 reason = (
                     getattr(self.transport.last_error, "reason", None)
                     or "cannot_connect"
                 )
                 return {"Success": False, "Message": reason}
-            self._refcount = 1
+            if not was_preflight:
+                self._refcount += 1
             self._preflight_held = True
             return {"Success": True, "Message": "connected"}
 
@@ -147,6 +164,7 @@ class SerialEventAdapter:
         self._unsub: Callable[[], None] | None = None
         self._held = False
         self._closed = False
+        self._notified_connected = False
 
     @property
     def is_connected(self) -> bool:
@@ -163,6 +181,9 @@ class SerialEventAdapter:
         )
 
     def _handle_state(self, connected: bool) -> None:
+        if connected and self._notified_connected:
+            return
+        self._notified_connected = connected
         if self._on_state_change is not None:
             self._on_state_change(connected)
         if not connected:
@@ -171,15 +192,18 @@ class SerialEventAdapter:
     async def connect(self) -> dict[str, Any]:
         """Adopt preflight or open the shared serial transport and start receiving."""
         self._closed = False
-        if self._on_state_change is not None:
-            self._runtime._state_callbacks.add(self._handle_state)
+        self._runtime._state_callbacks.add(self._handle_state)
         if self._unsub is None:
             self._unsub = self._runtime.transport.register_listener(
                 self._queue.put_nowait
             )
-        ok = await self._runtime.acquire(adopt_preflight=True)
-        self._held = ok
+        if self._held:
+            ok = await self._runtime.acquire(already_held=True)
+        else:
+            ok = await self._runtime.acquire(adopt_preflight=True)
+            self._held = ok
         if ok:
+            self._notified_connected = True
             return {"Success": True, "Message": "connected"}
         reason = (
             getattr(self._runtime.transport.last_error, "reason", None)
@@ -193,17 +217,20 @@ class SerialEventAdapter:
             return None
         if not self.is_connected and self._queue.empty():
             await asyncio.sleep(1.0)
-            if not self._closed and not self._held and not self.is_connected:
-                ok = await self._runtime.acquire()
-                self._held = ok
-                if ok and self._on_state_change is not None:
-                    self._on_state_change(True)
+            if not self._closed and not self.is_connected:
+                rt = getattr(self._runtime.transport, "_reconnect_task", None)
+                if rt is None or rt.done():
+                    ok = await self._runtime.acquire(already_held=self._held)
+                    if ok:
+                        self._held = True
+                        self._handle_state(True)
             return None
         return await self._queue.get()
 
     async def close(self) -> None:
         """Unsubscribe from transport listeners and release the runtime reference."""
         self._closed = True
+        self._notified_connected = False
         if self._unsub is not None:
             self._unsub()
             self._unsub = None
@@ -239,10 +266,13 @@ class SerialCommandAdapter:
 
     async def connect(self) -> dict[str, Any]:
         """Acquire a reference to the shared serial transport."""
-        if self._held and self._runtime.transport.is_connected:
-            return {"Success": True, "Message": "connected"}
-        ok = await self._runtime.acquire()
-        self._held = ok
+        if self._held:
+            if self._runtime.transport.is_connected:
+                return {"Success": True, "Message": "connected"}
+            ok = await self._runtime.acquire(already_held=True)
+        else:
+            ok = await self._runtime.acquire()
+            self._held = ok
         if ok:
             return {"Success": True, "Message": "connected"}
         reason = (

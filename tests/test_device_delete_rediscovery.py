@@ -678,3 +678,138 @@ async def test_gateway_device_delete_rejected_for_serial_and_tcp(
         name="F454",
     )
     assert await async_remove_config_entry_device(hass, tcp_entry, tcp_gw_dev) is False
+
+
+async def test_deleted_2unit_zigbee_switch_cold_poweron_frame_rediscovers_both_units(
+    hass: HomeAssistant,
+) -> None:
+    """Cold power-on *1*1*<ADDR>01#9## on a deleted/unknown 2-unit switch passively discovers both units."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_SERIAL_PORT: TEST_SERIAL_PORT,
+            CONF_BAUDRATE: 19200,
+            CONF_MAC: TEST_EUI64,
+            CONF_NAME: "3578",
+            "firmware": "1.2.3",
+        },
+        unique_id=TEST_EUI64,
+    )
+    entry.add_to_hass(hass)
+
+    fake_transport = _make_fake_serial_transport()
+    with (
+        patch(
+            "custom_components.myhome.gateway_serial.AsyncSerialTransport",
+            return_value=fake_transport,
+        ),
+        patch.object(MyHOMEGatewayHandler, "listening_loop", new=AsyncMock()),
+        patch.object(MyHOMEGatewayHandler, "sending_loop", new=AsyncMock()),
+        patch.object(MyHOMEGatewayHandler, "initial_discovery", new=AsyncMock()),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id) is True
+        await hass.async_block_till_done()
+
+    ent_reg = er.async_get(hass)
+    dev_reg = dr.async_get(hass)
+    gw = entry.runtime_data.gateway
+    gw.is_connected = True
+    gw._available = True
+    gw._initial_discovery_done.set()
+    inv = gw.zigbee_inventory
+    assert inv is not None
+
+    profile = Legrand3578Profile("1.2.3")
+    ev_dim66_u1 = OWNMessage.parse("*#13*700559601#9*66*0*256##", gateway=profile)
+    ev_dim66_u2 = OWNMessage.parse("*#13*700559602#9*66*0*256##", gateway=profile)
+
+    async def _fake_cold_enrich_send(
+        cmd: object, *, timeout: float = 35.0
+    ) -> _TierSendOutcome:
+        del timeout
+        frame = str(cmd)
+        if frame == str(OWNGatewayCommand.request_product_count()):
+            return _TierSendOutcome(
+                True,
+                False,
+                False,
+                False,
+                [OWNMessage.parse("*#13**67*1##", gateway=profile)],
+            )
+        if frame == str(OWNGatewayCommand.get_product_info(0)):
+            return _TierSendOutcome(
+                True, False, False, False, [ev_dim66_u1, ev_dim66_u2]
+            )
+        if frame == str(OWNLightingCommand.status("700559602#9")):
+            async_dispatcher_send(
+                hass,
+                f"myhome_message_{gw.mac}",
+                OWNMessage.parse("*1*0*700559602#9##", gateway=profile),
+            )
+            return _TierSendOutcome(True, False, False, False, [])
+        return _TierSendOutcome(True, False, False, False, [])
+
+    with patch.object(inv, "_send_lowest_tier", side_effect=_fake_cold_enrich_send):
+        # Device is initially forgotten/absent in HA; cold power-on emits ONLY Unit 01 (*1*1*700559601#9##)
+        await inv.async_forget_product("7005596")
+        async_dispatcher_send(
+            hass,
+            f"myhome_message_{gw.mac}",
+            OWNMessage.parse("*1*1*700559601#9##", gateway=profile),
+        )
+        await hass.async_block_till_done()
+
+    uid_u1 = f"{gw.mac}-1-700559601#9"
+    uid_u2 = f"{gw.mac}-1-700559602#9"
+    assert ent_reg.async_get_entity_id("light", DOMAIN, uid_u1) is not None
+    assert ent_reg.async_get_entity_id("light", DOMAIN, uid_u2) is not None
+    assert set(inv.products["7005596"]["units"].keys()) == {"01", "02"}
+    zb_dev = _find_entry_device(
+        dev_reg, entry.entry_id, (DOMAIN, f"{gw.mac}-zigbee-7005596")
+    )
+    assert zb_dev is not None
+    assert zb_dev.model == getattr(ev_dim66_u1, "zigbee_device_type", None)
+
+    # R1-A: Delete the 2-unit switch in HA Device Registry, then run Sweep Bus where
+    # unit 01's status poll times out (post-scan RF congestion) and unit 02 NACKs with no
+    # OWNLightingEvent status reply. PlatformDiscovery._on_reconfigure MUST still recreate
+    # BOTH MyHOMELight entities immediately from DIM 66 without needing a reload!
+    assert await async_remove_config_entry_device(hass, entry, zb_dev) is True
+    dev_reg.async_remove_device(zb_dev.id)
+    await hass.async_block_till_done()
+    assert ent_reg.async_get_entity_id("light", DOMAIN, uid_u1) is None
+    assert ent_reg.async_get_entity_id("light", DOMAIN, uid_u2) is None
+
+    async def _congested_sweep_send(
+        cmd: object, *, timeout: float = 35.0
+    ) -> _TierSendOutcome:
+        del timeout
+        frame = str(cmd)
+        if frame == str(OWNGatewayCommand.scan_network()):
+            async_dispatcher_send(
+                hass,
+                f"myhome_message_{gw.mac}",
+                OWNMessage.parse("*#13**67*1##", gateway=profile),
+            )
+            return _TierSendOutcome(True, False, False, False, [])
+        if frame == str(OWNGatewayCommand.get_product_info(0)):
+            return _TierSendOutcome(
+                True, False, False, False, [ev_dim66_u1, ev_dim66_u2]
+            )
+        if frame == str(OWNLightingCommand.status("700559601#9")):
+            return _TierSendOutcome(False, True, False, False, [])
+        if frame == str(OWNLightingCommand.status("700559602#9")):
+            return _TierSendOutcome(True, False, True, False, [])
+        return _TierSendOutcome(True, False, False, False, [])
+
+    with patch.object(inv, "_send_lowest_tier", side_effect=_congested_sweep_send):
+        await inv.async_run_scan()
+        await hass.async_block_till_done()
+
+    assert ent_reg.async_get_entity_id("light", DOMAIN, uid_u1) is not None
+    assert ent_reg.async_get_entity_id("light", DOMAIN, uid_u2) is not None
+    assert inv.is_reachable("7005596") is True
+
+    assert await hass.config_entries.async_unload(entry.entry_id) is True
+    await hass.async_block_till_done()
+

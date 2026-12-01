@@ -323,3 +323,61 @@ async def test_device_health_zigbee_message_where_and_fault_tracking(hass) -> No
     # Explicit OFF clears it.
     health.observe(zb_off)
     assert health.faults == []
+
+
+async def test_zigbee_unicast_max_digits_and_scheduler_target_overlap() -> None:
+    """1..10-digit ADDR limit matches OWNd, and FrameScheduler preserves #9 spellings and broadcast stop ordering."""
+    import asyncio
+
+    from OWNd.message import OWNAutomationCommand
+
+    from custom_components.myhome.gateway_sessions import (
+        FrameScheduler,
+        _normalize_target_where,
+        _wheres_overlap,
+    )
+
+    # 10-digit ADDR + 2-digit UNIT = 12 digits accepted; >=11-digit ADDR rejected like OWNd.
+    assert parse_zigbee_where("429496729501#9", address_family="zigbee") == (
+        "4294967295",
+        "01",
+    )
+    assert parse_zigbee_where("1234567890101#9", address_family="zigbee") is None
+    assert is_zigbee_where("1234567890101#9", address_family="zigbee") is False
+
+    # _normalize_target_where preserves 0004#9 / 0009#9 on ZigBee while keeping SCS 0004 -> 04.
+    assert _normalize_target_where(1, "0004#9") == "0004#9"
+    assert _normalize_target_where(2, "0009#9") == "0009#9"
+    assert _normalize_target_where(1, "0004") == "04"
+
+    # _wheres_overlap handles ZigBee general (0#9, 0#00#9) and unit-specific (0#01#9) broadcasts.
+    assert _wheres_overlap("0#9", "702053501#9") is True
+    assert _wheres_overlap("0#00#9", "702053502#9") is True
+    assert _wheres_overlap("0#01#9", "702053501#9") is True
+    assert _wheres_overlap("0#01#9", "#5#9") is True
+    assert _wheres_overlap("0#01#9", "0#9") is True
+    assert _wheres_overlap("0#01#9", "702053502#9") is False
+    assert _wheres_overlap("0#9", "12") is False
+
+    # FrameScheduler WHO 2 stop never overtakes queued ZigBee broadcast motion (#645 rule).
+    scheduler = FrameScheduler()
+    loop = asyncio.get_running_loop()
+    bcast_up = {
+        "message": OWNAutomationCommand.parse("*2*1*0#9##"),
+        "is_status_request": False,
+        "written": loop.create_future(),
+    }
+    unit_stop = {
+        "message": OWNAutomationCommand.parse("*2*0*702053501#9##"),
+        "is_status_request": False,
+        "written": loop.create_future(),
+    }
+    await scheduler.put(bcast_up)
+    await scheduler.put(unit_stop)
+    first = await scheduler.acquire_next()
+    assert first is bcast_up
+    scheduler.complete_task(first)
+    second = await scheduler.acquire_next()
+    assert second is unit_stop
+    scheduler.complete_task(second)
+

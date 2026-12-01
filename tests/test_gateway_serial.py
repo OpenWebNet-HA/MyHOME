@@ -119,7 +119,7 @@ async def test_shared_serial_runtime_preflight_handoff_and_release() -> None:
 
     transport = runtime.transport
     assert isinstance(transport, _FakeSerialTransport)
-    assert transport.busy_retry is False
+    assert transport.busy_retry is True
 
     # Preflight test_connection opens port once and sets _preflight_held.
     res1 = await runtime.test_connection()
@@ -389,6 +389,7 @@ async def test_serial_gateway_handler_and_session_pipeline(hass) -> None:
     handler._request_gateway_identity.assert_not_called()
     handler.bus_monitor.record_frame.assert_not_called()
     handler._process_message.assert_awaited_once_with(zb_event)
+    await handler.close_listener()
 
 
 async def test_serial_command_worker_dispatch_and_busy_nack(hass) -> None:
@@ -503,6 +504,7 @@ async def test_serial_command_worker_dispatch_and_busy_nack(hass) -> None:
 
         pool.close()
         await worker_task
+    await handler.close_listener()
 
 
 async def test_serial_command_worker_nack_responses_and_unicast_watchdog_hook(
@@ -593,4 +595,317 @@ async def test_serial_command_worker_nack_responses_and_unicast_watchdog_hook(
     # Real AsyncSerialTransport constructor receives auto_restore_supervisor=False
     real_rt = SharedSerialRuntime(handler, TEST_PORT, DEFAULT_BAUDRATE, MagicMock())
     assert real_rt.transport._auto_restore_supervisor is False
+
+
+async def test_serial_reconnect_refcount_integrity_and_active_reconnect_guard(
+    monkeypatch,
+) -> None:
+    """P0-3: Serial adapters preserve refcounts and never cancel active transport._reconnect_task."""
+    monkeypatch.setattr("custom_components.myhome.gateway_serial.asyncio.sleep", AsyncMock())
+    handler = _make_runtime_handler()
+    with patch(
+        "custom_components.myhome.gateway_serial.AsyncSerialTransport",
+        side_effect=lambda **kw: _FakeSerialTransport(**kw),
+    ):
+        runtime = SharedSerialRuntime(handler, TEST_PORT, DEFAULT_BAUDRATE, MagicMock())
+
+    transport = runtime.transport
+    assert isinstance(transport, _FakeSerialTransport)
+
+    # Preflight succeeds, then drops, then second test_connection() fails -> clears _preflight_held & refcount.
+    assert await runtime.test_connection() == {"Success": True, "Message": "connected"}
+    assert runtime._preflight_held is True and runtime._refcount == 1
+    transport.is_connected = False
+    transport.connect_results = [False]
+    assert await runtime.test_connection() == {"Success": False, "Message": "cannot_connect"}
+    assert runtime._preflight_held is False and runtime._refcount == 0
+
+    # Connect event adapter WITHOUT on_state_change callback -> still registers _handle_state for None sentinel!
+    ev_no_cb = runtime.create_event_session(on_state_change=None)
+    assert await ev_no_cb.connect() == {"Success": True, "Message": "connected"}
+    transport.is_connected = False
+    runtime._fanout_state_change(False)
+    assert await ev_no_cb.get_next() is None
+    await ev_no_cb.close()
+    assert runtime._refcount == 0
+
+    # Connect both ev_adapter and cmd_adapter (_refcount == 2).
+    states: list[bool] = []
+    ev_adapter = runtime.create_event_session(on_state_change=states.append)
+    cmd_adapter = runtime.create_command_session()
+    assert await ev_adapter.connect() == {"Success": True, "Message": "connected"}
+    assert await cmd_adapter.connect() == {"Success": True, "Message": "connected"}
+    assert runtime._refcount == 2
+    # Re-calling ev_adapter.connect() while already held keeps _refcount == 2.
+    assert await ev_adapter.connect() == {"Success": True, "Message": "connected"}
+    assert runtime._refcount == 2
+
+    # Simulate USB unplug while AsyncSerialTransport._reconnect_task is actively running.
+    transport.is_connected = False
+    runtime._fanout_state_change(False)
+    assert await ev_adapter.get_next() is None
+    assert states == [False]
+
+    bg_gate = asyncio.Event()
+    reconnect_task = asyncio.create_task(bg_gate.wait())
+    transport._reconnect_task = reconnect_task  # type: ignore[attr-defined]
+    transport.last_error = SimpleNamespace(reason="connection_lost")
+
+    # Queued command calling cmd_adapter.connect() OR unheld adapter calling acquire() MUST NOT cancel reconnect_task!
+    assert await cmd_adapter.connect() == {"Success": False, "Message": "connection_lost"}
+    unheld_cmd = runtime.create_command_session()
+    assert await unheld_cmd.connect() == {"Success": False, "Message": "connection_lost"}
+    assert await ev_adapter.get_next() is None
+    assert not reconnect_task.cancelled()
+    assert cmd_adapter._held is True
+    assert runtime._refcount == 2
+
+    # Once _reconnect_task finishes/exits while still disconnected, ev_adapter.get_next() & cmd_adapter.connect()
+    # recover via acquire(already_held=True) without leaking _refcount and without duplicate True callbacks!
+    bg_gate.set()
+    await reconnect_task
+
+    orig_connect = transport.connect
+
+    async def _connect_with_fanout() -> bool:
+        ok = await orig_connect()
+        if ok:
+            runtime._fanout_state_change(True)
+        return ok
+
+    transport.connect = _connect_with_fanout  # type: ignore[method-assign]
+    assert await ev_adapter.get_next() is None
+    assert transport.is_connected is True
+    assert states == [False, True]  # fired ONCE, never duplicated!
+    assert runtime._refcount == 2
+    assert await cmd_adapter.connect() == {"Success": True, "Message": "connected"}
+    assert runtime._refcount == 2
+
+    await cmd_adapter.close()
+    assert runtime._refcount == 1
+    await ev_adapter.close()
+    assert runtime._refcount == 0
+
+
+async def test_serial_firmware_sync_identity_protection_setup_cleanup_and_events(
+    hass,
+) -> None:
+    """P0-4, P1-3 & lifecycle: firmware sync, addressed DIM 16 / DIM 15 protection, setup cleanup, and events."""
+    from homeassistant.exceptions import ConfigEntryNotReady
+    from homeassistant.helpers import device_registry as dr
+    from homeassistant.helpers import issue_registry as ir
+
+    from custom_components.myhome.config_flow import MyhomeFlowHandler
+    from custom_components.myhome.const import CONF_FIRMWARE, IDENTIFICATION_SERIAL
+
+    # 1. Setup failure on test() returning None /port_busy / mid-setup error cleans up zigbee_inventory & port
+    fail_entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_MAC: TEST_EUI64,
+            CONF_NAME: "Legrand 3578",
+            CONF_SERIAL_PORT: "/dev/serial/by-id/usb-BTicino_3578_SECRET-if00",
+            CONF_BAUDRATE: DEFAULT_BAUDRATE,
+            CONF_FIRMWARE: "1.2.0",
+            "model_source": IDENTIFICATION_SERIAL,
+        },
+        unique_id=TEST_EUI64,
+    )
+    fail_entry.add_to_hass(hass)
+
+    created_transports: list[_FakeSerialTransport] = []
+
+    def _build_fail_transport(**kw):
+        t = _FakeSerialTransport(**kw)
+        t.connect_results = [False]
+        t.last_error = SimpleNamespace(reason="port_busy")
+        created_transports.append(t)
+        return t
+
+    with patch(
+        "custom_components.myhome.gateway_serial.AsyncSerialTransport",
+        side_effect=_build_fail_transport,
+    ):
+        assert await hass.config_entries.async_setup(fail_entry.entry_id) is False
+        await hass.async_block_till_done()
+
+    # No zombie dispatcher listener left on hass after ConfigEntryNotReady!
+    assert not hass.data.get("dispatcher", {}).get(f"myhome_message_{TEST_EUI64}")
+    await hass.config_entries.async_unload(fail_entry.entry_id)
+
+    # Mid-setup exception AFTER test() succeeded releases exclusive serial port & cancels workers.
+    mid_entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_MAC: "00:03:50:00:01:02:03:99",
+            CONF_NAME: "Legrand 3578",
+            CONF_SERIAL_PORT: "/dev/serial/by-id/usb-BTicino_3578_SECRET-if00",
+            CONF_BAUDRATE: DEFAULT_BAUDRATE,
+            CONF_FIRMWARE: "1.2.0",
+            "model_source": IDENTIFICATION_SERIAL,
+        },
+        unique_id="00:03:50:00:01:02:03:99",
+    )
+    mid_entry.add_to_hass(hass)
+    mid_transports: list[_FakeSerialTransport] = []
+
+    def _build_ok_transport(**kw):
+        t = _FakeSerialTransport(**kw)
+        t.firmware_version = "1.2.4"  # type: ignore[attr-defined]
+        mid_transports.append(t)
+        return t
+
+    hold_workers = asyncio.Event()
+
+    async def _park_worker(*_args) -> None:
+        await hold_workers.wait()
+
+    with (
+        patch(
+            "custom_components.myhome.gateway_serial.AsyncSerialTransport",
+            side_effect=_build_ok_transport,
+        ),
+        patch.object(MyHOMEGatewayHandler, "listening_loop", side_effect=_park_worker),
+        patch.object(MyHOMEGatewayHandler, "sending_loop", side_effect=_park_worker),
+        patch.object(
+            hass.config_entries,
+            "async_forward_entry_setups",
+            side_effect=ConfigEntryNotReady("boom"),
+        ),
+    ):
+        assert await hass.config_entries.async_setup(mid_entry.entry_id) is False
+        await hass.async_block_till_done()
+
+    assert mid_transports[0].disconnect_calls >= 1
+    assert mid_entry.data[CONF_FIRMWARE] == "1.2.4"
+    assert not hass.data.get("dispatcher", {}).get("myhome_message_00:03:50:00:01:02:03:99")
+    await hass.config_entries.async_unload(mid_entry.entry_id)
+
+    # Also verify _async_cleanup_failed_setup expose_manager stop + conftest._ha_constraint_args
+    from custom_components.myhome import _async_cleanup_failed_setup
+    from tests.conftest import _ha_constraint_args
+
+    stop_mock = AsyncMock()
+    await _async_cleanup_failed_setup(
+        hass,
+        mid_entry,  # type: ignore[arg-type]
+        SimpleNamespace(
+            listening_worker=None,
+            sending_workers=[],
+            close_listener=AsyncMock(),
+        ),  # type: ignore[arg-type]
+        SimpleNamespace(expose_manager=SimpleNamespace(async_stop=stop_mock)),  # type: ignore[arg-type]
+    )
+    stop_mock.assert_awaited_once()
+    with patch("os.path.isfile", return_value=True):
+        assert _ha_constraint_args()[0] == "-c"
+    with patch("os.path.isfile", return_value=False):
+        assert _ha_constraint_args() == []
+
+    # 2. P0-4 & P1-3 on live handler: firmware sync, addressed DIM 16 ignore, DIM 15 ignore, reconnect refresh
+    handler = MyHOMEGatewayHandler(
+        hass=hass,
+        config_entry=fail_entry,
+        generate_events=True,
+    )
+    dev_reg = dr.async_get(hass)
+    gw_dev = dev_reg.async_get_or_create(
+        config_entry_id=fail_entry.entry_id,
+        connections={(dr.CONNECTION_ZIGBEE, TEST_EUI64)},
+        identifiers={(DOMAIN, TEST_EUI64)},
+        name="3578",
+        sw_version="1.2.0",
+    )
+    handler.device_registry_id = gw_dev.id
+
+    assert handler.identification_source == IDENTIFICATION_SERIAL
+    assert handler._identity_evidence().technical_source == IDENTIFICATION_SERIAL
+
+    # Fallback identification_source when model_source key is absent on serial entry
+    no_src_entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_MAC: TEST_EUI64, CONF_SERIAL_PORT: TEST_PORT},
+        unique_id="other",
+    )
+    handler_nosrc = MyHOMEGatewayHandler(hass=hass, config_entry=no_src_entry)
+    assert handler_nosrc.identification_source == IDENTIFICATION_SERIAL
+    await handler_nosrc.close_listener()
+
+    # Sync firmware from transport on connect + reconnect triggers schedule_background_refresh
+    assert handler.serial_runtime is not None
+    handler.serial_runtime.transport._firmware_version = "1.2.5"
+    handler._initial_discovery_done.set()
+    with patch.object(
+        handler.zigbee_inventory, "schedule_background_refresh"
+    ) as spy_refresh:
+        handler._on_event_connection_state_change(True)
+    spy_refresh.assert_called_once()
+    assert handler.gateway.firmware == "1.2.5"
+    assert fail_entry.data[CONF_FIRMWARE] == "1.2.5"
+    updated_gw_dev = dev_reg.async_get(gw_dev.id)
+    assert updated_gw_dev is not None and updated_gw_dev.sw_version == "1.2.5"
+
+    # Addressed product WHO 13 DIM 16 (*#13*700559600#9*16*9*9*9##) MUST NOT overwrite coordinator fw!
+    prod_fw = OWNMessage.parse("*#13*700559600#9*16*9*9*9##", gateway=handler.profile)
+    handler._handle_gateway_diagnostics(prod_fw)
+    assert handler.gateway.firmware == "1.2.5"
+
+    # Coordinator WHO 13 DIM 15 (*#13**15*61##) records code without raising unknown_model issue
+    dim15 = OWNMessage.parse("*#13**15*61##", gateway=handler.profile)
+    handler._handle_gateway_diagnostics(dim15)
+    assert handler._who13["code"] == "61"
+    assert not ir.async_get(hass).issues
+
+    # _apply_model on serial gateway preserves redacted serial log_id
+    handler._apply_model("BTicino 3578")
+    assert "SECRET" not in handler.log_id
+    assert "**REDACTED**" in handler.log_id
+
+    # 3. Serial events (myhome_message_event & myhome_group_automation_event & ZigBee unit-broadcast resync)
+    bus_events: list = []
+    auto_events: list = []
+    unsub_msg = hass.bus.async_listen("myhome_message_event", lambda e: bus_events.append(e.data))
+    unsub_auto = hass.bus.async_listen("myhome_group_automation_event", lambda e: auto_events.append(e.data))
+    try:
+        shutter_ev = OWNMessage.parse("*2*1*#5#9##", gateway=handler.profile)
+        await handler._process_message(shutter_ev)
+        await handler._event_dispatcher.process_message("raw_non_own")
+        await hass.async_block_till_done()
+    finally:
+        unsub_msg()
+        unsub_auto()
+
+    assert len(bus_events) == 2
+    assert bus_events[0]["gateway"] != "None" and "SECRET" not in bus_events[0]["gateway"]
+    assert bus_events[1]["gateway"] != "None"
+    assert len(auto_events) == 1
+    assert auto_events[0]["where"] == "#5#9"
+
+    # ZigBee unit-broadcast *1*1*0#01#9## schedules resync ONLY for unit-01 lights (not unit-02)
+    assert handler.zigbee_inventory is not None
+    handler.zigbee_inventory._data["products"]["7001111"] = {
+        "addr": "7001111",
+        "index": 0,
+        "reachable": True,
+        "last_seen": None,
+        "units": {
+            "01": {"unit": "01", "where": "700111101#9", "who": 1, "dev_id": 256, "model": "Sw"},
+            "02": {"unit": "02", "where": "700111102#9", "who": 1, "dev_id": 256, "model": "Sw"},
+        },
+    }
+    bcast_u01 = OWNMessage.parse("*1*1*0#01#9##", gateway=handler.profile)
+    await handler._process_message(bcast_u01)
+    assert "700111101#9" in handler._resync_timers
+    assert "700111102#9" not in handler._resync_timers
+    assert "0#01#9" not in [w for _, w, _ in handler._recent_ptp]
+
+    # 4. Reauth step cancels throwaway handler's zigbee_inventory subscription
+    flow = MyhomeFlowHandler()
+    flow.hass = hass
+    flow.context = {"entry_id": fail_entry.entry_id}
+    await handler.close_listener()
+    reauth_res = await flow.async_step_reauth(dict(fail_entry.data))
+    assert reauth_res["step_id"] == "password"
+    assert not hass.data.get("dispatcher", {}).get(f"myhome_message_{TEST_EUI64}")
+
 

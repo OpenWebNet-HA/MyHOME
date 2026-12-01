@@ -586,17 +586,32 @@ class LightingResyncManager:
                 return
             area_seed_echoes[raw_where] = leading_echoes
             targets.append(raw_where)
-        elif getattr(message, "is_general", False):
+        elif getattr(message, "is_general", False) or (
+            getattr(message, "is_zigbee", False) is True
+            and str(getattr(message, "where", "")) == "0"
+        ):
             known_areas = (
                 self.handler._known_light_areas()
                 if hasattr(self.handler, "_known_light_areas")
                 else self.known_light_areas()
+            )
+            zb_unit = (
+                getattr(message, "zigbee_unit", None)
+                if getattr(message, "is_zigbee", False) is True
+                else None
+            )
+            zb_unit_suffix = (
+                f"{zb_unit}#9"
+                if isinstance(zb_unit, str) and zb_unit and zb_unit != "00"
+                else ""
             )
             # `0` is the general of the system and `0#4#<Int>` the general of the bus
             # behind interface `Int` (WHO 1 PDF, WHERE table): the first sweeps every
             # known scope, the second only the scopes of that bus.
             general_iface = self._area_scope("", self._message_interface(message))
             for a in known_areas:
+                if zb_unit_suffix and not a.endswith(zb_unit_suffix):
+                    continue
                 if general_iface and not a.endswith(general_iface):
                     continue
                 leading_echoes = _leading_echoes_for_area(a)

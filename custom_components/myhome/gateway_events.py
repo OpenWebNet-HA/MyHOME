@@ -45,6 +45,7 @@ from .const import (
     CONF_SHORT_RELEASE,
     DOMAIN,
     LOGGER,
+    redact_serial_port_for_log,
 )
 from .gateway_confirm import echo_watchdog_of
 from .topology import peer_handles_who
@@ -406,14 +407,25 @@ class GatewayEventDispatcher:
         who_int = int(msg_who) if msg_who is not None and str(msg_who).isdigit() else None
 
         if getattr(self.handler, "generate_events", False) and self._is_active_for_who(who_int):
+            raw_host = getattr(self.handler.gateway, "host", None)
+            raw_serial = getattr(self.handler, "serial_port", None)
+            gw_label = str(
+                raw_host
+                if raw_host
+                else (
+                    redact_serial_port_for_log(raw_serial)
+                    if isinstance(raw_serial, str) and raw_serial
+                    else getattr(self.handler, "model", "")
+                )
+            )
             if isinstance(message, OWNMessage):
-                event_content = {"gateway": str(self.handler.gateway.host)}
+                event_content = {"gateway": gw_label}
                 event_content.update(message.event_content)
                 self.hass.bus.async_fire("myhome_message_event", event_content)
             else:
                 self.hass.bus.async_fire(
                     "myhome_message_event",
-                    {"gateway": str(self.handler.gateway.host), "message": str(message)},
+                    {"gateway": gw_label, "message": str(message)},
                 )
 
         # Before the entities see the frame: the central unit's entity hands its mode to its
@@ -452,10 +464,15 @@ class GatewayEventDispatcher:
                         getattr(message, "is_toggle", False) is True
                         or what_val == 32
                     )
+                    is_zb_bcast = (
+                        getattr(message, "is_zigbee", False) is True
+                        and str(getattr(message, "where", "")) == "0"
+                    )
                     if (
                         not getattr(message, "is_group", False)
                         and not getattr(message, "is_area", False)
                         and not getattr(message, "is_general", False)
+                        and not is_zb_bcast
                         and message.is_on is not None
                         and message.dimension is None
                         and what_val not in (30, 31, 32, 34, 39)
@@ -516,6 +533,7 @@ class GatewayEventDispatcher:
                             getattr(message, "is_general", False)
                             or getattr(message, "is_area", False)
                             or getattr(message, "is_group", False)
+                            or is_zb_bcast
                         ):
                             self.handler._schedule_resync(message)
                 elif (
@@ -543,8 +561,7 @@ class GatewayEventDispatcher:
                     else:
                         event = "stop"
 
-                    where_raw = getattr(message, "where", None)
-                    where_val = str(where_raw) if (isinstance(where_raw, (str, int)) and not isinstance(where_raw, bool)) else "0"
+                    where_val = effective_message_where(message) or "0"
 
                     auto_payload: dict[str, Any] = {
                         "message": str(message),

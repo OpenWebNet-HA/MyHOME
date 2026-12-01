@@ -1679,4 +1679,460 @@ async def test_gateway_process_message_skips_mark_reachable_on_who13_leave(hass)
     handler.zigbee_inventory.cancel()
 
 
+async def test_who13_dim73_reachability_delete_scan_epoch_and_disconnect_abort(
+    hass,
+) -> None:
+    """Bug 1, Bug 3C & P1-3: DIM 73 never marks reachable, stale scans skip deleted nodes, and disconnect aborts scan."""
+    from homeassistant.helpers.dispatcher import async_dispatcher_send
+
+    from custom_components.myhome.zigbee_inventory import (
+        _TierSendOutcome,
+        zigbee_frame_proves_reachability,
+    )
+
+    profile = Legrand3578Profile("1.2.3")
+
+    # 1. zigbee_frame_proves_reachability unit coverage across all WHO 1/2/13 frame families
+    assert zigbee_frame_proves_reachability(OWNMessage.parse("*1*1*12##")) is None
+    assert (
+        zigbee_frame_proves_reachability(
+            OWNMessage.parse("*#13*700010000#9*66*0##", gateway=profile)
+        )
+        is None
+    )
+    assert (
+        zigbee_frame_proves_reachability(
+            OWNMessage.parse("*#1*700010001#9##", gateway=profile)
+        )
+        is None
+    )
+    assert (
+        zigbee_frame_proves_reachability(
+            OWNMessage.parse("*1*1*0#9##", gateway=profile)
+        )
+        is None
+    )
+    assert (
+        zigbee_frame_proves_reachability(
+            OWNMessage.parse("*13*34*700010000#9##", gateway=profile)
+        )
+        is None
+    )
+    assert (
+        zigbee_frame_proves_reachability(
+            OWNMessage.parse("*13*61*700010000#9##", gateway=profile)
+        )
+        is None
+    )
+    assert (
+        zigbee_frame_proves_reachability(
+            OWNMessage.parse("*#13*700010000#9*73#0*1##", gateway=profile)
+        )
+        is None
+    )
+    assert (
+        zigbee_frame_proves_reachability(
+            OWNMessage.parse("*13*33*700010000#9##", gateway=profile)
+        )
+        == "7000100"
+    )
+    assert (
+        zigbee_frame_proves_reachability(
+            OWNMessage.parse("*13*66*700010000#9##", gateway=profile)
+        )
+        == "7000100"
+    )
+    assert (
+        zigbee_frame_proves_reachability(
+            OWNMessage.parse("*#13*700010001#9*66*0*256##", gateway=profile)
+        )
+        == "7000100"
+    )
+    assert (
+        zigbee_frame_proves_reachability(
+            SimpleNamespace(is_zigbee=True, zigbee_where="700010001#9", who=1)
+        )
+        == "7000100"
+    )
+
+    # 2. Sweep Bus with unplugged product 0 + WHO 13 DIM 73 reply MUST keep product 0 unreachable!
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_MAC: TEST_EUI64, CONF_SERIAL_PORT: TEST_PORT, CONF_NAME: "3578"},
+        unique_id=TEST_EUI64,
+    )
+    entry.add_to_hass(hass)
+    with patch(
+        "custom_components.myhome.gateway_serial.AsyncSerialTransport",
+        return_value=MagicMock(is_connected=True, disconnect=AsyncMock()),
+    ):
+        gw_handler = MyHOMEGatewayHandler(hass=hass, config_entry=entry)
+    gw_handler.is_connected = True
+    inv = gw_handler.zigbee_inventory
+    assert inv is not None
+    assert TEST_EUI64 not in inv._task_prefix  # task names never leak EUI-64!
+
+    inv._data["products"]["7000100"] = {
+        "addr": "7000100",
+        "index": 0,
+        "reachable": True,
+        "last_seen": "2026-11-30T00:00:00+00:00",
+        "units": {
+            "01": {"unit": "01", "where": "700010001#9", "who": 1, "dev_id": 256, "model": "Sw"}
+        },
+    }
+
+    async def _sweep_with_dim73(cmd, *, timeout=35.0):
+        del timeout
+        frame = str(cmd)
+        if frame == str(OWNGatewayCommand.scan_network()):
+            async_dispatcher_send(
+                hass,
+                f"myhome_message_{TEST_EUI64}",
+                OWNMessage.parse("*#13**67*1##", gateway=profile),
+            )
+            return _TierSendOutcome(True, False, False, False, [])
+        if frame == str(OWNGatewayCommand.get_product_info(0)):
+            unreach = OWNMessage.parse("*#13**66*0*##", gateway=profile)
+            gw_handler._command_pool._dispatch_collected_message(
+                unreach, async_dispatcher_send, is_status_request=True
+            )
+            return _TierSendOutcome(True, False, False, False, [unreach])
+        if frame == "*#13**73#0##":
+            dim73 = OWNMessage.parse("*#13*700010000#9*73#0*1##", gateway=profile)
+            gw_handler._command_pool._dispatch_collected_message(
+                dim73, async_dispatcher_send, is_status_request=True
+            )
+            await gw_handler._process_message(dim73)
+            return _TierSendOutcome(True, False, False, False, [dim73])
+        return _TierSendOutcome(True, False, False, False, [])
+
+    with patch.object(inv, "_send_lowest_tier", side_effect=_sweep_with_dim73):
+        await inv.async_run_scan(include_diagnostic_probes=True)
+    assert inv.is_reachable("7000100") is False
+
+    # 3. Delete-vs-in-flight-scan epoch guard + task cancellation on async_forget_product
+    gate_bg = asyncio.Event()
+
+    async def _bg_join_forever() -> None:
+        await gate_bg.wait()
+
+    bg_task = inv._spawn_bg_task(_bg_join_forever(), name=f"{inv._task_prefix}_join_7005596")
+    assert bg_task is not None
+
+    async def _stale_scan_send(cmd, *, timeout=35.0):
+        del timeout
+        frame = str(cmd)
+        if frame == str(OWNGatewayCommand.scan_network()):
+            async_dispatcher_send(
+                hass,
+                f"myhome_message_{TEST_EUI64}",
+                OWNMessage.parse("*#13**67*2##", gateway=profile),
+            )
+            return _TierSendOutcome(True, False, False, False, [])
+        if frame == str(OWNGatewayCommand.get_product_info(0)):
+            # User deletes 7005596 WHILE get_product_info(0) is in flight!
+            await inv.async_forget_product("7005596")
+            stale_online = OWNMessage.parse("*#13*700559601#9*66*0*256##", gateway=profile)
+            async_dispatcher_send(hass, f"myhome_message_{TEST_EUI64}", stale_online)
+            stale_status = OWNMessage.parse(
+                "*1*1*700559601#9##", gateway=profile, is_status_reply=True
+            )
+            async_dispatcher_send(hass, f"myhome_message_{TEST_EUI64}", stale_status)
+            return _TierSendOutcome(True, False, False, False, [stale_online])
+        if frame == str(OWNGatewayCommand.get_product_info(1)):
+            stale_offline = OWNMessage.parse("*#13*700559600#9*66*1##", gateway=profile)
+            return _TierSendOutcome(False, False, True, False, [stale_offline])
+        return _TierSendOutcome(True, False, False, False, [])
+
+    with patch.object(inv, "_send_lowest_tier", side_effect=_stale_scan_send):
+        await inv.async_run_scan()
+    await hass.async_block_till_done()
+    assert bg_task.cancelled()
+    assert "7005596" not in inv.products
+
+    # Also cover stale op_epoch in _async_discover_joined_node
+    stale_ep = inv._op_epoch
+    await inv.async_forget_product("7005596")
+    with patch.object(
+        inv,
+        "_send_lowest_tier",
+        return_value=_TierSendOutcome(
+            True, False, False, False, [OWNMessage.parse("*#13**67*1##", gateway=profile)]
+        ),
+    ):
+        await inv._async_discover_joined_node("7005596", op_epoch=stale_ep)
+    assert "7005596" not in inv.products
+
+    # Next fresh unsolicited DIM 66 clears _forgotten_at_epoch via _is_stale_for_forgotten,
+    # and fresh Sweep Bus also re-discovers 7005596!
+    async def _fresh_scan_send(cmd, *, timeout=35.0):
+        del timeout
+        frame = str(cmd)
+        if frame == str(OWNGatewayCommand.scan_network()):
+            async_dispatcher_send(
+                hass,
+                f"myhome_message_{TEST_EUI64}",
+                OWNMessage.parse("*#13**67*1##", gateway=profile),
+            )
+            return _TierSendOutcome(True, False, False, False, [])
+        if frame == str(OWNGatewayCommand.get_product_info(0)):
+            return _TierSendOutcome(
+                True,
+                False,
+                False,
+                False,
+                [
+                    OWNMessage.parse("*#13*700559601#9*66*0*256##", gateway=profile),
+                    OWNMessage.parse("*#13*700559602#9*66*0*256##", gateway=profile),
+                ],
+            )
+        return _TierSendOutcome(True, False, False, False, [])
+
+    with patch.object(inv, "_send_lowest_tier", side_effect=_fresh_scan_send):
+        assert inv._ingest_dim66_event(
+            OWNMessage.parse("*#13*700559601#9*66*0*256##", gateway=profile)  # type: ignore[arg-type]
+        ) is True
+        await hass.async_block_till_done()
+        assert "7005596" not in inv._forgotten_at_epoch
+        await inv.async_forget_product("7005596")
+        await inv.async_run_scan()
+        await hass.async_block_till_done()
+    assert "7005596" in inv.products
+    # Also exercise unit=="00" defensive skip in async_run_scan unit-poll loop
+    inv.products["7005596"]["units"]["00"] = {
+        "unit": "00",
+        "where": "700559600#9",
+        "who": 1,
+        "dev_id": 256,
+        "model": "Node",
+    }
+
+    # 4. P1-3: Disconnect mid-scan breaks loops cleanly without marking reachable nodes unreachable
+    for stage in ("dim66", "unit_poll", "unit_poll_after_ack", "diag_probe", "drain_polls", "cancelled"):
+        await hass.async_block_till_done()
+        gw_handler.is_connected = True
+        inv.products["7005596"]["reachable"] = True
+        if stage == "cancelled":
+            gw_handler._terminate_listener = True
+            assert inv._scan_aborted(True) is True
+            gw_handler._terminate_listener = False
+            continue
+        if stage == "drain_polls":
+            inv._pending_unit_polls = [(1, "700559601#9")]
+
+            async def _drop_during_poll(cmd, *, timeout=6.0):
+                del cmd, timeout
+                gw_handler.is_connected = False
+                return _TierSendOutcome(False, True, False, False, [])
+
+            with patch.object(inv, "_send_lowest_tier", side_effect=_drop_during_poll):
+                inv._pending_unit_polls = [(1, "700559601#9"), (1, "700559602#9")]
+                await inv._drain_pending_unit_polls()
+            assert inv._pending_unit_polls == [(1, "700559602#9")]
+            assert inv.is_reachable("7005596") is True
+            inv._pending_unit_polls.clear()
+            continue
+
+        async def _disconnect_on_stage(cmd, *, timeout=35.0, cur_stage=stage):
+            del timeout
+            frame = str(cmd)
+            if frame == str(OWNGatewayCommand.scan_network()):
+                async_dispatcher_send(
+                    hass,
+                    f"myhome_message_{TEST_EUI64}",
+                    OWNMessage.parse("*#13**67*2##", gateway=profile),
+                )
+                return _TierSendOutcome(True, False, False, False, [])
+            if frame == str(OWNGatewayCommand.get_product_info(0)):
+                if cur_stage == "dim66":
+                    gw_handler.is_connected = False
+                    return _TierSendOutcome(False, True, False, False, [])
+                return _TierSendOutcome(
+                    True,
+                    False,
+                    False,
+                    False,
+                    [
+                        OWNMessage.parse("*#13*700559601#9*66*0*256##", gateway=profile),
+                        OWNMessage.parse("*#13*700559602#9*66*0*256##", gateway=profile),
+                    ],
+                )
+            if frame == str(OWNLightingCommand.status("700559601#9")):
+                if cur_stage == "unit_poll":
+                    gw_handler.is_connected = False
+                    return _TierSendOutcome(False, True, False, False, [])
+                if cur_stage == "unit_poll_after_ack":
+                    gw_handler.is_connected = False
+                    return _TierSendOutcome(True, False, False, False, [])
+            if frame in DIAGNOSTIC_PROBE_FRAMES and cur_stage == "diag_probe":
+                gw_handler.is_connected = False
+                return _TierSendOutcome(False, True, False, False, [])
+            return _TierSendOutcome(True, False, False, False, [])
+
+        with patch.object(inv, "_send_lowest_tier", side_effect=_disconnect_on_stage):
+            await inv.async_run_scan(include_diagnostic_probes=True)
+        assert inv.is_reachable("7005596") is True
+
+    # 5. R1-B, R2-A, R2-B: radio BUSY (*#*6##) resilience, mid-scan WHAT 33 supervisor restore,
+    #    and non-WHAT 33 offline->online recovery (supervisor restore + sibling unit polls)!
+    from datetime import timedelta
+
+    from homeassistant.util import dt as dt_util
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+    gw_handler.is_connected = True
+    inv.products["7008888"] = {
+        "addr": "7008888",
+        "index": 1,
+        "reachable": True,
+        "last_seen": None,
+        "units": {
+            "01": {"unit": "01", "where": "700888801#9", "who": 1, "dev_id": 256, "model": "Sw"}
+        },
+    }
+    busy_counts: dict[str, int] = {}
+    sent_frames_r: list[str] = []
+
+    async def _busy_and_midscan_join_send(cmd, *, timeout=35.0):
+        del timeout
+        frame = str(cmd)
+        sent_frames_r.append(frame)
+        busy_counts[frame] = busy_counts.get(frame, 0) + 1
+        if frame == str(OWNGatewayCommand.scan_network()):
+            async_dispatcher_send(
+                hass,
+                f"myhome_message_{TEST_EUI64}",
+                OWNMessage.parse("*#13**67*2##", gateway=profile),
+            )
+            return _TierSendOutcome(True, False, False, False, [])
+        if frame == str(OWNGatewayCommand.get_product_info(0)):
+            # R2-A: Mid-scan WHAT 33 join arrives AFTER initial *13*66*## supervisor restore!
+            async_dispatcher_send(
+                hass,
+                f"myhome_message_{TEST_EUI64}",
+                OWNMessage.parse("*13*33*700559600#9##", gateway=profile),
+            )
+            # R1-B: Transient radio BUSY on attempt 1 -> live DIM 66 on attempt 2
+            if busy_counts[frame] == 1:
+                return _TierSendOutcome(True, False, True, True, [])
+            return _TierSendOutcome(
+                True,
+                False,
+                False,
+                False,
+                [
+                    OWNMessage.parse("*#13*700559601#9*66*0*256##", gateway=profile),
+                    OWNMessage.parse("*#13*700559602#9*66*0*256##", gateway=profile),
+                ],
+            )
+        if frame == str(OWNGatewayCommand.get_product_info(1)):
+            # R1-B: Persistent radio BUSY on BOTH attempts -> MUST NOT mark 7008888 unreachable!
+            return _TierSendOutcome(True, False, True, True, [])
+        if frame in (
+            str(OWNLightingCommand.status("700559601#9")),
+            str(OWNLightingCommand.status("700888801#9")),
+        ):
+            # R1-B: Persistent radio BUSY during scan unit poll -> re-queued to _drain_pending_unit_polls,
+            # where attempt 3 is BUSY and attempt 4 succeeds!
+            if busy_counts[frame] <= 3:
+                return _TierSendOutcome(True, False, True, True, [])
+            return _TierSendOutcome(True, False, False, False, [])
+        return _TierSendOutcome(True, False, False, False, [])
+
+    with (
+        patch("custom_components.myhome.zigbee_inventory.asyncio.sleep", new=AsyncMock()),
+        patch.object(inv, "_send_lowest_tier", side_effect=_busy_and_midscan_join_send),
+    ):
+        await inv.async_run_scan()
+        # R2-A: _drain_post_scan_queues scheduled *13*66*## supervisor timer after mid-scan join!
+        assert inv._supervisor_timer is not None
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=2.0))
+        await hass.async_block_till_done()
+
+    assert inv.is_reachable("7005596") is True
+    assert inv.is_reachable("7008888") is True
+    assert sent_frames_r.count(str(OWNGatewayCommand.enable_supervisor())) == 2
+
+    # R1-B in _verify_missing_echo: busy on DIM 66 or unit poll NEVER marks reachable node unreachable
+    with patch.object(
+        inv, "_send_lowest_tier", return_value=_TierSendOutcome(True, False, True, True, [])
+    ):
+        await inv._verify_missing_echo("7008888", 1, "700888801#9")
+    assert inv.is_reachable("7008888") is True
+
+    async def _ok_dim66_busy_poll(cmd, *, timeout=6.0):
+        del timeout
+        if str(cmd) == str(OWNGatewayCommand.get_product_info(1)):
+            return _TierSendOutcome(
+                True,
+                False,
+                False,
+                False,
+                [OWNMessage.parse("*#13*700888801#9*66*1*256##", gateway=profile)],
+            )
+        return _TierSendOutcome(True, False, True, True, [])
+
+    with patch.object(inv, "_send_lowest_tier", side_effect=_ok_dim66_busy_poll):
+        await inv._verify_missing_echo("7008888", 1, "700888801#9")
+    assert inv.is_reachable("7008888") is True
+
+    # R2-B: Non-WHAT 33 offline -> online recovery (*1*0*700559601#9## and *13*32*700559600#9##)
+    inv.mark_unreachable("7005596")
+    assert inv.is_reachable("7005596") is False
+    r2b_frames: list[str] = []
+
+    async def _r2b_send(cmd, *, timeout=6.0):
+        del timeout
+        r2b_frames.append(str(cmd))
+        return _TierSendOutcome(True, False, False, False, [])
+
+    with patch.object(inv, "_send_lowest_tier", side_effect=_r2b_send):
+        await gw_handler._process_message(
+            OWNMessage.parse("*1*0*700559601#9##", gateway=profile)
+        )
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=2.0))
+        await hass.async_block_till_done()
+
+    assert inv.is_reachable("7005596") is True
+    # Unit 01 already reported its ON/OFF state; sibling Unit 02 and *13*66*## supervisor WERE sent!
+    assert str(OWNLightingCommand.status("700559602#9")) in r2b_frames
+    assert str(OWNLightingCommand.status("700559601#9")) not in r2b_frames
+    assert str(OWNGatewayCommand.enable_supervisor()) in r2b_frames
+
+    # WHO 13 WHAT 32 indication (*13*32*700559600#9##) on offline node polls BOTH units 01 and 02!
+    inv.mark_unreachable("7005596")
+    r2b_frames.clear()
+    with patch.object(inv, "_send_lowest_tier", side_effect=_r2b_send):
+        await gw_handler._process_message(
+            OWNMessage.parse("*13*32*700559600#9##", gateway=profile)
+        )
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=2.0))
+        await hass.async_block_till_done()
+
+    assert inv.is_reachable("7005596") is True
+    assert str(OWNLightingCommand.status("700559601#9")) in r2b_frames
+    assert str(OWNLightingCommand.status("700559602#9")) in r2b_frames
+
+    # 6. Non-HomeAssistant handler _schedule_passive_enrich cleans up _enriching_addrs when _spawn_bg_task returns None
+    bare_h = SimpleNamespace(
+        hass=SimpleNamespace(),
+        mac=TEST_EUI64,
+        firmware="1.2.3",
+        log_id="[3578]",
+        config_entry=SimpleNamespace(data={CONF_MAC: TEST_EUI64}, entry_id=""),
+        send_buffer=FrameScheduler(),
+        profile=profile,
+        is_connected=True,
+    )
+    bare_inv = ZigbeeInventoryManager(bare_h, store=_InMemoryStore())  # type: ignore[arg-type]
+    assert bare_inv._task_prefix == "myhome_serial_zigbee"
+    bare_inv._schedule_passive_enrich("7001111", None)
+    bare_inv._schedule_passive_enrich("7001111", 0)
+    assert bare_inv._enriching_addrs == set()
+
+    await gw_handler.close_listener()
+
+
+
 

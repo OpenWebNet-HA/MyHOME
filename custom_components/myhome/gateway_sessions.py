@@ -30,11 +30,14 @@ from .gateway_confirm import echo_watchdog_of
 from .gateway_events import GatewayEventDispatcher
 from .trace_recorder import trace_recorder_of
 from .where_grammar import (
+    ZIGBEE_BROADCAST_WHERE_RE,
     canonical_point_spelling,
     expose_message_where,
+    is_zigbee_where,
     normalize_where,
     where_param,
 )
+from .zigbee_inventory import zigbee_frame_proves_reachability
 
 if TYPE_CHECKING:
     from .bus_monitor import BusMonitor
@@ -629,10 +632,28 @@ def _wheres_overlap(first: str, second: str) -> bool:
     compatible = if_a is None or if_b is None or if_a == if_b
 
     def _is_scope(base: str) -> bool:
-        return base == "0" or base in _COVER_AREAS or base.startswith("#")
+        return (
+            base == "0"
+            or base in _COVER_AREAS
+            or base.startswith("#")
+            or ZIGBEE_BROADCAST_WHERE_RE.fullmatch(base) is not None
+        )
 
     for scope, scope_if, other, other_if in ((base_a, if_a, base_b, if_b), (base_b, if_b, base_a, if_a)):
         if not _is_scope(scope):
+            continue
+        zb_bcast = ZIGBEE_BROADCAST_WHERE_RE.fullmatch(scope)
+        if zb_bcast is not None:
+            if scope_if is None and other_if is None and is_zigbee_where(other, address_family="zigbee"):
+                bcast_unit = zb_bcast.group(1)
+                if bcast_unit in (None, "00"):
+                    return True
+                if (
+                    other in ("0#9", "0#00#9")
+                    or other.startswith("#")
+                    or other.endswith(f"{bcast_unit}#9")
+                ):
+                    return True
             continue
         if scope == "0":
             if scope_if is None or scope_if == other_if:
@@ -707,7 +728,7 @@ def _normalize_target_where(who: int, raw_where: str) -> str:
         suffix = ""
 
     norm_base = normalize_where(base)
-    if who in (1, 2):
+    if who in (1, 2) and not (not suffix and is_zigbee_where(norm_base, address_family="zigbee")):
         norm_base = canonical_point_spelling(norm_base)
     if norm_base.startswith("#") and norm_base[1:].isdigit():
         norm_base = "#" + (norm_base[1:].lstrip("0") or "0")
@@ -1859,15 +1880,11 @@ class CommandWorkerPool:
         """Dispatch a collected response message to diagnostics, HA entities, and primary."""
         if is_status_request:
             setattr(resp, "_from_status_request", True)
-        if (
-            getattr(self.handler, "is_zigbee_address_family", False) is True
-            and getattr(resp, "is_zigbee", False) is True
-            and not getattr(resp, "is_zigbee_product_unreachable", False)
-        ):
+        if getattr(self.handler, "is_zigbee_address_family", False) is True:
             inv = getattr(self.handler, "zigbee_inventory", None)
-            zb_addr = getattr(resp, "zigbee_device_id", None)
-            if inv is not None and isinstance(zb_addr, str) and zb_addr:
-                inv.mark_reachable(zb_addr)
+            zb_addr = zigbee_frame_proves_reachability(resp)
+            if inv is not None and zb_addr is not None:
+                inv.mark_reachable(zb_addr, source_message=resp)
         if isinstance(resp, OWNGatewayEvent):
             self.handler._handle_gateway_diagnostics(resp)
         elif (

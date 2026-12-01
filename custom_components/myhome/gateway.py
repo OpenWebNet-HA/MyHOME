@@ -98,7 +98,7 @@ from .topology import (
     peer_handles_who_tx,
 )
 from .trace_recorder import BusTraceRecorder, trace_recorder_of
-from .zigbee_inventory import ZigbeeInventoryManager
+from .zigbee_inventory import ZigbeeInventoryManager, zigbee_frame_proves_reachability
 
 __all__ = [
     "AVAILABILITY_GRACE",
@@ -1580,10 +1580,37 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         idle_timeout_default = float(COMMAND_SESSION_IDLE_TIMEOUT)
         return float(profile_timeout) if profile_timeout is not None else idle_timeout_default
 
+    def _sync_serial_transport_firmware(self) -> None:
+        """Sync coordinator firmware read during ``AsyncSerialTransport`` handshake."""
+        if self.serial_runtime is None:
+            return
+        fw = getattr(self.serial_runtime.transport, "firmware_version", None)
+        if not isinstance(fw, str) or not fw:
+            return
+        self._who13["firmware"] = fw
+        if fw != self.gateway.firmware:
+            self.gateway.firmware = fw
+            self.gateway.profile = _profile_for_model(self.gateway.model_name, fw)
+            if hasattr(self.serial_runtime.transport, "_gateway"):
+                self.serial_runtime.transport._gateway = self.gateway.profile
+            if self.config_entry is not None:
+                new_data = dict(self.config_entry.data)
+                if new_data.get(CONF_FIRMWARE) != fw:
+                    new_data[CONF_FIRMWARE] = fw
+                    self.hass.config_entries.async_update_entry(
+                        self.config_entry, data=new_data
+                    )
+            if self.device_registry_id:
+                dev_reg = dr.async_get(self.hass)
+                dev_reg.async_update_device(self.device_registry_id, sw_version=fw)
+
     async def test(self) -> dict[str, Any]:
         """Test gateway connection."""
         if self.serial_runtime is not None:
-            return await self.serial_runtime.test_connection()
+            res = await self.serial_runtime.test_connection()
+            if res.get("Success"):
+                self._sync_serial_transport_firmware()
+            return res
         result: dict[str, Any] = await OWNSession(gateway=self.gateway, logger=LOGGER).test_connection()
         return result
 
@@ -1632,6 +1659,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 self.event_connections += 1
             _sync_event_session_trace(self, True)
             if not was_connected and self._initial_discovery_done.is_set():
+                if self.zigbee_inventory is not None and self.is_zigbee_address_family:
+                    self.zigbee_inventory.schedule_background_refresh()
                 runtime = getattr(self.config_entry, "runtime_data", None)
                 expose_mgr = getattr(runtime, "expose_manager", None)
                 sync_fn = getattr(expose_mgr, "async_sync_all", None)
@@ -1907,19 +1936,10 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
 
     async def _process_message(self, message: Any) -> None:
         """Process a received message and dispatch to Home Assistant."""
-        if self.zigbee_inventory is not None and getattr(message, "is_zigbee", False) is True:
-            zb_addr = getattr(message, "zigbee_device_id", None)
-            is_leave = (
-                getattr(message, "is_zigbee_leave", False) is True
-                or (getattr(message, "who", None) == 13 and getattr(message, "what", None) == 34)
-            )
-            if (
-                isinstance(zb_addr, str)
-                and zb_addr
-                and not is_leave
-                and not getattr(message, "is_zigbee_product_unreachable", False)
-            ):
-                self.zigbee_inventory.mark_reachable(zb_addr)
+        if self.zigbee_inventory is not None:
+            zb_addr = zigbee_frame_proves_reachability(message)
+            if zb_addr is not None:
+                self.zigbee_inventory.mark_reachable(zb_addr, source_message=message)
         await self._event_dispatcher.process_message(message)
 
     async def sending_loop(self, worker_id: int) -> None:

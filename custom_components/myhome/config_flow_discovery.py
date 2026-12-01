@@ -580,9 +580,12 @@ class ConfigFlowDiscoveryMixin:
             await self.async_set_unique_id(mac)  # type: ignore[attr-defined]
 
         if self._existing_entry:
-            self.gateway_handler = _cf.MyHOMEGatewayHandler(
+            tmp_handler = _cf.MyHOMEGatewayHandler(
                 hass=self.hass, config_entry=self._existing_entry
-            ).gateway
+            )
+            if tmp_handler.zigbee_inventory is not None:
+                tmp_handler.zigbee_inventory.cancel()
+            self.gateway_handler = tmp_handler.gateway
         elif config:
             self.gateway_handler = _cf.OWNGateway(config)
 

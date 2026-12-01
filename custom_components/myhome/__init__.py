@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
+import inspect
 import os
 from typing import Any
 
@@ -35,6 +37,7 @@ from .const import (
     LOGGER,
     PLATFORMS,
     get_ownd_version,
+    redact_serial_port_for_log,
 )
 from .data import MyHOMEConfigEntry, MyHOMERuntimeData
 from .decoder_pool import decoder_pool_store
@@ -304,92 +307,149 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> bo
         runtime.expose_manager = ExposeManager(hass, entry, gateway, configured_expose)
 
     try:
-        tests_results = await gateway.test()
-    except (asyncio.TimeoutError, ConnectionError, OSError) as e:
-        LOGGER.warning("Gateway connection test failed: %s", e)
-        tests_results = None
+        try:
+            tests_results = await gateway.test()
+        except (asyncio.TimeoutError, ConnectionError, OSError) as e:
+            LOGGER.warning("Gateway connection test failed: %s", e)
+            tests_results = None
 
-    raw_serial = entry.data.get(CONF_SERIAL_PORT)
-    endpoint_label = (
-        raw_serial if isinstance(raw_serial, str) and raw_serial else None
-    ) or entry.data.get(CONF_HOST, "unknown")
-    if tests_results is None:
-        # entry.runtime_data and the legacy alias are only published below, after
-        # the connection test. Do not leave a half-initialised gateway from a
-        # pre-seeded mapping visible while HA retries.
-        stale = hass.data[DOMAIN].get(entry.data[CONF_MAC])
-        if isinstance(stale, dict):
-            stale.pop(CONF_ENTITY, None)
-            stale.pop("bus_monitor", None)
-        raise ConfigEntryNotReady(
-            f"Gateway could not be reached or connection failed at {endpoint_label}. Home Assistant will natively retry caching."
+        raw_serial = entry.data.get(CONF_SERIAL_PORT)
+        endpoint_label = (
+            redact_serial_port_for_log(raw_serial)
+            if isinstance(raw_serial, str) and raw_serial
+            else None
+        ) or entry.data.get(CONF_HOST, "unknown")
+        if tests_results is None:
+            raise ConfigEntryNotReady(
+                f"Gateway could not be reached or connection failed at {endpoint_label}. Home Assistant will natively retry caching."
+            )
+
+        if not tests_results.get("Success", False):
+            reason = tests_results.get("Message")
+            if reason in ("password_error", "password_required"):
+                # Home Assistant starts the reauth flow and shows the entry as
+                # "Reauthentication required" instead of "Failed to set up".
+                raise ConfigEntryAuthFailed(f"Gateway rejected the OpenWebNet password ({reason})")
+            raise ConfigEntryNotReady(
+                f"Gateway connection test failed at {endpoint_label}: {reason}"
+            )
+
+        zigbee_inv = getattr(gateway, "zigbee_inventory", None)
+        if (
+            getattr(gateway, "is_zigbee_address_family", False) is True
+            and zigbee_inv is not None
+        ):
+            await zigbee_inv.async_load()
+            zigbee_inv.seed_configured_platforms(configured_platforms)
+
+        _command_worker_count = (
+            int(entry.options[CONF_WORKER_COUNT])
+            if CONF_WORKER_COUNT in entry.options
+            else 1
+        )
+        _session_limit = command_session_limit(gateway.model)
+        if _session_limit is not None and _command_worker_count > _session_limit:
+            LOGGER.warning(
+                "%s The %s accepts at most %d command session(s) but %d were configured; "
+                "the option is lowered to %d.",
+                gateway.log_id,
+                gateway.model,
+                _session_limit,
+                _command_worker_count,
+                _session_limit,
+            )
+            _command_worker_count = _session_limit
+            # Stored, so diagnostics show what runs and the options form does not
+            # resubmit a count it would reject. The update listener is not yet
+            # registered, so this does not trigger it.
+            hass.config_entries.async_update_entry(
+                entry, options={**entry.options, CONF_WORKER_COUNT: _session_limit}
+            )
+
+        device_registry = dr.async_get(hass)
+
+        _mfg = gateway.manufacturer or "BTicino S.p.A."
+        _fw = gateway.firmware
+
+        conn_type = (
+            dr.CONNECTION_ZIGBEE
+            if getattr(gateway, "is_zigbee_address_family", False) is True
+            else dr.CONNECTION_NETWORK_MAC
+        )
+        gateway_device_entry = device_registry.async_get_or_create(
+            config_entry_id=entry.entry_id,
+            connections={(conn_type, entry.data[CONF_MAC])},
+            identifiers={(DOMAIN, gateway.unique_id)},
+            manufacturer=str(_mfg),
+            name=gateway.name,
+            model=gateway.model,
+            sw_version=_fw,
+            serial_number=gateway.mac or None,
         )
 
-    if not tests_results.get("Success", False):
-        reason = tests_results.get("Message")
-        if reason in ("password_error", "password_required"):
-            # Home Assistant starts the reauth flow and shows the entry as
-            # "Reauthentication required" instead of "Failed to set up".
-            raise ConfigEntryAuthFailed(f"Gateway rejected the OpenWebNet password ({reason})")
-        raise ConfigEntryNotReady(
-            f"Gateway connection test failed at {endpoint_label}: {reason}"
+        gateway.device_registry_id = gateway_device_entry.id
+
+        # entry.runtime_data is the only source of truth for the platforms. The
+        # hass.data[DOMAIN][mac] mapping is a deprecated alias sharing the same dict
+        # objects, kept for one release for out-of-tree readers; removed in 2.1.
+        entry.runtime_data = runtime
+        hass.data[DOMAIN][entry.data[CONF_MAC]] = {
+            CONF_ENTITY: gateway,
+            CONF_PLATFORMS: runtime.platforms,
+            CONF_ENTITIES: runtime.entities,
+            "bus_monitor": runtime.bus_monitor,
+        }
+        async_check_primary_links(hass)
+        if (recorder := trace_recorder_of(gateway)) is not None:
+            await recorder.async_resume_if_needed()
+
+        # Start consumers before the platforms enqueue their initial status
+        # requests.  With a bounded command queue, forwarding a large plant before
+        # a sending worker exists can otherwise block setup indefinitely.
+        gateway.listening_worker = entry.async_create_background_task(
+            hass, gateway.listening_loop(), name=f"myhome_{entry.entry_id}_listen"
         )
+        for i in range(_command_worker_count):
+            gateway.sending_workers.append(
+                entry.async_create_background_task(
+                    hass, gateway.sending_loop(i), name=f"myhome_{entry.entry_id}_send_{i}"
+                )
+            )
 
-    zigbee_inv = getattr(gateway, "zigbee_inventory", None)
-    if (
-        getattr(gateway, "is_zigbee_address_family", False) is True
-        and zigbee_inv is not None
-    ):
-        await zigbee_inv.async_load()
-        zigbee_inv.seed_configured_platforms(configured_platforms)
+        if runtime.expose_manager is not None:
+            await runtime.expose_manager.async_start()
 
-    _command_worker_count = (
-        int(entry.options[CONF_WORKER_COUNT])
-        if CONF_WORKER_COUNT in entry.options
-        else 1
-    )
-    _session_limit = command_session_limit(gateway.model)
-    if _session_limit is not None and _command_worker_count > _session_limit:
-        LOGGER.warning(
-            "%s The %s accepts at most %d command session(s) but %d were configured; "
-            "the option is lowered to %d.",
-            gateway.log_id,
-            gateway.model,
-            _session_limit,
-            _command_worker_count,
-            _session_limit,
-        )
-        _command_worker_count = _session_limit
-        # Stored, so diagnostics show what runs and the options form does not
-        # resubmit a count it would reject. The update listener is not yet
-        # registered, so this does not trigger it.
-        hass.config_entries.async_update_entry(
-            entry, options={**entry.options, CONF_WORKER_COUNT: _session_limit}
-        )
-
-    device_registry = dr.async_get(hass)
-
-    _mfg = gateway.manufacturer or "BTicino S.p.A."
-    _fw = gateway.firmware
-
-    conn_type = (
-        dr.CONNECTION_ZIGBEE
-        if getattr(gateway, "is_zigbee_address_family", False) is True
-        else dr.CONNECTION_NETWORK_MAC
-    )
-    gateway_device_entry = device_registry.async_get_or_create(
-        config_entry_id=entry.entry_id,
-        connections={(conn_type, entry.data[CONF_MAC])},
-        identifiers={(DOMAIN, gateway.unique_id)},
-        manufacturer=str(_mfg),
-        name=gateway.name,
-        model=gateway.model,
-        sw_version=_fw,
-        serial_number=gateway.mac or None,
-    )
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
         # Prune companions when any MyHOME entity (enabled or disabled) is manually deleted
         install_removed_entity_companion_pruner(hass, entry)
+
+        # Reload the gateway when a subentry (expose / thermo_switch) is deleted in the UI.
+        # HA's config_subentry_delete dispatches SIGNAL_CONFIG_ENTRY_CHANGED without reloading,
+        # while OptionsFlowWithReload forbids entry.add_update_listener() (HA 2026.12).
+        known_subentry_ids: set[str] = set(getattr(entry, "subentries", None) or ())
+
+        @callback
+        def _on_config_entry_changed(
+            change_type: ConfigEntryChange, changed_entry: ConfigEntry
+        ) -> None:
+            if (
+                change_type is not ConfigEntryChange.UPDATED
+                or changed_entry.entry_id != entry.entry_id
+            ):
+                return
+            current_ids = set(getattr(changed_entry, "subentries", None) or ())
+            removed_ids = known_subentry_ids - current_ids
+            known_subentry_ids.clear()
+            known_subentry_ids.update(current_ids)
+            if removed_ids and changed_entry.state is ConfigEntryState.LOADED:
+                hass.config_entries.async_schedule_reload(entry.entry_id)
+
+        entry.async_on_unload(
+            async_dispatcher_connect(
+                hass, SIGNAL_CONFIG_ENTRY_CHANGED, _on_config_entry_changed
+            )
+        )
 
         # Every platform is now subscribed to gateway messages, so discovery replies
         # can no longer be lost.  Queued from a task because the bounded command
@@ -398,8 +458,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> bo
             hass, gateway.initial_discovery(), name=f"myhome_{entry.entry_id}_discovery"
         )
 
-    if runtime.expose_manager is not None:
-        await runtime.expose_manager.async_start()
+        # Prune orphaned devices with 0 entities from the device registry
+        prune_stale_devices(hass, entry, gateway_device_entry, gateway)
 
         # If a re-enabled/newly loaded secondary now gives a refusing primary (F455/F450)
         # outbound WHO=14 capability, reload the primary once so Lock/Unlock buttons appear.
@@ -420,44 +480,37 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> bo
         await _async_cleanup_failed_setup(hass, entry, gateway, runtime)
         raise
 
-    # Reload the gateway when a subentry (expose / thermo_switch) is deleted in the UI.
-    # HA's config_subentry_delete dispatches SIGNAL_CONFIG_ENTRY_CHANGED without reloading,
-    # while OptionsFlowWithReload forbids entry.add_update_listener() (HA 2026.12).
-    known_subentry_ids: set[str] = set(getattr(entry, "subentries", None) or ())
-
-    @callback
-    def _on_config_entry_changed(
-        change_type: ConfigEntryChange, changed_entry: ConfigEntry
-    ) -> None:
-        if (
-            change_type is not ConfigEntryChange.UPDATED
-            or changed_entry.entry_id != entry.entry_id
-        ):
-            return
-        current_ids = set(getattr(changed_entry, "subentries", None) or ())
-        removed_ids = known_subentry_ids - current_ids
-        known_subentry_ids.clear()
-        known_subentry_ids.update(current_ids)
-        if removed_ids and changed_entry.state is ConfigEntryState.LOADED:
-            hass.config_entries.async_schedule_reload(entry.entry_id)
-
-    entry.async_on_unload(
-        async_dispatcher_connect(
-            hass, SIGNAL_CONFIG_ENTRY_CHANGED, _on_config_entry_changed
-        )
-    )
-
-    # Every platform is now subscribed to gateway messages, so discovery replies
-    # can no longer be lost.  Queued from a task because the bounded command
-    # queue may still be full of the platforms' own status requests.
-    entry.async_create_background_task(
-        hass, gateway.initial_discovery(), name=f"myhome_{entry.entry_id}_discovery"
-    )
-
-    # Prune orphaned devices with 0 entities from the device registry
-    prune_stale_devices(hass, entry, gateway_device_entry, gateway)
-
-    return True
+async def _async_cleanup_failed_setup(
+    hass: HomeAssistant,
+    entry: MyHOMEConfigEntry,
+    gateway: MyHOMEGatewayHandler,
+    runtime: MyHOMERuntimeData,
+) -> None:
+    """Release listeners, background tasks, and serial ports when setup aborts."""
+    listener = getattr(gateway, "listening_worker", None)
+    if isinstance(listener, asyncio.Task) and not listener.done():
+        listener.cancel()
+    for worker in list(getattr(gateway, "sending_workers", ()) or ()):
+        if isinstance(worker, asyncio.Task) and not worker.done():
+            worker.cancel()
+    if runtime.expose_manager is not None:
+        stop_fn = getattr(runtime.expose_manager, "async_stop", None)
+        if callable(stop_fn):
+            stop_res = stop_fn()
+            if inspect.isawaitable(stop_res):
+                with contextlib.suppress(BaseException):
+                    await stop_res
+    close_fn = getattr(gateway, "close_listener", None)
+    if callable(close_fn):
+        close_res = close_fn()
+        if inspect.isawaitable(close_res):
+            with contextlib.suppress(BaseException):
+                await close_res
+    setattr(entry, "runtime_data", None)
+    stale = hass.data.get(DOMAIN, {}).get(entry.data.get(CONF_MAC))
+    if isinstance(stale, dict):
+        stale.pop(CONF_ENTITY, None)
+        stale.pop("bus_monitor", None)
 
 
 async def async_remove_config_entry_device(

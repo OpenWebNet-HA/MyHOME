@@ -46,8 +46,9 @@ def test_bus_frame_zigbee_where_and_busy_nack() -> None:
     assert frame_b.where == "0#00#9"
 
     scs_act = OWNMessage.parse("*4*1*012#9##", gateway=F454Profile())
+    assert scs_act.is_zigbee is False
     frame_scs = BusFrame(direction="rx", raw="*4*1*012#9##", parsed=scs_act)
-    assert frame_scs.where == "012"
+    assert frame_scs.where == "012#9"
 
     busy_parsed = OWNSignaling("*#*6##")
     frame_busy = BusFrame(direction="rx", raw="*#*6##", parsed=busy_parsed)
@@ -191,7 +192,11 @@ async def test_ws_bus_monitor_send_passes_gateway_profile(
         )
         await hass.async_block_till_done()
 
-    parse_spy.assert_called_once_with("*1*1*32818401#9##", gateway=profile)
+    parse_spy.assert_called_with("*1*1*32818401#9##", gateway=profile)
+    assert all(
+        c.args == ("*1*1*32818401#9##",) and c.kwargs == {"gateway": profile}
+        for c in parse_spy.call_args_list
+    )
     sent_msg = gateway.send.await_args.args[0]
     assert sent_msg.is_zigbee is True
     assert sent_msg.zigbee_where == "32818401#9"
@@ -466,4 +471,130 @@ async def test_serial_bus_monitor_dedup_probes_and_who13_decimal_redaction(
         "non-synthetic MAC"
     ]
     assert findings('{"raw": "*#13**10*192*0*2*1##", "m": "*#13**12*0*3*80*0*0*0*2*51##"}', data_file=True) == []
+
+
+async def test_unparsed_raw_frames_truncated_eui64_redaction_and_conftest_constraints(
+    hass: HomeAssistant, tmp_path
+) -> None:
+    """P1-1 & P2-1: unparsed_raw_frames, truncated BusMonitor prefixes, anonymizer, and conftest constraints."""
+    from custom_components.myhome.bus_monitor import BusMonitor, _redact_raw_bus_frame
+    from tests.conftest import _ha_constraint_args, _install_ownd_for_tests
+
+    # 1. BusMonitor / _redact_raw_bus_frame redacts truncated prefixes without ## and hex EUI-64 noise.
+    mon = BusMonitor(dedup_window=0.0)
+    assert _redact_raw_bus_frame("*#13**12*0*18*75*0*1*2*3*4") == "*#13**12*REDACTED"
+    assert _redact_raw_bus_frame("*#13**10*192*168*1") == "*#13**10*REDACTED"
+    assert _redact_raw_bus_frame("*#13*700100#9*#12*1*2*3*4*5*6##") == (
+        "*#13*700100#9*#12*0*0*0*0*0*0##"
+    )
+    assert _redact_raw_bus_frame("*#13**50*192*168*1*1##") == "*#13**50*0*0*0*0##"
+    assert _redact_raw_bus_frame("noise 00:12:4b:00:01:02:03:04") == "noise **REDACTED**"
+    assert _redact_raw_bus_frame("noise 00-12-4B-00-01-02-03-04") == "noise **REDACTED**"
+    assert _redact_raw_bus_frame("plain-noise") == "plain-noise"
+    rec = mon.record_frame(direction="rx", raw="*#13**12*0*18*75*0*1*2*3*4")
+    assert rec.raw == "*#13**12*REDACTED"
+
+    # 2. diagnostics.py scrubs unparsed_raw_frames (even when bus_monitor is None) + compact/hex EUI-64s.
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_SERIAL_PORT: "/dev/serial/by-id/usb-BTicino_3578_SECRET-if00",
+            CONF_MAC: "00:12:4b:00:01:02:03:04",
+            "password": "98765",
+        },
+        unique_id="00:12:4b:00:01:02:03:04",
+    )
+    entry.add_to_hass(hass)
+    fake_gw = SimpleNamespace(
+        gateway=None,
+        mac="00:12:4b:00:01:02:03:04",
+        bus_monitor=None,
+        send_buffer=None,
+        device_health=None,
+        zigbee_inventory=None,
+        serial_runtime=SimpleNamespace(
+            unparsed_raw_frames=collections.deque(
+                [
+                    "*#13**12*0*18*75*0*1*2*3*4",
+                    "*#98765##",
+                    "corrupt 00-12-4b-00-01-02-03-04 00124b0001020304",
+                ]
+            )
+        ),
+    )
+    hass.data.setdefault(DOMAIN, {})["00:12:4b:00:01:02:03:04"] = {
+        CONF_ENTITY: fake_gw,
+        CONF_PLATFORMS: {},
+    }
+    attach_runtime(hass, entry, "00:12:4b:00:01:02:03:04", fake_gw)
+
+    diag = await async_get_config_entry_diagnostics(hass, entry)
+    dumped = json.dumps(diag)
+    assert "00:12:4b" not in dumped.lower()
+    assert "00-12-4b" not in dumped.lower()
+    assert "00124b0001020304" not in dumped.lower()
+    assert "0*18*75*0*1*2*3*4" not in dumped
+    assert "98765" not in dumped
+    assert diag["unparsed_raw_frames"][1] == "*#REDACTED##"
+    assert _redact_serial_paths("x", extra_tokens=("", "abc")) == "x"
+
+    # 3. Anonymizer & findings() catch hyphenated EUI-64, truncated *#13**12*, 16-hex filenames & store keys.
+    anon = Anonymizer("issue_956_3578")
+    raw_blob = (
+        '{"u": "*#13**12*0*18*75*0*1*2*3*4", '
+        '"ip": "*#13**10*192*168*1*50", '
+        '"dash": "00-12-4B-00-01-02-03-04", '
+        '"store": "myhome.zigbee_inventory.00124b0001020304", '
+        '"hex_odd": "*#13**12*aa*bb*cc*dd*ee"}'
+    )
+    hits_before = findings(
+        raw_blob,
+        data_file=True,
+        filename="myhome_trace_00124b0001020304_20261201_120000.jsonl.gz",
+    )
+    assert "non-synthetic MAC" in hits_before
+    assert "LAN address" in hits_before
+    assert findings(
+        "{}",
+        data_file=True,
+        filename="myhome_trace_00124b0001020304_20261201_120000.jsonl.gz",
+    ) == ["non-synthetic MAC"]
+    assert findings(
+        '{"k": "myhome.zigbee_inventory.00124b0001020304"}',
+        data_file=True,
+    ) == ["non-synthetic MAC"]
+
+    cleaned_blob = anon.scrub_text(raw_blob)
+    assert "00-03-50-00-00-00-" in cleaned_blob
+    assert "myhome.zigbee_inventory.000350000000" in cleaned_blob
+    assert "*#13**12*0*0*0*0*0" in cleaned_blob
+    assert findings(
+        cleaned_blob,
+        data_file=True,
+        filename="myhome_trace_0003500000000956_20261201_120000.jsonl.gz",
+    ) == []
+
+    # 4. P2-1: _ha_constraint_args & _install_ownd_for_tests pass -c package_constraints.txt.
+    c_args = _ha_constraint_args()
+    assert c_args == [] or (len(c_args) == 2 and c_args[0] == "-c")
+    with patch("builtins.__import__", side_effect=ImportError("no ha")):
+        assert _ha_constraint_args() == []
+    fake_manifest = tmp_path / "manifest.json"
+    fake_manifest.write_text('{"requirements": ["OWNd==2.1.0b3"]}', encoding="utf-8")
+    calls: list[list[str]] = []
+    with (
+        patch(
+            "tests.conftest._ha_constraint_args",
+            return_value=["-c", "/tmp/package_constraints.txt"],
+        ),
+        patch("tests.conftest._has_paired_ownd_branch", return_value=True),
+        patch("tests.conftest.subprocess.check_call", side_effect=lambda cmd: calls.append(list(cmd)) or 0),
+    ):
+        res_target = _install_ownd_for_tests(
+            str(fake_manifest),
+            env={"GITHUB_ACTIONS": "true", "GITHUB_HEAD_REF": "feat/233-openzigbee-serial"},
+        )
+    assert res_target.endswith("@feat/233-openzigbee-serial")
+    assert "-c" in calls[0] and "/tmp/package_constraints.txt" in calls[0]
+
 

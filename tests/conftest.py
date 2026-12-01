@@ -75,6 +75,22 @@ def _has_paired_ownd_branch(branch: str) -> bool:
     )
 
 
+def _ha_constraint_args() -> list[str]:
+    """Return ``['-c', path]`` when Home Assistant's ``package_constraints.txt`` exists."""
+    try:
+        import homeassistant
+
+        constraints = os.path.join(
+            os.path.dirname(os.path.abspath(homeassistant.__file__)),
+            "package_constraints.txt",
+        )
+        if os.path.isfile(constraints):
+            return ["-c", constraints]
+    except Exception:
+        pass
+    return []
+
+
 def _install_ownd_for_tests(
     manifest_path: str | None = None,
     *,
@@ -83,6 +99,7 @@ def _install_ownd_for_tests(
     """Install OWNd from a paired CI branch, the manifest.json pin, or master if unreleased."""
     active_env = os.environ if env is None else env
     in_ci = bool(active_env.get("GITHUB_ACTIONS"))
+    constraint_args = _ha_constraint_args()
     if manifest_path is None:
         manifest_path = os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -100,6 +117,7 @@ def _install_ownd_for_tests(
                 "-m",
                 "pip",
                 "install",
+                *constraint_args,
                 "--upgrade",
                 "--force-reinstall",
                 target,
@@ -115,7 +133,9 @@ def _install_ownd_for_tests(
 
     if reqs:
         try:
-            subprocess.check_call([sys.executable, "-m", "pip", "install", *reqs])
+            subprocess.check_call(
+                [sys.executable, "-m", "pip", "install", *constraint_args, *reqs]
+            )
             return reqs[0]
         except subprocess.CalledProcessError:
             if not in_ci:
@@ -130,6 +150,7 @@ def _install_ownd_for_tests(
         "-m",
         "pip",
         "install",
+        *constraint_args,
         "--upgrade",
         "--force-reinstall",
         fallback,

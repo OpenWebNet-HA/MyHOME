@@ -48,12 +48,17 @@ from typing import Any
 import yaml
 
 IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
-EUI64 = re.compile(r"\b(?:[0-9A-Fa-f]{2}:){7}[0-9A-Fa-f]{2}\b")
+EUI64 = re.compile(r"(?<![0-9A-Fa-f:-])\b(?:[0-9A-Fa-f]{2}[:-]){7}[0-9A-Fa-f]{2}\b(?![0-9A-Fa-f:-])")
+COMPACT_EUI64_CONTEXT = re.compile(
+    r"(zigbee_inventory\.|myhome_trace_)([0-9A-Fa-f]{16})(?![0-9A-Fa-f])"
+)
 MAC = re.compile(r"(?<![0-9A-Fa-f]{2}:)\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b(?!:[0-9A-Fa-f]{2})")
 WHO13_IPV4 = re.compile(
-    r"(\*#13\*[^*]*\*#?(?:10|13|50|51|52))\*(\d{1,3})\*(\d{1,3})\*(\d{1,3})\*(\d{1,3})\*?##"
+    r"(\*#13\*[^*]*\*#?(?:10|13|50|51|52))\*(\d{1,3})\*(\d{1,3})\*(\d{1,3})\*(\d{1,3})(?:\*?##|(?![0-9*#]))"
 )
-WHO13_MAC = re.compile(r"(\*#13\*[^*]*\*#?12)((?:\*[0-9A-Fa-f]{1,3}){4,8})\*?##")
+WHO13_MAC = re.compile(
+    r"(\*#13\*[^*]*\*#?12)((?:\*[0-9A-Fa-f]{1,3}){4,8})(?:\*?##|(?![0-9A-Fa-f*#]))"
+)
 SERIAL_BY_ID = re.compile(r"/dev/serial/by-(?:id|path)/[^\s\"',]+")
 SYNTHETIC_SERIAL_BY_ID = "/dev/serial/by-id/usb-0000_0000-if00"
 YAML_KEY = re.compile(r"^(\s*)([^\s#][^:]*):(\s*)(.*)$")
@@ -107,11 +112,24 @@ class Anonymizer:
         return self.ips.setdefault(match.group(0), f"192.0.2.{len(self.ips) + 1}")
 
     def eui64(self, match: re.Match[str]) -> str:
+        raw = match.group(0)
+        canon = raw.lower().replace("-", ":")
         base = self._plant_offset(len(self.eui64s))
-        return self.eui64s.setdefault(
-            match.group(0).lower(),
+        synth = self.eui64s.setdefault(
+            canon,
             f"00:03:50:00:00:00:{base >> 8:02x}:{base & 0xFF:02x}",
         )
+        return synth.replace(":", "-") if "-" in raw and ":" not in raw else synth
+
+    def compact_eui64_context(self, match: re.Match[str]) -> str:
+        prefix, hex16 = match.group(1), match.group(2).lower()
+        colon = ":".join(hex16[i : i + 2] for i in range(0, 16, 2))
+        base = self._plant_offset(len(self.eui64s))
+        synth = self.eui64s.setdefault(
+            colon,
+            f"00:03:50:00:00:00:{base >> 8:02x}:{base & 0xFF:02x}",
+        )
+        return f"{prefix}{synth.replace(':', '')}"
 
     def mac(self, match: re.Match[str]) -> str:
         base = self._plant_offset(len(self.macs))
@@ -123,12 +141,14 @@ class Anonymizer:
             return match.group(0)
         dotted = ".".join(str(int(o)) for o in octets)
         synth = self.ips.setdefault(dotted, f"192.0.2.{len(self.ips) + 1}")
-        return f"{match.group(1)}*{synth.replace('.', '*')}##"
+        term = "##" if match.group(0).endswith("##") else ""
+        return f"{match.group(1)}*{synth.replace('.', '*')}{term}"
 
     def who13_mac(self, match: re.Match[str]) -> str:
         parts = match.group(2).lstrip("*").split("*")
         if all(p in ("0", "00", "000") for p in parts):
             return match.group(0)
+        term = "##" if match.group(0).endswith("##") else ""
         if len(parts) == 8 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
             colon = ":".join(f"{int(p):02x}" for p in parts)
             base = self._plant_offset(len(self.eui64s))
@@ -136,7 +156,7 @@ class Anonymizer:
                 colon, f"00:03:50:00:00:00:{base >> 8:02x}:{base & 0xFF:02x}"
             )
             dec_octets = "*".join(str(int(o, 16)) for o in synth.split(":"))
-            return f"{match.group(1)}*{dec_octets}##"
+            return f"{match.group(1)}*{dec_octets}{term}"
         if len(parts) == 6 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
             colon = ":".join(f"{int(p):02x}" for p in parts)
         elif len(parts) == 6 and all(len(p) <= 2 for p in parts):
@@ -144,15 +164,16 @@ class Anonymizer:
         elif all(p.isdigit() for p in parts) and any(int(p) > 255 for p in parts):
             return match.group(0)
         else:
-            return f"{match.group(1)}{'*0' * len(parts)}##"
+            return f"{match.group(1)}{'*0' * len(parts)}{term}"
         number = re.search(r"\d+", self.plant)
         base = int((number.group(0) if number else "0")[-4:], 16) + len(self.macs)
         synth = self.macs.setdefault(colon, f"00:03:50:00:{base >> 8:02x}:{base & 0xFF:02x}")
         dec_octets = "*".join(str(int(o, 16)) for o in synth.split(":"))
-        return f"{match.group(1)}*{dec_octets}##"
+        return f"{match.group(1)}*{dec_octets}{term}"
 
     def scrub_text(self, text: str) -> str:
         text = SERIAL_BY_ID.sub(SYNTHETIC_SERIAL_BY_ID, text)
+        text = COMPACT_EUI64_CONTEXT.sub(self.compact_eui64_context, text)
         text = WHO13_MAC.sub(self.who13_mac, WHO13_IPV4.sub(self.who13_ip, text))
         text = EUI64.sub(self.eui64, text)
         return MAC.sub(self.mac, IPV4.sub(self.ip, text))
@@ -329,7 +350,7 @@ ALLOW_SAMPLES = "privacy-check: allow-samples"
 
 
 DATA_SUFFIXES = (".json", ".yaml", ".yml", ".jsonl")
-TRACE_FILENAME_MAC = re.compile(r"(?:^|_)([0-9a-fA-F]{12})_\d{8}_\d{6}")
+TRACE_FILENAME_MAC = re.compile(r"(?:^|_)([0-9a-fA-F]{16}|[0-9a-fA-F]{12})_\d{8}_\d{6}")
 UNREDACTED_TRACE_HEADER = re.compile(
     r'"schema"\s*:\s*"myhome_bus_trace_v\d+"[^\n]*"redacted"\s*:\s*false'
     r'|"redacted"\s*:\s*false[^\n]*"schema"\s*:\s*"myhome_bus_trace_v\d+"'
@@ -409,10 +430,14 @@ def findings(text: str, data_file: bool = True, *, filename: str = "") -> list[s
         found.append("LAN address")
     has_real_mac = (
         any(
-            not m.lower().startswith("00:03:50:00:")
+            not m.lower().replace("-", ":").startswith("00:03:50:00:")
             for m in EUI64.findall(text) + MAC.findall(text)
         )
         or any(not _is_safe_who13_mac(m.group(2)) for m in WHO13_MAC.finditer(text))
+        or any(
+            not m.group(2).lower().startswith("00035000")
+            for m in COMPACT_EUI64_CONTEXT.finditer(text)
+        )
         or any(
             not m.lower().startswith("00035000")
             for m in TRACE_FILENAME_MAC.findall(filename)
