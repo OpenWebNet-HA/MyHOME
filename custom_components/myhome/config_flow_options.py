@@ -22,6 +22,7 @@ from .const import (
     CONF_GENERATE_EVENTS,
     CONF_IGNORED_ADDRESSES,
     CONF_OWN_PASSWORD,
+    CONF_REAPPLY_ACTUATOR_LOCKS,
     CONF_STANDALONE_ZONES,
     CONF_TRANSITION_MODE,
     CONF_TUNER_PICTURES,
@@ -34,7 +35,13 @@ from .const import (
 )
 from .gateway import command_session_default, command_session_limit
 from .ignored import validate_ignored_addresses
-from .topology import entry_for_mac, entry_mac, entry_primary_mac, topology_signature
+from .topology import (
+    entry_for_mac,
+    entry_is_follower,
+    entry_mac,
+    entry_primary_mac,
+    topology_signature,
+)
 from .typing_compat import flow_schema
 from .where_grammar import validate_standalone_zones
 
@@ -71,6 +78,8 @@ class MyhomeOptionsFlowHandler(
             self.options[CONF_GENERATE_EVENTS] = False
         if CONF_BROADCAST_RESYNC not in self.options:
             self.options[CONF_BROADCAST_RESYNC] = True
+        if CONF_REAPPLY_ACTUATOR_LOCKS not in self.options:
+            self.options[CONF_REAPPLY_ACTUATOR_LOCKS] = False
         if CONF_TRANSITION_MODE not in self.options:
             self.options[CONF_TRANSITION_MODE] = DEFAULT_TRANSITION_MODE
         if CONF_AUTO_JOIN_STREAMING not in self.options:
@@ -140,6 +149,12 @@ class MyhomeOptionsFlowHandler(
                 self.options.update(
                     {CONF_BROADCAST_RESYNC: user_input.get(CONF_BROADCAST_RESYNC, True)}
                 )
+                if CONF_REAPPLY_ACTUATOR_LOCKS in user_input:
+                    self.options[CONF_REAPPLY_ACTUATOR_LOCKS] = bool(
+                        user_input[CONF_REAPPLY_ACTUATOR_LOCKS]
+                    )
+                else:
+                    self.options.setdefault(CONF_REAPPLY_ACTUATOR_LOCKS, False)
                 self.options[CONF_TRANSITION_MODE] = user_input.get(
                     CONF_TRANSITION_MODE, DEFAULT_TRANSITION_MODE
                 )
@@ -382,6 +397,22 @@ class MyhomeOptionsFlowHandler(
                 selector.TextSelector(selector.TextSelectorConfig(multiline=True))
             ),
         }
+
+        if not entry_is_follower(self.config_entry):
+            schema_dict[
+                vol.Optional(
+                    CONF_REAPPLY_ACTUATOR_LOCKS,
+                    description={
+                        "suggested_value": (
+                            submitted.get(CONF_REAPPLY_ACTUATOR_LOCKS, False)
+                            if submitted is not None
+                            and CONF_REAPPLY_ACTUATOR_LOCKS in submitted
+                            else self.options.get(CONF_REAPPLY_ACTUATOR_LOCKS, False)
+                        )
+                    },
+                    default=False,
+                )
+            ] = bool
 
         self._append_audio_schema(schema_dict, user_input=submitted)
         self._append_topology_schema(schema_dict, user_input=submitted)

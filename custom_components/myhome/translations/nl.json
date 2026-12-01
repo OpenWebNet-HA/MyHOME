@@ -330,6 +330,7 @@
           "command_worker_count": "Aantal open command sessies",
           "generate_events": "Genereer gebeurtenissen in Home Assistant voor elk ontvangen bericht",
           "broadcast_resync": "Bevraag groep-/gebied-/algemene adressen na een stille periode",
+          "reapply_actuator_locks": "Actieve actuatorvergrendelingen (WHO 14) opnieuw toepassen bij herverbinding van de gateway",
           "transition_mode": "Methode voor helderheidsovergang",
           "decoder_1_entity": "Decoder 1 — media player-entiteit (bijv. media_player.cambridge_audio_cxn)",
           "decoder_1_source": "Decoder 1 — nummer van de BTicino-bronningang (1–4)",
@@ -372,7 +373,8 @@
           "ignored_addresses": "Negeer vermelde adressen permanent (bijv. 1/74, 1/74#4#01): slaat detectie, entiteiten en storingsregistratie over. Scheid meerdere vermeldingen met nieuwe regels of komma's.",
           "standalone_zones": "Thermostaatzones (1-99, bijv. 2, 7) die niet door de centrale worden beheerd hoewel de installatie er wel een heeft: hun setpoint en modus worden rechtstreeks naar de thermostaat geschreven (`*#4*Z*#14*...`) in plaats van via de centrale (`*#4*#Z*#14*...`). Laat leeg om de integratie dit zelf vanaf de bus te laten bepalen. Gelijk aan `standalone: true` in myhome.yaml.",
           "tuner_pictures": "Eén MHz=URL per regel (bijv. 96.2=/local/radio/one.png): de afbeelding die wordt getoond zolang een tuner op die frequentie staat. Je eigen afbeeldingen; er worden er geen meegeleverd.",
-          "command_worker_count": "Aanbevolen voor de {model}: {session_default}. Hij accepteert maximaal {session_limit} commandosessie(s), en elke sessie gebruikt samen met de eventsessie een van de weinige verbindingen, die ook de Legrand/BTicino-app en andere clients nodig hebben. Verhoog alleen als commando's in de wachtrij komen."
+          "command_worker_count": "Aanbevolen voor de {model}: {session_default}. Hij accepteert maximaal {session_limit} commandosessie(s), en elke sessie gebruikt samen met de eventsessie een van de weinige verbindingen, die ook de Legrand/BTicino-app en andere clients nodig hebben. Verhoog alleen als commando's in de wachtrij komen.",
+          "reapply_actuator_locks": "Verstuurt *14*0*WHERE## opnieuw bij opstarten (vóór de initiële busscan) en bij elke herverbinding van de eventsessie voor actuatoren die in Home Assistant als vergrendeld worden bijgehouden. Handig wanneer stroomonderbrekingen op de SCS-bus vluchtige actuatorvergrendelingen wissen; laat uitgeschakeld als externe clients actuatoren ontgrendelen terwijl Home Assistant niet verbonden is."
         }
       }
     },

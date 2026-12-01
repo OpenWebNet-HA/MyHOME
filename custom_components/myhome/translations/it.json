@@ -330,6 +330,7 @@
           "command_worker_count": "Numero di sessioni di comando simultanee",
           "generate_events": "Genera eventi in Home Assistant per ogni messaggio ricevuto",
           "broadcast_resync": "Interroga gli indirizzi di gruppo/area/generale dopo una finestra di silenzio",
+          "reapply_actuator_locks": "Riapplica i blocchi attuatore attivi (WHO 14) alla riconnessione del gateway",
           "transition_mode": "Metodo di transizione della luminosità",
           "decoder_1_entity": "Decoder 1 — entità lettore multimediale (ad es. media_player.cambridge_audio_cxn)",
           "decoder_1_source": "Decoder 1 — numero dell'ingresso sorgente BTicino (1–4)",
@@ -372,7 +373,8 @@
           "ignored_addresses": "Ignora permanentemente gli indirizzi elencati (es. 1/74, 1/74#4#01): salta il rilevamento, le entità e il tracciamento guasti. Separa le voci con a capo o virgole.",
           "standalone_zones": "Zone termostato (1-99, es. 2, 7) non gestite dalla centrale anche se nell'impianto ne è presente una: il loro setpoint e la modalità vengono scritti direttamente sul termostato (`*#4*Z*#14*...`) invece che tramite la centrale (`*#4*#Z*#14*...`). Lascia vuoto per lasciare che l'integrazione lo rilevi dal bus. Equivale a `standalone: true` in myhome.yaml.",
           "tuner_pictures": "Una voce MHz=URL per riga (es. 96.2=/local/radio/one.png): l'immagine mostrata finché un sintonizzatore è su quella frequenza. Immagini tue; nessuna è inclusa.",
-          "command_worker_count": "Consigliato per il {model}: {session_default}. Accetta al massimo {session_limit} sessione/i di comando, e ognuna, insieme alla sessione eventi, occupa una delle sue poche connessioni, necessarie anche all'app Legrand/BTicino e ad altri client. Aumenta solo se i comandi si accodano."
+          "command_worker_count": "Consigliato per il {model}: {session_default}. Accetta al massimo {session_limit} sessione/i di comando, e ognuna, insieme alla sessione eventi, occupa una delle sue poche connessioni, necessarie anche all'app Legrand/BTicino e ad altri client. Aumenta solo se i comandi si accodano.",
+          "reapply_actuator_locks": "Invia nuovamente *14*0*WHERE## all'avvio (prima della scansione iniziale del bus) e a ogni riconnessione della sessione eventi per gli attuatori tracciati come bloccati in Home Assistant. Utile quando le interruzioni di alimentazione del bus SCS azzerano i blocchi volatili degli attuatori; lasciare disattivato se altri client sbloccano gli attuatori mentre Home Assistant è disconnesso."
         }
       }
     },

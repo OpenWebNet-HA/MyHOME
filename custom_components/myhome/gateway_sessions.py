@@ -423,6 +423,8 @@ class EventSessionRunner:
 
         was_reachable = True
         while not self._terminate_listener:
+            was_connected_before = bool(getattr(self.handler, "is_connected", False))
+            conns_before = int(getattr(self.handler, "event_connections", 0))
             message = await _event_session.get_next()
             self._update_event_watchdog(progress=True)
             last_error = getattr(_event_session, "last_error", None)
@@ -434,6 +436,14 @@ class EventSessionRunner:
                 return
             if message is None:
                 reachable = session_is_open(_event_session)
+                if (
+                    not self._terminate_listener
+                    and reachable
+                    and was_connected_before
+                    and bool(getattr(self.handler, "is_connected", False))
+                    and int(getattr(self.handler, "event_connections", 0)) == conns_before
+                ):
+                    self.handler._on_event_inband_reconnect()
                 if reachable != was_reachable:
                     LOGGER.info(
                         "%s Event session %s.",

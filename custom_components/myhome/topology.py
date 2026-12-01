@@ -242,7 +242,7 @@ def gateway_delegatable_whos(model: str | None, firmware: str | None = None) -> 
     gateways route to ``bt_vct`` when the door-entry riser reaches their bus,
     WHO 6 / 8 for un-identified ``Generic`` gateways (their other subsystems still
     come from the conservative profile), and WHO 14 (actuator lock) for models that
-    accept outbound WHO 14 commands (omitted on ``F450`` / ``F455``).
+    accept outbound WHO 14 commands (omitted on ``F450`` / ``F455`` / ``L4686SDK``).
     """
     whos = set(gateway_supported_whos(model, firmware))
     norm = (model or "").strip().upper()
@@ -304,13 +304,22 @@ def peer_handles_who(peer: Any, who: int) -> bool:
             profile = None
         remote_blocked = getattr(profile, "remote_blocked_who", ()) or ()
         if isinstance(remote_blocked, (tuple, list, set, frozenset)) and 14 in remote_blocked:
-            for attr in ("_profile_supports_who", "profile_supports_who"):
-                if hasattr(peer_type, attr) or attr in peer_dict:
-                    fn = getattr(peer, attr, None)
-                    if callable(fn):
-                        if not bool(fn(14)):
-                            return False
-                        break
+            remote_fn = (
+                getattr(peer, "_is_remote_tcp", None)
+                if (hasattr(peer_type, "_is_remote_tcp") or "_is_remote_tcp" in peer_dict)
+                else None
+            )
+            if callable(remote_fn):
+                if bool(remote_fn()):
+                    return False
+            else:
+                for attr in ("_profile_supports_who", "profile_supports_who"):
+                    if hasattr(peer_type, attr) or attr in peer_dict:
+                        fn = getattr(peer, attr, None)
+                        if callable(fn):
+                            if not bool(fn(14)):
+                                return False
+                            break
         own_who14 = getattr(peer, "_own_supports_who14_commands", None)
         if own_who14 is not None:
             return bool(own_who14)
@@ -334,8 +343,8 @@ def peer_handles_who_tx(peer: Any, who: int) -> bool:
     ``3488``/``F453AV``, WHO 9 on ``H4684``, WHO 15 on ``MH201``), non-loopback
     ``BlockWho`` subsystems on ``F460``, and peers that cannot handle WHO 14.
     """
-    if who == 14 and not peer_handles_who(peer, 14):
-        return False
+    if who == 14:
+        return peer_handles_who(peer, 14)
     fn_tx = defined_callable(peer, "_profile_supports_who_tx", "profile_supports_who_tx")
     if fn_tx is not None:
         if who in DOOR_ENTRY_WHOS:
@@ -818,7 +827,7 @@ class GatewayTopologyMixin:
         if who_int == 14:
             if self._who14_secondary(available_only=True) is not None:
                 return True
-            if self._available and getattr(self, "_own_supports_who14_commands", True) is True:
+            if self._available and peer_handles_who(self, 14):
                 return True
             standby = self._get_standby_gateway()
             return bool(
@@ -949,9 +958,15 @@ class GatewayTopologyMixin:
         from .repairs import async_create_failover_issue
 
         async_create_failover_issue(self.hass, self.mac, standby.mac, self.name, standby.name)
+        if not getattr(self, "_failover_locks_resynced", False):
+            setattr(self, "_failover_locks_resynced", True)
+            resync_fn = getattr(standby, "_schedule_actuator_lock_resync", None)
+            if callable(resync_fn):
+                resync_fn(startup=False)
 
     def _clear_failover(self) -> None:
         """Forget an active failover and resolve its repair issue."""
+        setattr(self, "_failover_locks_resynced", False)
         if not self._failover_active:
             return
         self._failover_active = False
