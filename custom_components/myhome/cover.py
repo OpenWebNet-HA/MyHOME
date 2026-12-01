@@ -1381,9 +1381,10 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
 
             @callback
             def _restore_on_timeout(_now: datetime) -> None:
+                if self._manual_timing_owner is not token:
+                    return
                 self._manual_timing_failsafe_unsub = None
-                if self._manual_timing_owner is token:
-                    self._manual_timing_owner = None
+                self._manual_timing_owner = None
                 self._settles_on_timer = True
                 self._recompute_active_settle()
                 if bool(self._attr_is_opening or self._attr_is_closing):

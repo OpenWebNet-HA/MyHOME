@@ -1340,14 +1340,33 @@ async def test_cover_repair_helpers_fallbacks_and_error_aborts(hass: HomeAssista
     assert resolve_cover_label(hass, "cover.state_only", "Fallback", cover=None) == "State Friendly"
     assert resolve_cover_label(hass, "cover.none_at_all", "Fallback", cover=None) == "Fallback"
 
-    # 3. _resolve_live_cover via registry scan + DATA_INSTANCES EntityComponent (and _is_native_cover with empty device_id)
+    # 3. _resolve_live_cover via registry scan + DATA_INSTANCES EntityComponent (strict config entry + WHO=2 + bus address)
+    from custom_components.myhome.cover import MyHOMECover
+
     ent_reg.async_get_or_create("button", DOMAIN, f"{gw.mac}-btn-22", config_entry=entry)
     cov_23_reg = ent_reg.async_get_or_create(
         "cover", DOMAIN, f"{gw.mac}-2-23", suggested_object_id="patio_23", config_entry=entry
     )
+    cover_23 = MyHOMECover(
+        hass=hass,
+        name="Patio 23",
+        entity_name=None,
+        device_id="23",
+        who="2",
+        where="23",
+        interface=None,
+        advanced=False,
+        manufacturer="BTicino",
+        model="Shutter / Cover",
+        gateway=gw,
+        travel_time=25,
+    )
+    cover_23.hass = hass
+    cover_23.entity_id = cov_23_reg.entity_id
+    cover_23.registry_entry = cov_23_reg
     entry.runtime_data.entities["cover"].clear()
     hass.data.setdefault(DATA_INSTANCES, {})["cover"] = SimpleNamespace(
-        get_entity=lambda eid: cover if eid in (cover.entity_id, cov_23_reg.entity_id) else None
+        get_entity=lambda eid: {cover.entity_id: cover, cov_23_reg.entity_id: cover_23}.get(eid)
     )
     try:
         flow_comp = await async_create_fix_flow(
@@ -1363,7 +1382,9 @@ async def test_cover_repair_helpers_fallbacks_and_error_aborts(hass: HomeAssista
             f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_22",
             {"entry_id": entry.entry_id, "device_id": "", "entity_id": cover.entity_id},
         )
-        assert (await flow_no_dev.async_step_init())["type"] == "menu"
+        aborted_no_dev = await flow_no_dev.async_step_init()
+        assert aborted_no_dev["type"] == "abort" and aborted_no_dev["reason"] == "cover_missing"
+        assert flow_no_dev._is_native_cover(cover, cover.entity_id) is False
     finally:
         hass.data[DATA_INSTANCES].pop("cover", None)
 
@@ -1463,7 +1484,7 @@ async def test_cover_repair_helpers_fallbacks_and_error_aborts(hass: HomeAssista
         f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_22",
         {"entry_id": entry.entry_id, "device_id": "22", "entity_id": cover.entity_id},
     )
-    cover._attr_is_closing = True
+    await f_stop_err.async_step_timed_close_ready(user_input={})
     with patch.object(cover, "async_stop_cover", AsyncMock(side_effect=HomeAssistantError("Stop NACK"))):
         res_err = await f_stop_err.async_step_timed_close_stop(user_input={})
         assert res_err["type"] == "abort" and res_err["reason"] == "save_failed"
@@ -1493,7 +1514,7 @@ async def test_cover_repair_helpers_fallbacks_and_error_aborts(hass: HomeAssista
         f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_22",
         {"entry_id": entry.entry_id, "device_id": "22", "entity_id": cover.entity_id},
     )
-    cover._attr_is_opening = True
+    await f_open_stop_err.async_step_timed_open_ready(user_input={})
     with patch.object(cover, "async_stop_cover", AsyncMock(side_effect=HomeAssistantError("Stop NACK"))):
         res_err = await f_open_stop_err.async_step_timed_open_stop(user_input={})
         assert res_err["type"] == "abort" and res_err["reason"] == "save_failed"
@@ -1546,5 +1567,940 @@ async def test_cover_repair_helpers_fallbacks_and_error_aborts(hass: HomeAssista
     }
 
     await cover.async_will_remove_from_hass()
+    await cover_23.async_will_remove_from_hass()
+
+
+@pytest.mark.asyncio
+async def test_cover_manual_calibration_repair_flow_rejects_reused_entity_id_and_mismatched_target(
+    hass: HomeAssistant,
+) -> None:
+    """Repair flow requires matching config entry, WHO=2, and bus address; reused entity IDs abort cover_missing."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from homeassistant.helpers import entity_registry as er
+    from homeassistant.helpers.entity_component import DATA_INSTANCES
+
+    from custom_components.myhome.cover import MyHOMECover
+    from custom_components.myhome.repairs import (
+        ISSUE_COVER_CALIBRATION_CUTOFF,
+        async_create_fix_flow,
+    )
+
+    entry1, gw1, orig_cover = _make_real_cover_repair_env(
+        hass,
+        mac="00:03:50:00:00:11",
+        device_id="22",
+        where="22",
+        interface=None,
+        name="Original Cover",
+        object_id="reused_shutter",
+    )
+    saved_entity_id = orig_cover.entity_id
+    issue_id = f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry1.entry_id}_22"
+    issue_data = {
+        "entry_id": entry1.entry_id,
+        "device_id": "22",
+        "entity_id": saved_entity_id,
+        "cover_name": "Original Cover",
+    }
+
+    # Remove the original cover from runtime and entity registry
+    ent_reg = er.async_get(hass)
+    await orig_cover.async_will_remove_from_hass()
+    ent_reg.async_remove(saved_entity_id)
+
+    # 1. Another WHO=2 cover on the SAME gateway (different bus address "23") reuses the old entity_id
+    other_addr_reg = ent_reg.async_get_or_create(
+        "cover", DOMAIN, f"{gw1.mac}-2-23", suggested_object_id="reused_shutter", config_entry=entry1
+    )
+    assert other_addr_reg.entity_id == saved_entity_id
+    other_addr_cover = MyHOMECover(
+        hass=hass,
+        name="Other Address Cover",
+        entity_name=None,
+        device_id="23",
+        who="2",
+        where="23",
+        interface=None,
+        advanced=False,
+        manufacturer="BTicino",
+        model="Shutter / Cover",
+        gateway=gw1,
+        travel_time=25,
+    )
+    other_addr_cover.hass = hass
+    other_addr_cover.entity_id = other_addr_reg.entity_id
+    other_addr_cover.registry_entry = other_addr_reg
+    entry1.runtime_data.entities["cover"] = {"23": other_addr_cover}
+
+    hass.data.setdefault(DATA_INSTANCES, {})["cover"] = SimpleNamespace(
+        get_entity=lambda eid: other_addr_cover if eid == saved_entity_id else None
+    )
+    try:
+        flow_reused_addr = await async_create_fix_flow(hass, issue_id, issue_data)
+        assert (await flow_reused_addr.async_step_init()) == {
+            "type": "abort",
+            "flow_id": flow_reused_addr.flow_id,
+            "handler": flow_reused_addr.handler,
+            "reason": "cover_missing",
+            "description_placeholders": None,
+        }
+        res_close = await flow_reused_addr.async_step_timed_close_ready(user_input={})
+        assert res_close["type"] == "abort" and res_close["reason"] == "cover_missing"
+        res_open = await flow_reused_addr.async_step_timed_open_ready(user_input={})
+        assert res_open["type"] == "abort" and res_open["reason"] == "cover_missing"
+        assert gw1.deliveries == []
+    finally:
+        hass.data[DATA_INSTANCES].pop("cover", None)
+
+    await other_addr_cover.async_will_remove_from_hass()
+    ent_reg.async_remove(other_addr_reg.entity_id)
+
+    # 2. Another WHO=2 cover on a DIFFERENT gateway (same bus address "22") reuses the old entity_id
+    entry2, gw2, other_gw_cover = _make_real_cover_repair_env(
+        hass,
+        mac="00:03:50:00:00:22",
+        device_id="22",
+        where="22",
+        interface=None,
+        name="Other Gateway Cover",
+        object_id="reused_shutter",
+    )
+    assert other_gw_cover.entity_id == saved_entity_id
+    hass.data.setdefault(DATA_INSTANCES, {})["cover"] = SimpleNamespace(
+        get_entity=lambda eid: other_gw_cover if eid == saved_entity_id else None
+    )
+    try:
+        flow_other_gw = await async_create_fix_flow(hass, issue_id, issue_data)
+        res_gw = await flow_other_gw.async_step_timed_close_ready(user_input={})
+        assert res_gw["type"] == "abort" and res_gw["reason"] == "cover_missing"
+        assert gw1.deliveries == []
+        assert gw2.deliveries == []
+
+        # Also verify _cover_matches_target rejects mismatched config_entry even if placed in runtime.entities
+        entry1.runtime_data.entities["cover"] = {"22": other_gw_cover}
+        res_gw_rt = await flow_other_gw.async_step_timed_close_ready(user_input={})
+        assert res_gw_rt["type"] == "abort" and res_gw_rt["reason"] == "cover_missing"
+        entry1.runtime_data.entities["cover"].clear()
+    finally:
+        hass.data[DATA_INSTANCES].pop("cover", None)
+
+    await other_gw_cover.async_will_remove_from_hass()
+    ent_reg.async_remove(other_gw_cover.entity_id)
+
+    # 3. A WHO=1 impulse cover on the SAME gateway & SAME bus address "22" reuses the old entity_id
+    who1_reg = ent_reg.async_get_or_create(
+        "cover", DOMAIN, f"{gw1.mac}-1-22", suggested_object_id="reused_shutter", config_entry=entry1
+    )
+    assert who1_reg.entity_id == saved_entity_id
+    who1_cover = SimpleNamespace(
+        _who="1",
+        _device_id="22",
+        _gateway_handler=gw1,
+        entity_id=who1_reg.entity_id,
+        registry_entry=who1_reg,
+        async_close_cover=AsyncMock(),
+        async_open_cover=AsyncMock(),
+    )
+    entry1.runtime_data.entities["cover"] = {"22": who1_cover}
+    hass.data.setdefault(DATA_INSTANCES, {})["cover"] = SimpleNamespace(
+        get_entity=lambda eid: who1_cover if eid == saved_entity_id else None
+    )
+    try:
+        flow_who1 = await async_create_fix_flow(hass, issue_id, issue_data)
+        res_who1 = await flow_who1.async_step_timed_close_ready(user_input={})
+        assert res_who1["type"] == "abort" and res_who1["reason"] == "cover_missing"
+        who1_cover.async_close_cover.assert_not_called()
+        who1_cover.async_open_cover.assert_not_called()
+    finally:
+        entry1.runtime_data.entities["cover"].clear()
+        hass.data[DATA_INSTANCES].pop("cover", None)
+    ent_reg.async_remove(who1_reg.entity_id)
+
+    # 4. A third-party integration cover reuses the old entity_id
+    foreign_cover = SimpleNamespace(
+        entity_id=saved_entity_id,
+        async_close_cover=AsyncMock(),
+        async_open_cover=AsyncMock(),
+    )
+    hass.data.setdefault(DATA_INSTANCES, {})["cover"] = SimpleNamespace(
+        get_entity=lambda eid: foreign_cover if eid == saved_entity_id else None
+    )
+    try:
+        flow_foreign = await async_create_fix_flow(hass, issue_id, issue_data)
+        res_foreign = await flow_foreign.async_step_timed_open_ready(user_input={})
+        assert res_foreign["type"] == "abort" and res_foreign["reason"] == "cover_missing"
+        foreign_cover.async_close_cover.assert_not_called()
+        foreign_cover.async_open_cover.assert_not_called()
+    finally:
+        hass.data[DATA_INSTANCES].pop("cover", None)
+
+    # 5. Missing/unknown entry_id, mismatched registry_entry/missing config_entry, or disabled registry entry abort cover_missing
+    flow_unknown_entry = await async_create_fix_flow(
+        hass,
+        f"{ISSUE_COVER_CALIBRATION_CUTOFF}_nonexistent_22",
+        {"entry_id": "nonexistent", "device_id": "22", "entity_id": saved_entity_id},
+    )
+    res_unknown = await flow_unknown_entry.async_step_init()
+    assert res_unknown["type"] == "abort" and res_unknown["reason"] == "cover_missing"
+
+    mismatched_reg_cover = SimpleNamespace(
+        _who="2",
+        _device_id="22",
+        _gateway_handler=SimpleNamespace(config_entry=None),
+        registry_entry=SimpleNamespace(config_entry_id=entry2.entry_id),
+        entity_id=saved_entity_id,
+    )
+    orphan_cover = SimpleNamespace(
+        _who="2",
+        _device_id="22",
+        _gateway_handler=SimpleNamespace(config_entry=None),
+        registry_entry=None,
+        entity_id=saved_entity_id,
+    )
+    for bad_cov in (mismatched_reg_cover, orphan_cover):
+        entry1.runtime_data.entities["cover"] = {"22": bad_cov}
+        flow_bad = await async_create_fix_flow(hass, issue_id, issue_data)
+        res_bad = await flow_bad.async_step_init()
+        assert res_bad["type"] == "abort" and res_bad["reason"] == "cover_missing"
+    entry1.runtime_data.entities["cover"].clear()
+
+    # 6. Genuine renamed WHO=2 cover (including legacy unique_id without WHO) resolves and updates _entity_id;
+    #    a mismatched bus address returned by DATA_INSTANCES or unloaded runtime_data=None still aborts cover_missing.
+    legacy_reg = ent_reg.async_get_or_create(
+        "cover",
+        DOMAIN,
+        f"{gw1.mac}-22",
+        suggested_object_id="renamed_original_cover",
+        config_entry=entry1,
+    )
+    wrong_dev_cover = SimpleNamespace(
+        _who="2",
+        _device_id="99",
+        _gateway_handler=gw1,
+        registry_entry=legacy_reg,
+        entity_id=legacy_reg.entity_id,
+    )
+    hass.data.setdefault(DATA_INSTANCES, {})["cover"] = SimpleNamespace(
+        get_entity=lambda eid: wrong_dev_cover if eid == legacy_reg.entity_id else None
+    )
+    try:
+        flow_wrong_dev = await async_create_fix_flow(hass, issue_id, issue_data)
+        res_wrong_dev = await flow_wrong_dev.async_step_init()
+        assert res_wrong_dev["type"] == "abort" and res_wrong_dev["reason"] == "cover_missing"
+    finally:
+        hass.data[DATA_INSTANCES].pop("cover", None)
+
+    saved_runtime = entry1.runtime_data
+    entry1.runtime_data = None
+    try:
+        flow_unloaded_rt = await async_create_fix_flow(hass, issue_id, issue_data)
+        res_unloaded_rt = await flow_unloaded_rt.async_step_init()
+        assert res_unloaded_rt["type"] == "abort" and res_unloaded_rt["reason"] == "cover_missing"
+    finally:
+        entry1.runtime_data = saved_runtime
+
+    renamed_cover = MyHOMECover(
+        hass=hass,
+        name="Renamed Original",
+        entity_name=None,
+        device_id="22",
+        who="2",
+        where="22",
+        interface=None,
+        advanced=False,
+        manufacturer="BTicino",
+        model="Shutter / Cover",
+        gateway=gw1,
+        travel_time=25,
+    )
+    renamed_cover.hass = hass
+    renamed_cover.entity_id = legacy_reg.entity_id
+    renamed_cover.registry_entry = legacy_reg
+    hass.data.setdefault(DATA_INSTANCES, {})["cover"] = SimpleNamespace(
+        get_entity=lambda eid: renamed_cover if eid == legacy_reg.entity_id else None
+    )
+    try:
+        flow_renamed = await async_create_fix_flow(hass, issue_id, issue_data)
+        res_ok = await flow_renamed.async_step_init()
+        assert res_ok["type"] == "menu"
+        assert flow_renamed._entity_id == legacy_reg.entity_id
+    finally:
+        hass.data[DATA_INSTANCES].pop("cover", None)
+    await renamed_cover.async_will_remove_from_hass()
+
+
+@pytest.mark.asyncio
+async def test_cover_manual_calibration_repair_flow_expired_session_does_not_stop_newer_run(
+    hass: HomeAssistant,
+) -> None:
+    """After session A expires and session B starts moving, Stop or dismiss in A leaves B running."""
+    from datetime import timedelta
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from homeassistant.util import dt as dt_util
+    from OWNd.message import OWNEvent
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+    from custom_components.myhome.cover import MANUAL_TIMING_RUN_TIMEOUT
+    from custom_components.myhome.repairs import (
+        ISSUE_COVER_CALIBRATION_CUTOFF,
+        async_create_fix_flow,
+    )
+
+    entry, gw, cover = _make_real_cover_repair_env(
+        hass,
+        mac="00:03:50:00:00:12",
+        device_id="31",
+        where="31",
+        interface=None,
+        name="Balcony Shutter",
+        object_id="balcony_shutter",
+    )
+    issue_id = f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_31"
+    issue_data = {
+        "entry_id": entry.entry_id,
+        "device_id": "31",
+        "entity_id": cover.entity_id,
+        "cover_name": "Balcony Shutter",
+    }
+
+    # 1. Session A starts closing, times out (330s failsafe), then Session B starts closing.
+    #    Pressing Stop in A must NOT stop B or clear B's ownership/timer suppression.
+    flow_a1 = await async_create_fix_flow(hass, issue_id, issue_data)
+    step_a1 = await flow_a1.async_step_timed_close_ready(user_input={})
+    assert step_a1["step_id"] == "timed_close_stop"
+    assert cover._manual_timing_owner is flow_a1
+    assert cover.is_closing is True
+
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=MANUAL_TIMING_RUN_TIMEOUT + 1))
+    await hass.async_block_till_done()
+    cover.handle_event(OWNEvent.parse("*2*0*31##"))
+    assert cover._manual_timing_owner is None
+    assert cover.is_closing is False
+
+    gw.deliveries.clear()
+    flow_b1 = await async_create_fix_flow(hass, issue_id, issue_data)
+    with patch("custom_components.myhome.cover.time.monotonic", return_value=2000.0):
+        step_b1 = await flow_b1.async_step_timed_close_ready(user_input={})
+        cover.handle_event(OWNEvent.parse("*2*2*31##"))
+    assert step_b1["step_id"] == "timed_close_stop"
+    assert cover._manual_timing_owner is flow_b1
+    assert cover._settles_on_timer is False
+    assert cover.is_closing is True
+    assert [f for f, _ in gw.deliveries] == ["*2*2*31##"]
+
+    # Pressing Stop in expired A routes A to retry without sending STOP to B
+    res_a1_stop = await flow_a1.async_step_timed_close_stop(user_input={})
+    assert res_a1_stop["step_id"] == "timed_close_retry"
+    assert [f for f, _ in gw.deliveries] == ["*2*2*31##"]
+    assert cover.is_closing is True
+    assert cover._manual_timing_owner is flow_b1
+    assert cover._settles_on_timer is False
+
+    # Session B still completes its own Stop cleanly
+    orig_send = gw.send.side_effect
+
+    async def _send_with_stop_echo(message):
+        fut = await orig_send(message)
+        if str(message) == "*2*0*31##":
+            cover.handle_event(OWNEvent.parse("*2*0*31##"))
+        return fut
+
+    with patch("custom_components.myhome.cover.time.monotonic", return_value=2024.5):
+        gw.send.side_effect = _send_with_stop_echo
+        res_b1_stop = await flow_b1.async_step_timed_close_stop(user_input={})
+        gw.send.side_effect = orig_send
+    assert res_b1_stop["step_id"] == "timed_close_check"
+    assert res_b1_stop["description_placeholders"]["down"] == "24.5"
+    assert [f for f, _ in gw.deliveries] == ["*2*2*31##", "*2*0*31##"]
+
+    # 2. Session A starts closing, times out, then Session B starts closing.
+    #    Dismissing A's dialog (async_remove) must NOT stop B or clear B's ownership.
+    flow_a2 = await async_create_fix_flow(hass, issue_id, issue_data)
+    await flow_a2.async_step_timed_close_ready(user_input={})
+    assert cover._manual_timing_owner is flow_a2
+
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=MANUAL_TIMING_RUN_TIMEOUT + 1))
+    await hass.async_block_till_done()
+    cover.handle_event(OWNEvent.parse("*2*0*31##"))
+    assert cover._manual_timing_owner is None
+
+    gw.deliveries.clear()
+    flow_b2 = await async_create_fix_flow(hass, issue_id, issue_data)
+    with patch("custom_components.myhome.cover.time.monotonic", return_value=3000.0):
+        await flow_b2.async_step_timed_close_ready(user_input={})
+        cover.handle_event(OWNEvent.parse("*2*2*31##"))
+    assert cover._manual_timing_owner is flow_b2
+    assert cover.is_closing is True
+    assert [f for f, _ in gw.deliveries] == ["*2*2*31##"]
+
+    flow_a2.async_remove()
+    await hass.async_block_till_done()
+    assert [f for f, _ in gw.deliveries] == ["*2*2*31##"]
+    assert cover.is_closing is True
+    assert cover._manual_timing_owner is flow_b2
+    assert cover._settles_on_timer is False
+
+    # Session B finishes cleanly
+    with patch("custom_components.myhome.cover.time.monotonic", return_value=3025.0):
+        gw.send.side_effect = _send_with_stop_echo
+        res_b2_stop = await flow_b2.async_step_timed_close_stop(user_input={})
+        gw.send.side_effect = orig_send
+    assert res_b2_stop["step_id"] == "timed_close_check"
+    assert res_b2_stop["description_placeholders"]["down"] == "25.0"
+
+    # 3. Same guarantee on timed OPEN runs: expired A cannot stop B via Stop or dismiss
+    flow_a3 = await async_create_fix_flow(hass, issue_id, issue_data)
+    await flow_a3.async_step_timed_open_ready(user_input={})
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=MANUAL_TIMING_RUN_TIMEOUT + 1))
+    await hass.async_block_till_done()
+    cover.handle_event(OWNEvent.parse("*2*0*31##"))
+
+    gw.deliveries.clear()
+    flow_b3 = await async_create_fix_flow(hass, issue_id, issue_data)
+    await flow_b3.async_step_timed_open_ready(user_input={})
+    assert cover._manual_timing_owner is flow_b3
+    assert cover.is_opening is True
+    assert [f for f, _ in gw.deliveries] == ["*2*1*31##"]
+
+    res_a3 = await flow_a3.async_step_timed_open_stop(user_input={})
+    assert res_a3["step_id"] == "timed_open_retry"
+    assert [f for f, _ in gw.deliveries] == ["*2*1*31##"]
+    assert cover.is_opening is True
+    assert cover._manual_timing_owner is flow_b3
+
+    flow_a3.async_remove()
+    await hass.async_block_till_done()
+    assert [f for f, _ in gw.deliveries] == ["*2*1*31##"]
+    assert cover.is_opening is True
+    assert cover._manual_timing_owner is flow_b3
+
+    flow_b3.async_remove()
+    await hass.async_block_till_done()
+    cover.handle_event(OWNEvent.parse("*2*0*31##"))
+
+    # 4. If A loses ownership during _start_motion() (e.g. another session takes over mid-await),
+    #    A routes to retry without sending STOP to the new owner.
+    gw.deliveries.clear()
+    flow_a4 = await async_create_fix_flow(hass, issue_id, issue_data)
+    flow_b4 = await async_create_fix_flow(hass, issue_id, issue_data)
+
+    async def _hijack_during_close() -> None:
+        cover.end_manual_timing(flow_a4)
+        assert cover.begin_manual_timing(flow_b4) is True
+        cover._attr_is_closing = True
+
+    with patch.object(cover, "async_close_cover", side_effect=_hijack_during_close):
+        res_a4 = await flow_a4.async_step_timed_close_ready(user_input={})
+    assert res_a4["step_id"] == "timed_close_retry"
+    assert gw.deliveries == []
+    assert cover.is_closing is True
+    assert cover._manual_timing_owner is flow_b4
+    cover.end_manual_timing(flow_b4)
+    cover._attr_is_closing = False
+
+    # 5. Expired A also cannot stop a normal/auto-calibration movement where _manual_timing_owner is None
+    flow_a5 = await async_create_fix_flow(hass, issue_id, issue_data)
+    await flow_a5.async_step_timed_close_ready(user_input={})
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=MANUAL_TIMING_RUN_TIMEOUT + 1))
+    await hass.async_block_till_done()
+    cover.handle_event(OWNEvent.parse("*2*0*31##"))
+    assert cover._manual_timing_owner is None
+
+    gw.deliveries.clear()
+    await cover.async_close_cover()
+    assert cover.is_closing is True
+    assert cover._manual_timing_owner is None
+    assert [f for f, _ in gw.deliveries] == ["*2*2*31##"]
+
+    res_a5 = await flow_a5.async_step_timed_close_stop(user_input={})
+    assert res_a5["step_id"] == "timed_close_retry"
+    assert [f for f, _ in gw.deliveries] == ["*2*2*31##"]
+    assert cover.is_closing is True
+
+    flow_a5._moving = True
+    flow_a5._manual_timing_cover = cover
+    flow_a5.async_remove()
+    await hass.async_block_till_done()
+    assert [f for f, _ in gw.deliveries] == ["*2*2*31##"]
+    assert cover.is_closing is True
+    cover.handle_event(OWNEvent.parse("*2*0*31##"))
+
+    # 6. _owns_manual_timing edge branches: cover=None and minimal cover stub without begin_manual_timing
+    assert flow_a4._owns_manual_timing(None) is False
+    stub_cover = SimpleNamespace(
+        is_closing=True,
+        async_stop_cover=AsyncMock(),
+    )
+    flow_a4._manual_timing_cover = stub_cover
+    assert flow_a4._owns_manual_timing(stub_cover) is True
+    flow_a4._moving = True
+    flow_a4.async_remove()
+    await hass.async_block_till_done()
+    stub_cover.async_stop_cover.assert_awaited_once()
+    assert flow_a4._owns_manual_timing(stub_cover) is False
+
+    await cover.async_will_remove_from_hass()
+
+
+@pytest.mark.asyncio
+async def test_cover_manual_calibration_repair_flow_canonical_ids_disabled_shadowing_and_dismiss_race(
+    hass: HomeAssistant,
+) -> None:
+    """Cover canonical bus IDs, disabled runtime covers, registry shadowing, mid-run reuse, and dismiss race."""
+    from types import SimpleNamespace
+
+    from homeassistant.helpers import entity_registry as er
+    from homeassistant.helpers.entity_component import DATA_INSTANCES
+    from OWNd.message import OWNEvent
+
+    from custom_components.myhome.cover import MyHOMECover
+    from custom_components.myhome.repairs import (
+        ISSUE_COVER_CALIBRATION_CUTOFF,
+        async_create_fix_flow,
+    )
+
+    ent_reg = er.async_get(hass)
+
+    # 1. Legacy "2-" prefixed _device_id ("2-22") and zero-padded "0004" / "04" resolve cleanly,
+    #    while bare "2-" or unrelated bus addresses still abort cover_missing.
+    entry, gw, prefixed_cover = _make_real_cover_repair_env(
+        hass,
+        mac="00:03:50:00:00:13",
+        device_id="2-22",
+        where="22",
+        interface=None,
+        name="Prefixed Cover",
+        object_id="prefixed_shutter",
+    )
+    flow_prefixed = await async_create_fix_flow(
+        hass,
+        f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_22",
+        {
+            "entry_id": entry.entry_id,
+            "device_id": "22",
+            "entity_id": prefixed_cover.entity_id,
+        },
+    )
+    assert (await flow_prefixed.async_step_init())["type"] == "menu"
+
+    # Also verify registry + DATA_INSTANCES path with "2-22" cover and "22" issue
+    entry.runtime_data.entities["cover"].clear()
+    hass.data.setdefault(DATA_INSTANCES, {})["cover"] = SimpleNamespace(
+        get_entity=lambda eid: prefixed_cover if eid == prefixed_cover.entity_id else None
+    )
+    try:
+        flow_prefixed_reg = await async_create_fix_flow(
+            hass,
+            f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_22",
+            {
+                "entry_id": entry.entry_id,
+                "device_id": "22",
+                "entity_id": "",
+            },
+        )
+        assert (await flow_prefixed_reg.async_step_init())["type"] == "menu"
+
+        flow_empty_prefix = await async_create_fix_flow(
+            hass,
+            f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_empty",
+            {"entry_id": entry.entry_id, "device_id": "2-", "entity_id": prefixed_cover.entity_id},
+        )
+        res_empty = await flow_empty_prefix.async_step_init()
+        assert res_empty["type"] == "abort" and res_empty["reason"] == "cover_missing"
+    finally:
+        hass.data[DATA_INSTANCES].pop("cover", None)
+
+    # Zero-padded "0004#4#01" issue resolves live "04#4#01" cover (and vice versa)
+    padded_reg = ent_reg.async_get_or_create(
+        "cover", DOMAIN, f"{gw.mac}-2-04#4#01", suggested_object_id="routed_04", config_entry=entry
+    )
+    padded_cover = MyHOMECover(
+        hass=hass,
+        name="Routed 04",
+        entity_name=None,
+        device_id="04#4#01",
+        who="2",
+        where="04",
+        interface="01",
+        advanced=False,
+        manufacturer="BTicino",
+        model="Shutter / Cover",
+        gateway=gw,
+        travel_time=25,
+    )
+    padded_cover.hass = hass
+    padded_cover.entity_id = padded_reg.entity_id
+    padded_cover.registry_entry = padded_reg
+    entry.runtime_data.entities["cover"] = {"04#4#01": padded_cover}
+
+    flow_padded = await async_create_fix_flow(
+        hass,
+        f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_0004_4_01",
+        {"entry_id": entry.entry_id, "device_id": "0004#4#01", "entity_id": ""},
+    )
+    assert (await flow_padded.async_step_init())["type"] == "menu"
+    # Different interface must NOT match
+    flow_diff_iface = await async_create_fix_flow(
+        hass,
+        f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_0004_4_02",
+        {"entry_id": entry.entry_id, "device_id": "0004#4#02", "entity_id": padded_cover.entity_id},
+    )
+    res_diff_iface = await flow_diff_iface.async_step_init()
+    assert res_diff_iface["type"] == "abort" and res_diff_iface["reason"] == "cover_missing"
+    await padded_cover.async_will_remove_from_hass()
+
+    # 2. Stale/unloaded legacy registry entry ordered before the live WHO=2 entry must not shadow it
+    entry.runtime_data.entities["cover"].clear()
+    stale_legacy_reg = ent_reg.async_get_or_create(
+        "cover", DOMAIN, f"{gw.mac}-45", suggested_object_id="stale_45", config_entry=entry
+    )
+    live_45_reg = ent_reg.async_get_or_create(
+        "cover", DOMAIN, f"{gw.mac}-2-45", suggested_object_id="live_45", config_entry=entry
+    )
+    live_45 = MyHOMECover(
+        hass=hass,
+        name="Live 45",
+        entity_name=None,
+        device_id="45",
+        who="2",
+        where="45",
+        interface=None,
+        advanced=False,
+        manufacturer="BTicino",
+        model="Shutter / Cover",
+        gateway=gw,
+        travel_time=25,
+    )
+    live_45.hass = hass
+    live_45.entity_id = live_45_reg.entity_id
+    live_45.registry_entry = live_45_reg
+    hass.data.setdefault(DATA_INSTANCES, {})["cover"] = SimpleNamespace(
+        get_entity=lambda eid: live_45 if eid == live_45_reg.entity_id else None
+    )
+    try:
+        assert stale_legacy_reg.entity_id != live_45_reg.entity_id
+        flow_shadow = await async_create_fix_flow(
+            hass,
+            f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_45",
+            {"entry_id": entry.entry_id, "device_id": "45", "entity_id": ""},
+        )
+        res_shadow = await flow_shadow.async_step_init()
+        assert res_shadow["type"] == "menu"
+        assert flow_shadow._entity_id == live_45_reg.entity_id
+    finally:
+        hass.data[DATA_INSTANCES].pop("cover", None)
+
+    # 3. Disabled cover or non-cover domain still present in runtime.entities["cover"] is rejected
+    entry.runtime_data.entities["cover"] = {"45": live_45}
+    ent_reg.async_update_entity(live_45_reg.entity_id, disabled_by=er.RegistryEntryDisabler.USER)
+    # Note: live_45.registry_entry still holds the stale pre-disable snapshot!
+    flow_disabled = await async_create_fix_flow(
+        hass,
+        f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_45",
+        {"entry_id": entry.entry_id, "device_id": "45", "entity_id": live_45_reg.entity_id},
+    )
+    res_disabled = await flow_disabled.async_step_init()
+    assert res_disabled["type"] == "abort" and res_disabled["reason"] == "cover_missing"
+
+    non_cover_stub = SimpleNamespace(
+        _who="2",
+        _device_id="45",
+        _gateway_handler=gw,
+        registry_entry=SimpleNamespace(
+            domain="light",
+            disabled_by=None,
+            config_entry_id=entry.entry_id,
+        ),
+        entity_id="light.not_a_cover",
+    )
+    entry.runtime_data.entities["cover"] = {"45": non_cover_stub}
+    flow_non_cover = await async_create_fix_flow(
+        hass,
+        f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_45",
+        {"entry_id": entry.entry_id, "device_id": "45", "entity_id": "light.not_a_cover"},
+    )
+    res_non_cover = await flow_non_cover.async_step_init()
+    assert res_non_cover["type"] == "abort" and res_non_cover["reason"] == "cover_missing"
+
+    # Re-enable for tests 4 & 5
+    entry.runtime_data.entities["cover"] = {"45": live_45}
+    live_45.registry_entry = ent_reg.async_update_entity(live_45_reg.entity_id, disabled_by=None)
+
+    # 4. Dismiss race (non-eager task scheduling): active A is dismissed via async_remove(), releasing
+    #    ownership and scheduling STOP; before A's deferred stop coroutine runs:
+    #    (a) Session B claims ownership -> A's deferred stop must NOT stop B.
+    #    (b) _run_generation advances -> A's deferred stop must NOT stop the newer movement.
+    #    (c) Cover already stopped -> A's deferred stop sends no redundant STOP.
+    for race_mode in ("new_owner", "new_gen", "already_stopped"):
+        gw.deliveries.clear()
+        flow_a = await async_create_fix_flow(
+            hass,
+            f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_45",
+            {"entry_id": entry.entry_id, "device_id": "45", "entity_id": live_45.entity_id},
+        )
+        await flow_a.async_step_timed_close_ready(user_input={})
+        assert live_45._manual_timing_owner is flow_a
+        assert live_45.is_closing is True
+
+        gw.deliveries.clear()
+        deferred_coros = []
+        with patch.object(
+            hass, "async_create_task", side_effect=lambda coro, *a, **kw: deferred_coros.append(coro)
+        ):
+            flow_a.async_remove()
+        assert len(deferred_coros) == 1
+        assert live_45._manual_timing_owner is None
+
+        flow_b = None
+        if race_mode == "new_owner":
+            flow_b = await async_create_fix_flow(
+                hass,
+                f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_45",
+                {"entry_id": entry.entry_id, "device_id": "45", "entity_id": live_45.entity_id},
+            )
+            assert live_45.begin_manual_timing(flow_b) is True
+        elif race_mode == "new_gen":
+            live_45._run_generation += 1
+        else:
+            live_45._attr_is_closing = False
+
+        await deferred_coros[0]
+        assert gw.deliveries == []
+        if flow_b is not None:
+            assert live_45._manual_timing_owner is flow_b
+            assert live_45.is_closing is True
+            live_45.end_manual_timing(flow_b)
+        if live_45.is_closing:
+            live_45.handle_event(OWNEvent.parse("*2*2*45##"))
+            live_45.handle_event(OWNEvent.parse("*2*0*45##"))
+
+    # 5. Mid-run entity_id reuse on timed_close_stop: original cover removed and another cover reuses its
+    #    entity_id while Session A is already on timed_close_stop -> Stop aborts cover_missing without stopping
+    #    the replacement cover, and dismissing A also sends no STOP.
+    gw.deliveries.clear()
+    saved_eid = live_45.entity_id
+    flow_mid = await async_create_fix_flow(
+        hass,
+        f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_45",
+        {"entry_id": entry.entry_id, "device_id": "45", "entity_id": saved_eid},
+    )
+    step_mid = await flow_mid.async_step_timed_close_ready(user_input={})
+    assert step_mid["step_id"] == "timed_close_stop"
+
+    await live_45.async_will_remove_from_hass()
+    ent_reg.async_remove(saved_eid)
+    hass.states.async_remove(saved_eid)
+    ent_reg.async_remove(stale_legacy_reg.entity_id)
+
+    replacement_reg = ent_reg.async_get_or_create(
+        "cover", DOMAIN, f"{gw.mac}-2-46", suggested_object_id="live_45", config_entry=entry
+    )
+    assert replacement_reg.entity_id == saved_eid
+    replacement_cover = MyHOMECover(
+        hass=hass,
+        name="Replacement 46",
+        entity_name=None,
+        device_id="46",
+        who="2",
+        where="46",
+        interface=None,
+        advanced=False,
+        manufacturer="BTicino",
+        model="Shutter / Cover",
+        gateway=gw,
+        travel_time=25,
+    )
+    replacement_cover.hass = hass
+    replacement_cover.entity_id = replacement_reg.entity_id
+    replacement_cover.registry_entry = replacement_reg
+    replacement_cover._attr_is_closing = True
+    entry.runtime_data.entities["cover"] = {"46": replacement_cover}
+
+    gw.deliveries.clear()
+    hass.data.setdefault(DATA_INSTANCES, {})["cover"] = SimpleNamespace(
+        get_entity=lambda eid: replacement_cover if eid == saved_eid else None
+    )
+    try:
+        res_mid_stop = await flow_mid.async_step_timed_close_stop(user_input={})
+        assert res_mid_stop["type"] == "abort" and res_mid_stop["reason"] == "cover_missing"
+        assert gw.deliveries == []
+        assert replacement_cover.is_closing is True
+
+        flow_mid.async_remove()
+        await hass.async_block_till_done()
+        assert gw.deliveries == []
+        assert replacement_cover.is_closing is True
+    finally:
+        hass.data[DATA_INSTANCES].pop("cover", None)
+
+    await replacement_cover.async_will_remove_from_hass()
+    await prefixed_cover.async_will_remove_from_hass()
+
+
+@pytest.mark.asyncio
+async def test_cover_manual_calibration_repair_flow_audit_polish_guards(
+    hass: HomeAssistant,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Cover stale failsafe timeout callback, canonical parity, scope/CONF_MAC=None guards, and dismiss error handling."""
+    from types import SimpleNamespace
+    from typing import Any
+    from unittest.mock import AsyncMock
+
+    from homeassistant.const import CONF_MAC
+    from homeassistant.exceptions import HomeAssistantError
+    from homeassistant.helpers import entity_registry as er
+    from homeassistant.helpers.entity_component import DATA_INSTANCES
+    from homeassistant.util import dt as dt_util
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    from custom_components.myhome.cover import MyHOMEScopeCover
+    from custom_components.myhome.cover_scope import CoverScope
+    from custom_components.myhome.repairs import (
+        ISSUE_COVER_CALIBRATION_CUTOFF,
+        _canonical_cover_device_id,
+        async_create_fix_flow,
+    )
+
+    # 1. _canonical_cover_device_id delegates to canonical_point_address (numeric 0001..0009 only)
+    assert _canonical_cover_device_id("2-0004#4#01") == "04#4#01"
+    assert _canonical_cover_device_id("000a") == "000a"
+    assert _canonical_cover_device_id("2-0000") == "0000"
+
+    # 2. Scope covers (scope is not None) are rejected even when WHO=2 and device_id matches
+    entry, gw, point_cover = _make_real_cover_repair_env(
+        hass,
+        mac="00:03:50:00:00:14",
+        device_id="1",
+        where="1",
+        interface=None,
+        name="Area 1 Scope",
+        object_id="area_1_scope",
+    )
+    area_scope = CoverScope.of("1")
+    assert area_scope is not None
+    scope_cover = MyHOMEScopeCover(
+        hass=hass,
+        name="Area 1 Scope",
+        entity_name=None,
+        device_id="1",
+        who="2",
+        where="1",
+        interface=None,
+        advanced=False,
+        manufacturer="BTicino",
+        model="Shutter / Cover",
+        gateway=gw,
+        travel_time=25,
+        scope=area_scope,
+    )
+    scope_cover.hass = hass
+    scope_cover.entity_id = point_cover.entity_id
+    scope_cover.registry_entry = point_cover.registry_entry
+    assert scope_cover.scope == area_scope
+    entry.runtime_data.entities["cover"] = {"1": scope_cover}
+    flow_scope = await async_create_fix_flow(
+        hass,
+        f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_1",
+        {"entry_id": entry.entry_id, "device_id": "1", "entity_id": scope_cover.entity_id},
+    )
+    res_scope = await flow_scope.async_step_init()
+    assert res_scope["type"] == "abort" and res_scope["reason"] == "cover_missing"
+
+    # 3. Entry with explicit CONF_MAC=None and runtime=None does not stringify "None"
+    ent_reg = er.async_get(hass)
+    none_mac_entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: None})
+    none_mac_entry.add_to_hass(hass)
+    none_mac_reg = ent_reg.async_get_or_create(
+        "cover", DOMAIN, "2-55", suggested_object_id="no_mac_cover", config_entry=none_mac_entry
+    )
+    none_mac_cover = SimpleNamespace(
+        _who="2",
+        _device_id="55",
+        _gateway_handler=SimpleNamespace(config_entry=none_mac_entry),
+        entity_id=none_mac_reg.entity_id,
+        registry_entry=none_mac_reg,
+        _advanced=False,
+    )
+    hass.data.setdefault(DATA_INSTANCES, {})["cover"] = SimpleNamespace(
+        get_entity=lambda eid: none_mac_cover if eid == none_mac_reg.entity_id else None
+    )
+    try:
+        flow_none_mac = await async_create_fix_flow(
+            hass,
+            f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{none_mac_entry.entry_id}_55",
+            {"entry_id": none_mac_entry.entry_id, "device_id": "55", "entity_id": ""},
+        )
+        res_none_mac = await flow_none_mac.async_step_init()
+        assert res_none_mac["type"] == "menu"
+        assert flow_none_mac._entity_id == none_mac_reg.entity_id
+    finally:
+        hass.data[DATA_INSTANCES].pop("cover", None)
+
+    # 4. Stale _restore_on_timeout callback from owner A must not affect owner B's run/timer
+    entry2, gw2, cover2 = _make_real_cover_repair_env(
+        hass,
+        mac="00:03:50:00:00:15",
+        device_id="51",
+        where="51",
+        interface=None,
+        name="Study Shutter",
+        object_id="study_shutter",
+    )
+    captured_jobs: list[Any] = []
+
+    def _capture_call_later(_hass: Any, _delay: Any, action: Any) -> Any:
+        captured_jobs.append(action)
+        return lambda: None
+
+    owner_a = object()
+    owner_b = object()
+    with patch("custom_components.myhome.cover.async_call_later", side_effect=_capture_call_later):
+        assert cover2.begin_manual_timing(owner_a) is True
+        stale_cb = captured_jobs[0].target
+        cover2._manual_timing_owner = owner_b
+        assert cover2.begin_manual_timing(owner_b) is True
+        b_unsub = cover2._manual_timing_failsafe_unsub
+        cover2._attr_is_closing = True
+        gw2.deliveries.clear()
+
+        stale_cb(dt_util.utcnow())
+        await hass.async_block_till_done()
+
+    assert cover2._manual_timing_owner is owner_b
+    assert cover2._manual_timing_failsafe_unsub is b_unsub
+    assert cover2._settles_on_timer is False
+    assert cover2.is_closing is True
+    assert gw2.deliveries == []
+    cover2.end_manual_timing(owner_b)
+    cover2._attr_is_closing = False
+
+    # 5. HomeAssistantError during async_remove() deferred stop task is caught and logged cleanly
+    flow_err = await async_create_fix_flow(
+        hass,
+        f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry2.entry_id}_51",
+        {"entry_id": entry2.entry_id, "device_id": "51", "entity_id": cover2.entity_id},
+    )
+    step_stop = await flow_err.async_step_timed_close_ready(user_input={})
+    assert step_stop["step_id"] == "timed_close_stop"
+    with (
+        caplog.at_level("WARNING"),
+        patch.object(
+            cover2, "async_stop_cover", AsyncMock(side_effect=HomeAssistantError("Gateway offline"))
+        ),
+    ):
+        flow_err.async_remove()
+        await hass.async_block_till_done()
+    assert "Failed stopping cover" in caplog.text
+    assert "Gateway offline" in caplog.text
+
+    await cover2.async_will_remove_from_hass()
+    await scope_cover.async_will_remove_from_hass()
+    await point_cover.async_will_remove_from_hass()
+
 
 
