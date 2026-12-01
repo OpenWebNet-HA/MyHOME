@@ -83,6 +83,7 @@ class MyHOMEEntity(RestoreEntity):
     _legacy_compat_name_applied: bool = False
     _actuator_locked: bool | None = None
     _actuator_lock_registered: bool = False
+    _has_been_removed: bool = False
     _lifecycle_bindings: list[_LifecycleBinding] | None = None
 
     _attr_has_entity_name = True
@@ -115,6 +116,7 @@ class MyHOMEEntity(RestoreEntity):
         self._model = model
         self._gateway_handler = gateway
         self._availability_listener_registered = False
+        self._has_been_removed = False
         self._lifecycle_bindings = None
         self._device_name = name
         if translation_key:
@@ -368,24 +370,22 @@ class MyHOMEEntity(RestoreEntity):
         """Register WHO=1/2 point actuator entities with the gateway lock manager."""
         if self._actuator_lock_registered:
             return
-        target_hass = self.hass or self._hass
         mgr = actuator_locks_of(self._gateway_handler)
-        if (target_hass is None and mgr is None) or not is_lockable_entity(self):
+        if mgr is None or not is_lockable_entity(self):
             return
-        if mgr is not None:
-            mgr.register(self)
+        mgr.register(self)
 
-            @callback
-            def _unsub_all() -> None:
-                self._actuator_lock_registered = False
-                own_mgr = getattr(self._gateway_handler, "_actuator_locks", None)
-                if isinstance(own_mgr, ActuatorLockManager):
-                    own_mgr.unregister(self)
-                cur_mgr = actuator_locks_of(self._gateway_handler)
-                if cur_mgr is not None and cur_mgr is not own_mgr:
-                    cur_mgr.unregister(self)
+        @callback
+        def _unsub_all() -> None:
+            self._actuator_lock_registered = False
+            own_mgr = getattr(self._gateway_handler, "_actuator_locks", None)
+            if isinstance(own_mgr, ActuatorLockManager):
+                own_mgr.unregister(self)
+            cur_mgr = actuator_locks_of(self._gateway_handler)
+            if cur_mgr is not None and cur_mgr is not own_mgr:
+                cur_mgr.unregister(self)
 
-            self.async_on_remove(_unsub_all)
+        self.async_on_remove(_unsub_all)
         self._actuator_lock_registered = True
 
     @callback
@@ -393,7 +393,7 @@ class MyHOMEEntity(RestoreEntity):
         self, last_state: State, extra_record: Mapping[str, Any] | None = None
     ) -> None:
         """Soft-restore ``actuator_locked`` from ``last_state`` or ``extra_record`` when unseen live."""
-        if not self._actuator_lock_registered or self._actuator_locked is not None:
+        if not is_lockable_entity(self) or self._actuator_locked is not None:
             return
         restored_lock = last_state.attributes.get("actuator_locked")
         if (
@@ -419,7 +419,7 @@ class MyHOMEEntity(RestoreEntity):
         self, last_state: State, extra_record: Mapping[str, Any] | None = None
     ) -> None:
         """Soft-restore ``actuator_locked``, falling back to extra restore data when ``unavailable``."""
-        if not self._actuator_lock_registered or self._actuator_locked is not None:
+        if not is_lockable_entity(self) or self._actuator_locked is not None:
             return
         if (
             extra_record is None
@@ -476,6 +476,7 @@ class MyHOMEEntity(RestoreEntity):
         @callback
         def _unsub_availability() -> None:
             self._availability_listener_registered = False
+            self._has_been_removed = True
             unsub_avail()
 
         self.async_on_remove(_unsub_availability)
@@ -535,6 +536,8 @@ class MyHOMEEntity(RestoreEntity):
             health.name_address(*address, live_name, owner=self._health_owner)
             self._register_device_rename_listener(live_name)
         await super().async_added_to_hass()
+        if self._has_been_removed:
+            return
         try:
             last_state = await self.async_get_last_state()
         except Exception:

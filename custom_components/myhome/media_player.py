@@ -505,7 +505,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         # MH200's) would otherwise leave every room looking off after a
         # restart, whatever the amplifier is doing. Gateways that do send it
         # get one frame for all zones instead of one per zone.
-        if not self._gateway_handler.profile_supports_who(16):
+        if not self._has_been_removed and not self._gateway_handler.profile_supports_who(16):
             await self.async_update()
 
     async def async_will_remove_from_hass(self) -> None:

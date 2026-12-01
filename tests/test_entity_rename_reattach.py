@@ -17,6 +17,7 @@ from homeassistant.const import CONF_HOST, CONF_MAC, CONF_PASSWORD, CONF_PORT, S
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.event import async_track_state_change_event
 from OWNd.message import OWNEvent
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -126,13 +127,24 @@ async def test_rename_preserves_router_availability_lock_and_scope_tracking(
     gateway = runtime.gateway
     ent_reg = er.async_get(hass)
 
-    # Confirm initial bus delivery before rename
+    # Confirm initial bus delivery before rename (including member-backed light group!)
     _deliver(hass, "*1*1*11##")
     _deliver(hass, "*2*2*06##")
     await hass.async_block_till_done()
     assert hass.states.get("light.living_spot").state == "on"
+    assert hass.states.get("light.living_group").state == "on"
     assert hass.states.get("cover.bedroom_shutter").state == "closing"
     assert hass.states.get("cover.all_shutters").state == "closing"
+
+    # Track light.living_group transitions while its member is renamed (group NOT renamed yet)
+    group_states: list[str] = []
+    unsub_group_watch = async_track_state_change_event(
+        hass,
+        ["light.living_group"],
+        lambda event: group_states.append(event.data["new_state"].state)
+        if event.data.get("new_state") is not None
+        else None,
+    )
 
     # Rename light, point cover (twice in a row!), and scope cover via real HA Entity Registry updates
     ent_reg.async_update_entity("light.living_spot", new_entity_id="light.living_spot_renamed")
@@ -141,11 +153,20 @@ async def test_rename_preserves_router_availability_lock_and_scope_tracking(
     ent_reg.async_update_entity("cover.shutter_mid", new_entity_id="cover.shutter_final")
     ent_reg.async_update_entity("cover.all_shutters", new_entity_id="cover.house_shutters")
     await hass.async_block_till_done()
+    unsub_group_watch()
 
     assert hass.states.get("light.living_spot") is None
     assert hass.states.get("cover.bedroom_shutter") is None
     assert hass.states.get("cover.shutter_mid") is None
     assert hass.states.get("cover.all_shutters") is None
+
+    # Member rename keeps light.living_group available (never stuck unavailable!) before renaming the group
+    assert STATE_UNAVAILABLE not in group_states
+    assert hass.states.get("light.living_group").state == "on"
+
+    # Non-rename ER update on member (name change without old_entity_id) is ignored cleanly
+    ent_reg.async_update_entity("light.living_spot_renamed", name="Living Spot Friendly")
+    await hass.async_block_till_done()
 
     # 1. Router subscriptions re-attached with single delivery (zero duplicate callbacks)
     cover_ent = runtime.entities["cover"]["06"]
@@ -157,8 +178,17 @@ async def test_rename_preserves_router_availability_lock_and_scope_tracking(
     _deliver(hass, "*2*0*06##")
     await hass.async_block_till_done()
     assert hass.states.get("light.living_spot_renamed").state == "off"
+    assert hass.states.get("light.living_group").state == "off"
     assert hass.states.get("cover.shutter_final").state == "unknown"
     assert hass.states.get("cover.house_shutters").state == "unknown"
+
+    # Member turn-on also propagates to light.living_group under its original entity_id
+    _deliver(hass, "*1*1*11##")
+    await hass.async_block_till_done()
+    assert hass.states.get("light.living_group").state == "on"
+    _deliver(hass, "*1*0*11##")
+    await hass.async_block_till_done()
+    assert hass.states.get("light.living_group").state == "off"
 
     # 2. Scope cover follows renamed point cover under its new entity_id AND CoverFamily includes both
     _deliver(hass, "*2*1*06##")
@@ -395,9 +425,280 @@ async def test_synchronous_discovery_routing_and_stub_fallback(hass: HomeAssista
     ent._activate_lifecycle_binding(ent._lifecycle_bindings[0])
     assert runtime.router.subscribers("1", "15") == 1
 
-    # Final removal detaches cleanly; invoking the detach hook twice is idempotent
-    detach_hook = ent._on_remove[-1]
+    # Final removal detaches cleanly; invoking the _detach hook twice is idempotent
+    detach_hook = [cb for cb in ent._on_remove if cb.__name__ == "_detach"][0]
     ent._call_on_remove_callbacks()
     assert runtime.router.subscribers("1", "15") == 0
     detach_hook()
     assert runtime.router.subscribers("1", "15") == 0
+
+
+@pytest.mark.asyncio
+async def test_light_group_tracks_late_created_member_with_existing_state(
+    hass: HomeAssistant, tmp_path
+) -> None:
+    """MyHOMELightGroup subscribes to a declared member registered after group startup."""
+    yaml_text = f"""
+{MAC}:
+  light:
+    lg_late:
+      where: "#3"
+      name: "Late Group"
+      members:
+        - "19"
+"""
+    (tmp_path / "myhome.yaml").write_text(yaml_text, encoding="utf-8")
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_HOST: "1.2.3.4",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: "p",
+            CONF_MAC: MAC,
+            "name": "F461",
+        },
+        options={"file_path": str(tmp_path / "myhome.yaml")},
+        unique_id=MAC,
+    )
+    await _setup_entry(hass, entry)
+
+    ent_reg = er.async_get(hass)
+    grp_ent = hass.data["entity_components"]["light"].get_entity("light.late_group")
+    assert grp_ent is not None
+    assert grp_ent._member_entity_ids == []
+
+    # Live bus discovery creates the declared member after group startup (action="create")
+    _deliver(hass, "*1*1*19##")
+    await hass.async_block_till_done()
+    assert grp_ent._member_entity_ids == ["light.light_19"]
+    assert hass.states.get("light.late_group").state == "on"
+
+    # Renaming the late-discovered member also keeps the group synchronized
+    ent_reg.async_update_entity("light.light_19", new_entity_id="light.late_member_19_renamed")
+    await hass.async_block_till_done()
+    assert grp_ent._member_entity_ids == ["light.late_member_19_renamed"]
+    assert hass.states.get("light.late_group").state == "on"
+    _deliver(hass, "*1*0*19##")
+    await hass.async_block_till_done()
+    assert hass.states.get("light.late_group").state == "off"
+
+
+@pytest.mark.asyncio
+async def test_round_trip_rename_preserves_live_state_and_skips_redundant_polls(
+    hass: HomeAssistant, tmp_path
+) -> None:
+    """Round-trip A -> B -> A rename preserves live state, re-arms timers, and sends zero bus polls."""
+    yaml_text = f"""
+{MAC}:
+  light:
+    d1:
+      where: "12"
+      name: "Living Dimmer"
+      dimmable: true
+    lg_assumed:
+      where: "#2"
+      name: "Assumed Group"
+  cover:
+    c_timed:
+      where: "07"
+      name: "Timed Shutter"
+      travel_time: 20
+  climate:
+    z2:
+      zone: "2"
+      name: "Living Room"
+      fan: true
+  binary_sensor:
+    m1:
+      who: 1
+      where: "52"
+      device_class: "motion"
+      name: "Hall Motion"
+  alarm_control_panel:
+    a0:
+      where: "0"
+      name: "Home Alarm"
+"""
+    (tmp_path / "myhome.yaml").write_text(yaml_text, encoding="utf-8")
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_HOST: "1.2.3.4",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: "p",
+            CONF_MAC: MAC,
+            "name": "F461",
+        },
+        options={
+            "file_path": str(tmp_path / "myhome.yaml"),
+            CONF_SOURCE_TUNER.format(1): True,
+        },
+        unique_id=MAC,
+    )
+
+    # Record router subscription count when MyHOMEMotionSensor sends its initial PIR/timeout queries
+    motion_subscribers_at_query: list[int] = []
+    send_mock = AsyncMock()
+
+    async def _record_status_request(cmd, *args, **kwargs):
+        raw = str(cmd)
+        if "*#1*52*" in raw:
+            rt = get_runtime_data(entry)
+            assert rt is not None
+            motion_subscribers_at_query.append(rt.router.subscribers("1", "52"))
+
+    status_mock = AsyncMock(side_effect=_record_status_request)
+    entry.add_to_hass(hass)
+    patches = [
+        patch(
+            "custom_components.myhome.gateway.OWNSession.test_connection",
+            return_value={"Success": True, "Message": None},
+        ),
+        patch("custom_components.myhome.gateway.MyHOMEGatewayHandler.listening_loop"),
+        patch("custom_components.myhome.gateway.MyHOMEGatewayHandler.sending_loop"),
+        patch("custom_components.myhome.gateway.MyHOMEGatewayHandler.send", send_mock),
+        patch(
+            "custom_components.myhome.gateway.MyHOMEGatewayHandler.send_status_request",
+            status_mock,
+        ),
+    ]
+    for p in patches:
+        p.start()
+    try:
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+        runtime = get_runtime_data(entry)
+        assert runtime is not None
+        runtime.gateway._available = True
+        async_dispatcher_send(hass, runtime.gateway.availability_signal)
+        await hass.async_block_till_done()
+
+        # Verify MyHOMEMotionSensor attached its FrameRouter subscription BEFORE sending startup queries
+        assert len(motion_subscribers_at_query) >= 2
+        assert all(count == 1 for count in motion_subscribers_at_query)
+
+        # Discover a WHO=16 audio zone too (with profile_supports_who(16) == False so startup would poll)
+        runtime.gateway.profile_supports_who = MagicMock(return_value=False)
+        _deliver(hass, "*16*0*01##")
+        await hass.async_block_till_done()
+        audio_ent = hass.data["entity_components"]["media_player"].get_entity(
+            "media_player.audio_zone_01"
+        )
+        assert audio_ent is not None
+        assert audio_ent.entity_id is not None
+
+        ent_reg = er.async_get(hass)
+
+        # 1. Dimmer MyHOMELight: brightness 255 -> A->B -> dim 51 -> B->A stays 51 (no stale restore, 0 polls)
+        _deliver(hass, "*#1*12*1*200*0##")
+        await hass.async_block_till_done()
+        dimmer_ent = hass.data["entity_components"]["light"].get_entity("light.living_dimmer")
+        assert dimmer_ent is not None
+        assert hass.states.get("light.living_dimmer").attributes["brightness"] == 255
+        assert dimmer_ent._brightness_restored is False
+
+        send_mock.reset_mock()
+        status_mock.reset_mock()
+        ent_reg.async_update_entity("light.living_dimmer", new_entity_id="light.living_dimmer_tmp")
+        await hass.async_block_till_done()
+        assert send_mock.call_count == 0
+        assert status_mock.call_count == 0
+
+        _deliver(hass, "*#1*12*1*120*0##")
+        await hass.async_block_till_done()
+        assert hass.states.get("light.living_dimmer_tmp").attributes["brightness"] == 51
+
+        ent_reg.async_update_entity("light.living_dimmer_tmp", new_entity_id="light.living_dimmer")
+        await hass.async_block_till_done()
+        assert hass.states.get("light.living_dimmer").attributes["brightness"] == 51
+        assert dimmer_ent._brightness_restored is False
+        assert send_mock.call_count == 0
+        assert status_mock.call_count == 0
+
+        # 2. MyHOMEMotionSensor: on -> A->B (timer re-armed, 0 polls) -> off -> B->A stays off (0 polls)
+        _deliver(hass, "*1*34*52##")
+        await hass.async_block_till_done()
+        motion_ent = hass.data["entity_components"]["binary_sensor"].get_entity(
+            "binary_sensor.hall_motion_motion"
+        )
+        assert motion_ent is not None
+        assert hass.states.get("binary_sensor.hall_motion_motion").state == "on"
+        assert motion_ent._timeout_unsub is not None
+
+        send_mock.reset_mock()
+        status_mock.reset_mock()
+        ent_reg.async_update_entity(
+            "binary_sensor.hall_motion_motion", new_entity_id="binary_sensor.hall_motion_tmp"
+        )
+        await hass.async_block_till_done()
+        assert hass.states.get("binary_sensor.hall_motion_tmp").state == "on"
+        assert motion_ent._timeout_unsub is not None
+        assert send_mock.call_count == 0
+        assert status_mock.call_count == 0
+
+        _deliver(hass, "*1*39*52##")
+        await hass.async_block_till_done()
+        assert hass.states.get("binary_sensor.hall_motion_tmp").state == "off"
+
+        ent_reg.async_update_entity(
+            "binary_sensor.hall_motion_tmp", new_entity_id="binary_sensor.hall_motion_motion"
+        )
+        await hass.async_block_till_done()
+        assert hass.states.get("binary_sensor.hall_motion_motion").state == "off"
+        assert send_mock.call_count == 0
+        assert status_mock.call_count == 0
+
+        # 3. Timed MyHOMECover (_ran_since_start == False): 80 -> A->B -> 30 -> B->A stays 30 (0 polls)
+        cover_ent = hass.data["entity_components"]["cover"].get_entity("cover.timed_shutter")
+        assert cover_ent is not None
+        cover_ent._position = 80
+        cover_ent._attr_current_cover_position = 80
+        cover_ent._attr_is_closed = False
+        cover_ent._ran_since_start = False
+        cover_ent.async_write_ha_state()
+        await hass.async_block_till_done()
+        assert hass.states.get("cover.timed_shutter").attributes["current_position"] == 80
+
+        send_mock.reset_mock()
+        status_mock.reset_mock()
+        ent_reg.async_update_entity("cover.timed_shutter", new_entity_id="cover.timed_shutter_tmp")
+        await hass.async_block_till_done()
+        assert send_mock.call_count == 0
+        assert status_mock.call_count == 0
+
+        cover_ent._position = 30
+        cover_ent._attr_current_cover_position = 30
+        cover_ent.async_write_ha_state()
+        await hass.async_block_till_done()
+
+        ent_reg.async_update_entity("cover.timed_shutter_tmp", new_entity_id="cover.timed_shutter")
+        await hass.async_block_till_done()
+        assert hass.states.get("cover.timed_shutter").attributes["current_position"] == 30
+        assert send_mock.call_count == 0
+        assert status_mock.call_count == 0
+
+        # 4. Assumed light group, fan climate, sound source, WHO=16 audio zone, and alarm: 0 polls on rename
+        clim_ent = runtime.entities["climate"]["2"]
+        sound_source = runtime.sound_sources["101"]
+        alarm_ent = hass.data["entity_components"]["alarm_control_panel"].get_entity(
+            "alarm_control_panel.home_alarm"
+        )
+        assert alarm_ent is not None
+
+        send_mock.reset_mock()
+        status_mock.reset_mock()
+        ent_reg.async_update_entity("light.assumed_group", new_entity_id="light.assumed_group_renamed")
+        ent_reg.async_update_entity(clim_ent.entity_id, new_entity_id="climate.living_fan_renamed")
+        ent_reg.async_update_entity(sound_source.entity_id, new_entity_id="media_player.tuner_renamed")
+        ent_reg.async_update_entity(audio_ent.entity_id, new_entity_id="media_player.audio_zone_renamed")
+        ent_reg.async_update_entity(alarm_ent.entity_id, new_entity_id="alarm_control_panel.alarm_renamed")
+        await hass.async_block_till_done()
+        assert send_mock.call_count == 0
+        assert status_mock.call_count == 0
+
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
+    finally:
+        for p in patches:
+            p.stop()

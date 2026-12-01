@@ -2185,7 +2185,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     self._set_standalone_detected(True)
                 self.async_on_remove(self._forget_standalone_detected)
         zone_requests = not self._central and not is_probe(self._where)
-        if zone_requests and self._fan:
+        if not self._has_been_removed and zone_requests and self._fan:
             # A configured fan coil without its side: ask for it before the poll on add
             # (inside ``super().async_added_to_hass()``), which must not ask ``*#4*Z*11##``
             # blindly. A restored fan mode asks at the end of ``async_restore_last_state``.
@@ -2225,7 +2225,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             # entities were added. So the task is scheduled when the gateway wants the poll
             # now, or while the sweep is still to run.
             if (
-                not self._interface_poll_refused
+                not self._has_been_removed
+                and not self._interface_poll_refused
                 and not is_actuator_where(self._where)
                 and target_hass is not None
                 and (

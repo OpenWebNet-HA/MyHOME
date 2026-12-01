@@ -2438,7 +2438,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         runtime = get_runtime_data(entry) if entry is not None else None
         if runtime is not None:
             runtime.entities.setdefault(PLATFORM, {})[str(self._device_id)] = self
-        if self._advanced and not self._restored_in_add:
+        if not self._has_been_removed and self._advanced and not self._restored_in_add:
             record = await self._async_last_restore_record()
             self._restore_last_run(record)
             self._restore_strategy_state(record)
@@ -5999,23 +5999,24 @@ class MyHOMEImpulseCover(MyHOMEEntity, CoverEntity):
         if self._access is not None:
             self._access.hass = self.hass
             # A latched fault must survive a restart or reload: it is only cleared on site.
-            last_state = await self.async_get_last_state()
-            fault = last_state.attributes.get("fault_reason") if last_state is not None else None
-            if not fault and last_state is not None and last_state.state == STATE_UNAVAILABLE:
-                try:
-                    extra = await self.async_get_last_extra_data()
-                    extra_dict = extra.as_dict() if extra is not None else None
-                except Exception as err:  # pylint: disable=broad-except  # not registered with the restore cache
-                    LOGGER.warning(
-                        "%s: Could not read extra restore data while restoring latched fault: %s",
-                        self._display_name,
-                        err,
-                    )
-                    extra_dict = None
-                if isinstance(extra_dict, Mapping):
-                    fault = extra_dict.get("fault_reason")
-            if isinstance(fault, str) and fault:
-                self._access.restore_fault(fault)
+            if not self._has_been_removed:
+                last_state = await self.async_get_last_state()
+                fault = last_state.attributes.get("fault_reason") if last_state is not None else None
+                if not fault and last_state is not None and last_state.state == STATE_UNAVAILABLE:
+                    try:
+                        extra = await self.async_get_last_extra_data()
+                        extra_dict = extra.as_dict() if extra is not None else None
+                    except Exception as err:  # pylint: disable=broad-except  # not registered with the restore cache
+                        LOGGER.warning(
+                            "%s: Could not read extra restore data while restoring latched fault: %s",
+                            self._display_name,
+                            err,
+                        )
+                        extra_dict = None
+                    if isinstance(extra_dict, Mapping):
+                        fault = extra_dict.get("fault_reason")
+                if isinstance(fault, str) and fault:
+                    self._access.restore_fault(fault)
         if self._state_sensor and self.hass is not None:
             @callback
             def _sensor_state_changed(event: Any) -> None:

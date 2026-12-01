@@ -1293,10 +1293,13 @@ class MyHOMEMotionSensor(MyHOMEEntity, BinarySensorEntity):
         """When entity is added to hass."""
         self._register_entity_ref(self._attr_device_class)  # type: ignore
         self.async_on_remove(self._cancel_timeout_timer)
+        await super().async_added_to_hass()
+        if self._has_been_removed:
+            self._sync_active_timeout(dt_util.utcnow(), schedule_on_expire=True)
+            return
         await self._gateway_handler.send_status_request(OWNLightingCommand.get_pir_sensitivity(self._where))
         await self._gateway_handler.send_status_request(OWNLightingCommand.get_motion_timeout(self._where))
         self._last_timeout_query_at = dt_util.utcnow()
-        await super().async_added_to_hass()
 
     async def async_will_remove_from_hass(self) -> None:
         """When entity is removed from hass."""
