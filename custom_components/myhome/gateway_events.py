@@ -289,6 +289,26 @@ class GatewayEventDispatcher:
         sec = sec_fn(who) if callable(sec_fn) else None
         return sec is not None and not peer_handles_who(sec, who)
 
+    def _is_active_for_who14(self) -> bool:
+        """Return True if this gateway should observe inbound WHO=14 lock events."""
+        if (
+            self._is_active_for_who(1)
+            or self._is_active_for_who(2)
+            or self._is_active_for_who(14)
+        ):
+            return True
+        if getattr(self.handler, "is_secondary", False):
+            pri_fn = getattr(self.handler, "_get_primary_gateway", None)
+            primary = pri_fn() if callable(pri_fn) else None
+            if primary is not None:
+                who14_fn = getattr(primary, "_who14_secondary", None)
+                if callable(who14_fn) and (
+                    who14_fn(available_only=True) is self.handler
+                    or who14_fn() is self.handler
+                ):
+                    return True
+        return False
+
     def _observe_health(self, message: OWNMessage, who: int) -> None:
         """Feed a lighting frame to the tracker that owns this address's issues.
 
@@ -942,7 +962,7 @@ class GatewayEventDispatcher:
                     self.handler.log_id,
                     message.human_readable_log,
                 )
-                if self._is_active_for_who(1) or self._is_active_for_who(2):
+                if self._is_active_for_who14():
                     actuator_locks = actuator_locks_of(self.handler)
                     if actuator_locks is not None:
                         actuator_locks.observe(message)
