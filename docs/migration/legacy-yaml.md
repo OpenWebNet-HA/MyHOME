@@ -159,11 +159,17 @@ binary_sensor:
 ### Heating
 Climate entities are developed for WHO 4
 
+> [!NOTE]
+> **Upgrading from `v2.0.0` / `v2.0.1` after deleting `myhome.yaml`:**
+> In `v2.0.0` and `v2.0.1`, omitting `cool` or `standalone` in `myhome.yaml` wrote `"cool": false` and `"standalone": false` into the gateway's imported options snapshot (`migrated_yaml_platforms`).
+> - If `/config/myhome.yaml` is still on disk, upgrading to `v2.0.2+` and reloading the integration refreshes `migrated_yaml_platforms` automatically.
+> - If you already deleted `/config/myhome.yaml` after the `legacy_yaml_imported` repair notice, those earlier injected `false` values remain baked into `migrated_yaml_platforms` (indistinguishable from explicit `false`, and unlike `standalone`, `cool` has no UI override). To clear them, either temporarily restore `myhome.yaml` without `cool`/`standalone` for one reload (then delete it again), or remove and re-add the gateway entry in Home Assistant.
+
 There are 3 distinct ways to configure this part depending on your setup:
 
 #### 99 zones central unit
 
-In a 99 zones setup, the central unit needs to have the address `#0`, and all subordinate zones have their own number with and are NOT `standalone`.
+In a 99 zones setup, the central unit has address `#0`, and subordinate zones have their own zone number; omitting `cool` and `standalone` matches autodiscovery automatically.
 
 ```yaml
 climate:
@@ -173,16 +179,12 @@ climate:
         zone: '#0'
         name: Central unit
         heat: True
-        cool: False
-        standalone: False
         manufacturer: BTicino
         model: 3550
       zone_1:
         zone: '1'
         name: Living room
         heat: True
-        cool: False
-        standalone: False
         manufacturer: BTicino
         model: F430/4
 ```
@@ -193,7 +195,7 @@ climate:
 
 #### 4 zones central unit
 
-When you use a 4 zones central unit, the central unit itself acts as a separate zone, so it has a zone number configured; all subordinate zones are `standalone`.
+When you use a 4 zones central unit, the central unit itself acts as a separate zone with `central: True`, and subordinate zones follow the plant automatically when `standalone` is omitted (written directly whenever no 99-zone `#0` central unit is present).
 
 ```yaml
 climate:
@@ -203,17 +205,13 @@ climate:
         zone: '1'
         name: Central unit Living room
         heat: True
-        cool: False
         central: True
-        standalone: False
         manufacturer: BTicino
         model: HC4695
       zone_2:
         zone: '2'
         name: Bedroom
         heat: True
-        cool: False
-        standalone: True
         manufacturer: BTicino
         model: F430/4
 ```
@@ -225,7 +223,7 @@ climate:
 
 #### No central unit
 
-With no central unit, all zones are set as `standalone`.
+With no central unit, omitting `standalone` treats all zones as standalone automatically (or you can set `standalone: True` explicitly).
 
 ```yaml
 climate:
@@ -235,16 +233,12 @@ climate:
         zone: '1'
         name: Living room
         heat: True
-        cool: False
-        standalone: True
         manufacturer: BTicino
         model: H4691
       zone_2:
         zone: '2'
         name: Bedroom
         heat: True
-        cool: False
-        standalone: True
         manufacturer: BTicino
         model: H4691
 ```

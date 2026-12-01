@@ -538,9 +538,9 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         # advertised explicitly (mandatory since core 2025.1).
         self._attr_supported_features = ClimateEntityFeature.TURN_OFF | ClimateEntityFeature.TURN_ON
         self._heating = heating
-        # ``None``: not configured. The zone then cools once the bus has shown an actuator on
-        # its conditioning side (``_note_conditioning_side``), as ``cool: true`` says in
-        # ``myhome.yaml``; until then it is a heating zone, as ``myhome.yaml`` takes it by default.
+        # ``None``: not configured (autodiscovered zone, or ``myhome.yaml`` omitting ``cool:``).
+        # The zone then learns cooling from the bus (``_note_conditioning_side`` /
+        # ``_note_conditioning_report`` / Dim 7); until then it starts without cooling.
         self._cooling_configured = cooling is not None
         self._cooling = bool(cooling)
         if heating or cooling:
@@ -2053,12 +2053,18 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         return modes
 
     def _refresh_hvac_modes(self) -> bool:
-        """Recompute the advertised modes; True when the list changed."""
+        """Recompute the advertised modes (and target-temp feature); True when either changed."""
+        changed = False
+        if (self._heating or self._cooling) and not (
+            self._attr_supported_features & ClimateEntityFeature.TARGET_TEMPERATURE
+        ):
+            self._attr_supported_features |= ClimateEntityFeature.TARGET_TEMPERATURE
+            changed = True
         modes = self._advertised_hvac_modes()
-        if modes == self._attr_hvac_modes:
-            return False
-        self._attr_hvac_modes = modes
-        return True
+        if modes != self._attr_hvac_modes:
+            self._attr_hvac_modes = modes
+            changed = True
+        return changed
 
     def _remember_season(self, message: Any) -> None:
         """Keep the season a mode frame carries (``*4*102*#0##`` heating, ``*4*202*#0##`` conditioning).

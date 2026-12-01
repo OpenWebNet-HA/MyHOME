@@ -20,9 +20,10 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from homeassistant.components.climate.const import HVACMode
+from homeassistant.components.climate.const import ClimateEntityFeature, HVACMode
 from homeassistant.core import State
-from OWNd.message import OWNEvent
+from homeassistant.helpers.dispatcher import async_dispatcher_send
+from OWNd.message import OWNEvent, OWNMessage
 
 from custom_components.myhome.climate import MyHOMEClimate, async_setup_entry
 from custom_components.myhome.const import (
@@ -31,7 +32,15 @@ from custom_components.myhome.const import (
     CONF_PLATFORMS,
     CONF_STANDALONE,
     CONF_ZONE,
+    DOMAIN,
+    PLATFORMS,
 )
+from custom_components.myhome.legacy_yaml import (
+    CONF_MIGRATED_YAML_PLATFORMS,
+    migrate_legacy_yaml_to_entry_options,
+)
+from custom_components.myhome.sensor import MyHOMEActuatorOutputSensor
+from custom_components.myhome.sensor import async_setup_entry as sensor_setup_entry
 from custom_components.myhome.validate import climate_schema, config_schema
 from tests.conftest import attach_runtime
 
@@ -57,7 +66,8 @@ async def _setup_from_yaml(
 ) -> tuple[dict[str, MyHOMEClimate], MagicMock]:
     gw = _make_gateway(has_central_unit=has_central_unit)
     validated = config_schema({"gw": {"mac": gw.mac, "climate": yaml_climate}})
-    platforms = validated[gw.mac][CONF_PLATFORMS]
+    platforms = {p: {} for p in PLATFORMS}
+    platforms.update(validated[gw.mac][CONF_PLATFORMS])
     hass.data = {"myhome": {gw.mac: {"platforms": platforms, "entity": gw}}}
     config_entry = MagicMock()
     config_entry.data = {"mac": gw.mac}
@@ -236,3 +246,210 @@ async def test_yaml_zone_explicit_false_still_pins_central_and_heating_only(hass
     await z3.async_set_temperature(temperature=21.0)
     sent = [str(call.args[0]) for call in gw.send.await_args_list]
     assert "*#4*#3*#14*0210*3##" in sent
+
+
+async def test_yaml_central_hash_zero_without_central_flag_keeps_cooling(hass: Any) -> None:
+    """A ``#0`` YAML entry omitting ``central: true`` and ``cool:`` still behaves as a central unit."""
+    res = climate_schema({"central_unit": {CONF_ZONE: "#0", "heat": True}})
+    assert CONF_COOLING_SUPPORT not in res["#0"]
+    assert CONF_STANDALONE not in res["#0"]
+
+    by_where, gw = await _setup_from_yaml(
+        hass,
+        {"central_unit": {"zone": "#0", "heat": True}},
+        has_central_unit=False,
+    )
+    central = by_where["#0"]
+    assert central._central is True
+    assert central._cooling is True
+    assert gw.has_central_unit is True
+    assert central.supported_features & ClimateEntityFeature.TARGET_TEMPERATURE
+    assert central.hvac_modes == [HVACMode.OFF, HVACMode.AUTO, HVACMode.HEAT, HVACMode.COOL]
+
+    central.handle_event(OWNEvent.parse("*4*2101*#0##"))
+    assert central.hvac_mode == HVACMode.COOL
+
+
+async def test_yaml_heat_false_omitted_cool_gains_target_temperature_on_cooling(hass: Any) -> None:
+    """``heat: false`` with omitted ``cool:`` gains ``TARGET_TEMPERATURE`` once cooling is learned."""
+    # 1. Learned via Dimension 19 cooling fan coil (*#4*1*19*5*0##)
+    by_where, _gw = await _setup_from_yaml(
+        hass,
+        {
+            "zone_dim19": {"zone": "1", "heat": False},
+            "zone_season": {"zone": "2", "heat": False},
+            "zone_dim7": {"zone": "3", "heat": False},
+            "zone_restore": {"zone": "4", "heat": False},
+            "zone_locked": {"zone": "5", "heat": False, "cool": False},
+        },
+        has_central_unit=False,
+    )
+
+    z1 = by_where["1"]
+    assert z1.hvac_modes == [HVACMode.OFF]
+    assert not (z1.supported_features & ClimateEntityFeature.TARGET_TEMPERATURE)
+    z1.handle_event(OWNEvent.parse("*#4*1*19*5*0##"))
+    assert z1._cooling is True
+    assert z1.hvac_modes == [HVACMode.OFF, HVACMode.AUTO, HVACMode.COOL]
+    assert bool(z1.supported_features & ClimateEntityFeature.TARGET_TEMPERATURE)
+
+    # 2. Learned via conditioning season report (*4*0*2##)
+    z2 = by_where["2"]
+    assert not (z2.supported_features & ClimateEntityFeature.TARGET_TEMPERATURE)
+    z2.handle_event(OWNEvent.parse("*4*0*2##"))
+    assert z2._cooling is True
+    assert z2.hvac_mode == HVACMode.COOL
+    assert bool(z2.supported_features & ClimateEntityFeature.TARGET_TEMPERATURE)
+
+    # 3. Learned via Dimension 7 cooling protection (*#4*3*7*2*2##)
+    z3 = by_where["3"]
+    assert not (z3.supported_features & ClimateEntityFeature.TARGET_TEMPERATURE)
+    z3.handle_event(OWNEvent.parse("*#4*3*7*2*2##"))
+    assert z3._cooling is True
+    assert HVACMode.COOL in z3.hvac_modes
+    assert bool(z3.supported_features & ClimateEntityFeature.TARGET_TEMPERATURE)
+
+    # 4. Learned via async_restore_last_state (cooling_seen=True)
+    z4 = by_where["4"]
+    assert not (z4.supported_features & ClimateEntityFeature.TARGET_TEMPERATURE)
+    await z4.async_restore_last_state(
+        State("climate.test_4", "cool", {"cooling_seen": True})
+    )
+    assert z4._cooling is True
+    assert z4.hvac_mode == HVACMode.COOL
+    assert bool(z4.supported_features & ClimateEntityFeature.TARGET_TEMPERATURE)
+
+    # 5. Explicit cool: false stays locked to [OFF] without TARGET_TEMPERATURE
+    z5 = by_where["5"]
+    assert not (z5.supported_features & ClimateEntityFeature.TARGET_TEMPERATURE)
+    z5.handle_event(OWNEvent.parse("*#4*5*19*5*0##"))
+    z5.handle_event(OWNEvent.parse("*4*0*5##"))
+    assert z5._cooling is False
+    assert z5.hvac_modes == [HVACMode.OFF]
+    assert not (z5.supported_features & ClimateEntityFeature.TARGET_TEMPERATURE)
+
+
+async def test_sensor_actuator_output_standalone_yaml_parity(hass: Any) -> None:
+    """MyHOMEActuatorOutputSensor preserves omitted vs explicit ``standalone:`` from YAML."""
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    gw = _make_gateway(has_central_unit=False)
+    gw.device_registry_id = None
+    gw.standalone_detected_zones = set()
+    gw.watch_zone_actuators = MagicMock(return_value=lambda: None)
+    gw.interface_zone_request_refused = True
+    gw._who4_target = lambda: gw
+
+    validated = config_schema(
+        {
+            "gw": {
+                "mac": gw.mac,
+                "climate": {
+                    "zone_omitted": {"zone": "2", "heat": True},
+                    "zone_explicit_false": {"zone": "3", "heat": True, "standalone": False},
+                    "zone_explicit_true": {"zone": "4", "heat": True, "standalone": True},
+                },
+            }
+        }
+    )
+    platforms = {p: {} for p in PLATFORMS}
+    platforms.update(validated[gw.mac][CONF_PLATFORMS])
+    hass.data = {"myhome": {gw.mac: {"platforms": platforms, "entity": gw}}}
+
+    entry = MockConfigEntry(domain=DOMAIN, data={"mac": gw.mac}, options={})
+    entry.add_to_hass(hass)
+    attach_runtime(hass, entry)
+
+    added: list[Any] = []
+
+    def _add(entities: list[Any], update_before_add: bool = False) -> None:
+        for ent in entities:
+            ent.hass = hass
+            ent.entity_id = f"sensor.yaml_parity_{len(added)}"
+            ent.async_write_ha_state = MagicMock()
+            ent.async_schedule_update_ha_state = MagicMock()
+            added.append(ent)
+
+    await sensor_setup_entry(hass, entry, _add)
+
+    signal = f"myhome_message_{gw.mac}"
+    for raw in ("*#4*2#1*20*155##", "*#4*3#1*20*160##", "*#4*4#1*20*170##"):
+        async_dispatcher_send(hass, signal, OWNMessage.parse(raw))
+    await hass.async_block_till_done()
+
+    by_zone = {
+        ent._zone: ent for ent in added if isinstance(ent, MyHOMEActuatorOutputSensor)
+    }
+    assert set(by_zone) == {"2", "3", "4"}
+
+    # Omitted standalone -> None -> standalone=True when no central unit
+    s2 = by_zone["2"]
+    assert s2._standalone_config is None
+    assert s2._standalone is True
+    assert s2.native_value == 55
+
+    # Explicit standalone: false -> False even with no central unit
+    s3 = by_zone["3"]
+    assert s3._standalone_config is False
+    assert s3._standalone is False
+    assert s3.native_value == 60
+    s3._handle_central_mode_update(HVACMode.OFF)
+    assert s3.native_value == 0
+
+    # Explicit standalone: true -> True even behind a central unit
+    s4 = by_zone["4"]
+    assert s4._standalone_config is True
+    gw.has_central_unit = True
+    assert s4._standalone is True
+    s4._handle_central_mode_update(HVACMode.OFF)
+    assert s4.native_value == 70
+
+    # Behind a central unit, omitted standalone follows gateway.standalone_detected_zones
+    gw.standalone_detected_zones.add(("2", None))
+    assert s2._standalone is True
+    s2._handle_central_mode_update(HVACMode.OFF)
+    assert s2.native_value == 55
+
+    gw.standalone_detected_zones.discard(("2", None))
+    assert s2._standalone is False
+    s2._handle_central_mode_update(HVACMode.OFF)
+    assert s2.native_value == 0
+
+
+def test_live_yaml_reload_refreshes_stale_v200_migrated_snapshot(hass: Any) -> None:
+    """Re-validating live YAML refreshes stale v2.0.0/v2.0.1 ``cool: False`` / ``standalone: False``."""
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    mac = "00:03:50:9f:3f:97"
+    validated = config_schema(
+        {
+            "gw": {
+                "mac": mac,
+                "climate": {
+                    "central_unit": {"zone": "#0", "central": True, "heat": True},
+                    "zone_2": {"zone": "2", "heat": True},
+                },
+            }
+        }
+    )
+    yaml_platforms = validated[mac][CONF_PLATFORMS]
+
+    # Simulate a pre-v2.0.2 snapshot where validate.py injected cool: False / standalone: False
+    stale_climate = {
+        k: {**v, CONF_COOLING_SUPPORT: False, CONF_STANDALONE: False}
+        for k, v in yaml_platforms["climate"].items()
+    }
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={"mac": mac},
+        options={CONF_MIGRATED_YAML_PLATFORMS: {"climate": stale_climate}},
+    )
+    entry.add_to_hass(hass)
+
+    changed = migrate_legacy_yaml_to_entry_options(hass, entry, yaml_platforms)
+    assert changed is True
+    refreshed = entry.options[CONF_MIGRATED_YAML_PLATFORMS]["climate"]
+    assert CONF_COOLING_SUPPORT not in refreshed["#0"]
+    assert CONF_STANDALONE not in refreshed["#0"]
+    assert CONF_COOLING_SUPPORT not in refreshed["2"]
+    assert CONF_STANDALONE not in refreshed["2"]
