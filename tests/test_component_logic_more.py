@@ -459,9 +459,9 @@ class TestCoverEntity:
             assert restored[1]._where == "19"
             assert restored[1]._interface is None
 
-            # 2. Test message + entity-registry listener cleanup registration
+            # 2. Test message + entity-registry + reconfigure listener cleanup registration
             assert config_entry.async_on_unload.called
-            assert len(listeners) == 3
+            assert len(listeners) == 4
 
         # Test async_unload_entry
         attach_runtime(mock_hass, config_entry)
