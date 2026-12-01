@@ -11,18 +11,23 @@ from OWNd.message import OWNCommand
 if TYPE_CHECKING:
     from .gateway import MyHOMEGatewayHandler
 
+from homeassistant.components import persistent_notification
 from homeassistant.components.button import ButtonEntity
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     CONF_MAC,
     CONF_NAME,
+    STATE_UNAVAILABLE,
     EntityCategory,
     Platform,
 )
 from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.entity_component import DATA_INSTANCES
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .command_delivery import async_send_confirmed
@@ -40,16 +45,29 @@ from .const import (
     SERVICE_CALIBRATE_COVER,
 )
 from .cover import is_native_point_cover
+from .cover_calibration import (
+    CalibrationCutoff,
+    CalibrationInterrupted,
+    get_calibration_hub,
+)
 from .cover_scope import CoverScope
 from .data import MyHOMEConfigEntry, get_runtime_data
 from .discovery import (
     Address,
     actuator_only_on_primary,
     parse_unique_id,
+    prune_entity,
     prune_orphaned_companions,
 )
 from .expose import is_exposed_on_bus
+from .ignored import IgnoredAddresses
 from .myhome_device import MyHOMEEntity
+from .repairs import (
+    async_create_cover_cutoff_issue,
+    async_delete_cover_cutoff_issue,
+    cover_calibration_notification_id,
+    resolve_cover_label,
+)
 from .sound_source import source_address, tuner_source, uses_who22_commands
 
 PARALLEL_UPDATES = 0
@@ -77,6 +95,59 @@ def _is_non_calibratable_cover(
     )
 
 
+def _resolve_cover_device_id(
+    hass: HomeAssistant,
+    entity_id: str,
+    gateway_mac: str,
+    config_entry: MyHOMEConfigEntry | None,
+) -> str | None:
+    """Resolve the WHO=2 device_id for a cover entity_id."""
+    reg_entry = er.async_get(hass).async_get(entity_id)
+    if reg_entry is None or not reg_entry.unique_id:
+        return None
+    entry_data = getattr(config_entry, "data", None)
+    entry_mac = (
+        str(entry_data.get(CONF_MAC, gateway_mac))
+        if isinstance(entry_data, Mapping)
+        else gateway_mac
+    )
+    _who, dev_id = parse_unique_id(reg_entry.unique_id, gateway_mac, entry_mac)
+    return dev_id or None
+
+
+def _check_cover_ready_for_calibration(
+    hass: HomeAssistant,
+    config_entry: MyHOMEConfigEntry | None,
+    gateway: MyHOMEGatewayHandler,
+    entity_id: str,
+    device_id: str | None,
+    label: str,
+) -> str | None:
+    """Return an error message if the target cover is unloaded or unavailable, else None."""
+    if not bool(getattr(gateway, "available", True)):
+        return f"{label}: gateway is unavailable"
+    state = hass.states.get(entity_id)
+    if state is not None and state.state == STATE_UNAVAILABLE:
+        return f"{label}: cover is unavailable"
+    runtime = get_runtime_data(config_entry) if isinstance(config_entry, ConfigEntry) else None
+    has_source = False
+    live_cover: Any = None
+    if runtime is not None and "cover" in runtime.entities:
+        has_source = True
+        live_cover = runtime.entities["cover"].get(device_id) if device_id else None
+    else:
+        entity_comp = hass.data.get(DATA_INSTANCES, {}).get("cover")
+        if entity_comp is not None and hasattr(entity_comp, "get_entity"):
+            has_source = True
+            live_cover = entity_comp.get_entity(entity_id)
+    if has_source:
+        if live_cover is None:
+            return f"{label}: cover entity is not loaded"
+        if not bool(getattr(live_cover, "available", True)):
+            return f"{label}: cover is unavailable"
+    return None
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     config_entry: MyHOMEConfigEntry,
@@ -102,11 +173,15 @@ async def async_setup_entry(
 
     known_button_actuators: set[str] = set()
     known_calibration_covers: set[str] = set()
+    ignored_actuators = IgnoredAddresses.from_config_entry(config_entry)
 
     def _calibration_button_for_cover(device_id: str | int, name: str | None) -> list[ButtonEntity]:
         """One 'Calibrate travel time' button per timed cover, on the cover's device."""
         dev_str = str(device_id)
         if not dev_str or dev_str in known_calibration_covers:
+            return []
+        address = Address.from_device_id(dev_str)
+        if ignored_actuators.is_ignored(2, address.where, address.interface):
             return []
         if is_exposed_on_bus(hass, config_entry, 2, dev_str):
             return []
@@ -119,7 +194,6 @@ async def async_setup_entry(
                     reg.async_remove(old_entity_id)
             return []
         known_calibration_covers.add(dev_str)
-        address = Address.from_device_id(dev_str)
         return [
             CalibrateCoverButtonEntity(
                 hass=hass,
@@ -127,7 +201,7 @@ async def async_setup_entry(
                 device_id=dev_str,
                 where=address.where,
                 interface=address.interface,
-                name=name or f"Cover {address.where}",
+                name=name or f"Cover {address.suffix}",
                 gateway=gateway,
                 config_entry=config_entry,
             )
@@ -180,13 +254,17 @@ async def async_setup_entry(
         address = Address.from_config(str(dev_id), cfg)
         if not address.where or address.where.startswith("#"):
             return []  # groups / general have no lock
+        if ignored_actuators.is_ignored(int(who), address.where, address.interface):
+            return []
         if is_exposed_on_bus(hass, config_entry, who, address.key):
             return []
 
         actuator_key = f"{who}-{address.key}"
-        if actuator_key in known_button_actuators:
+        clean_actuator_key = f"{who}-{address.clean_key}"
+        if actuator_key in known_button_actuators or clean_actuator_key in known_button_actuators:
             return []
         known_button_actuators.add(actuator_key)
+        known_button_actuators.add(clean_actuator_key)
 
         common = dict(
             hass=hass,
@@ -232,14 +310,16 @@ async def async_setup_entry(
     registry = er.async_get(hass)
     registered_entries = er.async_entries_for_config_entry(registry, config_entry.entry_id)
     # Registry ids may carry the config entry's MAC spelling as well as the gateway's
-    mac_prefixes = (f"{gateway.mac}-", f"{config_entry.data.get(CONF_MAC, mac)}-")
+    entry_mac = str(config_entry.data.get(CONF_MAC, mac) or "")
 
     def _registered_id(registered: er.RegistryEntry) -> str:
-        if registered.platform == DOMAIN:
-            for prefix in mac_prefixes:
-                if registered.unique_id.startswith(prefix):
-                    return registered.unique_id[len(prefix):]
-        return ""
+        if registered.platform != DOMAIN or not registered.unique_id:
+            return ""
+        who, dev_id = parse_unique_id(registered.unique_id, gateway.mac, entry_mac, mac)
+        if who is None:
+            return dev_id if dev_id != registered.unique_id else ""
+        rebuilt = f"{who}-{dev_id}"
+        return rebuilt if rebuilt != registered.unique_id else ""
 
     # Platform setup order is not guaranteed. Determine sensor/switch ownership
     # before restoring any lights, rather than waiting for light.py's cleanup.
@@ -306,6 +386,27 @@ async def async_setup_entry(
             CONF_DEVICE_MODEL: getattr(device, "model", None) or "Actuator",
         }))
 
+    # Prune registered lock/unlock and calibrate buttons whose address is explicitly
+    # ignored (without touching un-ignored buttons whose parent platform may load later).
+    for reg_entry in list(registered_entries):
+        if reg_entry.domain != "button" or not reg_entry.unique_id:
+            continue
+        reg_id = _registered_id(reg_entry)
+        if not reg_id:
+            continue
+        if reg_id.endswith(("-disable", "-enable")):
+            act_key = reg_id.rsplit("-", 1)[0]
+            if act_key.startswith(("1-", "2-")):
+                who_str, _, dev_str = act_key.partition("-")
+                where, _, iface = dev_str.partition("#4#")
+                if ignored_actuators.is_ignored(int(who_str), where, iface or None):
+                    prune_entity(hass, registry, reg_entry, config_entry.entry_id)
+        elif reg_id.endswith("-calibrate") and reg_id.startswith("2-"):
+            dev_str = reg_id[2 : -len("-calibrate")]
+            where, _, iface = dev_str.partition("#4#")
+            if dev_str and ignored_actuators.is_ignored(2, where, iface or None):
+                prune_entity(hass, registry, reg_entry, config_entry.entry_id)
+
     if _buttons:
         async_add_entities(_buttons)
 
@@ -322,7 +423,7 @@ async def async_setup_entry(
         config_entry.async_on_unload(
             async_dispatcher_connect(
                 hass,
-                f"myhome_new_device_{mac}",
+                f"myhome_new_device_{dr.format_mac(mac)}",
                 _async_new_device_listener,
             )
         )
@@ -534,13 +635,121 @@ class CalibrateCoverButtonEntity(ButtonEntity, MyHOMEEntity):
         """Buttons have no state to request."""
 
     async def async_press(self) -> None:
-        cover_entity_id = er.async_get(self.hass).async_get_entity_id("cover", DOMAIN, f"{self._gateway_handler.mac}-2-{self._device_id}")
+        registry = er.async_get(self.hass)
+        cfg_entry = self._config_entry
+        cover_entity_id = registry.async_get_entity_id(
+            "cover", DOMAIN, f"{self._gateway_handler.mac}-2-{self._device_id}"
+        )
+        if not cover_entity_id and cfg_entry is not None:
+            entry_data = getattr(cfg_entry, "data", None)
+            entry_mac = entry_data.get(CONF_MAC) if isinstance(entry_data, Mapping) else None
+            if entry_mac and entry_mac != self._gateway_handler.mac:
+                cover_entity_id = registry.async_get_entity_id(
+                    "cover", DOMAIN, f"{entry_mac}-2-{self._device_id}"
+                )
         if not cover_entity_id:
             LOGGER.warning("No cover entity found for %s; cannot calibrate.", self._device_id)
             return
-        await self.hass.services.async_call(
-            DOMAIN, SERVICE_CALIBRATE_COVER, {"entity_id": cover_entity_id}, blocking=False
+
+        entry_id = (
+            cfg_entry.entry_id
+            if cfg_entry is not None and isinstance(getattr(cfg_entry, "entry_id", None), str)
+            else None
         )
+        notification_id = cover_calibration_notification_id(entry_id, self._device_id)
+
+        async def _run_calibration() -> None:
+            cover_name = resolve_cover_label(
+                self.hass, cover_entity_id, self._device_name
+            )
+            unready_msg = _check_cover_ready_for_calibration(
+                self.hass,
+                cfg_entry,
+                self._gateway_handler,
+                cover_entity_id,
+                self._device_id,
+                cover_name,
+            )
+            if unready_msg is not None:
+                LOGGER.warning(
+                    "%s Cover calibration for %s skipped: %s",
+                    self._gateway_handler.log_id,
+                    cover_entity_id,
+                    unready_msg,
+                )
+                persistent_notification.async_create(
+                    self.hass,
+                    unready_msg,
+                    title=f"Cover calibration failed: {cover_name}",
+                    notification_id=notification_id,
+                )
+                return
+            try:
+                await self.hass.services.async_call(
+                    DOMAIN,
+                    SERVICE_CALIBRATE_COVER,
+                    {"entity_id": cover_entity_id},
+                    blocking=True,
+                )
+            except CalibrationCutoff as err:
+                LOGGER.warning(
+                    "%s Cover calibration for %s hit actuator cutoff: %s",
+                    self._gateway_handler.log_id,
+                    cover_entity_id,
+                    err,
+                )
+                cover_name = resolve_cover_label(
+                    self.hass, cover_entity_id, self._device_name
+                )
+                if entry_id is not None:
+                    async_create_cover_cutoff_issue(
+                        self.hass,
+                        entry_id,
+                        self._device_id,
+                        cover_entity_id,
+                        cover_name,
+                        err.limit,
+                        err.seconds,
+                    )
+                persistent_notification.async_create(
+                    self.hass,
+                    f"{err}\n\n[Open guided timing dialog](/config/repairs)",
+                    title=f"Cover calibration needs manual timing: {cover_name}",
+                    notification_id=notification_id,
+                )
+            except HomeAssistantError as err:
+                LOGGER.warning(
+                    "%s Cover calibration for %s could not complete: %s",
+                    self._gateway_handler.log_id,
+                    cover_entity_id,
+                    err,
+                )
+                cover_name = resolve_cover_label(
+                    self.hass, cover_entity_id, self._device_name
+                )
+                persistent_notification.async_create(
+                    self.hass,
+                    str(err),
+                    title=f"Cover calibration failed: {cover_name}",
+                    notification_id=notification_id,
+                )
+            else:
+                if entry_id is not None:
+                    async_delete_cover_cutoff_issue(
+                        self.hass, entry_id, self._device_id, cover_entity_id
+                    )
+                else:
+                    persistent_notification.async_dismiss(self.hass, notification_id)
+
+        task_name = f"myhome_calibrate_cover_{self._device_id}"
+        if isinstance(cfg_entry, ConfigEntry) and hasattr(
+            cfg_entry, "async_create_background_task"
+        ):
+            cfg_entry.async_create_background_task(
+                self.hass, _run_calibration(), name=task_name
+            )
+        else:
+            self.hass.async_create_background_task(_run_calibration(), name=task_name)
 
 
 class CalibrateAllCoversButtonEntity(ButtonEntity):
@@ -623,6 +832,8 @@ class CalibrateAllCoversButtonEntity(ButtonEntity):
             )
             if who is not None and who != "2":
                 continue
+            if device_id and is_exposed_on_bus(self.hass, self._config_entry, 2, device_id):
+                continue
             if device_id and _is_non_calibratable_cover(
                 self.hass,
                 self._config_entry,
@@ -638,10 +849,144 @@ class CalibrateAllCoversButtonEntity(ButtonEntity):
         if not self.available:
             LOGGER.warning("%s Cannot calibrate covers: gateway unavailable or no covers present.", self._gateway_handler.log_id)
             return
+        notification_id = (
+            f"{DOMAIN}_calibrate_all_covers_{re.sub(r'[^a-zA-Z0-9_-]', '_', self._gateway_handler.mac)}"
+        )
+        hub = get_calibration_hub(self._gateway_handler)
+        if hub.is_batch_running:
+            LOGGER.warning(
+                "%s Batch cover calibration is already running; ignoring duplicate press.",
+                self._gateway_handler.log_id,
+            )
+            persistent_notification.async_create(
+                self.hass,
+                "A batch cover calibration is already in progress on this gateway.",
+                title="Cover calibration already running",
+                notification_id=notification_id,
+            )
+            return
         entity_ids = self._cover_entity_ids()
         LOGGER.info("%s Calibrating %d covers sequentially.", self._gateway_handler.log_id, len(entity_ids))
-        # The entity service runs the covers concurrently; the per-gateway lock serializes them.
-        await self.hass.services.async_call(DOMAIN, SERVICE_CALIBRATE_COVER, {"entity_id": entity_ids}, blocking=False)
+        gen = hub.begin_batch()
+        cfg_entry = self._config_entry
+        entry_id = (
+            cfg_entry.entry_id
+            if cfg_entry is not None and isinstance(getattr(cfg_entry, "entry_id", None), str)
+            else None
+        )
+
+        async def _run_batch() -> None:
+            succeeded: list[str] = []
+            failed: list[tuple[str, str]] = []
+            stopped_remaining: list[str] = []
+            any_cutoff = False
+            try:
+                for idx, entity_id in enumerate(entity_ids):
+                    if hub.is_batch_stopped(gen):
+                        stopped_remaining = list(entity_ids[idx:])
+                        break
+                    label = resolve_cover_label(self.hass, entity_id, entity_id)
+                    dev_id = _resolve_cover_device_id(
+                        self.hass,
+                        entity_id,
+                        self._gateway_handler.mac,
+                        cfg_entry,
+                    )
+                    unready_msg = _check_cover_ready_for_calibration(
+                        self.hass,
+                        cfg_entry,
+                        self._gateway_handler,
+                        entity_id,
+                        dev_id,
+                        label,
+                    )
+                    if unready_msg is not None:
+                        LOGGER.warning(
+                            "%s Batch calibration for %s skipped: %s",
+                            self._gateway_handler.log_id,
+                            entity_id,
+                            unready_msg,
+                        )
+                        failed.append((label, unready_msg))
+                        continue
+                    try:
+                        await self.hass.services.async_call(
+                            DOMAIN,
+                            SERVICE_CALIBRATE_COVER,
+                            {"entity_id": entity_id},
+                            blocking=True,
+                        )
+                    except CalibrationCutoff as err:
+                        any_cutoff = True
+                        LOGGER.warning(
+                            "%s Batch calibration for %s hit actuator cutoff: %s",
+                            self._gateway_handler.log_id,
+                            entity_id,
+                            err,
+                        )
+                        if entry_id is not None and dev_id is not None:
+                            async_create_cover_cutoff_issue(
+                                self.hass,
+                                entry_id,
+                                dev_id,
+                                entity_id,
+                                label,
+                                err.limit,
+                                err.seconds,
+                            )
+                        failed.append((label, str(err)))
+                    except CalibrationInterrupted as err:
+                        LOGGER.warning(
+                            "%s Batch calibration for %s interrupted: %s",
+                            self._gateway_handler.log_id,
+                            entity_id,
+                            err,
+                        )
+                        if hub.is_batch_stopped(gen):
+                            stopped_remaining = list(entity_ids[idx:])
+                            break
+                        failed.append((label, str(err)))
+                    except HomeAssistantError as err:
+                        LOGGER.warning(
+                            "%s Batch calibration for %s failed: %s",
+                            self._gateway_handler.log_id,
+                            entity_id,
+                            err,
+                        )
+                        failed.append((label, str(err)))
+                    else:
+                        succeeded.append(label)
+                        if entry_id is not None and dev_id is not None:
+                            async_delete_cover_cutoff_issue(
+                                self.hass, entry_id, dev_id, entity_id
+                            )
+            finally:
+                hub.end_batch(gen)
+
+            lines = [
+                f"Succeeded: {len(succeeded)}",
+                f"Failed: {len(failed)}",
+            ]
+            if stopped_remaining:
+                lines.append(f"Stopped / remaining: {len(stopped_remaining)}")
+            if failed:
+                lines.append("")
+                for cover_label, reason in failed:
+                    lines.append(f"- **{cover_label}**: {reason}")
+            if any_cutoff:
+                lines.append("")
+                lines.append("[Open guided timing dialog](/config/repairs)")
+            persistent_notification.async_create(
+                self.hass,
+                "\n".join(lines),
+                title="Cover calibration summary",
+                notification_id=notification_id,
+            )
+
+        task_name = f"myhome_calibrate_all_covers_{self._gateway_handler.mac}"
+        cfg_entry.async_create_background_task(
+            self.hass, _run_batch(), name=task_name
+        )
 
 
 class _TunerSeekButtonBase(ButtonEntity, MyHOMEEntity):

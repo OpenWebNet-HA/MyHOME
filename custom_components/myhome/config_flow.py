@@ -133,7 +133,9 @@ class MyhomeFlowHandler(
 
         if user_input is not None:
             try:
-                user_input["address"] = str(ipaddress.IPv4Address(user_input["address"]))
+                user_input["address"] = str(
+                    ipaddress.IPv4Address(str(user_input.get("address", "")).strip())
+                )
             except ipaddress.AddressValueError:
                 errors["address"] = "invalid_ip"
 
@@ -179,13 +181,13 @@ class MyhomeFlowHandler(
                 return await self.async_step_custom_manual()  # type: ignore
 
         address_suggestion = (
-            user_input["address"]
-            if user_input is not None and user_input.get("address")
+            user_input.get("address", "")
+            if user_input is not None
             else "192.168.1.100"
         )
         port_suggestion = (
             user_input["port"]
-            if user_input is not None and user_input.get("port")
+            if user_input is not None and user_input.get("port") is not None
             else 20000
         )
 
@@ -215,7 +217,9 @@ class MyhomeFlowHandler(
                 errors["address"] = "invalid_ip"
 
             try:
-                user_input["serialNumber"] = dr.format_mac(f'{MACAddress(user_input["serialNumber"])}')
+                user_input["serialNumber"] = dr.format_mac(
+                    f'{MACAddress(str(user_input.get("serialNumber", "")))}'
+                )
             except ValueError:
                 errors["serialNumber"] = "invalid_mac"
 
@@ -239,8 +243,8 @@ class MyhomeFlowHandler(
         address_val = getattr(self, "_custom_address", "192.168.1.100")
         port_val = getattr(self, "_custom_port", 20000)
         serial_number_suggestion = (
-            user_input["serialNumber"]
-            if user_input is not None and user_input.get("serialNumber")
+            user_input.get("serialNumber", "")
+            if user_input is not None
             else "00:03:50:00:00:00"
         )
         model_name_suggestion = (

@@ -100,7 +100,12 @@ def _attach_live_entity(hass: HomeAssistant, entity: Any, entity_id: str) -> lis
     entity.async_write_ha_state = _write_state
     entity.async_schedule_update_ha_state = _write_state
     events: list[Event] = []
-    async_track_state_change_event(hass, [entity_id], events.append)
+
+    @callback
+    def _record_event(ev: Event) -> None:
+        events.append(ev)
+
+    async_track_state_change_event(hass, [entity_id], _record_event)
     return events
 
 
@@ -1731,6 +1736,7 @@ async def test_dali_combined_ct_brightness_f422_nack_poll_guard_and_coarse_quant
         assert stb_gw._echo_watchdog._watches == {}
     finally:
         unsub_pri()
+        stb_gw._echo_watchdog.cancel_all()
 
     # 9. Real physical F418/F418U2 dimmer after HA restart (RestoreEntity, not was_fine,
     #    was_coarse_preset is False) ALWAYS echoes stored hardware speed != 0 (e.g. *5 in

@@ -52,13 +52,18 @@ from .const import (
     MIN_MIN_POSITION_DELTA,
     SIGNAL_COVER_MIN_POSITION_DELTA,
 )
-from .cover import is_native_point_cover, resolve_cover_min_position_delta
+from .cover import (
+    _canonical_from_zero_padded,
+    is_native_point_cover,
+    resolve_cover_min_position_delta,
+)
 from .data import MyHOMEConfigEntry, get_runtime_data
 from .discovery import (
     Address,
     actuator_only_on_primary,
     config_for,
     parse_unique_id,
+    prune_entity,
     prune_orphaned_companions,
 )
 from .expose import is_exposed_on_bus
@@ -116,6 +121,7 @@ async def async_setup_entry(
         entry_mac = str(config_entry.data.get(CONF_MAC) or mac)
         ignored_covers = IgnoredAddresses.from_config_entry(config_entry)
         known_cover_delta_numbers: set[str] = set()
+        known_cover_delta_canon: set[str] = set()
 
         def _registry_cover_meta(
             dev_str: str,
@@ -129,6 +135,8 @@ async def async_setup_entry(
             for prefix_mac in {gateway.mac, mac, entry_mac}:
                 eid = reg.async_get_entity_id(
                     "cover", DOMAIN, f"{prefix_mac}-2-{dev_str}"
+                ) or reg.async_get_entity_id(
+                    "cover", DOMAIN, f"{prefix_mac}-{dev_str}"
                 )
                 if eid and (candidate := reg.async_get(eid)) is not None:
                     reg_entry = candidate
@@ -155,7 +163,8 @@ async def async_setup_entry(
         ) -> MyHOMECoverMinPositionDeltaNumber | None:
             raw_str = str(device_id)
             dev_str = raw_str[2:] if raw_str.startswith("2-") else raw_str
-            if not dev_str or dev_str in known_cover_delta_numbers:
+            canon_dev = _canonical_from_zero_padded(dev_str) or dev_str
+            if not dev_str or dev_str in known_cover_delta_numbers or canon_dev in known_cover_delta_canon:
                 return None
             address = Address.from_device_id(dev_str)
             if ignored_covers.is_ignored(2, address.where, address.interface):
@@ -194,6 +203,7 @@ async def async_setup_entry(
                     f"2-{address.clean_key}",
                 )
             known_cover_delta_numbers.add(dev_str)
+            known_cover_delta_canon.add(canon_dev)
             return MyHOMECoverMinPositionDeltaNumber(
                 hass=hass,
                 config_entry=config_entry,
@@ -219,9 +229,9 @@ async def async_setup_entry(
                 if reg_entry.domain != "cover" or not reg_entry.unique_id:
                     continue
                 who, device_id = parse_unique_id(
-                    reg_entry.unique_id, gateway.mac, entry_mac
+                    reg_entry.unique_id, gateway.mac, entry_mac, mac
                 )
-                if who == "2" and device_id:
+                if who in ("2", None) and device_id:
                     device = (
                         device_registry.async_get(reg_entry.device_id)
                         if reg_entry.device_id
@@ -264,6 +274,27 @@ async def async_setup_entry(
             if num is not None:
                 entities.append(num)
 
+        # 3. Prune orphaned -min_position_delta numbers whose parent cover was removed
+        try:
+            registry = er.async_get(hass)
+            suffix = "-min_position_delta"
+            for reg_entry in list(
+                er.async_entries_for_config_entry(registry, config_entry.entry_id)
+            ):
+                if (
+                    reg_entry.domain != "number"
+                    or not reg_entry.unique_id
+                    or not reg_entry.unique_id.endswith(suffix)
+                ):
+                    continue
+                who, dev_str = parse_unique_id(
+                    reg_entry.unique_id[: -len(suffix)], gateway.mac, entry_mac, mac
+                )
+                if who == "2" and dev_str and dev_str not in known_cover_delta_numbers:
+                    prune_entity(hass, registry, reg_entry, config_entry.entry_id)
+        except Exception as err:  # pragma: no cover - registry unavailable in minimal mocks
+            LOGGER.debug("Could not prune orphaned min_position_delta numbers: %s", err)
+
         @callback
         def _async_new_device_listener(dev_info: dict[str, Any]) -> None:
             if str(dev_info.get("who", "")) != "2":
@@ -298,7 +329,7 @@ async def async_setup_entry(
             config_entry.async_on_unload(
                 async_dispatcher_connect(
                     hass,
-                    f"myhome_new_device_{mac}",
+                    f"myhome_new_device_{dr.format_mac(mac)}",
                     _async_new_device_listener,
                 )
             )

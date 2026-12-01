@@ -50,7 +50,7 @@ def test_extract_who_mapping():
     assert mapping["lock"] == "WHO=6"
     assert mapping["climate"] == "WHO=4"
     assert mapping["alarm_control_panel"] == "WHO=5"
-    assert mapping["binary_sensor"] == "WHO=1 / 9 / 25"
+    assert mapping["binary_sensor"] == "WHO=1 / 4 / 9 / 25"
     assert mapping["sensor"] == "WHO=1 / 4 / 18"
     assert mapping["button"] == "WHO=14 / 2 / 16 / 22"
     assert mapping["number"] == "WHO=2 / 16 / 22"

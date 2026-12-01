@@ -212,7 +212,7 @@ def test_capture_backs_the_f455_refusing_the_zone_actuator_and_humidity_reads() 
         assert sent[frame]["ack"] is False and sent[frame]["replies"] is None and sent[frame]["dt"] < 0.05, frame
     for frame in ("*#4*2#1*20##", "*#4*4#1*20##"):
         assert sent[frame]["ack"] is True and sent[frame]["dt"] < 0.2, frame
-    assert "F455" in HUMIDITY_REQUEST_REFUSED and ZONE_ACTUATOR_REQUEST_REFUSED == {"F455"}
+    assert "F455" in HUMIDITY_REQUEST_REFUSED and ZONE_ACTUATOR_REQUEST_REFUSED == {"F455", "MH201"}
     assert _sent(ZONE3)["*#4*3*20##"]["ack"] is False and _sent(ZONE3)["*#4*3#1*20##"]["ack"] is True
 
 

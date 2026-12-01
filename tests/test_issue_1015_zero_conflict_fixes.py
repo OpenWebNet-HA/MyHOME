@@ -1020,12 +1020,14 @@ def test_gateway_crash_frame_classifier_and_model_resolution() -> None:
     assert _is_mh202_who4_crash_frame("*#4*2#1##") is True
     assert _is_mh202_who4_crash_frame("*#4*2#4#01##") is True
     assert _is_mh202_who4_crash_frame("*#4*2#1#4#01##") is True
+    # 5-token form shifts last two tokens (L=4, I=5 in 1..99 / 1..9) into MH202 actuator NULL deref
+    assert _is_mh202_who4_crash_frame("*#4*1#2#3#4#5##") is True
     assert _is_mh202_who4_crash_frame("*#4*2##") is False
     assert _is_mh202_who4_crash_frame("*#4*#0##") is False
     assert _is_mh202_who4_crash_frame("*#4*0#1*20##") is False
     assert _is_mh202_who4_crash_frame("*#4*101*0##") is False
     assert _is_mh202_who4_crash_frame("*#4*2#abc##") is False
-    assert _is_mh202_who4_crash_frame("*#4*1#2#3#4#5##") is False
+    assert _is_mh202_who4_crash_frame("*#4*1#2#3#4#12##") is False
     assert _is_mh202_who4_crash_frame("*#4*2#4#12##") is False
     assert _is_mh202_who4_crash_frame("*#4*2#1*20##") is False
     assert _is_mh202_who4_crash_frame("*#1*12##") is False

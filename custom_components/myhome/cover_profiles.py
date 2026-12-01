@@ -150,7 +150,19 @@ class ProfileStorage(Store[dict[str, Any]]):
     def native_options(self) -> Any:
         entry_id = self.key.removeprefix(f"{DOMAIN}.cover_profiles.")
         entry = self.hass.config_entries.async_get_entry(entry_id)
-        return entry.options.get(CONF_COVER_TRAVEL_TIMES, {}) if entry else {}
+        from .cover import _canonical_from_zero_padded
+
+        stored = entry.options.get(CONF_COVER_TRAVEL_TIMES, {}) if entry else {}
+        if not isinstance(stored, dict):
+            return stored
+        records = {}
+        for address, record in stored.items():
+            if not isinstance(record, dict):
+                continue
+            canonical = _canonical_from_zero_padded(str(address))
+            if canonical is None or canonical not in stored:
+                records[canonical or address] = record
+        return records
 
     async def _async_write_data(self, *args: Any) -> None:
         try:

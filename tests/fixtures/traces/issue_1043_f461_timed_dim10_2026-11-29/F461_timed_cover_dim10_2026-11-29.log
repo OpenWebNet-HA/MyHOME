@@ -1,0 +1,30 @@
+2026-11-29 19:50:28.502+01:00 ERROR (MainThread) [custom_components.myhome] Failed to parse myhome.yaml from /config/myhome.yaml: expected a mapping at 'discovery'
+2026-11-29 20:12:10.622+01:00 DEBUG (MainThread) [custom_components.myhome] [F461 gateway - 192.0.2.110] Message `*2*2*0013##` was successfully queued.
+2026-11-29 20:12:10.623+01:00 DEBUG (MainThread) [custom_components.myhome] [F461 gateway - 192.0.2.110] Message `*2*2*0013##` was successfully unqueued by worker 1.
+2026-11-29 20:12:10.623+01:00 DEBUG (MainThread) [custom_components.myhome] [F461 gateway - 192.0.2.110] Opening command session.
+2026-11-29 20:12:10.626+01:00 DEBUG (MainThread) [custom_components.myhome] [F461 gateway - 192.0.2.110] Negotiating command session.
+2026-11-29 20:12:10.628+01:00 DEBUG (MainThread) [custom_components.myhome] [F461 gateway - 192.0.2.110] Received SHA challenge: `*98*2##`
+2026-11-29 20:12:10.628+01:00 DEBUG (MainThread) [custom_components.myhome] [F461 gateway - 192.0.2.110] Accepting sha256 challenge, initiating handshake.
+2026-11-29 20:12:10.630+01:00 DEBUG (MainThread) [custom_components.myhome] [F461 gateway - 192.0.2.110] Sending command session password.
+2026-11-29 20:12:10.633+01:00 DEBUG (MainThread) [custom_components.myhome] [F461 gateway - 192.0.2.110] Session established successfully.
+2026-11-29 20:12:10.687+01:00 DEBUG (MainThread) [custom_components.myhome] [F461 gateway - 192.0.2.110] Message received: `*2*1000#0*0013##`
+2026-11-29 20:12:10.688+01:00 DEBUG (MainThread) [custom_components.myhome] [F461 gateway - 192.0.2.110] *2*1000#0*0013##
+2026-11-29 20:12:10.688+01:00 DEBUG (MainThread) [custom_components.myhome] [F461 gateway - 192.0.2.110] Ignoring stop echo for 0013.
+2026-11-29 20:12:10.688+01:00 DEBUG (MainThread) [custom_components.myhome] [F461 gateway - 192.0.2.110] Ignoring translation message `*2*1000#0*0013##`
+2026-11-29 20:12:10.712+01:00 DEBUG (MainThread) [custom_components.myhome] [F461 gateway - 192.0.2.110] Message received: `*#2*0013*10*10*100*000*0##`
+2026-11-29 20:12:10.712+01:00 DEBUG (MainThread) [custom_components.myhome] [F461 gateway - 192.0.2.110] Cover 0013 is opened at 100%.
+2026-11-29 20:12:10.761+01:00 DEBUG (MainThread) [custom_components.myhome] [F461 gateway - 192.0.2.110] Message received: `*2*0*0013##`
+2026-11-29 20:12:10.761+01:00 DEBUG (MainThread) [custom_components.myhome] [F461 gateway - 192.0.2.110] Cover 0013 stopped.
+2026-11-29 20:12:10.808+01:00 DEBUG (MainThread) [custom_components.myhome] [F461 gateway - 192.0.2.110] Message received: `*2*1000#2*0013##`
+2026-11-29 20:12:10.808+01:00 DEBUG (MainThread) [custom_components.myhome] [F461 gateway - 192.0.2.110] Ignoring translation message `*2*1000#2*0013##`
+2026-11-29 20:12:10.808+01:00 DEBUG (MainThread) [custom_components.myhome] [F461 gateway - 192.0.2.110] Message `*2*2*0013##` was successfully sent.
+2026-11-29 20:12:10.848+01:00 DEBUG (MainThread) [custom_components.myhome] [F461 gateway - 192.0.2.110] Message received: `*#2*0013*10*12*100*000*0##`
+2026-11-29 20:12:10.848+01:00 DEBUG (MainThread) [custom_components.myhome] [F461 gateway - 192.0.2.110] Cover 0013 is closing from initial position 100.
+2026-11-29 20:12:10.921+01:00 DEBUG (MainThread) [custom_components.myhome] [F461 gateway - 192.0.2.110] Message received: `*2*2*0013##`
+2026-11-29 20:12:10.921+01:00 DEBUG (MainThread) [custom_components.myhome] [F461 gateway - 192.0.2.110] Cover 0013 is closing.
+2026-11-29 20:12:25.863+01:00 DEBUG (MainThread) [custom_components.myhome] [F461 gateway - 192.0.2.110] Command session idle for 15.0s; closing socket to release gateway resource.
+2026-11-29 20:12:25.864+01:00 DEBUG (MainThread) [custom_components.myhome] [F461 gateway - 192.0.2.110] Command session closed.
+2026-11-29 20:12:44.134+01:00 DEBUG (MainThread) [custom_components.myhome] [F461 gateway - 192.0.2.110] Message received: `*#2*0013*10*10*0*000*0##`
+2026-11-29 20:12:44.135+01:00 DEBUG (MainThread) [custom_components.myhome] [F461 gateway - 192.0.2.110] Cover 0013 is closed.
+2026-11-29 20:12:44.199+01:00 DEBUG (MainThread) [custom_components.myhome] [F461 gateway - 192.0.2.110] Message received: `*2*0*0013##`
+2026-11-29 20:12:44.200+01:00 DEBUG (MainThread) [custom_components.myhome] [F461 gateway - 192.0.2.110] Cover 0013 stopped.

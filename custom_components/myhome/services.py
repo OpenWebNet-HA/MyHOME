@@ -4,13 +4,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
 import OWNd.connection.command_session as _ownd_command_session
 import OWNd.message as _ownd_message
 import voluptuous as vol
-from homeassistant.const import CONF_MAC, CONF_NAME
+from homeassistant.const import CONF_MAC
 from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
@@ -30,6 +30,27 @@ from .const import (
     SERVICE_TURN_ON_TIMED,
 )
 from .data import get_runtime_data
+from .frame_safety import (
+    _MH202_ALL_PROBES_CRASH_RE as _MH202_ALL_PROBES_CRASH_RE,
+)
+from .frame_safety import (
+    _handler_model_key as _handler_model_key,
+)
+from .frame_safety import (
+    _is_mh202_who4_crash_frame as _is_mh202_who4_crash_frame,
+)
+from .frame_safety import (
+    evaluate_frame_safety,
+    format_gateway_model,
+    parse_sendable_frame,
+)
+from .frame_safety import (
+    gateway_crash_frame_reason as gateway_crash_frame_reason,
+)
+from .frame_safety import (
+    is_valid_ascii_own_frame as is_valid_ascii_own_frame,
+)
+from .topology import defined_callable
 from .typing_compat import as_any
 
 if TYPE_CHECKING:
@@ -47,8 +68,8 @@ SERVICE_SEND_MESSAGE = "send_message"
 # the twelve emulated gateways. OWNd >= 2.0.0b12 tells the two apart
 # (``is_who4_dimension_22_crash_form``); with an older OWNd no form is known to be
 # safe, so every dimension 22 frame stays refused. Used by handle_send_message,
-# the bus-monitor WebSocket and the thermo switch trigger validation.
-_WHO4_DIMENSION_22 = re.compile(r"^\*#4\*[^*]*\*#?22(\*[^#]*)?##$")
+# the bus-monitor WebSocket, frame_safety, and thermo switch trigger validation.
+_WHO4_DIMENSION_22 = re.compile(r"^\*#0*4\*[^*]*\*#?0*22(\*[^#]*)?##$", re.ASCII)
 # None on OWNd < 2.0.0b12, where no sendable dimension 22 form is known.
 _is_dimension_22_crash_form: Callable[[object], bool] | None = getattr(
     _ownd_message, "is_who4_dimension_22_crash_form", None
@@ -56,21 +77,6 @@ _is_dimension_22_crash_form: Callable[[object], bool] | None = getattr(
 _ownd_destructive_frame_reason: Callable[[str], str | None] | None = getattr(
     _ownd_command_session, "destructive_frame_reason", None
 )
-
-
-_ASCII_OWN_FRAME_RE = re.compile(r"\*[0-9*#]*##", re.ASCII)
-_MH202_ALL_PROBES_CRASH_RE = re.compile(
-    r"\*#4\*0(?:0[1-9]|[1-9][0-9])(?:[#*][0-9*#]*)?##", re.ASCII
-)
-_WHO4_DIMENSIONLESS_STATUS_RE = re.compile(r"\*#4\*([^*]+)##", re.ASCII)
-_WHO13_NETWORK_DIM_CRASH_RE = re.compile(
-    r"\*#13\*[^*]*\*#?1[012](?:\*[^#]*)?##", re.ASCII
-)
-
-
-def is_valid_ascii_own_frame(frame: str) -> bool:
-    """True when ``frame`` consists solely of ASCII ``0-9``, ``*`` and ``#``, bounded by ``*`` and ``##``."""
-    return _ASCII_OWN_FRAME_RE.fullmatch(frame) is not None
 
 
 def services_has_dimension_22_detector() -> bool:
@@ -92,124 +98,6 @@ def destructive_frame_reason(frame: str) -> str | None:
         return None
     reason = _ownd_destructive_frame_reason(str(frame).strip())
     return str(reason) if reason is not None else None
-
-
-_PLACEHOLDER_MODEL_KEYS: frozenset[str] = frozenset(
-    {
-        "",
-        "NONE",
-        "NULL",
-        "GENERIC",
-        "GENERICGATEWAY",
-        "GATEWAY",
-        "UNKNOWN",
-        "UNKNOWNMODEL",
-        "CUSTOMIPGATEWAY",
-    }
-)
-
-
-def _norm_model_token(value: object) -> str:
-    """Return the upper-case ASCII alphanumeric representation of ``value``."""
-    return "".join(ch for ch in str(value).upper() if ch.isalnum())
-
-
-def _handler_model_key(handler: Any) -> str:
-    """Return the normalized gateway model key (``MH202``, ``H4684``, ``MH200``, ...) or ``""``."""
-    from .gateway import _ZONE_REQUEST_MODELS, _resolve_model_key
-
-    direct = getattr(handler, "_model_key", None)
-    if isinstance(direct, str) and direct in _ZONE_REQUEST_MODELS:
-        return direct
-
-    raw_gw = getattr(handler, "gateway", None)
-    profile = getattr(raw_gw, "profile", None)
-    profile_model = getattr(profile, "model_name", None)
-    if not isinstance(profile_model, str):
-        profile = None
-        profile_model = None
-    cfg_entry = getattr(handler, "config_entry", None)
-    cfg_data = getattr(cfg_entry, "data", None)
-    cfg_name = cfg_data.get(CONF_NAME) if isinstance(cfg_data, Mapping) else None
-    cfg_title = getattr(cfg_entry, "title", None)
-    fallback_key = ""
-    for candidate, cand_profile in (
-        (direct, None),
-        (profile_model, profile),
-        (getattr(raw_gw, "model_name", None), None),
-        (getattr(raw_gw, "model", None), None),
-        (getattr(handler, "model", None), None),
-        (cfg_name, None),
-        (cfg_title, None),
-    ):
-        if isinstance(candidate, str) and candidate.strip():
-            resolved = _resolve_model_key(candidate, profile=cand_profile)
-            if _norm_model_token(resolved) in _PLACEHOLDER_MODEL_KEYS:
-                continue
-            if resolved in _ZONE_REQUEST_MODELS:
-                return resolved
-            if not fallback_key:
-                fallback_key = resolved
-    return fallback_key
-
-
-def _effective_who4_model_key(handler: Any, base_key: str) -> str:
-    """Model key of the gateway that will actually transmit a WHO 4 frame."""
-    who4_target_fn = getattr(handler, "_who4_target", None)
-    if callable(who4_target_fn):
-        target = who4_target_fn()
-        if target is not None and target is not handler:
-            return _handler_model_key(target)
-    return base_key
-
-
-def _is_mh202_who4_crash_frame(frame: str) -> bool:
-    """True when ``frame`` triggers a WHO 4 daemon crash on MH202 (010024).
-
-    Covers both confirmed oracle crash families:
-    1. ``*#4*001##`` / ``*#4*001*0##`` (3-digit ``001..099`` all-probes-in-zone forms,
-       ``own-firmware-oracle`` ``ownd-audit-frames.tsv:42-43``).
-    2. Dimensionless non-``#`` actuator / 3-token ``A#B#C`` status reads such as
-       ``*#4*2#1##`` and ``*#4*2#4#01##`` (``thermo-zone-requests.tsv:21,25``, where
-       ``libthermo.so`` classifies ``Z#C`` / ``A#B#C`` with ``C <= 9`` as an actuator
-       and ``libplug_thermo_tr.so`` dereferences a ``NULL`` ``GList *`` on ``STATE REQUEST``).
-    """
-    if _MH202_ALL_PROBES_CRASH_RE.fullmatch(frame) is not None:
-        return True
-    match = _WHO4_DIMENSIONLESS_STATUS_RE.fullmatch(frame)
-    if match is None:
-        return False
-    where = match.group(1)
-    if where.startswith("#") or "#" not in where:
-        return False
-    parts = where.split("#")
-    if not all(part.isascii() and part.isdigit() for part in parts):
-        return False
-    if len(parts) == 2:
-        return 0 <= int(parts[0]) <= 99 and 0 <= int(parts[1]) <= 9
-    if len(parts) == 3:
-        return 1 <= int(parts[1]) <= 99 and 0 <= int(parts[2]) <= 9
-    if len(parts) == 4:
-        return 1 <= int(parts[2]) <= 99 and 0 <= int(parts[3]) <= 9
-    return False
-
-
-def gateway_crash_frame_reason(handler: Any, frame: str) -> str | None:
-    """Return a refusal reason when ``frame`` crashes a daemon on ``handler``'s gateway model."""
-    clean = str(frame).strip()
-    model_key = _handler_model_key(handler)
-    if model_key in ("H4684", "MH200") and _WHO13_NETWORK_DIM_CRASH_RE.fullmatch(clean) is not None:
-        return (
-            f"WHO 13 network dimensions 10, 11 and 12 crash the gateway daemon on {model_key} "
-            "(own-firmware-oracle who13-identification)"
-        )
-    if clean.startswith("*#4*") and _effective_who4_model_key(handler, model_key) == "MH202":
-        if _is_mh202_who4_crash_frame(clean):
-            return (
-                "this WHO 4 frame crashes a gateway daemon on MH202 "
-                "(own-firmware-oracle ownd-audit-frames / thermo-zone-requests)"
-            )
-    return None
 
 
 SERVICE_SWEEP_BUS = "sweep_bus"
@@ -373,11 +261,15 @@ def _handler_refuses_frame(handler: MyHOMEGatewayHandler, frame: str) -> bool:
 
 
 def _handler_supports_who(handler: MyHOMEGatewayHandler, who: int) -> bool:
-    """Return whether the gateway handler profile advertises a WHO subsystem."""
-    target = getattr(handler, "profile_supports_who", None) or getattr(
-        handler, "_profile_supports_who", None
+    """Return whether the gateway handler profile supports TX queries for a WHO subsystem."""
+    target = defined_callable(
+        handler,
+        "profile_supports_who_tx",
+        "_profile_supports_who_tx",
+        "profile_supports_who",
+        "_profile_supports_who",
     )
-    if callable(target):
+    if target is not None:
         try:
             return bool(target(who))
         except Exception:  # pragma: no cover - defensive against broken handler mocks
@@ -418,22 +310,41 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         """Handle time synchronization service call."""
         gateway = call.data.get(ATTR_GATEWAY, None)
         timezone = hass.config.as_dict().get("time_zone", "UTC")
+
+        async def _send_time_sync(gw_handler: Any, cmd_dt: Any, cmd_t: Any) -> None:
+            await gw_handler.send(cmd_dt)
+            # MyHomeServer1 and 3488 are silent on WHO 13 DIM #0 (*#13**#0*...##) when NTP is
+            # enabled while ACKing DIM #22 (*#13**#22*...##, which already writes date + time):
+            # oracle results/{MyHomeServer1/028206,3488/030205}/oracle/full/who13-clock.tsv:16-32.
+            # Bare-metal MH201 (030644, 0x080296c2) and F455 (010102, 0x08010f78) implement local
+            # write #22 only and NACK empty-WHERE #0; L4686SDK (012001) requires WHERE=0 for #0.
+            if _handler_model_key(gw_handler) not in (
+                "MYHOMESERVER1",
+                "3488",
+                "MH201",
+                "F455",
+                "L4686SDK",
+            ):
+                await gw_handler.send(cmd_t)
+
         if gateway is None:
             gateways = _loaded_gateways(hass)
-            if not gateways:
+            primaries = [
+                gw_handler
+                for gw_handler in gateways.values()
+                if getattr(gw_handler, "is_follower", False) is not True
+            ]
+            if not primaries:
                 raise _no_gateway_error()
             cmd_datetime, cmd_time = _build_time_sync_commands(timezone)
             # Once per bus: a secondary/standby shares its primary's bus
-            for gw_handler in gateways.values():
-                if getattr(gw_handler, "is_follower", False) is not True:
-                    await gw_handler.send(cmd_datetime)
-                    await gw_handler.send(cmd_time)
+            for gw_handler in primaries:
+                await _send_time_sync(gw_handler, cmd_datetime, cmd_time)
             return
 
         handler = _require_gateway_handler(hass, gateway)
         cmd_datetime, cmd_time = _build_time_sync_commands(timezone)
-        await handler.send(cmd_datetime)
-        await handler.send(cmd_time)
+        await _send_time_sync(handler, cmd_datetime, cmd_time)
 
     async def handle_send_message(call: ServiceCall) -> None:
         """Handle sending an arbitrary OpenWebNet message."""
@@ -442,46 +353,6 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
         _LOGGER.debug("Handling message `%s` to be sent to `%s`", message, gateway)
         handler = _require_gateway_handler(hass, gateway)
-        from OWNd.message import OWNCommand, OWNMessage, OWNSignaling
-
-        if is_refused_dimension_22(message):
-            _LOGGER.error(
-                "%s Refusing to send `%s`: every WHO 4 dimension 22 spelling other than the "
-                "published split forms *#4*3#Z#N*22## and *#4*3#Z#N*#22*MOD*SP*VEL*SWING## "
-                "kills the thermostat daemon of F461 / F454 / MH200N-class gateways (a live "
-                "F461 2.0.11 rebooted about three minutes later, "
-                "tests/fixtures/traces/f461_live_2026-10-15)%s.",
-                handler.log_id,
-                message,
-                ""
-                if services_has_dimension_22_detector()
-                else "; the installed OWNd (< 2.0.0b12) cannot tell the split forms apart, "
-                "so every dimension 22 frame is refused",
-            )
-            raise ServiceValidationError(
-                f'Refusing to send "{message}": WHO 4 dimension 22 frames are blocked as a '
-                "precaution unless they are one of the published split forms this installation "
-                "can recognise; nothing was sent",
-                translation_domain=DOMAIN,
-                translation_key="send_message_refused_frame",
-                translation_placeholders={"message": message},
-            )
-        destructive_reason = destructive_frame_reason(message) or gateway_crash_frame_reason(
-            handler, message
-        )
-        if destructive_reason is not None:
-            _LOGGER.error(
-                "%s Refusing to send destructive frame `%s`: %s",
-                handler.log_id,
-                message,
-                destructive_reason,
-            )
-            raise ServiceValidationError(
-                f'Refusing to send "{message}": {destructive_reason}; nothing was sent',
-                translation_domain=DOMAIN,
-                translation_key="send_message_refused_frame",
-                translation_placeholders={"message": message},
-            )
 
         def _invalid_frame() -> ServiceValidationError:
             _LOGGER.error("Could not parse message `%s`, not sending it.", message)
@@ -492,21 +363,63 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 translation_placeholders={"message": message},
             )
 
+        verdict = evaluate_frame_safety(handler, message)
+        if verdict.blocked and verdict.severity == "crash":
+            if verdict.rule_id == "who4_dim22_no_actuator":
+                _LOGGER.error(
+                    "%s Refusing to send `%s`: every WHO 4 dimension 22 spelling other than the "
+                    "published split forms *#4*3#Z#N*22## and *#4*3#Z#N*#22*MOD*SP*VEL*SWING## "
+                    "kills the thermostat daemon of F461 / F454 / MH200N-class gateways (a live "
+                    "F461 2.0.11 rebooted about three minutes later, "
+                    "tests/fixtures/traces/f461_live_2026-10-15)%s.",
+                    handler.log_id,
+                    message,
+                    ""
+                    if services_has_dimension_22_detector()
+                    else "; the installed OWNd (< 2.0.0b12) cannot tell the split forms apart, "
+                    "so every dimension 22 frame is refused",
+                )
+                raise ServiceValidationError(
+                    f'Refusing to send "{message}": WHO 4 dimension 22 frames are blocked as a '
+                    "precaution unless they are one of the published split forms this installation "
+                    "can recognise; nothing was sent",
+                    translation_domain=DOMAIN,
+                    translation_key="send_message_refused_frame",
+                    translation_placeholders={"message": message},
+                )
+            _LOGGER.error(
+                "%s Refusing to send crash frame `%s` on %s (%s, %s): %s",
+                handler.log_id,
+                message,
+                format_gateway_model(verdict.target_model) or "gateway",
+                verdict.rule_id,
+                verdict.oracle_ref or "oracle",
+                verdict.reason,
+            )
+            raise ServiceValidationError(
+                f'Refusing to send "{message}": {verdict.reason}; nothing was sent',
+                translation_domain=DOMAIN,
+                translation_key="send_message_refused_frame",
+                translation_placeholders={"message": message},
+            )
+
         # A frame is made of 0-9, * and # only, starts with * and ends with ##
         # (OpenWebNet introduction, "Syntax of an OPEN message"); checked as typed, nothing
         # stripped.
-        if not is_valid_ascii_own_frame(message):
+        if verdict.blocked or not is_valid_ascii_own_frame(message):
             raise _invalid_frame()
-        try:
-            if isinstance(OWNMessage.parse(message), OWNSignaling):
-                raise _invalid_frame()
-            own_message = OWNCommand.parse(message)
-        except ServiceValidationError:
-            raise
-        except Exception as err:
-            raise _invalid_frame() from err
-        if own_message is None or not own_message.is_valid:
+        own_message = parse_sendable_frame(message)
+        if own_message is None:  # pragma: no cover - validated by evaluate_frame_safety
             raise _invalid_frame()
+        if verdict.severity == "warning" and verdict.reason:
+            _LOGGER.warning(
+                "%s Caution sending `%s` on %s (%s): %s",
+                handler.log_id,
+                message,
+                format_gateway_model(verdict.target_model) or "gateway",
+                verdict.rule_id,
+                verdict.reason,
+            )
         _LOGGER.debug(
             "%s Sending valid OpenWebNet Message: `%s`",
             handler.log_id,
@@ -540,10 +453,13 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             _LOGGER.warning("No active MyHOME gateways found to sweep.")
             return
 
+        # DIM 51 = total active energy; DIM 113 = instantaneous active power (WHO 18 PDF &
+        # bt_supervisione / F455 / MH201 backtrace; *#18*W*1200## is a read-NACKed write-only
+        # subscription form, #1200).
         energy_queries = [
             query
             for addr in (*(f"5{i}" for i in range(1, 10)), *(f"7{i}#0" for i in range(1, 10)))
-            for query in (f"*#18*{addr}*51##", f"*#18*{addr}*1200##")
+            for query in (f"*#18*{addr}*51##", f"*#18*{addr}*113##")
         ]
 
         force = bool(call.data.get("force", False))
@@ -556,7 +472,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 "*#13**16##",    # Gateway firmware version
                 "*#13**23##",    # Gateway kernel version (modern Linux gateways; NACK ignored on older)
                 "*#13**24##",    # Gateway distribution version (modern Linux gateways; NACK ignored on older)
-                "*#1013*0*1##",  # Gateway diagnostic OBJECT_MODEL
+                "*#1013**1##",   # Gateway diagnostic OBJECT_MODEL (empty WHERE required on F455/MH201)
             ]
             general_queries = ((1, "*#1*0##"), (2, "*#2*0##"), (4, "*#4*0##"), (5, "*#5*0##"), (16, "*#16*0*5##"))
 
@@ -692,7 +608,13 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         await handler.send(cmd)
 
     hass.services.async_register(DOMAIN, SERVICE_SYNC_TIME, handle_sync_time, schema=as_any(SYNC_TIME_SCHEMA))
-    hass.services.async_register(DOMAIN, SERVICE_SEND_MESSAGE, handle_send_message, schema=as_any(SEND_MESSAGE_SCHEMA))
+    service_helper.async_register_admin_service(
+        hass,
+        DOMAIN,
+        SERVICE_SEND_MESSAGE,
+        handle_send_message,
+        schema=as_any(SEND_MESSAGE_SCHEMA),
+    )
     hass.services.async_register(DOMAIN, SERVICE_SWEEP_BUS, handle_sweep_bus, schema=as_any(SWEEP_BUS_SCHEMA))
     hass.services.async_register(
         DOMAIN,

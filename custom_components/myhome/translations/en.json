@@ -5,7 +5,7 @@
     "step": {
       "user": {
         "title": "Pick your \"MyHome\" gateway",
-        "description": "MyHOME keeps one permanent event connection plus one connection per command worker (default 1) open to the gateway. A gateway only accepts a handful of simultaneous OpenWebNet connections (5 on an F455, fewer on an MH200N), shared with everything else that talks to it: the Legrand/BTicino Home+Project app, other Home Assistant instances, other integrations. If the connections run out, either MyHOME or the other client gets refused or dropped. Close other clients you do not need, and keep the command worker count low.",
+        "description": "MyHOME keeps one permanent event connection plus one connection per command worker (default 1) open to the gateway. A gateway only accepts a handful of simultaneous OpenWebNet connections (4 on an MH201, around 10 on an F455), shared with everything else that talks to it: the Legrand/BTicino Home+Project app, other Home Assistant instances, other integrations. If the connections run out, either MyHOME or the other client gets refused or dropped. Close other clients you do not need, and keep the command worker count low.",
         "data": {
           "host": "IP address"
         }
@@ -26,7 +26,7 @@
       },
       "custom": {
         "title": "Manual gateway entry",
-        "description": "Enter the gateway IP address and port. The MAC address and model will be auto-discovered.\n\nMyHOME keeps one permanent event connection plus one connection per command worker (default 1) open to the gateway. A gateway only accepts a handful of simultaneous OpenWebNet connections (5 on an F455, fewer on an MH200N), shared with everything else that talks to it: the Legrand/BTicino Home+Project app, other Home Assistant instances, other integrations. If the connections run out, either MyHOME or the other client gets refused or dropped. Close other clients you do not need, and keep the command worker count low.",
+        "description": "Enter the gateway IP address and port. The MAC address and model will be auto-discovered.\n\nMyHOME keeps one permanent event connection plus one connection per command worker (default 1) open to the gateway. A gateway only accepts a handful of simultaneous OpenWebNet connections (4 on an MH201, around 10 on an F455), shared with everything else that talks to it: the Legrand/BTicino Home+Project app, other Home Assistant instances, other integrations. If the connections run out, either MyHOME or the other client gets refused or dropped. Close other clients you do not need, and keep the command worker count low.",
         "data": {
           "address": "IP address",
           "port": "Port"
@@ -42,7 +42,7 @@
       },
       "discovery_confirm": {
         "title": "Discovered MyHOME gateway",
-        "description": "Do you want to set up the {name} gateway ({host})?\n\nMyHOME keeps one permanent event connection plus one connection per command worker (default 1) open to the gateway. A gateway only accepts a handful of simultaneous OpenWebNet connections (5 on an F455, fewer on an MH200N), shared with everything else that talks to it: the Legrand/BTicino Home+Project app, other Home Assistant instances, other integrations. If the connections run out, either MyHOME or the other client gets refused or dropped. Close other clients you do not need, and keep the command worker count low."
+        "description": "Do you want to set up the {name} gateway ({host})?\n\nMyHOME keeps one permanent event connection plus one connection per command worker (default 1) open to the gateway. A gateway only accepts a handful of simultaneous OpenWebNet connections (4 on an MH201, around 10 on an F455), shared with everything else that talks to it: the Legrand/BTicino Home+Project app, other Home Assistant instances, other integrations. If the connections run out, either MyHOME or the other client gets refused or dropped. Close other clients you do not need, and keep the command worker count low."
       },
       "reconfigure": {
         "title": "Reconfigure MyHome {name} Gateway",
@@ -188,7 +188,7 @@
             "interface": "Optional F422 local-bus interface (#4#01–#4#09 or #4#11–#4#15) when routing to a local bus.",
             "where": "Optional power-user override (e.g. 31, 08, 0812, 0012, 1008, or 31#4#01). When filled, overrides A, PL, and Interface.",
             "entity_id": "Source Home Assistant cover entity (optional if custom actions are configured below).",
-            "attribute": "Optional attribute such as 'current_position' to mirror shutter positions.",
+            "attribute": "Optional attribute such as 'current_position' to mirror cover positions.",
             "turn_on_action": "Optional custom action sequence run on incoming bus UP / raise commands.",
             "turn_off_action": "Optional custom action sequence run on incoming bus DOWN / lower commands."
           }
@@ -272,26 +272,26 @@
     },
     "thermo_switch": {
       "initiate_flow": {
-        "user": "Add thermo actuator / towel-warmer switch (WHO 4)",
-        "reconfigure": "Reconfigure thermo actuator switch"
+        "user": "Add thermo actuator / pump / towel-warmer (WHO 4)",
+        "reconfigure": "Reconfigure thermo actuator / pump"
       },
-      "entry_type": "Thermo actuator switch",
+      "entry_type": "Thermo actuator / pump",
       "step": {
         "user": {
-          "title": "Add WHO=4 thermo actuator / towel-warmer switch",
-          "description": "Configure a probe-less thermoregulation relay (e.g. BTicino F430/2 or F430/4 towel warmer) as an on/off switch. Use Z#N (e.g. 7#1) to target one actuator channel without affecting a real thermostat on zone Z, or Z (e.g. 7) to claim the entire zone as a switch. Leave the trigger commands blank to send direct Dimension 20 writes (e.g. *#4*7#1*#20*1## and *#4*7#1*#20*0##; forwarded onto the SCS bus by F454, MH200N, F459, F460, F461, and MyHomeServer1, though listed as read-only in the public OpenWebNet specification). On MyHomeServer1 (Home + Project) 'Towel Warmer' objects, provide the paired CEN+ (e.g. *25*21#1*21## and *25*21#2*21##) or WHO=1 OpenWebNet frames linked to your Home + Project scenarios/automations.",
+          "title": "Add WHO=4 thermo actuator / pump / towel-warmer",
+          "description": "Configure a probe-less thermoregulation actuator (e.g. BTicino F430/2 or F430/4 towel warmer or zone-0 circulation pump). Use `Z#N` (e.g. `7#1`) to target one zone actuator without affecting a thermostat on zone `Z`, `Z` (e.g. `7`) to claim the entire zone as a switch, or `0#N` (e.g. `0#1`, `N=1..9`) for a zone-0 circulation pump (exposed as a read-only binary sensor tracking pump state and requesting zones, unless paired custom trigger commands are provided). For zones `1..99`, leave trigger commands blank to send direct Dimension 20 writes (e.g. `*#4*7#1*#20*1##` and `*#4*7#1*#20*0##`). On MyHomeServer1 (Home + Project) 'Towel Warmer' objects, provide paired CEN+ (e.g. `*25*21#1*21##` and `*25*21#2*21##`) or WHO=1 frames linked to your scenarios/automations.",
           "data": {
-            "where": "Thermo actuator WHERE address (e.g. 7#1, 7, or 7#1#4#01)",
+            "where": "Thermo actuator WHERE address (e.g. 7#1, 7, 0#1, or 7#1#4#01)",
             "name": "Friendly name (optional)",
             "turn_on_command": "Custom Turn ON OpenWebNet frame (optional, e.g. *25*21#1*21##)",
             "turn_off_command": "Custom Turn OFF OpenWebNet frame (optional, e.g. *25*21#2*21##)"
           }
         },
         "reconfigure": {
-          "title": "Reconfigure WHO=4 thermo actuator switch",
-          "description": "Update the WHERE address, friendly name, or custom OpenWebNet trigger commands for this probe-less thermo actuator switch.",
+          "title": "Reconfigure WHO=4 thermo actuator / pump",
+          "description": "Update the WHERE address, friendly name, or custom OpenWebNet trigger commands for this probe-less thermo actuator or zone-0 circulation pump.",
           "data": {
-            "where": "Thermo actuator WHERE address (e.g. 7#1, 7, or 7#1#4#01)",
+            "where": "Thermo actuator WHERE address (e.g. 7#1, 7, 0#1, or 7#1#4#01)",
             "name": "Friendly name (optional)",
             "turn_on_command": "Custom Turn ON OpenWebNet frame (optional, e.g. *25*21#1*21##)",
             "turn_off_command": "Custom Turn OFF OpenWebNet frame (optional, e.g. *25*21#2*21##)"
@@ -299,14 +299,14 @@
         }
       },
       "error": {
-        "where_required": "A WHO=4 zone or actuator WHERE address is required (e.g. 7#1 or 7).",
-        "invalid_where": "Invalid WHO=4 actuator WHERE address. Expected Z (1..99) or Z#N (N=1..9), optionally behind #4#IF (00..15).",
-        "paired_commands_required": "Provide both Turn ON and Turn OFF OpenWebNet commands together, or leave both blank for direct Dimension 20 control.",
+        "where_required": "A WHO=4 zone, actuator, or pump WHERE address is required (e.g. 7#1, 7, or 0#1).",
+        "invalid_where": "Invalid WHO=4 actuator WHERE address. Expected Z (1..99), Z#N (Z=1..99, N=1..9), or 0#N (pump, N=1..9), optionally behind #4#IF (00..15).",
+        "paired_commands_required": "Provide both Turn ON and Turn OFF OpenWebNet commands together, or leave both blank (direct Dimension 20 control for zones 1..99, or read-only running sensor for zone-0 pumps 0#1..0#9).",
         "invalid_command": "Invalid OpenWebNet command frame (must be a valid write/action frame such as *25*21#1*21## or *1*1*09##, not a status read or ACK).",
-        "already_configured": "A WHO=4 thermo actuator switch is already configured for this WHERE address."
+        "already_configured": "A WHO=4 thermo actuator or pump is already configured for this WHERE address."
       },
       "abort": {
-        "reconfigure_successful": "Thermo actuator switch updated successfully."
+        "reconfigure_successful": "Thermo actuator / pump updated successfully."
       }
     }
   },
@@ -432,7 +432,7 @@
     },
     "send_message": {
       "name": "Send message",
-      "description": "Send an arbitrary (but valid) OpenWebNet message to the gateway.",
+      "description": "Send an arbitrary (but valid) OpenWebNet message to the gateway (administrators only).",
       "fields": {
         "gateway": {
           "name": "Gateway",
@@ -634,11 +634,11 @@
     },
     "central_remote_control_disabled": {
       "title": "Central heating unit {device} has remote control disabled ({gateway})",
-      "description": "The 99-zone central unit {device} (WHO {who}, address `{where}`) on {gateway} reported OpenWebNet status `*4*20*#0##` (`Remote control disabled` / *Telegestione disabilitata*).\n\nWhile remote control is disabled on the physical central unit (e.g., BTicino 3550), the gateway still acknowledges OpenWebNet commands with `*#*1##`, but the central unit ignores remote mode and setpoint writes from Home Assistant.\n\nEnable **Remote Control** (*Telegestione*) in the settings menu on the physical central unit panel. This issue clears automatically as soon as the central unit reports `*4*21*#0##` (`Remote control enabled`)."
+      "description": "The central unit {device} (WHO {who}, address `{where}`) on {gateway} reported OpenWebNet status `*4*20*{where}##` (`Remote control disabled` / *Telegestione disabilitata*).\n\nWhile remote control is disabled on the physical central unit (e.g., BTicino 3550 / 4695), the gateway still acknowledges OpenWebNet commands with `*#*1##`, but the central unit ignores remote mode and setpoint writes from Home Assistant.\n\nEnable **Remote Control** (*Telegestione*) in the settings menu on the physical central unit panel. This issue clears automatically as soon as the central unit reports `*4*21*{where}##` (`Remote control enabled`)."
     },
     "central_battery_fault": {
       "title": "Central heating unit {device} reports a backup battery fault ({gateway})",
-      "description": "The 99-zone central unit {device} (WHO {who}, address `{where}`) on {gateway} reported OpenWebNet status `*4*31*#0##` (`Central unit battery KO`).\n\nCheck or replace the backup battery inside the physical central unit (e.g., BTicino 3550) so weekly schedules and clock settings are preserved during power outages. This issue clears automatically on the next central unit status report (`*#4*#0##`) once `*4*31*#0##` is no longer present."
+      "description": "The central unit {device} (WHO {who}, address `{where}`) on {gateway} reported OpenWebNet status `*4*31*{where}##` (`Central unit battery KO`).\n\nCheck or replace the backup battery inside the physical central unit (e.g., BTicino 3550 / 4695) so weekly schedules and clock settings are preserved during power outages. This issue clears automatically on the next central unit status report (`*#4*{where}##`) once `*4*31*{where}##` is no longer present."
     },
     "gateway_authentication_failed": {
       "title": "Authentication failed for MyHOME gateway {gateway}",
@@ -715,6 +715,202 @@
           "companion_still_missing": "A DLNA Digital Media Renderer entity was not found for this device. Please configure DLNA and try again."
         }
       }
+    },
+    "cover_calibration_cutoff": {
+      "title": "{name}: actuator stopped at {limit} s run-time limit",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Set cover travel time",
+            "description": "Auto-calibration ended after {seconds} s at the actuator's {limit} s run-time limit rather than the physical end stop.\n\nChoose how you want to calibrate **{name}**:",
+            "menu_options": {
+              "timed_close_ready": "Guided Start → Stop measurement",
+              "manual_entry": "Enter travel times manually",
+              "reset_default": "Reset to default travel time"
+            }
+          },
+          "timed_close_ready": {
+            "title": "Step 1 of 2: Ready to time closing",
+            "description": "Make sure **{name}** is fully open, then click **Submit** to start closing it. Be ready to click **Submit** again the instant it reaches the bottom end stop."
+          },
+          "timed_close_stop": {
+            "title": "Step 1 of 2: Closing — click Submit at end stop",
+            "description": "**{name}** is closing. Click **Submit** the instant it reaches the bottom end stop (closing this dialog stops the motor immediately)."
+          },
+          "timed_close_retry": {
+            "title": "Step 1 of 2: Closing run discarded",
+            "description": "**{name}** stopped before you clicked **Submit** (for example at the actuator's run-time limit or due to an external command), or the measured duration was outside the valid 1–300 s range, so that run was discarded.\n\nMake sure **{name}** is fully open and stationary, then repeat the closing run or enter travel times manually:",
+            "menu_options": {
+              "timed_close_ready": "Repeat closing measurement",
+              "manual_entry": "Enter travel times manually"
+            }
+          },
+          "timed_close_check": {
+            "title": "Step 1 of 2: Confirm bottom end stop",
+            "description": "Recorded closing time for **{name}**: **{down} s**.\n\nDid **{name}** physically reach its **fully closed** end stop right when you clicked **Submit**?",
+            "menu_options": {
+              "timed_open_ready": "Yes — continue to opening measurement",
+              "timed_close_ready": "No — repeat closing measurement",
+              "manual_entry": "Enter travel times manually"
+            }
+          },
+          "timed_open_ready": {
+            "title": "Step 2 of 2: Ready to time opening",
+            "description": "Confirmed closing time for **{name}**: **{down} s**. Opening is measured separately because lifting the cover's weight against gravity is usually slower.\n\nMake sure **{name}** is fully closed, then click **Submit** to start opening it. Be ready to click **Submit** again the instant it reaches the top end stop."
+          },
+          "timed_open_stop": {
+            "title": "Step 2 of 2: Opening — click Submit at end stop",
+            "description": "**{name}** is opening. Click **Submit** the instant it reaches the top end stop (closing this dialog stops the motor immediately)."
+          },
+          "timed_open_retry": {
+            "title": "Step 2 of 2: Opening run discarded",
+            "description": "**{name}** stopped before you clicked **Submit** (for example at the actuator's run-time limit or due to an external command), or the measured duration was outside the valid 1–300 s range, so that run was discarded.\n\nMake sure **{name}** is fully closed and stationary, then repeat the opening run or enter travel times manually:",
+            "menu_options": {
+              "timed_open_ready": "Repeat opening measurement",
+              "manual_entry": "Enter travel times manually"
+            }
+          },
+          "timed_open_check": {
+            "title": "Step 2 of 2: Confirm top end stop",
+            "description": "Recorded opening time for **{name}**: **{up} s**.\n\nDid **{name}** physically reach its **fully open** end stop right when you clicked **Submit**?",
+            "menu_options": {
+              "confirm_save": "Yes — review and save travel times",
+              "timed_open_ready": "No — repeat opening measurement",
+              "manual_entry": "Enter travel times manually"
+            }
+          },
+          "manual_entry": {
+            "title": "Enter cover travel times",
+            "description": "Enter the full closing and opening travel times (in seconds) for **{name}**.",
+            "data": {
+              "travel_time_down": "Travel time down (seconds)",
+              "travel_time_up": "Travel time up (seconds)"
+            }
+          },
+          "confirm_save": {
+            "title": "Review and save travel times",
+            "description": "Measured travel times for **{name}**: closing **{down} s**, opening **{up} s**.\n\nAdjust if needed and click **Submit** to save.",
+            "data": {
+              "travel_time_down": "Travel time down (seconds)",
+              "travel_time_up": "Travel time up (seconds)"
+            }
+          },
+          "reset_default": {
+            "title": "Reset cover travel time",
+            "description": "Click **Submit** to clear the stored travel times for **{name}** and return to `myhome.yaml` or the 25 s default."
+          }
+        },
+        "abort": {
+          "cover_missing": "The cover entity is no longer available.",
+          "cover_unavailable": "The cover or its gateway is currently unavailable. Reconnect the gateway and try again.",
+          "cover_locked": "The cover actuator is currently locked (WHO=14). Unlock the cover before running guided timing.",
+          "calibration_in_progress": "Another calibration or guided timing session is already active for this cover or gateway.",
+          "cover_reports_position": "This cover reports its position natively; travel-time calibration does not apply and the stale entry was cleared.",
+          "save_failed": "Failed to save cover travel times."
+        },
+        "error": {
+          "panel_timing_managed": "Travel times are managed by the MyHOME panel. Finish its measurement and remove the assigned travel profile before using native timing services.",
+          "invalid_travel_time": "Enter valid travel times within the allowed range."
+        }
+      }
+    },
+    "cover_legacy_calibration_cutoff": {
+      "title": "{name}: saved travel time matches an actuator cutoff",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Set cover travel time",
+            "description": "Stored travel times are {down} s (closing) and {up} s (opening), which matches an actuator run-time limit.\n\nChoose how you want to calibrate **{name}**:",
+            "menu_options": {
+              "timed_close_ready": "Guided Start → Stop measurement",
+              "manual_entry": "Enter travel times manually",
+              "reset_default": "Reset to default travel time"
+            }
+          },
+          "timed_close_ready": {
+            "title": "Step 1 of 2: Ready to time closing",
+            "description": "Make sure **{name}** is fully open, then click **Submit** to start closing it. Be ready to click **Submit** again the instant it reaches the bottom end stop."
+          },
+          "timed_close_stop": {
+            "title": "Step 1 of 2: Closing — click Submit at end stop",
+            "description": "**{name}** is closing. Click **Submit** the instant it reaches the bottom end stop (closing this dialog stops the motor immediately)."
+          },
+          "timed_close_retry": {
+            "title": "Step 1 of 2: Closing run discarded",
+            "description": "**{name}** stopped before you clicked **Submit** (for example at the actuator's run-time limit or due to an external command), or the measured duration was outside the valid 1–300 s range, so that run was discarded.\n\nMake sure **{name}** is fully open and stationary, then repeat the closing run or enter travel times manually:",
+            "menu_options": {
+              "timed_close_ready": "Repeat closing measurement",
+              "manual_entry": "Enter travel times manually"
+            }
+          },
+          "timed_close_check": {
+            "title": "Step 1 of 2: Confirm bottom end stop",
+            "description": "Recorded closing time for **{name}**: **{down} s**.\n\nDid **{name}** physically reach its **fully closed** end stop right when you clicked **Submit**?",
+            "menu_options": {
+              "timed_open_ready": "Yes — continue to opening measurement",
+              "timed_close_ready": "No — repeat closing measurement",
+              "manual_entry": "Enter travel times manually"
+            }
+          },
+          "timed_open_ready": {
+            "title": "Step 2 of 2: Ready to time opening",
+            "description": "Confirmed closing time for **{name}**: **{down} s**. Opening is measured separately because lifting the cover's weight against gravity is usually slower.\n\nMake sure **{name}** is fully closed, then click **Submit** to start opening it. Be ready to click **Submit** again the instant it reaches the top end stop."
+          },
+          "timed_open_stop": {
+            "title": "Step 2 of 2: Opening — click Submit at end stop",
+            "description": "**{name}** is opening. Click **Submit** the instant it reaches the top end stop (closing this dialog stops the motor immediately)."
+          },
+          "timed_open_retry": {
+            "title": "Step 2 of 2: Opening run discarded",
+            "description": "**{name}** stopped before you clicked **Submit** (for example at the actuator's run-time limit or due to an external command), or the measured duration was outside the valid 1–300 s range, so that run was discarded.\n\nMake sure **{name}** is fully closed and stationary, then repeat the opening run or enter travel times manually:",
+            "menu_options": {
+              "timed_open_ready": "Repeat opening measurement",
+              "manual_entry": "Enter travel times manually"
+            }
+          },
+          "timed_open_check": {
+            "title": "Step 2 of 2: Confirm top end stop",
+            "description": "Recorded opening time for **{name}**: **{up} s**.\n\nDid **{name}** physically reach its **fully open** end stop right when you clicked **Submit**?",
+            "menu_options": {
+              "confirm_save": "Yes — review and save travel times",
+              "timed_open_ready": "No — repeat opening measurement",
+              "manual_entry": "Enter travel times manually"
+            }
+          },
+          "manual_entry": {
+            "title": "Enter cover travel times",
+            "description": "Enter the full closing and opening travel times (in seconds) for **{name}**.",
+            "data": {
+              "travel_time_down": "Travel time down (seconds)",
+              "travel_time_up": "Travel time up (seconds)"
+            }
+          },
+          "confirm_save": {
+            "title": "Review and save travel times",
+            "description": "Measured travel times for **{name}**: closing **{down} s**, opening **{up} s**.\n\nAdjust if needed and click **Submit** to save.",
+            "data": {
+              "travel_time_down": "Travel time down (seconds)",
+              "travel_time_up": "Travel time up (seconds)"
+            }
+          },
+          "reset_default": {
+            "title": "Reset cover travel time",
+            "description": "Click **Submit** to clear the stored travel times for **{name}** and return to `myhome.yaml` or the 25 s default."
+          }
+        },
+        "abort": {
+          "cover_missing": "The cover entity is no longer available.",
+          "cover_unavailable": "The cover or its gateway is currently unavailable. Reconnect the gateway and try again.",
+          "cover_locked": "The cover actuator is currently locked (WHO=14). Unlock the cover before running guided timing.",
+          "calibration_in_progress": "Another calibration or guided timing session is already active for this cover or gateway.",
+          "cover_reports_position": "This cover reports its position natively; travel-time calibration does not apply and the stale entry was cleared.",
+          "save_failed": "Failed to save cover travel times."
+        },
+        "error": {
+          "panel_timing_managed": "Travel times are managed by the MyHOME panel. Finish its measurement and remove the assigned travel profile before using native timing services.",
+          "invalid_travel_time": "Enter valid travel times within the allowed range."
+        }
+      }
     }
   },
   "exceptions": {
@@ -723,6 +919,12 @@
     },
     "fan_speed_zone_only": {
       "message": "{name} has no fan speed of its own: only a zone (1-99) takes one"
+    },
+    "fan_speed_no_fancoil_in_heating_season": {
+      "message": "{name} has no fan coil in the heating season"
+    },
+    "fan_speed_no_fancoil_in_cooling_season": {
+      "message": "{name} has no fan coil in the cooling season"
     },
     "auto_standalone_zone": {
       "message": "{name} is a standalone thermostat: the central unit has no program for it"
@@ -782,10 +984,10 @@
       "message": "{name}: no stop status from the actuator within {timeout} s - it may not report status; set travel_time manually"
     },
     "calibration_actuator_cutoff_open": {
-      "message": "{name}: the open run ended after {seconds} s, at the actuator's {limit} s run-time limit, not at the end stop; the actuator cannot measure this shutter - use the stopwatch (Stop & Save) or set travel_time manually"
+      "message": "{name}: the open run ended after {seconds} s, at the actuator's {limit} s run-time limit, not at the end stop; the actuator cannot measure this cover automatically — use the guided manual timing flow in Settings -> System -> Repairs, or time a run manually (last_run_seconds) and save it with myhome.set_cover_travel_time"
     },
     "calibration_actuator_cutoff_close": {
-      "message": "{name}: the close run ended after {seconds} s, at the actuator's {limit} s run-time limit, not at the end stop; the actuator cannot measure this shutter - use the stopwatch (Stop & Save) or set travel_time manually"
+      "message": "{name}: the close run ended after {seconds} s, at the actuator's {limit} s run-time limit, not at the end stop; the actuator cannot measure this cover automatically — use the guided manual timing flow in Settings -> System -> Repairs, or time a run manually (last_run_seconds) and save it with myhome.set_cover_travel_time"
     },
     "cover_reports_position": {
       "message": "{name} reports its position (Dimension 10 / advanced: true); travel-time calibration does not apply to it. If this is a standard timed actuator (e.g. F411) that does not support Dimension 10, set advanced: false or remove advanced: true in myhome.yaml."
@@ -800,7 +1002,7 @@
       "message": "{name}: implausible up run of {seconds} s; not stored"
     },
     "travel_time_missing": {
-      "message": "At least travel_time, travel_time_down/up, or min_motor_pulse must be specified"
+      "message": "At least travel_time, travel_time_down/up, slat_time, or min_motor_pulse must be specified"
     },
     "travel_time_out_of_range": {
       "message": "{field} must be between {min} s and {max} s"
@@ -1016,7 +1218,7 @@
     "delegated_whos": {
       "options": {
         "1": "1 - Lighting",
-        "2": "2 - Covers / shutters",
+        "2": "2 - Automation / covers",
         "4": "4 - Thermoregulation",
         "5": "5 - Burglar alarm",
         "6": "6 - Door entry",
@@ -1085,9 +1287,9 @@
       "rotary_cw_fast": "\"{subtype}\" turned clockwise quickly",
       "rotary_ccw_slow": "\"{subtype}\" turned counter-clockwise slowly",
       "rotary_ccw_fast": "\"{subtype}\" turned counter-clockwise quickly",
-      "centralized_shutter_open": "Centralized shutter OPEN command received",
-      "centralized_shutter_close": "Centralized shutter CLOSE command received",
-      "centralized_shutter_stop": "Centralized shutter STOP command received"
+      "centralized_shutter_open": "Centralized cover OPEN command received",
+      "centralized_shutter_close": "Centralized cover CLOSE command received",
+      "centralized_shutter_stop": "Centralized cover STOP command received"
     },
     "trigger_subtype": {
       "button_0": "Button 0",

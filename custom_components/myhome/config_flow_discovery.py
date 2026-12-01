@@ -189,7 +189,13 @@ async def identify_gateway(gateway: typing.Any) -> GatewayIdentity:
             # A shared code (WHO13_SHARED_DEVICE_TYPES) names no model: ask WHO=1013 (#420)
             if code13 and read_who13(code13).shared:
                 for reply in await _ask(OWNGatewayDiagnosticCommand.request_diagnostic_object_model()):
-                    if getattr(reply, "who", None) == 1013 and getattr(reply, "object_model", None):
+                    dim_val = getattr(reply, "dimension_value", None)
+                    if (
+                        getattr(reply, "who", None) == 1013
+                        and getattr(reply, "where", None) in (None, "")
+                        and (not isinstance(dim_val, (list, tuple)) or len(dim_val) in (1, 4))
+                        and getattr(reply, "object_model", None)
+                    ):
                         code1013 = code1013 or str(reply.object_model)
             if mac_request_is_safe(code13, code1013):
                 for reply in await _ask(OWNGatewayCommand.request_mac_address()):
@@ -404,26 +410,42 @@ class ConfigFlowDiscoveryMixin:
                 new_data = {**entry.data}
                 new_data[CONF_HOST] = address
                 new_data[CONF_PORT] = port
-                if CONF_PASSWORD in user_input:
-                    new_data[CONF_PASSWORD] = user_input.get(CONF_PASSWORD) or None
+                new_data[CONF_PASSWORD] = user_input.get(CONF_PASSWORD) or None
                 return self.async_update_reload_and_abort(  # type: ignore[attr-defined]
                     entry,
                     data=new_data,
                     reason="reconfigure_successful",
                 )
 
+        submitted = user_input if (errors and user_input is not None) else None
         schema = flow_schema(
             {
-                Required(CONF_HOST, default=entry.data.get(CONF_HOST, "")): str,
-                Required(CONF_PORT, default=entry.data.get(CONF_PORT, 20000)): All(
-                    Coerce(int), Range(min=1, max=65535)
-                ),
+                Required(
+                    CONF_HOST,
+                    default=(
+                        submitted.get(CONF_HOST, "")
+                        if submitted is not None
+                        else entry.data.get(CONF_HOST, "")
+                    ),
+                ): str,
+                Required(
+                    CONF_PORT,
+                    default=(
+                        submitted.get(CONF_PORT, 20000)
+                        if submitted is not None
+                        else entry.data.get(CONF_PORT, 20000)
+                    ),
+                ): All(Coerce(int), Range(min=1, max=65535)),
                 vol.Optional(
                     CONF_PASSWORD,
                     description={
-                        "suggested_value": entry.data.get(CONF_PASSWORD) or ""
+                        "suggested_value": (
+                            submitted.get(CONF_PASSWORD) or ""
+                            if submitted is not None
+                            else (entry.data.get(CONF_PASSWORD) or "")
+                        )
                     },
-                ): str,
+                ): vol.Maybe(str),
             }
         )
 
@@ -584,18 +606,38 @@ class ConfigFlowDiscoveryMixin:
             if refused_session == "command" or monitor_open_no_challenge:
                 # Split authentication: monitor session (*99*1##) can be open while
                 # the command session (*99*0##) requires the password. Verify the
-                # command session too (even if entry.runtime_data is None) so a
-                # wrong password does not reload into a loop.
-                cmd_session = OWNCommandSession(gateway=gateway, logger=LOGGER)
-                try:
-                    cmd_res: typing.Any = await cmd_session.connect()
-                except Exception:  # pylint: disable=broad-except
-                    cmd_res = {"Success": False, "Message": "cannot_connect"}
-                finally:
+                # command session with test_connection() (not connect(), which
+                # retries 4 x 60 s on HMAC lockout and hides password_retry behind
+                # cannot_connect), with the same single retry on connection_closed
+                # used above for single-slot gateways (e.g. MH201).
+                async def _run_cmd_test() -> typing.Any:
+                    cmd_session = OWNCommandSession(gateway=gateway, logger=LOGGER)
                     try:
-                        await cmd_session.close()
+                        return await cmd_session.test_connection()
                     except Exception:  # pylint: disable=broad-except
-                        pass
+                        return {"Success": False, "Message": "cannot_connect"}
+                    finally:
+                        try:
+                            await cmd_session.close()
+                        except Exception:  # pylint: disable=broad-except
+                            pass
+
+                cmd_res: typing.Any = await _run_cmd_test()
+                if (
+                    isinstance(cmd_res, dict)
+                    and not cmd_res.get("Success")
+                    and cmd_res.get("Message") == "connection_closed"
+                ):
+                    LOGGER.warning(
+                        "Gateway %s (%s:%s) command test connection closed by gateway; "
+                        "retrying once after %ss pause",
+                        gateway.model_name,
+                        gateway.address,
+                        gateway.port,
+                        _cf.TEST_CONNECTION_RETRY_DELAY,
+                    )
+                    await _cf.asyncio.sleep(_cf.TEST_CONNECTION_RETRY_DELAY)
+                    cmd_res = await _run_cmd_test()
                 if not isinstance(cmd_res, dict) or not cmd_res.get("Success"):
                     test_result = (
                         cmd_res
@@ -779,11 +821,18 @@ class ConfigFlowDiscoveryMixin:
                 return await self.async_step_test_connection()
             errors["port"] = "invalid_port"
 
+        suggested_port = (
+            user_input.get(CONF_PORT, 20000)
+            if errors and user_input is not None
+            else 20000
+        )
         return self.async_show_form(  # type: ignore[attr-defined]
             step_id="port",
             data_schema=flow_schema(
                 {
-                    Required(CONF_PORT, description={"suggested_value": 20000}): int,
+                    Required(
+                        CONF_PORT, description={"suggested_value": suggested_port}
+                    ): int,
                 }
             ),
             description_placeholders={

@@ -345,29 +345,35 @@ async def test_gateway_initial_discovery_profiles_who5_who18(mock_config_entry, 
     assert "*#18*51*51##" in frames_mh202
     assert "*#18*51*113##" in frames_mh202
 
-    # F454: supports WHO 1, 2, 4, 16, 18, but NOT WHO 5
+    # F454: supports WHO 1, 2, 4, 5 (cosoai), 16, 18
     h_f454 = MyHOMEGatewayHandler(mock_hass, mock_config_entry)
     h_f454.gateway.profile = get_gateway_profile("F454")
     frames_f454 = h_f454._discovery_frames()
-    assert "*#5*0##" not in frames_f454
+    assert "*#5*0##" in frames_f454
     assert "*#18*51*51##" in frames_f454
     assert "*#18*51*113##" in frames_f454
 
-    # MH200N: supports WHO 1, 2, 4, 16, 18, but NOT WHO 5. A physical MH200N 1.1.8 answers
+    # MH200N: supports WHO 1, 2, 4, 5 (bt_alarm), 16, 18. A physical MH200N 1.1.8 answers
     # *#18*51*51## (tests/fixtures/traces/issue_466); OWNd lists WHO 18 for it from OWNd 184 on.
     h_mh200n = MyHOMEGatewayHandler(mock_hass, mock_config_entry)
     h_mh200n.gateway.profile = get_gateway_profile("MH200N")
     frames_mh200n = h_mh200n._discovery_frames()
-    assert "*#5*0##" not in frames_mh200n
+    assert "*#5*0##" in frames_mh200n
     assert "*#18*51*51##" in frames_mh200n
     assert "*#18*51*113##" in frames_mh200n
 
-    # MH200 (020102): ships bt_energia (WHO 3 only) without bt_supervisione — omits WHO 5 and WHO 18.
+    # MH200 (020102): ships bt_alarm (WHO 5) and bt_energia (WHO 3 only) without bt_supervisione — omits WHO 18.
     h_mh200 = MyHOMEGatewayHandler(mock_hass, mock_config_entry)
     h_mh200.gateway.profile = get_gateway_profile("MH200")
     frames_mh200 = h_mh200._discovery_frames()
-    assert "*#5*0##" not in frames_mh200
+    assert "*#5*0##" in frames_mh200
     assert "*#18*51*51##" not in frames_mh200
+
+    # F461 / MyHomeServer1 / MH201: omit WHO 5 (no alarm daemon)
+    for no_alarm_model in ("F461", "MyHomeServer1", "MH201"):
+        h_na = MyHOMEGatewayHandler(mock_hass, mock_config_entry)
+        h_na.gateway.profile = get_gateway_profile(no_alarm_model)
+        assert "*#5*0##" not in h_na._discovery_frames()
     assert "*#18*51*113##" not in frames_mh200
 
     # F455: supports WHO 1, 2, 4, 18, but NOT WHO 5 or WHO 16
@@ -2295,7 +2301,7 @@ async def test_replay_f461_who14_live_2026_10_18_gateway_identity(gateway_handle
     gateway_handler.config_entry.data[CONF_NAME] = "Generic"
     gateway_handler.config_entry.data[CONF_UDN] = ""
     gateway_handler.gateway.model_name = "Generic"
-    for raw in [*who13_frames, "*#1013*200*1*134*15*5*0##"]:
+    for raw in [*who13_frames, "*#1013**1*134*15*5*0##"]:
         msg = OWNMessage.parse(raw)
         assert msg is not None
         await gateway_handler._process_message(msg)

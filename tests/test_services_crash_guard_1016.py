@@ -223,12 +223,16 @@ def test_mh202_all_probes_crash_regex_and_classifier_boundaries() -> None:
         "*#4*0#1*20##",
         "*#4*#0#1##",
         "*#4*#0#1*#14*0215*3##",
-        "*#4*000##",
+        "*#4*000*0##",
         "*#4*0100*0##",
         "*#4*0105*0##",
     ):
         assert _MH202_ALL_PROBES_CRASH_RE.fullmatch(safe_frame) is None
         assert _is_mh202_who4_crash_frame(safe_frame) is False
+
+    # *#4*000## is dimensionless status (crashes MH202) while *#4*000*0## stays safe
+    assert _MH202_ALL_PROBES_CRASH_RE.fullmatch("*#4*000##") is None
+    assert _is_mh202_who4_crash_frame("*#4*000##") is True
 
     # Dimensionless 3-token and 4-token actuator forms on MH202
     assert _is_mh202_who4_crash_frame("*#4*3#1#2##") is True
@@ -287,4 +291,26 @@ async def test_turn_on_timed_service_dispatches_across_light_and_switch_platform
     light_ent.async_turn_on_timed.assert_awaited_once()
     switch_ent.async_turn_on_timed.assert_awaited_once()
     sensor_ent.async_turn_on_timed.assert_not_awaited()
+
+
+def test_l4686sdk_clock_read_midnight_broadcast_guard(hass: HomeAssistant) -> None:
+    """*#13*0*0## and *#13*0*1## broadcast 00:00:00 / 00/00/0000 on L4686SDK and must be refused."""
+    for idx, alias in enumerate(("L4686SDK", "3559", "088230", "N4686SDK")):
+        h = _make_real_handler(
+            hass,
+            gw_model_name=alias,
+            entry_name=alias,
+            mac=f"00:03:50:10:86:{idx:02x}",
+        )
+        assert gateway_crash_frame_reason(h, "*#13*0*0##") is not None, alias
+        assert gateway_crash_frame_reason(h, "*#13*0*1##") is not None, alias
+        # Explicit writes and non-clock reads remain permitted
+        assert gateway_crash_frame_reason(h, "*#13*0*#0*12*30*00*001##") is None, alias
+        assert gateway_crash_frame_reason(h, "*#13*0*16##") is None, alias
+        assert gateway_crash_frame_reason(h, "*#13**0##") is None, alias
+
+    # Non-L4686SDK gateways are unaffected
+    h_f461 = _make_real_handler(hass, gw_model_name="F461", entry_name="F461", mac="00:03:50:10:86:ff")
+    assert gateway_crash_frame_reason(h_f461, "*#13*0*0##") is None
+    assert gateway_crash_frame_reason(h_f461, "*#13*0*1##") is None
 
