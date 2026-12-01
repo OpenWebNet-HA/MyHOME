@@ -1,7 +1,10 @@
-"""The panel's measurement of a cover and its actuator lock (WHO 14).
+"""The panel's measurement of a cover and its actuator lock (WHO 14), its place in `is_calibrating`, the guided
+measurement of the Repairs.
 
 - A locked cover is refused at the start (`actuator_locked`), in every mode, on the lock state the cover already has.
 - A lock during the session ends it (`actuator_locked`): nothing measured is kept, one Stop; the unlock restarts nothing.
+- `MyHOMECover.is_calibrating` holds while the panel's session is active on the cover, and only then.
+- The panel's session and the Repairs' guided measurement exclude each other.
 """
 import asyncio
 from unittest.mock import MagicMock, patch
@@ -12,7 +15,9 @@ from OWNd.message import OWNMessage
 from custom_components.myhome.actuator_lock import ActuatorLockManager
 from custom_components.myhome.cover_calibration import begin
 from custom_components.myhome.cover_profiles import ProfileError, get_store
+from custom_components.myhome.repairs import CoverManualCalibrationRepairFlow
 from tests.test_cover_calibration_base import (
+    LOWER,
     RISE,
     STOP,
     act,
@@ -206,3 +211,112 @@ async def test_repeating_after_a_lock_while_still_locked_is_refused_by_the_same_
     assert session.phase == "rehoming"
     session.close()
     session.reservation.completed()
+
+
+# ── 3 · `is_calibrating` ────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(("end", "reason"), [
+    ("interrupted", "unexpected_movement"),
+    ("cancelled", "cancelled"),
+    ("error", "internal_error"),
+    ("saved", None),
+])
+async def test_is_calibrating_while_the_panel_session_is_active_and_only_then(base, end, reason):
+    cover = base.cover
+    assert cover.is_calibrating, "from its start, at rest"
+    await opening(base)
+    assert cover.is_calibrating, "in a run"
+    if end == "interrupted":
+        bus(base, LOWER)
+    elif end == "cancelled":
+        await act(base, "cancel")
+    elif end == "error":
+        with patch.object(base.session, "bus_event", side_effect=RuntimeError("boom")):
+            bus(base, STOP)
+    else:
+        base.clock[0] += 21.8
+        await act(base, "endpoint")
+        bus(base, STOP)
+        await act(base, "close")
+        assert base.queue[-1][1]()
+        base.clock[0] += 1
+        bus(base, LOWER)
+        base.clock[0] += 21.2
+        await act(base, "endpoint")
+        bus(base, STOP)
+        assert base.session.phase == "confirm_lift"
+        await act(base, "open")
+        assert written(base) == RISE
+        base.clock[0] += 1
+        bus(base, RISE)
+        base.clock[0] += 4
+        await act(base, "lift")
+        await act(base, "save", name="Locked test")
+    assert base.session.phase in {"interrupted", "cancelled", "saved"}
+    assert base.session.reason == reason
+    assert not cover.is_calibrating
+
+
+async def test_is_calibrating_does_not_stop_the_session_itself(base):
+    """The session's commands go through its own queue, never through the cover's commands that read the flag."""
+    await opening(base)
+    assert base.cover.is_calibrating
+    base.clock[0] += 21.8
+    await act(base, "endpoint")
+    await act(base, "close")
+    assert str(base.queue[-1][0]) == LOWER and base.queue[-1][1]()
+    assert base.session.phase == "starting_close"
+
+
+async def test_an_outside_command_still_ends_the_session_and_runs(base):
+    """As today: Home Assistant's own command ends the panel's session first, then moves the cover."""
+    await opening(base)
+    base.clock[0] += 8
+    cover = base.cover
+    await cover.async_set_cover_position(position=40)
+    assert (base.session.phase, base.session.reason) == ("interrupted", "external_command")
+    assert cover._gateway_handler.send.await_count >= 1, "the cover's own command went to the bus"
+    cover._cancel_stop_task()
+
+
+async def test_the_native_calibration_is_refused_while_the_panel_session_is_active(base):
+    from homeassistant.exceptions import HomeAssistantError
+    with pytest.raises(HomeAssistantError):
+        await base.cover.async_calibrate()
+
+
+# ── 3 · the Repairs' guided measurement ─────────────────────────────
+
+
+def repairs_flow(hass):
+    flow = CoverManualCalibrationRepairFlow({})
+    flow.hass, flow.handler, flow.flow_id = hass, "myhome", "repairs-flow"
+    return flow
+
+
+async def test_the_repairs_measurement_does_not_start_during_the_panel_session(hass, base):
+    flow = repairs_flow(hass)
+    result = flow._preflight_motion(base.cover)
+    assert result["type"] == "abort" and result["reason"] == "calibration_in_progress"
+    assert base.cover._manual_timing_owner is None
+    assert base.session.phase == "confirm_closed", "the session goes on"
+    base.session.interrupt("stopped", send_stop=False)
+    assert flow._preflight_motion(base.cover) is None, "an ended session no longer holds the cover"
+    flow._restore_manual_timing()
+
+
+async def test_the_panel_session_does_not_start_while_the_repairs_hold_the_cover(hass, plant):
+    cover, queue = plant.covers[0], []
+    flow = repairs_flow(hass)
+    assert flow._preflight_motion(cover) is None
+    assert cover._manual_timing_owner is flow and cover.is_calibrating
+    with pytest.raises(ProfileError, match="calibration_busy"):
+        await start(hass, plant, queue, slats=True)
+    assert queue == []
+    flow._restore_manual_timing()
+    session = await start(hass, plant, queue, slats=True)
+    assert session.active and cover.is_calibrating
+    session.close(send_stop=False)
+    session.reservation.completed()
+    assert not cover.is_calibrating
