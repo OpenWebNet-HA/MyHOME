@@ -960,10 +960,10 @@ climate_schema = MyHomeDeviceSchema(
             Optional(CONF_BUS_INTERFACE): All(Coerce(str), BusInterface()),  # type: ignore
             Optional(CONF_NAME): str,
             Optional(CONF_HEATING_SUPPORT, default=True): Boolean(),
-            Optional(CONF_COOLING_SUPPORT, default=False): Boolean(),
+            Optional(CONF_COOLING_SUPPORT): Boolean(),
             Optional(CONF_FAN_SUPPORT, default=False): Boolean(),
             Optional(CONF_HUMIDITY_SUPPORT, default=False): Boolean(),
-            Optional(CONF_STANDALONE, default=False): Boolean(),
+            Optional(CONF_STANDALONE): Boolean(),
             Optional(CONF_CENTRAL, default=False): Boolean(),
             Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): str,
             Optional(CONF_DEVICE_MODEL): Coerce(str),
