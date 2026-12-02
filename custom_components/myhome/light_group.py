@@ -33,6 +33,15 @@ from .where_grammar import is_valid_hs_tuple
 LOGGER = logging.getLogger(__name__)
 
 
+def _is_restored_unavailable(state: Any) -> bool:
+    """Return True for a synthetic HA restored-unavailable placeholder state."""
+    return (
+        isinstance(state, State)
+        and state.state == STATE_UNAVAILABLE
+        and state.attributes.get("restored") is True
+    )
+
+
 def _color_modes_from_flags(dimmable: bool, color_temp: bool, rgb: bool, hs: bool) -> tuple[set[ColorMode], ColorMode | None]:
     """Derive supported colour modes from the ``dimmable``/``color_temp``/``rgb``/``hs`` flags.
 
@@ -226,10 +235,7 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
                     self.async_write_ha_state()
                     return
                 member_state = self.hass.states.get(entity_id)
-                has_state = member_state is not None and not (
-                    member_state.state == STATE_UNAVAILABLE
-                    and member_state.attributes.get("restored") is True
-                )
+                has_state = member_state is not None and not _is_restored_unavailable(member_state)
                 self._refresh_member_tracking(warn_missing=False, update_state=has_state)
                 if has_state:
                     self.async_write_ha_state()
@@ -311,6 +317,8 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
     @callback
     def _async_member_changed(self, event: Event[Any]) -> None:
         """Update state from members."""
+        if _is_restored_unavailable(event.data.get("new_state")):
+            return
         self._update_from_members()
         if self._on_icon and self._off_icon:
             self._attr_icon = self._on_icon if self._attr_is_on else self._off_icon

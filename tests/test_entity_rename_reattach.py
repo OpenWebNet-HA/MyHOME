@@ -1488,6 +1488,11 @@ async def test_light_group_handles_disabled_and_reenabled_members(
     await hass.async_block_till_done()
     assert grp_ent._member_entity_ids == ["light.spot_11"]
     assert hass.states.get("light.living_group").state == "on"
+    # Even when sync_restored_state's state_changed event arrives on the next loop tick
+    # (after _handle_registry_updated has subscribed), the restored placeholder must be ignored.
+    hass.states.async_set("light.spot_11", STATE_UNAVAILABLE, {"restored": True, "seq": 2})
+    await hass.async_block_till_done()
+    assert hass.states.get("light.living_group").state == "on"
     hass.states.async_set("light.spot_11", STATE_OFF)
     await hass.async_block_till_done()
     assert hass.states.get("light.living_group").state == "off"
