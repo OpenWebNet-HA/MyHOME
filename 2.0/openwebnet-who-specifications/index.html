@@ -2705,8 +2705,8 @@
 <li><strong>Lock Actuator (Disable Controls)</strong>: <code>*14*0*&lt;WHERE&gt;##</code> (SCS opcode <code>11 00</code>) — freezes lighting outputs (or immediately opens motorized shutter relays) and blocks physical switch inputs and bus actuation writes.</li>
 <li><strong>Unlock Actuator (Enable Controls)</strong>: <code>*14*1*&lt;WHERE&gt;##</code> (SCS opcode <code>10 00</code>) — restores normal wall-button and bus operation.</li>
 <li><strong>Published <code>WHERE</code> Scopes (<code>WHO_1.pdf</code> §4.2, p. 21 &amp; §2.3, p. 7)</strong>: Point-to-point (<code>&lt;A&gt;&lt;PL&gt;</code>), Environment/Area (<code>00</code>, <code>1</code>–<code>9</code>, <code>100</code>), and General (<code>0</code>) per <code>WHO_1.pdf</code> §4.2, plus <code>F422</code> local-bus interfaces (<code>&lt;WHERE&gt;#4#&lt;Int&gt;</code>, <code>#4#01</code>–<code>#4#09</code> and <code>#4#11</code>–<code>#4#15</code> per <code>WHO_1.pdf</code> §2.3, verified across all 13 emulated gateways on <code>*14*0*31#4#01##</code> / <code>*14*0*31#4#02##</code> in the firmware oracle <code>interface-routing</code> suite and on live <code>F461</code> / <code>MH200</code> + <code>F422</code> hardware). <em>(Note: <code>WHO_1.pdf</code> §4.2 does not publish <code>#1</code>–<code>#255</code> group addresses for <code>WHO = 14</code>, and group <code>WHO = 14</code> frames have not been replayed in the firmware oracle; Home Assistant resolves configured <code>#G</code> groups defensively if seen. <code>WHO = 14</code> is SCS-only and does not apply to <code>#9</code> ZigBee endpoints.)</em></li>
-<li><strong>No Status Query (<code>*#14*&lt;WHERE&gt;##</code> Rejected on Live Gateways)</strong>: Although <code>*#14*&lt;WHERE&gt;##</code> matches generic OpenWebNet <code>*#WHO*WHERE##</code> syntax (<code>WHO_1.pdf</code> §5.1 notes no monitor-session answer for point <code>A;PL</code>, and <code>*#14*&lt;WHERE&gt;##</code> has not yet been replayed in the firmware oracle), <strong>every live gateway tested rejects <code>*#14*&lt;WHERE&gt;##</code> with <code>*#*0##</code> NACK and transmits zero SCS bus traffic</strong> (<code>50–52 ms</code> on <code>F461</code> <code>2.0.11</code>, immediate <code>NACK</code> on <code>MH200</code> <code>2.1.0</code> and <code>MH201</code> <code>3.3.6</code> / <code>3.6.44</code>). <code>WHO = 14</code> is strictly write/event-only on SCS.</li>
-<li><strong>Home Assistant Integration</strong>: Exposed via per-device configuration buttons (<code>DisableCommandButtonEntity</code> / <code>EnableCommandButtonEntity</code>: <code>button.&lt;name&gt;_lock</code> and <code>button.&lt;name&gt;_unlock</code>) and tracked bidirectionally via the <code>actuator_locked</code> state attribute across inbound <code>*99*1##</code> events, <code>*#*1##</code>-acknowledged outbound <code>WHO = 14</code> commands, and <code>WHO = 2</code> <code>Dimension 10</code> <code>SHUTTER_INFO</code> telemetry (<a href="https://github.com/OpenWebNet-HA/MyHOME/issues/976">#976</a>).</li>
+<li><strong>No Status Query (<code>*#14*&lt;WHERE&gt;##</code> Rejected or Stalled Across Gateways)</strong>: Although <code>*#14*&lt;WHERE&gt;##</code> matches generic OpenWebNet <code>*#WHO*WHERE##</code> syntax (<code>WHO_1.pdf</code> §5.1 notes no monitor-session answer for point <code>A;PL</code>), <strong>every tested gateway rejects <code>*#14*&lt;WHERE&gt;##</code> with <code>*#*0##</code> NACK and zero SCS bus traffic</strong> (<code>50–52 ms</code> on <code>F461</code> <code>2.0.11</code>, immediate <code>NACK</code> on <code>MH200</code> <code>2.1.0</code>/<code>2.1.2</code>, <code>MH200N</code> <code>1.1.8</code>, <code>MH201</code> <code>3.3.6</code>/<code>3.6.44</code>, <code>F450</code> <code>2.0.10</code>, and <code>F455</code> <code>1.0.76</code>) — <strong>except <code>MH202</code> (<code>1.0.24</code>, <code>coso</code>), which drops <code>*#14*...##</code> silently with no reply until command-session timeout (~8 s stall)</strong>. <code>WHO = 14</code> is strictly write/event-only on SCS.</li>
+<li><strong>Home Assistant Integration</strong>: Exposed via per-device configuration buttons (<code>DisableCommandButtonEntity</code> / <code>EnableCommandButtonEntity</code>: <code>button.&lt;name&gt;_lock</code> and <code>button.&lt;name&gt;_unlock</code>) on gateways that accept outbound <code>WHO = 14</code> commands (omitted and pruned on <code>F450</code> and <code>F455</code>, unless delegated to a capable shared-bus secondary) and tracked bidirectionally via the <code>actuator_locked</code> state attribute across inbound <code>*99*1##</code> events, <code>*#*1##</code>-acknowledged outbound <code>WHO = 14</code> commands, and <code>WHO = 2</code> <code>Dimension 10</code> <code>SHUTTER_INFO</code> telemetry (<a href="https://github.com/OpenWebNet-HA/MyHOME/issues/976">#976</a>).</li>
 </ul>
 <h4 id="gateway-who-14-command-event-session-matrix">Gateway <code>WHO = 14</code> Command &amp; Event-Session Matrix<a class="headerlink" href="#gateway-who-14-command-event-session-matrix" title="Permanent link">&para;</a></h4>
 <p>Event-session (<code>*99*1##</code>) echoing of <code>*14*0*&lt;WHERE&gt;##</code> / <code>*14*1*&lt;WHERE&gt;##</code> is a <strong>two-factor product</strong> of gateway firmware and whether the physical actuator or <code>F422</code> local-bus interface transmits SCS <code>B8 &lt;addr&gt; 11/10 00</code> back onto the main bus:</p>
@@ -2723,7 +2723,7 @@
 <tr>
 <td style="text-align: left;"><strong><code>MH202</code></strong> (<code>1.0.24</code>, <code>coso</code>)</td>
 <td style="text-align: left;">Immediate <code>*#*1##</code> ACK in empty-bus emulation</td>
-<td style="text-align: left;"><code>*#*0##</code> NACK <em>(not yet replayed in oracle)</em></td>
+<td style="text-align: left;"><strong>No reply (~8 s silent command-session stall)</strong> — <code>special_cmd_stm</code> ignores <code>type != 1</code> without ACK/NACK</td>
 <td style="text-align: left;"><strong>Always echoed</strong> — synthesized locally by <code>coso</code> even on an empty bus (including <code>#4#&lt;Int&gt;</code> local-bus frames).</td>
 </tr>
 <tr>
@@ -2733,22 +2733,34 @@
 <td style="text-align: left;"><strong>Actuator / local-bus dependent</strong> — echoed only when the target emits SCS <code>B8 &lt;addr&gt; 11/10 00</code> (echoed on <code>F411/2</code>, <code>F411/4</code>, General <code>0</code>; <strong>omitted</strong> behind <code>F422</code> <code>#4#II</code> local-bus interfaces and on 1st-gen actuators).</td>
 </tr>
 <tr>
-<td style="text-align: left;"><strong><code>F453</code>, <code>F453AV</code>, <code>F454</code> (<code>2.0.51</code>), <code>F459</code>, <code>H4684</code>, <code>MH200</code> (<code>2.1.0</code>), <code>MH200N</code> (<code>1.1.8</code>)</strong> (<code>bt_luci</code> <code>pic_ack</code>)</td>
+<td style="text-align: left;"><strong><code>MH200N</code> (<code>1.1.8</code>), <code>F454</code> (<code>2.0.51</code>), <code>F459</code> (<code>2.1.5</code>)</strong> (<code>bt_luci</code> Gen B2/C <code>pic_ack</code>)</td>
 <td style="text-align: left;"><code>*#*1##</code> ACK via PIC bus controller (<code>pic_ack</code> in empty-bus emulation; mediated by PIC TX-ACK on physical SCS)</td>
-<td style="text-align: left;"><code>*#*0##</code> NACK (verified live on <code>MH200</code> <code>2.1.0</code>)</td>
-<td style="text-align: left;"><strong>Actuator / local-bus dependent</strong> — echoed when the actuator emits <code>B8 &lt;addr&gt; 11/10 00</code> (e.g. <code>F418U2</code> / dimmer <code>55</code>), <strong>omitted</strong> on 1st-gen <code>L4671/2</code>, legacy <code>MH200</code> / <code>MH200N</code> relays, and <code>#4#II</code> local-bus interfaces.</td>
+<td style="text-align: left;"><code>*#*0##</code> NACK</td>
+<td style="text-align: left;"><strong>Actuator / local-bus dependent</strong> — echoed when the actuator emits <code>B8 &lt;addr&gt; 11/10 00</code> (e.g. <code>F418U2</code> / dimmer <code>55</code>), <strong>omitted</strong> on 1st-gen <code>L4671/2</code>, legacy <code>MH200N</code> relays, and <code>#4#II</code> local-bus interfaces.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong><code>H4684</code> (<code>2.0.54</code>), <code>MH200</code> (<code>2.1.0</code>/<code>2.1.2</code>), <code>F453</code> (<code>1.1.0</code>), <code>F453AV</code> (<code>3.0.14</code>)</strong> (<code>bt_luci</code> Gen A/B1 <code>pic_ack</code>)</td>
+<td style="text-align: left;"><code>*#*1##</code> ACK via PIC bus controller; <strong><code>H4684</code>/<code>MH200</code> (Gen A) NACK main-bus Area <code>0</code> (<code>01</code>–<code>09</code>) and <code>PL = 0</code> (<code>10</code>–<code>90</code>)</strong> while ACKing Area <code>1</code>–<code>9</code> (<code>11</code>–<code>99</code>) and <code>#4#II</code> local-bus targets (<code>*14*0*31#4#01##</code>)</td>
+<td style="text-align: left;"><code>*#*0##</code> NACK (verified live on <code>MH200</code> <code>2.1.0</code> &amp; oracle <code>MH200/020102</code>)</td>
+<td style="text-align: left;"><strong>Omitted for inbound SCS <code>WHO = 14</code></strong> — <code>bt_luci</code> Gen A/B1 lacks <code>scs_comando_speciale_stato</code> (<code>B8</code>) and drops inbound SCS <code>WHO = 14</code> (outbound P2P locks update HA via <code>CommandWorkerPool</code>'s ACK hook; outbound collective scopes still echo locally).</td>
 </tr>
 <tr>
 <td style="text-align: left;"><strong><code>MH201</code></strong> (<code>3.3.6</code> &amp; <code>3.6.44</code>, <code>OPEN_SERVICE</code>)</td>
 <td style="text-align: left;">Immediate <code>*#*1##</code> ACK (locks/unlocks actuator on SCS)</td>
 <td style="text-align: left;"><code>*#*0##</code> NACK (verified live)</td>
-<td style="text-align: left;"><strong>Never echoed</strong> — <code>OPEN_SERVICE</code> never relays <code>WHO = 14</code> onto <code>*99*1##</code>.</td>
+<td style="text-align: left;"><strong>Actuator / bus dependent</strong> — live <code>3.3.6</code> capture (<code>*14*0/1*11##</code>) showed no <code>*99*1##</code> echo (outbound P2P locks update HA via <code>CommandWorkerPool</code>'s ACK hook); firmware <code>3.6.44</code> includes <code>SCS -&gt; OWN</code> decoding for bus <code>11 00</code> / <code>10 00</code>.</td>
 </tr>
 <tr>
-<td style="text-align: left;"><strong><code>F450</code></strong> (<code>2.0.10</code>, thermo/BACnet) / <strong><code>F455</code></strong> (<code>1.0.76</code>)</td>
-<td style="text-align: left;"><strong><code>*#*0##</code> NACK</strong> (<code>F450</code> drops <code>WHO = 14</code> silently)</td>
+<td style="text-align: left;"><strong><code>F455</code></strong> (<code>1.0.76</code> / <code>1.1.2</code>)</td>
+<td style="text-align: left;"><strong><code>*#*0##</code> NACK</strong> (outbound <code>OWN -&gt; SCS</code> omits <code>WHO = 14</code>; zero SCS traffic)</td>
 <td style="text-align: left;"><code>*#*0##</code> NACK</td>
-<td style="text-align: left;">Never echoed.</td>
+<td style="text-align: left;"><strong>Actuator / bus dependent — passively echoed</strong> (<code>SCS -&gt; OWN</code> translates bus <code>11 00</code> / <code>10 00</code> to <code>*14*0/1*&lt;WHERE&gt;##</code> on <code>*99*1##</code>).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong><code>F450</code></strong> (<code>2.0.10</code>, thermo/BACnet)</td>
+<td style="text-align: left;"><strong><code>*#*0##</code> NACK</strong> (<code>stack_open.xml</code> omits <code>WHO = 14</code>; zero SCS traffic)</td>
+<td style="text-align: left;"><code>*#*0##</code> NACK</td>
+<td style="text-align: left;"><strong>Never echoed</strong> (no <code>WHO = 14</code> translator in firmware).</td>
 </tr>
 </tbody>
 </table>
@@ -2830,12 +2842,36 @@
 <td>Full high-speed multi-session support</td>
 </tr>
 <tr>
+<td><strong>F459</strong></td>
+<td>OpenWebNet / HMAC</td>
+<td>4 workers</td>
+<td>50 ms</td>
+<td>❌ Manual</td>
+<td>Web server gateway (F454 successor; WHO 4 humidity DIM 60, WHO 5/8/16/22)</td>
+</tr>
+<tr>
 <td><strong>F455</strong></td>
 <td>OpenWebNet / HMAC</td>
 <td>4 workers</td>
 <td>50 ms</td>
 <td>✅ Port 49153</td>
-<td>Basic gateway (single SCS bus)</td>
+<td>Basic gateway (single SCS bus; HMAC-SHA1 / numeric OPEN)</td>
+</tr>
+<tr>
+<td><strong>F450</strong></td>
+<td>OpenWebNet</td>
+<td>1 worker</td>
+<td>100 ms</td>
+<td>❌ Manual</td>
+<td>BACnet / OpenWebNet thermoregulation gateway (WHO 4 only via bacclient)</td>
+</tr>
+<tr>
+<td><strong>F460</strong></td>
+<td>OpenWebNet / HMAC</td>
+<td>4 workers</td>
+<td>50 ms</td>
+<td>❌ Manual</td>
+<td>DIN Ethernet Web Server (mandatory HMAC-SHA256; non-localhost BlockWho restricted)</td>
 </tr>
 <tr>
 <td><strong>F461</strong></td>
@@ -2844,6 +2880,14 @@
 <td>50 ms</td>
 <td>❌ Manual</td>
 <td>Compact DIN Ethernet Web Server</td>
+</tr>
+<tr>
+<td><strong>3488 / 067259</strong></td>
+<td>OpenWebNet / HMAC</td>
+<td>2 workers</td>
+<td>50 ms</td>
+<td>❌ Manual</td>
+<td>7" HOMETOUCH colour touch screen (SMARTDES, local OpenWebNet server on port 20000)</td>
 </tr>
 <tr>
 <td><strong>MH202</strong></td>

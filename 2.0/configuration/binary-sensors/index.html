@@ -80,7 +80,7 @@
     <div data-md-component="skip">
       
         
-        <a href="#binary-sensors-contacts-who-25-who-1-who-9" class="md-skip">
+        <a href="#binary-sensors-contacts-who-25-who-1-who-9-who-4" class="md-skip">
           Skip to content
         </a>
       
@@ -1025,6 +1025,17 @@
     <span class="md-ellipsis">
       
         3. Auxiliary Alarm Channels (WHO = 9 — Requires myhome.yaml)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#4-zone-0-circulation-pump-actuators-who-4-ui-subentry-or-myhomeyaml" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Zone-0 Circulation Pump Actuators (WHO = 4 — UI Subentry or myhome.yaml)
       
     </span>
   </a>
@@ -2016,6 +2027,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#4-zone-0-circulation-pump-actuators-who-4-ui-subentry-or-myhomeyaml" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Zone-0 Circulation Pump Actuators (WHO = 4 — UI Subentry or myhome.yaml)
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -2074,9 +2096,9 @@
   
 
 
-<h1 id="binary-sensors-contacts-who-25-who-1-who-9">Binary Sensors &amp; Contacts (WHO = 25, WHO = 1, WHO = 9)<a class="headerlink" href="#binary-sensors-contacts-who-25-who-1-who-9" title="Permanent link">&para;</a></h1>
-<p>The <strong>MyHOME</strong> integration provides monitoring for dry contact interfaces, PIR motion sensors, and security auxiliary contacts across OpenWebNet <strong>WHO = 25</strong>, <strong>WHO = 1</strong>, and <strong>WHO = 9</strong>.</p>
-<p><code>WHO = 25</code> dry contacts (<code>3xxx</code>) and <code>WHO = 1</code> motion detectors are <strong>automatically discovered from SCS bus traffic</strong>, whereas <code>WHO = 9</code> auxiliary channels (<code>WHERE = 0..9</code>) require declaration in <code>/config/myhome.yaml</code>. Device presentation (such as choosing between a door sensor, window contact, or motion detector) can be configured directly in Home Assistant's UI settings.</p>
+<h1 id="binary-sensors-contacts-who-25-who-1-who-9-who-4">Binary Sensors &amp; Contacts (WHO = 25, WHO = 1, WHO = 9, WHO = 4)<a class="headerlink" href="#binary-sensors-contacts-who-25-who-1-who-9-who-4" title="Permanent link">&para;</a></h1>
+<p>The <strong>MyHOME</strong> integration provides monitoring for dry contact interfaces, PIR motion sensors, security auxiliary contacts, and zone-0 thermoregulation circulation pump actuators across OpenWebNet <strong>WHO = 25</strong>, <strong>WHO = 1</strong>, <strong>WHO = 9</strong>, and <strong>WHO = 4</strong>.</p>
+<p><code>WHO = 25</code> dry contacts (<code>3xxx</code>) and <code>WHO = 1</code> motion detectors are <strong>automatically discovered from SCS bus traffic</strong>, whereas <code>WHO = 9</code> auxiliary channels (<code>WHERE = 0..9</code>) require declaration in <code>/config/myhome.yaml</code> and <code>WHO = 4</code> zone-0 circulation pumps (<code>WHERE = 0#1</code>..<code>0#9</code>) are configured via the UI subentry flow or <code>/config/myhome.yaml</code>. Device presentation (such as choosing between a door sensor, window contact, or motion detector) can be configured directly in Home Assistant's UI settings.</p>
 <hr />
 <h2 id="supported-binary-sensor-types">🚀 Supported Binary Sensor Types<a class="headerlink" href="#supported-binary-sensor-types" title="Permanent link">&para;</a></h2>
 <h3 id="1-dry-contact-interfaces-who-25">1. Dry Contact Interfaces (WHO = 25)<a class="headerlink" href="#1-dry-contact-interfaces-who-25" title="Permanent link">&para;</a></h3>
@@ -2108,6 +2130,20 @@
 </span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="w">    </span><span class="nt">where</span><span class="p">:</span><span class="w"> </span><span class="s">"1"</span>
 </span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="w">    </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Utility Water Leak</span>
 </span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="w">    </span><span class="nt">class</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">moisture</span>
+</span></code></pre></div>
+<h3 id="4-zone-0-circulation-pump-actuators-who-4-ui-subentry-or-myhomeyaml">4. Zone-0 Circulation Pump Actuators (WHO = 4 — UI Subentry or <code>myhome.yaml</code>)<a class="headerlink" href="#4-zone-0-circulation-pump-actuators-who-4-ui-subentry-or-myhomeyaml" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Hardware</strong>: BTicino <code>F430/2</code> (<code>OWN-DEV-0147</code>, which supports physical zone <code>00</code> circulation-pump configuration with interlocking excluded) or <code>F430/4</code> (<code>OWN-DEV-0148</code>) thermoregulation actuators configured on zone <code>0</code> (<code>0#1</code>..<code>0#9</code>) as central circulation pumps or boiler enable relays requested by zone thermostats via <code>WHAT 4001</code> / <code>4002</code>. <em>(Note per OpenWebNet Encyclopedia <code>OWN-DEV-0148</code> / <code>ST-00000903-EN</code>: <code>F430/4</code> physical <code>ZA=0, ZB=0</code> zone-<code>00</code> configurators are prohibited in the technical sheet; MyHOME_Suite software configuration is separate from physical configurator setup.)</em></li>
+<li><strong>Addresses</strong>: <code>WHERE = 0#1</code> through <code>0#9</code> (optionally behind an F422 bus interface: <code>0#1#4#01</code>).</li>
+<li><strong>Configuration</strong>: Add via <strong>Settings → Devices &amp; Services → MyHOME → Add thermo actuator / pump / towel-warmer (WHO 4)</strong> with <code>WHERE = 0#1</code> and blank trigger commands (creates a read-only <code>binary_sensor</code> with <code>device_class: running</code>, live Dimension 20 state, and <code>requesting_zones</code> attribute), or declare under <code>binary_sensor:</code> in <code>/config/myhome.yaml</code>:</li>
+</ul>
+<div class="language-yaml highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="c1"># /config/myhome.yaml</span>
+</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="nt">binary_sensor</span><span class="p">:</span>
+</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="w">  </span><span class="nt">heating_pump</span><span class="p">:</span>
+</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="w">    </span><span class="nt">who</span><span class="p">:</span><span class="w"> </span><span class="s">"4"</span>
+</span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="w">    </span><span class="nt">where</span><span class="p">:</span><span class="w"> </span><span class="s">"0#1"</span>
+</span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="w">    </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Heating Pump</span>
+</span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="w">    </span><span class="nt">class</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">running</span>
 </span></code></pre></div>
 <hr />
 <h2 id="selecting-device-classes-in-the-ui-show-as">🚪 Selecting Device Classes in the UI ("Show As")<a class="headerlink" href="#selecting-device-classes-in-the-ui-show-as" title="Permanent link">&para;</a></h2>
@@ -2145,7 +2181,7 @@
 <h2 id="legacy-yaml-note">🔄 Legacy YAML Note<a class="headerlink" href="#legacy-yaml-note" title="Permanent link">&para;</a></h2>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p><code>WHO = 25</code> dry contacts and <code>WHO = 1</code> motion sensors are discovered dynamically from the SCS bus, while <code>WHO = 9</code> auxiliary channels are declared under <code>binary_sensor:</code> in <code>/config/myhome.yaml</code> (and cached into the gateway's config entry options on startup). For migrating pre-v0.9 <code>configuration.yaml</code> files, see the <a href="../../migration/legacy-yaml/">Legacy YAML Migration Guide</a>.</p>
+<p><code>WHO = 25</code> dry contacts and <code>WHO = 1</code> motion sensors are discovered dynamically from the SCS bus, <code>WHO = 9</code> auxiliary channels are declared under <code>binary_sensor:</code> in <code>/config/myhome.yaml</code> (and cached into the gateway's config entry options on startup), and <code>WHO = 4</code> zone-0 circulation pumps (<code>0#1</code>..<code>0#9</code>) are added via the UI subentry flow or under <code>binary_sensor:</code> in <code>/config/myhome.yaml</code>. For migrating pre-v0.9 <code>configuration.yaml</code> files, see the <a href="../../migration/legacy-yaml/">Legacy YAML Migration Guide</a>.</p>
 </div>
 
 
