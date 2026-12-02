@@ -304,8 +304,112 @@ async def test_no_stop_status_times_out_with_a_clear_message(hass, gateway, cloc
         with pytest.raises(HomeAssistantError, match="no stop status"):
             await asyncio.wait_for(task, 5)
     assert cover._calibrating is False
+    assert cover._settles_on_timer is True
+    # Safety stop frame must be sent so the actuator relay is de-energized and
+    # the entity settles instead of staying stuck in opening/closing.
+    stop_cmd, stop_written = gateway.deliveries[-1]
+    assert str(stop_cmd) == "*2*0*21##"
+    stop_written.set_result(clock.now + 0.06)
     await hass.async_block_till_done()
+    assert cover.is_opening is False
+    assert cover.is_closing is False
+    assert cover._motion_started_at is None
     assert events[-1]["phase"] == "failed" and "no stop status" in events[-1]["error"]
+
+
+async def test_no_stop_status_timeout_clears_motion_when_stop_raises(hass, gateway, clock, fake_time, sleeps):
+    cover = _make_cover(hass, gateway)
+    with (
+        patch("custom_components.myhome.cover.CALIBRATION_RUN_TIMEOUT", 0.05),
+        patch.object(cover, "_async_stop", side_effect=RuntimeError("gateway down")),
+    ):
+        task = asyncio.create_task(cover.async_calibrate())
+        await _yield()
+        _, written = gateway.deliveries[-1]
+        written.set_result(clock.now)
+        cover._motor_started.set()
+        with pytest.raises(HomeAssistantError, match="no stop status"):
+            await asyncio.wait_for(task, 5)
+    assert cover._calibrating is False
+    assert cover._settles_on_timer is True
+    assert cover.is_opening is False
+    assert cover.is_closing is False
+    assert cover._motion_started_at is None
+
+
+async def test_no_stop_status_timeout_settles_when_stop_write_fails(hass, gateway, clock, fake_time, sleeps):
+    cover = _make_cover(hass, gateway)
+    with patch("custom_components.myhome.cover.CALIBRATION_RUN_TIMEOUT", 0.05):
+        task = asyncio.create_task(cover.async_calibrate())
+        await _yield()
+        _, written = gateway.deliveries[-1]
+        written.set_result(clock.now)
+        cover._motor_started.set()
+        clock.now += 200.0
+        with pytest.raises(HomeAssistantError, match="no stop status"):
+            await asyncio.wait_for(task, 5)
+    stop_cmd, stop_written = gateway.deliveries[-1]
+    assert str(stop_cmd) == "*2*0*21##"
+    stop_written.cancel()
+    await hass.async_block_till_done()
+    assert cover.is_opening is False
+    assert cover.is_closing is False
+
+
+async def test_no_stop_status_timeout_handles_already_failed_stop_future(hass, gateway, clock, fake_time, sleeps):
+    cover = _make_cover(hass, gateway)
+    failed_fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    failed_fut.set_exception(RuntimeError("nack"))
+    with (
+        patch("custom_components.myhome.cover.CALIBRATION_RUN_TIMEOUT", 0.05),
+        patch.object(cover, "_async_stop", return_value=failed_fut),
+    ):
+        task = asyncio.create_task(cover.async_calibrate())
+        await _yield()
+        _, written = gateway.deliveries[-1]
+        written.set_result(clock.now)
+        cover._motor_started.set()
+        with pytest.raises(HomeAssistantError, match="no stop status"):
+            await asyncio.wait_for(task, 5)
+    assert cover.is_opening is False
+    assert cover.is_closing is False
+    assert cover._motion_started_at is None
+
+
+async def test_no_stop_status_timeout_handles_non_future_stop_and_idle_raise(hass, gateway, clock, fake_time, sleeps):
+    cover = _make_cover(hass, gateway)
+    with (
+        patch("custom_components.myhome.cover.CALIBRATION_RUN_TIMEOUT", 0.05),
+        patch.object(cover, "_async_stop", return_value=None),
+    ):
+        task = asyncio.create_task(cover.async_calibrate())
+        await _yield()
+        _, written = gateway.deliveries[-1]
+        written.set_result(clock.now)
+        cover._motor_started.set()
+        with pytest.raises(HomeAssistantError, match="no stop status"):
+            await asyncio.wait_for(task, 5)
+    assert cover._calibrating is False
+
+    # If the cover already stopped before _async_stop raised, timeout still surfaces cleanly.
+    async def _stop_and_raise(**_kwargs):
+        cover._attr_is_opening = False
+        cover._attr_is_closing = False
+        raise RuntimeError("socket closed")
+
+    with (
+        patch("custom_components.myhome.cover.CALIBRATION_RUN_TIMEOUT", 0.05),
+        patch.object(cover, "_async_stop", side_effect=_stop_and_raise),
+    ):
+        task2 = asyncio.create_task(cover.async_calibrate())
+        await _yield()
+        _, written2 = gateway.deliveries[-1]
+        written2.set_result(clock.now)
+        cover._motor_started.set()
+        with pytest.raises(HomeAssistantError, match="no stop status"):
+            await asyncio.wait_for(task2, 5)
+    assert cover.is_opening is False
+    assert cover.is_closing is False
 
 
 async def test_external_command_interrupts_calibration(hass, gateway, clock, fake_time, sleeps):

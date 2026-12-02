@@ -2867,6 +2867,38 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 try:
                     await asyncio.wait_for(self._stopped_event.wait(), remaining)
                 except TimeoutError as err:
+                    # Restore timer settling and send STOP so the physical actuator
+                    # relay is de-energized and the entity does not remain permanently
+                    # stuck in opening/closing after calibration times out.
+                    self._settles_on_timer = True
+                    try:
+                        written_stop = await self._async_stop()
+                    except Exception as stop_err:
+                        LOGGER.warning(
+                            "%s Could not send stop after calibration timeout for %s: %s",
+                            self._gateway_handler.log_id,
+                            self._full_where,
+                            stop_err,
+                        )
+                        if self._attr_is_opening or self._attr_is_closing:
+                            self._abort_motion()
+                    else:
+                        if isinstance(written_stop, asyncio.Future):
+                            stop_gen = self._run_generation
+
+                            @callback
+                            def _clear_on_failed_stop(fut: asyncio.Future[Any]) -> None:
+                                if (
+                                    stop_gen == self._run_generation
+                                    and (fut.cancelled() or fut.exception() is not None)
+                                    and (self._attr_is_opening or self._attr_is_closing)
+                                ):
+                                    self._abort_motion()
+
+                            if written_stop.done():
+                                _clear_on_failed_stop(written_stop)
+                            else:
+                                written_stop.add_done_callback(_clear_on_failed_stop)
                     raise HomeAssistantError(
                         f"{self._display_name}: no stop status from the actuator within {CALIBRATION_RUN_TIMEOUT:.0f} s "
                         "- it may not report status; set travel_time manually",
