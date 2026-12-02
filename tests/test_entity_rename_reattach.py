@@ -9,24 +9,45 @@ across every platform binding that previously detached permanently until a confi
 
 from __future__ import annotations
 
+from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from homeassistant.const import CONF_HOST, CONF_MAC, CONF_PASSWORD, CONF_PORT, STATE_UNAVAILABLE
-from homeassistant.core import HomeAssistant
+from homeassistant.components.media_player.const import MediaPlayerState
+from homeassistant.const import (
+    CONF_HOST,
+    CONF_MAC,
+    CONF_PASSWORD,
+    CONF_PORT,
+    STATE_HOME,
+    STATE_OFF,
+    STATE_ON,
+    STATE_UNAVAILABLE,
+)
+from homeassistant.core import Context, HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.util import dt as dt_util
 from OWNd.message import OWNEvent
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_fire_time_changed,
+    async_mock_service,
+)
 
+from custom_components.myhome.access_policy import EVENT_NOTIFICATION_ACTION, Phase
 from custom_components.myhome.actuator_lock import actuator_locks_of
 from custom_components.myhome.const import (
+    CONF_DECODER_ENTITY,
+    CONF_DECODER_SOURCE,
     CONF_SOURCE_TUNER,
     DOMAIN,
 )
 from custom_components.myhome.data import get_runtime_data
+from custom_components.myhome.decoder_pool import DecoderPool
 from custom_components.myhome.discovery import DeviceContext, PlatformDiscovery
 from custom_components.myhome.myhome_device import bind_entity_lifecycle
 
@@ -862,6 +883,597 @@ async def test_lock_rename_while_unlocked_rearms_auto_relock_timer(
     await hass.async_block_till_done()
     assert hass.states.get("lock.front_gate_renamed").state == "locked"
     assert lock_ent._relock_unsub is None
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+@pytest.mark.asyncio
+async def test_media_player_rename_preserves_stream_and_group_and_removal_clears_parked(
+    hass: HomeAssistant, tmp_path: Path
+) -> None:
+    """Renaming a streaming or parked media player re-keys DecoderPool; real removal clears state."""
+    (tmp_path / "myhome.yaml").write_text(f"{MAC}:\n", encoding="utf-8")
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_HOST: "1.2.3.4",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: "p",
+            CONF_MAC: MAC,
+            "name": "F461",
+        },
+        options={
+            "file_path": str(tmp_path / "myhome.yaml"),
+            CONF_DECODER_ENTITY.format(1): "media_player.dec1",
+            CONF_DECODER_SOURCE.format(1): 1,
+            CONF_DECODER_ENTITY.format(2): "media_player.dec2",
+            CONF_DECODER_SOURCE.format(2): 2,
+        },
+        unique_id=MAC,
+    )
+    await _setup_entry(hass, entry)
+
+    runtime = get_runtime_data(entry)
+    assert runtime is not None
+    pool = runtime.decoder_pool
+    assert pool is not None
+    ent_reg = er.async_get(hass)
+
+    async_mock_service(hass, "media_player", "play_media")
+    async_mock_service(hass, "media_player", "media_stop")
+    async_mock_service(hass, "media_player", "turn_on")
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    hass.states.async_set("media_player.dec2", MediaPlayerState.IDLE)
+
+    # Discover 4 audio zones (environments 1, 2, 3, 4)
+    for where in ("11", "22", "33", "44"):
+        _deliver(hass, f"*16*0*{where}##")
+    await hass.async_block_till_done()
+
+    z1 = runtime.media_players["media_player.audio_zone_11"]
+    z2 = runtime.media_players["media_player.audio_zone_22"]
+    z3 = runtime.media_players["media_player.audio_zone_33"]
+    z4 = runtime.media_players["media_player.audio_zone_44"]
+
+    with patch.object(runtime.gateway, "send", new_callable=AsyncMock):
+        # 1. Start streaming on z1 and group z2 + z3 under z1
+        await z1.async_play_media("music", "http://stream.example/1")
+        hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING)
+        await hass.async_block_till_done()
+        await z1.async_join_players(
+            ["media_player.audio_zone_22", "media_player.audio_zone_33"]
+        )
+        await hass.async_block_till_done()
+
+        assert z1._active_decoder == "media_player.dec1"
+        assert pool.owned_decoder("media_player.audio_zone_11") == "media_player.dec1"
+
+        # Rename active leader z1 -> media_player.living_audio
+        ent_reg.async_update_entity(
+            "media_player.audio_zone_11", new_entity_id="media_player.living_audio"
+        )
+        await hass.async_block_till_done()
+
+        assert z1.entity_id == "media_player.living_audio"
+        assert z1._active_decoder == "media_player.dec1"
+        assert pool.owned_decoder("media_player.living_audio") == "media_player.dec1"
+        assert pool.owned_decoder("media_player.audio_zone_11") is None
+        expected_group = [
+            "media_player.living_audio",
+            "media_player.audio_zone_22",
+            "media_player.audio_zone_33",
+        ]
+        assert pool.get_group_members("media_player.living_audio") == expected_group
+        assert hass.states.get("media_player.living_audio").state == MediaPlayerState.PLAYING
+        assert (
+            hass.states.get("media_player.audio_zone_22").attributes["group_members"]
+            == expected_group
+        )
+        assert (
+            hass.states.get("media_player.audio_zone_33").attributes["group_members"]
+            == expected_group
+        )
+
+        # Rename member z2 -> media_player.kitchen_audio: leader AND sibling z3 update
+        ent_reg.async_update_entity(
+            "media_player.audio_zone_22", new_entity_id="media_player.kitchen_audio"
+        )
+        await hass.async_block_till_done()
+
+        expected_group_2 = [
+            "media_player.living_audio",
+            "media_player.audio_zone_33",
+            "media_player.kitchen_audio",
+        ]
+        assert pool.get_group_members("media_player.living_audio") == expected_group_2
+        assert (
+            hass.states.get("media_player.living_audio").attributes["group_members"]
+            == expected_group_2
+        )
+        assert (
+            hass.states.get("media_player.audio_zone_33").attributes["group_members"]
+            == expected_group_2
+        )
+
+        # Another zone claiming a decoder must get dec2 (not steal dec1) and must NOT
+        # displace z1 via _reconcile_pool_loss.
+        await z4.async_play_media("music", "http://stream.example/2")
+        hass.states.async_set("media_player.dec2", MediaPlayerState.PLAYING)
+        await hass.async_block_till_done()
+        assert z4._active_decoder == "media_player.dec2"
+        assert z1._active_decoder == "media_player.dec1"
+        assert z1._pending_off_task is None
+        assert pool.owned_decoder("media_player.living_audio") == "media_player.dec1"
+
+        # 2. Park z1's group, then rename the parked leader: group stays parked & intact
+        hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+        await z1._async_park_group()
+        await hass.async_block_till_done()
+        assert z1._parked is True
+        assert z2._parked is True
+        assert z3._parked is True
+
+        ent_reg.async_update_entity(
+            "media_player.living_audio", new_entity_id="media_player.salon_audio"
+        )
+        await hass.async_block_till_done()
+        assert z1.entity_id == "media_player.salon_audio"
+        assert z1._parked is True
+        assert z2._parked is True
+        assert z3._parked is True
+        assert pool.owned_decoder("media_player.salon_audio") == "media_player.dec1"
+        assert hass.states.get("media_player.salon_audio").state == MediaPlayerState.IDLE
+        assert hass.states.get("media_player.kitchen_audio").state == MediaPlayerState.IDLE
+
+        # 3. Disabling parked member z3 drops z3 while keeping parked leader z1 parked
+        ent_reg.async_update_entity(
+            "media_player.audio_zone_33", disabled_by=er.RegistryEntryDisabler.USER
+        )
+        await hass.async_block_till_done()
+        assert z3._parked is False
+        assert z3._wake_pending is False
+        assert z1._parked is True
+        assert pool.owned_decoder("media_player.salon_audio") == "media_player.dec1"
+        assert pool.get_members("media_player.salon_audio") == [
+            "media_player.kitchen_audio"
+        ]
+
+        # 4. Disabling parked leader z1 disbands the group and clears _parked on z1 AND z2
+        z2._wake_pending = True
+        ent_reg.async_update_entity(
+            "media_player.salon_audio", disabled_by=er.RegistryEntryDisabler.USER
+        )
+        await hass.async_block_till_done()
+        assert z1._active_decoder is None
+        assert z1._parked is False
+        assert z1._wake_pending is False
+        assert z2._parked is False
+        assert z2._wake_pending is False
+        assert pool.owned_decoder("media_player.salon_audio") is None
+        assert pool.get_group_members("media_player.kitchen_audio") is None
+        assert hass.states.get("media_player.kitchen_audio").state == MediaPlayerState.OFF
+
+    # 5. Direct edge coverage: DecoderPool.rename_zone handles all internal sets/maps + no-ops,
+    # and removal without a pool or with a missing peer entity stays clean.
+    unit_pool = DecoderPool(hass, {"media_player.d1": 1})
+    unit_pool._assignments["media_player.d1"] = "media_player.old_lead"
+    unit_pool._groups["media_player.old_lead"] = {"media_player.old_mem"}
+    unit_pool._environments["media_player.old_lead"] = "1"
+    unit_pool._environments["media_player.old_mem"] = "2"
+    unit_pool._unconfirmed = {"media_player.old_lead", "media_player.old_mem"}
+    unit_pool._displaced_zones = {"media_player.old_lead"}
+    unit_pool._former_leaders = {
+        "media_player.old_lead": ("media_player.other", 1.0),
+        "media_player.ex_mem": ("media_player.old_lead", 2.0),
+    }
+
+    assert await unit_pool.rename_zone("", "media_player.x") is False
+    assert await unit_pool.rename_zone("media_player.a", "media_player.a") is False
+    assert await unit_pool.rename_zone("media_player.unknown", "media_player.y") is False
+
+    assert await unit_pool.rename_zone("media_player.old_lead", "media_player.new_lead") is True
+    assert unit_pool.owned_decoder("media_player.new_lead") == "media_player.d1"
+    assert unit_pool.get_members("media_player.new_lead") == ["media_player.old_mem"]
+    assert unit_pool._environments["media_player.new_lead"] == "1"
+    assert "media_player.new_lead" in unit_pool._unconfirmed
+    assert "media_player.new_lead" in unit_pool._displaced_zones
+    assert unit_pool._former_leaders["media_player.new_lead"] == ("media_player.other", 1.0)
+    assert unit_pool._former_leaders["media_player.ex_mem"] == ("media_player.new_lead", 2.0)
+
+    # Removal with missing peer in runtime.media_players + removal/rename when pool is None
+    runtime.decoder_pool = None
+    z4._active_decoder = "media_player.dec2"
+    z4._parked = True
+    z4._wake_pending = True
+    ent_reg.async_update_entity(
+        "media_player.audio_zone_44", new_entity_id="media_player.audio_zone_44_renamed"
+    )
+    await hass.async_block_till_done()
+    assert z4._active_decoder == "media_player.dec2"
+    assert z4._parked is True
+    ent_reg.async_update_entity(
+        "media_player.audio_zone_44_renamed", disabled_by=er.RegistryEntryDisabler.USER
+    )
+    await hass.async_block_till_done()
+    assert z4._active_decoder is None
+    assert z4._parked is False
+    assert z4._wake_pending is False
+
+    # Restore pool with a phantom peer (absent from runtime.media_players) and a detached peer
+    # (hass=None) to cover every peer cleanup branch on unload.
+    runtime.decoder_pool = pool
+    detached_peer = SimpleNamespace(
+        hass=None, _parked=True, _wake_pending=True, async_write_ha_state=MagicMock()
+    )
+    runtime.media_players["media_player.detached_zone"] = detached_peer
+    await pool.add_group_member("media_player.kitchen_audio", "media_player.ghost_zone")
+    await pool.add_group_member("media_player.kitchen_audio", "media_player.detached_zone")
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert detached_peer._parked is False
+    assert detached_peer._wake_pending is False
+    detached_peer.async_write_ha_state.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_memberless_scope_cover_rename_rearms_run_timeout_and_live_refresh(
+    hass: HomeAssistant, tmp_path: Path
+) -> None:
+    """A memberless MyHOMEScopeCover renamed while moving re-arms _run_timeout and settles."""
+    yaml_text = f"""
+{MAC}:
+  cover:
+    g5:
+      where: "#5"
+      name: "Group Five"
+      travel_time: 10
+"""
+    (tmp_path / "myhome.yaml").write_text(yaml_text, encoding="utf-8")
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_HOST: "1.2.3.4",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: "p",
+            CONF_MAC: MAC,
+            "name": "F461",
+        },
+        options={"file_path": str(tmp_path / "myhome.yaml")},
+        unique_id=MAC,
+    )
+    await _setup_entry(hass, entry)
+
+    ent_reg = er.async_get(hass)
+    scope_ent = hass.data["entity_components"]["cover"].get_entity("cover.group_five")
+    assert scope_ent is not None
+
+    # 1. Start opening via bus frame, then rename while opening
+    _deliver(hass, "*2*1*#5##")
+    await hass.async_block_till_done()
+    assert hass.states.get("cover.group_five").state == "opening"
+    assert scope_ent._run_timeout is not None
+
+    ent_reg.async_update_entity("cover.group_five", new_entity_id="cover.group_five_open")
+    await hass.async_block_till_done()
+    assert scope_ent.entity_id == "cover.group_five_open"
+    assert scope_ent.is_opening is True
+    assert scope_ent._run_timeout is not None
+
+    # Advancing past travel_time settles the renamed scope cover to open (not stuck opening)
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=11))
+    await hass.async_block_till_done()
+    assert hass.states.get("cover.group_five_open").state == "open"
+    assert scope_ent._run_timeout is None
+    assert scope_ent.current_cover_position == 100
+
+    # 2. Now position is known (100); start closing, rename while closing -> both _run_timeout
+    #    and _live_refresh_unsub re-arm, and closing settles cleanly to closed.
+    _deliver(hass, "*2*2*#5##")
+    await hass.async_block_till_done()
+    assert hass.states.get("cover.group_five_open").state == "closing"
+    assert scope_ent._run_timeout is not None
+    assert scope_ent._live_refresh_unsub is not None
+
+    ent_reg.async_update_entity("cover.group_five_open", new_entity_id="cover.group_five_close")
+    await hass.async_block_till_done()
+    assert scope_ent.entity_id == "cover.group_five_close"
+    assert scope_ent.is_closing is True
+    assert scope_ent._run_timeout is not None
+    assert scope_ent._live_refresh_unsub is not None
+
+    # Re-invoking _follow_members while already running keeps the live refresh ticker intact
+    scope_ent._follow_members()
+    assert scope_ent._live_refresh_unsub is not None
+
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=11))
+    await hass.async_block_till_done()
+    assert hass.states.get("cover.group_five_close").state == "closed"
+    assert scope_ent._run_timeout is None
+
+    # 3. Standalone MyHOMEScopeCover without a CoverFamily still re-arms on async_added_to_hass
+    orig_family = scope_ent._family
+    try:
+        scope_ent._family = None
+        _deliver(hass, "*2*1*#5##")
+        await hass.async_block_till_done()
+        scope_ent._cancel_run_timeout()
+        scope_ent._stop_live_refresh()
+        await scope_ent.async_added_to_hass()
+        assert scope_ent._run_timeout is not None
+    finally:
+        scope_ent._family = orig_family
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+@pytest.mark.asyncio
+async def test_impulse_cover_rename_rearms_travel_timer_and_settles_access_policy(
+    hass: HomeAssistant, tmp_path: Path
+) -> None:
+    """Impulse cover re-arms travel timer on rename and AccessController settles instead of wedging."""
+    owner = await hass.auth.async_create_user("Owner")
+    hass.states.async_set("person.owner", STATE_HOME, {"user_id": owner.id})
+    hass.states.async_set("binary_sensor.garage_contact", STATE_OFF)
+    hass.states.async_set("binary_sensor.plain_contact", STATE_OFF)
+    notify_calls = async_mock_service(hass, "notify", "mobile_app_owner")
+
+    today = dt_util.now().date().isoformat()
+    yaml_text = f"""
+{MAC}:
+  cover:
+    gate_sensorless:
+      who: 1
+      where: "61"
+      name: "Plain Gate"
+      travel_time: 10
+      min_cycle_time: 1.0
+    gate_sensored:
+      who: 1
+      where: "63"
+      name: "Sensored Gate"
+      state_sensor: "binary_sensor.plain_contact"
+      travel_time: 10
+      min_cycle_time: 1.0
+    garage_access:
+      who: 1
+      where: "62"
+      name: "Supervised Garage"
+      state_sensor: "binary_sensor.garage_contact"
+      travel_time: 10
+      min_cycle_time: 1.0
+      access:
+        allowed_users:
+          - "{owner.id}"
+        approvers:
+          "{owner.id}": "notify.mobile_app_owner"
+        remote_close: "at_home"
+        safety_devices_verified: "{today}"
+        prewarn_seconds: 3
+        watchdog_margin: 5
+        approval_timeout: 60
+"""
+    (tmp_path / "myhome.yaml").write_text(yaml_text, encoding="utf-8")
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_HOST: "1.2.3.4",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: "p",
+            CONF_MAC: MAC,
+            "name": "F461",
+        },
+        options={"file_path": str(tmp_path / "myhome.yaml")},
+        unique_id=MAC,
+    )
+    await _setup_entry(hass, entry)
+
+    runtime = get_runtime_data(entry)
+    assert runtime is not None
+    ent_reg = er.async_get(hass)
+
+    plain = hass.data["entity_components"]["cover"].get_entity("cover.plain_gate")
+    sensored = hass.data["entity_components"]["cover"].get_entity("cover.sensored_gate")
+    garage = hass.data["entity_components"]["cover"].get_entity("cover.supervised_garage")
+    assert plain is not None
+    assert sensored is not None
+    assert garage is not None
+    assert garage._access is not None
+
+    with patch.object(runtime.gateway, "send", new_callable=AsyncMock):
+        # 1. Sensorless impulse cover closing -> rename -> timer re-armed -> settles closed
+        await plain.async_close_cover()
+        await hass.async_block_till_done()
+        assert hass.states.get("cover.plain_gate").state == "closing"
+        assert plain._travel_timer_cancel is not None
+
+        ent_reg.async_update_entity("cover.plain_gate", new_entity_id="cover.plain_gate_closing")
+        await hass.async_block_till_done()
+        assert plain.entity_id == "cover.plain_gate_closing"
+        assert hass.states.get("cover.plain_gate_closing").state == "closing"
+        assert plain._travel_timer_cancel is not None
+
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=11))
+        await hass.async_block_till_done()
+        assert hass.states.get("cover.plain_gate_closing").state == "closed"
+        assert plain._travel_timer_cancel is None
+
+        # Sensorless impulse cover opening (with deadline=None fallback branch too) -> settles open
+        plain._last_pulse_time = -1e9
+        await plain.async_open_cover()
+        await hass.async_block_till_done()
+        assert hass.states.get("cover.plain_gate_closing").state == "opening"
+        plain._travel_deadline = None
+
+        ent_reg.async_update_entity(
+            "cover.plain_gate_closing", new_entity_id="cover.plain_gate_opening"
+        )
+        await hass.async_block_till_done()
+        assert plain._travel_timer_cancel is not None
+
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=11))
+        await hass.async_block_till_done()
+        assert hass.states.get("cover.plain_gate_opening").state == "open"
+        assert plain._travel_timer_cancel is None
+
+        # 2. Sensor-backed impulse cover opening (contact already ON) -> rename -> settles open
+        await sensored.async_open_cover()
+        hass.states.async_set("binary_sensor.plain_contact", STATE_ON)
+        await hass.async_block_till_done()
+        assert hass.states.get("cover.sensored_gate").state == "opening"
+
+        ent_reg.async_update_entity(
+            "cover.sensored_gate", new_entity_id="cover.sensored_gate_renamed"
+        )
+        await hass.async_block_till_done()
+        assert hass.states.get("cover.sensored_gate_renamed").state == "opening"
+        assert sensored._travel_timer_cancel is not None
+
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=11))
+        await hass.async_block_till_done()
+        assert hass.states.get("cover.sensored_gate_renamed").state == "open"
+        assert sensored._travel_timer_cancel is None
+
+        # 3. Supervised impulse cover renamed during Phase.PENDING settles to IDLE (not wedged)
+        garage._context = Context(user_id=owner.id)
+        await garage.async_open_cover()
+        await hass.async_block_till_done()
+        assert garage._access.phase is Phase.PENDING
+        assert len(notify_calls) == 1
+
+        ent_reg.async_update_entity(
+            "cover.supervised_garage", new_entity_id="cover.garage_after_pending"
+        )
+        await hass.async_block_till_done()
+        assert garage._access.phase is Phase.IDLE
+        assert garage._access._pending is None
+        assert hass.states.get("cover.garage_after_pending").attributes["access_phase"] == "idle"
+
+        # A fresh request succeeds (proving phase is not wedged) -> approve -> enters MONITORING
+        garage._context = Context(user_id=owner.id)
+        await garage.async_open_cover()
+        await hass.async_block_till_done()
+        assert garage._access.phase is Phase.PENDING
+        approve_action = notify_calls[-1].data["data"]["actions"][0]["action"]
+        hass.bus.async_fire(
+            EVENT_NOTIFICATION_ACTION,
+            {"action": approve_action},
+            context=Context(user_id=owner.id),
+        )
+        await hass.async_block_till_done()
+        assert garage._access.phase is Phase.MONITORING
+        assert garage._access._unsub_watchdog is not None
+
+        # 4. Supervised impulse cover renamed during Phase.MONITORING settles to IDLE
+        ent_reg.async_update_entity(
+            "cover.garage_after_pending", new_entity_id="cover.garage_after_monitoring"
+        )
+        await hass.async_block_till_done()
+        assert garage._access.phase is Phase.IDLE
+        assert garage._access._unsub_watchdog is None
+        assert garage._access._expected_sensor_state is None
+        assert (
+            hass.states.get("cover.garage_after_monitoring").attributes["access_phase"] == "idle"
+        )
+
+        # Fresh request succeeds again after MONITORING rename
+        garage._last_pulse_time = -1e9
+        garage._context = Context(user_id=owner.id)
+        await garage.async_open_cover()
+        await hass.async_block_till_done()
+        assert garage._access.phase is Phase.PENDING
+        await garage.async_cancel_request()
+        await hass.async_block_till_done()
+        assert garage._access.phase is Phase.IDLE
+
+        # 5. Latched FAULT survives rename (preserved by _settle)
+        garage._access.restore_fault("did not close: possible obstacle or reversal")
+        await hass.async_block_till_done()
+        assert garage._access.phase is Phase.FAULT
+
+        ent_reg.async_update_entity(
+            "cover.garage_after_monitoring", new_entity_id="cover.garage_after_fault"
+        )
+        await hass.async_block_till_done()
+        assert garage._access.phase is Phase.FAULT
+        assert garage._access.fault_reason == "did not close: possible obstacle or reversal"
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+@pytest.mark.asyncio
+async def test_light_group_handles_disabled_and_reenabled_members(
+    hass: HomeAssistant, tmp_path: Path
+) -> None:
+    """Disabling members updates group tracking without sticking unavailable; re-enabling resumes."""
+    yaml_text = f"""
+{MAC}:
+  light:
+    l1:
+      where: "11"
+      name: "Spot 11"
+    l2:
+      where: "12"
+      name: "Spot 12"
+    lg:
+      where: "#1"
+      name: "Living Group"
+      members:
+        - "11"
+        - "12"
+"""
+    (tmp_path / "myhome.yaml").write_text(yaml_text, encoding="utf-8")
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_HOST: "1.2.3.4",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: "p",
+            CONF_MAC: MAC,
+            "name": "F461",
+        },
+        options={"file_path": str(tmp_path / "myhome.yaml")},
+        unique_id=MAC,
+    )
+    await _setup_entry(hass, entry)
+
+    ent_reg = er.async_get(hass)
+    grp_ent = hass.data["entity_components"]["light"].get_entity("light.living_group")
+    assert grp_ent is not None
+    assert grp_ent._member_entity_ids == ["light.spot_11", "light.spot_12"]
+
+    _deliver(hass, "*1*1*11##")
+    _deliver(hass, "*1*0*12##")
+    await hass.async_block_till_done()
+    assert hass.states.get("light.living_group").state == "on"
+
+    # Disabling the ON member recalculates immediately from the remaining OFF member
+    ent_reg.async_update_entity("light.spot_11", disabled_by=er.RegistryEntryDisabler.USER)
+    await hass.async_block_till_done()
+    assert grp_ent._member_entity_ids == ["light.spot_12"]
+    assert hass.states.get("light.living_group").state == "off"
+
+    # Disabling the last remaining member clears _member_entity_ids and stays available
+    ent_reg.async_update_entity("light.spot_12", disabled_by=er.RegistryEntryDisabler.USER)
+    await hass.async_block_till_done()
+    assert grp_ent._member_entity_ids == []
+    assert hass.states.get("light.living_group").state != STATE_UNAVAILABLE
+
+    # Assumed-state group bus frames work while all declared members are disabled
+    grp_ent.handle_event(OWNEvent.parse("*1*1*#1##"))
+    await hass.async_block_till_done()
+    assert hass.states.get("light.living_group").state == "on"
+
+    # Re-enabling a member resumes tracking without falsely flipping unavailable before state arrives
+    ent_reg.async_update_entity("light.spot_12", disabled_by=None)
+    await hass.async_block_till_done()
+    assert grp_ent._member_entity_ids == ["light.spot_12"]
+    assert hass.states.get("light.living_group").state != STATE_UNAVAILABLE
+    hass.states.async_set("light.spot_12", STATE_OFF)
+    await hass.async_block_till_done()
+    assert hass.states.get("light.living_group").state == "off"
 
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()

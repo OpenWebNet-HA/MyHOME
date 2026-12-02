@@ -172,6 +172,8 @@ class MyHOMEScopeCover(MyHOMECover):
     async def async_added_to_hass(self) -> None:
         self._added = True
         await super().async_added_to_hass()  # ends with membership_changed(): follows the members
+        if self._family is None:
+            self._follow_members()
 
     @callback
     def _follow_members(self) -> None:
@@ -179,13 +181,24 @@ class MyHOMEScopeCover(MyHOMECover):
         if self._unsub_members is not None:
             self._unsub_members()
             self._unsub_members = None
-        if self._members():
+        members = self._members()
+        if members:
             self._stop_live_refresh()
         if not self._added:
             return
-        if entity_ids := [m.entity_id for m in self._members() if m.entity_id]:
+        if entity_ids := [m.entity_id for m in members if m.entity_id]:
             self._cancel_run_timeout()
             self._unsub_members = async_track_state_change_event(self.hass, entity_ids, self._member_changed)
+        elif (
+            not members
+            and (self._attr_is_opening or self._attr_is_closing)
+            and not self._is_tilting
+            and self._pending_cmd != "stop"
+            and (self._stop_task is None or self._stop_task.done())
+        ):
+            self._watch_run()
+            if self._live_refresh_unsub is None:
+                self._start_live_refresh()
         self._publish_state()
 
     @callback

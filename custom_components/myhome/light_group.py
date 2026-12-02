@@ -9,6 +9,7 @@ members the way core's ``light.group`` does.
 """
 
 import logging
+from collections.abc import Mapping
 from typing import Any, cast
 
 from homeassistant.components.light import (  # type: ignore[attr-defined]
@@ -160,9 +161,10 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
         registry = er.async_get(self.hass)
         for w, unique_id in self._declared_member_unique_ids():
             entity_id = registry.async_get_entity_id("light", DOMAIN, unique_id)
-            if entity_id:
+            reg_entry = registry.async_get(entity_id) if entity_id else None
+            if entity_id and (reg_entry is None or reg_entry.disabled is not True):
                 self._member_entity_ids.append(entity_id)
-            elif warn_missing:
+            elif warn_missing and not entity_id:
                 LOGGER.warning(
                     "Group %s could not resolve member WHERE %s (unique_id: %s)",
                     self._full_where,
@@ -206,12 +208,21 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
                         self._attr_available = True
                     self.async_write_ha_state()
                     return
-                if action not in ("create", "update") or (
-                    action == "update" and "old_entity_id" not in data
-                ):
+                changes = data.get("changes")
+                relevant_update = action == "update" and (
+                    "old_entity_id" in data
+                    or (isinstance(changes, Mapping) and "disabled_by" in changes)
+                )
+                if action != "create" and not relevant_update:
                     return
                 reg_entry = er.async_get(self.hass).async_get(entity_id)
                 if reg_entry is None or reg_entry.unique_id not in member_uids:
+                    return
+                if reg_entry.disabled:
+                    self._refresh_member_tracking(warn_missing=False, update_state=True)
+                    if not self._member_entity_ids:
+                        self._attr_available = True
+                    self.async_write_ha_state()
                     return
                 has_state = self.hass.states.get(entity_id) is not None
                 self._refresh_member_tracking(warn_missing=False, update_state=has_state)
