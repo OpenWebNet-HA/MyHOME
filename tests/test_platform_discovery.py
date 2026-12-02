@@ -562,3 +562,53 @@ def test_prune_companions_binary_sensor_scope_and_shared_device_isolation(
     )
     assert dev_reg.async_get(sole_myhome_dev.id) is None
 
+
+def test_platform_discovery_subscribe_keys_separates_router_from_known_keys(
+    hass: HomeAssistant,
+) -> None:
+    """``subscribe_keys`` keeps ``known`` unprefixed for dedup while isolating router keys."""
+    from OWNd.message.heating import OWNHeatingEvent
+
+    entry = _entry(hass, {})
+    added: list[MagicMock] = []
+    received: list[object] = []
+
+    def build(ctx: DeviceContext):
+        ent = _entity(f"Temp {ctx.suffix}")
+        ent.handle_event = MagicMock(side_effect=received.append)
+        return ent
+
+    discovery = PlatformDiscovery(
+        hass,
+        entry,
+        added.extend,
+        platform="sensor",
+        who="4",
+        event_type=OWNHeatingEvent,
+        build=build,
+        known_keys=lambda ctx: [ctx.key],
+        subscribe_keys=lambda ctx: [f"thermo_temp:{ctx.key}"],
+        route_keys=lambda msg, addr: [f"thermo_temp:{addr.key}"] if addr is not None else [],
+    )
+    discovery.start(listen=False)
+
+    # First frame discovers probe 105: known keeps "105", router subscribes ONLY "thermo_temp:105"
+    first = OWNEvent.parse("*#4*105*0*0215##")
+    discovery.handle_message(first)
+    assert len(added) == 1
+    assert "105" in discovery.known
+    assert "thermo_temp:105" not in discovery.known
+    assert entry.runtime_data.router.subscribers("4", "105") == 0
+    assert entry.runtime_data.router.subscribers("4", "thermo_temp:105") == 1
+    assert received == [first]
+
+    # Publishing onto raw ("4", "105") (e.g. another platform) never reaches this entity
+    entry.runtime_data.router.publish("4", ["105"], OWNEvent.parse("*#4*105*0*0220##"))
+    assert len(received) == 1
+
+    # Second bus frame hits dedup via unprefixed known["105"] and routes once via "thermo_temp:105"
+    second = OWNEvent.parse("*#4*105*0*0225##")
+    discovery.handle_message(second)
+    assert len(added) == 1
+    assert received == [first, second]
+

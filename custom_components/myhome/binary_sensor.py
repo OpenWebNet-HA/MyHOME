@@ -350,6 +350,16 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
     def route_keys(message, address: Address | None) -> list[str]:  # type: ignore
         return _spellings_for(str(getattr(message, "who", "")))(address.key) if address is not None else []
 
+    def motion_subscribe_keys(ctx: DeviceContext) -> list[str]:
+        """Namespace WHO 1 motion/PIR router subscriptions away from lights, switches, and illuminance."""
+        return [f"light_motion:{k}" for k in dict.fromkeys(known_keys(ctx))]
+
+    def motion_route_keys(message: typing.Any, address: Address | None) -> list[str]:
+        """Route WHO 1 motion/PIR frames onto the dedicated ``light_motion:`` namespace."""
+        if address is None:
+            return []
+        return [f"light_motion:{k}" for k in dict.fromkeys(_motion_spellings(address.key))]
+
     @callback
     def anonymous_sensor_reply(message: typing.Any) -> None:
         """Route a WHERE=0 PIR dimension reply to the sensor whose request is in flight (#777)."""
@@ -486,7 +496,8 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
         who="1", event_type=OWNLightingEvent, build=build_motion,
         registry_address=registry_address("1"), reject_registry_entry=duplicate,
         accept=yaml_who(1, BinarySensorDeviceClass.MOTION),
-        known_keys=known_keys, route_keys=route_keys, address=_motion_address,
+        known_keys=known_keys, subscribe_keys=motion_subscribe_keys,
+        route_keys=motion_route_keys, address=_motion_address,
         peer_spellings=_motion_peer_spellings,
         on_general=anonymous_sensor_reply, **common,  # type: ignore
     )
