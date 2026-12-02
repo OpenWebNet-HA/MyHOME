@@ -203,7 +203,8 @@ def canonicalise_imported_platforms(
     for plat, devices in snapshot.items():
         new_devices: dict[str, Any] = {}
         central_moved: list[str] = []
-        central_fixed = False
+        moved_central_targets: set[tuple[str, Any]] = set()
+        central_zone_rewrites: list[tuple[tuple[str, Any], str]] = []
         # The central units the copy already holds under their address, per interface: such an
         # entry stays, and one 2.0.0 stored under another spelling of it goes, under every key.
         held_centrals = {
@@ -238,13 +239,16 @@ def canonicalise_imported_platforms(
                     )
                     continue
                 new_devices[new_id] = {**cfg, CONF_ZONE: fixed_zone, CONF_CENTRAL: True}
-                central_fixed = True
+                target_key = (fixed_zone, cfg.get(CONF_BUS_INTERFACE))
+                rewrite_note = f"{plat}: central unit zone {stored_zone} -> {fixed_zone}"
                 if new_id != d_id:
+                    moved_central_targets.add(target_key)
                     central_moved.append(f"{plat}: {d_id} -> {new_id}")
+                elif (target_key, rewrite_note) not in central_zone_rewrites:
+                    central_zone_rewrites.append((target_key, rewrite_note))
                 continue
             if is_central_cfg and not cfg.get(CONF_CENTRAL):
                 new_devices[d_id] = {**cfg, CONF_CENTRAL: True}
-                central_fixed = True
                 central_moved.append(f"{plat}: {d_id} central -> True")
                 continue
             if who not in ("1", "2") or not isinstance(cfg.get(CONF_WHERE), str):
@@ -277,8 +281,11 @@ def canonicalise_imported_platforms(
             else:
                 rewritten.append(f"{plat}: {d_id} members {members} -> {new_members}")
         result[plat] = new_devices
-        # One line per moved key; the central unit's other keys hold the same entry.
-        rewritten.extend(central_moved or ([f"{plat}: central unit zone #0#0 -> #0"] if central_fixed else []))
+        # One line per moved key; unmoved central units report their zone rewrite once per target.
+        rewritten.extend(central_moved)
+        rewritten.extend(
+            note for target_key, note in central_zone_rewrites if target_key not in moved_central_targets
+        )
     return result, rewritten
 
 

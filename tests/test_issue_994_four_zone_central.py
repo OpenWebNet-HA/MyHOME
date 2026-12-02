@@ -2809,3 +2809,1056 @@ async def test_third_trace_replay_verifies_master_propagation_actuators_and_zone
     await central.async_set_temperature(temperature=18.5)
     await zone3.async_set_temperature(temperature=18.0)
     assert _sent(gateway) == ["*#4*#0#1*#14*0185*3##", "*#4*3*#14*0180*3##"]
+
+
+# ── 4-zone central unit (4695 / #0#N / #Z#C) audit regression tests ──
+
+
+async def test_four_zone_quirk10_unnumbered_schedule_whats_and_99zone_isolation(hass: HomeAssistant) -> None:
+    """QUIRK-10 *00 schedule codes (1100/2100/1200/2200/3100/3200/3000) keep _has_central_schedule accurate on #0#N."""
+    from homeassistant.core import State
+
+    gw = _gateway("F454")
+    gw.request_zone_dimension = MagicMock()
+    cu = MyHOMEClimate(
+        hass=hass,
+        name="Central Unit 01",
+        device_id="4-#0#1",
+        who="4",
+        where="#0#1",
+        heating=True,
+        cooling=True,
+        fan=False,
+        humidity=False,
+        standalone=False,
+        central=True,
+        manufacturer="BTicino",
+        model="Central Unit (4-zone)",
+        gateway=gw,
+    )
+    cu.hass = hass
+    cu.entity_id = "climate.central_unit_01"
+    cu.async_write_ha_state = MagicMock()
+
+    # Manual 19.0 °C -> QUIRK-10 Program 1 (*4*1100*#0#1##, OWNd 2.0.3 program=None)
+    cu.handle_event(OWNEvent.parse("*4*110#0190*#0#1##"))
+    assert cu._has_four_zone_manual_nominal() is True
+    assert cu.target_temperature == 19.0
+
+    cu.handle_event(OWNEvent.parse("*4*1100*#0#1##"))
+    assert cu._has_central_schedule is True
+    assert cu._has_four_zone_manual_nominal() is False
+    assert cu.hvac_mode == HVACMode.HEAT
+    assert cu.target_temperature is None  # stale manual target cleared
+
+    # Master-zone Dim 12 is accepted during 1100 schedule (not dropped as manual echo)
+    cu.handle_event(OWNEvent.parse("*#4*1*12*0215*3##"))
+    assert cu.target_temperature == 21.5
+    assert cu._nominal_from_dim12 is True
+
+    # Repeated *4*1100*#0#1## preserves live Dim 12 setpoint
+    cu.handle_event(OWNEvent.parse("*4*1100*#0#1##"))
+    assert cu.target_temperature == 21.5
+
+    # Switching from 1100 to 1200 marks schedule_changed and clears stale setpoint
+    cu.handle_event(OWNEvent.parse("*4*1200*#0#1##"))
+    assert cu._has_central_schedule is True
+    assert cu.target_temperature is None
+
+    # Cross-season COOL from 1200 sends season + 3100 (must NOT write Manual #14)
+    cu.handle_event(OWNEvent.parse("*#4*1*12*0210*3##"))
+    gw.send.reset_mock()
+    await cu.async_set_hvac_mode(HVACMode.COOL)
+    sent_frames = _sent(gw)
+    assert sent_frames == ["*4*0*#0#1##", "*4*3100*#0#1##"]
+
+    # Conditioning QUIRK-10 2100/2200 and generic 3100/3200/3000 all set _has_central_schedule
+    for raw in ("*4*2100*#0#1##", "*4*2200*#0#1##", "*4*3100*#0#1##", "*4*3200*#0#1##", "*4*3000*#0#1##"):
+        cu.handle_event(OWNEvent.parse(raw))
+        assert cu._has_central_schedule is True, raw
+
+    # Manual MODE_TARGET clears _central_schedule_what
+    cu.handle_event(OWNEvent.parse("*4*110#0185*#0#1##"))
+    assert cu._has_central_schedule is False
+    assert cu._has_four_zone_manual_nominal() is True
+
+    # Restoring AUTO without program/scenario restores _has_central_schedule
+    cu_restored = MyHOMEClimate(
+        hass=hass,
+        name="Central Unit 01",
+        device_id="4-#0#1",
+        who="4",
+        where="#0#1",
+        heating=True,
+        cooling=True,
+        fan=False,
+        humidity=False,
+        standalone=False,
+        central=True,
+        manufacturer="BTicino",
+        model="Central Unit (4-zone)",
+        gateway=gw,
+    )
+    await cu_restored.async_restore_last_state(State("climate.central_unit_01", HVACMode.AUTO.value, {}))
+    assert cu_restored._has_central_schedule is True
+
+    # [M2] QUIRK-10 1100 save + restore round-trip persists schedule provenance and knob-separated nominal
+    cu_q10 = MyHOMEClimate(
+        hass=hass,
+        name="Central Unit 01",
+        device_id="4-#0#1",
+        who="4",
+        where="#0#1",
+        heating=True,
+        cooling=True,
+        fan=False,
+        humidity=False,
+        standalone=False,
+        central=True,
+        manufacturer="BTicino",
+        model="Central Unit (4-zone)",
+        gateway=gw,
+    )
+    cu_q10.hass = hass
+    cu_q10.entity_id = "climate.central_unit_01_q10"
+    cu_q10.async_write_ha_state = MagicMock()
+    cu_q10.handle_event(OWNEvent.parse("*4*1100*#0#1##"))
+    cu_q10.handle_event(OWNEvent.parse("*#4*1*12*0215*3##"))
+    cu_q10.handle_event(OWNEvent.parse("*#4*1*13*02##"))
+    saved_attrs = dict(cu_q10.extra_state_attributes)
+    saved_attrs["temperature"] = cu_q10.target_temperature
+    assert saved_attrs["central_schedule_what"] == "1100"
+    assert "nominal_temperature" not in saved_attrs
+
+    cu_q10_restored = MyHOMEClimate(
+        hass=hass,
+        name="Central Unit 01",
+        device_id="4-#0#1",
+        who="4",
+        where="#0#1",
+        heating=True,
+        cooling=True,
+        fan=False,
+        humidity=False,
+        standalone=False,
+        central=True,
+        manufacturer="BTicino",
+        model="Central Unit (4-zone)",
+        gateway=gw,
+    )
+    await cu_q10_restored.async_restore_last_state(
+        State("climate.central_unit_01_q10", HVACMode.HEAT.value, saved_attrs)
+    )
+    assert cu_q10_restored._has_central_schedule is True
+    assert cu_q10_restored._has_four_zone_manual_nominal() is False
+    assert cu_q10_restored._central_schedule_what == "1100"
+    assert cu_q10_restored._target_temperature == 19.5
+    assert cu_q10_restored.target_temperature == 21.5
+    assert cu_q10_restored._nominal_from_dim12 is True
+
+    # [M3] Optimistic *4*3100*#0#1## wake from OFF via _write_four_zone_central_season sets _central_schedule_what
+    cu_wake = MyHOMEClimate(
+        hass=hass,
+        name="Central Unit 01",
+        device_id="4-#0#1",
+        who="4",
+        where="#0#1",
+        heating=True,
+        cooling=True,
+        fan=False,
+        humidity=False,
+        standalone=False,
+        central=True,
+        manufacturer="BTicino",
+        model="Central Unit (4-zone)",
+        gateway=gw,
+    )
+    cu_wake.hass = hass
+    cu_wake.entity_id = "climate.central_unit_01_wake"
+    cu_wake.async_write_ha_state = MagicMock()
+    cu_wake.handle_event(OWNEvent.parse("*4*103*#0#1##"))
+    gw.send.reset_mock()
+    await cu_wake.async_set_hvac_mode(HVACMode.HEAT)
+    assert _sent(gw) == ["*4*3100*#0#1##"]
+    assert cu_wake.hvac_mode == HVACMode.HEAT
+    assert cu_wake._central_schedule_what == "3100"
+    assert cu_wake._has_central_schedule is True
+
+    # 99-zone central unit (#0) non-regression: seasonless *4*3100*#0## keeps _central_reported_idle None
+    cu99 = MyHOMEClimate(
+        hass=hass,
+        name="Central Unit",
+        device_id="4-#0",
+        who="4",
+        where="#0",
+        heating=True,
+        cooling=True,
+        fan=False,
+        humidity=False,
+        standalone=False,
+        central=True,
+        manufacturer="BTicino",
+        model="Central Unit (3550)",
+        gateway=gw,
+    )
+    cu99.hass = hass
+    cu99.entity_id = "climate.central_unit"
+    cu99.async_write_ha_state = MagicMock()
+    cu99.handle_event(OWNEvent.parse("*4*3100*#0##"))
+    assert cu99.hvac_mode == HVACMode.AUTO
+    assert cu99._central_reported_idle is None
+    assert "central_schedule_what" not in cu99.extra_state_attributes
+
+
+def test_four_zone_dim12_then_dim13_and_what40_recompute_nominal_without_shifting_manual(hass: HomeAssistant) -> None:
+    """DIM 12 -> DIM 13 (plant-cu4695.tsv:23), WHAT 40, and live knob moves update #0#N schedule nominal without shifting Manual."""
+    gw = _gateway("F454")
+    gw.request_zone_dimension = MagicMock()
+    cu = MyHOMEClimate(
+        hass=hass,
+        name="Central Unit 01",
+        device_id="4-#0#1",
+        who="4",
+        where="#0#1",
+        heating=True,
+        cooling=True,
+        fan=False,
+        humidity=False,
+        standalone=False,
+        central=True,
+        manufacturer="BTicino",
+        model="Central Unit (4-zone)",
+        gateway=gw,
+    )
+    cu.hass = hass
+    cu.entity_id = "climate.central_unit_01"
+    cu.async_write_ha_state = MagicMock()
+
+    # Program 3: Dim 12 (20.0 °C = 18.0 + 2 knob) arrives BEFORE Dim 13 (+2), as in *#4*1## (plant-cu4695.tsv:23)
+    cu.handle_event(OWNEvent.parse("*4*1103*#0#1##"))
+    cu.handle_event(OWNEvent.parse("*#4*1*12*0200*3##"))
+    assert cu.target_temperature == 20.0
+    cu.handle_event(OWNEvent.parse("*#4*1*13*02##"))
+    assert cu.target_temperature == 20.0
+    assert cu._target_temperature == 18.0
+    assert cu._local_target_base == 18.0
+    assert cu._effective_nominal_temperature() == 18.0
+
+    # WHAT 40 (*4*40*1##) triggers Dim 12 + Dim 13 refresh; Dim 12 (19.0) -> Dim 13 (+1) recomputes base 18.0
+    gw.request_zone_dimension.reset_mock()
+    cu.handle_event(OWNEvent.parse("*4*40*1##"))
+    assert ("1", 12) in [call.args for call in gw.request_zone_dimension.call_args_list]
+    assert ("1", 13) in [call.args for call in gw.request_zone_dimension.call_args_list]
+    cu.handle_event(OWNEvent.parse("*#4*1*12*0190*3##"))
+    cu.handle_event(OWNEvent.parse("*#4*1*13*01##"))
+    assert cu.target_temperature == 19.0
+    assert cu._target_temperature == 18.0
+    assert cu._local_target_base == 18.0
+
+    # Subsequent standalone knob move (+3) shifts displayed target to 21.0 while keeping base 18.0
+    cu._unpaired_dim12_at = None
+    cu.handle_event(OWNEvent.parse("*#4*1*13*03##"))
+    assert cu.target_temperature == 21.0
+    assert cu._target_temperature == 18.0
+
+    # Switching to Manual 18.0 clears _local_target_base and ignores knob offset on displayed target
+    cu.handle_event(OWNEvent.parse("*4*110#0180*#0#1##"))
+    assert cu._local_target_base is None
+    assert cu.target_temperature == 18.0
+    cu.handle_event(OWNEvent.parse("*#4*1*13*02##"))
+    assert cu.target_temperature == 18.0
+    assert cu._target_temperature == 18.0
+
+
+def test_four_zone_zero_padded_bus_where_and_health_address(hass: HomeAssistant) -> None:
+    """Zero-padded #0#01..#0#09 canonicalize in _bus_where and _health_address so #0#N frames are not dropped."""
+    gw = _gateway("F454")
+    cu = MyHOMEClimate(
+        hass=hass,
+        name="Central Unit 01",
+        device_id="4-#0#01",
+        who="4",
+        where="#0#01",
+        heating=True,
+        cooling=True,
+        fan=False,
+        humidity=False,
+        standalone=False,
+        central=True,
+        manufacturer="BTicino",
+        model="Central Unit (4-zone)",
+        gateway=gw,
+    )
+    cu.hass = hass
+    cu.entity_id = "climate.central_unit_01"
+    cu.async_write_ha_state = MagicMock()
+
+    assert cu._bus_where == "#0#1"
+    assert cu._health_address == (4, "#0#1")
+
+    cu.handle_event(OWNEvent.parse("*4*1103*#0#1##"))
+    cu.handle_event(OWNEvent.parse("*4*21*#0#1##"))
+    cu.handle_event(OWNEvent.parse("*4*22*#0#1##"))
+    assert cu.hvac_mode == HVACMode.HEAT
+    assert cu._program == 3
+    assert cu._remote_control == "enabled"
+    assert cu._at_least_one_probe_off is True
+
+    cu_routed = MyHOMEClimate(
+        hass=hass,
+        name="Central Unit 01 Bus 01",
+        device_id="4-#0#01#4#01",
+        who="4",
+        where="#0#01",
+        interface="01",
+        heating=True,
+        cooling=True,
+        fan=False,
+        humidity=False,
+        standalone=False,
+        central=True,
+        manufacturer="BTicino",
+        model="Central Unit (4-zone)",
+        gateway=gw,
+    )
+    assert cu_routed._bus_where == "#0#1"
+    assert cu_routed._health_address == (4, "#0#1#4#01")
+
+
+async def test_four_zone_controlled_zone_grammar_and_request_where(hass: HomeAssistant) -> None:
+    """#Z#C (including #4#C) is central-addressed, zone-level in gateway.py, resolves _request_where to Z; #0#0 never polls."""
+    from custom_components.myhome.gateway import _is_zone_level_where
+
+    for addr in ("#3#1", "#3#10", "#3#1#4#01", "#4#1", "#0#0", "#0#1", "#0#10", "2#4#01"):
+        assert is_actuator_where(addr) is False, addr
+        assert _is_zone_level_where(addr) is True, addr
+
+    for actuator in ("3#1", "0#1", "3#1#4#01", "2#4#4#01", "0#4#4#01", "2#0", "0#0"):
+        assert is_actuator_where(actuator) is True, actuator
+        assert _is_zone_level_where(actuator) is False, actuator
+
+    gw = _gateway("F454")
+    gw.send_status_request = AsyncMock()
+    for raw_where, expected in (("#3#1", "3"), ("#3#10", "3"), ("#03#1", "3"), ("#4#1", "4"), ("#4#2", "4"), ("#4#10", "4")):
+        z = MyHOMEClimate(
+            hass=hass,
+            name=f"Zone {raw_where}",
+            device_id=f"4-{raw_where}",
+            who="4",
+            where=raw_where,
+            heating=True,
+            cooling=False,
+            fan=False,
+            humidity=False,
+            standalone=None,
+            central=False,
+            manufacturer="BTicino",
+            model="Heating Zone",
+            gateway=gw,
+        )
+        assert z._request_where == expected
+
+    # [M4] Hand-typed legacy zone: "#0#0" (central: false) must never poll *#4*00##, *#4*00*0##, or *#4*00*19##
+    gw.request_zone_dimension = MagicMock()
+    z00 = MyHOMEClimate(
+        hass=hass,
+        name="Legacy 00",
+        device_id="4-#0#0",
+        who="4",
+        where="#0#0",
+        heating=True,
+        cooling=False,
+        fan=True,
+        humidity=True,
+        standalone=None,
+        central=False,
+        manufacturer="BTicino",
+        model="Heating Zone",
+        gateway=gw,
+    )
+    assert z00._poll_on_add is False
+    assert z00._request_zone_dimension(19) is False
+    gw.request_zone_dimension.assert_not_called()
+    z00._enable_fan_mode()
+    z00._enable_humidity()
+    assert z00._poll_on_add is False
+    assert z00._silent_zone_reads() == []
+    await z00.async_update()
+    gw.send_status_request.assert_not_awaited()
+
+
+def test_four_zone_controlled_zone_reports_conditioning_and_4695_only_nack_guard(hass: HomeAssistant) -> None:
+    """#Z#C and #0#N reports deliver mode/setpoint/conditioning to unconfigured zones; 4695-only NACKs never drop standalone."""
+    import asyncio
+
+    gw = _gateway("F454")
+    gw.has_central_unit = False
+
+    # Unconfigured Zone 3 receiving #3#1 conditioning mode + Dim 14 setpoint
+    z3 = MyHOMEClimate(
+        hass=hass,
+        name="Climate Zone 3",
+        device_id="4-3",
+        who="4",
+        where="3",
+        heating=True,
+        cooling=None,
+        fan=False,
+        humidity=False,
+        standalone=None,
+        central=False,
+        manufacturer="BTicino",
+        model="Heating Zone",
+        gateway=gw,
+    )
+    z3.hass = hass
+    z3.entity_id = "climate.zone_3"
+    z3.async_write_ha_state = MagicMock()
+
+    z3.handle_event(OWNEvent.parse("*4*210*#3#1##"))
+    z3.handle_event(OWNEvent.parse("*#4*#3#1*14*0225*2##"))
+    assert z3._standalone_detected is True
+    assert z3._cooling is True
+    assert z3.hvac_mode == HVACMode.COOL
+    assert z3.target_temperature == 22.5
+    assert z3._own_off is False
+    assert z3._own_season == "conditioning"
+
+    # On a 4695-only plant (has_central_unit=False), a NACK must NOT clear _standalone_detected to retry #3
+    nacked: asyncio.Future[None] = asyncio.get_event_loop().create_future()
+    nacked.cancel()
+    setattr(nacked, "_gateway_nack", True)
+    assert z3._drop_refused_standalone_finding(nacked, "*4*303*3##") is False
+    assert z3._standalone_detected is True
+
+    # Separate unconfigured master Zone 1 learns cooling from #0#1 conditioning report
+    z1 = MyHOMEClimate(
+        hass=hass,
+        name="Climate Zone 1",
+        device_id="4-1",
+        who="4",
+        where="1",
+        heating=True,
+        cooling=None,
+        fan=False,
+        humidity=False,
+        standalone=None,
+        central=False,
+        manufacturer="BTicino",
+        model="Heating Zone",
+        gateway=gw,
+    )
+    z1.hass = hass
+    z1.entity_id = "climate.zone_1"
+    z1.async_write_ha_state = MagicMock()
+    z1.handle_event(OWNEvent.parse("*4*210#0220*#0#1##"))
+    assert z1._cooling is True
+
+    # Explicitly standalone Zone 3 still ignores #3#1 central-addressed reports
+    z3_sa = MyHOMEClimate(
+        hass=hass,
+        name="Standalone Zone 3",
+        device_id="4-3",
+        who="4",
+        where="3",
+        heating=True,
+        cooling=None,
+        fan=False,
+        humidity=False,
+        standalone=True,
+        central=False,
+        manufacturer="BTicino",
+        model="Heating Zone",
+        gateway=gw,
+    )
+    z3_sa.hass = hass
+    z3_sa.entity_id = "climate.zone_3_sa"
+    z3_sa.async_write_ha_state = MagicMock()
+    z3_sa.handle_event(OWNEvent.parse("*4*210*#3#1##"))
+    z3_sa.handle_event(OWNEvent.parse("*#4*#3#1*14*0225*2##"))
+    assert z3_sa.hvac_mode is None
+    assert z3_sa.target_temperature is None
+    assert z3_sa._cooling is False
+
+    # [H2] None==None & interface isolation: probe 105 never matches #0/#5, and local Zone 3 rejects #3#1#4#01
+    probe = MyHOMEClimate(
+        hass=hass,
+        name="Probe 105",
+        device_id="4-105",
+        who="4",
+        where="105",
+        heating=True,
+        cooling=None,
+        fan=False,
+        humidity=False,
+        standalone=None,
+        central=False,
+        manufacturer="BTicino",
+        model="Temperature Probe",
+        gateway=gw,
+    )
+    assert probe._is_own_four_zone_controlled_report(OWNEvent.parse("*4*210*#0##")) is False
+    assert probe._is_own_four_zone_central_report(OWNEvent.parse("*4*210*#0##")) is False
+    assert z3._is_own_four_zone_controlled_report(OWNEvent.parse("*4*210*#3#1#4#01##")) is False
+    assert z1._is_own_four_zone_central_report(OWNEvent.parse("*4*210#0220*#0#1#4#01##")) is False
+
+
+def test_correct_saved_central_address_skips_noop_invalid_interface(hass: HomeAssistant) -> None:
+    """When canonical_central_zone is a no-op (#0#0#4#16), correct_saved_central_address must not self-delete."""
+    from homeassistant.helpers import device_registry as dr
+
+    entry = MockConfigEntry(domain=DOMAIN, data={"mac": MAC}, unique_id=MAC)
+    entry.add_to_hass(hass)
+    gw = _gateway("F454")
+    gw.mac = MAC
+    gw.device_registry_id = None
+    runtime = attach_runtime(hass, entry, MAC, gw)
+
+    devices = dr.async_get(hass)
+    dev = devices.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, f"{MAC}-4-#0#0#4#16")},
+        name="Bad Interface CU",
+    )
+    registry = er.async_get(hass)
+    ent = registry.async_get_or_create(
+        "climate",
+        DOMAIN,
+        f"{MAC}-4-#0#0#4#16",
+        config_entry=entry,
+        device_id=dev.id,
+    )
+
+    discovery = ZoneDiscovery(hass, entry, runtime, lambda _ctx, _cfg: MagicMock())
+    discovery.correct_saved_central_address()
+
+    assert registry.async_get(ent.entity_id) is not None
+    assert devices.async_get(dev.id) is not None
+
+
+def test_rehome_master_output_sensors_matches_mac_case_insensitively(hass: HomeAssistant) -> None:
+    """_rehome_master_output_sensors matches MAC prefixes case-insensitively on runtime #0#N unification."""
+    from homeassistant.helpers import device_registry as dr
+
+    entry = MockConfigEntry(domain=DOMAIN, data={"mac": MAC}, unique_id=MAC)
+    entry.add_to_hass(hass)
+    gw = _gateway("F454")
+    gw.mac = MAC
+    gw.device_registry_id = None
+    runtime = attach_runtime(hass, entry, MAC, gw)
+
+    devices = dr.async_get(hass)
+    z1_dev = devices.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, f"{MAC}-4-1")},
+        name="Climate Zone 1",
+    )
+    registry = er.async_get(hass)
+    sensor_ent = registry.async_get_or_create(
+        "sensor",
+        DOMAIN,
+        f"{MAC.upper()}-4-1#1-output-level",
+        config_entry=entry,
+        device_id=z1_dev.id,
+    )
+
+    discovery = ZoneDiscovery(hass, entry, runtime, lambda _ctx, _cfg: MagicMock())
+    discovery._rehome_master_output_sensors(registry, ("1", None), source_device_id=z1_dev.id)
+
+    rehomed = registry.async_get(sensor_ent.entity_id)
+    assert rehomed is not None
+    assert rehomed.device_id is not None
+    cu_dev = devices.async_get(rehomed.device_id)
+    assert cu_dev is not None
+    assert (DOMAIN, f"{MAC}-4-#0#1") in cu_dev.identifiers
+
+
+def test_four_zone_season_switch_to_antifreeze_clears_stale_local_target(hass: HomeAssistant) -> None:
+    """plant-cu4695.tsv:33-34: cross-season cooling manual -> heating Antifreeze clears stale 20.0 °C target."""
+    gw = _gateway("F454")
+    cu = MyHOMEClimate(
+        hass=hass,
+        name="Central Unit 01",
+        device_id="4-#0#1",
+        who="4",
+        where="#0#1",
+        heating=True,
+        cooling=True,
+        fan=False,
+        humidity=False,
+        standalone=False,
+        central=True,
+        manufacturer="BTicino",
+        model="Central Unit (4-zone)",
+        gateway=gw,
+    )
+    cu.hass = hass
+    cu.entity_id = "climate.central_unit_01"
+    cu.async_write_ha_state = MagicMock()
+
+    # Cooling manual 20.0 °C (plant-cu4695.tsv:33) -> heating Antifreeze *4*102*#0#1## (plant-cu4695.tsv:34)
+    cu.handle_event(OWNEvent.parse("*4*210#0200*#0#1##"))
+    assert cu.target_temperature == 20.0
+    cu.handle_event(OWNEvent.parse("*4*102*#0#1##"))
+    assert cu._central_operation == "antifreeze"
+    assert cu._target_temperature is None
+    assert cu._local_target_temperature is None
+    assert cu.target_temperature is None
+
+    # Reverse-order Antifreeze burst (master Dim 12 7.0 °C arrives right before *4*102*#0#1##) still shows 7.0 °C
+    cu.handle_event(OWNEvent.parse("*4*210#0200*#0#1##"))
+    cu.handle_event(OWNEvent.parse("*#4*1*12*0070*3##"))
+    cu.handle_event(OWNEvent.parse("*4*102*#0#1##"))
+    assert cu._central_operation == "antifreeze"
+    assert cu.target_temperature == 7.0
+
+    # [M1] Cooling Prog 3 -> fresh new-season Dim 12 (20.0) + *4*1*1## -> Heating Prog 3 reconciles 20.0
+    gw.request_zone_dimension = MagicMock()
+    cu.handle_event(OWNEvent.parse("*4*2103*#0#1##"))
+    cu.handle_event(OWNEvent.parse("*#4*1*12*0220*3##"))
+    assert cu.target_temperature == 22.0
+    cu.handle_event(OWNEvent.parse("*#4*1*12*0200*3##"))
+    cu.handle_event(OWNEvent.parse("*4*1*1##"))
+    cu.handle_event(OWNEvent.parse("*4*1103*#0#1##"))
+    assert cu.target_temperature == 20.0
+    assert cu._target_temperature == 20.0
+
+    # [M1] Reverse burst order (*4*1*1## -> Dim 12 19.5 -> *4*1103*#0#1##) also reconciles 19.5
+    cu.handle_event(OWNEvent.parse("*4*2103*#0#1##"))
+    cu.handle_event(OWNEvent.parse("*#4*1*12*0220*3##"))
+    cu.handle_event(OWNEvent.parse("*4*1*1##"))
+    cu.handle_event(OWNEvent.parse("*#4*1*12*0195*3##"))
+    cu.handle_event(OWNEvent.parse("*4*1103*#0#1##"))
+    assert cu.target_temperature == 19.5
+    assert cu._target_temperature == 19.5
+
+    # [M1] Cooling Prog 3 -> direct Heating Prog 3 (no Dim 12 in burst) clears stale 22.0 and polls *#4*1*12##
+    cu.handle_event(OWNEvent.parse("*4*2103*#0#1##"))
+    cu.handle_event(OWNEvent.parse("*#4*1*12*0220*3##"))
+    cu.handle_event(OWNEvent.parse("*4*0*1##"))  # cooling active season must NOT protect 22.0 across heating switch
+    gw.request_zone_dimension.reset_mock()
+    cu.handle_event(OWNEvent.parse("*4*1103*#0#1##"))
+    assert cu.target_temperature is None
+    assert ("1", 12) in [call.args for call in gw.request_zone_dimension.call_args_list]
+
+    # [M1b] Cooling Manual (20.0) + cooling Dim 12 (22.0) + *4*0*1## -> Heating Prog 3 must NOT promote cooling 22.0
+    cu.handle_event(OWNEvent.parse("*4*210#0200*#0#1##"))
+    cu.handle_event(OWNEvent.parse("*#4*1*12*0220*3##"))
+    cu.handle_event(OWNEvent.parse("*4*0*1##"))
+    gw.request_zone_dimension.reset_mock()
+    cu.handle_event(OWNEvent.parse("*4*1103*#0#1##"))
+    assert cu.target_temperature is None
+    assert ("1", 12) in [call.args for call in gw.request_zone_dimension.call_args_list]
+
+    # Routine *#4*1## poll (Dim 12 + *4*1*1##) during Prog 3 must NOT arm sticky promotion for later Holiday / Prog 2
+    cu.handle_event(OWNEvent.parse("*4*1103*#0#1##"))
+    cu.handle_event(OWNEvent.parse("*#4*1*12*0200*3##"))
+    cu.handle_event(OWNEvent.parse("*4*1*1##"))
+    cu._master_dim12_at = (cu._master_dim12_at or 0.0) - 3600.0
+    cu._master_season_active_at = (cu._master_season_active_at or 0.0) - 3600.0
+    gw.request_zone_dimension.reset_mock()
+    cu.handle_event(OWNEvent.parse("*4*33003*#0#1##"))
+    assert cu.target_temperature is None
+    assert ("1", 12) in [call.args for call in gw.request_zone_dimension.call_args_list]
+
+    cu.handle_event(OWNEvent.parse("*4*1103*#0#1##"))
+    cu.handle_event(OWNEvent.parse("*#4*1*12*0200*3##"))
+    cu.handle_event(OWNEvent.parse("*4*1*1##"))
+    cu._master_dim12_at = (cu._master_dim12_at or 0.0) - 3600.0
+    cu._master_season_active_at = (cu._master_season_active_at or 0.0) - 3600.0
+    gw.request_zone_dimension.reset_mock()
+    cu.handle_event(OWNEvent.parse("*4*1102*#0#1##"))
+    assert cu.target_temperature is None
+    assert ("1", 12) in [call.args for call in gw.request_zone_dimension.call_args_list]
+
+
+def test_four_zone_schedule_branch2_holiday_guard_and_restored_flag_clear(hass: HomeAssistant) -> None:
+    """Branch 2 guards against holiday promotion and branches 1/2 clear _target_temperature_restored."""
+    gw = _gateway("F454")
+    cu = MyHOMEClimate(
+        hass=hass,
+        name="Central Unit 01",
+        device_id="4-#0#1",
+        who="4",
+        where="#0#1",
+        heating=True,
+        cooling=True,
+        fan=False,
+        humidity=False,
+        standalone=False,
+        central=True,
+        manufacturer="BTicino",
+        model="Central Unit (4-zone)",
+        gateway=gw,
+    )
+    cu.hass = hass
+    cu.entity_id = "climate.central_unit_01"
+    cu.async_write_ha_state = MagicMock()
+
+    # Manual 20.0 °C -> fresh distinct master Dim 12 (22.0) stashed + master active season -> Holiday
+    cu.handle_event(OWNEvent.parse("*4*110#0200*#0#1##"))
+    cu.handle_event(OWNEvent.parse("*#4*1*12*0220*3##"))
+    cu.handle_event(OWNEvent.parse("*4*1*1##"))
+    cu.handle_event(OWNEvent.parse("*4*33003*#0#1##"))
+    assert cu._holiday_days == 3
+    assert cu.target_temperature is None  # branch 2 must NOT promote pending 22.0 over holiday
+
+    # Branch 2 (Manual -> Program with pending distinct Dim 12) clears _target_temperature_restored / _restored_nominal
+    cu.handle_event(OWNEvent.parse("*4*110#0200*#0#1##"))
+    cu._target_temperature_restored = True
+    cu._restored_nominal = (20.0, 20.0)
+    cu.handle_event(OWNEvent.parse("*#4*1*12*0225*3##"))
+    cu.handle_event(OWNEvent.parse("*4*1*1##"))
+    cu.handle_event(OWNEvent.parse("*4*1103*#0#1##"))
+    assert cu.target_temperature == 22.5
+    assert cu._target_temperature_restored is False
+    assert cu._restored_nominal is None
+
+    # Branch 1 (OFF restored -> active master Dim 12 -> Program 3) clears _target_temperature_restored
+    cu2 = MyHOMEClimate(
+        hass=hass,
+        name="Central Unit 01",
+        device_id="4-#0#1",
+        who="4",
+        where="#0#1",
+        heating=True,
+        cooling=True,
+        fan=False,
+        humidity=False,
+        standalone=False,
+        central=True,
+        manufacturer="BTicino",
+        model="Central Unit (4-zone)",
+        gateway=gw,
+    )
+    cu2.hass = hass
+    cu2.entity_id = "climate.central_unit_01_b"
+    cu2.async_write_ha_state = MagicMock()
+    cu2._attr_hvac_mode = HVACMode.OFF
+    cu2._target_temperature_restored = True
+    cu2._restored_nominal = (18.0, 18.0)
+    cu2.handle_event(OWNEvent.parse("*4*1*1##"))
+    cu2.handle_event(OWNEvent.parse("*#4*1*12*0210*3##"))
+    cu2.handle_event(OWNEvent.parse("*4*1103*#0#1##"))
+    assert cu2.target_temperature == 21.0
+    assert cu2._target_temperature_restored is False
+    assert cu2._restored_nominal is None
+
+
+async def test_four_zone_schedule_restore_subtracts_saved_offset_without_breaking_manual_restore(
+    hass: HomeAssistant,
+) -> None:
+    """Restoring #0#N in Program + knob offset separates nominal from offset; legacy manual restore stays unshifted."""
+    from homeassistant.core import State
+
+    gw = _gateway("F454")
+    cu_sched = MyHOMEClimate(
+        hass=hass,
+        name="Central Unit 01",
+        device_id="4-#0#1",
+        who="4",
+        where="#0#1",
+        heating=True,
+        cooling=True,
+        fan=False,
+        humidity=False,
+        standalone=False,
+        central=True,
+        manufacturer="BTicino",
+        model="Central Unit (4-zone)",
+        gateway=gw,
+    )
+    await cu_sched.async_restore_last_state(
+        State(
+            "climate.central_unit_01",
+            HVACMode.HEAT.value,
+            {"temperature": 21.5, "local_offset": 2, "knob_pos": "+2", "program": 3},
+        )
+    )
+    assert cu_sched._target_temperature == 19.5
+    assert cu_sched.target_temperature == 21.5
+    assert cu_sched._nominal_from_dim12 is True
+
+    # [M5] Live knob move (+3) on restored schedule before first Dim 12 updates displayed target to 22.5
+    cu_sched.hass = hass
+    cu_sched.entity_id = "climate.central_unit_01"
+    cu_sched.async_write_ha_state = MagicMock()
+    cu_sched.handle_event(OWNEvent.parse("*#4*1*13*03##"))
+    assert cu_sched._target_temperature == 19.5
+    assert cu_sched.target_temperature == 22.5
+
+    cu_manual = MyHOMEClimate(
+        hass=hass,
+        name="Central Unit 01",
+        device_id="4-#0#1",
+        who="4",
+        where="#0#1",
+        heating=True,
+        cooling=True,
+        fan=False,
+        humidity=False,
+        standalone=False,
+        central=True,
+        manufacturer="BTicino",
+        model="Central Unit (4-zone)",
+        gateway=gw,
+    )
+    await cu_manual.async_restore_last_state(
+        State(
+            "climate.central_unit_01",
+            HVACMode.HEAT.value,
+            {"temperature": 18.0, "local_offset": 2, "knob_pos": "+2"},
+        )
+    )
+    assert cu_manual._target_temperature == 18.0
+    assert cu_manual.target_temperature == 18.0
+    assert cu_manual._nominal_from_dim12 is False
+
+
+def test_thermo_event_zone_four_zone_bounds_and_legacy_yaml_central_rewrite_log() -> None:
+    """thermo_event_zone keeps #0#1 -> '1', rejects #0#105 / #0, and legacy_yaml logs actual central zone rewrites."""
+    from custom_components.myhome.legacy_yaml import canonicalise_imported_platforms
+    from custom_components.myhome.where_grammar import thermo_event_zone
+
+    assert thermo_event_zone(OWNEvent.parse("*4*303*#0#1##")) == "1"
+    assert thermo_event_zone(OWNEvent.parse("*4*303*#0#99##")) == "99"
+    assert thermo_event_zone(OWNEvent.parse("*4*1103*#0#105##")) is None
+    assert thermo_event_zone(OWNEvent.parse("*4*303*#00#105##")) is None
+    assert thermo_event_zone(OWNEvent.parse("*4*303*#0##")) is None
+
+    # Non-zone key holding a 4-zone central unit logs the actual zone rewrite, not "#0#0 -> #0"
+    rewritten_snap, notes = canonicalise_imported_platforms(
+        {"climate": {"centrale": {"zone": "2", "central": True, "who": "4"}}}
+    )
+    assert rewritten_snap["climate"]["centrale"]["zone"] == "#0#2"
+    assert notes == ["climate: central unit zone 2 -> #0#2"]
+
+    # Two independent central units in one snapshot report both rewrites
+    _, dual_notes = canonicalise_imported_platforms(
+        {
+            "climate": {
+                "#0#0": {"zone": "#0#0", "central": True, "who": "4"},
+                "centrale2": {"zone": "2", "central": True, "who": "4"},
+            }
+        }
+    )
+    assert "climate: #0#0 -> #0" in dual_notes
+    assert "climate: central unit zone 2 -> #0#2" in dual_notes
+
+    # Legacy #0#0 still logs "#0#0 -> #0"
+    rewritten_99, notes_99 = canonicalise_imported_platforms(
+        {"climate": {"cu": {"zone": "#0#0", "central": True, "who": "4"}}}
+    )
+    assert rewritten_99["climate"]["cu"]["zone"] == "#0"
+    assert notes_99 == ["climate: central unit zone #0#0 -> #0"]
+
+
+async def test_unified_four_zone_central_enables_and_polls_master_zone_humidity(hass: HomeAssistant) -> None:
+    """Unified #0#N enables humidity and polls master zone *#4*N*60## (never *#4*#0#N*60##); 99-zone #0 ignores it."""
+    from homeassistant.core import State
+
+    gw = _gateway("F461")
+    gw.humidity_request_refused = False
+    gw.request_zone_dimension = MagicMock()
+    gw.send_status_request = AsyncMock()
+
+    cu = MyHOMEClimate(
+        hass=hass,
+        name="Central Unit 01",
+        device_id="4-#0#1",
+        who="4",
+        where="#0#1",
+        heating=True,
+        cooling=True,
+        fan=False,
+        humidity=False,
+        standalone=False,
+        central=True,
+        manufacturer="BTicino",
+        model="Central Unit (4-zone)",
+        gateway=gw,
+    )
+    cu.hass = hass
+    cu.entity_id = "climate.central_unit_01"
+    cu.async_write_ha_state = MagicMock()
+
+    await cu.async_restore_last_state(
+        State("climate.central_unit_01", HVACMode.HEAT.value, {"current_humidity": 52.0})
+    )
+    assert cu._humidity is True
+    assert cu.current_humidity == 52.0
+
+    # Dimension 60 coalesced request targets master zone "1" (never "#0#1")
+    assert cu._request_zone_dimension(60) is True
+    gw.request_zone_dimension.assert_called_with("1", 60)
+
+    # Direct dispatch sends *#4*1*60## (never *#4*#0#1*60##)
+    await cu._async_dispatch_zone_polls(skip_reported=True, humidity_coalesced=False, pace=False)
+    polled = [str(call.args[0]) for call in gw.send_status_request.await_args_list]
+    assert "*#4*1*60##" in polled
+    assert "*#4*#0#1*60##" not in polled
+
+    # Non-unified #0#1 (separate Zone 1 exists) and ignored/blocked master zone do not enable/poll Dim 60
+    cu_sep = MyHOMEClimate(
+        hass=hass,
+        name="Central Unit 01",
+        device_id="4-#0#1",
+        who="4",
+        where="#0#1",
+        heating=True,
+        cooling=True,
+        fan=False,
+        humidity=True,
+        standalone=False,
+        central=True,
+        unified_master=False,
+        manufacturer="BTicino",
+        model="Central Unit (4-zone)",
+        gateway=gw,
+    )
+    assert cu_sep._humidity is False
+    assert cu_sep._request_zone_dimension(60) is False
+
+    gw_blocked = _gateway("F461")
+    gw_blocked.humidity_request_refused = False
+    gw_blocked.request_zone_dimension = MagicMock()
+    gw_blocked.send_status_request = AsyncMock()
+    gw_blocked.ignored_addresses = MagicMock()
+    gw_blocked.ignored_addresses.is_ignored = MagicMock(side_effect=lambda who, where, iface=None: who == 4 and where == "1")
+    cu_blocked = MyHOMEClimate(
+        hass=hass,
+        name="Central Unit 01",
+        device_id="4-#0#1",
+        who="4",
+        where="#0#1",
+        heating=True,
+        cooling=True,
+        fan=False,
+        humidity=True,
+        standalone=False,
+        central=True,
+        manufacturer="BTicino",
+        model="Central Unit (4-zone)",
+        gateway=gw_blocked,
+    )
+    assert cu_blocked._request_zone_dimension(60) is False
+    await cu_blocked._async_dispatch_zone_polls(skip_reported=True, humidity_coalesced=False, pace=False)
+    assert "*#4*1*60##" not in [str(c.args[0]) for c in gw_blocked.send_status_request.await_args_list]
+
+    # Constructor humidity=True on unified #0#1 enables humidity; _seed_master_zone_telemetry enables it too
+    cu_init_hum = MyHOMEClimate(
+        hass=hass,
+        name="Central Unit 01",
+        device_id="4-#0#1",
+        who="4",
+        where="#0#1",
+        heating=True,
+        cooling=True,
+        fan=False,
+        humidity=True,
+        standalone=False,
+        central=True,
+        manufacturer="BTicino",
+        model="Central Unit (4-zone)",
+        gateway=gw,
+    )
+    assert cu_init_hum._humidity is True
+
+    src_z1 = MyHOMEClimate(
+        hass=hass,
+        name="Climate Zone 1",
+        device_id="4-1",
+        who="4",
+        where="1",
+        heating=True,
+        cooling=False,
+        fan=False,
+        humidity=True,
+        standalone=None,
+        central=False,
+        manufacturer="BTicino",
+        model="Heating Zone",
+        gateway=gw,
+    )
+    src_z1._attr_current_humidity = 48.0
+    src_z1._humidity_reported = True
+    dst_cu = MyHOMEClimate(
+        hass=hass,
+        name="Central Unit 01",
+        device_id="4-#0#1",
+        who="4",
+        where="#0#1",
+        heating=True,
+        cooling=True,
+        fan=False,
+        humidity=False,
+        standalone=False,
+        central=True,
+        manufacturer="BTicino",
+        model="Central Unit (4-zone)",
+        gateway=gw,
+    )
+    ZoneDiscovery._seed_master_zone_telemetry(src_z1, dst_cu)
+    assert dst_cu._humidity is True
+    assert dst_cu.current_humidity == 48.0
+
+    # 99-zone central unit (#0) does not enable humidity polling
+    cu99 = MyHOMEClimate(
+        hass=hass,
+        name="Central Unit",
+        device_id="4-#0",
+        who="4",
+        where="#0",
+        heating=True,
+        cooling=True,
+        fan=False,
+        humidity=True,
+        standalone=False,
+        central=True,
+        manufacturer="BTicino",
+        model="Central Unit (3550)",
+        gateway=gw,
+    )
+    assert cu99._humidity is False
+    assert cu99._request_zone_dimension(60) is False
+
+
+def test_four_zone_discovery_central_flag_and_output_suffix_bounds(hass: HomeAssistant) -> None:
+    """_own_entry / _four_zone_central_pairs check CONF_CENTRAL and _ACTUATOR_OUTPUT_SUFFIX_RE validates #4#00..15."""
+    from custom_components.myhome.climate_discovery import _ACTUATOR_OUTPUT_SUFFIX_RE, _own_entry
+
+    # _ACTUATOR_OUTPUT_SUFFIX_RE accepts valid interfaces 00..15 and rejects 16..99 / non-ASCII
+    assert _ACTUATOR_OUTPUT_SUFFIX_RE.fullmatch("4-1#1-output-level") is not None
+    assert _ACTUATOR_OUTPUT_SUFFIX_RE.fullmatch("4-1#1#4#15-output-level") is not None
+    assert _ACTUATOR_OUTPUT_SUFFIX_RE.fullmatch("4-1#1#4#16-output-level") is None
+    assert _ACTUATOR_OUTPUT_SUFFIX_RE.fullmatch("4-1#1#4#99-output-level") is None
+    assert _ACTUATOR_OUTPUT_SUFFIX_RE.fullmatch("4-\u0661#1-output-level") is None
+
+    # _own_entry protects plain zone 2 from a central: True config spelling zone: "2"
+    cfg_central_2 = {"zone": "2", "central": True, "who": "4"}
+    assert _own_entry(Address(where="2"), cfg_central_2) == {}
+    assert _own_entry(Address(where="#0#2"), cfg_central_2) == cfg_central_2
+    # [L1] Zero-padded #0#02 matches canonical #0#2 in both directions
+    cfg_padded = {"zone": "#0#02", "who": "4"}
+    assert _own_entry(Address(where="#0#2"), cfg_padded) == cfg_padded
+    assert _own_entry(Address(where="#0#02"), {"zone": "#0#02", "central": True, "who": "4"}) == {
+        "zone": "#0#02",
+        "central": True,
+        "who": "4",
+    }
+    # Non-central zone 2 config still matches zone 2
+    cfg_zone_2 = {"zone": "2", "central": False, "who": "4"}
+    assert _own_entry(Address(where="2"), cfg_zone_2) == cfg_zone_2
+
+    entry = MockConfigEntry(domain=DOMAIN, data={"mac": MAC}, unique_id=MAC)
+    entry.add_to_hass(hass)
+    gw = _gateway("F454")
+    gw.mac = MAC
+    gw.device_registry_id = None
+    runtime = attach_runtime(hass, entry, MAC, gw)
+    runtime.platforms["climate"] = {
+        "cu2": cfg_central_2,
+        "z3": {"zone": "3", "central": False, "who": "4"},
+    }
+    discovery = ZoneDiscovery(hass, entry, runtime, lambda _ctx, _cfg: MagicMock())
+    assert discovery._four_zone_central_pairs() == {("2", None)}

@@ -1230,11 +1230,16 @@ def test_is_actuator_where_distinguishes_actuators_from_central_and_routed():
 
     assert is_actuator_where("2#1") is True
     assert is_actuator_where("2#4") is True
-    assert is_actuator_where("#2#9") is True
+    # Any #-prefixed WHO 4 address (#Z#C, #0#0, #0#C) is central-addressed, never an actuator
+    # (own-firmware-oracle findings/bt-termo.md:115-122, 241).
+    assert is_actuator_where("#2#9") is False
+    assert is_actuator_where("#3#1") is False
+    assert is_actuator_where("#3#10") is False
+    assert is_actuator_where("#3#1#4#01") is False
     assert is_actuator_where("4-2#0") is True
     assert is_actuator_where("0#0") is True
     assert is_actuator_where("0#1") is True
-    assert is_actuator_where("#0#0") is True
+    assert is_actuator_where("#0#0") is False
     assert is_actuator_where("#0#9") is False  # 4-zone central unit #0#1..#0#99
     assert is_actuator_where("2#1#4#01") is True
     assert is_actuator_where("2#4#4#01") is True

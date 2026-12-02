@@ -711,8 +711,11 @@ def _zone_request_frame(where: str, dimension: int) -> str:
 
 
 def _is_zone_level_where(where: str) -> bool:
-    """A zone as a whole (``Z``, ``#Z``, ``Z#4#II``), not one of its actuators (``Z#N``, ``Z#N#4#II``)."""
-    return "#" not in where.partition(BUS_ROUTING)[0].lstrip("#")
+    """A zone or central-addressed target (``Z``, ``#Z``, ``#0#C``, ``#Z#C``, ``Z#4#II``), not an actuator (``Z#N``, ``0#N``)."""
+    base, routing, iface = where.rpartition(BUS_ROUTING)
+    if routing and base and iface.isascii() and iface.isdigit() and 1 <= len(iface) <= 2 and int(iface) <= 15:
+        where = base
+    return where.startswith("#") or "#" not in where
 
 
 def _is_pump_actuator_where(where: str) -> bool:

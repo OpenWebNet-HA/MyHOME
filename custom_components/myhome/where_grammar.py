@@ -255,22 +255,24 @@ def is_actuator_where(where: str) -> bool:
     """Whether ``where`` addresses a WHO 4 actuator or split unit rather than a zone or central unit.
 
     Covers ``Z#N`` / ``Z#0`` / ``0#N`` / ``0#0`` and 3-token ``3#Z#N`` / ``A#B#C`` addresses
-    (with or without a trailing ``#4#II`` interface suffix). ``#0#1``..``#0#99`` is a 4-zone
-    central unit, not an actuator, and ``Z#4#II`` is a routed zone (note that a 1-digit
-    shorthand ``3#4#1``..``3#4#9`` is normalized as zone 3 behind interface ``01``..``09``;
-    wire frames always write two-digit ``#4#01``..``#4#15``). Dimensionless ``*#4*Z#N##``
-    NACKs on nine gateways, cross-polls local zone ``Z`` on H4684/MH200, and crashes ``coso``
-    with ``SIGSEGV`` on MH202 ``010024`` (where ``libthermo.so`` ``device_recognition`` also
-    classifies non-``#`` 3-token ``A#B#C`` with ``1 <= B <= 99`` and ``1 <= C <= 9`` as local
-    actuator ``B#C``).
+    (with or without a trailing ``#4#II`` interface suffix). Any ``#``-prefixed WHO 4 address
+    (``#0``, ``#0#0``, ``#0#1..#0#99`` 4-zone central units, ``#Z`` central-routed zones, and
+    ``#Z#C`` 4-zone controlled zones) is central-addressed rather than an actuator
+    (``own-firmware-oracle findings/bt-termo.md:115-122, 241``), and ``Z#4#II`` is a routed
+    zone (note that a 1-digit shorthand ``3#4#1``..``3#4#9`` is normalized as zone 3 behind
+    interface ``01``..``09``; wire frames always write two-digit ``#4#01``..``#4#15``).
+    Dimensionless ``*#4*Z#N##`` NACKs on nine gateways, cross-polls local zone ``Z`` on
+    H4684/MH200, and crashes ``coso`` with ``SIGSEGV`` on MH202 ``010024`` (where
+    ``libthermo.so`` ``device_recognition`` also classifies non-``#`` 3-token ``A#B#C`` with
+    ``1 <= B <= 99`` and ``1 <= C <= 9`` as local actuator ``B#C``).
     """
     clean = (where or "").strip().removeprefix("4-")
     base, routing, iface = clean.rpartition("#4#")
     if routing and _is_f422_interface(iface):
         clean = base
-    if is_four_zone_central_where(clean):
+    if clean.startswith("#"):
         return False
-    parts = clean.removeprefix("#").split("#")
+    parts = clean.split("#")
     if len(parts) in (2, 3):
         return all(part.isdigit() for part in parts) and 0 <= int(parts[-1]) <= 9
     return False
@@ -1198,10 +1200,19 @@ def _decode_thermo_output_code(
 
 
 def thermo_event_zone(message: Any) -> str | None:
-    """Return zone ``"1"``..``"99"`` of a WHO=4 event or command, or ``None`` for pumps/probes/split units/central."""
+    """Return zone ``"1"``..``"99"`` of a WHO=4 event or command, or ``None`` for pumps/probes/split units/99-zone central.
+
+    For a 4-zone central unit (``#0#1``..``#0#99``), returns its master zone ``"1"``..``"99"``
+    so master-zone output sensors stay routed to ``#0#N`` OFF events; ``#0``, ``#0#0``, and
+    out-of-range ``#0#100+`` return ``None``.
+    """
     raw_where = str(getattr(message, "where", None) or "")
     if is_pump(message) or is_probe(raw_where) or is_split_unit(message):
         return None
+    raw_clean = raw_where.strip().removeprefix("4-")
+    if raw_clean.startswith("#") and _is_ascii_uint(raw_clean[1:]) and int(raw_clean[1:]) == 0:
+        central = four_zone_central_where(message)
+        return four_zone_central_zone(central) if central is not None else None
     zone = getattr(message, "zone", None)
     if isinstance(zone, int) and not isinstance(zone, bool) and 1 <= zone <= 99:
         return str(zone)
