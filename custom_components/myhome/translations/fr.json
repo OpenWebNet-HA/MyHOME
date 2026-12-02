@@ -79,7 +79,12 @@
       "primary_gateway_not_found": "La passerelle principale sélectionnée est introuvable.",
       "overlapping_delegated_whos": "Un ou plusieurs des sous-systèmes WHO sélectionnés sont déjà délégués à une autre passerelle secondaire sur ce bus.",
       "who_not_supported_by_gateway": "Un ou plusieurs des sous-systèmes WHO sélectionnés ne sont pas pris en charge par le profil de ce modèle de passerelle.",
-      "multiple_standbys": "Cette passerelle principale dispose déjà d'une passerelle de secours configurée. Une seule passerelle de secours est autorisée par passerelle principale."
+      "multiple_standbys": "Cette passerelle principale dispose déjà d'une passerelle de secours configurée. Une seule passerelle de secours est autorisée par passerelle principale.",
+      "invalid_primary_gateway": "Cette passerelle ne peut pas être sa propre passerelle principale.",
+      "circular_gateway_reference": "Référence circulaire : la passerelle principale sélectionnée pointe déjà vers cette passerelle.",
+      "primary_gateway_not_shared_primary": "La passerelle sélectionnée doit d'abord être configurée avec la topologie de bus Partagé et le rôle Principale.",
+      "secondary_requires_shared_topology": "Les rôles secondaire et veille active nécessitent que la topologie du bus soit définie sur Partagé.",
+      "gateway_has_dependents": "D'autres passerelles utilisent cette passerelle comme principale. Faites-les d'abord pointer vers une autre principale (ou rendez-les autonomes)."
     },
     "abort": {
       "discovery_timeout": "Impossible de découvrir des serveurs MyHome",
@@ -409,7 +414,7 @@
   "services": {
     "sync_time": {
       "name": "Synchroniser l'heure",
-      "description": "Synchroniser l'heure du serveur MyHome avec l'heure locale de Home Assistant.",
+      "description": "Synchroniser l'heure du serveur MyHome avec l'heure locale de Home Assistant (administrateurs uniquement).",
       "fields": {
         "gateway": {
           "name": "Serveur",
@@ -487,7 +492,7 @@
     },
     "sweep_bus": {
       "name": "Balayage de l'état du bus",
-      "description": "Déclenche une interrogation en lecture seule de tous les sous-systèmes du bus (éclairage, ouvrants, régulation thermique, horloge et diagnostic de la passerelle) pour alimenter le tampon circulaire de diagnostic.",
+      "description": "Déclenche une interrogation en lecture seule de tous les sous-systèmes du bus (éclairage, ouvrants, régulation thermique, horloge et diagnostic de la passerelle) pour alimenter le tampon circulaire de diagnostic (administrateurs uniquement).",
       "fields": {
         "gateway": {
           "name": "Passerelle",
@@ -729,7 +734,8 @@
           }
         },
         "abort": {
-          "gateway_missing": "L'une des passerelles n'est plus configurée."
+          "gateway_missing": "L'une des passerelles n'est plus configurée.",
+          "invalid_topology": "La topologie de bus partagé recommandée n'a pas pu être validée avec la configuration actuelle des passerelles. Configurez manuellement la topologie du bus de chaque passerelle dans les Options."
         }
       }
     },
@@ -838,7 +844,8 @@
           "save_failed": "Échec de l'enregistrement des temps de course de l'ouvrant."
         },
         "error": {
-          "invalid_travel_time": "Veuillez saisir des temps de course valides dans la plage autorisée."
+          "invalid_travel_time": "Veuillez saisir des temps de course valides dans la plage autorisée.",
+          "cover_reports_position": "Cet ouvrant signale nativement sa position ; la calibration du temps de course ne s'applique pas."
         }
       }
     },
@@ -935,7 +942,8 @@
           "save_failed": "Échec de l'enregistrement des temps de course de l'ouvrant."
         },
         "error": {
-          "invalid_travel_time": "Veuillez saisir des temps de course valides dans la plage autorisée."
+          "invalid_travel_time": "Veuillez saisir des temps de course valides dans la plage autorisée.",
+          "cover_reports_position": "Cet ouvrant signale nativement sa position ; la calibration du temps de course ne s'applique pas."
         }
       }
     }

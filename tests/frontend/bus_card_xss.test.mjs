@@ -270,3 +270,129 @@ test("_updateStats() writes gateway metadata via textContent only", () => {
   assert.equal(el("stat-queue").innerHTML, "");
   assert.equal(el("stat-queue").textContent, payload);
 });
+
+test("_scrubExportFrame() scrubs WHO=5 PINs, WHO=13 IP/MAC/hostname/EUI-64, WHO=10xx IDs, auth, and RDS while keeping bare *#<WHO>##", () => {
+  const { card } = freshCard();
+
+  // Bare *#<WHO>## status queries and regular traffic stay intact
+  for (const safe of [
+    "*#1##",
+    "*#4##",
+    "*#5##",
+    "*#13##",
+    "*#1001##",
+    "*#1013##",
+    "*1*1*12##",
+    "*#*1##",
+    "*#*0##",
+    "*#13**27##",
+    "*#13**27*#*#*1##",
+    "*5*8*0##",
+  ]) {
+    assert.equal(card._scrubExportFrame(safe), safe);
+  }
+  assert.equal(card._scrubExportFrame("  "), "");
+
+  // WHO=5 alarm PINs (including leading-zero WHO)
+  assert.equal(card._scrubExportFrame("*5*36#123456*0##"), "*5*36#0*0##");
+  assert.equal(card._scrubExportFrame("*5*50#9876#11100000*0##"), "*5*50#0#11100000*0##");
+  assert.equal(card._scrubExportFrame("*05*36#9876*0##"), "*05*36#0*0##");
+
+  // WHO=13 IP, MAC, EUI-64, hostname (including leading-zero and leading-hyphen)
+  assert.equal(card._scrubExportFrame("*#13**10*192*168*1*50##"), "*#13**10*0*0*0*0##");
+  assert.equal(card._scrubExportFrame("*#013**010*192*168*1*50##"), "*#13**10*0*0*0*0##");
+  assert.equal(card._scrubExportFrame("*#13**12*00*03*50*ab*cd*ef##"), "*#13**12*0*0*0*0*0*0##");
+  assert.equal(
+    card._scrubExportFrame("*#13**12*00*12*4b*00*18*ed*a1*b2##"),
+    "*#13**12*0*0*0*0*0*0*0*0##"
+  );
+  assert.equal(card._scrubExportFrame("*#13**27*MyHost##"), "*#13**27*0##");
+  assert.equal(card._scrubExportFrame("*#013**027*-myhost##"), "*#13**27*0##");
+  assert.equal(card._scrubExportFrame("*#13**27*72#79#83#84##"), "*#13**27*0##");
+
+  // WHO=10xx MAC and DeviceID
+  assert.equal(card._scrubExportFrame("*#1013**12*00*03*50*ab*cd*ef##"), "*#1013**12*0*0*0*0*0*0##");
+  assert.equal(card._scrubExportFrame("*#01001*1*012*0*3*80*17*34*51##"), "*#1001*1*12*0*0*0*0*0*0##");
+  assert.equal(card._scrubExportFrame("*1001*11#5234376*0##"), "*1001*11#0*0##");
+  assert.equal(card._scrubExportFrame("*#1001*10*13*5234376##"), "*#1001*10*13*0##");
+
+  // Auth, RDS, concatenated streams, and truncated fragments
+  assert.equal(card._scrubExportFrame("*98*2##"), "*#REDACTED##");
+  assert.equal(card._scrubExportFrame("*#987654##*#*1##"), "*#REDACTED##*#*1##");
+  assert.equal(card._scrubExportFrame("*#16*1*8*RadioName##"), "*#16*1*8*0##");
+  assert.equal(card._scrubExportFrame("*#22*#1*10*LocalFM##"), "*#22*#1*10*0##");
+  assert.equal(card._scrubExportFrame("*#16*1*8*-FM-##"), "*#16*1*8*0##");
+  assert.equal(card._scrubExportFrame("*#22*#1*10*@Radio##"), "*#22*#1*10*0##");
+  assert.equal(card._scrubExportFrame("*#016*1*08*.Station##"), "*#016*1*08*0##");
+  assert.equal(card._scrubExportFrame("*#022*#1*010*!News##"), "*#022*#1*010*0##");
+  assert.equal(card._scrubExportFrame("*#16*1*8##"), "*#16*1*8##");
+  assert.equal(card._scrubExportFrame("*#22*#1*10##"), "*#22*#1*10##");
+  assert.equal(card._scrubExportFrame("*#16*1*8*#*#*1##"), "*#16*1*8*#*#*1##");
+  assert.equal(card._scrubExportFrame("*#22*#1*10*#*#*1##"), "*#22*#1*10*#*#*1##");
+  assert.equal(card._scrubExportFrame("*#13**10*192*168"), "*#REDACTED##");
+  assert.equal(card._scrubExportFrame("*5*36#123456"), "*#REDACTED##");
+  assert.equal(card._scrubExportFrame("*98*2 *#*1##"), "*#REDACTED## *#*1##");
+});
+
+test("Export Trace and Copy Trace scrub sensitive bus frames and preserve bare *#<WHO>## queries", async () => {
+  const { card, downloads } = freshCard({ model: "F461" });
+  card._frames = [
+    { ...frame("*5*36#654321*0##", { who: "5", where: "0" }), what: "36#654321" },
+    frame("*#13**10*192*168*42*99##", { who: "13", where: "" }),
+    frame("*#13**12*00*03*50*ab*cd*ef##", { who: "13", where: "" }),
+    frame("*#13**27*CasaRossi##", { who: "13", where: "" }),
+    frame("*#1001*10*13*5234376##", { who: "1001", where: "10" }),
+    frame("*#987654##", { who: null, where: null }),
+    frame("*#1013##", { who: "1013", where: null }),
+    frame("*1*1*12##", { who: "1", where: "12" }),
+  ];
+
+  // Copy Trace markdown payload
+  const md = card._generateDiagnosticPayload();
+  assert.ok(md.includes("*5*36#0*0##"));
+  assert.ok(md.includes("*#13**10*0*0*0*0##"));
+  assert.ok(md.includes("*#13**12*0*0*0*0*0*0##"));
+  assert.ok(md.includes("*#13**27*0##"));
+  assert.ok(md.includes("*#1001*10*13*0##"));
+  assert.ok(md.includes("*#REDACTED##"));
+  assert.ok(md.includes("*#1013##"));
+  assert.ok(md.includes("*1*1*12##"));
+  for (const secret of ["654321", "192*168*42*99", "ab*cd*ef", "CasaRossi", "5234376", "987654"]) {
+    assert.ok(!md.includes(secret), `Copy Trace leaked secret: ${secret}`);
+  }
+
+  // Export Trace JSON payload
+  await card._handleExportTrace();
+  const { payload } = downloads.at(-1);
+  assert.deepEqual(
+    payload.frames.map((f) => f.raw),
+    [
+      "*5*36#0*0##",
+      "*#13**10*0*0*0*0##",
+      "*#13**12*0*0*0*0*0*0##",
+      "*#13**27*0##",
+      "*#1001*10*13*0##",
+      "*#REDACTED##",
+      "*#1013##",
+      "*1*1*12##",
+    ]
+  );
+  assert.equal(payload.frames[0].what, null);
+  assert.equal(payload.frames[5].who, null);
+  const serialized = JSON.stringify(payload);
+  for (const secret of ["654321", "192*168*42*99", "ab*cd*ef", "CasaRossi", "5234376", "987654"]) {
+    assert.ok(!serialized.includes(secret), `Export Trace leaked secret: ${secret}`);
+  }
+});
+
+test("static button label toggles write textContent rather than innerHTML", async () => {
+  const { card, el } = freshCard();
+  card._setTracing(true);
+  assert.equal(el("btn-trace").textContent, "⏹ Stop Trace");
+  assert.equal(el("btn-trace").innerHTML, "");
+  card._refreshExportLabel();
+  assert.equal(el("btn-export").textContent, "💾 Export Trace");
+  assert.equal(el("btn-export").innerHTML, "");
+  assert.equal(el("btn-report").textContent, "📋 Copy Trace");
+  assert.equal(el("btn-report").innerHTML, "");
+});

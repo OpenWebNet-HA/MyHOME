@@ -11,10 +11,10 @@ This document provides a comprehensive reference for all custom services registe
 | :--- | :--- | :--- |
 | [`myhome.send_message`](#1-myhomesend_message) | Gateway | Send an arbitrary (but valid) OpenWebNet message to the gateway (administrators only). |
 | [`myhome.turn_on_timed`](#2-myhometurn_on_timed) | `light`, `switch` | Turn on a light or switch with a hardware-offloaded SCS bus timer that turns off automatically even if Home Assistant restarts. |
-| [`myhome.sync_time`](#3-myhomesync_time) | Gateway | Synchronize gateway's time to HA local time. |
+| [`myhome.sync_time`](#3-myhomesync_time) | Gateway | Synchronize gateway's time to HA local time (administrators only). |
 | [`myhome.start_sending_instant_power`](#4-myhomestart_sending_instant_power) | `sensor` | Get automatic instant power draw updates for a sensor. |
 | [`myhome.stop_sending_instant_power`](#5-myhomestop_sending_instant_power) | `sensor` | Stop automatic instant power draw updates for a sensor. |
-| [`myhome.sweep_bus`](#6-myhomesweep_bus) | Gateway | Triggers an active read-only status query across all bus subsystems (lighting, covers, thermoregulation, clock, and gateway diagnostics) to populate the diagnostic bus monitor ring buffer. |
+| [`myhome.sweep_bus`](#6-myhomesweep_bus) | Gateway | Triggers an active read-only status query across all bus subsystems (lighting, covers, thermoregulation, clock, and gateway diagnostics) to populate the diagnostic bus monitor ring buffer (administrators only). |
 | [`myhome.calibrate_cover`](#7-myhomecalibrate_cover) | `cover` | Measures a timed cover's up and down travel times on the SCS bus and stores them. The cover is driven fully up, then fully down (timed), then fully up again (timed). Covers are calibrated one at a time per gateway. Do not run while the cover must stay put. |
 | [`myhome.stop_cover_calibration`](#8-myhomestop_cover_calibration) | Gateway | Stops the running travel-time calibration and cancels the queued ones. The moving cover is stopped; nothing is stored. Without a gateway every gateway is stopped. |
 | [`myhome.set_cover_travel_time`](#9-myhomeset_cover_travel_time) | `cover` | Stores the physical travel times of a timed cover by hand instead of calibrating on the bus. Values are kept in the config entry, survive restarts and apply to discovered covers without YAML. |
@@ -97,7 +97,7 @@ data:
 
 ## 3. `myhome.sync_time`
 
-Asks the gateway to set its real-time clock (RTC) to Home Assistant's local time: it queues the `WHO = 13` dimension frames on the named gateway, or on every primary gateway when `gateway` is omitted. It does not wait for the gateway's answer and does not verify the clock afterwards. The clock matters for scheduled events programmed directly inside physical gateways (e.g. MH200N/MH202 schedules).
+Asks the gateway to set its real-time clock (RTC) to Home Assistant's local time: it queues the `WHO = 13` dimension frames on the named gateway, or on every primary gateway when `gateway` is omitted. It does not wait for the gateway's answer and does not verify the clock afterwards. The clock matters for scheduled events programmed directly inside physical gateways (e.g. MH200N/MH202 schedules). Interactive calls require a Home Assistant **administrator** account (non-administrator users receive `Unauthorized`; automations and system calls without a user context remain allowed).
 
 > [!NOTE]
 > - **Shared-Bus Topology**: When `gateway` is omitted, follower (`secondary` / `standby`) gateways on a shared SCS bus are automatically skipped so only primary gateways broadcast clock updates.
@@ -159,7 +159,7 @@ target:
 
 ## 6. `myhome.sweep_bus`
 
-Actively queries status across all configured subsystems (lighting, automation, thermoregulation, and gateway diagnostics). It is used to refresh entity states and populate the in-band **Bus Monitor** with fresh data for troubleshooting.
+Actively queries status across all configured subsystems (lighting, automation, thermoregulation, and gateway diagnostics). It is used to refresh entity states and populate the in-band **Bus Monitor** with fresh data for troubleshooting. Interactive calls require a Home Assistant **administrator** account (non-administrator users receive `Unauthorized`; automations and system calls without a user context remain allowed).
 
 > [!NOTE]
 > With the default `force: false` the service sends the same general requests as the startup sweep, so on the gateways whose firmware drops or misroutes `*#4*0##` (3488, F450, F453, F453AV, F454, F455, F459, F460, F461, H4684, MH200, MH200N, MH201, MH202 and MyHomeServer1) it sends **no WHO 4 frame at all**: the general request is left out and the service triggers no per-zone `*#4*<WHERE>##` or `*#4*<WHERE>*0##` poll (those belong to the climate entities' own polling, see [climate](climate.md)). `*#16*0*5##` is left out the same way on 3488, F450, F459, F460, F461, MH202 and MyHomeServer1. With `force: true` the requests are sent, and the firmware still drops them before they reach the bus (a NACK on the command session, nothing on the event session).

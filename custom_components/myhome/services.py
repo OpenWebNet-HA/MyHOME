@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import sys
 from collections.abc import Callable, Coroutine
 from typing import TYPE_CHECKING, Any, cast
 
@@ -39,6 +40,7 @@ from .const import (
     SERVICE_STOP_COVER_CALIBRATION,
     SERVICE_TURN_ON_TIMED,
 )
+from .cover_calibration import async_stop_cover_calibration
 from .data import get_runtime_data
 from .frame_safety import (
     _MH202_ALL_PROBES_CRASH_RE as _MH202_ALL_PROBES_CRASH_RE,
@@ -616,9 +618,13 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
     async def handle_stop_cover_calibration(call: ServiceCall) -> None:
         """Handle stopping active and queued cover calibrations."""
-        from .cover import async_stop_cover_calibration
+        stop_fn: Callable[..., Coroutine[Any, Any, bool]] = getattr(
+            sys.modules.get(f"{__package__}.cover"),
+            "async_stop_cover_calibration",
+            async_stop_cover_calibration,
+        )
         gateway = call.data.get(ATTR_GATEWAY, None)
-        await async_stop_cover_calibration(hass, gateway_mac=gateway)
+        await stop_fn(hass, gateway_mac=gateway)
 
     async def handle_send_scenario_plus_command(call: ServiceCall) -> None:
         """Handle sending a scenario plus command."""
@@ -749,7 +755,13 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         recorder = ensure_trace_recorder(handler, hass)
         return recorder.status()
 
-    hass.services.async_register(DOMAIN, SERVICE_SYNC_TIME, handle_sync_time, schema=as_any(SYNC_TIME_SCHEMA))
+    service_helper.async_register_admin_service(
+        hass,
+        DOMAIN,
+        SERVICE_SYNC_TIME,
+        handle_sync_time,
+        schema=as_any(SYNC_TIME_SCHEMA),
+    )
     service_helper.async_register_admin_service(
         hass,
         DOMAIN,
@@ -757,7 +769,13 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         handle_send_message,
         schema=as_any(SEND_MESSAGE_SCHEMA),
     )
-    hass.services.async_register(DOMAIN, SERVICE_SWEEP_BUS, handle_sweep_bus, schema=as_any(SWEEP_BUS_SCHEMA))
+    service_helper.async_register_admin_service(
+        hass,
+        DOMAIN,
+        SERVICE_SWEEP_BUS,
+        handle_sweep_bus,
+        schema=as_any(SWEEP_BUS_SCHEMA),
+    )
     hass.services.async_register(
         DOMAIN,
         SERVICE_STOP_COVER_CALIBRATION,

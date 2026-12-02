@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 from homeassistant.components.climate import ClimateEntity
 from homeassistant.components.cover import CoverEntity
 from homeassistant.components.light import ColorMode, LightEntity
-from homeassistant.core import callback
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from OWNd.message import OWNAutomationEvent, OWNEvent, OWNLightingEvent
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -401,3 +401,164 @@ async def test_discovery_with_ignored_addresses(hass):
     # 4. Non-numeric who returns False safely
     discovery.who = "not_int"
     assert discovery._is_ignored(Address("74")) is False
+
+
+def test_prune_companions_binary_sensor_scope_and_shared_device_isolation(
+    hass: HomeAssistant,
+) -> None:
+    """Companion and empty-device pruning must stay scoped to MyHOME's config entry."""
+    from types import SimpleNamespace
+
+    from homeassistant.helpers import device_registry as dr
+    from homeassistant.helpers import entity_registry as er
+
+    from custom_components.myhome.discovery import (
+        prune_climate_companions_for_removed,
+        prune_companions_for_removed_entry,
+    )
+
+    myhome_entry = MockConfigEntry(domain=DOMAIN, data={"mac": MAC})
+    other_myhome_entry = MockConfigEntry(domain=DOMAIN, data={"mac": "00:03:50:11:22:33"})
+    foreign_entry = MockConfigEntry(domain="other_integration", data={})
+    myhome_entry.add_to_hass(hass)
+    other_myhome_entry.add_to_hass(hass)
+    foreign_entry.add_to_hass(hass)
+
+    dev_reg = dr.async_get(hass)
+    ent_reg = er.async_get(hass)
+
+    # 1. Shared device with a foreign binary_sensor, a foreign "-invert" switch,
+    #    and MyHOME's own "-invert" switch: deleting MyHOME's binary_sensor must
+    #    prune ONLY MyHOME's "-invert" switch and keep foreign entities & shared device.
+    shared_dev = dev_reg.async_get_or_create(
+        config_entry_id=myhome_entry.entry_id,
+        identifiers={(DOMAIN, f"{MAC}-25-31")},
+        name="Contact 31",
+    )
+    dev_reg.async_get_or_create(
+        config_entry_id=foreign_entry.entry_id,
+        identifiers={(DOMAIN, f"{MAC}-25-31")},
+    )
+    foreign_bs = ent_reg.async_get_or_create(
+        "binary_sensor",
+        "other_integration",
+        "foreign-bs-1",
+        config_entry=foreign_entry,
+        device_id=shared_dev.id,
+    )
+    foreign_inv = ent_reg.async_get_or_create(
+        "switch",
+        "other_integration",
+        "foreign-1-invert",
+        config_entry=foreign_entry,
+        device_id=shared_dev.id,
+    )
+    other_entry_inv = ent_reg.async_get_or_create(
+        "switch",
+        DOMAIN,
+        "other-entry-25-31-invert",
+        config_entry=other_myhome_entry,
+        device_id=shared_dev.id,
+    )
+    own_inv = ent_reg.async_get_or_create(
+        "switch",
+        DOMAIN,
+        f"{MAC}-25-31-invert",
+        config_entry=myhome_entry,
+        device_id=shared_dev.id,
+    )
+    removed_bs = SimpleNamespace(
+        domain="binary_sensor",
+        entity_id="binary_sensor.myhome_contact_31",
+        unique_id=f"{MAC}-25-31",
+        device_id=shared_dev.id,
+        original_device_class=None,
+    )
+
+    prune_companions_for_removed_entry(hass, ent_reg, removed_bs, myhome_entry.entry_id)
+
+    assert ent_reg.async_get(own_inv.entity_id) is None
+    assert ent_reg.async_get(foreign_bs.entity_id) is not None
+    assert ent_reg.async_get(foreign_inv.entity_id) is not None
+    assert ent_reg.async_get(other_entry_inv.entity_id) is not None
+    assert dev_reg.async_get(shared_dev.id) is not None
+
+    # 2. Empty device owned by foreign_entry (HA 2026.10+ single config_entry_id): untouched.
+    foreign_only_dev = dev_reg.async_get_or_create(
+        config_entry_id=foreign_entry.entry_id,
+        identifiers={("other_integration", "foreign-climate-1")},
+        name="Foreign Only Device",
+    )
+    prune_climate_companions_for_removed(
+        hass,
+        ent_reg,
+        f"{MAC}-4-1",
+        foreign_only_dev.id,
+        myhome_entry.entry_id,
+    )
+    surviving_foreign = dev_reg.async_get(foreign_only_dev.id)
+    assert surviving_foreign is not None
+    assert surviving_foreign.config_entry_id == foreign_entry.entry_id
+
+    # 3. Pre-migration composite device (is_composite_device=True): never deleted.
+    composite_dev = SimpleNamespace(
+        id="composite-dev-1",
+        is_composite_device=True,
+        config_entry_id=myhome_entry.entry_id,
+    )
+    mock_dev_reg = MagicMock()
+    mock_dev_reg.async_get.return_value = composite_dev
+    with patch("custom_components.myhome.discovery.dr.async_get", return_value=mock_dev_reg):
+        prune_companions_for_removed_entry(
+            hass,
+            ent_reg,
+            SimpleNamespace(
+                domain="light",
+                entity_id="light.composite_55",
+                unique_id=f"{MAC}-1-55",
+                device_id="composite-dev-1",
+                original_device_class=None,
+            ),
+            myhome_entry.entry_id,
+        )
+    mock_dev_reg.async_remove_device.assert_not_called()
+
+    # 4. Pre-HA 2026.10 device (no config_entry_id, multi-entry config_entries): never deleted.
+    legacy_shared_dev = SimpleNamespace(
+        id="legacy-shared-dev-1",
+        config_entries={myhome_entry.entry_id, foreign_entry.entry_id},
+    )
+    mock_dev_reg_legacy = MagicMock()
+    mock_dev_reg_legacy.async_get.return_value = legacy_shared_dev
+    with patch(
+        "custom_components.myhome.discovery.dr.async_get", return_value=mock_dev_reg_legacy
+    ):
+        prune_companions_for_removed_entry(
+            hass,
+            ent_reg,
+            SimpleNamespace(
+                domain="light",
+                entity_id="light.legacy_shared_56",
+                unique_id=f"{MAC}-1-56",
+                device_id="legacy-shared-dev-1",
+                original_device_class=None,
+            ),
+            myhome_entry.entry_id,
+        )
+    mock_dev_reg_legacy.async_remove_device.assert_not_called()
+
+    # 5. Empty device owned solely by myhome_entry is removed cleanly.
+    sole_myhome_dev = dev_reg.async_get_or_create(
+        config_entry_id=myhome_entry.entry_id,
+        identifiers={(DOMAIN, f"{MAC}-4-2")},
+        name="Sole MyHOME Zone 2",
+    )
+    prune_climate_companions_for_removed(
+        hass,
+        ent_reg,
+        f"{MAC}-4-2",
+        sole_myhome_dev.id,
+        myhome_entry.entry_id,
+    )
+    assert dev_reg.async_get(sole_myhome_dev.id) is None
+

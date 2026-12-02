@@ -784,6 +784,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self.broadcast_resync = broadcast_resync
         self.reapply_actuator_locks = bool(reapply_actuator_locks)
         self._lock_resync_task: asyncio.Task[None] | None = None
+        self._lock_resync_startup: bool | None = None
+        self._lock_resync_catchup_only: bool | None = None
         self._deferred_startup_lock_keys: set[tuple[str, str | None]] = set()
         self._startup_reapplied_keys: set[tuple[str, str | None]] = set()
         self._awaiting_startup_event_session: bool = False
@@ -1588,6 +1590,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         if lock_resync_task is not None and not lock_resync_task.done():
             lock_resync_task.cancel()
         self._lock_resync_task = None
+        self._lock_resync_startup = None
+        self._lock_resync_catchup_only = None
         if self._terminate_listener:
             return
         if was_connected and self.is_primary:
@@ -2176,13 +2180,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._startup_reapply_in_progress = self.is_connected
         try:
             if startup_keys and self.is_connected:
-                prev = self._lock_resync_task
-                if prev is not None and not prev.done():
-                    prev.cancel()
-                resync_task = self.hass.async_create_task(
-                    self.async_resync_actuator_locks(startup=True)
-                )
-                self._lock_resync_task = resync_task
+                resync_task = self._launch_lock_resync_task(startup=True)
             while True:
                 while (
                     not self._terminate_listener
@@ -2253,13 +2251,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 continue
             sec._deferred_startup_lock_keys.update(pending_keys)
             if sec.is_connected:
-                prev = sec._lock_resync_task
-                if prev is not None and not prev.done():
-                    prev.cancel()
-                task = sec.hass.async_create_task(
-                    sec.async_resync_actuator_locks(startup=True, catchup_only=True)
-                )
-                sec._lock_resync_task = task
+                task = sec._launch_lock_resync_task(startup=True, catchup_only=True)
                 tasks.append(task)
         return tasks
 
@@ -2416,6 +2408,35 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             return False
         return peer_handles_who_tx(sec, 2)
 
+    def _launch_lock_resync_task(
+        self,
+        *,
+        startup: bool,
+        catchup_only: bool = False,
+    ) -> asyncio.Task[None]:
+        """Cancel any active lock-resync task and launch a replacement preserving full scope."""
+        prev = getattr(self, "_lock_resync_task", None)
+        if prev is not None and not prev.done():
+            if self._lock_resync_startup is False:
+                startup = False
+            if self._lock_resync_catchup_only is False:
+                catchup_only = False
+            prev.cancel()
+        self._lock_resync_startup = startup
+        self._lock_resync_catchup_only = catchup_only
+        task = self.hass.async_create_task(
+            self.async_resync_actuator_locks(startup=startup, catchup_only=catchup_only)
+        )
+        self._lock_resync_task = task
+
+        def _clear_mode(finished: asyncio.Task[None]) -> None:
+            if self._lock_resync_task is finished:
+                self._lock_resync_startup = None
+                self._lock_resync_catchup_only = None
+
+        task.add_done_callback(_clear_mode)
+        return task
+
     @callback
     def _schedule_actuator_lock_resync(self, *, startup: bool = False) -> None:
         """Schedule post-reconnect WHO=14 lock re-apply and Dimension 10 lock re-read."""
@@ -2442,12 +2463,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         )
         if not has_reapply and not has_dim10:
             return
-        prev = getattr(self, "_lock_resync_task", None)
-        if prev is not None and not prev.done():
-            prev.cancel()
-        self._lock_resync_task = self.hass.async_create_task(
-            self.async_resync_actuator_locks(startup=startup)
-        )
+        self._launch_lock_resync_task(startup=startup)
 
     def _can_resync_actuator_locks(self) -> bool:
         """Return True while the gateway listener is still active and connected."""
@@ -2598,6 +2614,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         if lock_resync_task is not None:
             lock_resync_task.cancel()
             self._lock_resync_task = None
+        self._lock_resync_startup = None
+        self._lock_resync_catchup_only = None
         self._deferred_startup_lock_keys.clear()
         self._startup_reapplied_keys.clear()
         self._awaiting_startup_event_session = False

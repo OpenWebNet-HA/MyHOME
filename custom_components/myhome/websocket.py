@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import inspect
 import logging
-from collections.abc import Mapping
+import sys
+from collections.abc import Callable, Mapping
 from typing import Any, Optional
 
 import voluptuous as vol
@@ -38,6 +39,7 @@ from .const import (
     DOMAIN,
     INTEGRATION_VERSION,
 )
+from .cover_calibration import get_last_calibration_trace
 from .data import get_runtime_data
 from .frame_safety import (
     active_gateway_protections,
@@ -285,6 +287,7 @@ def _matches_filter(
     return True
 
 
+@require_admin
 @websocket_command(SCHEMA_WS_HISTORY)
 @async_response
 async def ws_bus_monitor_history(
@@ -326,6 +329,7 @@ async def ws_bus_monitor_history(
     )
 
 
+@require_admin
 @websocket_command(SCHEMA_WS_STREAM)
 @async_response
 async def ws_bus_monitor_stream(
@@ -359,6 +363,7 @@ async def ws_bus_monitor_stream(
     connection.send_result(msg["id"])
 
 
+@require_admin
 @websocket_command(SCHEMA_WS_CHECK_FRAME)
 @async_response
 async def ws_bus_monitor_check_frame(
@@ -481,6 +486,7 @@ async def ws_bus_monitor_clear(
     connection.send_result(msg["id"], {"success": True})
 
 
+@require_admin
 @websocket_command(SCHEMA_WS_INFO)
 @async_response
 async def ws_bus_monitor_info(
@@ -507,6 +513,7 @@ async def ws_bus_monitor_info(
     )
 
 
+@require_admin
 @websocket_command(SCHEMA_WS_CALIBRATION_TRACE)
 @async_response
 async def ws_cover_calibration_trace(
@@ -520,7 +527,11 @@ async def ws_cover_calibration_trace(
     that gateway (unknown -> ``not_found``); omitted, the primary gateway. The
     reply names the gateway it was filtered on so the export is self-describing.
     """
-    from .cover import get_last_calibration_trace
+    trace_fn: Callable[..., list[dict[str, Any]]] = getattr(
+        sys.modules.get(f"{__package__}.cover"),
+        "get_last_calibration_trace",
+        get_last_calibration_trace,
+    )
 
     gw, _ = _get_gateway_and_monitor(hass, msg.get("mac"))
     if gw is None:
@@ -533,7 +544,7 @@ async def ws_cover_calibration_trace(
     mac = dr.format_mac(str(getattr(gw, "mac", "") or ""))
     connection.send_result(
         msg["id"],
-        {"mac": mac, "frames": get_last_calibration_trace(gateway_mac=mac, hass=hass)},
+        {"mac": mac, "frames": trace_fn(gateway_mac=mac, hass=hass)},
     )
 
 

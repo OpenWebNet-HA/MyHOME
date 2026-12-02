@@ -3555,3 +3555,145 @@ async def test_wait_for_write_timeout_cancels_queued_future_in_command_pool(
             await asyncio.gather(worker_task, return_exceptions=True)
 
     await handler.close_listener()
+
+
+@pytest.mark.asyncio
+async def test_secondary_startup_catchup_preserves_inflight_reconnect_resync_and_dim10_polls(
+    hass: HomeAssistant,
+) -> None:
+    """Primary startup catch-up superseding an active reconnect resync preserves startup=False/catchup_only=False."""
+    from types import SimpleNamespace
+
+    from tests.conftest import attach_runtime
+
+    pri_mac = "00:03:50:aa:91:01"
+    sec_mac = "00:03:50:aa:91:02"
+    pri_entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={"host": "192.0.2.91", "port": 20000, "mac": pri_mac, "name": "F455"},
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_PRIMARY,
+            CONF_REAPPLY_ACTUATOR_LOCKS: True,
+        },
+        unique_id=pri_mac,
+    )
+    sec_entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={"host": "192.0.2.92", "port": 20000, "mac": sec_mac, "name": "F454"},
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: pri_mac,
+            CONF_DELEGATED_WHOS: [2],
+        },
+        unique_id=sec_mac,
+    )
+    pri_entry.add_to_hass(hass)
+    sec_entry.add_to_hass(hass)
+
+    pri_gw = MyHOMEGatewayHandler(
+        hass=hass,
+        config_entry=pri_entry,
+        reapply_actuator_locks=True,
+    )
+    sec_gw = MyHOMEGatewayHandler(
+        hass=hass,
+        config_entry=sec_entry,
+        reapply_actuator_locks=False,
+    )
+    attach_runtime(hass, pri_entry, pri_mac, pri_gw)
+    attach_runtime(hass, sec_entry, sec_mac, sec_gw)
+
+    pri_gw.is_connected = True
+    sec_gw.is_connected = True
+    sec_gw._initial_discovery_done.set()
+
+    # Register a Dimension 10 WHO=2 cover at "21" (already startup-reapplied earlier)
+    dim10_cover = SimpleNamespace(
+        _who="2",
+        _where="21",
+        _interface=None,
+        _platform="cover",
+        _advanced=True,
+        _dim10_seen=True,
+        _actuator_locked=None,
+        handle_actuator_lock=MagicMock(),
+    )
+    mgr = pri_gw._actuator_locks
+    mgr.register(dim10_cover)
+    mgr.set_point_lock("21", None, True, observed=True)
+    sec_gw._startup_reapplied_keys.add(("21", None))
+
+    # Secondary reconnects after an outage and starts an in-flight reconnect resync
+    # (startup=False, catchup_only=False) paused on the first send.
+    first_send_entered = asyncio.Event()
+    release_send = asyncio.Event()
+    sent_cmds: list[str] = []
+    sent_status: list[str] = []
+
+    async def _controlled_send(msg: Any, **_kwargs: Any) -> asyncio.Future[float]:
+        sent_cmds.append(str(msg))
+        if not first_send_entered.is_set():
+            first_send_entered.set()
+            await release_send.wait()
+        fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+        fut.set_result(1.0)
+        return fut
+
+    async def _controlled_status(msg: Any) -> asyncio.Future[float]:
+        sent_status.append(str(msg))
+        fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+        fut.set_result(1.0)
+        return fut
+
+    sec_gw.send = _controlled_send  # type: ignore[method-assign]
+    sec_gw.send_status_request = _controlled_status  # type: ignore[method-assign]
+
+    sec_gw._on_event_connection_state_change(False)
+    sec_gw._on_event_connection_state_change(True)
+    first_task = sec_gw._lock_resync_task
+    assert first_task is not None
+    assert sec_gw._lock_resync_startup is False
+    assert sec_gw._lock_resync_catchup_only is False
+    await asyncio.wait_for(first_send_entered.wait(), timeout=5.0)
+
+    # Primary adds another locked WHO=2 actuator ("22") and invokes _prepare_secondary_startup_catchup
+    # while secondary's reconnect resync is still in flight.
+    cover_22 = SimpleNamespace(
+        _who="2",
+        _where="22",
+        _interface=None,
+        _platform="cover",
+        _advanced=False,
+        _dim10_seen=False,
+        _actuator_locked=None,
+        handle_actuator_lock=MagicMock(),
+    )
+    mgr.register(cover_22)
+    mgr.set_point_lock("22", None, True, observed=True)
+
+    sent_cmds.clear()
+    sent_status.clear()
+    catchup_tasks = pri_gw._prepare_secondary_startup_catchup(mgr)
+    assert len(catchup_tasks) == 1
+    replacement = sec_gw._lock_resync_task
+    assert replacement is catchup_tasks[0]
+    assert replacement is not first_task
+    # Preserved full reconnect semantics instead of downgrading to startup=True, catchup_only=True
+    assert sec_gw._lock_resync_startup is False
+    assert sec_gw._lock_resync_catchup_only is False
+
+    release_send.set()
+    await asyncio.gather(first_task, replacement, return_exceptions=True)
+
+    # Both already-startup-reapplied "21" AND new catch-up "22" were re-applied,
+    # AND post-reconnect Dimension 10 poll *#2*21*10## executed.
+    assert "*14*0*21##" in sent_cmds
+    assert "*14*0*22##" in sent_cmds
+    assert "*#2*21*10##" in sent_status
+    assert sec_gw._lock_resync_startup is None
+    assert sec_gw._lock_resync_catchup_only is None
+
+    await sec_gw.close_listener()
+    await pri_gw.close_listener()

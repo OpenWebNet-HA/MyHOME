@@ -79,7 +79,12 @@
       "primary_gateway_not_found": "De gekozen primaire gateway is niet gevonden.",
       "overlapping_delegated_whos": "Een of meer van de geselecteerde WHO-subsystemen zijn al gedelegeerd aan een andere secundaire gateway op deze bus.",
       "who_not_supported_by_gateway": "Een of meer van de geselecteerde WHO-subsystemen worden niet ondersteund door het profiel van dit gatewaymodel.",
-      "multiple_standbys": "Voor deze primaire gateway is al een stand-by geconfigureerd. Er is slechts één stand-by per primaire gateway toegestaan."
+      "multiple_standbys": "Voor deze primaire gateway is al een stand-by geconfigureerd. Er is slechts één stand-by per primaire gateway toegestaan.",
+      "invalid_primary_gateway": "Deze gateway kan niet zijn eigen primaire gateway zijn.",
+      "circular_gateway_reference": "Kringverwijzing: de gekozen primaire gateway verwijst al naar deze gateway.",
+      "primary_gateway_not_shared_primary": "De gekozen gateway moet eerst worden ingesteld met bustopologie Gedeeld en rol Primair.",
+      "secondary_requires_shared_topology": "Voor secundaire en warm-stand-by rollen moet de bustopologie zijn ingesteld op Gedeeld.",
+      "gateway_has_dependents": "Andere gateways gebruiken deze gateway als primaire gateway. Laat ze eerst naar een andere primaire gateway verwijzen (of maak ze zelfstandig)."
     },
     "abort": {
       "discovery_timeout": "Geen MyHome gateway gevonden",
@@ -409,7 +414,7 @@
   "services": {
     "sync_time": {
       "name": "Tijd synchroniseren",
-      "description": "Synchroniseer de tijd van de gateway met de lokale tijd van Home Assistant.",
+      "description": "Synchroniseer de tijd van de gateway met de lokale tijd van Home Assistant (alleen voor beheerders).",
       "fields": {
         "gateway": {
           "name": "Gateway",
@@ -487,7 +492,7 @@
     },
     "sweep_bus": {
       "name": "Busstatus scannen",
-      "description": "Voert een alleen-lezen statusverzoek uit over alle bussubsystemen (verlichting, raambedekkingen, klimaatregeling, klok en gatewaydiagnostiek) om de diagnostische ringbuffer te vullen.",
+      "description": "Voert een alleen-lezen statusverzoek uit over alle bussubsystemen (verlichting, raambedekkingen, klimaatregeling, klok en gatewaydiagnostiek) om de diagnostische ringbuffer te vullen (alleen voor beheerders).",
       "fields": {
         "gateway": {
           "name": "Gateway",
@@ -729,7 +734,8 @@
           }
         },
         "abort": {
-          "gateway_missing": "Een van de gateways is niet langer geconfigureerd."
+          "gateway_missing": "Een van de gateways is niet langer geconfigureerd.",
+          "invalid_topology": "De aanbevolen gedeelde bustopologie kon niet worden gevalideerd met de huidige gatewayconfiguratie. Configureer de bustopologie van elke gateway handmatig onder Opties."
         }
       }
     },
@@ -838,7 +844,8 @@
           "save_failed": "Opslaan van de looptijden van de raambedekking is mislukt."
         },
         "error": {
-          "invalid_travel_time": "Voer geldige looptijden binnen het toegestane bereik in."
+          "invalid_travel_time": "Voer geldige looptijden binnen het toegestane bereik in.",
+          "cover_reports_position": "Deze raambedekking meldt zelf haar positie; looptijdkalibratie is niet van toepassing."
         }
       }
     },
@@ -935,7 +942,8 @@
           "save_failed": "Opslaan van de looptijden van de raambedekking is mislukt."
         },
         "error": {
-          "invalid_travel_time": "Voer geldige looptijden binnen het toegestane bereik in."
+          "invalid_travel_time": "Voer geldige looptijden binnen het toegestane bereik in.",
+          "cover_reports_position": "Deze raambedekking meldt zelf haar positie; looptijdkalibratie is niet van toepassing."
         }
       }
     }

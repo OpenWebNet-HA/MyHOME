@@ -1,6 +1,6 @@
 sync_time:
   name: Synchronize time
-  description: Synchronize gateway's time to HA local time.
+  description: Synchronize gateway's time to HA local time (administrators only).
   fields:
     gateway:
       name: Gateway
@@ -128,7 +128,7 @@ turn_on_timed:
 
 sweep_bus:
   name: Sweep bus status
-  description: Triggers an active read-only status query across all bus subsystems (lighting, covers, thermoregulation, clock, and gateway diagnostics) to populate the diagnostic bus monitor ring buffer.
+  description: Triggers an active read-only status query across all bus subsystems (lighting, covers, thermoregulation, clock, and gateway diagnostics) to populate the diagnostic bus monitor ring buffer (administrators only).
   fields:
     gateway:
       name: Gateway
