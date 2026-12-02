@@ -12,6 +12,7 @@ from homeassistant.components import websocket_api
 from homeassistant.components.diagnostics import REDACTED
 from homeassistant.const import CONF_MAC
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import Unauthorized
 from OWNd.message import OWNMessage, OWNSignaling
 from OWNd.profiles import F454Profile, GatewayProfile, Legrand3578Profile
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -719,15 +720,13 @@ async def test_slice_b_audit_redaction_frame_safety_websocket_services_diagnosti
     non_admin_conn.user.is_admin = False
     non_admin_conn.send_result = MagicMock()
     non_admin_conn.send_error = MagicMock()
-    ws_bus_monitor_check_frame(
-        hass,
-        non_admin_conn,
-        {"id": 10, "type": WS_TYPE_CHECK_FRAME, "frame": "*13*30*##"},
-    )
-    await hass.async_block_till_done()
-    _, non_admin_res = non_admin_conn.send_result.call_args[0]
-    assert non_admin_res["target_mac"] == "00:12:4b"
-    assert non_admin_res["rule_id"] == "zigbee_who13_create_network"
+    with pytest.raises(Unauthorized):
+        ws_bus_monitor_check_frame(
+            hass,
+            non_admin_conn,
+            {"id": 10, "type": WS_TYPE_CHECK_FRAME, "frame": "*13*30*##"},
+        )
+    non_admin_conn.send_result.assert_not_called()
 
     admin_conn = MagicMock(spec=websocket_api.ActiveConnection)
     admin_conn.user.is_admin = True

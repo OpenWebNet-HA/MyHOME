@@ -1104,6 +1104,13 @@ async def test_zigbee_motion_illuminance_switch_cover_scope_and_service_eui64(
         "zigbee_unit": "01",
     }
     assert zb_lux.native_value == 150
+    async_dispatcher_send(
+        hass,
+        f"myhome_message_{EUI64_MAC}",
+        OWNMessage.parse("*#1*700444401#9*6*275##", gateway=profile),
+    )
+    await hass.async_block_till_done()
+    assert zb_lux.native_value == 275
 
     # 4. ZigBee Cover broadcast unit scoping (0#01#9 vs 0#9) & manufacturer default
     cov_u1 = next(

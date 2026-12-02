@@ -792,7 +792,11 @@ async def async_setup_entry(
         """Route only validated WHO 1 illuminance readings onto the dedicated ``light_lux:`` namespace."""
         if address is None:
             return []
-        where = str(message.where)
+        where = (
+            address.where
+            if getattr(message, "is_zigbee", False) is True
+            else str(message.where)
+        )
         iface = address.interface
         raw_keys = [_sensor_address(message.who, where)[1], where, normalize_where(where)]
         keys = [

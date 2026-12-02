@@ -581,7 +581,11 @@ def findings(text: str, data_file: bool = True, *, filename: str = "") -> list[s
     found: list[str] = []
     if ALLOW_SAMPLES in text:
         return found
-    if filename == "firmware_oracle.json" and '"generator": "own-firmware-oracle"' in text:
+    is_firmware_oracle = (
+        filename == "firmware_oracle.json"
+        and '"generator": "own-firmware-oracle"' in text
+    )
+    if is_firmware_oracle:
         for qemu_frame in _ORACLE_QEMU_WHO13_FRAMES:
             text = text.replace(qemu_frame, "")
     has_lan_ip = bool(PRIVATE_IP.search(text)) or any(
