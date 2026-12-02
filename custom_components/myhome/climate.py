@@ -101,6 +101,7 @@ from .poll_health import PollHealth
 from .thermo_switch import load_thermo_switch_subentries
 from .topology import defined_callable
 from .where_grammar import (
+    _is_f422_interface,
     canonical_thermo_zone,
     central_report_zone,
     central_unit_where,
@@ -188,6 +189,11 @@ _CENTRAL_PROTECTION = {"102": ("antifreeze", HVACMode.HEAT), "202": ("thermal_pr
 # 402 / 502 are Auto / extended-context Protection (own-firmware-oracle findings/bt-termo.md §4.5.1,
 # D2 04 C1 mode byte 0x1D -> 402): same season-preserving protection on central units.
 _CENTRAL_GENERIC_PROTECTION = frozenset({"302", "402", "502"})
+# Gen B/C/D bt_termo subtracts cu_offset=1 on multi-CU (#0#C) D2 04 C1 reports, so Program 1
+# (B6=0) is emitted as 1100/2100/1200/2200 (QUIRK-10, own-firmware-oracle findings/bt-termo.md:361,437),
+# and generic schedule activations arrive as 3100/3200/3000. OWNd 2.0.3 leaves program/scenario None
+# for *00 codes; tracking the unnumbered WHAT keeps _has_central_schedule accurate on 4-zone CUs.
+_CENTRAL_UNNUMBERED_SCHEDULE_WHATS = frozenset({"1100", "2100", "3100", "1200", "2200", "3200", "3000"})
 # What a zone's mode frame says besides its season (WHO 4 WHAT table, p. 5: 102 "Anti Freeze",
 # 202 "Thermal Protection", 302 "Protection (generic)", 110 / 210 / 310 "Manual-adjustment
 # Mode", 111 / 211 / 311 "Programming Mode"; p. 9 monitor frames "111 -> Automatic heating",
@@ -605,7 +611,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
 
         # Humidity support (dimension 60, Living Now / humidity-capable probes)
         self._humidity: bool = False
-        if humidity and not self._central:
+        if humidity and (not self._central or self._unified_master):
             self._enable_humidity()
 
         self._attr_native_current_temperature: float | None = None
@@ -663,6 +669,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         self._holiday_days: int | None = None
         self._daily_holiday = False
         self._scenario: int | None = None
+        self._central_schedule_what: str | None = None
         self._attr_current_humidity: float | None = None
         self._target_temperature: float | None = None
         self._local_offset: float = 0
@@ -684,6 +691,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         # reconciles fresh schedule setpoints without promoting stale protection Dim 12.
         self._local_target_from_active_master = False
         self._master_season_active_at: float | None = None
+        self._master_season_active_side: str | None = None
         self._master_dim12_at: float | None = None
         self._idle_dim12_at: float | None = None
         self._pending_master_dim12: tuple[float, float] | None = None
@@ -744,6 +752,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         if (
             self._interface_poll_refused
             or is_actuator_where(self._where)
+            or self._is_unpollable_non_central_where
             or (
                 not self._central
                 and not self._gateway_supports_zone_status
@@ -757,30 +766,75 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
 
     @property
     def _health_address(self) -> tuple[int, str] | None:
-        """A central unit configured as ``0`` files its faults under ``#0``, as the gateway's tracker does."""
+        """A central unit configured as ``0`` or zero-padded ``#0#0N`` files faults under its canonical bus address."""
         address = super()._health_address
-        if address is None or self._where.removeprefix("4-") != "0":
-            return address
-        return address[0], "#0" + str(getattr(self, "_full_where", self._where)).removeprefix("4-")[1:]
+        if address is None:
+            return None
+        clean = self._where.removeprefix("4-")
+        if clean == "0":
+            return address[0], "#0" + str(getattr(self, "_full_where", self._where)).removeprefix("4-")[1:]
+        if (master := four_zone_central_zone(clean)) is not None:
+            canonical = f"#0#{master}"
+            full_clean = str(getattr(self, "_full_where", self._where)).removeprefix("4-")
+            base, routing, iface = full_clean.rpartition(BUS_ROUTING)
+            target = (
+                f"{canonical}{routing}{iface}"
+                if routing and base and _is_f422_interface(iface)
+                else canonical
+            )
+            if full_clean != target:
+                return address[0], target
+        return address
 
     @property
     def _bus_where(self) -> str:
         """The WHERE written on the bus: the configured one without the ``4-`` prefix; a central unit
-        configured as ``0`` is the 99-zone central unit ``#0`` (WHERE ``0`` on the bus is "general probes").
+        configured as ``0`` is the 99-zone central unit ``#0`` (WHERE ``0`` on the bus is "general probes"),
+        and zero-padded 4-zone central addresses ``#0#01``..``#0#09`` canonicalize to ``#0#1``..``#0#9``.
         """
         where = self._where.removeprefix("4-")
-        return "#0" if where == "0" else where
+        if where == "0":
+            return "#0"
+        if (master := four_zone_central_zone(where)) is not None:
+            return f"#0#{master}"
+        return where
+
+    @property
+    def _is_unpollable_non_central_where(self) -> bool:
+        """Whether a non-central address (e.g. legacy hand-typed ``#0#0``) is neither a valid zone nor a probe."""
+        return (
+            not self._central
+            and not is_probe(self._where)
+            and canonical_thermo_zone(self._where) is None
+        )
+
+    @staticmethod
+    def _zone_request_number(where: str) -> str:
+        """Plain zone number for status/dimension polls (``#Z`` / ``#Z#C`` / ``4-Z`` -> ``Z``)."""
+        clean = where.removeprefix("4-")
+        if clean.startswith("#") and clean.count("#") == 2:
+            z_part, c_part = clean[1:].split("#", 1)
+            if (
+                z_part.isascii()
+                and z_part.isdigit()
+                and 1 <= int(z_part) <= 99
+                and c_part.isascii()
+                and c_part.isdigit()
+                and 1 <= int(c_part) <= 99
+            ):
+                return str(int(z_part))
+        return zone_number(where)
 
     @property
     def _request_where(self) -> str:
-        """The WHERE a status request of this entity names: a zone by its number (``#Z`` / ``4-Z`` -> ``Z``).
+        """The WHERE a status request of this entity names: a zone by its number (``#Z`` / ``#Z#C`` / ``4-Z`` -> ``Z``).
 
         The central unit, an actuator (``Z#N``) and a probe keep their WHERE; behind an
         interface the routing follows.
         """
         where = self._bus_where
         if not self._central and not is_actuator_where(where) and not is_probe(where):
-            where = zone_number(where)
+            where = self._zone_request_number(where)
             if len(where) == 2 and where[0] == "0" and where[1] in "123456789":
                 where = where[1]
         if self._interface is not None:
@@ -932,7 +986,11 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             return
         if not self._fan:
             self._fan = True
-            self._poll_on_add = not self._interface_poll_refused and not is_actuator_where(self._where)
+            self._poll_on_add = (
+                not self._interface_poll_refused
+                and not is_actuator_where(self._where)
+                and not self._is_unpollable_non_central_where
+            )
         self._refresh_fan_mode_feature()
 
     def _has_no_fan_coil_sides(self) -> bool:
@@ -954,11 +1012,15 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
 
     def _enable_humidity(self) -> None:
         """Dynamically enable humidity support if not already enabled."""
-        if self._central:
+        if self._central and not self._unified_master:
             return
         if not self._humidity:
             self._humidity = True
-            self._poll_on_add = not self._interface_poll_refused and not is_actuator_where(self._where)
+            self._poll_on_add = (
+                not self._interface_poll_refused
+                and not is_actuator_where(self._where)
+                and not self._is_unpollable_non_central_where
+            )
 
     def _companion_zone_payload(self, *, include_temperature: bool) -> dict[str, Any] | None:
         """Build companion-sensor metadata for confirmed non-central climate zones (#981)."""
@@ -1061,6 +1123,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             attrs["daily_holiday"] = True
         if self._scenario is not None:
             attrs["scenario"] = self._scenario
+        if self._is_four_zone_central and self._central_schedule_what is not None:
+            attrs["central_schedule_what"] = self._central_schedule_what
         if self._fan:
             if self._attr_fan_mode is not None:
                 attrs["fan_mode"] = self._attr_fan_mode
@@ -1195,6 +1259,11 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                         last_state.attributes.get("battery_fault", False)
                     )
         if last_state is not None and last_state.state is not None:
+            saved_schedule_what = last_state.attributes.get("central_schedule_what")
+            saved_unnumbered_schedule = (
+                isinstance(saved_schedule_what, str)
+                and saved_schedule_what in _CENTRAL_UNNUMBERED_SCHEDULE_WHATS
+            )
             self._restore_cooling_seen(last_state)  # first: `cool` is then a mode the zone can be restored in
             if not mode_live:
                 try:
@@ -1275,6 +1344,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     )
                     saved_central_schedule = self._is_four_zone_central and (
                         last_state.state == HVACMode.AUTO.value
+                        or saved_unnumbered_schedule
                         or bool(last_state.attributes.get("daily_holiday"))
                         or any(
                             last_state.attributes.get(attr) is not None
@@ -1314,10 +1384,15 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                                     self._target_temperature,
                                     self._target_temperature,
                                 )
+                                use_dim12_offset = False
                             else:
-                                self._target_temperature = round(
-                                    shown - (0 if self._central else saved_offset), 1
+                                use_dim12_offset = saved_central_schedule and saved_nominal is None
+                                restore_offset = (
+                                    saved_offset
+                                    if (not self._central or use_dim12_offset)
+                                    else 0
                                 )
+                                self._target_temperature = round(shown - restore_offset, 1)
                                 if not self._central:
                                     self._restored_nominal = (
                                         self._target_temperature,
@@ -1328,10 +1403,13 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                             if not (mode_live and self._attr_hvac_mode == HVACMode.OFF):
                                 # The value shown was saved with the knob where it was then. A zone
                                 # that said it is off shows no knob offset (as in the knob branch).
-                                shown = round(self._target_temperature + self._applied_local_offset, 1)
-                            self._nominal_from_dim12 = bool(
-                                saved_central_schedule and saved_nominal is None
-                            )
+                                display_offset = (
+                                    self._local_offset
+                                    if use_dim12_offset
+                                    else self._applied_local_offset
+                                )
+                                shown = round(self._target_temperature + display_offset, 1)
+                            self._nominal_from_dim12 = bool(use_dim12_offset)
                         self._local_target_base = None
                         self._local_target_temperature = shown
                         self._target_temperature_restored = True
@@ -1364,6 +1442,11 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                         self._scenario = int(last_state.attributes["scenario"])
                     except (ValueError, TypeError):
                         pass
+                if self._is_four_zone_central and not self._has_central_schedule:
+                    if saved_unnumbered_schedule and isinstance(saved_schedule_what, str):
+                        self._central_schedule_what = saved_schedule_what
+                    elif last_state.state == HVACMode.AUTO.value:
+                        self._central_schedule_what = "3100"
             restored_current = last_state.attributes.get("current_temperature")
             if restored_current is not None and self._attr_native_current_temperature is None:
                 # Shown until the zone reports again, flagged so it is not taken for a reading:
@@ -1467,7 +1550,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         # thermo-zone-requests finding, emulated firmware). Whether those gateways put the probe's
         # humidity on the event session is not traced; any *#4*<WHERE>*60*<HH>## delivered there
         # still updates current_humidity (handle_event) without a poll.
-        if is_actuator_where(self._where):
+        if is_actuator_where(self._where) or self._is_unpollable_non_central_where:
             # Per-actuator and split addresses (Z#N, Z#0, 0#N, 0#0, 3#Z#N) are not zone probes:
             # *#4*Z#N## crashes MH202 coso with SIGSEGV (NACK on 9 others, local-zone cross-poll
             # on H4684/MH200), and *0## / *11## / *60## either NACK or truncate onto zone Z.
@@ -1611,8 +1694,23 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             and self._season_has_fan_coil()
             and (not skip_reported or not self._fan_mode_reported)
         )
+        humidity_where = self._request_where
+        if self._central:
+            humidity_where = (
+                f"{master_zone}{BUS_ROUTING}{self._interface}"
+                if master_zone is not None and self._interface
+                else (master_zone or "")
+            )
         ask_humidity = (
             wants_humidity
+            and (
+                not self._central
+                or (
+                    self._unified_master
+                    and master_zone is not None
+                    and not self._master_zone_polling_blocked(master_zone)
+                )
+            )
             and not humidity_coalesced
             and (not skip_reported or not self._humidity_reported)
         )
@@ -1677,15 +1775,16 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             )
         if ask_humidity:
             await self._send_zone_poll_frame(
-                cast(OWNCommand, OWNHeatingCommand.parse(f"*#4*{self._request_where}*60##")),
+                cast(OWNCommand, OWNHeatingCommand.parse(f"*#4*{humidity_where}*60##")),
                 pace=pace,
             )
         elif self._humidity and not wants_humidity:
+            log_where = humidity_where or self._full_where
             LOGGER.debug(
                 "%s Zone %s: this gateway refuses humidity requests; not asked (a *#4*%s*60*HH## event still updates it)",
                 self._gateway_handler.log_id,
                 self._full_where,
-                self._full_where,
+                log_where,
             )
         if ask_offset:
             # *#4*Z*13## carries the knob directly, so the first setpoint write after a
@@ -1782,6 +1881,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         if (
             (self._central and not self._is_four_zone_central)
             or is_actuator_where(self._where)
+            or self._is_unpollable_non_central_where
             or self._interface_poll_refused
             or not isinstance(startup_lock, asyncio.Lock)
         ):
@@ -1794,8 +1894,16 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             self._humidity
             and getattr(handler, "humidity_request_refused", False) is not True
         )
+        humidity_where = self._request_where
+        if self._central:
+            master_zone = four_zone_central_zone(self._where) if self._unified_master else None
+            humidity_where = (
+                f"{master_zone}{BUS_ROUTING}{self._interface}"
+                if master_zone is not None and self._interface
+                else (master_zone or "")
+            )
         humidity_coalesced = False
-        if wants_humidity and not self._humidity_reported and _ZONE_WHERE.fullmatch(self._request_where):
+        if wants_humidity and not self._humidity_reported and _ZONE_WHERE.fullmatch(humidity_where):
             humidity_coalesced = self._request_zone_dimension(60)
 
         wait_zone_reqs = getattr(handler, "wait_for_zone_requests", None)
@@ -1879,14 +1987,18 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
 
     def _request_zone_dimension(self, dimension: int, *, again: bool = False) -> bool:
         """Queue ``*#4*Z*DIM##`` through the gateway's paced sender; False on an older handler."""
-        if self._interface_poll_refused or is_actuator_where(self._where):
+        if (
+            self._interface_poll_refused
+            or is_actuator_where(self._where)
+            or self._is_unpollable_non_central_where
+        ):
             return False
         target_where = self._request_where
         if self._central:
             master_zone = four_zone_central_zone(self._where) if self._unified_master else None
             if (
                 master_zone is None
-                or dimension not in (12, 13, 20)
+                or dimension not in (12, 13, 20, 60)
                 or self._master_zone_polling_blocked(master_zone)
             ):
                 return False
@@ -2263,7 +2375,11 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 if self._standalone_detected:
                     self._set_standalone_detected(True)
                 self.async_on_remove(self._forget_standalone_detected)
-        zone_requests = not self._central and not is_probe(self._where)
+        zone_requests = (
+            not self._central
+            and not is_probe(self._where)
+            and not self._is_unpollable_non_central_where
+        )
         if not self._has_been_removed and zone_requests and self._fan:
             # A configured fan coil without its side: ask for it before the poll on add
             # (inside ``super().async_added_to_hass()``), which must not ask ``*#4*Z*11##``
@@ -2289,7 +2405,11 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             and not self._master_zone_polling_blocked(master_zone)
         ):
             self._watch_zone_actuators(master_zone)
-        if zone_requests and _ZONE_WHERE.fullmatch(self._request_where):
+        if (
+            zone_requests
+            and not self._interface_poll_refused
+            and _ZONE_WHERE.fullmatch(self._request_where)
+        ):
             # hvac_action needs the actuators (dimension 20); without asking, it stays unknown
             # until one of them switches. The gateway asks again after a reconnect. A secondary
             # probe (WHERE >= 100) or 3-token split address (3#Z#N) is not a Dimension 20 target.
@@ -2301,7 +2421,6 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             # now, or while the sweep is still to run.
             if (
                 not self._has_been_removed
-                and not self._interface_poll_refused
                 and not is_actuator_where(self._where)
                 and target_hass is not None
                 and (
@@ -2362,7 +2481,9 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         ask through the central unit, and an actuator behind an interface is ``Z#N#4#II``, not
         ``Z#4#II#N``.
         """
-        zone = zone_number(self._where)
+        if self._is_unpollable_non_central_where:
+            return []
+        zone = self._zone_request_number(self._where)
         if len(zone) == 2 and zone[0] == "0" and zone[1] in "123456789":
             zone = zone[1]
         routing = f"{BUS_ROUTING}{self._interface}" if self._interface is not None else ""
@@ -2686,15 +2807,33 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
 
     def _is_own_four_zone_central_report(self, message: OWNHeatingEvent) -> bool:
         """Whether ``message`` is a 4-zone central unit report for this unconfigured master zone."""
+        if self._central or self._standalone_config is not None:
+            return False
+        zone = canonical_thermo_zone(self._where)
         return (
-            not self._central
-            and self._standalone_config is None
-            and four_zone_central_where(message) == f"#0#{canonical_thermo_zone(self._where)}"
+            zone is not None
+            and _two_digit_interface(thermo_event_interface(message)) == self._interface
+            and four_zone_central_where(message) == f"#0#{zone}"
+        )
+
+    def _is_own_four_zone_controlled_report(self, message: OWNHeatingEvent) -> bool:
+        """Whether ``message`` is a 4-zone central unit's ``#Z#C`` report for this unconfigured zone."""
+        if self._central or self._standalone_config is not None:
+            return False
+        zone = canonical_thermo_zone(self._where)
+        return (
+            zone is not None
+            and _two_digit_interface(thermo_event_interface(message)) == self._interface
+            and four_zone_controlled_zone(message) == zone
         )
 
     def _note_own_state(self, message: OWNHeatingEvent) -> None:
         """Keep whether the zone's own frame says it is off (``*4*303*2##``) or running (``*4*0*2##``)."""
-        if self._central or (is_central_thermo_where(message) and not self._is_own_four_zone_central_report(message)):
+        if self._central or (
+            is_central_thermo_where(message)
+            and not self._is_own_four_zone_central_report(message)
+            and not self._is_own_four_zone_controlled_report(message)
+        ):
             return
         if _two_digit_interface(thermo_event_interface(message)) != self._interface:
             return  # the same zone number on another bus
@@ -3012,7 +3151,12 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         the next setpoint write (``_confirm_setpoint_write``). A configured zone keeps its form,
         and so does any zone after a frame that was merely not acknowledged in time.
         """
-        if not self._standalone_detected or self._standalone_config is not None:
+        if (
+            not self._standalone_detected
+            or self._standalone_config is not None
+            or self._interface is not None
+            or getattr(self._gateway_handler, "has_central_unit", False) is not True
+        ):
             return False
         if getattr(written, "_gateway_nack", False) is not True:
             return False
@@ -3053,7 +3197,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 "gateway options to make that permanent)",
                 self._gateway_handler.log_id,
                 self._display_name,
-                zone_number(self._where),
+                self._zone_request_number(self._where),
             )
         self._cancel_generic_zone_frame()
         self._refresh_hvac_modes()
@@ -3099,7 +3243,11 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         if (
             self._central
             or not isinstance(season, str)
-            or (is_central_thermo_where(message) and not self._is_own_four_zone_central_report(message))
+            or (
+                is_central_thermo_where(message)
+                and not self._is_own_four_zone_central_report(message)
+                and not self._is_own_four_zone_controlled_report(message)
+            )
         ):
             return
         if _two_digit_interface(thermo_event_interface(message)) != self._interface:
@@ -3312,8 +3460,13 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             return
         if _two_digit_interface(thermo_event_interface(message)) != self._interface:
             return  # the same zone number on another bus
-        if is_central_thermo_where(message) and central_report_zone(message) != canonical_thermo_zone(self._where):
-            return  # #0 / #0#N, or the central unit about another zone
+        if (
+            is_central_thermo_where(message)
+            and central_report_zone(message) != canonical_thermo_zone(self._where)
+            and not self._is_own_four_zone_central_report(message)
+            and not self._is_own_four_zone_controlled_report(message)
+        ):
+            return  # #0, or another zone / central unit
         self._cooling = True
         self._refresh_hvac_modes()
 
@@ -3511,6 +3664,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             or self._scenario is not None
             or self._holiday_days is not None
             or self._daily_holiday
+            or self._central_schedule_what is not None
         )
 
     def _has_four_zone_manual_nominal(self) -> bool:
@@ -3535,10 +3689,25 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             self._nominal_before_dim12 = None
             self._nominal_from_dim12 = False
             self._target_temperature_restored = False
+            self._central_schedule_what = None
+            now = time.monotonic()
+            fresh_new_season_master = (
+                self._local_target_reported
+                and self._master_dim12_at is not None
+                and now - self._master_dim12_at <= _FOUR_ZONE_BURST_WINDOW
+                and self._master_season_active_at is not None
+                and now - self._master_season_active_at <= _FOUR_ZONE_BURST_WINDOW
+                and self._master_season_active_side == self._season_side(self._season)
+            )
+            if not fresh_new_season_master:
+                self._local_target_temperature = None
+                self._local_target_reported = False
+                self._local_target_base = None
 
     def _clear_master_dim12_pairing(self) -> None:
         """Reset pending master-zone Dim 12 pairing state on a 4-zone central unit."""
         self._master_season_active_at = None
+        self._master_season_active_side = None
         self._master_dim12_at = None
         self._idle_dim12_at = None
         self._local_target_from_active_master = False
@@ -3552,6 +3721,18 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             self._local_target_reported = True
         self._clear_master_dim12_pairing()
 
+    def _arm_four_zone_unpaired_dim12(self, reconciled_at: float | None) -> None:
+        """Arm ``_unpaired_dim12_at`` after a 4-zone schedule reconciliation unless already paired."""
+        if self._paired_burst is not None or (
+            self._dim13_at is not None
+            and reconciled_at is not None
+            and reconciled_at - self._dim13_at <= _PROTECTION_FRAME_WINDOW
+        ):
+            self._unpaired_dim12_at = None
+            self._dim13_at = None
+            return
+        self._unpaired_dim12_at = reconciled_at
+
     def _apply_four_zone_schedule_setpoint(
         self,
         *,
@@ -3563,25 +3744,42 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         """Reconcile or clear the setpoint when a 4-zone central unit enters a schedule."""
         now = time.monotonic()
         pending = self._pending_master_dim12
+        not_holiday = self._holiday_days is None and not self._daily_holiday
+        same_master_season = (
+            self._season is None
+            or self._master_season_active_side is None
+            or self._master_season_active_side == self._season_side(self._season)
+        )
         active_season_fresh = (
             self._master_season_active_at is not None
             and now - self._master_season_active_at <= _FOUR_ZONE_BURST_WINDOW
+            and (
+                self._season is None
+                or self._master_season_active_side == self._season_side(self._season)
+            )
         )
-        if self._local_target_reported and (
-            self._local_target_from_active_master
-            or (
-                (leaving_idle or schedule_changed)
-                and self._holiday_days is None
-                and not self._daily_holiday
-                and active_season_fresh
-                and self._master_dim12_at is not None
-                and now - self._master_dim12_at <= _FOUR_ZONE_BURST_WINDOW
+        if (
+            self._local_target_reported
+            and not_holiday
+            and (
+                (self._local_target_from_active_master and same_master_season)
+                or (
+                    (leaving_idle or schedule_changed)
+                    and active_season_fresh
+                    and self._master_dim12_at is not None
+                    and now - self._master_dim12_at <= _FOUR_ZONE_BURST_WINDOW
+                )
             )
         ):
+            reconciled_at = self._master_dim12_at
             self._reconcile_local_target()
+            self._arm_four_zone_unpaired_dim12(reconciled_at)
+            self._target_temperature_restored = False
+            self._restored_nominal = None
             self._clear_master_dim12_pairing()
         elif (
             had_manual
+            and not_holiday
             and pending is not None
             and now - pending[1] <= _FOUR_ZONE_BURST_WINDOW
             and active_season_fresh
@@ -3589,9 +3787,13 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             self._local_target_temperature = pending[0]
             self._local_target_reported = True
             self._reconcile_local_target()
+            self._arm_four_zone_unpaired_dim12(pending[1])
+            self._target_temperature_restored = False
+            self._restored_nominal = None
             self._clear_master_dim12_pairing()
         elif (
             initial_report
+            and not_holiday
             and self._local_target_reported
             and self._idle_dim12_at is not None
             and now - self._idle_dim12_at <= _FOUR_ZONE_BURST_WINDOW
@@ -3660,7 +3862,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             and self._attr_hvac_mode != HVACMode.OFF
             and self._central_operation is None
         ):
-            return round(self._local_target_temperature - self._applied_local_offset, 1)
+            offset = self._local_offset if self._is_four_zone_central else self._applied_local_offset
+            return round(self._local_target_temperature - offset, 1)
         return None
 
     def _derive_local_offset(self, local_target: float | None, nominal_target: float | None) -> bool:
@@ -4050,6 +4253,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         elif was_idle:
             self._holiday_days = None
             self._daily_holiday = False
+            if self._program is None and self._scenario is None:
+                self._central_schedule_what = "3100"
             self._target_temperature = None
             self._nominal_from_dim12 = False
             self._restored_nominal = None
@@ -4446,12 +4651,15 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             self._attr_hvac_action = HVACAction.OFF
             self._mark_actuators_off()
             self._daily_holiday = False
+            self._central_schedule_what = None
             if self._is_four_zone_central:
                 self._clear_master_dim12_pairing()
         else:
             if self._is_four_zone_central and (was_idle or was_holiday or had_manual):
                 self._holiday_days = None
                 self._daily_holiday = False
+                if self._program is None and self._scenario is None:
+                    self._central_schedule_what = "3100"
                 self._target_temperature = None
                 self._nominal_from_dim12 = False
                 self._restored_nominal = None
@@ -4811,7 +5019,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             or is_local_offset_release(message)
         ):
             return False
-        if self._is_own_four_zone_central_report(message):
+        if self._is_own_four_zone_central_report(message) or self._is_own_four_zone_controlled_report(message):
             return False
         return is_central_thermo_where(message)
 
@@ -5070,9 +5278,14 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             now = time.monotonic()
             raw_msg = str(message)
             prev_base = self._local_target_base
+            dim12_window = (
+                _FOUR_ZONE_BURST_WINDOW
+                if self._is_four_zone_central
+                else _PROTECTION_FRAME_WINDOW
+            )
             paired_with_dim12 = (
                 self._unpaired_dim12_at is not None
-                and now - self._unpaired_dim12_at <= _PROTECTION_FRAME_WINDOW
+                and now - self._unpaired_dim12_at <= dim12_window
             ) or (
                 self._paired_burst is not None
                 and self._paired_burst[0] == raw_msg
@@ -5134,6 +5347,27 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                         self._local_target_temperature = round(
                             prev_base + self._local_offset, 1
                         )
+            elif (
+                self._is_four_zone_central
+                and self._attr_hvac_mode != HVACMode.OFF
+                and self._central_operation is None
+                and self._nominal_from_dim12
+            ):
+                if not self._local_target_reported:
+                    if self._target_temperature is not None:
+                        self._local_target_temperature = round(
+                            self._target_temperature + self._local_offset, 1
+                        )
+                elif is_numeric_offset and self._local_target_temperature is not None:
+                    if prev_base is None or paired_with_dim12:
+                        self._local_target_base = round(
+                            self._local_target_temperature - self._local_offset, 1
+                        )
+                        self._target_temperature = self._local_target_base
+                    else:
+                        self._local_target_temperature = round(
+                            prev_base + self._local_offset, 1
+                        )
         elif message.message_type == MESSAGE_TYPE_LOCAL_TARGET_TEMPERATURE:
             LOGGER.debug(
                 "%s %s",
@@ -5147,10 +5381,9 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 # Central manual setpoint (*4*110#TTTT*#0#N## / *4*210#TTTT*#0#N##) is
                 # authoritative for the plant-wide target; a delayed master-zone Dim 12
                 # (which includes Zone N's local knob offset) must neither shift the central
-                # setpoint nor flip _nominal_from_dim12 to True. Stash it unconditionally
-                # (tagging equal_to_manual) so Manual -> Program with an equal active comfort
-                # setpoint reconciles cleanly while protection transitions still ignore
-                # delayed manual echoes.
+                # setpoint nor flip _nominal_from_dim12 to True. Stash only distinct values
+                # so a delayed manual echo (manual + local_offset) cannot masquerade as a
+                # new program setpoint and suppress the follow-up *#4*N*12## poll (#5d).
                 if (
                     message.local_set_temperature is not None
                     and self._target_temperature is not None
@@ -5233,20 +5466,38 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             ):
                 now = time.monotonic()
                 self._master_season_active_at = now
+                self._master_season_active_side = self._season_side(
+                    getattr(message, "season", None)
+                )
                 if (
                     self._idle_dim12_at is not None
                     and now - self._idle_dim12_at <= _FOUR_ZONE_BURST_WINDOW
                 ):
-                    self._local_target_from_active_master = True
                     self._idle_dim12_at = None
-                    if (
-                        self._has_central_schedule
-                        and self._attr_hvac_mode not in (None, HVACMode.OFF)
-                        and self._central_operation is None
-                        and self._target_temperature is None
-                        and self._local_target_reported
-                    ):
-                        self._reconcile_local_target()
+                    same_side = (
+                        self._season is None
+                        or self._master_season_active_side == self._season_side(self._season)
+                    )
+                    if same_side and self._holiday_days is None and not self._daily_holiday:
+                        self._local_target_from_active_master = True
+                        if (
+                            self._has_central_schedule
+                            and self._attr_hvac_mode not in (None, HVACMode.OFF)
+                            and self._central_operation is None
+                            and self._target_temperature is None
+                            and self._local_target_reported
+                        ):
+                            reconciled_at = self._master_dim12_at
+                            self._reconcile_local_target()
+                            self._arm_four_zone_unpaired_dim12(reconciled_at)
+                            self._target_temperature_restored = False
+                            self._restored_nominal = None
+                            self._clear_master_dim12_pairing()
+                            self._publish_state()
+                    elif self._target_temperature is None and self._local_target_reported:
+                        self._local_target_temperature = None
+                        self._local_target_reported = False
+                        self._local_target_base = None
                         self._clear_master_dim12_pairing()
                         self._publish_state()
                 if self._central_report_count > 0 or (
@@ -5427,7 +5678,13 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self._unpaired_dim12_at = None
             prev_mode = self._attr_hvac_mode
             prev_central_op = self._central_operation
-            prev_schedule = (self._program, self._scenario, self._holiday_days, self._daily_holiday)
+            prev_schedule = (
+                self._program,
+                self._scenario,
+                self._holiday_days,
+                self._daily_holiday,
+                self._central_schedule_what,
+            )
             had_manual_before = self._has_four_zone_manual_nominal()
             previous_season = self._season
             self._remember_season(message)
@@ -5444,10 +5701,19 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self._refresh_hvac_modes()
                 self._refresh_fan_mode_feature()
                 self._follow_season_change(before_legacy)
+            what_code = raw_what.split("#", 1)[0]
             self._program = getattr(message, "program", None)
             self._holiday_days = getattr(message, "holiday_days", None)
-            self._daily_holiday = raw_what.split("#", 1)[0] in ("115", "215", "315")
+            self._daily_holiday = what_code in ("115", "215", "315")
             self._scenario = getattr(message, "scenario", None)
+            self._central_schedule_what = (
+                what_code
+                if self._is_four_zone_central
+                and what_code in _CENTRAL_UNNUMBERED_SCHEDULE_WHATS
+                and self._program is None
+                and self._scenario is None
+                else None
+            )
             protection = _CENTRAL_PROTECTION.get(raw_what) if self._central else None
             if self._central and raw_what in _CENTRAL_GENERIC_PROTECTION and self._season is not None:
                 protection = _CENTRAL_PROTECTION["102" if self._season == SEASON_HEATING else "202"]
@@ -5581,19 +5847,26 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             self._hydrate_nominal_from_local(prev_mode)
             if self._attr_hvac_mode != HVACMode.OFF and self._central_operation is None:
                 leaving_idle = prev_mode == HVACMode.OFF or prev_central_op is not None
+                season_changed = (
+                    previous_season is not None
+                    and self._season is not None
+                    and self._season_side(previous_season) != self._season_side(self._season)
+                )
                 if self._is_four_zone_central and self._has_central_schedule:
                     self._apply_four_zone_schedule_setpoint(
                         leaving_idle=leaving_idle,
                         had_manual=had_manual_before,
-                        schedule_changed=prev_schedule
+                        schedule_changed=season_changed
+                        or prev_schedule
                         != (
                             self._program,
                             self._scenario,
                             self._holiday_days,
                             self._daily_holiday,
+                            self._central_schedule_what,
                         ),
                         initial_report=prev_mode is None
-                        and prev_schedule == (None, None, None, False),
+                        and prev_schedule == (None, None, None, False, None),
                     )
                 elif leaving_idle and self._target_temperature is not None:
                     self._show_nominal()
@@ -5635,6 +5908,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             self._holiday_days = getattr(message, "holiday_days", None)
             self._daily_holiday = False
             self._scenario = getattr(message, "scenario", None)
+            self._central_schedule_what = None
             if not self._central:
                 # As in the mode branch: manual (110 / 210 / 310) with its setpoint; anything not
                 # in the table clears it.
@@ -5701,6 +5975,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 self._nominal_before_dim12 = None
                 self._target_temperature_restored = False
                 self._restored_nominal = None  # the zone reported its commanded setpoint
+                if self._is_four_zone_central:
+                    self._local_target_base = None
                 self._show_nominal()
             else:
                 self._hydrate_nominal_from_local(prev_mode)
