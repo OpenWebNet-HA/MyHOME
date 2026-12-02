@@ -2871,6 +2871,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     # relay is de-energized and the entity does not remain permanently
                     # stuck in opening/closing after calibration times out.
                     self._settles_on_timer = True
+                    prev_gen = self._run_generation
                     try:
                         written_stop = await self._async_stop()
                     except Exception as stop_err:
@@ -2880,17 +2881,21 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                             self._full_where,
                             stop_err,
                         )
-                        if self._attr_is_opening or self._attr_is_closing:
+                        if (
+                            self._run_generation in (prev_gen, self._last_stop_generation)
+                            and (self._attr_is_opening or self._attr_is_closing)
+                        ):
                             self._abort_motion()
                     else:
                         if isinstance(written_stop, asyncio.Future):
-                            stop_gen = self._run_generation
+                            stop_gen = self._last_stop_generation
 
                             @callback
                             def _clear_on_failed_stop(fut: asyncio.Future[Any]) -> None:
+                                failed = fut.cancelled() or fut.exception() is not None
                                 if (
                                     stop_gen == self._run_generation
-                                    and (fut.cancelled() or fut.exception() is not None)
+                                    and failed
                                     and (self._attr_is_opening or self._attr_is_closing)
                                 ):
                                     self._abort_motion()

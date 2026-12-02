@@ -360,10 +360,16 @@ async def test_no_stop_status_timeout_handles_already_failed_stop_future(hass, g
     cover = _make_cover(hass, gateway)
     failed_fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
     failed_fut.set_exception(RuntimeError("nack"))
-    with (
-        patch("custom_components.myhome.cover.CALIBRATION_RUN_TIMEOUT", 0.05),
-        patch.object(cover, "_async_stop", return_value=failed_fut),
-    ):
+    orig_send = gateway.send.side_effect
+
+    async def _send_with_failed_stop(message):
+        if str(message) == "*2*0*21##":
+            gateway.deliveries.append((str(message), failed_fut))
+            return failed_fut
+        return await orig_send(message)
+
+    gateway.send.side_effect = _send_with_failed_stop
+    with patch("custom_components.myhome.cover.CALIBRATION_RUN_TIMEOUT", 0.05):
         task = asyncio.create_task(cover.async_calibrate())
         await _yield()
         _, written = gateway.deliveries[-1]
@@ -374,6 +380,74 @@ async def test_no_stop_status_timeout_handles_already_failed_stop_future(hass, g
     assert cover.is_opening is False
     assert cover.is_closing is False
     assert cover._motion_started_at is None
+    await hass.async_block_till_done()
+    assert cover.is_opening is False
+    assert cover.is_closing is False
+
+
+async def test_no_stop_status_timeout_failed_stop_does_not_abort_concurrent_move(
+    hass, gateway, clock, fake_time, sleeps
+):
+    """A concurrent bus move while _async_stop() awaits send() must not be aborted if that stale stop fails."""
+    cover = _make_cover(hass, gateway)
+    orig_send = gateway.send.side_effect
+
+    async def _send_with_concurrent_close(message):
+        fut = await orig_send(message)
+        if str(message) == "*2*0*21##":
+            # External wall-switch close arrives while gateway.send() is suspended on a full queue.
+            cover.handle_event(OWNEvent.parse("*2*2*21##"))
+        return fut
+
+    gateway.send.side_effect = _send_with_concurrent_close
+    with patch("custom_components.myhome.cover.CALIBRATION_RUN_TIMEOUT", 0.05):
+        task = asyncio.create_task(cover.async_calibrate())
+        await _yield()
+        _, written = gateway.deliveries[-1]
+        written.set_result(clock.now)
+        cover._motor_started.set()
+        with pytest.raises(HomeAssistantError, match="no stop status"):
+            await asyncio.wait_for(task, 5)
+
+    stop_cmd, stop_written = gateway.deliveries[-1]
+    assert str(stop_cmd) == "*2*0*21##"
+    assert cover._last_stop_generation < cover._run_generation
+    assert cover.is_closing is True
+    assert cover.is_opening is False
+
+    stop_written.set_exception(RuntimeError("nack"))
+    await hass.async_block_till_done()
+    assert cover.is_closing is True
+    assert cover.is_opening is False
+    assert getattr(stop_written, "_log_traceback", False) is False
+
+
+async def test_no_stop_status_timeout_stop_raise_does_not_abort_concurrent_move(
+    hass, gateway, clock, fake_time, sleeps
+):
+    """An exception from _async_stop() after a concurrent bus move must not abort the newer run."""
+    cover = _make_cover(hass, gateway)
+    orig_send = gateway.send.side_effect
+
+    async def _send_close_then_raise(message):
+        if str(message) == "*2*0*21##":
+            cover.handle_event(OWNEvent.parse("*2*2*21##"))
+            raise RuntimeError("queue closed")
+        return await orig_send(message)
+
+    gateway.send.side_effect = _send_close_then_raise
+    with patch("custom_components.myhome.cover.CALIBRATION_RUN_TIMEOUT", 0.05):
+        task = asyncio.create_task(cover.async_calibrate())
+        await _yield()
+        _, written = gateway.deliveries[-1]
+        written.set_result(clock.now)
+        cover._motor_started.set()
+        with pytest.raises(HomeAssistantError, match="no stop status"):
+            await asyncio.wait_for(task, 5)
+
+    assert cover._last_stop_generation < cover._run_generation
+    assert cover.is_closing is True
+    assert cover.is_opening is False
 
 
 async def test_no_stop_status_timeout_handles_non_future_stop_and_idle_raise(hass, gateway, clock, fake_time, sleeps):
