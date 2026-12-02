@@ -566,7 +566,7 @@ async def test_round_trip_rename_preserves_live_state_and_skips_redundant_polls(
         if "*#1*52*" in raw:
             rt = get_runtime_data(entry)
             assert rt is not None
-            motion_subscribers_at_query.append(rt.router.subscribers("1", "52"))
+            motion_subscribers_at_query.append(rt.router.subscribers("1", "light_motion:52"))
 
     status_mock = AsyncMock(side_effect=_record_status_request)
     entry.add_to_hass(hass)

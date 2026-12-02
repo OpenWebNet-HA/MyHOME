@@ -263,6 +263,7 @@ async def test_temperature_bus_address_rejects_foreign_hash_and_out_of_range_int
         interface=None,
         dimension=0,
         message_type=MESSAGE_TYPE_MAIN_TEMPERATURE,
+        main_temperature=21.0,
     )
     assert temp_bus_address(foreign_inline) is None
 
@@ -273,6 +274,7 @@ async def test_temperature_bus_address_rejects_foreign_hash_and_out_of_range_int
         interface=None,
         dimension=0,
         message_type=MESSAGE_TYPE_MAIN_TEMPERATURE,
+        main_temperature=21.0,
     )
     assert temp_bus_address(out_of_range_inline) is None
 
@@ -282,6 +284,7 @@ async def test_temperature_bus_address_rejects_foreign_hash_and_out_of_range_int
         interface=None,
         dimension=0,
         message_type=MESSAGE_TYPE_MAIN_TEMPERATURE,
+        main_temperature=21.0,
     )
     assert temp_bus_address(compound_foreign_inline) is None
 
@@ -293,6 +296,7 @@ async def test_temperature_bus_address_rejects_foreign_hash_and_out_of_range_int
         interface=None,
         dimension=0,
         message_type=MESSAGE_TYPE_MAIN_TEMPERATURE,
+        main_temperature=21.0,
     )
     assert temp_bus_address(valid_inline) == Address("105", "02")
 

@@ -365,3 +365,32 @@ async def test_who4_bus_discovered_probe_uses_thermo_temp_namespace_and_survives
         async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNHeatingEvent(bad))
     assert probe.native_value == 21.0
     assert probe._pushes == 3
+
+    # Dimension-0 write and central #0/#Z dim-0 frames never publish onto thermo_temp:* or update probe 105
+    with patch.object(router, "publish", wraps=router.publish) as pub_spy:
+        for bad in ("*#4*105*#0*0555##", "*#4*#0*0*0215##", "*#4*#2*0*0215##"):
+            async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNHeatingEvent(bad))
+    thermo_temp_publishes = [
+        k for call in pub_spy.call_args_list for k in call.args[1] if str(k).startswith("thermo_temp:")
+    ]
+    assert thermo_temp_publishes == []
+    assert probe.handle_event(OWNHeatingEvent("*#4*105*#0*0555##")) is None
+    assert probe.native_value == 21.0
+    assert probe._pushes == 3
+
+    # Zero degrees (0.0 C) IS a valid numeric reading.
+    async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNHeatingEvent("*#4*105*0*0000##"))
+    assert probe.native_value == 0.0
+    assert probe._pushes == 4
+
+    # #967 phantom-probe bypass: empty status requests (*#4*107*0##, *#4*109*15##, *#4*109*15*1##)
+    # and #0 writes (*#4*108*#0*0555##) must NOT satisfy the second-reading confirmation in accept_temperature.
+    for pair in (
+        ("*#4*107*0*0215##", "*#4*107*0##"),
+        ("*#4*108*0*0215##", "*#4*108*#0*0555##"),
+        ("*#4*109*15*1*0215*0001##", "*#4*109*15##"),
+        ("*#4*109*15*1*0215*0001##", "*#4*109*15*1##"),
+    ):
+        for raw in pair:
+            async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNHeatingEvent(raw))
+    assert len(added) == 1
