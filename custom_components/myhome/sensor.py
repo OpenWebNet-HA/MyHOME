@@ -726,6 +726,32 @@ async def async_setup_entry(
             if k
         ]
 
+    def temperature_subscribe_keys(ctx: DeviceContext) -> list[str]:
+        """Namespace WHO 4 temperature probe/sensor router subscriptions away from climate zones."""
+        return [f"thermo_temp:{k}" for k in dict.fromkeys(known_keys(ctx))]
+
+    def temperature_route_keys(message: Any, address: Address | None) -> list[str]:
+        """Route only WHO 4 temperature readings onto the dedicated ``thermo_temp:`` namespace."""
+        mtype = getattr(message, "message_type", None)
+        dim = getattr(message, "dimension", None)
+        if (
+            mtype not in (MESSAGE_TYPE_MAIN_TEMPERATURE, MESSAGE_TYPE_SECONDARY_TEMPERATURE)
+            and dim not in (0, 15)
+        ):
+            return []
+        if getattr(message, "is_dimension_writing", False) is True:
+            return []
+        valid_iface, _iface = bus_interface_from_message(message)
+        if not valid_iface:
+            return []
+        keys: list[str] = []
+        for key in route_keys(message, address):
+            keys.append(key)
+            base, sep, rest = key.partition("#")
+            if base.isascii() and base.isdigit() and len(base) <= 2 and 1 <= int(base) <= 99:
+                keys.append(f"{int(base)}{sep}{rest}")
+        return [f"thermo_temp:{k}" for k in dict.fromkeys(keys)]
+
     # ── WHO 4: 0-10 V proportional actuator output level sensors (#949) ──
     def _has_climate_zone_entity(zone: str, iface: str | None) -> bool:
         if _unified_four_zone_central_meta(zone, iface) is not None:
@@ -1349,23 +1375,25 @@ async def async_setup_entry(
 
     common_args: dict[str, Any] = dict(
         hass=hass, config_entry=config_entry, async_add_entities=async_add_entities, platform=PLATFORM,
-        route_keys=route_keys, one_per_address=False,
+        one_per_address=False,
     )
     discovery_for["18"] = PlatformDiscovery(
         who="18", event_type=OWNEnergyEvent, build=build_energy, accept=yaml_class(SensorDeviceClass.POWER, SensorDeviceClass.ENERGY),
         registry_address=energy_registry_address, reject_registry_entry=duplicate_energy,
-        address=energy_bus_address, known_keys=energy_known_keys, **common_args,
+        address=energy_bus_address, known_keys=energy_known_keys, route_keys=route_keys, **common_args,
     )
     discovery_for["1"] = PlatformDiscovery(
         who="1", event_type=OWNLightingEvent, build=build_illuminance, accept=yaml_class(SensorDeviceClass.ILLUMINANCE),
         registry_address=class_registry_address("-illuminance", SensorDeviceClass.ILLUMINANCE),
-        reject_registry_entry=duplicate_illuminance, address=illuminance_bus_address, known_keys=known_keys, **common_args,
+        reject_registry_entry=duplicate_illuminance, address=illuminance_bus_address, known_keys=known_keys,
+        route_keys=route_keys, **common_args,
     )
     discovery_for["4"] = PlatformDiscovery(
         who="4", event_type=OWNHeatingEvent, build=build_temperature, accept=accept_temperature,
         registry_address=class_registry_address("-temperature", SensorDeviceClass.TEMPERATURE),
         reject_registry_entry=duplicate_temperature,
-        address=temperature_bus_address, known_keys=known_keys, **common_args,
+        address=temperature_bus_address, known_keys=known_keys,
+        subscribe_keys=temperature_subscribe_keys, route_keys=temperature_route_keys, **common_args,
     )
     discovery_for["4_actuator"] = PlatformDiscovery(
         hass=hass,

@@ -1650,11 +1650,15 @@ class PlatformDiscovery:
         unique ids carrying a device-class suffix). Default: parse the
         ``{mac}-{who}-{device_id}`` unique id.
     known_keys:
-        Optional: every key a created entity is remembered under and
-        subscribed to - the spellings a later frame or registry entry may
-        use for the same device (``0021`` and ``21``), ``general`` for a
-        cover. Default: the device id and address, plus the yaml key and
-        bare WHERE for ``myhome.yaml`` devices.
+        Optional: every key a created entity is remembered under (and
+        subscribed to unless ``subscribe_keys`` is given) - the spellings a
+        later frame or registry entry may use for the same device (``0021``
+        and ``21``), ``general`` for a cover. Default: the device id and
+        address, plus the yaml key and bare WHERE for ``myhome.yaml`` devices.
+    subscribe_keys:
+        Optional: the router keys a created entity subscribes to, when those
+        must be namespaced separately from the deduplication keys kept in
+        ``known``. Default: the keys returned by ``known_keys``.
     route_keys:
         Optional: the keys a frame is published under, given ``(message,
         address)`` where ``address`` is ``None`` for frames without one.
@@ -1695,6 +1699,7 @@ class PlatformDiscovery:
         key_suffix: str = "",
         registry_address: Callable[[er.RegistryEntry], Address | None] | None = None,
         known_keys: Callable[[DeviceContext], Iterable[str]] | None = None,
+        subscribe_keys: Callable[[DeviceContext], Iterable[str]] | None = None,
         route_keys: Callable[[Any, Address | None], Iterable[str]] | None = None,
         one_per_address: bool = True,
         route_translations: bool = False,
@@ -1719,6 +1724,7 @@ class PlatformDiscovery:
         self.yaml_device_id = yaml_device_id or (lambda address: address.key)
         self.registry_address = registry_address
         self.known_keys = known_keys or default_known_keys
+        self.subscribe_keys = subscribe_keys
         self.route_keys = route_keys
         self.one_per_address = one_per_address
         self.route_translations = route_translations
@@ -1974,10 +1980,13 @@ class PlatformDiscovery:
             for entity in created:
                 entity._legacy_compat_name = ctx.registry_entry.name
         self.known.add(*keys)
+        sub_keys = (
+            list(self.subscribe_keys(ctx)) if self.subscribe_keys is not None else keys
+        )
         for entity in created:
             bind_entity_lifecycle(
                 entity,
-                partial(self.router.subscribe, self.who, keys, entity.handle_event),
+                partial(self.router.subscribe, self.who, sub_keys, entity.handle_event),
             )
         return created
 
