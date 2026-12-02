@@ -2720,3 +2720,249 @@ async def test_cover_manual_calibration_repair_flow_mid_run_reload_stops_reloade
     assert "Reloaded bus offline" in caplog.text
 
     await cover_new_3.async_will_remove_from_hass()
+
+
+@pytest.mark.asyncio
+async def test_cover_manual_calibration_repair_flow_mid_run_reload_discovered_motion(
+    hass: HomeAssistant,
+) -> None:
+    """Mid-run reload stops cover_new when startup discovery reports same-direction motion, while guarding fresh commands and opposite runs."""
+    import asyncio
+    from types import SimpleNamespace
+    from typing import Any
+
+    from homeassistant.helpers import entity_registry as er
+    from OWNd.message import OWNEvent
+
+    from custom_components.myhome.cover import MyHOMECover
+    from custom_components.myhome.repairs import (
+        ISSUE_COVER_CALIBRATION_CUTOFF,
+        _can_stop_reloaded_cover,
+        async_create_fix_flow,
+    )
+
+    def _spawn_reloaded_cover(
+        entry: Any, gw: Any, reg_entry: Any, platform: Any
+    ) -> MyHOMECover:
+        reloaded = MyHOMECover(
+            hass=hass,
+            name="Reloaded Discovered Shutter",
+            entity_name=None,
+            device_id="47",
+            who="2",
+            where="47",
+            interface=None,
+            advanced=False,
+            manufacturer="BTicino",
+            model="Shutter / Cover",
+            gateway=gw,
+            travel_time=25,
+        )
+        reloaded.hass = hass
+        reloaded.entity_id = reg_entry.entity_id
+        reloaded.registry_entry = reg_entry
+        reloaded.platform = platform
+        entry.runtime_data.entities["cover"] = {"47": reloaded}
+        return reloaded
+
+    entry, gw_old, cover_old = _make_real_cover_repair_env(
+        hass,
+        mac="00:03:50:00:00:18",
+        device_id="47",
+        where="47",
+        interface=None,
+        name="Reloaded Discovered Shutter",
+        object_id="reloaded_discovered_shutter",
+    )
+    reg_entry = er.async_get(hass).async_get(cover_old.entity_id)
+    assert reg_entry is not None
+    orig_platform = cover_old.platform
+    gw_new = _make_real_cover_repair_env(
+        hass,
+        mac="00:03:50:00:00:19",
+        device_id="98",
+        where="98",
+        interface=None,
+        name="Dummy Reload GW",
+        object_id="dummy_reload_gw",
+    )[1]
+    gw_new.config_entry = entry
+    gw_new.mac = gw_old.mac
+    issue_id = f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_47"
+    issue_data = {"entry_id": entry.entry_id, "device_id": "47", "entity_id": cover_old.entity_id}
+
+    # 1. Submit on timed_close_stop after reload + startup bus discovery (*2*2*47##) stops cover_new.
+    flow_close_submit = await async_create_fix_flow(hass, issue_id, issue_data)
+    assert (await flow_close_submit.async_step_timed_close_ready(user_input={}))["step_id"] == "timed_close_stop"
+    await cover_old.async_will_remove_from_hass()
+    cover_new = _spawn_reloaded_cover(entry, gw_new, reg_entry, orig_platform)
+    gw_new.deliveries.clear()
+    cover_new.handle_event(OWNEvent.parse("*2*2*47##"))
+    assert cover_new.is_closing is True
+    assert cover_new._wall_settle_unsub is not None
+
+    res_close = await flow_close_submit.async_step_timed_close_stop(user_input={})
+    assert res_close["type"] == "menu" and res_close["step_id"] == "timed_close_retry"
+    assert any(frame == "*2*0*47##" for frame, _ in gw_new.deliveries)
+    assert cover_new._wall_settle_unsub is None
+
+    # 2. Submit on timed_open_stop after reload + startup bus discovery (*2*1*47##) stops cover_new.
+    flow_open_submit = await async_create_fix_flow(hass, issue_id, issue_data)
+    assert (await flow_open_submit.async_step_timed_open_ready(user_input={}))["step_id"] == "timed_open_stop"
+    await cover_new.async_will_remove_from_hass()
+    cover_new = _spawn_reloaded_cover(entry, gw_new, reg_entry, orig_platform)
+    gw_new.deliveries.clear()
+    cover_new.handle_event(OWNEvent.parse("*2*1*47##"))
+    assert cover_new.is_opening is True
+
+    res_open = await flow_open_submit.async_step_timed_open_stop(user_input={})
+    assert res_open["type"] == "menu" and res_open["step_id"] == "timed_open_retry"
+    assert any(frame == "*2*0*47##" for frame, _ in gw_new.deliveries)
+
+    # 3. Dismiss (async_remove) after reload + startup bus discovery (*2*2*47## & *2*1*47##) stops cover_new.
+    for direction, discovery_frame in (("close", "*2*2*47##"), ("open", "*2*1*47##")):
+        flow_dismiss = await async_create_fix_flow(hass, issue_id, issue_data)
+        if direction == "close":
+            await flow_dismiss.async_step_timed_close_ready(user_input={})
+        else:
+            await flow_dismiss.async_step_timed_open_ready(user_input={})
+        await cover_new.async_will_remove_from_hass()
+        cover_new = _spawn_reloaded_cover(entry, gw_new, reg_entry, orig_platform)
+        gw_new.deliveries.clear()
+        cover_new.handle_event(OWNEvent.parse(discovery_frame))
+
+        flow_dismiss.async_remove()
+        await hass.async_block_till_done()
+        assert any(frame == "*2*0*47##" for frame, _ in gw_new.deliveries)
+
+    # 4. Opposite direction or fresh HA command on cover_new MUST NOT be stopped (Submit and Dismiss).
+    for direction, opp_frame in (("close", "*2*1*47##"), ("open", "*2*2*47##")):
+        flow_opp = await async_create_fix_flow(hass, issue_id, issue_data)
+        if direction == "close":
+            await flow_opp.async_step_timed_close_ready(user_input={})
+        else:
+            await flow_opp.async_step_timed_open_ready(user_input={})
+        await cover_new.async_will_remove_from_hass()
+        cover_new = _spawn_reloaded_cover(entry, gw_new, reg_entry, orig_platform)
+        gw_new.deliveries.clear()
+        cover_new.handle_event(OWNEvent.parse(opp_frame))
+        if direction == "close":
+            res_opp = await flow_opp.async_step_timed_close_stop(user_input={})
+            assert res_opp["step_id"] == "timed_close_retry"
+        else:
+            res_opp = await flow_opp.async_step_timed_open_stop(user_input={})
+            assert res_opp["step_id"] == "timed_open_retry"
+        assert gw_new.deliveries == []
+
+    # Fresh HA command in SAME direction on cover_new sets _pending_cmd/_move_written/_stop_task -> skipped.
+    flow_fresh_ha = await async_create_fix_flow(hass, issue_id, issue_data)
+    await flow_fresh_ha.async_step_timed_close_ready(user_input={})
+    await cover_new.async_will_remove_from_hass()
+    cover_new = _spawn_reloaded_cover(entry, gw_new, reg_entry, orig_platform)
+    await cover_new.async_close_cover()
+    gw_new.deliveries.clear()
+    res_fresh = await flow_fresh_ha.async_step_timed_close_stop(user_input={})
+    assert res_fresh["step_id"] == "timed_close_retry"
+    assert gw_new.deliveries == []
+    assert cover_new.is_closing is True
+
+    flow_fresh_dismiss = await async_create_fix_flow(hass, issue_id, issue_data)
+    await cover_new.async_stop_cover()
+    await flow_fresh_dismiss.async_step_timed_close_ready(user_input={})
+    await cover_new.async_will_remove_from_hass()
+    cover_new = _spawn_reloaded_cover(entry, gw_new, reg_entry, orig_platform)
+    await cover_new.async_close_cover()
+    gw_new.deliveries.clear()
+    flow_fresh_dismiss.async_remove()
+    await hass.async_block_till_done()
+    assert gw_new.deliveries == []
+
+    # 5. Deferred async_remove() races on reloaded cover:
+    #    (a) idle at remove -> startup discovery *2*2*47## arrives before deferred task -> STILL stops
+    await cover_new.async_stop_cover()
+    flow_race_discover = await async_create_fix_flow(hass, issue_id, issue_data)
+    await flow_race_discover.async_step_timed_close_ready(user_input={})
+    await cover_new.async_will_remove_from_hass()
+    cover_new = _spawn_reloaded_cover(entry, gw_new, reg_entry, orig_platform)
+    gw_new.deliveries.clear()
+    deferred: list[Any] = []
+    with patch.object(hass, "async_create_task", side_effect=lambda coro, *a, **kw: deferred.append(coro)):
+        flow_race_discover.async_remove()
+    assert len(deferred) == 1
+    cover_new.handle_event(OWNEvent.parse("*2*2*47##"))
+    await deferred.pop()
+    assert any(frame == "*2*0*47##" for frame, _ in gw_new.deliveries)
+
+    #    (b) idle at remove -> *2*0*47## arrives (already stopped, gen bumped) before deferred task -> skips
+    flow_race_idle_stop = await async_create_fix_flow(hass, issue_id, issue_data)
+    await flow_race_idle_stop.async_step_timed_close_ready(user_input={})
+    await cover_new.async_will_remove_from_hass()
+    cover_new = _spawn_reloaded_cover(entry, gw_new, reg_entry, orig_platform)
+    gw_new.deliveries.clear()
+    with patch.object(hass, "async_create_task", side_effect=lambda coro, *a, **kw: deferred.append(coro)):
+        flow_race_idle_stop.async_remove()
+    assert len(deferred) == 1
+    cover_new.handle_event(OWNEvent.parse("*2*0*47##"))
+    await deferred.pop()
+    assert gw_new.deliveries == []
+
+    #    (c) moving at remove (*2*2*47##) -> *2*0*47## stops it before deferred task -> skips
+    flow_race_moving_stop = await async_create_fix_flow(hass, issue_id, issue_data)
+    await flow_race_moving_stop.async_step_timed_close_ready(user_input={})
+    await cover_new.async_will_remove_from_hass()
+    cover_new = _spawn_reloaded_cover(entry, gw_new, reg_entry, orig_platform)
+    cover_new.handle_event(OWNEvent.parse("*2*2*47##"))
+    gw_new.deliveries.clear()
+    with patch.object(hass, "async_create_task", side_effect=lambda coro, *a, **kw: deferred.append(coro)):
+        flow_race_moving_stop.async_remove()
+    assert len(deferred) == 1
+    cover_new.handle_event(OWNEvent.parse("*2*0*47##"))
+    await deferred.pop()
+    assert gw_new.deliveries == []
+
+    # 6. Exhaustive guard checks for _can_stop_reloaded_cover
+    assert _can_stop_reloaded_cover(SimpleNamespace(), "close") is False
+    active_task = asyncio.create_task(asyncio.sleep(10))
+    try:
+        for bad_attrs in (
+            {"_manual_timing_owner": object()},
+            {"_pending_cmd": "close"},
+            {"_provisional_write_ts": 100.0},
+            {"_move_written": object()},
+            {"_pre_move_stop_gen": 1},
+            {"_is_tilting": True},
+            {"_calibrating": True},
+            {"_following_scope": True},
+            {"_stop_task": active_task},
+        ):
+            stub = SimpleNamespace(
+                async_stop_cover=lambda: None,
+                is_opening=False,
+                is_closing=True,
+                **bad_attrs,
+            )
+            assert _can_stop_reloaded_cover(stub, "close") is False
+        assert _can_stop_reloaded_cover(
+            SimpleNamespace(async_stop_cover=lambda: None, is_opening=False, is_closing=True),
+            None,
+        ) is False
+    finally:
+        active_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await active_task
+
+    # 7. Minor 1: real MyHOMECover promoted to native between preflight and save surfaces
+    #    fix_flow.error.cover_reports_position cleanly via ServiceValidationError.
+    cover_new._advanced = True
+    flow_native_save = await async_create_fix_flow(hass, issue_id, issue_data)
+    res_native_err = await flow_native_save._async_validate_and_save(
+        "manual_entry",
+        cover_new,
+        cover_new.entity_id,
+        {"travel_time_down": 20.0, "travel_time_up": 20.0},
+        {"name": "Reloaded Discovered Shutter"},
+    )
+    assert res_native_err["type"] == "form"
+    assert res_native_err["errors"] == {"base": "cover_reports_position"}
+
+    await cover_new.async_will_remove_from_hass()

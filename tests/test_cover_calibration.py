@@ -1195,10 +1195,13 @@ async def test_set_travel_time_validation_raises_translated_service_errors(hass,
 
     advanced = MyHOMECover(hass=hass, name="Pos", entity_name=None, device_id="31", who="2", where="31",
                            interface=None, advanced=True, manufacturer="BTicino", model="F401", gateway=gateway)
-    for coro in (advanced.async_set_travel_time(travel_time=10), advanced.async_reset_travel_time()):
-        with pytest.raises(HomeAssistantError) as err:
-            await coro
-        assert err.value.translation_key == "cover_reports_position"
+    with pytest.raises(ServiceValidationError) as err:
+        await advanced.async_set_travel_time(travel_time=10)
+    assert err.value.translation_key == "cover_reports_position"
+
+    with pytest.raises(HomeAssistantError) as reset_err:
+        await advanced.async_reset_travel_time()
+    assert reset_err.value.translation_key == "cover_reports_position"
 
 
 def test_every_raised_translation_key_is_defined():

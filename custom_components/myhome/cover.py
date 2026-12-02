@@ -1751,7 +1751,14 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     self._abort_motion(cancel_stop_task=not has_stop_task)
                 else:
                     self._end_echo_window()
-                    self._recompute_active_settle()
+                    if self._is_unconfirmed_lock_tracked_p2p_run():
+                        self._arm_unconfirmed_move_timer(
+                            self._provisional_write_ts
+                            if self._provisional_write_ts is not None
+                            else time.monotonic()
+                        )
+                    else:
+                        self._recompute_active_settle()
                 return
             write_ts = fut.result()
             self._echo_until = write_ts + ECHO_WINDOW
@@ -2189,6 +2196,18 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         )
         self._abort_motion()
 
+    def _is_unconfirmed_lock_tracked_p2p_run(self) -> bool:
+        """Return True while a timed P2P run on a lock-tracking gateway is still unconfirmed."""
+        return (
+            not self._advanced
+            and bool(self._attr_is_opening or self._attr_is_closing)
+            and not self._is_tilting
+            and not self._move_confirmed
+            and self._has_lock_tracking()
+            and self.scope is None
+            and not self._following_scope
+        )
+
     def _arm_unconfirmed_move_timer(self, write_ts: float) -> None:
         """Arm an ECHO_WINDOW expiry probe when no settle/auto-stop task is active."""
         self._cancel_unconfirmed_move_timer()
@@ -2203,6 +2222,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 await self._verify_unconfirmed_p2p_move(generation, motor_started, write_ts)
             except (asyncio.CancelledError, _MoveSuperseded):
                 pass
+            else:
+                if generation == self._run_generation:
+                    self._recompute_active_settle()
             finally:
                 if self._unconfirmed_move_task is asyncio.current_task():
                     self._unconfirmed_move_task = None
@@ -2248,6 +2270,10 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             raise _MoveSuperseded
         if self._pending_cmd in ("open", "close"):
             self._probing_p2p_direction = self._pending_cmd
+        elif self._attr_is_opening:
+            self._probing_p2p_direction = "open"
+        elif self._attr_is_closing:
+            self._probing_p2p_direction = "close"
         try:
             send_status_req = getattr(self._gateway_handler, "send_status_request", None)
             res = (
@@ -3232,7 +3258,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 translation_placeholders={"name": self._display_name},
             )
         if self._advanced and (has_travel or min_motor_pulse is not None or slat_time is None):
-            raise HomeAssistantError(
+            raise ServiceValidationError(
                 f"{self._display_name} reports its position (Dimension 10 / advanced: true); travel time cannot be set — if this is a standard timed actuator (e.g. F411) that does not support Dimension 10, set advanced: false or remove advanced: true in myhome.yaml",
                 translation_domain=DOMAIN,
                 translation_key="cover_reports_position",
@@ -3358,7 +3384,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             and self._pending_cmd != "stop"
         ):
             if self._stop_task is None or self._stop_task.done():
-                self._arm_wall_settle(bool(self._attr_is_opening))
+                if not self._is_unconfirmed_lock_tracked_p2p_run():
+                    self._arm_wall_settle(bool(self._attr_is_opening))
             else:
                 self._travel_recomputed.set()
 
@@ -5553,6 +5580,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                         and (own_point or self.scope is not None or self._following_scope)
                     ):
                         self._move_confirmed = True
+                        self._cancel_unconfirmed_move_unsub()
                         if (
                             not self._advanced
                             and not self._is_tilting
@@ -5560,6 +5588,13 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                         ):
                             self._anchor_run(self._confirmed_move_anchor(now))
                         self._motor_started.set()
+                        if (
+                            not self._advanced
+                            and not self._is_tilting
+                            and (self._stop_task is None or self._stop_task.done())
+                            and self._pending_cmd != "stop"
+                        ):
+                            self._recompute_active_settle()
                 else:
                     self._move_confirmed = True
                     if not was_closing and not self._is_tilting and not self._advanced and not promoted:
@@ -5620,6 +5655,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                         and (own_point or self.scope is not None or self._following_scope)
                     ):
                         self._move_confirmed = True
+                        self._cancel_unconfirmed_move_unsub()
                         if (
                             not self._advanced
                             and not self._is_tilting
@@ -5627,6 +5663,13 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                         ):
                             self._anchor_run(self._confirmed_move_anchor(now))
                         self._motor_started.set()
+                        if (
+                            not self._advanced
+                            and not self._is_tilting
+                            and (self._stop_task is None or self._stop_task.done())
+                            and self._pending_cmd != "stop"
+                        ):
+                            self._recompute_active_settle()
                 else:
                     self._move_confirmed = True
                     if not was_opening and not self._is_tilting and not self._advanced and not promoted:

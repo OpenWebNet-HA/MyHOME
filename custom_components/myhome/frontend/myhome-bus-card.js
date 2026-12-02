@@ -46,7 +46,7 @@ const EXPORT_WHO13_HOSTNAME_RE = /^\*#0*13\*([^*]*)\*(#?)0*27\*(?=[^*#])(?:(?!##
 const EXPORT_WHO10XX_MAC_RE = /^\*#0*(10[0-9]{2})\*([^*]*)\*(#?)0*12((?:\*[^*#]+)+)\**##$/;
 const EXPORT_WHO10XX_DEVID_PARAM_RE = /^\*(#?0*10[0-9]{2}(?:\*[^*]*)?)#[0-9]{4,}((?:\*.*)?##)$/;
 const EXPORT_WHO10XX_DEVID_DIM_RE = /^\*#0*(10[0-9]{2})\*([^*]*)\*(#?)0*13((?:\*[^*#]+)+)\**##$/;
-const EXPORT_RDS_TEXT_RE = /^\*#(0*16\*[^*]*\*#?0*8|0*22\*[^*]*\*#?0*10)\*(?=[A-Za-z0-9_ "'])(?:(?!##).)+##$/;
+const EXPORT_RDS_TEXT_RE = /^\*#(0*16\*[^*]*\*#?0*8|0*22\*[^*]*\*#?0*10)\*(?=[^*#])(?:(?!##).)+##$/;
 const EXPORT_TRUNCATED_SENSITIVE_RE =
   /(?:\*0*98\*[0-9*#]*|\*#(?:(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{6,}|[0-9]{6,})(?:\*[0-9a-fA-F]*)*|\*#?0*5\*[^*#]+#[^*#]+.*|\*#0*(?:13|10[0-9]{2})\*[^*]*\*#?0*(?:10|11|12|13|27|50|51|52)\*.*|\*#?0*10[0-9]{2}\*[^*#]*#[0-9]{4,}\*.*|\*#0*(?:16\*[^*]*\*#?0*8|22\*[^*]*\*#?0*10)\*.*)/gs;
 
@@ -74,7 +74,7 @@ class MyHomeBusCard extends HTMLElement {
     this._unsub = null;
     this._stats = { captured: 0, total_rx: 0, total_tx: 0 };
     this._gatewayInfo = {};
-    this._connectionStatus = "connecting"; // "connecting" | "connected" | "disconnected" | "paused"
+    this._connectionStatus = "connecting"; // "connecting" | "connected" | "disconnected" | "paused" | "unauthorized"
     this._retryTimeout = null;
     this._retryDelay = 1000;
     this._maxRetryDelay = 30000;
@@ -197,7 +197,12 @@ class MyHomeBusCard extends HTMLElement {
 
   connectedCallback() {
     this._disconnected = false;
-    if (this._hass && !this._unsub && !this._isSubscribing) {
+    if (
+      this._hass &&
+      !this._unsub &&
+      !this._isSubscribing &&
+      this._connectionStatus !== "unauthorized"
+    ) {
       this._subscribeStream();
     }
   }
@@ -347,6 +352,14 @@ class MyHomeBusCard extends HTMLElement {
         }
         return;
       }
+      if (err && err.code === "unauthorized") {
+        if (this._retryTimeout) {
+          clearTimeout(this._retryTimeout);
+          this._retryTimeout = null;
+        }
+        this._updateConnectionStatus("unauthorized");
+        return;
+      }
       console.warn(`MyHOME Bus Monitor: Failed to subscribe to stream, retrying in ${this._retryDelay / 1000}s`, err);
       this._updateConnectionStatus("disconnected");
       this._scheduleRetry();
@@ -370,7 +383,9 @@ class MyHomeBusCard extends HTMLElement {
   }
 
   _updateConnectionStatus(status) {
-    if (this._isPaused) {
+    if (status === "unauthorized") {
+      this._connectionStatus = "unauthorized";
+    } else if (this._isPaused) {
       this._connectionStatus = "paused";
     } else {
       this._connectionStatus = status;
@@ -383,7 +398,10 @@ class MyHomeBusCard extends HTMLElement {
     const badge = this.shadowRoot && this.shadowRoot.getElementById("badge");
     if (!badge) return;
 
-    if (this._isPaused) {
+    if (this._connectionStatus === "unauthorized") {
+      badge.textContent = "ADMIN ONLY";
+      badge.className = "badge badge-unauthorized";
+    } else if (this._isPaused) {
       badge.textContent = "PAUSED";
       badge.className = "badge badge-paused";
     } else if (this._tracing && this._connectionStatus === "connected") {
@@ -414,6 +432,8 @@ class MyHomeBusCard extends HTMLElement {
         msg = "Connecting to MyHOME gateway stream...";
       } else if (this._connectionStatus === "disconnected") {
         msg = `Disconnected from MyHOME gateway. Reconnecting in ${Math.round(this._retryDelay / 1000)}s...`;
+      } else if (this._connectionStatus === "unauthorized") {
+        msg = "Administrator privileges are required to view the MyHOME Bus Monitor.";
       }
       container.innerHTML = `<div class="placeholder-msg">${this._escapeHtml(msg)}</div>`;
     }
@@ -685,6 +705,10 @@ class MyHomeBusCard extends HTMLElement {
           color: #f57c00;
         }
         .badge-disconnected {
+          background: rgba(244, 67, 54, 0.15);
+          color: #d32f2f;
+        }
+        .badge-unauthorized {
           background: rgba(244, 67, 54, 0.15);
           color: #d32f2f;
         }

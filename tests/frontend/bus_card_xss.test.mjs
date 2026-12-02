@@ -321,6 +321,14 @@ test("_scrubExportFrame() scrubs WHO=5 PINs, WHO=13 IP/MAC/hostname/EUI-64, WHO=
   assert.equal(card._scrubExportFrame("*#987654##*#*1##"), "*#REDACTED##*#*1##");
   assert.equal(card._scrubExportFrame("*#16*1*8*RadioName##"), "*#16*1*8*0##");
   assert.equal(card._scrubExportFrame("*#22*#1*10*LocalFM##"), "*#22*#1*10*0##");
+  assert.equal(card._scrubExportFrame("*#16*1*8*-FM-##"), "*#16*1*8*0##");
+  assert.equal(card._scrubExportFrame("*#22*#1*10*@Radio##"), "*#22*#1*10*0##");
+  assert.equal(card._scrubExportFrame("*#016*1*08*.Station##"), "*#016*1*08*0##");
+  assert.equal(card._scrubExportFrame("*#022*#1*010*!News##"), "*#022*#1*010*0##");
+  assert.equal(card._scrubExportFrame("*#16*1*8##"), "*#16*1*8##");
+  assert.equal(card._scrubExportFrame("*#22*#1*10##"), "*#22*#1*10##");
+  assert.equal(card._scrubExportFrame("*#16*1*8*#*#*1##"), "*#16*1*8*#*#*1##");
+  assert.equal(card._scrubExportFrame("*#22*#1*10*#*#*1##"), "*#22*#1*10*#*#*1##");
   assert.equal(card._scrubExportFrame("*#13**10*192*168"), "*#REDACTED##");
   assert.equal(card._scrubExportFrame("*5*36#123456"), "*#REDACTED##");
   assert.equal(card._scrubExportFrame("*98*2 *#*1##"), "*#REDACTED## *#*1##");

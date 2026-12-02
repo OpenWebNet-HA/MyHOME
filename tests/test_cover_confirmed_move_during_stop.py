@@ -745,6 +745,230 @@ async def test_failed_stop_write_after_probe_confirm_rearms_wall_settle(
 
 
 @pytest.mark.asyncio
+async def test_failed_stop_write_during_unconfirmed_move_rearms_probe_not_wall_settle(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Failed/cancelled stop write before move confirmation on a lock-tracked cover re-arms the probe, never wall settle."""
+    clock = _Clock(5100.0)
+    monkeypatch.setattr("custom_components.myhome.cover.time.monotonic", clock)
+
+    probe_futs: list[asyncio.Future[float]] = []
+
+    async def _send_status_req(_cmd: object) -> asyncio.Future[float]:
+        fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+        probe_futs.append(fut)
+        return fut
+
+    scheduled_timers: list[tuple[float, Any]] = []
+
+    def _capture_call_later(_hass: Any, delay: float, action: Any) -> Any:
+        cancelled = False
+
+        def _cancel() -> None:
+            nonlocal cancelled
+            cancelled = True
+
+        scheduled_timers.append((delay, action))
+        return _cancel
+
+    monkeypatch.setattr("custom_components.myhome.cover.async_call_later", _capture_call_later)
+
+    gw = _make_f461_gateway(with_lock_tracking=True)
+    gw.send_status_request = AsyncMock(side_effect=_send_status_req)
+    cov = _make_cover(hass, gw, where="06", travel_time=10.0, pos=0)
+    cov.hass = hass
+
+    await cov.async_open_cover()
+    _, fut_open = gw.sent[-1]
+    fut_open.set_result(5100.0)
+    await _yield_loop()
+    assert cov._move_confirmed is False
+
+    # Stop before ECHO_WINDOW expires (move still unconfirmed), then STOP write fails.
+    clock.now = 5100.5
+    await cov.async_stop_cover()
+    _, fut_stop = gw.sent[-1]
+    fut_stop.set_exception(RuntimeError("stop NACKed"))
+    await _yield_loop()
+
+    assert cov.is_opening is True
+    assert cov._move_confirmed is False
+    assert cov._wall_settle_unsub is None
+    assert cov._unconfirmed_move_unsub is not None
+    assert len(scheduled_timers) == 1
+
+    # Calling async_set_travel_time() while still unconfirmed must NOT arm wall settle either.
+    await cov.async_set_travel_time(travel_time=12.0)
+    assert cov._wall_settle_unsub is None
+
+    # ECHO_WINDOW expires: fires *#2*06## probe; locked actuator replies *2*0*06## -> aborts without fabricating 100%.
+    clock.now = 5102.0
+    _delay, job = scheduled_timers.pop()
+    job.target(None)
+    await _yield_loop()
+
+    assert gw.send_status_request.await_count == 1
+    assert len(probe_futs) == 1
+    cov.handle_event(OWNEvent.parse("*2*0*06##"))
+    probe_futs[-1].set_result(5102.1)
+    await _yield_loop()
+
+    assert cov.is_opening is False
+    assert cov.current_cover_position == 0
+    assert cov.is_closed is True
+    assert cov._ran_since_start is False
+    assert cov._wall_settle_unsub is None
+    assert cov._actuation_unconfirmed is True
+    await cov.async_will_remove_from_hass()
+
+
+@pytest.mark.asyncio
+async def test_failed_stop_write_during_unconfirmed_move_confirms_via_probe_and_arms_wall_settle(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the re-armed probe confirms motion (open or close, Future or non-Future), wall settle arms cleanly."""
+    clock = _Clock(5200.0)
+    monkeypatch.setattr("custom_components.myhome.cover.time.monotonic", clock)
+
+    scheduled_timers: list[tuple[float, Any]] = []
+
+    def _capture_call_later(_hass: Any, delay: float, action: Any) -> Any:
+        scheduled_timers.append((delay, action))
+        return lambda: None
+
+    monkeypatch.setattr("custom_components.myhome.cover.async_call_later", _capture_call_later)
+
+    for direction, start_pos, confirm_frame in (
+        ("open", 0, "*2*1*06##"),
+        ("close", 100, "*2*2*06##"),
+    ):
+        probe_futs: list[asyncio.Future[float]] = []
+
+        async def _send_status_req(_cmd: object) -> asyncio.Future[float]:
+            fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+            probe_futs.append(fut)
+            return fut
+
+        scheduled_timers.clear()
+        gw = _make_f461_gateway(with_lock_tracking=True)
+        gw.send_status_request = AsyncMock(side_effect=_send_status_req)
+        cov = _make_cover(hass, gw, where="06", travel_time=10.0, pos=start_pos)
+        cov.hass = hass
+
+        if direction == "open":
+            await cov.async_open_cover()
+        else:
+            await cov.async_close_cover()
+        _, fut_move = gw.sent[-1]
+        fut_move.set_result(clock.now)
+        await _yield_loop()
+
+        clock.now += 0.5
+        await cov.async_stop_cover()
+        _, fut_stop = gw.sent[-1]
+        fut_stop.cancel()
+        await _yield_loop()
+
+        assert cov._move_confirmed is False
+        assert cov._pending_cmd is None
+        assert cov._wall_settle_unsub is None
+        assert cov._unconfirmed_move_unsub is not None
+
+        # Probe fires: derives _probing_p2p_direction from _attr_is_opening/_attr_is_closing and confirms motion.
+        clock.now += 1.5
+        _delay, job = scheduled_timers.pop()
+        job.target(None)
+        await _yield_loop()
+
+        assert cov._probing_p2p_direction == direction
+        cov.handle_event(OWNEvent.parse(confirm_frame))
+        probe_futs[-1].set_result(clock.now)
+        await _yield_loop()
+
+        assert cov._move_confirmed is True
+        assert cov._wall_settle_unsub is not None
+        assert cov._full_run_to_end is True
+        assert cov._probing_p2p_direction is None
+        await cov.async_will_remove_from_hass()
+
+    # Non-Future send_status_request probe also arms wall settle in _probe_unconfirmed's else branch.
+    scheduled_timers.clear()
+    gw_sync = _make_f461_gateway(with_lock_tracking=True)
+    gw_sync.send_status_request = AsyncMock(return_value=None)
+    cov_sync = _make_cover(hass, gw_sync, where="06", travel_time=10.0, pos=0)
+    cov_sync.hass = hass
+
+    await cov_sync.async_open_cover()
+    _, fut_open = gw_sync.sent[-1]
+    fut_open.set_result(clock.now)
+    await _yield_loop()
+
+    clock.now += 0.5
+    await cov_sync.async_stop_cover()
+    _, fut_stop = gw_sync.sent[-1]
+    fut_stop.set_exception(RuntimeError("stop NACKed"))
+    await _yield_loop()
+    assert cov_sync._wall_settle_unsub is None
+
+    clock.now += 1.5
+    _delay, job = scheduled_timers.pop()
+    job.target(None)
+    await _yield_loop()
+
+    assert cov_sync._move_confirmed is True
+    assert cov_sync._wall_settle_unsub is not None
+    assert cov_sync._full_run_to_end is True
+    await cov_sync.async_will_remove_from_hass()
+
+
+@pytest.mark.asyncio
+async def test_unsolicited_move_frame_after_failed_stop_write_cancels_probe_and_arms_wall_settle(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unsolicited *2*1/*2*2 arriving before the re-armed probe fires cancels the probe and arms wall settle."""
+    clock = _Clock(5300.0)
+    monkeypatch.setattr("custom_components.myhome.cover.time.monotonic", clock)
+
+    for direction, start_pos, move_frame in (
+        ("open", 0, "*2*1*06##"),
+        ("close", 100, "*2*2*06##"),
+    ):
+        gw = _make_f461_gateway(with_lock_tracking=True)
+        cov = _make_cover(hass, gw, where="06", travel_time=10.0, pos=start_pos)
+        cov.hass = hass
+
+        if direction == "open":
+            await cov.async_open_cover()
+        else:
+            await cov.async_close_cover()
+        _, fut_move = gw.sent[-1]
+        fut_move.set_result(clock.now)
+        await _yield_loop()
+
+        clock.now += 0.5
+        await cov.async_stop_cover()
+        _, fut_stop = gw.sent[-1]
+        fut_stop.set_exception(RuntimeError("stop NACKed"))
+        await _yield_loop()
+
+        assert cov._move_confirmed is False
+        assert cov._unconfirmed_move_unsub is not None
+        assert cov._wall_settle_unsub is None
+
+        # Unsolicited move status arrives before ECHO_WINDOW probe expires.
+        clock.now += 0.2
+        cov.handle_event(OWNEvent.parse(move_frame))
+        await _yield_loop()
+
+        assert cov._move_confirmed is True
+        assert cov._unconfirmed_move_unsub is None
+        assert cov._wall_settle_unsub is not None
+        assert cov._full_run_to_end is True
+        assert gw.send_status_request.await_count == 0
+        await cov.async_will_remove_from_hass()
+
+
+@pytest.mark.asyncio
 async def test_restore_non_advanced_cover_handles_infinite_position(
     hass: HomeAssistant,
 ) -> None:

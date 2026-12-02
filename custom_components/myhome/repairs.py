@@ -740,6 +740,32 @@ def _cover_is_moving_or_settling(cover: Any) -> bool:
     )
 
 
+def _can_stop_reloaded_cover(cover: Any, direction: str | None) -> bool:
+    """Return True if a reloaded cover instance can be safely stopped for our interrupted run."""
+    stop_task = getattr(cover, "_stop_task", None)
+    if (
+        not hasattr(cover, "async_stop_cover")
+        or getattr(cover, "_manual_timing_owner", None) is not None
+        or getattr(cover, "_pending_cmd", None) is not None
+        or getattr(cover, "_provisional_write_ts", None) is not None
+        or getattr(cover, "_move_written", None) is not None
+        or getattr(cover, "_pre_move_stop_gen", None) is not None
+        or bool(getattr(cover, "_is_tilting", False))
+        or bool(getattr(cover, "_calibrating", False))
+        or bool(getattr(cover, "_following_scope", False))
+        or (stop_task is not None and not stop_task.done())
+    ):
+        return False
+    is_opening = bool(getattr(cover, "is_opening", False))
+    is_closing = bool(getattr(cover, "is_closing", False))
+    if not is_opening and not is_closing:
+        return True
+    return (
+        (direction == "close" and is_closing and not is_opening)
+        or (direction == "open" and is_opening and not is_closing)
+    )
+
+
 class CoverManualCalibrationRepairFlow(RepairsFlow):
     """Guided Start -> Stop manual timing, numeric entry, or reset flow for timed covers."""
 
@@ -757,6 +783,7 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         self._stored_down: str = str(data.get("down") or "")
         self._stored_up: str = str(data.get("up") or "")
         self._moving: bool = False
+        self._moving_direction: str | None = None
         self._run_started_at: float | None = None
         self._expected_run_gen: int | None = None
         self._measured_down: float | None = None
@@ -935,10 +962,12 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         cover, entity_id = self._resolve_live_cover()
         if cover is None:
             self._moving = False
+            self._moving_direction = None
             self._restore_manual_timing()
             return None, None, self.async_abort(reason="cover_missing")
         if self._is_native_cover(cover, entity_id):
             self._moving = False
+            self._moving_direction = None
             self._restore_manual_timing()
             return None, None, self._prune_native_stale_calibration_and_abort(entity_id)
         self._cover_name = resolve_cover_label(
@@ -1057,6 +1086,7 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         self._run_started_at = time.monotonic()
         self._expected_run_gen = None
         self._moving = True
+        self._moving_direction = direction
         try:
             if direction == "close":
                 await cover.async_close_cover()
@@ -1064,6 +1094,7 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
                 await cover.async_open_cover()
         except BaseException:
             self._moving = False
+            self._moving_direction = None
             self._run_started_at = None
             self._restore_manual_timing()
             raise
@@ -1076,6 +1107,7 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         )
         if not started_ok:
             self._moving = False
+            self._moving_direction = None
             self._run_started_at = None
             try:
                 if owns_timing and _cover_is_moving_or_settling(cover):
@@ -1093,20 +1125,21 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
     ) -> float | None:
         """Stop a continuously moving run and capture valid duration, or return None to retry."""
         was_moving = self._moving
+        moving_direction = self._moving_direction or direction
         prev_cover = self._manual_timing_cover
         self._moving = False
+        self._moving_direction = None
         started_at = self._run_started_at
         self._run_started_at = None
         expected_gen = self._expected_run_gen
         self._expected_run_gen = None
         expected_flag = "is_closing" if direction == "close" else "is_opening"
         owns_timing = self._owns_manual_timing(cover)
-        reloaded_idle_cover = (
+        reloaded_stop_target = (
             was_moving
             and prev_cover is not None
             and cover is not prev_cover
-            and getattr(cover, "_manual_timing_owner", None) is None
-            and not _cover_is_moving_or_settling(cover)
+            and _can_stop_reloaded_cover(cover, moving_direction)
         )
         continuous_motion = (
             owns_timing
@@ -1117,7 +1150,7 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         )
         try:
             if not continuous_motion:
-                if (owns_timing and _cover_is_moving_or_settling(cover)) or reloaded_idle_cover:
+                if (owns_timing and _cover_is_moving_or_settling(cover)) or reloaded_stop_target:
                     await cover.async_stop_cover()
                 return None
 
@@ -1513,6 +1546,8 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         """Stop the motor and restore timer settling if the modal is dismissed mid-run."""
         expected_gen = self._expected_run_gen
         self._expected_run_gen = None
+        moving_direction = self._moving_direction
+        self._moving_direction = None
         if not self._moving:
             self._restore_manual_timing()
             return
@@ -1531,15 +1566,14 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
             live_cover
             if live_cover is not None
             and live_cover is not cover
-            and hasattr(live_cover, "async_stop_cover")
-            and getattr(live_cover, "_manual_timing_owner", None) is None
-            and not _cover_is_moving_or_settling(live_cover)
+            and _can_stop_reloaded_cover(live_cover, moving_direction)
             else None
         )
         if reloaded_target is not None:
             target_cover: Any = reloaded_target
             run_gen: int | None = getattr(reloaded_target, "_run_generation", None)
-            expect_moving = False
+            reloaded_was_moving = _cover_is_moving_or_settling(reloaded_target)
+            is_reloaded = True
         elif (
             owns_run
             and cover is not None
@@ -1548,35 +1582,48 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         ):
             target_cover = cover
             run_gen = expected_gen
-            expect_moving = True
+            reloaded_was_moving = False
+            is_reloaded = False
         else:
             return
 
         async def _stop_if_still_our_run(
             stop_cover: Any = target_cover,
             stop_gen: int | None = run_gen,
-            require_moving: bool = expect_moving,
+            reloaded: bool = is_reloaded,
+            was_moving_at_remove: bool = reloaded_was_moving,
+            stop_dir: str | None = moving_direction,
         ) -> None:
-            if (
-                stop_gen is not None
-                and getattr(stop_cover, "_run_generation", None) != stop_gen
+            cur_gen = getattr(stop_cover, "_run_generation", None)
+            if reloaded:
+                if not _can_stop_reloaded_cover(stop_cover, stop_dir):
+                    return
+                now_moving = _cover_is_moving_or_settling(stop_cover)
+                if was_moving_at_remove:
+                    if not now_moving or (stop_gen is not None and cur_gen != stop_gen):
+                        return
+                elif stop_gen is not None:
+                    valid_gens = (stop_gen, stop_gen + 1) if now_moving else (stop_gen,)
+                    if cur_gen not in valid_gens:
+                        return
+            elif (
+                (stop_gen is not None and cur_gen != stop_gen)
+                or getattr(stop_cover, "_manual_timing_owner", None) is not None
+                or not _cover_is_moving_or_settling(stop_cover)
             ):
                 return
-            if getattr(stop_cover, "_manual_timing_owner", None) is not None:
-                return
-            if _cover_is_moving_or_settling(stop_cover) is require_moving:
-                try:
-                    await stop_cover.async_stop_cover()
-                except HomeAssistantError as err:
-                    _LOGGER.warning(
-                        "Failed stopping cover %s after calibration dialog dismissal: %s",
-                        getattr(
-                            stop_cover,
-                            "entity_id",
-                            self._entity_id or self._device_id,
-                        ),
-                        err,
-                    )
+            try:
+                await stop_cover.async_stop_cover()
+            except HomeAssistantError as err:
+                _LOGGER.warning(
+                    "Failed stopping cover %s after calibration dialog dismissal: %s",
+                    getattr(
+                        stop_cover,
+                        "entity_id",
+                        self._entity_id or self._device_id,
+                    ),
+                    err,
+                )
 
         hass.async_create_task(_stop_if_still_our_run())
 
