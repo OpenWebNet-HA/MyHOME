@@ -232,6 +232,13 @@ _ZONE_PROTECTION_OPERATIONS = ("antifreeze", "thermal_protection", "protection")
 # frame equal to the command that arrives later, from the central unit or another client,
 # is still taken as a report.
 _CENTRAL_ECHO_WINDOW = 0.1
+# Max wait after writing a cross-season central command (*4*0/#1*#0## or *4*0/#1*#0#N##) for
+# the central unit's own season-change report (*4*102/*4*202) before sending *4*3100*...##.
+# On fast bare-metal gateways (live F455 1.0.76, ~4 ms TCP ACK) the 3550 takes ~240-610 ms (up
+# to ~1.8 s when finishing a prior burst) to flip season and emit *4*102/*4*202; sending
+# *4*3100*#0## ~57 ms after the season frame races with the 3550 and is dropped, leaving the
+# plant stuck in antifreeze / thermal protection.
+_CENTRAL_SEASON_REPORT_TIMEOUT = 2.5
 # While the command is still queued or in flight (its ``written`` future not done) the echo has
 # no deadline yet; past this time the gateway's command pool has given up on it
 # (gateway.PACED_WRITE_TIMEOUT), so the echo is no longer expected.
@@ -639,6 +646,11 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         # How many reports of its own state the central unit has made in this session: `off` and
         # the program are not shown over a report that came while their delivery was awaited.
         self._central_report_count = 0
+        # Operating-mode reports with an explicit season (idle is True/False, e.g. 102/202/1101/2101;
+        # excludes bare season selectors *4*0/#1*#0## so a late echo cannot wake the cross-season settle).
+        self._central_mode_report_count = 0
+        self._central_mode_reported_season: str | None = None
+        self._central_season_report_event = asyncio.Event()
         # The gateway's ``central_season_learned_at`` when it learned its season from this entity's
         # own echoed command (the dispatcher stores it before the echo is filtered): that season
         # is not the plant's while the gateway has learned nothing since. Not persisted.
@@ -3978,8 +3990,11 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         season = self._central_reported_season or self._season
         if isinstance(season, str) and (season == SEASON_HEATING) != (hvac_mode == HVACMode.HEAT):
             season_cmd = OWNHeatingCommand.set_central_mode(where=self._bus_where, mode=cmd_mode)
+            mode_reports_before = self._central_mode_report_count
+            self._central_season_report_event.clear()
             await self._send_central_command(season_cmd, "_central_echo", written_required=True)
-            # Re-check after season_cmd waited in the pool: a live non-idle report in the
+            await self._await_central_season_report(hvac_mode, mode_reports_before)
+            # Re-check after season_cmd settled: a live non-idle report in the
             # target season (e.g. manual setpoint from the wall) must not be replaced by
             # *4*3100*#0#N##.
             still_needs_restore = self._central_reported_idle is not False or (
@@ -4377,12 +4392,20 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             # handled by `_write_four_zone_central_season`.
             # Decided before the season frame goes out, on what the central unit reported.
             leaves_idle = self._season_command_leaves_central_idle(hvac_mode)
+            season_changes = self._season_command_changes_season(hvac_mode)
+            mode_reports_before = self._central_mode_report_count
+            self._central_season_report_event.clear()
             # The restore follows only a season frame that was written: the frame is awaited.
             await self._send_central_command(command, "_central_echo", written_required=True)
+            # On cross-season switches, wait for the central unit's own protection/season report
+            # (*4*102/*4*202) before sending *4*3100*#0## so a fast gateway (F455, 4 ms ACK) does
+            # not push *4*3100*#0## while the 3550 is still processing the season change.
+            if leaves_idle and season_changes:
+                await self._await_central_season_report(hvac_mode, mode_reports_before)
             # Decision of 2026-11-18: the season frame alone leaves a 3550 in protection
             # or off; the last weekly program right behind it starts the program of that
             # season (live 3550 through F461 and F455, 2026-11-18).
-            # The decision is taken again after the season frame was written: a report of the
+            # The decision is taken again after the season frame settled: a report of the
             # central unit that came in while it waited (a manual setpoint) must not be replaced.
             if leaves_idle and self._season_command_leaves_central_idle(hvac_mode):
                 restore = OWNHeatingCommand.set_central_mode(where=self._bus_where, mode="auto")
@@ -4436,19 +4459,8 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     hvac_mode,
                 )
 
-    def _season_command_leaves_central_idle(self, hvac_mode: HVACMode) -> bool:
-        """Whether the season frame for ``hvac_mode`` alone would leave the 99-zone central unit idle.
-
-        Decided on what the central unit itself REPORTED in this session, never on what is shown
-        (an ``off`` asked for but not reported) or what was saved before a restart. True when it
-        reported protection or off, or a season other than the one requested: a 3550 then stays
-        in (or falls into) protection, so the last weekly program must follow. False when nothing
-        is known from the central unit (no report yet, or only the restored state) or when it
-        reported running in the requested season: the restore would replace a manual setpoint
-        by the program.
-        """
-        if self._central_reported_idle is True:
-            return True
+    def _effective_central_reported_season(self) -> str | None:
+        """Latest live season reported by this central unit or its zone reports on this gateway."""
         season = self._central_reported_season
         # A newer report of the central unit about one of its zones (``*4*210*#4##``) is its
         # season too. The gateway keeps it from the local central unit's reports only: a
@@ -4470,9 +4482,60 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             )
         ):
             season = plant_season
+        return season
+
+    def _season_command_changes_season(self, hvac_mode: HVACMode) -> bool:
+        """Whether ``hvac_mode`` switches the central unit away from its last reported season."""
+        season = self._effective_central_reported_season()
         if season is None:
             return False
-        return (season == SEASON_HEATING) != (hvac_mode == HVACMode.HEAT)
+        return bool((season == SEASON_HEATING) != (hvac_mode == HVACMode.HEAT))
+
+    async def _await_central_season_report(
+        self, hvac_mode: HVACMode, mode_reports_before: int
+    ) -> None:
+        """Wait briefly for the central unit's target-season mode report before ``*4*3100*...##``.
+
+        Skipped when no live event session is connected (disconnected or unit-test gateway doubles
+        without a live event stream). Returns as soon as a fresh operating-mode report from the
+        central unit confirms the target season (ignoring bare season echoes), or after
+        ``_CENTRAL_SEASON_REPORT_TIMEOUT``.
+        """
+        if getattr(self._gateway_handler, "is_connected", False) is not True:
+            return
+        target_heating = hvac_mode == HVACMode.HEAT
+        deadline = time.monotonic() + _CENTRAL_SEASON_REPORT_TIMEOUT
+        while True:
+            season = self._central_mode_reported_season
+            if (
+                self._central_mode_report_count > mode_reports_before
+                and season is not None
+                and (season == SEASON_HEATING) == target_heating
+            ):
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            self._central_season_report_event.clear()
+            try:
+                await asyncio.wait_for(self._central_season_report_event.wait(), timeout=remaining)
+            except TimeoutError:
+                return
+
+    def _season_command_leaves_central_idle(self, hvac_mode: HVACMode) -> bool:
+        """Whether the season frame for ``hvac_mode`` alone would leave the 99-zone central unit idle.
+
+        Decided on what the central unit itself REPORTED in this session, never on what is shown
+        (an ``off`` asked for but not reported) or what was saved before a restart. True when it
+        reported protection or off, or a season other than the one requested: a 3550 then stays
+        in (or falls into) protection, so the last weekly program must follow. False when nothing
+        is known from the central unit (no report yet, or only the restored state) or when it
+        reported running in the requested season: the restore would replace a manual setpoint
+        by the program.
+        """
+        if self._central_reported_idle is True:
+            return True
+        return self._season_command_changes_season(hvac_mode)
 
     def _note_central_reported_state(self, message: OWNHeatingEvent, idle: bool | None) -> None:
         """Keep what a report of the central unit itself says: ``idle`` (None: unchanged) and its season."""
@@ -4489,6 +4552,10 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         if isinstance(season, str):
             self._central_reported_season = season
             self._central_reported_season_at = time.monotonic()
+            if idle is not None:
+                self._central_mode_report_count += 1
+                self._central_mode_reported_season = season
+                self._central_season_report_event.set()
 
     async def _send_central_command(
         self, command: Any, slot: str, *, written_required: bool = False, refusal_raises: bool = False
