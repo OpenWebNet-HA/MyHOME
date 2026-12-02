@@ -1099,16 +1099,19 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         return ALL_ZONE_REQUESTS.get(self._model_key, {}).get(dimension)
 
     @callback
-    def watch_zone_actuators(self, where: str) -> CALLBACK_TYPE:
+    def watch_zone_actuators(self, where: str, *, poll: bool = True) -> CALLBACK_TYPE:
         """Ask for a heating zone's actuators (dimension 20) now and after every reconnect.
 
         Returns the callback that stops it. The zone is always recorded: whether the gateway
         refuses the request is decided when it is sent, once the in-band identity (WHO 13 /
         WHO 1013) has settled, so a model corrected after the entities were added is honoured.
+        Set ``poll=False`` on rename re-adds so the reconnect watch stays active without
+        emitting a redundant bus-wide Dimension 20 sweep.
         """
         where = _validate_zone_where(where)  # before the zone is counted: no phantom watch
         self._actuator_zones[where] = self._actuator_zones.get(where, 0) + 1
-        self.request_zone_dimension(where, 20)
+        if poll:
+            self.request_zone_dimension(where, 20)
 
         @callback
         def _unwatch() -> None:

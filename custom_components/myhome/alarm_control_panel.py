@@ -184,7 +184,8 @@ class MyHOMEAlarmControlPanel(MyHOMEEntity, AlarmControlPanelEntity):
     async def async_added_to_hass(self) -> None:
         """Register dispatcher listener when added to hass."""
         self._register_availability_listener()
-        await self.async_update()
+        if not self._has_been_removed:
+            await self.async_update()
 
     async def async_update(self) -> None:
         """Request status from the gateway."""

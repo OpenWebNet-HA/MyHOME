@@ -19,7 +19,7 @@ from homeassistant.const import (
     Platform,
     UnitOfTemperature,
 )
-from homeassistant.core import HomeAssistant, State, callback
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, State, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
@@ -96,7 +96,7 @@ from .gateway import (
     MyHOMEGatewayHandler,
 )
 from .gateway_events import note_central_unit_report
-from .myhome_device import MyHOMEEntity
+from .myhome_device import MyHOMEEntity, bind_entity_lifecycle
 from .poll_health import PollHealth
 from .thermo_switch import load_thermo_switch_subentries
 from .where_grammar import (
@@ -384,14 +384,21 @@ async def async_setup_entry(
             elif ent._central and (master := four_zone_central_zone(ent._where)) is not None:
                 zkey = f"#0#{master}{BUS_ROUTING}{ent._interface}" if ent._interface else f"#0#{master}"
             if zkey is not None:
-                runtime.entities.setdefault(PLATFORM, {})[zkey] = ent
 
                 @callback
-                def _untrack_climate(key: str = zkey, tracked: MyHOMEClimate = ent) -> None:
-                    if runtime.entities.get(PLATFORM, {}).get(key) is tracked:
-                        runtime.entities[PLATFORM].pop(key, None)
+                def _attach_climate(
+                    key: str = zkey, tracked: MyHOMEClimate = ent
+                ) -> CALLBACK_TYPE:
+                    runtime.entities.setdefault(PLATFORM, {})[key] = tracked
 
-                ent.async_on_remove(_untrack_climate)
+                    @callback
+                    def _untrack_climate() -> None:
+                        if runtime.entities.get(PLATFORM, {}).get(key) is tracked:
+                            runtime.entities[PLATFORM].pop(key, None)
+
+                    return _untrack_climate
+
+                bind_entity_lifecycle(ent, _attach_climate)
         async_add_entities(entity_list, *args, **kwargs)
 
     zones = ZoneDiscovery(hass, config_entry, runtime, build)
@@ -2237,9 +2244,11 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                         self._handle_central_season_update,
                     )
                 )
+                if self._standalone_detected:
+                    self._set_standalone_detected(True)
                 self.async_on_remove(self._forget_standalone_detected)
         zone_requests = not self._central and not is_probe(self._where)
-        if zone_requests and self._fan:
+        if not self._has_been_removed and zone_requests and self._fan:
             # A configured fan coil without its side: ask for it before the poll on add
             # (inside ``super().async_added_to_hass()``), which must not ask ``*#4*Z*11##``
             # blindly. A restored fan mode asks at the end of ``async_restore_last_state``.
@@ -2263,23 +2272,20 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             and (master_zone := four_zone_central_zone(self._where)) is not None
             and not self._master_zone_polling_blocked(master_zone)
         ):
-            watch = getattr(self._gateway_handler, "watch_zone_actuators", None)
-            if callable(watch):
-                self.async_on_remove(watch(master_zone))
+            self._watch_zone_actuators(master_zone)
         if zone_requests and _ZONE_WHERE.fullmatch(self._request_where):
             # hvac_action needs the actuators (dimension 20); without asking, it stays unknown
             # until one of them switches. The gateway asks again after a reconnect. A secondary
             # probe (WHERE >= 100) or 3-token split address (3#Z#N) is not a Dimension 20 target.
-            watch = getattr(self._gateway_handler, "watch_zone_actuators", None)
-            if callable(watch):
-                self.async_on_remove(watch(self._request_where))
+            self._watch_zone_actuators(self._request_where)
             # The silent-zone poll (#466, #932) runs on every gateway that serves its zones.
             # Whether this one does is decided inside the task, once the startup sweep and the
             # grace period are over: the roles on a shared bus can still settle after the
             # entities were added. So the task is scheduled when the gateway wants the poll
             # now, or while the sweep is still to run.
             if (
-                not self._interface_poll_refused
+                not self._has_been_removed
+                and not self._interface_poll_refused
                 and not is_actuator_where(self._where)
                 and target_hass is not None
                 and (

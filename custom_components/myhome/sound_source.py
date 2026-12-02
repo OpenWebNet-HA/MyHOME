@@ -317,6 +317,8 @@ class MyHOMESoundSource(MyHOMEEntity, MediaPlayerEntity):
         empty. Gateways that do not support it answer NACK, which costs nothing.
         """
         self._register_availability_listener()
+        if self._has_been_removed:
+            return
         if self._uses_who22_commands():
             await self._gateway_handler.send(
                 OWNSoundDiffusionCommand.start_rds(self._who22_addr())

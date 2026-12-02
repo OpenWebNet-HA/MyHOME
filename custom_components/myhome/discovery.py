@@ -31,6 +31,7 @@ import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -61,7 +62,7 @@ from .const import (
 from .data import MyHOMEConfigEntry, MyHOMERuntimeData, get_runtime_data
 from .expose import is_exposed_on_bus
 from .ignored import IgnoredAddresses
-from .myhome_device import MyHOMEEntity
+from .myhome_device import MyHOMEEntity, bind_entity_lifecycle
 from .thermo_switch import has_thermo_switch_subentry
 from .topology import entry_for_mac, peer_unique_id
 from .where_grammar import (
@@ -1974,7 +1975,10 @@ class PlatformDiscovery:
                 entity._legacy_compat_name = ctx.registry_entry.name
         self.known.add(*keys)
         for entity in created:
-            entity.async_on_remove(self.router.subscribe(self.who, keys, entity.handle_event))
+            bind_entity_lifecycle(
+                entity,
+                partial(self.router.subscribe, self.who, keys, entity.handle_event),
+            )
         return created
 
     # ── bus ─────────────────────────────────────────────────────────────

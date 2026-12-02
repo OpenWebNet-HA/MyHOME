@@ -111,7 +111,7 @@ from .expose import is_exposed_on_bus
 from .gateway import MyHOMEGatewayHandler
 from .ignored import IgnoredAddresses
 from .migrate import _carry_entity_customisations
-from .myhome_device import MyHOMEEntity
+from .myhome_device import MyHOMEEntity, bind_entity_lifecycle
 from .thermo_switch import load_thermo_switch_subentries
 from .topology import peer_unique_id
 from .typing_compat import as_any
@@ -947,17 +947,22 @@ async def async_setup_entry(
         full_act = f"{norm_where}{BUS_ROUTING}{norm_if}" if norm_if else norm_where
         ent_key = f"4-{full_act}-output-level"
         sensor_entities = runtime.entities.setdefault(PLATFORM, {})
-        sensor_entities[ent_key] = sensor
 
         @callback
-        def _forget_actuator_output(
+        def _attach_actuator_output(
             key: str = ent_key,
             s: MyHOMEActuatorOutputSensor = sensor,
-        ) -> None:
-            if sensor_entities.get(key) is s:
-                sensor_entities.pop(key, None)
+        ) -> CALLBACK_TYPE:
+            sensor_entities[key] = s
 
-        sensor.async_on_remove(_forget_actuator_output)
+            @callback
+            def _forget_actuator_output() -> None:
+                if sensor_entities.get(key) is s:
+                    sensor_entities.pop(key, None)
+
+            return _forget_actuator_output
+
+        bind_entity_lifecycle(sensor, _attach_actuator_output)
         return sensor
 
     def actuator_output_known_keys(ctx: DeviceContext) -> list[str]:
@@ -1087,28 +1092,33 @@ async def async_setup_entry(
             is_superseded=partial(_has_central_climate_config, zone, iface),
         )
         _apply_legacy_compat_name(sensor, reg)
-        known_climate_temp[pair] = sensor
-        temp_key = f"4-{_zone_key(zone, iface)}-temperature"
+        zkey = _zone_key(zone, iface)
+        temp_key = f"4-{zkey}-temperature"
+        route_key = f"climate_sensor_zone:{zkey}"
         sensor_entities = runtime.entities.setdefault(PLATFORM, {})
-        sensor_entities[temp_key] = sensor
 
         @callback
-        def _forget_climate_temp(
+        def _attach_climate_temp(
             p: tuple[str, str | None] = pair,
             k: str = temp_key,
+            rk: str = route_key,
             s: MyHOMEClimateTemperatureSensor = sensor,
-        ) -> None:
-            if known_climate_temp.get(p) is s:
-                known_climate_temp.pop(p, None)
-            if sensor_entities.get(k) is s:
-                sensor_entities.pop(k, None)
+        ) -> CALLBACK_TYPE:
+            known_climate_temp[p] = s
+            sensor_entities[k] = s
+            unsub_router = runtime.router.subscribe("4", [rk], s.handle_event)
 
-        sensor.async_on_remove(_forget_climate_temp)
-        sensor.async_on_remove(
-            runtime.router.subscribe(
-                "4", [f"climate_sensor_zone:{_zone_key(zone, iface)}"], sensor.handle_event
-            )
-        )
+            @callback
+            def _forget_climate_temp() -> None:
+                unsub_router()
+                if known_climate_temp.get(p) is s:
+                    known_climate_temp.pop(p, None)
+                if sensor_entities.get(k) is s:
+                    sensor_entities.pop(k, None)
+
+            return _forget_climate_temp
+
+        bind_entity_lifecycle(sensor, _attach_climate_temp)
         return sensor
 
     def _build_climate_humidity(
@@ -1144,28 +1154,33 @@ async def async_setup_entry(
             initial_value=initial_value,
             is_superseded=partial(_has_central_climate_config, zone, iface),
         )
-        known_climate_humidity[pair] = sensor
-        hum_key = f"4-{_zone_key(zone, iface)}-humidity"
+        zkey = _zone_key(zone, iface)
+        hum_key = f"4-{zkey}-humidity"
+        route_key = f"climate_sensor_zone:{zkey}"
         sensor_entities = runtime.entities.setdefault(PLATFORM, {})
-        sensor_entities[hum_key] = sensor
 
         @callback
-        def _forget_climate_humidity(
+        def _attach_climate_humidity(
             p: tuple[str, str | None] = pair,
             k: str = hum_key,
+            rk: str = route_key,
             s: MyHOMEClimateHumiditySensor = sensor,
-        ) -> None:
-            if known_climate_humidity.get(p) is s:
-                known_climate_humidity.pop(p, None)
-            if sensor_entities.get(k) is s:
-                sensor_entities.pop(k, None)
+        ) -> CALLBACK_TYPE:
+            known_climate_humidity[p] = s
+            sensor_entities[k] = s
+            unsub_router = runtime.router.subscribe("4", [rk], s.handle_event)
 
-        sensor.async_on_remove(_forget_climate_humidity)
-        sensor.async_on_remove(
-            runtime.router.subscribe(
-                "4", [f"climate_sensor_zone:{_zone_key(zone, iface)}"], sensor.handle_event
-            )
-        )
+            @callback
+            def _forget_climate_humidity() -> None:
+                unsub_router()
+                if known_climate_humidity.get(p) is s:
+                    known_climate_humidity.pop(p, None)
+                if sensor_entities.get(k) is s:
+                    sensor_entities.pop(k, None)
+
+            return _forget_climate_humidity
+
+        bind_entity_lifecycle(sensor, _attach_climate_humidity)
         return sensor
 
     live_climates = runtime.entities.get("climate", {})
@@ -2595,9 +2610,8 @@ class MyHOMEActuatorOutputSensor(MyHOMEEntity, SensorEntity):
             self._interface is not None
             and getattr(who4_target, "interface_zone_request_refused", False) is True
         )
-        watch = getattr(self._gateway_handler, "watch_zone_actuators", None)
-        if callable(watch) and not interface_refused:
-            self.async_on_remove(watch(self._full_where))
+        if not interface_refused:
+            self._watch_zone_actuators(self._full_where)
 
     async def async_update(self) -> None:
         """Request Dimension 20 status for this actuator on gateways that forward it."""

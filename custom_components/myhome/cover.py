@@ -2464,7 +2464,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         runtime = get_runtime_data(entry) if entry is not None else None
         if runtime is not None:
             runtime.entities.setdefault(PLATFORM, {})[str(self._device_id)] = self
-        if self._advanced and not self._restored_in_add:
+        if not self._has_been_removed and self._advanced and not self._restored_in_add:
             record = await self._async_last_restore_record()
             self._restore_last_run(record)
             self._restore_strategy_state(record)
@@ -5985,6 +5985,7 @@ class MyHOMEImpulseCover(MyHOMEEntity, CoverEntity):
         # relay may still be energised, so the next command and the removal retry the OFF.
         self._off_pending = False
         self._travel_timer_cancel: CALLBACK_TYPE | None = None
+        self._travel_deadline: float | None = None
 
         self._attr_extra_state_attributes = {
             "where": self._where,
@@ -6042,23 +6043,24 @@ class MyHOMEImpulseCover(MyHOMEEntity, CoverEntity):
         if self._access is not None:
             self._access.hass = self.hass
             # A latched fault must survive a restart or reload: it is only cleared on site.
-            last_state = await self.async_get_last_state()
-            fault = last_state.attributes.get("fault_reason") if last_state is not None else None
-            if not fault and last_state is not None and last_state.state == STATE_UNAVAILABLE:
-                try:
-                    extra = await self.async_get_last_extra_data()
-                    extra_dict = extra.as_dict() if extra is not None else None
-                except Exception as err:  # pylint: disable=broad-except  # not registered with the restore cache
-                    LOGGER.warning(
-                        "%s: Could not read extra restore data while restoring latched fault: %s",
-                        self._display_name,
-                        err,
-                    )
-                    extra_dict = None
-                if isinstance(extra_dict, Mapping):
-                    fault = extra_dict.get("fault_reason")
-            if isinstance(fault, str) and fault:
-                self._access.restore_fault(fault)
+            if not self._has_been_removed:
+                last_state = await self.async_get_last_state()
+                fault = last_state.attributes.get("fault_reason") if last_state is not None else None
+                if not fault and last_state is not None and last_state.state == STATE_UNAVAILABLE:
+                    try:
+                        extra = await self.async_get_last_extra_data()
+                        extra_dict = extra.as_dict() if extra is not None else None
+                    except Exception as err:  # pylint: disable=broad-except  # not registered with the restore cache
+                        LOGGER.warning(
+                            "%s: Could not read extra restore data while restoring latched fault: %s",
+                            self._display_name,
+                            err,
+                        )
+                        extra_dict = None
+                    if isinstance(extra_dict, Mapping):
+                        fault = extra_dict.get("fault_reason")
+                if isinstance(fault, str) and fault:
+                    self._access.restore_fault(fault)
         if self._state_sensor and self.hass is not None:
             @callback
             def _sensor_state_changed(event: Any) -> None:
@@ -6073,6 +6075,13 @@ class MyHOMEImpulseCover(MyHOMEEntity, CoverEntity):
             )
             initial_state = self.hass.states.get(self._state_sensor)
             self._handle_sensor_update(initial_state.state if initial_state is not None else None)
+        if self._has_been_removed and (self._attr_is_opening or self._attr_is_closing):
+            remaining = (
+                max(0.0, self._travel_deadline - time.monotonic())
+                if self._travel_deadline is not None
+                else self._travel_time
+            )
+            self._arm_travel_timer(closing=bool(self._attr_is_closing), delay=remaining)
 
     @callback
     def _handle_sensor_update(self, state_str: str | None) -> None:
@@ -6101,10 +6110,32 @@ class MyHOMEImpulseCover(MyHOMEEntity, CoverEntity):
         self._cancel_travel_timer()
         self._publish_state()
 
-    def _cancel_travel_timer(self) -> None:
+    def _cancel_travel_timer(self, *, clear_deadline: bool = True) -> None:
         if self._travel_timer_cancel is not None:
             self._travel_timer_cancel()
             self._travel_timer_cancel = None
+        if clear_deadline:
+            self._travel_deadline = None
+
+    @callback
+    def _arm_travel_timer(self, *, closing: bool, delay: float | None = None) -> None:
+        """Arm the estimated motion travel timer for an opening or closing run."""
+        self._cancel_travel_timer()
+        wait = self._travel_time if delay is None else max(0.0, delay)
+        self._travel_deadline = time.monotonic() + wait
+        if self.hass is not None:
+
+            @callback
+            def _finish(_now: Any = None) -> None:
+                self._travel_timer_cancel = None
+                self._travel_deadline = None
+                self._attr_is_opening = False
+                self._attr_is_closing = False
+                if self._state_sensor is None:
+                    self._attr_is_closed = closing
+                self._publish_state()
+
+            self._travel_timer_cancel = async_call_later(self.hass, wait, _finish)
 
     @property
     def _last_handover(self) -> float:
@@ -6418,18 +6449,8 @@ class MyHOMEImpulseCover(MyHOMEEntity, CoverEntity):
         if intent is Intent.OPEN:
             self._attr_is_closed = False
         self._publish_state()
-        if intent is not Intent.STOP and self.hass is not None:
-
-            @callback
-            def _finish(_now: Any = None) -> None:
-                self._travel_timer_cancel = None
-                self._attr_is_opening = False
-                self._attr_is_closing = False
-                if self._state_sensor is None:
-                    self._attr_is_closed = intent is Intent.CLOSE
-                self._publish_state()
-
-            self._travel_timer_cancel = async_call_later(self.hass, self._travel_time, _finish)
+        if intent is not Intent.STOP:
+            self._arm_travel_timer(closing=intent is Intent.CLOSE)
 
     async def _async_pulse(self, intent: Intent, effect: Effect) -> PulseOutcome:
         """Pulse the relay for an approved request and show the expected motion.
@@ -6705,31 +6726,11 @@ class MyHOMEImpulseCover(MyHOMEEntity, CoverEntity):
                 self._attr_is_opening = True
                 self._attr_is_closing = False
                 self._attr_is_closed = False
-                self._cancel_travel_timer()
-
-                @callback
-                def _finish_open(_now: Any = None) -> None:
-                    self._travel_timer_cancel = None
-                    self._attr_is_opening = False
-                    self._attr_is_closed = False
-                    self._publish_state()
-
-                if self.hass is not None:
-                    self._travel_timer_cancel = async_call_later(self.hass, self._travel_time, _finish_open)
+                self._arm_travel_timer(closing=False)
             else:
                 self._attr_is_closing = True
                 self._attr_is_opening = False
-                self._cancel_travel_timer()
-
-                @callback
-                def _finish_close(_now: Any = None) -> None:
-                    self._travel_timer_cancel = None
-                    self._attr_is_closing = False
-                    self._attr_is_closed = True
-                    self._publish_state()
-
-                if self.hass is not None:
-                    self._travel_timer_cancel = async_call_later(self.hass, self._travel_time, _finish_close)
+                self._arm_travel_timer(closing=True)
         self._publish_state()
 
     async def async_will_remove_from_hass(self) -> None:
@@ -6740,7 +6741,7 @@ class MyHOMEImpulseCover(MyHOMEEntity, CoverEntity):
         await self._async_wait_off_task()
         if self._off_pending:
             await self._async_send_off()
-        self._cancel_travel_timer()
+        self._cancel_travel_timer(clear_deadline=False)
         if self._access is not None:
             await self._access.async_shutdown()
         await super().async_will_remove_from_hass()

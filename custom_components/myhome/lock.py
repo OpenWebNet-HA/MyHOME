@@ -446,6 +446,12 @@ class MyHOMELock(MyHOMEEntity, LockEntity):
         self._attr_is_locked = True
         self._publish_state()
 
+    async def async_added_to_hass(self) -> None:
+        """Re-arm the auto-relock timer if renamed while unlocked."""
+        await super().async_added_to_hass()
+        if self._has_been_removed and self._attr_is_locked is False:
+            self._schedule_auto_relock()
+
     async def async_will_remove_from_hass(self) -> None:
         self._cancel_auto_relock()
         await super().async_will_remove_from_hass()
