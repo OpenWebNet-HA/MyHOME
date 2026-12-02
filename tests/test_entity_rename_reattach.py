@@ -1475,5 +1475,22 @@ async def test_light_group_handles_disabled_and_reenabled_members(
     await hass.async_block_till_done()
     assert hass.states.get("light.living_group").state == "off"
 
+    # HA 2026.12+ sync_restored_state writes a restored unavailable placeholder before listeners run;
+    # re-enabling a member must ignore that placeholder and wait for the live state instead.
+    ent_reg.async_update_entity("light.spot_12", disabled_by=er.RegistryEntryDisabler.USER)
+    await hass.async_block_till_done()
+    grp_ent.handle_event(OWNEvent.parse("*1*1*#1##"))
+    await hass.async_block_till_done()
+    assert hass.states.get("light.living_group").state == "on"
+
+    hass.states.async_set("light.spot_11", STATE_UNAVAILABLE, {"restored": True})
+    ent_reg.async_update_entity("light.spot_11", disabled_by=None)
+    await hass.async_block_till_done()
+    assert grp_ent._member_entity_ids == ["light.spot_11"]
+    assert hass.states.get("light.living_group").state == "on"
+    hass.states.async_set("light.spot_11", STATE_OFF)
+    await hass.async_block_till_done()
+    assert hass.states.get("light.living_group").state == "off"
+
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()

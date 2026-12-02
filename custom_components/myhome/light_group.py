@@ -19,6 +19,7 @@ from homeassistant.components.light import (  # type: ignore[attr-defined]
     ColorMode,
     LightEntity,
 )
+from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, State, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
@@ -224,7 +225,11 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
                         self._attr_available = True
                     self.async_write_ha_state()
                     return
-                has_state = self.hass.states.get(entity_id) is not None
+                member_state = self.hass.states.get(entity_id)
+                has_state = member_state is not None and not (
+                    member_state.state == STATE_UNAVAILABLE
+                    and member_state.attributes.get("restored") is True
+                )
                 self._refresh_member_tracking(warn_missing=False, update_state=has_state)
                 if has_state:
                     self.async_write_ha_state()
