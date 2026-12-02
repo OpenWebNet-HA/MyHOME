@@ -21,6 +21,7 @@ writes to its built-in master zone, while subordinate zones 3 and 4 are written 
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from pathlib import Path
@@ -3124,6 +3125,9 @@ def test_four_zone_zero_padded_bus_where_and_health_address(hass: HomeAssistant)
     assert cu_routed._bus_where == "#0#1"
     assert cu_routed._health_address == (4, "#0#1#4#01")
 
+    cu._who = "invalid"
+    assert cu._health_address is None
+
 
 async def test_four_zone_controlled_zone_grammar_and_request_where(hass: HomeAssistant) -> None:
     """#Z#C (including #4#C) is central-addressed, zone-level in gateway.py, resolves _request_where to Z; #0#0 never polls."""
@@ -3353,6 +3357,11 @@ def test_rehome_master_output_sensors_matches_mac_case_insensitively(hass: HomeA
         identifiers={(DOMAIN, f"{MAC}-4-1")},
         name="Climate Zone 1",
     )
+    other_dev = devices.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, f"{MAC}-1-11")},
+        name="Light 11",
+    )
     registry = er.async_get(hass)
     sensor_ent = registry.async_get_or_create(
         "sensor",
@@ -3360,6 +3369,13 @@ def test_rehome_master_output_sensors_matches_mac_case_insensitively(hass: HomeA
         f"{MAC.upper()}-4-1#1-output-level",
         config_entry=entry,
         device_id=z1_dev.id,
+    )
+    other_who_sensor = registry.async_get_or_create(
+        "sensor",
+        DOMAIN,
+        f"{MAC}-1-1#1-output-level",
+        config_entry=entry,
+        device_id=other_dev.id,
     )
 
     discovery = ZoneDiscovery(hass, entry, runtime, lambda _ctx, _cfg: MagicMock())
@@ -3371,6 +3387,9 @@ def test_rehome_master_output_sensors_matches_mac_case_insensitively(hass: HomeA
     cu_dev = devices.async_get(rehomed.device_id)
     assert cu_dev is not None
     assert (DOMAIN, f"{MAC}-4-#0#1") in cu_dev.identifiers
+    untouched = registry.async_get(other_who_sensor.entity_id)
+    assert untouched is not None
+    assert untouched.device_id == other_dev.id
 
 
 def test_four_zone_season_switch_to_antifreeze_clears_stale_local_target(hass: HomeAssistant) -> None:
@@ -3821,6 +3840,88 @@ async def test_unified_four_zone_central_enables_and_polls_master_zone_humidity(
     )
     assert cu99._humidity is False
     assert cu99._request_zone_dimension(60) is False
+
+    # Post-discovery startup poll coalesces Dim 60 against master zone (plain and F422-routed),
+    # and skips Dim 60 when unified_master is False.
+    gw_poll = _gateway("F461")
+    gw_poll._who4_startup_poll_lock = asyncio.Lock()
+    gw_poll.wait_for_initial_discovery = AsyncMock()
+    gw_poll.wait_for_zone_requests = AsyncMock()
+    gw_poll.humidity_request_refused = False
+    gw_poll.request_zone_dimension = MagicMock()
+    gw_poll.send_status_request = AsyncMock()
+
+    cu_poll = MyHOMEClimate(
+        hass=hass,
+        name="Central Unit 01",
+        device_id="4-#0#1",
+        who="4",
+        where="#0#1",
+        heating=True,
+        cooling=True,
+        fan=False,
+        humidity=True,
+        standalone=False,
+        central=True,
+        manufacturer="BTicino",
+        model="Central Unit (4-zone)",
+        gateway=gw_poll,
+    )
+    cu_poll.hass = hass
+    cu_poll.entity_id = "climate.central_unit_01_poll"
+    cu_poll.async_write_ha_state = MagicMock()
+    await cu_poll._async_poll_after_discovery()
+    assert ("1", 60) in [call.args for call in gw_poll.request_zone_dimension.call_args_list]
+    assert "*#4*1*60##" not in [str(c.args[0]) for c in gw_poll.send_status_request.await_args_list]
+
+    gw_poll.request_zone_dimension.reset_mock()
+    gw_poll.send_status_request.reset_mock()
+    cu_poll_routed = MyHOMEClimate(
+        hass=hass,
+        name="Central Unit 01 Bus 01",
+        device_id="4-#0#1#4#01",
+        who="4",
+        where="#0#1",
+        interface="01",
+        heating=True,
+        cooling=True,
+        fan=False,
+        humidity=True,
+        standalone=False,
+        central=True,
+        manufacturer="BTicino",
+        model="Central Unit (4-zone)",
+        gateway=gw_poll,
+    )
+    cu_poll_routed.hass = hass
+    cu_poll_routed.entity_id = "climate.central_unit_01_routed_poll"
+    cu_poll_routed.async_write_ha_state = MagicMock()
+    await cu_poll_routed._async_poll_after_discovery()
+    assert ("1#4#01", 60) in [call.args for call in gw_poll.request_zone_dimension.call_args_list]
+
+    gw_poll.request_zone_dimension.reset_mock()
+    cu_poll_sep = MyHOMEClimate(
+        hass=hass,
+        name="Central Unit 01 Separate",
+        device_id="4-#0#1",
+        who="4",
+        where="#0#1",
+        heating=True,
+        cooling=True,
+        fan=False,
+        humidity=True,
+        standalone=False,
+        central=True,
+        unified_master=False,
+        manufacturer="BTicino",
+        model="Central Unit (4-zone)",
+        gateway=gw_poll,
+    )
+    cu_poll_sep.hass = hass
+    cu_poll_sep.entity_id = "climate.central_unit_01_sep_poll"
+    cu_poll_sep.async_write_ha_state = MagicMock()
+    await cu_poll_sep._async_poll_after_discovery()
+    assert all(call.args[1] != 60 for call in gw_poll.request_zone_dimension.call_args_list)
 
 
 def test_four_zone_discovery_central_flag_and_output_suffix_bounds(hass: HomeAssistant) -> None:
