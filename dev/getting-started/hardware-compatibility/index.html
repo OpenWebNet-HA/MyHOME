@@ -2000,12 +2000,36 @@
 <td>Full high-speed multi-session support</td>
 </tr>
 <tr>
+<td><strong>F459</strong></td>
+<td>OpenWebNet / HMAC</td>
+<td>4 workers</td>
+<td>50 ms</td>
+<td>❌ Manual</td>
+<td>Web server gateway (F454 successor; WHO 4 humidity DIM 60, WHO 5/8/16/22)</td>
+</tr>
+<tr>
 <td><strong>F455</strong></td>
 <td>OpenWebNet / HMAC</td>
 <td>4 workers</td>
 <td>50 ms</td>
 <td>✅ Port 49153</td>
-<td>Basic gateway (single SCS bus)</td>
+<td>Basic gateway (single SCS bus; HMAC-SHA1 / numeric OPEN)</td>
+</tr>
+<tr>
+<td><strong>F450</strong></td>
+<td>OpenWebNet</td>
+<td>1 worker</td>
+<td>100 ms</td>
+<td>❌ Manual</td>
+<td>BACnet / OpenWebNet thermoregulation gateway (WHO 4 only via bacclient)</td>
+</tr>
+<tr>
+<td><strong>F460</strong></td>
+<td>OpenWebNet / HMAC</td>
+<td>4 workers</td>
+<td>50 ms</td>
+<td>❌ Manual</td>
+<td>DIN Ethernet Web Server (mandatory HMAC-SHA256; non-localhost BlockWho restricted)</td>
 </tr>
 <tr>
 <td><strong>F461</strong></td>
@@ -2014,6 +2038,14 @@
 <td>50 ms</td>
 <td>❌ Manual</td>
 <td>Compact DIN Ethernet Web Server</td>
+</tr>
+<tr>
+<td><strong>3488 / 067259</strong></td>
+<td>OpenWebNet / HMAC</td>
+<td>2 workers</td>
+<td>50 ms</td>
+<td>❌ Manual</td>
+<td>7" HOMETOUCH colour touch screen (SMARTDES, local OpenWebNet server on port 20000)</td>
 </tr>
 <tr>
 <td><strong>MH202</strong></td>
@@ -2127,13 +2159,13 @@
 <td style="text-align: left;"><strong>Door Entry</strong></td>
 <td style="text-align: center;"><code>6</code></td>
 <td style="text-align: left;"><code>lock</code>, event bus</td>
-<td style="text-align: left;">Entrance panel door locks (<code>4000</code>–<code>4099</code>) and indoor-unit releases — <em>requires a gateway that routes <code>WHO 6</code> and sees the door-entry riser (<code>MH200</code>, <code>MH202</code>, <code>F453</code>; unverified: <code>F453AV</code>, <code>F452</code>, <code>F452V</code>, <code>H4684</code>, <code>H4890</code>, <code>MH201</code>, <code>MH200N</code>); <code>F454</code> / <code>F459</code> route only <code>WHO 8</code></em></td>
+<td style="text-align: left;">Entrance panel door locks (<code>4000</code>–<code>4099</code>) and indoor-unit releases — <em>requires a gateway that routes <code>WHO 6</code> and sees the door-entry riser (<code>MH200</code>, <code>MH202</code>, <code>F453</code>, <code>F453AV</code>, <code>H4684</code>, <code>MH200N</code>, <code>L4686SDK</code>; unverified: <code>F452</code>, <code>F452V</code>, <code>H4890</code>); <code>F454</code> / <code>F459</code> / <code>3488</code> route only <code>WHO 8</code>; <code>F450</code> / <code>F455</code> / <code>F460</code> / <code>F461</code> / <code>MH201</code> / <code>MyHomeServer1</code> lack WHO 6</em></td>
 </tr>
 <tr>
 <td style="text-align: left;"><strong>Video Door Entry / Intercom</strong></td>
 <td style="text-align: center;"><code>8</code></td>
 <td style="text-align: left;">event bus</td>
-<td style="text-align: left;">2-wire entrance panels (<code>PE1</code>–<code>PE4</code>) — <em>requires a gateway that sees the door-entry riser (<code>F454</code>, <code>F459</code>; unverified: <code>F453AV</code>, <code>F452</code>, <code>F452V</code>; or <code>MH200</code>/<code>MH200N</code>/<code>MH202</code> when the riser reaches their bus)</em></td>
+<td style="text-align: left;">2-wire entrance panels (<code>PE1</code>–<code>PE4</code>) — <em>requires a gateway that sees the door-entry riser (<code>F454</code>, <code>F459</code>, <code>3488</code>; unverified: <code>F453AV</code>, <code>F452</code>, <code>F452V</code>; or <code>MH200</code>/<code>MH200N</code>/<code>MH202</code> when the riser reaches their bus)</em></td>
 </tr>
 <tr>
 <td style="text-align: left;"><strong>Gateway Diagnostics</strong></td>
@@ -2163,7 +2195,7 @@
 <td style="text-align: left;"><strong>Sound Diffusion</strong></td>
 <td style="text-align: center;"><code>22</code></td>
 <td style="text-align: left;"><code>media_player</code>, <code>number</code>, <code>button</code></td>
-<td style="text-align: left;">F500, F500N, F500COAX FM RDS tuners (<code>5#2#S</code> / <code>2#S</code>, including <code>WHO 22</code>-only gateways <code>MyHomeServer1</code>, <code>F461</code>) and active-source area tracking (<code>4#&lt;area&gt;</code>)</td>
+<td style="text-align: left;">F500, F500N, F500COAX FM RDS tuners (<code>5#2#S</code> / <code>2#S</code>, including <code>WHO 22</code>-only gateways <code>3488</code>, <code>MyHomeServer1</code>, <code>F460</code>, <code>F461</code>) and active-source area tracking (<code>4#&lt;area&gt;</code>)</td>
 </tr>
 <tr>
 <td style="text-align: left;"><strong>Scenario Control (CEN+)</strong></td>
@@ -2175,7 +2207,7 @@
 </table>
 <div class="admonition important">
 <p class="admonition-title">Important</p>
-<p><strong>Door Entry &amp; Intercom (<code>WHO = 6 / 8</code>) — <code>MH</code> vs <code>AV</code> Bus Separation</strong>: BTicino 2-wire door entry (<code>AV</code> SCS riser) and home automation (<code>MH</code> SCS bus) are physically separate buses unless bridged through an <code>F422</code> SCS/SCS interface; an A/V gateway (<code>F454</code>, <code>F459</code>, <code>F453AV</code>) connects to the <code>AV</code> riser itself. Dual-bus indoor touchscreens such as <strong>HomeTouch <code>3488</code></strong> have isolated <code>MH SCS BUS</code> and <code>AV SCS BUS</code> terminals (they do <strong>not</strong> bridge door-entry frames onto <code>MH</code>) and do <strong>not</strong> run a local OpenWebNet server on TCP port <code>20000</code>. Gateways without the <code>bt_vct</code> door-entry translator (<strong><code>MyHomeServer1</code></strong>, <strong><code>F455</code></strong>, <strong><code>F461</code></strong>, <strong><code>F450</code></strong>, <strong><code>F460</code></strong>) NACK <code>*6*10*&lt;where&gt;##</code> with <code>*#*0##</code>, and so do <strong><code>F454</code></strong> / <strong><code>F459</code></strong>, whose <code>bt_vct</code> handles <code>WHO 8</code> only. On such plants, either drive gates/strikes via an <code>MH</code>-bus dry-contact relay (<code>F411/2</code>, <code>F411/1N</code>, or <code>F411/4</code> with interposing relays; <code>WHO = 1</code> impulse cover) or add a gateway that routes <code>WHO 6</code> and sees the riser (<code>MH200</code>, <code>MH202</code>, <code>F453</code>) in <strong>Shared Bus → Secondary</strong> mode with <code>WHO 6</code> (and <code>WHO 8</code> for doorbells) delegated to it.</p>
+<p><strong>Door Entry &amp; Intercom (<code>WHO = 6 / 8</code>) — <code>MH</code> vs <code>AV</code> Bus Separation</strong>: BTicino 2-wire door entry (<code>AV</code> SCS riser) and home automation (<code>MH</code> SCS bus) are physically separate buses unless bridged through an <code>F422</code> SCS/SCS interface; an A/V gateway (<code>F454</code>, <code>F459</code>, <code>F453AV</code>) connects to the <code>AV</code> riser itself. Dual-bus indoor touchscreens such as <strong>HomeTouch <code>3488</code></strong> (Legrand <code>067259</code>, <code>SMARTDES</code> firmware) have isolated <code>MH SCS BUS</code> and <code>AV SCS BUS</code> terminals (they do <strong>not</strong> bridge door-entry frames onto <code>MH</code>); while <code>3488</code> does run a local HMAC-authenticated OpenWebNet server on TCP port <code>20000</code> for <code>MH</code> automation, climate, energy, and <code>WHO 22</code> (<code>IsGateway=1</code>, <code>ForceHMAC=1</code>, verified live on firmware <code>3.2.5</code>), its <code>bt_vct</code> translator handles <code>WHO 8</code> only and rejects <code>WHO 6</code>. Gateways without the <code>bt_vct</code> door-entry translator (<strong><code>MyHomeServer1</code></strong>, <strong><code>F455</code></strong>, <strong><code>F461</code></strong>, <strong><code>F450</code></strong>, <strong><code>F460</code></strong>) NACK <code>*6*10*&lt;where&gt;##</code> with <code>*#*0##</code>, and so do <strong><code>3488</code></strong>, <strong><code>F454</code></strong>, and <strong><code>F459</code></strong>, whose <code>bt_vct</code> handles <code>WHO 8</code> only. On such plants, either drive gates/strikes via an <code>MH</code>-bus dry-contact relay (<code>F411/2</code>, <code>F411/1N</code>, or <code>F411/4</code> with interposing relays; <code>WHO = 1</code> impulse cover) or add a gateway that routes <code>WHO 6</code> and sees the riser (<code>MH200</code>, <code>MH202</code>, <code>F453</code>) in <strong>Shared Bus → Secondary</strong> mode with <code>WHO 6</code> (and <code>WHO 8</code> for doorbells) delegated to it.</p>
 </div>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
@@ -2198,8 +2230,8 @@
 <tr>
 <td style="text-align: left;"><strong>MH202</strong></td>
 <td style="text-align: left;">WHO 1, 2, 4, 5, 16, 18</td>
-<td style="text-align: left;">WHO 1, 2, 5, 18 (firmware drops <code>*#4*0##</code>, <code>*#16*0*5##</code>)</td>
-<td style="text-align: left;">Burglar Alarm (<code>*#5*0##</code>) and Energy (<code>*#18*51*...</code>) queries. WHO 4 and WHO 16 are advertised, but the <code>010024</code> firmware drops <code>*#4*0##</code> and <code>*#16*0*5##</code> (own-firmware-oracle), so the sweep leaves both out; climate zones are polled with <code>*#4*&lt;WHERE&gt;##</code> (#866).</td>
+<td style="text-align: left;">WHO 1, 2, 5, 16, 18 (firmware drops <code>*#4*0##</code>)</td>
+<td style="text-align: left;">Burglar Alarm (<code>*#5*0##</code>), Sound (<code>bt_difson</code> firmware-verified, own-firmware-oracle), and Energy (<code>*#18*51*...</code>) queries. The <code>010024</code> firmware drops <code>*#4*0##</code> (own-firmware-oracle), so climate zones are polled with <code>*#4*&lt;WHERE&gt;##</code> (#866).</td>
 </tr>
 <tr>
 <td style="text-align: left;"><strong>H4890 / AM4890</strong></td>
@@ -2209,15 +2241,39 @@
 </tr>
 <tr>
 <td style="text-align: left;"><strong>F454</strong></td>
-<td style="text-align: left;">WHO 1, 2, 4, 16, 18</td>
-<td style="text-align: left;">WHO 1, 2, 16, 18 (firmware drops <code>*#4*0##</code>; <code>*#4*0#0*20##</code> sent in place of <code>*#4*0##</code>)</td>
-<td style="text-align: left;">Full lighting, cover, sound (<code>bt_difson</code> firmware-verified), and energy meter 51 queries. The <code>020051</code> firmware drops <code>*#4*0##</code> (own-firmware-oracle), so the sweep asks every actuator in its place (<code>*#4*0#0*20##</code>); zones are polled with <code>*#4*&lt;WHERE&gt;##</code> (#629, #866). Alarm query omitted.</td>
+<td style="text-align: left;">WHO 1, 2, 4, 5, 16, 18</td>
+<td style="text-align: left;">WHO 1, 2, 5, 16, 18 (firmware drops <code>*#4*0##</code>; <code>*#4*0#0*20##</code> sent in place of <code>*#4*0##</code>)</td>
+<td style="text-align: left;">Full lighting, cover, burglar alarm (<code>cosoai</code> on <code>scsai:21001</code>, confirmed in live corpus), sound (<code>bt_difson</code> firmware-verified), and energy meter 51 queries. The <code>020051</code> firmware drops <code>*#4*0##</code> (own-firmware-oracle), so the sweep asks every actuator in its place (<code>*#4*0#0*20##</code>); zones are polled with <code>*#4*&lt;WHERE&gt;##</code> (#629, #866).</td>
 </tr>
 <tr>
-<td style="text-align: left;"><strong>F452 / F453 / F453AV</strong></td>
+<td style="text-align: left;"><strong>F459</strong></td>
+<td style="text-align: left;">WHO 1, 2, 4, 5, 16, 18</td>
+<td style="text-align: left;">WHO 1, 2, 5, 16, 18 (firmware drops <code>*#4*0##</code>; <code>*#4*0#0*20##</code> sent in place of <code>*#4*0##</code>)</td>
+<td style="text-align: left;">Lighting, cover, burglar alarm (<code>cosoai</code> on <code>scsai:21001</code>), sound (<code>bt_difson</code> firmware-verified, own-firmware-oracle), and energy meter 51 queries. The <code>020105</code> firmware drops <code>*#4*0##</code> (own-firmware-oracle), so the sweep asks every actuator in its place (<code>*#4*0#0*20##</code>); zones are polled with <code>*#4*&lt;WHERE&gt;*0##</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>F452 / F452V</strong></td>
 <td style="text-align: left;">WHO 1, 2, 4, 16, 18</td>
 <td style="text-align: left;">WHO 1, 2, 4, 16, 18</td>
-<td style="text-align: left;">Lighting, cover, climate, sound (<code>bt_difson</code> firmware-verified on F453/F453AV), and energy meter 51 queries. Alarm query omitted.</td>
+<td style="text-align: left;">Lighting, cover, climate, sound (unmeasured class default), and energy meter 51 queries. Alarm query omitted.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>F453 / F453AV</strong></td>
+<td style="text-align: left;">WHO 1, 2, 4, 5, 16, 18</td>
+<td style="text-align: left;">WHO 1, 2, 5, 16, 18 (firmware drops <code>*#4*0##</code>; <code>*#4*0#0*20##</code> sent in place of <code>*#4*0##</code>)</td>
+<td style="text-align: left;">Lighting, cover, climate, burglar alarm (<code>bt_alarm</code> firmware-verified on F453/F453AV), sound (<code>bt_difson</code> firmware-verified on F453/F453AV), and energy meter 51 queries. On Gen B (<code>F453</code>/<code>F453AV</code>), <code>*#4*0##</code> polls non-existent zone 0 point-to-point (own-firmware-oracle <code>findings/bt-termo.md</code> QUIRK-15) and stalls with 0 replies on physical plants, so the sweep asks every actuator in its place (<code>*#4*0#0*20##</code>) and each climate zone asks <code>*#4*&lt;WHERE&gt;*0##</code> itself.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>3488 / 067259</strong></td>
+<td style="text-align: left;">WHO 1, 2, 4, 18</td>
+<td style="text-align: left;">WHO 1, 2, 18 (firmware drops <code>*#4*0##</code>; <code>*#4*#0##</code>, <code>*#4*0#0*20##</code> sent in place of <code>*#4*0##</code>)</td>
+<td style="text-align: left;">HOMETOUCH 7" touch screen (SMARTDES, local HMAC OpenWebNet server on TCP port 20000): lighting, cover, climate, and energy meter 51 queries. Sound is WHO 22 only (no <code>bt_difson</code>; WHO 16 refused, own-firmware-oracle <code>030205</code>). The firmware drops <code>*#4*0##</code>, so the sweep asks the central unit's status (<code>*#4*#0##</code>) and every actuator (<code>*#4*0#0*20##</code>) in its place; zones are polled with <code>*#4*&lt;WHERE&gt;##</code> (confirmed live on fw 3.2.5). Alarm query omitted.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>F460</strong></td>
+<td style="text-align: left;">WHO 1, 2, 4, 18</td>
+<td style="text-align: left;">WHO 1, 2, 18 (firmware drops <code>*#4*0##</code>; <code>*#4*#0##</code>, <code>*#4*0#0*20##</code> sent in place of <code>*#4*0##</code>)</td>
+<td style="text-align: left;">Same AArch64 translator stack as F461 (WHO 22 sound only, no <code>bt_difson</code>; drops <code>*#4*0##</code>, so the sweep asks <code>*#4*#0##</code> and <code>*#4*0#0*20##</code> in its place; alarm query omitted). Stock <code>cfg/openserver</code> sets <code>BlockWho</code> on non-localhost TCP clients (startup sweep skipped over remote LAN; full sweep runs on localhost/<code>127.0.0.1</code>).</td>
 </tr>
 <tr>
 <td style="text-align: left;"><strong>F461</strong></td>
@@ -2229,7 +2285,13 @@
 <td style="text-align: left;"><strong>F455</strong></td>
 <td style="text-align: left;">WHO 1, 2, 4, 18</td>
 <td style="text-align: left;">WHO 1, 2, 18 (firmware drops <code>*#4*0##</code>; <code>*#4*0#0*20##</code> sent in place of <code>*#4*0##</code>)</td>
-<td style="text-align: left;">Entry-level gateway: lighting, cover, and energy meter 51 queries. Not in own-firmware-oracle; a physical F455 1.0.76 ACKed <code>*#4*0##</code> after 9.1 s with no zone frame although its zones answer single reads (<code>tests/fixtures/traces/issue_466</code>), so the sweep asks every actuator in its place (<code>*#4*0#0*20##</code>); a climate zone that stays silent is asked read by read after the sweep (#466, #932). Sound (WHO 16/22) and Alarm (WHO 5) omitted per installer manual.</td>
+<td style="text-align: left;">Entry-level bare-metal gateway (<code>F455_1_1_2.bin</code> disassembly + live 1.0.76): lighting, cover, and energy meter 51 queries. A physical F455 1.0.76 ACKed <code>*#4*0##</code> after 9.1 s with no zone frame although its zones answer single reads (<code>tests/fixtures/traces/issue_466</code>), so the sweep asks every actuator in its place (<code>*#4*0#0*20##</code>); a climate zone that stays silent is asked read by read after the sweep (#466, #932). Sound (WHO 16/22) absent; Alarm (WHO 5) omitted from sweep.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>F450</strong></td>
+<td style="text-align: left;">WHO 4</td>
+<td style="text-align: left;">none (firmware drops <code>*#4*0##</code>; <code>*#4*0#0*20##</code> sent in place of <code>*#4*0##</code>)</td>
+<td style="text-align: left;">BACnet / OpenWebNet thermoregulation gateway (<code>020010</code> via <code>bacclient</code>): routes WHO 4 (<code>bt_termo</code>) and WHO 13/10xx (<code>bt_device</code>) only. Drops <code>*#4*0##</code> (own-firmware-oracle), so the sweep asks every actuator (<code>*#4*0#0*20##</code>) in its place; lighting, cover, alarm, sound, and energy are absent.</td>
 </tr>
 <tr>
 <td style="text-align: left;"><strong>MyHomeServer1</strong></td>
@@ -2239,27 +2301,27 @@
 </tr>
 <tr>
 <td style="text-align: left;"><strong>MH201</strong></td>
-<td style="text-align: left;">WHO 1, 2, 4, 16, 18</td>
-<td style="text-align: left;">WHO 1, 2, 16, 18 (firmware drops <code>*#4*0##</code>)</td>
-<td style="text-align: left;">Lighting, cover, climate, sound (unmeasured class default), and energy meter 51 queries. Not in own-firmware-oracle; a physical MH201 3.3.6 returned no zone frame to <code>*#4*0##</code> although its zones report (<code>tests/fixtures/traces/issue_466</code>), so the sweep leaves it out and each climate zone asks <code>*#4*&lt;WHERE&gt;*0##</code> itself. Alarm query omitted.</td>
+<td style="text-align: left;">WHO 1, 2, 4, 18</td>
+<td style="text-align: left;">WHO 1, 2, 18 (firmware drops <code>*#4*0##</code>; <code>*#4*0#0*20##</code> sent in place of <code>*#4*0##</code>)</td>
+<td style="text-align: left;">Bare-metal scenario programmer (<code>MH201_3_6_44_signed.bin</code> disassembly + live 3.3.6 / 3.6.43): lighting, cover, climate, and energy meter 51 queries. <code>*#4*0##</code> returns no zone frames (<code>tests/fixtures/traces/issue_466</code>), so the sweep asks every actuator in its place (<code>*#4*0#0*20##</code>, <code>0x08044eb2</code>) and each climate zone asks <code>*#4*&lt;WHERE&gt;*0##</code> itself. Sound (WHO 16/22) and Alarm (WHO 5) are absent from firmware.</td>
 </tr>
 <tr>
 <td style="text-align: left;"><strong>MH200</strong> <em>(Legacy)</em></td>
-<td style="text-align: left;">WHO 1, 2, 4, 16</td>
-<td style="text-align: left;">WHO 1, 2, 16 (firmware drops <code>*#4*0##</code>)</td>
-<td style="text-align: left;">Lighting, cover, climate, and sound queries (<code>bt_difson</code> hardware and firmware-verified). The <code>020102</code> firmware drops <code>*#4*0##</code> (own-firmware-oracle), so its climate zones ask <code>*#4*&lt;WHERE&gt;*0##</code> themselves. Alarm and energy queries omitted.</td>
+<td style="text-align: left;">WHO 1, 2, 4, 5, 16</td>
+<td style="text-align: left;">WHO 1, 2, 5, 16 (firmware drops <code>*#4*0##</code>)</td>
+<td style="text-align: left;">Lighting, cover, climate, burglar alarm (<code>bt_alarm</code> firmware-verified), and sound queries (<code>bt_difson</code> hardware and firmware-verified). The <code>020102</code> firmware drops <code>*#4*0##</code> (own-firmware-oracle), so its climate zones ask <code>*#4*&lt;WHERE&gt;*0##</code> themselves. Energy query omitted.</td>
 </tr>
 <tr>
 <td style="text-align: left;"><strong>MH200N</strong></td>
-<td style="text-align: left;">WHO 1, 2, 4, 16, 18</td>
-<td style="text-align: left;">WHO 1, 2, 4, 16, 18</td>
-<td style="text-align: left;">Lighting, cover, climate, sound (<code>bt_difson</code> hardware and firmware-verified), and energy meter 51 queries (<code>bt_supervisione</code> in the <code>010108</code> image; a physical MH200N 1.1.8 answers <code>*#18*51*51##</code>, <code>tests/fixtures/traces/issue_466</code>). The <code>010108</code> firmware forwards <code>*#4*0##</code> (own-firmware-oracle), unlike the MH200. Alarm query omitted.</td>
+<td style="text-align: left;">WHO 1, 2, 4, 5, 16, 18</td>
+<td style="text-align: left;">WHO 1, 2, 5, 16, 18 (firmware drops <code>*#4*0##</code>; <code>*#4*0#0*20##</code> sent in place of <code>*#4*0##</code>)</td>
+<td style="text-align: left;">Lighting, cover, climate, burglar alarm (<code>bt_alarm</code> firmware-verified), sound (<code>bt_difson</code> hardware and firmware-verified), and energy meter 51 queries (<code>bt_supervisione</code> in the <code>010108</code> image; a physical MH200N 1.1.8 answers <code>*#18*51*51##</code>, <code>tests/fixtures/traces/issue_466</code>). On Gen B (<code>MH200N</code>), <code>*#4*0##</code> polls non-existent zone 0 point-to-point (own-firmware-oracle <code>findings/bt-termo.md</code> QUIRK-15) and stalls with 0 replies on physical plants, so the sweep asks every actuator in its place (<code>*#4*0#0*20##</code>) and each climate zone asks <code>*#4*&lt;WHERE&gt;*0##</code> itself.</td>
 </tr>
 <tr>
 <td style="text-align: left;"><strong>H4684 / H/L4684</strong></td>
-<td style="text-align: left;">WHO 1, 2, 4, 16, 18</td>
-<td style="text-align: left;">WHO 1, 2, 16, 18 (firmware drops <code>*#4*0##</code>)</td>
-<td style="text-align: left;">Lighting, cover, climate, sound, and energy meter 51 queries (<code>bt_multi</code> WHO 22 also enabled on firmware &gt;= <code>6.0.0</code>). Both <code>020054</code> (own-firmware-oracle) and live <code>6.0.11</code> (<code>tests/fixtures/traces/issue_466</code>) drop <code>*#4*0##</code>, so each climate zone asks <code>*#4*&lt;WHERE&gt;*0##</code> itself; the SSDP spellings <code>H/L4684</code> and <code>HL4684</code> resolve to <code>H4684Profile</code>. Alarm query omitted.</td>
+<td style="text-align: left;">WHO 1, 2, 4, 5, 16</td>
+<td style="text-align: left;">WHO 1, 2, 5, 16 (firmware drops <code>*#4*0##</code>)</td>
+<td style="text-align: left;">Lighting, cover, climate, burglar alarm (<code>bt_alarm</code> firmware-verified), and sound queries (<code>bt_multi</code> WHO 22 also enabled on firmware &gt;= <code>6.0.0</code>). Both <code>020054</code> (own-firmware-oracle) and live <code>6.0.11</code> (<code>tests/fixtures/traces/issue_466</code>) drop <code>*#4*0##</code>, so each climate zone asks <code>*#4*&lt;WHERE&gt;*0##</code> itself; the SSDP spellings <code>H/L4684</code> and <code>HL4684</code> resolve to <code>H4684Profile</code>. Energy (WHO 18) is absent (<code>bt_supervisione</code> not shipped).</td>
 </tr>
 </tbody>
 </table>

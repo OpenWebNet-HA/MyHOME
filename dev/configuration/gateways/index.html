@@ -852,10 +852,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#5-multi-room-audio-routing-tuners-dynamic-proxy-decoders-who-16-who-22" class="md-nav__link">
+  <a href="#5-re-apply-actuator-locks-on-reconnect-reapply_actuator_locks" class="md-nav__link">
     <span class="md-ellipsis">
       
-        5. Multi-Room Audio Routing, Tuners &amp; Dynamic Proxy Decoders (WHO = 16 / WHO = 22)
+        5. Re-apply Actuator Locks on Reconnect (reapply_actuator_locks)
       
     </span>
   </a>
@@ -863,10 +863,21 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#6-reconfigure-vs-configure-options-flow" class="md-nav__link">
+  <a href="#6-multi-room-audio-routing-tuners-dynamic-proxy-decoders-who-16-who-22" class="md-nav__link">
     <span class="md-ellipsis">
       
-        6. Reconfigure vs Configure (Options Flow)
+        6. Multi-Room Audio Routing, Tuners &amp; Dynamic Proxy Decoders (WHO = 16 / WHO = 22)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#7-reconfigure-vs-configure-options-flow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7. Reconfigure vs Configure (Options Flow)
       
     </span>
   </a>
@@ -2367,10 +2378,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#5-multi-room-audio-routing-tuners-dynamic-proxy-decoders-who-16-who-22" class="md-nav__link">
+  <a href="#5-re-apply-actuator-locks-on-reconnect-reapply_actuator_locks" class="md-nav__link">
     <span class="md-ellipsis">
       
-        5. Multi-Room Audio Routing, Tuners &amp; Dynamic Proxy Decoders (WHO = 16 / WHO = 22)
+        5. Re-apply Actuator Locks on Reconnect (reapply_actuator_locks)
       
     </span>
   </a>
@@ -2378,10 +2389,21 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#6-reconfigure-vs-configure-options-flow" class="md-nav__link">
+  <a href="#6-multi-room-audio-routing-tuners-dynamic-proxy-decoders-who-16-who-22" class="md-nav__link">
     <span class="md-ellipsis">
       
-        6. Reconfigure vs Configure (Options Flow)
+        6. Multi-Room Audio Routing, Tuners &amp; Dynamic Proxy Decoders (WHO = 16 / WHO = 22)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#7-reconfigure-vs-configure-options-flow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7. Reconfigure vs Configure (Options Flow)
       
     </span>
   </a>
@@ -2657,12 +2679,36 @@
 <td>Full high-speed multi-session support</td>
 </tr>
 <tr>
+<td><strong>F459</strong></td>
+<td>OpenWebNet / HMAC</td>
+<td>4 workers</td>
+<td>50 ms</td>
+<td>❌ Manual</td>
+<td>Web server gateway (F454 successor; WHO 4 humidity DIM 60, WHO 5/8/16/22)</td>
+</tr>
+<tr>
 <td><strong>F455</strong></td>
 <td>OpenWebNet / HMAC</td>
 <td>4 workers</td>
 <td>50 ms</td>
 <td>✅ Port 49153</td>
-<td>Basic gateway (single SCS bus)</td>
+<td>Basic gateway (single SCS bus; HMAC-SHA1 / numeric OPEN)</td>
+</tr>
+<tr>
+<td><strong>F450</strong></td>
+<td>OpenWebNet</td>
+<td>1 worker</td>
+<td>100 ms</td>
+<td>❌ Manual</td>
+<td>BACnet / OpenWebNet thermoregulation gateway (WHO 4 only via bacclient)</td>
+</tr>
+<tr>
+<td><strong>F460</strong></td>
+<td>OpenWebNet / HMAC</td>
+<td>4 workers</td>
+<td>50 ms</td>
+<td>❌ Manual</td>
+<td>DIN Ethernet Web Server (mandatory HMAC-SHA256; non-localhost BlockWho restricted)</td>
 </tr>
 <tr>
 <td><strong>F461</strong></td>
@@ -2671,6 +2717,14 @@
 <td>50 ms</td>
 <td>❌ Manual</td>
 <td>Compact DIN Ethernet Web Server</td>
+</tr>
+<tr>
+<td><strong>3488 / 067259</strong></td>
+<td>OpenWebNet / HMAC</td>
+<td>2 workers</td>
+<td>50 ms</td>
+<td>❌ Manual</td>
+<td>7" HOMETOUCH colour touch screen (SMARTDES, local OpenWebNet server on port 20000)</td>
 </tr>
 <tr>
 <td><strong>MH202</strong></td>
@@ -2805,7 +2859,7 @@
 <td style="text-align: left;"><code>password</code></td>
 <td style="text-align: center;">String</td>
 <td style="text-align: center;">—</td>
-<td style="text-align: left;">Numeric OPEN password (<code>MH200</code>, <code>MH200N</code>, <code>MH201</code>, <code>F452</code>, <code>F453</code>, <code>F453AV</code>, <code>H4684</code>) or alphanumeric SHA-256 HMAC password (<code>F454</code>, <code>F455</code>, <code>F461</code>, <code>MH202</code>, <code>MyHomeServer1</code>).</td>
+<td style="text-align: left;">Numeric OPEN password (<code>MH200</code>, <code>MH200N</code>, <code>MH201</code>, <code>F452</code>, <code>F453</code>, <code>F453AV</code>, <code>H4684</code>) or alphanumeric SHA-256 HMAC password (<code>3488</code>, <code>F454</code>, <code>F455</code>, <code>F461</code>, <code>MH202</code>, <code>MyHomeServer1</code>).</td>
 </tr>
 </tbody>
 </table>
@@ -2872,7 +2926,7 @@
 <td style="text-align: left;"><code>command_worker_count</code></td>
 <td style="text-align: center;">Integer</td>
 <td style="text-align: center;"><code>1</code> (<code>2</code> on F455 and MyHomeServer1, via <code>command_session_default</code>)</td>
-<td style="text-align: left;">Range 1–4 capped by model (<code>1</code> on single-session models, <code>2</code> on MH202, <code>4</code> on F454/F455/F461/MyHomeServer1; <code>1–10</code> on Generic)</td>
+<td style="text-align: left;">Range 1–4 capped by model (<code>1</code> on single-session models, <code>2</code> on 3488/MH202, <code>4</code> on F454/F455/F459/F460/F461/MyHomeServer1; <code>1–10</code> on Generic)</td>
 <td style="text-align: left;">Number of concurrent asynchronous command sessions (<code>*99*0##</code>) dispatched to the gateway.</td>
 </tr>
 <tr>
@@ -2900,6 +2954,14 @@
 <td style="text-align: left;">Sweeps group (<code>#G</code>), area, and general (<code>WHERE = 0</code>) light addresses for status after a debounced silence window.</td>
 </tr>
 <tr>
+<td style="text-align: left;"><strong>Re-apply Actuator Locks on Reconnect</strong></td>
+<td style="text-align: left;"><code>reapply_actuator_locks</code></td>
+<td style="text-align: center;">Boolean</td>
+<td style="text-align: center;"><code>False</code></td>
+<td style="text-align: left;"><code>WHO = 14</code> TX-capable primary / standalone gateways (excludes standalone <code>F450</code>, <code>F455</code>, <code>L4686SDK</code>, and remote-LAN <code>F460</code>; inherited by shared-bus followers)</td>
+<td style="text-align: left;">Re-sends <code>*14*0*&lt;WHERE&gt;##</code> on startup (before the initial bus sweep) and every event-session reconnect for actuators tracked as locked in Home Assistant (restores volatile actuator RAM locks cleared by SCS bus power cuts).</td>
+</tr>
+<tr>
 <td style="text-align: left;"><strong>Gateway Host Address</strong></td>
 <td style="text-align: left;"><code>address</code> <em>(writes <code>entry.data["host"]</code>)</em></td>
 <td style="text-align: center;">IPv4 String</td>
@@ -2912,7 +2974,7 @@
 <td style="text-align: left;"><code>password</code> <em>(writes <code>entry.data["password"]</code>)</em></td>
 <td style="text-align: center;">String</td>
 <td style="text-align: center;">Current <code>password</code></td>
-<td style="text-align: left;">OPEN numeric / SHA-256 HMAC</td>
+<td style="text-align: left;">OPEN numeric / HMAC-SHA1 (F455) / HMAC-SHA256</td>
 <td style="text-align: left;">In-place update of the OpenWebNet password without deleting the config entry.</td>
 </tr>
 <tr>
@@ -3052,7 +3114,7 @@
 <li><strong>Range</strong>: <code>1</code> to <code>4</code> on profiled gateways (<code>1</code> to <code>10</code> on <code>Generic</code>).</li>
 <li>Dynamically capped and validated against the gateway model's hardware limit:<ul>
 <li><strong>1 worker</strong>: <code>MH200</code>, <code>MH200N</code>, <code>MH201</code>, <code>F452</code>, <code>F452V</code>, <code>F453</code>, <code>F453AV</code>, <code>H4684</code>, <code>AM4890</code> / <code>H4890</code> / <code>LN4890</code>.</li>
-<li><strong>Up to 2 workers</strong>: <code>MH202</code> (default <code>1</code>).</li>
+<li><strong>Up to 2 workers</strong>: <code>3488</code> / <code>067259</code>, <code>MH202</code> (default <code>1</code>).</li>
 <li><strong>Up to 4 workers</strong>: <code>F454</code>, <code>F461</code> (default <code>1</code>); <code>F455</code>, <code>MyHomeServer1</code> (default <code>2</code>).</li>
 </ul>
 </li>
@@ -3074,13 +3136,19 @@
 <li>Boolean switch (Default: <code>True</code>).</li>
 <li>When enabled, detecting group (<code>#G</code>), area, or general (<code>WHERE = 0</code>) light broadcast commands arms a <strong>500 ms</strong> (<code>RESYNC_DEBOUNCE_S = 0.5</code>) debounce window and sweeps only addresses whose actuators did not echo spontaneously.</li>
 </ul>
-<h3 id="5-multi-room-audio-routing-tuners-dynamic-proxy-decoders-who-16-who-22">5. Multi-Room Audio Routing, Tuners &amp; Dynamic Proxy Decoders (<code>WHO = 16</code> / <code>WHO = 22</code>)<a class="headerlink" href="#5-multi-room-audio-routing-tuners-dynamic-proxy-decoders-who-16-who-22" title="Permanent link">&para;</a></h3>
+<h3 id="5-re-apply-actuator-locks-on-reconnect-reapply_actuator_locks">5. Re-apply Actuator Locks on Reconnect (<code>reapply_actuator_locks</code>)<a class="headerlink" href="#5-re-apply-actuator-locks-on-reconnect-reapply_actuator_locks" title="Permanent link">&para;</a></h3>
+<ul>
+<li>Boolean switch (Default: <code>False</code>; shown on standalone and shared-bus primary gateways, and inherited automatically by <code>secondary</code> and <code>standby</code> followers).</li>
+<li>Because BTicino/Legrand actuators store <code>WHO = 14</code> locks in volatile RAM and gateways do not support <code>*#14*&lt;WHERE&gt;##</code> status queries (<code>F461</code>, <code>MH200</code>, <code>MH201</code>, <code>MH200N</code>, <code>F450</code>, and <code>F455</code> return <code>*#*0##</code> <code>NACK</code>, while <code>MH202</code> silently stalls for <code>~8 s</code> without replying), cutting SCS bus power clears physical locks without notifying Home Assistant.</li>
+<li>When enabled on a gateway with <code>WHO = 14</code> command TX support (standalone <code>F450</code>, <code>F455</code>, <code>L4686SDK</code>, and non-loopback <code>F460</code> under <code>BlockWho</code> refuse outbound <code>WHO = 14</code> and never emit NACK bursts unless delegated to a capable shared-bus secondary), the integration re-sends <code>*14*0*&lt;WHERE&gt;##</code> on startup (before the initial bus sweep) and on every event-session reconnect for every non-exposed actuator tracked as <code>actuator_locked: true</code> (idempotent when the actuator stayed locked across a gateway-only restart, and re-locks actuators that lost power). Leave off if external clients unlock actuators while Home Assistant is disconnected.</li>
+</ul>
+<h3 id="6-multi-room-audio-routing-tuners-dynamic-proxy-decoders-who-16-who-22">6. Multi-Room Audio Routing, Tuners &amp; Dynamic Proxy Decoders (<code>WHO = 16</code> / <code>WHO = 22</code>)<a class="headerlink" href="#6-multi-room-audio-routing-tuners-dynamic-proxy-decoders-who-16-who-22" title="Permanent link">&para;</a></h3>
 <ul>
 <li><strong>Audio Source Names &amp; Tuner Flags (<code>source_1_name</code>..<code>source_4_name</code>, <code>source_1_tuner</code>..<code>source_4_tuner</code>)</strong>: Assign friendly names for the physical inputs on the F441/F441M audio matrix (e.g. "Living Room HiFi", "FM Tuner"). Enable <code>source_1_tuner</code>..<code>source_4_tuner</code> on F500/F500N inputs so FM frequency, preset, and RDS controls are created across <code>WHO = 16</code> and <code>WHO = 22</code> (including <code>WHO = 22</code>-only gateways).</li>
 <li><strong>Default Source per Environment (<code>default_source_env_1</code>..<code>default_source_env_9</code>)</strong>: Declares which matrix input (<code>S1</code>–<code>S4</code>) is selected when a two-digit <code>WHO = 16</code> amplifier in that environment is switched on.</li>
 <li><strong>Dynamic Proxy Decoders (<code>decoder_1_entity</code>..<code>decoder_4_entity</code>, <code>decoder_1_source</code>..<code>decoder_4_source</code>, <code>decoder_1_pre_gain</code>..<code>decoder_4_pre_gain</code>, <code>decoder_1_companion</code>..<code>decoder_4_companion</code>)</strong>: Map external streaming players (e.g. Music Assistant, Squeezelite, WiiM, DLNA DMR) to physical matrix inputs (<code>WHO = 16</code>), with integer pre-gain trim (<code>0–100%</code>).</li>
 </ul>
-<h3 id="6-reconfigure-vs-configure-options-flow">6. Reconfigure vs Configure (Options Flow)<a class="headerlink" href="#6-reconfigure-vs-configure-options-flow" title="Permanent link">&para;</a></h3>
+<h3 id="7-reconfigure-vs-configure-options-flow">7. Reconfigure vs Configure (Options Flow)<a class="headerlink" href="#7-reconfigure-vs-configure-options-flow" title="Permanent link">&para;</a></h3>
 <ul>
 <li><strong>Reconfigure (<code>⋮ → Reconfigure</code>)</strong>: Updates connection transport settings in place — <code>host</code> (IPv4), <code>port</code>, and <code>password</code> — verifying connectivity before saving.</li>
 <li><strong>Configure (<code>Configure</code> button / Options Flow)</strong>: Changes the gateway hardware <strong>model</strong> (<code>name</code>), runtime worker/fade/audio options, shared-bus topology, or <code>address</code> / <code>password</code> in place without deleting devices or breaking entity IDs.</li>
@@ -3330,9 +3398,9 @@
 </span></code></pre></div>
 <h5 id="gateway-performance-tiers-pacing">Gateway Performance Tiers &amp; Pacing<a class="headerlink" href="#gateway-performance-tiers-pacing" title="Permanent link">&para;</a></h5>
 <ol>
-<li><strong>Tier 1 (High Throughput / Multi-Session, 20–50 ms pacing)</strong>: <code>F454</code>, <code>F455</code>, <code>F461</code>, <code>MyHomeServer1</code>.</li>
-<li><strong>Tier 2 (Modern Scenario &amp; Touchscreen Gateways, 50–100 ms pacing)</strong>: <code>MH201</code>, <code>MH202</code>, <code>H4890</code> / <code>AM4890</code> / <code>LN4890</code> (and Legrand catalogue equivalents <code>067292</code>, <code>573958</code>, <code>078479</code>).</li>
-<li><strong>Tier 3 (Legacy &amp; Single-Session Gateways)</strong>: <code>MH200N</code>, <code>MH200</code>, <code>F452</code>, <code>F452V</code>, <code>F453</code>, <code>F453AV</code>, <code>H4684</code> / <code>H/L4684</code>, and <code>Generic</code>.</li>
+<li><strong>Tier 1 (High Throughput / Multi-Session, 20–50 ms pacing)</strong>: <code>F454</code>, <code>F455</code>, <code>F459</code>, <code>F461</code>, <code>MyHomeServer1</code>.</li>
+<li><strong>Tier 2 (Modern Scenario &amp; Touchscreen Gateways, 50–100 ms pacing)</strong>: <code>3488</code> / <code>067259</code>, <code>MH201</code>, <code>MH202</code>, <code>H4890</code> / <code>AM4890</code> / <code>LN4890</code> (and Legrand catalogue equivalents <code>067292</code>, <code>573958</code>, <code>078479</code>).</li>
+<li><strong>Tier 3 (Legacy, Remote-Blocked &amp; Single-Session Gateways)</strong>: <code>F450</code>, <code>F460</code>, <code>L4686SDK</code>, <code>MH200N</code>, <code>MH200</code>, <code>F452</code>, <code>F452V</code>, <code>F453</code>, <code>F453AV</code>, <code>H4684</code> / <code>H/L4684</code>, and <code>Generic</code>.</li>
 </ol>
 <p>When two gateways are paired on a shared bus, the integration ranks them by performance tier (Tier 1 &gt; Tier 2 &gt; Tier 3), supported OpenWebNet subsystem coverage (more supported WHO dimensions wins), and deterministic MAC address ordering (<code>pri_mac &lt;= sec_mac</code>) as a final tie-breaker. The broader, more performant gateway is assigned as the <strong>Primary</strong>.</p>
 <h5 id="capability-delta-formula">Capability Delta Formula<a class="headerlink" href="#capability-delta-formula" title="Permanent link">&para;</a></h5>

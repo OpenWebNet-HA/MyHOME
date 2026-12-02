@@ -2215,7 +2215,7 @@
 </div>
 <hr />
 <h2 id="current-delivery-status-v200-stable-release-ready">🗺️ Current Delivery Status (v2.0.0 Stable Release Ready)<a class="headerlink" href="#current-delivery-status-v200-stable-release-ready" title="Permanent link">&para;</a></h2>
-<p>The major architectural milestones originally planned across Phases 1 through 4 have been <strong>consolidated, fully implemented, and validated with 100% statement and branch test coverage</strong> for <strong>v2.0.0</strong> on <code>OWNd==2.0.2</code>.</p>
+<p>The major architectural milestones originally planned across Phases 1 through 4 have been <strong>consolidated, fully implemented, and validated with 100% statement and branch test coverage</strong> (shipped in <strong>v2.0.0</strong>; currently pinned to <code>OWNd==2.0.3</code>).</p>
 <pre class="mermaid"><code>gantt
     title MyHOME Integration Status &amp; Roadmap
     dateFormat  YYYY-MM-DD
@@ -2285,7 +2285,7 @@
 <tr>
 <td><strong>Standalone Protocol Engine (P1)</strong></td>
 <td>Core</td>
-<td>✅ <strong>Shipped</strong> (<code>OWNd==2.0.2</code>)</td>
+<td>✅ <strong>Shipped</strong> (<code>OWNd==2.0.3</code>)</td>
 <td>Fully decoupled, strongly typed async engine on PyPI; supports legacy clear-text, numeric, and modern HMAC-SHA1 / HMAC-SHA256 session handshakes plus firmware-aware gateway profiles.</td>
 </tr>
 <tr>
@@ -2475,7 +2475,7 @@ While the integration strictly adheres to 100% of Home Assistant Core Platinum s
 <li>
 <p><strong>Platinum Tier</strong>:</p>
 <ul>
-<li><code>async-dependency</code>: Zero blocking network calls; standalone asynchronous client engine (<code>OWNd==2.0.2</code>) on PyPI.</li>
+<li><code>async-dependency</code>: Zero blocking network calls; standalone asynchronous client engine (<code>OWNd==2.0.3</code>) on PyPI.</li>
 <li><code>clean-separation</code>: OWNd engine imports zero Home Assistant symbols and runs independently on Linux/Windows/macOS.</li>
 </ul>
 </li>
@@ -2488,11 +2488,13 @@ While the integration strictly adheres to 100% of Home Assistant Core Platinum s
 <!-- ROADMAP_COVERAGE_MERMAID_START -->
 <pre class="mermaid"><code>graph TD
     subgraph Gateways["🏛️ Gateways &amp; Transports"]
-        GW_MHS1["🟢 MyHomeServer1&lt;br/&gt;(55 captures · 8,523 rx)"]
-        GW_F454["🟢 F454&lt;br/&gt;(26 captures · 4,680 rx)"]
+        GW_MHS1["🟢 MyHomeServer1&lt;br/&gt;(57 captures · 8,615 rx)"]
+        GW_F454["🟢 F454&lt;br/&gt;(28 captures · 4,882 rx)"]
         GW_F455["🟢 F455&lt;br/&gt;(17 captures · 823 rx)"]
-        GW_F459["🟢 F459&lt;br/&gt;(1 capture · 898 rx)"]
-        GW_F461["🟢 F461&lt;br/&gt;(26 captures · 3,386 rx)"]
+        GW_F459["🟢 F459&lt;br/&gt;(2 captures · 2,052 rx)"]
+        GW_F450["🔴 F450&lt;br/&gt;(Physical capture needed)"]
+        GW_F460["🔴 F460&lt;br/&gt;(Physical capture needed)"]
+        GW_F461["🟢 F461&lt;br/&gt;(27 captures · 3,394 rx)"]
         GW_MH202["🟢 MH202&lt;br/&gt;(9 captures · 672 rx)"]
         GW_MH201["🟢 MH201&lt;br/&gt;(10 captures · 976 rx)"]
         GW_MH200N["🟢 MH200N&lt;br/&gt;(20 captures · 1,901 rx)"]
@@ -2504,28 +2506,28 @@ While the integration strictly adheres to 100% of Home Assistant Core Platinum s
     end
 
     subgraph Subsystems["⚙️ Protocol Subsystems &amp; Edge Scenarios"]
-        SUB_LIGHT["🟢 Lighting &amp; Dimmers (WHO 1)&lt;br/&gt;(5,750 rx · 93 captures)"]
+        SUB_LIGHT["🟢 Lighting &amp; Dimmers (WHO 1)&lt;br/&gt;(6,601 rx · 95 captures)"]
         SUB_DALI["🟢 DALI DT8 &amp; HSV (WHO 1)&lt;br/&gt;(18 rx · 2 captures)"]
         SUB_TIMER["🟢 DIN Bus Timers (WHO 1)&lt;br/&gt;(8 rx · 5 captures)"]
-        SUB_GRP["🟢 Lighting Groups (WHO 1)&lt;br/&gt;(27 rx · 10 captures)"]
-        SUB_COV_V["🟢 Covers Timed &amp; Calibrated (WHO 2)&lt;br/&gt;(1,479 rx · 59 captures)"]
-        SUB_COV_H["🟢 Covers Dim 10 / 11 (WHO 2)&lt;br/&gt;(539 rx · 27 captures)"]
+        SUB_GRP["🟢 Lighting Groups (WHO 1)&lt;br/&gt;(39 rx · 11 captures)"]
+        SUB_COV_V["🟢 Covers Timed &amp; Calibrated (WHO 2)&lt;br/&gt;(1,693 rx · 62 captures)"]
+        SUB_COV_H["🟢 Covers Dim 10 / 11 (WHO 2)&lt;br/&gt;(542 rx · 28 captures)"]
         SUB_COV_255["🟡 Uncalibrated Dim 10=255 (WHO 2)&lt;br/&gt;(Unit tests only)"]
-        SUB_THERMO_ZONES["🟢 Zone Thermostats &amp; Probes (WHO 4)&lt;br/&gt;(10,010 rx · 91 captures)"]
+        SUB_THERMO_ZONES["🟢 Zone Thermostats &amp; Probes (WHO 4)&lt;br/&gt;(10,264 rx · 96 captures)"]
         SUB_CU3550["🟢 Central Unit 3550 (WHO 4)&lt;br/&gt;(291 rx · 23 captures)"]
-        SUB_CU4695["🟢 Central Unit 4695 (WHO 4)&lt;br/&gt;(19 rx · 2 captures)"]
+        SUB_CU4695["🟢 Central Unit 4695 (WHO 4)&lt;br/&gt;(22 rx · 3 captures)"]
         SUB_FANCOIL["🟢 Fancoils Dim 11/20 (WHO 4)&lt;br/&gt;(445 rx · 28 captures)"]
         SUB_ALARM["🟢 Burglar Alarm (WHO 5)&lt;br/&gt;(273 rx · 12 captures)"]
         SUB_DOOR["🟢 Door Entry (WHO 6/8)&lt;br/&gt;(42 rx · 5 captures)"]
-        SUB_DRY["🟢 AUX &amp; Dry Contacts (WHO 9/25)&lt;br/&gt;(215 rx · 16 captures)"]
+        SUB_DRY["🟢 AUX &amp; Dry Contacts (WHO 9/25)&lt;br/&gt;(217 rx · 17 captures)"]
         SUB_CEN["🟢 CEN / CEN+ Triggers (WHO 15/25)&lt;br/&gt;(95 rx · 20 captures)"]
         SUB_SCENARIOS["🟢 Scenarios (WHO 0/17)&lt;br/&gt;(34 rx · 8 captures)"]
         SUB_LOCK14["🟢 Actuator Locks (WHO 14)&lt;br/&gt;(27 rx · 7 captures)"]
         SUB_WHO16["🟢 Audio Matrix (WHO 16)&lt;br/&gt;(439 rx · 23 captures)"]
         SUB_WHO22["🟢 Sound Diffusion &amp; RDS (WHO 22)&lt;br/&gt;(412 rx · 19 captures)"]
         SUB_ENERGY["🟢 Energy Metering (WHO 18)&lt;br/&gt;(1,429 rx · 28 captures)"]
-        SUB_DIAG["🟢 Gateway Identity (WHO 13/1013)&lt;br/&gt;(1,239 rx · 86 captures)"]
-        SUB_ROUTER["🟢 F422 Cross-Bus (#4#bus)&lt;br/&gt;(420 rx · 15 captures)"]
+        SUB_DIAG["🟢 Gateway Identity (WHO 13/1013)&lt;br/&gt;(1,272 rx · 88 captures)"]
+        SUB_ROUTER["🟢 F422 Cross-Bus (#4#bus)&lt;br/&gt;(676 rx · 16 captures)"]
     end
 
     subgraph Engine["🧪 CI Replay &amp; Regression Suite"]
@@ -2571,7 +2573,7 @@ While the integration strictly adheres to 100% of Home Assistant Core Platinum s
     classDef needed fill:#c62828,stroke:#b71c1c,color:#ffffff;
     class GW_MHS1,GW_F454,GW_F455,GW_F459,GW_F461,GW_MH202,GW_MH201,GW_MH200N,GW_MH200,GW_F453,GW_H4890,GW_H4684,SUB_LIGHT,SUB_DALI,SUB_TIMER,SUB_GRP,SUB_COV_V,SUB_COV_H,SUB_THERMO_ZONES,SUB_CU3550,SUB_CU4695,SUB_FANCOIL,SUB_ALARM,SUB_DOOR,SUB_DRY,SUB_CEN,SUB_SCENARIOS,SUB_LOCK14,SUB_WHO16,SUB_WHO22,SUB_ENERGY,SUB_DIAG,SUB_ROUTER covered;
     class SUB_COV_255 partial;
-    class GW_3578 needed;</code></pre>
+    class GW_F450,GW_F460,GW_3578 needed;</code></pre>
 <!-- ROADMAP_COVERAGE_MERMAID_END -->
 
 <hr />
@@ -2590,13 +2592,13 @@ While the integration strictly adheres to 100% of Home Assistant Core Platinum s
 <tr>
 <td style="text-align: left;"><strong>MyHomeServer1 (MHS1)</strong></td>
 <td style="text-align: left;">🟢 <strong>Covered</strong></td>
-<td style="text-align: left;">55 physical captures (8,523 <code>rx</code> frames; <code>WHO = 1, 2, 4, 7, 8, 9, 13, 14, 15, 18, 22, 25, 1000, 1001, 1013</code>) — e.g. <code>tests/fixtures/traces/issue_466/</code>, <code>tests/fixtures/traces/who4_four_gateways_2026_11_18/</code></td>
+<td style="text-align: left;">57 physical captures (8,615 <code>rx</code> frames; <code>WHO = 1, 2, 4, 7, 8, 9, 13, 14, 15, 18, 22, 25, 1000, 1001, 1013</code>) — e.g. <code>tests/fixtures/traces/issue_466/</code>, <code>tests/fixtures/traces/who4_four_gateways_2026_11_18/</code></td>
 <td style="text-align: left;"><em>None needed — cloud/local hybrid gateway plant active in CI.</em></td>
 </tr>
 <tr>
 <td style="text-align: left;"><strong>F454</strong></td>
 <td style="text-align: left;">🟢 <strong>Covered</strong></td>
-<td style="text-align: left;">26 physical captures (4,680 <code>rx</code> frames; <code>WHO = 0, 1, 2, 4, 5, 9, 13, 14, 18, 25, 1013</code>) — e.g. <code>tests/fixtures/traces/issue_429/</code>, <code>tests/fixtures/traces/issue_466/</code></td>
+<td style="text-align: left;">28 physical captures (4,882 <code>rx</code> frames; <code>WHO = 0, 1, 2, 4, 5, 9, 13, 14, 18, 25, 1013</code>) — e.g. <code>tests/fixtures/traces/issue_429/</code>, <code>tests/fixtures/traces/issue_466/</code></td>
 <td style="text-align: left;"><em>None needed — high-speed multi-session IP webserver active in CI.</em></td>
 </tr>
 <tr>
@@ -2608,13 +2610,25 @@ While the integration strictly adheres to 100% of Home Assistant Core Platinum s
 <tr>
 <td style="text-align: left;"><strong>F459</strong></td>
 <td style="text-align: left;">🟢 <strong>Covered</strong></td>
-<td style="text-align: left;">1 physical capture (898 <code>rx</code> frames; <code>WHO = 1, 2, 4, 13, 1013</code>) — e.g. <code>tests/fixtures/traces/issue_466/</code></td>
+<td style="text-align: left;">2 physical captures (2,052 <code>rx</code> frames; <code>WHO = 1, 2, 4, 13, 25, 1001, 1013</code>) — e.g. <code>tests/fixtures/traces/f459_full_debug_log_2026-11-26/</code>, <code>tests/fixtures/traces/issue_466/</code></td>
 <td style="text-align: left;"><em>None needed — WHO 1013 code 65 &amp; WHO 4 capture active in CI.</em></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>F450</strong></td>
+<td style="text-align: left;">🔴 <strong>Needed</strong></td>
+<td style="text-align: left;">Unit / profile tests only (0 physical captures in <code>tests/fixtures/</code>)</td>
+<td style="text-align: left;"><strong>Production plant trace</strong>: Physical WHO 4 &amp; WHO 1013 capture from an F450 gateway (oracle-verified on <code>020010</code>).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>F460 Web Server</strong></td>
+<td style="text-align: left;">🔴 <strong>Needed</strong></td>
+<td style="text-align: left;">Unit / profile tests only (0 physical captures in <code>tests/fixtures/</code>)</td>
+<td style="text-align: left;"><strong>Production plant trace</strong>: Physical WHO 1013 &amp; OpenWebNet capture from an F460 gateway (oracle-verified on <code>020012</code>).</td>
 </tr>
 <tr>
 <td style="text-align: left;"><strong>F461 Web Server</strong></td>
 <td style="text-align: left;">🟢 <strong>Covered</strong></td>
-<td style="text-align: left;">26 physical captures (3,386 <code>rx</code> frames; <code>WHO = 1, 2, 4, 13, 14, 25, 1001, 1013</code>) — e.g. <code>tests/fixtures/traces/f461_live_2026-10-24/</code>, <code>tests/fixtures/traces/f461_live_2026-10-15/</code></td>
+<td style="text-align: left;">27 physical captures (3,394 <code>rx</code> frames; <code>WHO = 1, 2, 4, 13, 14, 25, 1001, 1013</code>) — e.g. <code>tests/fixtures/traces/f461_live_2026-10-24/</code>, <code>tests/fixtures/traces/f461_live_2026-10-15/</code></td>
 <td style="text-align: left;"><em>None needed — DIN Ethernet Web Server (DALI DT8 &amp; fancoils) active in CI.</em></td>
 </tr>
 <tr>
@@ -2686,7 +2700,7 @@ While the integration strictly adheres to 100% of Home Assistant Core Platinum s
 <tr>
 <td style="text-align: left;"><strong>Lighting (WHO = 1) — Relays &amp; Dimmers</strong></td>
 <td style="text-align: left;">🟢 <strong>Covered</strong></td>
-<td style="text-align: left;">5,750 physical <code>rx</code> frames across 93 captures on 13 gateway models — e.g. <code>tests/fixtures/traces/issue_466/</code>, <code>tests/fixtures/traces/issue_629/</code></td>
+<td style="text-align: left;">6,601 physical <code>rx</code> frames across 95 captures on 13 gateway models — e.g. <code>tests/fixtures/traces/issue_466/</code>, <code>tests/fixtures/traces/f459_full_debug_log_2026-11-26/</code></td>
 <td style="text-align: left;"><em>Baseline covered across standard, 4-digit, and F418/F418U2 dimmers.</em></td>
 </tr>
 <tr>
@@ -2704,19 +2718,19 @@ While the integration strictly adheres to 100% of Home Assistant Core Platinum s
 <tr>
 <td style="text-align: left;"><strong>Lighting (WHO = 1) — Groups &amp; General Broadcasts (P7)</strong></td>
 <td style="text-align: left;">🟢 <strong>Covered</strong></td>
-<td style="text-align: left;">27 physical <code>rx</code> frames across 10 captures on 6 gateway models — e.g. <code>tests/fixtures/traces/issue_466/</code>, <code>tests/fixtures/traces/f461_live_2026-10-15/</code></td>
+<td style="text-align: left;">39 physical <code>rx</code> frames across 11 captures on 6 gateway models — e.g. <code>tests/fixtures/traces/issue_466/</code>, <code>tests/fixtures/traces/f459_full_debug_log_2026-11-26/</code></td>
 <td style="text-align: left;"><em>None needed — group (<code>#G</code>) and general (<code>WHERE=0</code>) resync engine active in CI.</em></td>
 </tr>
 <tr>
 <td style="text-align: left;"><strong>Covers (WHO = 2) — Travel-Time Positioning &amp; On-Bus Calibration</strong></td>
 <td style="text-align: left;">🟢 <strong>Covered</strong></td>
-<td style="text-align: left;">1,479 physical <code>rx</code> frames across 59 captures on 13 gateway models — e.g. <code>tests/fixtures/traces/issue_466/</code>, <code>tests/fixtures/traces/discussion_856/</code>; plus 23 calibrated <code>cover_travel_times</code> profiles in <code>tests/fixtures/traces/discussion_856/</code>, <code>tests/fixtures/traces/mh200_sound_f441m/</code></td>
+<td style="text-align: left;">1,693 physical <code>rx</code> frames across 62 captures on 13 gateway models — e.g. <code>tests/fixtures/traces/issue_466/</code>, <code>tests/fixtures/traces/f459_full_debug_log_2026-11-26/</code>; plus 23 calibrated <code>cover_travel_times</code> profiles in <code>tests/fixtures/traces/discussion_856/</code>, <code>tests/fixtures/traces/mh200_sound_f441m/</code></td>
 <td style="text-align: left;"><em>Baseline covered (stopwatch <code>myhome.calibrate_cover</code> runs, <code>cover_travel_times</code> profiles, and timed slat pulses active in CI).</em></td>
 </tr>
 <tr>
 <td style="text-align: left;"><strong>Covers (WHO = 2) — Advanced Position (<code>Dim 10 / 11</code>)</strong></td>
 <td style="text-align: left;">🟢 <strong>Covered</strong></td>
-<td style="text-align: left;">539 physical <code>rx</code> frames across 27 captures on 6 gateway models — e.g. <code>tests/fixtures/traces/issue_466/</code>, <code>tests/fixtures/traces/discussion_770_f454_f401/</code></td>
+<td style="text-align: left;">542 physical <code>rx</code> frames across 28 captures on 6 gateway models — e.g. <code>tests/fixtures/traces/issue_466/</code>, <code>tests/fixtures/traces/discussion_770_f454_f401/</code></td>
 <td style="text-align: left;"><em>Baseline covered (<code>F401</code> / <code>LN4661M2</code> percentage position; the slat angle is not on the bus).</em></td>
 </tr>
 <tr>
@@ -2728,7 +2742,7 @@ While the integration strictly adheres to 100% of Home Assistant Core Platinum s
 <tr>
 <td style="text-align: left;"><strong>Thermoregulation (WHO = 4) — Zone Thermostats, Probes &amp; Humidity</strong></td>
 <td style="text-align: left;">🟢 <strong>Covered</strong></td>
-<td style="text-align: left;">10,010 physical <code>rx</code> frames across 91 captures on 13 gateway models — e.g. <code>tests/fixtures/traces/issue_466/</code>, <code>tests/fixtures/traces/issue_429/</code></td>
+<td style="text-align: left;">10,264 physical <code>rx</code> frames across 96 captures on 13 gateway models — e.g. <code>tests/fixtures/traces/issue_466/</code>, <code>tests/fixtures/traces/issue_429/</code></td>
 <td style="text-align: left;"><em>Baseline covered (zone temperature <code>Dim 0</code>, setpoints <code>Dim 12/14</code>, knob offsets <code>Dim 13</code> &amp; <code>Dim 60</code> humidity).</em></td>
 </tr>
 <tr>
@@ -2740,7 +2754,7 @@ While the integration strictly adheres to 100% of Home Assistant Core Platinum s
 <tr>
 <td style="text-align: left;"><strong>Thermoregulation (WHO = 4) — 4-Zone Central Unit 4695 (<code>#0#1</code>)</strong></td>
 <td style="text-align: left;">🟢 <strong>Covered</strong></td>
-<td style="text-align: left;">19 physical <code>rx</code> frames across 2 captures on 1 gateway model — e.g. <code>tests/fixtures/traces/issue_994/</code></td>
+<td style="text-align: left;">22 physical <code>rx</code> frames across 3 captures on 1 gateway model — e.g. <code>tests/fixtures/traces/issue_994/</code></td>
 <td style="text-align: left;"><em>4-zone Central Unit 4695 (<code>#0#1</code>) verified from physical hardware.</em></td>
 </tr>
 <tr>
@@ -2764,7 +2778,7 @@ While the integration strictly adheres to 100% of Home Assistant Core Platinum s
 <tr>
 <td style="text-align: left;"><strong>AUX &amp; Dry Contacts (WHO = 9 / 25)</strong></td>
 <td style="text-align: left;">🟢 <strong>Covered</strong></td>
-<td style="text-align: left;">215 physical <code>rx</code> frames across 16 captures on 10 gateway models — e.g. <code>tests/fixtures/traces/issue_466/</code>, <code>tests/fixtures/traces/mh202_sound_intercom_ducking/</code></td>
+<td style="text-align: left;">217 physical <code>rx</code> frames across 17 captures on 11 gateway models — e.g. <code>tests/fixtures/traces/issue_466/</code>, <code>tests/fixtures/traces/mh202_sound_intercom_ducking/</code></td>
 <td style="text-align: left;"><em>Baseline covered (<code>WHO = 9</code> auxiliary channels &amp; <code>3477</code> / <code>F428</code> contact sensors).</em></td>
 </tr>
 <tr>
@@ -2806,13 +2820,13 @@ While the integration strictly adheres to 100% of Home Assistant Core Platinum s
 <tr>
 <td style="text-align: left;"><strong>Gateway Clock, Identity &amp; Diagnostics (WHO = 13 / 1001–1022)</strong></td>
 <td style="text-align: left;">🟢 <strong>Covered</strong></td>
-<td style="text-align: left;">1,239 physical <code>rx</code> frames across 86 captures on 13 gateway models — e.g. <code>tests/fixtures/traces/issue_466/</code>, <code>tests/fixtures/traces/mh200_sound_f441m/</code></td>
+<td style="text-align: left;">1,272 physical <code>rx</code> frames across 88 captures on 13 gateway models — e.g. <code>tests/fixtures/traces/issue_466/</code>, <code>tests/fixtures/traces/mh200_sound_f441m/</code></td>
 <td style="text-align: left;"><em>Baseline covered (<code>WHO = 13</code> device type/firmware/clock &amp; <code>WHO = 1013</code> <code>OBJECT_MODEL</code>).</em></td>
 </tr>
 <tr>
 <td style="text-align: left;"><strong>F422 Cross-Bus Router (<code>#4#&lt;bus&gt;</code>)</strong></td>
 <td style="text-align: left;">🟢 <strong>Covered</strong></td>
-<td style="text-align: left;">420 physical <code>rx</code> frames across 15 captures on 4 gateway models — e.g. <code>tests/fixtures/traces/issue_466/</code>, <code>tests/fixtures/plants/issue_288_f461_dali_dt8/</code></td>
+<td style="text-align: left;">676 physical <code>rx</code> frames across 16 captures on 4 gateway models — e.g. <code>tests/fixtures/traces/issue_466/</code>, <code>tests/fixtures/traces/f459_full_debug_log_2026-11-26/</code></td>
 <td style="text-align: left;"><em>None needed — physical F422 local-bus routing (<code>#4#01</code>, <code>#4#02</code>, ...) active in CI.</em></td>
 </tr>
 </tbody>

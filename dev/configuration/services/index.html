@@ -3507,7 +3507,7 @@
 <tr>
 <td style="text-align: left;"><a href="#1-myhomesend_message"><code>myhome.send_message</code></a></td>
 <td style="text-align: left;">Gateway</td>
-<td style="text-align: left;">Send an arbitrary (but valid) OpenWebNet message to the gateway.</td>
+<td style="text-align: left;">Send an arbitrary (but valid) OpenWebNet message to the gateway (administrators only).</td>
 </tr>
 <tr>
 <td style="text-align: left;"><a href="#2-myhometurn_on_timed"><code>myhome.turn_on_timed</code></a></td>
@@ -3517,7 +3517,7 @@
 <tr>
 <td style="text-align: left;"><a href="#3-myhomesync_time"><code>myhome.sync_time</code></a></td>
 <td style="text-align: left;">Gateway</td>
-<td style="text-align: left;">Synchronize gateway's time to HA local time.</td>
+<td style="text-align: left;">Synchronize gateway's time to HA local time (administrators only).</td>
 </tr>
 <tr>
 <td style="text-align: left;"><a href="#4-myhomestart_sending_instant_power"><code>myhome.start_sending_instant_power</code></a></td>
@@ -3532,12 +3532,12 @@
 <tr>
 <td style="text-align: left;"><a href="#6-myhomesweep_bus"><code>myhome.sweep_bus</code></a></td>
 <td style="text-align: left;">Gateway</td>
-<td style="text-align: left;">Triggers an active read-only status query across all bus subsystems (lighting, covers, thermoregulation, clock, and gateway diagnostics) to populate the diagnostic bus monitor ring buffer.</td>
+<td style="text-align: left;">Triggers an active read-only status query across all bus subsystems (lighting, covers, thermoregulation, clock, and gateway diagnostics) to populate the diagnostic bus monitor ring buffer (administrators only).</td>
 </tr>
 <tr>
 <td style="text-align: left;"><a href="#7-myhomecalibrate_cover"><code>myhome.calibrate_cover</code></a></td>
 <td style="text-align: left;"><code>cover</code></td>
-<td style="text-align: left;">Measures a timed cover's up and down travel times on the SCS bus and stores them. The cover is driven fully up, then fully down (timed), then fully up again (timed). Covers are calibrated one at a time per gateway. Do not run while the shutter must stay put.</td>
+<td style="text-align: left;">Measures a timed cover's up and down travel times on the SCS bus and stores them. The cover is driven fully up, then fully down (timed), then fully up again (timed). Covers are calibrated one at a time per gateway. Do not run while the cover must stay put.</td>
 </tr>
 <tr>
 <td style="text-align: left;"><a href="#8-myhomestop_cover_calibration"><code>myhome.stop_cover_calibration</code></a></td>
@@ -3547,7 +3547,7 @@
 <tr>
 <td style="text-align: left;"><a href="#9-myhomeset_cover_travel_time"><code>myhome.set_cover_travel_time</code></a></td>
 <td style="text-align: left;"><code>cover</code></td>
-<td style="text-align: left;">Stores the physical travel times of a timed cover by hand (measured with a stopwatch) instead of calibrating on the bus. Values are kept in the config entry, survive restarts and apply to discovered covers without YAML.</td>
+<td style="text-align: left;">Stores the physical travel times of a timed cover by hand instead of calibrating on the bus. Values are kept in the config entry, survive restarts and apply to discovered covers without YAML.</td>
 </tr>
 <tr>
 <td style="text-align: left;"><a href="#10-myhomereset_cover_travel_time"><code>myhome.reset_cover_travel_time</code></a></td>
@@ -3610,11 +3610,11 @@
 
 <hr />
 <h2 id="1-myhomesend_message">1. <code>myhome.send_message</code><a class="headerlink" href="#1-myhomesend_message" title="Permanent link">&para;</a></h2>
-<p>Sends an arbitrary, valid OpenWebNet message through the gateway command session. The integration validates syntax, dispatches the frame, and logs the transaction to the Bus Monitor.</p>
+<p>Sends an arbitrary, valid OpenWebNet message through the gateway command session. The integration validates syntax, dispatches the frame, and logs the transaction to the Bus Monitor. Interactive calls require a Home Assistant <strong>administrator</strong> account (matching the <code>myhome/bus_monitor/send</code> WebSocket command): non-administrator users receive <code>Unauthorized</code>, while automations and system calls without a user context remain allowed.</p>
 <div class="admonition warning">
 <p class="admonition-title">Warning</p>
 <p><strong><code>WHO = 4</code> Dimension 22 Firmware Crash Guard (<code>is_refused_dimension_22</code>)</strong>:
-Non-split <code>WHO = 4</code> Dimension 22 frames whose <code>WHERE</code> carries no actuator token (such as a zone <code>*#4*1*22##</code>, the general address <code>*#4*0*22##</code>, or the central unit <code>*#4*#0*22##</code>) kill the thermostat daemon on Linux IP gateways (<code>F461</code>, <code>F454</code>, <code>MH200N</code>, etc.) and are <strong>strictly refused</strong> before reaching the socket. Published split-unit forms (<code>*#4*3#Z#N*22##</code> and <code>*#4*3#Z#N*#22*MOD*SP*VEL*SWING##</code>) are safe across all twelve emulated gateway firmwares and are permitted.</p>
+Non-split <code>WHO = 4</code> Dimension 22 frames whose <code>WHERE</code> carries no actuator token (such as a zone <code>*#4*1*22##</code>, the general address <code>*#4*0*22##</code>, or the central unit <code>*#4*#0*22##</code>) kill the thermostat daemon on Linux IP gateways (<code>F461</code>, <code>F454</code>, <code>MH200N</code>, etc.) and are <strong>strictly refused</strong> before reaching the socket. Published split-unit forms (<code>*#4*3#Z#N*22##</code> and <code>*#4*3#Z#N*#22*MOD*SP*VEL*SWING##</code>) are safe across all thirteen emulated gateway firmwares and are permitted.</p>
 </div>
 <h3 id="fields">Fields<a class="headerlink" href="#fields" title="Permanent link">&para;</a></h3>
 <table>
@@ -3733,7 +3733,7 @@ Non-split <code>WHO = 4</code> Dimension 22 frames whose <code>WHERE</code> carr
 </span></code></pre></div>
 <hr />
 <h2 id="3-myhomesync_time">3. <code>myhome.sync_time</code><a class="headerlink" href="#3-myhomesync_time" title="Permanent link">&para;</a></h2>
-<p>Asks the gateway to set its real-time clock (RTC) to Home Assistant's local time: it queues the <code>WHO = 13</code> dimension frames on the named gateway, or on every primary gateway when <code>gateway</code> is omitted. It does not wait for the gateway's answer and does not verify the clock afterwards. The clock matters for scheduled events programmed directly inside physical gateways (e.g. MH200N/MH202 schedules).</p>
+<p>Asks the gateway to set its real-time clock (RTC) to Home Assistant's local time: it queues the <code>WHO = 13</code> dimension frames on the named gateway, or on every primary gateway when <code>gateway</code> is omitted. It does not wait for the gateway's answer and does not verify the clock afterwards. The clock matters for scheduled events programmed directly inside physical gateways (e.g. MH200N/MH202 schedules). Interactive calls require a Home Assistant <strong>administrator</strong> account (non-administrator users receive <code>Unauthorized</code>; automations and system calls without a user context remain allowed).</p>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
 <ul>
@@ -3837,10 +3837,10 @@ Non-split <code>WHO = 4</code> Dimension 22 frames whose <code>WHERE</code> carr
 </span></code></pre></div>
 <hr />
 <h2 id="6-myhomesweep_bus">6. <code>myhome.sweep_bus</code><a class="headerlink" href="#6-myhomesweep_bus" title="Permanent link">&para;</a></h2>
-<p>Actively queries status across all configured subsystems (lighting, automation, thermoregulation, and gateway diagnostics). It is used to refresh entity states and populate the in-band <strong>Bus Monitor</strong> with fresh data for troubleshooting.</p>
+<p>Actively queries status across all configured subsystems (lighting, automation, thermoregulation, and gateway diagnostics). It is used to refresh entity states and populate the in-band <strong>Bus Monitor</strong> with fresh data for troubleshooting. Interactive calls require a Home Assistant <strong>administrator</strong> account (non-administrator users receive <code>Unauthorized</code>; automations and system calls without a user context remain allowed).</p>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p>With the default <code>force: false</code> the service sends the same general requests as the startup sweep, so on the gateways whose firmware drops <code>*#4*0##</code> before the bus (F450, F454, F459, F460, F461, H4684, MH200, MH201, MH202 and MyHomeServer1) it sends <strong>no WHO 4 frame at all</strong>: the general request is left out and the service triggers no per-zone <code>*#4*&lt;WHERE&gt;##</code> or <code>*#4*&lt;WHERE&gt;*0##</code> poll (those belong to the climate entities' own polling, see <a href="../climate/">climate</a>). <code>*#16*0*5##</code> is left out the same way on F450, F459, F460, F461, MH202 and MyHomeServer1. With <code>force: true</code> the requests are sent, and the firmware still drops them before they reach the bus (a NACK on the command session, nothing on the event session).</p>
+<p>With the default <code>force: false</code> the service sends the same general requests as the startup sweep, so on the gateways whose firmware drops or misroutes <code>*#4*0##</code> (3488, F450, F453, F453AV, F454, F455, F459, F460, F461, H4684, MH200, MH200N, MH201, MH202 and MyHomeServer1) it sends <strong>no WHO 4 frame at all</strong>: the general request is left out and the service triggers no per-zone <code>*#4*&lt;WHERE&gt;##</code> or <code>*#4*&lt;WHERE&gt;*0##</code> poll (those belong to the climate entities' own polling, see <a href="../climate/">climate</a>). <code>*#16*0*5##</code> is left out the same way on 3488, F450, F459, F460, F461, MH202 and MyHomeServer1. With <code>force: true</code> the requests are sent, and the firmware still drops them before they reach the bus (a NACK on the command session, nothing on the event session).</p>
 </div>
 <h3 id="fields_5">Fields<a class="headerlink" href="#fields_5" title="Permanent link">&para;</a></h3>
 <table>
@@ -3875,11 +3875,11 @@ Non-split <code>WHO = 4</code> Dimension 22 frames whose <code>WHERE</code> carr
 </span></code></pre></div>
 <hr />
 <h2 id="7-myhomecalibrate_cover">7. <code>myhome.calibrate_cover</code><a class="headerlink" href="#7-myhomecalibrate_cover" title="Permanent link">&para;</a></h2>
-<p>Measures a timed cover's travel times <strong>on the bus</strong> and stores them, replacing the guessed <code>travel_time</code>. The cover is driven fully <strong>up</strong> (so its position is known), then fully <strong>down</strong> (timed), then fully <strong>up</strong> again (timed). Covers of one gateway are calibrated <strong>one at a time</strong> — a single-session gateway cannot drive two motors reliably and overlapping runs would confuse the timing. The shutter moves for about three full travels; do not run it while the shutter must stay put.</p>
-<p>The measured values are the actuator's run times (motor start → actuator stop status). They equal the physical travel when the installer calibrated the actuator's run-time parameter to closely match the real travel (e.g. by setting the <code>M</code> configurator or virtual configuration in MyHOME_Suite). An actuator left at its factory default <strong>60 s run-time limit</strong> (reported with <code>M=0</code>, <code>last_run_seconds</code> ~60–61 s) stops itself, not at the end stop: such a run ends at about 60–61 s and is <strong>refused</strong> (<code>failed</code>, nothing stored) as soon as it ends, whoever called the service. For that shutter, you can either adjust the actuator's timed stop setting in MyHOME_Suite (to a couple of seconds above the real travel when the shutter takes under ~58 s; above 60 s only whole-minute steps exist), or without touching the actuator, stop a run by hand (wall switch or the cover's Stop) once it reaches the end stop, read <code>last_run_seconds</code> from the cover's attributes and store it with <code>myhome.set_cover_travel_time</code>.</p>
-<p>The guard catches <strong>only the configurator's whole-minute limits</strong>: a run ending from 1 s before a limit to 5 s per minute after it — 59–65 s at 60 s, 119–130 s at 120 s (the <code>M=1</code> setting a 60–86 s shutter needs on an <code>F411/2</code> or <code>F411/4</code>, and ~125.5–127.1 s observed on <code>4672</code> actuators in #433), 179–195 s at 180 s, and so on up to 10 min. The failed event then carries <code>actuator_limit</code> (the limit in seconds). Limits above 3 min (and a 3 min stop arriving after the 180 s wait) fail first on the 180 s wait for the stop status. An actuator whose run-time parameter the installer set significantly longer than the physical travel stops itself when its timer expires, and that duration is stored as the travel time: nothing on the bus tells it apart from a real end stop, only a stopwatch can. If the stored time is longer than the shutter visibly takes to move, time a run stopped by hand (<code>last_run_seconds</code>) or set <code>travel_time</code> manually with <code>myhome.set_cover_travel_time</code>.</p>
+<p>Measures a timed cover's travel times <strong>on the bus</strong> and stores them, replacing the guessed <code>travel_time</code>. The cover is driven fully <strong>up</strong> (so its position is known), then fully <strong>down</strong> (timed), then fully <strong>up</strong> again (timed). Covers of one gateway are calibrated <strong>one at a time</strong> — a single-session gateway cannot drive two motors reliably and overlapping runs would confuse the timing. The cover moves for about three full travels; do not run it while the cover must stay put.</p>
+<p>The measured values are the actuator's run times (motor start → actuator stop status). They equal the physical travel when the installer calibrated the actuator's run-time parameter to closely match the real travel (e.g. by setting the <code>M</code> configurator or virtual configuration in MyHOME_Suite). An actuator left at its factory default <strong>60 s run-time limit</strong> (reported with <code>M=0</code>, <code>last_run_seconds</code> ~60–61 s) stops itself, not at the end stop: such a run ends at about 60–61 s and is <strong>refused</strong> (<code>failed</code>, nothing stored) as soon as it ends, whoever called the service. For that cover, you can use the guided <strong>Start → Stop</strong> manual timing flow in <strong>Settings → System → Repairs</strong> (created automatically when triggered from a calibration button), adjust the actuator's timed stop setting in MyHOME_Suite (to a couple of seconds above the real travel when the cover takes under ~58 s; above 60 s only whole-minute steps exist), or without touching the actuator, stop a run by hand (wall switch or the cover's Stop) once it reaches the end stop, read <code>last_run_seconds</code> from the cover's attributes and store it with <code>myhome.set_cover_travel_time</code>.</p>
+<p>The guard catches <strong>only the configurator's whole-minute limits</strong>: a run ending from 1 s before a limit to 5 s per minute after it — 59–65 s at 60 s, 119–130 s at 120 s (the <code>M=1</code> setting a 60–86 s cover needs on an <code>F411/2</code> or <code>F411/4</code>, and ~125.5–127.1 s observed on <code>4672</code> actuators in #433), 179–195 s at 180 s, and so on up to 10 min. The failed event then carries <code>actuator_limit</code> (the limit in seconds). Limits above 3 min (and a 3 min stop arriving after the 180 s wait) fail first on the 180 s wait for the stop status. An actuator whose run-time parameter the installer set significantly longer than the physical travel stops itself when its timer expires, and that duration is stored as the travel time: nothing on the bus tells it apart from a real end stop, only manual timing can. If the stored time is longer than the cover visibly takes to move, time a run stopped by hand (<code>last_run_seconds</code>) or set <code>travel_time</code> manually with <code>myhome.set_cover_travel_time</code>.</p>
 <p>Results are stored in the config entry options (<code>cover_travel_times</code>), survive restarts and reinstalls, apply to discovered covers without any YAML, and show up as entity attributes: <code>travel_time_down</code>, <code>travel_time_up</code>, <code>calibration_source</code> (<code>measured</code> / <code>manual</code> / <code>copied</code> / <code>yaml</code> / <code>default</code>), <code>calibrated_at</code> (and <code>copied_from</code> when copied). Every run of a timed cover is measured the same way, calibration or not: <code>motion_started_at</code> is the motor-start anchor of the current run and <code>last_run_seconds</code> / <code>last_run_direction</code> / <code>last_run_ended_at</code> describe the last completed run (motor start → stop frame written, re-anchored to the stop status when relayed, or actuator stop status), so a run stopped by hand at the end stop gives the physical travel without the calibration service. Advanced covers (which report their position) are refused. Progress is published on the event bus as <code>myhome_cover_calibration</code> (<code>phase</code>: <code>queued</code>, <code>start</code>, <code>run</code>, <code>done</code>, <code>failed</code>).</p>
-<p>The same action sits behind the <strong>Calibrate travel time</strong> button on every timed cover's device page (<code>button.&lt;cover name&gt;_calibrate_travel_time</code>), and the <strong>Calibrate all covers</strong> button on the gateway device (<code>button.&lt;gateway name&gt;_calibrate_all_covers</code>), which targets every enabled cover of that gateway at once and lets the lock serialise them.</p>
+<p>The same action sits behind the <strong>Calibrate travel time</strong> button on every timed cover's device page (<code>button.&lt;cover name&gt;_calibrate_travel_time</code>), and the <strong>Calibrate all covers</strong> button on the gateway device (<code>button.&lt;gateway name&gt;_calibrate_all_covers</code>), which runs sequentially in a managed background task, reports outcomes in a persistent notification, and creates fixable Repair Issues for any actuator cutoffs.</p>
 <h3 id="fields_6">Fields<a class="headerlink" href="#fields_6" title="Permanent link">&para;</a></h3>
 <table>
 <thead>
@@ -3937,7 +3937,7 @@ Non-split <code>WHO = 4</code> Dimension 22 frames whose <code>WHERE</code> carr
 </span></code></pre></div>
 <hr />
 <h2 id="9-myhomeset_cover_travel_time">9. <code>myhome.set_cover_travel_time</code><a class="headerlink" href="#9-myhomeset_cover_travel_time" title="Permanent link">&para;</a></h2>
-<p>Stores the physical travel times of a timed cover <strong>by hand</strong> — the manual alternative to <code>calibrate_cover</code> for gateways that cannot calibrate reliably (MH200 / MH200N single-session pacing, or actuators at a configurator run-time limit such as 60 s or 120 s). Measure the closing and opening runs with a stopwatch and pass them here. <code>travel_time</code> fills whichever direction has no explicit value; note that <code>travel_time_down</code> on its own also sets the up time (the two are assumed equal unless <code>travel_time_up</code> is given), whereas <code>travel_time_up</code> on its own leaves the stored down time untouched — pass both when you only want to change one. Travel times must lie between 1 s and 300 s. The motor start-up floor (<code>min_motor_pulse</code>) can also be configured here (0.0 to 5.0 s, 0.0 disables). When setting travel times, the result is stored like a measured calibration (<code>calibration_source: manual</code>); when only <code>min_motor_pulse</code> is specified, existing travel times, source, and calibration timestamps remain untouched.</p>
+<p>Stores the physical travel times of a timed cover <strong>by hand</strong> — the manual alternative to <code>calibrate_cover</code> for gateways that cannot calibrate reliably (MH200 / MH200N single-session pacing, or actuators at a configurator run-time limit such as 60 s or 120 s). Time the closing and opening runs (via the cover's <code>last_run_seconds</code> attribute, the guided Repair Flow, or a stopwatch) and pass them here. <code>travel_time</code> fills whichever direction has no explicit value; note that <code>travel_time_down</code> on its own also sets the up time (the two are assumed equal unless <code>travel_time_up</code> is given), whereas <code>travel_time_up</code> on its own leaves the stored down time untouched — pass both when you only want to change one. Travel times must lie between 1 s and 300 s. The motor start-up floor (<code>min_motor_pulse</code>) can also be configured here (0.0 to 5.0 s, 0.0 disables). When setting travel times, the result is stored like a measured calibration (<code>calibration_source: manual</code>); when only <code>min_motor_pulse</code> is specified, existing travel times, source, and calibration timestamps remain untouched.</p>
 <h3 id="fields_8">Fields<a class="headerlink" href="#fields_8" title="Permanent link">&para;</a></h3>
 <table>
 <thead>
@@ -4001,7 +4001,7 @@ Non-split <code>WHO = 4</code> Dimension 22 frames whose <code>WHERE</code> carr
 </tr>
 </tbody>
 </table>
-<p>* at least one of the time fields or <code>min_motor_pulse</code> is required.</p>
+<p>* at least one of <code>travel_time</code>, <code>travel_time_down</code>/<code>travel_time_up</code>, <code>slat_time</code>, or <code>min_motor_pulse</code> is required.</p>
 <h3 id="example-yaml-call_8">Example YAML Call<a class="headerlink" href="#example-yaml-call_8" title="Permanent link">&para;</a></h3>
 <div class="language-yaml highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="nt">action</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">myhome.set_cover_travel_time</span>
 </span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="nt">target</span><span class="p">:</span>

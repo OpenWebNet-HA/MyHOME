@@ -1590,10 +1590,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#binary_sensor-who-1-9-25" class="md-nav__link">
+  <a href="#binary_sensor-who-1-4-9-25" class="md-nav__link">
     <span class="md-ellipsis">
       
-        binary_sensor (WHO 1 / 9 / 25)
+        binary_sensor (WHO 1 / 4 / 9 / 25)
       
     </span>
   </a>
@@ -2160,10 +2160,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#binary_sensor-who-1-9-25" class="md-nav__link">
+  <a href="#binary_sensor-who-1-4-9-25" class="md-nav__link">
     <span class="md-ellipsis">
       
-        binary_sensor (WHO 1 / 9 / 25)
+        binary_sensor (WHO 1 / 4 / 9 / 25)
       
     </span>
   </a>
@@ -2318,9 +2318,9 @@
 <tr>
 <td style="text-align: center;">4</td>
 <td style="text-align: left;">Thermoregulation</td>
-<td style="text-align: left;"><code>climate</code>, <code>switch</code>, <code>sensor</code></td>
+<td style="text-align: left;"><code>climate</code>, <code>switch</code>, <code>binary_sensor</code>, <code>sensor</code></td>
 <td style="text-align: center;">✅</td>
-<td style="text-align: left;">Zone thermostats, central units 3550 (<code>#0</code>) and 4695 (<code>#0#1</code>), probe-less thermo actuator switches, probes.</td>
+<td style="text-align: left;">Zone thermostats, central units 3550 (<code>#0</code>) and 4695 (<code>#0#1</code>), probe-less thermo actuator switches, zone-0 circulation pump binary sensors (<code>0#1</code>..<code>0#9</code>), probes.</td>
 </tr>
 <tr>
 <td style="text-align: center;">5</td>
@@ -2491,9 +2491,9 @@
 <td style="text-align: left;">Declared under <code>switch:</code> in <code>myhome.yaml</code> (<code>class: switch</code> or <code>outlet</code>; <code>WHO 1</code> bus traffic otherwise auto-discovers as <code>light</code>).</td>
 </tr>
 <tr>
-<td style="text-align: left;">Thermoregulation zone / actuator power switch (WHO 4)</td>
+<td style="text-align: left;">Thermoregulation zone / actuator / pump power switch (WHO 4)</td>
 <td style="text-align: center;">✅</td>
-<td style="text-align: left;">Probe-less thermo actuator / towel-warmer relays (<code>Z</code> or <code>Z#N</code> in <code>thermo_switch.py</code>, configured via subentry flow or <code>myhome.yaml</code>).</td>
+<td style="text-align: left;">Probe-less thermo actuator / towel-warmer relays (<code>Z</code> or <code>Z#N</code>) and zone-0 circulation pumps (<code>0#1</code>..<code>0#9</code>, paired custom trigger commands required), configured via subentry flow or <code>myhome.yaml</code>.</td>
 </tr>
 <tr>
 <td style="text-align: left;">Auxiliary / CEN+ contact invert switch (WHO 9 / 25)</td>
@@ -2665,7 +2665,7 @@
 </tr>
 </tbody>
 </table>
-<h3 id="binary_sensor-who-1-9-25"><code>binary_sensor</code> (WHO 1 / 9 / 25)<a class="headerlink" href="#binary_sensor-who-1-9-25" title="Permanent link">&para;</a></h3>
+<h3 id="binary_sensor-who-1-4-9-25"><code>binary_sensor</code> (WHO 1 / 4 / 9 / 25)<a class="headerlink" href="#binary_sensor-who-1-4-9-25" title="Permanent link">&para;</a></h3>
 <table>
 <thead>
 <tr>
@@ -2689,6 +2689,11 @@
 <td style="text-align: left;">Motion / presence (WHO 1)</td>
 <td style="text-align: center;">✅</td>
 <td style="text-align: left;">Motion frames of lighting sensors (auto-discovered); a timeout restores <code>off</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;">Zone-0 circulation pump actuators (WHO 4)</td>
+<td style="text-align: center;">👁️</td>
+<td style="text-align: left;"><code>F430/2</code> / <code>F430/4</code> zone-0 circulation pump relays (<code>0#1</code>..<code>0#9</code>, configured via UI subentry flow with blank commands or <code>myhome.yaml</code>; <code>device_class: running</code>, live Dimension 20 state, and <code>requesting_zones</code> from <code>WHAT 4001</code>/<code>4002</code>).</td>
 </tr>
 <tr>
 <td style="text-align: left;">Inverted contacts</td>
@@ -2752,7 +2757,7 @@
 <tr>
 <td style="text-align: left;">Lock / unlock actuator</td>
 <td style="text-align: center;">✅</td>
-<td style="text-align: left;">On every light, switch and cover device (<code>EntityCategory.CONFIG</code>). A press waits for the gateway's answer and raises an error when the gateway rejects the frame with NACK (<code>command_rejected</code>), when the frame could not be delivered (<code>command_not_delivered</code>) or was not confirmed within 15 s (<code>command_not_confirmed</code>). Whether the gateway acknowledges depends on the gateway and the target: a physical <code>F455</code> (firmware <code>1.0.76</code>) answered <code>*14*0*05##</code> and <code>*14*1*05##</code> with NACK, a physical <code>F461</code> (<code>2.0.11</code>) acknowledged both. Why that <code>F455</code> answered NACK is unknown; an <code>F461</code> also answers NACK for an address with no device (<code>*14*0*99##</code>, <code>tests/fixtures/traces/f461_who14_live_2026-10-18/README.md</code>).</td>
+<td style="text-align: left;">On every light, switch and cover device (<code>EntityCategory.CONFIG</code>) on gateways that accept outbound <code>WHO = 14</code> commands. Omitted and pruned on <code>F450</code> and <code>F455</code> (whose firmware rejects outbound <code>*14*0/1*&lt;WHERE&gt;##</code> before the bus with <code>*#*0##</code> NACK, unless backed by a <code>WHO = 14</code>-capable shared-bus secondary), while passive <code>*14*0/1*&lt;WHERE&gt;##</code> event tracking stays active on <code>F455</code>. A press waits for the gateway's answer and raises an error when the gateway rejects the frame with NACK (<code>command_rejected</code>, e.g. an unpopulated address <code>*14*0*99##</code> on <code>F461</code> / <code>MyHomeServer1</code>, <code>tests/fixtures/traces/f461_who14_live_2026-10-18/README.md</code>), when the frame could not be delivered (<code>command_not_delivered</code>), or when it was not confirmed within 15 s (<code>command_not_confirmed</code>).</td>
 </tr>
 <tr>
 <td style="text-align: left;">Calibrate travel time</td>
