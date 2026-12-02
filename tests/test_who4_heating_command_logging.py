@@ -42,6 +42,8 @@ def _make_dispatcher(
     *,
     active_who4: bool = True,
     supports_zone_status: bool = True,
+    interface_zone_request_refused: bool = True,
+    with_request_zone_dimension: bool = True,
 ) -> tuple[GatewayEventDispatcher, MagicMock]:
     handler = MagicMock()
     handler.hass = hass
@@ -49,9 +51,9 @@ def _make_dispatcher(
     handler.log_id = "[F461 gateway - 192.0.2.92]"
     handler.generate_events = False
     handler.supports_zone_status = supports_zone_status
-    handler.interface_zone_request_refused = True
+    handler.interface_zone_request_refused = interface_zone_request_refused
     handler.send_status_request = AsyncMock()
-    handler.request_zone_dimension = MagicMock()
+    handler.request_zone_dimension = MagicMock() if with_request_zone_dimension else None
     dispatcher = GatewayEventDispatcher(handler)
     dispatcher._is_active_for_who = lambda who: active_who4 if who == 4 else True  # type: ignore[method-assign]
     return dispatcher, handler
@@ -215,15 +217,81 @@ async def test_f461_central_restore_trace_emits_zero_unsupported_for_heating_com
     assert not any("Unsupported message type" in r.message for r in caplog.records)
 
 
+@pytest.mark.parametrize(
+    ("frame", "interface_refused"),
+    [
+        ("*#4*#0*#14*0210*1##", True),
+        ("*#4*#0#1*#14*0170*3##", True),
+        ("*#4*3#1*#14*0175*3##", True),
+        ("*#4*2#4#01*#14*0200*2##", True),
+        ("*#4*2#4#99*#14*0200*2##", False),
+    ],
+)
+async def test_active_non_polled_dim11_dim14_writes_log_consistently_with_standby(
+    hass: HomeAssistant,
+    caplog: pytest.LogCaptureFixture,
+    frame: str,
+    interface_refused: bool,
+) -> None:
+    """Non-zone or interface-skipped #14 writes on an active gateway still emit DEBUG logs."""
+    dispatcher, handler = _make_dispatcher(
+        hass,
+        active_who4=True,
+        interface_zone_request_refused=interface_refused,
+    )
+    parsed = OWNMessage.parse(frame)
+    assert isinstance(parsed, OWNHeatingCommand)
+    assert parsed.is_dimension_writing
+
+    caplog.set_level(logging.DEBUG)
+    await dispatcher.process_message(parsed)
+
+    handler.send_status_request.assert_not_awaited()
+    handler.request_zone_dimension.assert_not_called()
+    assert not any("Unsupported message type" in r.message for r in caplog.records)
+    assert any(f"Heating dimension write: `{frame}`" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("frame", "supports_zone_status"),
+    [
+        ("*#4*2*#14*0200*2##", False),
+        ("*#4*2*#11*1##", True),
+    ],
+)
+async def test_active_dim11_dim14_writes_without_dimension_requester_log_cleanly(
+    hass: HomeAssistant,
+    caplog: pytest.LogCaptureFixture,
+    frame: str,
+    supports_zone_status: bool,
+) -> None:
+    """Active #11/#14 writes emit DEBUG logs when request_zone_dimension is unavailable."""
+    dispatcher, handler = _make_dispatcher(
+        hass,
+        active_who4=True,
+        supports_zone_status=supports_zone_status,
+        with_request_zone_dimension=False,
+    )
+    parsed = OWNMessage.parse(frame)
+    assert isinstance(parsed, OWNHeatingCommand)
+    assert parsed.is_dimension_writing
+
+    caplog.set_level(logging.DEBUG)
+    await dispatcher.process_message(parsed)
+
+    handler.send_status_request.assert_not_awaited()
+    assert not any("Unsupported message type" in r.message for r in caplog.records)
+    assert any(f"Heating dimension write: `{frame}`" in r.message for r in caplog.records)
+
+
 async def test_unknown_non_who4_message_still_logs_unsupported(
     hass: HomeAssistant,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Non-WHO=4 unknown messages still reach the fallback `Unsupported message type` log."""
     dispatcher, _ = _make_dispatcher(hass)
-    unknown = MagicMock(spec=OWNMessage)
-    unknown.who = 1004
-    unknown.__str__ = lambda self: "*#1004*3*11*111111111111110111110111##"  # type: ignore[method-assign]
+    unknown = OWNMessage.parse("*#1004*3*11*111111111111110111110111##")
+    assert unknown is not None
 
     caplog.set_level(logging.DEBUG)
     await dispatcher.process_message(unknown)
