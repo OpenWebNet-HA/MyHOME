@@ -2,9 +2,9 @@ name: PyPI Standards & Packaging
 
 on:
   push:
-    branches: [main, master, "v2-*", "chore/release-*"]
+    branches: [main, master, "v2-*", "release/*", "chore/release-*"]
   pull_request:
-    branches: [main, master, "v2-*", "chore/release-*"]
+    branches: [main, master, "v2-*", "release/*", "chore/release-*"]
 
 permissions:
   contents: read

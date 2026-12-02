@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import inspect
 import re
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
@@ -27,7 +28,7 @@ from OWNd.connection import OWNCommandSession, OWNEventSession, OWNGateway, OWNS
 from OWNd.message import OWNCommand, OWNHeatingCommand
 from OWNd.profiles import GenericGatewayProfile, get_gateway_profile
 
-from .actuator_lock import ActuatorLockManager
+from .actuator_lock import ActuatorLockManager, actuator_locks_of
 from .bus_monitor import BusMonitor
 from .const import (
     BUS_ROUTING,
@@ -35,9 +36,11 @@ from .const import (
     CONF_FIRMWARE,
     CONF_MANUFACTURER,
     CONF_MANUFACTURER_URL,
+    CONF_REAPPLY_ACTUATOR_LOCKS,
     CONF_SSDP_LOCATION,
     CONF_SSDP_ST,
     CONF_UDN,
+    DOMAIN,
     LOGGER,
 )
 from .device_health import DeviceHealth
@@ -85,7 +88,9 @@ from .topology import (
     DOOR_ENTRY_WHO6_ONLY_MODELS,
     DOOR_ENTRY_WHO8_ONLY_MODELS,
     GatewayTopologyMixin,
-    peer_handles_who,
+    defined_callable,
+    entry_for_mac,
+    peer_handles_who_tx,
 )
 from .trace_recorder import BusTraceRecorder, trace_recorder_of
 
@@ -163,13 +168,47 @@ def _profile_for_model(
 
     SSDP spellings such as ``H/L4684`` / ``HL4684`` / ``HC4684`` are aliased by the pinned OWNd
     itself (OWNd#147, in OWNd 2.0.0b13). Touch screen family spellings (067292, etc.) are mapped
-    via ``_MODEL_SPELLINGS`` (#832).
+    via ``_MODEL_SPELLINGS`` (#832), rejecting MAC/IP/decimal/hyphen/slash-delimited numeric
+    fragments so they never bypass OWNd's delimiter guard.
     """
+    if model:
+        raw_model = str(model)
+        if any(ch in raw_model for ch in _NUMERIC_BOUNDARY_CHARS) or _DIGIT_SEP_RE.search(raw_model):
+            cleaned = _NETWORK_ADDR_RE.sub(" : ", raw_model)
+            cleaned = _LEGRAND_SPACED_SKU_SPAN_RE.sub(r"\1\2\3", cleaned)
+            alnum = _alnum(cleaned)
+            if not alnum or (
+                alnum.isdigit()
+                and not any(
+                    _is_isolated_numeric_span(cleaned, m.start(), m.end())
+                    for m in re.finditer(re.escape(alnum), cleaned)
+                )
+            ):
+                return GenericGatewayProfile(model_name=raw_model)
+            stripped_net = _NETWORK_ADDR_RE.sub(" ", raw_model)
+            if any(ch in stripped_net for ch in _NUMERIC_BOUNDARY_CHARS) or _DIGIT_SEP_RE.search(
+                stripped_net
+            ):
+                return GenericGatewayProfile(model_name=raw_model)
+            mapped = _MODEL_SPELLINGS.get(alnum)
+            candidate = _call_get_gateway_profile(
+                mapped or stripped_net.strip(), firmware, lookup=lookup
+            )
+            if isinstance(candidate, GenericGatewayProfile):
+                return GenericGatewayProfile(model_name=raw_model)
+            return candidate
     profile = _call_get_gateway_profile(model, firmware, lookup=lookup)
     if isinstance(profile, GenericGatewayProfile) and model:
-        mapped = _MODEL_SPELLINGS.get(_alnum(model))
-        if mapped is not None:
-            return _call_get_gateway_profile(mapped, firmware, lookup=lookup)
+        cleaned = _NETWORK_ADDR_RE.sub(" : ", str(model))
+        cleaned = _LEGRAND_SPACED_SKU_SPAN_RE.sub(r"\1\2\3", cleaned)
+        alnum = _alnum(cleaned)
+        if not alnum.isdigit() or any(
+            _is_isolated_numeric_span(cleaned, m.start(), m.end())
+            for m in re.finditer(re.escape(alnum), cleaned)
+        ):
+            mapped = _MODEL_SPELLINGS.get(alnum)
+            if mapped is not None:
+                return _call_get_gateway_profile(mapped, firmware, lookup=lookup)
     return profile
 
 
@@ -223,30 +262,39 @@ DISCOVERY_REQUESTS: tuple[tuple[int, str], ...] = (
 # (``supports_general_heating_status``, ``supports_who(16)``); these tables are the fallback
 # until the flags exist there. Gateways not listed keep sending the request.
 GENERAL_ZONE_REQUEST_REFUSED = frozenset(
-    {"F450", "F454", "F455", "F459", "F460", "F461", "H4684", "MH200", "MH201", "MH202", "MYHOMESERVER1"}
-)  # *#4*0## (trace-corpus.tsv); F453, F453AV and MH200N forward it. The MH201 is not in the
-# oracle: a physical MH201 3.3.6 sent *#4*0## and got no zone frame back although zones 2, 3
-# and 4 report on that plant (tests/fixtures/traces/issue_466, sweep 19-11-35 frame 11 against
-# trace 19-05-42 frames 0-10). The F455 is not in the oracle either: a physical F455 1.0.76
-# ACKed *#4*0## after 9.1 s with no frame on either session, on a plant whose zones answer
-# every single read (tests/fixtures/traces/issue_466/F455_direct_requests_2026-11-06.jsonl),
+    {
+        "3488", "F450", "F453", "F453AV", "F454", "F455", "F459",
+        "F460", "F461", "H4684", "MH200", "MH200N", "MH201", "MH202", "MYHOMESERVER1",
+    }
+)  # *#4*0## (trace-corpus.tsv); Gen B (F453, F453AV, MH200N) forwards *#4*0## only because
+# its zone check omits zone > 0, emitting point-to-point $04 99 00 30 {00,12,0E,0D} to
+# non-existent zone 0 (thermo-four-zone-central.tsv:41, findings/bt-termo.md QUIRK-15) and
+# stalling 1.3-8.8 s with 0 replies on physical plants (discussion_856, issue_466, issue_619).
+# The MH201 is not in the oracle: a physical MH201 3.3.6 sent *#4*0## and got no zone frame
+# back although zones 2, 3 and 4 report on that plant (tests/fixtures/traces/issue_466,
+# sweep 19-11-35 frame 11 against trace 19-05-42 frames 0-10). The F455 is not in the oracle
+# either: a physical F455 1.0.76 ACKed *#4*0## after 9.1 s with no frame on either session, on
+# a plant whose zones answer every single read (tests/fixtures/traces/issue_466/F455_direct_requests_2026-11-06.jsonl),
 # and again after about 9 s with no frame at every start on 2026-11-17 (#932); the request
 # holds a command session for those 9 s.
 SOUND_STATUS_REQUEST_REFUSED = frozenset(
-    {"F450", "F459", "F460", "F461", "MH202", "MYHOMESERVER1"}
-)  # *#16*0*5## (sound-who16-source.tsv)
+    {"3488", "F450", "F455", "F460", "F461", "MH201", "MYHOMESERVER1"}
+)  # *#16*0*5## (MH202 and F459 ship & route bt_difson, verified in own-firmware-oracle#102; F455/MH201 have no WHO 16)
 # Zones of these SCS-only gateways report nothing after the startup sweep, so each zone asks
 # for its temperature (*#4*Z*0##, one bus query answered in ~120 ms on a populated zone): the
 # single-session or uncaptured models refusing *#4*0## whose *#4*Z## is expanded into four bus
-# queries ($0499ZZ3000 / 12 / 0E / 0D in trace-corpus.tsv), and the MH201, whose standalone
-# thermostats stayed unknown after every restart (#185; its *#4*0## refusal is the issue_466
-# sweep trace, the MH201 is not in the oracle). F454, MH202, F460, F461 and MyHomeServer1 refuse
+# queries ($0499ZZ3000 / 12 / 0E / 0D in trace-corpus.tsv), Gen B models whose *#4*0## polls
+# non-existent zone 0 (F453, F453AV, MH200N), and the MH201, whose standalone thermostats
+# stayed unknown after every restart (#185; its *#4*0## refusal is the issue_466 sweep trace,
+# the MH201 is not in the oracle). F454, MH202, 3488, F460, F461 and MyHomeServer1 refuse
 # *#4*0## too but answer *#4*Z## themselves (F454 supports up to 4 command sessions and answers
 # all five frames in ~1.3 s on both central-unit #629 and standalone #866 plants; MH202 answers
-# all five frames in ~160-250 ms, #866; F460, F461 and MyHomeServer1 expand it into $0499013000 in
-# trace-corpus.tsv and answer all five frames on the SCS bus in ~1.3-1.9 s, #649 / #714 / #886),
-# so their zones keep the zone status poll and are not listed here.
-ZONE_TEMPERATURE_POLL = frozenset({"F450", "F459", "H4684", "MH200", "MH201"})
+# all five frames in ~160-250 ms, #866; 3488, F460, F461 and MyHomeServer1 expand it into
+# $0499013000 in trace-corpus.tsv and answer all five frames on the SCS bus in ~1.3-1.9 s,
+# #649 / #714 / #886), so their zones keep the zone status poll and are not listed here.
+ZONE_TEMPERATURE_POLL = frozenset(
+    {"F450", "F453", "F453AV", "F459", "H4684", "MH200", "MH200N", "MH201"}
+)
 # The silent-zone poll (#466, #932), on every gateway. Whether a gateway answers the general
 # request (*#4*0##) or the zone status request (*#4*Z##) with the state of a zone is known for
 # the models in the tables above and unknown for any other, and a zone whose thermostat nobody
@@ -298,10 +346,10 @@ SILENT_ZONE_GRACE = 30.0
 # one after another), and a single-dimension read on a probe-less channel holds a command
 # session ~9 s before the NACK.
 KNOB_READ_IN_SILENT_ZONE_POLL = frozenset({"F455"})
-# Zones behind an F422 bus interface (WHERE Z#4#II): zero of the twelve emulated gateways in
+# Zones behind an F422 bus interface (WHERE Z#4#II): zero of the thirteen emulated gateways in
 # own-firmware-oracle (findings/thermo-zone-requests.md) emit $06EC / $06E4 interface-routed SCS
 # frames for WHO 4. Gateways either NACK/drop Z#4#II queries, truncate Z#4#II at # and cross-poll
-# local main-bus zone Z (F450, F454, F459, F460, F461, H4684, MH200, MyHomeServer1), or on MH202
+# local main-bus zone Z (3488, F450, F454, F459, F460, F461, H4684, MH200, MyHomeServer1), or on MH202
 # 010024 misparse trailing #4#01 as local zone 4 actuator 1 and crash coso with SIGSEGV on
 # *#4*Z#4#01## (including while the profile is still Generic). ``interface_zone_request_refused``
 # therefore defaults to True across all models unless ``profile.supports_interface_zone_requests``
@@ -309,7 +357,7 @@ KNOB_READ_IN_SILENT_ZONE_POLL = frozenset({"F455"})
 
 # Gateways whose firmware drops the per-zone actuator request (``*#4*Z*20##``) instead of
 # forwarding it to the bus: own-firmware-oracle ``results/<P>/<V>/oracle/full/thermo-actuator.tsv``
-# (``*#4*1*20##`` "silent" on these six, "out" on F450, F454, F459, F460, F461, MyHomeServer1).
+# (``*#4*1*20##`` "silent" on these six, "out" on 3488, F450, F454, F459, F460, F461, MyHomeServer1).
 # Read from the OWNd profile first (``supports_heating_actuator_status``, OWNd#168 in 2.0.0b14);
 # this table is the fallback for ``GenericGatewayProfile`` / brand-prefixed model strings and
 # ``None`` (unverified) profile flags.
@@ -321,12 +369,17 @@ ACTUATOR_REQUEST_REFUSED = frozenset({"F453", "F453AV", "H4684", "MH200", "MH200
 # Emulated firmware only: no physical capture of that read exists for those four, so a read
 # they leave unanswered ends the silent-zone poll like any other (it is the poll's last read).
 ACTUATOR_FORM_REQUEST_REFUSED = frozenset({"H4684", "MH200"})
-# Gateways that refuse the zone form of that request at once but answer the actuator form
-# (``*#4*Z#N*20##``): a physical F455 1.0.76 NACKed *#4*2*20##, *#4*4*20##, *#4*3*20## and
-# *#4*0*20## in 2-18 ms and answered *#4*2#1*20## / *#4*4#1*20## / *#4*3#1*20## in ~0.09 s
-# (issue_466/F455_direct_requests_2026-11-06.jsonl, F455_direct_requests_zone3_2026-11-06.jsonl).
-# A zone's watch is not sent there; a thermo actuator switch (``Z#N``) still asks.
-ZONE_ACTUATOR_REQUEST_REFUSED = frozenset({"F455"})
+# Gateways whose firmware drops direct zone-0 circulation-pump actuator reads (``*#4*0#N*20##``)
+# before the bus (own-firmware-oracle thermo-four-zone-central.tsv:42: ``reply=nack verdict=silent
+# bus=-`` on F450 020010, F454 020051, F459 020105, H4684 020054, MH200 020102). Gen C gateways
+# (F450, F454, F459) still forward the plant-wide ``*#4*0#0*20##`` sweep (thermo-zone-requests.tsv:17,
+# verified live on F459 in f459_full_debug_log_2026-11-26:1378-1382), so local pump watches on those
+# three fall back to ``*#4*0#0*20##`` instead of emitting guaranteed-NACKed ``*#4*0#N*20##`` frames.
+PUMP_ACTUATOR_REQUEST_REFUSED = frozenset({"F450", "F454", "F459", "H4684", "MH200"})
+# Gateways that refuse the zone form of that request at once (``*#4*Z*20##`` requires 2 `#`-parts)
+# while answering ``*#4*Z#N*20##`` and ``*#4*0#0*20##``: physical F455 1.0.76 + 1.1.2 (0x08023814)
+# and bare-metal MH201 3.6.44 (0x08044eb2: cmp r1, #2 -> B9 00 30 10 for 0#0, 99 for Z#N).
+ZONE_ACTUATOR_REQUEST_REFUSED = frozenset({"F455", "MH201"})
 # One request for every zone, by dimension.
 # Actuators (dimension 20): the published form, ``*#4*0#0*20##`` ("All the actuators [0#0]",
 # WHO 4 p. 22 and p. 62). 2.0.0 asked the F461 and the MyHomeServer1 with ``*#4*#0*20##``,
@@ -344,18 +397,21 @@ ZONE_ACTUATOR_REQUEST_REFUSED = frozenset({"F455"})
 #   the rest on the event session);
 # - the F455 1.0.76 refuses ``*#4*#0*20##`` at once (NACK) and answers ``*#4*0#0*20##`` with the
 #   five actuators of its plant (ACK after 1.34-1.47 s), where the zone form
-#   (``ZONE_ACTUATOR_REQUEST_REFUSED``) and ``*#4*Z#0*20##`` name no actuator.
-# For humidity (dimension 60), all four humidity-forwarding gateways in own-firmware-oracle
-# (thermo-zone-requests: F459, F460, F461, MyHomeServer1) translate ``*#4*0*60##`` into the
+#   (``ZONE_ACTUATOR_REQUEST_REFUSED``) and ``*#4*Z#0*20##`` name no actuator; bare-metal MH201
+#   3.6.44 translates ``*#4*0#0*20##`` to the same ``B9 00 30 10`` broadcast (0x08044eb2).
+# For humidity (dimension 60), all five humidity-forwarding gateways in own-firmware-oracle
+# (thermo-zone-requests: 3488, F459, F460, F461, MyHomeServer1) translate ``*#4*0*60##`` into the
 # broadcast SCS query ``$06D200030308000000`` ("out"); the live MyHomeServer1 3.87.13 ACKed it
 # in 0.50 s with all 17 humidity-probe zones answering (myhomeserver1_live_2026-10-24, #886),
 # and the live F461 2.0.11 answered it in 2.13 s (f461_live_2026-10-23).
 ALL_ACTUATORS_REQUEST = "*#4*0#0*20##"
 ALL_ZONE_REQUESTS: dict[str, dict[int, str]] = {
+    "3488": {20: ALL_ACTUATORS_REQUEST, 60: "*#4*0*60##"},
     "F455": {20: ALL_ACTUATORS_REQUEST},
     "F459": {60: "*#4*0*60##"},
-    "F460": {60: "*#4*0*60##"},
+    "F460": {20: ALL_ACTUATORS_REQUEST, 60: "*#4*0*60##"},
     "F461": {20: ALL_ACTUATORS_REQUEST, 60: "*#4*0*60##"},
+    "MH201": {20: ALL_ACTUATORS_REQUEST},
     "MYHOMESERVER1": {20: ALL_ACTUATORS_REQUEST, 60: "*#4*0*60##"},
 }
 # What a gateway that drops the general request (``GENERAL_ZONE_REQUEST_REFUSED``) is asked at
@@ -364,12 +420,14 @@ ALL_ZONE_REQUESTS: dict[str, dict[int, str]] = {
 # unit's quarter-hour push): a new F461 entry sent no WHO 4 frame and had no climate entity two
 # minutes later; twelve seconds after ``*#4*#0##`` and the zones were read from another client
 # it had its central unit and three zones (2026-11-18).
-# - The all-actuator request, where the firmware forwards it: live on F455, F461 and
-#   MyHomeServer1 (above); F450, F454, F459 and F460 by the oracle row above (not tried on a
-#   plant). Not sent where the oracle shows it dropped (H4684, MH200, MH202) nor on the MH201
-#   (not in the oracle, no capture). Every actuator answers as ``Z#N``: a fan coil creates its
-#   zone at once, a plain valve is kept until the zone is known to be a thermostat (#785), see
-#   ``climate._ask_actuator_only_zones``.
+# - The all-actuator request, where the firmware forwards it: live on 3488, F455, F461 and
+#   MyHomeServer1 (above); F450, F453, F453AV, F454, F459, F460 and MH200N by the oracle
+#   row above (`thermo-zone-requests.tsv:17` -> `$04B9003010\r` on F450/F453/F453AV/F454/F459/MH200N,
+#   `$004B9003010\r` on F460, `$104B9003010\r` on 3488; findings/bt-termo.md §7; F450/F453/F453AV/
+#   F454/F459/F460/MH200N not tried on a plant) and bare-metal MH201 (3.6.44, 0x08044eb2). Not
+#   sent where the oracle shows it dropped (H4684, MH200, MH202). Every actuator answers as
+#   ``Z#N``: a fan coil creates its zone at once, a plain valve is kept until the zone is known
+#   to be a thermostat (#785), see ``climate._ask_actuator_only_zones``.
 # - The central unit's status, ``*#4*#0##``, where an unanswered request is cheap: the F461
 #   answered it in 0.16 s with the 3550's state, and a MyHomeServer1 with no central unit
 #   NACKed it after 2.09 s. Not on the F455: it answered in 1.07 s on a plant with a 3550, but
@@ -377,70 +435,151 @@ ALL_ZONE_REQUESTS: dict[str, dict[int, str]] = {
 #   8.95 s), the reason ``*#4*0##`` is not sent there. Not in the sweep of the models nobody
 #   tried it on. On every model the same request is sent once later, when a report about a
 #   zone shows that a central unit is there to answer it (``request_central_status``).
-STARTUP_ALL_ACTUATORS_REQUEST = frozenset({"F450", "F454", "F455", "F459", "F460", "F461", "MYHOMESERVER1"})
-STARTUP_CENTRAL_STATUS_REQUEST = frozenset({"F461", "MYHOMESERVER1"})
+# Note on Gen B (`F453`, `F453AV`, `MH200N`): per own-firmware-oracle `findings/bt-termo.md` §7.2
+# (`plant-cu4695.tsv:47`), Gen B executes `*#4*0#0*20##` in Mode `0` (`cmd:` NACKs after ~7-8 s
+# without a `0#N` pump, or ACKs immediately after `0#1` dropping `1..99` from `cmd:`). That is safe
+# for this one-shot startup sweep (actuators `1..99` arrive on `evt:` and `send_paced()` drains
+# late replies), but Gen B must NOT be added to `ALL_ZONE_REQUESTS[20]`.
+STARTUP_ALL_ACTUATORS_REQUEST = frozenset(
+    {"3488", "F450", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461", "MH200N", "MH201", "MYHOMESERVER1"}
+)
+STARTUP_CENTRAL_STATUS_REQUEST = frozenset({"3488", "F460", "F461", "MYHOMESERVER1"})
 # A zone created from the answers to the sweep's all-actuator request asks for its actuators as
 # it is added (``watch_zone_actuators``). For this long after the sweep sent that request the
 # zone is taken as served: on a live F461 the zones found that way put the same request on the
 # bus again 18 s after the sweep (2026-11-18), and on a MyHomeServer1 each one is 43 actuators.
 ALL_ACTUATORS_SWEEP_FRESH = 30.0
 CENTRAL_STATUS_REQUEST = "*#4*#0##"
-# Gateways whose emulated firmware did not forward the zone humidity request (``*#4*Z*60##``:
-# nack and nothing on the bus) in the own-firmware-oracle thermo-zone-requests suite
-# (findings/thermo-zone-requests.md on main, ``firmware_observed``, emulated firmware); F459,
-# F460, F461 and MyHomeServer1 forwarded it, and the live F461 / MyHomeServer1 answer it.
+# Gateways whose emulated or bare-metal firmware does not forward the zone humidity request
+# (``*#4*Z*60##``): own-firmware-oracle thermo-zone-requests plus bare-metal F455/MH201/L4686SDK.
+# The five humidity-forwarding gateways are 3488, F459, F460, F461, and MyHomeServer1 (confirmed live on 3488/F461/MyHomeServer1).
 # Read from the OWNd profile first (``supports_heating_humidity_request``: ``True`` / ``False``
-# wins, ``None`` = unverified, OWNd#168 in 2.0.0b14); this table is the fallback for
-# ``GenericGatewayProfile`` / brand-prefixed model strings and ``None`` (such as F455).
-HUMIDITY_REQUEST_REFUSED = frozenset({"F450", "F453", "F453AV", "F454", "F455", "H4684", "MH200", "MH200N", "MH202"})
+# wins, ``None`` = unverified); this table is the fallback for generic or unverified profiles.
+HUMIDITY_REQUEST_REFUSED = frozenset(
+    {"F450", "F453", "F453AV", "F454", "F455", "H4684", "L4686SDK", "MH200", "MH200N", "MH201", "MH202"}
+)
 # The F455 is not in the oracle: a physical F455 1.0.76 NACKed *#4*2*60## in 19 ms with nothing on
 # the bus (issue_466/F455_direct_requests_2026-11-06.jsonl, t=68.6).
-# Every gateway model the request tables can be keyed on: the twelve images the oracle emulates
+# Every gateway model the request tables can be keyed on: the thirteen images the oracle emulates
 # (results/<P>/<V>, refusing and forwarding alike) and the other models OWNd profiles, so a
 # forwarding model named with a brand prefix ("BTicino F461") is keyed as itself (``F461``)
 # and not left as the whole string. The same key on every table of #792 / #793 / #794.
 KNOWN_GATEWAY_MODELS = frozenset(
     {
-        "F450", "F452", "F452V", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461",
-        "H4684", "H4890", "MH200", "MH200N", "MH201", "MH202", "MYHOMESERVER1",
+        "3488", "F450", "F452", "F452V", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461",
+        "H4684", "H4890", "L4686SDK", "MH200", "MH200N", "MH201", "MH202", "MYHOMESERVER1",
     }
 )
-# WHO 2 SCS pre-move STOP behavior (#959): 11 of 12 emulated Linux automation gateways
-# (5 bt_luci + 6 coso libplug_automation_tr.so) plus live-verified F455 (fw 1.0.76,
+# WHO 2 SCS pre-move STOP behavior (#959): 12 of 13 emulated Linux automation gateways
+# (5 bt_luci + 7 coso libplug_automation_tr.so) plus live-verified F455 (fw 1.0.76,
 # Bus 1 capture 2026-11-25) synthesize a 2-telegram SCS sequence
 # ($03<W>00120A STOP + $03<W>001208/1209 UP/DOWN) for *2*1*W## / *2*2*W## (firmware_oracle.json
-# and mcp_index.json). MH202 (010024, older coso without pre-STOP) and bare-metal MH201 (3.3.6
-# live plant trace; also confirmed on 3.6.44) emit only the single direction telegram, so energized timed relay actuators
-# (L4671/2, F411/2, F411/4, F411U2) stop instead of reversing unless HA stops first.
+# and mcp_index.json). MH202 (010024, older coso without pre-STOP), bare-metal MH201 (3.3.6
+# live plant trace; also confirmed on 3.6.44), and bare-metal L4686SDK (012001, 0x781C) emit
+# only the single direction telegram, so energized timed relay actuators (L4671/2, F411/2,
+# F411/4, F411U2) stop instead of reversing unless HA stops first.
 COVER_PRE_MOVE_STOP_EMITTED = frozenset(
     {"3488", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461", "H4684", "MH200", "MH200N", "MYHOMESERVER1"}
 )
-COVER_PRE_MOVE_STOP_OMITTED = frozenset({"MH201", "MH202"})
+COVER_PRE_MOVE_STOP_OMITTED = frozenset({"L4686SDK", "MH201", "MH202"})
+# Gateways confirmed to reject outbound WHO=14 actuator lock/unlock commands (*14*0/1*W##)
+# before the bus:
+# - F450 (020010): nack silent on *14*0*32##, *14*1*32##, *14*0*31#4#01##, *14*0*31#4#02##
+#   (own-firmware-oracle results/F450/020010/oracle/full/trace-corpus.tsv:67-68 and
+#   interface-routing.tsv:18-19; the other 12 emulated gateways forward WHO 14 onto the bus).
+# - F455 (1.0.76): NACK (*#*0## in 4 ms) on live *14*0*05## and *14*1*05## (2026-11-27),
+#   while still receiving *14*0/1*W## passively on the event session.
+# - L4686SDK (012001): PIC18 bare-metal disassembly (4686SDK_012001.HEX) proves WHO 14 is
+#   RX-only (SCS -> UART event decode only; outbound *14*...## is rejected).
+WHO14_COMMANDS_REFUSED = frozenset({"F450", "F455", "L4686SDK"})
+# Gateways confirmed to forward WHO=2 Dimension 10 (*#2*WHERE*10##) shutter status reads:
+# - 7 Linux coso automation gateways in own-firmware-oracle (3488, F454, F459, F460, F461,
+#   MH202, MyHomeServer1: verdict=out on *#2*31*10## and *#2*11#4#02*10##).
+# - Bare-metal MH201 (OPEN_SERVICE) and L4686SDK (012001 PIC18 disassembly: WHO 2 DIM 10/#11).
+# Excludes F455 (stalls command workers ~10 s per cover before NACK), F450 (no WHO 2), and
+# legacy bt_luci-only gateways (H4684, MH200, F453, F453AV, MH200N).
+WHO2_DIM10_REQUEST_SUPPORTED = frozenset(
+    {"3488", "F454", "F459", "F460", "F461", "L4686SDK", "MH201", "MH202", "MYHOMESERVER1"}
+)
 # The models the tables know, longest first so ``MH200N`` is not read as ``MH200``.
 _ZONE_REQUEST_MODELS = sorted(
     KNOWN_GATEWAY_MODELS | ACTUATOR_REQUEST_REFUSED | HUMIDITY_REQUEST_REFUSED | set(ALL_ZONE_REQUESTS)
     | GENERAL_ZONE_REQUEST_REFUSED | SOUND_STATUS_REQUEST_REFUSED | ZONE_TEMPERATURE_POLL
     | KNOB_READ_IN_SILENT_ZONE_POLL
     | ZONE_ACTUATOR_REQUEST_REFUSED
+    | WHO14_COMMANDS_REFUSED
+    | WHO2_DIM10_REQUEST_SUPPORTED
     | COVER_PRE_MOVE_STOP_EMITTED
     | COVER_PRE_MOVE_STOP_OMITTED,
     key=len,
     reverse=True,
 )
-# Legrand 067292 Céliane 3.5" touch screen family (issue #832) SSDP model names mapped
-# to the H4890 profile until OWNd aliases them upstream.
+# Legrand 067292 Céliane 3.5" touch screen family (issue #832) and 3488 HOMETOUCH
+# catalogue/firmware spellings mapped until OWNd aliases them upstream.
 _MODEL_SPELLINGS = {
     "067292": "H4890",
     "67292": "H4890",
     "573958": "H4890",
     "078479": "H4890",
     "78479": "H4890",
+    "HW4890": "H4890",
+    "HOMETOUCH": "3488",
+    "067259": "3488",
+    "67259": "3488",
+    "SMARTDES": "3488",
+    "LGRF452": "F452",
+    "LGRMH200": "MH200",
+    "H4684IP": "H4684",
+    "003597": "F450",
+    "03597": "F450",
+    "003599": "F458",
+    "4686SDK": "L4686SDK",
+    "L4686USB": "L4686SDK",
+    "N4686SDK": "L4686SDK",
+    "NT4686SDK": "L4686SDK",
+    "3559": "L4686SDK",
+    "03559": "L4686SDK",
+    "003559": "L4686SDK",
+    "088230": "L4686SDK",
 }
+
+_NUMERIC_BOUNDARY_CHARS = (".", ":")
+_DIGIT_SEP_RE = re.compile(r"[0-9][-/][0-9]", re.ASCII)
+_LEGRAND_SPACED_SKU_SPAN_RE = re.compile(
+    r"(?<![A-Za-z0-9.:-])([0-9])\s+([0-9]{3})\s+([0-9]{2})(?![A-Za-z0-9.:-])",
+    re.ASCII,
+)
+_MODEL_SPELLINGS_SORTED = tuple(
+    sorted(_MODEL_SPELLINGS.items(), key=lambda kv: len(kv[0]), reverse=True)
+)
+_NETWORK_ADDR_RE = re.compile(
+    r"\[[0-9A-Fa-f:]+\](?::[0-9]+)?"
+    r"|(?:[0-9A-Fa-f]{0,4}:){2,}[0-9A-Fa-f:]*"
+    r"|[0-9A-Fa-f]{2}(?:-[0-9A-Fa-f]{2}){5}"
+    r"|[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?::[0-9]+)?",
+    re.ASCII,
+)
 
 
 def _alnum(name: object) -> str:
     """A model string reduced to its upper-case letters and digits (``"BTicino F461"`` -> ``BTICINOF461``)."""
     return "".join(character for character in str(name).upper() if character.isalnum())
+
+
+def _is_isolated_numeric_span(raw: str, start: int, end: int) -> bool:
+    """True when ``raw[start:end]`` is not adjacent to digits, ``.``, ``:``, or digit-bound ``-``/``/``."""
+    before = raw[start - 1] if start > 0 else ""
+    after = raw[end] if end < len(raw) else ""
+    if (
+        before in _NUMERIC_BOUNDARY_CHARS
+        or after in _NUMERIC_BOUNDARY_CHARS
+        or before.isdigit()
+        or after.isdigit()
+    ):
+        return False
+    if before in ("-", "/") and start >= 2 and raw[start - 2].isdigit():
+        return False
+    return not (after in ("-", "/") and end + 1 < len(raw) and raw[end + 1].isdigit())
 
 
 def _resolved_model(word: str) -> str | None:
@@ -450,10 +589,14 @@ def _resolved_model(word: str) -> str | None:
     ``03565`` -> ``MH200N`` (OWNd's aliases and catalogue item numbers); spellings OWNd has no
     alias for are mapped first via ``_MODEL_SPELLINGS``.
     """
-    key = _MODEL_SPELLINGS.get(_alnum(word), word)
+    alnum = _alnum(word)
+    mapped = _MODEL_SPELLINGS.get(alnum)
+    key = mapped if mapped is not None else word
     profile = get_gateway_profile(key)
     if isinstance(profile, GenericGatewayProfile):
-        return None
+        if mapped is not None:
+            return mapped
+        return alnum if alnum in KNOWN_GATEWAY_MODELS else None
     return _alnum(profile.model_name)
 
 
@@ -463,19 +606,52 @@ def _resolve_model_key(model: str | None, *, profile: Any = None) -> str:
         name: object = getattr(profile, "model_name", None) or model or ""
     else:
         name = model or ""
-    for word in re.findall(r"[A-Za-z0-9]+", str(name)):
+    raw = str(name)
+    cleaned = _NETWORK_ADDR_RE.sub(" : ", raw)
+    cleaned = _LEGRAND_SPACED_SKU_SPAN_RE.sub(r"\1\2\3", cleaned)
+    for match in re.finditer(r"[A-Za-z0-9]+", cleaned):
+        word = match.group(0)
+        if word.isdigit() and not _is_isolated_numeric_span(cleaned, match.start(), match.end()):
+            continue
         resolved = _resolved_model(word)
         if resolved is not None:
             return resolved
-    normalized = _MODEL_SPELLINGS.get(_alnum(name), _alnum(name))
-    return next((known for known in _ZONE_REQUEST_MODELS if known in normalized), normalized)
+    alnum = _alnum(raw)
+    searchable = "".join(
+        ch for ch in cleaned.upper() if ch.isalnum() or ch in _NUMERIC_BOUNDARY_CHARS
+    )
+    for spelling, target in _MODEL_SPELLINGS_SORTED:
+        if spelling.isdigit():
+            if any(
+                _is_isolated_numeric_span(cleaned, m.start(), m.end())
+                for m in re.finditer(re.escape(spelling), cleaned)
+            ):
+                return target
+        elif spelling in searchable:
+            return target
+    for known in _ZONE_REQUEST_MODELS:
+        if known.isdigit():
+            if any(
+                _is_isolated_numeric_span(cleaned, m.start(), m.end())
+                for m in re.finditer(re.escape(known), cleaned)
+            ):
+                return known
+        elif known in searchable:
+            return known
+    if (
+        alnum in _ZONE_REQUEST_MODELS
+        or alnum in _MODEL_SPELLINGS
+        or (alnum.isdigit() and _resolved_model(alnum) is not None)
+    ):
+        return ""
+    return alnum
 
 
 def gateway_emits_cover_pre_move_stop(model: str | None, *, profile: Any = None) -> bool | None:
     """Return whether a gateway injects an SCS STOP (120A) ahead of UP/DOWN (1208/1209) (#959).
 
     Read from the OWNd profile first when present; otherwise from the firmware-oracle and
-    live-trace tables (``True`` on 11/12 emulated Linux automation gateways, ``False`` on
+    live-trace tables (``True`` on 12/13 emulated Linux automation gateways, ``False`` on
     ``MH201`` and ``MH202``, ``None`` when unmeasured).
     """
     emits = getattr(profile, "emits_cover_pre_move_stop", None)
@@ -524,14 +700,35 @@ def _zone_request_frame(where: str, dimension: int) -> str:
     copy of the address grammar.
     """
     where = _validate_zone_where(where)
+    if dimension == 0:
+        zone_part, routing, iface = where.partition(BUS_ROUTING)
+        if len(zone_part) == 2 and zone_part[0] == "0" and zone_part[1] in "123456789":
+            where = f"{zone_part[1]}{routing}{iface}"
+        return str(OWNHeatingCommand.get_temperature(where))
     if dimension == 20:
         return str(OWNHeatingCommand.actuators_status(where))
     return f"*#4*{where}*{dimension}##"
 
 
+def _strip_f422_routing(where: str) -> str:
+    """Strip a trailing valid F422 bus interface suffix (``#4#00``..``#4#15``)."""
+    base, routing, iface = where.rpartition(BUS_ROUTING)
+    if routing and base and iface.isascii() and iface.isdigit() and 1 <= len(iface) <= 2 and int(iface) <= 15:
+        return base
+    return where
+
+
 def _is_zone_level_where(where: str) -> bool:
-    """A zone as a whole (``Z``, ``#Z``, ``Z#4#II``), not one of its actuators (``Z#N``, ``Z#N#4#II``)."""
-    return "#" not in where.partition(BUS_ROUTING)[0].lstrip("#")
+    """A zone or central-addressed target (``Z``, ``#Z``, ``#0#C``, ``#Z#C``, ``Z#4#II``), not an actuator (``Z#N``, ``0#N``)."""
+    where = _strip_f422_routing(where)
+    return where.startswith("#") or "#" not in where
+
+
+def _is_pump_actuator_where(where: str) -> bool:
+    """A zone-0 circulation-pump actuator (``0#1``..``0#9`` / ``00#1``..``00#9``, optionally behind ``#4#II``)."""
+    base = _strip_f422_routing(where)
+    zone, sep, actuator = base.partition("#")
+    return sep == "#" and zone in ("0", "00") and len(actuator) == 1 and "1" <= actuator <= "9"
 
 
 class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
@@ -555,6 +752,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         config_entry: ConfigEntry,
         generate_events: bool = False,
         broadcast_resync: bool = True,
+        reapply_actuator_locks: bool = False,
     ) -> None:
         """Initialize the MyHOME Gateway handler."""
         build_info = {
@@ -593,6 +791,18 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self.device_health = DeviceHealth(self)
         self.device_registry_id = None
         self.broadcast_resync = broadcast_resync
+        self.reapply_actuator_locks = bool(reapply_actuator_locks)
+        self._lock_resync_task: asyncio.Task[None] | None = None
+        self._lock_resync_startup: bool | None = None
+        self._lock_resync_catchup_only: bool | None = None
+        self._deferred_startup_lock_keys: set[tuple[str, str | None]] = set()
+        self._startup_reapplied_keys: set[tuple[str, str | None]] = set()
+        self._awaiting_startup_event_session: bool = False
+        self._startup_reapply_in_progress: bool = False
+        self._startup_catchup_abort: asyncio.Event = asyncio.Event()
+        self._startup_sweep_in_progress: bool = False
+        self._startup_sweep_disconnected: bool = False
+        self._failover_locks_resynced: bool = False
         self.has_central_unit = False
         # The season the central unit last reported about itself (``*4*102*#0##`` heating,
         # ``*4*202*#0##`` conditioning); None until it reports one. A thermostat that keeps
@@ -623,6 +833,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._resync_manager = LightingResyncManager(self)
         self._echo_watchdog = LightEchoWatchdog(self)
         self._actuator_locks = ActuatorLockManager(self)
+        self._who14_buttons_enabled: bool | None = None
         self._event_runner = EventSessionRunner(self)
         self._command_pool = CommandWorkerPool(
             self,
@@ -773,10 +984,10 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         firmware: str | None = self.gateway.firmware
         return firmware
 
-    @property
-    def supports_zone_status(self) -> bool:
-        """Whether the gateway supports point-to-point zone status queries (*#4*Z##)."""
-        profile = getattr(getattr(self, "gateway", None), "profile", None)
+    @staticmethod
+    def _own_supports_zone_status(handler: MyHOMEGatewayHandler) -> bool:
+        """Whether ``handler`` itself supports point-to-point zone status queries (*#4*Z##)."""
+        profile = getattr(getattr(handler, "gateway", None), "profile", None)
         supported = getattr(profile, "supports_heating_zone_status", None)
         if isinstance(supported, bool):
             return supported
@@ -784,9 +995,9 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         # "HL4684"), and the profile model _profile_for_model resolves it to (L4684, NT4684,
         # H/L4684, HL4684, HC4684, and MyHOME_Suite catalogue codes such as 003598).
         names = (
-            self.model.upper(),
-            _alnum(self.model),
-            str(_profile_for_model(self.model).model_name).upper(),
+            handler.model.upper(),
+            _alnum(handler.model),
+            str(_profile_for_model(handler.model).model_name).upper(),
         )
         return not any(
             k in norm
@@ -804,6 +1015,14 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 "H4684",
             )
         )
+
+    @property
+    def supports_zone_status(self) -> bool:
+        """Whether the gateway serving WHO 4 supports point-to-point zone status queries (*#4*Z##)."""
+        target = self._who4_target()
+        if target is not self and isinstance(getattr(target, "model", None), str):
+            return MyHOMEGatewayHandler._own_supports_zone_status(target)
+        return MyHOMEGatewayHandler._own_supports_zone_status(self)
 
     @property
     def _model_key(self) -> str:
@@ -864,16 +1083,24 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         """Whether this gateway drops the actuator form of the request too (``*#4*Z#N*20##``)."""
         return self._model_key in ACTUATOR_FORM_REQUEST_REFUSED
 
+    @property
+    def pump_actuator_request_refused(self) -> bool:
+        """Whether this gateway drops direct zone-0 pump reads (``*#4*0#N*20##``)."""
+        return self._model_key in PUMP_ACTUATOR_REQUEST_REFUSED
+
     def actuator_read_refused(self, where: str) -> bool:
         """Whether the dimension 20 read of ``where`` is not sent, by the form ``where`` takes.
 
         A zone (``Z``) is the zone form, refused where ``actuator_request_refused`` or
-        ``zone_actuator_request_refused`` says so; an actuator (``Z#N``) is refused only where
-        ``actuator_form_request_refused`` does. Decided by the gateway the read goes through.
+        ``zone_actuator_request_refused`` says so; a zone-0 pump (``0#N``) is refused where
+        ``pump_actuator_request_refused`` says so; any other actuator (``Z#N``) is refused only
+        where ``actuator_form_request_refused`` does. Decided by the gateway the read goes through.
         """
         target = self._who4_target()
         if _is_zone_level_where(where):
             return target.actuator_request_refused or target.zone_actuator_request_refused
+        if _is_pump_actuator_where(where):
+            return target.pump_actuator_request_refused
         return target.actuator_form_request_refused
 
     def all_zone_request(self, dimension: int) -> str | None:
@@ -881,16 +1108,19 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         return ALL_ZONE_REQUESTS.get(self._model_key, {}).get(dimension)
 
     @callback
-    def watch_zone_actuators(self, where: str) -> CALLBACK_TYPE:
+    def watch_zone_actuators(self, where: str, *, poll: bool = True) -> CALLBACK_TYPE:
         """Ask for a heating zone's actuators (dimension 20) now and after every reconnect.
 
         Returns the callback that stops it. The zone is always recorded: whether the gateway
         refuses the request is decided when it is sent, once the in-band identity (WHO 13 /
         WHO 1013) has settled, so a model corrected after the entities were added is honoured.
+        Set ``poll=False`` on rename re-adds so the reconnect watch stays active without
+        emitting a redundant bus-wide Dimension 20 sweep.
         """
         where = _validate_zone_where(where)  # before the zone is counted: no phantom watch
         self._actuator_zones[where] = self._actuator_zones.get(where, 0) + 1
-        self.request_zone_dimension(where, 20)
+        if poll:
+            self.request_zone_dimension(where, 20)
 
         @callback
         def _unwatch() -> None:
@@ -979,17 +1209,40 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                     )
                     continue
                 # The one request for every zone first: it also serves a gateway that refuses
-                # the zone form (the F455 answers *#4*0#0*20## with every actuator). Left to
-                # ask on their own: zones behind an interface, and on a gateway that refuses the
-                # zone form an actuator named by a thermo switch (``Z#N``, #873), which alone
+                # the zone form (the F455 and MH201 answer *#4*0#0*20## with every actuator).
+                # Left to ask on their own: zones behind an interface, and on a gateway that refuses
+                # the zone form an actuator named by a thermo switch (``Z#N``, #873), which alone
                 # does not call for every actuator of the plant.
                 all_zones = target.all_zone_request(dimension)
                 own_actuators = dimension == 20 and target.zone_actuator_request_refused
                 served = [
                     where
                     for where in wheres
-                    if BUS_ROUTING not in where and not (own_actuators and not _is_zone_level_where(where))
+                    if BUS_ROUTING not in where
+                    and not (own_actuators and not _is_zone_level_where(where))
+                    and not (
+                        dimension == 20
+                        and _is_pump_actuator_where(where)
+                        and not target.pump_actuator_request_refused
+                    )
                 ]
+                # Gen C gateways (F450, F454, F459) drop direct ``*#4*0#N*20##`` before the bus
+                # (thermo-four-zone-central.tsv:42) and do not coalesce regular zone queries into
+                # ``*#4*0#0*20##``, yet forward ``*#4*0#0*20##`` (thermo-zone-requests.tsv:17).
+                # Serve local zone-0 pumps via ``*#4*0#0*20##`` without coalescing regular zones.
+                if (
+                    all_zones is None
+                    and dimension == 20
+                    and target.pump_actuator_request_refused
+                    and target._model_key in STARTUP_ALL_ACTUATORS_REQUEST
+                ):
+                    served = [
+                        where
+                        for where in wheres
+                        if BUS_ROUTING not in where and _is_pump_actuator_where(where)
+                    ]
+                    if served:
+                        all_zones = ALL_ACTUATORS_REQUEST
                 if all_zones is not None and served:
                     # 0 is "no sweep asked yet", not a time: on a host whose monotonic clock is
                     # itself under ALL_ACTUATORS_SWEEP_FRESH it would read as a sweep just sent.
@@ -1020,6 +1273,18 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                             target.model,
                         )
                         wheres = [where for where in wheres if not _is_zone_level_where(where)]
+                if dimension == 20 and target.pump_actuator_request_refused:
+                    pumps = [where for where in wheres if _is_pump_actuator_where(where)]
+                    if pumps:
+                        LOGGER.debug(
+                            "%s Pumps %s: %s drops direct zone-0 pump actuator requests; not asking",
+                            self.log_id,
+                            pumps,
+                            target.model,
+                        )
+                        wheres = [where for where in wheres if not _is_pump_actuator_where(where)]
+                if not wheres:
+                    continue
                 for where in wheres:
                     # One zone the builder rejects must not drop the others of the batch.
                     try:
@@ -1065,10 +1330,6 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         await self._wait_for_write(written, cmd)
         if not isinstance(written, asyncio.Future):
             return None  # a gateway double without delivery information
-        if not written.done():
-            # Still queued or unanswered: withdrawn, so it does not go out next to the read
-            # the caller repeats (the sender skips a cancelled frame).
-            written.cancel()
         if written.done() and not written.cancelled() and written.exception() is None:
             await self._wait_for_bus_quiet(time.monotonic())
             return True
@@ -1137,9 +1398,31 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
     @property
     def sound_status_request_refused(self) -> bool:
         """Whether this gateway drops the sound status request (``*#16*0*5##``)."""
-        if not self._profile_supports_who(16):
+        if not self._profile_supports_who_tx(16):
             return True
         return self._model_key in SOUND_STATUS_REQUEST_REFUSED
+
+    @property
+    def _own_supports_who14_commands(self) -> bool:
+        """Whether this gateway itself accepts outbound WHO=14 lock/unlock commands."""
+        if self._model_key in WHO14_COMMANDS_REFUSED:
+            return False
+        profile = self._effective_profile()
+        remote_blocked = getattr(profile, "remote_blocked_who", ())
+        return not (
+            self._is_remote_tcp()
+            and isinstance(remote_blocked, (tuple, list, set, frozenset))
+            and 14 in remote_blocked
+        )
+
+    @property
+    def supports_who14_commands(self) -> bool:
+        """Whether this gateway (or a capable shared-bus secondary) accepts outbound WHO=14 lock/unlock commands."""
+        if self._who14_secondary() is not None:
+            return True
+        if self._own_supports_who14_commands:
+            return True
+        return self._has_pending_who14_secondary()
 
     @property
     def zone_actuator_request_refused(self) -> bool:
@@ -1213,7 +1496,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
     def interface_zone_request_refused(self) -> bool:
         """Whether WHO 4 requests behind an ``#4#II`` interface are dropped, misrouted, or crash the gateway.
 
-        Zero of the twelve emulated gateways in own-firmware-oracle (``findings/thermo-zone-requests.md``)
+        Zero of the thirteen emulated gateways in own-firmware-oracle (``findings/thermo-zone-requests.md``)
         emit ``$06EC`` / ``$06E4`` interface-routed SCS frames for WHO 4: gateways either NACK/drop them,
         truncate ``Z#4#II`` at ``#`` and cross-poll local zone ``Z`` on the main bus, or on MH202 ``010024``
         misparse trailing ``#4#01`` as local zone 4 actuator 1 and crash ``coso`` with ``SIGSEGV`` on
@@ -1261,12 +1544,14 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._event_runner.is_connected = connected
         self._update_event_watchdog(progress=False)
         if connected:
+            self._failover_locks_resynced = False
             if self._failover_active:
                 self._clear_failover()
                 LOGGER.info(
                     "%s Primary gateway reconnected; warm standby failover deactivated, returning to primary gateway.",
                     self.log_id,
                 )
+            self._startup_catchup_abort.clear()
             self._event_session_ready.set()
             self._who1013["pending"] = False
             self._who13["pending_code"] = False
@@ -1297,12 +1582,40 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 # Actuators that switched while the session was down sent their frame to nobody.
                 for where in list(self._actuator_zones):
                     self.request_zone_dimension(where, 20)
+                self._schedule_actuator_lock_resync(startup=False)
+            elif (
+                not was_connected
+                and not self._awaiting_startup_event_session
+                and (self._deferred_startup_lock_keys or self._startup_sweep_disconnected)
+            ):
+                reconnected_mid_sweep = self._startup_sweep_disconnected
+                self._startup_sweep_disconnected = False
+                self._schedule_actuator_lock_resync(startup=not reconnected_mid_sweep)
             return
 
         _sync_event_session_trace(self, False)
         self._event_session_ready.clear()
+        self._startup_catchup_abort.set()
+        if was_connected and self._startup_sweep_in_progress:
+            self._startup_sweep_disconnected = True
+        lock_resync_task = getattr(self, "_lock_resync_task", None)
+        if lock_resync_task is not None and not lock_resync_task.done():
+            lock_resync_task.cancel()
+        self._lock_resync_task = None
+        self._lock_resync_startup = None
+        self._lock_resync_catchup_only = None
         if self._terminate_listener:
             return
+        if was_connected and self.is_primary:
+            standby = self._get_standby_gateway()
+            if (
+                standby is not None
+                and standby.is_connected
+                and not self._failover_locks_resynced
+                and (standby._initial_discovery_done.is_set() or standby._startup_sweep_in_progress)
+            ):
+                self._failover_locks_resynced = True
+                standby._schedule_actuator_lock_resync(startup=False)
         if self._available and self._unavailable_timer is None:
             LOGGER.warning(
                 "%s Gateway connection lost; marking unavailable in %ss if not recovered.",
@@ -1314,6 +1627,19 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 AVAILABILITY_GRACE,
                 self._mark_unavailable,
             )
+
+    @callback
+    def _on_event_inband_reconnect(self) -> None:
+        """Handle an in-band OWNd event-session reconnect where ``is_connected`` stayed True."""
+        if self._initial_discovery_done.is_set() or self._startup_sweep_in_progress:
+            self._schedule_actuator_lock_resync(startup=False)
+        elif not self._awaiting_startup_event_session and (
+            self._startup_reapply_in_progress
+            or bool(self._deferred_startup_lock_keys)
+            or (self._lock_resync_task is not None and not self._lock_resync_task.done())
+        ):
+            self._startup_reapplied_keys.clear()
+            self._schedule_actuator_lock_resync(startup=True)
 
     @callback
     def _on_auth_refused(self, reason: str | None, session: str) -> None:
@@ -1360,6 +1686,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         _sync_event_session_trace(self, False)
         self.is_connected = False
         self._event_runner.is_connected = False
+        self._startup_catchup_abort.set()
         self._mark_unavailable(None, auth_refused=True)
         entry = getattr(self, "config_entry", None)
         if entry is None or entry.state is ConfigEntryState.UNLOAD_IN_PROGRESS:
@@ -1425,17 +1752,43 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             if not self._ended_by_auth_refusal():
                 raise
 
+    def _is_remote_tcp(self) -> bool:
+        """Return True when the gateway is reached over a non-loopback LAN address."""
+        host = str(getattr(self.gateway, "host", None) or getattr(self, "host", None) or "").strip().lower()
+        if host.startswith("[") and host.endswith("]"):
+            host = host[1:-1]
+        return bool(host) and host not in ("127.0.0.1", "::1", "localhost")
+
     def profile_supports_who(self, who: int) -> bool:
-        """Return whether the startup sweep asks this gateway's profile about a WHO."""
+        """Return whether this gateway's profile supports receiving/handling ``who``."""
         return self._profile_supports_who(who)
 
+    def profile_supports_who_tx(self, who: int) -> bool:
+        """Return whether this gateway's profile supports standard command TX for ``who``."""
+        return self._profile_supports_who_tx(who)
+
+    def _effective_profile(self) -> Any:
+        """Return the effective OWNd profile without mutating ``self.gateway.profile``.
+
+        Brand-prefixed or compound model strings (e.g. ``"BTicino F460"``, ``"HomeTouch 3488"``,
+        ``"BTicino H/L4684"``, ``"Legrand 0 035 97"``) keep ``self.gateway.profile`` as a
+        ``GenericGatewayProfile`` while ``self._model_key`` resolves the canonical model key.
+        Resolve that canonical profile here so WHO support, ``rx_only_who``, and
+        ``remote_blocked_who`` checks stay aligned with ``topology._profile_and_model()``.
+        """
+        profile = getattr(self.gateway, "profile", None)
+        if isinstance(profile, GenericGatewayProfile) and self._model_key in _ZONE_REQUEST_MODELS:
+            fw = getattr(self.gateway, "firmware", None)
+            return _profile_for_model(self._model_key, fw if isinstance(fw, str) else None)
+        return profile
+
     def _profile_supports_who(self, who: int) -> bool:
-        """Return whether the gateway profile advertises a WHO subsystem (True when unknown).
+        """Return whether the gateway profile advertises a WHO subsystem for RX/general use (True when unknown).
 
         The H4684's WHO 22 from firmware 6.0.0 comes from the firmware-aware OWNd profile
         (``_profile_for_model(model, firmware)``, refreshed on ``*#13**16*V*R*B##``).
         """
-        profile = getattr(self.gateway, "profile", None)
+        profile = self._effective_profile()
         if who in (6, 8):
             if self._model_key in DOOR_ENTRY_AV_MODELS or self._model_key in DOOR_ENTRY_MH_BRIDGE_AV_MODELS:
                 return True
@@ -1447,13 +1800,42 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 return False
             if isinstance(profile, GenericGatewayProfile):
                 return True
-        supports = getattr(profile, "supports_who", None)
-        if not callable(supports):
+        supports_rx = defined_callable(profile, "supports_who_rx")
+        if supports_rx is not None:
+            try:
+                return bool(supports_rx(who, remote=self._is_remote_tcp()))
+            except TypeError:  # pragma: no cover - tolerate mocks without remote kwarg
+                pass
+            except Exception:  # pragma: no cover - defensive against foreign profile objects
+                return True
+        supports = defined_callable(profile, "supports_who")
+        if supports is None:
             return True
         try:
             return bool(supports(who))
         except Exception:  # pragma: no cover - defensive against foreign profile objects
             return True
+
+    def _profile_supports_who_tx(self, who: int) -> bool:
+        """Return whether the gateway profile supports standard command TX for ``who``.
+
+        Excludes RX-only subsystems (e.g. WHO 8 on ``HlsNeeded=8`` gateways such as 3488/F453AV,
+        WHO 9 on H4684, WHO 15 on MH201) and non-loopback ``BlockWho`` subsystems on F460.
+        """
+        if not self._profile_supports_who(who):
+            return False
+        profile = self._effective_profile()
+        rx_only = getattr(profile, "rx_only_who", ())
+        if isinstance(rx_only, (tuple, list, set, frozenset)) and who in rx_only:
+            return False
+        remote_blocked = getattr(profile, "remote_blocked_who", ())
+        if (
+            self._is_remote_tcp()
+            and isinstance(remote_blocked, (tuple, list, set, frozenset))
+            and who in remote_blocked
+        ):
+            return False
+        return True
 
     def _natively_hears_who(self, who: int) -> bool:
         """Return whether this gateway hears ``who`` on its local bus without an external F422 bridge."""
@@ -1546,6 +1928,9 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             return
         await asyncio.wait({written}, timeout=PACED_WRITE_TIMEOUT)
         if not written.done():
+            # Withdraw the queued frame so a worker that has not started on it skips it
+            # (matching command_delivery.async_confirm_delivery).
+            written.cancel()
             LOGGER.warning(
                 "%s `%s` not written after %.0fs; sending the next request anyway",
                 self.log_id,
@@ -1594,6 +1979,10 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                     written.done() and not written.cancelled() and written.exception() is None
                 ):
                     delivered.append(frame)
+                # Wait for the bus to go quiet before the next request. This also drains
+                # late replies 9..N after bt_termo's 8-reply cap (findings/bt-termo.md
+                # QUIRK-08: *#4*0#0*20## and *#4*0*60## return *#*1## after reply #8
+                # while replies 9..N continue arriving on the event session).
                 await self._wait_for_bus_quiet(time.monotonic())
                 if getattr(cmd, "who", None) == 4:
                     await self._wait_for_who4_recovery(written)
@@ -1717,9 +2106,9 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             if who in getattr(self, "delegated_away_whos", set()):
                 LOGGER.debug("%s Skipping WHO=%s discovery: delegated to a secondary gateway.", self.log_id, who)
                 continue
-            if not self._profile_supports_who(who):
+            if not self._profile_supports_who_tx(who):
                 LOGGER.debug(
-                    "%s Skipping WHO=%s discovery: not supported by %s profile.",
+                    "%s Skipping WHO=%s discovery: not supported for TX by %s profile.",
                     self.log_id,
                     who,
                     self.gateway.model_name,
@@ -1736,7 +2125,10 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
     async def initial_discovery(self) -> None:
         """Send the startup sweep that discovers devices missing from the config."""
         frames = self._discovery_frames()
+        self._startup_reapplied_keys.clear()
         try:
+            await self._run_startup_lock_reapply()
+            self._startup_sweep_in_progress = True
             delivered = await self.send_paced(frames)
             # Only a request the gateway took counts as asked: after a refused or lost one the
             # zones' own actuator requests still go out.
@@ -1757,15 +2149,446 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                     for where, dimension in self._zone_requests
                     if dimension != 20
                     or BUS_ROUTING in where
+                    or (_is_pump_actuator_where(where) and not self.pump_actuator_request_refused)
                     or (own_actuators and not _is_zone_level_where(where))
                 }
         finally:
+            self._startup_sweep_in_progress = False
+            self._startup_sweep_disconnected = False
             self._initial_discovery_done.set()
         runtime = getattr(self.config_entry, "runtime_data", None)
         expose_mgr = getattr(runtime, "expose_manager", None)
         sync_fn = getattr(expose_mgr, "async_sync_all", None)
         if inspect.iscoroutinefunction(sync_fn):
             await sync_fn()
+
+    async def _run_startup_lock_reapply(self) -> None:
+        """Re-apply restored WHO=14 actuator locks before the startup discovery sweep."""
+        if not self._reapply_actuator_locks_enabled():
+            return
+        mgr = actuator_locks_of(self)
+        if mgr is None:
+            return
+        whos, include_unregistered = self._actuator_lock_reapply_scope()
+        startup_keys = (
+            mgr.locked_keys(whos=whos, include_unregistered=include_unregistered)
+            if whos is None or bool(whos)
+            else []
+        )
+        if startup_keys:
+            self._deferred_startup_lock_keys.update(startup_keys)
+            if not self.is_connected and not self._terminate_listener:
+                self._awaiting_startup_event_session = True
+                try:
+                    with contextlib.suppress(TimeoutError):
+                        async with asyncio.timeout(PACED_WRITE_TIMEOUT):
+                            await self._event_session_ready.wait()
+                finally:
+                    self._awaiting_startup_event_session = False
+            if self._terminate_listener:
+                self._deferred_startup_lock_keys.clear()
+                return
+        resync_task: asyncio.Task[None] | None = None
+        self._startup_reapply_in_progress = self.is_connected
+        try:
+            if startup_keys and self.is_connected:
+                resync_task = self._launch_lock_resync_task(startup=True)
+            while True:
+                while (
+                    not self._terminate_listener
+                    and self.is_connected
+                    and self._lock_resync_task is not None
+                    and not self._lock_resync_task.done()
+                ):
+                    resync_task = self._lock_resync_task
+                    await asyncio.wait({resync_task})
+                if self.is_primary and not self._terminate_listener:
+                    await self._await_secondary_startup_lock_catchup(mgr)
+                if (
+                    self._terminate_listener
+                    or not self.is_connected
+                    or self._lock_resync_task is None
+                    or self._lock_resync_task.done()
+                ):
+                    break
+        except asyncio.CancelledError:
+            if resync_task is not None and not resync_task.done():
+                resync_task.cancel()
+            current = self._lock_resync_task
+            if current is not None and not current.done():
+                current.cancel()
+            raise
+        finally:
+            self._startup_reapply_in_progress = False
+
+    def _loaded_secondaries(self) -> list[MyHOMEGatewayHandler]:
+        """Return loaded shared-bus secondary gateways bound to this primary."""
+        if self.is_follower or not getattr(self, "hass", None):
+            return []
+        secondaries: list[MyHOMEGatewayHandler] = []
+        for entry in self.hass.config_entries.async_entries(DOMAIN):
+            gw: MyHOMEGatewayHandler | None = getattr(
+                getattr(entry, "runtime_data", None), "gateway", None
+            )
+            if (
+                gw is not None
+                and gw is not self
+                and gw.is_secondary
+                and gw.primary_gateway_mac == self.mac
+            ):
+                secondaries.append(gw)
+        return secondaries
+
+    def _prepare_secondary_startup_catchup(
+        self, mgr: ActuatorLockManager
+    ) -> list[asyncio.Task[None]]:
+        """Schedule startup lock catch-up on secondaries that already began/finished discovery."""
+        tasks: list[asyncio.Task[None]] = []
+        for sec in self._loaded_secondaries():
+            if sec._terminate_listener or not (
+                sec._initial_discovery_done.is_set() or sec._startup_sweep_in_progress
+            ):
+                continue
+            sec_whos, sec_unreg = sec._actuator_lock_reapply_scope()
+            if sec_whos is not None and not sec_whos:
+                continue
+            pending_keys = [
+                key
+                for key in mgr.locked_keys(
+                    whos=sec_whos, include_unregistered=sec_unreg
+                )
+                if key not in sec._startup_reapplied_keys
+            ]
+            if not pending_keys:
+                continue
+            sec._deferred_startup_lock_keys.update(pending_keys)
+            if sec.is_connected:
+                task = sec._launch_lock_resync_task(startup=True, catchup_only=True)
+                tasks.append(task)
+        return tasks
+
+    async def _await_secondary_startup_lock_catchup(
+        self, mgr: ActuatorLockManager
+    ) -> None:
+        """Await startup lock catch-up tasks on already-discovered shared-bus secondaries."""
+        self._prepare_secondary_startup_catchup(mgr)
+        while not self._terminate_listener and self.is_connected:
+            active_tasks = [
+                sec._lock_resync_task
+                for sec in self._loaded_secondaries()
+                if not sec._terminate_listener
+                and sec.is_connected
+                and sec._lock_resync_task is not None
+                and not sec._lock_resync_task.done()
+            ]
+            if not active_tasks:
+                return
+            self._startup_catchup_abort.clear()
+            abort_task = asyncio.create_task(self._startup_catchup_abort.wait())
+            try:
+                await asyncio.wait(
+                    [*active_tasks, abort_task],
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                if not abort_task.done():
+                    abort_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await abort_task
+
+    @callback
+    def _schedule_secondary_startup_lock_catchup(self) -> None:
+        """Schedule startup lock catch-up on secondaries after primary discovery finished."""
+        if not self.is_primary or not self._reapply_actuator_locks_enabled():
+            return
+        mgr = actuator_locks_of(self)
+        if mgr is not None:
+            self._prepare_secondary_startup_catchup(mgr)
+
+    def _reapply_actuator_locks_enabled(self) -> bool:
+        """Return True when active WHO=14 actuator locks should be re-applied on reconnect."""
+        if self.is_follower:
+            primary = self._get_primary_gateway()
+            if primary is not None:
+                return primary._reapply_actuator_locks_enabled()
+            primary_entry = (
+                entry_for_mac(self.hass, self.primary_gateway_mac)
+                if getattr(self, "hass", None) and self.primary_gateway_mac
+                else None
+            )
+            if primary_entry is not None:
+                return bool(primary_entry.options.get(CONF_REAPPLY_ACTUATOR_LOCKS, False))
+            return False
+        opts = getattr(getattr(self, "config_entry", None), "options", None)
+        if isinstance(opts, Mapping) and CONF_REAPPLY_ACTUATOR_LOCKS in opts:
+            return bool(opts[CONF_REAPPLY_ACTUATOR_LOCKS])
+        return bool(getattr(self, "reapply_actuator_locks", False))
+
+    def _secondary_handles_who14_for(
+        self,
+        who: int,
+        *,
+        connected_only: bool = False,
+    ) -> bool:
+        """Return True if a WHO 14-capable secondary owns ``who`` on this primary's bus."""
+        if who not in self.delegated_away_whos:
+            return False
+        sec = self._get_secondary_for_who(who)
+        if sec is None or (connected_only and not sec.is_connected):
+            return False
+        return peer_handles_who_tx(sec, who) and peer_handles_who_tx(sec, 14)
+
+    def _actuator_lock_reapply_scope(self) -> tuple[frozenset[int] | None, bool]:
+        """Return ``(whos, include_unregistered)`` for outbound ``*14*0*WHERE##`` lock re-apply."""
+        if not self._own_supports_who14_commands:
+            return frozenset(), False
+        if self.is_standby:
+            primary = self._get_primary_gateway()
+            if (
+                primary is None
+                or primary.is_connected
+                or primary._get_standby_gateway() is not self
+                or primary._who14_secondary(connected_only=True) is not None
+            ):
+                return frozenset(), False
+            candidates = {
+                w
+                for w in (1, 2)
+                if not primary._secondary_handles_who14_for(w, connected_only=True)
+            }
+            include_unregistered = True
+        elif self.is_secondary:
+            primary = self._get_primary_gateway()
+            owns_who14 = 14 in self.delegated_whos or (
+                primary is not None and primary._who14_secondary() is self
+            )
+            if owns_who14:
+                candidates = {
+                    w
+                    for w in (1, 2)
+                    if w in self.delegated_whos
+                    or primary is None
+                    or not primary._secondary_handles_who14_for(w)
+                }
+                include_unregistered = True
+            else:
+                candidates = {w for w in self.delegated_whos if w in (1, 2)}
+                include_unregistered = primary is None
+        else:
+            if self._who14_secondary() is not None:
+                return frozenset(), False
+            candidates = {
+                w for w in (1, 2) if not self._secondary_handles_who14_for(w)
+            }
+            include_unregistered = True
+        active = frozenset(w for w in candidates if self._profile_supports_who_tx(w))
+        if not active:
+            return frozenset(), False
+        return (None if active == frozenset({1, 2}) else active), include_unregistered
+
+    def _actuator_lock_resync_whos(self) -> frozenset[int] | None:
+        """Return WHOs this gateway should re-apply WHO=14 locks for, None for all, or empty for none."""
+        whos, _ = self._actuator_lock_reapply_scope()
+        return whos
+
+    def _can_poll_dim10_locks(self) -> bool:
+        """Return True if this gateway owns WHO=2 and supports ``*#2*WHERE*10##`` status polls."""
+        if (
+            self._model_key not in WHO2_DIM10_REQUEST_SUPPORTED
+            or not self._profile_supports_who_tx(2)
+        ):
+            return False
+        if self.is_standby:
+            primary = self._get_primary_gateway()
+            if (
+                primary is None
+                or primary.is_connected
+                or primary._get_standby_gateway() is not self
+            ):
+                return False
+            return not primary._secondary_handles_who2_tx(connected_only=True)
+        if self.is_secondary:
+            return 2 in self.delegated_whos
+        return not self._secondary_handles_who2_tx(connected_only=False)
+
+    def _secondary_handles_who2_tx(self, *, connected_only: bool) -> bool:
+        """Return True if a WHO 2-capable secondary handles WHO 2 TX on this primary."""
+        if 2 not in self.delegated_away_whos:
+            return False
+        sec = self._get_secondary_for_who(2)
+        if sec is None or (connected_only and not sec.is_connected):
+            return False
+        return peer_handles_who_tx(sec, 2)
+
+    def _launch_lock_resync_task(
+        self,
+        *,
+        startup: bool,
+        catchup_only: bool = False,
+    ) -> asyncio.Task[None]:
+        """Cancel any active lock-resync task and launch a replacement preserving full scope."""
+        prev = getattr(self, "_lock_resync_task", None)
+        if prev is not None and not prev.done():
+            if self._lock_resync_startup is False:
+                startup = False
+            if self._lock_resync_catchup_only is False:
+                catchup_only = False
+            prev.cancel()
+        self._lock_resync_startup = startup
+        self._lock_resync_catchup_only = catchup_only
+        task = self.hass.async_create_task(
+            self.async_resync_actuator_locks(startup=startup, catchup_only=catchup_only)
+        )
+        self._lock_resync_task = task
+
+        def _clear_mode(finished: asyncio.Task[None]) -> None:
+            if self._lock_resync_task is finished:
+                self._lock_resync_startup = None
+                self._lock_resync_catchup_only = None
+
+        task.add_done_callback(_clear_mode)
+        return task
+
+    @callback
+    def _schedule_actuator_lock_resync(self, *, startup: bool = False) -> None:
+        """Schedule post-reconnect WHO=14 lock re-apply and Dimension 10 lock re-read."""
+        if self._terminate_listener or not self.is_connected:
+            return
+        mgr = actuator_locks_of(self)
+        if mgr is None:
+            return
+        _, include_unregistered = self._actuator_lock_reapply_scope()
+        whos = self._actuator_lock_resync_whos()
+        can_reapply = whos is None or bool(whos)
+        has_reapply = (
+            can_reapply
+            and self._reapply_actuator_locks_enabled()
+            and (
+                bool(mgr.locked_keys(whos=whos, include_unregistered=include_unregistered))
+                or bool(self._deferred_startup_lock_keys)
+            )
+        )
+        has_dim10 = (
+            not startup
+            and self._can_poll_dim10_locks()
+            and bool(mgr.dim10_lock_poll_targets())
+        )
+        if not has_reapply and not has_dim10:
+            return
+        self._launch_lock_resync_task(startup=startup)
+
+    def _can_resync_actuator_locks(self) -> bool:
+        """Return True while the gateway listener is still active and connected."""
+        return not self._terminate_listener and self.is_connected
+
+    async def _await_resync_write(self, written: Any, message: OWNCommand) -> None:
+        """Wait for a lock-resync frame to finish on the wire, withdrawing it if cancelled."""
+        try:
+            await self._wait_for_write(written, message)
+        except asyncio.CancelledError:
+            if isinstance(written, asyncio.Future) and not written.done():
+                written.cancel()
+            raise
+
+    async def async_resync_actuator_locks(
+        self,
+        *,
+        startup: bool = False,
+        catchup_only: bool = False,
+    ) -> None:
+        """Reconcile tracked WHO=14 locks after reconnect (or startup when re-apply is enabled).
+
+        OpenWebNet gateways reject ``*#14*<WHERE>##`` status requests with ``*#*0##`` NACK
+        (or stall ~8 s without replying on ``MH202``), so standard actuators cannot be queried
+        for lock state. On reconnect we therefore:
+        1. Re-apply ``*14*0*<WHERE>##`` for every tracked locked actuator when the opt-in
+           ``reapply_actuator_locks`` gateway option is enabled and this gateway supports
+           outbound WHO 14 TX (idempotent if still locked, restores volatile actuator RAM locks
+           wiped by an SCS bus power loss).
+        2. Re-read ``*#2*<WHERE>*10##`` for locked Dimension 10 covers (``F401`` / ``K4672M2S``)
+           on gateways that support WHO 2 Dimension 10 so ``SHUTTER_INFO`` (``12/13`` vs ``0/15``)
+           and position immediately reflect hardware.
+        """
+        if not self._can_resync_actuator_locks():
+            return
+        mgr = actuator_locks_of(self)
+        if mgr is None:
+            return
+        _, include_unregistered = self._actuator_lock_reapply_scope()
+        whos = self._actuator_lock_resync_whos()
+        if (whos is None or bool(whos)) and self._reapply_actuator_locks_enabled():
+            keys_to_reapply = list(
+                mgr.locked_keys(whos=whos, include_unregistered=include_unregistered)
+            )
+            if self._deferred_startup_lock_keys:
+                keys_to_reapply = sorted(
+                    {*keys_to_reapply, *self._deferred_startup_lock_keys},
+                    key=lambda item: (item[1] or "", item[0]),
+                )
+            for where, iface in keys_to_reapply:
+                key = (where, iface)
+                if catchup_only and key in self._startup_reapplied_keys:
+                    self._deferred_startup_lock_keys.discard(key)
+                    continue
+                if key not in self._deferred_startup_lock_keys and mgr.is_locked(where, iface) is not True:
+                    continue
+                full_where = f"{where}#4#{iface}" if iface is not None else where
+                cmd = OWNCommand.parse(f"*14*0*{full_where}##")
+                if cmd is None:
+                    self._deferred_startup_lock_keys.discard(key)
+                    continue
+                LOGGER.debug(
+                    "%s Re-applying WHO=14 actuator lock to %s (%s).",
+                    self.log_id,
+                    full_where,
+                    "startup" if startup else "reconnect",
+                )
+                delivered_ok = False
+                try:
+                    written: Any = await self.send(cmd)
+                    await self._await_resync_write(written, cmd)
+                    delivered_ok = not isinstance(written, asyncio.Future) or (
+                        written.done()
+                        and not written.cancelled()
+                        and written.exception() is None
+                    )
+                except Exception as err:
+                    LOGGER.debug(
+                        "%s Failed to re-apply WHO=14 lock to %s: %s",
+                        self.log_id,
+                        full_where,
+                        err,
+                    )
+                if not self._can_resync_actuator_locks():
+                    return
+                if delivered_ok:
+                    self._startup_reapplied_keys.add(key)
+                    self._deferred_startup_lock_keys.discard(key)
+        if not startup and self._can_poll_dim10_locks():
+            for where, iface in mgr.dim10_lock_poll_targets():
+                if not self._can_resync_actuator_locks():
+                    return
+                if mgr.is_locked(where, iface) is not True:
+                    continue
+                full_where = f"{where}#4#{iface}" if iface is not None else where
+                req = OWNCommand.parse(f"*#2*{full_where}*10##")
+                if req is None:
+                    continue
+                LOGGER.debug(
+                    "%s Re-reading WHO=2 Dimension 10 lock/position for %s after reconnect.",
+                    self.log_id,
+                    full_where,
+                )
+                try:
+                    written = await self.send_status_request(req)
+                    await self._await_resync_write(written, req)
+                except Exception as err:
+                    LOGGER.debug(
+                        "%s Failed to re-read Dimension 10 for %s: %s",
+                        self.log_id,
+                        full_where,
+                        err,
+                    )
 
     async def wait_for_initial_discovery(self, timeout: float | None = None) -> None:
         """Wait until startup initial discovery and any active paced sweep finish."""
@@ -1799,9 +2622,23 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         if self._central_status_task is not None:
             self._central_status_task.cancel()
             self._central_status_task = None
+        lock_resync_task = getattr(self, "_lock_resync_task", None)
+        if lock_resync_task is not None:
+            lock_resync_task.cancel()
+            self._lock_resync_task = None
+        self._lock_resync_startup = None
+        self._lock_resync_catchup_only = None
+        self._deferred_startup_lock_keys.clear()
+        self._startup_reapplied_keys.clear()
+        self._awaiting_startup_event_session = False
+        self._startup_reapply_in_progress = False
+        self._startup_sweep_in_progress = False
+        self._startup_sweep_disconnected = False
+        self._failover_locks_resynced = False
         self._zone_requests.clear()
         self._unavailable_timer = None
         self.is_connected = False
+        self._startup_catchup_abort.set()
         self._available = False
         self._clear_failover()
         self._active_sweeps = 0
@@ -1813,7 +2650,10 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             if primary is not None and not primary._available:
                 primary._evaluate_failover()
                 async_dispatcher_send(self.hass, primary.availability_signal)
-        elif self.is_secondary and self.delegated_whos:
+        elif self.is_secondary and (
+            self.delegated_whos
+            or getattr(self, "_own_supports_who14_commands", True) is True
+        ):
             primary = self._get_primary_gateway()
             if primary is not None:
                 async_dispatcher_send(self.hass, primary.availability_signal)
@@ -1885,11 +2725,14 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         """Claim the sole point-to-point WHERE with an in-flight dimension request (#777)."""
         if who not in (13, 1013) and who in self.delegated_away_whos:
             sec = self._get_secondary_for_who(who)
-            if sec is not None and sec.is_connected and peer_handles_who(sec, int(who)):
+            if sec is not None and sec.is_connected and peer_handles_who_tx(sec, int(who)):
                 return sec._command_pool.claim_in_flight_dimension_where(who, dimension)
         if who not in (13, 1013) and not self.is_connected:
             standby = self._get_standby_gateway()
-            if standby is not None and standby.is_connected and standby._profile_supports_who(int(who)):
+            tx_check = defined_callable(
+                standby, "_profile_supports_who_tx", "_profile_supports_who"
+            )
+            if standby is not None and standby.is_connected and (tx_check is None or tx_check(int(who))):
                 return standby._command_pool.claim_in_flight_dimension_where(who, dimension)
         return self._command_pool.claim_in_flight_dimension_where(who, dimension)
 

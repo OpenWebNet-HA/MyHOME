@@ -85,6 +85,7 @@ from .const import (
 )
 from .data import get_runtime_data
 from .myhome_device import MyHOMEEntity
+from .topology import defined_callable, effective_peer_profile
 from .tuner_decode import FM_MAX_KHZ, FM_MIN_KHZ, decode_who22_tuner, rds_text
 
 if TYPE_CHECKING:
@@ -132,18 +133,28 @@ def source_address(source: int) -> str:
 
 def supports_who22(gateway: Any) -> bool:
     """Return True when the gateway profile advertises WHO=22 support."""
-    supports = getattr(gateway, "profile_supports_who", None)
-    if not callable(supports):
+    supports = defined_callable(gateway, "profile_supports_who")
+    if supports is None:
         return False
     return supports(22) is True
 
 
 def uses_who22_commands(gateway: Any) -> bool:
-    """Return True on WHO=22-only gateways (MyHomeServer1, F459, F460, F461)."""
-    supports = getattr(gateway, "profile_supports_who", None)
-    if not callable(supports):
+    """Return True on WHO=22-only gateways (MyHomeServer1, 3488, F460, F461)."""
+    supports = defined_callable(gateway, "profile_supports_who")
+    if supports is None:
         return False
-    return supports(16) is False and supports(22) is True
+    if supports(16) is not False:
+        return False
+    if supports(22) is True:
+        return True
+    # Remote LAN F460 blocks WHO 22 under BlockWho so profile_supports_who(22) is False
+    # even though F460 is intrinsically WHO=22-only (and may delegate WHO 22 to a secondary).
+    profile = effective_peer_profile(gateway)
+    supported_who = getattr(profile, "supported_who", None)
+    if isinstance(supported_who, (tuple, list, set, frozenset)):
+        return 16 not in supported_who and 22 in supported_who
+    return False
 
 
 def _seek_who22(where: str, what: int) -> OWNSoundDiffusionCommand:
@@ -278,7 +289,7 @@ class MyHOMESoundSource(MyHOMEEntity, MediaPlayerEntity):
     _WHO22_POWER_AREA = 1
 
     def _uses_who22_commands(self) -> bool:
-        """Return True on WHO=22-only gateways (MyHomeServer1, F459, F460, F461)."""
+        """Return True on WHO=22-only gateways (MyHomeServer1, 3488, F460, F461)."""
         return uses_who22_commands(self._gateway_handler)
 
     @property
@@ -306,6 +317,8 @@ class MyHOMESoundSource(MyHOMEEntity, MediaPlayerEntity):
         empty. Gateways that do not support it answer NACK, which costs nothing.
         """
         self._register_availability_listener()
+        if self._has_been_removed:
+            return
         if self._uses_who22_commands():
             await self._gateway_handler.send(
                 OWNSoundDiffusionCommand.start_rds(self._who22_addr())
@@ -680,11 +693,11 @@ class MyHOMESoundSource(MyHOMEEntity, MediaPlayerEntity):
     def handle_who22_event(self, message: Any) -> None:
         """Apply a WHO=22 report of this tuner (source address ``5#2#S`` / ``2#S``).
 
-        Dual-stack gateways (MH200N, F454, F453AV, H/L4684 FW >= 6.0) run both
-        ``bt_difson`` (WHO=16) and ``bt_multi`` (WHO=22), emitting both families
+        Dual-stack gateways (F453, F453AV, MH200N, MH202, F454, F459, H/L4684 FW >= 6.0)
+        run both ``bt_difson`` (WHO=16) and ``bt_multi`` (WHO=22), emitting both families
         in non-deterministic order for every SCS tuner frame; each update is
         idempotent, so the repeat changes nothing. On WHO=22-only gateways
-        (MyHomeServer1, F459, F460, F461), ``bt_multi`` is the sole translator
+        (MyHomeServer1, 3488, F460, F461), ``bt_multi`` is the sole translator
         of the tuner's power state, frequency, stored preset and RDS text.
         """
         raw_dim = getattr(message, "dimension", None)

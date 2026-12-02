@@ -229,3 +229,111 @@ async def test_restore_accepts_configured_mac_prefix(hass, unload_callbacks):
         f"{MAC}-1-{where}-{suffix}"
         for where in ("01", "02") for suffix in ("disable", "enable")
     ]
+
+
+def test_entity_icon_translations_not_hardcoded(hass):
+    """Entities with icons.json entries rely on icon translations, not hardcoded _attr_icon."""
+    import json
+    from pathlib import Path
+
+    from custom_components.myhome.button import (
+        CalibrateAllCoversButtonEntity,
+        CalibrateCoverButtonEntity,
+        DisableCommandButtonEntity,
+        EnableCommandButtonEntity,
+    )
+    from custom_components.myhome.number import MyHOMECoverMinPositionDeltaNumber
+    from custom_components.myhome.switch import MyHOMEInvertSwitch
+
+    entry = MockConfigEntry(domain=DOMAIN, data={"mac": MAC})
+    entry.add_to_hass(hass)
+    gateway = MagicMock(mac=MAC, unique_id=MAC, device_registry_id=None)
+
+    entities = [
+        (
+            "button",
+            DisableCommandButtonEntity(
+                hass=hass, platform="button", name="L1", device_id="12", who="1",
+                where="12", interface=None, manufacturer="BTicino", model="Actuator", gateway=gateway,
+            ),
+        ),
+        (
+            "button",
+            EnableCommandButtonEntity(
+                hass=hass, platform="button", name="L1", device_id="12", who="1",
+                where="12", interface=None, manufacturer="BTicino", model="Actuator", gateway=gateway,
+            ),
+        ),
+        (
+            "button",
+            CalibrateCoverButtonEntity(
+                hass=hass, platform="button", device_id="12", where="12",
+                interface=None, name="C1", gateway=gateway, config_entry=entry,
+            ),
+        ),
+        ("button", CalibrateAllCoversButtonEntity(hass=hass, config_entry=entry, gateway=gateway)),
+        (
+            "number",
+            MyHOMECoverMinPositionDeltaNumber(
+                hass=hass, config_entry=entry, device_id="12", where="12",
+                interface=None, name="C1", gateway=gateway,
+            ),
+        ),
+        (
+            "switch",
+            MyHOMEInvertSwitch(
+                hass=hass, config_entry=entry, name="DC1", device_id="31", who="25",
+                where="31", inverted=False, manufacturer="BTicino", model="Dry Contact", gateway=gateway,
+            ),
+        ),
+    ]
+
+    icons_data = json.loads(
+        (Path(__file__).resolve().parent.parent / "custom_components" / "myhome" / "icons.json")
+        .read_text(encoding="utf-8")
+    )
+    for domain, ent in entities:
+        assert ent.icon is None
+        tkey = ent.translation_key
+        assert tkey is not None
+        assert icons_data["entity"][domain][tkey]["default"].startswith("mdi:")
+
+
+def test_prune_who14_lock_buttons_removes_orphaned_device_but_keeps_active_parent(hass):
+    """prune_who14_lock_buttons removes empty orphaned devices via prune_entity while keeping live parents."""
+    from homeassistant.helpers import device_registry as dr
+
+    entry = MockConfigEntry(domain=DOMAIN, data={"mac": MAC})
+    entry.add_to_hass(hass)
+    ent_reg = er.async_get(hass)
+    dev_reg = dr.async_get(hass)
+
+    orphan_dev = dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, f"{MAC}-1-11")},
+        name="Deleted Light 11",
+    )
+    live_dev = dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, f"{MAC}-1-12")},
+        name="Live Light 12",
+    )
+
+    for suffix in ("disable", "enable"):
+        ent_reg.async_get_or_create(
+            "button", DOMAIN, f"{MAC}-1-11-{suffix}", config_entry=entry, device_id=orphan_dev.id
+        )
+        ent_reg.async_get_or_create(
+            "button", DOMAIN, f"{MAC}-1-12-{suffix}", config_entry=entry, device_id=live_dev.id
+        )
+    live_light = ent_reg.async_get_or_create(
+        "light", DOMAIN, f"{MAC}-1-12", config_entry=entry, device_id=live_dev.id
+    )
+
+    gateway = MagicMock(mac=MAC, supports_who14_commands=False)
+    removed = button.prune_who14_lock_buttons(hass, entry, gateway)
+
+    assert removed == 4
+    assert dev_reg.async_get(orphan_dev.id) is None
+    assert dev_reg.async_get(live_dev.id) is not None
+    assert ent_reg.async_get(live_light.entity_id) is not None

@@ -6,7 +6,7 @@
  */
 
 // Fallback only: the live value comes from the backend (bus_monitor/info -> integration_version).
-const CARD_VERSION = "2.0.1";
+const CARD_VERSION = "2.0.2";
 // Default display buffer = the backend ring (bus_monitor.DEFAULT_RING_BUFFER_SIZE), so a
 // backfill after an HA restart keeps the whole startup status sweep (#429).
 const DEFAULT_MAX_FRAMES = 500;
@@ -35,6 +35,21 @@ const WHO_CATALOG = {
   "1013": { name: "Gateway Diagnostics", short: "Diag Gateway", class: "who-diag" },
 };
 
+const EXPORT_FRAME_TOKEN_RE = /\*(?:(?!##).)*?##/gs;
+const EXPORT_ASCII_BUS_FRAME_RE = /^\*(?:(?!##)[0-9*#])+##$/;
+const EXPORT_AUTH_NEGOTIATION_RE = /^\*0*98\*[0-9*#]*##$/;
+const EXPORT_OPEN_AUTH_RE = /^\*#(?:(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{4,}|[0-9]{5,})##$/;
+const EXPORT_HMAC_PROOF_RE = /^\*#[0-9a-fA-F]{16,}(?:\*[0-9a-fA-F]{16,})+##$/;
+const EXPORT_WHO5_CODE_PARAM_RE = /^\*(#?0*5\*[^*#]+)#[^*#]+((?:#[^*]*)?(?:\*.*)?##)$/;
+const EXPORT_WHO13_NET_RE = /^\*#0*13\*([^*]*)\*(#?)0*(10|11|12|13|50|51|52)((?:\*[^*#]+)+)\**##$/;
+const EXPORT_WHO13_HOSTNAME_RE = /^\*#0*13\*([^*]*)\*(#?)0*27\*(?=[^*#])(?:(?!##).)+##$/;
+const EXPORT_WHO10XX_MAC_RE = /^\*#0*(10[0-9]{2})\*([^*]*)\*(#?)0*12((?:\*[^*#]+)+)\**##$/;
+const EXPORT_WHO10XX_DEVID_PARAM_RE = /^\*(#?0*10[0-9]{2}(?:\*[^*]*)?)#[0-9]{4,}((?:\*.*)?##)$/;
+const EXPORT_WHO10XX_DEVID_DIM_RE = /^\*#0*(10[0-9]{2})\*([^*]*)\*(#?)0*13((?:\*[^*#]+)+)\**##$/;
+const EXPORT_RDS_TEXT_RE = /^\*#(0*16\*[^*]*\*#?0*8|0*22\*[^*]*\*#?0*10)\*(?=[^*#])(?:(?!##).)+##$/;
+const EXPORT_TRUNCATED_SENSITIVE_RE =
+  /(?:\*0*98\*[0-9*#]*|\*#(?:(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{6,}|[0-9]{6,})(?:\*[0-9a-fA-F]*)*|\*#?0*5\*[^*#]+#[^*#]+.*|\*#0*(?:13|10[0-9]{2})\*[^*]*\*#?0*(?:10|11|12|13|27|50|51|52)\*.*|\*#?0*10[0-9]{2}\*[^*#]*#[0-9]{4,}\*.*|\*#0*(?:16\*[^*]*\*#?0*8|22\*[^*]*\*#?0*10)\*.*)/gs;
+
 class MyHomeBusCard extends HTMLElement {
   constructor() {
     super();
@@ -59,13 +74,21 @@ class MyHomeBusCard extends HTMLElement {
     this._unsub = null;
     this._stats = { captured: 0, total_rx: 0, total_tx: 0 };
     this._gatewayInfo = {};
-    this._connectionStatus = "connecting"; // "connecting" | "connected" | "disconnected" | "paused"
+    this._connectionStatus = "connecting"; // "connecting" | "connected" | "disconnected" | "paused" | "unauthorized"
     this._retryTimeout = null;
     this._retryDelay = 1000;
     this._maxRetryDelay = 30000;
     this._isSubscribing = false;
     this._watchedConnection = null;
     this._onConnectionReady = null;
+    this._checkTimeout = null;
+    this._checkSeq = 0;
+    this._configSeq = 0;
+    this._streamSeq = 0;
+    this._disconnected = false;
+    this._lastCheck = null;
+    this._isSending = false;
+    this._hasSendError = false;
   }
 
   static getStubConfig() {
@@ -85,6 +108,11 @@ class MyHomeBusCard extends HTMLElement {
   }
 
   setConfig(config) {
+    const prevMac =
+      this._config && this._config.mac != null
+        ? String(this._config.mac).trim()
+        : "";
+    const hasPrevConfig = this._config != null;
     this._config = Object.assign(
       {
         title: "MyHOME OpenWebNet Bus Monitor",
@@ -93,7 +121,54 @@ class MyHomeBusCard extends HTMLElement {
       },
       config
     );
-    this._maxDisplayFrames = this._config.max_frames || DEFAULT_MAX_FRAMES;
+    if (this._config.title == null) {
+      this._config.title = "MyHOME OpenWebNet Bus Monitor";
+    }
+    const nextMac =
+      this._config.mac != null ? String(this._config.mac).trim() : "";
+    const macChanged = hasPrevConfig && prevMac !== nextMac;
+    const parsedMax = Number(this._config.max_frames);
+    this._maxDisplayFrames =
+      Number.isFinite(parsedMax) && parsedMax > 0
+        ? Math.floor(parsedMax)
+        : DEFAULT_MAX_FRAMES;
+    if (this._checkTimeout) {
+      clearTimeout(this._checkTimeout);
+      this._checkTimeout = null;
+    }
+    this._configSeq++;
+    this._sendArmed = false;
+    this._isSending = false;
+    this._checkSeq++;
+    this._lastCheck = null;
+    this._hasSendError = false;
+    if (macChanged) {
+      this._streamSeq++;
+      const hadRetry = this._retryTimeout != null;
+      if (this._retryTimeout) {
+        clearTimeout(this._retryTimeout);
+        this._retryTimeout = null;
+      }
+      this._retryDelay = 1000;
+      this._frames = [];
+      this._stats = { captured: 0, total_rx: 0, total_tx: 0 };
+      this._gatewayInfo = null;
+      const hadSub = this._unsub != null;
+      if (this._unsub) {
+        try { this._unsub(); } catch (e) {}
+        this._unsub = null;
+      }
+      if (
+        !this._isSubscribing &&
+        !this._disconnected &&
+        (hadSub || hadRetry || this.isConnected) &&
+        this._hass &&
+        this._hass.connection &&
+        typeof this._hass.connection.subscribeMessage === "function"
+      ) {
+        this._subscribeStream();
+      }
+    }
     this._render();
   }
 
@@ -109,24 +184,43 @@ class MyHomeBusCard extends HTMLElement {
     if (!oldHass && hass) {
       this._subscribeStream();
     } else if (oldHass && hass && oldHass.connection !== hass.connection) {
+      this._streamSeq++;
       if (this._unsub) {
         try { this._unsub(); } catch (e) {}
         this._unsub = null;
       }
-      this._subscribeStream();
+      if (!this._isSubscribing) {
+        this._subscribeStream();
+      }
     }
   }
 
   connectedCallback() {
-    if (this._hass && !this._unsub && !this._isSubscribing) {
+    this._disconnected = false;
+    if (
+      this._hass &&
+      !this._unsub &&
+      !this._isSubscribing &&
+      this._connectionStatus !== "unauthorized"
+    ) {
       this._subscribeStream();
     }
   }
 
   disconnectedCallback() {
+    this._disconnected = true;
+    this._streamSeq++;
     if (this._retryTimeout) {
       clearTimeout(this._retryTimeout);
       this._retryTimeout = null;
+    }
+    if (this._checkTimeout) {
+      clearTimeout(this._checkTimeout);
+      this._checkTimeout = null;
+    }
+    if (this._bannerTimeout) {
+      clearTimeout(this._bannerTimeout);
+      this._bannerTimeout = null;
     }
     if (this._unsub) {
       try { this._unsub(); } catch (e) {}
@@ -170,6 +264,7 @@ class MyHomeBusCard extends HTMLElement {
 
   async _loadHistory() {
     if (!this._hass) return;
+    const configSeq = this._configSeq;
     try {
       // Backfill as much as the card can show: after an HA restart the startup status
       // sweep easily exceeds 50 frames. Unfiltered on purpose - the WHO / WHERE / direction
@@ -178,6 +273,7 @@ class MyHomeBusCard extends HTMLElement {
       const res = await this._hass.callWS(
         this._wsPayload("myhome/bus_monitor/history", { limit: this._maxDisplayFrames })
       );
+      if (configSeq !== this._configSeq) return;
       if (res && res.frames) {
         const existingKeys = new Set(
           this._frames.map((f) => `${f.timestamp}_${f.raw}_${f.direction}`)
@@ -208,14 +304,35 @@ class MyHomeBusCard extends HTMLElement {
 
   async _subscribeStream() {
     if (!this._hass || this._unsub || this._isSubscribing) return;
+    const streamSeq = this._streamSeq;
     this._isSubscribing = true;
     this._updateConnectionStatus("connecting");
 
     try {
-      this._unsub = await this._hass.connection.subscribeMessage(
-        (frame) => this._onNewFrame(frame),
+      const unsub = await this._hass.connection.subscribeMessage(
+        (frame) => {
+          if (streamSeq !== this._streamSeq) return;
+          this._onNewFrame(frame);
+        },
         this._wsPayload("myhome/bus_monitor/stream")
       );
+      if (streamSeq !== this._streamSeq) {
+        if (typeof unsub === "function") {
+          try { unsub(); } catch (e) {}
+        }
+        this._isSubscribing = false;
+        if (
+          !this._disconnected &&
+          this._hass &&
+          this._hass.connection &&
+          typeof this._hass.connection.subscribeMessage === "function" &&
+          !this._unsub
+        ) {
+          this._subscribeStream();
+        }
+        return;
+      }
+      this._unsub = unsub;
       this._isSubscribing = false;
       this._retryDelay = 1000;
       this._updateConnectionStatus("connected");
@@ -223,6 +340,26 @@ class MyHomeBusCard extends HTMLElement {
       this._loadHistory();
     } catch (err) {
       this._isSubscribing = false;
+      if (streamSeq !== this._streamSeq) {
+        if (
+          !this._disconnected &&
+          this._hass &&
+          this._hass.connection &&
+          typeof this._hass.connection.subscribeMessage === "function" &&
+          !this._unsub
+        ) {
+          this._subscribeStream();
+        }
+        return;
+      }
+      if (err && err.code === "unauthorized") {
+        if (this._retryTimeout) {
+          clearTimeout(this._retryTimeout);
+          this._retryTimeout = null;
+        }
+        this._updateConnectionStatus("unauthorized");
+        return;
+      }
       console.warn(`MyHOME Bus Monitor: Failed to subscribe to stream, retrying in ${this._retryDelay / 1000}s`, err);
       this._updateConnectionStatus("disconnected");
       this._scheduleRetry();
@@ -246,7 +383,9 @@ class MyHomeBusCard extends HTMLElement {
   }
 
   _updateConnectionStatus(status) {
-    if (this._isPaused) {
+    if (status === "unauthorized") {
+      this._connectionStatus = "unauthorized";
+    } else if (this._isPaused) {
       this._connectionStatus = "paused";
     } else {
       this._connectionStatus = status;
@@ -259,7 +398,10 @@ class MyHomeBusCard extends HTMLElement {
     const badge = this.shadowRoot && this.shadowRoot.getElementById("badge");
     if (!badge) return;
 
-    if (this._isPaused) {
+    if (this._connectionStatus === "unauthorized") {
+      badge.textContent = "ADMIN ONLY";
+      badge.className = "badge badge-unauthorized";
+    } else if (this._isPaused) {
       badge.textContent = "PAUSED";
       badge.className = "badge badge-paused";
     } else if (this._tracing && this._connectionStatus === "connected") {
@@ -290,9 +432,17 @@ class MyHomeBusCard extends HTMLElement {
         msg = "Connecting to MyHOME gateway stream...";
       } else if (this._connectionStatus === "disconnected") {
         msg = `Disconnected from MyHOME gateway. Reconnecting in ${Math.round(this._retryDelay / 1000)}s...`;
+      } else if (this._connectionStatus === "unauthorized") {
+        msg = "Administrator privileges are required to view the MyHOME Bus Monitor.";
       }
-      container.innerHTML = `<div class="placeholder-msg">${msg}</div>`;
+      container.innerHTML = `<div class="placeholder-msg">${this._escapeHtml(msg)}</div>`;
     }
+  }
+
+  _getWhoCatalogEntry(whoStr) {
+    return Object.prototype.hasOwnProperty.call(WHO_CATALOG, whoStr)
+      ? WHO_CATALOG[whoStr]
+      : null;
   }
 
   _ensureWhoRegistered(who) {
@@ -305,7 +455,7 @@ class MyHomeBusCard extends HTMLElement {
       if (select.options[i].value === whoStr) return;
     }
 
-    const catalogEntry = WHO_CATALOG[whoStr];
+    const catalogEntry = this._getWhoCatalogEntry(whoStr);
     const label = catalogEntry
       ? `${catalogEntry.name} (WHO=${whoStr})`
       : `Subsystem (WHO=${whoStr})`;
@@ -404,7 +554,7 @@ class MyHomeBusCard extends HTMLElement {
   _formatWho(who) {
     if (who == null || String(who).trim() === "") return "Sys";
     const strWho = String(who).trim();
-    const entry = WHO_CATALOG[strWho];
+    const entry = this._getWhoCatalogEntry(strWho);
     if (entry && entry.short) return entry.short;
     if (entry && entry.name) return entry.name;
     return `WHO=${strWho}`;
@@ -426,7 +576,7 @@ class MyHomeBusCard extends HTMLElement {
 
   _getWhoClass(who) {
     if (who == null) return "who-default";
-    const entry = WHO_CATALOG[String(who).trim()];
+    const entry = this._getWhoCatalogEntry(String(who).trim());
     if (entry && entry.class) return entry.class;
     return "who-default";
   }
@@ -434,11 +584,12 @@ class MyHomeBusCard extends HTMLElement {
   _getWhoBadgeStyle(who) {
     if (who == null || String(who).trim() === "") return "";
     const str = String(who).trim();
-    if (WHO_CATALOG[str] && WHO_CATALOG[str].class !== "who-default") {
+    const entry = this._getWhoCatalogEntry(str);
+    if (entry && entry.class !== "who-default") {
       return "";
     }
     const num = parseInt(str, 10);
-    const hue = !isNaN(num) ? (num * 137.5) % 360 : 200;
+    const hue = Number.isFinite(num) ? (((num * 137.5) % 360) + 360) % 360 : 200;
     return `style="background: hsl(${hue}, 45%, 18%); color: hsl(${hue}, 85%, 75%);"`;
   }
 
@@ -456,7 +607,9 @@ class MyHomeBusCard extends HTMLElement {
     for (const key of sortedWhoKeys) {
       const item = WHO_CATALOG[key];
       const sel = String(this._filterWho) === key ? " selected" : "";
-      optionsList.push(`<option value="${key}"${sel}>${item.name} (WHO=${key})</option>`);
+      const escapedKey = this._escapeHtml(key);
+      const escapedName = this._escapeHtml(item.name);
+      optionsList.push(`<option value="${escapedKey}"${sel}>${escapedName} (WHO=${escapedKey})</option>`);
     }
 
     const seenWhos = new Set(sortedWhoKeys);
@@ -466,11 +619,16 @@ class MyHomeBusCard extends HTMLElement {
         if (wStr && !seenWhos.has(wStr)) {
           seenWhos.add(wStr);
           const sel = String(this._filterWho) === wStr ? " selected" : "";
-          optionsList.push(`<option value="${wStr}"${sel}>Subsystem (WHO=${wStr})</option>`);
+          const escapedWho = this._escapeHtml(wStr);
+          optionsList.push(`<option value="${escapedWho}"${sel}>Subsystem (WHO=${escapedWho})</option>`);
         }
       }
     }
     const whoOptionsHtml = optionsList.join("\n            ");
+    const titleText =
+      this._config && this._config.title != null
+        ? String(this._config.title)
+        : "MyHOME OpenWebNet Bus Monitor";
 
     this.shadowRoot.innerHTML = `
       <style>
@@ -550,6 +708,10 @@ class MyHomeBusCard extends HTMLElement {
           background: rgba(244, 67, 54, 0.15);
           color: #d32f2f;
         }
+        .badge-unauthorized {
+          background: rgba(244, 67, 54, 0.15);
+          color: #d32f2f;
+        }
         .badge-paused {
           background: rgba(244, 67, 54, 0.15);
           color: #d32f2f;
@@ -568,7 +730,8 @@ class MyHomeBusCard extends HTMLElement {
         }
         .stats-bar {
           display: flex;
-          gap: 16px;
+          flex-wrap: wrap;
+          gap: 8px 16px;
           font-size: 0.8rem;
           color: var(--secondary-text-color);
           margin-bottom: 12px;
@@ -720,6 +883,33 @@ class MyHomeBusCard extends HTMLElement {
         .arm-bar label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-weight: 600; white-space: nowrap; }
         .arm-bar .arm-text { flex-grow: 1; opacity: 0.9; }
         .sender-bar button:disabled, .sender-bar input:disabled { opacity: 0.45; cursor: not-allowed; }
+        .sender-bar input.frame-blocked {
+          border-color: #d32f2f;
+          box-shadow: 0 0 0 1px rgba(211, 47, 47, 0.35);
+          background: rgba(244, 67, 54, 0.08);
+        }
+        .send-safety-notice {
+          display: none;
+          margin-top: 8px;
+          padding: 8px 12px;
+          border-radius: 6px;
+          font-size: 0.8rem;
+          line-height: 1.45;
+          word-break: break-word;
+        }
+        .send-safety-notice code {
+          font-size: 0.78rem;
+        }
+        .safety-notice-blocked {
+          background: rgba(244, 67, 54, 0.14);
+          color: #c62828;
+          border: 1px solid rgba(211, 47, 47, 0.45);
+        }
+        .safety-notice-warning {
+          background: rgba(255, 152, 0, 0.14);
+          color: #e65100;
+          border: 1px solid rgba(239, 108, 0, 0.45);
+        }
         .btn-sweep {
           background: #1976d2;
           color: #fff;
@@ -773,7 +963,7 @@ class MyHomeBusCard extends HTMLElement {
       <ha-card>
         <div class="header">
           <div class="title-row">
-            <span class="title" title="${this._escapeHtml(String(this._config.title))}">📡 ${this._config.title}</span>
+            <span class="title" title="${this._escapeHtml(titleText)}">📡 ${this._escapeHtml(titleText)}</span>
             <span id="badge" class="badge badge-connecting">CONNECTING...</span>
             <button id="btn-help" class="btn-help" title="How this card works: Start Trace vs Sweep Bus, exports, transmit bar" aria-label="How this card works">i</button>
           </div>
@@ -810,18 +1000,19 @@ class MyHomeBusCard extends HTMLElement {
           <h4>💾 Export / 📋 Copy</h4>
           <p>Both use the frames <strong>currently shown</strong> (WHO / WHERE / direction filters applied). The file is named <code>myhome_&lt;trace|sweep&gt;_&lt;gateway&gt;_&lt;filter&gt;_&lt;time&gt;.json</code> and starts with a <code>capture</code> block describing what it is. Clear the filters to export the whole buffer.</p>
           <h4>⚠️ Transmit frame</h4>
-          <p>The bar at the bottom writes a raw OpenWebNet frame to the bus - this <strong>can</strong> switch loads, move shutters, arm or disarm the alarm. It stays disabled until you tick <em>I understand the risk</em>. Trace and Sweep never use it.</p>
+          <p>The bar at the bottom writes a raw OpenWebNet frame to the bus - this <strong>can</strong> switch loads, move shutters, arm or disarm the alarm. It stays disabled until you tick <em>I understand the risk</em>. Frames proven by the Firmware Oracle to crash the active gateway model are automatically blocked before transmission, and frames that may stall replies show a caution notice. Trace and Sweep never use it.</p>
           <p style="opacity:0.8">Time stamps are shown in your browser's local time; exports keep UTC.</p>
         </div>
 
         <div id="feedback-banner" class="feedback-banner"></div>
 
         <div class="stats-bar">
-          <div>Buffered: <span id="stat-buffer" class="stat-val">0</span>/<span id="stat-max">${this._maxDisplayFrames}</span></div>
+          <div>Buffered: <span id="stat-buffer" class="stat-val">0</span>/<span id="stat-max">${this._escapeHtml(this._maxDisplayFrames)}</span></div>
           <div>RX: <span id="stat-rx" class="stat-val">0</span></div>
           <div>TX: <span id="stat-tx" class="stat-val">0</span></div>
           <div>Queue: <span id="stat-queue" class="stat-val">0</span></div>
-          <div style="margin-left: auto; font-size: 0.75rem; opacity: 0.85;">MyHOME <span id="stat-version" class="stat-val">v${CARD_VERSION}</span></div>
+          <div id="stat-gateway-wrap" title="Active target gateway">Gateway: <span id="stat-gateway" class="stat-val">Unknown</span></div>
+          <div style="margin-left: auto; font-size: 0.75rem; opacity: 0.85;">MyHOME <span id="stat-version" class="stat-val">v${this._escapeHtml(CARD_VERSION)}</span></div>
         </div>
 
         <div class="controls">
@@ -850,12 +1041,14 @@ class MyHomeBusCard extends HTMLElement {
           <input type="text" id="send-frame" placeholder="Transmit frame (e.g. *1*1*12##)..." disabled />
           <button id="btn-send" disabled>Send</button>
         </div>
+        <div id="send-safety-notice" class="send-safety-notice" role="status" aria-live="polite"></div>
       </ha-card>
     `;
 
     this._bindEvents();
     this._updateBadge();
     this._updateFrameList();
+    this._updateStats();
   }
 
   _bindEvents() {
@@ -882,6 +1075,7 @@ class MyHomeBusCard extends HTMLElement {
       this._updateFrameList();
     });
     root.getElementById("btn-send")?.addEventListener("click", () => this._sendCustomFrame());
+    root.getElementById("send-frame")?.addEventListener("input", () => this._scheduleFrameCheck());
     root.getElementById("send-frame")?.addEventListener("keydown", (e) => {
       if (e.key === "Enter") this._sendCustomFrame();
     });
@@ -895,7 +1089,7 @@ class MyHomeBusCard extends HTMLElement {
   _setTracing(on) {
     this._tracing = !!on;
     const btn = this.shadowRoot && this.shadowRoot.getElementById("btn-trace");
-    if (btn) btn.innerHTML = this._tracing ? "⏹ Stop Trace" : "🔴 Start Trace";
+    if (btn) btn.textContent = this._tracing ? "⏹ Stop Trace" : "🔴 Start Trace";
     this._updateBadge();
   }
 
@@ -935,13 +1129,255 @@ class MyHomeBusCard extends HTMLElement {
   _toggleArmed(armed) {
     this._sendArmed = !!armed;
     const root = this.shadowRoot;
+    const input = root && root.getElementById("send-frame");
+    const btn = root && root.getElementById("btn-send");
+    const bar = root && root.getElementById("arm-bar");
+
+    if (this._checkTimeout) {
+      clearTimeout(this._checkTimeout);
+      this._checkTimeout = null;
+    }
+    this._checkSeq++;
+    this._lastCheck = null;
+
+    if (input) input.disabled = !this._sendArmed;
+    if (bar) bar.classList.toggle("armed", this._sendArmed);
+
+    if (!this._sendArmed) {
+      this._clearSafetyNotice();
+      if (btn) btn.disabled = true;
+      return;
+    }
+
+    this._clearSafetyNotice();
+    this._syncSendButtonState();
+    if (input) input.focus();
+
+    // Refresh gateway info asynchronously so late WHO 13/1013 identification updates the badge.
+    this._refreshGatewayInfo();
+
+    // If input already contains a frame when arming, run backend preflight immediately.
+    const prefilled = input ? String(input.value || "").trim() : "";
+    if (prefilled) {
+      this._runFrameCheck(prefilled);
+    }
+  }
+
+  _formatModelName(name) {
+    const s = String(name || "").trim();
+    if (s.toUpperCase() === "MYHOMESERVER1") return "MyHomeServer1";
+    return s;
+  }
+
+  async _refreshGatewayInfo() {
+    if (!this._hass) return;
+    const configSeq = this._configSeq;
+    try {
+      const infoRes = await this._hass.callWS(
+        this._wsPayload("myhome/bus_monitor/info")
+      );
+      if (configSeq !== this._configSeq) return;
+      if (infoRes && typeof infoRes === "object") {
+        let changed = false;
+        if (infoRes.gateway) {
+          this._gatewayInfo = infoRes.gateway;
+          changed = true;
+        }
+        if (infoRes.stats) {
+          this._stats = Object.assign({}, this._stats, infoRes.stats);
+          changed = true;
+        }
+        if (changed) this._updateStats();
+      }
+    } catch (err) {
+      if (configSeq === this._configSeq) {
+        console.debug("MyHOME Bus Monitor: Failed to refresh gateway info", err);
+      }
+    }
+  }
+
+  _syncSendButtonState() {
+    const root = this.shadowRoot;
+    if (!root) return;
     const input = root.getElementById("send-frame");
     const btn = root.getElementById("btn-send");
-    const bar = root.getElementById("arm-bar");
-    if (input) input.disabled = !this._sendArmed;
-    if (btn) btn.disabled = !this._sendArmed;
-    if (bar) bar.classList.toggle("armed", this._sendArmed);
-    if (this._sendArmed && input) input.focus();
+    const raw = input ? String(input.value || "").trim() : "";
+    const isBlocked = !!(
+      raw &&
+      this._lastCheck &&
+      this._lastCheck.frame === raw &&
+      this._lastCheck.result &&
+      this._lastCheck.result.blocked === true
+    );
+    if (btn) {
+      btn.disabled = !this._sendArmed || this._isSending || isBlocked;
+    }
+    if (input) {
+      input.classList.toggle("frame-blocked", this._sendArmed && (isBlocked || this._hasSendError));
+    }
+  }
+
+  _clearSafetyNotice() {
+    this._hasSendError = false;
+    const root = this.shadowRoot;
+    if (!root) return;
+    const notice = root.getElementById("send-safety-notice");
+    if (notice) {
+      notice.style.display = "none";
+      notice.className = "send-safety-notice";
+      notice.innerHTML = "";
+    }
+    const input = root.getElementById("send-frame");
+    if (input) input.classList.remove("frame-blocked");
+  }
+
+  _showSendError(errMsg) {
+    this._hasSendError = true;
+    const root = this.shadowRoot;
+    if (!root) return;
+    const notice = root.getElementById("send-safety-notice");
+    if (notice) {
+      notice.className = "send-safety-notice safety-notice-blocked";
+      notice.innerHTML = `<strong>⛔ Frame rejected:</strong> ${this._escapeHtml(errMsg)}`;
+      notice.style.display = "block";
+    }
+    const input = root.getElementById("send-frame");
+    if (input && this._sendArmed) {
+      input.classList.add("frame-blocked");
+    }
+  }
+
+  _applySafetyVerdict(frame, res) {
+    const root = this.shadowRoot;
+    if (!root) return;
+    const notice = root.getElementById("send-safety-notice");
+    this._hasSendError = false;
+
+    if (res && res.blocked === true) {
+      const target = res.target_model ? this._formatModelName(res.target_model) : "";
+      const delegated = res.delegated_from ? this._formatModelName(res.delegated_from) : "";
+      const isInvalid = res.severity === "invalid";
+      let heading = "Blocked";
+      if (!isInvalid && target) {
+        heading = delegated
+          ? `Blocked for ${target} (routed via ${delegated})`
+          : `Blocked for ${target}`;
+      }
+      const reason = res.reason
+        ? String(res.reason)
+        : "This frame is blocked because it can crash the gateway.";
+      const refHtml = res.oracle_ref
+        ? ` <code>(${this._escapeHtml(res.oracle_ref)})</code>`
+        : "";
+      if (notice) {
+        notice.className = "send-safety-notice safety-notice-blocked";
+        notice.innerHTML = `<strong>⛔ ${this._escapeHtml(heading)}:</strong> ${this._escapeHtml(reason)}${refHtml}`;
+        notice.style.display = "block";
+      }
+      this._syncSendButtonState();
+      return;
+    }
+
+    if (res && res.severity === "warning") {
+      const target = res.target_model ? this._formatModelName(res.target_model) : "";
+      const delegated = res.delegated_from ? this._formatModelName(res.delegated_from) : "";
+      const heading = target && delegated
+        ? `Caution (routed to ${target} via ${delegated})`
+        : "Caution";
+      const reason = res.reason
+        ? String(res.reason)
+        : "This frame may stall replies or crash specific gateway models.";
+      let modelsHtml = "";
+      if (
+        Array.isArray(res.affected_models) &&
+        res.affected_models.length > 0 &&
+        !res.affected_models.some(
+          (m) => reason.includes(String(m)) || reason.includes(this._formatModelName(m))
+        )
+      ) {
+        const displayModels = res.affected_models.map((m) => this._formatModelName(m));
+        modelsHtml = ` <span>(Affected models: ${this._escapeHtml(displayModels.join(", "))})</span>`;
+      }
+      const refHtml = res.oracle_ref
+        ? ` <code>(${this._escapeHtml(res.oracle_ref)})</code>`
+        : "";
+      if (notice) {
+        notice.className = "send-safety-notice safety-notice-warning";
+        notice.innerHTML = `<strong>⚠️ ${this._escapeHtml(heading)}:</strong> ${this._escapeHtml(reason)}${modelsHtml}${refHtml}`;
+        notice.style.display = "block";
+      }
+      this._syncSendButtonState();
+      return;
+    }
+
+    this._clearSafetyNotice();
+    this._syncSendButtonState();
+  }
+
+  _scheduleFrameCheck() {
+    if (this._checkTimeout) {
+      clearTimeout(this._checkTimeout);
+      this._checkTimeout = null;
+    }
+    if (!this._sendArmed) return;
+    const root = this.shadowRoot;
+    const input = root && root.getElementById("send-frame");
+    const frame = input ? String(input.value || "").trim() : "";
+
+    if (!frame) {
+      this._checkSeq++;
+      this._lastCheck = null;
+      this._clearSafetyNotice();
+      this._syncSendButtonState();
+      return;
+    }
+
+    if (this._lastCheck && this._lastCheck.frame === frame) {
+      this._syncSendButtonState();
+      return;
+    }
+
+    // Input changed: clear stale block/warning state immediately until backend validates the new frame.
+    this._checkSeq++;
+    this._lastCheck = null;
+    this._clearSafetyNotice();
+    this._syncSendButtonState();
+
+    this._checkTimeout = setTimeout(() => {
+      this._checkTimeout = null;
+      this._runFrameCheck(frame);
+    }, 150);
+  }
+
+  async _runFrameCheck(frame) {
+    if (!this._sendArmed || !this._hass) return null;
+    const clean = String(frame || "").trim();
+    if (!clean) {
+      this._lastCheck = null;
+      this._clearSafetyNotice();
+      this._syncSendButtonState();
+      return null;
+    }
+
+    const seq = ++this._checkSeq;
+    try {
+      const res = await this._hass.callWS(
+        this._wsPayload("myhome/bus_monitor/check_frame", { frame: clean })
+      );
+      if (seq !== this._checkSeq || !this._sendArmed) return null;
+      const input = this.shadowRoot && this.shadowRoot.getElementById("send-frame");
+      const current = input ? String(input.value || "").trim() : "";
+      if (current !== clean) return null;
+
+      this._lastCheck = { frame: clean, result: res || {} };
+      this._applySafetyVerdict(clean, res || {});
+      return res || {};
+    } catch (err) {
+      if (seq === this._checkSeq) {
+        console.debug("MyHOME Bus Monitor: Frame safety preflight failed", err);
+      }
+      return null;
+    }
   }
 
   _showBanner(className, html, timeoutMs) {
@@ -989,18 +1425,103 @@ class MyHomeBusCard extends HTMLElement {
   }
 
   async _sendCustomFrame() {
-    if (!this._sendArmed) return;
-    const input = this.shadowRoot.getElementById("send-frame");
-    const frame = input ? input.value.trim() : "";
+    if (!this._sendArmed || this._isSending) return;
+    const root = this.shadowRoot;
+    const input = root && root.getElementById("send-frame");
+    const frame = input ? String(input.value || "").trim() : "";
     if (!frame || !this._hass) return;
 
+    if (this._checkTimeout) {
+      clearTimeout(this._checkTimeout);
+      this._checkTimeout = null;
+    }
+
+    const configSeq = this._configSeq;
+
+    if (!this._lastCheck || this._lastCheck.frame !== frame) {
+      this._isSending = true;
+      this._syncSendButtonState();
+      try {
+        await this._runFrameCheck(frame);
+      } finally {
+        if (configSeq === this._configSeq) {
+          this._isSending = false;
+          this._syncSendButtonState();
+        }
+      }
+      if (configSeq !== this._configSeq || !this._sendArmed) return;
+      const curAfterCheck = this.shadowRoot && this.shadowRoot.getElementById("send-frame");
+      const curFrameAfterCheck = curAfterCheck
+        ? String(curAfterCheck.value || "").trim()
+        : "";
+      if (curFrameAfterCheck !== frame) return;
+      if (this._lastCheck && this._lastCheck.frame === frame && this._lastCheck.result) {
+        if (
+          this._lastCheck.result.blocked === true ||
+          this._lastCheck.result.severity === "warning"
+        ) {
+          return;
+        }
+      }
+    } else if (this._lastCheck.result && this._lastCheck.result.blocked === true) {
+      this._applySafetyVerdict(frame, this._lastCheck.result);
+      return;
+    }
+
+    this._checkSeq++;
+    this._isSending = true;
+    this._syncSendButtonState();
     try {
       await this._hass.callWS(
         this._wsPayload("myhome/bus_monitor/send", { frame: frame })
       );
-      if (input) input.value = "";
+      if (configSeq !== this._configSeq) return;
+      const curInput = this.shadowRoot && this.shadowRoot.getElementById("send-frame");
+      const curFrame = curInput ? String(curInput.value || "").trim() : "";
+      if (curInput && curFrame === frame) {
+        curInput.value = "";
+        this._checkSeq++;
+        this._lastCheck = null;
+        this._clearSafetyNotice();
+      } else if (curFrame) {
+        this._scheduleFrameCheck();
+      }
     } catch (err) {
-      alert(`Error sending frame: ${err.message || err}`);
+      if (configSeq !== this._configSeq) return;
+      const errMsg = (err && typeof err === "object" && err.message)
+        ? String(err.message)
+        : String(err || "Unknown error");
+      const curInput = this.shadowRoot && this.shadowRoot.getElementById("send-frame");
+      const curFrame = curInput ? String(curInput.value || "").trim() : "";
+      if (this._sendArmed) {
+        if (curFrame === frame) {
+          this._checkSeq++;
+          if (err && typeof err === "object" && err.code === "invalid_format") {
+            this._lastCheck = {
+              frame,
+              result: { blocked: true, reason: errMsg },
+            };
+          } else {
+            this._lastCheck = null;
+          }
+          this._showSendError(errMsg);
+        } else if (curFrame) {
+          this._scheduleFrameCheck();
+        }
+      } else {
+        this._checkSeq++;
+        this._lastCheck = null;
+      }
+      this._showBanner(
+        "banner-warning",
+        `<span><strong>⚠️ Frame rejected:</strong> ${this._escapeHtml(errMsg)}</span>`,
+        8000
+      );
+    } finally {
+      if (configSeq === this._configSeq) {
+        this._isSending = false;
+        this._syncSendButtonState();
+      }
     }
   }
 
@@ -1012,15 +1533,67 @@ class MyHomeBusCard extends HTMLElement {
     const rx = root.getElementById("stat-rx");
     const tx = root.getElementById("stat-tx");
     const queue = root.getElementById("stat-queue");
+    const gwEl = root.getElementById("stat-gateway");
+    const gwWrap = root.getElementById("stat-gateway-wrap");
     const ver = root.getElementById("stat-version");
     if (buf) buf.textContent = this._frames.length;
     if (max) max.textContent = this._maxDisplayFrames;
     if (rx) rx.textContent = this._stats.total_rx;
     if (tx) tx.textContent = this._stats.total_tx;
-    if (queue) queue.textContent = (this._gatewayInfo && this._gatewayInfo.queue_depth != null) ? this._gatewayInfo.queue_depth : 0;
-    if (ver && this._gatewayInfo) {
-      const intVer = this._gatewayInfo.integration_version || CARD_VERSION;
-      const owndVer = this._gatewayInfo.ownd_version;
+    const gw = this._gatewayInfo || {};
+    if (queue) queue.textContent = gw.queue_depth != null ? gw.queue_depth : 0;
+    if (gwEl || gwWrap) {
+      const cp = gw.crash_protections;
+      const knownKey =
+        (!cp || cp.model_known !== false) &&
+        gw.model_key &&
+        String(gw.model_key).trim();
+      const rawModel = this._formatModelName(
+        knownKey ||
+        (gw.model && String(gw.model).trim()) ||
+        "Unknown"
+      );
+      const fw = gw.firmware && String(gw.firmware).trim();
+      const hasFw = fw && fw.toLowerCase() !== "unknown";
+      const gwLabel = hasFw ? `${rawModel} (${fw})` : rawModel;
+      let gwTooltip = `Target gateway: ${gwLabel}`;
+      if (cp && typeof cp === "object") {
+        const blanketCount = Number(cp.blanket_rule_count) || 0;
+        const gwRules = Array.isArray(cp.gateway_rules) ? cp.gateway_rules : [];
+        const totalGuards = blanketCount + gwRules.length;
+        if (gwRules.length > 0) {
+          gwTooltip += ` — ${totalGuards} crash guards active (${blanketCount} blanket, ${gwRules.length} ${rawModel}-specific)`;
+        } else if (cp.model_known) {
+          gwTooltip += ` — ${blanketCount} blanket crash guards active`;
+        } else {
+          gwTooltip += ` — ${blanketCount} blanket crash guards active (gateway model unknown; model-specific crash frames warn)`;
+        }
+        if (Array.isArray(cp.delegated_peers) && cp.delegated_peers.length > 0) {
+          const peerLabels = cp.delegated_peers
+            .map((p) => {
+              if (typeof p === "string") return this._formatModelName(p);
+              if (p && typeof p === "object") {
+                return this._formatModelName(p.model_key || p.model || p.mac || "");
+              }
+              return "";
+            })
+            .filter(Boolean);
+          if (peerLabels.length > 0) {
+            gwTooltip += `; delegated peers: ${peerLabels.join(", ")}`;
+          }
+        }
+      }
+      if (gwEl) {
+        gwEl.textContent = gwLabel;
+        gwEl.title = gwTooltip;
+      }
+      if (gwWrap) {
+        gwWrap.title = gwTooltip;
+      }
+    }
+    if (ver) {
+      const intVer = gw.integration_version || CARD_VERSION;
+      const owndVer = gw.ownd_version;
       ver.textContent = owndVer && owndVer !== "unknown" ? `v${intVer} (OWNd ${owndVer})` : `v${intVer}`;
     }
   }
@@ -1050,6 +1623,99 @@ class MyHomeBusCard extends HTMLElement {
       console.error("MyHOME Bus Monitor: clipboard copy failed", e);
       return false;
     }
+  }
+
+  _scrubSingleExportFrame(token) {
+    if (
+      EXPORT_AUTH_NEGOTIATION_RE.test(token) ||
+      EXPORT_OPEN_AUTH_RE.test(token) ||
+      EXPORT_HMAC_PROOF_RE.test(token)
+    ) {
+      return "*#REDACTED##";
+    }
+
+    const mWho5 = EXPORT_WHO5_CODE_PARAM_RE.exec(token);
+    if (mWho5) {
+      return `*${mWho5[1]}#0${mWho5[2]}`;
+    }
+
+    const mNet = EXPORT_WHO13_NET_RE.exec(token);
+    if (mNet) {
+      const arity = (mNet[4].match(/\*/g) || []).length;
+      return `*#13*${mNet[1]}*${mNet[2]}${mNet[3]}${"*0".repeat(arity)}##`;
+    }
+
+    const mHost = EXPORT_WHO13_HOSTNAME_RE.exec(token);
+    if (mHost) {
+      return `*#13*${mHost[1]}*${mHost[2]}27*0##`;
+    }
+
+    const mDiagMac = EXPORT_WHO10XX_MAC_RE.exec(token);
+    if (mDiagMac) {
+      const arity = (mDiagMac[4].match(/\*/g) || []).length;
+      return `*#${mDiagMac[1]}*${mDiagMac[2]}*${mDiagMac[3]}12${"*0".repeat(arity)}##`;
+    }
+
+    let cur = token;
+    let mDevParam;
+    while ((mDevParam = EXPORT_WHO10XX_DEVID_PARAM_RE.exec(cur)) !== null) {
+      cur = `*${mDevParam[1]}#0${mDevParam[2]}`;
+    }
+
+    const mDevDim = EXPORT_WHO10XX_DEVID_DIM_RE.exec(cur);
+    if (mDevDim) {
+      const arity = (mDevDim[4].match(/\*/g) || []).length;
+      return `*#${mDevDim[1]}*${mDevDim[2]}*${mDevDim[3]}13${"*0".repeat(arity)}##`;
+    }
+
+    if (cur !== token) {
+      return cur;
+    }
+
+    const mRds = EXPORT_RDS_TEXT_RE.exec(token);
+    if (mRds) {
+      return `*#${mRds[1]}*0##`;
+    }
+
+    if (!EXPORT_ASCII_BUS_FRAME_RE.test(token)) {
+      const mInner = /\s+(\*.+##)$/s.exec(token);
+      if (mInner) {
+        const prefixPart = token.slice(0, mInner.index + mInner[0].length - mInner[1].length);
+        return (
+          prefixPart.replace(EXPORT_TRUNCATED_SENSITIVE_RE, "*#REDACTED##") +
+          this._scrubExportFrame(mInner[1])
+        );
+      }
+    }
+
+    return token;
+  }
+
+  _scrubExportFrame(raw) {
+    const cleaned = String(raw ?? "").trim();
+    if (!cleaned) return "";
+
+    const parts = [];
+    let pos = 0;
+    for (const match of cleaned.matchAll(EXPORT_FRAME_TOKEN_RE)) {
+      if (match.index > pos) {
+        parts.push(
+          cleaned
+            .slice(pos, match.index)
+            .replace(EXPORT_TRUNCATED_SENSITIVE_RE, "*#REDACTED##")
+        );
+      }
+      parts.push(this._scrubSingleExportFrame(match[0]));
+      pos = match.index + match[0].length;
+    }
+
+    if (pos < cleaned.length) {
+      parts.push(
+        cleaned.slice(pos).replace(EXPORT_TRUNCATED_SENSITIVE_RE, "*#REDACTED##")
+      );
+    }
+
+    return parts.join("");
   }
 
   _generateDiagnosticPayload() {
@@ -1095,7 +1761,7 @@ class MyHomeBusCard extends HTMLElement {
     const frameLines = visible.map((f) => {
       const timeStr = this._formatFrameTime(f);
       const dir = (f.direction || "rx").toUpperCase();
-      return `[${timeStr}] [${dir}] ${f.raw || ""}`;
+      return `[${timeStr}] [${dir}] ${this._scrubExportFrame(f.raw || "")}`;
     });
 
     const framesText =
@@ -1139,9 +1805,9 @@ ${framesText}
 
   async _handleSweepBus() {
     const btn = this.shadowRoot.getElementById("btn-sweep");
-    const origText = btn ? btn.innerHTML : "🧹 Sweep Bus";
+    const origText = btn ? btn.textContent : "🧹 Sweep Bus";
     if (btn) {
-      btn.innerHTML = "⏳ Sweeping...";
+      btn.textContent = "⏳ Sweeping...";
       btn.disabled = true;
     }
 
@@ -1174,7 +1840,7 @@ ${framesText}
         if (banner) {
           banner.className = "feedback-banner banner-warning";
           banner.innerHTML = `
-            <span><strong>⚠️ Bus sweep failed:</strong> ${this._escapeHtml(err.message || String(err))}</span>
+            <span><strong>⚠️ Bus sweep failed:</strong> ${this._escapeHtml(err && err.message ? err.message : String(err))}</span>
           `;
           banner.style.display = "flex";
           this._bannerTimeout = setTimeout(() => {
@@ -1186,7 +1852,7 @@ ${framesText}
 
     setTimeout(() => {
       if (btn) {
-        btn.innerHTML = origText;
+        btn.textContent = origText;
         btn.disabled = false;
       }
     }, 3000);
@@ -1212,9 +1878,18 @@ ${framesText}
 
   _captureFilterSlug() {
     const parts = [];
-    if (this._filterWho !== "all") parts.push(`who${this._filterWho}`);
-    if (this._filterDir !== "all") parts.push(this._filterDir);
-    if (this._filterWhere) parts.push(this._filterWhere.trim().replace(/[^a-z0-9]+/gi, "").slice(0, 12).toLowerCase());
+    if (this._filterWho !== "all") {
+      const whoSlug = String(this._filterWho).trim().replace(/[^a-z0-9]+/gi, "").slice(0, 16);
+      if (whoSlug) parts.push(`who${whoSlug}`);
+    }
+    if (this._filterDir !== "all") {
+      const dirSlug = String(this._filterDir).trim().replace(/[^a-z0-9]+/gi, "").slice(0, 12).toLowerCase();
+      if (dirSlug) parts.push(dirSlug);
+    }
+    if (this._filterWhere) {
+      const whereSlug = this._filterWhere.trim().replace(/[^a-z0-9]+/gi, "").slice(0, 12).toLowerCase();
+      if (whereSlug) parts.push(whereSlug);
+    }
     return parts.length ? parts.join("-") : "all";
   }
 
@@ -1223,27 +1898,28 @@ ${framesText}
     if (!root) return;
     const kind = this._captureKind();
     const btn = root.getElementById("btn-export");
-    if (btn) btn.innerHTML = kind === "sweep" ? "💾 Export Sweep" : "💾 Export Trace";
+    if (btn) btn.textContent = kind === "sweep" ? "💾 Export Sweep" : "💾 Export Trace";
     const reportBtn = root.getElementById("btn-report");
-    if (reportBtn) reportBtn.innerHTML = kind === "sweep" ? "📋 Copy Sweep" : "📋 Copy Trace";
+    if (reportBtn) reportBtn.textContent = kind === "sweep" ? "📋 Copy Sweep" : "📋 Copy Trace";
   }
 
   async _handleExportTrace() {
     const btn = this.shadowRoot.getElementById("btn-export");
-    const origText = btn ? btn.innerHTML : "💾 Export Trace";
-    if (btn) btn.innerHTML = "⏳ Exporting...";
+    const origText = btn ? btn.textContent : "💾 Export Trace";
+    if (btn) btn.textContent = "⏳ Exporting...";
 
+    const configSeq = this._configSeq;
     if (this._hass) {
       try {
         const infoRes = await this._hass.callWS(
           this._wsPayload("myhome/bus_monitor/info")
         );
-        if (infoRes) {
+        if (infoRes && configSeq === this._configSeq) {
           if (infoRes.gateway) this._gatewayInfo = infoRes.gateway;
           if (infoRes.stats) {
             this._stats = Object.assign({}, this._stats, infoRes.stats);
-            this._updateStats();
           }
+          if (infoRes.gateway || infoRes.stats) this._updateStats();
         }
       } catch (err) {
         console.debug("MyHOME Bus Monitor: Falling back to cached gateway telemetry", err);
@@ -1308,18 +1984,24 @@ ${framesText}
         buffer_depth: this._maxDisplayFrames,
         queue_depth: this._stats.queue_depth || 0,
       },
-      frames: frames.map((f) => ({
-        timestamp: f.timestamp,
-        iso_time: f.iso_time || null,
-        direction: f.direction || null,
-        raw: f.raw,
-        who: f.who,
-        what: f.what,
-        where: f.where,
-        dimension: f.dimension != null ? f.dimension : null,
-        is_ack: !!f.is_ack,
-        is_nack: !!f.is_nack,
-      })),
+      frames: frames.map((f) => {
+        const origRaw = String(f.raw ?? "").trim();
+        const scrubbedRaw = this._scrubExportFrame(origRaw);
+        const changed = scrubbedRaw !== origRaw;
+        const redactedAuth = changed && scrubbedRaw === "*#REDACTED##";
+        return {
+          timestamp: f.timestamp,
+          iso_time: f.iso_time || null,
+          direction: f.direction || null,
+          raw: scrubbedRaw,
+          who: redactedAuth ? null : f.who,
+          what: changed ? null : f.what,
+          where: changed ? null : f.where,
+          dimension: redactedAuth ? null : (f.dimension != null ? f.dimension : null),
+          is_ack: redactedAuth ? false : !!f.is_ack,
+          is_nack: redactedAuth ? false : !!f.is_nack,
+        };
+      }),
     };
 
     const blob = new Blob([JSON.stringify(tracePayload, null, 2)], { type: "application/json" });
@@ -1343,7 +2025,7 @@ ${framesText}
       banner.className = "feedback-banner banner-success";
       banner.innerHTML = `
         <div style="display: flex; flex-direction: column; gap: 4px;">
-          <span><strong>✅ Exported ${kind === "sweep" ? "bus sweep" : "trace"}:</strong> <code>${fileName}</code></span>
+          <span><strong>✅ Exported ${kind === "sweep" ? "bus sweep" : "trace"}:</strong> <code>${this._escapeHtml(fileName)}</code></span>
           <span style="font-size: 0.75rem; opacity: 0.9;">${frames.length} of ${this._frames.length} buffered frames (active filters applied). Attach this file directly to GitHub Discussion #291 or a bug report.</span>
         </div>
         <a href="https://github.com/orgs/OpenWebNet-HA/discussions/291" target="_blank" rel="noopener noreferrer" class="banner-link">Open Discussion #291 ↗</a>
@@ -1355,9 +2037,9 @@ ${framesText}
     }
 
     if (btn) {
-      btn.innerHTML = "✅ Exported!";
+      btn.textContent = "✅ Exported!";
       setTimeout(() => {
-        if (btn) btn.innerHTML = origText;
+        if (btn) btn.textContent = origText;
         this._refreshExportLabel();
       }, 3000);
     }
@@ -1365,21 +2047,22 @@ ${framesText}
 
   async _handleReportIssue() {
     const btn = this.shadowRoot.getElementById("btn-report");
-    const origText = btn ? btn.innerHTML : "📋 Copy Trace";
-    if (btn) btn.innerHTML = "⏳ Generating...";
+    const origText = btn ? btn.textContent : "📋 Copy Trace";
+    if (btn) btn.textContent = "⏳ Generating...";
 
     // Try fetching the freshest gateway & buffer telemetry from backend
+    const reportConfigSeq = this._configSeq;
     if (this._hass) {
       try {
         const infoRes = await this._hass.callWS(
           this._wsPayload("myhome/bus_monitor/info")
         );
-        if (infoRes) {
+        if (infoRes && reportConfigSeq === this._configSeq) {
           if (infoRes.gateway) this._gatewayInfo = infoRes.gateway;
           if (infoRes.stats) {
             this._stats = Object.assign({}, this._stats, infoRes.stats);
-            this._updateStats();
           }
+          if (infoRes.gateway || infoRes.stats) this._updateStats();
         }
       } catch (err) {
         // Continue with available state if backend call fails
@@ -1414,7 +2097,7 @@ ${framesText}
             <span style="font-size: 0.75rem; opacity: 0.9;">Paste the clipboard contents directly into the <em>Bus Monitor Diagnostic Payload / Bus Trace</em> field.</span>
             <span style="font-size: 0.72rem; opacity: 0.85;">💡 <em>Tip: Also download and drag &amp; drop your HA log (Settings &rarr; System &rarr; Logs &rarr; Download full log) into the issue!</em></span>
           </div>
-          <a href="${issueUrl}" target="_blank" rel="noopener noreferrer" class="banner-link">Open GitHub Form ↗</a>
+          <a href="${this._escapeHtml(issueUrl)}" target="_blank" rel="noopener noreferrer" class="banner-link">Open GitHub Form ↗</a>
         `;
       } else {
         banner.className = "feedback-banner banner-warning";
@@ -1423,7 +2106,7 @@ ${framesText}
             <span><strong>⚠️ Clipboard write failed.</strong> Diagnostic payload printed to browser console.</span>
             <span style="font-size: 0.75rem; opacity: 0.9;">Copy the payload from your browser console (F12) and open the issue form below.</span>
           </div>
-          <a href="${issueUrl}" target="_blank" rel="noopener noreferrer" class="banner-link">Open GitHub Form ↗</a>
+          <a href="${this._escapeHtml(issueUrl)}" target="_blank" rel="noopener noreferrer" class="banner-link">Open GitHub Form ↗</a>
         `;
         console.log("MyHOME Diagnostic Payload:\n", payload);
       }
@@ -1434,10 +2117,10 @@ ${framesText}
     }
 
     if (btn) {
-      btn.innerHTML = copied ? "✅ Copied & Opened!" : "⚠️ Check Console";
+      btn.textContent = copied ? "✅ Copied & Opened!" : "⚠️ Check Console";
       // label follows the capture kind again once the confirmation fades
       setTimeout(() => {
-        if (btn) btn.innerHTML = origText;
+        if (btn) btn.textContent = origText;
         this._refreshExportLabel();
       }, 3000);
     }
@@ -1481,7 +2164,7 @@ ${framesText}
   }
 
   _escapeHtml(text) {
-    return String(text || "")
+    return String(text ?? "")
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
@@ -1495,7 +2178,7 @@ ${framesText}
 
     const timeStr = this._formatFrameTime(frame);
     const dirClass = frame.direction === "rx" ? "dir-rx" : "dir-tx";
-    const dirLabel = frame.direction ? frame.direction.toUpperCase() : "RX";
+    const dirLabel = frame.direction ? String(frame.direction).toUpperCase() : "RX";
     const whoClass = this._getWhoClass(frame.who);
     const whoLabel = this._formatWho(frame.who);
     const whoCustomStyle = this._getWhoBadgeStyle(frame.who);
@@ -1505,8 +2188,8 @@ ${framesText}
     if (frame.is_nack) rawClass += " raw-nack";
 
     div.innerHTML = `
-      <span class="col-time">${timeStr}</span>
-      <span class="col-dir ${dirClass}">${dirLabel}</span>
+      <span class="col-time">${this._escapeHtml(timeStr)}</span>
+      <span class="col-dir ${dirClass}">${this._escapeHtml(dirLabel)}</span>
       <span class="col-who ${whoClass}" ${whoCustomStyle}>${this._escapeHtml(whoLabel)}</span>
       <span class="${rawClass}">${this._escapeHtml(frame.raw)}</span>
     `;

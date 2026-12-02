@@ -58,6 +58,7 @@ def _make_gateway(
     *,
     model: str = "MH200N",
     options: dict[str, Any] | None = None,
+    mac: str = GW_MAC,
 ) -> tuple[MockConfigEntry, MyHOMEGatewayHandler]:
     entry = MockConfigEntry(
         domain=DOMAIN,
@@ -65,11 +66,11 @@ def _make_gateway(
             CONF_HOST: "192.0.2.55",
             CONF_PORT: 20000,
             CONF_PASSWORD: "secret",
-            CONF_MAC: GW_MAC,
+            CONF_MAC: mac,
             CONF_NAME: model,
         },
         options=options or {},
-        unique_id=GW_MAC,
+        unique_id=mac,
     )
     entry.add_to_hass(hass)
     handler = MyHOMEGatewayHandler(hass, entry)
@@ -100,7 +101,12 @@ def _attach_live_entity(hass: HomeAssistant, entity: Any, entity_id: str) -> lis
     entity.async_write_ha_state = _write_state
     entity.async_schedule_update_ha_state = _write_state
     events: list[Event] = []
-    async_track_state_change_event(hass, [entity_id], events.append)
+
+    @callback
+    def _record_event(ev: Event) -> None:
+        events.append(ev)
+
+    async_track_state_change_event(hass, [entity_id], _record_event)
     return events
 
 
@@ -2703,3 +2709,2344 @@ async def test_lock_on_relay_and_pending_dim1_and_who1_scope_polls(
     assert dali_25._poll_targets_self(OWNCommand.parse("*#1*#4#4#02*14##")) is True
     assert dim_06._poll_targets_self(OWNCommand.parse("*#1*#4##")) is True
     assert dali_25._poll_targets_self(OWNCommand.parse("*#1*#9#4#02*14##")) is False
+
+
+# ---------------------------------------------------------------------------
+# Group 2a: Startup poll / stale restore must never clear actuator_locked
+# ---------------------------------------------------------------------------
+
+
+async def test_group2a_startup_poll_and_stale_restore_preserve_actuator_lock(
+    hass: HomeAssistant,
+) -> None:
+    """Reconciling restored state or processing a startup poll never clears actuator_locked."""
+    _, handler = _make_gateway(hass, model="F461")
+
+    # 1a. Relay light restored ON + locked -> startup poll reports OFF -> lock stays True, then live ON self-heals
+    relay = MyHOMELight(
+        hass=hass,
+        name="Relay 05",
+        entity_name=None,
+        icon=None,
+        icon_on=None,
+        device_id="05",
+        who="1",
+        where="05",
+        interface=None,
+        dimmable=False,
+        manufacturer="BTicino",
+        model="F411",
+        gateway=handler,
+    )
+    _attach_live_entity(hass, relay, "light.relay_05")
+    await relay.async_restore_last_state(State("light.relay_05", "on", {"actuator_locked": True}))
+    assert relay.actuator_locked is True
+    sweep_epoch = handler._begin_sweep()
+    ev_off = OWNEvent.parse("*1*0*05##")
+    assert ev_off is not None
+    ev_off._from_status_request = True
+    relay.handle_event(ev_off)
+    handler._end_sweep(sweep_epoch)
+    assert relay.is_on is False
+    assert relay.actuator_locked is True
+    # Subsequent genuine live actuation (OFF -> ON) self-heals lock to False
+    relay.handle_event(OWNEvent.parse("*1*1*05##"))
+    assert relay.is_on is True
+    assert relay.actuator_locked is False
+
+    # 1b. Dimmer restored ON @ 55% + locked -> startup Dim 1 poll reports 60% -> lock stays True, then live 80% self-heals
+    dim = MyHOMELight(
+        hass=hass,
+        name="Dimmer 0010",
+        entity_name=None,
+        icon=None,
+        icon_on=None,
+        device_id="0010",
+        who="1",
+        where="0010",
+        interface=None,
+        dimmable=True,
+        manufacturer="BTicino",
+        model="F418",
+        gateway=handler,
+    )
+    _attach_live_entity(hass, dim, "light.dimmer_0010")
+    await dim.async_restore_last_state(
+        State(
+            "light.dimmer_0010",
+            "on",
+            {"supported_color_modes": ["brightness"], "brightness": 140, "actuator_locked": True},
+        )
+    )
+    ev_dim = OWNEvent.parse("*#1*0010*1*160*0##")
+    assert ev_dim is not None
+    ev_dim._from_status_request = True
+    dim.handle_event(ev_dim)
+    assert dim._attr_brightness_pct == 60
+    assert dim.actuator_locked is True
+    # Re-confirm that a real-hardware Dim 1 refresh reply (_from_status_request=True)
+    # triggered by a LIVE coarse preset (*1*8*0010## -> 60% vs confirmed 60% or *1*9*0010## -> 75%)
+    # STILL self-heals when Dim 1 reports a new level (72% != 60%)!
+    dim._brightness_refresh_after = 0.0
+    dim.handle_event(OWNEvent.parse("*1*9*0010##"))
+    await asyncio.sleep(0)
+    assert dim.actuator_locked is True
+    ev_dim_live_refresh = OWNEvent.parse("*#1*0010*1*172*0##")
+    assert ev_dim_live_refresh is not None
+    ev_dim_live_refresh._from_status_request = True
+    dim.handle_event(ev_dim_live_refresh)
+    assert dim._attr_brightness_pct == 72
+    assert dim.actuator_locked is False
+
+    # Re-lock and verify a direct live Dim 1 event (72% -> 80%) also self-heals
+    handler._actuator_locks.observe(OWNMessage.parse("*14*0*0010##"))
+    assert dim.actuator_locked is True
+    dim.handle_event(OWNEvent.parse("*#1*0010*1*180*0##"))
+    assert dim._attr_brightness_pct == 80
+    assert dim.actuator_locked is False
+
+    # 1c. Live *14*0*06## received on boot before startup sweep reconciles restored ON -> OFF
+    boot_lt = MyHOMELight(
+        hass=hass,
+        name="Boot Light 06",
+        entity_name=None,
+        icon=None,
+        icon_on=None,
+        device_id="06",
+        who="1",
+        where="06",
+        interface=None,
+        dimmable=False,
+        manufacturer="BTicino",
+        model="F411",
+        gateway=handler,
+    )
+    _attach_live_entity(hass, boot_lt, "light.boot_06")
+    await boot_lt.async_restore_last_state(State("light.boot_06", "on", {}))
+    handler._actuator_locks.observe(OWNMessage.parse("*14*0*06##"))
+    assert boot_lt.actuator_locked is True
+    sweep_epoch_2 = handler._begin_sweep()
+    boot_lt.handle_event(OWNEvent.parse("*1*0*06##"))
+    handler._end_sweep(sweep_epoch_2)
+    assert boot_lt.is_on is False
+    assert boot_lt.actuator_locked is True
+
+    # 1d. Restored CT + HS color reconciled by first bus reports preserves lock, then real live change self-heals
+    dali = MyHOMELight(
+        hass=hass,
+        name="DALI 26",
+        entity_name=None,
+        icon=None,
+        icon_on=None,
+        device_id="26",
+        who="1",
+        where="26",
+        interface=None,
+        dimmable=True,
+        color_temp=True,
+        rgb=True,
+        manufacturer="BTicino",
+        model="F429",
+        gateway=handler,
+    )
+    _attach_live_entity(hass, dali, "light.dali_26")
+    await dali.async_restore_last_state(
+        State(
+            "light.dali_26",
+            "on",
+            {
+                "supported_color_modes": ["hs", "color_temp"],
+                "color_temp": 300,
+                "hs_color": [180.0, 100.0],
+                "actuator_locked": True,
+            },
+        )
+    )
+    assert dali.actuator_locked is True
+    # First Dim 14 / Dim 12 reconciling restored values does NOT clear lock
+    dali.handle_event(OWNEvent.parse("*#1*26*14*250##"))
+    dali.handle_event(OWNEvent.parse("*#1*26*12*240*80*50##"))
+    assert dali.color_temp == 250
+    assert dali.hs_color == (240.0, 80.0)
+    assert dali.actuator_locked is True
+    # Subsequent genuine live change self-heals lock to False
+    dali.handle_event(OWNEvent.parse("*#1*26*14*200##"))
+    assert dali.color_temp == 200
+    assert dali.actuator_locked is False
+
+    # 1e. Switch restored ON + locked -> startup poll reports OFF -> lock stays True, then live ON self-heals
+    sw = MyHOMESwitch(
+        hass=hass,
+        name="Switch 07",
+        entity_name=None,
+        icon=None,
+        icon_on=None,
+        device_id="07",
+        who="1",
+        where="07",
+        interface=None,
+        device_class="switch",
+        manufacturer="BTicino",
+        model="F411",
+        gateway=handler,
+    )
+    _attach_live_entity(hass, sw, "switch.relay_07_g2")
+    await sw.async_restore_last_state(State("switch.relay_07_g2", "on", {"actuator_locked": True}))
+    assert sw.actuator_locked is True
+    ev_sw_off = OWNEvent.parse("*1*0*07##")
+    assert ev_sw_off is not None
+    ev_sw_off._from_status_request = True
+    sw.handle_event(ev_sw_off)
+    assert sw.is_on is False
+    assert sw.actuator_locked is True
+    sw.handle_event(OWNEvent.parse("*1*1*07##"))
+    assert sw.is_on is True
+    assert sw.actuator_locked is False
+
+
+# ---------------------------------------------------------------------------
+# Group 2b: Gate & prune WHO=14 Lock/Unlock buttons on F455 and F450
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("model", ["F455", "F450"])
+async def test_group2b_who14_buttons_omitted_and_pruned_on_refusing_gateways(
+    hass: HomeAssistant,
+    model: str,
+) -> None:
+    """F455 and F450 refuse outbound WHO=14: omit Lock/Unlock buttons and prune stale ones."""
+    from homeassistant.helpers import device_registry as dr
+    from homeassistant.helpers import entity_registry as er
+    from homeassistant.helpers.dispatcher import async_dispatcher_send
+
+    from custom_components.myhome import button as button_mod
+    from custom_components.myhome.button import (
+        CalibrateCoverButtonEntity,
+        DisableCommandButtonEntity,
+        EnableCommandButtonEntity,
+    )
+    from custom_components.myhome.gateway import WHO14_COMMANDS_REFUSED
+
+    assert model in WHO14_COMMANDS_REFUSED
+    entry, handler = _make_gateway(hass, model=model)
+    mac = GW_MAC
+    assert handler.supports_who14_commands is False
+
+    # Pre-seed registry with an actuator light, a cover, stale lock/unlock buttons, and a calibration button
+    ent_reg = er.async_get(hass)
+    ent_reg.async_get_or_create("light", DOMAIN, f"{mac}-1-05", config_entry=entry)
+    ent_reg.async_get_or_create("cover", DOMAIN, f"{mac}-2-06", config_entry=entry)
+    stale_l_dis = ent_reg.async_get_or_create("button", DOMAIN, f"{mac}-1-05-disable", config_entry=entry)
+    stale_l_en = ent_reg.async_get_or_create("button", DOMAIN, f"{mac}-1-05-enable", config_entry=entry)
+    stale_c_dis = ent_reg.async_get_or_create("button", DOMAIN, f"{mac}-2-06-disable", config_entry=entry)
+    stale_c_en = ent_reg.async_get_or_create("button", DOMAIN, f"{mac}-2-06-enable", config_entry=entry)
+    keep_cal = ent_reg.async_get_or_create("button", DOMAIN, f"{mac}-2-06-calibrate", config_entry=entry)
+
+    entry.runtime_data.platforms["button"] = {
+        "07": {"who": "1", "where": "07", "name": "YAML Light 07"},
+    }
+
+    added: list[Any] = []
+    assert await button_mod.async_setup_entry(hass, entry, added.extend) is True
+
+    # Zero Lock/Unlock buttons created; cover calibration button still created
+    assert not any(isinstance(e, (DisableCommandButtonEntity, EnableCommandButtonEntity)) for e in added)
+    assert any(isinstance(e, CalibrateCoverButtonEntity) for e in added)
+
+    # All 4 stale Lock/Unlock registry entries pruned; calibration button preserved
+    for stale in (stale_l_dis, stale_l_en, stale_c_dis, stale_c_en):
+        assert ent_reg.async_get(stale.entity_id) is None
+    assert ent_reg.async_get(keep_cal.entity_id) is not None
+
+    # Dynamic new-device signal on F455/F450 still creates no Lock/Unlock buttons, but creates cover calibration
+    added.clear()
+    async_dispatcher_send(
+        hass,
+        f"myhome_new_device_{dr.format_mac(mac)}",
+        {"who": "1", "device_id": "08", "where": "08", "name": "Light 08"},
+    )
+    async_dispatcher_send(
+        hass,
+        f"myhome_new_device_{dr.format_mac(mac)}",
+        {"who": "2", "device_id": "09", "where": "09", "name": "Cover 09"},
+    )
+    await hass.async_block_till_done()
+    assert not any(isinstance(e, (DisableCommandButtonEntity, EnableCommandButtonEntity)) for e in added)
+    assert any(isinstance(e, CalibrateCoverButtonEntity) for e in added)
+
+    # Passive incoming *14*0*05## on F455/F450 still updates ActuatorLockManager cleanly
+    assert handler._actuator_locks.observe(OWNMessage.parse("*14*0*05##")) is True
+    assert handler._actuator_locks.is_locked("05") is True
+
+
+async def test_group2b_who14_buttons_created_normally_on_capable_gateways(
+    hass: HomeAssistant,
+) -> None:
+    """Capable gateways (F461, MyHomeServer1, F454, MH201) continue creating Lock/Unlock buttons."""
+    from homeassistant.helpers import entity_registry as er
+
+    from custom_components.myhome import button as button_mod
+    from custom_components.myhome.button import (
+        DisableCommandButtonEntity,
+        EnableCommandButtonEntity,
+    )
+
+    entry, handler = _make_gateway(hass, model="F461")
+    mac = GW_MAC
+    assert handler.supports_who14_commands is True
+    assert entry.runtime_data is not None
+    entry.runtime_data.platforms["button"] = {}
+
+    ent_reg = er.async_get(hass)
+    ent_reg.async_get_or_create("light", DOMAIN, f"{mac}-1-05", config_entry=entry)
+
+    added: list[Any] = []
+    assert await button_mod.async_setup_entry(hass, entry, added.extend) is True
+    assert any(isinstance(e, DisableCommandButtonEntity) for e in added)
+    assert any(isinstance(e, EnableCommandButtonEntity) for e in added)
+
+
+def test_group2b_who14_delegated_who1_and_2_and_f455_standby_failover(
+    hass: HomeAssistant,
+) -> None:
+    """F455 delegating WHO 1+2 to F461 reports supports_who14_commands=True; F455 standby rejects WHO 14 failover."""
+    from OWNd.message import OWNCommand
+
+    from custom_components.myhome.const import (
+        CONF_BUS_TOPOLOGY,
+        CONF_DELEGATED_WHOS,
+        CONF_GATEWAY_ROLE,
+        CONF_PRIMARY_GATEWAY,
+        ROLE_PRIMARY,
+        ROLE_SECONDARY,
+        ROLE_STANDBY,
+        TOPOLOGY_SHARED,
+    )
+
+    mac_f455 = "00:03:50:8a:06:1d"
+    mac_f461 = "00:03:50:9f:3f:97"
+    _e_f455, f455 = _make_gateway(
+        hass,
+        model="F455",
+        mac=mac_f455,
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+    )
+    assert f455.supports_who14_commands is False
+
+    # Add F461 secondary delegating WHO 1 and WHO 2 from F455 -> WHO 14 routes through F461
+    _e_f461, f461 = _make_gateway(
+        hass,
+        model="F461",
+        mac=mac_f461,
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: mac_f455,
+            CONF_DELEGATED_WHOS: [1, 2],
+        },
+    )
+    assert f461.supports_who14_commands is True
+    assert f455.supports_who14_commands is True
+
+    # Separate bus: F461 primary disconnected with F455 warm standby must NOT fail over WHO 14 to F455
+    mac_p = "00:03:50:aa:00:01"
+    mac_s = "00:03:50:aa:00:02"
+    _ep, primary_f461 = _make_gateway(
+        hass,
+        model="F461",
+        mac=mac_p,
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+    )
+    _es, standby_f455 = _make_gateway(
+        hass,
+        model="F455",
+        mac=mac_s,
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_STANDBY,
+            CONF_PRIMARY_GATEWAY: mac_p,
+        },
+    )
+    primary_f461._available = False
+    primary_f461.is_connected = False
+    standby_f455._available = True
+    standby_f455.is_connected = True
+    assert primary_f461.is_who_available(14) is False
+    assert primary_f461._failover_target(OWNCommand("*1*1*05##")) is standby_f455
+    assert primary_f461._failover_target(OWNCommand("*14*0*05##")) is None
+
+    # Stale WHO=14 delegation to a refusing F455 secondary must NOT disable a capable F461 primary
+    # or route *14* onto the refusing F455.
+    mac_d14_p = "00:03:50:bb:00:01"
+    mac_d14_s = "00:03:50:bb:00:02"
+    _ep2, primary_d14 = _make_gateway(
+        hass,
+        model="F461",
+        mac=mac_d14_p,
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+    )
+    _es2, secondary_d14_f455 = _make_gateway(
+        hass,
+        model="F455",
+        mac=mac_d14_s,
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: mac_d14_p,
+            CONF_DELEGATED_WHOS: [14],
+        },
+    )
+    secondary_d14_f455.is_connected = True
+    assert secondary_d14_f455.supports_who14_commands is False
+    assert primary_d14.supports_who14_commands is True
+    assert primary_d14._delegated_target(OWNCommand("*14*0*05##")) is None
+
+
+async def test_group2a_queued_live_brightness_refresh_preserves_self_heal(
+    hass: HomeAssistant,
+) -> None:
+    """A second live coarse preset queued behind an in-flight Dim 1 refresh must still self-heal actuator_locked."""
+    _entry, handler = _make_gateway(hass, model="F461")
+    first_release = asyncio.Event()
+    second_started = asyncio.Event()
+    calls = 0
+
+    async def _send_status(cmd: Any, **_kwargs: Any) -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await first_release.wait()
+        else:
+            second_started.set()
+        return True
+
+    handler.send_status_request = AsyncMock(side_effect=_send_status)
+    dim = MyHOMELight(
+        hass=hass,
+        name="Dimmer 56",
+        entity_name=None,
+        icon=None,
+        icon_on=None,
+        device_id="56",
+        who="1",
+        where="56",
+        interface=None,
+        dimmable=True,
+        manufacturer="BTicino",
+        model="F418",
+        gateway=handler,
+    )
+    _attach_live_entity(hass, dim, "light.dim_56_queued")
+    dim.handle_event(OWNEvent.parse("*#1*56*1*150*5##"))
+    dim.handle_actuator_lock(True)
+    assert dim.actuator_locked is True
+
+    # Live coarse preset 1 starts Dim 1 refresh #1
+    dim.handle_event(OWNEvent.parse("*1*6*56##"))
+    await asyncio.sleep(0)
+    assert dim._brightness_refresh_out is True
+
+    # Live coarse preset 2 arrives while Dim 1 refresh #1 is still in flight
+    dim.handle_event(OWNEvent.parse("*1*8*56##"))
+    assert dim._brightness_refresh_again is True
+    assert dim._brightness_refresh_again_from_live is True
+
+    # Dim 1 reply #1 returns stale 50% (clears _brightness_refresh_from_live for #1)
+    stale_reply = OWNEvent.parse("*#1*56*1*150*5##")
+    stale_reply._from_status_request = True  # type: ignore[attr-defined]
+    dim.handle_event(stale_reply)
+    assert dim.actuator_locked is True
+
+    # Finish refresh #1 -> queued refresh #2 starts with _brightness_refresh_from_live restored!
+    first_release.set()
+    await asyncio.wait_for(second_started.wait(), timeout=2.0)
+    assert dim._brightness_refresh_from_live is True
+
+    # Dim 1 reply #2 returns new 75% -> self-heals actuator_locked!
+    new_reply = OWNEvent.parse("*#1*56*1*175*5##")
+    new_reply._from_status_request = True  # type: ignore[attr-defined]
+    dim.handle_event(new_reply)
+    assert dim.actuator_locked is False
+    if dim._brightness_refresh_task is not None:
+        await dim._brightness_refresh_task
+
+
+async def test_who14_audit_button_availability_and_multi_gw_delegation(
+    hass: HomeAssistant,
+) -> None:
+    """WHO=14 Lock/Unlock buttons follow is_who_available(14), and _who14_secondary resolves precedence cleanly."""
+    from custom_components.myhome.button import (
+        DisableCommandButtonEntity,
+        EnableCommandButtonEntity,
+    )
+    from custom_components.myhome.topology import (
+        CONF_BUS_TOPOLOGY,
+        CONF_DELEGATED_WHOS,
+        CONF_GATEWAY_ROLE,
+        CONF_PRIMARY_GATEWAY,
+        ROLE_PRIMARY,
+        ROLE_SECONDARY,
+        ROLE_STANDBY,
+        TOPOLOGY_SHARED,
+    )
+
+    # 1. Online F455 itself reports is_who_available(14) == False
+    _ef455, gw_f455 = _make_gateway(hass, model="F455", mac="00:03:50:cc:00:01")
+    gw_f455._available = True
+    gw_f455.is_connected = True
+    assert gw_f455.is_who_available(14) is False
+
+    # 2. F461 primary offline + F455 standby online -> Lock/Unlock buttons become unavailable!
+    mac_p = "00:03:50:cc:01:01"
+    mac_s = "00:03:50:cc:01:02"
+    _ep, pri_f461 = _make_gateway(
+        hass,
+        model="F461",
+        mac=mac_p,
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+    )
+    _es, stb_f455 = _make_gateway(
+        hass,
+        model="F455",
+        mac=mac_s,
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_STANDBY,
+            CONF_PRIMARY_GATEWAY: mac_p,
+        },
+    )
+    pri_f461._available = True
+    pri_f461.is_connected = True
+    stb_f455._available = True
+    stb_f455.is_connected = True
+    dis_btn = DisableCommandButtonEntity(
+        hass=hass,
+        platform="button",
+        name="Light 05",
+        device_id="05",
+        who="1",
+        where="05",
+        interface=None,
+        manufacturer="BTicino",
+        model="Actuator",
+        gateway=pri_f461,
+    )
+    en_btn = EnableCommandButtonEntity(
+        hass=hass,
+        platform="button",
+        name="Light 05",
+        device_id="05",
+        who="1",
+        where="05",
+        interface=None,
+        manufacturer="BTicino",
+        model="Actuator",
+        gateway=pri_f461,
+    )
+    assert dis_btn.available is True
+    assert en_btn.available is True
+
+    pri_f461._available = False
+    pri_f461.is_connected = False
+    assert pri_f461.is_who_available(1) is True
+    assert dis_btn.available is False
+    assert en_btn.available is False
+
+    # 3. Primary F455 + Secondary A (F455, WHO [1, 2]) + Secondary B (F461, WHO [14]):
+    # explicit WHO 14 delegation takes precedence in BOTH supports_who14_commands and _delegated_target!
+    mac_p3 = "00:03:50:cc:02:01"
+    _ep3, pri3 = _make_gateway(
+        hass,
+        model="F455",
+        mac=mac_p3,
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+    )
+    _ea, sec_a = _make_gateway(
+        hass,
+        model="F455",
+        mac="00:03:50:cc:02:02",
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: mac_p3,
+            CONF_DELEGATED_WHOS: [1, 2],
+        },
+    )
+    _eb, sec_b = _make_gateway(
+        hass,
+        model="F461",
+        mac="00:03:50:cc:02:03",
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: mac_p3,
+            CONF_DELEGATED_WHOS: [14],
+        },
+    )
+    pri3._available = False
+    pri3.is_connected = False
+    sec_a._available = True
+    sec_a.is_connected = True
+    sec_b._available = True
+    sec_b.is_connected = True
+    assert pri3.supports_who14_commands is True
+    assert pri3._delegated_target(OWNCommand("*14*0*05##")) is sec_b
+    assert pri3.is_who_available(14) is True
+
+    # Offline explicit WHO 14 secondary returns None from _delegated_target and False from is_who_available(14)
+    sec_b.is_connected = False
+    sec_b._available = False
+    assert pri3._delegated_target(OWNCommand("*14*0*05##")) is None
+    pri3._available = True
+    assert pri3.is_who_available(14) is False
+
+    # 4. Split WHO 1 (F455) + WHO 2 (F461) prefers the WHO 14-capable F461 secondary
+    mac_p4 = "00:03:50:cc:03:01"
+    _ep4, pri4 = _make_gateway(
+        hass,
+        model="F455",
+        mac=mac_p4,
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+    )
+    _es4a, sec4_f455 = _make_gateway(
+        hass,
+        model="F455",
+        mac="00:03:50:cc:03:02",
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: mac_p4,
+            CONF_DELEGATED_WHOS: [1],
+        },
+    )
+    _es4b, sec4_f461 = _make_gateway(
+        hass,
+        model="F461",
+        mac="00:03:50:cc:03:03",
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: mac_p4,
+            CONF_DELEGATED_WHOS: [2],
+        },
+    )
+    sec4_f455._available = True
+    sec4_f455.is_connected = True
+    sec4_f461._available = True
+    sec4_f461.is_connected = True
+    assert pri4.supports_who14_commands is True
+    assert pri4._delegated_target(OWNCommand("*14*0*05##")) is sec4_f461
+    # When F461 secondary is offline, NEVER fall back to refusing F455
+    sec4_f461.is_connected = False
+    sec4_f461._available = False
+    assert pri4._delegated_target(OWNCommand("*14*0*05##")) is None
+    assert pri4.is_who_available(14) is False
+    sec4_f455.is_connected = False
+    assert pri4._delegated_target(OWNCommand("*14*0*05##")) is None
+
+    # 5. Primary without native WHO 1/2 delegating only WHO 2 skips cand_who=1 and routes via WHO 2 secondary
+    mac_p5 = "00:03:50:cc:04:01"
+    _ep5, pri5 = _make_gateway(
+        hass,
+        model="F455",
+        mac=mac_p5,
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+    )
+    _es5, sec5 = _make_gateway(
+        hass,
+        model="F461",
+        mac="00:03:50:cc:04:02",
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: mac_p5,
+            CONF_DELEGATED_WHOS: [2],
+        },
+    )
+    pri5._profile_supports_who = lambda w: w == 4  # type: ignore[method-assign]
+    sec5.is_connected = True
+    sec5._available = True
+    assert pri5._delegated_target(OWNCommand("*14*0*05##")) is sec5
+
+
+async def test_who14_audit_button_boot_order_and_inband_model_guard(
+    hass: HomeAssistant,
+) -> None:
+    """button.py skips destructive pruning when a delegated WHO=14 secondary is not yet loaded and reads supports_who14 dynamically."""
+    from homeassistant.const import CONF_MAC
+    from homeassistant.helpers import entity_registry as er
+    from homeassistant.helpers.dispatcher import async_dispatcher_send
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    from custom_components.myhome.button import async_setup_entry as button_setup_entry
+    from custom_components.myhome.const import DOMAIN
+    from custom_components.myhome.topology import (
+        CONF_BUS_TOPOLOGY,
+        CONF_DELEGATED_WHOS,
+        CONF_GATEWAY_ROLE,
+        CONF_PRIMARY_GATEWAY,
+        ROLE_PRIMARY,
+        ROLE_SECONDARY,
+        TOPOLOGY_SHARED,
+    )
+
+    mac_p = "00:03:50:dd:00:01"
+    mac_s = "00:03:50:dd:00:02"
+    entry_p, pri_f455 = _make_gateway(
+        hass,
+        model="F455",
+        mac=mac_p,
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+    )
+    # Secondary F461 config entry exists in HA but has NOT finished loading yet (runtime_data=None)
+    entry_s = MockConfigEntry(
+        domain=DOMAIN,
+        title="F461 Sec",
+        data={"host": "192.0.2.2", "port": 20000, "password": "12345", CONF_MAC: mac_s, "name": "F461"},
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: mac_p,
+            CONF_DELEGATED_WHOS: [1, 2],
+        },
+        unique_id=mac_s,
+    )
+    entry_s.add_to_hass(hass)
+    entry_p.runtime_data.platforms["button"] = {}
+
+    ent_reg = er.async_get(hass)
+    btn_entry = ent_reg.async_get_or_create(
+        "button", DOMAIN, f"{mac_p}-1-05-disable", config_entry=entry_p
+    )
+    added: list[Any] = []
+    await button_setup_entry(hass, entry_p, added.extend)
+    # Existing button must NOT be wiped while the delegated F461 secondary is still booting!
+    assert ent_reg.async_get(btn_entry.entity_id) is not None
+
+    # Once a loaded F455 secondary takes WHO 1+2, _has_pending_who14_secondary is False and buttons prune
+    mac_p2 = "00:03:50:dd:02:01"
+    entry_p2, _pri2 = _make_gateway(
+        hass,
+        model="F455",
+        mac=mac_p2,
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+    )
+    _entry_s2, _sec2 = _make_gateway(
+        hass,
+        model="F455",
+        mac="00:03:50:dd:02:02",
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: mac_p2,
+            CONF_DELEGATED_WHOS: [1, 2],
+        },
+    )
+    entry_p2.runtime_data.platforms["button"] = {}
+    btn_entry2 = ent_reg.async_get_or_create(
+        "button", DOMAIN, f"{mac_p2}-1-05-disable", config_entry=entry_p2
+    )
+    await button_setup_entry(hass, entry_p2, [].extend)
+    assert ent_reg.async_get(btn_entry2.entity_id) is None
+
+    # In-band model correction: start as Generic (supports WHO 14), then correct to F455 ->
+    # _async_new_device_listener evaluates supports_who14 dynamically and skips new lock buttons!
+    mac_g = "00:03:50:dd:01:01"
+    entry_g, gw_generic = _make_gateway(hass, model="Generic", mac=mac_g)
+    entry_g.runtime_data.platforms["button"] = {}
+    added_g: list[Any] = []
+    await button_setup_entry(hass, entry_g, added_g.extend)
+    added_g.clear()
+    gw_generic.gateway.model_name = "F455"
+    gw_generic.gateway.profile = None
+    assert gw_generic.supports_who14_commands is False
+    async_dispatcher_send(
+        hass,
+        f"myhome_new_device_{mac_g}",
+        {"who": "1", "where": "06", "device_id": "06", "name": "Light 06"},
+    )
+    await hass.async_block_till_done()
+    assert added_g == []
+
+
+async def test_who14_audit_plain_inflight_poll_switch_peer_sweep_and_impulse_cover(
+    hass: HomeAssistant,
+) -> None:
+    """Event-session replies to plain *#1*W## polls, peer sweeps on switch, impulse cover sweeps, and late Dim 1 reply #1 preserve actuator_locked."""
+    from types import SimpleNamespace
+
+    from custom_components.myhome.actuator_lock import who1_bus_gateways
+    from custom_components.myhome.cover import MyHOMEImpulseCover
+
+    assert who1_bus_gateways(None) == ()
+
+    _entry, handler = _make_gateway(hass, model="F461", mac="00:03:50:ee:00:01")
+    pool = SimpleNamespace(_in_flight_messages=[])
+    handler._command_pool = pool
+
+    # 1. Plain WHO=1 light: in-flight *#1*05## whose *1*0*05## reply arrives on event session
+    light = MyHOMELight(
+        hass=hass,
+        name="Light 05",
+        entity_name=None,
+        icon=None,
+        icon_on=None,
+        device_id="05",
+        who="1",
+        where="05",
+        interface=None,
+        dimmable=False,
+        manufacturer="BTicino",
+        model="Relay",
+        gateway=handler,
+    )
+    _attach_live_entity(hass, light, "light.plain_05_poll")
+    light.handle_event(OWNEvent.parse("*1*1*05##"))
+    light.handle_actuator_lock(True)
+    pool._in_flight_messages = [OWNCommand.parse("*#1*05##")]
+    light.handle_event(OWNEvent.parse("*1*0*05##"))
+    assert light.actuator_locked is True
+
+    # 2. Fine dimmer: in-flight *#1*10## whose coarse preset *1*9*10## arrives on event session
+    dim = MyHOMELight(
+        hass=hass,
+        name="Dimmer 10",
+        entity_name=None,
+        icon=None,
+        icon_on=None,
+        device_id="10",
+        who="1",
+        where="10",
+        interface=None,
+        dimmable=True,
+        manufacturer="BTicino",
+        model="F418",
+        gateway=handler,
+    )
+    _attach_live_entity(hass, dim, "light.dim_10_poll")
+    dim.handle_event(OWNEvent.parse("*#1*10*1*150*5##"))
+    dim.handle_actuator_lock(True)
+    pool._in_flight_messages = [OWNCommand.parse("*#1*10##")]
+    dim.handle_event(OWNEvent.parse("*1*9*10##"))
+    assert dim._brightness_refresh_from_live is False
+    assert dim.actuator_locked is True
+    pool._in_flight_messages = []
+
+    # 3. Late event-session stale Dim 1 reply #1 must NOT clear _brightness_refresh_from_live for queued Refresh #2
+    first_release = asyncio.Event()
+    second_started = asyncio.Event()
+    calls = 0
+
+    async def _send_status(cmd: Any, **_kwargs: Any) -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await first_release.wait()
+        else:
+            second_started.set()
+            await asyncio.sleep(0.05)
+        return True
+
+    handler.send_status_request = AsyncMock(side_effect=_send_status)
+    dim2 = MyHOMELight(
+        hass=hass,
+        name="Dimmer 57",
+        entity_name=None,
+        icon=None,
+        icon_on=None,
+        device_id="57",
+        who="1",
+        where="57",
+        interface=None,
+        dimmable=True,
+        manufacturer="BTicino",
+        model="F418",
+        gateway=handler,
+    )
+    _attach_live_entity(hass, dim2, "light.dim_57_late_stale")
+    dim2.handle_event(OWNEvent.parse("*#1*57*1*150*5##"))
+    dim2.handle_actuator_lock(True)
+    dim2.handle_event(OWNEvent.parse("*1*6*57##"))
+    await asyncio.sleep(0)
+    dim2.handle_event(OWNEvent.parse("*1*8*57##"))
+    first_release.set()
+    await asyncio.wait_for(second_started.wait(), timeout=2.0)
+    assert dim2._brightness_refresh_out is True
+    assert dim2._brightness_refresh_from_live is True
+    # Late stale event-session reply #1 (same 50%, _from_status_request=False) arrives while Refresh #2 is out
+    dim2.handle_event(OWNEvent.parse("*#1*57*1*150*5##"))
+    assert dim2._brightness_refresh_from_live is True
+    assert dim2.actuator_locked is True
+    # Refresh #2 real reply (75%, _from_status_request=True) self-heals actuator_locked
+    real_reply = OWNEvent.parse("*#1*57*1*175*5##")
+    real_reply._from_status_request = True  # type: ignore[attr-defined]
+    dim2.handle_event(real_reply)
+    assert dim2.actuator_locked is False
+    if dim2._brightness_refresh_task is not None:
+        await dim2._brightness_refresh_task
+
+    # 4. MyHOMESwitch preserves actuator_locked on shared-bus peer sweep AND in-flight *#1*W##
+    peer = SimpleNamespace(sweep_active=True, _command_pool=None)
+    handler._get_standby_gateway = lambda: peer  # type: ignore[method-assign]
+    sw = MyHOMESwitch(
+        hass=hass,
+        name="Switch 08",
+        entity_name=None,
+        icon=None,
+        icon_on=None,
+        device_id="08",
+        who="1",
+        where="08",
+        interface=None,
+        device_class="switch",
+        manufacturer="BTicino",
+        model="F411/4",
+        gateway=handler,
+    )
+    _attach_live_entity(hass, sw, "switch.sw_08_peer")
+    sw.handle_event(OWNEvent.parse("*1*0*08##"))
+    sw.handle_actuator_lock(True)
+    sw.handle_event(OWNEvent.parse("*1*1*08##"))
+    assert sw.actuator_locked is True
+    peer.sweep_active = False
+    pool._in_flight_messages = [OWNCommand.parse("*#1*08##")]
+    sw.handle_event(OWNEvent.parse("*1*0*08##"))
+    assert sw.actuator_locked is True
+    pool._in_flight_messages = []
+
+    # 5. MyHOMEImpulseCover preserves actuator_locked on startup sweep / status poll
+    imp = MyHOMEImpulseCover(
+        hass=hass,
+        name="Gate 09",
+        entity_name=None,
+        device_id="09",
+        who="1",
+        where="09",
+        interface=None,
+        manufacturer="BTicino",
+        model="F411/4",
+        gateway=handler,
+        travel_time=15.0,
+        pulse_duration=1.0,
+        min_cycle_time=1.0,
+        pin_code=None,
+        state_sensor=None,
+        device_class="gate",
+    )
+    imp.entity_id = "cover.gate_09_poll"
+    imp.async_schedule_update_ha_state = MagicMock()  # type: ignore[method-assign]
+    imp.handle_actuator_lock(True)
+    sweep_msg = OWNEvent.parse("*1*1*09##")
+    sweep_msg._from_status_request = True  # type: ignore[attr-defined]
+    imp.handle_event(sweep_msg)
+    assert imp.actuator_locked is True
+    # Live non-poll impulse event DOES self-heal lock
+    imp.handle_event(OWNEvent.parse("*1*1*09##"))
+    assert imp.actuator_locked is False
+
+
+async def test_supports_who14_commands_with_pending_secondary_precedence(
+    hass: HomeAssistant,
+) -> None:
+    """``supports_who14_commands`` honours pending (unloaded) secondaries with the same precedence as ``_who14_secondary``."""
+    from custom_components.myhome.topology import (
+        CONF_BUS_TOPOLOGY,
+        CONF_DELEGATED_WHOS,
+        CONF_GATEWAY_ROLE,
+        CONF_PRIMARY_GATEWAY,
+        ROLE_PRIMARY,
+        ROLE_SECONDARY,
+        TOPOLOGY_SHARED,
+    )
+
+    def _add_pending_secondary(
+        *,
+        model: str,
+        mac: str,
+        primary_mac: str,
+        delegated: list[int],
+    ) -> MockConfigEntry:
+        entry = MockConfigEntry(
+            domain=DOMAIN,
+            data={
+                CONF_HOST: "192.0.2.99",
+                CONF_PORT: 20000,
+                CONF_PASSWORD: "secret",
+                CONF_MAC: mac,
+                CONF_NAME: model,
+            },
+            options={
+                CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+                CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+                CONF_PRIMARY_GATEWAY: primary_mac,
+                CONF_DELEGATED_WHOS: delegated,
+            },
+            unique_id=mac,
+        )
+        entry.add_to_hass(hass)
+        return entry
+
+    # 1. F455 primary + pending F461 secondary delegating [1, 2] -> True before secondary loads
+    mac_p1 = "00:03:50:dd:01:01"
+    _ep1, pri1 = _make_gateway(
+        hass,
+        model="F455",
+        mac=mac_p1,
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+    )
+    _add_pending_secondary(model="F461", mac="00:03:50:dd:01:02", primary_mac=mac_p1, delegated=[1, 2])
+    assert pri1.supports_who14_commands is True
+
+    # 2. F455 primary + pending F455 secondary delegating [1, 2] -> False
+    mac_p2 = "00:03:50:dd:02:01"
+    _ep2, pri2 = _make_gateway(
+        hass,
+        model="F455",
+        mac=mac_p2,
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+    )
+    _add_pending_secondary(model="F455", mac="00:03:50:dd:02:02", primary_mac=mac_p2, delegated=[1, 2])
+    assert pri2.supports_who14_commands is False
+
+    # 3. Stale pending [14] on refusing F455 must NOT shadow loaded capable [1, 2] F461 -> True
+    mac_p3 = "00:03:50:dd:03:01"
+    _ep3, pri3 = _make_gateway(
+        hass,
+        model="F455",
+        mac=mac_p3,
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+    )
+    _make_gateway(
+        hass,
+        model="F461",
+        mac="00:03:50:dd:03:02",
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: mac_p3,
+            CONF_DELEGATED_WHOS: [1, 2],
+        },
+    )
+    _add_pending_secondary(model="F455", mac="00:03:50:dd:03:03", primary_mac=mac_p3, delegated=[14])
+    assert pri3.supports_who14_commands is True
+
+    # 4. Explicit WHO=14 pending F461 beats loaded [1, 2] F455 -> True
+    mac_p4 = "00:03:50:dd:04:01"
+    _ep4, pri4 = _make_gateway(
+        hass,
+        model="F455",
+        mac=mac_p4,
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+    )
+    _make_gateway(
+        hass,
+        model="F455",
+        mac="00:03:50:dd:04:02",
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: mac_p4,
+            CONF_DELEGATED_WHOS: [1, 2],
+        },
+    )
+    _add_pending_secondary(model="F461", mac="00:03:50:dd:04:03", primary_mac=mac_p4, delegated=[14])
+    assert pri4.supports_who14_commands is True
+
+    # 5. Split [1] loaded F455 + [2] pending F461 -> True (matches loaded preference for WHO 14-capable peer)
+    mac_p5 = "00:03:50:dd:05:01"
+    _ep5, pri5 = _make_gateway(
+        hass,
+        model="F455",
+        mac=mac_p5,
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+    )
+    _make_gateway(
+        hass,
+        model="F455",
+        mac="00:03:50:dd:05:02",
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: mac_p5,
+            CONF_DELEGATED_WHOS: [1],
+        },
+    )
+    _add_pending_secondary(model="F461", mac="00:03:50:dd:05:03", primary_mac=mac_p5, delegated=[2])
+    assert pri5.supports_who14_commands is True
+
+    # 6. Refusing F455 primary + pending F461 secondary delegating [1] only or [22] -> True
+    mac_p6 = "00:03:50:dd:06:01"
+    _ep6, pri6 = _make_gateway(
+        hass,
+        model="F455",
+        mac=mac_p6,
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+    )
+    _add_pending_secondary(model="F461", mac="00:03:50:dd:06:02", primary_mac=mac_p6, delegated=[1])
+    assert pri6.supports_who14_commands is True
+
+    mac_p7 = "00:03:50:dd:07:01"
+    _ep7, pri7 = _make_gateway(
+        hass,
+        model="F455",
+        mac=mac_p7,
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+    )
+    _add_pending_secondary(model="F461", mac="00:03:50:dd:07:02", primary_mac=mac_p7, delegated=[22])
+    assert pri7.supports_who14_commands is True
+
+    # 7. Refusing F455 primary + pending F450 secondary [22] -> False (F450 refuses WHO 14)
+    mac_p8 = "00:03:50:dd:08:01"
+    _ep8, pri8 = _make_gateway(
+        hass,
+        model="F455",
+        mac=mac_p8,
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+    )
+    _add_pending_secondary(model="F450", mac="00:03:50:dd:08:02", primary_mac=mac_p8, delegated=[22])
+    assert pri8.supports_who14_commands is False
+
+
+async def test_pr1032_review_fixes_impulse_cover_dim4_and_non_who1_secondary_sweep(
+    hass: HomeAssistant,
+) -> None:
+    """Verify P1 #1 (impulse cover poll return) and P1 #2 (F418 Dim 4 poll reply + non-WHO=1 secondary sweep)."""
+    from types import SimpleNamespace
+
+    from custom_components.myhome.actuator_lock import who1_bus_gateways
+    from custom_components.myhome.cover import MyHOMEImpulseCover
+    from custom_components.myhome.topology import (
+        CONF_BUS_TOPOLOGY,
+        CONF_DELEGATED_WHOS,
+        CONF_GATEWAY_ROLE,
+        CONF_PRIMARY_GATEWAY,
+        ROLE_PRIMARY,
+        ROLE_SECONDARY,
+        TOPOLOGY_SHARED,
+    )
+
+    mac_p = "00:03:50:f1:00:01"
+    mac_s = "00:03:50:f1:00:02"
+    _ep, handler = _make_gateway(
+        hass,
+        model="F461",
+        mac=mac_p,
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+    )
+    _es, sec_who4 = _make_gateway(
+        hass,
+        model="F454",
+        mac=mac_s,
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: mac_p,
+            CONF_DELEGATED_WHOS: [4],
+        },
+    )
+    pool = SimpleNamespace(_in_flight_messages=[])
+    handler._command_pool = pool
+
+    # P1 #1: Impulse cover must return early on from_status_poll — no fake travel, no _relay_seen_at, no _access cancel
+    imp = MyHOMEImpulseCover(
+        hass=hass,
+        name="Gate 22",
+        entity_name=None,
+        device_id="22",
+        who="1",
+        where="22",
+        interface=None,
+        manufacturer="BTicino",
+        model="F411/4",
+        gateway=handler,
+        travel_time=15.0,
+        pulse_duration=1.0,
+        min_cycle_time=1.0,
+        pin_code=None,
+        state_sensor=None,
+        device_class="gate",
+    )
+    imp.entity_id = "cover.gate_22_poll_return"
+    imp.async_schedule_update_ha_state = MagicMock()  # type: ignore[method-assign]
+    imp._attr_is_closed = True
+    imp._attr_is_opening = False
+    imp._attr_is_closing = False
+    access_mock = MagicMock()
+    access_mock.cancel.return_value = True
+    imp._access = access_mock
+    imp.handle_actuator_lock(True)
+    initial_relay_seen_at = imp._relay_seen_at
+
+    poll_on = OWNEvent.parse("*1*1*22##")
+    poll_on._from_status_request = True  # type: ignore[attr-defined]
+    imp.handle_event(poll_on)
+    assert imp.actuator_locked is True
+    assert imp._relay_seen_at == initial_relay_seen_at
+    assert imp._attr_is_opening is False
+    assert imp._attr_is_closing is False
+    assert imp._attr_is_closed is True
+    access_mock.cancel.assert_not_called()
+    access_mock.on_external_impulse.assert_not_called()
+
+    # P1 #2a: OFF F418 Dimension 4 reply (*#1*56*4*100*2##) on *99*1## while *#1*56*1## or *#1*56## is in flight
+    dim = MyHOMELight(
+        hass=hass,
+        name="Dimmer 56",
+        entity_name=None,
+        icon=None,
+        icon_on=None,
+        device_id="56",
+        who="1",
+        where="56",
+        interface=None,
+        dimmable=True,
+        manufacturer="BTicino",
+        model="F418",
+        gateway=handler,
+    )
+    _attach_live_entity(hass, dim, "light.dim_56_dim4")
+    dim.handle_event(OWNEvent.parse("*#1*56*1*150*5##"))
+    dim.handle_actuator_lock(True)
+    for poll_frame in ("*#1*56*1##", "*#1*56##"):
+        pool._in_flight_messages = [OWNCommand.parse(poll_frame)]
+        dim.handle_event(OWNEvent.parse("*#1*56*4*100*2##"))
+        assert dim.actuator_locked is True
+    pool._in_flight_messages = []
+
+    # P1 #2b: who1_bus_gateways includes non-WHO=1 shared-bus secondaries running sweep_bus
+    assert sec_who4 in who1_bus_gateways(handler)
+    sec_who4._active_sweeps = 1
+    sw = MyHOMESwitch(
+        hass=hass,
+        name="Switch 25",
+        entity_name=None,
+        icon=None,
+        icon_on=None,
+        device_id="25",
+        who="1",
+        where="25",
+        interface=None,
+        device_class="switch",
+        manufacturer="BTicino",
+        model="F411/4",
+        gateway=handler,
+    )
+    _attach_live_entity(hass, sw, "switch.sw_25_sec4_sweep")
+    sw.handle_event(OWNEvent.parse("*1*0*25##"))
+    sw.handle_actuator_lock(True)
+    sw.handle_event(OWNEvent.parse("*1*1*25##"))
+    assert sw.actuator_locked is True
+    sec_who4._active_sweeps = 0
+
+    # Live-hardware catch: locked WHO=2 MyHOMECover receiving *2*2*06## from *#1*0## / *#2*0## / *#2*06##
+    # poll or sweep preserves actuator_locked=True and stays open (even inside echo window),
+    # while a live non-poll *2*2*06## still self-heals actuator_locked=False.
+    from custom_components.myhome.cover import MyHOMECover
+
+    cov = MyHOMECover(
+        hass=hass,
+        name="Cover 06",
+        entity_name=None,
+        device_id="06",
+        who="2",
+        where="06",
+        interface=None,
+        advanced=False,
+        manufacturer="BTicino",
+        model="F411/2",
+        gateway=handler,
+        travel_time=15.0,
+    )
+    cov.entity_id = "cover.cover_06_poll_lock"
+    cov.async_schedule_update_ha_state = MagicMock()  # type: ignore[method-assign]
+    cov._attr_current_cover_position = 100
+    cov._attr_is_closed = False
+    cov.handle_actuator_lock(True)
+
+    # 1. Reply during in-flight *#1*0## general sweep (SCS B1 00 13 00 elicits WHO=2 replies too!)
+    pool._in_flight_messages = [OWNCommand.parse("*#1*0##")]
+    cov._pending_cmd = "close"
+    cov._echo_until = 1e12
+    assert cov._handle_echo(OWNEvent.parse("*2*2*06##"), 0.0) is False
+    cov.handle_event(OWNEvent.parse("*2*2*06##"))
+    assert cov.actuator_locked is True
+    assert cov.is_closing is False
+    assert cov._attr_current_cover_position == 100
+    cov._pending_cmd = None
+    cov._echo_until = None
+    pool._in_flight_messages = []
+
+    # 2. Reply during non-WHO=2 secondary sweep_active=True
+    sec_who4._active_sweeps = 1
+    cov.handle_event(OWNEvent.parse("*2*2*06##"))
+    assert cov.actuator_locked is True
+    assert cov.is_closing is False
+    sec_who4._active_sweeps = 0
+
+    # 3. Live non-poll *2*2*06## still self-heals actuator_locked=False and starts closing
+    cov.handle_event(OWNEvent.parse("*2*2*06##"))
+    assert cov.actuator_locked is False
+    assert cov.is_closing is True
+
+
+async def test_pr1032_review_fixes_who14_topology_validation_and_delegation(
+    hass: HomeAssistant,
+) -> None:
+    """Verify P1 #3: capable primary with refusing [1,2] secondary, partial/[22] secondary on F455 primary, and [14] validation."""
+    from custom_components.myhome.topology import (
+        CONF_BUS_TOPOLOGY,
+        CONF_DELEGATED_WHOS,
+        CONF_GATEWAY_ROLE,
+        CONF_PRIMARY_GATEWAY,
+        DELEGATABLE_WHOS,
+        ROLE_PRIMARY,
+        ROLE_SECONDARY,
+        TOPOLOGY_SHARED,
+        gateway_delegatable_whos,
+        gateway_supported_whos,
+        peer_handles_who,
+        recommend_follower,
+        validate_shared_bus_topology,
+    )
+
+    assert 14 in DELEGATABLE_WHOS
+    assert 14 in gateway_delegatable_whos("F461")
+    assert 14 in gateway_delegatable_whos("Generic")
+    assert 14 not in gateway_delegatable_whos("F455")
+    assert 14 not in gateway_delegatable_whos("F450")
+    assert 14 not in gateway_supported_whos("F461")
+
+    # Capable F461 primary delegating [1, 2] to refusing F455 secondary keeps WHO 14 locally!
+    mac_a = "00:03:50:f2:00:01"
+    mac_b = "00:03:50:f2:00:02"
+    ep_a, pri_f461 = _make_gateway(
+        hass,
+        model="F461",
+        mac=mac_a,
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+    )
+    es_b, sec_f455 = _make_gateway(
+        hass,
+        model="F455",
+        mac=mac_b,
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: mac_a,
+            CONF_DELEGATED_WHOS: [1, 2],
+        },
+    )
+    pri_f461._available = True
+    pri_f461.is_connected = True
+    sec_f455._available = True
+    sec_f455.is_connected = True
+    assert peer_handles_who(sec_f455, 14) is False
+    assert peer_handles_who(pri_f461, 14) is True
+    assert peer_handles_who(object(), 14) is True
+    assert pri_f461.supports_who14_commands is True
+    assert pri_f461.is_who_available(14) is True
+    assert pri_f461._delegated_target(OWNCommand("*14*0*05##")) is None
+
+    # validate_shared_bus_topology rejects [14] on F455/F450 and accepts [14] on F461
+    err_f455 = validate_shared_bus_topology(
+        hass,
+        es_b,
+        {
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: mac_a,
+            CONF_DELEGATED_WHOS: [14],
+        },
+    )
+    assert err_f455 == {CONF_DELEGATED_WHOS: "who_not_supported_by_gateway"}
+
+    # Refusing F455 primary + capable F461 secondary with recommend_follower ({22}) or [1] only delegates WHO 14!
+    mac_c = "00:03:50:f2:01:01"
+    mac_d = "00:03:50:f2:01:02"
+    ep_c, pri_f455 = _make_gateway(
+        hass,
+        model="F455",
+        mac=mac_c,
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+    )
+    role_rec, whos_rec = recommend_follower(
+        ep_c,
+        MockConfigEntry(
+            domain=DOMAIN,
+            data={CONF_MAC: mac_d, CONF_NAME: "F461"},
+            unique_id=mac_d,
+        ),
+    )
+    assert role_rec == ROLE_SECONDARY and 22 in whos_rec and 14 not in whos_rec
+    es_d, sec_f461 = _make_gateway(
+        hass,
+        model="F461",
+        mac=mac_d,
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: mac_c,
+            CONF_DELEGATED_WHOS: sorted(whos_rec),
+        },
+    )
+    pri_f455._available = True
+    pri_f455.is_connected = True
+    sec_f461._available = True
+    sec_f461.is_connected = True
+    assert pri_f455.supports_who14_commands is True
+    assert pri_f455.is_who_available(14) is True
+    assert pri_f455._delegated_target(OWNCommand("*14*0*05##")) is sec_f461
+    # Explicit [14] is accepted by validate_shared_bus_topology on F461
+    err_f461 = validate_shared_bus_topology(
+        hass,
+        es_d,
+        {
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: mac_c,
+            CONF_DELEGATED_WHOS: [14],
+        },
+    )
+    assert err_f461 == {}
+
+    # Refusing F455 primary + F461 secondary delegating [1] only
+    mac_e = "00:03:50:f2:02:01"
+    mac_f = "00:03:50:f2:02:02"
+    _ep_e, pri_f455_p1 = _make_gateway(
+        hass,
+        model="F455",
+        mac=mac_e,
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+    )
+    _es_f, sec_f461_p1 = _make_gateway(
+        hass,
+        model="F461",
+        mac=mac_f,
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: mac_e,
+            CONF_DELEGATED_WHOS: [1],
+        },
+    )
+    sec_f461_p1.is_connected = True
+    sec_f461_p1._available = True
+    assert pri_f455_p1.supports_who14_commands is True
+    assert pri_f455_p1._delegated_target(OWNCommand("*14*0*05##")) is sec_f461_p1
+
+
+    # Refusing F455 primary + F461 warm standby (pending & loaded): standby does NOT serve WHO=14 while primary is up
+    from custom_components.myhome.const import ROLE_STANDBY
+
+    mac_g = "00:03:50:f2:03:01"
+    mac_h = "00:03:50:f2:03:02"
+    _ep_g, pri_f455_stb = _make_gateway(
+        hass,
+        model="F455",
+        mac=mac_g,
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+    )
+    entry_stb_pending = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_HOST: "192.0.2.50", CONF_PORT: 20000, CONF_PASSWORD: "x", CONF_MAC: mac_h, CONF_NAME: "F461"},
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_STANDBY,
+            CONF_PRIMARY_GATEWAY: mac_g,
+        },
+        unique_id=mac_h,
+    )
+    entry_stb_pending.add_to_hass(hass)
+    assert pri_f455_stb.supports_who14_commands is False
+    # Also verify loaded standby is skipped by _who14_secondary, and pending secondary lacking WHO 1/2 is skipped
+    _es_h, stb_loaded = _make_gateway(
+        hass,
+        model="F461",
+        mac="00:03:50:f2:03:03",
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_STANDBY,
+            CONF_PRIMARY_GATEWAY: mac_g,
+        },
+    )
+    stb_loaded.is_connected = True
+    assert pri_f455_stb._who14_secondary() is None
+    mac_i = "00:03:50:f2:04:01"
+    _ep_i, pri_f455_no12 = _make_gateway(
+        hass,
+        model="F455",
+        mac=mac_i,
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+    )
+    entry_sec_no12 = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_HOST: "192.0.2.51", CONF_PORT: 20000, CONF_PASSWORD: "x", CONF_MAC: "00:03:50:f2:04:02", CONF_NAME: "F461"},
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: mac_i,
+            CONF_DELEGATED_WHOS: [4],
+        },
+        unique_id="00:03:50:f2:04:02",
+    )
+    entry_sec_no12.add_to_hass(hass)
+    fake_profile = MagicMock()
+    fake_profile.supports_who.return_value = False
+    with patch("custom_components.myhome.topology._profile_and_model", return_value=(fake_profile, "F461")):
+        assert pri_f455_no12.supports_who14_commands is False
+
+
+async def test_pr1032_review_fixes_inband_model_prune_case_mac_options_reload_and_light_abort(
+    hass: HomeAssistant,
+) -> None:
+    """Verify P2 #1 (in-band Generic->F455 prune), P2 #2 (options reload of LOADED primary), P3 #1 (light abort/remove), P3 #2 (case-insensitive MAC prune)."""
+    from homeassistant.config_entries import ConfigEntryState
+    from homeassistant.helpers import entity_registry as er
+
+    from custom_components.myhome.button import async_setup_entry as button_setup_entry
+    from custom_components.myhome.topology import (
+        CONF_BUS_TOPOLOGY,
+        CONF_DELEGATED_WHOS,
+        CONF_GATEWAY_ROLE,
+        CONF_PRIMARY_GATEWAY,
+        ROLE_PRIMARY,
+        ROLE_SECONDARY,
+        TOPOLOGY_SHARED,
+    )
+
+    ent_reg = er.async_get(hass)
+
+    # P3 #2: Case-insensitive MAC prefix pruning removes legacy uppercase-MAC Lock/Unlock buttons on F455
+    mac_upper = "00:03:50:F3:00:01"
+    entry_f455, _gw_f455 = _make_gateway(hass, model="F455", mac=mac_upper.lower())
+    entry_f455.runtime_data.platforms["button"] = {}
+    upper_dis = ent_reg.async_get_or_create(
+        "button", DOMAIN, f"{mac_upper}-1-05-disable", config_entry=entry_f455
+    )
+    upper_en = ent_reg.async_get_or_create(
+        "button", DOMAIN, f"{mac_upper}-1-05-enable", config_entry=entry_f455
+    )
+    await button_setup_entry(hass, entry_f455, [].extend)
+    assert ent_reg.async_get(upper_dis.entity_id) is None
+    assert ent_reg.async_get(upper_en.entity_id) is None
+
+    # P2 #1: In-band Generic -> F455 via _apply_model prunes already-created Lock/Unlock buttons & refreshes availability
+    mac_gen = "00:03:50:f3:01:01"
+    entry_gen, gw_gen = _make_gateway(hass, model="Generic", mac=mac_gen)
+    dis_gen = ent_reg.async_get_or_create(
+        "button", DOMAIN, f"{mac_gen.upper()}-1-07-disable", config_entry=entry_gen
+    )
+    en_gen = ent_reg.async_get_or_create(
+        "button", DOMAIN, f"{mac_gen}-2-06-enable", config_entry=entry_gen
+    )
+    gw_gen._notify_availability = MagicMock()  # type: ignore[method-assign]
+    gw_gen._apply_model("F455")
+    assert ent_reg.async_get(dis_gen.entity_id) is None
+    assert ent_reg.async_get(en_gen.entity_id) is None
+    gw_gen._notify_availability.assert_called()
+    # Defensive no-op when config_entry is unset
+    saved_entry = gw_gen.config_entry
+    gw_gen.config_entry = None  # type: ignore[assignment]
+    gw_gen._recheck_who14_buttons()
+    gw_gen.config_entry = saved_entry
+
+    # P2 #1b: In-band Generic secondary -> F455 under F455 primary prunes primary's stale buttons & refreshes primary availability
+    mac_pri = "00:03:50:f3:02:01"
+    mac_sec = "00:03:50:f3:02:02"
+    entry_pri, gw_pri = _make_gateway(
+        hass,
+        model="F455",
+        mac=mac_pri,
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+    )
+    _entry_sec, gw_sec = _make_gateway(
+        hass,
+        model="Generic",
+        mac=mac_sec,
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: mac_pri,
+            CONF_DELEGATED_WHOS: [1, 2],
+        },
+    )
+    pri_btn = ent_reg.async_get_or_create(
+        "button", DOMAIN, f"{mac_pri}-1-05-disable", config_entry=entry_pri
+    )
+    gw_pri._notify_availability = MagicMock()  # type: ignore[method-assign]
+    gw_sec._apply_model("F455")
+    assert ent_reg.async_get(pri_btn.entity_id) is None
+    gw_pri._notify_availability.assert_called()
+
+    # P2 #2: Options Flow secondary edit schedules reload of LOADED primary when delegated_whos changes
+    mac_opt_p = "00:03:50:f3:03:01"
+    mac_opt_s = "00:03:50:f3:03:02"
+    entry_opt_p = MockConfigEntry(
+        domain=DOMAIN,
+        title="F455 Primary",
+        data={
+            CONF_HOST: "192.0.2.11",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: "12345",
+            CONF_MAC: mac_opt_p,
+            CONF_NAME: "F455",
+        },
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+        unique_id=mac_opt_p,
+    )
+    entry_opt_p.add_to_hass(hass)
+    entry_opt_p.mock_state(hass, ConfigEntryState.LOADED)
+    entry_opt_s = MockConfigEntry(
+        domain=DOMAIN,
+        title="F461 Secondary",
+        data={
+            CONF_HOST: "192.0.2.12",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: "12345",
+            CONF_MAC: mac_opt_s,
+            CONF_NAME: "F461",
+        },
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: mac_opt_p,
+            CONF_DELEGATED_WHOS: [22],
+        },
+        unique_id=mac_opt_s,
+    )
+    entry_opt_s.add_to_hass(hass)
+    with patch.object(hass.config_entries, "async_schedule_reload") as mock_reload:
+        result = await hass.config_entries.options.async_init(entry_opt_s.entry_id)
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            user_input={
+                "address": "192.0.2.12",
+                "name": "F461",
+                "command_worker_count": 1,
+                "generate_events": False,
+                "transition_mode": "software_stepped",
+                CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+                CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+                CONF_PRIMARY_GATEWAY: mac_opt_p,
+                CONF_DELEGATED_WHOS: ["14", "22"],
+            },
+        )
+        assert result["type"] == "create_entry"
+        assert entry_opt_p.entry_id in [c.args[0] for c in mock_reload.call_args_list]
+
+    # P2 #2b: Onboarding a new secondary onto an already-LOADED primary schedules reload of primary
+    from custom_components.myhome.config_flow import MyhomeFlowHandler
+
+    flow = MyhomeFlowHandler()
+    flow.hass = hass
+    flow._pending_entry = (
+        "F461 Joined",
+        {
+            CONF_HOST: "192.0.2.13",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: "12345",
+            CONF_MAC: "00:03:50:f3:03:03",
+            CONF_NAME: "F461",
+        },
+        {},
+    )
+    with patch.object(hass.config_entries, "async_schedule_reload") as mock_onboard_reload:
+        onboard_res = await flow.async_step_bus_topology(
+            user_input={
+                CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+                CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+                CONF_PRIMARY_GATEWAY: mac_opt_p,
+                CONF_DELEGATED_WHOS: ["18"],
+            }
+        )
+        assert onboard_res["type"] == "create_entry"
+        assert entry_opt_p.entry_id in [c.args[0] for c in mock_onboard_reload.call_args_list]
+
+    # P3 #1: Aborting _async_brightness_refresh & async_will_remove_from_hass both clear _brightness_refresh_from_live
+    _el, gw_l = _make_gateway(hass, model="F461", mac="00:03:50:f3:04:01")
+    gw_l.send_status_request = AsyncMock(side_effect=RuntimeError("bus down"))
+    dim_abort = MyHOMELight(
+        hass=hass,
+        name="Dimmer Abort",
+        entity_name=None,
+        icon=None,
+        icon_on=None,
+        device_id="58",
+        who="1",
+        where="58",
+        interface=None,
+        dimmable=True,
+        manufacturer="BTicino",
+        model="F418",
+        gateway=gw_l,
+    )
+    _attach_live_entity(hass, dim_abort, "light.dim_58_abort")
+    dim_abort._brightness_refresh_from_live = True
+    dim_abort._brightness_refresh_again_from_live = True
+    ok = await dim_abort._async_brightness_refresh()
+    assert ok is False
+    assert dim_abort._brightness_refresh_from_live is False
+    assert dim_abort._brightness_refresh_again_from_live is False
+
+    dim_abort._brightness_refresh_from_live = True
+    dim_abort._brightness_refresh_again = True
+    await dim_abort.async_will_remove_from_hass()
+    assert dim_abort._brightness_refresh_from_live is False
+    assert dim_abort._brightness_refresh_again is False
+
+
+async def test_pr1032_audit_post_ack_poll_windows_cover_impulse_and_tx_invalidation(
+    hass: HomeAssistant,
+) -> None:
+    """Post-ACK *99*1## replies for list-collected WHO=2/WHO=1 polls and *#1*0## / *#1*0#4#II## preserve lock, while non-status TX clears stale poll windows."""
+    from custom_components.myhome.cover import MyHOMECover, MyHOMEImpulseCover
+
+    _ep, gw = _make_gateway(hass, model="F455", mac="00:03:50:f4:01:01")
+    cov = MyHOMECover(
+        hass=hass,
+        name="Cover 06",
+        entity_name=None,
+        device_id="06",
+        who="2",
+        where="06",
+        interface=None,
+        advanced=False,
+        manufacturer="BTicino",
+        model="F411/2",
+        gateway=gw,
+        travel_time=15.0,
+    )
+    cov.entity_id = "cover.cover_06_post_ack"
+    cov.async_schedule_update_ha_state = MagicMock()  # type: ignore[method-assign]
+    cov._attr_current_cover_position = 100
+    cov._attr_is_closed = False
+    cov.handle_actuator_lock(True)
+
+    cov_local = MyHOMECover(
+        hass=hass,
+        name="Cover 06 I01",
+        entity_name=None,
+        device_id="06#4#01",
+        who="2",
+        where="06",
+        interface="01",
+        advanced=False,
+        manufacturer="BTicino",
+        model="F411/2",
+        gateway=gw,
+        travel_time=15.0,
+    )
+    cov_local.entity_id = "cover.cover_06_i01_post_ack"
+    cov_local.async_schedule_update_ha_state = MagicMock()  # type: ignore[method-assign]
+    assert cov_local._cover_poll_targets_self(OWNCommand.parse("*#1*0#4#01##")) is True
+    assert cov_local._cover_poll_targets_self(OWNCommand.parse("*#1*0#4#02##")) is False
+    assert cov_local._cover_poll_targets_self(OWNCommand.parse("*1*1*0##")) is False
+    assert cov_local._cover_poll_targets_self(OWNCommand.parse("*#1*06##")) is False
+    assert cov_local._cover_poll_targets_self(OWNCommand.parse("*2*1*06##")) is False
+
+    imp = MyHOMEImpulseCover(
+        hass=hass,
+        name="Gate 22",
+        entity_name=None,
+        device_id="22",
+        who="1",
+        where="22",
+        interface=None,
+        manufacturer="BTicino",
+        model="F411/4",
+        gateway=gw,
+        travel_time=15.0,
+        pulse_duration=1.0,
+        min_cycle_time=1.0,
+        pin_code=None,
+        state_sensor=None,
+        device_class="gate",
+    )
+    imp.entity_id = "cover.gate_22_post_ack"
+    imp.async_schedule_update_ha_state = MagicMock()  # type: ignore[method-assign]
+    imp._attr_is_closed = True
+    imp._attr_is_opening = False
+    imp._attr_is_closing = False
+    imp.handle_actuator_lock(True)
+
+    responses: list[Any] = [
+        [OWNEvent.parse("*2*2*06##")],
+        True,
+        True,
+        True,
+        [OWNEvent.parse("*1*1*22##")],
+        True,
+    ]
+    fake_session = MagicMock()
+    fake_session.send = AsyncMock(side_effect=responses)
+    fake_session.connect = AsyncMock(return_value=True)
+    fake_session.close = AsyncMock()
+    fake_session.last_error = None
+    fake_session.is_connected = True
+    gw._command_pool._event_session_ready.set()
+    gw._command_pool._dispatch_command_responses = MagicMock()  # type: ignore[method-assign]
+
+    with patch("custom_components.myhome.gateway.OWNCommandSession", return_value=fake_session):
+        worker = asyncio.create_task(gw.sending_loop(0))
+        try:
+            # 1. *#2*06## returning a list still populates _recent_who2_polls
+            fut = await gw._command_pool.send_status_request(OWNCommand.parse("*#2*06##"))
+            await asyncio.wait_for(fut, timeout=2.0)
+            await asyncio.sleep(0.01)
+            cov.handle_event(OWNEvent.parse("*2*2*06##"))
+            assert cov.actuator_locked is True and cov.is_closing is False
+
+            # 2. Non-status WHO=2 command clears _recent_who2_polls so real actuation self-heals
+            fut = await gw._command_pool.send(OWNCommand.parse("*2*2*06##"))
+            await asyncio.wait_for(fut, timeout=2.0)
+            await asyncio.sleep(0.01)
+            assert not gw._command_pool._recent_who2_polls
+            cov.handle_event(OWNEvent.parse("*2*2*06##"))
+            assert cov.actuator_locked is False and cov.is_closing is True
+
+            # 3. General *#1*0## and local-bus *#1*0#4#01## populate _recent_who2_polls too
+            cov.handle_actuator_lock(True)
+            cov._attr_is_closing = False
+            fut = await gw._command_pool.send_status_request(OWNCommand.parse("*#1*0##"))
+            await asyncio.wait_for(fut, timeout=2.0)
+            await asyncio.sleep(0.01)
+            cov.handle_event(OWNEvent.parse("*2*2*06##"))
+            assert cov.actuator_locked is True and cov.is_closing is False
+
+            fut = await gw._command_pool.send_status_request(OWNCommand.parse("*#1*0#4#01##"))
+            await asyncio.wait_for(fut, timeout=2.0)
+            await asyncio.sleep(0.01)
+            assert any(
+                str(sent) == "*#1*0#4#01##" for _ts, sent in gw._command_pool._recent_who2_polls
+            )
+
+            # 4. *#1*22## returning a list populates _recent_who1_polls so impulse cover ignores event copy
+            fut = await gw._command_pool.send_status_request(OWNCommand.parse("*#1*22##"))
+            await asyncio.wait_for(fut, timeout=2.0)
+            await asyncio.sleep(0.01)
+            imp.handle_event(OWNEvent.parse("*1*1*22##"))
+            assert imp.actuator_locked is True and imp._attr_is_opening is False
+
+            # 5. Non-status WHO=1 command clears _recent_who1_polls so real actuation self-heals
+            fut = await gw._command_pool.send(OWNCommand.parse("*1*1*22##"))
+            await asyncio.wait_for(fut, timeout=2.0)
+            await asyncio.sleep(0.01)
+            assert not gw._command_pool._recent_who1_polls
+            imp.handle_event(OWNEvent.parse("*1*1*22##"))
+            assert imp.actuator_locked is False
+        finally:
+            gw._command_pool.close()
+            worker.cancel()
+            try:
+                await worker
+            except asyncio.CancelledError:
+                pass
+
+
+async def test_pr1032_audit_inbound_who14_secondary_and_tier3_routing_availability(
+    hass: HomeAssistant,
+) -> None:
+    """Verify inbound WHO=14 on [14]/Tier-3 secondaries, multi-secondary availability parity, grace routing, and Tier-3 close_listener."""
+    from custom_components.myhome.const import (
+        CONF_BUS_TOPOLOGY,
+        CONF_DELEGATED_WHOS,
+        CONF_GATEWAY_ROLE,
+        CONF_PRIMARY_GATEWAY,
+        ROLE_PRIMARY,
+        ROLE_SECONDARY,
+        ROLE_STANDBY,
+        TOPOLOGY_SHARED,
+    )
+
+    # 1. Inbound *14*0*05## on explicit [14] and Tier-3 [22] F461 secondaries reaches F450 primary's lock manager
+    for delegated in ([14], [22]):
+        mac_p = f"00:03:50:f5:{delegated[0]:02d}:01"
+        mac_s = f"00:03:50:f5:{delegated[0]:02d}:02"
+        _ep, pri_gw = _make_gateway(
+            hass,
+            model="F450",
+            mac=mac_p,
+            options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+        )
+        _es, sec_gw = _make_gateway(
+            hass,
+            model="F461",
+            mac=mac_s,
+            options={
+                CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+                CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+                CONF_PRIMARY_GATEWAY: mac_p,
+                CONF_DELEGATED_WHOS: delegated,
+            },
+        )
+        sec_gw.is_connected = True
+        sec_gw._available = True
+        light = MyHOMELight(
+            hass=hass,
+            name="Light 05",
+            entity_name=None,
+            icon=None,
+            icon_on=None,
+            device_id="05",
+            who="1",
+            where="05",
+            interface=None,
+            dimmable=False,
+            manufacturer="BTicino",
+            model="F411",
+            gateway=pri_gw,
+        )
+        light._publish_state = MagicMock()  # type: ignore[method-assign]
+        pri_gw._actuator_locks.register(light)
+        await sec_gw._process_message(OWNEvent.parse("*14*0*05##"))
+        assert light.actuator_locked is True
+
+    # Standby while primary is online stays inactive for inbound WHO=14
+    mac_sb_p = "00:03:50:f5:30:01"
+    mac_sb_s = "00:03:50:f5:30:02"
+    _ep_sb, pri_sb = _make_gateway(
+        hass,
+        model="F461",
+        mac=mac_sb_p,
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+    )
+    _es_sb, stb_gw = _make_gateway(
+        hass,
+        model="F461",
+        mac=mac_sb_s,
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_STANDBY,
+            CONF_PRIMARY_GATEWAY: mac_sb_p,
+        },
+    )
+    pri_sb.is_connected = True
+    pri_sb._available = True
+    stb_gw.is_connected = True
+    stb_gw._available = True
+    assert stb_gw._event_dispatcher._is_active_for_who14() is False
+
+    # 2. Multi-secondary availability parity: offline F461 [1] + online MH202 [22] under F455 primary
+    mac_m_p = "00:03:50:f5:40:01"
+    _ep_m, pri_m = _make_gateway(
+        hass,
+        model="F455",
+        mac=mac_m_p,
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+    )
+    _es_m1, sec_m1 = _make_gateway(
+        hass,
+        model="F461",
+        mac="00:03:50:f5:40:02",
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: mac_m_p,
+            CONF_DELEGATED_WHOS: [1],
+        },
+    )
+    _es_m2, sec_m2 = _make_gateway(
+        hass,
+        model="MH202",
+        mac="00:03:50:f5:40:03",
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: mac_m_p,
+            CONF_DELEGATED_WHOS: [22],
+        },
+    )
+    pri_m.is_connected = True
+    pri_m._available = True
+    sec_m1.is_connected = False
+    sec_m1._available = False
+    sec_m2.is_connected = True
+    sec_m2._available = True
+    assert pri_m._delegated_target(OWNCommand("*14*0*05##")) is sec_m2
+    assert pri_m.is_who_available(14) is True
+
+    # 3. Reconnect grace on secondary: refusing F455 primary queues WHO=14 on reconnecting F461 instead of sending to itself
+    sec_m2.is_connected = False
+    sec_m2._available = True
+    assert pri_m.is_who_available(14) is True
+    assert pri_m._delegated_target(OWNCommand("*14*0*05##")) is sec_m2
+
+    # 4. close_listener() on Tier-3 secondary with delegated_whos=[] notifies primary.availability_signal
+    mac_c_p = "00:03:50:f5:50:01"
+    mac_c_s = "00:03:50:f5:50:02"
+    _ep_c, pri_c = _make_gateway(
+        hass,
+        model="F455",
+        mac=mac_c_p,
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+    )
+    _es_c, sec_c = _make_gateway(
+        hass,
+        model="F461",
+        mac=mac_c_s,
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: mac_c_p,
+            CONF_DELEGATED_WHOS: [],
+        },
+    )
+    pri_c.is_connected = True
+    pri_c._available = True
+    sec_c.is_connected = True
+    sec_c._available = True
+    dispatched: list[str] = []
+    with patch(
+        "custom_components.myhome.gateway.async_dispatcher_send",
+        side_effect=lambda _h, sig, *a: dispatched.append(sig),
+    ):
+        await sec_c.close_listener()
+    assert pri_c.availability_signal in dispatched
+
+
+async def test_pr1032_audit_light_brightness_refresh_from_live_poll_and_timeout(
+    hass: HomeAssistant,
+) -> None:
+    """Poll-queued Read 2 must clear _brightness_refresh_from_live, and TimeoutError must disarm it."""
+    _ep, gw = _make_gateway(hass, model="F461", mac="00:03:50:f6:01:01")
+    dim = MyHOMELight(
+        hass=hass,
+        name="Dimmer 55",
+        entity_name=None,
+        icon=None,
+        icon_on=None,
+        device_id="55",
+        who="1",
+        where="55",
+        interface=None,
+        dimmable=True,
+        manufacturer="BTicino",
+        model="F418",
+        gateway=gw,
+    )
+    _attach_live_entity(hass, dim, "light.dim_55_live_poll_leak")
+    dim.handle_event(OWNEvent.parse("*#1*55*1*150*5##"))
+    dim.handle_actuator_lock(True)
+
+    read1_gate = asyncio.Event()
+    calls = 0
+
+    async def _status_req(_msg: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await read1_gate.wait()
+
+    gw.send_status_request = AsyncMock(side_effect=_status_req)
+
+    # Read 1 from live preset (*1*7*55##), Read 2 queued by poll (*1*8*55##)
+    dim.handle_event(OWNEvent.parse("*1*7*55##"))
+    assert dim._brightness_refresh_from_live is True
+    poll_preset = OWNEvent.parse("*1*8*55##")
+    poll_preset._from_status_request = True  # type: ignore[attr-defined]
+    dim.handle_event(poll_preset)
+    assert dim._brightness_refresh_again is True
+    assert dim._brightness_refresh_again_from_live is False
+
+    read1_gate.set()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert dim._brightness_refresh_from_live is False
+
+    poll_dim1 = OWNEvent.parse("*#1*55*1*160*5##")
+    poll_dim1._from_status_request = True  # type: ignore[attr-defined]
+    dim.handle_event(poll_dim1)
+    assert dim.actuator_locked is True
+
+    # TimeoutError on a live refresh must clear _brightness_refresh_from_live
+    gw.send_status_request = AsyncMock(side_effect=TimeoutError())
+    dim._brightness_refresh_from_live = True
+    dim._brightness_refresh_out = True
+    await dim._async_brightness_refresh()
+    assert dim._brightness_refresh_from_live is False
+    poll_dim1_after = OWNEvent.parse("*#1*55*1*170*5##")
+    poll_dim1_after._from_status_request = True  # type: ignore[attr-defined]
+    dim.handle_event(poll_dim1_after)
+    assert dim.actuator_locked is True
+
+
+async def test_pr1032_audit_real_ha_secondary_lifecycle_model_change_disable_reenable_remove(
+    hass: HomeAssistant,
+) -> None:
+    """Real HA lifecycle tests (no mocked reload): disabled/error pending skip, slow-unload model change, disable/re-enable, and remove."""
+    from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState
+    from homeassistant.helpers import entity_registry as er
+
+    from custom_components.myhome import async_unload_entry as myhome_unload_entry
+    from custom_components.myhome.const import (
+        CONF_BUS_TOPOLOGY,
+        CONF_DELEGATED_WHOS,
+        CONF_GATEWAY_ROLE,
+        CONF_PRIMARY_GATEWAY,
+        ROLE_PRIMARY,
+        ROLE_SECONDARY,
+        TOPOLOGY_SHARED,
+    )
+
+    # 1. Disabled and SETUP_ERROR secondaries are skipped by _has_pending_who14_secondary()
+    mac_dis_p = "00:03:50:f7:00:01"
+    _ep_d, pri_d = _make_gateway(
+        hass,
+        model="F455",
+        mac=mac_dis_p,
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+    )
+    sec_disabled = MockConfigEntry(
+        domain=DOMAIN,
+        title="F461 Disabled",
+        data={CONF_HOST: "192.0.2.2", CONF_PORT: 20000, CONF_PASSWORD: "12345", CONF_MAC: "00:03:50:f7:00:02", CONF_NAME: "F461"},
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: mac_dis_p,
+            CONF_DELEGATED_WHOS: [22],
+        },
+        unique_id="00:03:50:f7:00:02",
+        disabled_by=ConfigEntryDisabler.USER,
+    )
+    sec_disabled.add_to_hass(hass)
+    sec_err = MockConfigEntry(
+        domain=DOMAIN,
+        title="F461 Error",
+        data={CONF_HOST: "192.0.2.3", CONF_PORT: 20000, CONF_PASSWORD: "12345", CONF_MAC: "00:03:50:f7:00:03", CONF_NAME: "F461"},
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: mac_dis_p,
+            CONF_DELEGATED_WHOS: [18],
+        },
+        unique_id="00:03:50:f7:00:03",
+    )
+    sec_err.add_to_hass(hass)
+    sec_err.mock_state(hass, ConfigEntryState.SETUP_ERROR)
+    assert pri_d.supports_who14_commands is False
+
+    # 2. Real HA lifecycle: F455 primary + F461 secondary with real setup/reload/disable/re-enable/remove
+    mac_p = "00:03:50:f7:01:01"
+    mac_s = "00:03:50:f7:01:02"
+    pri = MockConfigEntry(
+        domain=DOMAIN,
+        title="F455 Gateway",
+        data={CONF_HOST: "192.0.2.11", CONF_PORT: 20000, CONF_PASSWORD: "12345", CONF_MAC: mac_p, CONF_NAME: "F455"},
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+        unique_id=mac_p,
+    )
+    sec = MockConfigEntry(
+        domain=DOMAIN,
+        title="F461 Gateway",
+        data={CONF_HOST: "192.0.2.12", CONF_PORT: 20000, CONF_PASSWORD: "12345", CONF_MAC: mac_s, CONF_NAME: "F461"},
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: mac_p,
+            CONF_DELEGATED_WHOS: [22],
+        },
+        unique_id=mac_s,
+    )
+    pri.add_to_hass(hass)
+    sec.add_to_hass(hass)
+    ent_reg = er.async_get(hass)
+    ent_reg.async_get_or_create("cover", DOMAIN, f"{mac_p}-2-06", config_entry=pri)
+
+    with patch.multiple(
+        MyHOMEGatewayHandler,
+        test=AsyncMock(return_value={"Success": True, "Message": "ok"}),
+        listening_loop=AsyncMock(return_value=None),
+        sending_loop=AsyncMock(return_value=None),
+        initial_discovery=AsyncMock(return_value=None),
+    ):
+        await hass.config_entries.async_setup(pri.entry_id)
+        await hass.async_block_till_done()
+        if sec.state is ConfigEntryState.NOT_LOADED:
+            await hass.config_entries.async_setup(sec.entry_id)
+            await hass.async_block_till_done()
+        assert ent_reg.async_get_entity_id("button", DOMAIN, f"{mac_p}-2-06-disable") is not None
+
+        # 2a. Slow secondary unload (50 ms) during F461 -> F455 model change still prunes primary's stale buttons
+        orig_stop = sec.runtime_data.expose_manager.async_stop
+
+        async def _slow_stop() -> None:
+            await asyncio.sleep(0.05)
+            await orig_stop()
+
+        sec.runtime_data.expose_manager.async_stop = _slow_stop  # type: ignore[method-assign]
+        res = await hass.config_entries.options.async_init(sec.entry_id)
+        res = await hass.config_entries.options.async_configure(
+            res["flow_id"],
+            user_input={
+                "address": "192.0.2.12",
+                "name": "F455",
+                "command_worker_count": 1,
+                "generate_events": False,
+                "transition_mode": "software_stepped",
+                CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+                CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+                CONF_PRIMARY_GATEWAY: mac_p,
+                CONF_DELEGATED_WHOS: ["1"],
+            },
+        )
+        assert res["type"] == "create_entry"
+        await hass.async_block_till_done()
+        assert ent_reg.async_get_entity_id("button", DOMAIN, f"{mac_p}-2-06-disable") is None
+
+        # 2b. Switch back to F461 -> primary reloads after sec unloads and recreates Lock/Unlock buttons
+        res = await hass.config_entries.options.async_init(sec.entry_id)
+        res = await hass.config_entries.options.async_configure(
+            res["flow_id"],
+            user_input={
+                "address": "192.0.2.12",
+                "name": "F461",
+                "command_worker_count": 1,
+                "generate_events": False,
+                "transition_mode": "software_stepped",
+                CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+                CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+                CONF_PRIMARY_GATEWAY: mac_p,
+                CONF_DELEGATED_WHOS: ["22"],
+            },
+        )
+        assert res["type"] == "create_entry"
+        await hass.async_block_till_done()
+        assert ent_reg.async_get_entity_id("button", DOMAIN, f"{mac_p}-2-06-disable") is not None
+
+        # 2c. Disabling secondary reloads primary and prunes buttons; re-enabling recreates them
+        await hass.config_entries.async_set_disabled_by(sec.entry_id, ConfigEntryDisabler.USER)
+        await hass.async_block_till_done()
+        assert ent_reg.async_get_entity_id("button", DOMAIN, f"{mac_p}-2-06-disable") is None
+
+        await hass.config_entries.async_set_disabled_by(sec.entry_id, None)
+        await hass.async_block_till_done()
+        assert ent_reg.async_get_entity_id("button", DOMAIN, f"{mac_p}-2-06-disable") is not None
+
+        # 2d. Removing secondary reloads primary and prunes buttons
+        await hass.config_entries.async_remove(sec.entry_id)
+        await hass.async_block_till_done()
+        assert ent_reg.async_get_entity_id("button", DOMAIN, f"{mac_p}-2-06-disable") is None
+
+    # 3. Unloading a disabled secondary with missing runtime_data still triggers affected primary reload
+    sec_no_rt = MockConfigEntry(
+        domain=DOMAIN,
+        title="F461 NoRT",
+        data={CONF_HOST: "192.0.2.19", CONF_PORT: 20000, CONF_PASSWORD: "12345", CONF_MAC: "00:03:50:f7:01:09", CONF_NAME: "F461"},
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: mac_p,
+            CONF_DELEGATED_WHOS: [14],
+        },
+        unique_id="00:03:50:f7:01:09",
+        disabled_by=ConfigEntryDisabler.USER,
+    )
+    sec_no_rt.add_to_hass(hass)
+    sec_no_rt.runtime_data = None  # type: ignore[assignment]
+    with (
+        patch.object(hass.config_entries, "async_unload_platforms", AsyncMock(return_value=True)),
+        patch.object(hass.config_entries, "async_schedule_reload") as mock_sched,
+    ):
+        assert await myhome_unload_entry(hass, sec_no_rt) is True
+        mock_sched.assert_called_once_with(pri.entry_id)
+
+
+def test_prune_who14_lock_buttons_handles_uninitialized_entity_registry_and_remote_blocked_who14() -> None:
+    """Cross-PR regressions (#1032 + #1039): uninitialized EntityRegistry & remote_blocked_who on WHO 14."""
+    from homeassistant.helpers import entity_registry as er
+
+    from custom_components.myhome.button import prune_who14_lock_buttons
+    from custom_components.myhome.topology import peer_handles_who
+
+    # 1. prune_who14_lock_buttons must return 0 cleanly when er.async_get(hass) lacks .entities
+    #    (reproduced when WHO=1013 identifies F450 on a partial hass before entity_registry loads).
+    entry = SimpleNamespace(entry_id="entry-f450", data={CONF_MAC: "00:03:50:f8:00:01"})
+    gw_f450 = SimpleNamespace(mac="00:03:50:f8:00:01", supports_who14_commands=False)
+    for bad_registry in (SimpleNamespace(), SimpleNamespace(entities=None)):
+        with patch.object(er, "async_get", return_value=bad_registry):
+            assert prune_who14_lock_buttons(MagicMock(), entry, gw_f450) == 0
+
+    # 2. peer_handles_who(peer, 14) enforces remote_blocked_who (e.g. F460 over LAN in #1039)
+    #    without mutating MagicMock peers, while allowing loopback / non-blocked peers.
+    f460_like_profile = SimpleNamespace(remote_blocked_who=(0, 1, 2, 4, 9, 14, 15, 18, 22, 29))
+    peer_lan_effective = SimpleNamespace(
+        _effective_profile=lambda: f460_like_profile,
+        _profile_supports_who=lambda w: False,
+        _own_supports_who14_commands=True,
+    )
+    assert peer_handles_who(peer_lan_effective, 14) is False
+
+    peer_lan_direct = SimpleNamespace(
+        gateway=SimpleNamespace(profile=f460_like_profile),
+        _profile_supports_who=None,
+        profile_supports_who=lambda w: False,
+        _own_supports_who14_commands=True,
+    )
+    assert peer_handles_who(peer_lan_direct, 14) is False
+
+    peer_loopback = SimpleNamespace(
+        _effective_profile=lambda: f460_like_profile,
+        _profile_supports_who=lambda w: True,
+        _own_supports_who14_commands=True,
+    )
+    assert peer_handles_who(peer_loopback, 14) is True
+
+    # MagicMock peer without _effective_profile / gateway must not synthesize those attributes
+    mock_peer = MagicMock()
+    mock_peer._own_supports_who14_commands = False
+    assert peer_handles_who(mock_peer, 14) is False
+    assert "_effective_profile" not in mock_peer.__dict__
+    assert "gateway" not in mock_peer.__dict__
+
+
+def test_recheck_who14_buttons_clears_flag_and_failover_respects_peer_handles_who14(
+    hass: HomeAssistant,
+) -> None:
+    """PR #1032 regressions: in-band prune clears _who14_buttons_enabled and _failover_target uses peer_handles_who."""
+    from custom_components.myhome.identity import GatewayIdentityMixin
+    from custom_components.myhome.topology import GatewayTopologyMixin
+
+    pri_entry = SimpleNamespace(entry_id="pri-e", data={CONF_MAC: "00:03:50:aa:00:01"})
+    sec_entry = SimpleNamespace(entry_id="sec-e", data={CONF_MAC: "00:03:50:aa:00:02"})
+    pri_gw = SimpleNamespace(
+        hass=hass,
+        config_entry=pri_entry,
+        mac="00:03:50:aa:00:01",
+        supports_who14_commands=False,
+        _who14_buttons_enabled=True,
+        _notify_availability=MagicMock(),
+    )
+    sec_gw = SimpleNamespace(
+        hass=hass,
+        config_entry=sec_entry,
+        mac="00:03:50:aa:00:02",
+        supports_who14_commands=False,
+        _own_supports_who14_commands=False,
+        _who14_buttons_enabled=True,
+        is_follower=True,
+        _get_primary_gateway=lambda: pri_gw,
+        _notify_availability=MagicMock(),
+    )
+    with patch("custom_components.myhome.button.prune_who14_lock_buttons", return_value=2):
+        GatewayIdentityMixin._recheck_who14_buttons(sec_gw)
+    assert sec_gw._who14_buttons_enabled is False
+    assert pri_gw._who14_buttons_enabled is False
+
+    # _failover_target must reject a standby blocked on WHO=14 via peer_handles_who
+    blocked_standby = SimpleNamespace(
+        is_connected=True,
+        log_id="[f460-lan]",
+        supports_who14_commands=True,
+        _own_supports_who14_commands=True,
+        _effective_profile=lambda: SimpleNamespace(remote_blocked_who=(14,)),
+        _profile_supports_who=lambda w: w in (1, 2),
+    )
+    primary = SimpleNamespace(
+        is_connected=False,
+        log_id="[pri]",
+        _get_standby_gateway=lambda: blocked_standby,
+        _evaluate_failover=MagicMock(),
+    )
+    assert GatewayTopologyMixin._failover_target(primary, SimpleNamespace(who=14)) is None
+

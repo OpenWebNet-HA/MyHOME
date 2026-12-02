@@ -498,7 +498,8 @@ async def test_replay_hvac_action_idle_heating_idle(hass: HomeAssistant, rows: l
     attrs = zone.extra_state_attributes
     assert attrs["season"] == "heating" and attrs["local_target_temperature"] == 23.5
     assert attrs["fan_coil_cooling"] is True and attrs["fan_coil_heating"] is False, "*#4*2*19*5*0##: the fan coil is the cooling side"
-    assert attrs["fan_mode"] == "auto" and attrs["running_fan_speed"] == "off", "*#4*2#2*20*5##: the fan coil is off"
+    assert "fan_mode" not in attrs and zone.fan_mode is None, "heating season hides cooling-only fan_mode"
+    assert attrs["running_fan_speed"] == "off", "*#4*2#2*20*5##: the fan coil is off"
     assert zone._actuator_states["1"] is False and zone._actuator_states["2"] is False
     if "actuators" in attrs:  # exposed by #792; the base branch keeps the states internal
         assert attrs["actuators"] == {"1": "off", "2": "off"}
@@ -522,7 +523,8 @@ async def test_replay_hvac_action_idle_heating_idle(hass: HomeAssistant, rows: l
     assert zone._actuator_states["1"] is False and zone._actuator_states["2"] is False
     if "actuators" in zone.extra_state_attributes:
         assert zone.extra_state_attributes["actuators"] == {"1": "off", "2": "off"}
-    assert zone.extra_state_attributes["fan_mode"] == "auto" and zone.extra_state_attributes["running_fan_speed"] == "off"
+    assert "fan_mode" not in zone.extra_state_attributes and zone.fan_mode is None
+    assert zone.extra_state_attributes["running_fan_speed"] == "off"
 
 
 @pytest.mark.asyncio

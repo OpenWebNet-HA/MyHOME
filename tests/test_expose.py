@@ -19,7 +19,7 @@ from OWNd.message import (
     OWNLightingEvent,
     OWNMessage,
 )
-from OWNd.profiles import F461Profile, MH202Profile
+from OWNd.profiles import F461Profile, H4890Profile, MH202Profile
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.myhome.button import async_setup_entry as button_setup_entry
@@ -41,7 +41,7 @@ from custom_components.myhome.const import (
 from custom_components.myhome.data import MyHOMERuntimeData
 from custom_components.myhome.diagnostics import async_get_config_entry_diagnostics
 from custom_components.myhome.discovery import PlatformDiscovery
-from custom_components.myhome.expose import ExposeManager
+from custom_components.myhome.expose import ExposeBinding, ExposeManager
 from custom_components.myhome.legacy_yaml import load_legacy_myhome_yaml
 from custom_components.myhome.validate import expose_entry_schema, expose_schema, gateway_schema
 from custom_components.myhome.where_grammar import (
@@ -54,6 +54,21 @@ from custom_components.myhome.where_grammar import (
 )
 
 
+def _synthetic_full_injection_profile() -> SimpleNamespace:
+    """Synthetic gateway profile with WHO 4 #0 and WHO 18 injection enabled for ExposeManager unit tests.
+
+    Real F461 firmware (``F461Profile``) supports WHO 4 ``#0`` writes but ``bt_supervisione``
+    discards WHO 18 reply-form payloads (``supports_who18_response_injection=False``), so tests
+    exercising ExposeManager's WHO 18 mechanics use this synthetic profile explicitly.
+    """
+    return SimpleNamespace(
+        model_name="F461",
+        supports_dimension_response_injection=False,
+        supports_who4_command_injection=True,
+        supports_who18_response_injection=True,
+    )
+
+
 def _make_gateway(profile=None, mac: str = "00:03:50:aa:bb:cc"):
     """Build a mock MyHomeGateway with async send and send_status_request."""
     gw = MagicMock()
@@ -64,8 +79,7 @@ def _make_gateway(profile=None, mac: str = "00:03:50:aa:bb:cc"):
     gw.delegated_away_whos = set()
     gw.send = AsyncMock(return_value=True)
     gw.send_status_request = AsyncMock(return_value=True)
-    # F461 is the only OWNd profile whose expose injection flags are verified.
-    gw.profile = profile or F461Profile()
+    gw.profile = profile if profile is not None else _synthetic_full_injection_profile()
     gw._gateway = SimpleNamespace(profile=gw.profile)
     return gw
 
@@ -1355,13 +1369,31 @@ async def test_expose_subentry_flow_and_diagnostics(hass: HomeAssistant):
     assert CONF_EXPOSE_POINT not in entry.subentries["sub_1"].data
     assert CONF_BUS_INTERFACE not in entry.subentries["sub_1"].data
 
-    # Diagnostics includes expose telemetry
+    # Diagnostics includes expose telemetry with anonymized entity_id and redacted subentry_id
     diag = await async_get_config_entry_diagnostics(hass, entry)
     assert "expose" in diag
     assert len(diag["expose"]) == 2
     assert diag["expose"][0]["who"] == 1
     assert diag["expose"][0]["where"] == "99"
+    assert diag["expose"][0]["entity_id"] == "media_player.exposed_who1_99"
+    assert diag["expose"][0]["subentry_id"] is None
     assert diag["expose"][0]["current_ha_state"] == "on"
+    assert diag["expose"][1]["who"] == 1
+    assert diag["expose"][1]["where"] == "98"
+    assert diag["expose"][1]["entity_id"] == "light.exposed_who1_98"
+    assert diag["expose"][1]["subentry_id"] == "**REDACTED**"
+    diag_repr = repr(diag["expose"])
+    assert "living_room_tv" not in diag_repr
+    assert "kitchen" not in diag_repr
+    assert "sub_1" not in diag_repr
+
+    # Direct ExposeBinding diagnostics edge cases (entity_id=None and empty where)
+    clock_binding = ExposeBinding(who=13, where="", entity_id=None, source="subentry", subentry_id="sub_clock")
+    assert clock_binding.as_diagnostics_dict(hass)["entity_id"] is None
+    assert clock_binding.as_diagnostics_dict(hass)["subentry_id"] == "**REDACTED**"
+    empty_where_binding = ExposeBinding(who=13, where="", entity_id="sensor.private_clock", source="yaml")
+    assert empty_where_binding.as_diagnostics_dict(hass)["entity_id"] == "sensor.exposed_who13"
+    assert empty_where_binding.as_diagnostics_dict(hass)["subentry_id"] is None
 
     await mgr.async_stop()
 
@@ -1730,8 +1762,8 @@ async def test_shared_bus_secondary_gateway_delegation_and_phantom_suppression(h
         ],
     )
 
-    # Secondary gateway is an F461 on the same bus with WHO=18 delegated to it
-    gw_secondary = _make_gateway(profile=F461Profile(), mac="00:03:50:22:22:22")
+    # Secondary gateway on the same bus with WHO=18 delegated to it (synthetic WHO 18-capable profile)
+    gw_secondary = _make_gateway(profile=_synthetic_full_injection_profile(), mac="00:03:50:22:22:22")
     gw_secondary.bus_group = "00:03:50:11:11:11"
     gw_secondary.primary_gateway_mac = "00:03:50:11:11:11"
     gw_secondary.delegated_whos = {18}
@@ -3220,7 +3252,7 @@ async def test_unverified_gateway_disables_who4_who18_with_one_warning(
         {"who": 18, "where": "51", "dimension": 113, "entity_id": "sensor.power"},
         {"who": 1, "where": "25", "entity_id": "light.lamp"},
     ]
-    gw = _make_gateway(profile=MH202Profile())
+    gw = _make_gateway(profile=H4890Profile())
     entry = _make_entry(hass, gateway=gw, expose_list=expose_list)
     mgr = ExposeManager(hass, entry)
     await mgr.async_start()
@@ -3232,10 +3264,10 @@ async def test_unverified_gateway_disables_who4_who18_with_one_warning(
     assert sent == ["*1*1*25##", "*1*1*25##"]
     warnings = [r.getMessage() for r in caplog.records if "is disabled" in r.getMessage()]
     assert warnings == [
-        "Expose WHO=4 WHERE=50 dimension=0 (sensor.temp) is disabled: gateway MH202 is unverified for "
+        "Expose WHO=4 WHERE=50 dimension=0 (sensor.temp) is disabled: gateway H4890 is unverified for "
         "WHO 4 #0 temperature writes (supports_who4_command_injection is unset in OWNd). "
         "Nothing is sent for this binding.",
-        "Expose WHO=18 WHERE=51 dimension=113 (sensor.power) is disabled: gateway MH202 is unverified for "
+        "Expose WHO=18 WHERE=51 dimension=113 (sensor.power) is disabled: gateway H4890 is unverified for "
         "WHO 18 dimension reports (supports_who18_response_injection is unset in OWNd). "
         "Nothing is sent for this binding.",
     ]
@@ -3247,6 +3279,22 @@ async def test_unverified_gateway_disables_who4_who18_with_one_warning(
     await mgr.handle_bus_message(OWNMessage.parse("*#18*51*#1200#1*5##"))
     assert gw.send.call_count == 0
     assert gw.send_status_request.call_count == 0
+
+    # Real F461 firmware: allows WHO 4 #0 writes, blocks WHO 18 reports (bt_supervisione turns them into READs)
+    gw.profile = F461Profile()
+    assert mgr._injection_block_reason(4) is None
+    assert mgr._injection_block_reason(18) == (
+        "gateway F461 does not accept WHO 18 dimension reports (supports_who18_response_injection=False)"
+    )
+
+    # Real MH202 firmware: both WHO 4 (#0) and WHO 18 injection explicitly rejected (oracle/backtrace)
+    gw.profile = MH202Profile()
+    assert mgr._injection_block_reason(4) == (
+        "gateway MH202 does not accept WHO 4 #0 temperature writes (supports_who4_command_injection=False)"
+    )
+    assert mgr._injection_block_reason(18) == (
+        "gateway MH202 does not accept WHO 18 dimension reports (supports_who18_response_injection=False)"
+    )
 
     # A gateway that rejects the frames, or no profile yet, gives its own reason
     gw.profile = SimpleNamespace(
@@ -3264,8 +3312,19 @@ async def test_unverified_gateway_disables_who4_who18_with_one_warning(
     )
     assert mgr._injection_block_reason(1) is None
 
-    # Once the model resolves to a verified profile, the bindings send and nothing more is logged
+    # Once the model resolves to a verified profile, WHO 4 (#0) and WHO 1 send while F461 blocks WHO 18
     gw.profile = F461Profile()
+    gw.send_status_request.reset_mock()
+    caplog.clear()
+    await mgr.async_sync_all()
+    assert [str(c.args[0]) for c in gw.send_status_request.call_args_list] == [
+        "*#4*50*#0*0215##",
+        "*1*1*25##",
+    ]
+    assert "gateway F461 does not accept WHO 18 dimension reports" in caplog.text
+
+    # On a synthetic profile that accepts both WHO 4 and WHO 18, all three bindings send cleanly
+    gw.profile = _synthetic_full_injection_profile()
     gw.send_status_request.reset_mock()
     caplog.clear()
     await mgr.async_sync_all()
@@ -3277,6 +3336,7 @@ async def test_unverified_gateway_disables_who4_who18_with_one_warning(
     assert "is disabled" not in caplog.text
 
     # A 3-digit probe address (WHERE=150) on F461 logs the bt_termo 1..99 restriction once
+    gw.profile = F461Profile()
     mgr.bindings[0].where = "150"
     gw.send_status_request.reset_mock()
     caplog.clear()

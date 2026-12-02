@@ -543,7 +543,7 @@ def _validate_switch_entry(entry: dict[str, typing.Any]) -> dict[str, typing.Any
         return entry
 
     try:
-        norm_where, _zone, _act, norm_if = parse_thermo_actuator_where(
+        norm_where, zone, _act, norm_if = parse_thermo_actuator_where(
             entry[CONF_WHERE], entry.get(CONF_BUS_INTERFACE)
         )
     except ValueError as err:
@@ -557,6 +557,11 @@ def _validate_switch_entry(entry: dict[str, typing.Any]) -> dict[str, typing.Any
     if bool(on_cmd) != bool(off_cmd):
         raise Invalid(
             "turn_on_command and turn_off_command must both be provided together"
+        )
+    if zone == "0" and not (on_cmd and off_cmd):
+        raise Invalid(
+            "WHO=4 zone-0 circulation pumps (0#1..0#9) under 'switch:' require paired "
+            "'turn_on_command' and 'turn_off_command'; use 'binary_sensor:' for read-only pump monitoring"
         )
     if on_cmd is not None and off_cmd is not None:
         try:
@@ -757,7 +762,7 @@ def _validate_impulse_covers(data: dict[str, typing.Any]) -> dict[str, typing.An
         is_impulse = str(cfg.get(CONF_WHO)) == "1"
         cover_type = cfg.get(CONF_TYPE)
         if cover_type == TYPE_IMPULSE_RELAY and not is_impulse:
-            raise Invalid(f"{device}: type: {TYPE_IMPULSE_RELAY} needs who: 1 (a WHO 2 shutter has no impulse relay)")
+            raise Invalid(f"{device}: type: {TYPE_IMPULSE_RELAY} needs who: 1 (a WHO 2 cover has no impulse relay)")
         if is_impulse and cover_type in ("shutter", "standard"):
             raise Invalid(f"{device}: who: 1 is an impulse relay; type: {cover_type} only applies to who: 2")
         if is_impulse:
@@ -798,9 +803,34 @@ def _canonical_who1_point(device: dict[str, typing.Any]) -> dict[str, typing.Any
 
 
 def _validate_binary_sensor_entry(device: dict[str, typing.Any]) -> dict[str, typing.Any]:
-    """Validate binary sensor WHERE, optional F422 bus routing, and WHO=1 canonical point."""
+    """Validate binary sensor WHERE, optional F422 bus routing, WHO=4 pumps, and WHO=1 canonical point."""
     who = str(device.get(CONF_WHO, "25"))
     device[CONF_WHO] = who
+    if who == "4":
+        try:
+            norm_where, zone, actuator, norm_if = parse_thermo_actuator_where(
+                device[CONF_WHERE], device.get(CONF_BUS_INTERFACE)
+            )
+        except ValueError as err:
+            raise Invalid(str(err)) from err
+        if zone != "0" or actuator is None:
+            raise Invalid(
+                "WHO=4 binary sensors only support zone-0 circulation pump actuators "
+                "(0#1..0#9), optionally behind #4#IF (00..15)."
+            )
+        if device.get(CONF_INVERTED):
+            raise Invalid("WHO=4 pump binary sensors do not support inverted state.")
+        # MyHomeDeviceSchema defaults CONF_DEVICE_CLASS to SwitchDeviceClass.SWITCH;
+        # normalize omitted/switch default to RUNNING so WHO=4 YAML pump sensors never
+        # crash MyHOMEThermoPumpBinarySensor with ValueError("switch is not a valid BinarySensorDeviceClass").
+        raw_cls = device.get(CONF_DEVICE_CLASS) or device.get("device_class")
+        if raw_cls is None or raw_cls == SwitchDeviceClass.SWITCH:
+            device[CONF_DEVICE_CLASS] = BinarySensorDeviceClass.RUNNING
+        device[CONF_WHERE] = norm_where
+        if norm_if is not None:
+            device[CONF_BUS_INTERFACE] = norm_if
+        return device
+
     raw_where = str(device[CONF_WHERE])
     inline_iface: str | None = None
     if BUS_ROUTING in raw_where:
@@ -832,7 +862,7 @@ def _validate_binary_sensor_entry(device: dict[str, typing.Any]) -> dict[str, ty
 binary_sensor_schema = MyHomeDeviceSchema(
     {
         Required(str): All({
-            Optional(CONF_WHO, default="25"): All(Coerce(str), In(["1", "9", "25"])),
+            Optional(CONF_WHO, default="25"): All(Coerce(str), In(["1", "4", "9", "25"])),
             Required(CONF_WHERE): Coerce(str),
             Optional(CONF_BUS_INTERFACE): All(Coerce(str), BusInterface()),  # type: ignore
             Required(CONF_NAME): str,
@@ -859,6 +889,7 @@ binary_sensor_schema = MyHomeDeviceSchema(
                     BinarySensorDeviceClass.POWER,
                     BinarySensorDeviceClass.PRESENCE,
                     BinarySensorDeviceClass.PROBLEM,
+                    BinarySensorDeviceClass.RUNNING,
                     BinarySensorDeviceClass.SAFETY,
                     BinarySensorDeviceClass.SMOKE,
                     BinarySensorDeviceClass.SOUND,
@@ -887,6 +918,7 @@ binary_sensor_schema = MyHomeDeviceSchema(
                     BinarySensorDeviceClass.POWER,
                     BinarySensorDeviceClass.PRESENCE,
                     BinarySensorDeviceClass.PROBLEM,
+                    BinarySensorDeviceClass.RUNNING,
                     BinarySensorDeviceClass.SAFETY,
                     BinarySensorDeviceClass.SMOKE,
                     BinarySensorDeviceClass.SOUND,
@@ -928,10 +960,10 @@ climate_schema = MyHomeDeviceSchema(
             Optional(CONF_BUS_INTERFACE): All(Coerce(str), BusInterface()),  # type: ignore
             Optional(CONF_NAME): str,
             Optional(CONF_HEATING_SUPPORT, default=True): Boolean(),
-            Optional(CONF_COOLING_SUPPORT, default=False): Boolean(),
+            Optional(CONF_COOLING_SUPPORT): Boolean(),
             Optional(CONF_FAN_SUPPORT, default=False): Boolean(),
             Optional(CONF_HUMIDITY_SUPPORT, default=False): Boolean(),
-            Optional(CONF_STANDALONE, default=False): Boolean(),
+            Optional(CONF_STANDALONE): Boolean(),
             Optional(CONF_CENTRAL, default=False): Boolean(),
             Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): str,
             Optional(CONF_DEVICE_MODEL): Coerce(str),

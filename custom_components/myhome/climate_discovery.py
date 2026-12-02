@@ -80,6 +80,34 @@ from .where_grammar import (
     zone_number,
 )
 
+# Matches OWNd P2's MESSAGE_TYPE_PUMP_CALL and MESSAGE_TYPE_LOCAL_OFFSET_RELEASE
+# while staying compatible with OWNd 2.0.2.
+_MESSAGE_TYPE_PUMP_CALL = "pump_call"
+_MESSAGE_TYPE_LOCAL_OFFSET_RELEASE = "local_offset_release"
+
+
+def is_local_offset_release(message: Any) -> bool:
+    """Return True for unparameterized WHO=4 WHAT 40 (*4*40*Z##) on both OWNd 2.0.2 and OWNd#190."""
+    if getattr(message, "message_type", None) == _MESSAGE_TYPE_LOCAL_OFFSET_RELEASE:
+        return True
+    if getattr(message, "dimension", None) is not None:
+        return False
+    what_param = getattr(message, "what_param", None) or getattr(message, "_what_param", None)
+    if what_param:
+        return False
+    what = getattr(message, "what", None) or getattr(message, "_what", None)
+    return str(what) == "40"
+
+
+def is_pump_call(message: Any) -> bool:
+    """Return True for WHO=4 WHAT 4001/4002 pump calls on both OWNd 2.0.2 and OWNd#190."""
+    if getattr(message, "message_type", None) == _MESSAGE_TYPE_PUMP_CALL:
+        return True
+    if getattr(message, "dimension", None) is not None:
+        return False
+    what = getattr(message, "what", None) or getattr(message, "_what", None)
+    return str(what) in ("4001", "4002")
+
 # How many zones in a row may leave their temperature read unanswered before the zones known
 # only from their actuators are left to report by themselves (``_ask_actuator_only_zones``):
 # an unanswered read holds a command session for 2.1 s on an F461 and about 9 s on an F455.
@@ -102,7 +130,8 @@ _SAVED_CENTRAL_DOUBLED = re.compile(
     r")"
 )
 _ACTUATOR_OUTPUT_SUFFIX_RE = re.compile(
-    r"^4-([1-9][0-9]?)#[1-9](?:#4#([0-9]{1,2}))?-output-level$"
+    r"^4-([1-9][0-9]?)#[1-9](?:#4#(0?[0-9]|1[0-5]))?-output-level$",
+    re.ASCII,
 )
 
 _REAL_HVAC_STATES = frozenset(
@@ -150,8 +179,9 @@ def _own_entry(address: Address, cfg: dict[str, Any]) -> dict[str, Any]:
     ``Address.from_config`` reads it, so a 99-zone central unit behind an interface written in
     the zone (``#0#4#01``) is not taken for a 4-zone one.
     """
-    central = Address.from_config("", cfg).clean_where
-    if is_four_zone_central_where(central) and address.clean_where != central:
+    raw_central = Address.from_config("", cfg).clean_where
+    central = canonical_central_zone(raw_central) if bool(cfg.get(CONF_CENTRAL, False)) else raw_central
+    if (cu := four_zone_central_zone(central)) is not None and four_zone_central_zone(address.clean_where) != cu:
         return {}
     return cfg
 
@@ -217,11 +247,15 @@ def _calling_zones(message: Any) -> tuple[list[str], str | None]:
     # switch zone 2 (#431).
     if zone is not None and zone > 0:
         zones.append(str(zone))
-    if what in ("4001", "4002", 4001, 4002) and what_param:
-        try:
-            zones.append(str(int(what_param[0])))
-        except (ValueError, TypeError):
-            pass
+    if what in ("4001", "4002", 4001, 4002):
+        if four_zone_central_where(message) is not None:
+            return [], interface
+        if not zones and len(what_param) == 1:
+            param_str = str(what_param[0])
+            if param_str.isascii() and param_str.isdigit() and len(param_str) <= 2:
+                calling_zone = int(param_str)
+                if 0 < calling_zone <= 99:
+                    zones.append(str(calling_zone))
     clean_raw = str(raw_where).split("-")[-1] if raw_where is not None else ""
     if (
         not zones
@@ -309,6 +343,8 @@ def _thermo_switch_zones(
                 sw_cfg.get(CONF_WHERE), sw_cfg.get(CONF_BUS_INTERFACE)
             )
         except ValueError:
+            continue
+        if sw_zone == "0":
             continue
         zone_addr = Address(sw_zone, sw_if)
         zpad_addr = Address(f"0{sw_zone}", sw_if) if len(sw_zone) == 1 else None
@@ -483,7 +519,12 @@ class ZoneDiscovery:
             if not isinstance(cfg, dict):
                 continue
             addr = Address.from_config(dev_id, cfg)
-            if (zone := four_zone_central_zone(addr.clean_where)) is not None:
+            clean = (
+                canonical_central_zone(addr.clean_where)
+                if bool(cfg.get(CONF_CENTRAL, False))
+                else addr.clean_where
+            )
+            if (zone := four_zone_central_zone(clean)) is not None:
                 pairs.add((zone, _two_digit_interface(addr.interface)))
         try:
             registry = er.async_get(self._hass)
@@ -534,6 +575,8 @@ class ZoneDiscovery:
             and getattr(src, "_humidity_reported", False)
             and getattr(src, "_attr_current_humidity", None) is not None
         ):
+            if hasattr(dst, "_enable_humidity"):
+                dst._enable_humidity()
             dst._attr_current_humidity = src._attr_current_humidity
             dst._humidity_reported = True
         if not getattr(dst, "_local_offset_reported", False) and getattr(src, "_local_offset_reported", False):
@@ -612,7 +655,6 @@ class ZoneDiscovery:
         devices = dr.async_get(self._hass)
         cu_uid = f"{self._gateway.mac}-4-{cu_dev_id}"
         gw_mac = str(self._gateway.mac)
-        macs = {m for m in (self._runtime_mac, gw_mac) if m}
         output_entries: list[er.RegistryEntry] = []
         source_device_ids: set[str] = set()
         if source_device_id:
@@ -621,11 +663,10 @@ class ZoneDiscovery:
             uid = cand.unique_id or ""
             if cand.domain != Platform.SENSOR or not uid.endswith("-output-level"):
                 continue
-            after_mac = next(
-                (uid[len(m) + 1 :] for m in macs if uid.startswith(f"{m}-")),
-                "",
-            )
-            match = _ACTUATOR_OUTPUT_SUFFIX_RE.fullmatch(after_mac)
+            who, dev_id = parse_unique_id(uid, self._runtime_mac, gw_mac)
+            if who != "4":
+                continue
+            match = _ACTUATOR_OUTPUT_SUFFIX_RE.fullmatch(f"4-{dev_id}")
             if match is None:
                 continue
             m_zone, m_iface = match.groups()
@@ -783,10 +824,32 @@ class ZoneDiscovery:
                     ctx.address.key,
                 )
                 return False
+        msg_type = getattr(ctx.message, "message_type", None)
+        zone_pair = _zone_pair(ctx.address)
+        if ctx.source == "bus" and (
+            is_local_offset_release(ctx.message)
+            or (
+                is_pump_call(ctx.message)
+                and zone_pair is not None
+                and (
+                    zone_pair in self._switch_actuator_zones
+                    or any(
+                        s.startswith(("act:", "dim19"))
+                        for s in self._held.get(zone_pair, ())
+                    )
+                )
+            )
+        ):
+            LOGGER.debug(
+                "Deferring climate zone %s creation on non-telemetry WHO=4 frame (%s)",
+                ctx.address.key,
+                ctx.message,
+            )
+            return False
         if (
             ctx.source == "bus"
             and _zone_pair(ctx.address) in self._switch_actuator_zones
-            and getattr(ctx.message, "message_type", None) is None
+            and msg_type is None
         ):
             LOGGER.debug(
                 "Deferring climate zone %s creation on typeless WHO=4 frame (%s) for thermo switch zone (#785)",
@@ -808,11 +871,12 @@ class ZoneDiscovery:
                 if dim19 is not None and zone_pair is not None:
                     if self._accept_candidate_actuator(zone_pair):
                         return True
-                    events = self._held.setdefault(zone_pair, {})
-                    if dim19[2]:
+                    if dim19[2] is True:
+                        events = self._held.setdefault(zone_pair, {})
                         events.pop("dim19", None)
                         events["dim19"] = ctx.message
-                    else:
+                    elif dim19[2] is False:
+                        events = self._held.setdefault(zone_pair, {})
                         events.pop("dim19", None)
                         events.pop("dim19_off", None)
                         events["dim19_off"] = ctx.message
@@ -910,7 +974,10 @@ class ZoneDiscovery:
                 continue
             fixed_addr = canonical_central_zone(raw_addr)
             corrected = f"{prefix}{fixed_addr}"
-            if kept := registry.async_get_entity_id(entry.domain, entry.platform, corrected):
+            if corrected == str(entry.unique_id):
+                continue
+            kept = registry.async_get_entity_id(entry.domain, entry.platform, corrected)
+            if kept and kept != entry.entity_id:
                 removed_device_id = entry.device_id
                 self._hand_over_device_settings(removed_device_id, getattr(registry.async_get(kept), "device_id", None))
                 registry.async_remove(entry.entity_id)

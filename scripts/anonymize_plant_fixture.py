@@ -307,6 +307,10 @@ UNREDACTED_TRACE_HEADER = re.compile(
     r'|"redacted"\s*:\s*false[^\n]*"schema"\s*:\s*"myhome_bus_trace_v\d+"'
 )
 _MAX_DECOMPRESSED_CHECK_BYTES = 64 * 1024 * 1024
+_ORACLE_QEMU_WHO13_FRAMES = (
+    "*#13**10*192*168*1*1##",
+    "*#13**12*2*0*0*0*0*1##",
+)
 
 
 def _is_safe_who13_ipv4(octets: tuple[str, str, str, str]) -> bool:
@@ -366,6 +370,9 @@ def findings(text: str, data_file: bool = True, *, filename: str = "") -> list[s
     found: list[str] = []
     if ALLOW_SAMPLES in text:
         return found
+    if filename == "firmware_oracle.json" and '"generator": "own-firmware-oracle"' in text:
+        for qemu_frame in _ORACLE_QEMU_WHO13_FRAMES:
+            text = text.replace(qemu_frame, "")
     has_lan_ip = bool(PRIVATE_IP.search(text)) or any(
         not _is_safe_who13_ipv4((m.group(2), m.group(3), m.group(4), m.group(5)))
         for m in WHO13_IPV4.finditer(text)

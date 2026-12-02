@@ -91,6 +91,7 @@ import math
 import time
 from collections.abc import Mapping
 from datetime import datetime
+from functools import partial
 from typing import Any
 
 import voluptuous as vol
@@ -143,6 +144,7 @@ from .media_player_routing import (
     who22_routing_listener,
     zone_environment,
 )
+from .myhome_device import bind_entity_lifecycle
 from .sound_source import (
     MyHOMESoundSource,
     parse_station_slot,
@@ -150,6 +152,7 @@ from .sound_source import (
     who22_tuner_listener,
 )
 from .tuner_decode import parse_tuner_pictures
+from .where_grammar import bus_interface_from_message
 
 PARALLEL_UPDATES = 0
 
@@ -224,8 +227,9 @@ async def async_setup_entry(
         (f"{runtime.gateway.mac}-", f"{mac}-"),
     )
     for source in sound_sources:
-        source.async_on_remove(
-            runtime.router.subscribe("16", [source.device_key], source.handle_event)
+        bind_entity_lifecycle(
+            source,
+            partial(runtime.router.subscribe, "16", [source.device_key], source.handle_event),
         )
     if sound_sources:
         async_add_entities(sound_sources)
@@ -248,10 +252,18 @@ async def async_setup_entry(
         pre_message=route_pseudo_zones(runtime.router),
         route_keys=_sound_route_keys,
         key_suffix="#16",
-        accept=lambda ctx: not _is_source_where(ctx.address.clean_where),
+        accept=lambda ctx: (
+            ctx.address.interface is None
+            and _is_valid_zone_where(ctx.address.clean_where)
+        ),
         reject_registry_entry=(
-            lambda _entry, ctx: _is_source_where(ctx.address.clean_where)
-            and ctx.address.clean_where not in runtime.sound_sources
+            lambda _entry, ctx: not (
+                ctx.address.interface is None
+                and (
+                    _is_valid_zone_where(ctx.address.clean_where)
+                    or ctx.address.clean_where in runtime.sound_sources
+                )
+            )
         ),
     )
     # Audio zones are keyed "<zone>#16" in unique ids; the registry restore reads that key back.
@@ -312,7 +324,12 @@ def _coerce_tuner_station(value: Any) -> int:
 
 def _is_source_where(where: str) -> bool:
     """Return True when ``where`` is a matrix source input address (101-109)."""
-    return where.isdigit() and 101 <= int(where) <= 109
+    return where.isascii() and where.isdigit() and 101 <= int(where) <= 109
+
+
+def _is_valid_zone_where(where: str) -> bool:
+    """Return True when ``where`` is an individual WHO=16 amplifier address (01-99 / 1-99)."""
+    return where.isascii() and where.isdigit() and len(where) <= 2 and 1 <= int(where) <= 99
 
 
 def _prune_unchecked_tuner_entities(
@@ -362,9 +379,14 @@ def _zone_address(message: Any) -> Address | None:
     Reads ``where``, not ``zone``: ``where`` is the frame's address in every
     OWNd version, whereas ``zone`` is OWNd's reading of it, and a routing frame
     (``1ES``) must reach ``route_pseudo_zones`` whatever OWNd calls it.
+    Frames carrying F422 bus routing (``#4#II``) or any foreign ``where_param``
+    are rejected so they never create or route into local WHO=16 zones.
     """
     zone = getattr(message, "where", None)
     if not zone or getattr(message, "is_source_event", False):
+        return None
+    valid_iface, interface = bus_interface_from_message(message)
+    if not valid_iface or interface is not None:
         return None
     return Address(str(zone), key_suffix="#16")
 
@@ -483,32 +505,68 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         # MH200's) would otherwise leave every room looking off after a
         # restart, whatever the amplifier is doing. Gateways that do send it
         # get one frame for all zones instead of one per zone.
-        if not self._gateway_handler.profile_supports_who(16):
+        if not self._has_been_removed and not self._gateway_handler.profile_supports_who(16):
             await self.async_update()
 
     async def async_will_remove_from_hass(self) -> None:
-        """Drop this zone from the pool's books when the entity goes away.
+        """Update or clear this zone's pool bookkeeping when the entity goes away.
 
-        Removal happens on every integration reload, options change and
-        entity_id rename, none of which is a request to silence a room, so no
-        frame is sent: the amplifiers and the decoder keep playing and only
-        the group bookkeeping is cleared. A pending group-leave OFF is
-        cancelled outright rather than sent, for the same reason.
+        Removal happens on integration reload, options change, entity disable /
+        delete, and live ``entity_id`` rename, none of which is a request to
+        silence a room, so no frame is sent.  A live rename re-keys the pool so
+        active streams and groups survive seamlessly; any other removal releases
+        the zone from the pool and clears stale proxy / parked state on it and
+        any disbanded members.
         """
         self._cancel_pending_off()
         self._cancel_auto_off()
+        reg_entry = self.registry_entry
+        new_entity_id = (
+            reg_entry.entity_id
+            if (
+                reg_entry is not None
+                and not reg_entry.disabled
+                and isinstance(reg_entry.entity_id, str)
+                and reg_entry.entity_id
+                and reg_entry.entity_id != self.entity_id
+            )
+            else None
+        )
         runtime = self._runtime_data
         if runtime is not None:
             runtime.media_players.pop(self.entity_id, None)
         pool = self._get_pool()
         if pool:
-            leader_id = pool.get_leader(self.entity_id)
-            members = pool.get_members(self.entity_id)
-            await pool.release(self.entity_id)
-            for zone_id in [*members, *([leader_id] if leader_id else [])]:
+            group_peers = [
+                zone_id
+                for zone_id in (pool.get_group_members(self.entity_id) or ())
+                if zone_id != self.entity_id
+            ]
+            if new_entity_id is not None:
+                await pool.rename_zone(self.entity_id, new_entity_id)
+            else:
+                await pool.release(self.entity_id)
+                self._active_decoder = None
+                self._parked = False
+                self._wake_pending = False
+            for zone_id in group_peers:
                 zone_ent = runtime.media_players.get(zone_id) if runtime else None
-                if zone_ent is not None and zone_ent.hass is not None:
+                if zone_ent is None:
+                    continue
+                if (
+                    new_entity_id is None
+                    and not pool.is_leader(zone_id)
+                    and pool.get_leader(zone_id) is None
+                    and pool.owned_decoder(zone_id) is None
+                ):
+                    zone_ent._parked = False
+                    zone_ent._wake_pending = False
+                if zone_ent.hass is not None:
                     zone_ent.async_write_ha_state()
+        elif new_entity_id is None:
+            self._active_decoder = None
+            self._parked = False
+            self._wake_pending = False
         await super().async_will_remove_from_hass()
 
     async def async_play_media(self, media_type: str, media_id: str, **kwargs: Any) -> None:

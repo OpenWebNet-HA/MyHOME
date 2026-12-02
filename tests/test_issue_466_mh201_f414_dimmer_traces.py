@@ -668,8 +668,12 @@ def test_mh201_f414_pr828_full_what_2_to_10_ladder_clamps_and_dim1_recall() -> N
 
 async def test_mh201_f414_pr828_live_integration_replay_zero_bounce_1pct_and_cover_33(
     hass: HomeAssistant,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Replay the 200-frame PR #828 capture end-to-end: 27 lights + cover 33 + zero-bounce 1% turn_on."""
+    from custom_components.myhome import light as light_module
+
+    monkeypatch.setattr(light_module, "_BRIGHTNESS_REFRESH_TIMEOUT_S", 0.01)
     frames = _load_json(PR828_VERIFY_TRACE_PATH)["frames"]
 
     mac = "00:03:50:00:08:28"

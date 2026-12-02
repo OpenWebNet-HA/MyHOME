@@ -1,9 +1,10 @@
 """Test services module directly."""
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.auth.const import GROUP_ID_ADMIN, GROUP_ID_USER
+from homeassistant.core import Context, HomeAssistant
+from homeassistant.exceptions import ServiceValidationError, Unauthorized, UnknownUser
 
 from custom_components.myhome import services
 from custom_components.myhome.const import (
@@ -168,21 +169,21 @@ async def test_sweep_bus_queries_sent(hass: HomeAssistant, attach_gateway) -> No
 
     sent_raw = [str(call.args[0]) for call in mock_handler.send_status_request.await_args_list]
     assert sent_raw[:6] == [
-        "*#13**0##", "*#13**15##", "*#13**16##", "*#13**23##", "*#13**24##", "*#1013*0*1##",
+        "*#13**0##", "*#13**15##", "*#13**16##", "*#13**23##", "*#13**24##", "*#1013**1##",
     ]
     assert not any(raw.startswith(("*#1*", "*#2*", "*#4*", "*#5*", "*#16*")) for raw in sent_raw)
     mock_handler.send.assert_not_called()
-    # Energy Management (WHO 18) F520 discovery queries
+    # Energy Management (WHO 18) F520 discovery queries (DIM 51 total energy + DIM 113 instant power)
     assert "*#18*51*51##" in sent_raw
-    assert "*#18*51*1200##" in sent_raw
+    assert "*#18*51*113##" in sent_raw
     assert "*#18*52*51##" in sent_raw
-    assert "*#18*52*1200##" in sent_raw
+    assert "*#18*52*113##" in sent_raw
     assert "*#18*59*51##" in sent_raw
-    assert "*#18*59*1200##" in sent_raw
+    assert "*#18*59*113##" in sent_raw
     assert "*#18*71#0*51##" in sent_raw
-    assert "*#18*71#0*1200##" in sent_raw
+    assert "*#18*71#0*113##" in sent_raw
     assert "*#18*79#0*51##" in sent_raw
-    assert "*#18*79#0*1200##" in sent_raw
+    assert "*#18*79#0*113##" in sent_raw
 
 
 async def test_sweep_bus_profile_gating_and_force(hass: HomeAssistant, attach_gateway) -> None:
@@ -251,7 +252,7 @@ async def test_sweep_bus_follower_delegated_who1(hass: HomeAssistant, attach_gat
 
     mock_handler.send_paced.assert_awaited_once_with(["*#1*0##"])
     sent_raw = [str(call.args[0]) for call in mock_handler.send_status_request.await_args_list]
-    assert sent_raw == ["*#13**0##", "*#13**15##", "*#13**16##", "*#13**23##", "*#13**24##", "*#1013*0*1##"]
+    assert sent_raw == ["*#13**0##", "*#13**15##", "*#13**16##", "*#13**23##", "*#13**24##", "*#1013**1##"]
     mock_handler.send.assert_not_called()
 
 
@@ -396,8 +397,8 @@ async def test_sweep_bus_discovers_f520_active_power_sensor(hass: HomeAssistant,
             blocking=True,
         )
 
-        # 1. Verify sweep_bus sent Dimension 1200 query for address 52
-        assert "*#18*52*1200##" in sent_frames
+        # 1. Verify sweep_bus sent Dimension 113 instantaneous power query for address 52
+        assert "*#18*52*113##" in sent_frames
         assert "*#18*52*51##" in sent_frames
 
         # 2. In response to Dimension 1200 query, F520 reports active power on Dimension 113
@@ -788,6 +789,30 @@ async def test_valid_calls_still_queue_their_frames(hass: HomeAssistant, sending
     assert all(f.startswith(("*#13**#22*", "*#13**#0*")) for f in frames)
 
 
+@pytest.mark.parametrize("model", ("MyHomeServer1", "3488", "MH201", "F455", "L4686SDK"))
+async def test_sync_time_skips_dim0_write_on_dim22_only_gateways(
+    hass: HomeAssistant, attach_gateway, model: str
+) -> None:
+    """MyHomeServer1, 3488, MH201, F455, and L4686SDK skip empty-WHERE *#13**#0*...## in sync_time."""
+    from unittest.mock import AsyncMock
+
+    await async_setup_services(hass)
+    gw = MagicMock()
+    gw.is_follower = False
+    gw.model = model
+    gw._model_key = model.upper()
+    gw.send = AsyncMock()
+    gw_mac = f"00:03:50:aa:cc:{len(model):02d}"
+    attach_gateway(gw_mac, gw)
+
+    await hass.services.async_call(
+        DOMAIN, SERVICE_SYNC_TIME, {ATTR_GATEWAY: gw_mac}, blocking=True
+    )
+    sent = [str(call.args[0]) for call in gw.send.await_args_list]
+    assert len(sent) == 1
+    assert sent[0].startswith("*#13**#22*")
+
+
 async def test_newline_after_frame(hass, sending_gateway):
     # Deliberately invalid service input: published frame (test_services.py:777) plus a pasted newline.
     with pytest.raises(ServiceValidationError) as exc:
@@ -884,3 +909,165 @@ def test_destructive_frame_reason_returns_none_without_ownd_classifier(monkeypat
     """When running against an older OWNd without destructive_frame_reason, helper returns None."""
     monkeypatch.setattr(services, "_ownd_destructive_frame_reason", None)
     assert services.destructive_frame_reason("*22*1*1##") is None
+
+
+async def test_send_message_requires_admin_user(hass: HomeAssistant, sending_gateway) -> None:
+    """myhome.send_message rejects non-admin and unknown users while allowing admins and system contexts."""
+    # HA marks the very first created user as owner (always admin), so create
+    # the owner before non-owner admin and regular users.
+    owner_user = await hass.auth.async_create_user("Owner", group_ids=[GROUP_ID_ADMIN])
+    admin_user = await hass.auth.async_create_user("Admin User", group_ids=[GROUP_ID_ADMIN])
+    regular_user = await hass.auth.async_create_user("Regular User", group_ids=[GROUP_ID_USER])
+    assert owner_user.is_owner is True
+    assert admin_user.is_owner is False
+    assert admin_user.is_admin is True
+    assert regular_user.is_admin is False
+
+    # Non-admin user is refused before dispatching commands or status requests
+    for frame in ("*1*1*12##", "*#13**15##"):
+        with pytest.raises(Unauthorized):
+            await hass.services.async_call(
+                DOMAIN,
+                SERVICE_SEND_MESSAGE,
+                {ATTR_MESSAGE: frame},
+                blocking=True,
+                context=Context(user_id=regular_user.id),
+            )
+    sending_gateway.send.assert_not_awaited()
+    sending_gateway.send_status_request.assert_not_awaited()
+
+    # Unknown user_id is also refused without sending anything
+    with pytest.raises(UnknownUser):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_SEND_MESSAGE,
+            {ATTR_MESSAGE: "*1*1*12##"},
+            blocking=True,
+            context=Context(user_id="nonexistent-user-id"),
+        )
+    sending_gateway.send.assert_not_awaited()
+
+    # Admin user succeeds for both commands and status requests
+    await hass.services.async_call(
+        DOMAIN,
+        SERVICE_SEND_MESSAGE,
+        {ATTR_MESSAGE: "*1*1*12##"},
+        blocking=True,
+        context=Context(user_id=admin_user.id),
+    )
+    assert [str(c.args[0]) for c in sending_gateway.send.await_args_list] == ["*1*1*12##"]
+
+    await hass.services.async_call(
+        DOMAIN,
+        SERVICE_SEND_MESSAGE,
+        {ATTR_MESSAGE: "*#13**15##"},
+        blocking=True,
+        context=Context(user_id=admin_user.id),
+    )
+    assert [str(c.args[0]) for c in sending_gateway.send_status_request.await_args_list] == [
+        "*#13**15##"
+    ]
+
+    # System context (no user_id, e.g., automations) continues to succeed
+    sending_gateway.send.reset_mock()
+    await hass.services.async_call(
+        DOMAIN,
+        SERVICE_SEND_MESSAGE,
+        {ATTR_MESSAGE: "*1*0*12##"},
+        blocking=True,
+        context=Context(),
+    )
+    assert [str(c.args[0]) for c in sending_gateway.send.await_args_list] == ["*1*0*12##"]
+
+
+async def test_sync_time_and_sweep_bus_require_admin_user(
+    hass: HomeAssistant, sending_gateway
+) -> None:
+    """myhome.sync_time and myhome.sweep_bus reject non-admin/unknown users and allow admins/system."""
+    from custom_components.myhome.services import SERVICE_SWEEP_BUS, SERVICE_SYNC_TIME
+
+    sending_gateway.is_follower = False
+    sending_gateway.send_paced = AsyncMock()
+    owner_user = await hass.auth.async_create_user("Owner", group_ids=[GROUP_ID_ADMIN])
+    admin_user = await hass.auth.async_create_user("Admin User", group_ids=[GROUP_ID_ADMIN])
+    regular_user = await hass.auth.async_create_user("Regular User", group_ids=[GROUP_ID_USER])
+    assert owner_user.is_owner is True
+    assert admin_user.is_admin is True
+    assert regular_user.is_admin is False
+
+    for svc in (SERVICE_SYNC_TIME, SERVICE_SWEEP_BUS):
+        with pytest.raises(Unauthorized):
+            await hass.services.async_call(
+                DOMAIN,
+                svc,
+                {},
+                blocking=True,
+                context=Context(user_id=regular_user.id),
+            )
+        with pytest.raises(UnknownUser):
+            await hass.services.async_call(
+                DOMAIN,
+                svc,
+                {},
+                blocking=True,
+                context=Context(user_id="nonexistent-user-id"),
+            )
+    sending_gateway.send.assert_not_awaited()
+    sending_gateway.send_status_request.assert_not_awaited()
+    sending_gateway.send_paced.assert_not_awaited()
+
+    # Admin user succeeds for both services
+    await hass.services.async_call(
+        DOMAIN,
+        SERVICE_SYNC_TIME,
+        {},
+        blocking=True,
+        context=Context(user_id=admin_user.id),
+    )
+    assert sending_gateway.send.await_count >= 1
+
+    with patch("custom_components.myhome.services.asyncio.sleep", AsyncMock()):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_SWEEP_BUS,
+            {},
+            blocking=True,
+            context=Context(user_id=admin_user.id),
+        )
+    sending_gateway.send_paced.assert_awaited_once()
+
+    # System context (e.g. automations) also succeeds
+    sending_gateway.send.reset_mock()
+    await hass.services.async_call(
+        DOMAIN,
+        SERVICE_SYNC_TIME,
+        {},
+        blocking=True,
+        context=Context(),
+    )
+    assert sending_gateway.send.await_count >= 1
+
+
+async def test_stop_cover_calibration_does_not_lazy_import_cover(hass: HomeAssistant) -> None:
+    """stop_cover_calibration delegates directly to cover_calibration without importing cover.py."""
+    import sys
+
+    await async_setup_services(hass)
+    saved_cover = sys.modules.pop("custom_components.myhome.cover", None)
+    try:
+        with patch(
+            "custom_components.myhome.services.async_stop_cover_calibration",
+            AsyncMock(return_value=True),
+        ) as stop:
+            await hass.services.async_call(
+                DOMAIN,
+                "stop_cover_calibration",
+                {ATTR_GATEWAY: "00:03:50:aa:bb:cc"},
+                blocking=True,
+            )
+        assert "custom_components.myhome.cover" not in sys.modules
+        stop.assert_awaited_once_with(hass, gateway_mac="00:03:50:aa:bb:cc")
+    finally:
+        if saved_cover is not None:
+            sys.modules["custom_components.myhome.cover"] = saved_cover
+

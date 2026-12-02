@@ -7,8 +7,10 @@ Hardware Verification & Caveats (BTicino F461 `2.0.11` live captures `2026-10-18
     on the TCP command session are NACKed or parsed as dimension reads, whereas `#DIM` write
     frames (`*#1*WHERE*#1*level*speed##`, `*#2*WHERE*#11#001*pos##`, `*#4*WHERE*#0*TTTT##`)
     are ACKed in ~83–126 ms and forwarded to the SCS bus.
-  - Conversely, `WHO=18` (`bt_energy` / `bt_supervisione`) **does** accept un-hashed dimension
-    response frames (`*#18*WHERE*113*W##`, `51..54`, `1200#1`), which are ACKed on F461.
+  - Conversely, `WHO=18` (`bt_supervisione` / `coso` `libplug_energy_tr.so`) treats incoming
+    un-hashed `*#18*WHERE*DIM*VAL##` frames on the command session as dimension READs or NACKs
+    them rather than injecting meter reports (`supports_who18_response_injection=False` on all
+    binary-verified gateways).
 - **WHO=2 virtual covers**: Physical F461 gateways immediately broadcast command-translation
   bursts (`*2*1000#0*WHERE##` followed by `*2*1000#1/2*WHERE##`, and for `#11#001` level
   writes `*#2*WHERE*#11#001#1*pos##`) on the event monitor session before returning `ACK` or
@@ -37,6 +39,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import voluptuous as vol
+from homeassistant.components.diagnostics import REDACTED
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     CONF_ATTRIBUTE,
@@ -511,6 +514,14 @@ class ExposeBinding:
             subentry_id=subentry_id,
         )
 
+    def _anonymized_entity_id(self) -> str | None:
+        """Return a domain-preserving anonymized entity_id for diagnostics."""
+        if not self.entity_id:
+            return None
+        domain = self.entity_id.partition(".")[0]
+        suffix = f"who{self.who}_{self.where}" if self.where else f"who{self.who}"
+        return f"{domain}.exposed_{suffix}"
+
     def as_diagnostics_dict(self, hass: HomeAssistant | None = None) -> dict[str, Any]:
         """Serialize binding configuration and runtime telemetry for diagnostics."""
         cur_state: str | None = None
@@ -522,7 +533,7 @@ class ExposeBinding:
             "who": self.who,
             "where": self.where,
             "dimension": self.dimension,
-            "entity_id": self.entity_id,
+            "entity_id": self._anonymized_entity_id(),
             "attribute": self.attribute,
             "current_ha_state": cur_state,
             "cooldown": self.cooldown,
@@ -541,7 +552,7 @@ class ExposeBinding:
                 )
             ),
             "source": self.source,
-            "subentry_id": self.subentry_id,
+            "subentry_id": REDACTED if self.subentry_id else None,
             "last_sent_value": self.last_sent_value,
             "last_sent_at": self.last_sent_at,
             "sent_count": self.sent_count,

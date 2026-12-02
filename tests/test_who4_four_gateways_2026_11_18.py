@@ -4,8 +4,9 @@
   unit). The setup form suggests the model name MyHomeServer1 for a gateway typed by hand,
   and under that name the 3488 is asked what it answers: it refuses ``*#4*0##`` at once and
   ``*#4*#0##`` after 2.07 s (no central unit), and answers ``*#4*0#0*20##`` and each zone read.
-* What a zone found on the bus offers. ``myhome.yaml`` says whether a zone cools (``cool:``,
-  false unless stated); the bus did not, and every zone found on it offered ``cool``: on the
+* What a zone found on the bus offers. Explicit ``cool: true/false`` in ``myhome.yaml`` pins
+  whether a zone cools (omitting it matches bus discovery); previously the bus did not learn
+  it and every zone found on it offered ``cool``: on the
   29 heating-only zones of that plant Home Assistant offered a mode that stops the floor
   heating (``*4*0*49##`` after ``cool`` on zone 49). The valve status tells them apart:
   ``*#4*Z*19*CV*HV##`` has 0 on the conditioning side of a zone with no actuator there, and
@@ -143,7 +144,7 @@ def test_a_zone_found_on_the_bus_cools_once_its_valve_status_shows_a_conditionin
     no_entity_base: None, where: str, frame: str, cools: bool
 ) -> None:
     zone = _found_zone(where)
-    assert zone.hvac_modes == [HVACMode.OFF, HVACMode.AUTO, HVACMode.HEAT]  # as `myhome.yaml` takes a zone by default
+    assert zone.hvac_modes == [HVACMode.OFF, HVACMode.AUTO, HVACMode.HEAT]  # heating-only until cooling is seen (same as myhome.yaml omitting `cool:`)
     _replay(zone, [frame])
     assert (HVACMode.COOL in zone.hvac_modes) is cools
     assert zone.extra_state_attributes.get("cooling_seen") is (True if cools else None)

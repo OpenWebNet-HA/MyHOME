@@ -189,7 +189,13 @@ async def identify_gateway(gateway: typing.Any) -> GatewayIdentity:
             # A shared code (WHO13_SHARED_DEVICE_TYPES) names no model: ask WHO=1013 (#420)
             if code13 and read_who13(code13).shared:
                 for reply in await _ask(OWNGatewayDiagnosticCommand.request_diagnostic_object_model()):
-                    if getattr(reply, "who", None) == 1013 and getattr(reply, "object_model", None):
+                    dim_val = getattr(reply, "dimension_value", None)
+                    if (
+                        getattr(reply, "who", None) == 1013
+                        and getattr(reply, "where", None) in (None, "")
+                        and (not isinstance(dim_val, (list, tuple)) or len(dim_val) in (1, 4))
+                        and getattr(reply, "object_model", None)
+                    ):
                         code1013 = code1013 or str(reply.object_model)
             if mac_request_is_safe(code13, code1013):
                 for reply in await _ask(OWNGatewayCommand.request_mac_address()):
@@ -404,26 +410,42 @@ class ConfigFlowDiscoveryMixin:
                 new_data = {**entry.data}
                 new_data[CONF_HOST] = address
                 new_data[CONF_PORT] = port
-                if CONF_PASSWORD in user_input:
-                    new_data[CONF_PASSWORD] = user_input.get(CONF_PASSWORD) or None
+                new_data[CONF_PASSWORD] = user_input.get(CONF_PASSWORD) or None
                 return self.async_update_reload_and_abort(  # type: ignore[attr-defined]
                     entry,
                     data=new_data,
                     reason="reconfigure_successful",
                 )
 
+        submitted = user_input if (errors and user_input is not None) else None
         schema = flow_schema(
             {
-                Required(CONF_HOST, default=entry.data.get(CONF_HOST, "")): str,
-                Required(CONF_PORT, default=entry.data.get(CONF_PORT, 20000)): All(
-                    Coerce(int), Range(min=1, max=65535)
-                ),
+                Required(
+                    CONF_HOST,
+                    default=(
+                        submitted.get(CONF_HOST, "")
+                        if submitted is not None
+                        else entry.data.get(CONF_HOST, "")
+                    ),
+                ): str,
+                Required(
+                    CONF_PORT,
+                    default=(
+                        submitted.get(CONF_PORT, 20000)
+                        if submitted is not None
+                        else entry.data.get(CONF_PORT, 20000)
+                    ),
+                ): All(Coerce(int), Range(min=1, max=65535)),
                 vol.Optional(
                     CONF_PASSWORD,
                     description={
-                        "suggested_value": entry.data.get(CONF_PASSWORD) or ""
+                        "suggested_value": (
+                            submitted.get(CONF_PASSWORD) or ""
+                            if submitted is not None
+                            else (entry.data.get(CONF_PASSWORD) or "")
+                        )
                     },
-                ): str,
+                ): vol.Maybe(str),
             }
         )
 
@@ -799,11 +821,18 @@ class ConfigFlowDiscoveryMixin:
                 return await self.async_step_test_connection()
             errors["port"] = "invalid_port"
 
+        suggested_port = (
+            user_input.get(CONF_PORT, 20000)
+            if errors and user_input is not None
+            else 20000
+        )
         return self.async_show_form(  # type: ignore[attr-defined]
             step_id="port",
             data_schema=flow_schema(
                 {
-                    Required(CONF_PORT, description={"suggested_value": 20000}): int,
+                    Required(
+                        CONF_PORT, description={"suggested_value": suggested_port}
+                    ): int,
                 }
             ),
             description_placeholders={

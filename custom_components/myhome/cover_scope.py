@@ -14,6 +14,7 @@ from homeassistant.helpers.event import async_call_later, async_track_state_chan
 from OWNd.message import OWNMessage
 
 from .const import BUS_ROUTING, DOMAIN, PACED_FANOUT_DELAY, area_of_where
+from .myhome_device import bind_entity_lifecycle
 from .where_grammar import canonical_point_spelling, normalize_where
 
 if TYPE_CHECKING:
@@ -91,16 +92,22 @@ class CoverFamily:
         self._covers: list[MyHOMECover] = []
 
     def add(self, cover: MyHOMECover) -> None:
-        self._covers.append(cover)
         cover._family = self
 
         @callback
-        def _removed() -> None:
-            if cover in self._covers:
-                self._covers.remove(cover)
-            self.membership_changed()
+        def _attach() -> CALLBACK_TYPE:
+            if cover not in self._covers:
+                self._covers.append(cover)
 
-        cover.async_on_remove(_removed)
+            @callback
+            def _removed() -> None:
+                if cover in self._covers:
+                    self._covers.remove(cover)
+                self.membership_changed()
+
+            return _removed
+
+        bind_entity_lifecycle(cover, _attach)
 
     def members(self, scope: CoverScope) -> list[MyHOMECover]:
         return [c for c in self._covers if scope.contains(c)]
@@ -165,6 +172,8 @@ class MyHOMEScopeCover(MyHOMECover):
     async def async_added_to_hass(self) -> None:
         self._added = True
         await super().async_added_to_hass()  # ends with membership_changed(): follows the members
+        if self._family is None:
+            self._follow_members()
 
     @callback
     def _follow_members(self) -> None:
@@ -172,13 +181,24 @@ class MyHOMEScopeCover(MyHOMECover):
         if self._unsub_members is not None:
             self._unsub_members()
             self._unsub_members = None
-        if self._members():
+        members = self._members()
+        if members:
             self._stop_live_refresh()
         if not self._added:
             return
-        if entity_ids := [m.entity_id for m in self._members() if m.entity_id]:
+        if entity_ids := [m.entity_id for m in members if m.entity_id]:
             self._cancel_run_timeout()
             self._unsub_members = async_track_state_change_event(self.hass, entity_ids, self._member_changed)
+        elif (
+            not members
+            and (self._attr_is_opening or self._attr_is_closing)
+            and not self._is_tilting
+            and self._pending_cmd != "stop"
+            and (self._stop_task is None or self._stop_task.done())
+        ):
+            self._watch_run()
+            if self._live_refresh_unsub is None:
+                self._start_live_refresh()
         self._publish_state()
 
     @callback
@@ -315,9 +335,29 @@ class MyHOMEScopeCover(MyHOMECover):
                 if member._run_generation == m_gen and not member._is_scope_excluded() and not member._advanced:
                     member._abort_motion()
             return written
-        now_scope = time.monotonic()
-        for member in self._members():
-            member._note_scope_run_for_unconfirmed(now_scope, opening)
+        scope_gen = gen_box[0]
+        if isinstance(written, asyncio.Future):
+
+            @callback
+            def _on_scope_written(fut: asyncio.Future[Any]) -> None:
+                if fut.cancelled() or fut.exception() is not None:
+                    return
+                if self._run_generation != scope_gen:
+                    return
+                res = fut.result()
+                write_ts = (
+                    float(res)
+                    if isinstance(res, (int, float)) and not isinstance(res, bool)
+                    else time.monotonic()
+                )
+                for member in self._members():
+                    member._note_scope_run_for_unconfirmed(write_ts, opening)
+
+            written.add_done_callback(_on_scope_written)
+        else:
+            now_scope = time.monotonic()
+            for member in self._members():
+                member._note_scope_run_for_unconfirmed(now_scope, opening)
         for member, m_gen in follower_gens:
             if (
                 member._run_generation == m_gen
@@ -357,6 +397,7 @@ class MyHOMEScopeCover(MyHOMECover):
                 if member._is_scope_excluded() and not (
                     member._attr_is_opening or member._attr_is_closing
                 ):
+                    member._clear_scope_run_window()
                     continue
                 # Cancel each member's end-of-run settle and track the scope stop write
                 # so known members freeze (even without relayed stop frames or inside
@@ -364,6 +405,7 @@ class MyHOMEScopeCover(MyHOMECover):
                 member._begin_stop(scope_where=self._full_where)
                 follower_gens.append((member, member._run_generation))
             else:
+                member._clear_scope_run_window()
                 member._cancel_stop_task()
         for leader, leader_gen in tilting_leaders:
             leader._pulse_stop_inflight_gen = leader_gen

@@ -232,6 +232,49 @@ class DecoderAllocationMixin:
             return (decoder, self._decoder_map[decoder])
         return None
 
+    def _rename_zone_locked(self, old_entity_id: str, new_entity_id: str) -> bool:
+        """Re-key every pool record from ``old_entity_id`` to ``new_entity_id``."""
+        if not old_entity_id or not new_entity_id or old_entity_id == new_entity_id:
+            return False
+        changed = False
+        for dec_id, owner in self._assignments.items():
+            if owner == old_entity_id:
+                self._assignments[dec_id] = new_entity_id
+                changed = True
+        if old_entity_id in self._groups:
+            self._groups[new_entity_id] = self._groups.pop(old_entity_id)
+            changed = True
+        for members in self._groups.values():
+            if old_entity_id in members:
+                members.remove(old_entity_id)
+                members.add(new_entity_id)
+                changed = True
+        if old_entity_id in self._environments:
+            self._environments[new_entity_id] = self._environments.pop(old_entity_id)
+            changed = True
+        if old_entity_id in self._unconfirmed:
+            self._unconfirmed.remove(old_entity_id)
+            self._unconfirmed.add(new_entity_id)
+            changed = True
+        if old_entity_id in self._displaced_zones:
+            self._displaced_zones.remove(old_entity_id)
+            self._displaced_zones.add(new_entity_id)
+            changed = True
+        if old_entity_id in self._former_leaders:
+            self._former_leaders[new_entity_id] = self._former_leaders.pop(old_entity_id)
+            changed = True
+        for zone_id, (leader_id, ts) in list(self._former_leaders.items()):
+            if leader_id == old_entity_id:
+                self._former_leaders[zone_id] = (new_entity_id, ts)
+                changed = True
+        if changed:
+            LOGGER.info(
+                "DecoderPool: renamed zone %s -> %s",
+                old_entity_id,
+                new_entity_id,
+            )
+        return changed
+
     def books(self) -> dict[str, Any]:
         """Return a copy of the books (assignments, sources, groups, environments), as saved."""
         return self._snapshot()

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import itertools
+import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.core import CALLBACK_TYPE, callback
@@ -30,10 +32,13 @@ __all__ = [
     "entity_key",
     "is_lockable_entity",
     "is_valid_point_where",
+    "is_who1_status_poll_reply",
     "normalize_iface",
     "parse_hash_group",
     "point_area",
     "split_point_key",
+    "who1_bus_gateways",
+    "who1_poll_targets_entity",
 ]
 
 _AREA_WHERES = frozenset({"00", "1", "2", "3", "4", "5", "6", "7", "8", "9", "100"})
@@ -188,6 +193,139 @@ def actuator_locks_of(handler: Any) -> ActuatorLockManager | None:
     return None
 
 
+def who1_bus_gateways(handler: Any) -> tuple[Any, ...]:
+    """Return candidate gateways on this bus that may hold WHO=1 sweeps or in-flight polls."""
+    if handler is None:
+        return ()
+    pri_fn = getattr(handler, "_get_primary_gateway", None)
+    pri_gw = (
+        pri_fn()
+        if callable(pri_fn) and getattr(handler, "is_follower", False) is True
+        else None
+    )
+    root = pri_gw if pri_gw is not None else handler
+    sec_fn = getattr(root, "_get_secondary_for_who", None)
+    stb_fn = getattr(root, "_get_standby_gateway", None)
+    candidates: list[Any] = [
+        handler,
+        pri_gw,
+        sec_fn(1) if callable(sec_fn) else None,
+        stb_fn() if callable(stb_fn) else None,
+    ]
+    root_hass = getattr(root, "hass", None)
+    root_mac = getattr(root, "mac", None)
+    if root_hass is not None and root_mac:
+        from .topology import dependents
+
+        for dep in dependents(root_hass, root_mac):
+            dep_gw = getattr(getattr(dep, "runtime_data", None), "gateway", None)
+            if dep_gw is not None:
+                candidates.append(dep_gw)
+    seen: set[int] = set()
+    result: list[Any] = []
+    for cand in candidates:
+        if cand is not None and id(cand) not in seen:
+            seen.add(id(cand))
+            result.append(cand)
+    return tuple(result)
+
+
+def who1_poll_targets_entity(
+    entity: Any,
+    sent: Any,
+    *,
+    is_own_point: Callable[[Any], bool] | None = None,
+) -> bool:
+    """Return True if a WHO=1 status/dimension poll ``sent`` covers ``entity`` (point or scope)."""
+    own_check = (
+        is_own_point if is_own_point is not None else getattr(entity, "_is_own_point_event", None)
+    )
+    if callable(own_check) and own_check(sent):
+        return True
+    raw_where = expose_message_where(sent)
+    if not raw_where:
+        return False
+    # Unrouted General '0' addresses the complete Lighting system (main bus + #4#II local buses;
+    # WHO_1.pdf §2.3 & F461 DALI capture tests/fixtures/plants/issue_288_f461_dali_dt8).
+    if raw_where == "0":
+        return True
+    base, sep, sent_iface_raw = raw_where.rpartition("#4#")
+    entity_iface = getattr(entity, "_interface", None)
+    own_iface = _normalize_iface(entity_iface)
+    if sep:
+        sent_iface = _normalize_iface(sent_iface_raw)
+        if sent_iface is None or entity_iface is None or sent_iface != own_iface:
+            return False
+        scope_where = base.strip()
+    else:
+        if entity_iface is not None:
+            return False
+        sent_iface = None
+        scope_where = raw_where
+    if scope_where == "0":
+        return True
+    entity_where = str(getattr(entity, "_where", ""))
+    if scope_where in _AREA_WHERES:
+        own_canon = canonical_point_spelling(normalize_where(entity_where) or entity_where)
+        return _is_valid_point_where(own_canon) and _point_area(own_canon) == scope_where
+    grp = _parse_hash_group(scope_where)
+    if grp is not None:
+        handler = getattr(entity, "_gateway_handler", None)
+        mgr = actuator_locks_of(handler)
+        if mgr is not None and _entity_key(entity) in mgr._resolve_group_keys(grp, sent_iface):
+            return True
+        grp_key = f"{grp}#4#{sent_iface}" if sent_iface is not None else grp
+        own_canon = canonical_point_spelling(normalize_where(entity_where) or entity_where)
+        own_ptp = f"{own_canon}#4#{own_iface}" if own_iface is not None else own_canon
+        return any(
+            own_ptp
+            in (getattr(getattr(h, "_resync_manager", None), "group_members", None) or {}).get(
+                grp_key, ()
+            )
+            for h in who1_bus_gateways(handler)
+        )
+    return False
+
+
+def is_who1_status_poll_reply(
+    entity: Any,
+    message: Any,
+    *,
+    dimension: int | None = None,
+    is_own_point: Callable[[Any], bool] | None = None,
+) -> bool:
+    """Return True when ``message`` is a reply to a WHO=1 status/dimension poll or sweep."""
+    if getattr(message, "_from_status_request", False) is True:
+        return True
+    allowed_dims: tuple[int | None, ...] = (
+        (None, 1, 4) if dimension in (None, 1, 4) else (dimension,)
+    )
+    now = time.monotonic()
+
+    def _matches(sent: Any) -> bool:
+        return (
+            getattr(sent, "who", None) == 1
+            and (
+                getattr(sent, "is_dimension_request", False) is True
+                or getattr(sent, "is_status_request", False) is True
+            )
+            and getattr(sent, "dimension", None) in allowed_dims
+            and who1_poll_targets_entity(entity, sent, is_own_point=is_own_point)
+        )
+
+    for h in who1_bus_gateways(getattr(entity, "_gateway_handler", None)):
+        if getattr(h, "sweep_active", False) is True:
+            return True
+        pool = getattr(h, "_command_pool", None)
+        for sent in tuple(getattr(pool, "_in_flight_messages", ())):
+            if _matches(sent):
+                return True
+        for ts, sent in tuple(getattr(pool, "_recent_who1_polls", ())):
+            if now - ts <= 1.0 and _matches(sent):
+                return True
+    return False
+
+
 class ActuatorLockManager:
     """Tracks WHO=14 and Dimension 10 actuator lock state across WHO=1 and WHO=2 endpoints."""
 
@@ -326,6 +464,19 @@ class ActuatorLockManager:
                     ent.handle_actuator_lock(locked)
                 elif getattr(ent, "_actuator_locked", None) is not locked:
                     apply_actuator_lock_state(ent, locked)
+        if any(
+            self._locks.get(key) is True and key not in self._observed_keys
+            for key in touched_keys
+        ):
+            self._notify_secondary_startup_catchup()
+
+    def _notify_secondary_startup_catchup(self) -> None:
+        """Trigger secondary startup lock catch-up when primary already finished discovery."""
+        init_done = getattr(self.handler, "_initial_discovery_done", None)
+        if init_done is not None and init_done.is_set():
+            catchup_fn = getattr(self.handler, "_schedule_secondary_startup_lock_catchup", None)
+            if callable(catchup_fn):
+                catchup_fn()
 
     def evacuate_secondary_entities(self) -> None:
         """Re-home still-loaded secondary entities and bus locks before primary unload."""
@@ -365,11 +516,31 @@ class ActuatorLockManager:
             for entry in entries
         )
 
-    def _apply_observed_key(self, key: tuple[str, str | None], locked: bool) -> None:
+    def _discard_deferred_startup_lock(self, key: tuple[str, str | None]) -> None:
+        """Discard ``key`` from deferred startup lock re-application across this bus."""
+        own_deferred = getattr(self.handler, "_deferred_startup_lock_keys", None)
+        if isinstance(own_deferred, set):
+            own_deferred.discard(key)
+        for entry in self._bus_config_entries():
+            rt = get_runtime_data(entry)
+            gw = getattr(rt, "gateway", None) if rt is not None else None
+            deferred = getattr(gw, "_deferred_startup_lock_keys", None)
+            if isinstance(deferred, set):
+                deferred.discard(key)
+
+    def _apply_observed_key(
+        self,
+        key: tuple[str, str | None],
+        locked: bool,
+        *,
+        explicit_unlock: bool = False,
+    ) -> None:
         """Record a live bus lock observation on ``key`` and notify registered entities."""
         self._locks[key] = locked
         self._lock_seq[key] = next(_LOCK_SEQ)
         self._observed_keys.add(key)
+        if explicit_unlock and not locked:
+            self._discard_deferred_startup_lock(key)
         for entity in list(self._entities.get(key, ())):
             entity.handle_actuator_lock(locked)
 
@@ -517,7 +688,7 @@ class ActuatorLockManager:
             applied = False
             for key in self._tracked_keys_on_iface(iface):
                 if not self._is_key_exposed(key):
-                    self._apply_observed_key(key, locked)
+                    self._apply_observed_key(key, locked, explicit_unlock=not locked)
                     applied = True
             return applied
 
@@ -525,7 +696,7 @@ class ActuatorLockManager:
             applied = False
             for key in self._tracked_keys_on_iface(iface):
                 if _point_area(key[0]) == base and not self._is_key_exposed(key):
-                    self._apply_observed_key(key, locked)
+                    self._apply_observed_key(key, locked, explicit_unlock=not locked)
                     applied = True
             return applied
 
@@ -536,14 +707,14 @@ class ActuatorLockManager:
             applied = False
             for key in self._resolve_group_keys(group_where, iface):
                 if not self._is_key_exposed(key):
-                    self._apply_observed_key(key, locked)
+                    self._apply_observed_key(key, locked, explicit_unlock=not locked)
                     applied = True
             return applied
 
         key = _split_point_key(base, iface)
         if not key[0] or self._is_key_exposed(key):
             return False
-        self._apply_observed_key(key, locked)
+        self._apply_observed_key(key, locked, explicit_unlock=not locked)
         return True
 
     @callback
@@ -569,6 +740,8 @@ class ActuatorLockManager:
             for entity in list(self._entities.get(key, ())):
                 if getattr(entity, "_actuator_locked", None) is None:
                     apply_actuator_lock_state(entity, lock_state)
+            if lock_state:
+                self._notify_secondary_startup_catchup()
             return
 
         self._apply_observed_key(key, lock_state)
@@ -583,6 +756,7 @@ class ActuatorLockManager:
         self._locks[key] = False
         self._lock_seq[key] = next(_LOCK_SEQ)
         self._observed_keys.add(key)
+        self._discard_deferred_startup_lock(key)
         for entity in list(self._entities.get(key, ())):
             changed = False
             if getattr(entity, "_actuator_locked", None) is True:
@@ -590,9 +764,12 @@ class ActuatorLockManager:
                 changed = True
             if getattr(entity, "_actuation_unconfirmed", False) is True:
                 setattr(entity, "_actuation_unconfirmed", False)
-                setattr(entity, "_scope_run_active_until", None)
                 changed = True
             if changed:
+                if hasattr(entity, "_clear_scope_run_window"):
+                    entity._clear_scope_run_window()
+                elif hasattr(entity, "_scope_run_active_until"):
+                    setattr(entity, "_scope_run_active_until", None)
                 entity._publish_state()
 
     def is_locked(self, where: Any, interface: Any = None) -> bool | None:
@@ -602,6 +779,59 @@ class ActuatorLockManager:
         if not key[0]:
             return None
         return self._locks.get(key)
+
+    def locked_keys(
+        self,
+        *,
+        whos: frozenset[int] | set[int] | None = None,
+        include_unregistered: bool = True,
+    ) -> list[tuple[str, str | None]]:
+        """Return non-exposed ``(where, iface)`` keys currently tracked as locked."""
+        self._sync_secondary_gateways()
+        who_strs = {str(w) for w in whos} if whos is not None else None
+        result: list[tuple[str, str | None]] = []
+        for key, locked in sorted(
+            self._locks.items(), key=lambda item: (item[0][1] or "", item[0][0])
+        ):
+            if locked is not True or self._is_key_exposed(key):
+                continue
+            ents = self._entities.get(key)
+            if ents:
+                if who_strs is not None and not any(
+                    str(getattr(ent, "_who", "")) in who_strs for ent in ents
+                ):
+                    continue
+            else:
+                if not include_unregistered:
+                    continue
+                if who_strs is not None and not ({"1", "2"} & who_strs):
+                    continue
+            result.append(key)
+        return result
+
+    def dim10_lock_poll_targets(self) -> list[tuple[str, str | None]]:
+        """Return locked ``WHO = 2`` Dimension 10 cover keys whose lock can be re-read via ``*#2*WHERE*10##``."""
+        self._sync_secondary_gateways()
+        targets: list[tuple[str, str | None]] = []
+        for key, locked in sorted(
+            self._locks.items(), key=lambda item: (item[0][1] or "", item[0][0])
+        ):
+            if locked is not True or self._is_key_exposed(key):
+                continue
+            ents = self._entities.get(key)
+            if not ents:
+                continue
+            if any(
+                str(getattr(ent, "_who", "")) == "2"
+                and getattr(ent, "_platform", None) == "cover"
+                and (
+                    getattr(ent, "_advanced", False) is True
+                    or getattr(ent, "_dim10_seen", False) is True
+                )
+                for ent in ents
+            ):
+                targets.append(key)
+        return targets
 
     def clear(self) -> None:
         """Clear all cached lock states, observed keys, and registered entities."""

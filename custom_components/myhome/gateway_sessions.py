@@ -25,6 +25,7 @@ from OWNd.message import OWNCommand, OWNGatewayEvent, OWNMessage, OWNSignaling
 from .actuator_lock import actuator_locks_of
 from .const import LOGGER, area_of_where, is_apl_address
 from .expose import is_exposed_on_bus
+from .frame_safety import evaluate_frame_safety
 from .gateway_confirm import echo_watchdog_of
 from .gateway_events import GatewayEventDispatcher
 from .trace_recorder import trace_recorder_of
@@ -450,6 +451,8 @@ class EventSessionRunner:
 
         was_reachable = True
         while not self._terminate_listener:
+            was_connected_before = bool(getattr(self.handler, "is_connected", False))
+            conns_before = int(getattr(self.handler, "event_connections", 0))
             was_open_before = bool(getattr(self.handler, "_event_trace_open", False))
             disc_before = int(getattr(self.handler, "_event_trace_disconnects", 0))
             message = await _event_session.get_next()
@@ -474,6 +477,12 @@ class EventSessionRunner:
                         if was_open_before and disc_now == disc_before:
                             _sync_event_session_trace(self.handler, False)
                         _sync_event_session_trace(self.handler, True)
+                        if (
+                            was_connected_before
+                            and bool(getattr(self.handler, "is_connected", False))
+                            and int(getattr(self.handler, "event_connections", 0)) == conns_before
+                        ):
+                            self.handler._on_event_inband_reconnect()
                 if reachable != was_reachable:
                     LOGGER.info(
                         "%s Event session %s.",
@@ -1583,6 +1592,7 @@ class CommandWorkerPool:
         self.sending_workers: list[asyncio.Task[None]] = []
         self._active_worker_loops: int = 0
         self._in_flight_messages: list[Any] = []
+        self._recent_who1_polls: collections.deque[tuple[float, Any]] = collections.deque(maxlen=32)
         self._recent_who2_polls: collections.deque[tuple[float, Any]] = collections.deque(maxlen=16)
         # Set once the gateway refused the password: nothing is queued any more.
         self._auth_refused: bool = False
@@ -1922,6 +1932,21 @@ class CommandWorkerPool:
                         task["message"],
                         worker_id,
                     )
+                    raw_frame = str(task["message"])
+                    crash_verdict = evaluate_frame_safety(
+                        self.handler, raw_frame, follow_routing=False
+                    )
+                    if crash_verdict.blocked and crash_verdict.severity == "crash":
+                        LOGGER.error(
+                            "%s Refusing to transmit crash frame `%s` on %s (%s): %s",
+                            self.log_id,
+                            raw_frame,
+                            crash_verdict.target_model or "gateway",
+                            crash_verdict.rule_id,
+                            crash_verdict.reason,
+                        )
+                        _cancel_written(task, not_written=True)
+                        continue
                     # Reopening a closed session (e.g. after COMMAND_SESSION_IDLE_TIMEOUT
                     # or a prior failed send) calls `connect()` directly, preserving
                     # OWNd's full MAX_CONNECT_ATTEMPTS=5 (~13.3 s) retry loop when
@@ -2016,11 +2041,18 @@ class CommandWorkerPool:
                     sent_to_session = True
                     had_open_streams = session_is_open(_command_session)
                     prev_writer = getattr(_command_session, "_stream_writer", None)
-                    self._in_flight_messages.append(task["message"])
+                    sent_msg = task["message"]
+                    if not task["is_status_request"]:
+                        tx_who = getattr(sent_msg, "who", None)
+                        if tx_who == 1:
+                            self._recent_who1_polls.clear()
+                        elif tx_who == 2:
+                            self._recent_who2_polls.clear()
+                    self._in_flight_messages.append(sent_msg)
                     collected: Any = None
                     try:
                         collected = await _command_session.send(
-                            message=task["message"],
+                            message=sent_msg,
                             is_status_request=task["is_status_request"] or is_exposed,
                         )
                     except BaseException as send_exc:
@@ -2048,17 +2080,24 @@ class CommandWorkerPool:
                         raise
                     finally:
                         with contextlib.suppress(ValueError):
-                            self._in_flight_messages.remove(task["message"])
-                        sent_msg = task["message"]
-                        if (
-                            collected is True
-                            and getattr(sent_msg, "who", None) == 2
-                            and (
-                                getattr(sent_msg, "is_status_request", False) is True
-                                or getattr(sent_msg, "is_dimension_request", False) is True
-                            )
+                            self._in_flight_messages.remove(sent_msg)
+                        if (collected is True or isinstance(collected, list)) and (
+                            getattr(sent_msg, "is_status_request", False) is True
+                            or getattr(sent_msg, "is_dimension_request", False) is True
                         ):
-                            self._recent_who2_polls.append((time.monotonic(), sent_msg))
+                            done_at = time.monotonic()
+                            poll_who = getattr(sent_msg, "who", None)
+                            if poll_who == 2:
+                                self._recent_who2_polls.append((done_at, sent_msg))
+                            elif poll_who == 1:
+                                self._recent_who1_polls.append((done_at, sent_msg))
+                                if getattr(sent_msg, "is_status_request", False) is True:
+                                    raw_where = expose_message_where(sent_msg)
+                                    if (
+                                        raw_where == "0"
+                                        or raw_where.partition("#4#")[0].strip() == "0"
+                                    ):
+                                        self._recent_who2_polls.append((done_at, sent_msg))
                     last_error = getattr(_command_session, "last_error", None)
                     bleed_zones = (
                         _mismatched_who4_reply_zones(task["message"], collected)
@@ -2364,6 +2403,7 @@ class CommandWorkerPool:
             self.send_buffer._in_flight_status = 0
             self.send_buffer.clear_status_pause()
         self._in_flight_messages.clear()
+        self._recent_who1_polls.clear()
         self._recent_who2_polls.clear()
 
         for _ in range(max(1, len(self.sending_workers))):

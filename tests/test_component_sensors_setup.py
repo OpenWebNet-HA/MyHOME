@@ -774,5 +774,7 @@ async def test_temperature_and_energy_reject_and_prune_zero_and_double_zero(hass
     assert addr_fn_1(msg_illum_00) is None
     msg_illum_gen = MagicMock(message_type="illuminance_value", where="21", is_general=True)
     assert addr_fn_1(msg_illum_gen) is None
-    msg_illum_valid = MagicMock(message_type="illuminance_value", where="21", is_general=False)
+    msg_illum_valid = MagicMock(message_type="illuminance_value", where="21", is_general=False, illuminance=150)
     assert addr_fn_1(msg_illum_valid) is not None
+    msg_illum_empty = MagicMock(message_type=None, dimension=6, where="21", is_general=False, illuminance=None)
+    assert addr_fn_1(msg_illum_empty) is None

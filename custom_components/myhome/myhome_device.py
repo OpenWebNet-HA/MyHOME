@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Hashable, Mapping
+from collections.abc import Callable, Hashable, Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .gateway import MyHOMEGatewayHandler
 
 from homeassistant.const import STATE_UNAVAILABLE
-from homeassistant.core import HomeAssistant, State, callback
+from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, State, callback
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import Entity
@@ -28,7 +30,33 @@ from .device_health import DeviceHealth, Fault, FaultKind
 from .migrate import preserve_legacy_compat_name
 from .typing_compat import UNDEFINED
 
-__all__ = ["Entity", "MyHOMEEntity"]
+__all__ = ["Entity", "MyHOMEEntity", "bind_entity_lifecycle"]
+
+
+@dataclass
+class _LifecycleBinding:
+    """Platform-level binding attached at build time and re-attached after an entity_id rename."""
+
+    attach: Callable[[], CALLBACK_TYPE | None]
+    unsub: CALLBACK_TYPE | None = None
+    active: bool = False
+
+
+def bind_entity_lifecycle(
+    entity: Any,
+    attach: Callable[[], CALLBACK_TYPE | None],
+) -> None:
+    """Attach a platform resource to ``entity`` so it detaches on remove and re-attaches on rename.
+
+    Falls back to immediate attach + ``async_on_remove`` for lightweight test doubles
+    that do not inherit from :class:`MyHOMEEntity`.
+    """
+    if isinstance(entity, MyHOMEEntity):
+        entity.bind_lifecycle(attach)
+        return
+    unsub = attach()
+    if unsub is not None and hasattr(entity, "async_on_remove"):
+        entity.async_on_remove(unsub)
 
 
 class MyHOMEEntity(RestoreEntity):
@@ -52,8 +80,11 @@ class MyHOMEEntity(RestoreEntity):
     # Sensors / binary sensors: let Home Assistant name the entity after its device class.
     _name_from_device_class: bool = False
     _legacy_compat_name: str | None = None
+    _legacy_compat_name_applied: bool = False
     _actuator_locked: bool | None = None
     _actuator_lock_registered: bool = False
+    _has_been_removed: bool = False
+    _lifecycle_bindings: list[_LifecycleBinding] | None = None
 
     _attr_has_entity_name = True
 
@@ -85,6 +116,8 @@ class MyHOMEEntity(RestoreEntity):
         self._model = model
         self._gateway_handler = gateway
         self._availability_listener_registered = False
+        self._has_been_removed = False
+        self._lifecycle_bindings = None
         self._device_name = name
         if translation_key:
             self._attr_translation_key = translation_key
@@ -122,14 +155,40 @@ class MyHOMEEntity(RestoreEntity):
                 model=self._model,
             )
 
+    def _resolve_device_name(self, dev_entry: Any) -> str:
+        """Return the live user-facing name from ``dev_entry``, or ``_device_name``."""
+        if dev_entry is not None:
+            for attr in ("name_by_user", "name"):
+                candidate = getattr(dev_entry, attr, None)
+                if isinstance(candidate, str) and candidate:
+                    return candidate
+        return self._device_name
+
+    @property
+    def _live_device_name(self) -> str:
+        """Return the device's current registry name, falling back to ``_device_name``."""
+        return self._resolve_device_name(getattr(self, "device_entry", None))
+
     @property
     def _display_name(self) -> str:
         """Device name plus entity name, for log lines and error messages.
 
-        Mirrors the friendly name Home Assistant builds; before the platform's
-        translations are loaded the entity part falls back to the translation
-        key or device class it will be named after.
+        Mirrors the friendly name Home Assistant builds across HA 2026.8 through
+        2026.12+: user-assigned entity names (and HA 2026.11+ ``compat_name``)
+        take precedence, followed by live device registry names
+        (``name_by_user`` / ``name``), falling back to ``_device_name``. Before
+        the platform's translations are loaded the entity part falls back to the
+        translation key or device class it will be named after.
         """
+        if (reg_entry := getattr(self, "registry_entry", None)) is not None:
+            reg_name = getattr(reg_entry, "name", None)
+            if isinstance(reg_name, str) and reg_name:
+                return reg_name
+            compat_name = getattr(reg_entry, "compat_name", None)
+            if isinstance(compat_name, str) and compat_name:
+                return compat_name
+
+        device_name = self._live_device_name
         try:
             own = self.name
         except AttributeError:  # translation lookup needs a platform; not added yet
@@ -139,7 +198,7 @@ class MyHOMEEntity(RestoreEntity):
             device_class = getattr(self, "device_class", None) if self._name_from_device_class else None
             raw = key or (str(device_class) if device_class else None)
             own = raw.replace("_", " ").capitalize() if raw else None
-        return f"{self._device_name} {own}" if own else self._device_name
+        return f"{device_name} {own}" if own else device_name
 
     def _publish_state(self) -> None:
         """Write the entity state once the entity is live in Home Assistant.
@@ -259,27 +318,74 @@ class MyHOMEEntity(RestoreEntity):
             mgr.clear_lock_from_actuation(self._where, getattr(self, "_interface", None))
 
     @callback
+    def bind_lifecycle(self, attach: Callable[[], CALLBACK_TYPE | None]) -> None:
+        """Attach a platform resource now and re-attach it if HA removes and re-adds this entity.
+
+        Home Assistant renames an entity's ``entity_id`` by calling
+        ``async_remove(force_remove=True)`` (running every ``async_on_remove``
+        callback) and then re-adding the same entity instance via
+        ``platform.async_add_entities([self])``. Platform-level bindings installed
+        at construction time (such as ``PlatformDiscovery``'s router subscription)
+        stay active immediately for the triggering discovery frame, detach cleanly
+        on real removal, and re-attach when the same entity is re-added after a
+        rename.
+        """
+        binding = _LifecycleBinding(attach=attach)
+        if self._lifecycle_bindings is None:
+            self._lifecycle_bindings = []
+        self._lifecycle_bindings.append(binding)
+        self._activate_lifecycle_binding(binding)
+
+    @callback
+    def _activate_lifecycle_binding(self, binding: _LifecycleBinding) -> None:
+        """Activate a detached lifecycle binding and register its remove hook."""
+        if binding.active:
+            return
+        binding.unsub = binding.attach()
+        binding.active = True
+
+        @callback
+        def _detach() -> None:
+            if not binding.active:
+                return
+            binding.active = False
+            unsub = binding.unsub
+            binding.unsub = None
+            if unsub is not None:
+                unsub()
+
+        self.async_on_remove(_detach)
+
+    @callback
+    def _reattach_lifecycle_bindings(self) -> None:
+        """Re-attach any platform bindings detached by a prior removal (e.g. entity_id rename)."""
+        if not self._lifecycle_bindings:
+            return
+        for binding in self._lifecycle_bindings:
+            if not binding.active:
+                self._activate_lifecycle_binding(binding)
+
+    @callback
     def _register_actuator_lock(self) -> None:
-        """Register WHO=1/2 point actuator entities with the gateway lock manager once."""
+        """Register WHO=1/2 point actuator entities with the gateway lock manager."""
         if self._actuator_lock_registered:
             return
-        target_hass = self.hass or self._hass
         mgr = actuator_locks_of(self._gateway_handler)
-        if (target_hass is None and mgr is None) or not is_lockable_entity(self):
+        if mgr is None or not is_lockable_entity(self):
             return
-        if mgr is not None:
-            mgr.register(self)
+        mgr.register(self)
 
-            @callback
-            def _unsub_all() -> None:
-                own_mgr = getattr(self._gateway_handler, "_actuator_locks", None)
-                if isinstance(own_mgr, ActuatorLockManager):
-                    own_mgr.unregister(self)
-                cur_mgr = actuator_locks_of(self._gateway_handler)
-                if cur_mgr is not None and cur_mgr is not own_mgr:
-                    cur_mgr.unregister(self)
+        @callback
+        def _unsub_all() -> None:
+            self._actuator_lock_registered = False
+            own_mgr = getattr(self._gateway_handler, "_actuator_locks", None)
+            if isinstance(own_mgr, ActuatorLockManager):
+                own_mgr.unregister(self)
+            cur_mgr = actuator_locks_of(self._gateway_handler)
+            if cur_mgr is not None and cur_mgr is not own_mgr:
+                cur_mgr.unregister(self)
 
-            self.async_on_remove(_unsub_all)
+        self.async_on_remove(_unsub_all)
         self._actuator_lock_registered = True
 
     @callback
@@ -287,7 +393,7 @@ class MyHOMEEntity(RestoreEntity):
         self, last_state: State, extra_record: Mapping[str, Any] | None = None
     ) -> None:
         """Soft-restore ``actuator_locked`` from ``last_state`` or ``extra_record`` when unseen live."""
-        if not self._actuator_lock_registered or self._actuator_locked is not None:
+        if not is_lockable_entity(self) or self._actuator_locked is not None:
             return
         restored_lock = last_state.attributes.get("actuator_locked")
         if (
@@ -313,7 +419,7 @@ class MyHOMEEntity(RestoreEntity):
         self, last_state: State, extra_record: Mapping[str, Any] | None = None
     ) -> None:
         """Soft-restore ``actuator_locked``, falling back to extra restore data when ``unavailable``."""
-        if not self._actuator_lock_registered or self._actuator_locked is not None:
+        if not is_lockable_entity(self) or self._actuator_locked is not None:
             return
         if (
             extra_record is None
@@ -329,13 +435,25 @@ class MyHOMEEntity(RestoreEntity):
         self._restore_actuator_lock(last_state, extra_record)
 
     @callback
+    def _watch_zone_actuators(self, where: str) -> None:
+        """Register a WHO=4 Dimension 20 actuator watch without re-polling on rename."""
+        watch = getattr(self._gateway_handler, "watch_zone_actuators", None)
+        if not callable(watch):
+            return
+        if self._has_been_removed:
+            self.async_on_remove(watch(where, poll=False))
+        else:
+            self.async_on_remove(watch(where))
+
+    @callback
     def _handle_availability_update(self) -> None:
         """Write state when the gateway availability changes."""
         self.async_write_ha_state()
 
     @callback
     def _register_availability_listener(self) -> None:
-        """Register the gateway availability listener once."""
+        """Register gateway availability, actuator lock, and platform bindings on add."""
+        self._reattach_lifecycle_bindings()
         self._register_actuator_lock()
         if self._availability_listener_registered:
             return
@@ -347,30 +465,90 @@ class MyHOMEEntity(RestoreEntity):
         # and before add_to_platform_finish() writes the initial state. Placing this
         # here covers subclasses (media_player, advanced covers, alarm, sound_source)
         # that override async_added_to_hass() without calling super().
-        if self._legacy_compat_name and self.entity_id:
+        if (
+            self._legacy_compat_name
+            and not self._legacy_compat_name_applied
+            and self.entity_id
+        ):
             self.registry_entry = preserve_legacy_compat_name(
                 target_hass,
                 self.entity_id,
                 self.registry_entry,
                 self._legacy_compat_name,
             )
+            self._legacy_compat_name_applied = True
             self._cached_friendly_name = None
-        self.async_on_remove(
-            async_dispatcher_connect(
-                target_hass,
-                self._gateway_handler.availability_signal,
-                self._handle_availability_update,
-            )
+        unsub_avail = async_dispatcher_connect(
+            target_hass,
+            self._gateway_handler.availability_signal,
+            self._handle_availability_update,
         )
+
+        @callback
+        def _unsub_availability() -> None:
+            self._availability_listener_registered = False
+            self._has_been_removed = True
+            unsub_avail()
+
+        self.async_on_remove(_unsub_availability)
         self._availability_listener_registered = True
+
+    @callback
+    def _register_device_rename_listener(self, initial_name: str) -> None:
+        """Keep ``DeviceHealth`` address names synced with live device registry renames."""
+        target_hass = self.hass or self._hass
+        dev_entry = getattr(self, "device_entry", None)
+        device_id = getattr(dev_entry, "id", None)
+        bus = getattr(target_hass, "bus", None)
+        async_listen = getattr(bus, "async_listen", None)
+        if (
+            target_hass is None
+            or not isinstance(device_id, str)
+            or not device_id
+            or not callable(async_listen)
+        ):
+            return
+
+        last_name = initial_name
+
+        @callback
+        def _handle_device_registry_updated(event: Event[Any]) -> None:
+            nonlocal last_name
+            data = getattr(event, "data", None)
+            if not isinstance(data, Mapping):
+                return
+            if data.get("action") != "update" or data.get("device_id") != device_id:
+                return
+            try:
+                dev_reg = dr.async_get(target_hass)
+                updated_device = dev_reg.async_get(device_id) if dev_reg is not None else None
+            except Exception:
+                return
+            if updated_device is None:
+                return
+            new_name = self._resolve_device_name(updated_device)
+            if new_name == last_name:
+                return
+            last_name = new_name
+            health, address = self._device_health(), self._health_address
+            if health is not None and address is not None:
+                health.name_address(*address, new_name, owner=self._health_owner)
+
+        unsub = async_listen(dr.EVENT_DEVICE_REGISTRY_UPDATED, _handle_device_registry_updated)
+        if callable(unsub):
+            self.async_on_remove(unsub)
 
     async def async_added_to_hass(self) -> None:
         """When entity is added to hass."""
         self._register_availability_listener()
         health, address = self._device_health(), self._health_address
         if health is not None and address is not None:
-            health.name_address(*address, self._device_name, owner=self._health_owner)
+            live_name = self._live_device_name
+            health.name_address(*address, live_name, owner=self._health_owner)
+            self._register_device_rename_listener(live_name)
         await super().async_added_to_hass()
+        if self._has_been_removed:
+            return
         try:
             last_state = await self.async_get_last_state()
         except Exception:

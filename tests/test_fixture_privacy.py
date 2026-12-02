@@ -284,3 +284,28 @@ def test_check_rejects_unredacted_bus_trace_archive(tmp_path, capsys, monkeypatc
     out_corrupt = capsys.readouterr().out
     assert f"{corrupt_gz}: non-synthetic MAC, corrupt bus trace" in out_corrupt
 
+
+def test_oracle_qemu_who13_frames_exempt_only_in_firmware_oracle():
+    """QEMU virtual NIC WHO 13 defaults are allowed in firmware_oracle.json but flagged in normal dumps."""
+    oracle_sample = json.dumps(
+        {
+            "generator": "own-firmware-oracle",
+            "emitted_own": ["*#13**10*192*168*1*1##", "*#13**12*2*0*0*0*0*1##"],
+        }
+    )
+    assert findings(oracle_sample, data_file=True, filename="firmware_oracle.json") == []
+    assert findings(oracle_sample, data_file=True, filename="trace.json") == [
+        "LAN address",
+        "non-synthetic MAC",
+    ]
+    leaked_oracle = json.dumps(
+        {
+            "generator": "own-firmware-oracle",
+            "emitted_own": ["*#13**10*192*168*1*50##"],
+        }
+    )
+    assert findings(leaked_oracle, data_file=True, filename="firmware_oracle.json") == [
+        "LAN address"
+    ]
+
+
