@@ -4098,7 +4098,13 @@ def test_four_zone_holiday_and_opposite_season_dim12_promotion_guards(hass: Home
 
 
 def test_four_zone_off_to_schedule_wake_burst_does_not_double_count_knob_offset(hass: HomeAssistant) -> None:
-    """Trailing DIM 13 after OFF/Manual/cold-start -> Schedule reconciliation pairs with that DIM 12."""
+    """Trailing DIM 13 after OFF/Manual/cold-start -> Schedule reconciliation pairs across the 4695
+    5 s burst window (real #994 F454 trace span 2.085 s), and never re-arms pairing when DIM 13
+    already arrived before 110x or immediately before DIM 12.
+    """
+    from unittest.mock import patch
+
+    clock = [0.0]
 
     def _cu() -> MyHOMEClimate:
         c = MyHOMEClimate(
@@ -4122,43 +4128,182 @@ def test_four_zone_off_to_schedule_wake_burst_does_not_double_count_knob_offset(
         c.async_write_ha_state = MagicMock()
         return c
 
-    # 1. Branch 1: OFF -> wake burst (master season + DIM 12 -> 1103 -> DIM 13 +2) must not double-count +2.
-    cu1 = _cu()
-    cu1.handle_event(OWNEvent.parse("*4*1103*#0#1##"))
-    cu1.handle_event(OWNEvent.parse("*#4*1*13*00##"))
-    cu1.handle_event(OWNEvent.parse("*4*103*#0#1##"))
-    cu1.handle_event(OWNEvent.parse("*4*1*1##"))
-    cu1.handle_event(OWNEvent.parse("*#4*1*12*0200*3##"))
-    cu1.handle_event(OWNEvent.parse("*4*1103*#0#1##"))
-    cu1.handle_event(OWNEvent.parse("*#4*1*13*02##"))
-    assert cu1.target_temperature == 20.0
-    assert cu1._target_temperature == 18.0
-    assert cu1._local_target_base == 18.0
-    # Subsequent live knob turn (+3) shifts displayed target relative to base 18.0 -> 21.0.
-    cu1.handle_event(OWNEvent.parse("*#4*1*13*03##"))
-    assert cu1.target_temperature == 21.0
-    assert cu1._target_temperature == 18.0
+    def _send(entity: MyHOMEClimate, at: float, raw: str) -> None:
+        clock[0] = at
+        entity.handle_event(OWNEvent.parse(raw))
 
-    # 2. Branch 2: Manual -> Schedule with stashed pending DIM 12 followed by trailing DIM 13 +2.
-    cu2 = _cu()
-    cu2.handle_event(OWNEvent.parse("*4*110#0190*#0#1##"))
-    cu2.handle_event(OWNEvent.parse("*#4*1*13*00##"))
-    cu2.handle_event(OWNEvent.parse("*4*1*1##"))
-    cu2.handle_event(OWNEvent.parse("*#4*1*12*0200*3##"))
-    cu2.handle_event(OWNEvent.parse("*4*1103*#0#1##"))
-    cu2.handle_event(OWNEvent.parse("*#4*1*13*02##"))
-    assert cu2.target_temperature == 20.0
-    assert cu2._target_temperature == 18.0
+    with patch("custom_components.myhome.climate.time.monotonic", side_effect=lambda: clock[0]):
+        # 1. Branch 1 (OFF -> Schedule) at exact #994 F454 trace timing:
+        #    Frame 57 (*4*1*1## -0.577 s), Frame 58 (DIM 12 0.000 s), Frame 66 (1103 +1.558 s),
+        #    Frame 70 (DIM 13 +2.085 s > _PROTECTION_FRAME_WINDOW 2.0 s).
+        cu1 = _cu()
+        _send(cu1, 0.0, "*4*1103*#0#1##")
+        _send(cu1, 0.5, "*#4*1*13*00##")
+        _send(cu1, 50.0, "*4*103*#0#1##")
+        _send(cu1, 99.423, "*4*1*1##")
+        _send(cu1, 100.000, "*#4*1*12*0160*3##")
+        _send(cu1, 101.558, "*4*1103*#0#1##")
+        _send(cu1, 102.085, "*#4*1*13*02##")
+        assert cu1.target_temperature == 16.0
+        assert cu1._target_temperature == 14.0
+        assert cu1._local_target_base == 14.0
+        # Subsequent live knob turn (+3) shifts displayed target relative to base 14.0 -> 17.0.
+        _send(cu1, 103.000, "*#4*1*13*03##")
+        assert cu1.target_temperature == 17.0
+        assert cu1._target_temperature == 14.0
 
-    # 3. Cold-start MESSAGE_TYPE_SEASON promotion followed by trailing DIM 13 +2.
-    cu3 = _cu()
-    cu3._local_offset_reported = True
-    cu3.handle_event(OWNEvent.parse("*#4*1*12*0200*3##"))
-    cu3.handle_event(OWNEvent.parse("*4*1103*#0#1##"))
-    cu3.handle_event(OWNEvent.parse("*4*1*1##"))
-    cu3.handle_event(OWNEvent.parse("*#4*1*13*02##"))
-    assert cu3.target_temperature == 20.0
-    assert cu3._target_temperature == 18.0
+        # 1b. Branch 1 with 4-zone burst span (~2.64 s) and burst-window expiry (> 5.0 s).
+        _send(cu1, 150.0, "*4*103*#0#1##")
+        _send(cu1, 199.5, "*4*1*1##")
+        _send(cu1, 200.000, "*#4*1*12*0160*3##")
+        _send(cu1, 202.110, "*4*1103*#0#1##")
+        _send(cu1, 202.640, "*#4*1*13*02##")
+        assert cu1.target_temperature == 16.0
+        assert cu1._target_temperature == 14.0
+        # Window expiry: DIM 13 > 5.0 s after DIM 12 is a standalone live knob move.
+        _send(cu1, 250.0, "*4*103*#0#1##")
+        _send(cu1, 250.5, "*#4*1*13*00##")
+        _send(cu1, 299.5, "*4*1*1##")
+        _send(cu1, 300.000, "*#4*1*12*0160*3##")
+        _send(cu1, 301.558, "*4*1103*#0#1##")
+        _send(cu1, 305.500, "*#4*1*13*02##")
+        assert cu1.target_temperature == 18.0
+        assert cu1._target_temperature == 16.0
+
+        # 2. Branch 2 (Manual -> Schedule) with stashed pending DIM 12 at real 2.085 s span.
+        cu2 = _cu()
+        _send(cu2, 0.0, "*4*110#0190*#0#1##")
+        _send(cu2, 0.5, "*#4*1*13*00##")
+        _send(cu2, 99.423, "*4*1*1##")
+        _send(cu2, 100.000, "*#4*1*12*0160*3##")
+        _send(cu2, 101.558, "*4*1103*#0#1##")
+        _send(cu2, 102.085, "*#4*1*13*02##")
+        assert cu2.target_temperature == 16.0
+        assert cu2._target_temperature == 14.0
+        _send(cu2, 103.000, "*#4*1*13*03##")
+        assert cu2.target_temperature == 17.0
+        assert cu2._target_temperature == 14.0
+
+        # 3. Cold-start MESSAGE_TYPE_SEASON promotion followed by trailing DIM 13 +2 at 2.085 s.
+        cu3 = _cu()
+        cu3._local_offset_reported = True
+        _send(cu3, 100.000, "*#4*1*12*0160*3##")
+        _send(cu3, 101.000, "*4*1103*#0#1##")
+        _send(cu3, 101.558, "*4*1*1##")
+        _send(cu3, 102.085, "*#4*1*13*02##")
+        assert cu3.target_temperature == 16.0
+        assert cu3._target_temperature == 14.0
+        _send(cu3, 103.000, "*#4*1*13*03##")
+        assert cu3.target_temperature == 17.0
+        assert cu3._target_temperature == 14.0
+
+        # 4. Ordering guard: DIM 13 arriving AFTER DIM 12 and BEFORE 110x must NOT arm
+        #    _unpaired_dim12_at, so a genuine live knob move (+3) afterward shifts displayed target.
+        # 4a. Branch 1 (OFF -> DIM 12 -> DIM 13 +2 -> 1103 -> live knob +3) + post-consumption DIM 12.
+        cu4 = _cu()
+        _send(cu4, 0.0, "*4*103*#0#1##")
+        _send(cu4, 99.5, "*4*1*1##")
+        _send(cu4, 100.000, "*#4*1*12*0160*3##")
+        _send(cu4, 100.500, "*#4*1*13*02##")
+        _send(cu4, 101.558, "*4*1103*#0#1##")
+        assert cu4.target_temperature == 16.0
+        assert cu4._target_temperature == 14.0
+        assert cu4._unpaired_dim12_at is None
+        assert cu4._dim13_at is None
+        _send(cu4, 103.000, "*#4*1*13*03##")
+        assert cu4.target_temperature == 17.0
+        assert cu4._target_temperature == 14.0
+
+        # Also verify clearing _dim13_at prevents a subsequent DIM 12 within 2 s from pairing with
+        # the already-consumed DIM 13.
+        cu4b = _cu()
+        _send(cu4b, 0.0, "*4*103*#0#1##")
+        _send(cu4b, 99.5, "*4*1*1##")
+        _send(cu4b, 100.000, "*#4*1*12*0160*3##")
+        _send(cu4b, 100.500, "*#4*1*13*02##")
+        _send(cu4b, 101.558, "*4*1103*#0#1##")
+        _send(cu4b, 102.000, "*#4*1*12*0170*3##")
+        _send(cu4b, 102.200, "*#4*1*13*03##")
+        assert cu4b.target_temperature == 17.0
+        assert cu4b._target_temperature == 14.0
+
+        # 4b. Branch 2 (Manual -> DIM 12 -> DIM 13 +2 -> 1103 -> live knob +3).
+        cu5 = _cu()
+        _send(cu5, 0.0, "*4*110#0190*#0#1##")
+        _send(cu5, 99.5, "*4*1*1##")
+        _send(cu5, 100.000, "*#4*1*12*0160*3##")
+        _send(cu5, 100.500, "*#4*1*13*02##")
+        _send(cu5, 101.558, "*4*1103*#0#1##")
+        assert cu5.target_temperature == 16.0
+        assert cu5._target_temperature == 14.0
+        assert cu5._unpaired_dim12_at is None
+        _send(cu5, 103.000, "*#4*1*13*03##")
+        assert cu5.target_temperature == 17.0
+        assert cu5._target_temperature == 14.0
+
+        # 4c. Cold-start MESSAGE_TYPE_SEASON (DIM 12 -> DIM 13 +2 -> 1103 -> *4*1*1## -> live knob +3).
+        cu6 = _cu()
+        _send(cu6, 100.000, "*#4*1*12*0160*3##")
+        _send(cu6, 100.500, "*#4*1*13*02##")
+        _send(cu6, 101.000, "*4*1103*#0#1##")
+        _send(cu6, 101.558, "*4*1*1##")
+        assert cu6.target_temperature == 16.0
+        assert cu6._target_temperature == 14.0
+        assert cu6._unpaired_dim12_at is None
+        _send(cu6, 103.000, "*#4*1*13*03##")
+        assert cu6.target_temperature == 17.0
+        assert cu6._target_temperature == 14.0
+
+        # 5. DIM 13 immediately BEFORE DIM 12 (Branch 1 and Branch 2): must stay already-paired
+        #    so a subsequent live knob turn (+3) shifts displayed target to 17.0.
+        cu7 = _cu()
+        _send(cu7, 0.0, "*4*103*#0#1##")
+        _send(cu7, 99.800, "*#4*1*13*02##")
+        _send(cu7, 99.900, "*4*1*1##")
+        _send(cu7, 100.000, "*#4*1*12*0160*3##")
+        _send(cu7, 101.558, "*4*1103*#0#1##")
+        assert cu7._unpaired_dim12_at is None
+        _send(cu7, 103.000, "*#4*1*13*03##")
+        assert cu7.target_temperature == 17.0
+        assert cu7._target_temperature == 14.0
+
+        cu8 = _cu()
+        _send(cu8, 0.0, "*4*110#0190*#0#1##")
+        _send(cu8, 99.800, "*#4*1*13*02##")
+        _send(cu8, 99.900, "*4*1*1##")
+        _send(cu8, 100.000, "*#4*1*12*0160*3##")
+        _send(cu8, 101.558, "*4*1103*#0#1##")
+        assert cu8._unpaired_dim12_at is None
+        _send(cu8, 103.000, "*#4*1*13*03##")
+        assert cu8.target_temperature == 17.0
+        assert cu8._target_temperature == 14.0
+
+        # 6. Non-4-zone standalone zone keeps the 2.0 s _PROTECTION_FRAME_WINDOW cutoff.
+        standalone = MyHOMEClimate(
+            hass=hass,
+            name="Zone 2",
+            device_id="4-2",
+            who="4",
+            where="2",
+            heating=True,
+            cooling=True,
+            fan=False,
+            humidity=False,
+            standalone=True,
+            central=False,
+            manufacturer="BTicino",
+            model="Thermostat",
+            gateway=_gateway("F454"),
+        )
+        standalone.hass = hass
+        standalone.entity_id = "climate.zone_2"
+        standalone.async_write_ha_state = MagicMock()
+        _send(standalone, 0.0, "*4*1*2##")
+        _send(standalone, 0.5, "*#4*2*13*00##")
+        _send(standalone, 100.000, "*#4*2*12*0160*3##")
+        _send(standalone, 102.085, "*#4*2*13*02##")
+        assert standalone.target_temperature == 18.0
+        assert standalone._target_temperature == 16.0
 
 
 async def test_four_zone_restored_schedule_dim13_local_off_and_schedule_what_cleanup(hass: HomeAssistant) -> None:

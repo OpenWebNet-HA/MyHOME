@@ -3705,6 +3705,18 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             self._local_target_reported = True
         self._clear_master_dim12_pairing()
 
+    def _arm_four_zone_unpaired_dim12(self, reconciled_at: float | None) -> None:
+        """Arm ``_unpaired_dim12_at`` after a 4-zone schedule reconciliation unless already paired."""
+        if self._paired_burst is not None or (
+            self._dim13_at is not None
+            and reconciled_at is not None
+            and reconciled_at - self._dim13_at <= _PROTECTION_FRAME_WINDOW
+        ):
+            self._unpaired_dim12_at = None
+            self._dim13_at = None
+            return
+        self._unpaired_dim12_at = reconciled_at
+
     def _apply_four_zone_schedule_setpoint(
         self,
         *,
@@ -3745,9 +3757,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         ):
             reconciled_at = self._master_dim12_at
             self._reconcile_local_target()
-            self._unpaired_dim12_at = (
-                reconciled_at if self._paired_burst is None else None
-            )
+            self._arm_four_zone_unpaired_dim12(reconciled_at)
             self._target_temperature_restored = False
             self._restored_nominal = None
             self._clear_master_dim12_pairing()
@@ -3761,7 +3771,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             self._local_target_temperature = pending[0]
             self._local_target_reported = True
             self._reconcile_local_target()
-            self._unpaired_dim12_at = pending[1]
+            self._arm_four_zone_unpaired_dim12(pending[1])
             self._target_temperature_restored = False
             self._restored_nominal = None
             self._clear_master_dim12_pairing()
@@ -5152,9 +5162,14 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             now = time.monotonic()
             raw_msg = str(message)
             prev_base = self._local_target_base
+            dim12_window = (
+                _FOUR_ZONE_BURST_WINDOW
+                if self._is_four_zone_central
+                else _PROTECTION_FRAME_WINDOW
+            )
             paired_with_dim12 = (
                 self._unpaired_dim12_at is not None
-                and now - self._unpaired_dim12_at <= _PROTECTION_FRAME_WINDOW
+                and now - self._unpaired_dim12_at <= dim12_window
             ) or (
                 self._paired_burst is not None
                 and self._paired_burst[0] == raw_msg
@@ -5358,9 +5373,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                         ):
                             reconciled_at = self._master_dim12_at
                             self._reconcile_local_target()
-                            self._unpaired_dim12_at = (
-                                reconciled_at if self._paired_burst is None else None
-                            )
+                            self._arm_four_zone_unpaired_dim12(reconciled_at)
                             self._target_temperature_restored = False
                             self._restored_nominal = None
                             self._clear_master_dim12_pairing()
