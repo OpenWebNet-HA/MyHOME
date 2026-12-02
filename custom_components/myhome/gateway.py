@@ -710,17 +710,23 @@ def _zone_request_frame(where: str, dimension: int) -> str:
     return f"*#4*{where}*{dimension}##"
 
 
-def _is_zone_level_where(where: str) -> bool:
-    """A zone or central-addressed target (``Z``, ``#Z``, ``#0#C``, ``#Z#C``, ``Z#4#II``), not an actuator (``Z#N``, ``0#N``)."""
+def _strip_f422_routing(where: str) -> str:
+    """Strip a trailing valid F422 bus interface suffix (``#4#00``..``#4#15``)."""
     base, routing, iface = where.rpartition(BUS_ROUTING)
     if routing and base and iface.isascii() and iface.isdigit() and 1 <= len(iface) <= 2 and int(iface) <= 15:
-        where = base
+        return base
+    return where
+
+
+def _is_zone_level_where(where: str) -> bool:
+    """A zone or central-addressed target (``Z``, ``#Z``, ``#0#C``, ``#Z#C``, ``Z#4#II``), not an actuator (``Z#N``, ``0#N``)."""
+    where = _strip_f422_routing(where)
     return where.startswith("#") or "#" not in where
 
 
 def _is_pump_actuator_where(where: str) -> bool:
     """A zone-0 circulation-pump actuator (``0#1``..``0#9`` / ``00#1``..``00#9``, optionally behind ``#4#II``)."""
-    base = where.partition(BUS_ROUTING)[0]
+    base = _strip_f422_routing(where)
     zone, sep, actuator = base.partition("#")
     return sep == "#" and zone in ("0", "00") and len(actuator) == 1 and "1" <= actuator <= "9"
 

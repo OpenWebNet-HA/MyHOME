@@ -3963,3 +3963,277 @@ def test_four_zone_discovery_central_flag_and_output_suffix_bounds(hass: HomeAss
     }
     discovery = ZoneDiscovery(hass, entry, runtime, lambda _ctx, _cfg: MagicMock())
     assert discovery._four_zone_central_pairs() == {("2", None)}
+
+
+def test_four_zone_health_address_routed_zone4_and_pump_actuator_rpartition(hass: HomeAssistant) -> None:
+    """F422-routed #0#4#4#II keeps canonical #0#4#4#II in _health_address; _is_pump_actuator_where uses rpartition."""
+    from custom_components.myhome.gateway import _is_pump_actuator_where
+
+    gw = _gateway("F454")
+    cu4_routed = MyHOMEClimate(
+        hass=hass,
+        name="Central Unit 04 Bus 01",
+        device_id="4-#0#4#4#01",
+        who="4",
+        where="#0#4",
+        interface="01",
+        heating=True,
+        cooling=True,
+        fan=False,
+        humidity=False,
+        standalone=False,
+        central=True,
+        manufacturer="BTicino",
+        model="Central Unit (4-zone)",
+        gateway=gw,
+    )
+    assert cu4_routed._bus_where == "#0#4"
+    assert cu4_routed._health_address == (4, "#0#4#4#01")
+
+    cu04_routed = MyHOMEClimate(
+        hass=hass,
+        name="Central Unit 04 Padded Bus 01",
+        device_id="4-#0#04#4#01",
+        who="4",
+        where="#0#04",
+        interface="01",
+        heating=True,
+        cooling=True,
+        fan=False,
+        humidity=False,
+        standalone=False,
+        central=True,
+        manufacturer="BTicino",
+        model="Central Unit (4-zone)",
+        gateway=gw,
+    )
+    assert cu04_routed._health_address == (4, "#0#4#4#01")
+
+    cu4_plain = MyHOMEClimate(
+        hass=hass,
+        name="Central Unit 04",
+        device_id="4-#0#4",
+        who="4",
+        where="#0#4",
+        heating=True,
+        cooling=True,
+        fan=False,
+        humidity=False,
+        standalone=False,
+        central=True,
+        manufacturer="BTicino",
+        model="Central Unit (4-zone)",
+        gateway=gw,
+    )
+    assert cu4_plain._health_address == (4, "#0#4")
+
+    assert _is_pump_actuator_where("0#4#4#01") is True
+    assert _is_pump_actuator_where("00#4#4#15") is True
+    assert _is_pump_actuator_where("0#4") is True
+    assert _is_pump_actuator_where("0#4#4#16") is False
+    assert _is_pump_actuator_where("#0#4#4#01") is False
+
+
+def test_four_zone_holiday_and_opposite_season_dim12_promotion_guards(hass: HomeAssistant) -> None:
+    """Neither Branch 1 nor cold-start MESSAGE_TYPE_SEASON promotes DIM 12 into Holiday or the opposite season."""
+
+    def _cu(gw_model: str = "F454") -> MyHOMEClimate:
+        c = MyHOMEClimate(
+            hass=hass,
+            name="Central Unit 01",
+            device_id="4-#0#1",
+            who="4",
+            where="#0#1",
+            heating=True,
+            cooling=True,
+            fan=False,
+            humidity=False,
+            standalone=False,
+            central=True,
+            manufacturer="BTicino",
+            model="Central Unit (4-zone)",
+            gateway=_gateway(gw_model),
+        )
+        c.hass = hass
+        c.entity_id = "climate.central_unit_01"
+        c.async_write_ha_state = MagicMock()
+        return c
+
+    # 1. Branch 1 (_local_target_from_active_master) must not promote into Holiday.
+    cu1 = _cu()
+    cu1.handle_event(OWNEvent.parse("*4*103*#0#1##"))
+    cu1.handle_event(OWNEvent.parse("*4*1*1##"))
+    cu1.handle_event(OWNEvent.parse("*#4*1*12*0210*3##"))
+    cu1.handle_event(OWNEvent.parse("*4*33003*#0#1##"))
+    assert cu1._holiday_days == 3
+    assert cu1.target_temperature is None
+    assert cu1._target_temperature is None
+
+    # 2. Cold-start MESSAGE_TYPE_SEASON must not promote DIM 12 into Holiday.
+    cu2 = _cu()
+    cu2.handle_event(OWNEvent.parse("*#4*1*12*0070*3##"))
+    cu2.handle_event(OWNEvent.parse("*4*33003*#0#1##"))
+    cu2.handle_event(OWNEvent.parse("*4*1*1##"))
+    assert cu2._holiday_days == 3
+    assert cu2.target_temperature is None
+    assert cu2._target_temperature is None
+
+    # 3. Cold-start MESSAGE_TYPE_SEASON must not promote opposite-season (cooling) DIM 12 into Heating.
+    cu3 = _cu()
+    cu3.handle_event(OWNEvent.parse("*#4*1*12*0250*3##"))
+    cu3.handle_event(OWNEvent.parse("*4*1103*#0#1##"))
+    cu3.handle_event(OWNEvent.parse("*4*0*1##"))
+    assert cu3._season == "heating"
+    assert cu3.target_temperature is None
+    assert cu3._target_temperature is None
+
+    # 4. Branch 1 (_local_target_from_active_master) must not promote opposite-season DIM 12 into Heating.
+    cu4 = _cu()
+    cu4.handle_event(OWNEvent.parse("*4*103*#0#1##"))
+    cu4.handle_event(OWNEvent.parse("*4*0*1##"))
+    cu4.handle_event(OWNEvent.parse("*#4*1*12*0250*3##"))
+    cu4.handle_event(OWNEvent.parse("*4*1103*#0#1##"))
+    assert cu4.target_temperature is None
+    assert cu4._target_temperature is None
+
+
+def test_four_zone_off_to_schedule_wake_burst_does_not_double_count_knob_offset(hass: HomeAssistant) -> None:
+    """Trailing DIM 13 after OFF/Manual/cold-start -> Schedule reconciliation pairs with that DIM 12."""
+
+    def _cu() -> MyHOMEClimate:
+        c = MyHOMEClimate(
+            hass=hass,
+            name="Central Unit 01",
+            device_id="4-#0#1",
+            who="4",
+            where="#0#1",
+            heating=True,
+            cooling=True,
+            fan=False,
+            humidity=False,
+            standalone=False,
+            central=True,
+            manufacturer="BTicino",
+            model="Central Unit (4-zone)",
+            gateway=_gateway("F454"),
+        )
+        c.hass = hass
+        c.entity_id = "climate.central_unit_01"
+        c.async_write_ha_state = MagicMock()
+        return c
+
+    # 1. Branch 1: OFF -> wake burst (master season + DIM 12 -> 1103 -> DIM 13 +2) must not double-count +2.
+    cu1 = _cu()
+    cu1.handle_event(OWNEvent.parse("*4*1103*#0#1##"))
+    cu1.handle_event(OWNEvent.parse("*#4*1*13*00##"))
+    cu1.handle_event(OWNEvent.parse("*4*103*#0#1##"))
+    cu1.handle_event(OWNEvent.parse("*4*1*1##"))
+    cu1.handle_event(OWNEvent.parse("*#4*1*12*0200*3##"))
+    cu1.handle_event(OWNEvent.parse("*4*1103*#0#1##"))
+    cu1.handle_event(OWNEvent.parse("*#4*1*13*02##"))
+    assert cu1.target_temperature == 20.0
+    assert cu1._target_temperature == 18.0
+    assert cu1._local_target_base == 18.0
+    # Subsequent live knob turn (+3) shifts displayed target relative to base 18.0 -> 21.0.
+    cu1.handle_event(OWNEvent.parse("*#4*1*13*03##"))
+    assert cu1.target_temperature == 21.0
+    assert cu1._target_temperature == 18.0
+
+    # 2. Branch 2: Manual -> Schedule with stashed pending DIM 12 followed by trailing DIM 13 +2.
+    cu2 = _cu()
+    cu2.handle_event(OWNEvent.parse("*4*110#0190*#0#1##"))
+    cu2.handle_event(OWNEvent.parse("*#4*1*13*00##"))
+    cu2.handle_event(OWNEvent.parse("*4*1*1##"))
+    cu2.handle_event(OWNEvent.parse("*#4*1*12*0200*3##"))
+    cu2.handle_event(OWNEvent.parse("*4*1103*#0#1##"))
+    cu2.handle_event(OWNEvent.parse("*#4*1*13*02##"))
+    assert cu2.target_temperature == 20.0
+    assert cu2._target_temperature == 18.0
+
+    # 3. Cold-start MESSAGE_TYPE_SEASON promotion followed by trailing DIM 13 +2.
+    cu3 = _cu()
+    cu3._local_offset_reported = True
+    cu3.handle_event(OWNEvent.parse("*#4*1*12*0200*3##"))
+    cu3.handle_event(OWNEvent.parse("*4*1103*#0#1##"))
+    cu3.handle_event(OWNEvent.parse("*4*1*1##"))
+    cu3.handle_event(OWNEvent.parse("*#4*1*13*02##"))
+    assert cu3.target_temperature == 20.0
+    assert cu3._target_temperature == 18.0
+
+
+async def test_four_zone_restored_schedule_dim13_local_off_and_schedule_what_cleanup(hass: HomeAssistant) -> None:
+    """Restored #0#N clears stale offset on DIM 13 Local OFF; season flip clears _central_schedule_what; #0 ignores it."""
+    from homeassistant.core import State
+
+    cu = MyHOMEClimate(
+        hass=hass,
+        name="Central Unit 01",
+        device_id="4-#0#1",
+        who="4",
+        where="#0#1",
+        heating=True,
+        cooling=True,
+        fan=False,
+        humidity=False,
+        standalone=False,
+        central=True,
+        manufacturer="BTicino",
+        model="Central Unit (4-zone)",
+        gateway=_gateway("F454"),
+    )
+    cu.hass = hass
+    cu.entity_id = "climate.central_unit_01"
+    cu.async_write_ha_state = MagicMock()
+
+    await cu.async_restore_last_state(
+        State(
+            "climate.central_unit_01",
+            HVACMode.HEAT.value,
+            {
+                "temperature": 21.5,
+                "local_offset": 2,
+                "knob_pos": "+2",
+                "program": 1,
+                "season": "heating",
+            },
+        )
+    )
+    assert cu.target_temperature == 21.5
+    assert cu._local_target_reported is False
+
+    # DIM 13 Local OFF (*#4*1*13*4##) before first DIM 12 resets offset to 0 and clears stale 21.5 display.
+    cu.handle_event(OWNEvent.parse("*#4*1*13*4##"))
+    assert cu._knob_pos == "OFF"
+    assert cu._local_offset == 0
+    assert cu.target_temperature == 19.5
+
+    # Cross-season MESSAGE_TYPE_SEASON (*4*0*#0#1##) clears stale heating _central_schedule_what "1100".
+    cu.handle_event(OWNEvent.parse("*4*1100*#0#1##"))
+    assert cu._central_schedule_what == "1100"
+    cu.handle_event(OWNEvent.parse("*4*0*#0#1##"))
+    assert cu.hvac_mode == HVACMode.COOL
+    assert cu._central_schedule_what is None
+
+    # 99-zone central unit (#0) never mutates _central_schedule_what or _has_central_schedule on *4*3100*#0##.
+    cu99 = MyHOMEClimate(
+        hass=hass,
+        name="Central Unit",
+        device_id="4-#0",
+        who="4",
+        where="#0",
+        heating=True,
+        cooling=True,
+        fan=False,
+        humidity=False,
+        standalone=False,
+        central=True,
+        manufacturer="BTicino",
+        model="Central Unit (3550)",
+        gateway=_gateway("F461"),
+    )
+    cu99.hass = hass
+    cu99.entity_id = "climate.central_unit_0"
+    cu99.async_write_ha_state = MagicMock()
+    cu99.handle_event(OWNEvent.parse("*4*3100*#0##"))
+    assert cu99._central_schedule_what is None
+    assert cu99._has_central_schedule is False

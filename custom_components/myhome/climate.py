@@ -100,6 +100,7 @@ from .myhome_device import MyHOMEEntity, bind_entity_lifecycle
 from .poll_health import PollHealth
 from .thermo_switch import load_thermo_switch_subentries
 from .where_grammar import (
+    _is_f422_interface,
     canonical_thermo_zone,
     central_report_zone,
     central_unit_where,
@@ -760,13 +761,15 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             return address[0], "#0" + str(getattr(self, "_full_where", self._where)).removeprefix("4-")[1:]
         if (master := four_zone_central_zone(clean)) is not None:
             canonical = f"#0#{master}"
-            base, routing, iface = (
-                str(getattr(self, "_full_where", self._where))
-                .removeprefix("4-")
-                .partition(BUS_ROUTING)
+            full_clean = str(getattr(self, "_full_where", self._where)).removeprefix("4-")
+            base, routing, iface = full_clean.rpartition(BUS_ROUTING)
+            target = (
+                f"{canonical}{routing}{iface}"
+                if routing and base and _is_f422_interface(iface)
+                else canonical
             )
-            if base != canonical:
-                return address[0], f"{canonical}{routing}{iface}"
+            if full_clean != target:
+                return address[0], target
         return address
 
     @property
@@ -3670,6 +3673,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             self._nominal_before_dim12 = None
             self._nominal_from_dim12 = False
             self._target_temperature_restored = False
+            self._central_schedule_what = None
             now = time.monotonic()
             fresh_new_season_master = (
                 self._local_target_reported
@@ -3712,6 +3716,12 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         """Reconcile or clear the setpoint when a 4-zone central unit enters a schedule."""
         now = time.monotonic()
         pending = self._pending_master_dim12
+        not_holiday = self._holiday_days is None and not self._daily_holiday
+        same_master_season = (
+            self._season is None
+            or self._master_season_active_side is None
+            or self._master_season_active_side == self._season_side(self._season)
+        )
         active_season_fresh = (
             self._master_season_active_at is not None
             and now - self._master_season_active_at <= _FOUR_ZONE_BURST_WINDOW
@@ -3720,25 +3730,30 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 or self._master_season_active_side == self._season_side(self._season)
             )
         )
-        if self._local_target_reported and (
-            self._local_target_from_active_master
-            or (
-                (leaving_idle or schedule_changed)
-                and self._holiday_days is None
-                and not self._daily_holiday
-                and active_season_fresh
-                and self._master_dim12_at is not None
-                and now - self._master_dim12_at <= _FOUR_ZONE_BURST_WINDOW
+        if (
+            self._local_target_reported
+            and not_holiday
+            and (
+                (self._local_target_from_active_master and same_master_season)
+                or (
+                    (leaving_idle or schedule_changed)
+                    and active_season_fresh
+                    and self._master_dim12_at is not None
+                    and now - self._master_dim12_at <= _FOUR_ZONE_BURST_WINDOW
+                )
             )
         ):
+            reconciled_at = self._master_dim12_at
             self._reconcile_local_target()
+            self._unpaired_dim12_at = (
+                reconciled_at if self._paired_burst is None else None
+            )
             self._target_temperature_restored = False
             self._restored_nominal = None
             self._clear_master_dim12_pairing()
         elif (
             had_manual
-            and self._holiday_days is None
-            and not self._daily_holiday
+            and not_holiday
             and pending is not None
             and now - pending[1] <= _FOUR_ZONE_BURST_WINDOW
             and active_season_fresh
@@ -3746,11 +3761,13 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             self._local_target_temperature = pending[0]
             self._local_target_reported = True
             self._reconcile_local_target()
+            self._unpaired_dim12_at = pending[1]
             self._target_temperature_restored = False
             self._restored_nominal = None
             self._clear_master_dim12_pairing()
         elif (
             initial_report
+            and not_holiday
             and self._local_target_reported
             and self._idle_dim12_at is not None
             and now - self._idle_dim12_at <= _FOUR_ZONE_BURST_WINDOW
@@ -5204,14 +5221,13 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                 and self._attr_hvac_mode != HVACMode.OFF
                 and self._central_operation is None
                 and self._nominal_from_dim12
-                and is_numeric_offset
             ):
                 if not self._local_target_reported:
                     if self._target_temperature is not None:
                         self._local_target_temperature = round(
                             self._target_temperature + self._local_offset, 1
                         )
-                elif self._local_target_temperature is not None:
+                elif is_numeric_offset and self._local_target_temperature is not None:
                     if prev_base is None or paired_with_dim12:
                         self._local_target_base = round(
                             self._local_target_temperature - self._local_offset, 1
@@ -5326,18 +5342,33 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     self._idle_dim12_at is not None
                     and now - self._idle_dim12_at <= _FOUR_ZONE_BURST_WINDOW
                 ):
-                    self._local_target_from_active_master = True
                     self._idle_dim12_at = None
-                    if (
-                        self._has_central_schedule
-                        and self._attr_hvac_mode not in (None, HVACMode.OFF)
-                        and self._central_operation is None
-                        and self._target_temperature is None
-                        and self._local_target_reported
-                    ):
-                        self._reconcile_local_target()
-                        self._target_temperature_restored = False
-                        self._restored_nominal = None
+                    same_side = (
+                        self._season is None
+                        or self._master_season_active_side == self._season_side(self._season)
+                    )
+                    if same_side and self._holiday_days is None and not self._daily_holiday:
+                        self._local_target_from_active_master = True
+                        if (
+                            self._has_central_schedule
+                            and self._attr_hvac_mode not in (None, HVACMode.OFF)
+                            and self._central_operation is None
+                            and self._target_temperature is None
+                            and self._local_target_reported
+                        ):
+                            reconciled_at = self._master_dim12_at
+                            self._reconcile_local_target()
+                            self._unpaired_dim12_at = (
+                                reconciled_at if self._paired_burst is None else None
+                            )
+                            self._target_temperature_restored = False
+                            self._restored_nominal = None
+                            self._clear_master_dim12_pairing()
+                            self._publish_state()
+                    elif self._target_temperature is None and self._local_target_reported:
+                        self._local_target_temperature = None
+                        self._local_target_reported = False
+                        self._local_target_base = None
                         self._clear_master_dim12_pairing()
                         self._publish_state()
                 if self._central_report_count > 0 or (
@@ -5548,7 +5579,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             self._scenario = getattr(message, "scenario", None)
             self._central_schedule_what = (
                 what_code
-                if self._central
+                if self._is_four_zone_central
                 and what_code in _CENTRAL_UNNUMBERED_SCHEDULE_WHATS
                 and self._program is None
                 and self._scenario is None
