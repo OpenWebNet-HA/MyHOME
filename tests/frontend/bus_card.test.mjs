@@ -11,7 +11,7 @@ import { loadCard, frame, CARD_PATH } from "./harness.mjs";
 
 const { create, el, downloads } = loadCard();
 
-const labels = () => [el("btn-trace").innerHTML, el("btn-export").innerHTML, el("btn-report").innerHTML];
+const labels = () => [el("btn-trace").textContent, el("btn-export").textContent, el("btn-report").textContent];
 
 test("idle card is a live trace: default labels and kind", () => {
   const card = create();
@@ -30,7 +30,7 @@ test("Start Trace clears, records (REC badge) and toggles to Stop Trace", async 
   assert.equal(card._frames.length, 0);
   assert.equal(card._tracing, true);
   assert.equal(card._isPaused, false);
-  assert.equal(el("btn-trace").innerHTML, "⏹ Stop Trace");
+  assert.equal(el("btn-trace").textContent, "⏹ Stop Trace");
   assert.equal(el("badge").textContent, "● REC");
   assert.equal(card._captureKind(), "trace");
 });
@@ -43,7 +43,7 @@ test("Stop Trace freezes the buffer (paused) and keeps the frames for export", a
   assert.equal(card._tracing, false);
   assert.equal(card._isPaused, true);
   assert.equal(card._frames.length, 1);
-  assert.equal(el("btn-trace").innerHTML, "🔴 Start Trace");
+  assert.equal(el("btn-trace").textContent, "🔴 Start Trace");
   assert.equal(el("badge").textContent, "PAUSED");
   assert.equal(el("btn-pause").textContent, "Resume");
 });
@@ -1186,6 +1186,65 @@ test("M4: fast Enter awaits preflight for blocked/warning frames and mid-send ed
   assert.match(el("send-safety-notice").className, /safety-notice-blocked/);
 
   card._toggleArmed(false);
+});
+
+test("non-admin unauthorized subscribeMessage shows ADMIN ONLY without retry loop and is not masked by pause", async () => {
+  const card = create({ model: "F461", connected: false });
+  card._render();
+  assert.match(card.shadowRoot.innerHTML, /\.badge-unauthorized\s*\{/);
+
+  let subscribeCalls = 0;
+  card._retryTimeout = setTimeout(() => {}, 60000);
+  card._retryDelay = 1000;
+  card._hass.connection = {
+    subscribeMessage: async () => {
+      subscribeCalls++;
+      throw { code: "unauthorized", message: "Unauthorized" };
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  await card._subscribeStream();
+
+  assert.equal(subscribeCalls, 1);
+  assert.equal(card._connectionStatus, "unauthorized");
+  assert.equal(card._retryTimeout, null, "unauthorized must clear any pending retry timer and not reschedule");
+  assert.equal(card._retryDelay, 1000, "unauthorized must not advance backoff");
+  assert.equal(el("badge").textContent, "ADMIN ONLY");
+  assert.equal(el("badge").className, "badge badge-unauthorized");
+  assert.match(
+    el("stream").innerHTML,
+    /Administrator privileges are required to view the MyHOME Bus Monitor\./
+  );
+
+  // Clicking Pause must not mask the ADMIN ONLY badge.
+  card._togglePause();
+  assert.equal(card._isPaused, true);
+  assert.equal(el("badge").textContent, "ADMIN ONLY");
+  assert.equal(el("badge").className, "badge badge-unauthorized");
+
+  // Re-attaching the element while unauthorized must not loop subscribeMessage.
+  card.connectedCallback();
+  assert.equal(subscribeCalls, 1);
+
+  // Even if already paused before unauthorized arrives, status/badge still reflect ADMIN ONLY.
+  await card._subscribeStream();
+  assert.equal(card._connectionStatus, "unauthorized");
+  assert.equal(el("badge").textContent, "ADMIN ONLY");
+  assert.equal(el("badge").className, "badge badge-unauthorized");
+  assert.equal(card._retryTimeout, null);
+
+  // Contrast: transient errors still show DISCONNECTED and schedule retry.
+  card._togglePause(); // unpause
+  card._hass.connection.subscribeMessage = async () => {
+    throw { code: "unknown_error", message: "Temporary disconnect" };
+  };
+  await card._subscribeStream();
+  assert.equal(card._connectionStatus, "disconnected");
+  assert.equal(el("badge").textContent, "DISCONNECTED");
+  assert.ok(card._retryTimeout !== null, "transient error must schedule retry");
+  card.disconnectedCallback();
 });
 
 

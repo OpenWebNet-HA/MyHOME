@@ -581,10 +581,23 @@ async def test_register_frontend_branches(hass: HomeAssistant):
         await _async_register_frontend(hass)
     assert hass.data[DOMAIN]["_frontend_registered"] is False
 
-    # 2. Simulate modern async_register_static_paths
+    # 2. Simulate modern async_register_static_paths without frontend loaded (headless/API-only)
     mock_http = MagicMock()
     mock_http.async_register_static_paths = AsyncMock()
     hass.http = mock_http
+    if "frontend" in hass.config.components:
+        hass.config.components.remove("frontend")
+
+    with patch("homeassistant.components.http.StaticPathConfig", create=True), patch(
+        "homeassistant.components.frontend.add_extra_js_url"
+    ) as mock_add_url_headless:
+        await _async_register_frontend(hass)
+        assert hass.data[DOMAIN]["_frontend_registered"] is True
+        mock_add_url_headless.assert_not_called()
+
+    # 2b. Simulate modern async_register_static_paths with frontend loaded
+    hass.data[DOMAIN]["_frontend_registered"] = False
+    hass.config.components.add("frontend")
 
     with patch("homeassistant.components.http.StaticPathConfig", create=True), patch(
         "homeassistant.components.frontend.add_extra_js_url"
@@ -1454,4 +1467,98 @@ async def test_no_update_listener_registered_on_entry(hass: HomeAssistant):
 
         # HA Core 2026.12+ prohibits update listeners when using OptionsFlowWithReload
         assert len(config_entry.update_listeners) == 0
+
+
+async def test_subentry_deletion_schedules_reload_without_double_reloading(
+    hass: HomeAssistant,
+) -> None:
+    """Deleting a subentry triggers a reload; adding/updating/other-entry changes do not."""
+    from homeassistant.config_entries import ConfigSubentry
+
+    from custom_components.myhome.const import SUBENTRY_TYPE_EXPOSE
+
+    sub_a = ConfigSubentry(
+        data={"who": 1, "where": "11", "entity_id": "light.kitchen"},
+        subentry_type=SUBENTRY_TYPE_EXPOSE,
+        title="WHO 1 / WHERE 11",
+        unique_id=None,
+    )
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            "host": "192.168.0.35",
+            "port": 20000,
+            "password": "pass",
+            "mac": "00:03:50:00:12:44",
+            "name": "F454",
+        },
+        unique_id="00:03:50:00:12:44",
+        subentries_data=[
+            {
+                "data": dict(sub_a.data),
+                "subentry_type": sub_a.subentry_type,
+                "title": sub_a.title,
+                "unique_id": sub_a.unique_id,
+            }
+        ],
+    )
+    other_entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            "host": "192.168.0.36",
+            "port": 20000,
+            "password": "pass",
+            "mac": "00:03:50:00:12:45",
+            "name": "F454",
+        },
+        unique_id="00:03:50:00:12:45",
+    )
+    entry.add_to_hass(hass)
+    other_entry.add_to_hass(hass)
+
+    with (
+        patch(
+            "custom_components.myhome.gateway.OWNSession.test_connection",
+            return_value={"Success": True, "Message": None},
+        ),
+        patch("custom_components.myhome.gateway.MyHOMEGatewayHandler.listening_loop"),
+        patch("custom_components.myhome.gateway.MyHOMEGatewayHandler.sending_loop"),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        assert entry.state is ConfigEntryState.LOADED
+
+        sub_ids = list(entry.subentries)
+        assert len(sub_ids) == 1
+
+        with patch.object(hass.config_entries, "async_schedule_reload") as mock_sched:
+            # 1. Updating another config entry does not trigger reload for `entry`.
+            hass.config_entries.async_update_entry(other_entry, title="Renamed Other")
+            mock_sched.assert_not_called()
+
+            # 2. Updating options on `entry` without removing subentries does not trigger reload.
+            hass.config_entries.async_update_entry(entry, options={"worker_count": 2})
+            mock_sched.assert_not_called()
+
+            # 3. Adding a new subentry does not double-reload (flow itself schedules reload).
+            sub_b = ConfigSubentry(
+                data={"who": 1, "where": "12", "entity_id": "light.hall"},
+                subentry_type=SUBENTRY_TYPE_EXPOSE,
+                title="WHO 1 / WHERE 12",
+                unique_id=None,
+            )
+            hass.config_entries.async_add_subentry(entry, sub_b)
+            mock_sched.assert_not_called()
+
+            # 4. Deleting a subentry schedules reload of `entry` exactly once.
+            hass.config_entries.async_remove_subentry(entry, sub_ids[0])
+            mock_sched.assert_called_once_with(entry.entry_id)
+
+            # 5. Unloading removes the dispatcher listener so later subentry removal does not reload.
+            mock_sched.reset_mock()
+            assert await hass.config_entries.async_unload(entry.entry_id)
+            await hass.async_block_till_done()
+            hass.config_entries.async_remove_subentry(entry, sub_b.subentry_id)
+            mock_sched.assert_not_called()
+
 

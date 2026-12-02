@@ -84,6 +84,7 @@ TO_REDACT = {
     "secondary_mac",
     "peer_mac",
     "configured_primary",
+    "subentry_id",
 }
 
 _SAFE_DEVICE_KEY_RE = re.compile(r"^(?:\d+-)?#?\d+(?:#\d+)*(?:#4#\d+)?$|^zone_\d+$")
@@ -433,6 +434,24 @@ def _build_platforms_diagnostics(
     return platforms_info
 
 
+def _redact_expose_diagnostics(bindings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Anonymize user-named entity_ids and redact subentry_ids in expose diagnostics."""
+    out: list[dict[str, Any]] = []
+    for item in bindings:
+        clean = dict(item)
+        entity_id = clean.get("entity_id")
+        if isinstance(entity_id, str) and entity_id:
+            domain = entity_id.partition(".")[0]
+            who = clean.get("who")
+            where = clean.get("where")
+            suffix = f"who{who}_{where}" if where else f"who{who}"
+            clean["entity_id"] = f"{domain}.exposed_{suffix}"
+        if clean.get("subentry_id"):
+            clean["subentry_id"] = REDACTED
+        out.append(clean)
+    return async_redact_data(out, TO_REDACT)
+
+
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: ConfigEntry
 ) -> dict[str, Any]:
@@ -572,7 +591,7 @@ async def async_get_config_entry_diagnostics(
         "queue": queue_info,
         "platforms": platforms_info,
         "expose": (
-            runtime.expose_manager.as_diagnostics()
+            _redact_expose_diagnostics(runtime.expose_manager.as_diagnostics())
             if runtime is not None and runtime.expose_manager is not None
             else []
         ),

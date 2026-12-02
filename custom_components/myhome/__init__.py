@@ -5,13 +5,19 @@ import hashlib
 import os
 from typing import Any
 
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import (
+    SIGNAL_CONFIG_ENTRY_CHANGED,
+    ConfigEntry,
+    ConfigEntryChange,
+    ConfigEntryState,
+)
 from homeassistant.const import CONF_HOST, CONF_MAC
-from homeassistant.core import Event, HomeAssistant
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from .const import (
     CONF_BROADCAST_RESYNC,
@@ -45,16 +51,25 @@ from .trace_recorder import async_cleanup_entry_trace_state, trace_recorder_of
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
-def _get_card_url(card_path: str, base_url: str = "/myhome_static/myhome-bus-card.js") -> str:
-    """Return versioned URL with content hash for Lovelace card cache-busting."""
+def _get_card_info(
+    card_path: str, base_url: str = "/myhome_static/myhome-bus-card.js"
+) -> tuple[str, bool]:
+    """Return ``(versioned_url, card_exists)`` off the event loop."""
+    exists = False
     try:
-        if os.path.isfile(card_path):
+        exists = os.path.isfile(card_path)
+        if exists:
             with open(card_path, "rb") as f:
                 content_hash = hashlib.sha256(f.read()).hexdigest()[:8]
-            return f"{base_url}?v={content_hash}"
+            return f"{base_url}?v={content_hash}", True
     except Exception as err:
         LOGGER.debug("Could not compute card content hash: %s", err)
-    return base_url
+    return base_url, exists
+
+
+def _get_card_url(card_path: str, base_url: str = "/myhome_static/myhome-bus-card.js") -> str:
+    """Return versioned URL with content hash for Lovelace card cache-busting."""
+    return _get_card_info(card_path, base_url)[0]
 
 
 async def _async_register_lovelace_resource(hass: HomeAssistant, url_path: str) -> bool:
@@ -146,11 +161,13 @@ async def _async_register_frontend(hass: HomeAssistant) -> None:
 
     card_path = os.path.join(os.path.dirname(__file__), "frontend", "myhome-bus-card.js")
     static_url = "/myhome_static/myhome-bus-card.js"
-    versioned_url = await hass.async_add_executor_job(_get_card_url, card_path, static_url)
+    versioned_url, card_exists = await hass.async_add_executor_job(
+        _get_card_info, card_path, static_url
+    )
 
     http = getattr(hass, "http", None)
     if not domain_data.get("_frontend_registered"):
-        if http is not None and os.path.isfile(card_path):
+        if http is not None and card_exists:
             frontend_dir = os.path.dirname(card_path)
             from homeassistant.components.http.server import StaticPathConfig
 
@@ -162,11 +179,12 @@ async def _async_register_frontend(hass: HomeAssistant) -> None:
             except Exception as err:  # already registered after a reload, or http not ready
                 LOGGER.debug("Static path registration for the bus-monitor card skipped: %s", err)
 
-            try:
-                from homeassistant.components import frontend
-                frontend.add_extra_js_url(hass, versioned_url)
-            except Exception as e:
-                LOGGER.debug("Could not add extra js url for Lovelace card: %s", e)
+            if "frontend" in hass.config.components:
+                try:
+                    from homeassistant.components import frontend
+                    frontend.add_extra_js_url(hass, versioned_url)
+                except Exception as e:
+                    LOGGER.debug("Could not add extra js url for Lovelace card: %s", e)
 
             domain_data["_frontend_registered"] = True
 
@@ -382,6 +400,33 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> bo
 
     # Prune companions when any MyHOME entity (enabled or disabled) is manually deleted
     install_removed_entity_companion_pruner(hass, entry)
+
+    # Reload the gateway when a subentry (expose / thermo_switch) is deleted in the UI.
+    # HA's config_subentry_delete dispatches SIGNAL_CONFIG_ENTRY_CHANGED without reloading,
+    # while OptionsFlowWithReload forbids entry.add_update_listener() (HA 2026.12).
+    known_subentry_ids: set[str] = set(getattr(entry, "subentries", None) or ())
+
+    @callback
+    def _on_config_entry_changed(
+        change_type: ConfigEntryChange, changed_entry: ConfigEntry
+    ) -> None:
+        if (
+            change_type is not ConfigEntryChange.UPDATED
+            or changed_entry.entry_id != entry.entry_id
+        ):
+            return
+        current_ids = set(getattr(changed_entry, "subentries", None) or ())
+        removed_ids = known_subentry_ids - current_ids
+        known_subentry_ids.clear()
+        known_subentry_ids.update(current_ids)
+        if removed_ids and changed_entry.state is ConfigEntryState.LOADED:
+            hass.config_entries.async_schedule_reload(entry.entry_id)
+
+    entry.async_on_unload(
+        async_dispatcher_connect(
+            hass, SIGNAL_CONFIG_ENTRY_CHANGED, _on_config_entry_changed
+        )
+    )
 
     # Every platform is now subscribed to gateway messages, so discovery replies
     # can no longer be lost.  Queued from a task because the bounded command

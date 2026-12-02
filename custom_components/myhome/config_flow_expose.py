@@ -771,6 +771,7 @@ class ExposeSubentryFlowHandler(ConfigSubentryFlow):
             candidate_dim = 0 if who == 4 else (22 if who == 13 else None)
         candidate_key = (int(cleaned[CONF_WHO]), norm_where, candidate_dim)
 
+        subentries = getattr(entry, "subentries", None) or {}
         runtime = get_runtime_data(entry)
         existing_bindings = (
             runtime.expose_manager.bindings
@@ -778,13 +779,14 @@ class ExposeSubentryFlowHandler(ConfigSubentryFlow):
             else []
         )
         for existing in existing_bindings:
+            if existing.subentry_id is not None and existing.subentry_id not in subentries:
+                continue
             if exclude_subentry_id and existing.subentry_id == exclude_subentry_id:
                 continue
             if existing.key == candidate_key:
                 errors["base"] = "already_configured"
                 return {}, errors, {}, ""
 
-        subentries = getattr(entry, "subentries", None) or {}
         for sub_id, subentry in subentries.items():
             if exclude_subentry_id and str(sub_id) == exclude_subentry_id:
                 continue
