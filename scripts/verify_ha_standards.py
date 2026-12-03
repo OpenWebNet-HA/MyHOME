@@ -9,7 +9,8 @@ architectural standards across custom_components/myhome/ and tests/:
 3. Every step_id used in async_show_form in ConfigFlow and OptionsFlow must have
    complete translations in translations/en.json.
 4. No synchronous blocking calls (e.g. time.sleep, requests.*) in async coroutines.
-5. No imports (top-level or nested) of deprecated homeassistant.const symbols.
+5. No imports (top-level or nested) of deprecated homeassistant.const symbols
+   across custom_components/myhome/ and tests/.
 6. No deprecated DeviceInfo / ChildDeviceInfo mapping access (_DeviceInfoMapping,
    HA 2026.12+ core#192323) across custom_components/myhome/ and tests/.
 7. No deprecated homeassistant.components.cover.is_closed() imports or calls
@@ -71,7 +72,8 @@ DEPRECATED_HA_CONSTANTS = {
     "SPEED_METERS_PER_SECOND",
     "SPEED_KILOMETERS_PER_HOUR",
     "SPEED_MILES_PER_HOUR",
-    # HA 2026.12 deprecated DeviceInfo dict-key constants (use DeviceInfo dataclass fields)
+    # HA deprecated DeviceInfo dict-key constants (use DeviceInfo dataclass fields;
+    # ATTR_VIA_DEVICE deprecated for 2027.8, the 11 others deprecated in HA 2026.12 for 2027.12)
     "ATTR_CONFIGURATION_URL",
     "ATTR_CONNECTIONS",
     "ATTR_DEFAULT_NAME",
@@ -83,6 +85,7 @@ DEPRECATED_HA_CONSTANTS = {
     "ATTR_SERIAL_NUMBER",
     "ATTR_SUGGESTED_AREA",
     "ATTR_SW_VERSION",
+    "ATTR_VIA_DEVICE",
 }
 
 
@@ -223,42 +226,62 @@ def check_translation_coverage(checker: StandardsChecker):
     checker.log_ok("Config flow step translations are complete in en.json.")
 
 
+def _resolve_python_scan_files(
+    target_dir: Path | Sequence[Path] | None,
+) -> list[Path]:
+    """Return sorted deduplicated Python files under component and tests (or ``target_dir``)."""
+    if target_dir is None:
+        roots = [d for d in (CUSTOM_COMPONENTS_DIR, TESTS_DIR) if d.exists()]
+    elif isinstance(target_dir, Path):
+        roots = [target_dir] if target_dir.exists() else []
+    else:
+        roots = [d for d in target_dir if d.exists()]
+
+    py_files: list[Path] = []
+    seen_resolved: set[Path] = set()
+    for root in roots:
+        for candidate in sorted(root.rglob("*.py")):
+            resolved = candidate.resolve()
+            if resolved in seen_resolved:
+                continue
+            seen_resolved.add(resolved)
+            py_files.append(candidate)
+    return py_files
+
+
 def check_deprecated_constants(
     checker: StandardsChecker,
-    target_dir: Path | None = None,
-):
+    target_dir: Path | Sequence[Path] | None = None,
+) -> None:
     """Rule 4: Verify no imports (top-level or nested) of deprecated HA constants."""
-    base_dir = target_dir or CUSTOM_COMPONENTS_DIR
+    py_files = _resolve_python_scan_files(target_dir)
     errors_before = len(checker.errors)
-    for root, _, files in os.walk(base_dir):
-        for file in files:
-            if not file.endswith(".py"):
-                continue
-            py_path = Path(root) / file
-            with open(py_path, "r", encoding="utf-8") as f:
-                try:
-                    tree = ast.parse(f.read(), filename=str(py_path))
-                except SyntaxError:
-                    continue
+    for py_path in py_files:
+        try:
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        except SyntaxError:
+            continue
 
-            for stmt in ast.walk(tree):
-                if (
-                    isinstance(stmt, ast.ImportFrom)
-                    and stmt.level == 0
-                    and stmt.module == "homeassistant.const"
-                ):
-                    for alias in stmt.names:
-                        if alias.name in DEPRECATED_HA_CONSTANTS:
-                            checker.log_error(
-                                "RULE_DEPRECATED_CONSTANTS",
-                                py_path,
-                                stmt.lineno,
-                                f"Direct import of deprecated constant '{alias.name}' from homeassistant.const. "
-                                f"Use the modern component enum or DeviceInfo dataclass fields instead.",
-                            )
+        for stmt in ast.walk(tree):
+            if (
+                isinstance(stmt, ast.ImportFrom)
+                and stmt.level == 0
+                and stmt.module == "homeassistant.const"
+            ):
+                for alias in stmt.names:
+                    if alias.name in DEPRECATED_HA_CONSTANTS:
+                        checker.log_error(
+                            "RULE_DEPRECATED_CONSTANTS",
+                            py_path,
+                            stmt.lineno,
+                            f"Direct import of deprecated constant '{alias.name}' from homeassistant.const. "
+                            f"Use the modern component enum or DeviceInfo dataclass fields instead.",
+                        )
 
     if len(checker.errors) == errors_before:
-        checker.log_ok("No imports of deprecated homeassistant.const symbols.")
+        checker.log_ok(
+            f"No imports of deprecated homeassistant.const symbols across {len(py_files)} Python files."
+        )
 
 
 def check_future_annotations_and_syntax(checker: StandardsChecker, target_dir: Path | None = None):
@@ -1317,23 +1340,7 @@ def _resolve_cover_is_closed_scan_files(
     target_dir: Path | Sequence[Path] | None,
 ) -> list[Path]:
     """Return sorted Python files to audit for deprecated ``cover.is_closed`` usage."""
-    if target_dir is None:
-        roots = [d for d in (CUSTOM_COMPONENTS_DIR, TESTS_DIR) if d.exists()]
-    elif isinstance(target_dir, Path):
-        roots = [target_dir] if target_dir.exists() else []
-    else:
-        roots = [d for d in target_dir if d.exists()]
-
-    py_files: list[Path] = []
-    seen_resolved: set[Path] = set()
-    for root in roots:
-        for candidate in sorted(root.rglob("*.py")):
-            resolved = candidate.resolve()
-            if resolved in seen_resolved:
-                continue
-            seen_resolved.add(resolved)
-            py_files.append(candidate)
-    return py_files
+    return _resolve_python_scan_files(target_dir)
 
 
 def check_no_deprecated_cover_is_closed(
@@ -1407,6 +1414,10 @@ def check_no_deprecated_cover_is_closed(
                         elif alias.name == "homeassistant.components":
                             local_cover_paths.add(
                                 f"{alias.asname or 'homeassistant.components'}.cover"
+                            )
+                        elif alias.name == "homeassistant":
+                            local_cover_paths.add(
+                                f"{alias.asname or 'homeassistant'}.components.cover"
                             )
 
             shadowed_roots = param_names | (non_import_stores - rebound_outer)
