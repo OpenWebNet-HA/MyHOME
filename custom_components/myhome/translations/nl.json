@@ -1051,6 +1051,9 @@
     "slat_tilt_not_enabled": {
       "message": "{name} heeft slat_tilt niet ingeschakeld; slat_time kan niet worden ingesteld"
     },
+    "slat_time_below_min_motor_pulse": {
+      "message": "{name}: slat_time ({slat_time} s) over de kleinste kantelslag tussen open en dicht ({span}%) geeft een puls van {pulse} s, korter dan min_motor_pulse ({min_pulse} s)"
+    },
     "decoders_busy": {
       "message": "{entity_id}: alle ingangen van de audiomatrix zijn momenteel in gebruik door andere ruimtes"
     },

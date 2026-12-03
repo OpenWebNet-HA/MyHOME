@@ -1051,6 +1051,9 @@
     "slat_tilt_not_enabled": {
       "message": "{name} n'a pas slat_tilt activé ; slat_time ne peut pas être défini"
     },
+    "slat_time_below_min_motor_pulse": {
+      "message": "{name} : slat_time ({slat_time} s) sur la plus petite course d'orientation ouverture/fermeture ({span} %) donne une impulsion de {pulse} s, inférieure à min_motor_pulse ({min_pulse} s)"
+    },
     "decoders_busy": {
       "message": "{entity_id} : toutes les entrées de la matrice audio sont actuellement utilisées par d'autres pièces"
     },

@@ -1925,12 +1925,24 @@ class TestTiltAuditRegressions:
         cover._cancel_stop_task()
 
     @pytest.mark.asyncio
-    async def test_tilt_step_below_the_minimum_pulse_sends_nothing(self, cover, mock_gateway):
+    async def test_tilt_step_below_the_minimum_pulse_sends_nothing(self, cover, mock_gateway, caplog):
+        import logging
+
         cover._attr_current_cover_tilt_position = 50
         cover._slat_time = 2.0
-        await cover.async_set_cover_tilt_position(tilt_position=62)  # 240 ms (< default 0.4 s min_motor_pulse)
+        with caplog.at_level(logging.DEBUG, logger="custom_components.myhome"):
+            await cover.async_set_cover_tilt_position(tilt_position=62)  # 240 ms (< default 0.4 s min_motor_pulse)
         mock_gateway.send.assert_not_called()
         assert cover.current_cover_tilt_position == 50
+        assert any("Skipping sub-threshold tilt move" in rec.message for rec in caplog.records)
+
+        # diff == 0 stays silent (no sub-threshold debug log)
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger="custom_components.myhome"):
+            await cover.async_set_cover_tilt_position(tilt_position=50)
+        mock_gateway.send.assert_not_called()
+        assert not any("Skipping sub-threshold tilt move" in rec.message for rec in caplog.records)
+
         await cover.async_set_cover_tilt_position(tilt_position=72)  # 440 ms (>= 0.4 s)
         assert mock_gateway.send.call_count == 1
         cover._cancel_stop_task()
@@ -4283,4 +4295,133 @@ class TestLivePositionRefreshTicker:
         assert hass.states.get("cover.area_2").attributes[ATTR_CURRENT_POSITION] == 100
 
         await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.asyncio
+async def test_set_travel_time_enforces_slat_pulse_budget_atomically(mock_gateway) -> None:
+    """async_set_travel_time enforces range checks first, then pulse budget, with zero state mutation on failure."""
+    blind90 = MyHOMECover(
+        hass=None,
+        name="Blind 90",
+        entity_name=None,
+        device_id="2-31",
+        who="2",
+        where="31",
+        interface=None,
+        advanced=False,
+        manufacturer="BTicino",
+        model="F411/2",
+        gateway=mock_gateway,
+        travel_time=20,
+        slat_tilt=True,
+        slat_time=2.0,
+        min_motor_pulse=0.4,
+        allow_auto_advanced=True,
+    )
+
+    # Range error precedes pulse-budget error and leaves state unmutated
+    with pytest.raises(ServiceValidationError) as err:
+        await blind90.async_set_travel_time(min_motor_pulse=0.6, slat_time=0.4)
+    assert err.value.translation_key == "travel_time_out_of_range"
+    assert blind90._min_motor_pulse == 0.4
+    assert blind90._slat_time == 2.0
+    assert blind90._allow_auto_advanced is True
+
+    # Equality accepted on 90 deg (0.5 / 0.5)
+    res = await blind90.async_set_travel_time(slat_time=0.5, min_motor_pulse=0.5)
+    assert res["slat_time"] == 0.5
+    assert res["min_motor_pulse"] == 0.5
+
+    # min_motor_pulse > slat_time rejected with zero mutation (including travel_time)
+    with pytest.raises(ServiceValidationError) as err:
+        await blind90.async_set_travel_time(travel_time=12.0, min_motor_pulse=0.6)
+    assert err.value.translation_key == "slat_time_below_min_motor_pulse"
+    assert blind90._travel_time == 20
+    assert blind90._min_motor_pulse == 0.5
+    assert blind90._slat_time == 0.5
+
+    # 180 deg blind: min_span = 50% -> 0.8/0.4 accepted, 0.6/0.4 rejected
+    blind180 = MyHOMECover(
+        hass=None,
+        name="Blind 180",
+        entity_name=None,
+        device_id="2-32",
+        who="2",
+        where="32",
+        interface=None,
+        advanced=False,
+        manufacturer="BTicino",
+        model="F411/2",
+        gateway=mock_gateway,
+        travel_time=20,
+        slat_tilt=True,
+        slat_time=2.0,
+        min_motor_pulse=0.4,
+        tilt_start_angle=-90,
+        tilt_end_angle=90,
+    )
+    res180 = await blind180.async_set_travel_time(slat_time=0.8)
+    assert res180["slat_time"] == 0.8
+    with pytest.raises(ServiceValidationError) as err:
+        await blind180.async_set_travel_time(slat_time=0.6)
+    assert err.value.translation_key == "slat_time_below_min_motor_pulse"
+    assert err.value.translation_placeholders["span"] == "50"
+    assert blind180._slat_time == 0.8
+
+    # min_motor_pulse == 0.0 always accepted even with 0.5 s slat_time on 180 deg
+    res_zero = await blind180.async_set_travel_time(min_motor_pulse=0.0, slat_time=0.5)
+    assert res_zero["min_motor_pulse"] == 0.0
+    assert res_zero["slat_time"] == 0.5
+
+    # Advanced + slat_tilt 180 deg blind also enforces pulse budget when setting slat_time
+    adv180 = MyHOMECover(
+        hass=None,
+        name="Adv 180",
+        entity_name=None,
+        device_id="2-33",
+        who="2",
+        where="33",
+        interface=None,
+        advanced=True,
+        manufacturer="BTicino",
+        model="F401",
+        gateway=mock_gateway,
+        slat_tilt=True,
+        slat_time=2.0,
+        min_motor_pulse=0.4,
+        tilt_start_angle=-90,
+        tilt_end_angle=90,
+    )
+    with pytest.raises(ServiceValidationError) as err:
+        await adv180.async_set_travel_time(slat_time=0.6)
+    assert err.value.translation_key == "slat_time_below_min_motor_pulse"
+    assert adv180._slat_time == 2.0
+
+
+def test_legacy_stored_calibration_violating_pulse_budget_logs_warning(mock_gateway, caplog) -> None:
+    """Upgrading a blind with legacy stored options violating pulse budget logs a warning instead of dropping."""
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger="custom_components.myhome"):
+        blind = MyHOMECover(
+            hass=None,
+            name="Legacy 180",
+            entity_name=None,
+            device_id="2-34",
+            who="2",
+            where="34",
+            interface=None,
+            advanced=False,
+            manufacturer="BTicino",
+            model="F411/2",
+            gateway=mock_gateway,
+            slat_tilt=True,
+            slat_time=2.0,
+            min_motor_pulse=0.4,
+            calibration={"slat_time": 0.6, "min_motor_pulse": 0.4},
+            tilt_start_angle=-90,
+            tilt_end_angle=90,
+        )
+    assert blind._slat_time == 0.6
+    assert any("cannot complete open/close tilt moves" in rec.message for rec in caplog.records)
 
