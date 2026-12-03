@@ -1,0 +1,220 @@
+# OpenZigBee (BTicino 3578 / Legrand 088328) Golden Corpus Fixtures
+
+- id: zigbee.signaling.busy_nack
+  frame: "*#*6##"
+  direction: signaling
+  who: null
+  source: legrand-spec
+  mcp_valid: true
+  mcp_notes: "OpenZigBee v4.0: BUSY NACK signaling frame preceding trailing *#*0## NACK (ownkb:claim:c000671)"
+  roundtrip: true
+  context: zigbee
+
+- id: zigbee.light.cmd.set_brightness.5pct
+  frame: "*1*2*10000101#9##"
+  direction: command
+  who: 1
+  what: 2
+  where: "10000101"
+  where_param: ["9"]
+  scope: point
+  source: legrand-spec
+  mcp_valid: true
+  mcp_notes: "OpenZigBee v4.0 WHO 1: Coarse dimmer preset 2 maps to 5% on #9 unicast address"
+  roundtrip: true
+  context: zigbee
+  builder:
+    class: OWNLightingCommand
+    method: set_brightness
+    args: ["10000101#9", 5]
+    kwargs:
+      gateway: "3578"
+
+- id: zigbee.light.evt.unit01_broadcast.on
+  frame: "*1*1*0#01#9##"
+  direction: event
+  who: 1
+  what: 1
+  where: "0"
+  where_param: ["01", "9"]
+  scope: broadcast
+  source: legrand-spec
+  mcp_valid: true
+  mcp_notes: "OpenZigBee v4.0 WHO 1: Unit-01 broadcast ON (*1*1*0#01#9##, non-general unit broadcast)"
+  roundtrip: true
+  context: zigbee
+
+- id: zigbee.light.cmd.group25.on
+  frame: "*1*1*#25#9##"
+  direction: command
+  who: 1
+  what: 1
+  where: "#25"
+  where_param: ["9"]
+  scope: group
+  source: legrand-spec
+  mcp_valid: true
+  mcp_notes: "OpenZigBee v4.0 WHO 1: ZigBee group 25 switch ON (*1*1*#25#9##)"
+  roundtrip: true
+  context: zigbee
+  builder:
+    class: OWNLightingCommand
+    method: switch_on
+    args: ["#25#9"]
+
+- id: zigbee.cover.cmd.general_stop
+  frame: "*2*0*0#9##"
+  direction: command
+  who: 2
+  what: 0
+  where: "0"
+  where_param: ["9"]
+  scope: general
+  source: legrand-spec
+  mcp_valid: true
+  mcp_notes: "OpenZigBee v4.0 WHO 2: General broadcast shutter STOP (*2*0*0#9##)"
+  roundtrip: true
+  context: zigbee
+  builder:
+    class: OWNAutomationCommand
+    method: stop_shutter
+    args: ["0#9"]
+
+- id: zigbee.cover.write.shutter_level.50pct
+  frame: "*#2*10000201#9*#11*50##"
+  direction: dimension_write
+  who: 2
+  what: null
+  where: "10000201"
+  where_param: ["9"]
+  scope: point
+  dimension: 11
+  dimension_values: ["50"]
+  source: legrand-spec
+  mcp_valid: true
+  mcp_notes: "OpenZigBee v4.0 §9.5.2 WHO 2 DIM 11: Shutter position write without SCS #001 priority (ownkb:claim:c002682)"
+  roundtrip: true
+  context: zigbee
+  builder:
+    class: OWNAutomationCommand
+    method: set_shutter_level
+    args: ["10000201#9", 50]
+
+- id: zigbee.gateway.cmd.enable_supervisor
+  frame: "*13*66*##"
+  direction: command
+  who: 13
+  what: 66
+  where: ""
+  source: legrand-spec
+  mcp_valid: true
+  mcp_notes: "OpenZigBee v4.0 WHO 13: Enable OpenWebNet supervisor mode (*13*66*##, ownkb:claim:c001823)"
+  roundtrip: true
+  context: zigbee
+  builder:
+    class: OWNGatewayCommand
+    method: enable_supervisor
+    args: []
+
+- id: zigbee.gateway.evt.interface_join
+  frame: "*13*33*##"
+  direction: event
+  who: 13
+  what: 33
+  where: ""
+  source: legrand-spec
+  mcp_valid: true
+  mcp_notes: "OpenZigBee v4.0 WHO 13: Empty-WHERE interface join indication (*13*33*##, ownkb:claim:c001807)"
+  roundtrip: true
+  context: zigbee
+
+- id: zigbee.gateway.req.product_info.idx0
+  frame: "*#13**66*0##"
+  direction: dimension_request
+  who: 13
+  what: null
+  where: ""
+  dimension: 66
+  dimension_values: ["0"]
+  source: openwebnet4j
+  mcp_valid: true
+  mcp_notes: "OpenZigBee WHO 13 DIM 66: Product database index 0 query using '*' separator (ownkb:claim:c001958)"
+  roundtrip: true
+  context: zigbee
+  builder:
+    class: OWNGatewayCommand
+    method: get_product_info
+    args: [0]
+
+- id: zigbee.gateway.resp.product_info.switch
+  frame: "*#13*10000101#9*66*0*256##"
+  direction: dimension_response
+  who: 13
+  what: null
+  where: "10000101"
+  where_param: ["9"]
+  dimension: 66
+  dimension_values: ["0", "256"]
+  source: legrand-spec
+  mcp_valid: true
+  mcp_notes: "OpenZigBee v4.0 WHO 13 DIM 66: Online unit-01 On/Off Switch reply at index 0 (ownkb:claim:c001954)"
+  roundtrip: true
+  context: zigbee
+
+- id: zigbee.gateway.resp.product_info.offline_fw123
+  frame: "*#13*10000100#9*66*2##"
+  direction: dimension_response
+  who: 13
+  what: null
+  where: "10000100"
+  where_param: ["9"]
+  dimension: 66
+  dimension_values: ["2"]
+  source: encyclopedia
+  mcp_valid: true
+  mcp_notes: "Legrand 3578 fw 1.2.3 WHO 13 DIM 66: Unreachable product reply at slot index 2"
+  roundtrip: true
+  context: zigbee
+
+- id: zigbee.gateway.resp.product_info.unit00_repeater
+  frame: "*#13*10000300#9*66*1029##"
+  direction: dimension_response
+  who: 13
+  what: null
+  where: "10000300"
+  where_param: ["9"]
+  dimension: 66
+  dimension_values: ["1029"]
+  source: legrand-spec
+  mcp_valid: true
+  mcp_notes: "OpenZigBee v4.0 WHO 13 DIM 66: Direct unit-00 Network Repeater reply (DEV_ID=1029 >= 256, ownkb:claim:c001945)"
+  roundtrip: true
+  context: zigbee
+
+- id: zigbee.gateway.resp.ieee_address
+  frame: "*#13**12*0*3*80*0*0*1*2*3##"
+  direction: dimension_response
+  who: 13
+  what: null
+  where: ""
+  dimension: 12
+  dimension_values: ["0", "3", "80", "0", "0", "1", "2", "3"]
+  source: legrand-spec
+  mcp_valid: true
+  mcp_notes: "OpenZigBee v4.0 WHO 13 DIM 12: Synthetic 8-octet IEEE EUI-64 coordinator identity (ownkb:claim:c001873)"
+  roundtrip: true
+  context: zigbee
+
+- id: zigbee.gateway.resp.firmware.version.1_2_3
+  frame: "*#13**16*1*2*3##"
+  direction: dimension_response
+  who: 13
+  what: null
+  where: ""
+  dimension: 16
+  dimension_values: ["1", "2", "3"]
+  source: encyclopedia
+  mcp_valid: true
+  mcp_notes: "OpenZigBee v4.0 WHO 13 DIM 16: Coordinator firmware version 1.2.3 in zigbee context (ownkb:claim:c001876)"
+  roundtrip: true
+  context: zigbee

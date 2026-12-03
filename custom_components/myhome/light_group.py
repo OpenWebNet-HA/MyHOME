@@ -8,7 +8,9 @@ that belong to the group, in which case its state is derived from those
 members the way core's ``light.group`` does.
 """
 
+import asyncio
 import logging
+import time
 from collections.abc import Mapping
 from typing import Any, cast
 
@@ -26,11 +28,24 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_state_change_event
 from OWNd.message import OWNLightingCommand, OWNLightingEvent
 
-from .const import BUS_ROUTING, DOMAIN, eight_bits_to_min_percent, percent_to_eight_bits
-from .myhome_device import MyHOMEEntity
-from .where_grammar import is_valid_hs_tuple
+from .const import (
+    BUS_ROUTING,
+    DOMAIN,
+    eight_bits_to_min_percent,
+    percent_to_eight_bits,
+)
+from .myhome_device import MyHOMEEntity, gateway_address_family
+from .where_grammar import (
+    ZIGBEE_BROADCAST_WHERE_RE,
+    expose_message_where,
+    is_valid_hs_tuple,
+    parse_zigbee_group_where,
+)
 
 LOGGER = logging.getLogger(__name__)
+_GROUP_COARSE_ECHO_TTL_S = 8.0
+_GROUP_CMD_QUEUE_MAX_S = 30.0
+_UNSET = object()
 
 
 def _is_restored_unavailable(state: Any) -> bool:
@@ -90,16 +105,24 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
         hs: bool,
         icon: str | None = None,
         icon_on: str | None = None,
+        raw_where: str | None = None,
     ) -> None:
         """Initialize the group."""
+        base_where = raw_where if raw_where is not None else f"#{group}"
+        is_zigbee_group = (
+            parse_zigbee_group_where(
+                base_where, address_family=gateway_address_family(gateway)
+            )
+            is not None
+        )
         super().__init__(
             hass=hass,
             name=name,
             platform="light",
             device_id=device_id,
             who="1",
-            where=f"#{group}",
-            manufacturer="BTicino S.p.A.",
+            where=base_where,
+            manufacturer="Legrand / BTicino" if is_zigbee_group else "BTicino S.p.A.",
             model="Lighting Group",
             gateway=gateway,
         )
@@ -130,13 +153,97 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
         self._interface: str | None = (
             raw_iface.zfill(2) if raw_iface.isdigit() else (raw_iface or None)
         )
-        self._full_where = f"#{group}{BUS_ROUTING}{self._interface}" if self._interface else f"#{group}"
+        self._full_where = f"{base_where}{BUS_ROUTING}{self._interface}" if self._interface else base_where
+        self._is_zigbee_group: bool = is_zigbee_group
+        if is_zigbee_group:
+            self._is_zigbee = True
         # Last known brightness (0-100%), used as HSV "value" when only hue/saturation
         # are being set so a colour change never silently zeroes the group's level.
         # For groups with declared members the displayed brightness is derived from
         # member states (_update_from_members); this field only tracks the last
         # *commanded* value and may diverge if a member does not acknowledge.
         self._last_brightness_pct = 100
+        self._retained_coarse_level: tuple[int, int, int] | None = None
+        self._coarse_echo_until: float = 0.0
+        self._coarse_echo_token: list[Any] | None = None
+
+    def _clear_coarse_echo_window(self) -> None:
+        self._coarse_echo_until = 0.0
+        self._coarse_echo_token = None
+
+    def _anchor_coarse_window(
+        self,
+        written: Any,
+        *,
+        rollback_retained: Any = _UNSET,
+        rollback_state: tuple[bool | None, int | None, int] | None = None,
+    ) -> None:
+        token: list[Any] = [written]
+        self._coarse_echo_until = time.monotonic() + _GROUP_CMD_QUEUE_MAX_S
+        self._coarse_echo_token = token
+
+        def _on_written(_: Any = None) -> None:
+            failed = isinstance(written, asyncio.Future) and (
+                written.cancelled() or written.exception() is not None
+            )
+            if self._coarse_echo_token is not token:
+                return
+            if failed:
+                self._clear_coarse_echo_window()
+                if rollback_retained is not _UNSET:
+                    self._retained_coarse_level = rollback_retained
+                if rollback_state is not None:
+                    prev_is_on, prev_bri, prev_pct = rollback_state
+                    self._attr_is_on = prev_is_on
+                    self._attr_brightness = prev_bri
+                    self._last_brightness_pct = prev_pct
+                    if self.hass is not None:
+                        self.async_schedule_update_ha_state()
+                return
+            write_ts = written.result() if isinstance(written, asyncio.Future) else None
+            anchor = (
+                float(write_ts)
+                if isinstance(write_ts, (int, float)) and not isinstance(write_ts, bool)
+                else time.monotonic()
+            )
+            self._coarse_echo_until = anchor + _GROUP_COARSE_ECHO_TTL_S
+
+        if isinstance(written, asyncio.Future) and not written.done():
+            written.add_done_callback(_on_written)
+        else:
+            _on_written()
+
+    def _poll_targets_group(self, sent: Any) -> bool:
+        sent_where = expose_message_where(sent)
+        if not sent_where or sent_where == "0":
+            return sent_where == "0"
+        if sent_where == self._full_where:
+            return True
+        if self._interface is not None:
+            return sent_where == f"0{BUS_ROUTING}{self._interface}"
+        bcast = ZIGBEE_BROADCAST_WHERE_RE.fullmatch(sent_where)
+        return bcast is not None and (bcast.group(1) or "00") == "00"
+
+    def _is_from_poll(self, msg: Any) -> bool:
+        if getattr(msg, "is_status_reply", False) is True:
+            return True
+        if getattr(msg, "_from_status_request", False) is True:
+            return True
+        gw = self._gateway_handler
+        if getattr(gw, "sweep_active", False) is True:
+            return True
+        in_flight = getattr(getattr(gw, "_command_pool", None), "_in_flight_messages", ())
+        for sent in tuple(in_flight):
+            if (
+                getattr(sent, "who", None) == 1
+                and (
+                    getattr(sent, "is_status_request", False) is True
+                    or getattr(sent, "is_dimension_request", False) is True
+                )
+                and self._poll_targets_group(sent)
+            ):
+                return True
+        return False
 
     def _declared_member_unique_ids(self) -> list[tuple[str, str]]:
         """Return ``(where_spec, unique_id)`` pairs for all declared member lights."""
@@ -290,6 +397,40 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
                 self._attr_is_on = True
             elif msg.is_on is False:
                 self._attr_is_on = False
+                self._clear_coarse_echo_window()
+            preset = getattr(msg, "brightness_preset", None)
+            preset_pct = getattr(msg, "brightness_preset_percent", None)
+            if (
+                isinstance(preset_pct, int)
+                and not isinstance(preset_pct, bool)
+                and 0 < preset_pct <= 100
+            ):
+                if (
+                    self._is_zigbee_group
+                    and isinstance(preset, int)
+                    and not isinstance(preset, bool)
+                    and self._retained_coarse_level is not None
+                    and self._retained_coarse_level[0] == preset
+                    and (self._is_from_poll(msg) or time.monotonic() <= self._coarse_echo_until)
+                ):
+                    _, ret_pct, ret_u8 = self._retained_coarse_level
+                    self._attr_brightness = ret_u8
+                    self._last_brightness_pct = ret_pct
+                else:
+                    raw_preset_u8 = percent_to_eight_bits(preset_pct)
+                    if (
+                        self._is_zigbee_group
+                        and isinstance(preset, int)
+                        and not isinstance(preset, bool)
+                    ):
+                        self._retained_coarse_level = (
+                            preset,
+                            preset_pct,
+                            raw_preset_u8,
+                        )
+                    self._clear_coarse_echo_window()
+                    self._attr_brightness = raw_preset_u8
+                    self._last_brightness_pct = preset_pct
 
         # Also parse dimension frames (status replies and the gateway's echo of a
         # group dimension write, *#1*#G*#D*...##, which OWNd parses as a command).
@@ -297,6 +438,8 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
         if dim == 1:
             pct = getattr(msg, "brightness", None)
             if isinstance(pct, int) and not isinstance(pct, bool) and 0 <= pct <= 100:
+                self._retained_coarse_level = None
+                self._clear_coarse_echo_window()
                 self._attr_brightness = percent_to_eight_bits(pct)
                 if pct > 0:
                     self._last_brightness_pct = pct
@@ -308,6 +451,8 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
             hs_val = getattr(msg, "hs_color", getattr(msg, "hs", None))
             raw_v = getattr(msg, "value", None)
             if is_valid_hs_tuple(hs_val, raw_v):
+                self._retained_coarse_level = None
+                self._clear_coarse_echo_window()
                 self._attr_hs_color = hs_val
 
         if self._on_icon and self._off_icon:
@@ -406,6 +551,8 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
                 v_level = eight_bits_to_min_percent(kwargs[ATTR_BRIGHTNESS])
             else:
                 v_level = self._last_brightness_pct
+            self._retained_coarse_level = None
+            self._clear_coarse_echo_window()
             await self._gateway_handler.send(
                 OWNLightingCommand.set_hsv_color(
                     self._full_where, int(h), int(s), v_level
@@ -421,20 +568,49 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
 
         # Dispatch brightness if specified (and not already included in HSV frame)
         if ATTR_BRIGHTNESS in kwargs and ATTR_HS_COLOR not in kwargs:
-            level = eight_bits_to_min_percent(kwargs[ATTR_BRIGHTNESS])
-            await self._gateway_handler.send(
-                OWNLightingCommand.set_brightness(self._full_where, level)
+            raw_u8 = max(0, min(255, int(kwargs[ATTR_BRIGHTNESS])))
+            level = eight_bits_to_min_percent(raw_u8)
+            if self._is_zigbee_group:
+                cmd = OWNLightingCommand.set_brightness(
+                    self._full_where,
+                    level,
+                    zigbee=True,
+                    gateway=getattr(self._gateway_handler, "profile", None),
+                )
+            else:
+                cmd = OWNLightingCommand.set_brightness(self._full_where, level)
+            prev_state = (
+                self._attr_is_on,
+                self._attr_brightness,
+                self._last_brightness_pct,
             )
-            if not self._member_entity_ids:
-                self._attr_brightness = kwargs[ATTR_BRIGHTNESS]
-                self._attr_is_on = True
+            prev_retained = self._retained_coarse_level
+            written = await self._gateway_handler.send(cmd)
             if level > 0:
                 self._last_brightness_pct = level
+            if not self._member_entity_ids:
+                self._attr_brightness = raw_u8
+                self._attr_is_on = True
+                if self._is_zigbee_group and cmd.brightness_preset is not None:
+                    self._retained_coarse_level = (
+                        cmd.brightness_preset,
+                        level,
+                        raw_u8,
+                    )
+                    self._anchor_coarse_window(
+                        written,
+                        rollback_retained=prev_retained,
+                        rollback_state=prev_state,
+                    )
         elif ATTR_COLOR_TEMP_KELVIN not in kwargs and ATTR_HS_COLOR not in kwargs:
             # Plain switch on only if no color or brightness command was sent
-            await self._gateway_handler.send(OWNLightingCommand.switch_on(self._full_where))
+            written_plain = await self._gateway_handler.send(
+                OWNLightingCommand.switch_on(self._full_where)
+            )
             if not self._member_entity_ids:
                 self._attr_is_on = True
+                if self._is_zigbee_group and self._retained_coarse_level is not None:
+                    self._anchor_coarse_window(written_plain)
 
         if self._on_icon and self._off_icon:
             self._attr_icon = self._on_icon if self._attr_is_on else self._off_icon
@@ -442,6 +618,7 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn the group off."""
+        self._clear_coarse_echo_window()
         await self._gateway_handler.send(OWNLightingCommand.switch_off(self._full_where))
         if not self._member_entity_ids:
             self._attr_is_on = False
@@ -463,6 +640,8 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
         if self._member_entity_ids:
             return
         await self._gateway_handler.send_status_request(OWNLightingCommand.status(self._full_where))
+        if self._is_zigbee_group:
+            return
         # A colour mode implies brightness in the HA light model, and the level
         # arrives on Dimension 1 whatever the colour mode (mirrors MyHOMELight).
         color_modes = self.supported_color_modes or set()

@@ -22,6 +22,7 @@ from .const import (
     CONF_FIRMWARE,
     CONF_GATEWAY_ROLE,
     CONF_PRIMARY_GATEWAY,
+    CONF_SERIAL_PORT,
     DOMAIN,
     LOGGER,
     ROLE_PRIMARY,
@@ -271,7 +272,9 @@ def gateway_delegatable_whos(model: str | None, firmware: str | None = None) -> 
 
         resolved_key = model_name or _resolve_model_key(model, profile=profile)
         if (
-            resolved_key not in WHO14_COMMANDS_REFUSED
+            getattr(profile, "address_family", None) != "zigbee"
+            and resolved_key != "3578"
+            and resolved_key not in WHO14_COMMANDS_REFUSED
             and not any(k in norm for k in WHO14_COMMANDS_REFUSED)
             and (({1, 2} & whos) or is_generic)
         ):
@@ -289,6 +292,8 @@ def peer_handles_who(peer: Any, who: int) -> bool:
     over LAN) cannot observe blocked subsystems on monitor sessions either.
     """
     if who == 14:
+        if getattr(peer, "is_zigbee_address_family", False) is True:
+            return False
         peer_dict = getattr(peer, "__dict__", ())
         peer_type = type(peer)
         eff_fn = (
@@ -300,8 +305,12 @@ def peer_handles_who(peer: Any, who: int) -> bool:
             profile = eff_fn()
         elif hasattr(peer_type, "gateway") or "gateway" in peer_dict:
             profile = getattr(getattr(peer, "gateway", None), "profile", None)
+        elif hasattr(peer_type, "profile") or "profile" in peer_dict:
+            profile = getattr(peer, "profile", None)
         else:
             profile = None
+        if getattr(profile, "address_family", None) == "zigbee":
+            return False
         remote_blocked = getattr(profile, "remote_blocked_who", ()) or ()
         if isinstance(remote_blocked, (tuple, list, set, frozenset)) and 14 in remote_blocked:
             remote_fn = (
@@ -478,16 +487,28 @@ def entry_mac(entry: Any) -> str | None:
     return dr.format_mac(str(raw)) if raw else None
 
 
+def _is_serial_entry(entry: Any) -> bool:
+    """Return True if ``entry`` represents a standalone USB/serial gateway."""
+    data = getattr(entry, "data", None)
+    return isinstance(data, Mapping) and CONF_SERIAL_PORT in data
+
+
 def entry_topology(entry: Any) -> str:
+    if _is_serial_entry(entry):
+        return TOPOLOGY_STANDALONE
     return str(_setting(entry, CONF_BUS_TOPOLOGY) or TOPOLOGY_STANDALONE)
 
 
 def entry_role(entry: Any) -> str:
+    if _is_serial_entry(entry):
+        return ROLE_PRIMARY
     return str(_setting(entry, CONF_GATEWAY_ROLE) or ROLE_PRIMARY)
 
 
 def entry_is_follower(entry: Any) -> bool:
     """Secondary or standby on a shared bus."""
+    if _is_serial_entry(entry):
+        return False
     return entry_topology(entry) == TOPOLOGY_SHARED and entry_role(entry) in (ROLE_SECONDARY, ROLE_STANDBY)
 
 
@@ -806,6 +827,8 @@ class GatewayTopologyMixin:
             if _resolve_model_key(dep_model) in WHO14_COMMANDS_REFUSED:
                 continue
             dep_profile, _ = _profile_and_model(dep_model, entry_firmware(dep))
+            if getattr(dep_profile, "address_family", None) == "zigbee":
+                continue
             supports_fn = getattr(dep_profile, "supports_who", None)
             if callable(supports_fn) and not (supports_fn(1) or supports_fn(2)):
                 continue
@@ -825,6 +848,8 @@ class GatewayTopologyMixin:
         """Return True if this gateway (or its delegated/standby peer) can currently handle the given WHO."""
         who_int = int(who)
         if who_int == 14:
+            if getattr(self, "is_zigbee_address_family", False) is True:
+                return False
             if self._who14_secondary(available_only=True) is not None:
                 return True
             if self._available and peer_handles_who(self, 14):
@@ -1071,7 +1096,11 @@ class GatewayTopologyMixin:
 
     def _record_tx(self, written_at: float, message: Any) -> None:
         """Remember a written frame for shared-bus detection."""
-        if not getattr(self, "hass", None):
+        if (
+            not getattr(self, "hass", None)
+            or getattr(self, "is_serial_transport", False) is True
+            or getattr(self, "is_zigbee_address_family", False) is True
+        ):
             return
         domain_data = self.hass.data.setdefault(DOMAIN, {})
         recent_tx = domain_data.setdefault("_recent_tx", collections.deque(maxlen=50))
@@ -1081,7 +1110,13 @@ class GatewayTopologyMixin:
         """Correlate bus traffic with other gateways to detect unconfigured shared buses."""
         from . import gateway as _gw
 
-        if not getattr(self, "hass", None) or getattr(message, "who", None) in (13, 1013):
+        if (
+            not getattr(self, "hass", None)
+            or getattr(self, "is_serial_transport", False) is True
+            or getattr(self, "is_zigbee_address_family", False) is True
+            or getattr(message, "is_zigbee", False) is True
+            or getattr(message, "who", None) in (13, 1013)
+        ):
             return
         if getattr(message, "is_general", False) or getattr(message, "is_area", False) or getattr(message, "is_group", False):
             return

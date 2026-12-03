@@ -23,6 +23,7 @@ from .const import (
     CONF_IGNORED_ADDRESSES,
     CONF_OWN_PASSWORD,
     CONF_REAPPLY_ACTUATOR_LOCKS,
+    CONF_SERIAL_PORT,
     CONF_STANDALONE_ZONES,
     CONF_TRANSITION_MODE,
     CONF_TUNER_PICTURES,
@@ -78,12 +79,13 @@ class MyhomeOptionsFlowHandler(
             self.options[CONF_GENERATE_EVENTS] = False
         if CONF_BROADCAST_RESYNC not in self.options:
             self.options[CONF_BROADCAST_RESYNC] = True
-        if CONF_REAPPLY_ACTUATOR_LOCKS not in self.options:
-            self.options[CONF_REAPPLY_ACTUATOR_LOCKS] = False
-        if CONF_TRANSITION_MODE not in self.options:
-            self.options[CONF_TRANSITION_MODE] = DEFAULT_TRANSITION_MODE
-        if CONF_AUTO_JOIN_STREAMING not in self.options:
-            self.options[CONF_AUTO_JOIN_STREAMING] = DEFAULT_AUTO_JOIN_STREAMING
+        if CONF_SERIAL_PORT not in self.data:
+            if CONF_REAPPLY_ACTUATOR_LOCKS not in self.options:
+                self.options[CONF_REAPPLY_ACTUATOR_LOCKS] = False
+            if CONF_TRANSITION_MODE not in self.options:
+                self.options[CONF_TRANSITION_MODE] = DEFAULT_TRANSITION_MODE
+            if CONF_AUTO_JOIN_STREAMING not in self.options:
+                self.options[CONF_AUTO_JOIN_STREAMING] = DEFAULT_AUTO_JOIN_STREAMING
         if CONF_IGNORED_ADDRESSES not in self.options:
             self.options[CONF_IGNORED_ADDRESSES] = []
         return await self.async_step_user()  # type: ignore
@@ -100,16 +102,19 @@ class MyhomeOptionsFlowHandler(
         if self.data is None:
             self.data = dict(self.config_entry.data) if self.config_entry else {}
 
-        if user_input is not None:
-            self._validate_audio_decoders(user_input, errors)
+        is_serial = CONF_SERIAL_PORT in self.data
 
-            limit_model = user_input.get(CONF_NAME, self.data.get(CONF_NAME))
-            session_limit = command_session_limit(limit_model)
-            if (
-                session_limit is not None
-                and int(user_input[CONF_WORKER_COUNT]) > session_limit
-            ):
-                errors[CONF_WORKER_COUNT] = "worker_count_above_gateway_limit"
+        if user_input is not None:
+            if not is_serial:
+                self._validate_audio_decoders(user_input, errors)
+
+                limit_model = user_input.get(CONF_NAME, self.data.get(CONF_NAME))
+                session_limit = command_session_limit(limit_model)
+                if (
+                    session_limit is not None
+                    and int(user_input[CONF_WORKER_COUNT]) > session_limit
+                ):
+                    errors[CONF_WORKER_COUNT] = "worker_count_above_gateway_limit"
 
             # Home Assistant frontend (ha-selector-text / ha-form) omits non-required
             # fields from user_input when cleared. Defaulting to "" ensures self.options
@@ -119,36 +124,50 @@ class MyhomeOptionsFlowHandler(
             if not is_valid:
                 errors[CONF_IGNORED_ADDRESSES] = "invalid_ignored_address"
 
-            # As for the ignored addresses: a cleared field is left out of user_input.
-            standalone_zones, zones_valid = validate_standalone_zones(
-                user_input.get(CONF_STANDALONE_ZONES, "")
-            )
-            if not zones_valid:
-                errors[CONF_STANDALONE_ZONES] = "invalid_standalone_zone"
-
+            standalone_zones: list[str] = []
             normalized_host: str | None = None
-            try:
-                normalized_host = str(
-                    ipaddress.IPv4Address(user_input.get(CONF_ADDRESS))
+            if not is_serial:
+                # As for the ignored addresses: a cleared field is left out of user_input.
+                standalone_zones, zones_valid = validate_standalone_zones(
+                    user_input.get(CONF_STANDALONE_ZONES, "")
                 )
-            except ipaddress.AddressValueError:
-                errors[CONF_ADDRESS] = "invalid_ip"
+                if not zones_valid:
+                    errors[CONF_STANDALONE_ZONES] = "invalid_standalone_zone"
 
-            if not errors:
-                self._apply_topology(user_input, errors)
+                try:
+                    normalized_host = str(
+                        ipaddress.IPv4Address(user_input.get(CONF_ADDRESS))
+                    )
+                except ipaddress.AddressValueError:
+                    errors[CONF_ADDRESS] = "invalid_ip"
+
+                if not errors:
+                    self._apply_topology(user_input, errors)
 
             if not errors:
                 old_topo_sig = topology_signature(self.config_entry)
                 old_primary_mac = entry_primary_mac(self.config_entry)
                 self.options[CONF_IGNORED_ADDRESSES] = parsed_ignored
-                self.options[CONF_STANDALONE_ZONES] = standalone_zones
-                self.options.update({CONF_WORKER_COUNT: user_input[CONF_WORKER_COUNT]})
+                if not is_serial:
+                    self.options[CONF_STANDALONE_ZONES] = standalone_zones
+                self.options.update(
+                    {
+                        CONF_WORKER_COUNT: (
+                            1 if is_serial else user_input[CONF_WORKER_COUNT]
+                        )
+                    }
+                )
                 self.options.update(
                     {CONF_GENERATE_EVENTS: user_input[CONF_GENERATE_EVENTS]}
                 )
                 self.options.update(
                     {CONF_BROADCAST_RESYNC: user_input.get(CONF_BROADCAST_RESYNC, True)}
                 )
+                if is_serial:
+                    self.options.pop(CONF_TRANSITION_MODE, None)
+                    self.options.pop(CONF_REAPPLY_ACTUATOR_LOCKS, None)
+                    return self.async_create_entry(title="", data=self.options)
+
                 if CONF_REAPPLY_ACTUATOR_LOCKS in user_input:
                     self.options[CONF_REAPPLY_ACTUATOR_LOCKS] = bool(
                         user_input[CONF_REAPPLY_ACTUATOR_LOCKS]
@@ -158,6 +177,7 @@ class MyhomeOptionsFlowHandler(
                 self.options[CONF_TRANSITION_MODE] = user_input.get(
                     CONF_TRANSITION_MODE, DEFAULT_TRANSITION_MODE
                 )
+
                 self.options[CONF_AUTO_JOIN_STREAMING] = user_input.get(
                     CONF_AUTO_JOIN_STREAMING, DEFAULT_AUTO_JOIN_STREAMING
                 )
@@ -276,35 +296,41 @@ class MyhomeOptionsFlowHandler(
             )
         )
 
-        schema_dict: dict[typing.Any, typing.Any] = {
-            Required(
-                CONF_ADDRESS,
-                description={
-                    "suggested_value": (
-                        submitted.get(CONF_ADDRESS, "")
-                        if submitted is not None
-                        else (self.data.get(CONF_HOST) or "")
-                    )
-                },
-            ): str,
-            vol.Optional(
-                CONF_NAME,
-                default=current_model,
-            ): vol.Any(In(model_options), cv.string),
-            vol.Optional(
-                CONF_OWN_PASSWORD,
-                description={
-                    "suggested_value": (
-                        submitted.get(CONF_OWN_PASSWORD) or ""
-                        if submitted is not None
-                        else (self.data.get(CONF_PASSWORD) or "")
-                    )
-                },
-            ): vol.Maybe(str),
-            Required(
-                CONF_WORKER_COUNT,
-                description={"suggested_value": suggested_workers},
-            ): All(Coerce(int), Range(min=1, max=10)),
+        if is_serial:
+            schema_dict: dict[typing.Any, typing.Any] = {}
+        else:
+            schema_dict = {
+                Required(
+                    CONF_ADDRESS,
+                    description={
+                        "suggested_value": (
+                            submitted.get(CONF_ADDRESS, "")
+                            if submitted is not None
+                            else (self.data.get(CONF_HOST) or "")
+                        )
+                    },
+                ): str,
+                vol.Optional(
+                    CONF_NAME,
+                    default=current_model,
+                ): vol.Any(In(model_options), cv.string),
+                vol.Optional(
+                    CONF_OWN_PASSWORD,
+                    description={
+                        "suggested_value": (
+                            submitted.get(CONF_OWN_PASSWORD) or ""
+                            if submitted is not None
+                            else (self.data.get(CONF_PASSWORD) or "")
+                        )
+                    },
+                ): vol.Maybe(str),
+                Required(
+                    CONF_WORKER_COUNT,
+                    description={"suggested_value": suggested_workers},
+                ): All(Coerce(int), Range(min=1, max=10)),
+            }
+
+        schema_dict[
             Required(
                 CONF_GENERATE_EVENTS,
                 description={
@@ -314,7 +340,9 @@ class MyhomeOptionsFlowHandler(
                         else self.options.get(CONF_GENERATE_EVENTS, False)
                     )
                 },
-            ): bool,
+            )
+        ] = bool
+        schema_dict[
             vol.Optional(
                 CONF_BROADCAST_RESYNC,
                 description={
@@ -325,19 +353,23 @@ class MyhomeOptionsFlowHandler(
                     )
                 },
                 default=True,
-            ): bool,
-            vol.Optional(
-                CONF_TRANSITION_MODE,
-                description={
-                    "suggested_value": (
-                        submitted.get(CONF_TRANSITION_MODE, DEFAULT_TRANSITION_MODE)
-                        if submitted is not None
-                        else self.options.get(
-                            CONF_TRANSITION_MODE, DEFAULT_TRANSITION_MODE
+            )
+        ] = bool
+        if not is_serial:
+            schema_dict[
+                vol.Optional(
+                    CONF_TRANSITION_MODE,
+                    description={
+                        "suggested_value": (
+                            submitted.get(CONF_TRANSITION_MODE, DEFAULT_TRANSITION_MODE)
+                            if submitted is not None
+                            else self.options.get(
+                                CONF_TRANSITION_MODE, DEFAULT_TRANSITION_MODE
+                            )
                         )
-                    )
-                },
-            ): selector.SelectSelector(
+                    },
+                )
+            ] = selector.SelectSelector(
                 selector.SelectSelectorConfig(
                     options=[  # type: ignore
                         {
@@ -355,67 +387,77 @@ class MyhomeOptionsFlowHandler(
                     ],
                     mode=selector.SelectSelectorMode.DROPDOWN,
                 )
-            ),
-            vol.Optional(
-                CONF_AUTO_JOIN_STREAMING,
-                description={
-                    "suggested_value": (
-                        submitted.get(
-                            CONF_AUTO_JOIN_STREAMING, DEFAULT_AUTO_JOIN_STREAMING
+            )
+            schema_dict[
+                vol.Optional(
+                    CONF_AUTO_JOIN_STREAMING,
+                    description={
+                        "suggested_value": (
+                            submitted.get(
+                                CONF_AUTO_JOIN_STREAMING, DEFAULT_AUTO_JOIN_STREAMING
+                            )
+                            if submitted is not None
+                            else self.options.get(
+                                CONF_AUTO_JOIN_STREAMING, DEFAULT_AUTO_JOIN_STREAMING
+                            )
                         )
-                        if submitted is not None
-                        else self.options.get(
-                            CONF_AUTO_JOIN_STREAMING, DEFAULT_AUTO_JOIN_STREAMING
-                        )
-                    )
-                },
-                default=DEFAULT_AUTO_JOIN_STREAMING,
-            ): selector.BooleanSelector(),
+                    },
+                    default=DEFAULT_AUTO_JOIN_STREAMING,
+                )
+            ] = selector.BooleanSelector()
+
+        schema_dict[
             vol.Optional(
                 CONF_IGNORED_ADDRESSES,
                 description={"suggested_value": suggested_ignored},
-            ): vol.Maybe(
-                selector.TextSelector(selector.TextSelectorConfig(multiline=True))
-            ),
-            vol.Optional(
-                CONF_STANDALONE_ZONES,
-                description={"suggested_value": suggested_standalone},
-            ): vol.Maybe(selector.TextSelector()),
-            vol.Optional(
-                CONF_TUNER_PICTURES,
-                description={
-                    "suggested_value": str(
-                        (
-                            submitted.get(CONF_TUNER_PICTURES)
-                            if submitted is not None
-                            else self.options.get(CONF_TUNER_PICTURES)
-                        )
-                        or ""
-                    )
-                },
-            ): vol.Maybe(
-                selector.TextSelector(selector.TextSelectorConfig(multiline=True))
-            ),
-        }
+            )
+        ] = vol.Maybe(
+            selector.TextSelector(selector.TextSelectorConfig(multiline=True))
+        )
 
-        if not entry_is_follower(self.config_entry):
+        if not is_serial:
             schema_dict[
                 vol.Optional(
-                    CONF_REAPPLY_ACTUATOR_LOCKS,
+                    CONF_STANDALONE_ZONES,
+                    description={"suggested_value": suggested_standalone},
+                )
+            ] = vol.Maybe(selector.TextSelector())
+            schema_dict[
+                vol.Optional(
+                    CONF_TUNER_PICTURES,
                     description={
-                        "suggested_value": (
-                            submitted.get(CONF_REAPPLY_ACTUATOR_LOCKS, False)
-                            if submitted is not None
-                            and CONF_REAPPLY_ACTUATOR_LOCKS in submitted
-                            else self.options.get(CONF_REAPPLY_ACTUATOR_LOCKS, False)
+                        "suggested_value": str(
+                            (
+                                submitted.get(CONF_TUNER_PICTURES)
+                                if submitted is not None
+                                else self.options.get(CONF_TUNER_PICTURES)
+                            )
+                            or ""
                         )
                     },
-                    default=False,
                 )
-            ] = bool
-
-        self._append_audio_schema(schema_dict, user_input=submitted)
-        self._append_topology_schema(schema_dict, user_input=submitted)
+            ] = vol.Maybe(
+                selector.TextSelector(selector.TextSelectorConfig(multiline=True))
+            )
+            if not entry_is_follower(self.config_entry):
+                schema_dict[
+                    vol.Optional(
+                        CONF_REAPPLY_ACTUATOR_LOCKS,
+                        description={
+                            "suggested_value": (
+                                submitted.get(CONF_REAPPLY_ACTUATOR_LOCKS, False)
+                                if submitted is not None
+                                and CONF_REAPPLY_ACTUATOR_LOCKS in submitted
+                                else self.options.get(
+                                    CONF_REAPPLY_ACTUATOR_LOCKS, False
+                                )
+                            )
+                        },
+                        default=False,
+                    )
+                ] = bool
+            self._append_audio_schema(schema_dict, user_input=submitted)
+            self._append_topology_schema(schema_dict, user_input=submitted)
 
         return self.async_show_form(
             step_id="user",

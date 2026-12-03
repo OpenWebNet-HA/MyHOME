@@ -45,12 +45,14 @@ from .const import (
     CONF_SHORT_RELEASE,
     DOMAIN,
     LOGGER,
+    redact_serial_port_for_log,
 )
 from .gateway_confirm import echo_watchdog_of
 from .topology import peer_handles_who
 from .where_grammar import (
     central_report_zone,
     central_unit_season,
+    effective_message_where,
     four_zone_central_where,
     is_central_unit_report,
     is_four_zone_controlled_zone_where,
@@ -405,14 +407,25 @@ class GatewayEventDispatcher:
         who_int = int(msg_who) if msg_who is not None and str(msg_who).isdigit() else None
 
         if getattr(self.handler, "generate_events", False) and self._is_active_for_who(who_int):
+            raw_host = getattr(self.handler.gateway, "host", None)
+            raw_serial = getattr(self.handler, "serial_port", None)
+            gw_label = str(
+                raw_host
+                if raw_host
+                else (
+                    redact_serial_port_for_log(raw_serial)
+                    if isinstance(raw_serial, str) and raw_serial
+                    else getattr(self.handler, "model", "")
+                )
+            )
             if isinstance(message, OWNMessage):
-                event_content = {"gateway": str(self.handler.gateway.host)}
+                event_content = {"gateway": gw_label}
                 event_content.update(message.event_content)
                 self.hass.bus.async_fire("myhome_message_event", event_content)
             else:
                 self.hass.bus.async_fire(
                     "myhome_message_event",
-                    {"gateway": str(self.handler.gateway.host), "message": str(message)},
+                    {"gateway": gw_label, "message": str(message)},
                 )
 
         # Before the entities see the frame: the central unit's entity hands its mode to its
@@ -446,27 +459,48 @@ class GatewayEventDispatcher:
         ):
             if not message.is_translation:
                 if isinstance(message, OWNLightingEvent) and self._is_active_for_who(1):
+                    what_val = getattr(message, "what", None)
+                    is_toggle = (
+                        getattr(message, "is_toggle", False) is True
+                        or what_val == 32
+                    )
+                    is_zb_bcast = (
+                        getattr(message, "is_zigbee", False) is True
+                        and str(getattr(message, "where", "")) == "0"
+                    )
                     if (
                         not getattr(message, "is_group", False)
                         and not getattr(message, "is_area", False)
                         and not getattr(message, "is_general", False)
+                        and not is_zb_bcast
                         and message.is_on is not None
                         and message.dimension is None
-                        and getattr(message, "what", None) not in (30, 31)
+                        and what_val not in (30, 31, 32, 34, 39)
+                        and not is_toggle
                     ):
                         # Only an actuator's own on/off status is a member echo: motion
-                        # frames, illuminance / PIR dimension pushes and WHAT 30/31 dim
-                        # steps (relative commands, "on" only to OWNd 2.0.0b11) must not
-                        # cancel or count towards a resync sweep (#367).
+                        # frames, illuminance / PIR dimension pushes, WHAT 30/31 dim
+                        # steps, and ZigBee WHAT 32/34/39 events must not cancel or
+                        # count towards a resync sweep (#367, ownkb:record:r000288).
                         self.handler._resync_manager.handle_ptp_echo(message)
 
                     dim = getattr(message, "dimension", None)
                     is_not_dimension = not (isinstance(dim, int) and not isinstance(dim, bool))
 
+                    if is_toggle and is_not_dimension:
+                        self.hass.bus.async_fire(
+                            "myhome_zigbee_light_event",
+                            {
+                                "message": str(message),
+                                "where": effective_message_where(message),
+                                "event": "toggle",
+                            },
+                        )
+
                     # A dim step (WHAT 30/31) says the light changed, not that it is on (#367).
                     # It fires no on/off event but still resyncs its members, whether OWNd
                     # reports its `is_on` as True (2.0.0b11) or None.
-                    is_dim_step = getattr(message, "what", None) in (30, 31)
+                    is_dim_step = what_val in (30, 31)
 
                     if (message.is_on is not None or is_dim_step) and is_not_dimension:
                         event = "on" if message.is_on else "off"
@@ -499,6 +533,7 @@ class GatewayEventDispatcher:
                             getattr(message, "is_general", False)
                             or getattr(message, "is_area", False)
                             or getattr(message, "is_group", False)
+                            or is_zb_bcast
                         ):
                             self.handler._schedule_resync(message)
                 elif (
@@ -526,8 +561,7 @@ class GatewayEventDispatcher:
                     else:
                         event = "stop"
 
-                    where_raw = getattr(message, "where", None)
-                    where_val = str(where_raw) if (isinstance(where_raw, (str, int)) and not isinstance(where_raw, bool)) else "0"
+                    where_val = effective_message_where(message) or "0"
 
                     auto_payload: dict[str, Any] = {
                         "message": str(message),

@@ -149,6 +149,7 @@ from .cover_motion import (
     MOTOR_STOP_DELAY,
     PRE_MOVE_STOP_SETTLE_DELAY,
     WRITE_TIMEOUT,
+    ZIGBEE_ECHO_WINDOW,
     accumulate_drift_bound,
     compute_bounded_settle_travel,
     compute_freeze_position,
@@ -190,16 +191,20 @@ from .gateway import (
     gateway_emits_cover_pre_move_stop,
 )
 from .ignored import IgnoredAddresses
-from .myhome_device import MyHOMEEntity
+from .myhome_device import MyHOMEEntity, extra_where_attributes, gateway_address_family
 from .repairs import (
     async_delete_cover_cutoff_issue,
     async_sync_legacy_cover_cutoff_issues,
 )
 from .where_grammar import (
+    ZIGBEE_BROADCAST_WHERE_RE,
     automation_dim10_info,
     canonical_point_spelling,
+    effective_message_where,
     expose_message_where,
+    is_zigbee_where,
     normalize_where,
+    parse_zigbee_group_where,
 )
 
 if TYPE_CHECKING:
@@ -688,9 +693,23 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
 
         return address_of
 
+    is_zb_gw = gateway_address_family(gateway) == "zigbee"
+
+    def ghost_shutter(_entry: er.RegistryEntry, ctx: DeviceContext) -> bool:
+        if not is_zb_gw or ctx.cfg:
+            return False
+        inv = getattr(gateway, "zigbee_inventory", None)
+        fn = getattr(inv, "is_non_actuator_where", None)
+        return callable(fn) and fn(ctx.address.where) is True
+
     def accept_shutter(ctx: DeviceContext) -> bool:
         if ctx.source == "yaml" or ctx.cfg:
             return str(ctx.cfg.get(CONF_WHO, "2")) == "2"
+        if is_zb_gw:
+            inv = getattr(gateway, "zigbee_inventory", None)
+            fn = getattr(inv, "is_non_actuator_where", None)
+            if callable(fn) and fn(ctx.address.where) is True:
+                return False
         return True
 
     def accept_impulse(ctx: DeviceContext) -> bool:
@@ -733,6 +752,11 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
         configured_advanced = bool(cfg.get(CONF_ADVANCED_SHUTTER, cfg.get("advanced_shutter", False)))
         stored_advanced = allow_auto_advanced and _is_stored_advanced_cover(config_entry, ctx.key)
         detected_on_build = allow_auto_advanced and _message_has_calibrated_dim10(ctx.message)
+        default_mfg = (
+            "Legrand / BTicino"
+            if gateway_address_family(runtime.gateway) == "zigbee"
+            else "BTicino"
+        )
         cover = cls(
             hass=hass,
             name=cfg.get(CONF_NAME) or f"Cover {ctx.suffix}",
@@ -746,7 +770,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             slat_tilt=bool(cfg.get(CONF_SLAT_TILT, False)),
             slat_time=_clamp_slat_time(cfg.get(CONF_SLAT_TIME)),
             strategy_name=cfg.get(CONF_STRATEGY),
-            manufacturer=cfg.get(CONF_MANUFACTURER) or "BTicino",
+            manufacturer=cfg.get(CONF_MANUFACTURER) or default_mfg,
             model=cfg.get(CONF_DEVICE_MODEL) or "Shutter / Cover",
             gateway=runtime.gateway,
             travel_time=int(cfg.get(CONF_TRAVEL_TIME, DEFAULT_TRAVEL_TIME)),
@@ -782,7 +806,8 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             min_cycle_time=float(cfg.get(CONF_MIN_CYCLE_TIME, cfg.get("min_cycle_time", DEFAULT_MIN_CYCLE_TIME))),
             pin_code=str(cfg[CONF_PIN_CODE]) if CONF_PIN_CODE in cfg else (str(cfg["pin_code"]) if "pin_code" in cfg else None),
             state_sensor=str(cfg[CONF_STATE_SENSOR]) if CONF_STATE_SENSOR in cfg else (str(cfg["state_sensor"]) if "state_sensor" in cfg else None),
-            manufacturer=cfg.get(CONF_MANUFACTURER) or "BTicino",
+            manufacturer=cfg.get(CONF_MANUFACTURER)
+            or ("Legrand / BTicino" if is_zb_gw else "BTicino"),
             model=cfg.get(CONF_DEVICE_MODEL) or "Impulse Cover",
             gateway=runtime.gateway,
             access_config=cfg.get(CONF_ACCESS),
@@ -790,9 +815,19 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
 
     @callback
     def relay_general(message) -> None:  # type: ignore
-        """A general command (WHERE=0) moves every cover, scoped to its interface if behind an F422."""
+        """A general command (WHERE=0 or ZigBee 0#9 / 0#<UNIT>#9) moves matching covers."""
         interface = getattr(message, "interface", None)
-        if interface:
+        eff_where = (
+            effective_message_where(
+                message, address_family="zigbee" if is_zb_gw else None
+            )
+            or ""
+        )
+        zb_bcast = ZIGBEE_BROADCAST_WHERE_RE.fullmatch(eff_where)
+        if zb_bcast is not None and (zb_bcast.group(1) or "00") != "00":
+            keys = [eff_where, *family.keys_moved_by(eff_where, None)]
+            runtime.router.publish("2", keys, message)
+        elif interface:
             keys = [f"0{BUS_ROUTING}{interface}", *family.keys_moved_by("0", interface)]
             runtime.router.publish("2", keys, message)
         else:
@@ -806,7 +841,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
     PlatformDiscovery(
         hass, config_entry, async_add_entities,
         platform=PLATFORM, who="2", event_type=OWNAutomationEvent, build=build, announce=True,
-        registry_address=cover_registry_address("2"), accept=accept_shutter,
+        registry_address=cover_registry_address("2"), reject_registry_entry=ghost_shutter, accept=accept_shutter,
         on_general=relay_general, on_scope=relay_scope,
         known_keys=lambda ctx: [*default_known_keys(ctx), "general"],
         route_translations=True,
@@ -925,6 +960,10 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             gateway=gateway,
             entity_name=entity_name,
         )
+        if not self._is_zigbee and is_zigbee_where(
+            self._where, address_family=gateway_address_family(gateway)
+        ):
+            self._is_zigbee = True
 
         self._interface = interface
         pt_canon, iface_canon = split_point_key(self._where, self._interface)
@@ -1059,12 +1098,11 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._attr_assumed_state = self._strategy.assumed_state
         self._gateway_handler = gateway
 
-        self._attr_extra_state_attributes = {
-            "A": where[: len(where) // 2],
-            "PL": where[len(where) // 2 :],
-        }
-        if self._interface is not None:
-            self._attr_extra_state_attributes["Int"] = self._interface
+        self._attr_extra_state_attributes = extra_where_attributes(
+            where,
+            self._interface,
+            gateway,
+        )
         if self._slat_tilt:
             self._enable_slat_tilt()
         if not self._advanced:
@@ -1227,9 +1265,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._publish_state()
 
     def _run_may_finish_in_echo_window(self) -> bool:
-        """Return True when the active run could physically reach its target within ECHO_WINDOW."""
+        """Return True when the active run could physically reach its target within the echo window."""
         if self._expected_run_duration is not None:
-            return self._expected_run_duration <= ECHO_WINDOW
+            return self._expected_run_duration <= self._echo_window
         if self._advanced or self._strategy.assumed_state:
             return False
         opening = (
@@ -1241,9 +1279,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             rem = self._strategy.remaining_travel_for(
                 self._start_position, opening, entity=self
             )
-            return rem is not None and rem <= ECHO_WINDOW
+            return rem is not None and rem <= self._echo_window
         travel = self._travel_for(opening)
-        return 0 < travel <= ECHO_WINDOW
+        return 0 < travel <= self._echo_window
 
     def _clear_scope_run_window(self) -> None:
         """Disarm any open post-scope end-stop self-healing window."""
@@ -1265,7 +1303,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         travel = self._travel_for(opening) if not self._advanced else 0.0
         if travel > 0:
             return max(
-                ECHO_WINDOW,
+                self._echo_window,
                 min(float(travel) - END_STOP_TOLERANCE, _SCOPE_END_STOP_M0_MIN_ELAPSED),
             )
         return _SCOPE_END_STOP_M0_MIN_ELAPSED
@@ -1697,6 +1735,11 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._clear_stop_pair()
         return False
 
+    @property
+    def _echo_window(self) -> float:
+        """Return the command-echo correlation window (4.0 s on ZigBee, ECHO_WINDOW on SCS)."""
+        return ZIGBEE_ECHO_WINDOW if getattr(self, "_is_zigbee", False) else ECHO_WINDOW
+
     def _begin_command(self, cmd: str) -> None:
         """Open an echo window for a command we are about to queue.
 
@@ -1710,7 +1753,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._clear_stop_pair()
         self._run_generation += 1
         self._pending_cmd = cmd
-        self._echo_until = time.monotonic() + WRITE_TIMEOUT + ECHO_WINDOW
+        self._echo_until = time.monotonic() + WRITE_TIMEOUT + self._echo_window
         self._motor_started = asyncio.Event()
         self._stop_translation_seen = False
         self._echo_stop_at = None
@@ -1723,7 +1766,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             # from enqueue so an external frame can never be mistaken for an
             # echo indefinitely.
             now = time.monotonic()
-            self._echo_until = now + ECHO_WINDOW
+            self._echo_until = now + self._echo_window
             if (
                 self._pending_cmd in ("open", "close")
                 and not self._is_tilting
@@ -1761,7 +1804,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                         self._recompute_active_settle()
                 return
             write_ts = fut.result()
-            self._echo_until = write_ts + ECHO_WINDOW
+            self._echo_until = write_ts + self._echo_window
             if self._echo_stop_at is not None:
                 self._arm_echo_stop_timer(write_ts)
             if self._is_tilting:
@@ -2146,7 +2189,10 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         if self.hass is None or (self._stop_task is not None and not self._stop_task.done()):
             return
         generation = self._run_generation
-        delay = max(0.0, (self._echo_until - now) if self._echo_until is not None else ECHO_WINDOW)
+        delay = max(
+            0.0,
+            (self._echo_until - now) if self._echo_until is not None else self._echo_window,
+        )
 
         @callback
         def _on_echo_stop_expired(_now: Any) -> None:
@@ -2215,7 +2261,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             return
         generation = self._run_generation
         motor_started = self._motor_started
-        delay = max(0.0, (write_ts + ECHO_WINDOW) - time.monotonic())
+        delay = max(0.0, (write_ts + self._echo_window) - time.monotonic())
 
         async def _probe_unconfirmed() -> None:
             try:
@@ -2363,9 +2409,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 ) from err
         if generation != self._run_generation:
             return self._move_start_time if self._move_start_time is not None else time.monotonic()
-        # The window ends ECHO_WINDOW after the write; computed here from the write
+        # The window ends _echo_window after the write; computed here from the write
         # time itself, as this task may run before the future's callbacks did.
-        deadline = (write_ts if write_ts is not None else time.monotonic()) + ECHO_WINDOW
+        deadline = (write_ts if write_ts is not None else time.monotonic()) + self._echo_window
         remaining = deadline - time.monotonic()
         if remaining > 0 and not motor_started.is_set():
             try:
@@ -3183,9 +3229,16 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 else:
                     arm_echo = True
                     command = OWNAutomationCommand.set_shutter_level(
-                        self._full_where, quantized
+                        self._full_where,
+                        quantized,
+                        zigbee=self._is_zigbee,
+                        gateway=getattr(
+                            self._gateway_handler,
+                            "profile",
+                            getattr(self._gateway_handler, "gateway_profile", None),
+                        ),
                     )
-                    self._echo_until = time.monotonic() + ECHO_WINDOW
+                    self._echo_until = time.monotonic() + self._echo_window
 
                 def _is_send_buffer_shutdown() -> bool:
                     send_buffer = self._gateway_handler.send_buffer
@@ -3992,10 +4045,17 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             elif target_position <= 0:
                 await self.async_close_cover()
             else:
-                self._echo_until = now + ECHO_WINDOW
+                self._echo_until = now + self._echo_window
                 await self._gateway_handler.send(
                     OWNAutomationCommand.set_shutter_level(
-                        self._full_where, target_position
+                        self._full_where,
+                        target_position,
+                        zigbee=self._is_zigbee,
+                        gateway=getattr(
+                            self._gateway_handler,
+                            "profile",
+                            getattr(self._gateway_handler, "gateway_profile", None),
+                        ),
                     )
                 )
             return
@@ -4438,7 +4498,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         for one stopped level (handle_event clears it).
         """
         ended, direction = self._pulse_ended_at, self._pulse_ended_direction
-        if ended is None or direction is None or now - ended > ECHO_WINDOW:
+        if ended is None or direction is None or now - ended > self._echo_window:
             return False
         return (position > previous) == (direction == "open")
 
@@ -4493,7 +4553,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
     async def _async_wait_pulse_end(self) -> None:
         """Wait until the running slat pulse has stopped and its stop is on the bus."""
         if (task := self._stop_task) is not None and not task.done():
-            await asyncio.wait({task}, timeout=WRITE_TIMEOUT + MAX_SLAT_TIME + ECHO_WINDOW)
+            await asyncio.wait({task}, timeout=WRITE_TIMEOUT + MAX_SLAT_TIME + self._echo_window)
         await self._async_wait_pulse_stop_written()
 
     def _end_pulse_for_takeover(self) -> None:
@@ -4690,7 +4750,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 if generation != self._run_generation:
                     return
                 if self._is_scope_excluded() and not motor_started.is_set():
-                    deadline = (write_ts if write_ts is not None else time.monotonic()) + ECHO_WINDOW
+                    deadline = (
+                        write_ts if write_ts is not None else time.monotonic()
+                    ) + self._echo_window
                     wait_locked = deadline - time.monotonic()
                     if wait_locked > 0:
                         try:
@@ -4768,6 +4830,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             or getattr(message, "is_area", False)
             or getattr(message, "is_group", False)
             or str(raw_where) == "0"
+            or ZIGBEE_BROADCAST_WHERE_RE.fullmatch(str(raw_where)) is not None
         )
         return msg_where, is_general
 
@@ -4781,14 +4844,30 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         ):
             return False
         raw_where = getattr(message, "where", None)
-        if not isinstance(raw_where, (str, int)) or isinstance(raw_where, bool):
+        addr_family = "zigbee" if self._is_zigbee else None
+        eff_where = effective_message_where(
+            message, address_family=addr_family
+        ) or (
+            str(raw_where)
+            if isinstance(raw_where, (str, int)) and not isinstance(raw_where, bool) and str(raw_where)
+            else None
+        )
+        if eff_where is None:
             return False
-        raw_str = str(raw_where)
+        raw_str = str(raw_where) if raw_where is not None else eff_where
         if not raw_str or raw_str == "0" or raw_str.startswith("#"):
+            return False
+        if ZIGBEE_BROADCAST_WHERE_RE.fullmatch(eff_where) is not None:
             return False
         own_where = str(self._where)
         if own_where.startswith(f"{self._who}-"):
             own_where = own_where[len(f"{self._who}-") :]
+        if "#9" in eff_where or "#9" in own_where:
+            return (
+                eff_where == own_where
+                and _normalize_bus_interface(getattr(message, "interface", None))
+                == _normalize_bus_interface(self._interface)
+            )
         msg_canon = canonical_point_spelling(normalize_where(raw_str) or raw_str)
         own_canon = canonical_point_spelling(normalize_where(own_where) or own_where)
         return (
@@ -4821,20 +4900,30 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             return False
         if self._is_own_point_message(sent):
             return True
+        addr_family = "zigbee" if self._is_zigbee else None
+        eff_sent = effective_message_where(sent, address_family=addr_family)
+        raw_full = expose_message_where(sent)
+        sent_base, sep, sent_iface_str = raw_full.rpartition("#4#")
+        sent_where = sent_base if sep else (eff_sent or raw_full)
+        sent_iface = _normalize_bus_interface(
+            sent_iface_str if sep else getattr(sent, "interface", None)
+        )
+        is_zb_scope = self._is_zigbee and (
+            ZIGBEE_BROADCAST_WHERE_RE.fullmatch(sent_where) is not None
+            or parse_zigbee_group_where(sent_where, address_family="zigbee") is not None
+        )
         if not (
-            getattr(sent, "is_general", False) is True
+            is_zb_scope
+            or getattr(sent, "is_general", False) is True
             or getattr(sent, "is_area", False) is True
             or getattr(sent, "is_group", False) is True
         ):
             return False
+        sent_full = f"{sent_where}{BUS_ROUTING}{sent_iface}" if sent_iface else sent_where
+        if self.scope is not None and sent_full == self._full_where:
+            return True
         from .cover_scope import CoverScope
 
-        raw_full = expose_message_where(sent)
-        sent_base, sep, sent_iface_str = raw_full.rpartition("#4#")
-        sent_where = sent_base if sep else raw_full
-        sent_iface = _normalize_bus_interface(
-            sent_iface_str if sep else getattr(sent, "interface", None)
-        )
         sent_scope = CoverScope.of(sent_where, sent_iface)
         if sent_scope is None:
             return False
@@ -4847,7 +4936,10 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
 
     def _is_from_cover_poll(self, message: Any) -> bool:
         """Return True when ``message`` is a reply to a WHO=2 status/dimension poll or sweep."""
-        if getattr(message, "_from_status_request", False) is True:
+        if (
+            getattr(message, "_from_status_request", False) is True
+            or getattr(message, "is_status_reply", False) is True
+        ):
             return True
         now = time.monotonic()
         gw = self._gateway_handler
@@ -4957,8 +5049,13 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             self._end_echo_window()
             return False
         # Pending stop command:
+        raw_where = getattr(message, "where", None)
         msg_where, is_general = self._format_where_and_scope(
-            getattr(message, "where", None), message
+            effective_message_where(
+                message, address_family="zigbee" if self._is_zigbee else None
+            )
+            or raw_where,
+            message,
         )
         is_translation = getattr(message, "is_translation", None) is True
         ctx = self._pending_stop_context
@@ -5474,8 +5571,13 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 previous_position = restored_level
             was_opening = bool(self._attr_is_opening)
             was_closing = bool(self._attr_is_closing)
+            raw_stop_where = getattr(message, "where", None)
             stop_where, _stop_general = self._format_where_and_scope(
-                getattr(message, "where", None), message
+                effective_message_where(
+                    message, address_family="zigbee" if self._is_zigbee else None
+                )
+                or raw_stop_where,
+                message,
             )
             own_pre_move_stop = (
                 not is_translation
@@ -5540,7 +5642,10 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     position != previous_position
                     and position in (0, 100)
                     and self._attr_current_cover_tilt_position is None
-                    and (self._pulse_ended_at is None or now - self._pulse_ended_at > ECHO_WINDOW)
+                    and (
+                        self._pulse_ended_at is None
+                        or now - self._pulse_ended_at > self._echo_window
+                    )
                 ):
                     # The first level known is an end, and no tilt is known yet: assume slats
                     # are at that end until restored state or a real move says otherwise.
@@ -5806,8 +5911,13 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             # echo arriving after the cover is already stopped must not bump
             # _run_generation and cancel the pending direction command; General/Area
             # stops and command-translation stops still supersede it.
+            raw_stop_where = getattr(message, "where", None)
             stop_where, _stop_general = self._format_where_and_scope(
-                getattr(message, "where", None), message
+                effective_message_where(
+                    message, address_family="zigbee" if self._is_zigbee else None
+                )
+                or raw_stop_where,
+                message,
             )
             own_pre_move_stop = (
                 not is_translation
@@ -5831,8 +5941,14 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             elif not self._advanced:
                 stop_ctx: dict[str, Any] | None = None
                 if is_translation and (was_opening or was_closing):
+                    raw_msg_where = getattr(message, "where", None)
                     msg_where, is_general = self._format_where_and_scope(
-                        getattr(message, "where", None), message
+                        effective_message_where(
+                            message,
+                            address_family="zigbee" if self._is_zigbee else None,
+                        )
+                        or raw_msg_where,
+                        message,
                     )
                     stop_ctx = self._capture_stop_context(
                         scope_where=msg_where if (is_general and msg_where) else None
@@ -5841,7 +5957,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 if stop_ctx is not None:
                     self._pending_stop_context = stop_ctx
                     self._pending_cmd = "stop"
-                    self._echo_until = now + ECHO_WINDOW
+                    self._echo_until = now + self._echo_window
                     self._stop_translation_seen = True
                     self._motor_started.set()
             else:
@@ -6810,6 +6926,7 @@ __all__ = [
     "MyHOMEImpulseCover",
     "MyHOMEScopeCover",
     "WRITE_TIMEOUT",
+    "ZIGBEE_ECHO_WINDOW",
     "_actuator_cutoff",
     "_calibration_lock",
     "_gateway_key",

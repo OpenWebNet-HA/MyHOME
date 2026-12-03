@@ -34,6 +34,7 @@ from OWNd.message import OWNMessage
 from .bus_monitor import BusFrame, BusMonitor
 from .const import (
     CONF_FIRMWARE,
+    CONF_SERIAL_PORT,
     CONF_WORKER_COUNT,
     DATA_OWND_VERSION,
     DOMAIN,
@@ -47,6 +48,7 @@ from .frame_safety import (
     format_gateway_model,
     parse_sendable_frame,
 )
+from .services import normalize_gateway_mac
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -141,6 +143,22 @@ def _extract_gateway_info(gw: Optional[Any], ownd_version: str = "unknown") -> d
     if not isinstance(config_data, Mapping):
         config_data = {}
 
+    gw_profile = profile if profile is not None else getattr(gw, "profile", None)
+    is_serial = (
+        getattr(gw, "is_serial_transport", False) is True
+        or getattr(gw_profile, "transport_type", None) == "serial"
+        or bool(config_data.get(CONF_SERIAL_PORT))
+    )
+    addr_family = getattr(gw_profile, "address_family", None)
+    if getattr(gw, "is_zigbee_address_family", False) is True or addr_family == "zigbee":
+        context = "zigbee"
+    elif addr_family == "scs":
+        context = "scs"
+    elif is_serial:
+        context = "zigbee"
+    else:
+        context = "scs"
+
     if not model and isinstance(config_data.get(CONF_NAME), str):
         model = config_data[CONF_NAME]
     if not model and isinstance(getattr(gw, "model", None), str):
@@ -148,10 +166,14 @@ def _extract_gateway_info(gw: Optional[Any], ownd_version: str = "unknown") -> d
     if not model:
         model = "Generic"
 
-    if not host and isinstance(config_data.get(CONF_HOST), str):
-        host = config_data[CONF_HOST]
-    if port == 20000 and isinstance(config_data.get(CONF_PORT), int):
-        port = config_data[CONF_PORT]
+    if is_serial:
+        host = ""
+        port = 0
+    else:
+        if not host and isinstance(config_data.get(CONF_HOST), str):
+            host = config_data[CONF_HOST]
+        if port == 20000 and isinstance(config_data.get(CONF_PORT), int):
+            port = config_data[CONF_PORT]
     cfg_fw = config_data.get(CONF_FIRMWARE)
     if not firmware and isinstance(cfg_fw, str) and cfg_fw.strip().lower() not in ("", "none", "null", "unknown"):
         firmware = cfg_fw
@@ -161,11 +183,12 @@ def _extract_gateway_info(gw: Optional[Any], ownd_version: str = "unknown") -> d
         mac_val = config_data.get(CONF_MAC)
     mac_addr = mac_val if isinstance(mac_val, str) else ""
 
-    mac_prefix = (
-        ":".join(mac_addr.split(":")[:3])
-        if ":" in mac_addr
-        else (mac_addr[:8] if mac_addr else "Unknown")
-    )
+    if ":" in mac_addr:
+        mac_prefix = ":".join(mac_addr.split(":")[:3])
+    elif is_serial and len(mac_addr) >= 6:
+        mac_prefix = ":".join(mac_addr[i : i + 2].lower() for i in range(0, 6, 2))
+    else:
+        mac_prefix = mac_addr[:8] if mac_addr else "Unknown"
 
     queue_pacing = 0.0
     if profile is not None and isinstance(getattr(profile, "command_queue_delay", None), (int, float)):
@@ -210,6 +233,8 @@ def _extract_gateway_info(gw: Optional[Any], ownd_version: str = "unknown") -> d
         "host": host,
         "port": port,
         "mac_prefix": mac_prefix,
+        "connection_type": "serial" if is_serial else "tcp",
+        "context": context,
         "queue_pacing": queue_pacing,
         "worker_count": worker_count,
         "queue_depth": queue_depth,
@@ -229,11 +254,11 @@ def _get_gateway_and_monitor(
     Only entries that are set up (``entry.runtime_data`` present) qualify. When
     ``mac`` is given only that gateway is returned, never a substitute.
     """
-    wanted = dr.format_mac(mac) if mac else None
+    wanted = normalize_gateway_mac(mac) if mac else None
     fallback: tuple[Any, BusMonitor | None] | None = None
 
     for entry in hass.config_entries.async_entries(DOMAIN):
-        if wanted and dr.format_mac(entry.data.get(CONF_MAC, "")) != wanted:
+        if wanted and normalize_gateway_mac(entry.data.get(CONF_MAC, "")) != wanted:
             continue
         runtime = get_runtime_data(entry)
         if runtime is None:
@@ -381,8 +406,9 @@ async def ws_bus_monitor_check_frame(
         )
         return
 
+    is_admin = getattr(getattr(connection, "user", None), "is_admin", False) is True
     verdict = evaluate_frame_safety(gateway, msg["frame"])
-    connection.send_result(msg["id"], verdict.to_dict())
+    connection.send_result(msg["id"], verdict.to_dict(redact_eui64=not is_admin))
 
 
 @require_admin
@@ -432,7 +458,12 @@ async def ws_bus_monitor_send(
         return
 
     try:
-        parsed = parse_sendable_frame(frame_str, parse_fn=OWNMessage.parse)
+        gw_profile = getattr(gateway, "profile", None)
+        parsed = parse_sendable_frame(
+            frame_str,
+            parse_fn=lambda s: OWNMessage.parse(s, gateway=gw_profile),
+            gateway=gw_profile,
+        )
         if parsed is None:  # pragma: no cover - validated by evaluate_frame_safety
             connection.send_error(
                 msg["id"],
@@ -541,7 +572,8 @@ async def ws_cover_calibration_trace(
             "No active MyHOME gateway found",
         )
         return
-    mac = dr.format_mac(str(getattr(gw, "mac", "") or ""))
+    raw_gw_mac = str(getattr(gw, "mac", "") or "")
+    mac = normalize_gateway_mac(raw_gw_mac) or dr.format_mac(raw_gw_mac)
     connection.send_result(
         msg["id"],
         {"mac": mac, "frames": trace_fn(gateway_mac=mac, hass=hass)},

@@ -6,10 +6,15 @@
  */
 
 // Fallback only: the live value comes from the backend (bus_monitor/info -> integration_version).
-const CARD_VERSION = "2.0.2";
+const CARD_VERSION = "2.1.0b3";
 // Default display buffer = the backend ring (bus_monitor.DEFAULT_RING_BUFFER_SIZE), so a
 // backfill after an HA restart keeps the whole startup status sweep (#429).
 const DEFAULT_MAX_FRAMES = 500;
+const KNOWN_GATEWAY_MODELS = new Set([
+  "3488", "3578", "F450", "F452", "F452V", "F453", "F453AV", "F454", "F455",
+  "F459", "F460", "F461", "H4684", "H4890", "L4686SDK", "MH200", "MH200N",
+  "MH201", "MH202", "MYHOMESERVER1",
+]);
 
 const WHO_CATALOG = {
   "0": { name: "Scenarios (Basic)", short: "Scenario", class: "who-cen" },
@@ -485,9 +490,12 @@ class MyHomeBusCard extends HTMLElement {
     }
     if (this._isPaused) return;
 
-    // Suppress immediate duplicate frames within 1.0s window (e.g. concurrent session echoes)
+    // Suppress immediate duplicate frames within 1.0s window on TCP (e.g. concurrent session echoes).
+    // Serial gateways set backend dedup_window=0.0 so back-to-back ACKs/NACKs/BUSY pairs are preserved.
+    const isSerial = Boolean(this._gatewayInfo && this._gatewayInfo.connection_type === "serial");
     const last = this._frames[this._frames.length - 1];
     if (
+      !isSerial &&
       last &&
       last.direction === frame.direction &&
       last.raw === frame.raw &&
@@ -1544,8 +1552,15 @@ class MyHomeBusCard extends HTMLElement {
     if (queue) queue.textContent = gw.queue_depth != null ? gw.queue_depth : 0;
     if (gwEl || gwWrap) {
       const cp = gw.crash_protections;
+      const modelCandidates = [cp && cp.model_key, gw.model_key, gw.model]
+        .filter((v) => v != null)
+        .map((v) => String(v).trim().toUpperCase().replace(/^(?:LEGRAND|BTICINO)\s+/, ""));
+      const isModelKnown = Boolean(
+        (cp && cp.model_known) ||
+        modelCandidates.some((m) => KNOWN_GATEWAY_MODELS.has(m))
+      );
       const knownKey =
-        (!cp || cp.model_known !== false) &&
+        (!cp || isModelKnown) &&
         gw.model_key &&
         String(gw.model_key).trim();
       const rawModel = this._formatModelName(
@@ -1563,7 +1578,7 @@ class MyHomeBusCard extends HTMLElement {
         const totalGuards = blanketCount + gwRules.length;
         if (gwRules.length > 0) {
           gwTooltip += ` — ${totalGuards} crash guards active (${blanketCount} blanket, ${gwRules.length} ${rawModel}-specific)`;
-        } else if (cp.model_known) {
+        } else if (isModelKnown) {
           gwTooltip += ` — ${blanketCount} blanket crash guards active`;
         } else {
           gwTooltip += ` — ${blanketCount} blanket crash guards active (gateway model unknown; model-specific crash frames warn)`;
@@ -1737,7 +1752,12 @@ class MyHomeBusCard extends HTMLElement {
 
     // The bundle is meant to be pasted into a public issue: name the transport,
     // never the address (LAN IP / port) or the browser.
-    const conn = gw.host ? "Ethernet TCP" : "Unknown";
+    const conn =
+      gw.connection_type === "serial"
+        ? "USB / Serial"
+        : gw.connection_type === "tcp" || gw.host
+          ? "Ethernet TCP"
+          : "Unknown";
 
     const queuePacing = gw.queue_pacing != null ? `${gw.queue_pacing}s` : "0.0s";
     const workerCount = gw.worker_count != null ? gw.worker_count : 1;
@@ -1818,11 +1838,12 @@ ${framesText}
     }
 
     if (this._hass) {
+      const prevMode = this._captureMode;
+      const prevSweepAt = this._lastSweepAt;
       try {
         await this._clearBuffer();
         // A stopped trace leaves the stream paused; the sweep replies must be captured.
         if (this._isPaused) this._togglePause();
-        await this._hass.callService("myhome", "sweep_bus", {});
         this._lastSweepAt = Date.now() / 1000;
         this._setCaptureMode("sweep");
         if (banner) {
@@ -1835,7 +1856,18 @@ ${framesText}
             if (banner) banner.style.display = "none";
           }, 6000);
         }
+        const sweepData = {};
+        if (this._config && this._config.mac != null && String(this._config.mac).trim() !== "") {
+          sweepData.gateway = String(this._config.mac).trim();
+        }
+        await this._hass.callService("myhome", "sweep_bus", sweepData);
       } catch (err) {
+        if (this._bannerTimeout) {
+          clearTimeout(this._bannerTimeout);
+          this._bannerTimeout = null;
+        }
+        this._lastSweepAt = prevSweepAt;
+        this._setCaptureMode(prevMode);
         console.error("MyHOME Bus Monitor: Error triggering sweep_bus service", err);
         if (banner) {
           banner.className = "feedback-banner banner-warning";
@@ -1943,6 +1975,7 @@ ${framesText}
     const modelSlug = String((this._gatewayInfo && this._gatewayInfo.model) || "gateway").replace(/[^a-z0-9]+/gi, "");
 
     const tracePayload = {
+      context: (this._gatewayInfo && this._gatewayInfo.context) || "scs",
       capture: {
         kind,
         started_at: kind === "sweep"
