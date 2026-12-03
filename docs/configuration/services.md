@@ -234,7 +234,7 @@ Stores the physical travel times of a timed cover **by hand** — the manual alt
 | `travel_time_up` | float | No* | Seconds for a full opening run. | `26.0` |
 | `slat_time` | float | No* | Seconds a Venetian blind (`slat_tilt: true`) needs for a full slat rotation, 0.5-10 s. Stored on its own it does not touch the stored travel times, and it also works on covers that report their position. It survives restarts, also for covers declared in `myhome.yaml` (where it wins over the yaml `slat_time`); `reset_cover_travel_time` returns it to the yaml value or the 2 s default. | `2.0` |
 | `copied_from` | entity id | No | The cover the times were taken from; `calibration_source` becomes `copied` and `copied_from` is exposed as an attribute. | `cover.living_room_west` |
-| `min_motor_pulse` | float | No | Minimum duration in seconds (0.0–5.0) of a motor pulse to overcome mechanical deadband and brake inertia. Defaults to 0.4 s (0.0 disables). | `0.4` |
+| `min_motor_pulse` | float | No | Minimum duration in seconds (0.0–5.0) of a motor pulse to overcome mechanical deadband and brake inertia. Defaults to 0.4 s (0.0 disables). On Venetian blinds (`slat_tilt: true`), the effective values must satisfy `slat_time × min_span / 100 >= min_motor_pulse` (where `min_span` is the smallest open-to-closed tilt span, e.g. `100` for 90° and `50` for 180°; `0.0` is always allowed, and violations raise `ServiceValidationError` without mutating stored values). | `0.4` |
 
 \* at least one of `travel_time`, `travel_time_down`/`travel_time_up`, `slat_time`, or `min_motor_pulse` is required.
 
