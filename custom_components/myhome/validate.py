@@ -6,7 +6,7 @@ import re
 import typing
 from collections.abc import Mapping
 
-from homeassistant.components.alarm_control_panel import (  # type: ignore[attr-defined]
+from homeassistant.components.alarm_control_panel import (  # type: ignore[attr-defined, unused-ignore]
     DOMAIN as ALARM_CONTROL_PANEL,
 )
 from homeassistant.components.binary_sensor import (  # type: ignore[attr-defined, unused-ignore]
@@ -15,23 +15,31 @@ from homeassistant.components.binary_sensor import (  # type: ignore[attr-define
 from homeassistant.components.binary_sensor import (  # type: ignore[attr-defined, unused-ignore]
     BinarySensorDeviceClass,
 )
-from homeassistant.components.button import DOMAIN as BUTTON  # type: ignore
-from homeassistant.components.climate import DOMAIN as CLIMATE  # type: ignore
+from homeassistant.components.button import (  # type: ignore[attr-defined, unused-ignore]
+    DOMAIN as BUTTON,
+)
+from homeassistant.components.climate import (  # type: ignore[attr-defined, unused-ignore]
+    DOMAIN as CLIMATE,
+)
 from homeassistant.components.cover import (
     DOMAIN as COVER,
 )
 from homeassistant.components.cover import (
     CoverDeviceClass,
 )
-from homeassistant.components.light import DOMAIN as LIGHT  # type: ignore
-from homeassistant.components.lock import DOMAIN as LOCK  # type: ignore
+from homeassistant.components.light import (  # type: ignore[attr-defined, unused-ignore]
+    DOMAIN as LIGHT,
+)
+from homeassistant.components.lock import (  # type: ignore[attr-defined, unused-ignore]
+    DOMAIN as LOCK,
+)
 from homeassistant.components.sensor import (
     DOMAIN as SENSOR,
 )
 from homeassistant.components.sensor import (
     SensorDeviceClass,
 )
-from homeassistant.components.switch import (  # type: ignore
+from homeassistant.components.switch import (  # type: ignore[attr-defined, unused-ignore]
     DOMAIN as SWITCH,
 )
 from homeassistant.components.switch import (  # type: ignore[attr-defined, unused-ignore]
