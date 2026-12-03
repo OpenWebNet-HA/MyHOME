@@ -106,7 +106,10 @@ jobs:
             printf '%s\n' "$out" | cut -f2 | grep -Fx -- "refs/heads/${OWND_REF}" >/dev/null
           }
           python -m pip install --upgrade pip
-          pip install homeassistant
+          # Install pytest-homeassistant-custom-component first so Home Assistant and
+          # HA_CONSTRAINTS match its pinned core release rather than a newer HA core
+          # whose package_constraints.txt conflicts with PHCC's exact pins.
+          pip install pytest-homeassistant-custom-component
           HA_CONSTRAINTS=$(python -c "import homeassistant, os; print(os.path.join(os.path.dirname(homeassistant.__file__), 'package_constraints.txt'))")
           if [ -f "$HA_CONSTRAINTS" ]; then export PIP_CONSTRAINT="$HA_CONSTRAINTS"; echo "PIP_CONSTRAINT=$HA_CONSTRAINTS" >> "$GITHUB_ENV"; fi
           if ! pip install ".[test]" python-dateutil pytz pytest-socket pytest-freezer; then
