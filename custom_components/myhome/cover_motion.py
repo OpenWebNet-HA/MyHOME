@@ -365,6 +365,32 @@ def resolve_tilt_geometry(
     )
 
 
+# Tolerance for IEEE-754 binary64 rounding in slat pulse-budget comparisons: e.g.
+# (40 / 100.0) * 0.7 == 0.27999999999999997 vs min_motor_pulse == 0.28. Well above
+# float64 ULP (~1e-15) and far below any configurable duration step (0.01 s).
+PULSE_EPSILON: float = 1e-9
+
+# Tolerance for IEEE-754 binary64 underflow in elapsed-time comparisons at realistic
+# host uptimes: e.g. at time.monotonic() = 500_000 s (~5.8 days),
+# (500_000.0 + 1.6) - 500_000.0 == 1.599999999976717 < 1.6. 1 us exceeds float64
+# ULP past 100 years of uptime while remaining negligible versus motor travel times.
+TILT_ELAPSED_EPSILON: float = 1e-6
+
+
+def pulse_below_minimum(duration: float, minimum: float) -> bool:
+    """Return True when ``duration`` falls strictly below ``minimum`` beyond float rounding."""
+    return duration + PULSE_EPSILON < minimum
+
+
+def slat_min_step_pulse(
+    slat_time: float,
+    geometry: TiltGeometry = DEFAULT_TILT_GEOMETRY,
+) -> tuple[int, float]:
+    """Return ``(min_span_pct, step_pulse_seconds)`` for the shortest open/close tilt move."""
+    min_span = min(abs(geometry.open_position - c) for c in geometry.closed_positions)
+    return min_span, (min_span / 100.0) * slat_time
+
+
 def validate_slat_pulse_budget(
     slat_time: float,
     min_motor_pulse: float,
@@ -376,9 +402,8 @@ def validate_slat_pulse_budget(
     ``open_cover_tilt`` nor ``close_cover_tilt`` from any closed end is a
     guaranteed sub-threshold no-op.
     """
-    min_span = min(abs(geometry.open_position - c) for c in geometry.closed_positions)
-    step_pulse = (min_span / 100.0) * slat_time
-    if step_pulse < min_motor_pulse:
+    min_span, step_pulse = slat_min_step_pulse(slat_time, geometry)
+    if pulse_below_minimum(step_pulse, min_motor_pulse):
         raise ValueError(
             f"slat_time ({slat_time:.2f} s) over the smallest open/close tilt span "
             f"({min_span}%) yields a {step_pulse:.2f} s pulse, below min_motor_pulse "

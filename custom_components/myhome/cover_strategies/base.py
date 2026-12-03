@@ -12,7 +12,7 @@ from ..const import (
     MAX_SLAT_TIME,
     MIN_SLAT_TIME,
 )
-from ..cover_motion import travel_for
+from ..cover_motion import pulse_below_minimum, travel_for
 
 
 def clamp_slat_time(value: Any, fallback: float = DEFAULT_SLAT_TIME) -> float:
@@ -279,7 +279,7 @@ class BaseCoverStrategy:
         if diff == 0:
             return 0.0
         run_duration = (abs(diff) / 100.0) * self.slat_time_for()
-        if enforce_min_pulse and run_duration < self.min_pulse_for():
+        if enforce_min_pulse and pulse_below_minimum(run_duration, self.min_pulse_for()):
             return 0.0
         return run_duration
 
