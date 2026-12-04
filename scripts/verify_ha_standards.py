@@ -9,9 +9,12 @@ architectural standards across custom_components/myhome/ and tests/:
 3. Every step_id used in async_show_form in ConfigFlow and OptionsFlow must have
    complete translations in translations/en.json.
 4. No synchronous blocking calls (e.g. time.sleep, requests.*) in async coroutines.
-5. No unhandled top-level imports of deprecated homeassistant.const symbols.
+5. No imports (top-level or nested) of deprecated homeassistant.const symbols
+   across custom_components/myhome/ and tests/.
 6. No deprecated DeviceInfo / ChildDeviceInfo mapping access (_DeviceInfoMapping,
    HA 2026.12+ core#192323) across custom_components/myhome/ and tests/.
+7. No deprecated homeassistant.components.cover.is_closed() imports or calls
+   (HA 2026.12+, removed in HA 2027.10) across custom_components/myhome/ and tests/.
 """
 
 import ast
@@ -69,6 +72,20 @@ DEPRECATED_HA_CONSTANTS = {
     "SPEED_METERS_PER_SECOND",
     "SPEED_KILOMETERS_PER_HOUR",
     "SPEED_MILES_PER_HOUR",
+    # HA deprecated DeviceInfo dict-key constants (use DeviceInfo dataclass fields;
+    # ATTR_VIA_DEVICE deprecated for 2027.8, the 11 others deprecated in HA 2026.12 for 2027.12)
+    "ATTR_CONFIGURATION_URL",
+    "ATTR_CONNECTIONS",
+    "ATTR_DEFAULT_NAME",
+    "ATTR_HW_VERSION",
+    "ATTR_IDENTIFIERS",
+    "ATTR_MANUFACTURER",
+    "ATTR_MODEL",
+    "ATTR_MODEL_ID",
+    "ATTR_SERIAL_NUMBER",
+    "ATTR_SUGGESTED_AREA",
+    "ATTR_SW_VERSION",
+    "ATTR_VIA_DEVICE",
 }
 
 
@@ -209,33 +226,62 @@ def check_translation_coverage(checker: StandardsChecker):
     checker.log_ok("Config flow step translations are complete in en.json.")
 
 
-def check_deprecated_constants(checker: StandardsChecker):
-    """Rule 4: Verify no top-level unhandled imports of deprecated HA constants."""
-    for root, _, files in os.walk(CUSTOM_COMPONENTS_DIR):
-        for file in files:
-            if not file.endswith(".py"):
+def _resolve_python_scan_files(
+    target_dir: Path | Sequence[Path] | None,
+) -> list[Path]:
+    """Return sorted deduplicated Python files under component and tests (or ``target_dir``)."""
+    if target_dir is None:
+        roots = [d for d in (CUSTOM_COMPONENTS_DIR, TESTS_DIR) if d.exists()]
+    elif isinstance(target_dir, Path):
+        roots = [target_dir] if target_dir.exists() else []
+    else:
+        roots = [d for d in target_dir if d.exists()]
+
+    py_files: list[Path] = []
+    seen_resolved: set[Path] = set()
+    for root in roots:
+        for candidate in sorted(root.rglob("*.py")):
+            resolved = candidate.resolve()
+            if resolved in seen_resolved:
                 continue
-            py_path = Path(root) / file
-            with open(py_path, "r", encoding="utf-8") as f:
-                try:
-                    tree = ast.parse(f.read(), filename=str(py_path))
-                except SyntaxError:
-                    continue
+            seen_resolved.add(resolved)
+            py_files.append(candidate)
+    return py_files
 
-            # Inspect top-level statements (body of Module)
-            for stmt in tree.body:
-                if isinstance(stmt, ast.ImportFrom) and stmt.module == "homeassistant.const":
-                    for alias in stmt.names:
-                        if alias.name in DEPRECATED_HA_CONSTANTS:
-                            checker.log_error(
-                                "RULE_DEPRECATED_CONSTANTS",
-                                py_path,
-                                stmt.lineno,
-                                f"Direct top-level import of deprecated constant '{alias.name}' from homeassistant.const. "
-                                f"Use the modern component enum or wrap in try/except ImportError fallback.",
-                            )
 
-    checker.log_ok("No unhandled top-level imports of deprecated homeassistant.const symbols.")
+def check_deprecated_constants(
+    checker: StandardsChecker,
+    target_dir: Path | Sequence[Path] | None = None,
+) -> None:
+    """Rule 4: Verify no imports (top-level or nested) of deprecated HA constants."""
+    py_files = _resolve_python_scan_files(target_dir)
+    errors_before = len(checker.errors)
+    for py_path in py_files:
+        try:
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        except SyntaxError:
+            continue
+
+        for stmt in ast.walk(tree):
+            if (
+                isinstance(stmt, ast.ImportFrom)
+                and stmt.level == 0
+                and stmt.module == "homeassistant.const"
+            ):
+                for alias in stmt.names:
+                    if alias.name in DEPRECATED_HA_CONSTANTS:
+                        checker.log_error(
+                            "RULE_DEPRECATED_CONSTANTS",
+                            py_path,
+                            stmt.lineno,
+                            f"Direct import of deprecated constant '{alias.name}' from homeassistant.const. "
+                            f"Use the modern component enum or DeviceInfo dataclass fields instead.",
+                        )
+
+    if len(checker.errors) == errors_before:
+        checker.log_ok(
+            f"No imports of deprecated homeassistant.const symbols across {len(py_files)} Python files."
+        )
 
 
 def check_future_annotations_and_syntax(checker: StandardsChecker, target_dir: Path | None = None):
@@ -1273,6 +1319,144 @@ def check_no_deprecated_device_info_mapping(
         checker.log_ok(
             f"No deprecated DeviceInfo mapping operations across {len(py_files)} Python files "
             "(HA 2026.12+, core#192323)."
+        )
+
+
+def _dotted_attr_name(expr: ast.AST) -> str | None:
+    """Return ``a.b.c`` for a chain of ``ast.Name``/``ast.Attribute`` nodes, else ``None``."""
+    parts: list[str] = []
+    cur: ast.AST = expr
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        parts.reverse()
+        return ".".join(parts)
+    return None
+
+
+def _resolve_cover_is_closed_scan_files(
+    target_dir: Path | Sequence[Path] | None,
+) -> list[Path]:
+    """Return sorted Python files to audit for deprecated ``cover.is_closed`` usage."""
+    return _resolve_python_scan_files(target_dir)
+
+
+def check_no_deprecated_cover_is_closed(
+    checker: StandardsChecker,
+    target_dir: Path | Sequence[Path] | None = None,
+) -> None:
+    """Forbid deprecated ``homeassistant.components.cover.is_closed`` helper (HA 2026.12+).
+
+    ``homeassistant.components.cover.is_closed(hass, entity_id)`` is deprecated in
+    Home Assistant 2026.12 and scheduled for removal in 2027.10. This rule flags:
+    - ``from homeassistant.components.cover import is_closed`` (including aliases), and
+    - ``<cover_mod>.is_closed(...)`` where ``<cover_mod>`` resolves to
+      ``homeassistant.components.cover`` via ``import`` / ``from ... import``.
+
+    Entity property reads such as ``self.is_closed`` or ``entity.is_closed`` are not flagged.
+    """
+    py_files = _resolve_cover_is_closed_scan_files(target_dir)
+    errors_before = len(checker.errors)
+
+    for py_path in py_files:
+        try:
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        except SyntaxError:
+            continue
+
+        def _audit_cover_scope(
+            stmts: list[ast.stmt],
+            scope_node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | None,
+            inherited_cover_paths: set[str],
+        ) -> None:
+            direct_nodes, child_scopes = _split_device_info_scope(stmts)
+            param_names, _ = _extract_scope_params(scope_node, set())
+
+            rebound_outer: set[str] = set()
+            non_import_stores: set[str] = {ch.name for ch in child_scopes}
+            local_cover_paths: set[str] = set()
+
+            for node in direct_nodes:
+                if isinstance(node, (ast.Global, ast.Nonlocal)):
+                    rebound_outer.update(node.names)
+                elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                    non_import_stores.add(node.id)
+                elif isinstance(node, ast.ExceptHandler) and node.name is not None:
+                    non_import_stores.add(node.name)
+                elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                    if node.module == "homeassistant.components.cover":
+                        for alias in node.names:
+                            if alias.name == "is_closed":
+                                checker.log_error(
+                                    "RULE_DEPRECATED_COVER_IS_CLOSED",
+                                    py_path,
+                                    node.lineno,
+                                    "Deprecated import 'homeassistant.components.cover.is_closed' "
+                                    "(HA 2026.12+, removed in 2027.10). Compare against "
+                                    "CoverState.CLOSED instead.",
+                                )
+                    elif node.module == "homeassistant.components":
+                        for alias in node.names:
+                            if alias.name == "cover":
+                                local_cover_paths.add(alias.asname or "cover")
+                    elif node.module == "homeassistant":
+                        for alias in node.names:
+                            if alias.name == "components":
+                                local_cover_paths.add(f"{alias.asname or 'components'}.cover")
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "homeassistant.components.cover":
+                            local_cover_paths.add(
+                                alias.asname or "homeassistant.components.cover"
+                            )
+                        elif alias.name == "homeassistant.components":
+                            local_cover_paths.add(
+                                f"{alias.asname or 'homeassistant.components'}.cover"
+                            )
+                        elif alias.name == "homeassistant":
+                            local_cover_paths.add(
+                                f"{alias.asname or 'homeassistant'}.components.cover"
+                            )
+
+            shadowed_roots = param_names | (non_import_stores - rebound_outer)
+            active_cover_paths = {
+                path
+                for path in inherited_cover_paths
+                if path.split(".", 1)[0] not in shadowed_roots
+            } | local_cover_paths
+
+            for node in direct_nodes:
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "is_closed"
+                ):
+                    target_path = _dotted_attr_name(node.func.value)
+                    if target_path is not None and target_path in active_cover_paths:
+                        checker.log_error(
+                            "RULE_DEPRECATED_COVER_IS_CLOSED",
+                            py_path,
+                            node.lineno,
+                            f"Deprecated call '{target_path}.is_closed(...)' "
+                            "(HA 2026.12+, removed in 2027.10). Compare against "
+                            "CoverState.CLOSED instead.",
+                        )
+
+            child_inherited = (
+                inherited_cover_paths
+                if isinstance(scope_node, ast.ClassDef)
+                else active_cover_paths
+            )
+            for child in child_scopes:
+                _audit_cover_scope(child.body, child, child_inherited)
+
+        _audit_cover_scope(tree.body, None, set())
+
+    if len(checker.errors) == errors_before:
+        checker.log_ok(
+            f"No deprecated cover.is_closed() usage across {len(py_files)} Python files (HA 2026.12+)."
         )
 
 
@@ -2934,6 +3118,7 @@ def main():
     check_no_blocking_calls(checker)
     check_no_update_listener_reload_conflict(checker)
     check_no_deprecated_device_info_mapping(checker)
+    check_no_deprecated_cover_is_closed(checker)
     check_ruff_standards(checker)
     check_manifest_requirements_rule(checker)
     check_packaging_metadata_rule(checker)
