@@ -1058,4 +1058,214 @@ class TestWhoCoercionAcrossSchemas:
             schema_fn({"dev": {**raw_entry, CONF_WHO: bad_who}})
 
 
+class TestCoverTiltGeometryAndPulseBudgetValidation:
+    """Validate opt-in HA 2026.12 slat tilt geometry keys and unified pulse-budget rule."""
+
+    @staticmethod
+    def _cover(**cfg):
+        return cover_schema({"blind": {CONF_WHERE: "21", CONF_NAME: "Blind", **cfg}})
+
+    def test_unconfigured_cover_omits_tilt_geometry_keys(self):
+        res = self._cover(**{CONF_SLAT_TILT: True})["2-21"]
+        for key in (
+            "open_tilt_position",
+            "closed_tilt_positions",
+            "tilt_start_angle",
+            "tilt_end_angle",
+        ):
+            assert key not in res
+
+    def test_valid_tilt_geometry_configurations(self):
+        # 180 deg via angles
+        res_angles = self._cover(
+            **{CONF_SLAT_TILT: True, "tilt_start_angle": -90, "tilt_end_angle": 90}
+        )["2-21"]
+        assert res_angles["tilt_start_angle"] == -90
+        assert res_angles["tilt_end_angle"] == 90
+        assert res_angles["_explicit_kinematics"] is True
+
+        # 180 deg via explicit positions + unsorted closed list normalized
+        res_pos = self._cover(
+            **{
+                CONF_SLAT_TILT: True,
+                "open_tilt_position": 50,
+                "closed_tilt_positions": [100, 0],
+            }
+        )["2-21"]
+        assert res_pos["open_tilt_position"] == 50
+        assert res_pos["closed_tilt_positions"] == [0, 100]
+
+        # Scalar closed_tilt_positions coerced to list
+        res_scalar_0 = self._cover(
+            **{CONF_SLAT_TILT: True, "closed_tilt_positions": 0}
+        )["2-21"]
+        assert res_scalar_0["closed_tilt_positions"] == [0]
+
+        res_scalar_100 = self._cover(
+            **{CONF_SLAT_TILT: True, "open_tilt_position": 0, "closed_tilt_positions": 100}
+        )["2-21"]
+        assert res_scalar_100["closed_tilt_positions"] == [100]
+
+        # Pergola (-90..60), reversed 90 deg (0..90), open_tilt_position: 0 alone
+        assert "2-21" in self._cover(
+            **{CONF_SLAT_TILT: True, "tilt_start_angle": -90, "tilt_end_angle": 60}
+        )
+        assert "2-21" in self._cover(
+            **{CONF_SLAT_TILT: True, "tilt_start_angle": 0, "tilt_end_angle": 90}
+        )
+        assert "2-21" in self._cover(**{CONF_SLAT_TILT: True, "open_tilt_position": 0})
+        assert "2-21" in self._cover(
+            **{
+                CONF_SLAT_TILT: True,
+                "tilt_start_angle": -90,
+                "tilt_end_angle": 60,
+                "open_tilt_position": 55,
+            }
+        )
+        assert "2-21" in self._cover(
+            **{
+                CONF_SLAT_TILT: True,
+                "tilt_start_angle": -90,
+                "tilt_end_angle": 90,
+                "open_tilt_position": 0,
+                "closed_tilt_positions": [100],
+            }
+        )
+
+        # strategy: venetian, advanced + slat_tilt, and scope cover
+        assert "2-21" in self._cover(
+            strategy="venetian", tilt_start_angle=-90, tilt_end_angle=90
+        )
+        assert "2-21" in self._cover(
+            **{
+                CONF_ADVANCED_SHUTTER: True,
+                CONF_SLAT_TILT: True,
+                "tilt_start_angle": -90,
+                "tilt_end_angle": 90,
+            }
+        )
+        scope_res = cover_schema(
+            {
+                "area": {
+                    CONF_WHERE: "2",
+                    CONF_NAME: "Area 2",
+                    CONF_SLAT_TILT: True,
+                    "tilt_start_angle": -90,
+                    "tilt_end_angle": 90,
+                }
+            }
+        )
+        assert scope_res["2-2"]["tilt_start_angle"] == -90
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            {"open_tilt_position": 50},
+            {"closed_tilt_positions": [0]},
+            {"tilt_start_angle": -90, "tilt_end_angle": 90},
+        ],
+    )
+    def test_tilt_geometry_requires_slat_tilt(self, extra):
+        with pytest.raises(Invalid, match="slat_tilt enabled"):
+            self._cover(**extra)
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            {"open_tilt_position": 50},
+            {CONF_SLAT_TILT: True, "tilt_start_angle": -90, "tilt_end_angle": 90},
+        ],
+    )
+    def test_tilt_geometry_rejected_on_who1_impulse_cover(self, extra):
+        with pytest.raises(Invalid, match="only apply to WHO 2 covers"):
+            self._cover(**{CONF_WHO: "1", **extra})
+
+    @pytest.mark.parametrize(
+        "bad_cfg",
+        [
+            {"tilt_start_angle": -90},
+            {"tilt_end_angle": 90},
+            {"tilt_start_angle": 0, "tilt_end_angle": 0},
+            {"tilt_start_angle": -90, "tilt_end_angle": -90},
+            {"tilt_start_angle": -91, "tilt_end_angle": 90},
+            {"tilt_start_angle": -90, "tilt_end_angle": 91},
+            {"tilt_start_angle": True, "tilt_end_angle": 90},
+            {"tilt_start_angle": -90, "tilt_end_angle": False},
+            {"tilt_start_angle": -45.5, "tilt_end_angle": 90},
+            {"open_tilt_position": -1},
+            {"open_tilt_position": 101},
+            {"open_tilt_position": True},
+            {"open_tilt_position": 50.5},
+            {"closed_tilt_positions": []},
+            {"closed_tilt_positions": [50]},
+            {"closed_tilt_positions": [0, 0]},
+            {"closed_tilt_positions": [0, 50]},
+            {"closed_tilt_positions": [True]},
+            {"closed_tilt_positions": True},
+            {"closed_tilt_positions": [50.5]},
+            {"closed_tilt_positions": "bad"},
+            {"closed_tilt_positions": [100]},
+            {"tilt_start_angle": -90, "tilt_end_angle": 90, "open_tilt_position": 100},
+        ],
+    )
+    def test_invalid_tilt_geometry_rejected(self, bad_cfg):
+        with pytest.raises(Invalid):
+            self._cover(**{CONF_SLAT_TILT: True, **bad_cfg})
+
+    def test_unified_slat_pulse_budget_validation(self):
+        # 90 deg: equality allowed (0.5 / 0.5), exceeding rejected (0.6 / 0.5, 2.1 / 2.0)
+        assert "2-21" in self._cover(
+            **{CONF_SLAT_TILT: True, CONF_SLAT_TIME: 0.5, "min_motor_pulse": 0.5}
+        )
+        with pytest.raises(Invalid, match="below min_motor_pulse"):
+            self._cover(**{CONF_SLAT_TILT: True, CONF_SLAT_TIME: 0.5, "min_motor_pulse": 0.6})
+        with pytest.raises(Invalid, match="below min_motor_pulse"):
+            self._cover(strategy="venetian", slat_time=2.0, min_motor_pulse=2.1)
+
+        # 180 deg: 0.8 / 0.4 accepted (0.4 >= 0.4), 0.6 / 0.4 rejected (0.3 < 0.4)
+        assert "2-21" in self._cover(
+            **{
+                CONF_SLAT_TILT: True,
+                CONF_SLAT_TIME: 0.8,
+                "min_motor_pulse": 0.4,
+                "tilt_start_angle": -90,
+                "tilt_end_angle": 90,
+            }
+        )
+        with pytest.raises(Invalid, match="below min_motor_pulse"):
+            self._cover(
+                **{
+                    CONF_SLAT_TILT: True,
+                    CONF_SLAT_TIME: 0.6,
+                    "min_motor_pulse": 0.4,
+                    "tilt_start_angle": -90,
+                    "tilt_end_angle": 90,
+                }
+            )
+        # Advanced + slat_tilt enforced too
+        with pytest.raises(Invalid, match="below min_motor_pulse"):
+            self._cover(
+                **{
+                    CONF_ADVANCED_SHUTTER: True,
+                    CONF_SLAT_TILT: True,
+                    CONF_SLAT_TIME: 0.6,
+                    "min_motor_pulse": 0.4,
+                    "tilt_start_angle": -90,
+                    "tilt_end_angle": 90,
+                }
+            )
+        # min_motor_pulse == 0.0 always accepted
+        assert "2-21" in self._cover(
+            **{
+                CONF_SLAT_TILT: True,
+                CONF_SLAT_TIME: 0.5,
+                "min_motor_pulse": 0.0,
+                "tilt_start_angle": -90,
+                "tilt_end_angle": 90,
+            }
+        )
+        # Non-slat_tilt cover keeps full 0..5 s range
+        assert "2-21" in self._cover(min_motor_pulse=5.0)
+
+
 

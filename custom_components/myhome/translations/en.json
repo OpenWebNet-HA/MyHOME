@@ -1060,6 +1060,9 @@
     "slat_tilt_not_enabled": {
       "message": "{name} does not have slat_tilt enabled; slat_time cannot be set"
     },
+    "slat_time_below_min_motor_pulse": {
+      "message": "{name}: slat_time ({slat_time} s) over the smallest open/close tilt span ({span}%) gives a {pulse} s pulse, which is shorter than min_motor_pulse ({min_pulse} s)"
+    },
     "decoders_busy": {
       "message": "{entity_id}: all audio matrix inputs are currently in use by other rooms"
     },

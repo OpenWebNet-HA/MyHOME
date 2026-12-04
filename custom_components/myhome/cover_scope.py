@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Iterable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Iterable
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.cover import ATTR_POSITION, ATTR_TILT_POSITION
 from homeassistant.core import CALLBACK_TYPE, Event, EventStateChangedData, callback
@@ -14,6 +15,13 @@ from homeassistant.helpers.event import async_call_later, async_track_state_chan
 from OWNd.message import OWNMessage
 
 from .const import BUS_ROUTING, DOMAIN, PACED_FANOUT_DELAY, area_of_where
+from .cover_motion import (
+    DEFAULT_TILT_GEOMETRY,
+    TiltGeometry,
+    close_tilt_target,
+    resolve_tilt_geometry,
+    tilt_semantic_opening,
+)
 from .myhome_device import bind_entity_lifecycle
 from .where_grammar import canonical_point_spelling, normalize_where
 
@@ -21,6 +29,20 @@ if TYPE_CHECKING:
     from .cover import MyHOMECover
 
 _AREA_WHERES = frozenset({"00", "100", *"123456789"})
+
+
+def _mean_position(values: Sequence[int]) -> int | None:
+    """Return truncated mean matching HA Core group.util.mean_position (core#193614).
+
+    Returns None when empty, 0 iff every value is 0, and 100 iff every value is 100
+    (for values in 0..100).
+    """
+    if not values:
+        return None
+    mean = int(sum(values) / len(values))
+    if mean == 0 and max(values) > 0:
+        return 1
+    return mean
 
 
 def _normalize_scope_iface(interface: Any) -> str | None:
@@ -159,6 +181,9 @@ class MyHOMEScopeCover(MyHOMECover):
         self._attr_extra_state_attributes["scope"] = scope.kind
         self._unsub_members: CALLBACK_TYPE | None = None
         self._pulse_followers: list[MyHOMECover] = []
+        self._fan_out_generation: int = 0
+        self._fan_out_active_member: MyHOMECover | None = None
+        self._fan_out_abort_event: asyncio.Event | None = None
         # A member can join before this cover is in Home Assistant (no hass yet).
         self._added = False
 
@@ -210,7 +235,7 @@ class MyHOMEScopeCover(MyHOMECover):
         if not (members := self._members()):
             return super().current_cover_position
         positions = [p for m in members if (p := m.current_cover_position) is not None]
-        return round(sum(positions) / len(positions)) if positions else None
+        return _mean_position(positions)
 
     @property
     def is_opening(self) -> bool:
@@ -272,29 +297,42 @@ class MyHOMEScopeCover(MyHOMECover):
             return any(not m._is_scope_excluded() and m._stops_before_move(False) for m in members)
         return super()._stops_before_move(False)
 
-    def _fan_out_aborted(self) -> bool:
-        """Return True if this scope cover's gateway unloaded during a paced fan-out."""
-        return getattr(self._gateway_handler, "_terminate_sender", False) is True
+    def _next_fan_out_generation(self) -> int:
+        """Invalidate any in-flight paced or serial fan-out and return the new generation."""
+        self._fan_out_generation += 1
+        if self._fan_out_abort_event is not None:
+            self._fan_out_abort_event.set()
+            self._fan_out_abort_event = None
+        return self._fan_out_generation
+
+    def _fan_out_aborted(self, generation: int) -> bool:
+        """Return True if gateway unloaded or a newer scope command superseded ``generation``."""
+        return (
+            getattr(self._gateway_handler, "_terminate_sender", False) is True
+            or self._fan_out_generation != generation
+        )
 
     async def async_open_cover(self, **kwargs: Any) -> None:
+        gen = self._next_fan_out_generation()
         if members := self._fan_out():
             for i, member in enumerate(members):
                 if i > 0 and PACED_FANOUT_DELAY > 0:
                     await asyncio.sleep(PACED_FANOUT_DELAY)
-                    if self._fan_out_aborted():
-                        return
+                if self._fan_out_aborted(gen):
+                    return
                 await member.async_open_cover(**kwargs)
             return
         with suppress(_MoveSuperseded):
             await self._async_run_members_to_end(True)
 
     async def async_close_cover(self, **kwargs: Any) -> None:
+        gen = self._next_fan_out_generation()
         if members := self._fan_out():
             for i, member in enumerate(members):
                 if i > 0 and PACED_FANOUT_DELAY > 0:
                     await asyncio.sleep(PACED_FANOUT_DELAY)
-                    if self._fan_out_aborted():
-                        return
+                if self._fan_out_aborted(gen):
+                    return
                 await member.async_close_cover(**kwargs)
             return
         with suppress(_MoveSuperseded):
@@ -392,6 +430,7 @@ class MyHOMEScopeCover(MyHOMECover):
                     if id(leader) not in seen_leaders:
                         seen_leaders.add(id(leader))
                         leader._cancel_stop_task()
+                        leader._cancel_tilt_followup(invalidate=True)
                         tilting_leaders.append((leader, leader._run_generation))
             elif not member._advanced and not member._calibrating:
                 if member._is_scope_excluded() and not (
@@ -407,6 +446,7 @@ class MyHOMEScopeCover(MyHOMECover):
             else:
                 member._clear_scope_run_window()
                 member._cancel_stop_task()
+                member._cancel_tilt_followup(invalidate=True)
         for leader, leader_gen in tilting_leaders:
             leader._pulse_stop_inflight_gen = leader_gen
         try:
@@ -438,12 +478,13 @@ class MyHOMEScopeCover(MyHOMECover):
         return await self._async_stop_local_scope()
 
     async def async_stop_cover(self, **kwargs: Any) -> None:
+        gen = self._next_fan_out_generation()
         if members := self._fan_out():
             for i, member in enumerate(members):
                 if i > 0 and PACED_FANOUT_DELAY > 0:
                     await asyncio.sleep(PACED_FANOUT_DELAY)
-                    if self._fan_out_aborted():
-                        return
+                if self._fan_out_aborted(gen):
+                    return
                 await member.async_stop_cover(**kwargs)
             return
         await self._async_stop_local_scope(**kwargs)
@@ -470,20 +511,225 @@ class MyHOMEScopeCover(MyHOMECover):
                 # position cannot be timed to a partial target.
                 for member in members:
                     member._check_position_target(target_pos)
+            gen = self._next_fan_out_generation()
             for i, member in enumerate(members):
                 if i > 0 and PACED_FANOUT_DELAY > 0:
                     await asyncio.sleep(PACED_FANOUT_DELAY)
-                    if self._fan_out_aborted():
-                        return
+                if self._fan_out_aborted(gen):
+                    return
                 await member.async_set_cover_position(**kwargs)
             return
+        self._next_fan_out_generation()
         await super().async_set_cover_position(**kwargs)
 
+    def _resolved_tilt_geometry(self) -> TiltGeometry:
+        """Return explicit scope geometry, shared homogeneous member geometry, or default."""
+        if self._has_explicit_tilt_geometry:
+            return self._tilt_geometry
+        tilt_members = [m for m in self._members() if m._slat_tilt]
+        if not tilt_members:
+            return DEFAULT_TILT_GEOMETRY
+        geoms = [m._resolved_tilt_geometry() for m in tilt_members]
+        first = geoms[0]
+        if any(
+            (g.open_position, g.closed_positions) != (first.open_position, first.closed_positions)
+            for g in geoms[1:]
+        ):
+            return DEFAULT_TILT_GEOMETRY
+        if first.start_angle is not None and all(
+            (g.start_angle, g.end_angle) == (first.start_angle, first.end_angle)
+            for g in geoms[1:]
+        ):
+            if all(
+                (g.raw_open_position, g.raw_closed_positions)
+                == (first.raw_open_position, first.raw_closed_positions)
+                for g in geoms[1:]
+            ):
+                return first
+            return resolve_tilt_geometry(
+                open_tilt_position=first.open_position,
+                closed_tilt_positions=first.closed_positions,
+                tilt_start_angle=first.start_angle,
+                tilt_end_angle=first.end_angle,
+            )
+        if (first.open_position, first.closed_positions) == (100, (0,)):
+            return DEFAULT_TILT_GEOMETRY
+        return resolve_tilt_geometry(
+            open_tilt_position=first.open_position,
+            closed_tilt_positions=first.closed_positions,
+        )
+
+    def _has_heterogeneous_tilt_members(self) -> bool:
+        """Return True when tiltable members disagree on resolved open/closed geometry."""
+        if self._has_explicit_tilt_geometry:
+            return False
+        geoms = {
+            (m._resolved_tilt_geometry().open_position, m._resolved_tilt_geometry().closed_positions)
+            for m in self._members()
+            if m._slat_tilt
+        }
+        return len(geoms) >= 2
+
+    def _check_not_curtain_moving(self) -> None:
+        """Refuse tilt commands while any member curtain is running."""
+        if self._is_curtain_moving():
+            raise HomeAssistantError(
+                f"{self._display_name} is moving; stop it before tilting the slats",
+                translation_domain=DOMAIN,
+                translation_key="cover_busy_moving",
+                translation_placeholders={"name": self._display_name},
+            )
+
+    def _member_tilt_geometry(self, member: MyHOMECover) -> TiltGeometry:
+        """Return the tilt geometry governing ``member`` under this scope."""
+        if self._has_explicit_tilt_geometry:
+            return self._tilt_geometry
+        return member._resolved_tilt_geometry()
+
+    @staticmethod
+    def _tilt_target_for(
+        action: str,
+        current_tilt: int | None,
+        geom: TiltGeometry,
+        target_tilt: int | None = None,
+    ) -> int:
+        """Resolve the target tilt position for ``action`` under ``geom``."""
+        if action == "open":
+            return geom.open_position
+        if action == "close":
+            return close_tilt_target(current_tilt, geom)
+        assert target_tilt is not None
+        return target_tilt
+
+    def _needs_serial_tilt_fanout(
+        self,
+        action: str,
+        target_tilt: int | None = None,
+    ) -> bool:
+        """Return True when a local-bus homogeneous scope cannot use one broadcast pulse.
+
+        A broadcast pulse turns every non-excluded tiltable member in one
+        physical direction for one duration derived from the scope's mean tilt.
+        Fall back to serial per-member pulses when known non-excluded members
+        need different targets or directions (e.g. opposite ends ``[0, 100]``
+        opening to ``50`` or closing to their nearest end, one member already at
+        the target, or a locked member skewing the scope mean past the target).
+        """
+        geom = self._resolved_tilt_geometry()
+        now = time.monotonic()
+        targets: set[int] = set()
+        signs: set[int] = set()
+        all_tilts: list[int] = []
+        for member in self._members():
+            if not member._slat_tilt:
+                continue
+            live = member._live_tilt(now)
+            if live is None:
+                continue
+            all_tilts.append(live)
+            if member._is_scope_excluded():
+                continue
+            member_target = self._tilt_target_for(action, live, geom, target_tilt)
+            diff = member_target - live
+            targets.add(member_target)
+            signs.add(1 if diff > 0 else (-1 if diff < 0 else 0))
+        if not signs:
+            return False
+        if len(signs) > 1 or len(targets) > 1:
+            return True
+        scope_curr = _mean_position(all_tilts)
+        assert scope_curr is not None
+        scope_target = self._tilt_target_for(action, scope_curr, geom, target_tilt)
+        scope_diff = scope_target - scope_curr
+        scope_sign = 1 if scope_diff > 0 else (-1 if scope_diff < 0 else 0)
+        return scope_target not in targets or scope_sign not in signs
+
+    def _filter_open_tilt_members(self, tiltable: list[MyHOMECover]) -> list[MyHOMECover]:
+        """Skip locked unknown mid-open members when other tiltable members can run."""
+        runnable = [
+            m
+            for m in tiltable
+            if not (
+                m._is_scope_excluded()
+                and not m._is_tilting
+                and m.current_cover_tilt_position is None
+                and 0 < self._member_tilt_geometry(m).open_position < 100
+            )
+        ]
+        return runnable if runnable else tiltable
+
+    @staticmethod
+    def _filter_set_tilt_members(
+        tiltable: list[MyHOMECover], target_tilt: int
+    ) -> list[MyHOMECover]:
+        """Skip locked unknown members on partial tilt targets when others can run."""
+        if 0 < target_tilt < 100:
+            runnable = [
+                m
+                for m in tiltable
+                if not (
+                    m._is_scope_excluded()
+                    and not m._is_tilting
+                    and m.current_cover_tilt_position is None
+                )
+            ]
+            if runnable:
+                return runnable
+        return tiltable
+
+    def _prepare_local_broadcast_tilt(self) -> None:
+        """Invalidate any in-flight fan-out and cancel pending member tilt follow-ups."""
+        self._next_fan_out_generation()
+        for member in self._members():
+            if member._tilt_followup_task is not None:
+                member._cancel_tilt_followup(invalidate=True)
+
     async def async_open_cover_tilt(self, **kwargs: Any) -> None:
-        await self.async_set_cover_tilt_position(**{ATTR_TILT_POSITION: 100})
+        if all_fan_out := self._fan_out():
+            tiltable = self._filter_open_tilt_members([m for m in all_fan_out if m._slat_tilt])
+            await self._pulse_members_one_by_one(tiltable, kwargs, action="open")
+            return
+        if not self._slat_tilt:
+            return
+        self._check_not_curtain_moving()
+        if self._has_heterogeneous_tilt_members() or self._needs_serial_tilt_fanout("open"):
+            tiltable = self._filter_open_tilt_members(
+                [m for m in self._members() if m._slat_tilt]
+            )
+            await self._pulse_members_one_by_one(tiltable, kwargs, action="open")
+            return
+        self._prepare_local_broadcast_tilt()
+        await super().async_open_cover_tilt(**kwargs)
 
     async def async_close_cover_tilt(self, **kwargs: Any) -> None:
-        await self.async_set_cover_tilt_position(**{ATTR_TILT_POSITION: 0})
+        if all_fan_out := self._fan_out():
+            tiltable = [m for m in all_fan_out if m._slat_tilt]
+            await self._pulse_members_one_by_one(tiltable, kwargs, action="close")
+            return
+        if not self._slat_tilt:
+            return
+        self._check_not_curtain_moving()
+        if self._has_heterogeneous_tilt_members() or self._needs_serial_tilt_fanout("close"):
+            tiltable = [m for m in self._members() if m._slat_tilt]
+            await self._pulse_members_one_by_one(tiltable, kwargs, action="close")
+            return
+        self._prepare_local_broadcast_tilt()
+        await super().async_close_cover_tilt(**kwargs)
+
+    async def async_toggle_tilt(self, **kwargs: Any) -> None:
+        """Toggle cover tilt from member states whenever the scope has tiltable members."""
+        tilt_members = [m for m in self._members() if m._slat_tilt]
+        if tilt_members:
+            known = [m for m in tilt_members if m.current_cover_tilt_position is not None]
+            if known and all(
+                m.current_cover_tilt_position in self._member_tilt_geometry(m).closed_positions
+                for m in known
+            ):
+                await self.async_open_cover_tilt(**kwargs)
+            else:
+                await self.async_close_cover_tilt(**kwargs)
+            return
+        await super().async_toggle_tilt(**kwargs)
 
     def _is_curtain_moving(self) -> bool:
         if members := self._members():
@@ -497,54 +743,126 @@ class MyHOMEScopeCover(MyHOMECover):
         if not (members := self._members()):
             return super()._live_tilt(now)
         tilts = [t for m in members if m._slat_tilt and (t := m._live_tilt(now)) is not None]
-        return round(sum(tilts) / len(tilts)) if tilts else None
+        return _mean_position(tilts)
 
     async def async_set_cover_tilt_position(self, **kwargs: Any) -> None:
+        if ATTR_TILT_POSITION not in kwargs:
+            return
+        target_tilt = max(0, min(100, int(round(float(kwargs[ATTR_TILT_POSITION])))))
         if all_fan_out := self._fan_out():
-            tiltable = [m for m in all_fan_out if m._slat_tilt]
-            if ATTR_TILT_POSITION in kwargs:
-                target_tilt = max(0, min(100, int(round(float(kwargs[ATTR_TILT_POSITION])))))
-                if 0 < target_tilt < 100:
-                    runnable = [
-                        m
-                        for m in tiltable
-                        if not (
-                            m._is_scope_excluded()
-                            and not m._is_tilting
-                            and m.current_cover_tilt_position is None
-                        )
-                    ]
-                    if runnable:
-                        tiltable = runnable
+            tiltable = self._filter_set_tilt_members(
+                [m for m in all_fan_out if m._slat_tilt], target_tilt
+            )
             await self._pulse_members_one_by_one(tiltable, kwargs)
             return
         if not self._slat_tilt:
             return
-        if self._is_curtain_moving():
-            raise HomeAssistantError(
-                f"{self._display_name} is moving; stop it before tilting the slats",
-                translation_domain=DOMAIN,
-                translation_key="cover_busy_moving",
-                translation_placeholders={"name": self._display_name},
+        self._check_not_curtain_moving()
+        if self._needs_serial_tilt_fanout("set", target_tilt):
+            tiltable = self._filter_set_tilt_members(
+                [m for m in self._members() if m._slat_tilt], target_tilt
             )
+            await self._pulse_members_one_by_one(tiltable, kwargs)
+            return
+        self._prepare_local_broadcast_tilt()
         await super().async_set_cover_tilt_position(**kwargs)
 
-    async def _pulse_members_one_by_one(self, members: list[MyHOMECover], kwargs: dict[str, Any]) -> None:
-        """Behind an F422 every blind needs its own pulse: run them one after the other.
+    @staticmethod
+    async def _async_wait_member_pulse_end(
+        member: MyHOMECover,
+        abort_event: asyncio.Event,
+    ) -> None:
+        """Wait for ``member``'s pulse to end, or return immediately on fan-out abort."""
+        wait_task = asyncio.create_task(member._async_wait_pulse_end())
+        abort_task = asyncio.create_task(abort_event.wait())
+        try:
+            _done, pending = await asyncio.wait(
+                {wait_task, abort_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        finally:
+            wait_task.cancel()
+            abort_task.cancel()
 
-        Queued together, each blind's stop would wait in the FIFO send queue
-        behind the other blinds' direction frames, and its slats would turn on
-        (or its curtain move) until then.
+    async def _pulse_members_one_by_one(
+        self,
+        members: list[MyHOMECover],
+        kwargs: dict[str, Any],
+        *,
+        action: str = "set",
+    ) -> None:
+        """Pulse tiltable members serially so stops never wait behind other direction frames.
+
+        Behind an F422, on a local-bus scope with heterogeneous tilt geometries,
+        or when homogeneous local-bus members disagree on tilt direction/target,
+        every blind needs its own pulse: queued together, each blind's stop would
+        wait in the FIFO send queue behind the other blinds' direction frames, and
+        its slats would turn on (or its curtain move) until then.
         """
+        gen = self._next_fan_out_generation()
+        abort_event = asyncio.Event()
+        self._fan_out_abort_event = abort_event
+        if self._tilt_followup_task is not None:
+            self._cancel_tilt_followup(invalidate=True)
+        if self._is_tilting:
+            await self._async_stop_local_scope()
+            await self._async_wait_pulse_stop_written()
+        first = members[0] if members else None
+        active = self._fan_out_active_member
+        if (
+            active is not None
+            and active is not first
+            and (active._is_tilting or active._tilt_followup_task is not None)
+        ):
+            await active.async_stop_cover_tilt()
+            await active._async_wait_pulse_stop_written()
         errors: list[HomeAssistantError] = []
-        for i, member in enumerate(members):
-            if i > 0 and self._fan_out_aborted():
-                break
-            try:
-                await member.async_set_cover_tilt_position(**kwargs)
-                await member._async_wait_pulse_end()
-            except HomeAssistantError as err:
-                errors.append(err)
+        try:
+            for member in members:
+                if self._fan_out_aborted(gen):
+                    break
+                self._fan_out_active_member = member
+                try:
+                    if action == "open":
+                        if self._has_explicit_tilt_geometry:
+                            open_pos = self._tilt_geometry.open_position
+                            open_kwargs: dict[str, Any] = {ATTR_TILT_POSITION: open_pos}
+                            if 0 < open_pos < 100:
+                                open_kwargs["_home_if_unknown"] = True
+                            await member.async_set_cover_tilt_position(**open_kwargs)
+                        else:
+                            await member.async_open_cover_tilt(**kwargs)
+                    elif action == "close":
+                        if self._has_explicit_tilt_geometry:
+                            await member._async_wait_pulse_stop_written()
+                            if self._fan_out_aborted(gen):
+                                break
+                            close_target = close_tilt_target(
+                                member._live_tilt(time.monotonic()),
+                                self._tilt_geometry,
+                            )
+                            await member.async_set_cover_tilt_position(
+                                **{ATTR_TILT_POSITION: close_target}
+                            )
+                        else:
+                            await member.async_close_cover_tilt(**kwargs)
+                    else:
+                        await member.async_set_cover_tilt_position(**kwargs)
+                    await self._async_wait_member_pulse_end(member, abort_event)
+                except HomeAssistantError as err:
+                    errors.append(err)
+                finally:
+                    if (
+                        self._fan_out_active_member is member
+                        and self._fan_out_generation == gen
+                    ):
+                        self._fan_out_active_member = None
+        finally:
+            if self._fan_out_abort_event is abort_event:
+                self._fan_out_abort_event = None
         if errors:
             raise errors[0]
 
@@ -564,7 +882,12 @@ class MyHOMEScopeCover(MyHOMECover):
                 m for m in self._members() if m._slat_tilt and not m._is_scope_excluded()
             ]
             for member in self._pulse_followers:
-                member._follow_pulse(self, direction)
+                member._follow_pulse(
+                    self,
+                    direction,
+                    target_tilt=self._tilt_target_position,
+                    semantic_opening=self._tilt_semantic_opening,
+                )
         written = await super()._async_move(
             direction,
             is_tilting=is_tilting,
@@ -583,7 +906,11 @@ class MyHOMEScopeCover(MyHOMECover):
             was_tilting = member._is_tilting
             if was_tilting:
                 member._cancel_stop_task()
-            if was_tilting or member._pulse_ended_at is not None:
+            if (
+                was_tilting
+                or member._pulse_ended_at is not None
+                or member._tilt_followup_task is not None
+            ):
                 member._end_pulse_for_takeover()
                 if was_tilting:
                     member._publish_state()
@@ -592,6 +919,22 @@ class MyHOMEScopeCover(MyHOMECover):
         for member in self._pulse_followers:
             if member._tilt_follows is self and member._is_tilting:
                 member._tilt_start_time = self._tilt_start_time
+
+    def _pulse_retargeted(self, target_tilt: int) -> None:
+        for member in self._pulse_followers:
+            if member._tilt_follows is self and member._is_tilting:
+                member._tilt_target_position = target_tilt
+                member._tilt_semantic_opening = (
+                    self._tilt_semantic_opening
+                    if member._tilt_initial_position is None
+                    else tilt_semantic_opening(
+                        member._live_tilt(time.monotonic()),
+                        target_tilt,
+                        member._resolved_tilt_geometry(),
+                    )
+                )
+                member._apply_tilt_moving_state()
+                member._publish_state()
 
     def _apply_tilt_stop(
         self,
@@ -628,6 +971,7 @@ class MyHOMEScopeCover(MyHOMECover):
                 member._abort_tilt()
 
     async def async_stop_cover_tilt(self, **kwargs: Any) -> None:
+        self._next_fan_out_generation()
         if all_fan_out := self._fan_out():
             await asyncio.gather(
                 *(
@@ -645,7 +989,7 @@ class MyHOMEScopeCover(MyHOMECover):
         if not (members := self._members()):
             return super().current_cover_tilt_position
         tilts = [t for m in members if m._slat_tilt and (t := m.current_cover_tilt_position) is not None]
-        return round(sum(tilts) / len(tilts)) if tilts else None
+        return _mean_position(tilts)
 
     @callback
     def handle_event(self, message: OWNMessage) -> None:
@@ -654,6 +998,7 @@ class MyHOMEScopeCover(MyHOMECover):
             self._watch_run()
 
     async def async_will_remove_from_hass(self) -> None:
+        self._next_fan_out_generation()
         self._added = False
         self._cancel_run_timeout()
         if self._unsub_members is not None:

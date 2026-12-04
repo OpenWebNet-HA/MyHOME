@@ -23,7 +23,7 @@ ATTR_GATEWAY = "gateway"
 ATTR_MESSAGE = "message"
 ATTR_WHERE = "where"
 ATTR_ACTION = "action"
-INTEGRATION_VERSION = "2.0.2"
+INTEGRATION_VERSION = "2.0.3"
 # hass.data[DOMAIN] key holding the OWNd version resolved off the event loop
 DATA_OWND_VERSION = "_ownd_version"
 
@@ -121,6 +121,10 @@ SIGNAL_CLIMATE_HUMIDITY = "myhome_climate_humidity_{}"
 CONF_ADVANCED_SHUTTER = "advanced"
 CONF_SLAT_TILT = "slat_tilt"
 CONF_SLAT_TIME = "slat_time"
+CONF_OPEN_TILT_POSITION = "open_tilt_position"
+CONF_CLOSED_TILT_POSITIONS = "closed_tilt_positions"
+CONF_TILT_START_ANGLE = "tilt_start_angle"
+CONF_TILT_END_ANGLE = "tilt_end_angle"
 CONF_STRATEGY = "strategy"
 COVER_STRATEGIES = ("native", "timed", "venetian", "simple")
 DEFAULT_SLAT_TIME = 2.0
@@ -198,6 +202,10 @@ EXPLICIT_COVER_KINEMATICS_KEYS: tuple[str, ...] = (
     CONF_TRAVEL_TIME,
     CONF_SLAT_TILT,
     CONF_SLAT_TIME,
+    CONF_OPEN_TILT_POSITION,
+    CONF_CLOSED_TILT_POSITIONS,
+    CONF_TILT_START_ANGLE,
+    CONF_TILT_END_ANGLE,
     CONF_MIN_MOTOR_PULSE,
     CONF_MIN_POSITION_DELTA,
     CONF_STOP_BEFORE_MOVE,

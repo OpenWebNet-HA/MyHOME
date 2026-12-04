@@ -12,7 +12,7 @@ import logging
 from collections.abc import Mapping
 from typing import Any, cast
 
-from homeassistant.components.light import (  # type: ignore[attr-defined]
+from homeassistant.components.light import (  # type: ignore[attr-defined, unused-ignore]
     ATTR_BRIGHTNESS,
     ATTR_COLOR_TEMP_KELVIN,
     ATTR_HS_COLOR,

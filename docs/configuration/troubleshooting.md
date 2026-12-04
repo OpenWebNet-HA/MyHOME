@@ -105,6 +105,16 @@ Log: `Could not send message *#4*<ZPP>*15##`. An external probe (`N00`, e.g. a 3
 
 The actuator did not report its stop within 180 s, or an MH200 / MH200N delayed the frame. See [Covers](known_limitations.md#covers-who-2); use the manual travel time instead.
 
+### Cover more-info dialog still shows "Requested ..." (Home Assistant 2026.12+)
+
+Home Assistant 2026.12+'s cover more-info dialog shows a `"Requested ..."` header after a command until the entity reports a changed position or tilt, starts or stops moving, rejects the service call synchronously, or receives a **Stop** command. Three normal MyHOME situations leave `"Requested ..."` visible without an error:
+
+1. **Sub-threshold Venetian slat tilt step**: A slider drag, keyboard arrow-key step, or favorite pill smaller than the cover's tilt deadband (`min_motor_pulse / slat_time × 100 %`, `20 %` at the default `0.4 s / 2.0 s`) skips the motor pulse and logs at `DEBUG` so the motor is not pulsed without moving the slats. The same applies on a scope cover whose tiltable members sit at `[0, 1]` (reporting `1 %`, enabling **Close Tilt**) or `[99, 100]` (reporting `99 %`, enabling **Open Tilt**), where Close Tilt / Open Tilt requests a `1 %` step below `min_motor_pulse`.
+2. **Locked actuator (`WHO = 14`, `actuator_locked: true`)**: While an actuator is locked, no motor-start echo arrives and the cover stays idle to prevent phantom position drift. The header clears automatically once the actuator is unlocked and echoes motion.
+3. **Impulse cover (`WHO = 1`) with `access:` after an asynchronous outcome**: Synchronous refusals (such as an immediate `AccessDenied`) clear the header immediately, whereas asynchronous outcomes — approval denied, approval timeout/expiry, wrong PIN, `myhome.cancel_cover_request`, wall-button cancel, or a delayed execution `AccessDenied` — only transition `access_phase` without toggling cover motion state.
+
+- **Remedy**: Press **Stop** in the more-info dialog (which also cancels any pending `access:` request; on an unsupervised `WHO = 1` impulse cover without `access:`, or on an open/unknown impulse door, **Stop** pulses the relay, so close and reopen the dialog instead), or simply close and reopen the dialog. See [Covers & Shutters](covers.md#venetian-blinds-slat-tilt-positioning-timed-slat-inching).
+
 ### Music Assistant does not offer the audio zone as a player
 
 Two conditions must be met for a MyHOME room to appear and accept playback in Music Assistant:
