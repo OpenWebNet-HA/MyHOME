@@ -1494,6 +1494,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#cover-more-info-dialog-still-shows-requested-home-assistant-202612" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Cover more-info dialog still shows "Requested ..." (Home Assistant 2026.12+)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#music-assistant-does-not-offer-the-audio-zone-as-a-player" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2459,6 +2470,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#cover-more-info-dialog-still-shows-requested-home-assistant-202612" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Cover more-info dialog still shows "Requested ..." (Home Assistant 2026.12+)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#music-assistant-does-not-offer-the-audio-zone-as-a-player" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2738,6 +2760,18 @@
 </ul>
 <h3 id="calibration-fails-with-no-stop-status-from-the-actuator">Calibration fails with "no stop status from the actuator"<a class="headerlink" href="#calibration-fails-with-no-stop-status-from-the-actuator" title="Permanent link">&para;</a></h3>
 <p>The actuator did not report its stop within 180 s, or an MH200 / MH200N delayed the frame. See <a href="../known_limitations/#covers-who-2">Covers</a>; use the manual travel time instead.</p>
+<h3 id="cover-more-info-dialog-still-shows-requested-home-assistant-202612">Cover more-info dialog still shows "Requested ..." (Home Assistant 2026.12+)<a class="headerlink" href="#cover-more-info-dialog-still-shows-requested-home-assistant-202612" title="Permanent link">&para;</a></h3>
+<p>Home Assistant 2026.12+'s cover more-info dialog shows a <code>"Requested ..."</code> header after a command until the entity reports a changed position or tilt, starts or stops moving, rejects the service call synchronously, or receives a <strong>Stop</strong> command. Three normal MyHOME situations leave <code>"Requested ..."</code> visible without an error:</p>
+<ol>
+<li><strong>Sub-threshold Venetian slat tilt step</strong>: A slider drag, keyboard arrow-key step, or favorite pill smaller than the cover's tilt deadband (<code>min_motor_pulse / slat_time × 100 %</code>, <code>20 %</code> at the default <code>0.4 s / 2.0 s</code>) skips the motor pulse and logs at <code>DEBUG</code> so the motor is not pulsed without moving the slats. The same applies on a scope cover whose tiltable members sit at <code>[0, 1]</code> (reporting <code>1 %</code>, enabling <strong>Close Tilt</strong>) or <code>[99, 100]</code> (reporting <code>99 %</code>, enabling <strong>Open Tilt</strong>), where Close Tilt / Open Tilt requests a <code>1 %</code> step below <code>min_motor_pulse</code>.</li>
+<li><strong>Locked actuator (<code>WHO = 14</code>, <code>actuator_locked: true</code>)</strong>: While an actuator is locked, no motor-start echo arrives and the cover stays idle to prevent phantom position drift. The header clears automatically once the actuator is unlocked and echoes motion.</li>
+<li>
+<p><strong>Impulse cover (<code>WHO = 1</code>) with <code>access:</code> after an asynchronous outcome</strong>: Synchronous refusals (such as an immediate <code>AccessDenied</code>) clear the header immediately, whereas asynchronous outcomes — approval denied, approval timeout/expiry, wrong PIN, <code>myhome.cancel_cover_request</code>, wall-button cancel, or a delayed execution <code>AccessDenied</code> — only transition <code>access_phase</code> without toggling cover motion state.</p>
+</li>
+<li>
+<p><strong>Remedy</strong>: Press <strong>Stop</strong> in the more-info dialog (which also cancels any pending <code>access:</code> request; on an unsupervised <code>WHO = 1</code> impulse cover without <code>access:</code>, or on an open/unknown impulse door, <strong>Stop</strong> pulses the relay, so close and reopen the dialog instead), or simply close and reopen the dialog. See <a href="../covers/#venetian-blinds-slat-tilt-positioning-timed-slat-inching">Covers &amp; Shutters</a>.</p>
+</li>
+</ol>
 <h3 id="music-assistant-does-not-offer-the-audio-zone-as-a-player">Music Assistant does not offer the audio zone as a player<a class="headerlink" href="#music-assistant-does-not-offer-the-audio-zone-as-a-player" title="Permanent link">&para;</a></h3>
 <p>Two conditions must be met for a MyHOME room to appear and accept playback in Music Assistant:</p>
 <ol>
