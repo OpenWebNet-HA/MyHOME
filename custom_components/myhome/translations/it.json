@@ -784,6 +784,15 @@
             "description": "**{name}** si sta aprendo per permetterti di partire dal finecorsa superiore. Fai clic su **Ferma** non appena raggiunge il finecorsa completamente aperto (chiudere questa finestra ferma subito il motore).",
             "submit": "Ferma"
           },
+          "homing_open_retry": {
+            "title": "Apertura verso il finecorsa superiore interrotta",
+            "description": "**{name}** non ha iniziato a muoversi o si è fermata prima che la misurazione guidata potesse seguirla (ad esempio per un comando esterno o una risposta del bus non confermata).\n\nRiprova a portare **{name}** al finecorsa superiore, avvia la chiusura se è già completamente aperta, oppure inserisci i tempi manualmente:",
+            "menu_options": {
+              "homing_open_start": "Porta prima la tapparella in apertura completa",
+              "timed_close_start": "Completamente aperta — misura prima la chiusura",
+              "manual_entry": "Inserisci manualmente i tempi di corsa"
+            }
+          },
           "timed_close_ready": {
             "title": "Pronto per misurare la chiusura",
             "description": "Assicurati che la tapparella **{name}** sia completamente aperta, quindi fai clic su **Avvia chiusura**. Preparati a fare clic su **Ferma** non appena raggiunge il finecorsa inferiore.",
@@ -908,6 +917,15 @@
             "description": "**{name}** si sta aprendo per permetterti di partire dal finecorsa superiore. Fai clic su **Ferma** non appena raggiunge il finecorsa completamente aperto (chiudere questa finestra ferma subito il motore).",
             "submit": "Ferma"
           },
+          "homing_open_retry": {
+            "title": "Apertura verso il finecorsa superiore interrotta",
+            "description": "**{name}** non ha iniziato a muoversi o si è fermata prima che la misurazione guidata potesse seguirla (ad esempio per un comando esterno o una risposta del bus non confermata).\n\nRiprova a portare **{name}** al finecorsa superiore, avvia la chiusura se è già completamente aperta, oppure inserisci i tempi manualmente:",
+            "menu_options": {
+              "homing_open_start": "Porta prima la tapparella in apertura completa",
+              "timed_close_start": "Completamente aperta — misura prima la chiusura",
+              "manual_entry": "Inserisci manualmente i tempi di corsa"
+            }
+          },
           "timed_close_ready": {
             "title": "Pronto per misurare la chiusura",
             "description": "Assicurati che la tapparella **{name}** sia completamente aperta, quindi fai clic su **Avvia chiusura**. Preparati a fare clic su **Ferma** non appena raggiunge il finecorsa inferiore.",
@@ -1006,7 +1024,7 @@
       }
     },
     "cover_manual_calibration": {
-      "title": "{target}: calibrazione guidata del tempo di corsa delle tapparelle",
+      "title": "{target}: calibrazione guidata del tempo di corsa",
       "fix_flow": {
         "step": {
           "select_cover": {
@@ -1023,7 +1041,8 @@
             "menu_options": {
               "timed_start_choice": "Misurazione guidata Avvia → Ferma",
               "manual_entry": "Inserisci manualmente i tempi di corsa",
-              "reset_default": "Reimposta al tempo di corsa predefinito"
+              "reset_default": "Reimposta al tempo di corsa predefinito",
+              "finish": "Fine"
             }
           },
           "timed_start_choice": {
@@ -1039,6 +1058,15 @@
             "title": "Apertura verso il finecorsa superiore",
             "description": "**{name}** si sta aprendo per permetterti di partire dal finecorsa superiore. Fai clic su **Ferma** non appena raggiunge il finecorsa completamente aperto (chiudere questa finestra ferma subito il motore).",
             "submit": "Ferma"
+          },
+          "homing_open_retry": {
+            "title": "Apertura verso il finecorsa superiore interrotta",
+            "description": "**{name}** non ha iniziato a muoversi o si è fermata prima che la misurazione guidata potesse seguirla (ad esempio per un comando esterno o una risposta del bus non confermata).\n\nRiprova a portare **{name}** al finecorsa superiore, avvia la chiusura se è già completamente aperta, oppure inserisci i tempi manualmente:",
+            "menu_options": {
+              "homing_open_start": "Porta prima la tapparella in apertura completa",
+              "timed_close_start": "Completamente aperta — misura prima la chiusura",
+              "manual_entry": "Inserisci manualmente i tempi di corsa"
+            }
           },
           "timed_close_ready": {
             "title": "Pronto per misurare la chiusura",
@@ -1124,6 +1152,14 @@
           "saved_next": {
             "title": "Tempi di corsa salvati",
             "description": "Tempi di corsa salvati per **{name}**: chiusura **{down} s**, apertura **{up} s**.\n\nVuoi calibrare un'altra tapparella su questo gateway?",
+            "menu_options": {
+              "select_cover": "Calibra un'altra tapparella",
+              "finish": "Fine"
+            }
+          },
+          "reset_next": {
+            "title": "Tempo di corsa reimpostato",
+            "description": "I tempi di corsa salvati per **{name}** sono stati cancellati ed è stato ripristinato il valore predefinito o configurato.\n\nVuoi calibrare un'altra tapparella su questo gateway?",
             "menu_options": {
               "select_cover": "Calibra un'altra tapparella",
               "finish": "Fine"
@@ -1523,6 +1559,12 @@
       "options": {
         "auto": "Misurazione automatica sul bus",
         "guided": "Finestra guidata Avvia → Ferma (Riparazioni)"
+      }
+    },
+    "cover_manual_calibration_target": {
+      "options": {
+        "uncalibrated_suffix": "non calibrata",
+        "finish": "Termina e chiudi la calibrazione guidata"
       }
     }
   },

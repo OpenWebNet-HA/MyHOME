@@ -18,7 +18,7 @@ from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
-from homeassistant.helpers import selector
+from homeassistant.helpers import selector, translation
 from homeassistant.helpers.entity_component import DATA_INSTANCES
 from homeassistant.helpers.issue_registry import (
     IssueSeverity,
@@ -77,6 +77,7 @@ ISSUE_COVER_LEGACY_CUTOFF = "cover_legacy_calibration_cutoff"
 ISSUE_COVER_MANUAL_CALIBRATION = "cover_manual_calibration"
 
 _STOP_ECHO_WAIT_SECONDS = 0.35
+_SELECT_COVER_FINISH = "__finish__"
 
 
 def async_create_legacy_yaml_imported_issue(
@@ -559,7 +560,7 @@ def cover_manual_calibration_notification_id(
 ) -> str:
     """Return the deterministic persistent_notification ID for guided cover calibration."""
     if device_id:
-        return cover_calibration_notification_id(entry_id, device_id)
+        return f"{DOMAIN}_cover_manual_calibration_{entry_id}_{_cover_issue_slug(device_id)}"
     return f"{DOMAIN}_cover_manual_calibration_{entry_id}"
 
 
@@ -605,6 +606,10 @@ def async_create_cover_manual_calibration_issue(
         learn_more_url="https://openwebnet-ha.github.io/MyHOME/latest/diagnostics/repair-issues/#guided-cover-travel-time-calibration",
         data=data,
     )
+    issue_reg = ir.async_get(hass)
+    existing = issue_reg.async_get_issue(DOMAIN, issue_id)
+    if existing is not None and existing.dismissed_version is not None:
+        issue_reg.async_ignore(DOMAIN, issue_id, False)
     return issue_id
 
 
@@ -615,15 +620,34 @@ def async_delete_cover_manual_calibration_issue(
 ) -> None:
     """Delete a per-cover or gateway-scoped guided cover calibration issue and its notification."""
     if device_id:
-        slug = _cover_issue_slug(device_id)
-        async_delete_issue(
-            hass, DOMAIN, f"{ISSUE_COVER_MANUAL_CALIBRATION}_{entry_id}_{slug}"
-        )
+        canon = _canonical_cover_device_id(device_id)
+        alias = _legacy_zero_padded_alias(canon)
+        for key in dict.fromkeys(k for k in (str(device_id), canon, alias) if k):
+            slug = _cover_issue_slug(key)
+            async_delete_issue(
+                hass, DOMAIN, f"{ISSUE_COVER_MANUAL_CALIBRATION}_{entry_id}_{slug}"
+            )
+            persistent_notification.async_dismiss(
+                hass, cover_manual_calibration_notification_id(entry_id, key)
+            )
     else:
         async_delete_issue(hass, DOMAIN, f"{ISSUE_COVER_MANUAL_CALIBRATION}_{entry_id}")
-    persistent_notification.async_dismiss(
-        hass, cover_manual_calibration_notification_id(entry_id, device_id)
-    )
+        persistent_notification.async_dismiss(
+            hass, cover_manual_calibration_notification_id(entry_id)
+        )
+
+
+def async_prune_gateway_manual_calibration_if_none(
+    hass: HomeAssistant, entry_id: str
+) -> None:
+    """Delete a gateway-scoped manual calibration issue when zero calibratable covers remain."""
+    issue_id = f"{ISSUE_COVER_MANUAL_CALIBRATION}_{entry_id}"
+    if ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None:
+        return
+    probe = CoverManualCalibrationRepairFlow({"entry_id": entry_id})
+    probe.hass = hass
+    if not probe._calibratable_gateway_covers():
+        async_delete_cover_manual_calibration_issue(hass, entry_id)
 
 
 def async_create_cover_cutoff_issue(
@@ -671,12 +695,19 @@ def async_delete_cover_cutoff_issue(
     entity_id: str | None = None,
 ) -> None:
     """Delete any active cutoff or legacy cutoff repair issue and dismiss its notification."""
-    slug = _cover_issue_slug(device_id)
-    async_delete_issue(hass, DOMAIN, f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry_id}_{slug}")
-    async_delete_issue(hass, DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry_id}_{slug}")
-    persistent_notification.async_dismiss(
-        hass, cover_calibration_notification_id(entry_id, device_id)
-    )
+    canon = _canonical_cover_device_id(device_id)
+    alias = _legacy_zero_padded_alias(canon)
+    for key in dict.fromkeys(k for k in (str(device_id), canon, alias) if k):
+        slug = _cover_issue_slug(key)
+        async_delete_issue(
+            hass, DOMAIN, f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry_id}_{slug}"
+        )
+        async_delete_issue(
+            hass, DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry_id}_{slug}"
+        )
+        persistent_notification.async_dismiss(
+            hass, cover_calibration_notification_id(entry_id, key)
+        )
 
 
 def async_sync_legacy_cover_cutoff_issues(
@@ -807,12 +838,23 @@ def resolve_cover_label(
 
 
 def _cover_is_moving_or_settling(cover: Any) -> bool:
-    """Return True if the cover motor is moving or inside its pre-move settle pause."""
+    """Return True if the cover motor is moving, probing, queued to move, or settling."""
     return bool(
         getattr(cover, "is_opening", False)
         or getattr(cover, "is_closing", False)
         or getattr(cover, "_pre_move_stop_gen", None) is not None
+        or getattr(cover, "_pending_cmd", None) in ("open", "close")
+        or getattr(cover, "_probing_p2p_direction", None) is not None
     )
+
+
+async def _async_stop_cover_and_wait(cover: Any) -> bool:
+    """Stop ``cover`` and wait for socket delivery when supported."""
+    stop_wait = getattr(cover, "async_stop_and_wait_written", None)
+    if callable(stop_wait):
+        return bool(await stop_wait())
+    await cover.async_stop_cover()
+    return True
 
 
 def _can_stop_reloaded_cover(cover: Any, direction: str | None) -> bool:
@@ -870,6 +912,7 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         self._measured_up: float | None = None
         self._last_confirmed_end_stop: Literal["open", "closed"] | None = None
         self._last_confirmed_gen: int | None = None
+        self._last_confirmed_cover: Any | None = None
         self._last_saved_name: str = ""
         self._last_saved_down: float | None = None
         self._last_saved_up: float | None = None
@@ -884,6 +927,7 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         self._measured_up = None
         self._last_confirmed_end_stop = None
         self._last_confirmed_gen = None
+        self._last_confirmed_cover = None
         self._pre_run_snapshot = None
 
     def _cover_matches_target(
@@ -1003,11 +1047,18 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
             self._entity_id = resolved_id
         return cover, resolved_id
 
-    def _is_native_cover(self, cover: Any, entity_id: str | None) -> bool:
+    def _is_native_cover(
+        self,
+        cover: Any,
+        entity_id: str | None,
+        *,
+        device_id: str | None = None,
+    ) -> bool:
         """Return True if the cover reports native position rather than timed travel."""
         if bool(getattr(cover, "_advanced", False)):
             return True
-        if not self._device_id:
+        target_dev_id = device_id if device_id is not None else self._device_id
+        if not target_dev_id:
             return False
         from .cover import is_native_point_cover
 
@@ -1018,7 +1069,7 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         )
         gw_mac = str(getattr(getattr(cover, "_gateway_handler", None), "mac", "") or "")
         return is_native_point_cover(
-            self.hass, entry, gw_mac, self._device_id, entity_id=entity_id
+            self.hass, entry, gw_mac, target_dev_id, entity_id=entity_id
         )
 
     def _is_explicit_simple_cover(self, cover: Any) -> bool:
@@ -1032,7 +1083,23 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         )
         return callable(stored_fn) and stored_fn() is not None
 
-    def _calibratable_gateway_covers(self) -> list[tuple[str, str, str, str | None, bool]]:
+    async def _async_selector_labels(self) -> tuple[str, str]:
+        """Return localized ``(uncalibrated_suffix, finish_label)`` for ``select_cover``."""
+        lang = getattr(getattr(self.hass, "config", None), "language", None) or "en"
+        translations = await translation.async_get_translations(
+            self.hass, lang, "selector", {DOMAIN}
+        )
+        base = f"component.{DOMAIN}.selector.cover_manual_calibration_target.options"
+        uncal = translations.get(f"{base}.uncalibrated_suffix") or "uncalibrated"
+        finish = (
+            translations.get(f"{base}.finish")
+            or "Finish and close guided calibration"
+        )
+        return uncal, finish
+
+    def _calibratable_gateway_covers(
+        self, uncalibrated_suffix: str = "uncalibrated"
+    ) -> list[tuple[str, str, str, str | None, bool]]:
         """Return sorted ``(device_id, plain_name, dropdown_label, entity_id, is_calibrated)`` for this gateway."""
         if not self._entry_id:
             return []
@@ -1072,13 +1139,8 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
             if is_exposed_on_bus(self.hass, entry, 2, dev_id):
                 continue
             resolved_eid = getattr(cov, "entity_id", None) or eid
-            prev_dev_id = self._device_id
-            self._device_id = dev_id
-            try:
-                if self._is_native_cover(cov, resolved_eid):
-                    continue
-            finally:
-                self._device_id = prev_dev_id
+            if self._is_native_cover(cov, resolved_eid, device_id=dev_id):
+                continue
             if self._is_explicit_simple_cover(cov):
                 continue
             seen.add(dev_id)
@@ -1095,7 +1157,7 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
                 up_v = float(getattr(cov, "_travel_time_up", DEFAULT_TRAVEL_TIME))
                 dropdown_label = f"{plain_name} ({down_v:.1f} s ↓ / {up_v:.1f} s ↑)"
             else:
-                dropdown_label = f"{plain_name} (uncalibrated)"
+                dropdown_label = f"{plain_name} ({uncalibrated_suffix})"
             results.append((dev_id, plain_name, dropdown_label, resolved_eid, is_calibrated))
 
         results.sort(key=lambda item: (item[4], item[1].lower(), item[0]))
@@ -1111,8 +1173,11 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
                 options = dict(getattr(entry, "options", None) or {})
                 stored = options.get(CONF_COVER_TRAVEL_TIMES)
                 if isinstance(stored, Mapping):
-                    alias = _legacy_zero_padded_alias(self._device_id)
-                    keys_to_drop = {self._device_id} | ({alias} if alias is not None else set())
+                    canon = _canonical_cover_device_id(self._device_id)
+                    alias = _legacy_zero_padded_alias(canon)
+                    keys_to_drop = {self._device_id, canon} | (
+                        {alias} if alias is not None else set()
+                    )
                     if any(k in stored for k in keys_to_drop):
                         updated = {k: v for k, v in stored.items() if k not in keys_to_drop}
                         if updated:
@@ -1127,6 +1192,7 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
                 async_delete_cover_manual_calibration_issue(
                     self.hass, self._entry_id, self._device_id
                 )
+            async_prune_gateway_manual_calibration_if_none(self.hass, self._entry_id)
             if entry is not None:
                 from .cover import async_sync_cover_calibration_issues
 
@@ -1137,22 +1203,13 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         """Resolve the live cover and verify it is still a calibratable WHO=2 cover."""
         cover, entity_id = self._resolve_live_cover()
         if cover is None:
-            self._moving = False
-            self._moving_direction = None
-            self._homing = False
-            self._restore_manual_timing()
+            self.async_remove()
             return None, None, self.async_abort(reason="cover_missing")
         if self._is_native_cover(cover, entity_id):
-            self._moving = False
-            self._moving_direction = None
-            self._homing = False
-            self._restore_manual_timing()
+            self.async_remove()
             return None, None, self._prune_native_stale_calibration_and_abort(entity_id)
         if self._is_explicit_simple_cover(cover):
-            self._moving = False
-            self._moving_direction = None
-            self._homing = False
-            self._restore_manual_timing()
+            self.async_remove()
             if self._entry_id and self._device_id:
                 async_delete_cover_cutoff_issue(
                     self.hass, self._entry_id, self._device_id, entity_id
@@ -1160,11 +1217,33 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
                 async_delete_cover_manual_calibration_issue(
                     self.hass, self._entry_id, self._device_id
                 )
+                async_prune_gateway_manual_calibration_if_none(
+                    self.hass, self._entry_id
+                )
             return None, None, self.async_abort(reason="cover_not_calibratable")
         self._cover_name = resolve_cover_label(
             self.hass, entity_id, self._cover_name, cover=cover
         )
         return cover, entity_id, None
+
+    def _is_busy_with_other_calibration(self, cover: Any) -> bool:
+        """Return True if another calibration or manual timing session owns ``cover``."""
+        owner = getattr(cover, "_manual_timing_owner", None)
+        if owner is not None and owner is not self:
+            return True
+        hub = getattr(cover, "calibration_hub", None)
+        return bool(
+            getattr(cover, "_calibrating", False)
+            or getattr(hub, "is_calibrating", False)
+            or bool(getattr(hub, "queued_covers", None))
+            or bool(getattr(hub, "is_batch_running", False))
+        )
+
+    def _motion_error_abort(self, cover: Any) -> RepairsFlowResult:
+        """Return ``cover_unavailable`` when the cover/gateway is offline, else ``save_failed``."""
+        if not bool(getattr(cover, "available", True)):
+            return self.async_abort(reason="cover_unavailable")
+        return self.async_abort(reason="save_failed")
 
     def _preflight_motion(self, cover: Any) -> RepairsFlowResult | None:
         """Verify cover availability, lock state, and exclusive timing ownership before moving."""
@@ -1172,13 +1251,7 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
             return self.async_abort(reason="cover_unavailable")
         if getattr(cover, "actuator_locked", None) is True:
             return self.async_abort(reason="cover_locked")
-        hub = getattr(cover, "calibration_hub", None)
-        if (
-            bool(getattr(cover, "_calibrating", False))
-            or bool(getattr(hub, "is_calibrating", False))
-            or bool(getattr(hub, "queued_covers", None))
-            or bool(getattr(hub, "is_batch_running", False))
-        ):
+        if self._is_busy_with_other_calibration(cover):
             return self.async_abort(reason="calibration_in_progress")
         if hasattr(cover, "begin_manual_timing") and not cover.begin_manual_timing(self):
             return self.async_abort(reason="calibration_in_progress")
@@ -1310,11 +1383,11 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
             self._run_started_at = None
             try:
                 if owns_timing and _cover_is_moving_or_settling(cover):
-                    await cover.async_stop_cover()
+                    await _async_stop_cover_and_wait(cover)
             finally:
                 self._restore_manual_timing()
             if homing:
-                return await self.async_step_timed_start_choice()
+                return await self.async_step_homing_open_retry()
             if direction == "close":
                 return await self.async_step_timed_close_retry()
             return await self.async_step_timed_open_retry()
@@ -1327,7 +1400,7 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         )
         return None
 
-    async def _stop_homing_motion(self, cover: Any) -> None:
+    async def _stop_homing_motion(self, cover: Any) -> bool:
         """Stop an untimed homing run and release manual timing ownership."""
         was_moving = self._moving
         prev_cover = self._manual_timing_cover
@@ -1345,7 +1418,8 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         )
         try:
             if (owns_timing and _cover_is_moving_or_settling(cover)) or reloaded_stop_target:
-                await cover.async_stop_cover()
+                return await _async_stop_cover_and_wait(cover)
+            return True
         finally:
             self._restore_manual_timing()
 
@@ -1380,10 +1454,16 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         try:
             if not continuous_motion:
                 if (owns_timing and _cover_is_moving_or_settling(cover)) or reloaded_stop_target:
-                    await cover.async_stop_cover()
+                    await _async_stop_cover_and_wait(cover)
                 return None
 
-            await cover.async_stop_cover()
+            live_started = getattr(cover, "_run_started_at", None)
+            if isinstance(live_started, (int, float)):
+                started_at = float(live_started)
+
+            stop_ok = await _async_stop_cover_and_wait(cover)
+            if not stop_ok:
+                return None
 
             measured = self._fresh_last_run_seconds(cover, entity_id, direction)
             if (
@@ -1396,6 +1476,8 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
                     measured = self._fresh_last_run_seconds(cover, entity_id, direction)
                     if measured is not None or getattr(cover, "_run_started_at", None) is None:
                         break
+            if _cover_is_moving_or_settling(cover):
+                return None
             raw_duration = (
                 measured
                 if measured is not None
@@ -1430,6 +1512,9 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         placeholders: dict[str, str],
     ) -> RepairsFlowResult:
         """Validate submitted down/up travel times, persist on live cover, and clear issues."""
+        if self._is_busy_with_other_calibration(cover):
+            return self.async_abort(reason="calibration_in_progress")
+
         errors: dict[str, str] = {}
         try:
             down = float(user_input["travel_time_down"])
@@ -1470,6 +1555,8 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
                 if (
                     step_id == "confirm_save"
                     and self._last_confirmed_end_stop is not None
+                    and self._last_confirmed_cover is cover
+                    and cover is not None
                     and (
                         self._last_confirmed_gen is None
                         or getattr(cover, "_run_generation", None)
@@ -1522,13 +1609,16 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> RepairsFlowResult:
         """Pick a calibratable cover on this gateway (gateway-scoped manual calibration)."""
-        choices = self._calibratable_gateway_covers()
+        uncal_suffix, finish_label = await self._async_selector_labels()
+        choices = self._calibratable_gateway_covers(uncal_suffix)
         if not choices:
             if self._entry_id:
                 async_delete_cover_manual_calibration_issue(self.hass, self._entry_id)
             return self.async_abort(reason="no_calibratable_covers")
         if user_input is not None:
             selected = str(user_input.get("cover") or "")
+            if selected == _SELECT_COVER_FINISH:
+                return await self.async_step_finish()
             for dev_id, plain_name, _label, eid, _is_cal in choices:
                 if dev_id == selected:
                     self._device_id = dev_id
@@ -1539,10 +1629,14 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
             return self.async_abort(reason="cover_missing")
         self._device_id = ""
         self._entity_id = ""
+        self._cover_name = ""
         self._reset_cover_measurements()
         options = [
-            selector.SelectOptionDict(value=dev_id, label=dropdown_label)
-            for dev_id, _plain, dropdown_label, _eid, _is_cal in choices
+            *(
+                selector.SelectOptionDict(value=dev_id, label=dropdown_label)
+                for dev_id, _plain, dropdown_label, _eid, _is_cal in choices
+            ),
+            selector.SelectOptionDict(value=_SELECT_COVER_FINISH, label=finish_label),
         ]
         return self.async_show_form(
             step_id="select_cover",
@@ -1585,6 +1679,8 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         menu_options = ["timed_start_choice", "manual_entry"]
         if self._has_stored_calibration(cover):
             menu_options.append("reset_default")
+        if self._gateway_scoped:
+            menu_options.append("finish")
         return self.async_show_menu(
             step_id="init",
             menu_options=menu_options,
@@ -1634,7 +1730,7 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
             motion_abort = await self._start_motion(cover, entity_id, "open", homing=True)
         except HomeAssistantError as err:
             _LOGGER.warning("Failed starting homing open for %s: %s", entity_id, err)
-            return self.async_abort(reason="save_failed")
+            return self._motion_error_abort(cover)
         if motion_abort is not None:
             return motion_abort
         return await self.async_step_homing_open_stop()
@@ -1648,14 +1744,32 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
             return abort_res or self.async_abort(reason="cover_missing")
         if user_input is not None:
             try:
-                await self._stop_homing_motion(cover)
+                stop_ok = await self._stop_homing_motion(cover)
             except HomeAssistantError as err:
                 _LOGGER.warning("Failed stopping homing open for %s: %s", entity_id, err)
-                return self.async_abort(reason="save_failed")
+                return self._motion_error_abort(cover)
+            if not stop_ok or _cover_is_moving_or_settling(cover):
+                if not bool(getattr(cover, "available", True)):
+                    return self.async_abort(reason="cover_unavailable")
+                return await self.async_step_homing_open_retry()
             return await self.async_step_timed_close_ready()
         return self.async_show_form(
             step_id="homing_open_stop",
             data_schema=flow_schema({}),
+            description_placeholders={"name": self._cover_name},
+        )
+
+    async def async_step_homing_open_retry(
+        self, user_input: dict[str, Any] | None = None
+    ) -> RepairsFlowResult:
+        """Prompt when the homing open run did not start or failed to stop cleanly."""
+        _cover, _entity_id, abort_res = self._preflight_cover()
+        if abort_res is not None:
+            return abort_res
+        self._reset_cover_measurements()
+        return self.async_show_menu(
+            step_id="homing_open_retry",
+            menu_options=["homing_open_start", "timed_close_start", "manual_entry"],
             description_placeholders={"name": self._cover_name},
         )
 
@@ -1669,12 +1783,13 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         self._measured_down = None
         self._last_confirmed_end_stop = None
         self._last_confirmed_gen = None
+        self._last_confirmed_cover = None
         if user_input is not None:
             try:
                 motion_abort = await self._start_motion(cover, entity_id, "close")
             except HomeAssistantError as err:
                 _LOGGER.warning("Failed starting timed close for %s: %s", entity_id, err)
-                return self.async_abort(reason="save_failed")
+                return self._motion_error_abort(cover)
             if motion_abort is not None:
                 return motion_abort
             return await self.async_step_timed_close_stop()
@@ -1696,15 +1811,19 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
                 measured_down = await self._stop_motion_and_measure(cover, entity_id, "close")
             except HomeAssistantError as err:
                 _LOGGER.warning("Failed stopping timed close for %s: %s", entity_id, err)
-                return self.async_abort(reason="save_failed")
+                return self._motion_error_abort(cover)
             if measured_down is None:
                 self._measured_down = None
                 self._last_confirmed_end_stop = None
                 self._last_confirmed_gen = None
+                self._last_confirmed_cover = None
+                if not bool(getattr(cover, "available", True)):
+                    return self.async_abort(reason="cover_unavailable")
                 return await self.async_step_timed_close_retry()
             self._measured_down = measured_down
             self._last_confirmed_end_stop = "closed"
             self._last_confirmed_gen = getattr(cover, "_run_generation", None)
+            self._last_confirmed_cover = cover
             return await self.async_step_timed_close_check()
         return self.async_show_form(
             step_id="timed_close_stop",
@@ -1722,6 +1841,7 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         self._measured_down = None
         self._last_confirmed_end_stop = None
         self._last_confirmed_gen = None
+        self._last_confirmed_cover = None
         return self.async_show_menu(
             step_id="timed_close_retry",
             menu_options=["timed_close_ready", "manual_entry"],
@@ -1762,12 +1882,13 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         self._measured_up = None
         self._last_confirmed_end_stop = None
         self._last_confirmed_gen = None
+        self._last_confirmed_cover = None
         if user_input is not None:
             try:
                 motion_abort = await self._start_motion(cover, entity_id, "open")
             except HomeAssistantError as err:
                 _LOGGER.warning("Failed starting timed open for %s: %s", entity_id, err)
-                return self.async_abort(reason="save_failed")
+                return self._motion_error_abort(cover)
             if motion_abort is not None:
                 return motion_abort
             return await self.async_step_timed_open_stop()
@@ -1789,15 +1910,19 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
                 measured_up = await self._stop_motion_and_measure(cover, entity_id, "open")
             except HomeAssistantError as err:
                 _LOGGER.warning("Failed stopping timed open for %s: %s", entity_id, err)
-                return self.async_abort(reason="save_failed")
+                return self._motion_error_abort(cover)
             if measured_up is None:
                 self._measured_up = None
                 self._last_confirmed_end_stop = None
                 self._last_confirmed_gen = None
+                self._last_confirmed_cover = None
+                if not bool(getattr(cover, "available", True)):
+                    return self.async_abort(reason="cover_unavailable")
                 return await self.async_step_timed_open_retry()
             self._measured_up = measured_up
             self._last_confirmed_end_stop = "open"
             self._last_confirmed_gen = getattr(cover, "_run_generation", None)
+            self._last_confirmed_cover = cover
             return await self.async_step_timed_open_check()
         return self.async_show_form(
             step_id="timed_open_stop",
@@ -1815,6 +1940,7 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         self._measured_up = None
         self._last_confirmed_end_stop = None
         self._last_confirmed_gen = None
+        self._last_confirmed_cover = None
         return self.async_show_menu(
             step_id="timed_open_retry",
             menu_options=["timed_open_ready", "manual_entry"],
@@ -1869,14 +1995,22 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
             },
         )
 
+    async def async_step_reset_next(
+        self, user_input: dict[str, Any] | None = None
+    ) -> RepairsFlowResult:
+        """Offer calibrating another cover or finishing after resetting one cover."""
+        return self.async_show_menu(
+            step_id="reset_next",
+            menu_options=["select_cover", "finish"],
+            description_placeholders={"name": self._last_saved_name},
+        )
+
     async def async_step_finish(
         self, user_input: dict[str, Any] | None = None
     ) -> RepairsFlowResult:
         """Finish the gateway-scoped calibration repair flow and dismiss its notification."""
         if self._entry_id:
-            persistent_notification.async_dismiss(
-                self.hass, cover_manual_calibration_notification_id(self._entry_id)
-            )
+            async_delete_cover_manual_calibration_issue(self.hass, self._entry_id)
         return self.async_create_entry(data={})
 
     async def async_step_manual_entry(
@@ -1931,6 +2065,8 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         if abort_res is not None or cover is None:
             return abort_res or self.async_abort(reason="cover_missing")
         if user_input is not None:
+            if self._is_busy_with_other_calibration(cover):
+                return self.async_abort(reason="calibration_in_progress")
             try:
                 await cover.async_reset_travel_time()
             except HomeAssistantError as err:
@@ -1944,7 +2080,8 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
                     self.hass, self._entry_id, self._device_id
                 )
             if self._gateway_scoped:
-                return await self.async_step_select_cover()
+                self._last_saved_name = self._cover_name
+                return await self.async_step_reset_next()
             return self.async_create_entry(data={})
         return self.async_show_form(
             step_id="reset_default",
@@ -2018,12 +2155,18 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
                     valid_gens = (stop_gen, stop_gen + 1) if now_moving else (stop_gen,)
                     if cur_gen not in valid_gens:
                         return
-            elif (
-                (stop_gen is not None and cur_gen != stop_gen)
-                or getattr(stop_cover, "_manual_timing_owner", None) is not None
-                or not _cover_is_moving_or_settling(stop_cover)
-            ):
-                return
+            else:
+                allowed_gens = (
+                    (stop_gen, stop_gen + 1)
+                    if stop_gen is not None and bool(getattr(stop_cover, "_advanced", False))
+                    else ((stop_gen,) if stop_gen is not None else ())
+                )
+                if (
+                    (stop_gen is not None and cur_gen not in allowed_gens)
+                    or getattr(stop_cover, "_manual_timing_owner", None) is not None
+                    or not _cover_is_moving_or_settling(stop_cover)
+                ):
+                    return
             try:
                 await stop_cover.async_stop_cover()
             except HomeAssistantError as err:
@@ -2101,4 +2244,3 @@ def async_prune_incompatible_decoder_issues(
     for domain, issue_id in list(ir.async_get(hass).issues):
         if domain == DOMAIN and issue_id.startswith(prefix) and issue_id not in keep:
             async_delete_issue(hass, DOMAIN, issue_id)
-

@@ -23,6 +23,7 @@ _SHARED_FIX_FLOW_STEPS = {
     "init",
     "timed_start_choice",
     "homing_open_stop",
+    "homing_open_retry",
     "timed_close_ready",
     "timed_close_stop",
     "timed_close_retry",
@@ -39,12 +40,14 @@ _SHARED_FIX_FLOW_STEPS = {
 EXPECTED_FIX_FLOW_STEPS: dict[str, set[str]] = {
     "cover_calibration_cutoff": set(_SHARED_FIX_FLOW_STEPS),
     "cover_legacy_calibration_cutoff": set(_SHARED_FIX_FLOW_STEPS),
-    "cover_manual_calibration": _SHARED_FIX_FLOW_STEPS | {"select_cover", "saved_next"},
+    "cover_manual_calibration": _SHARED_FIX_FLOW_STEPS
+    | {"select_cover", "saved_next", "reset_next"},
 }
 
 _SHARED_STEP_MENU_OPTIONS: dict[str, set[str]] = {
     "init": {"timed_start_choice", "manual_entry", "reset_default"},
     "timed_start_choice": {"timed_close_start", "timed_open_start", "homing_open_start"},
+    "homing_open_retry": {"homing_open_start", "timed_close_start", "manual_entry"},
     "timed_close_retry": {"timed_close_ready", "manual_entry"},
     "timed_close_check": {
         "timed_open_ready",
@@ -68,9 +71,24 @@ EXPECTED_STEP_MENU_OPTIONS: dict[str, dict[str, set[str]]] = {
     "cover_legacy_calibration_cutoff": dict(_SHARED_STEP_MENU_OPTIONS),
     "cover_manual_calibration": {
         **_SHARED_STEP_MENU_OPTIONS,
+        "init": _SHARED_STEP_MENU_OPTIONS["init"] | {"finish"},
         "saved_next": {"select_cover", "finish"},
+        "reset_next": {"select_cover", "finish"},
     },
 }
+
+BUTTON_PROMPTED_FORM_STEPS = {
+    "homing_open_stop",
+    "timed_close_ready",
+    "timed_close_stop",
+    "timed_open_ready",
+    "timed_open_stop",
+    "confirm_save",
+    "reset_default",
+}
+STALE_DEFAULT_SUBMIT_RE = re.compile(
+    r"\b(?:Submit|Valider|Soumettre|Invia|Verzenden)\b", re.IGNORECASE
+)
 
 _SHARED_ABORT_REASONS = {
     "cover_missing",
@@ -177,6 +195,7 @@ def test_generic_who2_cover_terminology_across_locales_and_code() -> None:
     shared_step_placeholders: dict[str, set[str]] = {
         "timed_start_choice": {"name"},
         "homing_open_stop": {"name"},
+        "homing_open_retry": {"name"},
         "timed_close_ready": {"name"},
         "timed_close_stop": {"name"},
         "timed_close_retry": {"name"},
@@ -203,6 +222,7 @@ def test_generic_who2_cover_terminology_across_locales_and_code() -> None:
             "init": expected_init_placeholders["cover_manual_calibration"],
             **shared_step_placeholders,
             "saved_next": {"name", "down", "up"},
+            "reset_next": {"name"},
         },
     }
     en_issue_placeholders: dict[str, dict[str, set[str]]] = {}
@@ -264,6 +284,10 @@ def test_generic_who2_cover_terminology_across_locales_and_code() -> None:
                 assert not PLACEHOLDER_RE.search(submit_label), (
                     f"{name}.issues.{issue_key}.{form_step}: 'submit' must not contain placeholders: {submit_label!r}"
                 )
+                if form_step in BUTTON_PROMPTED_FORM_STEPS:
+                    assert f"**{submit_label}**" in steps[form_step]["description"], (
+                        f"{name}.issues.{issue_key}.{form_step}: description must reference '**{submit_label}**'"
+                    )
             assert "data" not in steps["timed_open_ready"], (
                 f"{name}.issues.{issue_key}.timed_open_ready must not expose reuse_down_for_up data"
             )
@@ -276,15 +300,27 @@ def test_generic_who2_cover_terminology_across_locales_and_code() -> None:
             assert set(fix_flow.get("abort", {}).keys()) == EXPECTED_ABORT_REASONS[issue_key]
             assert set(fix_flow.get("error", {}).keys()) == EXPECTED_ERRORS
 
-            # Verify no single-quoted placeholders and exact placeholder parity with strings.json.
+            # Verify no single-quoted placeholders, no stale default Submit words, and exact placeholder parity.
             flat_issue = _flatten(issue)
             for leaf_key, text in flat_issue.items():
                 assert not SINGLE_QUOTED_PLACEHOLDER_RE.search(text), (
                     f"{name}.issues.{issue_key}.{leaf_key}: single-quoted placeholder breaks ICU/hassfest"
                 )
+                assert not STALE_DEFAULT_SUBMIT_RE.search(text), (
+                    f"{name}.issues.{issue_key}.{leaf_key}: stale default submit wording found in {text!r}"
+                )
             actual_placeholders = {k: set(PLACEHOLDER_RE.findall(v)) for k, v in flat_issue.items()}
             assert actual_placeholders == en_issue_placeholders[issue_key], (
                 f"{name}.issues.{issue_key}: placeholder mismatch vs strings.json"
+            )
+
+        target_opts = data.get("selector", {}).get("cover_manual_calibration_target", {}).get("options", {})
+        assert set(target_opts.keys()) == {"uncalibrated_suffix", "finish"}, (
+            f"{name}: missing selector.cover_manual_calibration_target.options keys"
+        )
+        for opt_k, opt_v in target_opts.items():
+            assert isinstance(opt_v, str) and opt_v.strip() and not PLACEHOLDER_RE.search(opt_v), (
+                f"{name}.selector.cover_manual_calibration_target.options.{opt_k}: invalid label {opt_v!r}"
             )
 
 

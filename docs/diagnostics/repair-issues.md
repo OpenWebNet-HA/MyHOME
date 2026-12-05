@@ -408,9 +408,9 @@ Because saving the actuator's relay cutoff as the cover's travel time would prod
 1. **Guided Start → Stop Repair Flow (Recommended)**:
    - Open **Settings → System → Repairs** and click **Fix** on the issue card.
    - Choose one of the available options:
-     - **Guided Start → Stop measurement**: Verifies the cover is available, unlocked (`WHO = 14`), calibratable (not a native `Dimension 10`, scope, or explicit `strategy: simple` cover), and not already calibrating (including queued or sequential batch runs). First choose the cover's **starting position** (*Fully open — time closing first*, *Fully closed — time opening first*, or *Move cover to fully open first* for in-dialog homing with **Stop**). Each timed leg uses dedicated **Start closing** / **Start opening** and **Stop** buttons (disabling early timer settle under a `330 s` — `CALIBRATION_MAX_RUN + 30 s` — failsafe so tall covers up to `300 s` never settle prematurely, while automatically stopping the motor if the dialog is closed or abandoned mid-homing or mid-run). If the cover stops on its own before **Stop** (for example at its `60 s` / `120 s` actuator run-time cutoff or due to an external command) or the measured duration falls outside `1.0–300.0 s`, the run is automatically discarded into a retry prompt. After confirming that the cover physically reached its end stop, you can measure the opposite direction next *(recommended, because lifting the cover's weight against gravity is usually slower)* or choose **Yes — use same time for both directions**, then review and click **Save** (`1.0–300.0 s`, `calibration_source: manual`), anchoring the cover at its last confirmed end stop (`0 %` closed or `100 %` open).
+     - **Guided Start → Stop measurement**: Verifies the cover is available, unlocked (`WHO = 14`), calibratable (not a native `Dimension 10`, scope, or explicit `strategy: simple` cover), and not already calibrating (including queued or sequential batch runs). First choose the cover's **starting position** (*Fully open — time closing first*, *Fully closed — time opening first*, or *Move cover to fully open first* for in-dialog homing with **Stop**, routing to an interruption retry menu if homing does not start or stops early). Each timed leg uses dedicated **Start closing** / **Start opening** and **Stop** buttons (disabling early timer settle under a `330 s` — `CALIBRATION_MAX_RUN + 30 s` — failsafe so tall covers up to `300 s` never settle prematurely, while automatically stopping the motor if the dialog is closed or abandoned mid-homing or mid-run). If the cover stops on its own before **Stop** (for example at its `60 s` / `120 s` actuator run-time cutoff or due to an external command) or the measured duration falls outside `1.0–300.0 s`, the run is automatically discarded into a retry prompt. After confirming that the cover physically reached its end stop, you can measure the opposite direction next *(recommended, because lifting the cover's weight against gravity is usually slower)* or choose **Yes — use same time for both directions**, then review and click **Save** (`1.0–300.0 s`, `calibration_source: manual`), anchoring the cover at its last confirmed end stop (`0 %` closed or `100 %` open).
      - **Enter travel times manually**: Enter known `travel_time_down` and `travel_time_up` values (`1.0–300.0 s`) and click **Save**.
-     - **Reset to default** *(shown when stored travel times exist)*: Click **Reset** to clear stored calibration and return to `myhome.yaml` or the `25 s` default.
+     - **Reset to default travel time** *(shown when stored travel times exist)*: Click **Reset** to clear stored calibration and return to `myhome.yaml` or the `25 s` default.
 2. **Manual Service Action**:
    - Time a closing and opening run manually using the cover's `last_run_seconds` attribute and call `myhome.set_cover_travel_time` (see [Covers → Method 3](../configuration/covers.md#method-3-set-explicit-travel-time-via-service-action)).
 
@@ -429,7 +429,7 @@ Automatically deleted (along with the cover's calibration persistent notificatio
 ### What it means
 At startup or entry reload, MyHOME inspects persisted `cover_travel_times` entries whose `source` is unset (saved by an older release before the cutoff guard) or `"measured"`. When a stored closing (`down`) or opening (`up`) duration matches a whole-minute actuator cutoff window (such as `59–65 s` for factory `M=0` `60 s` or `119–130 s` for `M=1` `120 s`), the saved duration is likely the actuator's hardware relay timer rather than the cover's real physical travel time.
 
-Entries saved with `source: "manual"` or `source: "copied"`, native `Dimension 10` position-reporting covers, disabled or deleted entities, ignored addresses, and `slat_time`- or `min_motor_pulse`-only records are never flagged.
+Entries saved with `source: "manual"` or `source: "copied"`, native `Dimension 10` position-reporting covers, explicit `strategy: simple` covers, disabled or deleted entities, ignored addresses, and `slat_time`- or `min_motor_pulse`-only records are never flagged.
 
 ### How to resolve
 1. Open **Settings → System → Repairs** and click **Fix** on the issue card to launch the interactive **Guided Start → Stop** Repair Flow (lets you choose the starting position or home the cover to fully open in-dialog, times closing and opening with dedicated **Start closing** / **Start opening** and **Stop** buttons under a `330 s` failsafe with pre-Stop cutoff/interruption rejection, post-run end-stop confirmation, optional symmetric shortcut to reuse the first leg for both directions, `WHO = 14` actuator lock and active/queued calibration checks, and end-stop anchoring at `0 %` or `100 %` on **Save** — or lets you enter exact manual travel times or click **Reset** to return to default).
@@ -444,34 +444,32 @@ Automatically deleted (and any calibration persistent notification dismissed) as
 
 **Repair Key**: `cover_manual_calibration`  
 **Severity**: `WARNING`  
-**Auto-Resolving**: Yes (clears automatically once calibration finishes, is saved/reset, or no calibratable covers remain)  
+**Auto-Resolving**: Yes (clears automatically when finished, when saved/reset, or when no calibratable covers remain)  
 **Fixable via UI**: Yes (Guided Start → Stop Repair Flow)
 
 ### What it means
 An on-demand guided calibration dialog was requested so you can measure and save cover travel times interactively in Home Assistant's UI without waiting for an automated calibration cutoff or editing `myhome.yaml`.
 
-This repair issue can be created from two entry points:
+This repair issue can be created from two entry points (and re-triggering either entry point automatically un-ignores the issue if it was previously ignored):
 
-- **Gateway-level entry point**: Pressing **Guided cover calibration** (`button.<gateway>_guided_cover_calibration`, **Configuration**) on a gateway device page creates a gateway-scoped issue (`cover_manual_calibration_<entry_id>`). Opening **Fix** presents a cover picker listing all calibratable timed covers on that gateway (uncalibrated covers first) and, after saving a cover, lets you pick **Calibrate another cover** or **Finish**.
-- **Per-cover entry point**: Calling `myhome.calibrate_cover` with `mode: guided` targeting one or more timed covers creates a per-cover issue (`cover_manual_calibration_<entry_id>_<device_slug>`) and posts a persistent notification linking directly to **Settings → System → Repairs** without moving the cover.
+- **Gateway-level entry point**: Pressing **Guided cover calibration** (`button.<gateway>_guided_cover_calibration`, **Configuration**) on a gateway device page creates a gateway-scoped issue (`cover_manual_calibration_<entry_id>`) and persistent notification. Opening **Fix** presents a localized cover picker listing all calibratable timed covers on that gateway (uncalibrated covers first, plus **Finish and close guided calibration**) and, after saving or resetting a cover, lets you pick **Calibrate another cover** or **Finish**.
+- **Per-cover entry point**: Calling `myhome.calibrate_cover` with `mode: guided` targeting one or more timed covers creates a per-cover issue (`cover_manual_calibration_<entry_id>_<device_slug>`) and posts a dedicated per-cover persistent notification (`myhome_cover_manual_calibration_<entry_id>_<device_slug>`, separate from cutoff notifications so `myhome.reset_cover_travel_time` does not dismiss an active guided session) linking directly to **Settings → System → Repairs** without moving the cover.
 
-Group, area, and general scope covers, native `Dimension 10` position-reporting covers, and covers with explicit `strategy: simple` in `myhome.yaml` are excluded from guided calibration (a cover configured with `travel_time: 0` without explicit `strategy: simple` remains calibratable).
+Group, area, and general scope covers, native `Dimension 10` position-reporting covers, ignored addresses, and covers with explicit `strategy: simple` in `myhome.yaml` are excluded from guided calibration (a cover configured with `travel_time: 0` without explicit `strategy: simple` remains calibratable).
 
 ### How to resolve
 1. Open **Settings → System → Repairs** and click **Fix** on the issue card.
-2. *(Gateway-level issue only)* Pick the timed cover to calibrate and click **Continue**.
-3. Choose how to calibrate the cover:
+2. *(Gateway-level issue only)* Pick the timed cover to calibrate (or **Finish and close guided calibration** to close immediately) and click **Continue**.
+3. Choose how to calibrate the cover (or pick **Finish** in a gateway-level session):
    - **Guided Start → Stop measurement**:
-     1. **Choose starting position**: Pick **Fully open — time closing first**, **Fully closed — time opening first**, or **Move cover to fully open first** (in-dialog homing drives the cover upward and halts on **Stop** or if the dialog is closed).
+     1. **Choose starting position**: Pick **Fully open — time closing first**, **Fully closed — time opening first**, or **Move cover to fully open first** (in-dialog homing drives the cover upward and halts on **Stop** or if the dialog is closed; if homing does not start or is interrupted before tracking begins, a retry menu lets you retry homing, start closing if already fully open, or enter travel times manually).
      2. **Start → Stop timing**: Click **Start closing** / **Start opening**, then click **Stop** the instant the cover reaches its physical end stop. Closing or abandoning the dialog mid-homing or mid-run immediately stops the motor. Runs where the motor stops before **Stop** (such as a `60 s` / `120 s` actuator cutoff or external command) or outside `1.0–300.0 s` are discarded into a retry prompt; a `330 s` (`CALIBRATION_MAX_RUN + 30 s`) failsafe prevents premature settling on tall covers.
      3. **End-stop confirmation & optional symmetric shortcut**: Confirm that the cover physically reached its end stop when you clicked **Stop**, then either measure the opposite direction next *(recommended, because lifting against gravity is usually slower)* or choose **Yes — use same time for both directions**.
      4. **Review and save**: Adjust `travel_time_down` and `travel_time_up` (`1.0–300.0 s`) if needed and click **Save** (`calibration_source: manual`), anchoring the cover at its last confirmed end stop (`0 %` closed or `100 %` open).
    - **Enter travel times manually**: Enter known `travel_time_down` and `travel_time_up` values (`1.0–300.0 s`) and click **Save**.
-   - **Reset to default** *(shown when stored travel times exist)*: Click **Reset** to clear stored travel times and return to `myhome.yaml` or the `25 s` default.
-4. *(Gateway-level issue only)* After saving, select **Calibrate another cover** to continue through remaining covers on the gateway, or **Finish** to close the issue.
+   - **Reset to default travel time** *(shown when stored travel times exist)*: Click **Reset** to clear stored travel times and return to `myhome.yaml` or the `25 s` default.
+4. *(Gateway-level issue only)* After saving or resetting a cover, select **Calibrate another cover** to continue through remaining covers on the gateway, or **Finish** to close the issue and dismiss its notification.
 
 ### How it clears
-- **Per-cover issue**: Automatically deleted (and its persistent notification dismissed) as soon as travel times are saved via the Repair Flow or `myhome.set_cover_travel_time`, reset via the Repair Flow, calibrated cleanly in `auto` mode, or when the cover is removed, promoted to native `Dimension 10`, or added to **Ignored addresses**.
-- **Gateway-level issue**: Cleared when you choose **Finish**, or automatically deleted if you open **Fix** when no calibratable timed covers remain on the gateway.
-
-
+- **Per-cover issue**: Automatically deleted (and its dedicated persistent notification dismissed) as soon as travel times are saved via the Repair Flow or `myhome.set_cover_travel_time`, reset via the Repair Flow, calibrated cleanly in `auto` mode, or when the cover is removed, promoted to native `Dimension 10`, or added to **Ignored addresses**.
+- **Gateway-level issue**: Cleared (along with its persistent notification) when you choose **Finish** (from the post-save or post-reset menu, the per-cover menu, or **Finish and close guided calibration** in the cover picker), or automatically deleted when no calibratable timed covers remain on the gateway (including on cover removal/promotion or when opening **Fix**).

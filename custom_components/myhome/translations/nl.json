@@ -776,13 +776,22 @@
             "menu_options": {
               "timed_close_start": "Volledig open — meet eerst het sluiten",
               "timed_open_start": "Volledig gesloten — meet eerst het openen",
-              "homing_open_start": "Open raambedekking eerst volledig"
+              "homing_open_start": "Open de raambedekking eerst volledig"
             }
           },
           "homing_open_stop": {
             "title": "Openen naar bovenste eindstop",
             "description": "**{name}** is aan het openen zodat u vanaf de bovenste eindstop kunt starten. Klik op **Stop** zodra de volledig geopende eindstop is bereikt (als u dit venster sluit, stopt de motor direct).",
             "submit": "Stop"
+          },
+          "homing_open_retry": {
+            "title": "Openen naar bovenste eindstop onderbroken",
+            "description": "**{name}** kwam niet in beweging of stopte voordat de begeleide meting de beweging kon volgen (bijvoorbeeld door een extern commando of een onbevestigd busantwoord).\n\nProbeer **{name}** opnieuw naar de bovenste eindstop te openen, start het sluiten als deze al volledig open staat, of voer de looptijden handmatig in:",
+            "menu_options": {
+              "homing_open_start": "Open de raambedekking eerst volledig",
+              "timed_close_start": "Volledig open — meet eerst het sluiten",
+              "manual_entry": "Looptijden handmatig invoeren"
+            }
           },
           "timed_close_ready": {
             "title": "Klaar om sluiten te meten",
@@ -900,13 +909,22 @@
             "menu_options": {
               "timed_close_start": "Volledig open — meet eerst het sluiten",
               "timed_open_start": "Volledig gesloten — meet eerst het openen",
-              "homing_open_start": "Open raambedekking eerst volledig"
+              "homing_open_start": "Open de raambedekking eerst volledig"
             }
           },
           "homing_open_stop": {
             "title": "Openen naar bovenste eindstop",
             "description": "**{name}** is aan het openen zodat u vanaf de bovenste eindstop kunt starten. Klik op **Stop** zodra de volledig geopende eindstop is bereikt (als u dit venster sluit, stopt de motor direct).",
             "submit": "Stop"
+          },
+          "homing_open_retry": {
+            "title": "Openen naar bovenste eindstop onderbroken",
+            "description": "**{name}** kwam niet in beweging of stopte voordat de begeleide meting de beweging kon volgen (bijvoorbeeld door een extern commando of een onbevestigd busantwoord).\n\nProbeer **{name}** opnieuw naar de bovenste eindstop te openen, start het sluiten als deze al volledig open staat, of voer de looptijden handmatig in:",
+            "menu_options": {
+              "homing_open_start": "Open de raambedekking eerst volledig",
+              "timed_close_start": "Volledig open — meet eerst het sluiten",
+              "manual_entry": "Looptijden handmatig invoeren"
+            }
           },
           "timed_close_ready": {
             "title": "Klaar om sluiten te meten",
@@ -1023,7 +1041,8 @@
             "menu_options": {
               "timed_start_choice": "Begeleide Start → Stop-meting",
               "manual_entry": "Looptijden handmatig invoeren",
-              "reset_default": "Terugzetten naar standaard looptijd"
+              "reset_default": "Terugzetten naar standaard looptijd",
+              "finish": "Voltooien"
             }
           },
           "timed_start_choice": {
@@ -1032,13 +1051,22 @@
             "menu_options": {
               "timed_close_start": "Volledig open — meet eerst het sluiten",
               "timed_open_start": "Volledig gesloten — meet eerst het openen",
-              "homing_open_start": "Open raambedekking eerst volledig"
+              "homing_open_start": "Open de raambedekking eerst volledig"
             }
           },
           "homing_open_stop": {
             "title": "Openen naar bovenste eindstop",
             "description": "**{name}** is aan het openen zodat u vanaf de bovenste eindstop kunt starten. Klik op **Stop** zodra de volledig geopende eindstop is bereikt (als u dit venster sluit, stopt de motor direct).",
             "submit": "Stop"
+          },
+          "homing_open_retry": {
+            "title": "Openen naar bovenste eindstop onderbroken",
+            "description": "**{name}** kwam niet in beweging of stopte voordat de begeleide meting de beweging kon volgen (bijvoorbeeld door een extern commando of een onbevestigd busantwoord).\n\nProbeer **{name}** opnieuw naar de bovenste eindstop te openen, start het sluiten als deze al volledig open staat, of voer de looptijden handmatig in:",
+            "menu_options": {
+              "homing_open_start": "Open de raambedekking eerst volledig",
+              "timed_close_start": "Volledig open — meet eerst het sluiten",
+              "manual_entry": "Looptijden handmatig invoeren"
+            }
           },
           "timed_close_ready": {
             "title": "Klaar om sluiten te meten",
@@ -1124,6 +1152,14 @@
           "saved_next": {
             "title": "Looptijden opgeslagen",
             "description": "Opgeslagen looptijden voor **{name}**: sluiten **{down} s**, openen **{up} s**.\n\nWilt u nog een raambedekking op deze gateway kalibreren?",
+            "menu_options": {
+              "select_cover": "Nog een raambedekking kalibreren",
+              "finish": "Voltooien"
+            }
+          },
+          "reset_next": {
+            "title": "Looptijd raambedekking teruggezet",
+            "description": "De opgeslagen looptijden voor **{name}** zijn gewist en de standaard- of geconfigureerde looptijd is hersteld.\n\nWilt u nog een raambedekking op deze gateway kalibreren?",
             "menu_options": {
               "select_cover": "Nog een raambedekking kalibreren",
               "finish": "Voltooien"
@@ -1523,6 +1559,12 @@
       "options": {
         "auto": "Automatische meting op de bus",
         "guided": "Begeleid Start → Stop-reparatievenster"
+      }
+    },
+    "cover_manual_calibration_target": {
+      "options": {
+        "uncalibrated_suffix": "niet gekalibreerd",
+        "finish": "Voltooien en begeleide kalibratie sluiten"
       }
     }
   },

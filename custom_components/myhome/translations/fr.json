@@ -784,6 +784,15 @@
             "description": "**{name}** s'ouvre afin que vous puissiez partir de la butée haute. Cliquez sur **Arrêter** dès qu'il atteint la butée complètement ouverte (fermer cette fenêtre arrête immédiatement le moteur).",
             "submit": "Arrêter"
           },
+          "homing_open_retry": {
+            "title": "Ouverture vers la butée haute interrompue",
+            "description": "**{name}** ne s'est pas mis en mouvement ou s'est arrêté avant que la mesure guidée ne puisse le suivre (par exemple à la suite d'une commande externe ou d'une réponse du bus non confirmée).\n\nRéessayez d'amener **{name}** en butée haute, lancez la fermeture s'il est déjà complètement ouvert, ou saisissez les temps manuellement :",
+            "menu_options": {
+              "homing_open_start": "Ouvrir complètement l'ouvrant d'abord",
+              "timed_close_start": "Complètement ouvert — mesurer la fermeture d'abord",
+              "manual_entry": "Saisir les temps de course manuellement"
+            }
+          },
           "timed_close_ready": {
             "title": "Prêt à mesurer la fermeture",
             "description": "Assurez-vous que l'ouvrant **{name}** est complètement ouvert, puis cliquez sur **Lancer la fermeture**. Préparez-vous à cliquer sur **Arrêter** dès que la butée basse est atteinte.",
@@ -908,6 +917,15 @@
             "description": "**{name}** s'ouvre afin que vous puissiez partir de la butée haute. Cliquez sur **Arrêter** dès qu'il atteint la butée complètement ouverte (fermer cette fenêtre arrête immédiatement le moteur).",
             "submit": "Arrêter"
           },
+          "homing_open_retry": {
+            "title": "Ouverture vers la butée haute interrompue",
+            "description": "**{name}** ne s'est pas mis en mouvement ou s'est arrêté avant que la mesure guidée ne puisse le suivre (par exemple à la suite d'une commande externe ou d'une réponse du bus non confirmée).\n\nRéessayez d'amener **{name}** en butée haute, lancez la fermeture s'il est déjà complètement ouvert, ou saisissez les temps manuellement :",
+            "menu_options": {
+              "homing_open_start": "Ouvrir complètement l'ouvrant d'abord",
+              "timed_close_start": "Complètement ouvert — mesurer la fermeture d'abord",
+              "manual_entry": "Saisir les temps de course manuellement"
+            }
+          },
           "timed_close_ready": {
             "title": "Prêt à mesurer la fermeture",
             "description": "Assurez-vous que l'ouvrant **{name}** est complètement ouvert, puis cliquez sur **Lancer la fermeture**. Préparez-vous à cliquer sur **Arrêter** dès que la butée basse est atteinte.",
@@ -1006,7 +1024,7 @@
       }
     },
     "cover_manual_calibration": {
-      "title": "{target} : calibration guidée du temps de course des ouvrants",
+      "title": "{target} : calibration guidée du temps de course",
       "fix_flow": {
         "step": {
           "select_cover": {
@@ -1023,7 +1041,8 @@
             "menu_options": {
               "timed_start_choice": "Mesure guidée Démarrer → Arrêter",
               "manual_entry": "Saisir les temps de course manuellement",
-              "reset_default": "Réinitialiser au temps de course par défaut"
+              "reset_default": "Réinitialiser au temps de course par défaut",
+              "finish": "Terminer"
             }
           },
           "timed_start_choice": {
@@ -1039,6 +1058,15 @@
             "title": "Ouverture vers la butée haute",
             "description": "**{name}** s'ouvre afin que vous puissiez partir de la butée haute. Cliquez sur **Arrêter** dès qu'il atteint la butée complètement ouverte (fermer cette fenêtre arrête immédiatement le moteur).",
             "submit": "Arrêter"
+          },
+          "homing_open_retry": {
+            "title": "Ouverture vers la butée haute interrompue",
+            "description": "**{name}** ne s'est pas mis en mouvement ou s'est arrêté avant que la mesure guidée ne puisse le suivre (par exemple à la suite d'une commande externe ou d'une réponse du bus non confirmée).\n\nRéessayez d'amener **{name}** en butée haute, lancez la fermeture s'il est déjà complètement ouvert, ou saisissez les temps manuellement :",
+            "menu_options": {
+              "homing_open_start": "Ouvrir complètement l'ouvrant d'abord",
+              "timed_close_start": "Complètement ouvert — mesurer la fermeture d'abord",
+              "manual_entry": "Saisir les temps de course manuellement"
+            }
           },
           "timed_close_ready": {
             "title": "Prêt à mesurer la fermeture",
@@ -1124,6 +1152,14 @@
           "saved_next": {
             "title": "Temps de course enregistrés",
             "description": "Temps de course enregistrés pour **{name}** : fermeture **{down} s**, ouverture **{up} s**.\n\nSouhaitez-vous calibrer un autre ouvrant sur cette passerelle ?",
+            "menu_options": {
+              "select_cover": "Calibrer un autre ouvrant",
+              "finish": "Terminer"
+            }
+          },
+          "reset_next": {
+            "title": "Temps de course réinitialisé",
+            "description": "Les temps de course enregistrés pour **{name}** ont été effacés et sa durée par défaut ou configurée a été restaurée.\n\nSouhaitez-vous calibrer un autre ouvrant sur cette passerelle ?",
             "menu_options": {
               "select_cover": "Calibrer un autre ouvrant",
               "finish": "Terminer"
@@ -1523,6 +1559,12 @@
       "options": {
         "auto": "Mesure automatique sur le bus",
         "guided": "Dialogue guidé Démarrer → Arrêter (Réparations)"
+      }
+    },
+    "cover_manual_calibration_target": {
+      "options": {
+        "uncalibrated_suffix": "non calibré",
+        "finish": "Terminer et fermer la calibration guidée"
       }
     }
   },

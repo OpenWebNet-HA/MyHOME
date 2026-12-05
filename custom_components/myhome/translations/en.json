@@ -784,6 +784,15 @@
             "description": "**{name}** is opening so you can start from the top end stop. Click **Stop** once it reaches the fully open end stop (closing this dialog stops the motor immediately).",
             "submit": "Stop"
           },
+          "homing_open_retry": {
+            "title": "Opening to top end stop interrupted",
+            "description": "**{name}** did not start moving or stopped before guided timing could track it (for example due to an external command or unconfirmed bus reply).\n\nRetry moving **{name}** to the top end stop, start closing if it is already fully open, or enter travel times manually:",
+            "menu_options": {
+              "homing_open_start": "Move cover to fully open first",
+              "timed_close_start": "Fully open — time closing first",
+              "manual_entry": "Enter travel times manually"
+            }
+          },
           "timed_close_ready": {
             "title": "Ready to time closing",
             "description": "Make sure **{name}** is fully open, then click **Start closing**. Be ready to click **Stop** the instant it reaches the bottom end stop.",
@@ -908,6 +917,15 @@
             "description": "**{name}** is opening so you can start from the top end stop. Click **Stop** once it reaches the fully open end stop (closing this dialog stops the motor immediately).",
             "submit": "Stop"
           },
+          "homing_open_retry": {
+            "title": "Opening to top end stop interrupted",
+            "description": "**{name}** did not start moving or stopped before guided timing could track it (for example due to an external command or unconfirmed bus reply).\n\nRetry moving **{name}** to the top end stop, start closing if it is already fully open, or enter travel times manually:",
+            "menu_options": {
+              "homing_open_start": "Move cover to fully open first",
+              "timed_close_start": "Fully open — time closing first",
+              "manual_entry": "Enter travel times manually"
+            }
+          },
           "timed_close_ready": {
             "title": "Ready to time closing",
             "description": "Make sure **{name}** is fully open, then click **Start closing**. Be ready to click **Stop** the instant it reaches the bottom end stop.",
@@ -1023,7 +1041,8 @@
             "menu_options": {
               "timed_start_choice": "Guided Start → Stop measurement",
               "manual_entry": "Enter travel times manually",
-              "reset_default": "Reset to default travel time"
+              "reset_default": "Reset to default travel time",
+              "finish": "Finish"
             }
           },
           "timed_start_choice": {
@@ -1039,6 +1058,15 @@
             "title": "Opening to top end stop",
             "description": "**{name}** is opening so you can start from the top end stop. Click **Stop** once it reaches the fully open end stop (closing this dialog stops the motor immediately).",
             "submit": "Stop"
+          },
+          "homing_open_retry": {
+            "title": "Opening to top end stop interrupted",
+            "description": "**{name}** did not start moving or stopped before guided timing could track it (for example due to an external command or unconfirmed bus reply).\n\nRetry moving **{name}** to the top end stop, start closing if it is already fully open, or enter travel times manually:",
+            "menu_options": {
+              "homing_open_start": "Move cover to fully open first",
+              "timed_close_start": "Fully open — time closing first",
+              "manual_entry": "Enter travel times manually"
+            }
           },
           "timed_close_ready": {
             "title": "Ready to time closing",
@@ -1124,6 +1152,14 @@
           "saved_next": {
             "title": "Travel times saved",
             "description": "Saved travel times for **{name}**: closing **{down} s**, opening **{up} s**.\n\nDo you want to calibrate another cover on this gateway?",
+            "menu_options": {
+              "select_cover": "Calibrate another cover",
+              "finish": "Finish"
+            }
+          },
+          "reset_next": {
+            "title": "Cover travel time reset",
+            "description": "Cleared stored travel times for **{name}** and restored its default or configured travel time.\n\nDo you want to calibrate another cover on this gateway?",
             "menu_options": {
               "select_cover": "Calibrate another cover",
               "finish": "Finish"
@@ -1523,6 +1559,12 @@
       "options": {
         "auto": "Automatic on-bus measurement",
         "guided": "Guided Start → Stop repair dialog"
+      }
+    },
+    "cover_manual_calibration_target": {
+      "options": {
+        "uncalibrated_suffix": "uncalibrated",
+        "finish": "Finish and close guided calibration"
       }
     }
   },

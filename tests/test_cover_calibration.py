@@ -2603,6 +2603,7 @@ async def test_manual_timing_failsafe_restores_settle_on_timeout_and_cancels_cle
     hub.end_batch(batch_gen)
 
     assert cover.begin_manual_timing("owner_a") is True
+    assert cover.begin_manual_timing("owner_b") is False
     cover.end_manual_timing("owner_b")
     assert cover._settles_on_timer is False
     assert cover._manual_timing_owner == "owner_a"
@@ -3022,7 +3023,7 @@ async def test_guided_cover_calibration_button_and_explicit_simple_exclusion(has
         cover_manual_calibration_notification_id,
     )
 
-    # 1. is_explicit_simple_cover edge branches: None entry, runtime=None, live entity, YAML fallback
+    # 1. is_explicit_simple_cover edge branches: None entry, runtime=None, live entity, 00XX + F422 symbolic YAML fallback
     assert is_explicit_simple_cover(None, "21") is False
 
     entry = MockConfigEntry(
@@ -3030,6 +3031,7 @@ async def test_guided_cover_calibration_button_and_explicit_simple_exclusion(has
         title="F454 Main",
         data={"mac": gateway.mac},
         unique_id=gateway.mac,
+        options={"ignored_addresses": ["2/26"]},
     )
     entry.add_to_hass(hass)
     gateway.config_entry = entry
@@ -3048,6 +3050,12 @@ async def test_guided_cover_calibration_button_and_explicit_simple_exclusion(has
             "cover": {
                 "24": {"where": "24", CONF_STRATEGY: "simple"},
                 "25": {"where": "25", "travel_time": 0},
+                "2-07": {"where": "07", CONF_STRATEGY: "simple"},
+                "2-28": {
+                    "where": "28",
+                    "bus_interface": "02",
+                    CONF_STRATEGY: "simple",
+                },
             },
         },
     )
@@ -3063,12 +3071,17 @@ async def test_guided_cover_calibration_button_and_explicit_simple_exclusion(has
     assert is_explicit_simple_cover(entry, "23") is True
     assert is_explicit_simple_cover(entry, "24") is True
     assert is_explicit_simple_cover(entry, "25") is False
+    assert is_explicit_simple_cover(entry, "0007") is True
+    assert is_explicit_simple_cover(entry, "28#4#02") is True
 
     assert _is_non_calibratable_cover(hass, entry, gateway.mac, "23") is True
     assert _is_non_calibratable_cover(hass, entry, gateway.mac, "24") is True
+    assert _is_non_calibratable_cover(hass, entry, gateway.mac, "0007") is True
+    assert _is_non_calibratable_cover(hass, entry, gateway.mac, "28#4#02") is True
     assert _is_non_calibratable_cover(hass, entry, gateway.mac, "22") is False
 
-    # 2. async_setup_entry creates GuidedCoverCalibrationButtonEntity and skips per-cover button for explicit simple
+    # 2. async_setup_entry creates GuidedCoverCalibrationButtonEntity and skips per-cover button for explicit simple,
+    #    while _GatewayCoverCalibrationButtonBase._cover_entity_ids() filters empty device_id and IgnoredAddresses
     ent_reg = er.async_get(hass)
     e21 = ent_reg.async_get_or_create(
         "cover", DOMAIN, f"{gateway.mac}-2-21", suggested_object_id="timed_21", config_entry=entry
@@ -3078,6 +3091,15 @@ async def test_guided_cover_calibration_button_and_explicit_simple_exclusion(has
     )
     ent_reg.async_get_or_create(
         "cover", DOMAIN, f"{gateway.mac}-2-23", suggested_object_id="simple_23", config_entry=entry
+    )
+    ent_reg.async_get_or_create(
+        "cover", DOMAIN, f"{gateway.mac}-2-26", suggested_object_id="ignored_26", config_entry=entry
+    )
+    ent_reg.async_get_or_create(
+        "cover", DOMAIN, f"{gateway.mac}-2-", suggested_object_id="corrupt_empty", config_entry=entry
+    )
+    ent_reg.async_get_or_create(
+        "cover", DOMAIN, f"{gateway.mac}-1-51", suggested_object_id="impulse_51", config_entry=entry
     )
     hass.data[DOMAIN] = {gateway.mac: {CONF_PLATFORMS: {"button": {}}, CONF_ENTITY: gateway}}
 
@@ -3122,11 +3144,17 @@ async def test_guided_cover_calibration_button_and_explicit_simple_exclusion(has
             mock_notify.call_args.kwargs["notification_id"]
             == cover_manual_calibration_notification_id(entry.entry_id)
         )
-    gw_issue = ir.async_get(hass).async_get_issue(
-        DOMAIN, f"{ISSUE_COVER_MANUAL_CALIBRATION}_{entry.entry_id}"
-    )
+    gw_issue_id = f"{ISSUE_COVER_MANUAL_CALIBRATION}_{entry.entry_id}"
+    gw_issue = ir.async_get(hass).async_get_issue(DOMAIN, gw_issue_id)
     assert gw_issue is not None and gw_issue.is_fixable
     assert gw_issue.translation_placeholders == {"target": "F454 Main"}
+
+    # 5. @gdluck #2b: Ignoring gateway issue and pressing button again clears dismissed_version
+    ir.async_get(hass).async_ignore(DOMAIN, gw_issue_id, True)
+    assert ir.async_get(hass).async_get_issue(DOMAIN, gw_issue_id).dismissed_version is not None
+    with patch("custom_components.myhome.button.persistent_notification.async_create"):
+        await guided_btn.async_press()
+    assert ir.async_get(hass).async_get_issue(DOMAIN, gw_issue_id).dismissed_version is None
 
 
 async def test_calibrate_cover_mode_guided_auto_cutoff_rejections_and_zero_travel_promotion(
@@ -3333,25 +3361,37 @@ async def test_confirm_end_stops_assumed_state_guard_and_manual_issue_cleanup_ho
     await venetian.async_set_travel_time(travel_time_down=20.0, travel_time_up=21.0)
     assert issue_reg.async_get_issue(DOMAIN, issue_21) is None
 
-    # 3b. Dim 10 promotion clears per-cover manual issue
+    # 3b. Dim 10 promotion clears per-cover manual issue (and keeps gateway issue while another cover remains)
+    ent_reg = er.async_get(hass)
+    reg_23 = ent_reg.async_get_or_create(
+        "cover", DOMAIN, f"{gateway.mac}-2-23", suggested_object_id="promo_23", config_entry=entry
+    )
+    reg_24 = ent_reg.async_get_or_create(
+        "cover", DOMAIN, f"{gateway.mac}-2-24", suggested_object_id="rem_24", config_entry=entry
+    )
     cov_23 = _make_cover(hass, gateway, device_id="23", where="23", name="Promo 23")
+    cov_23.entity_id = reg_23.entity_id
+    cov_23.registry_entry = reg_23
+    cov_24 = _make_cover(hass, gateway, device_id="24", where="24", name="Removed 24")
+    cov_24.entity_id = reg_24.entity_id
+    cov_24.registry_entry = reg_24
+    runtime = MyHOMERuntimeData(gateway=gateway)
+    runtime.entities["cover"] = {"23": cov_23, "24": cov_24}
+    entry.runtime_data = runtime
+
+    gw_issue = async_create_cover_manual_calibration_issue(
+        hass, entry.entry_id, gateway_name="F454"
+    )
     issue_23 = async_create_cover_manual_calibration_issue(
         hass, entry.entry_id, device_id="23", entity_id=cov_23.entity_id, cover_name="Promo 23"
     )
     assert issue_reg.async_get_issue(DOMAIN, issue_23) is not None
+    cov_23._advanced = True
     cov_23._persist_advanced_cover()
     assert issue_reg.async_get_issue(DOMAIN, issue_23) is None
+    assert issue_reg.async_get_issue(DOMAIN, gw_issue) is not None  # cov_24 still calibratable
 
-    # 3c. cleanup_removed_cover_state() (via async_removed_from_registry) clears per-cover manual issue
-    ent_reg = er.async_get(hass)
-    reg_24 = ent_reg.async_get_or_create(
-        "cover", DOMAIN, f"{gateway.mac}-2-24", suggested_object_id="rem_24", config_entry=entry
-    )
-    cov_24 = _make_cover(hass, gateway, device_id="24", where="24", name="Removed 24")
-    cov_24.entity_id = reg_24.entity_id
-    runtime = MyHOMERuntimeData(gateway=gateway)
-    runtime.entities["cover"] = {"24": cov_24}
-    entry.runtime_data = runtime
+    # 3c. cleanup_removed_cover_state() clears per-cover manual issue AND prunes gateway issue when 0 calibratable remain
     issue_24 = async_create_cover_manual_calibration_issue(
         hass, entry.entry_id, device_id="24", entity_id=cov_24.entity_id, cover_name="Removed 24"
     )
@@ -3359,9 +3399,184 @@ async def test_confirm_end_stops_assumed_state_guard_and_manual_issue_cleanup_ho
     ent_reg.async_remove(reg_24.entity_id)
     await cov_24.async_removed_from_registry()
     assert issue_reg.async_get_issue(DOMAIN, issue_24) is None
+    assert issue_reg.async_get_issue(DOMAIN, gw_issue) is None
     assert issue_24 == f"{ISSUE_COVER_MANUAL_CALIBRATION}_{entry.entry_id}_24"
 
 
+async def test_legacy_cutoff_excludes_explicit_simple_and_service_schema_stop_written_and_wall_settle(
+    hass, gateway
+) -> None:
+    """Verify @gdluck #1 (simple legacy cutoff exclusion), #38 #4 (HA calibrate_cover service call), and #39 #1/#3."""
+    import logging
+    from datetime import timedelta
 
+    import voluptuous as vol
+    from homeassistant.helpers import entity_registry as er
+    from homeassistant.helpers import issue_registry as ir
+    from homeassistant.helpers.entity_platform import EntityPlatform
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    from custom_components.myhome import cover as cover_module
+    from custom_components.myhome.const import (
+        CONF_ENTITY,
+        CONF_PLATFORMS,
+        CONF_STRATEGY,
+        DOMAIN,
+        SERVICE_CALIBRATE_COVER,
+    )
+    from custom_components.myhome.cover import async_sync_cover_calibration_issues
+    from custom_components.myhome.data import MyHOMERuntimeData
+    from custom_components.myhome.repairs import (
+        ISSUE_COVER_LEGACY_CUTOFF,
+        ISSUE_COVER_MANUAL_CALIBRATION,
+    )
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="F454 Svc",
+        data={"mac": gateway.mac},
+        unique_id=gateway.mac,
+        options={
+            CONF_COVER_TRAVEL_TIMES: {
+                "21": {"down": 61.0, "up": 61.0},  # live explicit simple -> must NOT flag
+                "22": {"down": 61.0, "up": 61.0},  # YAML explicit simple -> must NOT flag
+                "23": {"down": 61.0, "up": 61.0},  # timed -> flagged
+            }
+        },
+    )
+    entry.add_to_hass(hass)
+    gateway.config_entry = entry
+    gateway.unique_id = gateway.mac
+
+    ent_reg = er.async_get(hass)
+    for dev_id in ("21", "22", "23"):
+        ent_reg.async_get_or_create("cover", DOMAIN, f"{gateway.mac}-2-{dev_id}", config_entry=entry)
+
+    simple_live = _make_cover(
+        hass, gateway, device_id="21", where="21", name="Simple Live", strategy_name="simple"
+    )
+    timed_23 = _make_cover(hass, gateway, device_id="23", where="23", name="Timed 23")
+    runtime = MyHOMERuntimeData(
+        gateway=gateway,
+        platforms={
+            "cover": {
+                "22": {"where": "22", CONF_STRATEGY: "simple"},
+            }
+        },
+    )
+    runtime.entities["cover"] = {"21": simple_live, "23": timed_23}
+    entry.runtime_data = runtime
+
+    # 1. @gdluck #1: async_sync_cover_calibration_issues skips both live and YAML-only explicit simple covers
+    issue_reg = ir.async_get(hass)
+    async_sync_cover_calibration_issues(hass, entry)
+    assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_21") is None
+    assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_22") is None
+    assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_23") is not None
+
+    # 2. #39 #1: async_stop_and_wait_written handles Future success, failure/cancel/timeout, and non-Future return
+    ok_fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    ok_fut.set_result(1.0)
+    with patch.object(timed_23, "_async_stop", AsyncMock(return_value=ok_fut)):
+        assert await timed_23.async_stop_and_wait_written(timeout=0.05) is True
+
+    err_fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    err_fut.set_exception(RuntimeError("nack"))
+    with patch.object(timed_23, "_async_stop", AsyncMock(return_value=err_fut)):
+        assert await timed_23.async_stop_and_wait_written(timeout=0.05) is False
+
+    pending_fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    with patch.object(timed_23, "_async_stop", AsyncMock(return_value=pending_fut)):
+        assert await timed_23.async_stop_and_wait_written(timeout=0.01) is False
+
+    with patch.object(timed_23, "_async_stop", AsyncMock(return_value=None)):
+        assert await timed_23.async_stop_and_wait_written(timeout=0.05) is True
+
+    # 3. #39 #3: Wall-switch move during guided timing arms _wall_settle_unsub when end_manual_timing() restores timer
+    assert timed_23.begin_manual_timing("flow_owner") is True
+    timed_23.handle_event(OWNEvent.parse("*2*1*23##"))
+    assert timed_23.is_opening is True
+    assert timed_23._wall_settle_unsub is None  # suppressed while manual timing owns cover
+    timed_23.end_manual_timing("flow_owner")
+    assert timed_23._wall_settle_unsub is not None  # armed immediately by _recompute_active_settle()!
+    timed_23.handle_event(OWNEvent.parse("*2*0*23##"))
+
+    # 4. #38 #4: Real hass.services.async_call("myhome", "calibrate_cover", ...) multi-cover fan-out & schema validation
+    mac_svc = "00:03:50:00:00:99"
+    gw_svc = MagicMock()
+    gw_svc.mac = mac_svc
+    gw_svc.unique_id = mac_svc
+    gw_svc.log_id = "[SVC GW]"
+    gw_svc.available = True
+    gw_svc.is_who_available = lambda _w: True
+    gw_svc.availability_signal = f"avail_{mac_svc}"
+    gw_svc.device_registry_id = None
+    gw_svc.send = AsyncMock()
+    gw_svc.send_status_request = AsyncMock()
+
+    entry_svc = MockConfigEntry(
+        domain=DOMAIN, title="SVC GW", data={"mac": mac_svc}, unique_id=mac_svc, options={}
+    )
+    entry_svc.add_to_hass(hass)
+    gw_svc.config_entry = entry_svc
+    hass.data[DOMAIN] = {
+        mac_svc: {
+            CONF_ENTITY: gw_svc,
+            CONF_PLATFORMS: {
+                "cover": {
+                    "31": {"where": "31", "who": "2", "name": "Svc Cover A"},
+                    "32": {"where": "32", "who": "2", "name": "Svc Cover B"},
+                }
+            },
+        }
+    }
+    attach_runtime(hass, entry_svc)
+    platform = EntityPlatform(
+        hass=hass,
+        logger=logging.getLogger(__name__),
+        domain="cover",
+        platform_name=DOMAIN,
+        platform=cover_module,
+        scan_interval=timedelta(seconds=30),
+        entity_namespace=None,
+    )
+    assert await platform.async_setup_entry(entry_svc)
+    await hass.async_block_till_done()
+    try:
+        eids = sorted(platform.entities.keys())
+        assert len(eids) == 2
+
+        # Ignore one issue beforehand to also verify @gdluck #2b via service call
+        from custom_components.myhome.repairs import async_create_cover_manual_calibration_issue
+
+        async_create_cover_manual_calibration_issue(
+            hass, entry_svc.entry_id, device_id="31", cover_name="Svc Cover A"
+        )
+        ir.async_get(hass).async_ignore(
+            DOMAIN, f"{ISSUE_COVER_MANUAL_CALIBRATION}_{entry_svc.entry_id}_31", True
+        )
+
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_CALIBRATE_COVER,
+            {"entity_id": eids, "mode": "guided"},
+            blocking=True,
+        )
+        gw_svc.send.assert_not_called()
+        for dev_slug in ("31", "32"):
+            iss = ir.async_get(hass).async_get_issue(
+                DOMAIN, f"{ISSUE_COVER_MANUAL_CALIBRATION}_{entry_svc.entry_id}_{dev_slug}"
+            )
+            assert iss is not None and iss.dismissed_version is None
+
+        with pytest.raises(vol.Invalid):
+            await hass.services.async_call(
+                DOMAIN,
+                SERVICE_CALIBRATE_COVER,
+                {"entity_id": eids[0], "mode": "invalid_mode"},
+                blocking=True,
+            )
+    finally:
+        await platform.async_reset()
 
 

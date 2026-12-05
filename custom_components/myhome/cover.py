@@ -193,6 +193,7 @@ from .discovery import (
     Address,
     DeviceContext,
     PlatformDiscovery,
+    _routed_symbolic_config,
     config_for,
     default_known_keys,
     parse_unique_id,
@@ -210,6 +211,7 @@ from .repairs import (
     async_create_cover_manual_calibration_issue,
     async_delete_cover_cutoff_issue,
     async_delete_cover_manual_calibration_issue,
+    async_prune_gateway_manual_calibration_if_none,
     async_sync_legacy_cover_cutoff_issues,
     cover_manual_calibration_notification_id,
     resolve_cover_label,
@@ -489,8 +491,10 @@ def is_explicit_simple_cover(
     cover_platforms = runtime.platforms.get(PLATFORM, {})
     address = Address.from_device_id(device_id)
     cfg = config_for(
-        cover_platforms, address, device_id, f"2-{address.key}", f"2-{address.clean_key}"
+        cover_platforms, address, *_ordered_cover_option_keys(device_id)
     )
+    if not cfg:
+        cfg = _routed_symbolic_config(cover_platforms, address, "2")
     return cfg.get(CONF_STRATEGY) == "simple"
 
 
@@ -559,6 +563,7 @@ def cleanup_removed_cover_state(
     for issue_key in issue_keys:
         async_delete_cover_cutoff_issue(hass, entry.entry_id, issue_key)
         async_delete_cover_manual_calibration_issue(hass, entry.entry_id, issue_key)
+    async_prune_gateway_manual_calibration_if_none(hass, entry.entry_id)
     async_sync_cover_calibration_issues(hass, entry)
 
 
@@ -687,7 +692,9 @@ def async_sync_cover_calibration_issues(
         live_cov = live_covers.get(dev_key)
         if (
             getattr(live_cov, "_advanced", False)
+            or (live_cov is not None and getattr(live_cov, "_strategy_name", None) == "simple")
             or _is_stored_advanced_cover(config_entry, dev_key)
+            or is_explicit_simple_cover(config_entry, dev_key)
             or is_native_point_cover(
                 hass, config_entry, gw_mac, dev_key, entity_id=entity_id
             )
@@ -1514,6 +1521,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._cancel_manual_timing_failsafe()
         self._manual_timing_owner = None
         self._settles_on_timer = True
+        self._recompute_active_settle()
 
     @property
     def strategy(self) -> CoverKinematicsStrategy:
@@ -3850,6 +3858,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             hass.config_entries.async_update_entry(entry, options=options)
             async_delete_cover_cutoff_issue(hass, entry.entry_id, key)
             async_delete_cover_manual_calibration_issue(hass, entry.entry_id, key)
+            async_prune_gateway_manual_calibration_if_none(hass, entry.entry_id)
             async_sync_cover_calibration_issues(hass, entry)
         except Exception as err:  # pragma: no cover - defensive
             LOGGER.warning(
@@ -4537,6 +4546,20 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
     async def async_stop_cover(self, **kwargs: Any) -> None:  # pylint: disable=unused-argument
         """Stop the cover."""
         await self._async_stop(**kwargs)
+
+    async def async_stop_and_wait_written(
+        self, timeout: float = WRITE_TIMEOUT
+    ) -> bool:
+        """Queue a stop command and wait up to ``timeout`` seconds for socket delivery."""
+        written = await self._async_stop()
+        if isinstance(written, asyncio.Future):
+            done, _ = await asyncio.wait({written}, timeout=timeout)
+            return (
+                bool(done)
+                and not written.cancelled()
+                and written.exception() is None
+            )
+        return True
 
     def _settle_pulse_on_write(self, written: Any, generation: int, not_before: float) -> None:
         """Settle the slat angle when the stop frame reaches the bus.
