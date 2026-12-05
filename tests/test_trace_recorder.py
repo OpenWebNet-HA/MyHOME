@@ -1740,7 +1740,9 @@ async def test_tight_cap_header_invariant_midnight_collision_and_reconciliation(
     day1_rot_name = rec_rot.status()["current_file"]
     assert day1_rot_name is not None
 
-    rot_dt = datetime(2026, 12, 5, 0, 0, 0, tzinfo=timezone.utc)
+    rot_dt = (datetime.now(timezone.utc) + timedelta(days=1)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
     stamp = rot_dt.strftime("%Y%m%d_%H%M%S")
     pre_1 = trace_dir / f"myhome_trace_{rec_rot.gw_tag}_{stamp}.jsonl.gz"
     pre_2 = trace_dir / f"myhome_trace_{rec_rot.gw_tag}_{stamp}_2.jsonl.gz"
