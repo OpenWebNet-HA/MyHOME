@@ -506,7 +506,13 @@
     },
     "calibrate_cover": {
       "name": "Calibrate cover travel time",
-      "description": "Measures a timed cover's up and down travel times on the SCS bus and stores them: the cover is driven fully up, then fully down (timed), then fully up again (timed). Covers are calibrated one at a time per gateway."
+      "description": "Measures a timed cover's up and down travel times on the SCS bus and stores them, or opens the guided Start → Stop calibration dialog in Settings → System → Repairs.",
+      "fields": {
+        "mode": {
+          "name": "Calibration mode",
+          "description": "Choose automatic on-bus calibration (auto) or create a guided Start → Stop repair dialog in Settings → System → Repairs (guided) without moving the cover."
+        }
+      }
     },
     "stop_cover_calibration": {
       "name": "Stop cover calibration",
@@ -759,56 +765,78 @@
             "title": "Set cover travel time",
             "description": "Auto-calibration ended after {seconds} s at the actuator's {limit} s run-time limit rather than the physical end stop.\n\nChoose how you want to calibrate **{name}**:",
             "menu_options": {
-              "timed_close_ready": "Guided Start → Stop measurement",
+              "timed_start_choice": "Guided Start → Stop measurement",
               "manual_entry": "Enter travel times manually",
               "reset_default": "Reset to default travel time"
             }
           },
+          "timed_start_choice": {
+            "title": "Choose starting position",
+            "description": "Where is **{name}** right now? Guided timing starts from a known end stop and measures closing and opening separately:",
+            "menu_options": {
+              "timed_close_start": "Fully open — time closing first",
+              "timed_open_start": "Fully closed — time opening first",
+              "homing_open_start": "Move cover to fully open first"
+            }
+          },
+          "homing_open_stop": {
+            "title": "Opening to top end stop",
+            "description": "**{name}** is opening so you can start from the top end stop. Click **Stop** once it reaches the fully open end stop (closing this dialog stops the motor immediately).",
+            "submit": "Stop"
+          },
           "timed_close_ready": {
-            "title": "Step 1 of 2: Ready to time closing",
-            "description": "Make sure **{name}** is fully open, then click **Submit** to start closing it. Be ready to click **Submit** again the instant it reaches the bottom end stop."
+            "title": "Ready to time closing",
+            "description": "Make sure **{name}** is fully open, then click **Start closing**. Be ready to click **Stop** the instant it reaches the bottom end stop.",
+            "submit": "Start closing"
           },
           "timed_close_stop": {
-            "title": "Step 1 of 2: Closing — click Submit at end stop",
-            "description": "**{name}** is closing. Click **Submit** the instant it reaches the bottom end stop (closing this dialog stops the motor immediately)."
+            "title": "Closing — click Stop at bottom end stop",
+            "description": "**{name}** is closing. Click **Stop** the instant it reaches the bottom end stop (closing this dialog stops the motor immediately).",
+            "submit": "Stop"
           },
           "timed_close_retry": {
-            "title": "Step 1 of 2: Closing run discarded",
-            "description": "**{name}** stopped before you clicked **Submit** (for example at the actuator's run-time limit or due to an external command), or the measured duration was outside the valid 1–300 s range, so that run was discarded.\n\nMake sure **{name}** is fully open and stationary, then repeat the closing run or enter travel times manually:",
+            "title": "Closing run discarded",
+            "description": "**{name}** stopped before you clicked **Stop** (for example at the actuator's run-time limit or due to an external command), or the measured duration was outside the valid 1–300 s range, so that run was discarded.\n\nMake sure **{name}** is fully open and stationary, then repeat the closing run or enter travel times manually:",
             "menu_options": {
               "timed_close_ready": "Repeat closing measurement",
               "manual_entry": "Enter travel times manually"
             }
           },
           "timed_close_check": {
-            "title": "Step 1 of 2: Confirm bottom end stop",
-            "description": "Recorded closing time for **{name}**: **{down} s**.\n\nDid **{name}** physically reach its **fully closed** end stop right when you clicked **Submit**?",
+            "title": "Confirm bottom end stop",
+            "description": "Recorded closing time for **{name}**: **{down} s**.\n\nDid **{name}** physically reach its **fully closed** end stop right when you clicked **Stop**?",
             "menu_options": {
-              "timed_open_ready": "Yes — continue to opening measurement",
+              "timed_open_ready": "Yes — measure opening next (recommended)",
+              "use_same_time": "Yes — use same time for both directions",
+              "confirm_save": "Yes — review and save travel times",
               "timed_close_ready": "No — repeat closing measurement",
               "manual_entry": "Enter travel times manually"
             }
           },
           "timed_open_ready": {
-            "title": "Step 2 of 2: Ready to time opening",
-            "description": "Confirmed closing time for **{name}**: **{down} s**. Opening is measured separately because lifting the cover's weight against gravity is usually slower.\n\nMake sure **{name}** is fully closed, then click **Submit** to start opening it. Be ready to click **Submit** again the instant it reaches the top end stop."
+            "title": "Ready to time opening",
+            "description": "Make sure **{name}** is fully closed, then click **Start opening**. Be ready to click **Stop** the instant it reaches the top end stop.",
+            "submit": "Start opening"
           },
           "timed_open_stop": {
-            "title": "Step 2 of 2: Opening — click Submit at end stop",
-            "description": "**{name}** is opening. Click **Submit** the instant it reaches the top end stop (closing this dialog stops the motor immediately)."
+            "title": "Opening — click Stop at top end stop",
+            "description": "**{name}** is opening. Click **Stop** the instant it reaches the top end stop (closing this dialog stops the motor immediately).",
+            "submit": "Stop"
           },
           "timed_open_retry": {
-            "title": "Step 2 of 2: Opening run discarded",
-            "description": "**{name}** stopped before you clicked **Submit** (for example at the actuator's run-time limit or due to an external command), or the measured duration was outside the valid 1–300 s range, so that run was discarded.\n\nMake sure **{name}** is fully closed and stationary, then repeat the opening run or enter travel times manually:",
+            "title": "Opening run discarded",
+            "description": "**{name}** stopped before you clicked **Stop** (for example at the actuator's run-time limit or due to an external command), or the measured duration was outside the valid 1–300 s range, so that run was discarded.\n\nMake sure **{name}** is fully closed and stationary, then repeat the opening run or enter travel times manually:",
             "menu_options": {
               "timed_open_ready": "Repeat opening measurement",
               "manual_entry": "Enter travel times manually"
             }
           },
           "timed_open_check": {
-            "title": "Step 2 of 2: Confirm top end stop",
-            "description": "Recorded opening time for **{name}**: **{up} s**.\n\nDid **{name}** physically reach its **fully open** end stop right when you clicked **Submit**?",
+            "title": "Confirm top end stop",
+            "description": "Recorded opening time for **{name}**: **{up} s**.\n\nDid **{name}** physically reach its **fully open** end stop right when you clicked **Stop**?",
             "menu_options": {
+              "timed_close_ready": "Yes — measure closing next (recommended)",
+              "use_same_time": "Yes — use same time for both directions",
               "confirm_save": "Yes — review and save travel times",
               "timed_open_ready": "No — repeat opening measurement",
               "manual_entry": "Enter travel times manually"
@@ -820,19 +848,22 @@
             "data": {
               "travel_time_down": "Travel time down (seconds)",
               "travel_time_up": "Travel time up (seconds)"
-            }
+            },
+            "submit": "Save"
           },
           "confirm_save": {
             "title": "Review and save travel times",
-            "description": "Measured travel times for **{name}**: closing **{down} s**, opening **{up} s**.\n\nAdjust if needed and click **Submit** to save.",
+            "description": "Measured travel times for **{name}**: closing **{down} s**, opening **{up} s**.\n\nAdjust if needed and click **Save**.",
             "data": {
               "travel_time_down": "Travel time down (seconds)",
               "travel_time_up": "Travel time up (seconds)"
-            }
+            },
+            "submit": "Save"
           },
           "reset_default": {
             "title": "Reset cover travel time",
-            "description": "Click **Submit** to clear the stored travel times for **{name}** and return to `myhome.yaml` or the 25 s default."
+            "description": "Click **Reset** to clear the stored travel times for **{name}** and return to `myhome.yaml` or the 25 s default.",
+            "submit": "Reset"
           }
         },
         "abort": {
@@ -841,6 +872,7 @@
           "cover_locked": "The cover actuator is currently locked (WHO=14). Unlock the cover before running guided timing.",
           "calibration_in_progress": "Another calibration or guided timing session is already active for this cover or gateway.",
           "cover_reports_position": "This cover reports its position natively; travel-time calibration does not apply and the stale entry was cleared.",
+          "cover_not_calibratable": "Travel-time calibration does not apply to group, area, general, or explicit simple covers.",
           "save_failed": "Failed to save cover travel times."
         },
         "error": {
@@ -857,56 +889,78 @@
             "title": "Set cover travel time",
             "description": "Stored travel times are {down} s (closing) and {up} s (opening), which matches an actuator run-time limit.\n\nChoose how you want to calibrate **{name}**:",
             "menu_options": {
-              "timed_close_ready": "Guided Start → Stop measurement",
+              "timed_start_choice": "Guided Start → Stop measurement",
               "manual_entry": "Enter travel times manually",
               "reset_default": "Reset to default travel time"
             }
           },
+          "timed_start_choice": {
+            "title": "Choose starting position",
+            "description": "Where is **{name}** right now? Guided timing starts from a known end stop and measures closing and opening separately:",
+            "menu_options": {
+              "timed_close_start": "Fully open — time closing first",
+              "timed_open_start": "Fully closed — time opening first",
+              "homing_open_start": "Move cover to fully open first"
+            }
+          },
+          "homing_open_stop": {
+            "title": "Opening to top end stop",
+            "description": "**{name}** is opening so you can start from the top end stop. Click **Stop** once it reaches the fully open end stop (closing this dialog stops the motor immediately).",
+            "submit": "Stop"
+          },
           "timed_close_ready": {
-            "title": "Step 1 of 2: Ready to time closing",
-            "description": "Make sure **{name}** is fully open, then click **Submit** to start closing it. Be ready to click **Submit** again the instant it reaches the bottom end stop."
+            "title": "Ready to time closing",
+            "description": "Make sure **{name}** is fully open, then click **Start closing**. Be ready to click **Stop** the instant it reaches the bottom end stop.",
+            "submit": "Start closing"
           },
           "timed_close_stop": {
-            "title": "Step 1 of 2: Closing — click Submit at end stop",
-            "description": "**{name}** is closing. Click **Submit** the instant it reaches the bottom end stop (closing this dialog stops the motor immediately)."
+            "title": "Closing — click Stop at bottom end stop",
+            "description": "**{name}** is closing. Click **Stop** the instant it reaches the bottom end stop (closing this dialog stops the motor immediately).",
+            "submit": "Stop"
           },
           "timed_close_retry": {
-            "title": "Step 1 of 2: Closing run discarded",
-            "description": "**{name}** stopped before you clicked **Submit** (for example at the actuator's run-time limit or due to an external command), or the measured duration was outside the valid 1–300 s range, so that run was discarded.\n\nMake sure **{name}** is fully open and stationary, then repeat the closing run or enter travel times manually:",
+            "title": "Closing run discarded",
+            "description": "**{name}** stopped before you clicked **Stop** (for example at the actuator's run-time limit or due to an external command), or the measured duration was outside the valid 1–300 s range, so that run was discarded.\n\nMake sure **{name}** is fully open and stationary, then repeat the closing run or enter travel times manually:",
             "menu_options": {
               "timed_close_ready": "Repeat closing measurement",
               "manual_entry": "Enter travel times manually"
             }
           },
           "timed_close_check": {
-            "title": "Step 1 of 2: Confirm bottom end stop",
-            "description": "Recorded closing time for **{name}**: **{down} s**.\n\nDid **{name}** physically reach its **fully closed** end stop right when you clicked **Submit**?",
+            "title": "Confirm bottom end stop",
+            "description": "Recorded closing time for **{name}**: **{down} s**.\n\nDid **{name}** physically reach its **fully closed** end stop right when you clicked **Stop**?",
             "menu_options": {
-              "timed_open_ready": "Yes — continue to opening measurement",
+              "timed_open_ready": "Yes — measure opening next (recommended)",
+              "use_same_time": "Yes — use same time for both directions",
+              "confirm_save": "Yes — review and save travel times",
               "timed_close_ready": "No — repeat closing measurement",
               "manual_entry": "Enter travel times manually"
             }
           },
           "timed_open_ready": {
-            "title": "Step 2 of 2: Ready to time opening",
-            "description": "Confirmed closing time for **{name}**: **{down} s**. Opening is measured separately because lifting the cover's weight against gravity is usually slower.\n\nMake sure **{name}** is fully closed, then click **Submit** to start opening it. Be ready to click **Submit** again the instant it reaches the top end stop."
+            "title": "Ready to time opening",
+            "description": "Make sure **{name}** is fully closed, then click **Start opening**. Be ready to click **Stop** the instant it reaches the top end stop.",
+            "submit": "Start opening"
           },
           "timed_open_stop": {
-            "title": "Step 2 of 2: Opening — click Submit at end stop",
-            "description": "**{name}** is opening. Click **Submit** the instant it reaches the top end stop (closing this dialog stops the motor immediately)."
+            "title": "Opening — click Stop at top end stop",
+            "description": "**{name}** is opening. Click **Stop** the instant it reaches the top end stop (closing this dialog stops the motor immediately).",
+            "submit": "Stop"
           },
           "timed_open_retry": {
-            "title": "Step 2 of 2: Opening run discarded",
-            "description": "**{name}** stopped before you clicked **Submit** (for example at the actuator's run-time limit or due to an external command), or the measured duration was outside the valid 1–300 s range, so that run was discarded.\n\nMake sure **{name}** is fully closed and stationary, then repeat the opening run or enter travel times manually:",
+            "title": "Opening run discarded",
+            "description": "**{name}** stopped before you clicked **Stop** (for example at the actuator's run-time limit or due to an external command), or the measured duration was outside the valid 1–300 s range, so that run was discarded.\n\nMake sure **{name}** is fully closed and stationary, then repeat the opening run or enter travel times manually:",
             "menu_options": {
               "timed_open_ready": "Repeat opening measurement",
               "manual_entry": "Enter travel times manually"
             }
           },
           "timed_open_check": {
-            "title": "Step 2 of 2: Confirm top end stop",
-            "description": "Recorded opening time for **{name}**: **{up} s**.\n\nDid **{name}** physically reach its **fully open** end stop right when you clicked **Submit**?",
+            "title": "Confirm top end stop",
+            "description": "Recorded opening time for **{name}**: **{up} s**.\n\nDid **{name}** physically reach its **fully open** end stop right when you clicked **Stop**?",
             "menu_options": {
+              "timed_close_ready": "Yes — measure closing next (recommended)",
+              "use_same_time": "Yes — use same time for both directions",
               "confirm_save": "Yes — review and save travel times",
               "timed_open_ready": "No — repeat opening measurement",
               "manual_entry": "Enter travel times manually"
@@ -918,19 +972,22 @@
             "data": {
               "travel_time_down": "Travel time down (seconds)",
               "travel_time_up": "Travel time up (seconds)"
-            }
+            },
+            "submit": "Save"
           },
           "confirm_save": {
             "title": "Review and save travel times",
-            "description": "Measured travel times for **{name}**: closing **{down} s**, opening **{up} s**.\n\nAdjust if needed and click **Submit** to save.",
+            "description": "Measured travel times for **{name}**: closing **{down} s**, opening **{up} s**.\n\nAdjust if needed and click **Save**.",
             "data": {
               "travel_time_down": "Travel time down (seconds)",
               "travel_time_up": "Travel time up (seconds)"
-            }
+            },
+            "submit": "Save"
           },
           "reset_default": {
             "title": "Reset cover travel time",
-            "description": "Click **Submit** to clear the stored travel times for **{name}** and return to `myhome.yaml` or the 25 s default."
+            "description": "Click **Reset** to clear the stored travel times for **{name}** and return to `myhome.yaml` or the 25 s default.",
+            "submit": "Reset"
           }
         },
         "abort": {
@@ -939,6 +996,148 @@
           "cover_locked": "The cover actuator is currently locked (WHO=14). Unlock the cover before running guided timing.",
           "calibration_in_progress": "Another calibration or guided timing session is already active for this cover or gateway.",
           "cover_reports_position": "This cover reports its position natively; travel-time calibration does not apply and the stale entry was cleared.",
+          "cover_not_calibratable": "Travel-time calibration does not apply to group, area, general, or explicit simple covers.",
+          "save_failed": "Failed to save cover travel times."
+        },
+        "error": {
+          "invalid_travel_time": "Enter valid travel times within the allowed range.",
+          "cover_reports_position": "This cover reports its position natively; travel-time calibration does not apply."
+        }
+      }
+    },
+    "cover_manual_calibration": {
+      "title": "{target}: guided cover travel-time calibration",
+      "fix_flow": {
+        "step": {
+          "select_cover": {
+            "title": "Select cover to calibrate",
+            "description": "Choose a timed cover on **{gateway}** to calibrate with guided Start → Stop timing or manual travel-time entry (uncalibrated covers are listed first):",
+            "data": {
+              "cover": "Cover"
+            },
+            "submit": "Continue"
+          },
+          "init": {
+            "title": "Set cover travel time",
+            "description": "Choose how you want to calibrate **{name}**:",
+            "menu_options": {
+              "timed_start_choice": "Guided Start → Stop measurement",
+              "manual_entry": "Enter travel times manually",
+              "reset_default": "Reset to default travel time"
+            }
+          },
+          "timed_start_choice": {
+            "title": "Choose starting position",
+            "description": "Where is **{name}** right now? Guided timing starts from a known end stop and measures closing and opening separately:",
+            "menu_options": {
+              "timed_close_start": "Fully open — time closing first",
+              "timed_open_start": "Fully closed — time opening first",
+              "homing_open_start": "Move cover to fully open first"
+            }
+          },
+          "homing_open_stop": {
+            "title": "Opening to top end stop",
+            "description": "**{name}** is opening so you can start from the top end stop. Click **Stop** once it reaches the fully open end stop (closing this dialog stops the motor immediately).",
+            "submit": "Stop"
+          },
+          "timed_close_ready": {
+            "title": "Ready to time closing",
+            "description": "Make sure **{name}** is fully open, then click **Start closing**. Be ready to click **Stop** the instant it reaches the bottom end stop.",
+            "submit": "Start closing"
+          },
+          "timed_close_stop": {
+            "title": "Closing — click Stop at bottom end stop",
+            "description": "**{name}** is closing. Click **Stop** the instant it reaches the bottom end stop (closing this dialog stops the motor immediately).",
+            "submit": "Stop"
+          },
+          "timed_close_retry": {
+            "title": "Closing run discarded",
+            "description": "**{name}** stopped before you clicked **Stop** (for example at the actuator's run-time limit or due to an external command), or the measured duration was outside the valid 1–300 s range, so that run was discarded.\n\nMake sure **{name}** is fully open and stationary, then repeat the closing run or enter travel times manually:",
+            "menu_options": {
+              "timed_close_ready": "Repeat closing measurement",
+              "manual_entry": "Enter travel times manually"
+            }
+          },
+          "timed_close_check": {
+            "title": "Confirm bottom end stop",
+            "description": "Recorded closing time for **{name}**: **{down} s**.\n\nDid **{name}** physically reach its **fully closed** end stop right when you clicked **Stop**?",
+            "menu_options": {
+              "timed_open_ready": "Yes — measure opening next (recommended)",
+              "use_same_time": "Yes — use same time for both directions",
+              "confirm_save": "Yes — review and save travel times",
+              "timed_close_ready": "No — repeat closing measurement",
+              "manual_entry": "Enter travel times manually"
+            }
+          },
+          "timed_open_ready": {
+            "title": "Ready to time opening",
+            "description": "Make sure **{name}** is fully closed, then click **Start opening**. Be ready to click **Stop** the instant it reaches the top end stop.",
+            "submit": "Start opening"
+          },
+          "timed_open_stop": {
+            "title": "Opening — click Stop at top end stop",
+            "description": "**{name}** is opening. Click **Stop** the instant it reaches the top end stop (closing this dialog stops the motor immediately).",
+            "submit": "Stop"
+          },
+          "timed_open_retry": {
+            "title": "Opening run discarded",
+            "description": "**{name}** stopped before you clicked **Stop** (for example at the actuator's run-time limit or due to an external command), or the measured duration was outside the valid 1–300 s range, so that run was discarded.\n\nMake sure **{name}** is fully closed and stationary, then repeat the opening run or enter travel times manually:",
+            "menu_options": {
+              "timed_open_ready": "Repeat opening measurement",
+              "manual_entry": "Enter travel times manually"
+            }
+          },
+          "timed_open_check": {
+            "title": "Confirm top end stop",
+            "description": "Recorded opening time for **{name}**: **{up} s**.\n\nDid **{name}** physically reach its **fully open** end stop right when you clicked **Stop**?",
+            "menu_options": {
+              "timed_close_ready": "Yes — measure closing next (recommended)",
+              "use_same_time": "Yes — use same time for both directions",
+              "confirm_save": "Yes — review and save travel times",
+              "timed_open_ready": "No — repeat opening measurement",
+              "manual_entry": "Enter travel times manually"
+            }
+          },
+          "manual_entry": {
+            "title": "Enter cover travel times",
+            "description": "Enter the full closing and opening travel times (in seconds) for **{name}**.",
+            "data": {
+              "travel_time_down": "Travel time down (seconds)",
+              "travel_time_up": "Travel time up (seconds)"
+            },
+            "submit": "Save"
+          },
+          "confirm_save": {
+            "title": "Review and save travel times",
+            "description": "Measured travel times for **{name}**: closing **{down} s**, opening **{up} s**.\n\nAdjust if needed and click **Save**.",
+            "data": {
+              "travel_time_down": "Travel time down (seconds)",
+              "travel_time_up": "Travel time up (seconds)"
+            },
+            "submit": "Save"
+          },
+          "reset_default": {
+            "title": "Reset cover travel time",
+            "description": "Click **Reset** to clear the stored travel times for **{name}** and return to `myhome.yaml` or the 25 s default.",
+            "submit": "Reset"
+          },
+          "saved_next": {
+            "title": "Travel times saved",
+            "description": "Saved travel times for **{name}**: closing **{down} s**, opening **{up} s**.\n\nDo you want to calibrate another cover on this gateway?",
+            "menu_options": {
+              "select_cover": "Calibrate another cover",
+              "finish": "Finish"
+            }
+          }
+        },
+        "abort": {
+          "cover_missing": "The cover entity is no longer available.",
+          "cover_unavailable": "The cover or its gateway is currently unavailable. Reconnect the gateway and try again.",
+          "cover_locked": "The cover actuator is currently locked (WHO=14). Unlock the cover before running guided timing.",
+          "calibration_in_progress": "Another calibration or guided timing session is already active for this cover or gateway.",
+          "cover_reports_position": "This cover reports its position natively; travel-time calibration does not apply and the stale entry was cleared.",
+          "cover_not_calibratable": "Travel-time calibration does not apply to group, area, general, or explicit simple covers.",
+          "no_calibratable_covers": "No calibratable timed covers are currently available on this gateway.",
           "save_failed": "Failed to save cover travel times."
         },
         "error": {
@@ -1026,6 +1225,9 @@
     },
     "cover_reports_position": {
       "message": "{name} reports its position (Dimension 10 / advanced: true); travel-time calibration does not apply to it. If this is a standard timed actuator (e.g. F411) that does not support Dimension 10, set advanced: false or remove advanced: true in myhome.yaml."
+    },
+    "cover_not_calibratable": {
+      "message": "{name}: travel-time calibration does not apply to group, area, general, or explicit simple covers."
     },
     "calibration_in_progress": {
       "message": "{name} is already being calibrated"
@@ -1207,6 +1409,9 @@
       "calibrate_all_covers": {
         "name": "Calibrate all covers"
       },
+      "guided_cover_calibration": {
+        "name": "Guided cover calibration"
+      },
       "tuner_seek_up": {
         "name": "Seek up"
       },
@@ -1312,6 +1517,12 @@
         "52": "52 - Monthly energy totalizer (Wh)",
         "53": "53 - Current-month partial energy (Wh)",
         "54": "54 - Current-day partial energy (Wh)"
+      }
+    },
+    "cover_calibration_mode": {
+      "options": {
+        "auto": "Automatic on-bus measurement",
+        "guided": "Guided Start → Stop repair dialog"
       }
     }
   },

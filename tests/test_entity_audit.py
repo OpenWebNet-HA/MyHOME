@@ -26,6 +26,7 @@ from custom_components.myhome.button import (
     CalibrateCoverButtonEntity,
     DisableCommandButtonEntity,
     EnableCommandButtonEntity,
+    GuidedCoverCalibrationButtonEntity,
 )
 from custom_components.myhome.climate import MyHOMEClimate
 from custom_components.myhome.cover import MyHOMECover
@@ -182,6 +183,7 @@ AUDIT = [
      lambda h, g: CalibrateCoverButtonEntity(h, platform="button", device_id="21", where="21", interface=None, name="C", gateway=g),
      None, EntityCategory.CONFIG, True),
     ("calibrate all button", lambda h, g: CalibrateAllCoversButtonEntity(h, g.config_entry, g), None, EntityCategory.CONFIG, True),
+    ("guided cover calibration button", lambda h, g: GuidedCoverCalibrationButtonEntity(h, g.config_entry, g), None, EntityCategory.CONFIG, True),
     ("cover min position step",
      lambda h, g: MyHOMECoverMinPositionDeltaNumber(hass=h, config_entry=g.config_entry, device_id="21", where="21", interface=None, name="C", gateway=g),
      None, EntityCategory.CONFIG, True),

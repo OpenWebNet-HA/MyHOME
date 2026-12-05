@@ -13,6 +13,9 @@
       "calibrate_all_covers": {
         "default": "mdi:window-shutter-settings"
       },
+      "guided_cover_calibration": {
+        "default": "mdi:timer-play-outline"
+      },
       "tuner_seek_up": {
         "default": "mdi:fast-forward-outline"
       },
