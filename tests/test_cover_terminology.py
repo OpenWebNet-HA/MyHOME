@@ -16,10 +16,14 @@ SINGLE_QUOTED_PLACEHOLDER_RE = re.compile(r"'\{\w+\}'")
 REPAIR_ISSUE_KEYS = (
     "cover_calibration_cutoff",
     "cover_legacy_calibration_cutoff",
+    "cover_manual_calibration",
 )
 
-EXPECTED_FIX_FLOW_STEPS = {
+_SHARED_FIX_FLOW_STEPS = {
     "init",
+    "timed_start_choice",
+    "homing_open_stop",
+    "homing_open_retry",
     "timed_close_ready",
     "timed_close_stop",
     "timed_close_retry",
@@ -33,21 +37,75 @@ EXPECTED_FIX_FLOW_STEPS = {
     "reset_default",
 }
 
-EXPECTED_STEP_MENU_OPTIONS: dict[str, set[str]] = {
-    "init": {"timed_close_ready", "manual_entry", "reset_default"},
-    "timed_close_retry": {"timed_close_ready", "manual_entry"},
-    "timed_close_check": {"timed_open_ready", "timed_close_ready", "manual_entry"},
-    "timed_open_retry": {"timed_open_ready", "manual_entry"},
-    "timed_open_check": {"confirm_save", "timed_open_ready", "manual_entry"},
+EXPECTED_FIX_FLOW_STEPS: dict[str, set[str]] = {
+    "cover_calibration_cutoff": set(_SHARED_FIX_FLOW_STEPS),
+    "cover_legacy_calibration_cutoff": set(_SHARED_FIX_FLOW_STEPS),
+    "cover_manual_calibration": _SHARED_FIX_FLOW_STEPS
+    | {"select_cover", "saved_next", "reset_next"},
 }
-EXPECTED_ABORT_REASONS = {
+
+_SHARED_STEP_MENU_OPTIONS: dict[str, set[str]] = {
+    "init": {"timed_start_choice", "manual_entry", "reset_default"},
+    "timed_start_choice": {"timed_close_start", "timed_open_start", "homing_open_start"},
+    "homing_open_retry": {"homing_open_start", "timed_close_start", "manual_entry"},
+    "timed_close_retry": {"timed_close_ready", "manual_entry"},
+    "timed_close_check": {
+        "timed_open_ready",
+        "use_same_time",
+        "confirm_save",
+        "timed_close_ready",
+        "manual_entry",
+    },
+    "timed_open_retry": {"timed_open_ready", "manual_entry"},
+    "timed_open_check": {
+        "timed_close_ready",
+        "use_same_time",
+        "confirm_save",
+        "timed_open_ready",
+        "manual_entry",
+    },
+}
+
+EXPECTED_STEP_MENU_OPTIONS: dict[str, dict[str, set[str]]] = {
+    "cover_calibration_cutoff": dict(_SHARED_STEP_MENU_OPTIONS),
+    "cover_legacy_calibration_cutoff": dict(_SHARED_STEP_MENU_OPTIONS),
+    "cover_manual_calibration": {
+        **_SHARED_STEP_MENU_OPTIONS,
+        "init": _SHARED_STEP_MENU_OPTIONS["init"] | {"finish"},
+        "saved_next": {"select_cover", "finish"},
+        "reset_next": {"select_cover", "finish"},
+    },
+}
+
+BUTTON_PROMPTED_FORM_STEPS = {
+    "homing_open_stop",
+    "timed_close_ready",
+    "timed_close_stop",
+    "timed_open_ready",
+    "timed_open_stop",
+    "confirm_save",
+    "reset_default",
+}
+STALE_DEFAULT_SUBMIT_RE = re.compile(
+    r"\b(?:Submit|Valider|Soumettre|Invia|Verzenden)\b", re.IGNORECASE
+)
+
+_SHARED_ABORT_REASONS = {
     "cover_missing",
     "cover_unavailable",
     "cover_locked",
     "calibration_in_progress",
     "cover_reports_position",
+    "cover_not_calibratable",
     "save_failed",
 }
+
+EXPECTED_ABORT_REASONS: dict[str, set[str]] = {
+    "cover_calibration_cutoff": set(_SHARED_ABORT_REASONS),
+    "cover_legacy_calibration_cutoff": set(_SHARED_ABORT_REASONS),
+    "cover_manual_calibration": _SHARED_ABORT_REASONS | {"no_calibratable_covers"},
+}
+
 EXPECTED_ERRORS = {"invalid_travel_time", "cover_reports_position"}
 
 
@@ -128,23 +186,21 @@ def test_generic_who2_cover_terminology_across_locales_and_code() -> None:
                 f"{name}.{exc_key}: must reference full Settings -> System -> Repairs path: {msg}"
             )
 
-    # 4. Items 3 & 6b: Both new fixable Repair Issues satisfy hassfest schema & placeholder parity.
-    assert set(
-        PLACEHOLDER_RE.findall(
-            strings_data["issues"]["cover_calibration_cutoff"]["fix_flow"]["step"]["init"]["description"]
-        )
-    ) == {"name", "seconds", "limit"}
-    assert set(
-        PLACEHOLDER_RE.findall(
-            strings_data["issues"]["cover_legacy_calibration_cutoff"]["fix_flow"]["step"]["init"]["description"]
-        )
-    ) == {"name", "down", "up"}
-    expected_step_placeholders: dict[str, set[str]] = {
+    # 4. Items 3 & 6b: All three fixable cover calibration Repair Issues satisfy hassfest schema & placeholder parity.
+    expected_init_placeholders: dict[str, set[str]] = {
+        "cover_calibration_cutoff": {"name", "seconds", "limit"},
+        "cover_legacy_calibration_cutoff": {"name", "down", "up"},
+        "cover_manual_calibration": {"name"},
+    }
+    shared_step_placeholders: dict[str, set[str]] = {
+        "timed_start_choice": {"name"},
+        "homing_open_stop": {"name"},
+        "homing_open_retry": {"name"},
         "timed_close_ready": {"name"},
         "timed_close_stop": {"name"},
         "timed_close_retry": {"name"},
         "timed_close_check": {"name", "down"},
-        "timed_open_ready": {"name", "down"},
+        "timed_open_ready": {"name"},
         "timed_open_stop": {"name"},
         "timed_open_retry": {"name"},
         "timed_open_check": {"name", "up"},
@@ -152,10 +208,27 @@ def test_generic_who2_cover_terminology_across_locales_and_code() -> None:
         "confirm_save": {"name", "down", "up"},
         "reset_default": {"name"},
     }
+    expected_step_placeholders_by_issue: dict[str, dict[str, set[str]]] = {
+        "cover_calibration_cutoff": {
+            "init": expected_init_placeholders["cover_calibration_cutoff"],
+            **shared_step_placeholders,
+        },
+        "cover_legacy_calibration_cutoff": {
+            "init": expected_init_placeholders["cover_legacy_calibration_cutoff"],
+            **shared_step_placeholders,
+        },
+        "cover_manual_calibration": {
+            "select_cover": {"gateway"},
+            "init": expected_init_placeholders["cover_manual_calibration"],
+            **shared_step_placeholders,
+            "saved_next": {"name", "down", "up"},
+            "reset_next": {"name"},
+        },
+    }
     en_issue_placeholders: dict[str, dict[str, set[str]]] = {}
     for issue_key in REPAIR_ISSUE_KEYS:
         en_issue = strings_data["issues"][issue_key]
-        for step_id, expected_ph in expected_step_placeholders.items():
+        for step_id, expected_ph in expected_step_placeholders_by_issue[issue_key].items():
             step_obj = en_issue["fix_flow"]["step"][step_id]
             assert not PLACEHOLDER_RE.findall(step_obj["title"]), (
                 f"strings.{issue_key}.{step_id}.title must not contain placeholders"
@@ -182,10 +255,12 @@ def test_generic_who2_cover_terminology_across_locales_and_code() -> None:
 
             fix_flow = issue["fix_flow"]
             steps = fix_flow.get("step", {})
-            assert set(steps.keys()) == EXPECTED_FIX_FLOW_STEPS, (
+            expected_steps = EXPECTED_FIX_FLOW_STEPS[issue_key]
+            expected_menus = EXPECTED_STEP_MENU_OPTIONS[issue_key]
+            assert set(steps.keys()) == expected_steps, (
                 f"{name}.issues.{issue_key}: unexpected fix_flow steps {sorted(steps.keys())}"
             )
-            for menu_step, expected_opts in EXPECTED_STEP_MENU_OPTIONS.items():
+            for menu_step, expected_opts in expected_menus.items():
                 menu_opts = steps[menu_step].get("menu_options", {})
                 assert set(menu_opts.keys()) == expected_opts, (
                     f"{name}.issues.{issue_key}.{menu_step}: unexpected menu_options {sorted(menu_opts.keys())}"
@@ -198,23 +273,54 @@ def test_generic_who2_cover_terminology_across_locales_and_code() -> None:
                         f"{name}.issues.{issue_key}.{menu_step}.menu_options.{opt_key}: "
                         f"menu_options must not contain placeholders: {opt_label!r}"
                     )
+                assert "submit" not in steps[menu_step], (
+                    f"{name}.issues.{issue_key}.{menu_step}: menu step must not define 'submit'"
+                )
+            for form_step in expected_steps - set(expected_menus.keys()):
+                submit_label = steps[form_step].get("submit")
+                assert isinstance(submit_label, str) and submit_label.strip(), (
+                    f"{name}.issues.{issue_key}.{form_step}: form step must define a non-empty 'submit' label"
+                )
+                assert not PLACEHOLDER_RE.search(submit_label), (
+                    f"{name}.issues.{issue_key}.{form_step}: 'submit' must not contain placeholders: {submit_label!r}"
+                )
+                if form_step in BUTTON_PROMPTED_FORM_STEPS:
+                    assert f"**{submit_label}**" in steps[form_step]["description"], (
+                        f"{name}.issues.{issue_key}.{form_step}: description must reference '**{submit_label}**'"
+                    )
             assert "data" not in steps["timed_open_ready"], (
                 f"{name}.issues.{issue_key}.timed_open_ready must not expose reuse_down_for_up data"
             )
+            if issue_key == "cover_manual_calibration":
+                assert "cover" in steps["select_cover"].get("data", {}), (
+                    f"{name}.issues.{issue_key}.select_cover must define 'cover' field label"
+                )
             for form_step in ("manual_entry", "confirm_save"):
                 assert {"travel_time_down", "travel_time_up"} <= set(steps[form_step].get("data", {}).keys())
-            assert set(fix_flow.get("abort", {}).keys()) == EXPECTED_ABORT_REASONS
+            assert set(fix_flow.get("abort", {}).keys()) == EXPECTED_ABORT_REASONS[issue_key]
             assert set(fix_flow.get("error", {}).keys()) == EXPECTED_ERRORS
 
-            # Verify no single-quoted placeholders and exact placeholder parity with strings.json.
+            # Verify no single-quoted placeholders, no stale default Submit words, and exact placeholder parity.
             flat_issue = _flatten(issue)
             for leaf_key, text in flat_issue.items():
                 assert not SINGLE_QUOTED_PLACEHOLDER_RE.search(text), (
                     f"{name}.issues.{issue_key}.{leaf_key}: single-quoted placeholder breaks ICU/hassfest"
                 )
+                assert not STALE_DEFAULT_SUBMIT_RE.search(text), (
+                    f"{name}.issues.{issue_key}.{leaf_key}: stale default submit wording found in {text!r}"
+                )
             actual_placeholders = {k: set(PLACEHOLDER_RE.findall(v)) for k, v in flat_issue.items()}
             assert actual_placeholders == en_issue_placeholders[issue_key], (
                 f"{name}.issues.{issue_key}: placeholder mismatch vs strings.json"
+            )
+
+        target_opts = data.get("selector", {}).get("cover_manual_calibration_target", {}).get("options", {})
+        assert set(target_opts.keys()) == {"uncalibrated_suffix", "finish"}, (
+            f"{name}: missing selector.cover_manual_calibration_target.options keys"
+        )
+        for opt_k, opt_v in target_opts.items():
+            assert isinstance(opt_v, str) and opt_v.strip() and not PLACEHOLDER_RE.search(opt_v), (
+                f"{name}.selector.cover_manual_calibration_target.options.{opt_k}: invalid label {opt_v!r}"
             )
 
 

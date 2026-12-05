@@ -44,7 +44,7 @@ from .const import (
     LOGGER,
     SERVICE_CALIBRATE_COVER,
 )
-from .cover import is_native_point_cover
+from .cover import is_explicit_simple_cover, is_native_point_cover
 from .cover_calibration import (
     CalibrationCutoff,
     CalibrationInterrupted,
@@ -64,8 +64,10 @@ from .ignored import IgnoredAddresses
 from .myhome_device import MyHOMEEntity
 from .repairs import (
     async_create_cover_cutoff_issue,
+    async_create_cover_manual_calibration_issue,
     async_delete_cover_cutoff_issue,
     cover_calibration_notification_id,
+    cover_manual_calibration_notification_id,
     resolve_cover_label,
 )
 from .sound_source import source_address, tuner_source, uses_who22_commands
@@ -120,6 +122,8 @@ def _is_non_calibratable_cover(
     """Return True when a WHO=2 cover is known not to support timed travel-time calibration."""
     address = Address.from_device_id(device_id)
     if CoverScope.of(address.where, address.interface) is not None:
+        return True
+    if is_explicit_simple_cover(config_entry, device_id):
         return True
     return is_native_point_cover(
         hass, config_entry, gateway_mac, device_id, entity_id=entity_id
@@ -256,6 +260,7 @@ async def async_setup_entry(
 
     if gateway is not None:
         _buttons.append(CalibrateAllCoversButtonEntity(hass=hass, config_entry=config_entry, gateway=gateway))
+        _buttons.append(GuidedCoverCalibrationButtonEntity(hass=hass, config_entry=config_entry, gateway=gateway))
         options = getattr(config_entry, "options", None)
         if isinstance(options, Mapping) and not (
             runtime.is_follower and 16 not in runtime.delegated_whos and 22 not in runtime.delegated_whos
@@ -799,11 +804,10 @@ class CalibrateCoverButtonEntity(ButtonEntity, MyHOMEEntity):
             self.hass.async_create_background_task(_run_calibration(), name=task_name)
 
 
-class CalibrateAllCoversButtonEntity(ButtonEntity):
-    """Run myhome.calibrate_cover for every timed cover of this gateway, one after another."""
+class _GatewayCoverCalibrationButtonBase(ButtonEntity):
+    """Shared gateway-device configuration button tracking calibratable WHO=2 covers."""
 
     _attr_has_entity_name = True
-    _attr_translation_key = "calibrate_all_covers"
     _attr_entity_category = EntityCategory.CONFIG
     _attr_should_poll = False
 
@@ -812,11 +816,12 @@ class CalibrateAllCoversButtonEntity(ButtonEntity):
         hass: HomeAssistant,
         config_entry: MyHOMEConfigEntry,
         gateway: MyHOMEGatewayHandler,
+        unique_suffix: str,
     ) -> None:
         self.hass = hass
         self._config_entry = config_entry
         self._gateway_handler = gateway
-        self._attr_unique_id = f"{gateway.mac}-calibrate-all-covers"
+        self._attr_unique_id = f"{gateway.mac}-{unique_suffix}"
         self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, gateway.unique_id)})
 
     async def async_added_to_hass(self) -> None:
@@ -869,6 +874,7 @@ class CalibrateAllCoversButtonEntity(ButtonEntity):
     def _cover_entity_ids(self) -> list[str]:
         registry = er.async_get(self.hass)
         entry_mac = str(self._config_entry.data.get(CONF_MAC, self._gateway_handler.mac))
+        ignored = IgnoredAddresses.from_config_entry(self._config_entry)
         result: list[str] = []
         for e in er.async_entries_for_config_entry(registry, self._config_entry.entry_id):
             if e.domain != "cover" or e.disabled:
@@ -878,9 +884,14 @@ class CalibrateAllCoversButtonEntity(ButtonEntity):
             )
             if who is not None and who != "2":
                 continue
-            if device_id and is_exposed_on_bus(self.hass, self._config_entry, 2, device_id):
+            if not device_id:
                 continue
-            if device_id and _is_non_calibratable_cover(
+            address = Address.from_device_id(device_id)
+            if ignored.is_ignored(2, address.where, address.interface):
+                continue
+            if is_exposed_on_bus(self.hass, self._config_entry, 2, device_id):
+                continue
+            if _is_non_calibratable_cover(
                 self.hass,
                 self._config_entry,
                 self._gateway_handler.mac,
@@ -890,6 +901,20 @@ class CalibrateAllCoversButtonEntity(ButtonEntity):
                 continue
             result.append(e.entity_id)
         return sorted(result)
+
+
+class CalibrateAllCoversButtonEntity(_GatewayCoverCalibrationButtonBase):
+    """Run myhome.calibrate_cover for every timed cover of this gateway, one after another."""
+
+    _attr_translation_key = "calibrate_all_covers"
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        config_entry: MyHOMEConfigEntry,
+        gateway: MyHOMEGatewayHandler,
+    ) -> None:
+        super().__init__(hass, config_entry, gateway, unique_suffix="calibrate-all-covers")
 
     async def async_press(self) -> None:
         if not self.available:
@@ -1032,6 +1057,41 @@ class CalibrateAllCoversButtonEntity(ButtonEntity):
         task_name = f"myhome_calibrate_all_covers_{self._gateway_handler.mac}"
         cfg_entry.async_create_background_task(
             self.hass, _run_batch(), name=task_name
+        )
+
+
+class GuidedCoverCalibrationButtonEntity(_GatewayCoverCalibrationButtonBase):
+    """Open the guided Start -> Stop cover calibration repair dialog for this gateway."""
+
+    _attr_translation_key = "guided_cover_calibration"
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        config_entry: MyHOMEConfigEntry,
+        gateway: MyHOMEGatewayHandler,
+    ) -> None:
+        super().__init__(hass, config_entry, gateway, unique_suffix="guided-cover-calibration")
+
+    async def async_press(self) -> None:
+        if not self.available:
+            LOGGER.warning(
+                "%s Cannot start guided cover calibration: gateway unavailable or no calibratable covers present.",
+                self._gateway_handler.log_id,
+            )
+            return
+        entry_id = self._config_entry.entry_id
+        gateway_name = str(self._config_entry.title or self._gateway_handler.name or "MyHOME")
+        async_create_cover_manual_calibration_issue(
+            self.hass,
+            entry_id,
+            gateway_name=gateway_name,
+        )
+        persistent_notification.async_create(
+            self.hass,
+            "Guided Start → Stop cover calibration is ready.\n\n[Open guided calibration dialog](/config/repairs)",
+            title=f"Guided cover calibration: {gateway_name}",
+            notification_id=cover_manual_calibration_notification_id(entry_id),
         )
 
 

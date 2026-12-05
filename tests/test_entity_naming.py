@@ -84,6 +84,7 @@ EXPECTED = {
     "button.kitchen_light_unlock": "Kitchen Light Unlock",
     "button.bedroom_shutter_calibrate_travel_time": "Bedroom Shutter Calibrate travel time",
     "button.f454_gateway_calibrate_all_covers": "F454 Gateway Calibrate all covers",
+    "button.f454_gateway_guided_cover_calibration": "F454 Gateway Guided cover calibration",
 }
 DISABLED_BY_DEFAULT = {
     "sensor.house_energy_today": "Energy (today)",

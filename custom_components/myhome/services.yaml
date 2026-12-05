@@ -146,13 +146,30 @@ sweep_bus:
 calibrate_cover:
   name: Calibrate cover travel time
   description: >-
-    Measures a timed cover's up and down travel times on the SCS bus and stores them.
-    The cover is driven fully up, then fully down (timed), then fully up again (timed).
-    Covers are calibrated one at a time per gateway. Do not run while the cover must stay put.
+    Measures a timed cover's up and down travel times on the SCS bus and stores them,
+    or opens the guided Start → Stop calibration dialog in Settings → System → Repairs.
+    In automatic mode the cover is driven fully up, then fully down (timed), then fully
+    up again (timed). Covers are calibrated one at a time per gateway. Do not run in
+    automatic mode while the cover must stay put.
   target:
     entity:
       domain: cover
       integration: myhome
+  fields:
+    mode:
+      name: Calibration mode
+      description: >-
+        Choose automatic on-bus calibration (auto) or create a guided Start → Stop
+        repair dialog in Settings → System → Repairs (guided) without moving the cover.
+      required: false
+      default: auto
+      example: auto
+      selector:
+        select:
+          translation_key: cover_calibration_mode
+          options:
+            - auto
+            - guided
 
 stop_cover_calibration:
   name: Stop cover calibration

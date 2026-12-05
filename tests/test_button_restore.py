@@ -241,6 +241,7 @@ def test_entity_icon_translations_not_hardcoded(hass):
         CalibrateCoverButtonEntity,
         DisableCommandButtonEntity,
         EnableCommandButtonEntity,
+        GuidedCoverCalibrationButtonEntity,
     )
     from custom_components.myhome.number import MyHOMECoverMinPositionDeltaNumber
     from custom_components.myhome.switch import MyHOMEInvertSwitch
@@ -272,6 +273,7 @@ def test_entity_icon_translations_not_hardcoded(hass):
             ),
         ),
         ("button", CalibrateAllCoversButtonEntity(hass=hass, config_entry=entry, gateway=gateway)),
+        ("button", GuidedCoverCalibrationButtonEntity(hass=hass, config_entry=entry, gateway=gateway)),
         (
             "number",
             MyHOMECoverMinPositionDeltaNumber(
