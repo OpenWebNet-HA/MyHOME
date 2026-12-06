@@ -435,3 +435,99 @@ bus_recording_status:
       example: "00:03:50:00:00:01"
       selector:
         text:
+
+announce:
+  name: Play audio announcement
+  description: >-
+    Plays a TTS message or audio clip across one or more MyHOME audio zones,
+    optionally prepending a chime merged into a single gapless stream, then
+    atomically restores prior amplifier power, matrix sources, volumes, and groups.
+  target:
+    entity:
+      domain: media_player
+      integration: myhome
+  fields:
+    message:
+      name: Message
+      description: Text to synthesize via Text-to-Speech (mutually exclusive with media_content_id).
+      example: "Dinner is ready!"
+      selector:
+        text:
+          multiline: true
+    tts_entity:
+      name: TTS entity
+      description: Text-to-Speech entity to synthesize message (required when message is set and no default TTS engine is configured).
+      example: "tts.piper"
+      selector:
+        entity:
+          domain: tts
+    language:
+      name: Language
+      description: Optional language override passed to the TTS engine (e.g. nl-NL, en-US).
+      example: "en-US"
+      selector:
+        text:
+    tts_options:
+      name: TTS options
+      description: Optional engine-specific TTS options (for example voice name).
+      selector:
+        object:
+    media_content_id:
+      name: Media content ID
+      description: Audio URL, /local/... path, or media-source:// URI to play (mutually exclusive with message).
+      example: "media-source://media_source/local/alerts/doorbell.mp3"
+      selector:
+        text:
+    media_content_type:
+      name: Media content type
+      description: Media MIME or HA content type for media_content_id.
+      default: music
+      example: music
+      selector:
+        text:
+    pre_announce_url:
+      name: Pre-announce chime URL
+      description: Optional chime URL, /local/... path, or media-source:// URI merged ahead of the announcement into a single stream.
+      example: "/local/sounds/chime.mp3"
+      selector:
+        text:
+    volume:
+      name: Announcement volume
+      description: Temporary amplifier volume (0.0–1.0) applied to targeted zones during the announcement.
+      example: 0.65
+      selector:
+        number:
+          min: 0.0
+          max: 1.0
+          step: 0.05
+          mode: slider
+    restore:
+      name: Restore previous state
+      description: Restore pre-announcement amplifier power, matrix sources, volumes, and groups after playback.
+      default: true
+      selector:
+        boolean:
+    lead_in_ms:
+      name: Lead-in silence
+      description: Optional leading silence (0–2000 ms, default 500 ms) prepended before the chime/speech when merging audio so warm Cast/network DAC output unmute (~300–500 ms) never clips the opening of the announcement.
+      default: 500
+      example: 500
+      selector:
+        number:
+          min: 0
+          max: 2000
+          step: 50
+          unit_of_measurement: ms
+          mode: box
+    timeout:
+      name: Playback timeout
+      description: Maximum seconds to wait for announcement playback to finish before restoring hardware state (5–300 s).
+      default: 60
+      example: 60
+      selector:
+        number:
+          min: 5
+          max: 300
+          step: 1
+          unit_of_measurement: s
+          mode: box
