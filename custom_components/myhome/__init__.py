@@ -28,6 +28,7 @@ from .const import (
     CONF_PLATFORMS,
     CONF_REAPPLY_ACTUATOR_LOCKS,
     CONF_WORKER_COUNT,
+    DATA_ANNOUNCE_AUDIO_VIEW,
     DATA_OWND_VERSION,
     DOMAIN,
     INTEGRATION_VERSION,
@@ -545,8 +546,18 @@ async def async_unload_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> b
     if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         return False
 
-    hass.data.get(DOMAIN, {}).pop(entry.data.get(CONF_MAC), None)
+    domain_data = hass.data.get(DOMAIN, {})
+    domain_data.pop(entry.data.get(CONF_MAC), None)
     setattr(entry, "runtime_data", None)
+    if not any(
+        e.entry_id != entry.entry_id and e.state is ConfigEntryState.LOADED
+        for e in hass.config_entries.async_entries(DOMAIN)
+    ):
+        from .media_player_announce import MyHOMEAnnounceAudioView
+
+        view = domain_data.get(DATA_ANNOUNCE_AUDIO_VIEW)
+        if isinstance(view, MyHOMEAnnounceAudioView):
+            view.clear()
 
     include_primary = getattr(entry, "disabled_by", None) is not None
     if not isinstance(runtime, MyHOMERuntimeData):
