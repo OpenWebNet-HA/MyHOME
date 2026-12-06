@@ -105,6 +105,9 @@
     },
     "bus_recording_status": {
       "service": "mdi:clipboard-pulse-outline"
+    },
+    "announce": {
+      "service": "mdi:bullhorn-outline"
     }
   }
 }

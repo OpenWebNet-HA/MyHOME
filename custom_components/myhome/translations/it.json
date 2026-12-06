@@ -647,6 +647,56 @@
           "description": "L'indirizzo MAC del gateway (facoltativo; predefinito gateway principale)."
         }
       }
+    },
+    "announce": {
+      "name": "Riproduci annuncio audio",
+      "description": "Riproduce un messaggio TTS o un clip audio su una o più zone audio MyHOME, anteponendo facoltativamente un segnale acustico unito in un unico flusso continuo, quindi ripristina atomicamente alimentazione degli amplificatori, sorgenti della matrice, volumi e gruppi precedenti.",
+      "fields": {
+        "message": {
+          "name": "Messaggio",
+          "description": "Testo da sintetizzare tramite sintesi vocale TTS (mutuamente esclusivo con media_content_id)."
+        },
+        "tts_entity": {
+          "name": "Entità TTS",
+          "description": "Entità di sintesi vocale per generare il messaggio (obbligatoria quando message è impostato e non è configurato alcun motore TTS predefinito)."
+        },
+        "language": {
+          "name": "Lingua",
+          "description": "Lingua facoltativa passata al motore TTS (es. it-IT, en-US)."
+        },
+        "tts_options": {
+          "name": "Opzioni TTS",
+          "description": "Opzioni facoltative specifiche del motore TTS (ad esempio il nome della voce)."
+        },
+        "media_content_id": {
+          "name": "ID contenuto multimediale",
+          "description": "URL audio, percorso /local/... o URI media-source:// da riprodurre (mutuamente esclusivo con message)."
+        },
+        "media_content_type": {
+          "name": "Tipo di contenuto multimediale",
+          "description": "Tipo MIME o tipo di contenuto Home Assistant per media_content_id."
+        },
+        "pre_announce_url": {
+          "name": "URL del segnale di pre-annuncio",
+          "description": "URL facoltativo di un segnale acustico, percorso /local/... o URI media-source:// unito prima dell'annuncio in un unico flusso."
+        },
+        "volume": {
+          "name": "Volume annuncio",
+          "description": "Volume temporaneo degli amplificatori (0,0–1,0) applicato alle zone selezionate durante l'annuncio."
+        },
+        "restore": {
+          "name": "Ripristina stato precedente",
+          "description": "Ripristina alimentazione degli amplificatori, sorgenti della matrice, volumi e gruppi precedenti al termine della riproduzione."
+        },
+        "lead_in_ms": {
+          "name": "Silenzio iniziale",
+          "description": "Silenzio iniziale facoltativo (0–2000 ms, predefinito 500 ms) anteposto al segnale/messaggio durante l'unione audio affinché lo sblocco dell'uscita DAC Cast/di rete (~300–500 ms) non tagli l'inizio dell'annuncio."
+        },
+        "timeout": {
+          "name": "Timeout di riproduzione",
+          "description": "Secondi massimi di attesa del completamento dell'annuncio prima di ripristinare lo stato hardware (5–300 s)."
+        }
+      }
     }
   },
   "issues": {
@@ -1191,6 +1241,24 @@
     },
     "bus_recording_io_error": {
       "message": "Impossibile avviare la registrazione della traccia del bus a causa di un errore di I/O su disco; verifica i permessi e lo spazio disponibile su disco"
+    },
+    "announce_no_target_zones": {
+      "message": "Nessuna zona audio MyHOME valida selezionata; le sorgenti tuner FM non possono riprodurre annunci"
+    },
+    "announce_no_decoders": {
+      "message": "Nessun decoder di streaming configurato su {entry_title}; associa almeno un decoder nelle opzioni dell'integrazione per abilitare gli annunci"
+    },
+    "announce_invalid_source": {
+      "message": "Specifica message oppure media_content_id, ma non entrambi"
+    },
+    "announce_queue_full": {
+      "message": "La coda degli annunci è piena ({max_pending} annunci in sospeso); riprova al termine dell'annuncio corrente"
+    },
+    "announce_bus_unreachable": {
+      "message": "{entity_id}: impossibile inviare i comandi di annuncio sul bus SCS; lo stato hardware è stato ripristinato"
+    },
+    "announce_tts_unavailable": {
+      "message": "Impossibile risolvere l'audio di sintesi vocale per l'annuncio: {reason}"
     }
   },
   "entity": {

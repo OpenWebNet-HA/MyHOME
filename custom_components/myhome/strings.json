@@ -647,6 +647,56 @@
           "description": "The gateway's MAC address (optional; defaults to primary gateway)."
         }
       }
+    },
+    "announce": {
+      "name": "Play audio announcement",
+      "description": "Plays a TTS message or audio clip across one or more MyHOME audio zones, optionally prepending a chime merged into a single gapless stream, then atomically restores prior amplifier power, matrix sources, volumes, and groups.",
+      "fields": {
+        "message": {
+          "name": "Message",
+          "description": "Text to synthesize via Text-to-Speech (mutually exclusive with media_content_id)."
+        },
+        "tts_entity": {
+          "name": "TTS entity",
+          "description": "Text-to-Speech entity to synthesize message (required when message is set and no default TTS engine is configured)."
+        },
+        "language": {
+          "name": "Language",
+          "description": "Optional language override passed to the TTS engine (e.g. nl-NL, en-US)."
+        },
+        "tts_options": {
+          "name": "TTS options",
+          "description": "Optional engine-specific TTS options (for example voice name)."
+        },
+        "media_content_id": {
+          "name": "Media content ID",
+          "description": "Audio URL, /local/... path, or media-source:// URI to play (mutually exclusive with message)."
+        },
+        "media_content_type": {
+          "name": "Media content type",
+          "description": "Media MIME or HA content type for media_content_id."
+        },
+        "pre_announce_url": {
+          "name": "Pre-announce chime URL",
+          "description": "Optional chime URL, /local/... path, or media-source:// URI merged ahead of the announcement into a single stream."
+        },
+        "volume": {
+          "name": "Announcement volume",
+          "description": "Temporary amplifier volume (0.0–1.0) applied to targeted zones during the announcement."
+        },
+        "restore": {
+          "name": "Restore previous state",
+          "description": "Restore pre-announcement amplifier power, matrix sources, volumes, and groups after playback."
+        },
+        "lead_in_ms": {
+          "name": "Lead-in silence",
+          "description": "Optional leading silence (0–2000 ms, default 500 ms) prepended before the chime/speech when merging audio so warm Cast/network DAC output unmute (~300–500 ms) never clips the opening of the announcement."
+        },
+        "timeout": {
+          "name": "Playback timeout",
+          "description": "Maximum seconds to wait for announcement playback to finish before restoring hardware state (5–300 s)."
+        }
+      }
     }
   },
   "issues": {
@@ -1191,6 +1241,24 @@
     },
     "bus_recording_io_error": {
       "message": "Failed to start bus trace recording due to a disk I/O error; check storage permissions and available disk space"
+    },
+    "announce_no_target_zones": {
+      "message": "No valid MyHOME audio zone entities were selected; FM tuner sources cannot play announcements"
+    },
+    "announce_no_decoders": {
+      "message": "No streaming decoders are configured on {entry_title}; map at least one decoder in the integration options to enable announcements"
+    },
+    "announce_invalid_source": {
+      "message": "Specify either message or media_content_id, but not both"
+    },
+    "announce_queue_full": {
+      "message": "Announcement queue is full ({max_pending} pending announcements); try again once the current announcement finishes"
+    },
+    "announce_bus_unreachable": {
+      "message": "{entity_id}: could not deliver announcement commands to the SCS bus; hardware state was restored"
+    },
+    "announce_tts_unavailable": {
+      "message": "Could not resolve Text-to-Speech audio for the announcement: {reason}"
     }
   },
   "entity": {

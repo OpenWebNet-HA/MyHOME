@@ -670,6 +670,135 @@ cards:
 
 ---
 
+## 📢 Recipe 8: House Intercom Panel
+
+Turn any Home Assistant dashboard into a whole-home intercom for your BTicino `WHO = 16` speakers using [`myhome.announce`](services.md#21-myhomeannounce) and built-in stock Lovelace cards (zero custom cards required). When you broadcast a message, MyHOME wakes sleeping rooms, routes the matrix, merges an optional chime with `lead_in_ms` silence, plays your TTS announcement, and atomically restores every room's prior power state, source (FM Radio or Music Assistant), volume, and speaker group.
+
+### 1. Helpers (`configuration.yaml` or **Settings → Devices & Services → Helpers**)
+
+```yaml
+input_text:
+  intercom_message:
+    name: Intercom message
+    icon: mdi:message-text-outline
+    max: 255
+
+input_number:
+  intercom_volume:
+    name: Intercom volume
+    icon: mdi:volume-high
+    min: 0.1
+    max: 1.0
+    step: 0.05
+    initial: 0.65
+
+input_boolean:
+  intercom_living_room:
+    name: Living Room
+    icon: mdi:sofa
+    initial: true
+  intercom_kitchen:
+    name: Kitchen
+    icon: mdi:silverware-fork-knife
+    initial: true
+  intercom_hallway:
+    name: Hallway
+    icon: mdi:door
+    initial: false
+```
+
+### 2. Broadcast Script (`scripts.yaml`)
+
+```yaml
+send_house_announcement:
+  alias: Send house intercom announcement
+  fields:
+    message:
+      description: Optional preset message (falls back to input_text.intercom_message)
+      selector:
+        text:
+  sequence:
+    - variables:
+        text: >-
+          {{ message if message is defined and message | trim != '' else states('input_text.intercom_message') | trim }}
+        targets: >-
+          {% set rooms = [] %}
+          {% if is_state('input_boolean.intercom_living_room', 'on') %}
+            {% set rooms = rooms + ['media_player.living_room_sound'] %}
+          {% endif %}
+          {% if is_state('input_boolean.intercom_kitchen', 'on') %}
+            {% set rooms = rooms + ['media_player.kitchen_sound'] %}
+          {% endif %}
+          {% if is_state('input_boolean.intercom_hallway', 'on') %}
+            {% set rooms = rooms + ['media_player.hallway_sound'] %}
+          {% endif %}
+          {{ rooms }}
+    - condition: template
+      value_template: "{{ text != '' and targets | length > 0 }}"
+    - action: myhome.announce
+      target:
+        entity_id: "{{ targets }}"
+      data:
+        message: "{{ text }}"
+        tts_entity: tts.piper
+        pre_announce_url: "/local/sounds/chime.mp3"   # Optional: supply your own chime file
+        volume: "{{ states('input_number.intercom_volume') | float(0.65) }}"
+        lead_in_ms: 500
+        restore: true
+```
+
+### 3. Dashboard Card (Stock Lovelace Cards Only)
+
+```yaml
+type: vertical-stack
+cards:
+  - type: entities
+    title: 📢 House Intercom
+    show_header_toggle: false
+    entities:
+      - entity: input_text.intercom_message
+        name: Message
+      - entity: input_number.intercom_volume
+        name: Announcement volume
+      - type: divider
+      - entity: input_boolean.intercom_living_room
+      - entity: input_boolean.intercom_kitchen
+      - entity: input_boolean.intercom_hallway
+      - type: button
+        name: Broadcast message
+        icon: mdi:bullhorn-outline
+        action_name: Announce
+        tap_action:
+          action: perform-action
+          perform_action: script.send_house_announcement
+
+  - type: grid
+    columns: 2
+    square: false
+    cards:
+      - type: button
+        name: Dinner is ready
+        icon: mdi:silverware-fork-knife
+        tap_action:
+          action: perform-action
+          perform_action: script.send_house_announcement
+          data:
+            message: "Dinner is ready!"
+      - type: button
+        name: Leaving in 5 minutes
+        icon: mdi:car-outline
+        tap_action:
+          action: perform-action
+          perform_action: script.send_house_announcement
+          data:
+            message: "We are leaving in five minutes."
+```
+
+> [!TIP]
+> **Doorbell Chime Automation**: To automatically broadcast a doorbell chime or spoken alert across your BTicino speakers whenever the `WHO = 6` / `WHO = 8` entrance panel rings, import the bundled `blueprints/automation/myhome/doorbell_audio_announcement.yaml` automation blueprint.
+
+---
+
 ## 🤝 Join In & Share Your Creations!
 
 Every MyHOME installation is unique! Do you have a custom card layout, Mushroom card setup, floorplan SVG, or automation dashboard that you are proud of?

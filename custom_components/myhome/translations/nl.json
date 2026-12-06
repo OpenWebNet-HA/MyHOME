@@ -647,6 +647,56 @@
           "description": "Het MAC-adres van de gateway (optioneel; standaard de primaire gateway)."
         }
       }
+    },
+    "announce": {
+      "name": "Audio-aankondiging afspelen",
+      "description": "Speelt een TTS-bericht of audiofragment af over een of meer MyHOME-audiozones, optioneel voorafgegaan door een beltoon samengevoegd tot één doorlopende stream, en herstelt daarna atomisch de vorige versterkerstatus, matrixbronnen, volumes en groepen.",
+      "fields": {
+        "message": {
+          "name": "Bericht",
+          "description": "Tekst om via tekst-naar-spraak (TTS) uit te spreken (sluit media_content_id uit)."
+        },
+        "tts_entity": {
+          "name": "TTS-entiteit",
+          "description": "Tekst-naar-spraak-entiteit om het bericht te genereren (vereist wanneer message is opgegeven en er geen standaard TTS-engine is ingesteld)."
+        },
+        "language": {
+          "name": "Taal",
+          "description": "Optionele taaloverschrijving voor de TTS-engine (bijv. nl-NL, en-US)."
+        },
+        "tts_options": {
+          "name": "TTS-opties",
+          "description": "Optionele engine-specifieke TTS-opties (bijvoorbeeld een stemnaam)."
+        },
+        "media_content_id": {
+          "name": "Media-inhouds-ID",
+          "description": "Audio-URL, /local/...-pad of media-source://-URI om af te spelen (sluit message uit)."
+        },
+        "media_content_type": {
+          "name": "Type media-inhoud",
+          "description": "MIME-type of Home Assistant-inhoudstype voor media_content_id."
+        },
+        "pre_announce_url": {
+          "name": "URL voor vooraankondigingsgeluid",
+          "description": "Optionele beltoon-URL, /local/...-pad of media-source://-URI die vóór de aankondiging tot één stream wordt samengevoegd."
+        },
+        "volume": {
+          "name": "Aankondigingsvolume",
+          "description": "Tijdelijk versterkervolume (0,0–1,0) dat tijdens de aankondiging op de doelzones wordt toegepast."
+        },
+        "restore": {
+          "name": "Vorige status herstellen",
+          "description": "Herstelt na het afspelen de versterkervoeding, matrixbronnen, volumes en groepen van vóór de aankondiging."
+        },
+        "lead_in_ms": {
+          "name": "Aanloopstilte",
+          "description": "Optionele stilte vooraf (0–2000 ms, standaard 500 ms) vóór het geluid of de spraak bij het samenvoegen, zodat het vrijgeven van een warme Cast-/netwerk-DAC-uitgang (~300–500 ms) het begin nooit afsnijdt."
+        },
+        "timeout": {
+          "name": "Afspeeltime-out",
+          "description": "Maximaal aantal seconden om te wachten tot de aankondiging is afgelopen voordat de hardwarestatus wordt hersteld (5–300 s)."
+        }
+      }
     }
   },
   "issues": {
@@ -1191,6 +1241,24 @@
     },
     "bus_recording_io_error": {
       "message": "Kan bustrace-opname niet starten vanwege een schijf-I/O-fout; controleer de schrijfrechten en beschikbare schijfruimte"
+    },
+    "announce_no_target_zones": {
+      "message": "Geen geldige MyHOME-audiozones geselecteerd; FM-tunerbronnen kunnen geen aankondigingen afspelen"
+    },
+    "announce_no_decoders": {
+      "message": "Er zijn geen streaming-decoders geconfigureerd op {entry_title}; koppel minstens één decoder in de integratie-opties om aankondigingen in te schakelen"
+    },
+    "announce_invalid_source": {
+      "message": "Geef óf message óf media_content_id op, maar niet beide"
+    },
+    "announce_queue_full": {
+      "message": "De wachtrij voor aankondigingen is vol ({max_pending} wachtende aankondigingen); probeer het opnieuw zodra de huidige aankondiging is afgelopen"
+    },
+    "announce_bus_unreachable": {
+      "message": "{entity_id}: kon de aankondigingsopdrachten niet op de SCS-bus afleveren; de hardwarestatus is hersteld"
+    },
+    "announce_tts_unavailable": {
+      "message": "Kon de tekst-naar-spraak-audio voor de aankondiging niet ophalen: {reason}"
     }
   },
   "entity": {
