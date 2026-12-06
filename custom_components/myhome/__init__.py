@@ -5,12 +5,19 @@ import hashlib
 import os
 from typing import Any
 
+from homeassistant.config_entries import (
+    SIGNAL_CONFIG_ENTRY_CHANGED,
+    ConfigEntry,
+    ConfigEntryChange,
+    ConfigEntryState,
+)
 from homeassistant.const import CONF_HOST, CONF_MAC
-from homeassistant.core import Event, HomeAssistant
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from .const import (
     CONF_BROADCAST_RESYNC,
@@ -19,6 +26,7 @@ from .const import (
     CONF_EXPOSE,
     CONF_GENERATE_EVENTS,
     CONF_PLATFORMS,
+    CONF_REAPPLY_ACTUATOR_LOCKS,
     CONF_WORKER_COUNT,
     DATA_OWND_VERSION,
     DOMAIN,
@@ -37,21 +45,31 @@ from .legacy_yaml import load_legacy_myhome_yaml
 from .migrate import migrate_entry_and_registries, prune_stale_devices
 from .services import async_setup_services
 from .thermo_switch import load_thermo_switch_subentries
-from .topology import async_check_primary_links
+from .topology import async_check_primary_links, entry_for_mac, entry_primary_mac
+from .trace_recorder import async_cleanup_entry_trace_state, trace_recorder_of
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
-def _get_card_url(card_path: str, base_url: str = "/myhome_static/myhome-bus-card.js") -> str:
-    """Return versioned URL with content hash for Lovelace card cache-busting."""
+def _get_card_info(
+    card_path: str, base_url: str = "/myhome_static/myhome-bus-card.js"
+) -> tuple[str, bool]:
+    """Return ``(versioned_url, card_exists)`` off the event loop."""
+    exists = False
     try:
-        if os.path.isfile(card_path):
+        exists = os.path.isfile(card_path)
+        if exists:
             with open(card_path, "rb") as f:
                 content_hash = hashlib.sha256(f.read()).hexdigest()[:8]
-            return f"{base_url}?v={content_hash}"
+            return f"{base_url}?v={content_hash}", True
     except Exception as err:
         LOGGER.debug("Could not compute card content hash: %s", err)
-    return base_url
+    return base_url, exists
+
+
+def _get_card_url(card_path: str, base_url: str = "/myhome_static/myhome-bus-card.js") -> str:
+    """Return versioned URL with content hash for Lovelace card cache-busting."""
+    return _get_card_info(card_path, base_url)[0]
 
 
 async def _async_register_lovelace_resource(hass: HomeAssistant, url_path: str) -> bool:
@@ -143,11 +161,13 @@ async def _async_register_frontend(hass: HomeAssistant) -> None:
 
     card_path = os.path.join(os.path.dirname(__file__), "frontend", "myhome-bus-card.js")
     static_url = "/myhome_static/myhome-bus-card.js"
-    versioned_url = await hass.async_add_executor_job(_get_card_url, card_path, static_url)
+    versioned_url, card_exists = await hass.async_add_executor_job(
+        _get_card_info, card_path, static_url
+    )
 
     http = getattr(hass, "http", None)
     if not domain_data.get("_frontend_registered"):
-        if http is not None and os.path.isfile(card_path):
+        if http is not None and card_exists:
             frontend_dir = os.path.dirname(card_path)
             from homeassistant.components.http.server import StaticPathConfig
 
@@ -159,11 +179,12 @@ async def _async_register_frontend(hass: HomeAssistant) -> None:
             except Exception as err:  # already registered after a reload, or http not ready
                 LOGGER.debug("Static path registration for the bus-monitor card skipped: %s", err)
 
-            try:
-                from homeassistant.components import frontend
-                frontend.add_extra_js_url(hass, versioned_url)
-            except Exception as e:
-                LOGGER.debug("Could not add extra js url for Lovelace card: %s", e)
+            if "frontend" in hass.config.components:
+                try:
+                    from homeassistant.components import frontend
+                    frontend.add_extra_js_url(hass, versioned_url)
+                except Exception as e:
+                    LOGGER.debug("Could not add extra js url for Lovelace card: %s", e)
 
             domain_data["_frontend_registered"] = True
 
@@ -261,6 +282,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> bo
         entry.options.get(CONF_GENERATE_EVENTS, False)
     )
     _broadcast_resync = entry.options.get(CONF_BROADCAST_RESYNC, True)
+    _reapply_actuator_locks = entry.options.get(CONF_REAPPLY_ACTUATOR_LOCKS, False)
 
     # Migrations for config entry, entity registry, and device registry
     migrate_entry_and_registries(hass, entry, configured_platforms)
@@ -270,6 +292,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> bo
         config_entry=entry,
         generate_events=_generate_events,
         broadcast_resync=_broadcast_resync,
+        reapply_actuator_locks=_reapply_actuator_locks,
     )
     runtime = MyHOMERuntimeData(
         gateway=gateway,
@@ -358,6 +381,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> bo
         "bus_monitor": runtime.bus_monitor,
     }
     async_check_primary_links(hass)
+    if (recorder := trace_recorder_of(gateway)) is not None:
+        await recorder.async_resume_if_needed()
 
     # Start consumers before the platforms enqueue their initial status
     # requests.  With a bounded command queue, forwarding a large plant before
@@ -379,6 +404,33 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> bo
     # Prune companions when any MyHOME entity (enabled or disabled) is manually deleted
     install_removed_entity_companion_pruner(hass, entry)
 
+    # Reload the gateway when a subentry (expose / thermo_switch) is deleted in the UI.
+    # HA's config_subentry_delete dispatches SIGNAL_CONFIG_ENTRY_CHANGED without reloading,
+    # while OptionsFlowWithReload forbids entry.add_update_listener() (HA 2026.12).
+    known_subentry_ids: set[str] = set(getattr(entry, "subentries", None) or ())
+
+    @callback
+    def _on_config_entry_changed(
+        change_type: ConfigEntryChange, changed_entry: ConfigEntry
+    ) -> None:
+        if (
+            change_type is not ConfigEntryChange.UPDATED
+            or changed_entry.entry_id != entry.entry_id
+        ):
+            return
+        current_ids = set(getattr(changed_entry, "subentries", None) or ())
+        removed_ids = known_subentry_ids - current_ids
+        known_subentry_ids.clear()
+        known_subentry_ids.update(current_ids)
+        if removed_ids and changed_entry.state is ConfigEntryState.LOADED:
+            hass.config_entries.async_schedule_reload(entry.entry_id)
+
+    entry.async_on_unload(
+        async_dispatcher_connect(
+            hass, SIGNAL_CONFIG_ENTRY_CHANGED, _on_config_entry_changed
+        )
+    )
+
     # Every platform is now subscribed to gateway messages, so discovery replies
     # can no longer be lost.  Queued from a task because the bounded command
     # queue may still be full of the platforms' own status requests.
@@ -388,6 +440,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> bo
 
     # Prune orphaned devices with 0 entities from the device registry
     prune_stale_devices(hass, entry, gateway_device_entry, gateway)
+
+    # If a re-enabled/newly loaded secondary now gives a refusing primary (F455/F450)
+    # outbound WHO=14 capability, reload the primary once so Lock/Unlock buttons appear.
+    if gateway.is_secondary:
+        pri_gw = gateway._get_primary_gateway()
+        pri_entry = getattr(pri_gw, "config_entry", None) if pri_gw is not None else None
+        if (
+            pri_gw is not None
+            and pri_entry is not None
+            and getattr(pri_entry, "state", None) is ConfigEntryState.LOADED
+            and getattr(pri_gw, "_who14_buttons_enabled", None) is False
+            and pri_gw.supports_who14_commands
+        ):
+            hass.config_entries.async_schedule_reload(pri_entry.entry_id)
 
     return True
 
@@ -414,15 +480,48 @@ async def async_remove_config_entry_device(
     return True
 
 
+def _schedule_affected_primary_reloads(
+    hass: HomeAssistant,
+    entry: MyHOMEConfigEntry,
+    *,
+    include_current_primary: bool = False,
+) -> None:
+    """Reload loaded shared-bus primary entries affected by a follower's reload/disable/removal."""
+    domain_data = hass.data.get(DOMAIN)
+    pending_map = (
+        domain_data.get("_pending_primary_reloads")
+        if isinstance(domain_data, dict)
+        else None
+    )
+    target_ids: list[str] = list(
+        pending_map.pop(entry.entry_id, ()) if isinstance(pending_map, dict) else ()
+    )
+    if include_current_primary:
+        pri_mac = entry_primary_mac(entry)
+        if pri_mac:
+            pri_entry = entry_for_mac(hass, pri_mac)
+            if pri_entry is not None and pri_entry.entry_id != entry.entry_id:
+                target_ids.append(pri_entry.entry_id)
+    for pri_id in dict.fromkeys(target_ids):
+        pri_entry = hass.config_entries.async_get_entry(pri_id)
+        if pri_entry is not None and pri_entry.state is ConfigEntryState.LOADED:
+            hass.config_entries.async_schedule_reload(pri_id)
+
+
 async def async_remove_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> None:
     """Drop what a removed gateway leaves behind: its store, its repair issues, and
     flag the secondary/standby gateways it was the primary of (#453)."""
     await decoder_pool_store(hass, entry.entry_id).async_remove()
+    raw_mac = entry.data.get(CONF_MAC)
+    await async_cleanup_entry_trace_state(
+        hass, entry.entry_id, mac=raw_mac if isinstance(raw_mac, str) else None
+    )
     issue_registry = ir.async_get(hass)
     for domain, issue_id in list(issue_registry.issues):
         if domain == DOMAIN and (issue_id.endswith(f"_{entry.entry_id}") or f"_{entry.entry_id}_" in issue_id):
             ir.async_delete_issue(hass, DOMAIN, issue_id)
     async_check_primary_links(hass, removed=entry.entry_id)
+    _schedule_affected_primary_reloads(hass, entry, include_current_primary=True)
     if not [e for e in hass.config_entries.async_entries(DOMAIN) if e.entry_id != entry.entry_id]:
         domain_data = hass.data.setdefault(DOMAIN, {})
         domain_data["_lovelace_unregistered"] = True
@@ -454,7 +553,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> b
     hass.data.get(DOMAIN, {}).pop(entry.data.get(CONF_MAC), None)
     setattr(entry, "runtime_data", None)
 
+    include_primary = getattr(entry, "disabled_by", None) is not None
     if not isinstance(runtime, MyHOMERuntimeData):
+        _schedule_affected_primary_reloads(
+            hass, entry, include_current_primary=include_primary
+        )
         return True
 
     gateway_handler = runtime.gateway
@@ -464,4 +567,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> b
     if isinstance(health, DeviceHealth):
         health.clear_all(keep_ignored=True)
 
-    return await gateway_handler.close_listener()
+    closed = await gateway_handler.close_listener()
+    _schedule_affected_primary_reloads(
+        hass, entry, include_current_primary=include_primary
+    )
+    return closed

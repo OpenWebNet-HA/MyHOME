@@ -58,7 +58,7 @@ CLOCK_DEPENDENT_TX_FRAMES: frozenset[str] = frozenset({
 
 
 # Requests sent to a physical gateway in a MyHOME capture for which the firmware oracle
-# (results/mcp_index.json at 53f9514, mirrored in tests/golden/firmware_oracle.json) has no
+# (results/mcp_index.json, mirrored in tests/golden/firmware_oracle.json) has no
 # stimulus at all - not even a canonical form of it - so tier 1 cannot ask for a verdict.
 # Each entry names the capture and what the live gateway answered, so the list documents
 # the gap instead of hiding it. An entry must be present in the corpus and absent from the
@@ -534,7 +534,8 @@ def test_tier1_physical_only_frames_are_in_the_corpus_and_not_in_the_oracle():
 @pytest.mark.parametrize(
     ("query_frame", "product", "expected_emitted_prefix"),
     [
-        # WHO 13 Device Model ID (*#13**15##) across all 11 emulated gateways
+        # WHO 13 Device Model ID (*#13**15##) across all 13 emulated gateways
+        ("*#13**15##", "3488", "*#13**15*200##"),
         ("*#13**15##", "MH200", "*#13**15*4##"),
         ("*#13**15##", "H4684", "*#13**15*13##"),
         ("*#13**15##", "MyHomeServer1", "*#13**15*200##"),
@@ -547,7 +548,8 @@ def test_tier1_physical_only_frames_are_in_the_corpus_and_not_in_the_oracle():
         ("*#13**15##", "MH200N", "*#13**15*0##"),
         ("*#13**15##", "F453", "*#13**15*0##"),
         ("*#13**15##", "F453AV", "*#13**15*0##"),
-        # WHO 13 Firmware Version (*#13**16##) — exact compiled version across all 11 gateways
+        # WHO 13 Firmware Version (*#13**16##) — exact compiled version across all 13 gateways
+        ("*#13**16##", "3488", "*#13**16*3*2*5##"),
         ("*#13**16##", "MH200N", "*#13**16*1*1*8##"),
         ("*#13**16##", "MH200", "*#13**16*2*1*2##"),
         ("*#13**16##", "F454", "*#13**16*2*0*51##"),
@@ -561,11 +563,13 @@ def test_tier1_physical_only_frames_are_in_the_corpus_and_not_in_the_oracle():
         ("*#13**16##", "F460", "*#13**16*2*0*12##"),
         ("*#13**16##", "F450", "*#13**16*2*0*10##"),
         # WHO 13 Kernel & Distribution Version (*#13**23##, *#13**24##)
+        ("*#13**23##", "3488", "*#13**23*5*15*157##"),
         ("*#13**23##", "H4684", "*#13**23*2*0*5##"),
         ("*#13**23##", "MH200", "*#13**23*0*0*9##"),
         ("*#13**23##", "F454", "*#13**23*2*6*32##"),
         ("*#13**23##", "MyHomeServer1", "*#13**23*5*10*35##"),
         ("*#13**23##", "F461", "*#13**23*4*14*78##"),
+        ("*#13**24##", "3488", "*#13**24*2*18*3##"),
         ("*#13**24##", "H4684", "*#13**24*3*0*0##"),
         ("*#13**24##", "MH200", "*#13**24*3*0*5##"),
         ("*#13**24##", "MH200N", "*#13**24*3*0*1##"),

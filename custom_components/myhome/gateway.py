@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import inspect
 import re
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
@@ -27,7 +28,7 @@ from OWNd.connection import OWNCommandSession, OWNEventSession, OWNGateway, OWNS
 from OWNd.message import OWNCommand, OWNHeatingCommand
 from OWNd.profiles import GenericGatewayProfile, get_gateway_profile
 
-from .actuator_lock import ActuatorLockManager
+from .actuator_lock import ActuatorLockManager, actuator_locks_of
 from .bus_monitor import BusMonitor
 from .const import (
     BUS_ROUTING,
@@ -35,9 +36,11 @@ from .const import (
     CONF_FIRMWARE,
     CONF_MANUFACTURER,
     CONF_MANUFACTURER_URL,
+    CONF_REAPPLY_ACTUATOR_LOCKS,
     CONF_SSDP_LOCATION,
     CONF_SSDP_ST,
     CONF_UDN,
+    DOMAIN,
     LOGGER,
 )
 from .device_health import DeviceHealth
@@ -59,6 +62,7 @@ from .gateway_sessions import (
     _cancel_written,
     _resolve_written,
     _session_is_open,
+    _sync_event_session_trace,
 )
 from .identity import (
     GatewayIdentityEvidence,
@@ -85,11 +89,14 @@ from .topology import (
     DOOR_ENTRY_WHO8_ONLY_MODELS,
     GatewayTopologyMixin,
     defined_callable,
+    entry_for_mac,
     peer_handles_who_tx,
 )
+from .trace_recorder import BusTraceRecorder, trace_recorder_of
 
 __all__ = [
     "AVAILABILITY_GRACE",
+    "BusTraceRecorder",
     "COMMAND_SESSION_IDLE_TIMEOUT",
     "COVER_PRE_MOVE_STOP_EMITTED",
     "COVER_PRE_MOVE_STOP_OMITTED",
@@ -342,7 +349,7 @@ KNOB_READ_IN_SILENT_ZONE_POLL = frozenset({"F455"})
 # Zones behind an F422 bus interface (WHERE Z#4#II): zero of the thirteen emulated gateways in
 # own-firmware-oracle (findings/thermo-zone-requests.md) emit $06EC / $06E4 interface-routed SCS
 # frames for WHO 4. Gateways either NACK/drop Z#4#II queries, truncate Z#4#II at # and cross-poll
-# local main-bus zone Z (F450, F454, F459, F460, F461, H4684, MH200, MyHomeServer1), or on MH202
+# local main-bus zone Z (3488, F450, F454, F459, F460, F461, H4684, MH200, MyHomeServer1), or on MH202
 # 010024 misparse trailing #4#01 as local zone 4 actuator 1 and crash coso with SIGSEGV on
 # *#4*Z#4#01## (including while the profile is still Generic). ``interface_zone_request_refused``
 # therefore defaults to True across all models unless ``profile.supports_interface_zone_requests``
@@ -350,7 +357,7 @@ KNOB_READ_IN_SILENT_ZONE_POLL = frozenset({"F455"})
 
 # Gateways whose firmware drops the per-zone actuator request (``*#4*Z*20##``) instead of
 # forwarding it to the bus: own-firmware-oracle ``results/<P>/<V>/oracle/full/thermo-actuator.tsv``
-# (``*#4*1*20##`` "silent" on these six, "out" on F450, F454, F459, F460, F461, MyHomeServer1).
+# (``*#4*1*20##`` "silent" on these six, "out" on 3488, F450, F454, F459, F460, F461, MyHomeServer1).
 # Read from the OWNd profile first (``supports_heating_actuator_status``, OWNd#168 in 2.0.0b14);
 # this table is the fallback for ``GenericGatewayProfile`` / brand-prefixed model strings and
 # ``None`` (unverified) profile flags.
@@ -475,12 +482,33 @@ COVER_PRE_MOVE_STOP_EMITTED = frozenset(
     {"3488", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461", "H4684", "MH200", "MH200N", "MYHOMESERVER1"}
 )
 COVER_PRE_MOVE_STOP_OMITTED = frozenset({"L4686SDK", "MH201", "MH202"})
+# Gateways confirmed to reject outbound WHO=14 actuator lock/unlock commands (*14*0/1*W##)
+# before the bus:
+# - F450 (020010): nack silent on *14*0*32##, *14*1*32##, *14*0*31#4#01##, *14*0*31#4#02##
+#   (own-firmware-oracle results/F450/020010/oracle/full/trace-corpus.tsv:67-68 and
+#   interface-routing.tsv:18-19; the other 12 emulated gateways forward WHO 14 onto the bus).
+# - F455 (1.0.76): NACK (*#*0## in 4 ms) on live *14*0*05## and *14*1*05## (2026-11-27),
+#   while still receiving *14*0/1*W## passively on the event session.
+# - L4686SDK (012001): PIC18 bare-metal disassembly (4686SDK_012001.HEX) proves WHO 14 is
+#   RX-only (SCS -> UART event decode only; outbound *14*...## is rejected).
+WHO14_COMMANDS_REFUSED = frozenset({"F450", "F455", "L4686SDK"})
+# Gateways confirmed to forward WHO=2 Dimension 10 (*#2*WHERE*10##) shutter status reads:
+# - 7 Linux coso automation gateways in own-firmware-oracle (3488, F454, F459, F460, F461,
+#   MH202, MyHomeServer1: verdict=out on *#2*31*10## and *#2*11#4#02*10##).
+# - Bare-metal MH201 (OPEN_SERVICE) and L4686SDK (012001 PIC18 disassembly: WHO 2 DIM 10/#11).
+# Excludes F455 (stalls command workers ~10 s per cover before NACK), F450 (no WHO 2), and
+# legacy bt_luci-only gateways (H4684, MH200, F453, F453AV, MH200N).
+WHO2_DIM10_REQUEST_SUPPORTED = frozenset(
+    {"3488", "F454", "F459", "F460", "F461", "L4686SDK", "MH201", "MH202", "MYHOMESERVER1"}
+)
 # The models the tables know, longest first so ``MH200N`` is not read as ``MH200``.
 _ZONE_REQUEST_MODELS = sorted(
     KNOWN_GATEWAY_MODELS | ACTUATOR_REQUEST_REFUSED | HUMIDITY_REQUEST_REFUSED | set(ALL_ZONE_REQUESTS)
     | GENERAL_ZONE_REQUEST_REFUSED | SOUND_STATUS_REQUEST_REFUSED | ZONE_TEMPERATURE_POLL
     | KNOB_READ_IN_SILENT_ZONE_POLL
     | ZONE_ACTUATOR_REQUEST_REFUSED
+    | WHO14_COMMANDS_REFUSED
+    | WHO2_DIM10_REQUEST_SUPPORTED
     | COVER_PRE_MOVE_STOP_EMITTED
     | COVER_PRE_MOVE_STOP_OMITTED,
     key=len,
@@ -682,14 +710,23 @@ def _zone_request_frame(where: str, dimension: int) -> str:
     return f"*#4*{where}*{dimension}##"
 
 
+def _strip_f422_routing(where: str) -> str:
+    """Strip a trailing valid F422 bus interface suffix (``#4#00``..``#4#15``)."""
+    base, routing, iface = where.rpartition(BUS_ROUTING)
+    if routing and base and iface.isascii() and iface.isdigit() and 1 <= len(iface) <= 2 and int(iface) <= 15:
+        return base
+    return where
+
+
 def _is_zone_level_where(where: str) -> bool:
-    """A zone as a whole (``Z``, ``#Z``, ``Z#4#II``), not one of its actuators (``Z#N``, ``Z#N#4#II``)."""
-    return "#" not in where.partition(BUS_ROUTING)[0].lstrip("#")
+    """A zone or central-addressed target (``Z``, ``#Z``, ``#0#C``, ``#Z#C``, ``Z#4#II``), not an actuator (``Z#N``, ``0#N``)."""
+    where = _strip_f422_routing(where)
+    return where.startswith("#") or "#" not in where
 
 
 def _is_pump_actuator_where(where: str) -> bool:
     """A zone-0 circulation-pump actuator (``0#1``..``0#9`` / ``00#1``..``00#9``, optionally behind ``#4#II``)."""
-    base = where.partition(BUS_ROUTING)[0]
+    base = _strip_f422_routing(where)
     zone, sep, actuator = base.partition("#")
     return sep == "#" and zone in ("0", "00") and len(actuator) == 1 and "1" <= actuator <= "9"
 
@@ -706,6 +743,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
     _auth_refused: bool = False
     _auth_refused_session: str | None = None
     _cancel_listener_handle: asyncio.Handle | None = None
+    _event_trace_open: bool = False
+    _event_trace_disconnects: int = 0
 
     def __init__(
         self,
@@ -713,6 +752,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         config_entry: ConfigEntry,
         generate_events: bool = False,
         broadcast_resync: bool = True,
+        reapply_actuator_locks: bool = False,
     ) -> None:
         """Initialize the MyHOME Gateway handler."""
         build_info = {
@@ -747,9 +787,22 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._cancel_listener_handle: asyncio.Handle | None = None
         self.listening_worker: asyncio.Task[None] | None = None
         self.bus_monitor = BusMonitor()
+        self.trace_recorder = BusTraceRecorder(self)
         self.device_health = DeviceHealth(self)
         self.device_registry_id = None
         self.broadcast_resync = broadcast_resync
+        self.reapply_actuator_locks = bool(reapply_actuator_locks)
+        self._lock_resync_task: asyncio.Task[None] | None = None
+        self._lock_resync_startup: bool | None = None
+        self._lock_resync_catchup_only: bool | None = None
+        self._deferred_startup_lock_keys: set[tuple[str, str | None]] = set()
+        self._startup_reapplied_keys: set[tuple[str, str | None]] = set()
+        self._awaiting_startup_event_session: bool = False
+        self._startup_reapply_in_progress: bool = False
+        self._startup_catchup_abort: asyncio.Event = asyncio.Event()
+        self._startup_sweep_in_progress: bool = False
+        self._startup_sweep_disconnected: bool = False
+        self._failover_locks_resynced: bool = False
         self.has_central_unit = False
         # The season the central unit last reported about itself (``*4*102*#0##`` heating,
         # ``*4*202*#0##`` conditioning); None until it reports one. A thermostat that keeps
@@ -780,6 +833,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._resync_manager = LightingResyncManager(self)
         self._echo_watchdog = LightEchoWatchdog(self)
         self._actuator_locks = ActuatorLockManager(self)
+        self._who14_buttons_enabled: bool | None = None
         self._event_runner = EventSessionRunner(self)
         self._command_pool = CommandWorkerPool(
             self,
@@ -1057,16 +1111,19 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         return ALL_ZONE_REQUESTS.get(self._model_key, {}).get(dimension)
 
     @callback
-    def watch_zone_actuators(self, where: str) -> CALLBACK_TYPE:
+    def watch_zone_actuators(self, where: str, *, poll: bool = True) -> CALLBACK_TYPE:
         """Ask for a heating zone's actuators (dimension 20) now and after every reconnect.
 
         Returns the callback that stops it. The zone is always recorded: whether the gateway
         refuses the request is decided when it is sent, once the in-band identity (WHO 13 /
         WHO 1013) has settled, so a model corrected after the entities were added is honoured.
+        Set ``poll=False`` on rename re-adds so the reconnect watch stays active without
+        emitting a redundant bus-wide Dimension 20 sweep.
         """
         where = _validate_zone_where(where)  # before the zone is counted: no phantom watch
         self._actuator_zones[where] = self._actuator_zones.get(where, 0) + 1
-        self.request_zone_dimension(where, 20)
+        if poll:
+            self.request_zone_dimension(where, 20)
 
         @callback
         def _unwatch() -> None:
@@ -1276,10 +1333,6 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         await self._wait_for_write(written, cmd)
         if not isinstance(written, asyncio.Future):
             return None  # a gateway double without delivery information
-        if not written.done():
-            # Still queued or unanswered: withdrawn, so it does not go out next to the read
-            # the caller repeats (the sender skips a cancelled frame).
-            written.cancel()
         if written.done() and not written.cancelled() and written.exception() is None:
             await self._wait_for_bus_quiet(time.monotonic())
             return True
@@ -1351,6 +1404,28 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         if not self._profile_supports_who_tx(16):
             return True
         return self._model_key in SOUND_STATUS_REQUEST_REFUSED
+
+    @property
+    def _own_supports_who14_commands(self) -> bool:
+        """Whether this gateway itself accepts outbound WHO=14 lock/unlock commands."""
+        if self._model_key in WHO14_COMMANDS_REFUSED:
+            return False
+        profile = self._effective_profile()
+        remote_blocked = getattr(profile, "remote_blocked_who", ())
+        return not (
+            self._is_remote_tcp()
+            and isinstance(remote_blocked, (tuple, list, set, frozenset))
+            and 14 in remote_blocked
+        )
+
+    @property
+    def supports_who14_commands(self) -> bool:
+        """Whether this gateway (or a capable shared-bus secondary) accepts outbound WHO=14 lock/unlock commands."""
+        if self._who14_secondary() is not None:
+            return True
+        if self._own_supports_who14_commands:
+            return True
+        return self._has_pending_who14_secondary()
 
     @property
     def zone_actuator_request_refused(self) -> bool:
@@ -1472,12 +1547,14 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._event_runner.is_connected = connected
         self._update_event_watchdog(progress=False)
         if connected:
+            self._failover_locks_resynced = False
             if self._failover_active:
                 self._clear_failover()
                 LOGGER.info(
                     "%s Primary gateway reconnected; warm standby failover deactivated, returning to primary gateway.",
                     self.log_id,
                 )
+            self._startup_catchup_abort.clear()
             self._event_session_ready.set()
             self._who1013["pending"] = False
             self._who13["pending_code"] = False
@@ -1498,6 +1575,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 self._central_status_swept_at = 0.0
                 self.central_season = None
                 self.event_connections += 1
+            _sync_event_session_trace(self, True)
             if not was_connected and self._initial_discovery_done.is_set():
                 runtime = getattr(self.config_entry, "runtime_data", None)
                 expose_mgr = getattr(runtime, "expose_manager", None)
@@ -1507,11 +1585,40 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 # Actuators that switched while the session was down sent their frame to nobody.
                 for where in list(self._actuator_zones):
                     self.request_zone_dimension(where, 20)
+                self._schedule_actuator_lock_resync(startup=False)
+            elif (
+                not was_connected
+                and not self._awaiting_startup_event_session
+                and (self._deferred_startup_lock_keys or self._startup_sweep_disconnected)
+            ):
+                reconnected_mid_sweep = self._startup_sweep_disconnected
+                self._startup_sweep_disconnected = False
+                self._schedule_actuator_lock_resync(startup=not reconnected_mid_sweep)
             return
 
+        _sync_event_session_trace(self, False)
         self._event_session_ready.clear()
+        self._startup_catchup_abort.set()
+        if was_connected and self._startup_sweep_in_progress:
+            self._startup_sweep_disconnected = True
+        lock_resync_task = getattr(self, "_lock_resync_task", None)
+        if lock_resync_task is not None and not lock_resync_task.done():
+            lock_resync_task.cancel()
+        self._lock_resync_task = None
+        self._lock_resync_startup = None
+        self._lock_resync_catchup_only = None
         if self._terminate_listener:
             return
+        if was_connected and self.is_primary:
+            standby = self._get_standby_gateway()
+            if (
+                standby is not None
+                and standby.is_connected
+                and not self._failover_locks_resynced
+                and (standby._initial_discovery_done.is_set() or standby._startup_sweep_in_progress)
+            ):
+                self._failover_locks_resynced = True
+                standby._schedule_actuator_lock_resync(startup=False)
         if self._available and self._unavailable_timer is None:
             LOGGER.warning(
                 "%s Gateway connection lost; marking unavailable in %ss if not recovered.",
@@ -1523,6 +1630,19 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 AVAILABILITY_GRACE,
                 self._mark_unavailable,
             )
+
+    @callback
+    def _on_event_inband_reconnect(self) -> None:
+        """Handle an in-band OWNd event-session reconnect where ``is_connected`` stayed True."""
+        if self._initial_discovery_done.is_set() or self._startup_sweep_in_progress:
+            self._schedule_actuator_lock_resync(startup=False)
+        elif not self._awaiting_startup_event_session and (
+            self._startup_reapply_in_progress
+            or bool(self._deferred_startup_lock_keys)
+            or (self._lock_resync_task is not None and not self._lock_resync_task.done())
+        ):
+            self._startup_reapplied_keys.clear()
+            self._schedule_actuator_lock_resync(startup=True)
 
     @callback
     def _on_auth_refused(self, reason: str | None, session: str) -> None:
@@ -1566,8 +1686,10 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             else:
                 self._cancel_listener(listener)
         # Nothing recovers without the user, so no reconnect grace period.
+        _sync_event_session_trace(self, False)
         self.is_connected = False
         self._event_runner.is_connected = False
+        self._startup_catchup_abort.set()
         self._mark_unavailable(None, auth_refused=True)
         entry = getattr(self, "config_entry", None)
         if entry is None or entry.state is ConfigEntryState.UNLOAD_IN_PROGRESS:
@@ -1809,6 +1931,9 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             return
         await asyncio.wait({written}, timeout=PACED_WRITE_TIMEOUT)
         if not written.done():
+            # Withdraw the queued frame so a worker that has not started on it skips it
+            # (matching command_delivery.async_confirm_delivery).
+            written.cancel()
             LOGGER.warning(
                 "%s `%s` not written after %.0fs; sending the next request anyway",
                 self.log_id,
@@ -2003,7 +2128,10 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
     async def initial_discovery(self) -> None:
         """Send the startup sweep that discovers devices missing from the config."""
         frames = self._discovery_frames()
+        self._startup_reapplied_keys.clear()
         try:
+            await self._run_startup_lock_reapply()
+            self._startup_sweep_in_progress = True
             delivered = await self.send_paced(frames)
             # Only a request the gateway took counts as asked: after a refused or lost one the
             # zones' own actuator requests still go out.
@@ -2028,12 +2156,442 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                     or (own_actuators and not _is_zone_level_where(where))
                 }
         finally:
+            self._startup_sweep_in_progress = False
+            self._startup_sweep_disconnected = False
             self._initial_discovery_done.set()
         runtime = getattr(self.config_entry, "runtime_data", None)
         expose_mgr = getattr(runtime, "expose_manager", None)
         sync_fn = getattr(expose_mgr, "async_sync_all", None)
         if inspect.iscoroutinefunction(sync_fn):
             await sync_fn()
+
+    async def _run_startup_lock_reapply(self) -> None:
+        """Re-apply restored WHO=14 actuator locks before the startup discovery sweep."""
+        if not self._reapply_actuator_locks_enabled():
+            return
+        mgr = actuator_locks_of(self)
+        if mgr is None:
+            return
+        whos, include_unregistered = self._actuator_lock_reapply_scope()
+        startup_keys = (
+            mgr.locked_keys(whos=whos, include_unregistered=include_unregistered)
+            if whos is None or bool(whos)
+            else []
+        )
+        if startup_keys:
+            self._deferred_startup_lock_keys.update(startup_keys)
+            if not self.is_connected and not self._terminate_listener:
+                self._awaiting_startup_event_session = True
+                try:
+                    with contextlib.suppress(TimeoutError):
+                        async with asyncio.timeout(PACED_WRITE_TIMEOUT):
+                            await self._event_session_ready.wait()
+                finally:
+                    self._awaiting_startup_event_session = False
+            if self._terminate_listener:
+                self._deferred_startup_lock_keys.clear()
+                return
+        resync_task: asyncio.Task[None] | None = None
+        self._startup_reapply_in_progress = self.is_connected
+        try:
+            if startup_keys and self.is_connected:
+                resync_task = self._launch_lock_resync_task(startup=True)
+            while True:
+                while (
+                    not self._terminate_listener
+                    and self.is_connected
+                    and self._lock_resync_task is not None
+                    and not self._lock_resync_task.done()
+                ):
+                    resync_task = self._lock_resync_task
+                    await asyncio.wait({resync_task})
+                if self.is_primary and not self._terminate_listener:
+                    await self._await_secondary_startup_lock_catchup(mgr)
+                if (
+                    self._terminate_listener
+                    or not self.is_connected
+                    or self._lock_resync_task is None
+                    or self._lock_resync_task.done()
+                ):
+                    break
+        except asyncio.CancelledError:
+            if resync_task is not None and not resync_task.done():
+                resync_task.cancel()
+            current = self._lock_resync_task
+            if current is not None and not current.done():
+                current.cancel()
+            raise
+        finally:
+            self._startup_reapply_in_progress = False
+
+    def _loaded_secondaries(self) -> list[MyHOMEGatewayHandler]:
+        """Return loaded shared-bus secondary gateways bound to this primary."""
+        if self.is_follower or not getattr(self, "hass", None):
+            return []
+        secondaries: list[MyHOMEGatewayHandler] = []
+        for entry in self.hass.config_entries.async_entries(DOMAIN):
+            gw: MyHOMEGatewayHandler | None = getattr(
+                getattr(entry, "runtime_data", None), "gateway", None
+            )
+            if (
+                gw is not None
+                and gw is not self
+                and gw.is_secondary
+                and gw.primary_gateway_mac == self.mac
+            ):
+                secondaries.append(gw)
+        return secondaries
+
+    def _prepare_secondary_startup_catchup(
+        self, mgr: ActuatorLockManager
+    ) -> list[asyncio.Task[None]]:
+        """Schedule startup lock catch-up on secondaries that already began/finished discovery."""
+        tasks: list[asyncio.Task[None]] = []
+        for sec in self._loaded_secondaries():
+            if sec._terminate_listener or not (
+                sec._initial_discovery_done.is_set() or sec._startup_sweep_in_progress
+            ):
+                continue
+            sec_whos, sec_unreg = sec._actuator_lock_reapply_scope()
+            if sec_whos is not None and not sec_whos:
+                continue
+            pending_keys = [
+                key
+                for key in mgr.locked_keys(
+                    whos=sec_whos, include_unregistered=sec_unreg
+                )
+                if key not in sec._startup_reapplied_keys
+            ]
+            if not pending_keys:
+                continue
+            sec._deferred_startup_lock_keys.update(pending_keys)
+            if sec.is_connected:
+                task = sec._launch_lock_resync_task(startup=True, catchup_only=True)
+                tasks.append(task)
+        return tasks
+
+    async def _await_secondary_startup_lock_catchup(
+        self, mgr: ActuatorLockManager
+    ) -> None:
+        """Await startup lock catch-up tasks on already-discovered shared-bus secondaries."""
+        self._prepare_secondary_startup_catchup(mgr)
+        while not self._terminate_listener and self.is_connected:
+            active_tasks = [
+                sec._lock_resync_task
+                for sec in self._loaded_secondaries()
+                if not sec._terminate_listener
+                and sec.is_connected
+                and sec._lock_resync_task is not None
+                and not sec._lock_resync_task.done()
+            ]
+            if not active_tasks:
+                return
+            self._startup_catchup_abort.clear()
+            abort_task = asyncio.create_task(self._startup_catchup_abort.wait())
+            try:
+                await asyncio.wait(
+                    [*active_tasks, abort_task],
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                if not abort_task.done():
+                    abort_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await abort_task
+
+    @callback
+    def _schedule_secondary_startup_lock_catchup(self) -> None:
+        """Schedule startup lock catch-up on secondaries after primary discovery finished."""
+        if not self.is_primary or not self._reapply_actuator_locks_enabled():
+            return
+        mgr = actuator_locks_of(self)
+        if mgr is not None:
+            self._prepare_secondary_startup_catchup(mgr)
+
+    def _reapply_actuator_locks_enabled(self) -> bool:
+        """Return True when active WHO=14 actuator locks should be re-applied on reconnect."""
+        if self.is_follower:
+            primary = self._get_primary_gateway()
+            if primary is not None:
+                return primary._reapply_actuator_locks_enabled()
+            primary_entry = (
+                entry_for_mac(self.hass, self.primary_gateway_mac)
+                if getattr(self, "hass", None) and self.primary_gateway_mac
+                else None
+            )
+            if primary_entry is not None:
+                return bool(primary_entry.options.get(CONF_REAPPLY_ACTUATOR_LOCKS, False))
+            return False
+        opts = getattr(getattr(self, "config_entry", None), "options", None)
+        if isinstance(opts, Mapping) and CONF_REAPPLY_ACTUATOR_LOCKS in opts:
+            return bool(opts[CONF_REAPPLY_ACTUATOR_LOCKS])
+        return bool(getattr(self, "reapply_actuator_locks", False))
+
+    def _secondary_handles_who14_for(
+        self,
+        who: int,
+        *,
+        connected_only: bool = False,
+    ) -> bool:
+        """Return True if a WHO 14-capable secondary owns ``who`` on this primary's bus."""
+        if who not in self.delegated_away_whos:
+            return False
+        sec = self._get_secondary_for_who(who)
+        if sec is None or (connected_only and not sec.is_connected):
+            return False
+        return peer_handles_who_tx(sec, who) and peer_handles_who_tx(sec, 14)
+
+    def _actuator_lock_reapply_scope(self) -> tuple[frozenset[int] | None, bool]:
+        """Return ``(whos, include_unregistered)`` for outbound ``*14*0*WHERE##`` lock re-apply."""
+        if not self._own_supports_who14_commands:
+            return frozenset(), False
+        if self.is_standby:
+            primary = self._get_primary_gateway()
+            if (
+                primary is None
+                or primary.is_connected
+                or primary._get_standby_gateway() is not self
+                or primary._who14_secondary(connected_only=True) is not None
+            ):
+                return frozenset(), False
+            candidates = {
+                w
+                for w in (1, 2)
+                if not primary._secondary_handles_who14_for(w, connected_only=True)
+            }
+            include_unregistered = True
+        elif self.is_secondary:
+            primary = self._get_primary_gateway()
+            owns_who14 = 14 in self.delegated_whos or (
+                primary is not None and primary._who14_secondary() is self
+            )
+            if owns_who14:
+                candidates = {
+                    w
+                    for w in (1, 2)
+                    if w in self.delegated_whos
+                    or primary is None
+                    or not primary._secondary_handles_who14_for(w)
+                }
+                include_unregistered = True
+            else:
+                candidates = {w for w in self.delegated_whos if w in (1, 2)}
+                include_unregistered = primary is None
+        else:
+            if self._who14_secondary() is not None:
+                return frozenset(), False
+            candidates = {
+                w for w in (1, 2) if not self._secondary_handles_who14_for(w)
+            }
+            include_unregistered = True
+        active = frozenset(w for w in candidates if self._profile_supports_who_tx(w))
+        if not active:
+            return frozenset(), False
+        return (None if active == frozenset({1, 2}) else active), include_unregistered
+
+    def _actuator_lock_resync_whos(self) -> frozenset[int] | None:
+        """Return WHOs this gateway should re-apply WHO=14 locks for, None for all, or empty for none."""
+        whos, _ = self._actuator_lock_reapply_scope()
+        return whos
+
+    def _can_poll_dim10_locks(self) -> bool:
+        """Return True if this gateway owns WHO=2 and supports ``*#2*WHERE*10##`` status polls."""
+        if (
+            self._model_key not in WHO2_DIM10_REQUEST_SUPPORTED
+            or not self._profile_supports_who_tx(2)
+        ):
+            return False
+        if self.is_standby:
+            primary = self._get_primary_gateway()
+            if (
+                primary is None
+                or primary.is_connected
+                or primary._get_standby_gateway() is not self
+            ):
+                return False
+            return not primary._secondary_handles_who2_tx(connected_only=True)
+        if self.is_secondary:
+            return 2 in self.delegated_whos
+        return not self._secondary_handles_who2_tx(connected_only=False)
+
+    def _secondary_handles_who2_tx(self, *, connected_only: bool) -> bool:
+        """Return True if a WHO 2-capable secondary handles WHO 2 TX on this primary."""
+        if 2 not in self.delegated_away_whos:
+            return False
+        sec = self._get_secondary_for_who(2)
+        if sec is None or (connected_only and not sec.is_connected):
+            return False
+        return peer_handles_who_tx(sec, 2)
+
+    def _launch_lock_resync_task(
+        self,
+        *,
+        startup: bool,
+        catchup_only: bool = False,
+    ) -> asyncio.Task[None]:
+        """Cancel any active lock-resync task and launch a replacement preserving full scope."""
+        prev = getattr(self, "_lock_resync_task", None)
+        if prev is not None and not prev.done():
+            if self._lock_resync_startup is False:
+                startup = False
+            if self._lock_resync_catchup_only is False:
+                catchup_only = False
+            prev.cancel()
+        self._lock_resync_startup = startup
+        self._lock_resync_catchup_only = catchup_only
+        task = self.hass.async_create_task(
+            self.async_resync_actuator_locks(startup=startup, catchup_only=catchup_only)
+        )
+        self._lock_resync_task = task
+
+        def _clear_mode(finished: asyncio.Task[None]) -> None:
+            if self._lock_resync_task is finished:
+                self._lock_resync_startup = None
+                self._lock_resync_catchup_only = None
+
+        task.add_done_callback(_clear_mode)
+        return task
+
+    @callback
+    def _schedule_actuator_lock_resync(self, *, startup: bool = False) -> None:
+        """Schedule post-reconnect WHO=14 lock re-apply and Dimension 10 lock re-read."""
+        if self._terminate_listener or not self.is_connected:
+            return
+        mgr = actuator_locks_of(self)
+        if mgr is None:
+            return
+        _, include_unregistered = self._actuator_lock_reapply_scope()
+        whos = self._actuator_lock_resync_whos()
+        can_reapply = whos is None or bool(whos)
+        has_reapply = (
+            can_reapply
+            and self._reapply_actuator_locks_enabled()
+            and (
+                bool(mgr.locked_keys(whos=whos, include_unregistered=include_unregistered))
+                or bool(self._deferred_startup_lock_keys)
+            )
+        )
+        has_dim10 = (
+            not startup
+            and self._can_poll_dim10_locks()
+            and bool(mgr.dim10_lock_poll_targets())
+        )
+        if not has_reapply and not has_dim10:
+            return
+        self._launch_lock_resync_task(startup=startup)
+
+    def _can_resync_actuator_locks(self) -> bool:
+        """Return True while the gateway listener is still active and connected."""
+        return not self._terminate_listener and self.is_connected
+
+    async def _await_resync_write(self, written: Any, message: OWNCommand) -> None:
+        """Wait for a lock-resync frame to finish on the wire, withdrawing it if cancelled."""
+        try:
+            await self._wait_for_write(written, message)
+        except asyncio.CancelledError:
+            if isinstance(written, asyncio.Future) and not written.done():
+                written.cancel()
+            raise
+
+    async def async_resync_actuator_locks(
+        self,
+        *,
+        startup: bool = False,
+        catchup_only: bool = False,
+    ) -> None:
+        """Reconcile tracked WHO=14 locks after reconnect (or startup when re-apply is enabled).
+
+        OpenWebNet gateways reject ``*#14*<WHERE>##`` status requests with ``*#*0##`` NACK
+        (or stall ~8 s without replying on ``MH202``), so standard actuators cannot be queried
+        for lock state. On reconnect we therefore:
+        1. Re-apply ``*14*0*<WHERE>##`` for every tracked locked actuator when the opt-in
+           ``reapply_actuator_locks`` gateway option is enabled and this gateway supports
+           outbound WHO 14 TX (idempotent if still locked, restores volatile actuator RAM locks
+           wiped by an SCS bus power loss).
+        2. Re-read ``*#2*<WHERE>*10##`` for locked Dimension 10 covers (``F401`` / ``K4672M2S``)
+           on gateways that support WHO 2 Dimension 10 so ``SHUTTER_INFO`` (``12/13`` vs ``0/15``)
+           and position immediately reflect hardware.
+        """
+        if not self._can_resync_actuator_locks():
+            return
+        mgr = actuator_locks_of(self)
+        if mgr is None:
+            return
+        _, include_unregistered = self._actuator_lock_reapply_scope()
+        whos = self._actuator_lock_resync_whos()
+        if (whos is None or bool(whos)) and self._reapply_actuator_locks_enabled():
+            keys_to_reapply = list(
+                mgr.locked_keys(whos=whos, include_unregistered=include_unregistered)
+            )
+            if self._deferred_startup_lock_keys:
+                keys_to_reapply = sorted(
+                    {*keys_to_reapply, *self._deferred_startup_lock_keys},
+                    key=lambda item: (item[1] or "", item[0]),
+                )
+            for where, iface in keys_to_reapply:
+                key = (where, iface)
+                if catchup_only and key in self._startup_reapplied_keys:
+                    self._deferred_startup_lock_keys.discard(key)
+                    continue
+                if key not in self._deferred_startup_lock_keys and mgr.is_locked(where, iface) is not True:
+                    continue
+                full_where = f"{where}#4#{iface}" if iface is not None else where
+                cmd = OWNCommand.parse(f"*14*0*{full_where}##")
+                if cmd is None:
+                    self._deferred_startup_lock_keys.discard(key)
+                    continue
+                LOGGER.debug(
+                    "%s Re-applying WHO=14 actuator lock to %s (%s).",
+                    self.log_id,
+                    full_where,
+                    "startup" if startup else "reconnect",
+                )
+                delivered_ok = False
+                try:
+                    written: Any = await self.send(cmd)
+                    await self._await_resync_write(written, cmd)
+                    delivered_ok = not isinstance(written, asyncio.Future) or (
+                        written.done()
+                        and not written.cancelled()
+                        and written.exception() is None
+                    )
+                except Exception as err:
+                    LOGGER.debug(
+                        "%s Failed to re-apply WHO=14 lock to %s: %s",
+                        self.log_id,
+                        full_where,
+                        err,
+                    )
+                if not self._can_resync_actuator_locks():
+                    return
+                if delivered_ok:
+                    self._startup_reapplied_keys.add(key)
+                    self._deferred_startup_lock_keys.discard(key)
+        if not startup and self._can_poll_dim10_locks():
+            for where, iface in mgr.dim10_lock_poll_targets():
+                if not self._can_resync_actuator_locks():
+                    return
+                if mgr.is_locked(where, iface) is not True:
+                    continue
+                full_where = f"{where}#4#{iface}" if iface is not None else where
+                req = OWNCommand.parse(f"*#2*{full_where}*10##")
+                if req is None:
+                    continue
+                LOGGER.debug(
+                    "%s Re-reading WHO=2 Dimension 10 lock/position for %s after reconnect.",
+                    self.log_id,
+                    full_where,
+                )
+                try:
+                    written = await self.send_status_request(req)
+                    await self._await_resync_write(written, req)
+                except Exception as err:
+                    LOGGER.debug(
+                        "%s Failed to re-read Dimension 10 for %s: %s",
+                        self.log_id,
+                        full_where,
+                        err,
+                    )
 
     async def wait_for_initial_discovery(self, timeout: float | None = None) -> None:
         """Wait until startup initial discovery and any active paced sweep finish."""
@@ -2067,9 +2625,23 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         if self._central_status_task is not None:
             self._central_status_task.cancel()
             self._central_status_task = None
+        lock_resync_task = getattr(self, "_lock_resync_task", None)
+        if lock_resync_task is not None:
+            lock_resync_task.cancel()
+            self._lock_resync_task = None
+        self._lock_resync_startup = None
+        self._lock_resync_catchup_only = None
+        self._deferred_startup_lock_keys.clear()
+        self._startup_reapplied_keys.clear()
+        self._awaiting_startup_event_session = False
+        self._startup_reapply_in_progress = False
+        self._startup_sweep_in_progress = False
+        self._startup_sweep_disconnected = False
+        self._failover_locks_resynced = False
         self._zone_requests.clear()
         self._unavailable_timer = None
         self.is_connected = False
+        self._startup_catchup_abort.set()
         self._available = False
         self._clear_failover()
         self._active_sweeps = 0
@@ -2081,13 +2653,18 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             if primary is not None and not primary._available:
                 primary._evaluate_failover()
                 async_dispatcher_send(self.hass, primary.availability_signal)
-        elif self.is_secondary and self.delegated_whos:
+        elif self.is_secondary and (
+            self.delegated_whos
+            or getattr(self, "_own_supports_who14_commands", True) is True
+        ):
             primary = self._get_primary_gateway()
             if primary is not None:
                 async_dispatcher_send(self.hass, primary.availability_signal)
 
         self._event_runner.close()
         self._command_pool.close()
+        if (recorder := trace_recorder_of(self)) is not None:
+            await recorder.async_suspend()
         return True
 
     def async_queue_calibration(

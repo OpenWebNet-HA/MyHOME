@@ -39,6 +39,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import voluptuous as vol
+from homeassistant.components.diagnostics import REDACTED
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     CONF_ATTRIBUTE,
@@ -513,6 +514,14 @@ class ExposeBinding:
             subentry_id=subentry_id,
         )
 
+    def _anonymized_entity_id(self) -> str | None:
+        """Return a domain-preserving anonymized entity_id for diagnostics."""
+        if not self.entity_id:
+            return None
+        domain = self.entity_id.partition(".")[0]
+        suffix = f"who{self.who}_{self.where}" if self.where else f"who{self.who}"
+        return f"{domain}.exposed_{suffix}"
+
     def as_diagnostics_dict(self, hass: HomeAssistant | None = None) -> dict[str, Any]:
         """Serialize binding configuration and runtime telemetry for diagnostics."""
         cur_state: str | None = None
@@ -524,7 +533,7 @@ class ExposeBinding:
             "who": self.who,
             "where": self.where,
             "dimension": self.dimension,
-            "entity_id": self.entity_id,
+            "entity_id": self._anonymized_entity_id(),
             "attribute": self.attribute,
             "current_ha_state": cur_state,
             "cooldown": self.cooldown,
@@ -543,7 +552,7 @@ class ExposeBinding:
                 )
             ),
             "source": self.source,
-            "subentry_id": self.subentry_id,
+            "subentry_id": REDACTED if self.subentry_id else None,
             "last_sent_value": self.last_sent_value,
             "last_sent_at": self.last_sent_at,
             "sent_count": self.sent_count,

@@ -41,7 +41,7 @@ from custom_components.myhome.const import (
 from custom_components.myhome.data import MyHOMERuntimeData
 from custom_components.myhome.diagnostics import async_get_config_entry_diagnostics
 from custom_components.myhome.discovery import PlatformDiscovery
-from custom_components.myhome.expose import ExposeManager
+from custom_components.myhome.expose import ExposeBinding, ExposeManager
 from custom_components.myhome.legacy_yaml import load_legacy_myhome_yaml
 from custom_components.myhome.validate import expose_entry_schema, expose_schema, gateway_schema
 from custom_components.myhome.where_grammar import (
@@ -1369,13 +1369,31 @@ async def test_expose_subentry_flow_and_diagnostics(hass: HomeAssistant):
     assert CONF_EXPOSE_POINT not in entry.subentries["sub_1"].data
     assert CONF_BUS_INTERFACE not in entry.subentries["sub_1"].data
 
-    # Diagnostics includes expose telemetry
+    # Diagnostics includes expose telemetry with anonymized entity_id and redacted subentry_id
     diag = await async_get_config_entry_diagnostics(hass, entry)
     assert "expose" in diag
     assert len(diag["expose"]) == 2
     assert diag["expose"][0]["who"] == 1
     assert diag["expose"][0]["where"] == "99"
+    assert diag["expose"][0]["entity_id"] == "media_player.exposed_who1_99"
+    assert diag["expose"][0]["subentry_id"] is None
     assert diag["expose"][0]["current_ha_state"] == "on"
+    assert diag["expose"][1]["who"] == 1
+    assert diag["expose"][1]["where"] == "98"
+    assert diag["expose"][1]["entity_id"] == "light.exposed_who1_98"
+    assert diag["expose"][1]["subentry_id"] == "**REDACTED**"
+    diag_repr = repr(diag["expose"])
+    assert "living_room_tv" not in diag_repr
+    assert "kitchen" not in diag_repr
+    assert "sub_1" not in diag_repr
+
+    # Direct ExposeBinding diagnostics edge cases (entity_id=None and empty where)
+    clock_binding = ExposeBinding(who=13, where="", entity_id=None, source="subentry", subentry_id="sub_clock")
+    assert clock_binding.as_diagnostics_dict(hass)["entity_id"] is None
+    assert clock_binding.as_diagnostics_dict(hass)["subentry_id"] == "**REDACTED**"
+    empty_where_binding = ExposeBinding(who=13, where="", entity_id="sensor.private_clock", source="yaml")
+    assert empty_where_binding.as_diagnostics_dict(hass)["entity_id"] == "sensor.exposed_who13"
+    assert empty_where_binding.as_diagnostics_dict(hass)["subentry_id"] is None
 
     await mgr.async_stop()
 

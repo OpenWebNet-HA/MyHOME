@@ -290,6 +290,26 @@ class GatewayEventDispatcher:
         sec = sec_fn(who) if callable(sec_fn) else None
         return sec is not None and not peer_handles_who(sec, who)
 
+    def _is_active_for_who14(self) -> bool:
+        """Return True if this gateway should observe inbound WHO=14 lock events."""
+        if (
+            self._is_active_for_who(1)
+            or self._is_active_for_who(2)
+            or self._is_active_for_who(14)
+        ):
+            return True
+        if getattr(self.handler, "is_secondary", False):
+            pri_fn = getattr(self.handler, "_get_primary_gateway", None)
+            primary = pri_fn() if callable(pri_fn) else None
+            if primary is not None:
+                who14_fn = getattr(primary, "_who14_secondary", None)
+                if callable(who14_fn) and (
+                    who14_fn(available_only=True) is self.handler
+                    or who14_fn() is self.handler
+                ):
+                    return True
+        return False
+
     def _observe_health(self, message: OWNMessage, who: int) -> None:
         """Feed a lighting frame to the tracker that owns this address's issues.
 
@@ -338,6 +358,24 @@ class GatewayEventDispatcher:
                 # Known from its report about a zone, with no frame of its own: asked for its
                 # status once, so that it gets its entity (``request_central_status``).
                 self.handler.request_central_status()
+
+    def _log_heating_command(self, message: OWNHeatingCommand) -> None:
+        """Emit a clean DEBUG log for a handled WHO=4 OWNHeatingCommand without a zone poll."""
+        human_log = getattr(message, "human_readable_log", None)
+        if isinstance(human_log, str) and human_log and human_log != str(message):
+            self._logger.debug("%s %s", self.handler.log_id, human_log)
+        elif bool(getattr(message, "is_dimension_writing", False)):
+            self._logger.debug(
+                "%s Heating dimension write: `%s`",
+                self.handler.log_id,
+                message,
+            )
+        else:
+            self._logger.debug(
+                "%s Heating command: `%s`",
+                self.handler.log_id,
+                message,
+            )
 
     async def process_message(self, message: Any) -> None:
         """Process a received message and dispatch to Home Assistant."""
@@ -570,6 +608,7 @@ class GatewayEventDispatcher:
             )
             if has_interface:
                 if getattr(self.handler, "interface_zone_request_refused", False):
+                    self._log_heating_command(message)
                     return
                 raw_iface = iface if isinstance(iface, str) and iface else str(tail[1])
                 if (
@@ -578,6 +617,7 @@ class GatewayEventDispatcher:
                     or len(raw_iface) > 2
                     or not (1 <= int(raw_iface) <= 15)
                 ):
+                    self._log_heating_command(message)
                     return
                 iface_str: str | None = raw_iface.zfill(2)
                 base_tail = tail[:-2] if len(tail) >= 2 and tail[-2] == "4" else []
@@ -595,6 +635,7 @@ class GatewayEventDispatcher:
                 or is_probe(where)
                 or base_tail
             ):
+                self._log_heating_command(message)
                 return
             where = str(int(where))
             if iface_str is not None:
@@ -618,6 +659,8 @@ class GatewayEventDispatcher:
                         where,
                     )
                     self.handler.request_zone_dimension(where, 14)
+                else:
+                    self._log_heating_command(message)
             elif message.dimension == 11:
                 if callable(getattr(self.handler, "request_zone_dimension", None)):
                     self._logger.debug(
@@ -626,6 +669,17 @@ class GatewayEventDispatcher:
                         where,
                     )
                     self.handler.request_zone_dimension(where, 11)
+                else:
+                    self._log_heating_command(message)
+        elif isinstance(message, OWNHeatingCommand):
+            # Other WHO=4 commands seen on the event session — such as Gen D
+            # actuator ``#20`` writes (``*#4*3#2*#20*1##``), schedule ``#7``
+            # writes, local-control ``#5`` writes, holiday ``#30``-``#32``
+            # writes, standby ``#11``/``#14`` writes, or echoed dimension
+            # requests — have already been dispatched via ``myhome_message_<mac>``
+            # above (consumed by thermo switch / pump binary_sensor entities
+            # where applicable) and need no follow-up zone poll.
+            self._log_heating_command(message)
         elif isinstance(message, OWNCENPlusEvent):
             event = None
             if message.is_short_pressed:
@@ -951,7 +1005,7 @@ class GatewayEventDispatcher:
                     self.handler.log_id,
                     message.human_readable_log,
                 )
-                if self._is_active_for_who(1) or self._is_active_for_who(2):
+                if self._is_active_for_who14():
                     actuator_locks = actuator_locks_of(self.handler)
                     if actuator_locks is not None:
                         actuator_locks.observe(message)

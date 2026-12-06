@@ -79,7 +79,12 @@
       "primary_gateway_not_found": "Il gateway primario selezionato non è stato trovato.",
       "overlapping_delegated_whos": "Uno o più sottosistemi WHO selezionati sono già delegati a un altro gateway secondario su questo bus.",
       "who_not_supported_by_gateway": "Uno o più sottosistemi WHO selezionati non sono supportati dal profilo di questo modello di gateway.",
-      "multiple_standbys": "Questo gateway primario ha già un gateway di riserva configurato. È consentito un solo gateway di riserva per ciascun primario."
+      "multiple_standbys": "Questo gateway primario ha già un gateway di riserva configurato. È consentito un solo gateway di riserva per ciascun primario.",
+      "invalid_primary_gateway": "Questo gateway non può essere il proprio gateway primario.",
+      "circular_gateway_reference": "Riferimento circolare: il gateway primario selezionato punta già a questo gateway.",
+      "primary_gateway_not_shared_primary": "Il gateway selezionato deve prima essere configurato con topologia del bus Condiviso e ruolo Primario.",
+      "secondary_requires_shared_topology": "I ruoli secondario e di riserva richiedono che la topologia del bus sia impostata su Condiviso.",
+      "gateway_has_dependents": "Altri gateway usano questo gateway come primario. Prima falli puntare a un altro primario (o rendili autonomi)."
     },
     "abort": {
       "discovery_timeout": "Impossibile trovare il gateway MyHome",
@@ -330,6 +335,7 @@
           "command_worker_count": "Numero di sessioni di comando simultanee",
           "generate_events": "Genera eventi in Home Assistant per ogni messaggio ricevuto",
           "broadcast_resync": "Interroga gli indirizzi di gruppo/area/generale dopo una finestra di silenzio",
+          "reapply_actuator_locks": "Riapplica i blocchi attuatore attivi (WHO 14) alla riconnessione del gateway",
           "transition_mode": "Metodo di transizione della luminosità",
           "decoder_1_entity": "Decoder 1 — entità lettore multimediale (ad es. media_player.cambridge_audio_cxn)",
           "decoder_1_source": "Decoder 1 — numero dell'ingresso sorgente BTicino (1–4)",
@@ -372,7 +378,8 @@
           "ignored_addresses": "Ignora permanentemente gli indirizzi elencati (es. 1/74, 1/74#4#01): salta il rilevamento, le entità e il tracciamento guasti. Separa le voci con a capo o virgole.",
           "standalone_zones": "Zone termostato (1-99, es. 2, 7) non gestite dalla centrale anche se nell'impianto ne è presente una: il loro setpoint e la modalità vengono scritti direttamente sul termostato (`*#4*Z*#14*...`) invece che tramite la centrale (`*#4*#Z*#14*...`). Lascia vuoto per lasciare che l'integrazione lo rilevi dal bus. Equivale a `standalone: true` in myhome.yaml.",
           "tuner_pictures": "Una voce MHz=URL per riga (es. 96.2=/local/radio/one.png): l'immagine mostrata finché un sintonizzatore è su quella frequenza. Immagini tue; nessuna è inclusa.",
-          "command_worker_count": "Consigliato per il {model}: {session_default}. Accetta al massimo {session_limit} sessione/i di comando, e ognuna, insieme alla sessione eventi, occupa una delle sue poche connessioni, necessarie anche all'app Legrand/BTicino e ad altri client. Aumenta solo se i comandi si accodano."
+          "command_worker_count": "Consigliato per il {model}: {session_default}. Accetta al massimo {session_limit} sessione/i di comando, e ognuna, insieme alla sessione eventi, occupa una delle sue poche connessioni, necessarie anche all'app Legrand/BTicino e ad altri client. Aumenta solo se i comandi si accodano.",
+          "reapply_actuator_locks": "Invia nuovamente `*14*0*WHERE##` all'avvio (prima della scansione iniziale del bus) e a ogni riconnessione della sessione eventi per gli attuatori tracciati come bloccati in Home Assistant. Utile quando le interruzioni di alimentazione del bus SCS azzerano i blocchi volatili degli attuatori; lasciare disattivato se altri client sbloccano gli attuatori mentre Home Assistant è disconnesso."
         }
       },
       "init": {
@@ -422,7 +429,7 @@
   "services": {
     "sync_time": {
       "name": "Sincronizza l'ora",
-      "description": "Sincronizza l'ora del gateway con l'ora locale di Home Assistant.",
+      "description": "Sincronizza l'ora del gateway con l'ora locale di Home Assistant (solo amministratori).",
       "fields": {
         "gateway": {
           "name": "Gateway",
@@ -500,7 +507,7 @@
     },
     "sweep_bus": {
       "name": "Scansione stato bus",
-      "description": "Esegue una richiesta di stato in sola lettura su tutti i sottosistemi del bus (luci, tapparelle, termoregolazione, orologio e diagnostica del gateway) per popolare il buffer circolare di diagnostica.",
+      "description": "Esegue una richiesta di stato in sola lettura su tutti i sottosistemi del bus (luci, tapparelle, termoregolazione, orologio e diagnostica del gateway) per popolare il buffer circolare di diagnostica (solo amministratori).",
       "fields": {
         "gateway": {
           "name": "Gateway",
@@ -613,6 +620,48 @@
     "acknowledge_cover_fault": {
       "name": "Riconosci guasto cancello o porta garage",
       "description": "Cancella il guasto bloccato quando un cancello o una porta garage non ha raggiunto lo stato previsto dopo un impulso (possibile ostacolo o inversione). Solo un utente autorizzato presente a casa può riconoscerlo; fino ad allora la chiusura da Home Assistant resta bloccata."
+    },
+    "start_bus_recording": {
+      "name": "Avvia registrazione traccia bus",
+      "description": "Avvia una registrazione senza perdita in formato JSONL compresso con rotazione giornaliera (myhome_bus_trace_v1) in myhome_traces/ tramite le sessioni gateway esistenti senza aprire socket aggiuntivi, riprendendo automaticamente dopo i riavvii di Home Assistant.",
+      "fields": {
+        "gateway": {
+          "name": "Gateway",
+          "description": "L'indirizzo MAC del gateway (facoltativo; predefinito gateway principale)."
+        },
+        "duration_hours": {
+          "name": "Durata",
+          "description": "Durata della registrazione in ore prima dell'arresto automatico (0,1–720, predefinito 168 = 7 giorni)."
+        },
+        "max_megabytes": {
+          "name": "Dimensione massima su disco",
+          "description": "Limite rigoroso su disco in megabyte per i segmenti di traccia compressi (1–500 MB, predefinito 50 MB)."
+        },
+        "redact": {
+          "name": "Oscura identità di rete",
+          "description": "Calcola l'hash del MAC del gateway e rimuove indirizzi di rete, credenziali, nome host, testo RDS e numeri di serie hardware dai file di traccia, mantenendo però l'attività domestica sul bus con marca temporale (antifurto, serrature, presenza/movimento, carichi elettrici e fuso orario WHO 13); i file in myhome_traces/ sono inclusi nei backup di Home Assistant finché non vengono eliminati."
+        }
+      }
+    },
+    "stop_bus_recording": {
+      "name": "Interrompi registrazione traccia bus",
+      "description": "Interrompe la registrazione senza perdita della traccia del bus OpenWebNet, salva su disco le trame rimanenti e rimuove il file di ripresa automatica.",
+      "fields": {
+        "gateway": {
+          "name": "Gateway",
+          "description": "L'indirizzo MAC del gateway (facoltativo; predefinito tutti i gateway attivi)."
+        }
+      }
+    },
+    "bus_recording_status": {
+      "name": "Stato registrazione traccia bus",
+      "description": "Restituisce lo stato della registrazione traccia bus attiva o più recente, i nomi dei segmenti, i byte scritti e i contatori delle trame.",
+      "fields": {
+        "gateway": {
+          "name": "Gateway",
+          "description": "L'indirizzo MAC del gateway (facoltativo; predefinito gateway principale)."
+        }
+      }
     }
   },
   "issues": {
@@ -700,7 +749,8 @@
           }
         },
         "abort": {
-          "gateway_missing": "Uno dei gateway non è più configurato."
+          "gateway_missing": "Uno dei gateway non è più configurato.",
+          "invalid_topology": "Impossibile convalidare la topologia del bus condiviso consigliata rispetto alla configurazione attuale dei gateway. Configura manualmente la topologia del bus di ciascun gateway nelle Opzioni."
         }
       }
     },
@@ -810,7 +860,8 @@
         },
         "error": {
           "panel_timing_managed": "I tempi di corsa sono gestiti dal pannello MyHOME. Termina la misurazione e rimuovi il profilo assegnato prima di usare i servizi di temporizzazione nativi.",
-          "invalid_travel_time": "Inserisci tempi di corsa validi entro l'intervallo consentito."
+          "invalid_travel_time": "Inserisci tempi di corsa validi entro l'intervallo consentito.",
+          "cover_reports_position": "Questa tapparella segnala nativamente la propria posizione; la calibrazione del tempo di corsa non si applica."
         }
       }
     },
@@ -908,7 +959,8 @@
         },
         "error": {
           "panel_timing_managed": "I tempi di corsa sono gestiti dal pannello MyHOME. Termina la misurazione e rimuovi il profilo assegnato prima di usare i servizi di temporizzazione nativi.",
-          "invalid_travel_time": "Inserisci tempi di corsa validi entro l'intervallo consentito."
+          "invalid_travel_time": "Inserisci tempi di corsa validi entro l'intervallo consentito.",
+          "cover_reports_position": "Questa tapparella segnala nativamente la propria posizione; la calibrazione del tempo di corsa non si applica."
         }
       }
     }
@@ -1018,6 +1070,9 @@
     },
     "slat_tilt_not_enabled": {
       "message": "{name} non ha slat_tilt abilitato; slat_time non può essere impostato"
+    },
+    "slat_time_below_min_motor_pulse": {
+      "message": "{name}: slat_time ({slat_time} s) sulla corsa minima di orientamento apertura/chiusura ({span}%) produce un impulso di {pulse} s, inferiore a min_motor_pulse ({min_pulse} s)"
     },
     "decoders_busy": {
       "message": "{entity_id}: tutti gli ingressi della matrice audio sono attualmente usati da altre stanze"
@@ -1153,6 +1208,9 @@
     },
     "sync_time_unsupported_offset": {
       "message": "Impossibile sincronizzare l'orologio del gateway per il fuso orario \"{timezone}\": {error}. OpenWebNet supporta solo offset UTC di ore intere."
+    },
+    "bus_recording_io_error": {
+      "message": "Impossibile avviare la registrazione della traccia del bus a causa di un errore di I/O su disco; verifica i permessi e lo spazio disponibile su disco"
     }
   },
   "entity": {
@@ -1224,6 +1282,7 @@
         "6": "6 - Citofonia",
         "8": "8 - Videocitofonia / intercom",
         "9": "9 - Ausiliari",
+        "14": "14 - Blocco attuatore (comandi speciali)",
         "15": "15 - Scenari CEN",
         "16": "16 - Diffusione sonora",
         "18": "18 - Gestione energia",

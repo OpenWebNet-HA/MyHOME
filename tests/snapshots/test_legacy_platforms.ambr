@@ -20,7 +20,6 @@
       'A': '',
       'PL': '1',
       'friendly_name': 'Button 1 Lock',
-      'icon': 'mdi:lock-alert',
     }),
     'context': <ANY>,
     'entity_id': 'button.button_1_lock',

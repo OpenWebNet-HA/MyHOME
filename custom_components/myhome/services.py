@@ -4,20 +4,28 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from collections.abc import Callable
+import sys
+from collections.abc import Callable, Coroutine
 from typing import TYPE_CHECKING, Any, cast
 
 import OWNd.connection.command_session as _ownd_command_session
 import OWNd.message as _ownd_message
 import voluptuous as vol
 from homeassistant.const import CONF_MAC
-from homeassistant.core import HomeAssistant, ServiceCall, callback
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.core import (
+    HomeAssistant,
+    ServiceCall,
+    ServiceResponse,
+    SupportsResponse,
+    callback,
+)
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_platform
 from homeassistant.helpers import service as service_helper
 from homeassistant.helpers.entity import Entity
+from homeassistant.helpers.service import async_register_admin_service
 
 from .const import (
     ATTR_ACTION,
@@ -25,10 +33,14 @@ from .const import (
     ATTR_MESSAGE,
     ATTR_WHERE,
     DOMAIN,
+    SERVICE_BUS_RECORDING_STATUS,
     SERVICE_SEND_SCENARIO_PLUS_COMMAND,
+    SERVICE_START_BUS_RECORDING,
+    SERVICE_STOP_BUS_RECORDING,
     SERVICE_STOP_COVER_CALIBRATION,
     SERVICE_TURN_ON_TIMED,
 )
+from .cover_calibration import async_stop_cover_calibration
 from .data import get_runtime_data
 from .frame_safety import (
     _MH202_ALL_PROBES_CRASH_RE as _MH202_ALL_PROBES_CRASH_RE,
@@ -51,6 +63,16 @@ from .frame_safety import (
     is_valid_ascii_own_frame as is_valid_ascii_own_frame,
 )
 from .topology import defined_callable
+from .trace_recorder import (
+    DEFAULT_DURATION_HOURS,
+    DEFAULT_MAX_MEGABYTES,
+    DEFAULT_REDACT,
+    MAX_DURATION_HOURS,
+    MAX_MAX_MEGABYTES,
+    MIN_DURATION_HOURS,
+    MIN_MAX_MEGABYTES,
+    ensure_trace_recorder,
+)
 from .typing_compat import as_any
 
 if TYPE_CHECKING:
@@ -65,7 +87,7 @@ SERVICE_SEND_MESSAGE = "send_message"
 # ``*#4*#0*22##``) the frame kills the thermostat daemon of the Linux IP gateways
 # (own-firmware-oracle ``thermo-dim22``, OWNd#136 / OWNd#151). The published split
 # forms ``*#4*3#Z#N*22##`` and ``*#4*3#Z#N*#22*MOD*SP*VEL*SWING##`` crashed none of
-# the twelve emulated gateways. OWNd >= 2.0.0b12 tells the two apart
+# the thirteen emulated gateways. OWNd >= 2.0.0b12 tells the two apart
 # (``is_who4_dimension_22_crash_form``); with an older OWNd no form is known to be
 # safe, so every dimension 22 frame stays refused. Used by handle_send_message,
 # the bus-monitor WebSocket, frame_safety, and thermo switch trigger validation.
@@ -129,6 +151,42 @@ SEND_SCENARIO_PLUS_COMMAND_SCHEMA = vol.Schema(
         vol.Optional(ATTR_WHERE): vol.Any(cv.string, int, None),
         vol.Optional(ATTR_ACTION): vol.Any(cv.string, None),
         vol.Optional(ATTR_GATEWAY): vol.Any(cv.string, None),
+    },
+    extra=vol.PREVENT_EXTRA,
+)
+def _reject_bool_value(value: Any) -> Any:
+    """Reject boolean values before numeric Voluptuous coercion."""
+    if isinstance(value, bool):
+        raise vol.Invalid("boolean value is not allowed for numeric field")
+    return value
+
+
+START_BUS_RECORDING_SCHEMA = vol.Schema(
+    {
+        vol.Optional(ATTR_GATEWAY): cv.string,
+        vol.Optional("duration_hours", default=DEFAULT_DURATION_HOURS): vol.All(
+            _reject_bool_value,
+            vol.Coerce(float),
+            vol.Range(min=MIN_DURATION_HOURS, max=MAX_DURATION_HOURS),
+        ),
+        vol.Optional("max_megabytes", default=DEFAULT_MAX_MEGABYTES): vol.All(
+            _reject_bool_value,
+            vol.Coerce(int),
+            vol.Range(min=MIN_MAX_MEGABYTES, max=MAX_MAX_MEGABYTES),
+        ),
+        vol.Optional("redact", default=DEFAULT_REDACT): cv.boolean,
+    },
+    extra=vol.PREVENT_EXTRA,
+)
+STOP_BUS_RECORDING_SCHEMA = vol.Schema(
+    {
+        vol.Optional(ATTR_GATEWAY): cv.string,
+    },
+    extra=vol.PREVENT_EXTRA,
+)
+BUS_RECORDING_STATUS_SCHEMA = vol.Schema(
+    {
+        vol.Optional(ATTR_GATEWAY): cv.string,
     },
     extra=vol.PREVENT_EXTRA,
 )
@@ -299,6 +357,31 @@ def _build_time_sync_commands(timezone: str) -> tuple[Any, Any]:
             translation_key="sync_time_unsupported_offset",
             translation_placeholders={"timezone": timezone, "error": str(err)},
         ) from err
+
+
+class _AdminServiceRegistrar:
+    """Adapter registering admin-only domain actions via async_register_admin_service."""
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self._hass = hass
+
+    def async_register(
+        self,
+        domain: str,
+        service: str,
+        service_func: Callable[[ServiceCall], Coroutine[Any, Any, ServiceResponse]],
+        *,
+        schema: Any,
+        supports_response: SupportsResponse = SupportsResponse.NONE,
+    ) -> None:
+        async_register_admin_service(
+            self._hass,
+            domain,
+            service,
+            service_func,
+            schema=schema,
+            supports_response=supports_response,
+        )
 
 
 async def async_setup_services(hass: HomeAssistant) -> None:
@@ -535,9 +618,13 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
     async def handle_stop_cover_calibration(call: ServiceCall) -> None:
         """Handle stopping active and queued cover calibrations."""
-        from .cover import async_stop_cover_calibration
+        stop_fn: Callable[..., Coroutine[Any, Any, bool]] = getattr(
+            sys.modules.get(f"{__package__}.cover"),
+            "async_stop_cover_calibration",
+            async_stop_cover_calibration,
+        )
         gateway = call.data.get(ATTR_GATEWAY, None)
-        await async_stop_cover_calibration(hass, gateway_mac=gateway)
+        await stop_fn(hass, gateway_mac=gateway)
 
     async def handle_send_scenario_plus_command(call: ServiceCall) -> None:
         """Handle sending a scenario plus command."""
@@ -607,7 +694,74 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
         await handler.send(cmd)
 
-    hass.services.async_register(DOMAIN, SERVICE_SYNC_TIME, handle_sync_time, schema=as_any(SYNC_TIME_SCHEMA))
+    async def handle_start_bus_recording(call: ServiceCall) -> ServiceResponse:
+        """Start lossless OpenWebNet bus trace recording."""
+        gateway = call.data.get(ATTR_GATEWAY, None)
+        handler = _require_gateway_handler(hass, gateway)
+        recorder = ensure_trace_recorder(handler, hass)
+        status = await recorder.async_start(
+            duration_hours=float(call.data.get("duration_hours", DEFAULT_DURATION_HOURS)),
+            max_megabytes=int(call.data.get("max_megabytes", DEFAULT_MAX_MEGABYTES)),
+            redact=bool(call.data.get("redact", DEFAULT_REDACT)),
+        )
+        if not status.get("active") and status.get("stop_reason") == "io_error":
+            raise HomeAssistantError(
+                "Failed to start bus trace recording due to a disk I/O error",
+                translation_domain=DOMAIN,
+                translation_key="bus_recording_io_error",
+            )
+        return status if call.return_response else None
+
+    async def handle_stop_bus_recording(call: ServiceCall) -> ServiceResponse:
+        """Stop active lossless OpenWebNet bus trace recording."""
+        gateway = call.data.get(ATTR_GATEWAY, None)
+        if gateway is None:
+            gateways = _loaded_gateways(hass)
+            if not gateways:
+                raise _no_gateway_error()
+            primary = _require_gateway_handler(hass, None)
+            primary_status: dict[str, Any] | None = None
+            first_active_status: dict[str, Any] | None = None
+            primary_was_recording = False
+            for gw_handler in gateways.values():
+                recorder = ensure_trace_recorder(gw_handler, hass)
+                was_recording = recorder.is_recording
+                if was_recording:
+                    st = await recorder.async_stop(reason="stopped")
+                    if gw_handler is primary:
+                        primary_was_recording = True
+                        primary_status = st
+                    elif first_active_status is None:
+                        first_active_status = st
+            if primary_was_recording and primary_status is not None:
+                chosen_status = primary_status
+            elif first_active_status is not None:
+                chosen_status = first_active_status
+            else:
+                chosen_status = await ensure_trace_recorder(primary, hass).async_stop(
+                    reason="stopped"
+                )
+            return chosen_status if call.return_response else None
+
+        handler = _require_gateway_handler(hass, gateway)
+        recorder = ensure_trace_recorder(handler, hass)
+        status = await recorder.async_stop(reason="stopped")
+        return status if call.return_response else None
+
+    async def handle_bus_recording_status(call: ServiceCall) -> ServiceResponse:
+        """Return runtime status of the lossless OpenWebNet bus trace recorder."""
+        gateway = call.data.get(ATTR_GATEWAY, None)
+        handler = _require_gateway_handler(hass, gateway)
+        recorder = ensure_trace_recorder(handler, hass)
+        return recorder.status()
+
+    service_helper.async_register_admin_service(
+        hass,
+        DOMAIN,
+        SERVICE_SYNC_TIME,
+        handle_sync_time,
+        schema=as_any(SYNC_TIME_SCHEMA),
+    )
     service_helper.async_register_admin_service(
         hass,
         DOMAIN,
@@ -615,7 +769,13 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         handle_send_message,
         schema=as_any(SEND_MESSAGE_SCHEMA),
     )
-    hass.services.async_register(DOMAIN, SERVICE_SWEEP_BUS, handle_sweep_bus, schema=as_any(SWEEP_BUS_SCHEMA))
+    service_helper.async_register_admin_service(
+        hass,
+        DOMAIN,
+        SERVICE_SWEEP_BUS,
+        handle_sweep_bus,
+        schema=as_any(SWEEP_BUS_SCHEMA),
+    )
     hass.services.async_register(
         DOMAIN,
         SERVICE_STOP_COVER_CALIBRATION,
@@ -627,5 +787,27 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         SERVICE_SEND_SCENARIO_PLUS_COMMAND,
         handle_send_scenario_plus_command,
         schema=as_any(SEND_SCENARIO_PLUS_COMMAND_SCHEMA),
+    )
+    admin_services = _AdminServiceRegistrar(hass)
+    admin_services.async_register(
+        DOMAIN,
+        SERVICE_START_BUS_RECORDING,
+        handle_start_bus_recording,
+        schema=as_any(START_BUS_RECORDING_SCHEMA),
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+    admin_services.async_register(
+        DOMAIN,
+        SERVICE_STOP_BUS_RECORDING,
+        handle_stop_bus_recording,
+        schema=as_any(STOP_BUS_RECORDING_SCHEMA),
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+    admin_services.async_register(
+        DOMAIN,
+        SERVICE_BUS_RECORDING_STATUS,
+        handle_bus_recording_status,
+        schema=as_any(BUS_RECORDING_STATUS_SCHEMA),
+        supports_response=SupportsResponse.ONLY,
     )
     async_register_turn_on_timed_service(hass)

@@ -79,7 +79,12 @@
       "primary_gateway_not_found": "The selected primary gateway could not be found.",
       "overlapping_delegated_whos": "One or more of the selected WHOs are already delegated to another secondary gateway on this bus.",
       "who_not_supported_by_gateway": "One or more of the selected WHOs are not supported by this gateway model's profile.",
-      "multiple_standbys": "This primary gateway already has a standby configured. Only one standby is allowed per primary."
+      "multiple_standbys": "This primary gateway already has a standby configured. Only one standby is allowed per primary.",
+      "invalid_primary_gateway": "Cannot select this gateway itself as the primary gateway.",
+      "circular_gateway_reference": "Circular reference: the selected primary gateway already points to this gateway.",
+      "primary_gateway_not_shared_primary": "The selected gateway must first be configured with bus topology Shared and role Primary.",
+      "secondary_requires_shared_topology": "Secondary and warm standby roles require the bus topology to be set to Shared.",
+      "gateway_has_dependents": "Other gateways use this gateway as their primary. Point them at another primary (or make them standalone) first."
     },
     "abort": {
       "discovery_timeout": "Unable to discover MyHome gateways",
@@ -330,6 +335,7 @@
           "command_worker_count": "Number of concurrent command sessions",
           "generate_events": "Generate events in Home Assistant for each message received",
           "broadcast_resync": "Sweep group/area/general light addresses for status after a debounced silence window",
+          "reapply_actuator_locks": "Re-apply active actuator locks (WHO 14) on gateway reconnect",
           "transition_mode": "Brightness transition method",
           "decoder_1_entity": "Decoder 1 — Media player entity (e.g. media_player.cambridge_audio_cxn)",
           "decoder_1_source": "Decoder 1 — BTicino source input number (1–4)",
@@ -372,7 +378,8 @@
           "ignored_addresses": "Permanently ignore listed addresses (e.g. 1/74, 1/74#4#01): skips discovery, entities and fault tracking. Separate multiple entries with newlines or commas.",
           "standalone_zones": "Thermostat zones (1-99, e.g. 2, 7) that are not managed by the central unit although the plant has one: their setpoint and mode are written to the thermostat itself (`*#4*Z*#14*...`) instead of through the central unit (`*#4*#Z*#14*...`). Leave empty to let the integration find out from the bus. Same as `standalone: true` in myhome.yaml.",
           "tuner_pictures": "One MHz=URL per line (e.g. 96.2=/local/radio/one.png): the picture shown while a tuner is on that frequency. Your own images; none are bundled.",
-          "command_worker_count": "Recommended for the {model}: {session_default}. It accepts at most {session_limit} command session(s), and each one plus the event session uses one of its few connections, which the Legrand/BTicino app and other clients need too. Raise it only if commands queue up."
+          "command_worker_count": "Recommended for the {model}: {session_default}. It accepts at most {session_limit} command session(s), and each one plus the event session uses one of its few connections, which the Legrand/BTicino app and other clients need too. Raise it only if commands queue up.",
+          "reapply_actuator_locks": "Re-send `*14*0*WHERE##` on startup (before the initial bus sweep) and every event-session reconnect for actuators tracked as locked in Home Assistant. Useful when SCS bus power cuts clear volatile actuator RAM locks; leave off if external clients unlock actuators while Home Assistant is disconnected."
         }
       },
       "init": {
@@ -422,7 +429,7 @@
   "services": {
     "sync_time": {
       "name": "Synchronize time",
-      "description": "Synchronize gateway's time to HA local time.",
+      "description": "Synchronize gateway's time to HA local time (administrators only).",
       "fields": {
         "gateway": {
           "name": "Gateway",
@@ -500,7 +507,7 @@
     },
     "sweep_bus": {
       "name": "Sweep bus status",
-      "description": "Triggers an active read-only status query across all bus subsystems (lighting, covers, thermoregulation, clock, and gateway diagnostics) to populate the diagnostic bus monitor ring buffer.",
+      "description": "Triggers an active read-only status query across all bus subsystems (lighting, covers, thermoregulation, clock, and gateway diagnostics) to populate the diagnostic bus monitor ring buffer (administrators only).",
       "fields": {
         "gateway": {
           "name": "Gateway",
@@ -613,6 +620,48 @@
     "acknowledge_cover_fault": {
       "name": "Acknowledge gate or garage door fault",
       "description": "Clears the fault latched when a gate or garage door did not reach the expected state after a pulse (possible obstacle or reversal). Only an allowed user who is at home may acknowledge it; until then closing from Home Assistant stays blocked."
+    },
+    "start_bus_recording": {
+      "name": "Start bus trace recording",
+      "description": "Starts a lossless, daily-rotated gzipped JSONL bus trace capture (myhome_bus_trace_v1) under myhome_traces/ using existing gateway sessions without opening extra sockets, preserving rapid repeats and command outcomes across Home Assistant restarts.",
+      "fields": {
+        "gateway": {
+          "name": "Gateway",
+          "description": "The gateway's MAC address (optional; defaults to primary gateway)."
+        },
+        "duration_hours": {
+          "name": "Duration",
+          "description": "Recording duration in hours before automatic stop (0.1–720, default 168 = 7 days)."
+        },
+        "max_megabytes": {
+          "name": "Maximum disk size",
+          "description": "Hard disk cap in megabytes across compressed trace segments (1–500 MB, default 50 MB)."
+        },
+        "redact": {
+          "name": "Redact network identity",
+          "description": "Hash the gateway MAC tag and scrub network, credential, hostname, RDS, and hardware-serial payloads from trace files while preserving timestamped household bus activity (alarm, door locks, occupancy/motion, power load, and WHO 13 timezone offset); trace files under myhome_traces/ are included in Home Assistant backups until deleted."
+        }
+      }
+    },
+    "stop_bus_recording": {
+      "name": "Stop bus trace recording",
+      "description": "Stops an active lossless OpenWebNet bus trace recording, flushes remaining buffered frames to disk, and clears the auto-resume state file.",
+      "fields": {
+        "gateway": {
+          "name": "Gateway",
+          "description": "The gateway's MAC address (optional; defaults to all active gateways)."
+        }
+      }
+    },
+    "bus_recording_status": {
+      "name": "Get bus trace recording status",
+      "description": "Returns the active or most recent lossless bus trace recording status, segment filenames, byte usage, and frame counters.",
+      "fields": {
+        "gateway": {
+          "name": "Gateway",
+          "description": "The gateway's MAC address (optional; defaults to primary gateway)."
+        }
+      }
     }
   },
   "issues": {
@@ -682,7 +731,8 @@
           }
         },
         "abort": {
-          "gateway_missing": "One of the gateways is no longer configured."
+          "gateway_missing": "One of the gateways is no longer configured.",
+          "invalid_topology": "The recommended shared-bus topology could not be validated against the current gateway configuration. Configure each gateway's bus topology manually under Options."
         }
       }
     },
@@ -810,7 +860,8 @@
         },
         "error": {
           "panel_timing_managed": "Travel times are managed by the MyHOME panel. Finish its measurement and remove the assigned travel profile before using native timing services.",
-          "invalid_travel_time": "Enter valid travel times within the allowed range."
+          "invalid_travel_time": "Enter valid travel times within the allowed range.",
+          "cover_reports_position": "This cover reports its position natively; travel-time calibration does not apply."
         }
       }
     },
@@ -908,7 +959,8 @@
         },
         "error": {
           "panel_timing_managed": "Travel times are managed by the MyHOME panel. Finish its measurement and remove the assigned travel profile before using native timing services.",
-          "invalid_travel_time": "Enter valid travel times within the allowed range."
+          "invalid_travel_time": "Enter valid travel times within the allowed range.",
+          "cover_reports_position": "This cover reports its position natively; travel-time calibration does not apply."
         }
       }
     }
@@ -1024,6 +1076,9 @@
     },
     "slat_tilt_not_enabled": {
       "message": "{name} does not have slat_tilt enabled; slat_time cannot be set"
+    },
+    "slat_time_below_min_motor_pulse": {
+      "message": "{name}: slat_time ({slat_time} s) over the smallest open/close tilt span ({span}%) gives a {pulse} s pulse, which is shorter than min_motor_pulse ({min_pulse} s)"
     },
     "decoders_busy": {
       "message": "{entity_id}: all audio matrix inputs are currently in use by other rooms"
@@ -1153,6 +1208,9 @@
     },
     "lock_command_failed": {
       "message": "{name}: door-entry unlock command failed: {error}"
+    },
+    "bus_recording_io_error": {
+      "message": "Failed to start bus trace recording due to a disk I/O error; check storage permissions and available disk space"
     }
   },
   "entity": {
@@ -1224,6 +1282,7 @@
         "6": "6 - Door entry",
         "8": "8 - Video door entry / intercom",
         "9": "9 - Auxiliary",
+        "14": "14 - Actuator lock (special commands)",
         "15": "15 - CEN scenarios",
         "16": "16 - Sound diffusion",
         "18": "18 - Energy management",

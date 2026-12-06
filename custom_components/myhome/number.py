@@ -362,7 +362,6 @@ class MyHOMECoverMinPositionDeltaNumber(NumberEntity, MyHOMEEntity):
     _attr_native_max_value = float(MAX_MIN_POSITION_DELTA)
     _attr_native_step = 1.0
     _attr_mode = NumberMode.BOX
-    _attr_icon = "mdi:arrow-expand-vertical"
 
     def __init__(
         self,

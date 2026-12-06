@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "custom-components-myhome"
-version = "2.0.2"
+version = "2.0.3"
 description = "Home Assistant custom integration for BTicino / Legrand MyHOME OpenWebNet gateways"
 readme = "README.md"
 license = "Apache-2.0"
@@ -94,7 +94,7 @@ show_error_codes = true
 files = ["custom_components/myhome"]
 
 [tool.ruff]
-target-version = "py312"
+target-version = "py314"
 line-length = 100
 exclude = [
     ".venv",

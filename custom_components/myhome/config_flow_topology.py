@@ -6,7 +6,12 @@ import typing
 from types import SimpleNamespace
 
 import voluptuous as vol
-from homeassistant.config_entries import SOURCE_IGNORE, ConfigEntry, ConfigFlowResult
+from homeassistant.config_entries import (
+    SOURCE_IGNORE,
+    ConfigEntry,
+    ConfigEntryState,
+    ConfigFlowResult,
+)
 from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import selector
@@ -113,6 +118,8 @@ class ConfigFlowTopologyMixin:
                     self.hass.config_entries.async_update_entry(
                         primary, options=primary_options
                     )
+                if getattr(primary, "state", None) is ConfigEntryState.LOADED:
+                    self.hass.config_entries.async_schedule_reload(primary.entry_id)
                 from .repairs import async_delete_shared_bus_issue
 
                 async_delete_shared_bus_issue(self.hass, data[CONF_MAC], primary_mac)

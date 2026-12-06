@@ -12,6 +12,7 @@ from scripts.verify_ha_standards import (
     TYPING_COMPAT_FILE,
     StandardsChecker,
     _resolve_device_info_scan_files,
+    _resolve_python_scan_files,
     check_deprecated_constants,
     check_discovery_flows,
     check_entity_translations_parity,
@@ -19,6 +20,7 @@ from scripts.verify_ha_standards import (
     check_manifest_requirements_rule,
     check_marketplace_manifest_rule,
     check_no_blocking_calls,
+    check_no_deprecated_cover_is_closed,
     check_no_deprecated_device_info_mapping,
     check_no_update_listener_reload_conflict,
     check_ruff_standards,
@@ -147,10 +149,175 @@ def test_entity_translations_parity_catches_regressions(tmp_path: Path):
 
 
 def test_no_deprecated_constants_imported():
-    """Verify no unhandled top-level imports of deprecated homeassistant.const symbols."""
+    """Verify neither custom_components/myhome/ nor tests/ imports deprecated homeassistant.const symbols."""
+    default_files = {p.resolve() for p in _resolve_python_scan_files(None)}
+    assert (CUSTOM_COMPONENTS_DIR / "myhome_device.py").resolve() in default_files
+    assert (TESTS_DIR / "test_ha_standards.py").resolve() in default_files
+
     checker = StandardsChecker()
     check_deprecated_constants(checker)
     assert not checker.errors, f"Deprecated constant import violations found: {checker.errors}"
+
+
+def test_deprecated_constants_catches_nested_device_info_attr_imports(tmp_path: Path):
+    """Verify check_deprecated_constants flags all 12 deprecated DeviceInfo ATTR_* keys across component and tests."""
+    clean_dir = tmp_path / "clean"
+    clean_dir.mkdir()
+    (clean_dir / "clean.py").write_text(
+        "from homeassistant.const import Platform\n"
+        "from homeassistant.helpers.device_registry import DeviceInfo\n\n"
+        "FIXTURE_TEXT = 'from homeassistant.const import ATTR_VIA_DEVICE, ATTR_MODEL'\n\n"
+        "def make_info() -> DeviceInfo:\n"
+        "    return DeviceInfo(identifiers={('myhome', '1')}, manufacturer='BTicino')\n",
+        encoding="utf-8",
+    )
+    checker_clean = StandardsChecker()
+    check_deprecated_constants(checker_clean, target_dir=clean_dir)
+    assert not checker_clean.errors, f"Unexpected errors on clean imports: {checker_clean.errors}"
+
+    comp_dir = tmp_path / "custom_components" / "myhome"
+    tests_dir = tmp_path / "tests"
+    comp_dir.mkdir(parents=True)
+    tests_dir.mkdir(parents=True)
+    (comp_dir / "bad_attrs.py").write_text(
+        "from homeassistant.const import (\n"
+        "    ATTR_CONFIGURATION_URL,\n"
+        "    ATTR_CONNECTIONS,\n"
+        "    ATTR_DEFAULT_NAME,\n"
+        "    ATTR_HW_VERSION,\n"
+        "    ATTR_IDENTIFIERS,\n"
+        ")\n\n"
+        "def nested_helper() -> None:\n"
+        "    from homeassistant.const import (\n"
+        "        ATTR_MANUFACTURER,\n"
+        "        ATTR_MODEL,\n"
+        "        ATTR_MODEL_ID,\n"
+        "        ATTR_SERIAL_NUMBER,\n"
+        "        ATTR_SUGGESTED_AREA,\n"
+        "        ATTR_SW_VERSION,\n"
+        "    )\n"
+        "    _ = (\n"
+        "        ATTR_MANUFACTURER,\n"
+        "        ATTR_MODEL,\n"
+        "        ATTR_MODEL_ID,\n"
+        "        ATTR_SERIAL_NUMBER,\n"
+        "        ATTR_SUGGESTED_AREA,\n"
+        "        ATTR_SW_VERSION,\n"
+        "    )\n",
+        encoding="utf-8",
+    )
+    (tests_dir / "test_bad_via_device.py").write_text(
+        "def test_via_device_import() -> None:\n"
+        "    from homeassistant.const import ATTR_VIA_DEVICE\n"
+        "    _ = ATTR_VIA_DEVICE\n",
+        encoding="utf-8",
+    )
+    checker_bad = StandardsChecker()
+    check_deprecated_constants(checker_bad, target_dir=[comp_dir, comp_dir, tests_dir])
+    assert len(checker_bad.errors) == 12, (
+        f"Expected 12 deprecated ATTR_* violations, got {len(checker_bad.errors)}: {checker_bad.errors}"
+    )
+    assert all("RULE_DEPRECATED_CONSTANTS" in err for err in checker_bad.errors)
+    assert any("ATTR_MANUFACTURER" in err for err in checker_bad.errors)
+    assert any("ATTR_SW_VERSION" in err for err in checker_bad.errors)
+    assert any(
+        "ATTR_VIA_DEVICE" in err and "test_bad_via_device.py" in err
+        for err in checker_bad.errors
+    )
+
+
+def test_no_deprecated_cover_is_closed():
+    """Verify neither custom_components/myhome/ nor tests/ uses deprecated cover.is_closed() (HA 2026.12+)."""
+    checker = StandardsChecker()
+    check_no_deprecated_cover_is_closed(checker)
+    assert not checker.errors, f"Deprecated cover.is_closed violations found: {checker.errors}"
+
+
+def test_deprecated_cover_is_closed_rule_catches_violations(tmp_path: Path):
+    """Verify AST rule flags deprecated cover.is_closed imports/calls while allowing entity properties."""
+    clean_dir = tmp_path / "clean"
+    clean_dir.mkdir()
+    (clean_dir / "clean_cover.py").write_text(
+        "import homeassistant\n"
+        "import homeassistant as ha\n"
+        "from homeassistant.components import cover\n"
+        "from homeassistant.components.cover import CoverEntity, CoverState\n\n"
+        "class SampleCover(CoverEntity):\n"
+        "    @property\n"
+        "    def is_closed(self) -> bool:\n"
+        "        return self._closed\n\n"
+        "    def check_self(self) -> bool:\n"
+        "        return bool(self.is_closed)\n\n"
+        "def check_entity(entity, helper) -> tuple[bool, bool, str]:\n"
+        "    return bool(entity.is_closed), bool(helper.is_closed()), CoverState.CLOSED\n\n"
+        "def shadowed_param(cover, homeassistant, ha) -> tuple[bool, bool, bool]:\n"
+        "    return (\n"
+        "        bool(cover.is_closed()),\n"
+        "        bool(homeassistant.components.cover.is_closed()),\n"
+        "        bool(ha.components.cover.is_closed()),\n"
+        "    )\n\n"
+        "def property_on_local_var(fake_ha) -> tuple[bool, bool]:\n"
+        "    cover = SampleCover()\n"
+        "    ha = fake_ha\n"
+        "    return bool(cover.is_closed), bool(ha.components.cover.is_closed())\n",
+        encoding="utf-8",
+    )
+    checker_clean = StandardsChecker()
+    check_no_deprecated_cover_is_closed(checker_clean, target_dir=clean_dir)
+    assert not checker_clean.errors, f"Unexpected errors on clean cover patterns: {checker_clean.errors}"
+
+    bad_dir = tmp_path / "bad"
+    bad_dir.mkdir()
+    (bad_dir / "bad_direct_import.py").write_text(
+        "from homeassistant.components.cover import CoverEntity, is_closed\n\n"
+        "def nested_alias(hass):\n"
+        "    from homeassistant.components.cover import is_closed as ha_is_closed\n"
+        "    return is_closed(hass, 'cover.a') or ha_is_closed(hass, 'cover.b')\n",
+        encoding="utf-8",
+    )
+    (bad_dir / "bad_module_calls.py").write_text(
+        "import homeassistant\n"
+        "import homeassistant as ha\n"
+        "import homeassistant.components.cover\n"
+        "import homeassistant.components.cover as cover_mod\n"
+        "from homeassistant.components import cover\n"
+        "from homeassistant.components import cover as ha_cover\n\n"
+        "def check_all(hass):\n"
+        "    _ = homeassistant.components.cover.is_closed(hass, 'cover.a')\n"
+        "    _ = cover_mod.is_closed(hass, 'cover.b')\n"
+        "    _ = cover.is_closed(hass, 'cover.c')\n"
+        "    _ = ha_cover.is_closed(hass, 'cover.d')\n"
+        "    _ = ha.components.cover.is_closed(hass, 'cover.e')\n",
+        encoding="utf-8",
+    )
+    (bad_dir / "bad_root_import_only.py").write_text(
+        "import homeassistant\n"
+        "import homeassistant.components as ha_comps\n"
+        "from homeassistant import components as comps_alias\n\n"
+        "def check_root(hass):\n"
+        "    _ = homeassistant.components.cover.is_closed(hass, 'cover.f')\n"
+        "    _ = ha_comps.cover.is_closed(hass, 'cover.h')\n"
+        "    return comps_alias.cover.is_closed(hass, 'cover.i')\n\n"
+        "def check_nested_alias(hass):\n"
+        "    import homeassistant as ha_inner\n"
+        "    return ha_inner.components.cover.is_closed(hass, 'cover.g')\n",
+        encoding="utf-8",
+    )
+    checker_bad = StandardsChecker()
+    check_no_deprecated_cover_is_closed(checker_bad, target_dir=bad_dir)
+    assert len(checker_bad.errors) == 11, (
+        f"Expected 11 cover.is_closed violations, got {len(checker_bad.errors)}: {checker_bad.errors}"
+    )
+    assert all("RULE_DEPRECATED_COVER_IS_CLOSED" in err for err in checker_bad.errors)
+    assert any(
+        "bad_root_import_only.py" in err and "homeassistant.components.cover.is_closed" in err
+        for err in checker_bad.errors
+    )
+    assert any(
+        "bad_root_import_only.py" in err and "ha_inner.components.cover.is_closed" in err
+        for err in checker_bad.errors
+    )
+    assert any("ha.components.cover.is_closed" in err for err in checker_bad.errors)
 
 
 def test_no_blocking_calls_in_async_code():

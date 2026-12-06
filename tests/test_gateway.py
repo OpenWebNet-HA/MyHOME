@@ -2368,7 +2368,7 @@ async def test_panel_job_cancelled_during_reconnect_never_reaches_bus(gateway_ha
         return {"Success": True}
 
     with patch("custom_components.myhome.gateway.OWNCommandSession") as factory, \
-         patch("custom_components.myhome.gateway._session_is_open", side_effect=[False, True]):
+         patch("custom_components.myhome.gateway._session_is_open", side_effect=lambda _: len(attempts) >= 2):
         session = factory.return_value
         session.connect = AsyncMock(side_effect=connect)
         session.close = AsyncMock()

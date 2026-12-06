@@ -36,6 +36,7 @@ from custom_components.myhome.websocket import (
 def mock_ws_connection():
     """Create a mock active WebSocket connection."""
     conn = MagicMock(spec=websocket_api.ActiveConnection)
+    conn.user = MagicMock(is_admin=True)
     conn.send_result = MagicMock()
     conn.send_error = MagicMock()
     conn.send_message = MagicMock()
@@ -699,30 +700,44 @@ def test_extract_gateway_info_edge_cases():
     assert mp_info["worker_count"] == 2
 
 
-async def test_mutating_commands_require_admin(hass: HomeAssistant, attach_gateway):
-    """Injecting frames onto the bus and wiping the buffer are admin-only."""
+async def test_all_ws_commands_require_admin(hass: HomeAssistant, attach_gateway):
+    """All Bus Monitor and calibration trace WebSocket commands require an admin user."""
     from homeassistant.exceptions import Unauthorized
 
+    from custom_components.myhome.websocket import ws_cover_calibration_trace
+
     gateway = MagicMock()
+    gateway.mac = "00:03:50:00:12:34"
     gateway.send = AsyncMock()
     attach_gateway("00:03:50:00:12:34", gateway, BusMonitor(maxlen=5))
 
-    conn = MagicMock(spec=websocket_api.ActiveConnection)
-    conn.user.is_admin = False
+    non_admin = MagicMock(spec=websocket_api.ActiveConnection)
+    non_admin.user = MagicMock(is_admin=False)
     for handler, msg in (
         (ws_bus_monitor_send, {"id": 1, "type": "myhome/bus_monitor/send", "frame": "*5*2*0##"}),
         (ws_bus_monitor_clear, {"id": 2, "type": "myhome/bus_monitor/clear"}),
+        (ws_bus_monitor_history, {"id": 3, "type": "myhome/bus_monitor/history"}),
+        (ws_bus_monitor_info, {"id": 4, "type": "myhome/bus_monitor/info"}),
+        (ws_bus_monitor_stream, {"id": 5, "type": "myhome/bus_monitor/stream"}),
+        (ws_bus_monitor_check_frame, {"id": 6, "type": WS_TYPE_CHECK_FRAME, "frame": "*1*1*12##"}),
+        (ws_cover_calibration_trace, {"id": 7, "type": "myhome/cover/calibration_trace"}),
     ):
         with pytest.raises(Unauthorized):
-            handler(hass, conn, msg)
+            handler(hass, non_admin, msg)
     gateway.send.assert_not_awaited()
+    non_admin.send_result.assert_not_called()
 
-    # The panel keeps diagnostics administrator-only, including history and stream.
-    for handler, command in [(ws_bus_monitor_history, "history"),
-                             (ws_bus_monitor_info, "info"), (ws_bus_monitor_stream, "stream")]:
-        with pytest.raises(Unauthorized):
-            handler(hass, conn, {"id": 3, "type": f"myhome/bus_monitor/{command}"})
-    assert conn.send_result.call_count == 0
+    # Admin users succeed across all diagnostic read commands
+    admin = MagicMock(spec=websocket_api.ActiveConnection)
+    admin.user = MagicMock(is_admin=True)
+    admin.subscriptions = {}
+    ws_bus_monitor_history(hass, admin, {"id": 13, "type": "myhome/bus_monitor/history"})
+    ws_bus_monitor_info(hass, admin, {"id": 14, "type": "myhome/bus_monitor/info"})
+    ws_bus_monitor_stream(hass, admin, {"id": 15, "type": "myhome/bus_monitor/stream"})
+    ws_bus_monitor_check_frame(hass, admin, {"id": 16, "type": WS_TYPE_CHECK_FRAME, "frame": "*1*1*12##"})
+    ws_cover_calibration_trace(hass, admin, {"id": 17, "type": "myhome/cover/calibration_trace"})
+    await hass.async_block_till_done()
+    assert admin.send_result.call_count == 5
 
 
 def test_cached_ownd_version_without_domain_data(hass: HomeAssistant):
@@ -737,6 +752,8 @@ def test_cached_ownd_version_without_domain_data(hass: HomeAssistant):
 
 async def test_ws_cover_calibration_trace(hass: HomeAssistant, mock_ws_connection, attach_gateway):
     """myhome/cover/calibration_trace returns the selected gateway's recorded frames, and names it."""
+    import sys
+
     from custom_components.myhome.websocket import ws_cover_calibration_trace
 
     gw = MagicMock()
@@ -748,10 +765,30 @@ async def test_ws_cover_calibration_trace(hass: HomeAssistant, mock_ws_connectio
     trace.assert_called_once_with(gateway_mac="00:03:50:aa:bb:cc", hass=hass)
     mock_ws_connection.send_result.assert_called_once_with(77, {"mac": "00:03:50:aa:bb:cc", "frames": [{"raw": "*2*1*21##"}]})
 
+    # Works without importing custom_components.myhome.cover on the event loop
+    mock_ws_connection.send_result.reset_mock()
+    saved_cover = sys.modules.pop("custom_components.myhome.cover", None)
+    try:
+        with patch(
+            "custom_components.myhome.websocket.get_last_calibration_trace",
+            return_value=[{"raw": "*2*0*21##"}],
+        ) as direct_trace:
+            ws_cover_calibration_trace(hass, mock_ws_connection, {"id": 78, "type": "myhome/cover/calibration_trace"})
+            await hass.async_block_till_done()
+        assert "custom_components.myhome.cover" not in sys.modules
+        direct_trace.assert_called_once_with(gateway_mac="00:03:50:aa:bb:cc", hass=hass)
+        mock_ws_connection.send_result.assert_called_once_with(
+            78, {"mac": "00:03:50:aa:bb:cc", "frames": [{"raw": "*2*0*21##"}]}
+        )
+    finally:
+        if saved_cover is not None:
+            sys.modules["custom_components.myhome.cover"] = saved_cover
 
-async def test_ws_check_frame_schema_and_non_admin_access(hass: HomeAssistant, attach_gateway):
-    """myhome/bus_monitor/check_frame schema validates input and is read-only for non-admin users."""
+
+async def test_ws_check_frame_schema_and_admin_access(hass: HomeAssistant, attach_gateway):
+    """myhome/bus_monitor/check_frame validates input, rejects non-admins, and allows admins."""
     import voluptuous as vol
+    from homeassistant.exceptions import Unauthorized
 
     schema_check = ws_bus_monitor_check_frame._ws_schema
     parsed_msg = schema_check(
@@ -774,8 +811,17 @@ async def test_ws_check_frame_schema_and_non_admin_access(hass: HomeAssistant, a
     )
     attach_gateway("00:03:50:aa:bb:cc", gw, BusMonitor(maxlen=5))
 
+    non_admin = MagicMock(spec=websocket_api.ActiveConnection)
+    non_admin.user = MagicMock(is_admin=False)
+    with pytest.raises(Unauthorized):
+        ws_bus_monitor_check_frame(
+            hass,
+            non_admin,
+            {"id": 100, "type": WS_TYPE_CHECK_FRAME, "frame": "*1*1*12##"},
+        )
+
     conn = MagicMock(spec=websocket_api.ActiveConnection)
-    conn.user.is_admin = False
+    conn.user = MagicMock(is_admin=True)
     conn.send_result = MagicMock()
     conn.send_error = MagicMock()
 

@@ -350,6 +350,16 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
     def route_keys(message, address: Address | None) -> list[str]:  # type: ignore
         return _spellings_for(str(getattr(message, "who", "")))(address.key) if address is not None else []
 
+    def motion_subscribe_keys(ctx: DeviceContext) -> list[str]:
+        """Namespace WHO 1 motion/PIR router subscriptions away from lights, switches, and illuminance."""
+        return [f"light_motion:{k}" for k in dict.fromkeys(known_keys(ctx))]
+
+    def motion_route_keys(message: typing.Any, address: Address | None) -> list[str]:
+        """Route WHO 1 motion/PIR frames onto the dedicated ``light_motion:`` namespace."""
+        if address is None:
+            return []
+        return [f"light_motion:{k}" for k in dict.fromkeys(_motion_spellings(address.key))]
+
     @callback
     def anonymous_sensor_reply(message: typing.Any) -> None:
         """Route a WHERE=0 PIR dimension reply to the sensor whose request is in flight (#777)."""
@@ -486,7 +496,8 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
         who="1", event_type=OWNLightingEvent, build=build_motion,
         registry_address=registry_address("1"), reject_registry_entry=duplicate,
         accept=yaml_who(1, BinarySensorDeviceClass.MOTION),
-        known_keys=known_keys, route_keys=route_keys, address=_motion_address,
+        known_keys=known_keys, subscribe_keys=motion_subscribe_keys,
+        route_keys=motion_route_keys, address=_motion_address,
         peer_spellings=_motion_peer_spellings,
         on_general=anonymous_sensor_reply, **common,  # type: ignore
     )
@@ -1293,10 +1304,13 @@ class MyHOMEMotionSensor(MyHOMEEntity, BinarySensorEntity):
         """When entity is added to hass."""
         self._register_entity_ref(self._attr_device_class)  # type: ignore
         self.async_on_remove(self._cancel_timeout_timer)
+        await super().async_added_to_hass()
+        if self._has_been_removed:
+            self._sync_active_timeout(dt_util.utcnow(), schedule_on_expire=True)
+            return
         await self._gateway_handler.send_status_request(OWNLightingCommand.get_pir_sensitivity(self._where))
         await self._gateway_handler.send_status_request(OWNLightingCommand.get_motion_timeout(self._where))
         self._last_timeout_query_at = dt_util.utcnow()
-        await super().async_added_to_hass()
 
     async def async_will_remove_from_hass(self) -> None:
         """When entity is removed from hass."""
@@ -1485,13 +1499,12 @@ class MyHOMEThermoPumpBinarySensor(MyHOMEEntity, BinarySensorEntity):
     async def async_added_to_hass(self) -> None:
         """Subscribe to gateway Dimension 20 polling and reconnect resyncs."""
         await super().async_added_to_hass()
-        watch = getattr(self._gateway_handler, "watch_zone_actuators", None)
         interface_refused = self._interface is not None and (
             getattr(self._gateway_handler, "interface_zone_request_refused", False)
             is True
         )
-        if callable(watch) and not interface_refused:
-            self.async_on_remove(watch(self._full_where))
+        if not interface_refused:
+            self._watch_zone_actuators(self._full_where)
 
     async def async_update(self) -> None:
         """Request Dimension 20 status of this pump (``*#4*0#N*20##``) when forwarded."""

@@ -462,6 +462,8 @@ class AccessController:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()
+        self._cancel_watchdog()
+        self._settle()
 
     # ── Policy checks ────────────────────────────────────────────────────
 

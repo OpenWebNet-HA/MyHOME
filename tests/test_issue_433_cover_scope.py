@@ -764,3 +764,143 @@ async def test_scope_tilt_follows_its_members_and_is_unknown_until_they_are(gate
     assert area.current_cover_tilt_position == 0  # the one known member
     p2._attr_current_cover_tilt_position = 100
     assert area.current_cover_tilt_position == 50
+
+
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        ([], None),
+        ([0], 0),
+        ([1], 1),
+        ([99], 99),
+        ([100], 100),
+        ([0, 0], 0),
+        ([0, 1], 1),
+        ([0, 0, 1], 1),
+        ([0, 0, 0, 1], 1),
+        ([100, 100], 100),
+        ([99, 100], 99),
+        ([99, 100, 100], 99),
+        ([50, 51], 50),
+        ([51, 52], 51),
+        ([1, 2], 1),
+        ([25, 50], 37),
+    ],
+)
+def test_mean_position_matches_ha_core_group_util(values: list[int], expected: int | None) -> None:
+    """Verify _mean_position returns 0 iff all 0 and 100 iff all 100 (core#193614)."""
+    from custom_components.myhome.cover_scope import _mean_position
+
+    assert _mean_position(values) == expected
+
+
+def test_scope_position_and_is_closed_parity_at_endpoints(gateway) -> None:
+    """Scope position stays consistent with is_closed for [0, 1], [0, 0, 1], [99, 100], and unknowns."""
+    family = CoverFamily()
+    p1 = _cover(gateway, "11")
+    p2 = _cover(gateway, "12")
+    p3 = _cover(gateway, "13")
+    area = _cover(gateway, "1", scope=CoverScope.of("1"))
+    for c in (p1, p2, p3, area):
+        family.add(c)
+
+    # [0, 0, 1] -> position 1, is_closed False, state open (Close button stays enabled in HA 2026.12)
+    p1._attr_current_cover_position = 0
+    p2._attr_current_cover_position = 0
+    p3._attr_current_cover_position = 1
+    assert area.current_cover_position == 1
+    assert area.is_closed is False
+    assert area.state == "open"
+
+    # [0, 1, None] -> 1, is_closed False
+    p3._attr_current_cover_position = None
+    p2._attr_current_cover_position = 1
+    assert area.current_cover_position == 1
+    assert area.is_closed is False
+
+    # [99, 100, 100] -> 99, is_closed False (Open button stays enabled in HA 2026.12)
+    p1._attr_current_cover_position = 99
+    p2._attr_current_cover_position = 100
+    p3._attr_current_cover_position = 100
+    assert area.current_cover_position == 99
+    assert area.is_closed is False
+
+    # [99, 100, None] -> 99
+    p3._attr_current_cover_position = None
+    assert area.current_cover_position == 99
+
+    # All 0 -> 0 and closed; all 100 -> 100 and open
+    p1._attr_current_cover_position = 0
+    p2._attr_current_cover_position = 0
+    assert area.current_cover_position == 0
+    assert area.is_closed is True
+    p1._attr_current_cover_position = 100
+    p2._attr_current_cover_position = 100
+    assert area.current_cover_position == 100
+    assert area.is_closed is False
+
+    # Partial unknown [0, None, None] -> 0; [1, None, None] -> 1; [None, None, None] -> None
+    p1._attr_current_cover_position = 0
+    p2._attr_current_cover_position = None
+    assert area.current_cover_position == 0
+    assert area.is_closed is True
+    p1._attr_current_cover_position = 1
+    assert area.current_cover_position == 1
+    assert area.is_closed is False
+    p1._attr_current_cover_position = None
+    assert area.current_cover_position is None
+    assert area.is_closed is None
+
+
+def test_scope_tilt_and_live_tilt_mean_position_parity(gateway) -> None:
+    """Scope tilt position and _live_tilt agree with _mean_position and ignore non-tiltable members."""
+    family = CoverFamily()
+    p1 = _cover(gateway, "11", slat_tilt=True)
+    p2 = _cover(gateway, "12", slat_tilt=True)
+    p3 = _cover(gateway, "13", slat_tilt=True)
+    non_tilt = _cover(gateway, "14", slat_tilt=False)
+    area = _cover(gateway, "1", scope=CoverScope.of("1"), slat_tilt=True)
+    for c in (p1, p2, p3, non_tilt, area):
+        family.add(c)
+    non_tilt._attr_current_cover_tilt_position = 50  # ignored because slat_tilt=False
+
+    now = time.monotonic()
+    for tilts, expected in (
+        ((0, 1, None), 1),
+        ((0, 0, 1), 1),
+        ((99, 100, None), 99),
+        ((99, 100, 100), 99),
+        ((25, 50, None), 37),
+        ((0, None, None), 0),
+        ((None, None, None), None),
+    ):
+        p1._attr_current_cover_tilt_position = tilts[0]
+        p2._attr_current_cover_tilt_position = tilts[1]
+        p3._attr_current_cover_tilt_position = tilts[2]
+        assert area.current_cover_tilt_position == expected
+        assert area._live_tilt(now) == expected
+
+
+async def test_scope_near_endpoint_tilt_deadband_logs_debug_without_sending(gateway, caplog) -> None:
+    """[0, 1] Close Tilt and [99, 100] Open Tilt are 1% steps below min_motor_pulse: silent skip + DEBUG."""
+    import logging
+
+    area, p1, p2 = _local_area_with_blinds(gateway)
+    p1._attr_current_cover_tilt_position = 0
+    p2._attr_current_cover_tilt_position = 1
+    assert area.current_cover_tilt_position == 1
+
+    with caplog.at_level(logging.DEBUG, logger="custom_components.myhome"):
+        await area.async_close_cover_tilt()
+    assert _sent(gateway) == []
+    assert any("Skipping sub-threshold tilt move" in rec.message for rec in caplog.records)
+
+    caplog.clear()
+    p1._attr_current_cover_tilt_position = 99
+    p2._attr_current_cover_tilt_position = 100
+    assert area.current_cover_tilt_position == 99
+
+    with caplog.at_level(logging.DEBUG, logger="custom_components.myhome"):
+        await area.async_open_cover_tilt()
+    assert _sent(gateway) == []
+    assert any("Skipping sub-threshold tilt move" in rec.message for rec in caplog.records)

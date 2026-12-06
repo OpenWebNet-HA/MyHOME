@@ -31,6 +31,7 @@ import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -61,7 +62,7 @@ from .const import (
 from .data import MyHOMEConfigEntry, MyHOMERuntimeData, get_runtime_data
 from .expose import is_exposed_on_bus
 from .ignored import IgnoredAddresses
-from .myhome_device import MyHOMEEntity
+from .myhome_device import MyHOMEEntity, bind_entity_lifecycle
 from .thermo_switch import has_thermo_switch_subentry
 from .topology import entry_for_mac, peer_unique_id
 from .where_grammar import (
@@ -662,6 +663,36 @@ def _prune_climate_companions(
 
 
 @callback
+def _prune_empty_devices(
+    hass: HomeAssistant,
+    registry: er.EntityRegistry,
+    device_ids: Iterable[str],
+    config_entry_id: str,
+) -> None:
+    """Remove empty devices owned solely by ``config_entry_id``."""
+    dev_reg = dr.async_get(hass)
+    for dev_id in device_ids:
+        dev = dev_reg.async_get(dev_id)
+        if dev is None or er.async_entries_for_device(
+            registry, dev_id, include_disabled_entities=True
+        ):
+            continue
+        if getattr(dev, "is_composite_device", False):
+            continue
+        owner_entry_id = getattr(dev, "config_entry_id", None)
+        if owner_entry_id is not None:
+            if owner_entry_id != config_entry_id:
+                continue
+        else:
+            entries = getattr(dev, "config_entries", None)
+            if isinstance(entries, (set, frozenset)) and not (
+                entries <= {config_entry_id}
+            ):
+                continue
+        dev_reg.async_remove_device(dev_id)
+
+
+@callback
 def prune_climate_companions_for_removed(
     hass: HomeAssistant,
     registry: er.EntityRegistry,
@@ -685,12 +716,7 @@ def prune_climate_companions_for_removed(
         devices_to_check.add(device_id)
     devices_to_check -= protected_devices
     if devices_to_check:
-        dev_reg = dr.async_get(hass)
-        for dev_id in devices_to_check:
-            if dev_reg.async_get(dev_id) is not None and not er.async_entries_for_device(
-                registry, dev_id, include_disabled_entities=True
-            ):
-                dev_reg.async_remove_device(dev_id)
+        _prune_empty_devices(hass, registry, devices_to_check, config_entry_id)
 
 
 @callback
@@ -1102,12 +1128,20 @@ def prune_companions_for_removed_entry(
                 registry, entry.device_id, include_disabled_entities=True
             )
             has_sibling_bs = any(
-                e.domain == "binary_sensor" and e.entity_id != entry.entity_id
+                e.domain == "binary_sensor"
+                and e.platform == DOMAIN
+                and e.config_entry_id == config_entry_id
+                and e.entity_id != entry.entity_id
                 for e in remaining
             )
             if not has_sibling_bs:
                 for e in list(remaining):
-                    if e.domain == "switch" and (e.unique_id or "").endswith("-invert"):
+                    if (
+                        e.domain == "switch"
+                        and e.platform == DOMAIN
+                        and e.config_entry_id == config_entry_id
+                        and (e.unique_id or "").endswith("-invert")
+                    ):
                         _remove_companion(e.entity_id)
         elif entry.unique_id:
             cfg_entry = hass.config_entries.async_get_entry(config_entry_id)
@@ -1172,12 +1206,7 @@ def prune_companions_for_removed_entry(
         devices_to_check.discard(entry.device_id)
     devices_to_check -= protected_devices
     if devices_to_check:
-        dev_reg = dr.async_get(hass)
-        for dev_id in devices_to_check:
-            if dev_reg.async_get(dev_id) is not None and not er.async_entries_for_device(
-                registry, dev_id, include_disabled_entities=True
-            ):
-                dev_reg.async_remove_device(dev_id)
+        _prune_empty_devices(hass, registry, devices_to_check, config_entry_id)
     if cleanup_state:
         _cleanup_removed_entity_state(
             hass,
@@ -1621,11 +1650,15 @@ class PlatformDiscovery:
         unique ids carrying a device-class suffix). Default: parse the
         ``{mac}-{who}-{device_id}`` unique id.
     known_keys:
-        Optional: every key a created entity is remembered under and
-        subscribed to - the spellings a later frame or registry entry may
-        use for the same device (``0021`` and ``21``), ``general`` for a
-        cover. Default: the device id and address, plus the yaml key and
-        bare WHERE for ``myhome.yaml`` devices.
+        Optional: every key a created entity is remembered under (and
+        subscribed to unless ``subscribe_keys`` is given) - the spellings a
+        later frame or registry entry may use for the same device (``0021``
+        and ``21``), ``general`` for a cover. Default: the device id and
+        address, plus the yaml key and bare WHERE for ``myhome.yaml`` devices.
+    subscribe_keys:
+        Optional: the router keys a created entity subscribes to, when those
+        must be namespaced separately from the deduplication keys kept in
+        ``known``. Default: the keys returned by ``known_keys``.
     route_keys:
         Optional: the keys a frame is published under, given ``(message,
         address)`` where ``address`` is ``None`` for frames without one.
@@ -1666,6 +1699,7 @@ class PlatformDiscovery:
         key_suffix: str = "",
         registry_address: Callable[[er.RegistryEntry], Address | None] | None = None,
         known_keys: Callable[[DeviceContext], Iterable[str]] | None = None,
+        subscribe_keys: Callable[[DeviceContext], Iterable[str]] | None = None,
         route_keys: Callable[[Any, Address | None], Iterable[str]] | None = None,
         one_per_address: bool = True,
         route_translations: bool = False,
@@ -1690,6 +1724,7 @@ class PlatformDiscovery:
         self.yaml_device_id = yaml_device_id or (lambda address: address.key)
         self.registry_address = registry_address
         self.known_keys = known_keys or default_known_keys
+        self.subscribe_keys = subscribe_keys
         self.route_keys = route_keys
         self.one_per_address = one_per_address
         self.route_translations = route_translations
@@ -1945,8 +1980,14 @@ class PlatformDiscovery:
             for entity in created:
                 entity._legacy_compat_name = ctx.registry_entry.name
         self.known.add(*keys)
+        sub_keys = (
+            list(self.subscribe_keys(ctx)) if self.subscribe_keys is not None else keys
+        )
         for entity in created:
-            entity.async_on_remove(self.router.subscribe(self.who, keys, entity.handle_event))
+            bind_entity_lifecycle(
+                entity,
+                partial(self.router.subscribe, self.who, sub_keys, entity.handle_event),
+            )
         return created
 
     # ── bus ─────────────────────────────────────────────────────────────

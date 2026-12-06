@@ -11,10 +11,10 @@ This document provides a comprehensive reference for all custom services registe
 | :--- | :--- | :--- |
 | [`myhome.send_message`](#1-myhomesend_message) | Gateway | Send an arbitrary (but valid) OpenWebNet message to the gateway (administrators only). |
 | [`myhome.turn_on_timed`](#2-myhometurn_on_timed) | `light`, `switch` | Turn on a light or switch with a hardware-offloaded SCS bus timer that turns off automatically even if Home Assistant restarts. |
-| [`myhome.sync_time`](#3-myhomesync_time) | Gateway | Synchronize gateway's time to HA local time. |
+| [`myhome.sync_time`](#3-myhomesync_time) | Gateway | Synchronize gateway's time to HA local time (administrators only). |
 | [`myhome.start_sending_instant_power`](#4-myhomestart_sending_instant_power) | `sensor` | Get automatic instant power draw updates for a sensor. |
 | [`myhome.stop_sending_instant_power`](#5-myhomestop_sending_instant_power) | `sensor` | Stop automatic instant power draw updates for a sensor. |
-| [`myhome.sweep_bus`](#6-myhomesweep_bus) | Gateway | Triggers an active read-only status query across all bus subsystems (lighting, covers, thermoregulation, clock, and gateway diagnostics) to populate the diagnostic bus monitor ring buffer. |
+| [`myhome.sweep_bus`](#6-myhomesweep_bus) | Gateway | Triggers an active read-only status query across all bus subsystems (lighting, covers, thermoregulation, clock, and gateway diagnostics) to populate the diagnostic bus monitor ring buffer (administrators only). |
 | [`myhome.calibrate_cover`](#7-myhomecalibrate_cover) | `cover` | Measures a timed cover's up and down travel times on the SCS bus and stores them. The cover is driven fully up, then fully down (timed), then fully up again (timed). Covers are calibrated one at a time per gateway. Do not run while the cover must stay put. |
 | [`myhome.stop_cover_calibration`](#8-myhomestop_cover_calibration) | Gateway | Stops the running travel-time calibration and cancels the queued ones. The moving cover is stopped; nothing is stored. Without a gateway every gateway is stopped. |
 | [`myhome.set_cover_travel_time`](#9-myhomeset_cover_travel_time) | `cover` | Stores the physical travel times of a timed cover by hand instead of calibrating on the bus. Values are kept in the config entry, survive restarts and apply to discovered covers without YAML. |
@@ -26,6 +26,9 @@ This document provides a comprehensive reference for all custom services registe
 | [`myhome.acknowledge_cover_fault`](#15-myhomeacknowledge_cover_fault) | `cover` | Clears the fault latched when a gate or garage door did not reach the expected state after a pulse (possible obstacle or reversal). Only an allowed user who is at home may acknowledge it; until then closing from Home Assistant stays blocked. |
 | [`myhome.tuner_set_frequency`](#16-myhometuner_set_frequency) | `media_player` | Tune directly to a manual FM radio frequency (87.50–108.00 MHz) on an F500 / F500N tuner source. |
 | [`myhome.tuner_store_station`](#17-myhometuner_store_station) | `media_player` | Memorise the currently tuned FM radio frequency into a preset station slot (1–15) on an F500 / F500N tuner source. |
+| [`myhome.start_bus_recording`](#18-myhomestart_bus_recording) | Gateway | Starts a lossless, daily-rotated gzipped JSONL bus trace capture (myhome_bus_trace_v1) under myhome_traces/ using existing gateway sessions without opening extra sockets, preserving rapid repeats and command outcomes across Home Assistant restarts. |
+| [`myhome.stop_bus_recording`](#19-myhomestop_bus_recording) | Gateway | Stops an active lossless OpenWebNet bus trace recording, flushes remaining buffered frames to disk, and clears the auto-resume state file. |
+| [`myhome.bus_recording_status`](#20-myhomebus_recording_status) | Gateway | Returns the active or most recent lossless bus trace recording status, segment filenames, byte usage, and frame counters. |
 <!-- SERVICES_TABLE_END -->
 
 ---
@@ -36,7 +39,7 @@ Sends an arbitrary, valid OpenWebNet message through the gateway command session
 
 > [!WARNING]
 > **`WHO = 4` Dimension 22 Firmware Crash Guard (`is_refused_dimension_22`)**:
-> Non-split `WHO = 4` Dimension 22 frames whose `WHERE` carries no actuator token (such as a zone `*#4*1*22##`, the general address `*#4*0*22##`, or the central unit `*#4*#0*22##`) kill the thermostat daemon on Linux IP gateways (`F461`, `F454`, `MH200N`, etc.) and are **strictly refused** before reaching the socket. Published split-unit forms (`*#4*3#Z#N*22##` and `*#4*3#Z#N*#22*MOD*SP*VEL*SWING##`) are safe across all twelve emulated gateway firmwares and are permitted.
+> Non-split `WHO = 4` Dimension 22 frames whose `WHERE` carries no actuator token (such as a zone `*#4*1*22##`, the general address `*#4*0*22##`, or the central unit `*#4*#0*22##`) kill the thermostat daemon on Linux IP gateways (`F461`, `F454`, `MH200N`, etc.) and are **strictly refused** before reaching the socket. Published split-unit forms (`*#4*3#Z#N*22##` and `*#4*3#Z#N*#22*MOD*SP*VEL*SWING##`) are safe across all thirteen emulated gateway firmwares and are permitted.
 
 ### Fields
 | Parameter | Type | Required | Description | Example |
@@ -94,7 +97,7 @@ data:
 
 ## 3. `myhome.sync_time`
 
-Asks the gateway to set its real-time clock (RTC) to Home Assistant's local time: it queues the `WHO = 13` dimension frames on the named gateway, or on every primary gateway when `gateway` is omitted. It does not wait for the gateway's answer and does not verify the clock afterwards. The clock matters for scheduled events programmed directly inside physical gateways (e.g. MH200N/MH202 schedules).
+Asks the gateway to set its real-time clock (RTC) to Home Assistant's local time: it queues the `WHO = 13` dimension frames on the named gateway, or on every primary gateway when `gateway` is omitted. It does not wait for the gateway's answer and does not verify the clock afterwards. The clock matters for scheduled events programmed directly inside physical gateways (e.g. MH200N/MH202 schedules). Interactive calls require a Home Assistant **administrator** account (non-administrator users receive `Unauthorized`; automations and system calls without a user context remain allowed).
 
 > [!NOTE]
 > - **Shared-Bus Topology**: When `gateway` is omitted, follower (`secondary` / `standby`) gateways on a shared SCS bus are automatically skipped so only primary gateways broadcast clock updates.
@@ -156,7 +159,7 @@ target:
 
 ## 6. `myhome.sweep_bus`
 
-Actively queries status across all configured subsystems (lighting, automation, thermoregulation, and gateway diagnostics). It is used to refresh entity states and populate the in-band **Bus Monitor** with fresh data for troubleshooting.
+Actively queries status across all configured subsystems (lighting, automation, thermoregulation, and gateway diagnostics). It is used to refresh entity states and populate the in-band **Bus Monitor** with fresh data for troubleshooting. Interactive calls require a Home Assistant **administrator** account (non-administrator users receive `Unauthorized`; automations and system calls without a user context remain allowed).
 
 > [!NOTE]
 > With the default `force: false` the service sends the same general requests as the startup sweep, so on the gateways whose firmware drops or misroutes `*#4*0##` (3488, F450, F453, F453AV, F454, F455, F459, F460, F461, H4684, MH200, MH200N, MH201, MH202 and MyHomeServer1) it sends **no WHO 4 frame at all**: the general request is left out and the service triggers no per-zone `*#4*<WHERE>##` or `*#4*<WHERE>*0##` poll (those belong to the climate entities' own polling, see [climate](climate.md)). `*#16*0*5##` is left out the same way on 3488, F450, F459, F460, F461, MH202 and MyHomeServer1. With `force: true` the requests are sent, and the firmware still drops them before they reach the bus (a NACK on the command session, nothing on the event session).
@@ -220,18 +223,18 @@ action: myhome.stop_cover_calibration
 
 ## 9. `myhome.set_cover_travel_time`
 
-Stores the physical travel times of a timed cover **by hand** — the manual alternative to `calibrate_cover` for gateways that cannot calibrate reliably (MH200 / MH200N single-session pacing, or actuators at a configurator run-time limit such as 60 s or 120 s). Time the closing and opening runs (via the cover's `last_run_seconds` attribute, the guided Repair Flow, or a stopwatch) and pass them here. `travel_time` fills whichever direction has no explicit value; note that `travel_time_down` on its own also sets the up time (the two are assumed equal unless `travel_time_up` is given), whereas `travel_time_up` on its own leaves the stored down time untouched — pass both when you only want to change one. Travel times must lie between 1 s and 300 s. The motor start-up floor (`min_motor_pulse`) can also be configured here (0.0 to 5.0 s, 0.0 disables). When setting travel times, the result is stored like a measured calibration (`calibration_source: manual`); when only `min_motor_pulse` is specified, existing travel times, source, and calibration timestamps remain untouched.
+Stores the physical travel times of a timed cover **by hand** — the manual alternative to `calibrate_cover` for gateways that cannot calibrate reliably (MH200 / MH200N single-session pacing, or actuators at a configurator run-time limit such as 60 s or 120 s). Time the closing and opening runs (via the cover's `last_run_seconds` attribute, the guided Repair Flow, or a stopwatch) and pass them here. `travel_time` fills whichever direction has no explicit value; note that `travel_time_down` on its own also sets the up time (the two are assumed equal unless `travel_time_up` is given), whereas `travel_time_up` on its own leaves the stored down time untouched — pass both when you only want to change one. Travel times must lie between 1 s and 300 s. The motor start-up floor (`min_motor_pulse`) can also be configured here (0.0 to 5.0 s, 0.0 disables). When setting travel times, the result is stored like a measured calibration (`calibration_source: manual`); when only `slat_time` and/or `min_motor_pulse` are specified, existing travel times, source, and calibration timestamps remain untouched. On position-reporting Venetian blinds (`advanced: true` / `advanced_shutter: true` with `slat_tilt: true`, such as `F401` / `K4672M2S`), `slat_time` and/or `min_motor_pulse` are accepted while `travel_time*` fields are rejected; other position-reporting covers refuse the service.
 
 ### Fields
 | Parameter | Type | Required | Description | Example |
 | :--- | :---: | :---: | :--- | :--- |
-| `entity_id` | target | Yes | One or more MyHOME timed cover entities. | `cover.bedroom_shutter` |
+| `entity_id` | target | Yes | One or more MyHOME timed cover entities (or position-reporting Venetian blinds with `slat_tilt: true` when setting `slat_time` and/or `min_motor_pulse`). | `cover.bedroom_shutter` |
 | `travel_time` | float | No* | Seconds for a full travel, both directions. | `24.5` |
 | `travel_time_down` | float | No* | Seconds for a full closing run. | `24.5` |
 | `travel_time_up` | float | No* | Seconds for a full opening run. | `26.0` |
 | `slat_time` | float | No* | Seconds a Venetian blind (`slat_tilt: true`) needs for a full slat rotation, 0.5-10 s. Stored on its own it does not touch the stored travel times, and it also works on covers that report their position. It survives restarts, also for covers declared in `myhome.yaml` (where it wins over the yaml `slat_time`); `reset_cover_travel_time` returns it to the yaml value or the 2 s default. | `2.0` |
 | `copied_from` | entity id | No | The cover the times were taken from; `calibration_source` becomes `copied` and `copied_from` is exposed as an attribute. | `cover.living_room_west` |
-| `min_motor_pulse` | float | No | Minimum duration in seconds (0.0–5.0) of a motor pulse to overcome mechanical deadband and brake inertia. Defaults to 0.4 s (0.0 disables). | `0.4` |
+| `min_motor_pulse` | float | No* | Minimum duration in seconds (0.0–5.0) of a motor pulse to overcome mechanical deadband and brake inertia. Defaults to 0.4 s (0.0 disables). Stored on its own (or alongside `slat_time`), it leaves existing travel times untouched and also works on position-reporting Venetian blinds (`advanced: true` + `slat_tilt: true`, e.g. `F401` / `K4672M2S`); it survives restarts and `reset_cover_travel_time` returns it to the YAML value or 0.4 s default. On Venetian blinds (`slat_tilt: true`), the effective values must satisfy `slat_time × min_span / 100 >= min_motor_pulse` (where `min_span` is the smallest open-to-closed tilt span, e.g. `100` for 90° and `50` for 180°; exact equality and `0.0` are allowed, and violations raise `ServiceValidationError` without mutating stored values). | `0.4` |
 
 \* at least one of `travel_time`, `travel_time_down`/`travel_time_up`, `slat_time`, or `min_motor_pulse` is required.
 
@@ -250,12 +253,12 @@ data:
 
 ## 10. `myhome.reset_cover_travel_time`
 
-Forgets the measured or manually set travel times of a timed cover. The cover returns to the `travel_time` from `myhome.yaml` when one is configured, otherwise to the 25 s default, and `calibration_source` reports `yaml` / `default` again. A stored `slat_time` returns to the yaml value or the 2 s default as well. On a position-reporting Venetian blind (`advanced_shutter` and `slat_tilt`) the service only resets the `slat_time`; other position-reporting covers refuse it.
+Forgets the measured or manually set travel times of a timed cover. The cover returns to the `travel_time` from `myhome.yaml` when one is configured, otherwise to the 25 s default, and `calibration_source` reports `yaml` / `default` again. Stored `slat_time` and `min_motor_pulse` overrides return to their YAML values or defaults (`2.0 s` / `0.4 s`) as well. On a position-reporting Venetian blind (`advanced_shutter` and `slat_tilt`) the service resets `slat_time` and `min_motor_pulse`; other position-reporting covers refuse it.
 
 ### Fields
 | Parameter | Type | Required | Description | Example |
 | :--- | :---: | :---: | :--- | :--- |
-| `entity_id` | target | Yes | One or more MyHOME timed cover entities. | `cover.bedroom_shutter` |
+| `entity_id` | target | Yes | One or more MyHOME timed cover entities (or position-reporting Venetian blinds with `slat_tilt: true`). | `cover.bedroom_shutter` |
 
 ### Example YAML Call
 ```yaml
@@ -400,4 +403,68 @@ target:
   entity_id: media_player.audio_source_1
 data:
   station: 5
+```
+
+---
+
+## 18. `myhome.start_bus_recording`
+
+Starts an in-band, lossless, daily-rotated gzipped JSONL bus trace recording (`myhome_bus_trace_v1`) under `<config>/myhome_traces/` without opening any extra TCP sockets on the gateway. Both the persistent event session (`channel: "event"`) and the command worker pool (`channel: "cmd"` TX, RX replies, connect/disconnect transitions, and `cmd_done` latency/outcomes) are tapped **before** `BusMonitor`'s 200 ms deduplication window so rapid scene bursts, dimmer steps, and cross-session echoes are preserved intact.
+
+Buffered records are flushed off the event loop in compressed gzip blocks every 30 seconds (or at 64 KiB), and active multi-day recordings automatically resume across Home Assistant restarts until `duration_hours` elapses or `max_megabytes` is reached.
+
+> [!IMPORTANT]
+> **Privacy & Backups**:
+> - **Administrator-Only Access**: `myhome.start_bus_recording`, `myhome.stop_bus_recording`, and `myhome.bus_recording_status` are registered as administrator-only actions (`async_register_admin_service`); non-administrator Home Assistant users cannot start, inspect, or stop bus recordings (automations and scripts continue to work normally).
+> - **What `redact: true` Scrubs vs. Preserves**: When `redact: true` (the default), the recorder hashes the gateway MAC tag (`8`-hex SHA-256) and scrubs network addresses (`WHO 13` IP/netmask/MAC/gateway/DNS, IPv4/IPv6, SSDP URLs), credentials (`*98*` negotiation, OPEN/HMAC authentication frames, `WHO 5` `#<code>` alarm password/PIN parameters, passwords, PINs, UDNs, ULIDs, serial ports, and OS user paths), gateway hostnames (`WHO 13` Dimension 27), RDS station text (`WHO 16` Dimension 8 and `WHO 22` Dimension 10), and factory hardware serials (`WHO 10xx` Dimension 12/13 and `#<DeviceID>`). However, trace files **intentionally preserve timestamped household bus activity**—including burglar alarm arm/disarm states, door lock actuations, room occupancy/motion events, power load readings, and `WHO 13` local timezone offset frames. Always review trace files before sharing them publicly.
+> - **Home Assistant Backups & Directory Quota**: Compressed trace archives under `<config>/myhome_traces/` reside inside the Home Assistant configuration directory and are **included in Home Assistant backups** until deleted or until the MyHOME config entry is removed (which automatically purges matching trace segments and state files). Starting a new recording automatically prunes the oldest completed trace segments when needed to keep `<config>/myhome_traces/` within a 500 MB directory quota.
+
+### Fields
+| Parameter | Type | Required | Description | Example |
+| :--- | :---: | :---: | :--- | :--- |
+| `gateway` | string | No | Target gateway MAC address (defaults to primary gateway). | `"00:03:50:00:00:01"` |
+| `duration_hours` | float | No | Recording duration in hours (`0.1`–`720`, default `168` = 7 days). | `168` |
+| `max_megabytes` | integer | No | Hard disk cap in megabytes across compressed trace segments (`1`–`500` MB, default `50` MB). | `50` |
+| `redact` | boolean | No | Hash gateway MAC tag (`8`-hex SHA-256) and scrub network, credential, hostname, RDS, and hardware-serial payloads while preserving timestamped household bus activity; `<config>/myhome_traces/` is included in Home Assistant backups until deleted (default `true`). | `true` |
+
+### Example YAML Call
+```yaml
+action: myhome.start_bus_recording
+data:
+  duration_hours: 168
+  max_megabytes: 50
+  redact: true
+```
+
+---
+
+## 19. `myhome.stop_bus_recording`
+
+Stops an active lossless OpenWebNet bus trace recording, flushes any remaining buffered frames to the `.jsonl.gz` segment on disk, and removes the auto-resume state file.
+
+### Fields
+| Parameter | Type | Required | Description | Example |
+| :--- | :---: | :---: | :--- | :--- |
+| `gateway` | string | No | Target gateway MAC address (defaults to all active gateways). | `"00:03:50:00:00:01"` |
+
+### Example YAML Call
+```yaml
+action: myhome.stop_bus_recording
+```
+
+---
+
+## 20. `myhome.bus_recording_status`
+
+Returns the runtime status of the lossless bus trace recorder (`SupportsResponse.ONLY`), including whether recording is active, segment basenames, compressed bytes written, remaining duration, and per-channel frame counters.
+
+### Fields
+| Parameter | Type | Required | Description | Example |
+| :--- | :---: | :---: | :--- | :--- |
+| `gateway` | string | No | Target gateway MAC address (defaults to primary gateway). | `"00:03:50:00:00:01"` |
+
+### Example YAML Call
+```yaml
+action: myhome.bus_recording_status
+response_variable: trace_status
 ```

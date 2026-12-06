@@ -328,7 +328,7 @@ async def test_a_zone_that_takes_neither_form_raises() -> None:
 
 
 async def test_a_zone_configured_under_the_central_unit_is_not_written_directly() -> None:
-    """``standalone: false`` (the ``myhome.yaml`` default) wins (#697): an error names the option."""
+    """Explicit ``standalone: false`` in ``myhome.yaml`` wins (#697): an error names the option."""
     plant = _zone2_plant()
     zone2 = _zone(plant, "2", standalone=False)
     _replay(zone2, _rx("f461_startup_zone_status"))

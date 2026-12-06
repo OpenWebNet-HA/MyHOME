@@ -163,3 +163,9 @@ quality_scale.json
 # Frontend test dependencies
 /node_modules
 site/
+
+# Bus trace captures
+myhome_traces/
+myhome_trace_*.jsonl*
+*.trace.jsonl*
+.active_recording_*.json

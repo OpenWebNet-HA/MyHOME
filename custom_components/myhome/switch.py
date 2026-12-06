@@ -39,6 +39,7 @@ from OWNd.message import (
     OWNLightingEvent,
 )
 
+from .actuator_lock import is_who1_status_poll_reply
 from .binary_sensor import (
     binary_sensor_canonical_where,
     classify_binary_sensor_registry_entry,
@@ -769,11 +770,19 @@ class MyHOMESwitch(MyHOMEEntity, SwitchEntity):
                 message.human_readable_log,
             )
         prev_is_on = self._attr_is_on
+        was_bus_confirmed = self._bus_state_complete
         if message.is_on is not None:
             self._attr_is_on = message.is_on
             self._bus_state_complete = True
+        from_status_poll = is_who1_status_poll_reply(
+            self,
+            message,
+            is_own_point=self._is_own_point_event,
+        )
         if (
             self._actuator_locked is True
+            and was_bus_confirmed
+            and not from_status_poll
             and self._is_own_point_event(message)
             and prev_is_on is not None
             and self._attr_is_on is not None
@@ -945,13 +954,12 @@ class MyHOMEThermoSwitch(MyHOMEEntity, SwitchEntity):
     async def async_added_to_hass(self) -> None:
         """Subscribe to gateway Dimension 20 polling and reconnect resyncs."""
         await super().async_added_to_hass()
-        watch = getattr(self._gateway_handler, "watch_zone_actuators", None)
         interface_refused = self._interface is not None and (
             getattr(self._gateway_handler, "interface_zone_request_refused", False)
             is True
         )
-        if callable(watch) and not interface_refused:
-            self.async_on_remove(watch(self._full_where))
+        if not interface_refused:
+            self._watch_zone_actuators(self._full_where)
 
     async def async_update(self) -> None:
         """Request Dimension 20 actuator status from gateways that forward it."""
@@ -1342,7 +1350,6 @@ class MyHOMEInvertSwitch(MyHOMEEntity, SwitchEntity):
     _poll_on_add = False
     _attr_entity_category = EntityCategory.CONFIG
     _attr_device_class = None
-    _attr_icon = "mdi:swap-horizontal"
 
     def __init__(
         self,

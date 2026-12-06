@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from .decoder_pool import DecoderPool
     from .expose import ExposeManager
     from .gateway import MyHOMEGatewayHandler
+    from .trace_recorder import BusTraceRecorder
 
 
 @dataclass
@@ -63,6 +64,11 @@ class MyHOMERuntimeData:
     def bus_monitor(self) -> BusMonitor | None:
         """The gateway's bus monitor, if the handler exposes one."""
         return getattr(self.gateway, "bus_monitor", None)
+
+    @property
+    def trace_recorder(self) -> BusTraceRecorder | None:
+        """The gateway's lossless bus trace recorder, if the handler exposes one."""
+        return getattr(self.gateway, "trace_recorder", None)
 
     @property
     def is_primary(self) -> bool:

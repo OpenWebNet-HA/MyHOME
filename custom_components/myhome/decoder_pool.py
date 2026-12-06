@@ -403,6 +403,11 @@ class DecoderPool(DecoderAllocationMixin):
         async with self._books():
             return self._transfer_leadership_locked(old_leader, new_leader)
 
+    async def rename_zone(self, old_entity_id: str, new_entity_id: str) -> bool:
+        """Re-key pool assignments and group memberships after a live entity_id rename."""
+        async with self._books():
+            return self._rename_zone_locked(old_entity_id, new_entity_id)
+
     async def release(self, zone_entity_id: str) -> str | None:
         """Release the decoder assigned to *zone_entity_id* or detach from group."""
         async with self._books():

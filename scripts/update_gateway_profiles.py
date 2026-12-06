@@ -585,6 +585,15 @@ GATEWAY_OPTIONS_SPECS: list[dict[str, object]] = [
         "description": "Sweeps group (`#G`), area, and general (`WHERE = 0`) light addresses for status after a debounced silence window.",
     },
     {
+        "keys": ("reapply_actuator_locks",),
+        "option": "**Re-apply Actuator Locks on Reconnect**",
+        "key_cell": "`reapply_actuator_locks`",
+        "selector": "Boolean",
+        "default": "`False`",
+        "limits": "`WHO = 14` TX-capable primary / standalone gateways (excludes standalone `F450`, `F455`, `L4686SDK`, and remote-LAN `F460`; inherited by shared-bus followers)",
+        "description": "Re-sends `*14*0*<WHERE>##` on startup (before the initial bus sweep) and every event-session reconnect for actuators tracked as locked in Home Assistant (restores volatile actuator RAM locks cleared by SCS bus power cuts).",
+    },
+    {
         "keys": ("address",),
         "option": "**Gateway Host Address**",
         "key_cell": "`address` *(writes `entry.data[\"host\"]`)*",

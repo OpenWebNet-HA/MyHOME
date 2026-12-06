@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import math
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from typing import Any
 
 
 def _number(name: str, value: float, minimum: float, maximum: float) -> None:
@@ -416,3 +417,174 @@ def compute_bounded_settle_travel(
         return full_travel
     bounded = max(0.0, nominal_remaining) + max(0.0, drift_bound)
     return min(full_travel, bounded)
+
+
+@dataclass(frozen=True)
+class TiltGeometry:
+    """Resolved HA 2026.12 slat tilt geometry, valid by construction."""
+
+    open_position: int
+    closed_positions: tuple[int, ...]
+    start_angle: int | None = None
+    end_angle: int | None = None
+    raw_open_position: int | None = None
+    raw_closed_positions: tuple[int, ...] | None = None
+
+
+DEFAULT_TILT_GEOMETRY = TiltGeometry(open_position=100, closed_positions=(0,))
+
+
+def resolve_tilt_geometry(
+    *,
+    open_tilt_position: Any = None,
+    closed_tilt_positions: Any = None,
+    tilt_start_angle: Any = None,
+    tilt_end_angle: Any = None,
+) -> TiltGeometry:
+    """Validate and resolve HA 2026.12 slat tilt geometry."""
+    if (tilt_start_angle is None) != (tilt_end_angle is None):
+        raise ValueError(
+            "tilt_start_angle and tilt_end_angle must both be set or both be omitted"
+        )
+    start_angle: int | None = None
+    end_angle: int | None = None
+    if tilt_start_angle is not None and tilt_end_angle is not None:
+        if type(tilt_start_angle) is not int or type(tilt_end_angle) is not int:
+            raise ValueError("tilt_start_angle and tilt_end_angle must be integers")
+        if not (-90 <= tilt_start_angle <= 90) or not (-90 <= tilt_end_angle <= 90):
+            raise ValueError("tilt_start_angle and tilt_end_angle must be between -90 and 90")
+        if tilt_start_angle == tilt_end_angle:
+            raise ValueError("tilt_start_angle and tilt_end_angle must be different")
+        start_angle = tilt_start_angle
+        end_angle = tilt_end_angle
+
+    raw_open: int | None = None
+    if open_tilt_position is not None:
+        if type(open_tilt_position) is not int or not (0 <= open_tilt_position <= 100):
+            raise ValueError("open_tilt_position must be an integer between 0 and 100")
+        raw_open = open_tilt_position
+        resolved_open = open_tilt_position
+    elif start_angle is not None and end_angle is not None:
+        resolved_open = min(
+            max(round(-start_angle * 100 / (end_angle - start_angle)), 0),
+            100,
+        )
+    else:
+        resolved_open = 100
+
+    raw_closed: tuple[int, ...] | None = None
+    if closed_tilt_positions is not None:
+        if isinstance(closed_tilt_positions, (str, bytes)) or not isinstance(
+            closed_tilt_positions, Sequence
+        ):
+            raise ValueError(
+                "closed_tilt_positions must be a sequence containing 0, 100, or both"
+            )
+        raw_list = list(closed_tilt_positions)
+        if not all(type(pos) is int for pos in raw_list) or raw_list not in (
+            [0],
+            [100],
+            [0, 100],
+            [100, 0],
+        ):
+            raise ValueError("closed_tilt_positions must be [0], [100], or [0, 100]")
+        raw_closed = tuple(sorted(raw_list))
+        resolved_closed = raw_closed
+    elif start_angle is not None and end_angle is not None:
+        flattest = max(abs(start_angle), abs(end_angle))
+        resolved_closed = tuple(
+            pos
+            for pos, angle in ((0, start_angle), (100, end_angle))
+            if abs(angle) == flattest
+        )
+    else:
+        resolved_closed = (100,) if resolved_open == 0 else (0,)
+
+    if resolved_open in resolved_closed:
+        raise ValueError(
+            f"open_tilt_position ({resolved_open}) cannot be in "
+            f"closed_tilt_positions ({list(resolved_closed)})"
+        )
+
+    return TiltGeometry(
+        open_position=resolved_open,
+        closed_positions=resolved_closed,
+        start_angle=start_angle,
+        end_angle=end_angle,
+        raw_open_position=raw_open,
+        raw_closed_positions=raw_closed,
+    )
+
+
+# Tolerance for IEEE-754 binary64 rounding in slat pulse-budget comparisons: e.g.
+# (40 / 100.0) * 0.7 == 0.27999999999999997 vs min_motor_pulse == 0.28. Well above
+# float64 ULP (~1e-15) and far below any configurable duration step (0.01 s).
+PULSE_EPSILON: float = 1e-9
+
+# Tolerance for IEEE-754 binary64 underflow in elapsed-time comparisons at realistic
+# host uptimes: e.g. at time.monotonic() = 500_000 s (~5.8 days),
+# (500_000.0 + 1.6) - 500_000.0 == 1.599999999976717 < 1.6. 1 us exceeds float64
+# ULP past 100 years of uptime while remaining negligible versus motor travel times.
+TILT_ELAPSED_EPSILON: float = 1e-6
+
+
+def pulse_below_minimum(duration: float, minimum: float) -> bool:
+    """Return True when ``duration`` falls strictly below ``minimum`` beyond float rounding."""
+    return duration + PULSE_EPSILON < minimum
+
+
+def slat_min_step_pulse(
+    slat_time: float,
+    geometry: TiltGeometry = DEFAULT_TILT_GEOMETRY,
+) -> tuple[int, float]:
+    """Return ``(min_span_pct, step_pulse_seconds)`` for the shortest open/close tilt move."""
+    min_span = min(abs(geometry.open_position - c) for c in geometry.closed_positions)
+    return min_span, (min_span / 100.0) * slat_time
+
+
+def validate_slat_pulse_budget(
+    slat_time: float,
+    min_motor_pulse: float,
+    geometry: TiltGeometry = DEFAULT_TILT_GEOMETRY,
+) -> None:
+    """Validate that the shortest open/close tilt step meets ``min_motor_pulse``.
+
+    Mirrors ``BaseCoverStrategy.tilt_pulse_duration_for`` so neither
+    ``open_cover_tilt`` nor ``close_cover_tilt`` from any closed end is a
+    guaranteed sub-threshold no-op.
+    """
+    min_span, step_pulse = slat_min_step_pulse(slat_time, geometry)
+    if pulse_below_minimum(step_pulse, min_motor_pulse):
+        raise ValueError(
+            f"slat_time ({slat_time:.2f} s) over the smallest open/close tilt span "
+            f"({min_span}%) yields a {step_pulse:.2f} s pulse, below min_motor_pulse "
+            f"({min_motor_pulse:.2f} s)"
+        )
+
+
+def tilt_semantic_opening(
+    start_tilt: int | None,
+    target_tilt: int,
+    geometry: TiltGeometry,
+) -> bool:
+    """Return True when moving slats from ``start_tilt`` to ``target_tilt`` semantically opens them."""
+    if target_tilt == geometry.open_position:
+        return True
+    if target_tilt in geometry.closed_positions:
+        return False
+    effective_start = start_tilt if start_tilt is not None else (100 - target_tilt)
+    return abs(target_tilt - geometry.open_position) < abs(
+        effective_start - geometry.open_position
+    )
+
+
+def close_tilt_target(
+    current_tilt: int | None,
+    geometry: TiltGeometry,
+) -> int:
+    """Return the target tilt position for ``close_cover_tilt``."""
+    if len(geometry.closed_positions) == 1:
+        return geometry.closed_positions[0]
+    if current_tilt is not None and current_tilt > geometry.open_position:
+        return 100
+    return 0

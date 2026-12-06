@@ -74,6 +74,37 @@ PARALLEL_UPDATES = 0
 PLATFORM = Platform.BUTTON
 
 
+def prune_who14_lock_buttons(
+    hass: HomeAssistant,
+    config_entry: Any,
+    gateway: Any,
+) -> int:
+    """Remove stale WHO=14 Lock/Unlock buttons when a gateway cannot send WHO=14."""
+    if getattr(gateway, "supports_who14_commands", True) is not False:
+        return 0
+    registry = er.async_get(hass)
+    if not hasattr(registry, "entities") or registry.entities is None:
+        return 0
+    mac = str(getattr(gateway, "mac", "") or "")
+    data = getattr(config_entry, "data", None)
+    raw_mac = str(data.get(CONF_MAC, mac) if isinstance(data, Mapping) else mac)
+    mac_prefixes = tuple(p for p in dict.fromkeys((f"{mac}-".lower(), f"{raw_mac}-".lower())) if p != "-")
+    removed = 0
+    for registered in list(er.async_entries_for_config_entry(registry, config_entry.entry_id)):
+        if registered.domain != "button" or registered.platform != DOMAIN:
+            continue
+        uid_lower = registered.unique_id.lower()
+        reg_id = ""
+        for prefix in mac_prefixes:
+            if uid_lower.startswith(prefix):
+                reg_id = registered.unique_id[len(prefix) :]
+                break
+        if reg_id.startswith(("1-", "2-")) and reg_id.endswith(("-disable", "-enable")):
+            prune_entity(hass, registry, registered, config_entry.entry_id)
+            removed += 1
+    return removed
+
+
 def _valid_device_address(address: str) -> bool:
     """Accept numeric WHERE and optional bus routing, without rewriting either."""
     return re.fullmatch(r"[0-9]+(?:#4#[0-9]+)?", address) is not None
@@ -246,8 +277,16 @@ async def async_setup_entry(
                         )
                     )
 
+    def _supports_who14() -> bool:
+        return getattr(gateway, "supports_who14_commands", True) is not False
+
+    if gateway is not None:
+        gateway._who14_buttons_enabled = _supports_who14()
+
     def _create_buttons_for_device(dev_id: str | int, cfg: dict[str, Any]) -> list[ButtonEntity]:
         """Lock and unlock buttons for one actuator (a yaml entry or an announcement)."""
+        if not _supports_who14():
+            return []
         who = str(cfg.get(CONF_WHO, "1"))
         if who not in ("1", "2"):
             return []
@@ -320,6 +359,9 @@ async def async_setup_entry(
             return dev_id if dev_id != registered.unique_id else ""
         rebuilt = f"{who}-{dev_id}"
         return rebuilt if rebuilt != registered.unique_id else ""
+
+    if prune_who14_lock_buttons(hass, config_entry, gateway):
+        registered_entries = er.async_entries_for_config_entry(registry, config_entry.entry_id)
 
     # Platform setup order is not guaranteed. Determine sensor/switch ownership
     # before restoring any lights, rather than waiting for light.py's cleanup.
@@ -469,8 +511,6 @@ class DisableCommandButtonEntity(ButtonEntity, MyHOMEEntity):
             gateway=gateway,
             translation_key="lock",
         )
-        self._attr_icon = "mdi:lock-alert"
-
         self._attr_entity_category = EntityCategory.CONFIG
 
         self._attr_unique_id = f"{gateway.mac}-{self._who}-{self._device_id}-disable"
@@ -488,6 +528,11 @@ class DisableCommandButtonEntity(ButtonEntity, MyHOMEEntity):
         if self._interface is not None:
             self._attr_extra_state_attributes["Int"] = self._interface
 
+    @property
+    def available(self) -> bool:
+        """WHO=14 lock buttons follow WHO=14 availability, not the parent actuator WHO."""
+        return self._gateway_handler.is_who_available(14)
+
     async def async_added_to_hass(self) -> None:
         """When entity is added to hass."""
         self._register_availability_listener()
@@ -501,8 +546,8 @@ class DisableCommandButtonEntity(ButtonEntity, MyHOMEEntity):
         """Press the button; raise when the gateway rejects or never receives the frame."""
         cmd = OWNCommand.parse(f"*14*0*{self._full_where}##")
         if cmd is not None:
-            # A live F455 1.0.76 answered this frame with NACK (an F461 2.0.11 acknowledged it;
-            # why the F455 refused is unknown): the press must fail visibly, not return success.
+            # F450/F455 reject outbound WHO=14 before the bus, and F461/MyHomeServer1 NACK
+            # unpopulated addresses: the press must fail visibly, not return success.
             await async_send_confirmed(self._gateway_handler, cmd, name=self._display_name)
 
 
@@ -532,8 +577,6 @@ class EnableCommandButtonEntity(ButtonEntity, MyHOMEEntity):
             gateway=gateway,
             translation_key="unlock",
         )
-        self._attr_icon = "mdi:lock-open-variant-outline"
-
         self._attr_entity_category = EntityCategory.CONFIG
 
         self._attr_unique_id = f"{gateway.mac}-{self._who}-{self._device_id}-enable"
@@ -551,6 +594,11 @@ class EnableCommandButtonEntity(ButtonEntity, MyHOMEEntity):
         if self._interface is not None:
             self._attr_extra_state_attributes["Int"] = self._interface
 
+    @property
+    def available(self) -> bool:
+        """WHO=14 unlock buttons follow WHO=14 availability, not the parent actuator WHO."""
+        return self._gateway_handler.is_who_available(14)
+
     async def async_added_to_hass(self) -> None:
         """When entity is added to hass."""
         self._register_availability_listener()
@@ -564,8 +612,8 @@ class EnableCommandButtonEntity(ButtonEntity, MyHOMEEntity):
         """Press the button; raise when the gateway rejects or never receives the frame."""
         cmd = OWNCommand.parse(f"*14*1*{self._full_where}##")
         if cmd is not None:
-            # A live F455 1.0.76 answered this frame with NACK (an F461 2.0.11 acknowledged it;
-            # why the F455 refused is unknown): the press must fail visibly, not return success.
+            # F450/F455 reject outbound WHO=14 before the bus, and F461/MyHomeServer1 NACK
+            # unpopulated addresses: the press must fail visibly, not return success.
             await async_send_confirmed(self._gateway_handler, cmd, name=self._display_name)
 
 
@@ -595,7 +643,6 @@ class CalibrateCoverButtonEntity(ButtonEntity, MyHOMEEntity):
             gateway=gateway,
             translation_key="calibrate_travel_time",
         )
-        self._attr_icon = "mdi:ruler-square-compass"
         self._attr_entity_category = EntityCategory.CONFIG
         self._attr_unique_id = f"{gateway.mac}-2-{device_id}-calibrate"
         self._interface = interface
@@ -757,7 +804,6 @@ class CalibrateAllCoversButtonEntity(ButtonEntity):
 
     _attr_has_entity_name = True
     _attr_translation_key = "calibrate_all_covers"
-    _attr_icon = "mdi:window-shutter-settings"
     _attr_entity_category = EntityCategory.CONFIG
     _attr_should_poll = False
 

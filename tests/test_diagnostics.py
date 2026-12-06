@@ -1079,3 +1079,189 @@ async def test_diagnostics_hybrid_validated_yaml_no_double_counting(
     assert diag["platforms"]["climate"] == 4
 
 
+@pytest.mark.asyncio
+async def test_diagnostics_scrubs_bus_monitor_recent_frames(hass: HomeAssistant) -> None:
+    """bus_monitor.recent_frames scrubs WHO 13 network/hostname, auth, WHO 10xx IDs, and RDS text."""
+    mac = "00:03:50:aa:bb:e1"
+    mock_entry = MagicMock()
+    mock_entry.entry_id = "test_busmon_scrub"
+    mock_entry.version = 1
+    mock_entry.domain = DOMAIN
+    mock_entry.title = "Casa Rossi"
+    mock_entry.data = {CONF_MAC: mac, "name": "MH200N", CONF_PASSWORD: "4321"}
+    mock_entry.options = {}
+
+    bus_mon = BusMonitor(maxlen=25)
+    bus_mon.record_frame(
+        direction="rx",
+        raw="*#13**10*192*168*42*99##",
+        parsed=OWNMessage.parse("*#13**10*192*168*42*99##"),
+    )
+    bus_mon.record_frame(
+        direction="rx",
+        raw="*#13**12*00*03*50*ab*cd*ef##*#*1##",
+    )
+    bus_mon.record_frame(direction="tx", raw="*#987654##")
+    bus_mon.record_frame(direction="tx", raw="*98*2##")
+    bus_mon.record_frame(
+        direction="rx",
+        raw="*#13**27*72#79#83#84##",
+    )
+    bus_mon.record_frame(
+        direction="rx",
+        raw="*#1001*10*13*5234376##",
+    )
+    bus_mon.record_frame(
+        direction="rx",
+        raw="*#16*1*8*82*65*68*73*79##",
+    )
+    bus_mon.record_frame(
+        direction="rx",
+        raw="*1*1*12##",
+        parsed=OWNMessage.parse("*1*1*12##"),
+    )
+    bus_mon.record_frame(
+        direction="tx",
+        raw="*#5##",
+        parsed=OWNMessage.parse("*#5##"),
+    )
+    bus_mon.record_frame(
+        direction="tx",
+        raw="*#1013##",
+    )
+    bus_mon.record_frame(
+        direction="tx",
+        raw="*5*36#654321*0##",
+    )
+    bus_mon.record_frame(
+        direction="rx",
+        raw="*#13**10*192*168*1*10*##",
+    )
+    bus_mon.record_frame(
+        direction="tx",
+        raw="*#4321##",
+    )
+
+    mock_handler = MagicMock()
+    mock_handler.gateway = None
+    mock_handler.send_buffer = None
+    mock_handler.bus_monitor = bus_mon
+    mock_handler.device_health = None
+    hass.data[DOMAIN] = {mac: {CONF_ENTITY: mock_handler, CONF_PLATFORMS: {}}}
+    attach_runtime(hass, mock_entry, mac, mock_handler)
+
+    diag = await async_get_config_entry_diagnostics(hass, mock_entry)
+    recent = diag["bus_monitor"]["recent_frames"]
+    assert [f["raw"] for f in recent] == [
+        "*#13**10*0*0*0*0##",
+        "*#13**12*0*0*0*0*0*0##*#*1##",
+        "*#REDACTED##",
+        "*#REDACTED##",
+        "*#13**27*0##",
+        "*#1001*10*13*0##",
+        "*#16*1*8*0##",
+        "*1*1*12##",
+        "*#5##",
+        "*#1013##",
+        "*5*36#0*0##",
+        "*#13**10*0*0*0*0##",
+        "*#REDACTED##",
+    ]
+    assert recent[0]["who"] == "13"
+    assert recent[0]["dimension"] == "10"
+    assert recent[2]["who"] is None
+    assert recent[2]["where"] is None
+    assert recent[2]["what"] is None
+    assert recent[2]["dimension"] is None
+    assert recent[2]["is_ack"] is False
+    assert recent[2]["is_nack"] is False
+    assert (recent[7]["who"], recent[7]["where"], recent[7]["what"]) == ("1", "12", "1")
+    assert (recent[8]["who"], recent[8]["where"], recent[8]["what"]) == ("5", None, None)
+    assert recent[10]["what"] == "36#0"
+    serialized = repr(diag["bus_monitor"])
+    for secret in (
+        "192*168*42*99",
+        "192*168*1*10",
+        "ab*cd*ef",
+        "987654",
+        "*98*2##",
+        "72#79#83#84",
+        "5234376",
+        "82*65*68",
+        "654321",
+        "*#4321##",
+    ):
+        assert secret not in serialized
+
+
+@pytest.mark.asyncio
+async def test_diagnostics_redacts_expose_entity_ids_and_subentry_ids(
+    hass: HomeAssistant,
+) -> None:
+    """Expose diagnostics anonymize user-named entity_ids and redact subentry_ids."""
+    from custom_components.myhome.expose import ExposeBinding
+
+    mac = "00:03:50:aa:bb:cc"
+    mock_entry = MagicMock()
+    mock_entry.entry_id = "01J8EXPOSEDIAGTESTENTRY000"
+    mock_entry.version = 1
+    mock_entry.domain = DOMAIN
+    mock_entry.title = "Villa Rossi"
+    mock_entry.data = {CONF_MAC: mac, "name": "F461"}
+    mock_entry.options = {}
+
+    handler = MagicMock()
+    handler.gateway = None
+    handler.send_buffer = None
+    handler.bus_monitor = None
+    handler.device_health = None
+    runtime = attach_runtime(hass, mock_entry, mac, handler)
+
+    # Raw/mock expose_manager payload exercises _redact_expose_diagnostics defense-in-depth,
+    # while ExposeBinding.as_diagnostics_dict() exercises source-level anonymization too.
+    binding_clock = ExposeBinding(who=13, where="", entity_id=None, source="subentry", subentry_id="sub_clock_secret")
+    binding_empty_where = ExposeBinding(who=13, where="", entity_id="sensor.rossi_clock", source="yaml", subentry_id=None)
+    raw_mgr = MagicMock()
+    raw_mgr.as_diagnostics.return_value = [
+        {
+            "who": 1,
+            "where": "99",
+            "entity_id": "light.rossi_master_bedroom",
+            "source": "subentry",
+            "subentry_id": "01J8SUBENTRYSECRETID00001",
+        },
+        {
+            "who": 4,
+            "where": "50",
+            "entity_id": "sensor.villa_rossi_outdoor",
+            "source": "yaml",
+            "subentry_id": None,
+        },
+        binding_clock.as_diagnostics_dict(hass),
+        binding_empty_where.as_diagnostics_dict(hass),
+    ]
+    runtime.expose_manager = raw_mgr
+
+    diag = await async_get_config_entry_diagnostics(hass, mock_entry)
+    expose = diag["expose"]
+    assert len(expose) == 4
+    assert expose[0]["entity_id"] == "light.exposed_who1_99"
+    assert expose[0]["subentry_id"] == "**REDACTED**"
+    assert expose[1]["entity_id"] == "sensor.exposed_who4_50"
+    assert expose[1]["subentry_id"] is None
+    assert expose[2]["entity_id"] is None
+    assert expose[2]["subentry_id"] == "**REDACTED**"
+    assert expose[3]["entity_id"] == "sensor.exposed_who13"
+    assert expose[3]["subentry_id"] is None
+
+    serialized = repr(diag)
+    for leak in (
+        "rossi",
+        "master_bedroom",
+        "outdoor",
+        "01J8SUBENTRYSECRETID00001",
+        "sub_clock_secret",
+    ):
+        assert leak not in serialized.lower()
+
+

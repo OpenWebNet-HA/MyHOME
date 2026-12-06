@@ -6,7 +6,7 @@ const textsUrl = new URL("panel-bus-translations.js", import.meta.url);
 textsUrl.search = new URL(import.meta.url).search;
 const { busText, busLanguage } = await import(textsUrl.href);
 // Fallback only: the live value comes from the backend (bus_monitor/info -> integration_version).
-const CARD_VERSION = "2.0.2";
+const CARD_VERSION = "2.0.3";
 
 const WHO_CATALOG = {
   "0": { name: "Scenarios (Basic)", short: "Scenario", class: "who-cen" },
@@ -31,6 +31,21 @@ const WHO_CATALOG = {
   "1004": { name: "Heating Diagnostics", short: "Diag Heat", class: "who-diag" },
   "1013": { name: "Gateway Diagnostics", short: "Diag Gateway", class: "who-diag" },
 };
+
+const EXPORT_FRAME_TOKEN_RE = /\*(?:(?!##).)*?##/gs;
+const EXPORT_ASCII_BUS_FRAME_RE = /^\*(?:(?!##)[0-9*#])+##$/;
+const EXPORT_AUTH_NEGOTIATION_RE = /^\*0*98\*[0-9*#]*##$/;
+const EXPORT_OPEN_AUTH_RE = /^\*#(?:(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{4,}|[0-9]{5,})##$/;
+const EXPORT_HMAC_PROOF_RE = /^\*#[0-9a-fA-F]{16,}(?:\*[0-9a-fA-F]{16,})+##$/;
+const EXPORT_WHO5_CODE_PARAM_RE = /^\*(#?0*5\*[^*#]+)#[^*#]+((?:#[^*]*)?(?:\*.*)?##)$/;
+const EXPORT_WHO13_NET_RE = /^\*#0*13\*([^*]*)\*(#?)0*(10|11|12|13|50|51|52)((?:\*[^*#]+)+)\**##$/;
+const EXPORT_WHO13_HOSTNAME_RE = /^\*#0*13\*([^*]*)\*(#?)0*27\*(?=[^*#])(?:(?!##).)+##$/;
+const EXPORT_WHO10XX_MAC_RE = /^\*#0*(10[0-9]{2})\*([^*]*)\*(#?)0*12((?:\*[^*#]+)+)\**##$/;
+const EXPORT_WHO10XX_DEVID_PARAM_RE = /^\*(#?0*10[0-9]{2}(?:\*[^*]*)?)#[0-9]{4,}((?:\*.*)?##)$/;
+const EXPORT_WHO10XX_DEVID_DIM_RE = /^\*#0*(10[0-9]{2})\*([^*]*)\*(#?)0*13((?:\*[^*#]+)+)\**##$/;
+const EXPORT_RDS_TEXT_RE = /^\*#(0*16\*[^*]*\*#?0*8|0*22\*[^*]*\*#?0*10)\*(?=[^*#])(?:(?!##).)+##$/;
+const EXPORT_TRUNCATED_SENSITIVE_RE =
+  /(?:\*0*98\*[0-9*#]*|\*#(?:(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{6,}|[0-9]{6,})(?:\*[0-9a-fA-F]*)*|\*#?0*5\*[^*#]+#[^*#]+.*|\*#0*(?:13|10[0-9]{2})\*[^*]*\*#?0*(?:10|11|12|13|27|50|51|52)\*.*|\*#?0*10[0-9]{2}\*[^*#]*#[0-9]{4,}\*.*|\*#0*(?:16\*[^*]*\*#?0*8|22\*[^*]*\*#?0*10)\*.*)/gs;
 
 const DEFAULT_MAX_FRAMES = 500;
 
@@ -60,7 +75,7 @@ export class BusMonitorView extends HTMLElement {
     this._onConnectionReady = null;
     this._stats = { captured: 0, total_rx: 0, total_tx: 0 };
     this._gatewayInfo = {};
-    this._connectionStatus = "connecting"; // "connecting" | "connected" | "disconnected" | "paused"
+    this._connectionStatus = "connecting"; // "connecting" | "connected" | "disconnected" | "paused" | "unauthorized"
     this._retryTimeout = null;
     this._retryDelay = 1000;
     this._maxRetryDelay = 30000;
@@ -220,7 +235,12 @@ export class BusMonitorView extends HTMLElement {
 
   connectedCallback() {
     this._disconnected = false;
-    if (this._hass && !this._unsub && !this._isSubscribing) {
+    if (
+      this._hass &&
+      !this._unsub &&
+      !this._isSubscribing &&
+      this._connectionStatus !== "unauthorized"
+    ) {
       this._subscribeStream();
     }
   }
@@ -387,6 +407,14 @@ export class BusMonitorView extends HTMLElement {
         }
         return;
       }
+      if (err && err.code === "unauthorized") {
+        if (this._retryTimeout) {
+          clearTimeout(this._retryTimeout);
+          this._retryTimeout = null;
+        }
+        this._updateConnectionStatus("unauthorized");
+        return;
+      }
       console.warn(`MyHOME Bus Monitor: Failed to subscribe to stream, retrying in ${this._retryDelay / 1000}s`, err);
       this._updateConnectionStatus("disconnected");
       this._scheduleRetry();
@@ -410,7 +438,9 @@ export class BusMonitorView extends HTMLElement {
   }
 
   _updateConnectionStatus(status) {
-    if (this._isPaused) {
+    if (status === "unauthorized") {
+      this._connectionStatus = "unauthorized";
+    } else if (this._isPaused) {
       this._connectionStatus = "paused";
     } else {
       this._connectionStatus = status;
@@ -423,7 +453,10 @@ export class BusMonitorView extends HTMLElement {
     const badge = this.shadowRoot && this.shadowRoot.getElementById("badge");
     if (!badge) return;
 
-    if (this._isPaused) {
+    if (this._connectionStatus === "unauthorized") {
+      badge.textContent = "ADMIN ONLY";
+      badge.className = "badge badge-unauthorized";
+    } else if (this._isPaused) {
       badge.textContent = this._t("paused");
       badge.className = "badge badge-paused";
     } else if (this._tracing && this._connectionStatus === "connected") {
@@ -454,6 +487,8 @@ export class BusMonitorView extends HTMLElement {
         msg = this._t("connectingHelp");
       } else if (this._connectionStatus === "disconnected") {
         msg = this._t("reconnecting", { seconds: Math.round(this._retryDelay / 1000) });
+      } else if (this._connectionStatus === "unauthorized") {
+        msg = "Administrator privileges are required to view the MyHOME Bus Monitor.";
       }
       container.innerHTML = `<div class="placeholder-msg">${this._escapeHtml(msg)}</div>`;
     }
@@ -725,6 +760,10 @@ export class BusMonitorView extends HTMLElement {
           color: #f57c00;
         }
         .badge-disconnected {
+          background: rgba(244, 67, 54, 0.15);
+          color: #d32f2f;
+        }
+        .badge-unauthorized {
           background: rgba(244, 67, 54, 0.15);
           color: #d32f2f;
         }
@@ -1645,6 +1684,99 @@ export class BusMonitorView extends HTMLElement {
     }
   }
 
+  _scrubSingleExportFrame(token) {
+    if (
+      EXPORT_AUTH_NEGOTIATION_RE.test(token) ||
+      EXPORT_OPEN_AUTH_RE.test(token) ||
+      EXPORT_HMAC_PROOF_RE.test(token)
+    ) {
+      return "*#REDACTED##";
+    }
+
+    const mWho5 = EXPORT_WHO5_CODE_PARAM_RE.exec(token);
+    if (mWho5) {
+      return `*${mWho5[1]}#0${mWho5[2]}`;
+    }
+
+    const mNet = EXPORT_WHO13_NET_RE.exec(token);
+    if (mNet) {
+      const arity = (mNet[4].match(/\*/g) || []).length;
+      return `*#13*${mNet[1]}*${mNet[2]}${mNet[3]}${"*0".repeat(arity)}##`;
+    }
+
+    const mHost = EXPORT_WHO13_HOSTNAME_RE.exec(token);
+    if (mHost) {
+      return `*#13*${mHost[1]}*${mHost[2]}27*0##`;
+    }
+
+    const mDiagMac = EXPORT_WHO10XX_MAC_RE.exec(token);
+    if (mDiagMac) {
+      const arity = (mDiagMac[4].match(/\*/g) || []).length;
+      return `*#${mDiagMac[1]}*${mDiagMac[2]}*${mDiagMac[3]}12${"*0".repeat(arity)}##`;
+    }
+
+    let cur = token;
+    let mDevParam;
+    while ((mDevParam = EXPORT_WHO10XX_DEVID_PARAM_RE.exec(cur)) !== null) {
+      cur = `*${mDevParam[1]}#0${mDevParam[2]}`;
+    }
+
+    const mDevDim = EXPORT_WHO10XX_DEVID_DIM_RE.exec(cur);
+    if (mDevDim) {
+      const arity = (mDevDim[4].match(/\*/g) || []).length;
+      return `*#${mDevDim[1]}*${mDevDim[2]}*${mDevDim[3]}13${"*0".repeat(arity)}##`;
+    }
+
+    if (cur !== token) {
+      return cur;
+    }
+
+    const mRds = EXPORT_RDS_TEXT_RE.exec(token);
+    if (mRds) {
+      return `*#${mRds[1]}*0##`;
+    }
+
+    if (!EXPORT_ASCII_BUS_FRAME_RE.test(token)) {
+      const mInner = /\s+(\*.+##)$/s.exec(token);
+      if (mInner) {
+        const prefixPart = token.slice(0, mInner.index + mInner[0].length - mInner[1].length);
+        return (
+          prefixPart.replace(EXPORT_TRUNCATED_SENSITIVE_RE, "*#REDACTED##") +
+          this._scrubExportFrame(mInner[1])
+        );
+      }
+    }
+
+    return token;
+  }
+
+  _scrubExportFrame(raw) {
+    const cleaned = String(raw ?? "").trim();
+    if (!cleaned) return "";
+
+    const parts = [];
+    let pos = 0;
+    for (const match of cleaned.matchAll(EXPORT_FRAME_TOKEN_RE)) {
+      if (match.index > pos) {
+        parts.push(
+          cleaned
+            .slice(pos, match.index)
+            .replace(EXPORT_TRUNCATED_SENSITIVE_RE, "*#REDACTED##")
+        );
+      }
+      parts.push(this._scrubSingleExportFrame(match[0]));
+      pos = match.index + match[0].length;
+    }
+
+    if (pos < cleaned.length) {
+      parts.push(
+        cleaned.slice(pos).replace(EXPORT_TRUNCATED_SENSITIVE_RE, "*#REDACTED##")
+      );
+    }
+
+    return parts.join("");
+  }
+
   _generateDiagnosticPayload() {
     const haVersion =
       (this._hass && this._hass.config && this._hass.config.version) ||
@@ -1688,7 +1820,7 @@ export class BusMonitorView extends HTMLElement {
     const frameLines = visible.map((f) => {
       const timeStr = this._formatFrameTime(f);
       const dir = (f.direction || "rx").toUpperCase();
-      return `[${timeStr}] [${dir}] ${f.raw || ""}`;
+      return `[${timeStr}] [${dir}] ${this._scrubExportFrame(f.raw || "")}`;
     });
 
     const framesText =
@@ -1916,19 +2048,24 @@ ${framesText}
         buffer_depth: this._maxDisplayFrames,
         queue_depth: this._stats.queue_depth || 0,
       },
-      frames: frames.map((f) => ({
-        timestamp: f.timestamp,
-        iso_time: f.iso_time || null,
-        direction: f.direction || null,
-        raw: f.raw,
-        who: f.who,
-        what: f.what,
-        where: f.where,
-        description: f.description || f.desc || "",
-        dimension: f.dimension != null ? f.dimension : null,
-        is_ack: !!f.is_ack,
-        is_nack: !!f.is_nack,
-      })),
+      frames: frames.map((f) => {
+        const origRaw = String(f.raw ?? "").trim();
+        const scrubbedRaw = this._scrubExportFrame(origRaw);
+        const changed = scrubbedRaw !== origRaw;
+        const redactedAuth = changed && scrubbedRaw === "*#REDACTED##";
+        return {
+          timestamp: f.timestamp,
+          iso_time: f.iso_time || null,
+          direction: f.direction || null,
+          raw: scrubbedRaw,
+          who: redactedAuth ? null : f.who,
+          what: changed ? null : f.what,
+          where: changed ? null : f.where,
+          dimension: redactedAuth ? null : (f.dimension != null ? f.dimension : null),
+          is_ack: redactedAuth ? false : !!f.is_ack,
+          is_nack: redactedAuth ? false : !!f.is_nack,
+        };
+      }),
     };
 
     const blob = new Blob([JSON.stringify(tracePayload, null, 2)], { type: "application/json" });

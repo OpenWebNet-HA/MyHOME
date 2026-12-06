@@ -25,7 +25,8 @@ REVIEWED: dict[str, str] = {
     "climate_discovery.py::_calling_zones": "WHO 4 grammar: the zones a frame concerns",
     "climate_discovery.py::_zone_route_keys": "WHO 4 grammar: probe and pump WHERE are never route keys",
     "sensor.py::async_setup_entry.temperature_bus_address": "probe test is where_grammar.is_probe; sensors take the probe's frames",
-    "sensor.py::async_setup_entry.route_keys": "sensors filter by measurement type, so a heating actuator frame reaches none",
+    "sensor.py::async_setup_entry.temperature_route_keys": "WHO 4 temperature sensor: rejects central '#' WHERE, writes, and invalid F422 interfaces; routes only dim 0/15 readings onto thermo_temp:",
+    "sensor.py::async_setup_entry.route_keys": "WHO 18 energy meters filter by measurement type; WHO 1/4 sensors use dedicated namespaced route_keys",
     "climate.py::MyHOMEClimate._note_central_reported_state": "WHO 4: only WHERE #0 is the central unit's own report (WHERE 0 is the general probes); it latches state, routes nothing",
     "gateway_events.py::GatewayEventDispatcher.process_message": "heating DIM 14 command: asks the WHERE it was sent to for its status",
     # Address derivation: the WHERE is the device's address, whichever WHO.
@@ -35,6 +36,7 @@ REVIEWED: dict[str, str] = {
     "binary_sensor.py::_motion_address": "WHO 1 motion sensor: WHERE is the address",
     "sensor.py::async_setup_entry.energy_bus_address": "WHO 18: WHERE is the meter address",
     "sensor.py::async_setup_entry.illuminance_bus_address": "WHO 1 light sensor: WHERE is the address",
+    "sensor.py::async_setup_entry.illuminance_route_keys": "WHO 1 light sensor: routes only validated illuminance_bus_address frames onto light_lux:",
     "media_player.py::_zone_address": "WHO 16: WHERE is the sound zone",
     "sound_source.py::who22_source_id": "WHO 22: WHERE (5#2#S or 2#S) names the tuner source a frame is about",
     "sound_source.py::who22_tuner_listener.listener": "WHO 22: H/L4684 empty-WHERE (< 100 MHz) tuner report fallback",
@@ -56,6 +58,7 @@ REVIEWED: dict[str, str] = {
     "bus_monitor.py::BusFrame.__init__": "diagnostics record",
     "config_flow_discovery.py::identify_gateway": "WHO 1013: local gateway identity replies carry empty WHERE (reject remote bus devices)",
     "identity.py::GatewayIdentityMixin._handle_gateway_identity_diagnostics": "WHO 1013: local gateway identity replies carry empty WHERE (reject remote bus devices)",
+    "trace_recorder.py::_extract_frame_semantics": "diagnostics trace record",
     "websocket.py::_matches_filter": "diagnostics filter",
 }
 

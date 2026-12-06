@@ -53,7 +53,6 @@ from OWNd.message import (
     MESSAGE_TYPE_CURRENT_DAY_CONSUMPTION,
     MESSAGE_TYPE_CURRENT_MONTH_CONSUMPTION,
     MESSAGE_TYPE_ENERGY_TOTALIZER,
-    MESSAGE_TYPE_ILLUMINANCE,
     MESSAGE_TYPE_MAIN_HUMIDITY,
     MESSAGE_TYPE_MAIN_TEMPERATURE,
     MESSAGE_TYPE_MODE,
@@ -111,7 +110,7 @@ from .expose import is_exposed_on_bus
 from .gateway import MyHOMEGatewayHandler
 from .ignored import IgnoredAddresses
 from .migrate import _carry_entity_customisations
-from .myhome_device import MyHOMEEntity
+from .myhome_device import MyHOMEEntity, bind_entity_lifecycle
 from .thermo_switch import load_thermo_switch_subentries
 from .topology import peer_unique_id
 from .typing_compat import as_any
@@ -296,6 +295,41 @@ def _probe_frame_without_reading(message: Any) -> bool:
         return False
     values = [str(value) for value in (getattr(message, "dimension_value", None) or [])]
     return len(values) >= 2 and all(value != "" and set(value) == {"0"} for value in values[:2])
+
+
+def _has_illuminance_reading(message: Any) -> bool:
+    """Return True for a non-writing WHO 1 illuminance reading carrying a numeric lux value."""
+    if getattr(message, "is_dimension_writing", False) is True:
+        return False
+    lux = getattr(message, "illuminance", None)
+    return isinstance(lux, (int, float)) and not isinstance(lux, bool)
+
+
+def _extract_temperature_reading(message: Any) -> float | None:
+    """Extract a numeric WHO 4 temperature reading from a message, or ``None`` if absent."""
+    val: Any = None
+    mtype = getattr(message, "message_type", None)
+    if mtype == MESSAGE_TYPE_MAIN_TEMPERATURE:
+        val = getattr(message, "main_temperature", None)
+    elif mtype == MESSAGE_TYPE_SECONDARY_TEMPERATURE:
+        sec = getattr(message, "secondary_temperature", None)
+        probe_temp = getattr(message, "probe_temperature", None)
+        if isinstance(sec, (list, tuple)) and len(sec) > 1:
+            val = sec[1]
+        elif isinstance(sec, (int, float)) and not isinstance(sec, bool):
+            val = sec
+        elif isinstance(probe_temp, (int, float)) and not isinstance(probe_temp, bool):
+            val = probe_temp
+    elif getattr(message, "dimension", None) == 15:
+        dim_val = getattr(message, "dimension_value", None)
+        if dim_val:
+            raw = dim_val[1] if len(dim_val) >= 2 else dim_val[0]
+            val = who4_temperature(str(raw))
+    elif getattr(message, "dimension", None) == 0:
+        dim_val = getattr(message, "dimension_value", None)
+        if dim_val:
+            val = who4_temperature(str(dim_val[0]))
+    return val if isinstance(val, (int, float)) and not isinstance(val, bool) else None
 
 
 
@@ -548,11 +582,7 @@ async def async_setup_entry(
         )
 
     def illuminance_bus_address(message: Any) -> Address | None:
-        if not (
-            getattr(message, "message_type", None) == MESSAGE_TYPE_ILLUMINANCE
-            or getattr(message, "dimension", None) == 6
-            or isinstance(getattr(message, "illuminance", None), (int, float))
-        ):
+        if not _has_illuminance_reading(message):
             return None
         where = str(getattr(message, "where", "") or "").strip()
         if getattr(message, "is_general", False) is True or not where or where in ("0", "00"):
@@ -605,11 +635,18 @@ async def async_setup_entry(
         clean = where.split("-")[-1].split("#")[0]
         if not is_probe(clean):
             return None
-        if _probe_frame_without_reading(message):
-            return None  # no sensor is created for a frame that carries no reading
+        if (
+            getattr(message, "is_dimension_writing", False) is True
+            or _probe_frame_without_reading(message)
+        ):
+            return None  # no sensor is created for a write or a frame that carries no reading
         is_probe_reading = dimension == 15 or message_type == MESSAGE_TYPE_SECONDARY_TEMPERATURE
         is_probe_main = message_type == MESSAGE_TYPE_MAIN_TEMPERATURE or dimension == 0
-        if dimension in (11, 12, 13, 14, 19, 20) or not (is_probe_reading or is_probe_main):
+        if (
+            dimension in (11, 12, 13, 14, 19, 20)
+            or not (is_probe_reading or is_probe_main)
+            or _extract_temperature_reading(message) is None
+        ):
             return None
         addr = Address.from_device_id(_canonical_temperature_where(where))
         if "#" in addr.where:
@@ -725,6 +762,60 @@ async def async_setup_entry(
             for k in raw_keys
             if k
         ]
+
+    def illuminance_subscribe_keys(ctx: DeviceContext) -> list[str]:
+        """Namespace WHO 1 illuminance sensor router subscriptions away from lights, switches, and motion."""
+        return [f"light_lux:{k}" for k in dict.fromkeys(known_keys(ctx))]
+
+    def illuminance_route_keys(message: Any, address: Address | None) -> list[str]:
+        """Route only validated WHO 1 illuminance readings onto the dedicated ``light_lux:`` namespace."""
+        if address is None:
+            return []
+        where = str(message.where)
+        iface = address.interface
+        raw_keys = [_sensor_address(message.who, where)[1], where, normalize_where(where)]
+        keys = [
+            Address(k, iface).key if iface and BUS_ROUTING not in k else k
+            for k in raw_keys
+            if k
+        ]
+        return [f"light_lux:{k}" for k in dict.fromkeys(keys)]
+
+    def temperature_subscribe_keys(ctx: DeviceContext) -> list[str]:
+        """Namespace WHO 4 temperature probe/sensor router subscriptions away from climate zones."""
+        return [f"thermo_temp:{k}" for k in dict.fromkeys(known_keys(ctx))]
+
+    def temperature_route_keys(message: Any, address: Address | None) -> list[str]:
+        """Route only WHO 4 temperature readings onto the dedicated ``thermo_temp:`` namespace."""
+        mtype = getattr(message, "message_type", None)
+        dim = getattr(message, "dimension", None)
+        if (
+            mtype not in (MESSAGE_TYPE_MAIN_TEMPERATURE, MESSAGE_TYPE_SECONDARY_TEMPERATURE)
+            and dim not in (0, 15)
+        ):
+            return []
+        if getattr(message, "is_dimension_writing", False) is True:
+            return []
+        where = str(getattr(message, "where", "") or "")
+        if "#" in where and BUS_ROUTING not in where:
+            return []
+        valid_iface, iface = bus_interface_from_message(message)
+        if not valid_iface:
+            return []
+        effective_iface = address.interface if address is not None else iface
+        raw_keys = [_sensor_address(message.who, where)[1], where, normalize_where(where)]
+        qualified = [
+            Address(k, effective_iface).key if effective_iface and BUS_ROUTING not in k else k
+            for k in raw_keys
+            if k
+        ]
+        keys: list[str] = []
+        for key in qualified:
+            keys.append(key)
+            base, sep, rest = key.partition("#")
+            if base.isascii() and base.isdigit() and len(base) <= 2 and 1 <= int(base) <= 99:
+                keys.append(f"{int(base)}{sep}{rest}")
+        return [f"thermo_temp:{k}" for k in dict.fromkeys(keys)]
 
     # ── WHO 4: 0-10 V proportional actuator output level sensors (#949) ──
     def _has_climate_zone_entity(zone: str, iface: str | None) -> bool:
@@ -947,17 +1038,22 @@ async def async_setup_entry(
         full_act = f"{norm_where}{BUS_ROUTING}{norm_if}" if norm_if else norm_where
         ent_key = f"4-{full_act}-output-level"
         sensor_entities = runtime.entities.setdefault(PLATFORM, {})
-        sensor_entities[ent_key] = sensor
 
         @callback
-        def _forget_actuator_output(
+        def _attach_actuator_output(
             key: str = ent_key,
             s: MyHOMEActuatorOutputSensor = sensor,
-        ) -> None:
-            if sensor_entities.get(key) is s:
-                sensor_entities.pop(key, None)
+        ) -> CALLBACK_TYPE:
+            sensor_entities[key] = s
 
-        sensor.async_on_remove(_forget_actuator_output)
+            @callback
+            def _forget_actuator_output() -> None:
+                if sensor_entities.get(key) is s:
+                    sensor_entities.pop(key, None)
+
+            return _forget_actuator_output
+
+        bind_entity_lifecycle(sensor, _attach_actuator_output)
         return sensor
 
     def actuator_output_known_keys(ctx: DeviceContext) -> list[str]:
@@ -1087,28 +1183,33 @@ async def async_setup_entry(
             is_superseded=partial(_has_central_climate_config, zone, iface),
         )
         _apply_legacy_compat_name(sensor, reg)
-        known_climate_temp[pair] = sensor
-        temp_key = f"4-{_zone_key(zone, iface)}-temperature"
+        zkey = _zone_key(zone, iface)
+        temp_key = f"4-{zkey}-temperature"
+        route_key = f"climate_sensor_zone:{zkey}"
         sensor_entities = runtime.entities.setdefault(PLATFORM, {})
-        sensor_entities[temp_key] = sensor
 
         @callback
-        def _forget_climate_temp(
+        def _attach_climate_temp(
             p: tuple[str, str | None] = pair,
             k: str = temp_key,
+            rk: str = route_key,
             s: MyHOMEClimateTemperatureSensor = sensor,
-        ) -> None:
-            if known_climate_temp.get(p) is s:
-                known_climate_temp.pop(p, None)
-            if sensor_entities.get(k) is s:
-                sensor_entities.pop(k, None)
+        ) -> CALLBACK_TYPE:
+            known_climate_temp[p] = s
+            sensor_entities[k] = s
+            unsub_router = runtime.router.subscribe("4", [rk], s.handle_event)
 
-        sensor.async_on_remove(_forget_climate_temp)
-        sensor.async_on_remove(
-            runtime.router.subscribe(
-                "4", [f"climate_sensor_zone:{_zone_key(zone, iface)}"], sensor.handle_event
-            )
-        )
+            @callback
+            def _forget_climate_temp() -> None:
+                unsub_router()
+                if known_climate_temp.get(p) is s:
+                    known_climate_temp.pop(p, None)
+                if sensor_entities.get(k) is s:
+                    sensor_entities.pop(k, None)
+
+            return _forget_climate_temp
+
+        bind_entity_lifecycle(sensor, _attach_climate_temp)
         return sensor
 
     def _build_climate_humidity(
@@ -1144,28 +1245,33 @@ async def async_setup_entry(
             initial_value=initial_value,
             is_superseded=partial(_has_central_climate_config, zone, iface),
         )
-        known_climate_humidity[pair] = sensor
-        hum_key = f"4-{_zone_key(zone, iface)}-humidity"
+        zkey = _zone_key(zone, iface)
+        hum_key = f"4-{zkey}-humidity"
+        route_key = f"climate_sensor_zone:{zkey}"
         sensor_entities = runtime.entities.setdefault(PLATFORM, {})
-        sensor_entities[hum_key] = sensor
 
         @callback
-        def _forget_climate_humidity(
+        def _attach_climate_humidity(
             p: tuple[str, str | None] = pair,
             k: str = hum_key,
+            rk: str = route_key,
             s: MyHOMEClimateHumiditySensor = sensor,
-        ) -> None:
-            if known_climate_humidity.get(p) is s:
-                known_climate_humidity.pop(p, None)
-            if sensor_entities.get(k) is s:
-                sensor_entities.pop(k, None)
+        ) -> CALLBACK_TYPE:
+            known_climate_humidity[p] = s
+            sensor_entities[k] = s
+            unsub_router = runtime.router.subscribe("4", [rk], s.handle_event)
 
-        sensor.async_on_remove(_forget_climate_humidity)
-        sensor.async_on_remove(
-            runtime.router.subscribe(
-                "4", [f"climate_sensor_zone:{_zone_key(zone, iface)}"], sensor.handle_event
-            )
-        )
+            @callback
+            def _forget_climate_humidity() -> None:
+                unsub_router()
+                if known_climate_humidity.get(p) is s:
+                    known_climate_humidity.pop(p, None)
+                if sensor_entities.get(k) is s:
+                    sensor_entities.pop(k, None)
+
+            return _forget_climate_humidity
+
+        bind_entity_lifecycle(sensor, _attach_climate_humidity)
         return sensor
 
     live_climates = runtime.entities.get("climate", {})
@@ -1334,23 +1440,25 @@ async def async_setup_entry(
 
     common_args: dict[str, Any] = dict(
         hass=hass, config_entry=config_entry, async_add_entities=async_add_entities, platform=PLATFORM,
-        route_keys=route_keys, one_per_address=False,
+        one_per_address=False,
     )
     discovery_for["18"] = PlatformDiscovery(
         who="18", event_type=OWNEnergyEvent, build=build_energy, accept=yaml_class(SensorDeviceClass.POWER, SensorDeviceClass.ENERGY),
         registry_address=energy_registry_address, reject_registry_entry=duplicate_energy,
-        address=energy_bus_address, known_keys=energy_known_keys, **common_args,
+        address=energy_bus_address, known_keys=energy_known_keys, route_keys=route_keys, **common_args,
     )
     discovery_for["1"] = PlatformDiscovery(
         who="1", event_type=OWNLightingEvent, build=build_illuminance, accept=yaml_class(SensorDeviceClass.ILLUMINANCE),
         registry_address=class_registry_address("-illuminance", SensorDeviceClass.ILLUMINANCE),
-        reject_registry_entry=duplicate_illuminance, address=illuminance_bus_address, known_keys=known_keys, **common_args,
+        reject_registry_entry=duplicate_illuminance, address=illuminance_bus_address, known_keys=known_keys,
+        subscribe_keys=illuminance_subscribe_keys, route_keys=illuminance_route_keys, **common_args,
     )
     discovery_for["4"] = PlatformDiscovery(
         who="4", event_type=OWNHeatingEvent, build=build_temperature, accept=accept_temperature,
         registry_address=class_registry_address("-temperature", SensorDeviceClass.TEMPERATURE),
         reject_registry_entry=duplicate_temperature,
-        address=temperature_bus_address, known_keys=known_keys, **common_args,
+        address=temperature_bus_address, known_keys=known_keys,
+        subscribe_keys=temperature_subscribe_keys, route_keys=temperature_route_keys, **common_args,
     )
     discovery_for["4_actuator"] = PlatformDiscovery(
         hass=hass,
@@ -2320,34 +2428,20 @@ class MyHOMETemperatureSensor(MyHOMESensorEntity):
     @callback
     def handle_event(self, message: OWNHeatingEvent) -> None:
         """Handle an event message."""
-        if _probe_frame_without_reading(message):
+        if (
+            getattr(message, "is_dimension_writing", False) is True
+            or _probe_frame_without_reading(message)
+        ):
             # Not a reading and not a report: it changes neither the value nor the fallback window.
             return None
-        val = None
-        if message.message_type == MESSAGE_TYPE_MAIN_TEMPERATURE:
-            val = message.main_temperature
-        elif message.message_type == MESSAGE_TYPE_SECONDARY_TEMPERATURE:
-            sec = getattr(message, "secondary_temperature", None)
-            probe_temp = getattr(message, "probe_temperature", None)
-            if isinstance(sec, (list, tuple)) and len(sec) > 1:
-                val = sec[1]
-            elif isinstance(sec, (int, float)) and not isinstance(sec, bool):
-                val = sec
-            elif isinstance(probe_temp, (int, float)) and not isinstance(probe_temp, bool):
-                val = probe_temp
-        elif getattr(message, "dimension", None) == 15:
-            dim_val = getattr(message, "dimension_value", None)
-            if dim_val:
-                raw = dim_val[1] if len(dim_val) >= 2 else dim_val[0]
-                val = who4_temperature(str(raw))
-        elif getattr(message, "dimension", None) == 0:
-            dim_val = getattr(message, "dimension_value", None)
-            if dim_val:
-                raw = dim_val[0]
-                val = who4_temperature(str(raw))
-        else:
+        if (
+            getattr(message, "message_type", None)
+            not in (MESSAGE_TYPE_MAIN_TEMPERATURE, MESSAGE_TYPE_SECONDARY_TEMPERATURE)
+            and getattr(message, "dimension", None) not in (0, 15)
+        ):
             return True  # type: ignore
 
+        val = _extract_temperature_reading(message)
         if val is not None:
             if hasattr(message, "human_readable_log") and message.human_readable_log:
                 LOGGER.debug(
@@ -2423,11 +2517,7 @@ class MyHOMEIlluminanceSensor(MyHOMESensorEntity):
     @callback
     def handle_event(self, message: OWNLightingEvent) -> None:
         """Handle an event message."""
-        if (
-            getattr(message, "message_type", None) != MESSAGE_TYPE_ILLUMINANCE
-            and getattr(message, "dimension", None) != 6
-            and not isinstance(getattr(message, "illuminance", None), (int, float))
-        ):
+        if not _has_illuminance_reading(message):
             return True  # type: ignore
 
         LOGGER.debug(
@@ -2595,9 +2685,8 @@ class MyHOMEActuatorOutputSensor(MyHOMEEntity, SensorEntity):
             self._interface is not None
             and getattr(who4_target, "interface_zone_request_refused", False) is True
         )
-        watch = getattr(self._gateway_handler, "watch_zone_actuators", None)
-        if callable(watch) and not interface_refused:
-            self.async_on_remove(watch(self._full_where))
+        if not interface_refused:
+            self._watch_zone_actuators(self._full_where)
 
     async def async_update(self) -> None:
         """Request Dimension 20 status for this actuator on gateways that forward it."""

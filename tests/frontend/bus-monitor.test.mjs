@@ -95,7 +95,7 @@ test("native actions scope commands, clear and sweep to the selected gateway", a
   view.remove(); assert.equal(streams[0].stopped, true); assert.equal(view._timers.size, 0);
 });
 
-test("trace JSON preserves direction and description and excludes gateway credentials; clipboard stays available", async (context) => {
+test("trace JSON preserves direction and excludes free-text descriptions and gateway credentials; clipboard stays available", async (context) => {
   const { view, streams } = mount(); await tick(); streams[0].callback(frame(1, { direction: "tx", description: "Light on" }));
   const blobs = [], downloads = [], opened = [];
   context.mock.method(URL, "createObjectURL", (blob) => { blobs.push(blob); return "blob:trace"; });
@@ -105,7 +105,7 @@ test("trace JSON preserves direction and description and excludes gateway creden
   let copied;
   view._copyToClipboard = async (text) => { copied = text; return true; };
   await view._handleExportTrace(); const json = JSON.parse(await blobs[0].text());
-  assert.equal(json.frames[0].direction, "tx"); assert.equal(json.frames[0].description, "Light on");
+  assert.equal(json.frames[0].direction, "tx"); assert.equal("description" in json.frames[0], false);
   assert.equal("host" in json.gateway, false); assert.equal("password" in json.gateway, false);
   assert.match(downloads[0], /^myhome_trace_F454_all_.*\.json$/);
   await view._handleReportIssue(); assert.match(copied, /\*1\*1\*1##/); assert.equal(copied.includes("secret"), false);

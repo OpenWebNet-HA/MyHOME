@@ -9,16 +9,18 @@ members the way core's ``light.group`` does.
 """
 
 import logging
+from collections.abc import Mapping
 from typing import Any, cast
 
-from homeassistant.components.light import (  # type: ignore[attr-defined]
+from homeassistant.components.light import (  # type: ignore[attr-defined, unused-ignore]
     ATTR_BRIGHTNESS,
     ATTR_COLOR_TEMP_KELVIN,
     ATTR_HS_COLOR,
     ColorMode,
     LightEntity,
 )
-from homeassistant.core import Event, HomeAssistant, State, callback
+from homeassistant.const import STATE_UNAVAILABLE
+from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, State, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_state_change_event
@@ -29,6 +31,15 @@ from .myhome_device import MyHOMEEntity
 from .where_grammar import is_valid_hs_tuple
 
 LOGGER = logging.getLogger(__name__)
+
+
+def _is_restored_unavailable(state: Any) -> bool:
+    """Return True for a synthetic HA restored-unavailable placeholder state."""
+    return (
+        isinstance(state, State)
+        and state.state == STATE_UNAVAILABLE
+        and state.attributes.get("restored") is True
+    )
 
 
 def _color_modes_from_flags(dimmable: bool, color_temp: bool, rgb: bool, hs: bool) -> tuple[set[ColorMode], ColorMode | None]:
@@ -99,6 +110,7 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
         self._group = group
         self._declared_members = members
         self._member_entity_ids: list[str] = []
+        self._unsub_members: CALLBACK_TYPE | None = None
 
         self._attr_assumed_state = not members
         self._attr_supported_color_modes, self._attr_color_mode = _color_modes_from_flags(dimmable, color_temp, rgb, hs)
@@ -126,6 +138,56 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
         # *commanded* value and may diverge if a member does not acknowledge.
         self._last_brightness_pct = 100
 
+    def _declared_member_unique_ids(self) -> list[tuple[str, str]]:
+        """Return ``(where_spec, unique_id)`` pairs for all declared member lights."""
+        pairs: list[tuple[str, str]] = []
+        for w in self._declared_members:
+            member_key = (
+                f"{w}{BUS_ROUTING}{self._interface}"
+                if self._interface and BUS_ROUTING not in str(w)
+                else str(w)
+            )
+            # The entity unique_id is `{mac}-1-{w}` (or `{mac}-1-{w}#4#{iface}`)
+            pairs.append((str(w), f"{self._gateway_handler.mac}-1-{member_key}"))
+        return pairs
+
+    @callback
+    def _unsub_member_tracker(self) -> None:
+        """Stop listening to member light state changes."""
+        if self._unsub_members is not None:
+            self._unsub_members()
+            self._unsub_members = None
+
+    @callback
+    def _refresh_member_tracking(
+        self,
+        *,
+        warn_missing: bool = False,
+        update_state: bool = True,
+    ) -> None:
+        """Re-resolve member entity IDs from the registry and follow their state changes."""
+        self._unsub_member_tracker()
+        self._member_entity_ids = []
+        registry = er.async_get(self.hass)
+        for w, unique_id in self._declared_member_unique_ids():
+            entity_id = registry.async_get_entity_id("light", DOMAIN, unique_id)
+            reg_entry = registry.async_get(entity_id) if entity_id else None
+            if entity_id and (reg_entry is None or reg_entry.disabled is not True):
+                self._member_entity_ids.append(entity_id)
+            elif warn_missing and not entity_id:
+                LOGGER.warning(
+                    "Group %s could not resolve member WHERE %s (unique_id: %s)",
+                    self._full_where,
+                    w,
+                    unique_id,
+                )
+        if self._member_entity_ids:
+            self._unsub_members = async_track_state_change_event(
+                self.hass, self._member_entity_ids, self._async_member_changed
+            )
+            if update_state:
+                self._update_from_members()
+
     async def async_added_to_hass(self) -> None:
         """Register callbacks."""
         await super().async_added_to_hass()
@@ -137,33 +199,58 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
             if callable(register_fn):
                 register_fn(self._full_where, self._declared_members)
                 self.async_on_remove(lambda: register_fn(self._full_where, []))
-            registry = er.async_get(self.hass)
-            for w in self._declared_members:
-                member_key = (
-                    f"{w}{BUS_ROUTING}{self._interface}"
-                    if self._interface and BUS_ROUTING not in str(w)
-                    else str(w)
-                )
-                # The entity unique_id is `{mac}-1-{w}` (or `{mac}-1-{w}#4#{iface}`)
-                unique_id = f"{self._gateway_handler.mac}-1-{member_key}"
-                entity_id = registry.async_get_entity_id("light", DOMAIN, unique_id)
-                if entity_id:
-                    self._member_entity_ids.append(entity_id)
-                else:
-                    LOGGER.warning("Group %s could not resolve member WHERE %s (unique_id: %s)", self._full_where, w, unique_id)
+            member_uids = {uid for _, uid in self._declared_member_unique_ids()}
+            self._refresh_member_tracking(
+                warn_missing=not self._has_been_removed, update_state=True
+            )
+            self.async_on_remove(self._unsub_member_tracker)
 
-            if self._member_entity_ids:
-                self.async_on_remove(
-                    async_track_state_change_event(
-                        self.hass, self._member_entity_ids, self._async_member_changed
-                    )
+            @callback
+            def _handle_registry_updated(event: Event[Any]) -> None:
+                data = event.data
+                action = data.get("action")
+                entity_id = str(data.get("entity_id") or "")
+                if action == "remove":
+                    if entity_id not in self._member_entity_ids:
+                        return
+                    self._refresh_member_tracking(warn_missing=False, update_state=True)
+                    if not self._member_entity_ids:
+                        self._attr_available = True
+                    self.async_write_ha_state()
+                    return
+                changes = data.get("changes")
+                relevant_update = action == "update" and (
+                    "old_entity_id" in data
+                    or (isinstance(changes, Mapping) and "disabled_by" in changes)
                 )
-                self._update_from_members()
+                if action != "create" and not relevant_update:
+                    return
+                reg_entry = er.async_get(self.hass).async_get(entity_id)
+                if reg_entry is None or reg_entry.unique_id not in member_uids:
+                    return
+                if reg_entry.disabled:
+                    self._refresh_member_tracking(warn_missing=False, update_state=True)
+                    if not self._member_entity_ids:
+                        self._attr_available = True
+                    self.async_write_ha_state()
+                    return
+                member_state = self.hass.states.get(entity_id)
+                has_state = member_state is not None and not _is_restored_unavailable(member_state)
+                self._refresh_member_tracking(warn_missing=False, update_state=has_state)
+                if has_state:
+                    self.async_write_ha_state()
+
+            self.async_on_remove(
+                self.hass.bus.async_listen(
+                    er.EVENT_ENTITY_REGISTRY_UPDATED, _handle_registry_updated
+                )
+            )
 
         # Members (if any) are resolved above; async_update() itself skips the
         # bus poll when there are members, so this is only ever a real request
-        # for an assumed-state group.
-        await self.async_update()
+        # for an assumed-state group (and skipped on rename re-adds).
+        if not self._has_been_removed:
+            await self.async_update()
 
     @callback
     def handle_event(self, msg: Any) -> None:
@@ -230,6 +317,8 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
     @callback
     def _async_member_changed(self, event: Event[Any]) -> None:
         """Update state from members."""
+        if _is_restored_unavailable(event.data.get("new_state")):
+            return
         self._update_from_members()
         if self._on_icon and self._off_icon:
             self._attr_icon = self._on_icon if self._attr_is_on else self._off_icon

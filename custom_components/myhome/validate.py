@@ -6,7 +6,7 @@ import re
 import typing
 from collections.abc import Mapping
 
-from homeassistant.components.alarm_control_panel import (  # type: ignore[attr-defined]
+from homeassistant.components.alarm_control_panel import (  # type: ignore[attr-defined, unused-ignore]
     DOMAIN as ALARM_CONTROL_PANEL,
 )
 from homeassistant.components.binary_sensor import (  # type: ignore[attr-defined, unused-ignore]
@@ -15,23 +15,31 @@ from homeassistant.components.binary_sensor import (  # type: ignore[attr-define
 from homeassistant.components.binary_sensor import (  # type: ignore[attr-defined, unused-ignore]
     BinarySensorDeviceClass,
 )
-from homeassistant.components.button import DOMAIN as BUTTON  # type: ignore
-from homeassistant.components.climate import DOMAIN as CLIMATE  # type: ignore
+from homeassistant.components.button import (  # type: ignore[attr-defined, unused-ignore]
+    DOMAIN as BUTTON,
+)
+from homeassistant.components.climate import (  # type: ignore[attr-defined, unused-ignore]
+    DOMAIN as CLIMATE,
+)
 from homeassistant.components.cover import (
     DOMAIN as COVER,
 )
 from homeassistant.components.cover import (
     CoverDeviceClass,
 )
-from homeassistant.components.light import DOMAIN as LIGHT  # type: ignore
-from homeassistant.components.lock import DOMAIN as LOCK  # type: ignore
+from homeassistant.components.light import (  # type: ignore[attr-defined, unused-ignore]
+    DOMAIN as LIGHT,
+)
+from homeassistant.components.lock import (  # type: ignore[attr-defined, unused-ignore]
+    DOMAIN as LOCK,
+)
 from homeassistant.components.sensor import (
     DOMAIN as SENSOR,
 )
 from homeassistant.components.sensor import (
     SensorDeviceClass,
 )
-from homeassistant.components.switch import (  # type: ignore
+from homeassistant.components.switch import (  # type: ignore[attr-defined, unused-ignore]
     DOMAIN as SWITCH,
 )
 from homeassistant.components.switch import (  # type: ignore[attr-defined, unused-ignore]
@@ -78,6 +86,7 @@ from .const import (
     CONF_CAMERA,
     CONF_CENTRAL,
     CONF_CLOSE_BLOCK_ENTITY,
+    CONF_CLOSED_TILT_POSITIONS,
     CONF_COLOR_TEMP,
     CONF_COOLDOWN,
     CONF_COOLING_SUPPORT,
@@ -106,6 +115,7 @@ from .const import (
     CONF_MIN_MOTOR_PULSE,
     CONF_MIN_POSITION_DELTA,
     CONF_ON_STATES,
+    CONF_OPEN_TILT_POSITION,
     CONF_PERIODIC_SEND,
     CONF_PIN_CODE,
     CONF_PLATFORMS,
@@ -125,6 +135,8 @@ from .const import (
     CONF_STEP_UP_ACTION,
     CONF_STOP_BEFORE_MOVE,
     CONF_STRATEGY,
+    CONF_TILT_END_ANGLE,
+    CONF_TILT_START_ANGLE,
     CONF_TRAVEL_TIME,
     CONF_TURN_OFF_ACTION,
     CONF_TURN_OFF_COMMAND,
@@ -145,6 +157,11 @@ from .const import (
     MAX_SLAT_TIME,
     MIN_SLAT_TIME,
     TYPE_IMPULSE_RELAY,
+)
+from .cover_motion import (
+    DEFAULT_TILT_GEOMETRY,
+    resolve_tilt_geometry,
+    validate_slat_pulse_budget,
 )
 from .where_grammar import (
     canonical_central_zone,
@@ -643,6 +660,35 @@ access_schema = All(
 )
 
 
+def _non_bool_int(v: typing.Any) -> int:
+    """Coerce ``v`` to an int, rejecting booleans, non-ASCII strings, non-finite floats, and fractional floats."""
+    if (
+        isinstance(v, bool)
+        or (isinstance(v, str) and not v.isascii())
+        or (isinstance(v, float) and (not math.isfinite(v) or not v.is_integer()))
+    ):
+        raise Invalid(f"expected an integer, got {v!r}")
+    try:
+        return int(v)
+    except (TypeError, ValueError, OverflowError) as err:
+        raise Invalid(f"expected an integer, got {v!r}") from err
+
+
+_TILT_GEOMETRY_KEYS: tuple[str, ...] = (
+    CONF_OPEN_TILT_POSITION,
+    CONF_CLOSED_TILT_POSITIONS,
+    CONF_TILT_START_ANGLE,
+    CONF_TILT_END_ANGLE,
+)
+
+
+def _coerce_closed_tilt_positions(v: typing.Any) -> list[int]:
+    """Accept a scalar closed tilt position (0 or 100) or a list of integer positions."""
+    if isinstance(v, (list, tuple)):
+        return [_non_bool_int(item) for item in v]
+    return [_non_bool_int(v)]
+
+
 cover_schema = MyHomeDeviceSchema(
     {
         Required(str): {
@@ -694,6 +740,10 @@ cover_schema = MyHomeDeviceSchema(
             Optional(CONF_SLAT_TIME): All(
                 Coerce(float), Range(min=MIN_SLAT_TIME, max=MAX_SLAT_TIME)
             ),
+            Optional(CONF_OPEN_TILT_POSITION): All(_non_bool_int, Range(min=0, max=100)),
+            Optional(CONF_CLOSED_TILT_POSITIONS): _coerce_closed_tilt_positions,
+            Optional(CONF_TILT_START_ANGLE): All(_non_bool_int, Range(min=-90, max=90)),
+            Optional(CONF_TILT_END_ANGLE): All(_non_bool_int, Range(min=-90, max=90)),
             Optional(CONF_TRAVEL_TIME, default=25): All(
                 Coerce(int),
                 Any(0, Range(min=int(CALIBRATION_MIN_RUN), max=int(CALIBRATION_MAX_RUN))),
@@ -737,6 +787,27 @@ def _validate_cover_members(data: dict[str, typing.Any]) -> dict[str, typing.Any
             raise Invalid("slat_tilt requires a positive travel_time or advanced_shutter")
         if CONF_SLAT_TIME in cfg and not cfg.get(CONF_SLAT_TILT):
             raise Invalid("slat_time can only be defined on a cover with slat_tilt enabled")
+        is_impulse = str(cfg.get(CONF_WHO, "2")) == "1"
+        has_tilt_geometry = any(key in cfg for key in _TILT_GEOMETRY_KEYS)
+        tilt_geom = DEFAULT_TILT_GEOMETRY
+        if has_tilt_geometry and not is_impulse:
+            if not cfg.get(CONF_SLAT_TILT):
+                raise Invalid(
+                    "tilt geometry options (open_tilt_position, closed_tilt_positions, "
+                    "tilt_start_angle, tilt_end_angle) can only be defined on a cover "
+                    "with slat_tilt enabled"
+                )
+            try:
+                tilt_geom = resolve_tilt_geometry(
+                    open_tilt_position=cfg.get(CONF_OPEN_TILT_POSITION),
+                    closed_tilt_positions=cfg.get(CONF_CLOSED_TILT_POSITIONS),
+                    tilt_start_angle=cfg.get(CONF_TILT_START_ANGLE),
+                    tilt_end_angle=cfg.get(CONF_TILT_END_ANGLE),
+                )
+            except ValueError as err:
+                raise Invalid(f"{device}: {err}") from err
+            if CONF_CLOSED_TILT_POSITIONS in cfg and tilt_geom.raw_closed_positions is not None:
+                cfg[CONF_CLOSED_TILT_POSITIONS] = list(tilt_geom.raw_closed_positions)
         if CONF_MIN_POSITION_DELTA in cfg and not cfg.get(CONF_ADVANCED_SHUTTER) and not advanced:
             raise Invalid("min_position_delta only applies to an advanced cover (use min_motor_pulse on a timed cover)")
         if CONF_STOP_BEFORE_MOVE in cfg and (cfg.get(CONF_ADVANCED_SHUTTER) or advanced):
@@ -753,6 +824,13 @@ def _validate_cover_members(data: dict[str, typing.Any]) -> dict[str, typing.Any
                 cfg.setdefault(CONF_SLAT_TIME, DEFAULT_SLAT_TIME)
         else:
             cfg.setdefault(CONF_SLAT_TIME, DEFAULT_SLAT_TIME)
+        if cfg.get(CONF_SLAT_TILT) and not is_impulse:
+            slat_time = float(cfg.get(CONF_SLAT_TIME, DEFAULT_SLAT_TIME))
+            min_pulse = float(cfg.get(CONF_MIN_MOTOR_PULSE, DEFAULT_MIN_MOTOR_PULSE))
+            try:
+                validate_slat_pulse_budget(slat_time, min_pulse, tilt_geom)
+            except ValueError as err:
+                raise Invalid(f"{device}: {err}") from err
     return data
 
 
@@ -768,6 +846,10 @@ def _validate_impulse_covers(data: dict[str, typing.Any]) -> dict[str, typing.An
         if is_impulse:
             if CONF_STOP_BEFORE_MOVE in cfg:
                 raise Invalid(f"{device}: stop_before_move only applies to WHO 2 covers (not impulse covers on who: 1)")
+            if any(key in cfg for key in _TILT_GEOMETRY_KEYS):
+                raise Invalid(
+                    f"{device}: tilt geometry options only apply to WHO 2 covers (not impulse covers on who: 1)"
+                )
             try:
                 PointToPoint()(str(cfg[CONF_WHERE]))
             except Invalid as err:
@@ -960,10 +1042,10 @@ climate_schema = MyHomeDeviceSchema(
             Optional(CONF_BUS_INTERFACE): All(Coerce(str), BusInterface()),  # type: ignore
             Optional(CONF_NAME): str,
             Optional(CONF_HEATING_SUPPORT, default=True): Boolean(),
-            Optional(CONF_COOLING_SUPPORT, default=False): Boolean(),
+            Optional(CONF_COOLING_SUPPORT): Boolean(),
             Optional(CONF_FAN_SUPPORT, default=False): Boolean(),
             Optional(CONF_HUMIDITY_SUPPORT, default=False): Boolean(),
-            Optional(CONF_STANDALONE, default=False): Boolean(),
+            Optional(CONF_STANDALONE): Boolean(),
             Optional(CONF_CENTRAL, default=False): Boolean(),
             Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): str,
             Optional(CONF_DEVICE_MODEL): Coerce(str),
@@ -1051,20 +1133,6 @@ def _finite_float(v: typing.Any) -> float:
     if not math.isfinite(fval):
         raise Invalid("numeric value must be finite")
     return fval
-
-
-def _non_bool_int(v: typing.Any) -> int:
-    """Coerce ``v`` to an int, rejecting booleans, non-ASCII strings, non-finite floats, and fractional floats."""
-    if (
-        isinstance(v, bool)
-        or (isinstance(v, str) and not v.isascii())
-        or (isinstance(v, float) and (not math.isfinite(v) or not v.is_integer()))
-    ):
-        raise Invalid(f"expected an integer, got {v!r}")
-    try:
-        return int(v)
-    except (TypeError, ValueError, OverflowError) as err:
-        raise Invalid(f"expected an integer, got {v!r}") from err
 
 
 def _non_bool_str(v: typing.Any) -> str:

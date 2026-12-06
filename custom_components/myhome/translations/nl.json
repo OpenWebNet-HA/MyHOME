@@ -79,7 +79,12 @@
       "primary_gateway_not_found": "De gekozen primaire gateway is niet gevonden.",
       "overlapping_delegated_whos": "Een of meer van de geselecteerde WHO-subsystemen zijn al gedelegeerd aan een andere secundaire gateway op deze bus.",
       "who_not_supported_by_gateway": "Een of meer van de geselecteerde WHO-subsystemen worden niet ondersteund door het profiel van dit gatewaymodel.",
-      "multiple_standbys": "Voor deze primaire gateway is al een stand-by geconfigureerd. Er is slechts één stand-by per primaire gateway toegestaan."
+      "multiple_standbys": "Voor deze primaire gateway is al een stand-by geconfigureerd. Er is slechts één stand-by per primaire gateway toegestaan.",
+      "invalid_primary_gateway": "Deze gateway kan niet zijn eigen primaire gateway zijn.",
+      "circular_gateway_reference": "Kringverwijzing: de gekozen primaire gateway verwijst al naar deze gateway.",
+      "primary_gateway_not_shared_primary": "De gekozen gateway moet eerst worden ingesteld met bustopologie Gedeeld en rol Primair.",
+      "secondary_requires_shared_topology": "Voor secundaire en warm-stand-by rollen moet de bustopologie zijn ingesteld op Gedeeld.",
+      "gateway_has_dependents": "Andere gateways gebruiken deze gateway als primaire gateway. Laat ze eerst naar een andere primaire gateway verwijzen (of maak ze zelfstandig)."
     },
     "abort": {
       "discovery_timeout": "Geen MyHome gateway gevonden",
@@ -330,6 +335,7 @@
           "command_worker_count": "Aantal open command sessies",
           "generate_events": "Genereer gebeurtenissen in Home Assistant voor elk ontvangen bericht",
           "broadcast_resync": "Bevraag groep-/gebied-/algemene adressen na een stille periode",
+          "reapply_actuator_locks": "Actieve actuatorvergrendelingen (WHO 14) opnieuw toepassen bij herverbinding van de gateway",
           "transition_mode": "Methode voor helderheidsovergang",
           "decoder_1_entity": "Decoder 1 — media player-entiteit (bijv. media_player.cambridge_audio_cxn)",
           "decoder_1_source": "Decoder 1 — nummer van de BTicino-bronningang (1–4)",
@@ -372,7 +378,8 @@
           "ignored_addresses": "Negeer vermelde adressen permanent (bijv. 1/74, 1/74#4#01): slaat detectie, entiteiten en storingsregistratie over. Scheid meerdere vermeldingen met nieuwe regels of komma's.",
           "standalone_zones": "Thermostaatzones (1-99, bijv. 2, 7) die niet door de centrale worden beheerd hoewel de installatie er wel een heeft: hun setpoint en modus worden rechtstreeks naar de thermostaat geschreven (`*#4*Z*#14*...`) in plaats van via de centrale (`*#4*#Z*#14*...`). Laat leeg om de integratie dit zelf vanaf de bus te laten bepalen. Gelijk aan `standalone: true` in myhome.yaml.",
           "tuner_pictures": "Eén MHz=URL per regel (bijv. 96.2=/local/radio/one.png): de afbeelding die wordt getoond zolang een tuner op die frequentie staat. Je eigen afbeeldingen; er worden er geen meegeleverd.",
-          "command_worker_count": "Aanbevolen voor de {model}: {session_default}. Hij accepteert maximaal {session_limit} commandosessie(s), en elke sessie gebruikt samen met de eventsessie een van de weinige verbindingen, die ook de Legrand/BTicino-app en andere clients nodig hebben. Verhoog alleen als commando's in de wachtrij komen."
+          "command_worker_count": "Aanbevolen voor de {model}: {session_default}. Hij accepteert maximaal {session_limit} commandosessie(s), en elke sessie gebruikt samen met de eventsessie een van de weinige verbindingen, die ook de Legrand/BTicino-app en andere clients nodig hebben. Verhoog alleen als commando's in de wachtrij komen.",
+          "reapply_actuator_locks": "Verstuurt `*14*0*WHERE##` opnieuw bij opstarten (vóór de initiële busscan) en bij elke herverbinding van de eventsessie voor actuatoren die in Home Assistant als vergrendeld worden bijgehouden. Handig wanneer stroomonderbrekingen op de SCS-bus vluchtige actuatorvergrendelingen wissen; laat uitgeschakeld als externe clients actuatoren ontgrendelen terwijl Home Assistant niet verbonden is."
         }
       },
       "init": {
@@ -422,7 +429,7 @@
   "services": {
     "sync_time": {
       "name": "Tijd synchroniseren",
-      "description": "Synchroniseer de tijd van de gateway met de lokale tijd van Home Assistant.",
+      "description": "Synchroniseer de tijd van de gateway met de lokale tijd van Home Assistant (alleen voor beheerders).",
       "fields": {
         "gateway": {
           "name": "Gateway",
@@ -500,7 +507,7 @@
     },
     "sweep_bus": {
       "name": "Busstatus scannen",
-      "description": "Voert een alleen-lezen statusverzoek uit over alle bussubsystemen (verlichting, raambedekkingen, klimaatregeling, klok en gatewaydiagnostiek) om de diagnostische ringbuffer te vullen.",
+      "description": "Voert een alleen-lezen statusverzoek uit over alle bussubsystemen (verlichting, raambedekkingen, klimaatregeling, klok en gatewaydiagnostiek) om de diagnostische ringbuffer te vullen (alleen voor beheerders).",
       "fields": {
         "gateway": {
           "name": "Gateway",
@@ -613,6 +620,48 @@
     "acknowledge_cover_fault": {
       "name": "Bevestig en herstel poort- of garagedeurstoring",
       "description": "Wist de vergrendelde storing wanneer een poort of garagedeur niet de verwachte status bereikte na een impuls (mogelijk obstakel of omkering). Alleen een geautoriseerde gebruiker die thuis is kan dit bevestigen; tot die tijd blijft sluiten vanuit Home Assistant geblokkeerd."
+    },
+    "start_bus_recording": {
+      "name": "Bustrace-opname starten",
+      "description": "Start een verliesvrije, dagelijks geroteerde gecomprimeerde JSONL-bustrace-opname (myhome_bus_trace_v1) onder myhome_traces/ via bestaande gatewaysessies zonder extra sockets, met behoud van snelle herhalingen en opdrachtresultaten over herstarts van Home Assistant heen.",
+      "fields": {
+        "gateway": {
+          "name": "Gateway",
+          "description": "Het MAC-adres van de gateway (optioneel; standaard de primaire gateway)."
+        },
+        "duration_hours": {
+          "name": "Tijdsduur",
+          "description": "Opnameduur in uren vóór automatisch stoppen (0,1–720, standaard 168 = 7 dagen)."
+        },
+        "max_megabytes": {
+          "name": "Maximale schijfruimte",
+          "description": "Harde schijflimiet in megabytes over alle gecomprimeerde tracesegmenten (1–500 MB, standaard 50 MB)."
+        },
+        "redact": {
+          "name": "Netwerkidentiteit anonimiseren",
+          "description": "Hasht de MAC-tag van de gateway en verwijdert netwerk-, inlog-, hostnaam-, RDS- en serienummergegevens uit tracebestanden, met behoud van tijdgestempelde busactiviteit in huis (inbraakalarm, deursloten, aanwezigheid/beweging, vermogen en WHO 13-tijdzone); tracebestanden onder myhome_traces/ worden opgenomen in Home Assistant-back-ups totdat ze worden verwijderd."
+        }
+      }
+    },
+    "stop_bus_recording": {
+      "name": "Bustrace-opname stoppen",
+      "description": "Stopt een actieve verliesvrije OpenWebNet-bustrace-opname, schrijft resterende gebufferde frames naar schijf en verwijdert het statusbestand voor automatisch hervatten.",
+      "fields": {
+        "gateway": {
+          "name": "Gateway",
+          "description": "Het MAC-adres van de gateway (optioneel; standaard alle actieve gateways)."
+        }
+      }
+    },
+    "bus_recording_status": {
+      "name": "Status bustrace-opname opvragen",
+      "description": "Retourneert de status van de actieve of meest recente verliesvrije bustrace-opname, segmentbestandsnamen, schijfgebruik en frametellers.",
+      "fields": {
+        "gateway": {
+          "name": "Gateway",
+          "description": "Het MAC-adres van de gateway (optioneel; standaard de primaire gateway)."
+        }
+      }
     }
   },
   "issues": {
@@ -700,7 +749,8 @@
           }
         },
         "abort": {
-          "gateway_missing": "Een van de gateways is niet langer geconfigureerd."
+          "gateway_missing": "Een van de gateways is niet langer geconfigureerd.",
+          "invalid_topology": "De aanbevolen gedeelde bustopologie kon niet worden gevalideerd met de huidige gatewayconfiguratie. Configureer de bustopologie van elke gateway handmatig onder Opties."
         }
       }
     },
@@ -810,7 +860,8 @@
         },
         "error": {
           "panel_timing_managed": "Het MyHOME-paneel beheert de looptijden. Rond de meting af en verwijder het toegewezen profiel voordat je de ingebouwde timingdiensten gebruikt.",
-          "invalid_travel_time": "Voer geldige looptijden binnen het toegestane bereik in."
+          "invalid_travel_time": "Voer geldige looptijden binnen het toegestane bereik in.",
+          "cover_reports_position": "Deze raambedekking meldt zelf haar positie; looptijdkalibratie is niet van toepassing."
         }
       }
     },
@@ -908,7 +959,8 @@
         },
         "error": {
           "panel_timing_managed": "Het MyHOME-paneel beheert de looptijden. Rond de meting af en verwijder het toegewezen profiel voordat je de ingebouwde timingdiensten gebruikt.",
-          "invalid_travel_time": "Voer geldige looptijden binnen het toegestane bereik in."
+          "invalid_travel_time": "Voer geldige looptijden binnen het toegestane bereik in.",
+          "cover_reports_position": "Deze raambedekking meldt zelf haar positie; looptijdkalibratie is niet van toepassing."
         }
       }
     }
@@ -1018,6 +1070,9 @@
     },
     "slat_tilt_not_enabled": {
       "message": "{name} heeft slat_tilt niet ingeschakeld; slat_time kan niet worden ingesteld"
+    },
+    "slat_time_below_min_motor_pulse": {
+      "message": "{name}: slat_time ({slat_time} s) over de kleinste kantelslag tussen open en dicht ({span}%) geeft een puls van {pulse} s, korter dan min_motor_pulse ({min_pulse} s)"
     },
     "decoders_busy": {
       "message": "{entity_id}: alle ingangen van de audiomatrix zijn momenteel in gebruik door andere ruimtes"
@@ -1153,6 +1208,9 @@
     },
     "sync_time_unsupported_offset": {
       "message": "Kan de gatewayklok niet synchroniseren voor tijdzone \"{timezone}\": {error}. OpenWebNet ondersteunt alleen hele UTC-uren."
+    },
+    "bus_recording_io_error": {
+      "message": "Kan bustrace-opname niet starten vanwege een schijf-I/O-fout; controleer de schrijfrechten en beschikbare schijfruimte"
     }
   },
   "entity": {
@@ -1224,6 +1282,7 @@
         "6": "6 - Deurintercom",
         "8": "8 - Videofonie / intercom",
         "9": "9 - Hulpkanalen",
+        "14": "14 - Actuatorvergrendeling (speciale opdrachten)",
         "15": "15 - CEN-scenario's",
         "16": "16 - Geluidsdistributie",
         "18": "18 - Energiebeheer",

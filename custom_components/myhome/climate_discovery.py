@@ -130,7 +130,8 @@ _SAVED_CENTRAL_DOUBLED = re.compile(
     r")"
 )
 _ACTUATOR_OUTPUT_SUFFIX_RE = re.compile(
-    r"^4-([1-9][0-9]?)#[1-9](?:#4#([0-9]{1,2}))?-output-level$"
+    r"^4-([1-9][0-9]?)#[1-9](?:#4#(0?[0-9]|1[0-5]))?-output-level$",
+    re.ASCII,
 )
 
 _REAL_HVAC_STATES = frozenset(
@@ -178,8 +179,9 @@ def _own_entry(address: Address, cfg: dict[str, Any]) -> dict[str, Any]:
     ``Address.from_config`` reads it, so a 99-zone central unit behind an interface written in
     the zone (``#0#4#01``) is not taken for a 4-zone one.
     """
-    central = Address.from_config("", cfg).clean_where
-    if is_four_zone_central_where(central) and address.clean_where != central:
+    raw_central = Address.from_config("", cfg).clean_where
+    central = canonical_central_zone(raw_central) if bool(cfg.get(CONF_CENTRAL, False)) else raw_central
+    if (cu := four_zone_central_zone(central)) is not None and four_zone_central_zone(address.clean_where) != cu:
         return {}
     return cfg
 
@@ -517,7 +519,12 @@ class ZoneDiscovery:
             if not isinstance(cfg, dict):
                 continue
             addr = Address.from_config(dev_id, cfg)
-            if (zone := four_zone_central_zone(addr.clean_where)) is not None:
+            clean = (
+                canonical_central_zone(addr.clean_where)
+                if bool(cfg.get(CONF_CENTRAL, False))
+                else addr.clean_where
+            )
+            if (zone := four_zone_central_zone(clean)) is not None:
                 pairs.add((zone, _two_digit_interface(addr.interface)))
         try:
             registry = er.async_get(self._hass)
@@ -568,6 +575,8 @@ class ZoneDiscovery:
             and getattr(src, "_humidity_reported", False)
             and getattr(src, "_attr_current_humidity", None) is not None
         ):
+            if hasattr(dst, "_enable_humidity"):
+                dst._enable_humidity()
             dst._attr_current_humidity = src._attr_current_humidity
             dst._humidity_reported = True
         if not getattr(dst, "_local_offset_reported", False) and getattr(src, "_local_offset_reported", False):
@@ -646,7 +655,6 @@ class ZoneDiscovery:
         devices = dr.async_get(self._hass)
         cu_uid = f"{self._gateway.mac}-4-{cu_dev_id}"
         gw_mac = str(self._gateway.mac)
-        macs = {m for m in (self._runtime_mac, gw_mac) if m}
         output_entries: list[er.RegistryEntry] = []
         source_device_ids: set[str] = set()
         if source_device_id:
@@ -655,11 +663,10 @@ class ZoneDiscovery:
             uid = cand.unique_id or ""
             if cand.domain != Platform.SENSOR or not uid.endswith("-output-level"):
                 continue
-            after_mac = next(
-                (uid[len(m) + 1 :] for m in macs if uid.startswith(f"{m}-")),
-                "",
-            )
-            match = _ACTUATOR_OUTPUT_SUFFIX_RE.fullmatch(after_mac)
+            who, dev_id = parse_unique_id(uid, self._runtime_mac, gw_mac)
+            if who != "4":
+                continue
+            match = _ACTUATOR_OUTPUT_SUFFIX_RE.fullmatch(f"4-{dev_id}")
             if match is None:
                 continue
             m_zone, m_iface = match.groups()
@@ -967,7 +974,10 @@ class ZoneDiscovery:
                 continue
             fixed_addr = canonical_central_zone(raw_addr)
             corrected = f"{prefix}{fixed_addr}"
-            if kept := registry.async_get_entity_id(entry.domain, entry.platform, corrected):
+            if corrected == str(entry.unique_id):
+                continue
+            kept = registry.async_get_entity_id(entry.domain, entry.platform, corrected)
+            if kept and kept != entry.entity_id:
                 removed_device_id = entry.device_id
                 self._hand_over_device_settings(removed_device_id, getattr(registry.async_get(kept), "device_id", None))
                 registry.async_remove(entry.entity_id)
