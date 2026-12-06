@@ -607,7 +607,7 @@ class CalibrationSession:
 
     def bus_event(self, event: Any) -> None:
         self.reservation.observe(event)
-        if self.closed:
+        if self.closed or self.dimension_10_stop(event):
             return
         if self.phase in BACK:
             self.back_event(event)
@@ -668,6 +668,16 @@ class CalibrationSession:
                     self.motor_stop()
             else:
                 self.interrupt("unexpected_stop")
+
+    @staticmethod
+    def dimension_10_stop(event: Any) -> bool:
+        """`*#2*WHERE*10*10*LEVEL*…##`: an actuator that speaks Dimension 10 reports each stop this way too, next to the
+        stop status `*2*0*WHERE##` (#1043: the Dimension 10 one first, the other 65 ms later). On the timed cover a
+        session measures, that stop status decides: this frame neither ends, dates nor interrupts a run, and without
+        the stop status the run ends as any run that has none. Its info field (a lock, #1052) reaches the session only
+        through the cover's `handle_actuator_lock`."""
+        return (str(getattr(event, "dimension", None)) == "10"
+                and not (getattr(event, "is_opening", False) or getattr(event, "is_closing", False)))
 
     def status_requested(self, message: Any) -> None:
         """A status request of ours (WHO 2) is queued for the gateway: it counts from now (never after its write, which
@@ -1375,7 +1385,13 @@ def ready_cover(hass: Any, store: Any, entry_id: str, entity_id: str) -> Any:
     if not view["writable"]:
         raise ProfileError(view["reason"])
     cover = store.covers[entity.unique_id]
-    if cover.native_calibration_busy():
+    if cover.actuator_locked is True:
+        # Locked (WHO 14, or the info of a Dimension 10 status): the actuator ignores Up and Down until it is unlocked.
+        # Decided on the lock state the cover already has, never on a status request: a locked actuator answers one as
+        # if it were closing.
+        raise ProfileError("actuator_locked")
+    if cover.native_calibration_busy() or cover._manual_timing_owner is not None:
+        # The native calibration, or the guided measurement of the Repairs, has this cover or its gateway.
         raise ProfileError("calibration_busy")
     if (cover._attr_is_opening or cover._attr_is_closing or cover._move_start_time is not None
             or cover._pending_profile or cover._stop_task):

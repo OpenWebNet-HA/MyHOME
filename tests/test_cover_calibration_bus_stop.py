@@ -154,12 +154,17 @@ async def test_a_timer_actuator_stop_is_the_time_saved_when_not_confirmed_earlie
     assert cal.session.provenance["opening"]["ended_by"] == "bus_stop"
 
 
-async def test_a_stop_that_is_not_a_stop_status_still_interrupts(calibration):
+async def test_a_dimension_10_stop_neither_ends_nor_dates_the_run(calibration):
+    """A timed cover whose actuator speaks Dimension 10 (#1043) reports its stop twice: `*#2*WHERE*10*10*…##` (state
+    10), then the stop status. Only the stop status dates the run; the Dimension 10 one changes nothing."""
     cal = calibration
     await opening_run(cal)
     cal.clock[0] += 10
-    bus(cal, "*#2*11*10*10*50*001*0##")  # Advanced "stopped at 50 %" (state 10), not a standard stop status.
-    assert (cal.session.phase, cal.session.reason) == ("interrupted", "unexpected_stop")
+    bus(cal, "*#2*11*10*10*50*001*0##")
+    assert (cal.session.phase, cal.session.reason, cal.session.motor_stopped) == ("opening", None, False)
+    cal.clock[0] += .065
+    bus(cal, STOP)
+    assert cal.session.motor_stopped and cal.session.stopped_elapsed == pytest.approx(10.065, abs=.01)
 
 
 def test_evidence_without_ended_by_stays_valid_and_unknown_values_are_refused():

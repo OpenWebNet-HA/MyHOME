@@ -1582,17 +1582,23 @@ export class CalibrationWizard {
   }
 
   /**
-   * A start Home Assistant refused because the cover is moving (`calibration_moving`): no session, nothing to wait
-   * for. Back to «Prima di iniziare», where its notice stands above the buttons and «Ho capito, inizia» tries again.
+   * A start Home Assistant refused because the cover is moving (`calibration_moving`) or locked (`actuator_locked`):
+   * no session, nothing to wait for. Back to «Prima di iniziare», where its notice stands above the buttons and «Ho
+   * capito, inizia» tries again.
    */
   _startRefused() {
     const gateway = this._gateway, local = this._local, code = gateway?.status.error?.code;
-    if (!gateway || gateway.preview || gateway.view || local.stage !== "session" || code !== "calibration_moving") return false;
+    if (!gateway || gateway.preview || gateway.view || local.stage !== "session" || !["calibration_moving", "actuator_locked"].includes(code)) return false;
+    this._refuseStart(code);
+    return true;
+  }
+
+  /** Back to «Prima di iniziare» with the refusal `code` above its buttons; nothing was started. */
+  _refuseStart(code) {
     this._dropGateway();
-    Object.assign(local, { stage: "before", startError: { code } });
+    Object.assign(this._local, { stage: "before", startError: { code } });
     this._render();
     this._frame?.querySelector('.wiz-notice[data-tone="error"]')?.scrollIntoView?.({ block: "nearest" });
-    return true;
   }
 
   _dropGateway() { clearInterval(this._leaseTimer); this._leaseTimer = null; clearInterval(this._tickTimer); this._tickTimer = null; this._gateway?.close(); this._gateway = null; this._staying = null; }
@@ -1641,6 +1647,10 @@ export class CalibrationWizard {
       // of its own: the panel closes the cover first, as path A does, then starts it. The basic
       // calibration's session closes it itself (`home`), never trusting a «closed» Home Assistant may have kept.
       const base = local.path === "base";
+      // A cover Home Assistant reports locked is refused before that close is sent, as Home Assistant refuses its
+      // session (`actuator_locked`): nothing goes to the bus. The basic calibration's start is refused by Home
+      // Assistant itself before its own close.
+      if (guided && !base && this._context.hass.states?.[item.cover.entity_id]?.attributes?.actuator_locked === true) return this._refuseStart("actuator_locked");
       if (guided && !base && this._home(item)) return this._render();
       this._newGateway("live").start({ ...this._liveContext(), mode: guided ? "guided" : "geometry", slats: guided ? local.sessionSlats : local.slats !== false,
         keepTimes: !guided && !!local.keepTimes, home: base });
@@ -1693,6 +1703,13 @@ export class CalibrationWizard {
     const local = this._local, homing = local.homing;
     if (!homing || !this._root) { clearInterval(this._homeTimer); this._homeTimer = null; return; }
     const state = this._context.hass.states?.[homing.entity], elapsed = (Date.now() - homing.started) / 1000;
+    // A lock (WHO 14) during the close, «È già chiusa, avanti» pressed or not: back to «Prima di iniziare» with the
+    // start's refusal, as `_begin` does. No Stop (a locked actuator has stopped by itself), and an unlock starts
+    // nothing: only a new press of Start does.
+    if (state?.attributes?.actuator_locked === true) {
+      clearInterval(this._homeTimer); this._homeTimer = null; local.homing = null;
+      return this._refuseStart("actuator_locked");
+    }
     const still = state && !["closing", "opening"].includes(state.state);
     // A cover already shown «closed» (at an unknown position) is still «closed» before its run starts:
     // that «closed» counts only once Home Assistant has reported the close under way; otherwise the run's time decides.
@@ -2268,7 +2285,8 @@ function freshFlags() {
     liftRun: null, legOne: null, waitStopAt: null,
     // A-35 (its choices) and to how many covers it gave the profile (A-35 is not a step).
     assign: null, assigned: 0,
-    // A start refused because the cover moved (`calibration_moving`), said on «Prima di iniziare».
+    // A start refused because the cover moved (`calibration_moving`) or is locked (`actuator_locked`), said on «Prima
+    // di iniziare».
     startError: null };
 }
 

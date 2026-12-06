@@ -1215,6 +1215,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             apply_actuator_lock_state(self, lock_state)
         if lock_state:
             self._clear_relay_hold()
+            if self._calibration is not None:
+                # The panel's measurement ends with its Stop (as every interruption); the unlock restarts nothing.
+                self._calibration.interrupt("actuator_locked")
             calibrating_interrupted = False
             if self._calibrating:
                 self._interrupt_calibration("actuator locked (WHO=14)")
@@ -1408,8 +1411,12 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
 
     @property
     def is_calibrating(self) -> bool:
-        """Return True if auto-calibration or a guided manual timing session owns this cover."""
-        return bool(self._calibrating or self._manual_timing_owner is not None)
+        """Return True if auto-calibration, a guided manual timing session or the panel's measurement owns this cover."""
+        return bool(self._calibrating or self._manual_timing_owner is not None or self._panel_calibrating())
+
+    def _panel_calibrating(self) -> bool:
+        """The MyHOME panel's calibration session measures this cover (until it ends: interrupted, cancelled, saved)."""
+        return self._calibration is not None and bool(self._calibration.active)
 
     def _cancel_manual_timing_failsafe(self) -> None:
         """Cancel any pending manual-timing failsafe timer."""
@@ -1423,7 +1430,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         if self._manual_timing_owner is not None and self._manual_timing_owner is not token:
             return False
         hub = getattr(self, "calibration_hub", None)
-        if self._calibrating or (
+        if self._calibrating or self._panel_calibrating() or (
             hub is not None
             and (hub.is_calibrating or bool(hub.queued_covers) or hub.is_batch_running)
         ):
@@ -5157,6 +5164,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         # translation. With WHO 14 tracking this is not proof of physical motion:
         # the upstream echo/probe path must decide whether the actuator moved.
         if getattr(message, "translated", False) is True and self._has_lock_tracking():
+            # The panel's measurement still reads it: its run starts on it when no status follows (#1054).
+            if self._calibration is not None:
+                self._calibration.on_event(message)
             return
         own_point = self._is_own_point_message(message)
         if not own_point and self._is_scope_excluded():
