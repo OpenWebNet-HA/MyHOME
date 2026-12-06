@@ -32,7 +32,10 @@ from .const import (
     ATTR_GATEWAY,
     ATTR_MESSAGE,
     ATTR_WHERE,
+    DEFAULT_ANNOUNCE_LEAD_IN_MS,
+    DEFAULT_ANNOUNCE_TIMEOUT,
     DOMAIN,
+    SERVICE_ANNOUNCE,
     SERVICE_BUS_RECORDING_STATUS,
     SERVICE_SEND_SCENARIO_PLUS_COMMAND,
     SERVICE_START_BUS_RECORDING,
@@ -62,6 +65,7 @@ from .frame_safety import (
 from .frame_safety import (
     is_valid_ascii_own_frame as is_valid_ascii_own_frame,
 )
+from .media_player_announce import AnnouncementRequest
 from .topology import defined_callable
 from .trace_recorder import (
     DEFAULT_DURATION_HOURS,
@@ -211,6 +215,34 @@ TURN_ON_TIMED_SCHEMA = cv.make_entity_service_schema(
             vol.Coerce(int), vol.Range(min=1, max=100)
         ),
     }
+)
+ANNOUNCE_SCHEMA = cv.make_entity_service_schema(
+    {
+        vol.Optional("message"): cv.string,
+        vol.Optional("tts_entity"): cv.entity_id,
+        vol.Optional("language"): cv.string,
+        vol.Optional("tts_options"): dict,
+        vol.Optional("media_content_id"): cv.string,
+        vol.Optional("media_content_type", default="music"): cv.string,
+        vol.Optional("pre_announce_url"): cv.string,
+        vol.Optional("volume"): vol.All(
+            _reject_bool_value,
+            vol.Coerce(float),
+            vol.Range(min=0.0, max=1.0),
+        ),
+        vol.Optional("restore", default=True): cv.boolean,
+        vol.Optional("lead_in_ms", default=DEFAULT_ANNOUNCE_LEAD_IN_MS): vol.All(
+            _reject_bool_value,
+            vol.Coerce(int),
+            vol.Range(min=0, max=2000),
+        ),
+        vol.Optional("timeout", default=DEFAULT_ANNOUNCE_TIMEOUT): vol.All(
+            _reject_bool_value,
+            vol.Coerce(float),
+            vol.Range(min=5.0, max=300.0),
+        ),
+    },
+    extra=vol.PREVENT_EXTRA,
 )
 
 
@@ -809,5 +841,92 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         handle_bus_recording_status,
         schema=as_any(BUS_RECORDING_STATUS_SCHEMA),
         supports_response=SupportsResponse.ONLY,
+    )
+    async def handle_announce(call: ServiceCall) -> None:
+        """Play a synchronized announcement across one or more MyHOME audio zones."""
+        raw_message = call.data.get("message")
+        message = (
+            raw_message.strip()
+            if isinstance(raw_message, str) and raw_message.strip()
+            else None
+        )
+        raw_media = call.data.get("media_content_id")
+        media_id = (
+            raw_media.strip()
+            if isinstance(raw_media, str) and raw_media.strip()
+            else None
+        )
+        if (message is None) == (media_id is None):
+            raise ServiceValidationError(
+                "Specify either 'message' or 'media_content_id', not both or neither",
+                translation_domain=DOMAIN,
+                translation_key="announce_invalid_source",
+            )
+
+        extracted = await service_helper.async_extract_entity_ids(call)
+        jobs: list[tuple[Any, AnnouncementRequest]] = []
+        raw_pre = call.data.get("pre_announce_url")
+        pre_url = (
+            raw_pre.strip() if isinstance(raw_pre, str) and raw_pre.strip() else None
+        )
+        raw_opts = call.data.get("tts_options")
+        tts_opts = dict(raw_opts) if isinstance(raw_opts, dict) else None
+
+        for entry in hass.config_entries.async_entries(DOMAIN):
+            runtime = get_runtime_data(entry)
+            if runtime is None:
+                continue
+            matched = [eid for eid in extracted if eid in runtime.media_players]
+            if not matched:
+                continue
+            coord = runtime.announcement_coordinator
+            pool = runtime.decoder_pool
+            if coord is None or pool is None or not pool.is_configured:
+                raise ServiceValidationError(
+                    f"{entry.title}: no streaming decoders configured for announcements",
+                    translation_domain=DOMAIN,
+                    translation_key="announce_no_decoders",
+                    translation_placeholders={"entry_title": entry.title},
+                )
+            jobs.append(
+                (
+                    coord,
+                    AnnouncementRequest(
+                        target_zones=tuple(dict.fromkeys(matched)),
+                        message=message,
+                        tts_entity=call.data.get("tts_entity"),
+                        language=call.data.get("language"),
+                        tts_options=tts_opts,
+                        media_content_id=media_id,
+                        media_content_type=str(
+                            call.data.get("media_content_type", "music")
+                        ),
+                        pre_announce_url=pre_url,
+                        volume=call.data.get("volume"),
+                        restore=bool(call.data.get("restore", True)),
+                        lead_in_ms=int(
+                            call.data.get("lead_in_ms", DEFAULT_ANNOUNCE_LEAD_IN_MS)
+                        ),
+                        timeout=float(
+                            call.data.get("timeout", DEFAULT_ANNOUNCE_TIMEOUT)
+                        ),
+                    ),
+                )
+            )
+
+        if not jobs:
+            raise ServiceValidationError(
+                "No valid MyHOME audio zones targeted for announcement",
+                translation_domain=DOMAIN,
+                translation_key="announce_no_target_zones",
+            )
+
+        await asyncio.gather(*(coord.async_announce(req) for coord, req in jobs))
+
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_ANNOUNCE,
+        handle_announce,
+        schema=as_any(ANNOUNCE_SCHEMA),
     )
     async_register_turn_on_timed_service(hass)

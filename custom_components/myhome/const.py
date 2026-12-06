@@ -26,6 +26,8 @@ ATTR_ACTION = "action"
 INTEGRATION_VERSION = "2.1.0b1"
 # hass.data[DOMAIN] key holding the OWNd version resolved off the event loop
 DATA_OWND_VERSION = "_ownd_version"
+# hass.data[DOMAIN] key holding the singleton ephemeral announcement HTTP view
+DATA_ANNOUNCE_AUDIO_VIEW = "_announce_audio_view"
 
 
 @lru_cache(maxsize=1)
@@ -272,6 +274,14 @@ SERVICE_TUNER_SEEK_UP = "tuner_seek_up"
 SERVICE_TUNER_SEEK_DOWN = "tuner_seek_down"
 SERVICE_TUNER_SET_FREQUENCY = "tuner_set_frequency"
 SERVICE_TUNER_STORE_STATION = "tuner_store_station"
+SERVICE_ANNOUNCE = "announce"
+
+# ── Audio announcements (MEDIA_ANNOUNCE & myhome.announce) ──────────────────
+DEFAULT_ANNOUNCE_TIMEOUT = 60.0        # max seconds to wait for announcement playback
+DEFAULT_ANNOUNCE_LEAD_IN_MS = 500      # ms of leading silence for warm DAC/Cast unmute
+DEFAULT_RELAY_SETTLE_DELAY = 0.5       # s after final bus ACK for F441M relay unmute
+MAX_PENDING_ANNOUNCEMENTS = 5          # bounded per-gateway announcement FIFO queue
+ANNOUNCE_COALESCE_WINDOW = 0.05        # s window to merge concurrent tts.speak targets
 
 # Default source per environment. The F441M routes per output and an output
 # serves one environment, so a default belongs to an environment, not to a

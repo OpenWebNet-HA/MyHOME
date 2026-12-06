@@ -93,6 +93,8 @@ class ZoneBase(MyHOMEEntity, MediaPlayerEntity):
         self._pending_off_task: asyncio.Task[None] | None = None  # grace-period group-leave OFF
         self._status_seen: bool = False  # first bus status report received since being added
         self._auto_joining: bool = False  # guard flag — prevents overlapping auto-join runs
+        self._announcing: bool = False  # guard flag — suspends anti-hiss/auto-join during announce
+        self._announce_hold_state: MediaPlayerState | None = None  # non-OFF hold for silenced zones
 
         # ── Base hardware features (always available) ──────────────────────
         self._attr_supported_features = (

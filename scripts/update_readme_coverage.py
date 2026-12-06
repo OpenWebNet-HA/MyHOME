@@ -73,6 +73,7 @@ COMPONENT_NOTES = {
     "custom_components/myhome/light_group.py": "Declared physical SCS lighting group entities (WHO=1, WHERE=#G) with member rollup",
     "custom_components/myhome/lock.py": "WHO=6 video door-entry electric strikes with constant-time PIN verification",
     "custom_components/myhome/media_player.py": "WHO=16 F441/F441M audio zones, WHO=16/22 FM RDS tuners, and dynamic streaming proxy",
+    "custom_components/myhome/media_player_announce.py": "Native MEDIA_ANNOUNCE & myhome.announce coordinator, optional ffmpeg merger, ephemeral HTTP audio view, and MA sync_group pause/resume",
     "custom_components/myhome/media_player_decoder.py": "Upstream streaming decoder mirroring, fixed pre-gain feed trim, and anti-hiss auto-off",
     "custom_components/myhome/media_player_group.py": "Multi-room audio zone join/unjoin, master hand-over, parking, and group wake",
     "custom_components/myhome/media_player_pool.py": "Gateway options-to-DecoderPool builder and live pool reconfiguration helpers",

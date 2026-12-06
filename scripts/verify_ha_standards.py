@@ -37,7 +37,7 @@ TYPING_COMPAT_FILE = CUSTOM_COMPONENTS_DIR / "typing_compat.py"
 # Modules that read per-config-entry state; audited by the runtime-data check.
 RUNTIME_DATA_READERS = [
     "light.py", "switch.py", "cover.py", "climate.py", "binary_sensor.py", "sensor.py",
-    "media_player.py", "button.py", "number.py", "alarm_control_panel.py", "lock.py",
+    "media_player.py", "media_player_announce.py", "button.py", "number.py", "alarm_control_panel.py", "lock.py",
     "services.py", "websocket.py", "diagnostics.py", "myhome_device.py", "decoder_pool.py",
     "decoder_allocation.py", "cover_calibration.py", "climate_discovery.py",
 ]

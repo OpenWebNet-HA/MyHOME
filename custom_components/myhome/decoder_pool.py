@@ -207,12 +207,54 @@ class DecoderPool(DecoderAllocationMixin):
                 return True
         return False
 
+    async def snapshot_books(self) -> dict[str, Any]:
+        """Return a lock-protected snapshot of the current pool books."""
+        async with self._lock:
+            return self._snapshot()
+
+    async def restore_books(self, data: dict[str, Any]) -> None:
+        """Atomically replace the pool books from a prior :meth:`snapshot_books`."""
+        async with self._books():
+            for dec_id in self._assignments:
+                self._assignments[dec_id] = None
+            self._groups.clear()
+            self._environments.clear()
+            self._displaced_zones.clear()
+            self.restore(data)
+            self._unconfirmed.clear()
+
+    async def borrow_for_announcement(
+        self,
+        preferred_source: int | None = None,
+        exclude: Collection[str] = (),
+    ) -> tuple[str, int] | None:
+        """Select a decoder for an announcement without mutating pool ownership books.
+
+        Prefers an unassigned idle decoder matching ``preferred_source`` so an idle
+        second decoder is used when available; falls back to the first non-excluded
+        configured decoder (ignoring ``PAUSE_TAKEOVER_AFTER`` and active ownership)
+        so urgent announcements succeed on single-decoder installations.
+        """
+        async with self._lock:
+            candidates = [dec for dec in self._assignments if dec not in exclude]
+            if not candidates:
+                return None
+            if preferred_source is not None:
+                candidates.sort(key=lambda dec: self._decoder_map.get(dec) != preferred_source)
+            for dec_id in candidates:
+                if self._assignments[dec_id] is None and self._is_decoder_hw_idle(dec_id):
+                    return (dec_id, self._decoder_map[dec_id])
+            chosen = candidates[0]
+            return (chosen, self._decoder_map[chosen])
+
     async def claim(
         self,
         zone_entity_id: str,
         preferred_source: int | None = None,
         environment: str | None = None,
         exclude: Collection[str] = (),
+        *,
+        ignore_pause_lock: bool = False,
     ) -> tuple[str, int] | None:
         """Claim an idle decoder for *zone_entity_id*."""
         displaced_owner: str | None = None
@@ -259,7 +301,7 @@ class DecoderPool(DecoderAllocationMixin):
                 if dec_id in exclude:
                     continue
                 owner = self._assignments[dec_id]
-                if owner is None and self._recently_paused(dec_id):
+                if owner is None and not ignore_pause_lock and self._recently_paused(dec_id):
                     LOGGER.info(
                         "DecoderPool: %s was paused by another player less than %d s ago — not taking it over",
                         dec_id,

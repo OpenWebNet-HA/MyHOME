@@ -714,7 +714,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
 
     async def _async_auto_join_active_stream(self) -> None:
         """Auto-join an active streaming group when this room turns on or adjusts volume."""
-        if self._auto_joining:
+        if self._auto_joining or self._announcing:
             return
         self._auto_joining = True
         try:
