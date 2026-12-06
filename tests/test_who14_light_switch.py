@@ -4328,7 +4328,8 @@ async def test_pr1032_review_fixes_inband_model_prune_case_mac_options_reload_an
     )
     entry_opt_s.add_to_hass(hass)
     with patch.object(hass.config_entries, "async_schedule_reload") as mock_reload:
-        result = await hass.config_entries.options.async_init(entry_opt_s.entry_id)
+        menu = await hass.config_entries.options.async_init(entry_opt_s.entry_id)
+        result = await hass.config_entries.options.async_configure(menu["flow_id"], {"next_step_id": "user"})
         result = await hass.config_entries.options.async_configure(
             result["flow_id"],
             user_input={
@@ -4887,7 +4888,8 @@ async def test_pr1032_audit_real_ha_secondary_lifecycle_model_change_disable_ree
             await orig_stop()
 
         sec.runtime_data.expose_manager.async_stop = _slow_stop  # type: ignore[method-assign]
-        res = await hass.config_entries.options.async_init(sec.entry_id)
+        menu = await hass.config_entries.options.async_init(sec.entry_id)
+        res = await hass.config_entries.options.async_configure(menu["flow_id"], {"next_step_id": "user"})
         res = await hass.config_entries.options.async_configure(
             res["flow_id"],
             user_input={
@@ -4907,7 +4909,8 @@ async def test_pr1032_audit_real_ha_secondary_lifecycle_model_change_disable_ree
         assert ent_reg.async_get_entity_id("button", DOMAIN, f"{mac_p}-2-06-disable") is None
 
         # 2b. Switch back to F461 -> primary reloads after sec unloads and recreates Lock/Unlock buttons
-        res = await hass.config_entries.options.async_init(sec.entry_id)
+        menu = await hass.config_entries.options.async_init(sec.entry_id)
+        res = await hass.config_entries.options.async_configure(menu["flow_id"], {"next_step_id": "user"})
         res = await hass.config_entries.options.async_configure(
             res["flow_id"],
             user_input={

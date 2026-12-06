@@ -809,7 +809,8 @@ async def test_options_flow_reapply_actuator_locks_visibility_and_follower_prese
     entry.add_to_hass(hass)
 
     with patch.object(hass.config_entries, "async_reload", return_value=True):
-        form = await hass.config_entries.options.async_init(entry.entry_id)
+        menu = await hass.config_entries.options.async_init(entry.entry_id)
+        form = await hass.config_entries.options.async_configure(menu["flow_id"], {"next_step_id": "user"})
         assert form["type"] == FlowResultType.FORM
         schema_keys = {getattr(k, "schema", k) for k in form["data_schema"].schema}
         assert CONF_REAPPLY_ACTUATOR_LOCKS in schema_keys
@@ -904,12 +905,14 @@ async def test_options_flow_reapply_actuator_locks_visibility_and_follower_prese
 
     with patch.object(hass.config_entries, "async_reload", return_value=True):
         # Primary on shared bus still shows CONF_REAPPLY_ACTUATOR_LOCKS
-        pri_form = await hass.config_entries.options.async_init(entry.entry_id)
+        menu = await hass.config_entries.options.async_init(entry.entry_id)
+        pri_form = await hass.config_entries.options.async_configure(menu["flow_id"], {"next_step_id": "user"})
         pri_keys = {getattr(k, "schema", k) for k in pri_form["data_schema"].schema}
         assert CONF_REAPPLY_ACTUATOR_LOCKS in pri_keys
 
         # Secondary hides CONF_REAPPLY_ACTUATOR_LOCKS and preserves stored True across save
-        sec_form = await hass.config_entries.options.async_init(sec_entry.entry_id)
+        menu = await hass.config_entries.options.async_init(sec_entry.entry_id)
+        sec_form = await hass.config_entries.options.async_configure(menu["flow_id"], {"next_step_id": "user"})
         sec_keys = {getattr(k, "schema", k) for k in sec_form["data_schema"].schema}
         assert CONF_REAPPLY_ACTUATOR_LOCKS not in sec_keys
         sec_res = await hass.config_entries.options.async_configure(
@@ -931,7 +934,8 @@ async def test_options_flow_reapply_actuator_locks_visibility_and_follower_prese
         assert sec_entry.options[CONF_REAPPLY_ACTUATOR_LOCKS] is True
 
         # Standby hides CONF_REAPPLY_ACTUATOR_LOCKS and defaults unset option to False
-        stb_form = await hass.config_entries.options.async_init(stb_entry.entry_id)
+        menu = await hass.config_entries.options.async_init(stb_entry.entry_id)
+        stb_form = await hass.config_entries.options.async_configure(menu["flow_id"], {"next_step_id": "user"})
         stb_keys = {getattr(k, "schema", k) for k in stb_form["data_schema"].schema}
         assert CONF_REAPPLY_ACTUATOR_LOCKS not in stb_keys
         stb_res = await hass.config_entries.options.async_configure(
