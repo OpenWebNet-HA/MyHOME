@@ -152,6 +152,17 @@ class ZoneSourceLayer(ZoneBase):
             return None
         return [f"*16*3*{100 + source_num}##", f"*16*3*{route}##"]
 
+    def _evict_env_routing_recent(
+        self, environment: str, keep_source: int | None = None
+    ) -> None:
+        """Drop stale routing stamps for ``environment`` targeting other sources."""
+        if self._runtime_data is None:
+            return
+        recent = self._runtime_data.routing_recent
+        for slot in range(1, CONF_SOURCE_SLOTS + 1):
+            if slot != keep_source:
+                recent.pop(f"*16*3*1{environment}{slot}##", None)
+
     async def _route_to(
         self, source_num: int, sent: set[str] | None = None, *, coalesce: bool = False
     ) -> bool:
@@ -173,17 +184,24 @@ class ZoneSourceLayer(ZoneBase):
                 source_num,
             )
             return False
+        env = zone_environment(self._where)
+        if env is not None:
+            self._evict_env_routing_recent(env, keep_source=source_num)
         for frame in frames:
             if sent is not None:
                 if frame in sent:
                     continue
                 sent.add(frame)
-            if (coalesce or sent is not None) and self._runtime_data is not None:
+            if self._runtime_data is not None:
                 recent = self._runtime_data.routing_recent
                 now = time.monotonic()
                 last = recent.get(frame)
                 recent[frame] = now
-                if last is not None and now - last < _ROUTE_REPEAT_WINDOW:
+                if (
+                    (coalesce or sent is not None)
+                    and last is not None
+                    and now - last < _ROUTE_REPEAT_WINDOW
+                ):
                     continue
             await self._gateway_handler.send(OWNSoundCommand(frame))
         self._attr_source = self._source_label(source_num)
@@ -323,5 +341,5 @@ class ZoneSourceLayer(ZoneBase):
         self._selected_source_while_off = (
             source_num if self._attr_state != MediaPlayerState.ON else None
         )
-        await self._route_to(source_num)
+        await self._route_to(source_num, coalesce=True)
         self.async_schedule_update_ha_state()

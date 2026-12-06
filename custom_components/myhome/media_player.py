@@ -883,30 +883,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
             runtime = self._runtime_data
 
             if self._active_decoder:
-                target_dec = self._streaming_target(self._active_decoder) or self._active_decoder
-                try:
-                    await self.hass.services.async_call(
-                        "media_player", "media_stop", {"entity_id": target_dec}
-                    )
-                except Exception as err:
-                    LOGGER.debug(
-                        "%s: failed to stop streaming decoder %s: %s",
-                        self.entity_id,
-                        target_dec,
-                        err,
-                    )
-                if target_dec != self._active_decoder:
-                    try:
-                        await self.hass.services.async_call(
-                            "media_player", "media_stop", {"entity_id": self._active_decoder}
-                        )
-                    except Exception as err:
-                        LOGGER.debug(
-                            "%s: failed to stop hardware decoder %s: %s",
-                            self.entity_id,
-                            self._active_decoder,
-                            err,
-                        )
+                await self._async_stop_decoder(self._active_decoder)
 
             if pool:
                 members = pool.get_members(self.entity_id)
@@ -1093,6 +1070,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
             if zone_environment(self._where) != environment:
                 pass
             elif 1 <= source_num <= CONF_SOURCE_SLOTS:
+                self._evict_env_routing_recent(environment, keep_source=source_num)
                 if (
                     self._attr_state == MediaPlayerState.ON
                     or self._selected_source_while_off != source_num

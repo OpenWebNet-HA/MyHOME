@@ -5,7 +5,11 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from homeassistant.components.media_player.const import MediaPlayerState
+from homeassistant.components.media_player.const import (
+    MediaPlayerEntityFeature,
+    MediaPlayerState,
+)
+from homeassistant.const import ATTR_SUPPORTED_FEATURES
 from homeassistant.core import Event, EventStateChangedData, callback
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 
@@ -186,6 +190,73 @@ class ZoneDecoderLayer(ZoneSourceLayer):
             self._unsub_decoders()
             self._unsub_decoders = None
 
+    def _entity_supports_feature(
+        self, entity_id: str, feature: MediaPlayerEntityFeature
+    ) -> bool:
+        """Return True if ``entity_id`` advertises ``feature``, or omits supported_features."""
+        state = self.hass.states.get(entity_id) if self.hass else None
+        if state is None:
+            return True
+        raw_features = state.attributes.get(ATTR_SUPPORTED_FEATURES)
+        if isinstance(raw_features, bool) or not isinstance(raw_features, int):
+            return True
+        return bool(raw_features & int(feature))
+
+    async def _async_call_decoder_service(
+        self, entity_id: str, service: str
+    ) -> bool:
+        """Best-effort call of a media_player service on a backend decoder."""
+        try:
+            await self.hass.services.async_call(
+                "media_player", service, {"entity_id": entity_id}
+            )
+            return True
+        except Exception as err:
+            LOGGER.debug(
+                "%s: failed to call %s on decoder %s: %s",
+                self.entity_id,
+                service,
+                entity_id,
+                err,
+            )
+            return False
+
+    async def _async_stop_decoder(self, decoder_id: str | None) -> None:
+        """Best-effort stop of a backend decoder and its streaming companion.
+
+        Checks ``MediaPlayerEntityFeature.STOP`` before invoking ``media_stop`` so
+        players without stop support (such as ``cambridge_audio`` on Cast/Spotify/idle)
+        never trigger HA Core ``ServiceNotSupported`` error logs. Falls back to
+        ``media_pause`` only while the player is actively playing/buffering, lacks
+        ``STOP``, supports ``PAUSE``, and no companion stop is already handling it.
+        """
+        if not decoder_id:
+            return
+        target_dec = self._streaming_target(decoder_id) or decoder_id
+        companion_stopped = False
+
+        if self._entity_supports_feature(target_dec, MediaPlayerEntityFeature.STOP):
+            if await self._async_call_decoder_service(target_dec, "media_stop"):
+                companion_stopped = target_dec != decoder_id
+        elif (
+            self._entity_supports_feature(target_dec, MediaPlayerEntityFeature.PAUSE)
+            and (st := self.hass.states.get(target_dec)) is not None
+            and st.state in _DECODER_PLAYING_STATES
+        ):
+            if await self._async_call_decoder_service(target_dec, "media_pause"):
+                companion_stopped = target_dec != decoder_id
+
+        if target_dec != decoder_id:
+            if self._entity_supports_feature(decoder_id, MediaPlayerEntityFeature.STOP):
+                await self._async_call_decoder_service(decoder_id, "media_stop")
+            elif (
+                not companion_stopped
+                and self._entity_supports_feature(decoder_id, MediaPlayerEntityFeature.PAUSE)
+                and (hw_st := self.hass.states.get(decoder_id)) is not None
+                and hw_st.state in _DECODER_PLAYING_STATES
+            ):
+                await self._async_call_decoder_service(decoder_id, "media_pause")
+
     async def _forward_to_decoder(self, service: str) -> None:
         """Forward a media_player service call to the active backend decoder.
 
@@ -206,20 +277,11 @@ class ZoneDecoderLayer(ZoneSourceLayer):
 
         eff_dec = self._effective_decoder
         if eff_dec:
+            if service == "media_stop":
+                await self._async_stop_decoder(eff_dec)
+                return
             target_dec = self._streaming_target(eff_dec) or eff_dec
             await self.hass.services.async_call("media_player", service, {"entity_id": target_dec})
-            if target_dec != eff_dec and service == "media_stop":
-                try:
-                    await self.hass.services.async_call(
-                        "media_player", service, {"entity_id": eff_dec}
-                    )
-                except Exception as err:
-                    LOGGER.debug(
-                        "%s: failed to forward stop to hardware decoder %s: %s",
-                        self.entity_id,
-                        eff_dec,
-                        err,
-                    )
 
     def _resolve_playback_state(
         self, decoder_id: str, allow_idle: bool = False
@@ -343,6 +405,45 @@ class ZoneDecoderLayer(ZoneSourceLayer):
                 return dec_state.attributes.get(attr)
         return None
 
+    def _effective_pair_auto_off_state(
+        self,
+        watched: str,
+        target_dec: str,
+        event_entity: str,
+        new_state_val: str,
+    ) -> str:
+        """Resolve combined anti-hiss state across a decoder and its streaming companion.
+
+        Single-entity decoders pass ``new_state_val`` through unchanged. For companion
+        pairs, an active ``playing``/``buffering`` partner cancels anti-hiss, and a
+        ``paused`` partner preserves the 60 s pause delay against an ``idle``/``off``
+        partner.
+        """
+        if target_dec == watched or not self.hass:
+            return new_state_val
+        partner_id = target_dec if event_entity == watched else watched
+        partner_state = self.hass.states.get(partner_id)
+        partner_val = partner_state.state if partner_state is not None else None
+        if partner_val in (None, "unavailable", "unknown"):
+            return new_state_val
+        states = {new_state_val, partner_val}
+        if states & _DECODER_PLAYING_STATES:
+            return MediaPlayerState.PLAYING
+        if MediaPlayerState.PAUSED in states or "paused" in states:
+            return MediaPlayerState.PAUSED
+        return new_state_val
+
+    def _is_decoder_pair_playing(self, decoder_id: str | None) -> bool:
+        """Return True if ``decoder_id`` or its streaming companion is playing/buffering."""
+        if not decoder_id or not self.hass:
+            return False
+        target_dec = self._streaming_target(decoder_id) or decoder_id
+        for entity_id in {decoder_id, target_dec}:
+            st = self.hass.states.get(entity_id)
+            if st is not None and st.state in _DECODER_PLAYING_STATES:
+                return True
+        return False
+
     @callback
     def _async_decoder_state_changed(self, event: Event[EventStateChangedData]) -> None:
         """Update UI when the active decoder changes playback state or metadata.
@@ -369,7 +470,6 @@ class ZoneDecoderLayer(ZoneSourceLayer):
         # zone that owns the decoder and to any other room that is on and
         # listening to its input (see _stray_decoder).
         new_state = event.data.get("new_state")
-        event_entity = event.data.get("entity_id")
         if watched and new_state and event_entity:
             target_dec = self._streaming_target(watched) or watched
             if event_entity in (watched, target_dec):
@@ -379,7 +479,10 @@ class ZoneDecoderLayer(ZoneSourceLayer):
                 # attribute update on an idle decoder (volume, position) must
                 # not switch off a room someone just turned on to start playing.
                 if not (unchanged and not self._active_decoder):
-                    self._apply_decoder_state(new_state.state, watched)
+                    effective_state = self._effective_pair_auto_off_state(
+                        watched, target_dec, event_entity, new_state.state
+                    )
+                    self._apply_decoder_state(effective_state, watched)
 
         if (
             new_state
@@ -449,6 +552,8 @@ class ZoneDecoderLayer(ZoneSourceLayer):
                 return
             if (self._active_decoder or self._stray_decoder()) != decoder_id:
                 return  # re-routed, grouped or given a decoder of its own meanwhile
+            if self._is_decoder_pair_playing(decoder_id):
+                return
             pool = self._get_pool()
             if pool is not None and pool.get_members(self.entity_id):
                 self.hass.async_create_task(self._async_park_group())

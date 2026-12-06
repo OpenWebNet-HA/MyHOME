@@ -175,12 +175,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
 
         # Decoders the joining zones held are no longer anyone's: stop them.
         for decoder_id in change.released:
-            try:
-                await self.hass.services.async_call(
-                    "media_player", "media_stop", {"entity_id": decoder_id}
-                )
-            except Exception:  # pylint: disable=broad-except
-                pass  # Best-effort — the zone joins the group either way
+            await self._async_stop_decoder(decoder_id)
         for member_id in change.joined:
             runtime.media_players[member_id]._active_decoder = None
 
@@ -561,31 +556,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         else:
             # Standalone leader or solo player on decoder: release the decoder and stop playback
             active_dec = self._active_decoder or pool.owned_decoder(self.entity_id)
-            if active_dec:
-                target_dec = self._streaming_target(active_dec) or active_dec
-                try:
-                    await self.hass.services.async_call(
-                        "media_player", "media_stop", {"entity_id": target_dec}
-                    )
-                except Exception as err:
-                    LOGGER.debug(
-                        "%s: failed to stop streaming decoder %s: %s",
-                        self.entity_id,
-                        target_dec,
-                        err,
-                    )
-                if target_dec != active_dec:
-                    try:
-                        await self.hass.services.async_call(
-                            "media_player", "media_stop", {"entity_id": active_dec}
-                        )
-                    except Exception as err:
-                        LOGGER.debug(
-                            "%s: failed to stop hardware decoder %s: %s",
-                            self.entity_id,
-                            active_dec,
-                            err,
-                        )
+            await self._async_stop_decoder(active_dec)
             await pool.release(self.entity_id)
             self._active_decoder = None
             self._cancel_pending_off()

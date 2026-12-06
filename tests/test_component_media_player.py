@@ -5521,5 +5521,382 @@ async def test_select_source_while_off_reapplies_after_turn_on_wake(hass, mock_g
     ]
 
 
+# ── Dynamic proxy audio hardening: Bugs 1, 2, and 3 ──────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_media_stop_skips_hardware_decoder_without_stop_feature(hass, mock_gateway):
+    """Bug 1: _async_stop_decoder checks STOP feature and falls back to PAUSE only when playing."""
+    from homeassistant.const import ATTR_SUPPORTED_FEATURES
+
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    pool = DecoderPool(
+        hass,
+        {"media_player.hw_cambridge": 2},
+        companion_map={"media_player.hw_cambridge": "media_player.cast_mxn10"},
+    )
+    runtime.decoder_pool = pool
+    zone = _create_test_zone(hass, mock_gateway, runtime, "21", "media_player.audio_zone_21")
+    zone._attr_state = MediaPlayerState.ON
+    zone._active_decoder = "media_player.hw_cambridge"
+
+    # _entity_supports_feature edge cases: missing state, missing/bool features, integer bitmask
+    assert zone._entity_supports_feature("media_player.nonexistent", MediaPlayerEntityFeature.STOP) is True
+    hass.states.async_set("media_player.legacy_no_feat", MediaPlayerState.PLAYING, {})
+    assert zone._entity_supports_feature("media_player.legacy_no_feat", MediaPlayerEntityFeature.STOP) is True
+    hass.states.async_set(
+        "media_player.legacy_bool_feat",
+        MediaPlayerState.PLAYING,
+        {ATTR_SUPPORTED_FEATURES: True},
+    )
+    assert zone._entity_supports_feature("media_player.legacy_bool_feat", MediaPlayerEntityFeature.STOP) is True
+
+    # Empty decoder_id is a clean no-op
+    with patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock) as svc:
+        await zone._async_stop_decoder(None)
+        svc.assert_not_awaited()
+
+    # Case 1: Companion supports STOP, hardware decoder omits STOP -> only companion gets media_stop
+    hass.states.async_set(
+        "media_player.cast_mxn10",
+        MediaPlayerState.PLAYING,
+        {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.STOP | MediaPlayerEntityFeature.PAUSE)},
+    )
+    hass.states.async_set(
+        "media_player.hw_cambridge",
+        MediaPlayerState.PLAYING,
+        {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.PAUSE)},
+    )
+    with patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock) as svc:
+        await zone.async_media_stop()
+        assert [c.args for c in svc.await_args_list] == [
+            ("media_player", "media_stop", {"entity_id": "media_player.cast_mxn10"})
+        ]
+
+    # Case 2: Companion omits STOP but supports PAUSE while playing -> pauses companion, skips hw
+    hass.states.async_set(
+        "media_player.cast_mxn10",
+        MediaPlayerState.PLAYING,
+        {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.PAUSE)},
+    )
+    with patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock) as svc:
+        await zone._async_stop_decoder("media_player.hw_cambridge")
+        assert [c.args for c in svc.await_args_list] == [
+            ("media_player", "media_pause", {"entity_id": "media_player.cast_mxn10"})
+        ]
+
+    # Case 3: Companion supports neither STOP nor PAUSE (or fails), hw lacks STOP but plays with PAUSE
+    hass.states.async_set(
+        "media_player.cast_mxn10",
+        MediaPlayerState.IDLE,
+        {ATTR_SUPPORTED_FEATURES: 0},
+    )
+    hass.states.async_set(
+        "media_player.hw_cambridge",
+        MediaPlayerState.PLAYING,
+        {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.PAUSE)},
+    )
+    with patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock) as svc:
+        await zone._async_stop_decoder("media_player.hw_cambridge")
+        assert [c.args for c in svc.await_args_list] == [
+            ("media_player", "media_pause", {"entity_id": "media_player.hw_cambridge"})
+        ]
+
+    # Case 4: Both support STOP -> both receive media_stop; exception on call returns False safely
+    hass.states.async_set(
+        "media_player.cast_mxn10",
+        MediaPlayerState.PLAYING,
+        {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.STOP)},
+    )
+    hass.states.async_set(
+        "media_player.hw_cambridge",
+        MediaPlayerState.PLAYING,
+        {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.STOP)},
+    )
+    with patch(
+        "homeassistant.core.ServiceRegistry.async_call",
+        new_callable=AsyncMock,
+        side_effect=RuntimeError("boom"),
+    ) as svc:
+        await zone._async_stop_decoder("media_player.hw_cambridge")
+        assert [c.args for c in svc.await_args_list] == [
+            ("media_player", "media_stop", {"entity_id": "media_player.cast_mxn10"}),
+            ("media_player", "media_stop", {"entity_id": "media_player.hw_cambridge"}),
+        ]
+
+    # Case 5: _async_handle_turn_off and _async_drop_leader_on_source_change delegate to _async_stop_decoder
+    hass.states.async_set(
+        "media_player.hw_cambridge",
+        MediaPlayerState.IDLE,
+        {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.PAUSE)},
+    )
+    await pool.claim("media_player.audio_zone_21", preferred_source=2, environment="2")
+    with patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock) as svc:
+        await zone._async_drop_leader_on_source_change(pool, 1, "2")
+        assert [c.args for c in svc.await_args_list] == [
+            ("media_player", "media_stop", {"entity_id": "media_player.cast_mxn10"})
+        ]
+
+    await pool.claim("media_player.audio_zone_21", preferred_source=2, environment="2")
+    zone._active_decoder = "media_player.hw_cambridge"
+    zone._attr_state = MediaPlayerState.ON
+    with patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock) as svc:
+        await zone._async_handle_turn_off(from_bus=True)
+        assert [c.args for c in svc.await_args_list] == [
+            ("media_player", "media_stop", {"entity_id": "media_player.cast_mxn10"})
+        ]
+
+
+@pytest.mark.asyncio
+async def test_join_players_releases_decoder_via_feature_checked_stop(hass, mock_gateway):
+    """Bug 1: async_join_players stops released decoder companions via _async_stop_decoder."""
+    from homeassistant.const import ATTR_SUPPORTED_FEATURES
+
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    pool = DecoderPool(
+        hass,
+        {"media_player.dec1": 1, "media_player.hw_dec2": 2},
+        companion_map={"media_player.hw_dec2": "media_player.cast_dec2"},
+    )
+    runtime.decoder_pool = pool
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    hass.states.async_set(
+        "media_player.hw_dec2",
+        MediaPlayerState.IDLE,
+        {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.PAUSE)},
+    )
+    hass.states.async_set(
+        "media_player.cast_dec2",
+        MediaPlayerState.IDLE,
+        {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.STOP)},
+    )
+
+    z1 = _create_test_zone(hass, mock_gateway, runtime, "11", "media_player.audio_zone_11")
+    z2 = _create_test_zone(hass, mock_gateway, runtime, "21", "media_player.audio_zone_21")
+    z1._attr_state = MediaPlayerState.ON
+    z2._attr_state = MediaPlayerState.ON
+    await pool.claim("media_player.audio_zone_11", preferred_source=1, environment="1")
+    await pool.claim("media_player.audio_zone_21", preferred_source=2, environment="2")
+    hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING)
+    hass.states.async_set(
+        "media_player.cast_dec2",
+        MediaPlayerState.PLAYING,
+        {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.STOP)},
+    )
+    z1._active_decoder = "media_player.dec1"
+    z2._active_decoder = "media_player.hw_dec2"
+
+    with patch("asyncio.sleep", return_value=None), patch(
+        "homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock
+    ) as svc:
+        await z1.async_join_players(["media_player.audio_zone_21"])
+        assert [c.args for c in svc.await_args_list] == [
+            ("media_player", "media_stop", {"entity_id": "media_player.cast_dec2"})
+        ]
+    assert z2._active_decoder is None
+
+
+@pytest.mark.asyncio
+async def test_select_source_after_turn_on_coalesces_duplicate_routing_frames(hass, mock_gateway):
+    """Bug 2: async_select_source coalesces duplicate routing frames right after async_turn_on."""
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    opts = {
+        CONF_SOURCE_NAME.format(1): "Radio",
+        CONF_SOURCE_NAME.format(2): "Cambridge",
+        CONF_SOURCE_DEFAULTS: {"2": 2},
+    }
+    zone = _create_test_zone(hass, mock_gateway, runtime, "21", "media_player.audio_zone_21")
+    zone.platform.config_entry.options = dict(opts)
+
+    with patch("asyncio.sleep", return_value=None):
+        await zone.async_turn_on()
+    assert [str(c.args[0]) for c in mock_gateway.send.call_args_list] == [
+        "*16*13*21##",
+        "*16*3*21##",
+        "*16*3*102##",
+        "*16*3*122##",
+    ]
+
+    # Immediately selecting the same source again coalesces both routing frames
+    mock_gateway.send.reset_mock()
+    await zone.async_select_source("Cambridge")
+    mock_gateway.send.assert_not_awaited()
+
+    # _evict_env_routing_recent is a safe no-op when runtime_data is absent
+    zone.platform.config_entry.runtime_data = None
+    zone._evict_env_routing_recent("2", keep_source=1)
+
+
+@pytest.mark.asyncio
+async def test_select_source_rapid_flip_s2_s1_s2_not_coalesced(hass, mock_gateway):
+    """Bug 2: rapid S2 -> S1 -> S2 flip evicts stale S2 stamp so S2 is re-sent."""
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    zone = _create_test_zone(hass, mock_gateway, runtime, "21", "media_player.audio_zone_21")
+    zone._attr_state = MediaPlayerState.ON
+
+    await zone.async_select_source("Cambridge")
+    await zone.async_select_source("Radio")
+    assert "*16*3*122##" not in runtime.routing_recent
+
+    mock_gateway.send.reset_mock()
+    await zone.async_select_source("Cambridge")
+    sent = [str(c.args[0]) for c in mock_gateway.send.call_args_list]
+    assert "*16*3*122##" in sent
+
+
+@pytest.mark.asyncio
+async def test_wall_panel_bus_routing_evicts_stale_routing_recent(hass, mock_gateway):
+    """Bug 2: wall-panel bus routing event evicts conflicting routing_recent stamps."""
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    zone = _create_test_zone(hass, mock_gateway, runtime, "21", "media_player.audio_zone_21")
+    zone._attr_state = MediaPlayerState.ON
+
+    await zone.async_select_source("Cambridge")
+    assert "*16*3*122##" in runtime.routing_recent
+
+    # Wall panel switches env 2 to Source 1 (Radio)
+    zone.handle_event(OWNSoundEvent.parse("*16*3*121##"))
+    assert "*16*3*122##" not in runtime.routing_recent
+
+    # Switching back to Cambridge in HA within 8 s must emit *16*3*122##
+    mock_gateway.send.reset_mock()
+    await zone.async_select_source("Cambridge")
+    sent = [str(c.args[0]) for c in mock_gateway.send.call_args_list]
+    assert "*16*3*122##" in sent
+
+
+@pytest.mark.asyncio
+async def test_companion_playing_suppresses_hardware_decoder_idle_auto_off(hass, mock_gateway):
+    """Bug 3: companion PLAYING suppresses hardware decoder IDLE anti-hiss auto-off."""
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    pool = DecoderPool(
+        hass,
+        {"media_player.hw_cambridge": 2},
+        companion_map={"media_player.hw_cambridge": "media_player.cast_mxn10"},
+    )
+    runtime.decoder_pool = pool
+    zone = _create_test_zone(hass, mock_gateway, runtime, "21", "media_player.audio_zone_21")
+    zone._attr_state = MediaPlayerState.ON
+    zone._active_decoder = "media_player.hw_cambridge"
+
+    # Companion is actively playing; hardware decoder transitions to idle
+    hass.states.async_set("media_player.cast_mxn10", MediaPlayerState.PLAYING)
+    hass.states.async_set("media_player.hw_cambridge", MediaPlayerState.IDLE)
+    zone._async_decoder_state_changed(
+        Event(
+            "state_changed",
+            {
+                "entity_id": "media_player.hw_cambridge",
+                "old_state": State("media_player.hw_cambridge", MediaPlayerState.PLAYING),
+                "new_state": State("media_player.hw_cambridge", MediaPlayerState.IDLE),
+            },
+        )
+    )
+    assert zone._auto_off_unsub is None
+    assert zone._is_decoder_pair_playing("media_player.hw_cambridge") is True
+    assert zone._is_decoder_pair_playing(None) is False
+
+    # Partner unavailable / unknown passes through new_state_val unchanged
+    hass.states.async_set("media_player.cast_mxn10", "unavailable")
+    assert (
+        zone._effective_pair_auto_off_state(
+            "media_player.hw_cambridge",
+            "media_player.cast_mxn10",
+            "media_player.hw_cambridge",
+            MediaPlayerState.IDLE,
+        )
+        == MediaPlayerState.IDLE
+    )
+
+    # Both idle returns new_state_val and _is_decoder_pair_playing returns False
+    hass.states.async_set("media_player.cast_mxn10", MediaPlayerState.IDLE)
+    assert (
+        zone._effective_pair_auto_off_state(
+            "media_player.hw_cambridge",
+            "media_player.cast_mxn10",
+            "media_player.hw_cambridge",
+            MediaPlayerState.IDLE,
+        )
+        == MediaPlayerState.IDLE
+    )
+    assert zone._is_decoder_pair_playing("media_player.hw_cambridge") is False
+
+
+@pytest.mark.asyncio
+async def test_companion_idle_preserves_hardware_decoder_paused_delay(hass, mock_gateway):
+    """Bug 3: companion IDLE keeps the 60 s PAUSED anti-hiss delay while hardware decoder is PAUSED."""
+    from custom_components.myhome.media_player_power import AUTO_OFF_PAUSED_DELAY
+
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    pool = DecoderPool(
+        hass,
+        {"media_player.hw_cambridge": 2},
+        companion_map={"media_player.hw_cambridge": "media_player.cast_mxn10"},
+    )
+    runtime.decoder_pool = pool
+    zone = _create_test_zone(hass, mock_gateway, runtime, "21", "media_player.audio_zone_21")
+    zone._attr_state = MediaPlayerState.ON
+    zone._active_decoder = "media_player.hw_cambridge"
+
+    hass.states.async_set("media_player.hw_cambridge", MediaPlayerState.PAUSED)
+    hass.states.async_set("media_player.cast_mxn10", MediaPlayerState.IDLE)
+
+    captured_delays: list[float] = []
+
+    def _capture_call_later(_hass, delay, _cb):
+        captured_delays.append(delay)
+        return MagicMock()
+
+    with patch("custom_components.myhome.media_player_decoder.async_call_later", side_effect=_capture_call_later):
+        zone._async_decoder_state_changed(
+            Event(
+                "state_changed",
+                {
+                    "entity_id": "media_player.cast_mxn10",
+                    "old_state": State("media_player.cast_mxn10", MediaPlayerState.PAUSED),
+                    "new_state": State("media_player.cast_mxn10", MediaPlayerState.IDLE),
+                },
+            )
+        )
+    assert captured_delays == [AUTO_OFF_PAUSED_DELAY]
+
+
+@pytest.mark.asyncio
+async def test_auto_turn_off_rechecks_companion_playing_before_killing(hass, mock_gateway):
+    """Bug 3: _auto_turn_off aborts if the streaming companion started playing before timer fired."""
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    pool = DecoderPool(
+        hass,
+        {"media_player.hw_cambridge": 2},
+        companion_map={"media_player.hw_cambridge": "media_player.cast_mxn10"},
+    )
+    runtime.decoder_pool = pool
+    zone = _create_test_zone(hass, mock_gateway, runtime, "21", "media_player.audio_zone_21")
+    zone._attr_state = MediaPlayerState.ON
+    zone._active_decoder = "media_player.hw_cambridge"
+
+    scheduled_cb = None
+
+    def _capture_call_later(_hass, _delay, cb):
+        nonlocal scheduled_cb
+        scheduled_cb = cb
+        return MagicMock()
+
+    hass.states.async_set("media_player.hw_cambridge", MediaPlayerState.IDLE)
+    hass.states.async_set("media_player.cast_mxn10", MediaPlayerState.IDLE)
+
+    with patch("custom_components.myhome.media_player_decoder.async_call_later", side_effect=_capture_call_later):
+        zone._arm_auto_off(3.0, "media_player.hw_cambridge")
+    assert scheduled_cb is not None
+
+    # Before timer fires, companion begins playing -> pre-fire check cancels kill
+    hass.states.async_set("media_player.cast_mxn10", MediaPlayerState.PLAYING)
+    scheduled_cb(None)
+    await asyncio.sleep(0)
+    mock_gateway.send.assert_not_awaited()
+    assert zone._attr_state == MediaPlayerState.ON
+
+
+
 
 
