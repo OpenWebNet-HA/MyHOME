@@ -1071,3 +1071,128 @@ async def test_stop_cover_calibration_does_not_lazy_import_cover(hass: HomeAssis
         if saved_cover is not None:
             sys.modules["custom_components.myhome.cover"] = saved_cover
 
+
+async def test_announce_service_schema_and_validation(
+    hass: HomeAssistant, attach_gateway
+) -> None:
+    """myhome.announce enforces closed schema, bool rejection, bounds, XOR, tuner filtering, and multi-gateway fan-out."""
+    import voluptuous as vol
+
+    from custom_components.myhome.const import SERVICE_ANNOUNCE
+    from custom_components.myhome.decoder_pool import DecoderPool
+    from custom_components.myhome.media_player_announce import AnnouncementRequest
+
+    await async_setup_services(hass)
+    assert hass.services.has_service(DOMAIN, SERVICE_ANNOUNCE)
+
+    # 1. Closed schema rejects unknown keys; bools and out-of-range numerics rejected
+    for bad_data in (
+        {"entity_id": "media_player.z1", "message": "Hi", "unknown_field": 1},
+        {"entity_id": "media_player.z1", "message": "Hi", "volume": True},
+        {"entity_id": "media_player.z1", "message": "Hi", "volume": 1.5},
+        {"entity_id": "media_player.z1", "message": "Hi", "lead_in_ms": False},
+        {"entity_id": "media_player.z1", "message": "Hi", "lead_in_ms": 2500},
+        {"entity_id": "media_player.z1", "message": "Hi", "timeout": True},
+        {"entity_id": "media_player.z1", "message": "Hi", "timeout": 2.0},
+    ):
+        with pytest.raises(vol.Invalid):
+            await hass.services.async_call(DOMAIN, SERVICE_ANNOUNCE, bad_data, blocking=True)
+
+    # 2. XOR validation: neither, blank, or both message & media_content_id -> announce_invalid_source
+    for xor_bad in (
+        {"entity_id": "media_player.z1"},
+        {"entity_id": "media_player.z1", "message": "   "},
+        {"entity_id": "media_player.z1", "message": "Hi", "media_content_id": "http://a/b.mp3"},
+    ):
+        with pytest.raises(ServiceValidationError) as exc_xor:
+            await hass.services.async_call(DOMAIN, SERVICE_ANNOUNCE, xor_bad, blocking=True)
+        assert exc_xor.value.translation_key == "announce_invalid_source"
+
+    # 3. Entry without runtime_data is skipped; non-zone/tuner entities yield announce_no_target_zones
+    attach_gateway("00:03:50:11:11:01", MagicMock(), legacy_only=True)
+    entry_gw1 = attach_gateway("00:03:50:11:11:02", MagicMock())
+    entry_gw1.runtime_data.media_players["media_player.z1"] = MagicMock()
+    with pytest.raises(ServiceValidationError) as exc_no_zones:
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_ANNOUNCE,
+            {"entity_id": "media_player.radio_tuner", "message": "Hello"},
+            blocking=True,
+        )
+    assert exc_no_zones.value.translation_key == "announce_no_target_zones"
+
+    # 4. Matched gateway with no configured decoder pool -> announce_no_decoders
+    with pytest.raises(ServiceValidationError) as exc_no_dec:
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_ANNOUNCE,
+            {"entity_id": "media_player.z1", "message": "Hello"},
+            blocking=True,
+        )
+    assert exc_no_dec.value.translation_key == "announce_no_decoders"
+
+    # 5. Multi-gateway fan-out with tuner filtering and full optional parameter forwarding
+    coord1 = MagicMock()
+    coord1.async_announce = AsyncMock()
+    entry_gw1.runtime_data.decoder_pool = DecoderPool(hass, {"media_player.dec1": 1})
+    entry_gw1.runtime_data.announcement_coordinator = coord1
+
+    entry_gw2 = attach_gateway("00:03:50:11:11:03", MagicMock())
+    entry_gw2.runtime_data.media_players["media_player.z2"] = MagicMock()
+    coord2 = MagicMock()
+    coord2.async_announce = AsyncMock()
+    entry_gw2.runtime_data.decoder_pool = DecoderPool(hass, {"media_player.dec2": 1})
+    entry_gw2.runtime_data.announcement_coordinator = coord2
+
+    await hass.services.async_call(
+        DOMAIN,
+        SERVICE_ANNOUNCE,
+        {
+            "entity_id": ["media_player.z1", "media_player.radio_tuner", "media_player.z2"],
+            "message": "  Doorbell  ",
+            "tts_entity": "tts.piper",
+            "language": "nl",
+            "tts_options": {"voice": "mls"},
+            "pre_announce_url": "  /local/chime.mp3  ",
+            "volume": 0.5,
+            "restore": False,
+            "lead_in_ms": 600,
+            "timeout": 45.0,
+        },
+        blocking=True,
+    )
+
+    coord1.async_announce.assert_awaited_once_with(
+        AnnouncementRequest(
+            target_zones=("media_player.z1",),
+            message="Doorbell",
+            tts_entity="tts.piper",
+            language="nl",
+            tts_options={"voice": "mls"},
+            media_content_id=None,
+            media_content_type="music",
+            pre_announce_url="/local/chime.mp3",
+            volume=0.5,
+            restore=False,
+            lead_in_ms=600,
+            timeout=45.0,
+        )
+    )
+    coord2.async_announce.assert_awaited_once_with(
+        AnnouncementRequest(
+            target_zones=("media_player.z2",),
+            message="Doorbell",
+            tts_entity="tts.piper",
+            language="nl",
+            tts_options={"voice": "mls"},
+            media_content_id=None,
+            media_content_type="music",
+            pre_announce_url="/local/chime.mp3",
+            volume=0.5,
+            restore=False,
+            lead_in_ms=600,
+            timeout=45.0,
+        )
+    )
+
+
