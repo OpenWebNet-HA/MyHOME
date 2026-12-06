@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from .decoder_pool import DecoderPool
     from .expose import ExposeManager
     from .gateway import MyHOMEGatewayHandler
+    from .media_player_announce import AnnouncementCoordinator
     from .trace_recorder import BusTraceRecorder
 
 
@@ -36,6 +37,8 @@ class MyHOMERuntimeData:
     entities: dict[str, dict[str, Any]] = field(default_factory=dict)
     # Shared multi-room audio decoder pool (media_player), rebuilt on options update.
     decoder_pool: DecoderPool | None = None
+    # Per-gateway native audio announcement coordinator (MEDIA_ANNOUNCE / myhome.announce).
+    announcement_coordinator: AnnouncementCoordinator | None = None
     # When each routing frame of a group was last sent (frame -> monotonic seconds), so
     # calls that arrive one after another (Music Assistant joins rooms one by one) do not
     # repeat frames a slow gateway is still working through. Cleared when a group stops.

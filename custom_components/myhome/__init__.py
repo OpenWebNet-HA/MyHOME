@@ -232,8 +232,10 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
         await _async_resolve_ownd_version(hass),
     )
 
+    from .media_player_announce import async_register_announce_audio_view
     from .websocket import async_setup_websocket_api
     async_setup_websocket_api(hass)
+    async_register_announce_audio_view(hass)
     await _async_register_frontend(hass)
     await async_setup_services(hass)
 
@@ -544,6 +546,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> b
 
     runtime = getattr(entry, "runtime_data", None)
     if isinstance(runtime, MyHOMERuntimeData):
+        if runtime.announcement_coordinator is not None:
+            await runtime.announcement_coordinator.async_stop()
         if runtime.expose_manager is not None:
             await runtime.expose_manager.async_stop()
         if runtime.decoder_pool:
