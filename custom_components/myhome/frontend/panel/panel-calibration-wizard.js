@@ -1703,6 +1703,13 @@ export class CalibrationWizard {
     const local = this._local, homing = local.homing;
     if (!homing || !this._root) { clearInterval(this._homeTimer); this._homeTimer = null; return; }
     const state = this._context.hass.states?.[homing.entity], elapsed = (Date.now() - homing.started) / 1000;
+    // A lock (WHO 14) during the close, «È già chiusa, avanti» pressed or not: back to «Prima di iniziare» with the
+    // start's refusal, as `_begin` does. No Stop (a locked actuator has stopped by itself), and an unlock starts
+    // nothing: only a new press of Start does.
+    if (state?.attributes?.actuator_locked === true) {
+      clearInterval(this._homeTimer); this._homeTimer = null; local.homing = null;
+      return this._refuseStart("actuator_locked");
+    }
     const still = state && !["closing", "opening"].includes(state.state);
     // A cover already shown «closed» (at an unknown position) is still «closed» before its run starts:
     // that «closed» counts only once Home Assistant has reported the close under way; otherwise the run's time decides.

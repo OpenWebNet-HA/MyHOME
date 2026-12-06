@@ -159,6 +159,54 @@ test("Solo i tempi: a cover Home Assistant reports locked is refused before its 
   panel._calibrationTab._wizard._act("stop"); await tick();
 });
 
+for (const early of [false, true]) {
+  test(`Solo i tempi: a lock during its close${early ? " after «È già chiusa, avanti»" : ""} goes back to «Prima di iniziare» with the start's line; the unlock starts nothing, Start does`, async () => {
+    const context = await mount({ language: "it" });
+    const { backend, wiz, code, press, panel } = context;
+    await context.startFor("cover.kitchen_two", "base");
+    const wizard = panel._calibrationTab._wizard;
+    Object.assign(wizard._local, { path: "C", scope: "times_only" });
+    const cover = (state, position, locked) => {
+      backend.hass.states["cover.kitchen_two"] = { state, attributes: { current_position: position, actuator_locked: locked } };
+      wizard.updateHass(backend.hass);
+    };
+    const starts = () => backend.subscriptions.filter((message) => message.type === "myhome/cover_calibration/start").length;
+    backend.hass.states["cover.kitchen_two"] = { state: "open", attributes: { current_position: 100, actuator_locked: false } };
+    const before = code();
+    await press("begin"); await tick();
+    assert.equal(code(), "C-04", "the close first");
+    assert.deepEqual(backend.hass.services.at(-1), { domain: "cover", service: "close_cover", data: { entity_id: "cover.kitchen_two" } });
+    cover("closing", 60, false); await tick();
+    if (early) {
+      await press("already-closed"); await tick();
+      assert.equal(backend.hass.services.at(-1).service, "stop_cover", "its own Stop");
+      assert.equal(code(), "C-04");
+    }
+    const sent = backend.hass.services.length;
+    // The lock arrives while the close is under way: back at once, nothing sent, nothing started.
+    cover("closing", 55, true); await tick();
+    assert.equal(code(), before, "«Prima di iniziare» again");
+    assert.deepEqual(notices(wiz), [IT.refusal]);
+    assert.equal(wizard._local.homing, null);
+    assert.equal(wizard._homeTimer, null, "no close timer left");
+    assert.equal(backend.hass.services.length, sent, "no Stop, no command of its own");
+    assert.equal(starts(), 0, "no session asked");
+    assert.equal(backend.session, null);
+    // Unlocked and still: nothing starts, nothing moves until Start is pressed again.
+    cover("closed", 0, false); await tick();
+    wizard._homeTick(); await tick();
+    assert.equal(code(), before);
+    assert.equal(backend.hass.services.length, sent);
+    assert.equal(starts(), 0, "the unlock starts nothing");
+    // Start again: as usual (closed at a known 0, the session starts on «check that it is fully closed»).
+    await press("begin"); await tick();
+    assert.equal(starts(), 1);
+    assert.equal(code(), "C-11");
+    assert.equal(backend.hass.services.length, sent, "no close needed");
+    assert.deepEqual(notices(wiz), []);
+  });
+}
+
 test("other interruptions keep their screen: no motor line, «Ricomincia»", async () => {
   const { backend, wiz, press, title, startFor } = await mount({ language: "it" });
   await startFor("cover.living_one", "base");
