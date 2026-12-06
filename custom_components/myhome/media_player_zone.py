@@ -97,6 +97,8 @@ class ZoneBase(MyHOMEEntity, MediaPlayerEntity):
         self._auto_joining: bool = False  # guard flag — prevents overlapping auto-join runs
         self._bus_wake_seq: int = 0  # pool event seq of last physical bus wake/route while ON
         self._confirmed_hw_source: int | None = None  # last bus/route-confirmed matrix source while ON
+        self._announcing: bool = False  # guard flag — suspends anti-hiss/auto-join during announce
+        self._announce_hold_state: MediaPlayerState | None = None  # non-OFF hold for silenced zones
 
         # ── Base hardware features (always available) ──────────────────────
         self._attr_supported_features = (

@@ -100,6 +100,8 @@ from homeassistant.components.media_player.browse_media import (
     async_process_play_media_url,
 )
 from homeassistant.components.media_player.const import (
+    ATTR_MEDIA_ANNOUNCE,
+    ATTR_MEDIA_EXTRA,
     MediaPlayerEnqueue,
     MediaPlayerEntityFeature,
     MediaPlayerState,
@@ -131,6 +133,7 @@ from .const import (
 from .data import MyHOMEConfigEntry, get_runtime_data
 from .decoder_pool import EnvironmentBusyError
 from .discovery import Address, DeviceContext, PlatformDiscovery, prune_entity
+from .media_player_announce import AnnouncementCoordinator
 from .media_player_decoder import DEFAULT_DECODER_FEED_LEVEL, decoder_feed_volume
 from .media_player_group import ZoneGroupLayer
 from .media_player_pool import (
@@ -196,6 +199,9 @@ async def async_setup_entry(
     ent_reg = er.async_get(hass)
     await pool.drop_unregistered(lambda entity_id: ent_reg.async_get(entity_id) is not None)
     runtime.decoder_pool = pool
+    runtime.announcement_coordinator = AnnouncementCoordinator(
+        hass, runtime, entry_title=config_entry.title
+    )
     if pool.has_unconfirmed:
 
         @callback
@@ -478,6 +484,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
             "parked": self._parked,
             "wake_pending": self._wake_pending,
             "status_seen": self._status_seen,
+            "announcing": self._announcing,
         }
 
     @property
@@ -496,6 +503,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         if pool and pool.is_configured:
             features |= (
                 MediaPlayerEntityFeature.PLAY_MEDIA
+                | MediaPlayerEntityFeature.MEDIA_ANNOUNCE
                 | MediaPlayerEntityFeature.PAUSE
                 | MediaPlayerEntityFeature.PLAY
                 | MediaPlayerEntityFeature.STOP
@@ -613,9 +621,32 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
     ) -> None:
         """Play media, showing a parked group as on for as long as the wake takes.
 
-        Whatever way the play ends, no room is left reporting on while its
-        amplifier is still off; see :meth:`_async_play_media` for the steps.
+        When ``announce=True`` is passed (``MediaPlayerEntityFeature.MEDIA_ANNOUNCE``),
+        delegates to the gateway's :class:`AnnouncementCoordinator` so concurrent
+        multi-room calls coalesce and hardware state is restored afterward.
         """
+        pool = self._get_pool()
+        if kwargs.get(ATTR_MEDIA_ANNOUNCE):
+            runtime = self._runtime_data
+            if (
+                pool
+                and pool.is_configured
+                and runtime is not None
+                and runtime.announcement_coordinator is not None
+            ):
+                members = pool.get_members(self.entity_id)
+                target_ids = (self.entity_id, *members) if members else (self.entity_id,)
+                extra = kwargs.get(ATTR_MEDIA_EXTRA)
+                extra_map: Mapping[str, Any] = extra if isinstance(extra, Mapping) else {}
+                context_id = self._context.id if self._context is not None else None
+                await runtime.announcement_coordinator.async_enqueue_entity_announce(
+                    target_ids,
+                    context_id=context_id,
+                    media_type=media_type,
+                    media_id=media_id,
+                    extra=extra_map,
+                )
+                return
         woken_group: list[MyHOMEMediaPlayer] = []
         try:
             await self._async_play_media(
@@ -1314,58 +1345,59 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                     self._confirmed_hw_source = None
                 self._warn_unconfigured_source(source_num)
                 dropping = False
-                pool = self._get_pool()
-                if pool and not self._turning_off and not self._dropping_decoder:
-                    leader_id = pool.get_leader(self.entity_id)
-                    if leader_id:
-                        runtime = self._runtime_data
-                        leader_ent = runtime.media_players.get(leader_id) if runtime else None
-                        expected_source = None
-                        if leader_ent:
-                            if leader_ent._active_decoder:
-                                expected_source = pool.decoder_source(leader_ent._active_decoder)
-                            if expected_source is None and leader_ent._attr_source:
-                                expected_source = leader_ent._source_number(leader_ent._attr_source)
-                        if expected_source is not None and expected_source != source_num:
-                            LOGGER.info(
-                                "%s: source changed to %d on bus while grouped with %s (source %s) — leaving group",
-                                self.entity_id,
-                                source_num,
-                                leader_id,
-                                expected_source,
-                            )
-                            dropping = True
-                            self.hass.async_create_task(
-                                self._async_drop_from_group(pool, leader_id)
-                            )
-                    elif pool.is_leader(self.entity_id) or self._active_decoder or pool.owned_decoder(self.entity_id):
-                        active_dec = self._active_decoder or pool.owned_decoder(self.entity_id)
-                        expected_source = None
-                        if active_dec:
-                            expected_source = pool.decoder_source(active_dec)
-                        if expected_source is None:
-                            expected_source = previous_source
-                        if expected_source is not None and expected_source != source_num:
-                            LOGGER.info(
-                                "%s: leader source changed to %d on bus while streaming on source %s — leaving group/session",
-                                self.entity_id,
-                                source_num,
-                                expected_source,
-                            )
-                            dropping = True
-                            self.hass.async_create_task(
-                                self._async_drop_leader_on_source_change(pool, source_num, environment)
-                            )
-                if (
-                    not dropping
-                    and not self._turning_off
-                    and not self._dropping_decoder
-                    and self._attr_state == MediaPlayerState.ON
-                    and previous_source != source_num
-                ):
-                    if pool is not None:
-                        self._bus_wake_seq = pool.next_seq()
-                    trigger_auto_join = True
+                if not self._announcing:
+                    pool = self._get_pool()
+                    if pool and not self._turning_off and not self._dropping_decoder:
+                        leader_id = pool.get_leader(self.entity_id)
+                        if leader_id:
+                            runtime = self._runtime_data
+                            leader_ent = runtime.media_players.get(leader_id) if runtime else None
+                            expected_source = None
+                            if leader_ent:
+                                if leader_ent._active_decoder:
+                                    expected_source = pool.decoder_source(leader_ent._active_decoder)
+                                if expected_source is None and leader_ent._attr_source:
+                                    expected_source = leader_ent._source_number(leader_ent._attr_source)
+                            if expected_source is not None and expected_source != source_num:
+                                LOGGER.info(
+                                    "%s: source changed to %d on bus while grouped with %s (source %s) — leaving group",
+                                    self.entity_id,
+                                    source_num,
+                                    leader_id,
+                                    expected_source,
+                                )
+                                dropping = True
+                                self.hass.async_create_task(
+                                    self._async_drop_from_group(pool, leader_id)
+                                )
+                        elif pool.is_leader(self.entity_id) or self._active_decoder or pool.owned_decoder(self.entity_id):
+                            active_dec = self._active_decoder or pool.owned_decoder(self.entity_id)
+                            expected_source = None
+                            if active_dec:
+                                expected_source = pool.decoder_source(active_dec)
+                            if expected_source is None:
+                                expected_source = previous_source
+                            if expected_source is not None and expected_source != source_num:
+                                LOGGER.info(
+                                    "%s: leader source changed to %d on bus while streaming on source %s — leaving group/session",
+                                    self.entity_id,
+                                    source_num,
+                                    expected_source,
+                                )
+                                dropping = True
+                                self.hass.async_create_task(
+                                    self._async_drop_leader_on_source_change(pool, source_num, environment)
+                                )
+                    if (
+                        not dropping
+                        and not self._turning_off
+                        and not self._dropping_decoder
+                        and self._attr_state == MediaPlayerState.ON
+                        and previous_source != source_num
+                    ):
+                        if pool is not None:
+                            self._bus_wake_seq = pool.next_seq()
+                        trigger_auto_join = True
             else:
                 # The F441M has inputs S1-S4; anything else is not a source
                 # this zone can be on, so the label is left as it was, while
@@ -1405,7 +1437,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                     self._mark_status_seen()
                     self._restore_claim()
                     self._check_stray_at_startup()
-                if physical_activation:
+                if physical_activation and not self._announcing:
                     trigger_auto_join = True
             elif transition == PowerTransition.WAKE_ECHO_OFF:
                 # Our own wake sequence's OFF: the ON follows it.
@@ -1438,7 +1470,11 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                     or pool.get_leader(self.entity_id) is not None
                     or pool.is_leader(self.entity_id)
                 )
-                if not self._turning_off and (not was_off_idle or has_pool_state):
+                if self._announcing:
+                    runtime = self._runtime_data
+                    if runtime is not None and runtime.announcement_coordinator is not None:
+                        runtime.announcement_coordinator.record_external_off(self.entity_id)
+                elif not self._turning_off and (not was_off_idle or has_pool_state):
                     self.hass.async_create_task(self._async_handle_turn_off(from_bus=True))
 
         volume = getattr(message, "volume", None)
