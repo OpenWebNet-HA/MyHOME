@@ -112,6 +112,7 @@ class DecoderPool(DecoderAllocationMixin):
         self._released_at: dict[str, datetime] = {}
         self._unconfirmed: set[str] = set()
         self._displaced_zones: set[str] = set()
+        self._borrowed_decoders: set[str] = set()
 
     # ── Persistence ───────────────────────────────────────────────────────────
 
@@ -207,28 +208,66 @@ class DecoderPool(DecoderAllocationMixin):
                 return True
         return False
 
-    async def snapshot_books(self) -> dict[str, Any]:
-        """Return a lock-protected snapshot of the current pool books."""
-        async with self._lock:
-            return self._snapshot()
+    def is_borrowed(self, decoder_id: str) -> bool:
+        """Return True while ``decoder_id`` is reserved by an active announcement."""
+        return decoder_id in self._borrowed_decoders
 
-    async def restore_books(self, data: dict[str, Any]) -> None:
-        """Atomically replace the pool books from a prior :meth:`snapshot_books`."""
+    def release_borrowed_decoder(self, decoder_id: str) -> None:
+        """Clear the active announcement reservation on ``decoder_id``."""
+        self._borrowed_decoders.discard(decoder_id)
+
+    async def snapshot_books(self, decoder_id: str) -> dict[str, Any]:
+        """Return a lock-protected snapshot scoped strictly to ``decoder_id``."""
+        async with self._lock:
+            owner = self._assignments.get(decoder_id)
+            members = sorted(self._groups.get(owner, ())) if owner else []
+            scoped_zones = [owner, *members] if owner else []
+            return {
+                "decoder_id": decoder_id,
+                "owner": owner,
+                "members": members,
+                "environments": {
+                    z: self._environments[z]
+                    for z in scoped_zones
+                    if z in self._environments
+                },
+            }
+
+    async def restore_books(self, snapshot: dict[str, Any]) -> None:
+        """Restore only the ``decoder_id`` slice captured by :meth:`snapshot_books`.
+
+        Concurrent assignments/groups on untouched decoders and startup
+        ``_unconfirmed`` tracking are preserved intact without emitting startup
+        restore logs.
+        """
+        decoder_id = snapshot.get("decoder_id")
+        if not isinstance(decoder_id, str) or decoder_id not in self._assignments:
+            return
+        owner = snapshot.get("owner")
+        owner_id = owner if isinstance(owner, str) and owner else None
+        members = [m for m in (snapshot.get("members") or ()) if isinstance(m, str)]
+        envs = snapshot.get("environments")
+        env_map = envs if isinstance(envs, dict) else {}
         async with self._books():
-            for dec_id in self._assignments:
-                self._assignments[dec_id] = None
-            self._groups.clear()
-            self._environments.clear()
-            self._displaced_zones.clear()
-            self.restore(data)
-            self._unconfirmed.clear()
+            cur_owner = self._assignments[decoder_id]
+            if cur_owner is not None and cur_owner != owner_id:
+                self._groups.pop(cur_owner, None)
+            self._assignments[decoder_id] = owner_id
+            if owner_id is not None:
+                if members:
+                    self._groups[owner_id] = set(members)
+                else:
+                    self._groups.pop(owner_id, None)
+                for zone_id, env in env_map.items():
+                    if isinstance(zone_id, str) and isinstance(env, str):
+                        self._environments[zone_id] = env
 
     async def borrow_for_announcement(
         self,
         preferred_source: int | None = None,
         exclude: Collection[str] = (),
     ) -> tuple[str, int] | None:
-        """Select a decoder for an announcement without mutating pool ownership books.
+        """Reserve a decoder for an announcement without mutating pool ownership books.
 
         Prefers an unassigned idle decoder matching ``preferred_source`` so an idle
         second decoder is used when available; falls back to the first non-excluded
@@ -241,10 +280,14 @@ class DecoderPool(DecoderAllocationMixin):
                 return None
             if preferred_source is not None:
                 candidates.sort(key=lambda dec: self._decoder_map.get(dec) != preferred_source)
+            chosen: str | None = None
             for dec_id in candidates:
                 if self._assignments[dec_id] is None and self._is_decoder_hw_idle(dec_id):
-                    return (dec_id, self._decoder_map[dec_id])
-            chosen = candidates[0]
+                    chosen = dec_id
+                    break
+            if chosen is None:
+                chosen = candidates[0]
+            self._borrowed_decoders.add(chosen)
             return (chosen, self._decoder_map[chosen])
 
     async def claim(
@@ -261,7 +304,7 @@ class DecoderPool(DecoderAllocationMixin):
         claimed: tuple[str, int] | None = None
         async with self._books():
             for dec_id, owner in self._assignments.items():
-                if owner == zone_entity_id:
+                if owner == zone_entity_id and dec_id not in self._borrowed_decoders:
                     LOGGER.debug(
                         "Decoder %s already claimed by %s", dec_id, zone_entity_id
                     )
@@ -298,7 +341,7 @@ class DecoderPool(DecoderAllocationMixin):
             candidates.sort(key=lambda dec: self._assignments[dec] is not None)
 
             for dec_id in candidates:
-                if dec_id in exclude:
+                if dec_id in exclude or dec_id in self._borrowed_decoders:
                     continue
                 owner = self._assignments[dec_id]
                 if owner is None and not ignore_pause_lock and self._recently_paused(dec_id):
@@ -460,7 +503,7 @@ class DecoderPool(DecoderAllocationMixin):
             self._disband_group_locked(zone_entity_id)
 
             for dec_id, owner in self._assignments.items():
-                if owner == zone_entity_id:
+                if owner == zone_entity_id and dec_id not in self._borrowed_decoders:
                     self._unassign_locked(dec_id)
                     self._environments.pop(zone_entity_id, None)
                     LOGGER.info(

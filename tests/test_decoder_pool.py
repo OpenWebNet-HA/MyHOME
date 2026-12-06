@@ -1271,7 +1271,7 @@ async def test_get_decoder_owner(hass):
 
 @pytest.mark.asyncio
 async def test_snapshot_and_restore_books(hass):
-    """snapshot_books and restore_books atomically capture and replace pool ownership."""
+    """Scoped snapshot_books and restore_books preserve untouched decoders and startup _unconfirmed."""
     store = _fake_store()
     pool = DecoderPool(
         hass,
@@ -1281,26 +1281,44 @@ async def test_snapshot_and_restore_books(hass):
     hass.states.async_set("media_player.dec1", "idle")
     hass.states.async_set("media_player.dec2", "idle")
 
+    # Simulate an unconfirmed zone from startup restore
+    pool._unconfirmed.add("media_player.zone_startup")
+
     await pool.claim("media_player.zone_11", preferred_source=1, environment="1")
     await pool.add_member("media_player.zone_11", "media_player.zone_21", environment="2")
-    snap = await pool.snapshot_books()
+    snap = await pool.snapshot_books("media_player.dec1")
 
-    # Mutate pool heavily
+    # Concurrently mutate dec1 AND start new playback + group on untouched dec2
     await pool.release("media_player.zone_11")
+    await pool.claim("media_player.zone_41", preferred_source=1, environment="4")
+    await pool.add_member("media_player.zone_41", "media_player.zone_42", environment="4")
     await pool.claim("media_player.zone_31", preferred_source=2, environment="3")
-    assert pool.get_assignment("media_player.zone_11") is None
+    await pool.add_member("media_player.zone_31", "media_player.zone_32", environment="3")
 
-    # Restore snapshot and verify original books + zero unconfirmed zones
+    # Restore dec1 snapshot: dec1 & its group restored, dec2 & _unconfirmed untouched!
     await pool.restore_books(snap)
     assert pool.get_assignment("media_player.zone_11") == "media_player.dec1"
     assert pool.get_members("media_player.zone_11") == ["media_player.zone_21"]
-    assert pool.get_assignment("media_player.zone_31") is None
-    assert not pool.has_unconfirmed
+    assert pool.get_members("media_player.zone_41") == []
+    assert pool.get_assignment("media_player.zone_31") == "media_player.dec2"
+    assert pool.get_members("media_player.zone_31") == ["media_player.zone_32"]
+    assert "media_player.zone_startup" in pool._unconfirmed
+
+    # Restoring solo owner (no members) clears temporary group; invalid decoder_id is a no-op
+    snap_solo = {
+        "decoder_id": "media_player.dec1",
+        "owner": "media_player.zone_11",
+        "members": [],
+        "environments": {"media_player.zone_11": "1"},
+    }
+    await pool.restore_books(snap_solo)
+    assert pool.get_members("media_player.zone_11") == []
+    await pool.restore_books({"decoder_id": "media_player.unknown"})
 
 
 @pytest.mark.asyncio
 async def test_borrow_for_announcement_and_ignore_pause_lock(hass):
-    """borrow_for_announcement prefers idle/preferred decoder and falls back without mutating books."""
+    """borrow_for_announcement reserves decoders against concurrent claim/release without mutating books."""
     pool = DecoderPool(hass, {"media_player.dec1": 1, "media_player.dec2": 2})
     hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
     hass.states.async_set("media_player.dec2", MediaPlayerState.IDLE)
@@ -1313,19 +1331,34 @@ async def test_borrow_for_announcement_and_ignore_pause_lock(hass):
         is None
     )
 
-    # Prefers unassigned idle decoder matching preferred_source
+    # Prefers unassigned idle decoder matching preferred_source and marks it borrowed
     assert await pool.borrow_for_announcement(preferred_source=2) == ("media_player.dec2", 2)
+    assert pool.is_borrowed("media_player.dec2") is True
     assert pool.get_decoder_owner("media_player.dec2") is None
+
+    # Concurrent claim cannot steal borrowed dec2 (falls back to dec1)
+    assert await pool.claim("media_player.zone_other", preferred_source=2, environment="9") == (
+        "media_player.dec1",
+        1,
+    )
+    await pool.release("media_player.zone_other")
+    pool.release_borrowed_decoder("media_player.dec2")
+    assert pool.is_borrowed("media_player.dec2") is False
 
     # When preferred decoder is owned/playing, picks other unassigned idle decoder
     await pool.claim("media_player.zone_21", preferred_source=2, environment="2")
     hass.states.async_set("media_player.dec2", MediaPlayerState.PLAYING)
     assert await pool.borrow_for_announcement(preferred_source=2) == ("media_player.dec1", 1)
+    pool.release_borrowed_decoder("media_player.dec1")
 
-    # When every decoder is busy, falls back to first candidate (preferred_source sorted)
+    # When every decoder is busy, falls back to preferred candidate; borrowed owner cannot be stolen/released
     hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING)
     assert await pool.borrow_for_announcement(preferred_source=2) == ("media_player.dec2", 2)
     assert pool.get_decoder_owner("media_player.dec2") == "media_player.zone_21"
+    assert await pool.claim("media_player.zone_21", preferred_source=2, environment="2") is None
+    assert await pool.release("media_player.zone_21") is None
+    assert pool.get_decoder_owner("media_player.dec2") == "media_player.zone_21"
+    pool.release_borrowed_decoder("media_player.dec2")
 
     # claim(ignore_pause_lock=True) bypasses PAUSE_TAKEOVER_AFTER on an externally paused decoder
     pool_paused = DecoderPool(hass, {"media_player.dec1": 1})

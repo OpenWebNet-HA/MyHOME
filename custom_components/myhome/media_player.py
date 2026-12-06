@@ -1183,7 +1183,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         routing = parse_routing_address(zone_str) or parse_who22_routing(message)
         if routing is not None:
             source_num, environment = routing
-            if zone_environment(self._where) != environment:
+            if zone_environment(self._where) != environment or self._announcing:
                 pass
             elif 1 <= source_num <= CONF_SOURCE_SLOTS:
                 self._evict_env_routing_recent(environment, keep_source=source_num)
@@ -1196,56 +1196,55 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                 self._attr_source = self._source_label(source_num)
                 self._warn_unconfigured_source(source_num)
                 dropping = False
-                if not self._announcing:
-                    pool = self._get_pool()
-                    if pool and not self._turning_off and not self._dropping_decoder:
-                        leader_id = pool.get_leader(self.entity_id)
-                        if leader_id:
-                            runtime = self._runtime_data
-                            leader_ent = runtime.media_players.get(leader_id) if runtime else None
-                            expected_source = None
-                            if leader_ent:
-                                if leader_ent._active_decoder:
-                                    expected_source = pool.decoder_source(leader_ent._active_decoder)
-                                if expected_source is None and leader_ent._attr_source:
-                                    expected_source = leader_ent._source_number(leader_ent._attr_source)
-                            if expected_source is not None and expected_source != source_num:
-                                LOGGER.info(
-                                    "%s: source changed to %d on bus while grouped with %s (source %s) — leaving group",
-                                    self.entity_id,
-                                    source_num,
-                                    leader_id,
-                                    expected_source,
-                                )
-                                dropping = True
-                                self.hass.async_create_task(
-                                    self._async_drop_from_group(pool, leader_id)
-                                )
-                        elif pool.is_leader(self.entity_id) or self._active_decoder or pool.owned_decoder(self.entity_id):
-                            active_dec = self._active_decoder or pool.owned_decoder(self.entity_id)
-                            expected_source = None
-                            if active_dec:
-                                expected_source = pool.decoder_source(active_dec)
-                            if expected_source is None:
-                                expected_source = previous_source
-                            if expected_source is not None and expected_source != source_num:
-                                LOGGER.info(
-                                    "%s: leader source changed to %d on bus while streaming on source %s — leaving group/session",
-                                    self.entity_id,
-                                    source_num,
-                                    expected_source,
-                                )
-                                dropping = True
-                                self.hass.async_create_task(
-                                    self._async_drop_leader_on_source_change(pool, source_num, environment)
-                                )
-                    if (
-                        not dropping
-                        and not self._turning_off
-                        and not self._dropping_decoder
-                        and self._attr_state == MediaPlayerState.ON
-                    ):
-                        trigger_auto_join = True
+                pool = self._get_pool()
+                if pool and not self._turning_off and not self._dropping_decoder:
+                    leader_id = pool.get_leader(self.entity_id)
+                    if leader_id:
+                        runtime = self._runtime_data
+                        leader_ent = runtime.media_players.get(leader_id) if runtime else None
+                        expected_source = None
+                        if leader_ent:
+                            if leader_ent._active_decoder:
+                                expected_source = pool.decoder_source(leader_ent._active_decoder)
+                            if expected_source is None and leader_ent._attr_source:
+                                expected_source = leader_ent._source_number(leader_ent._attr_source)
+                        if expected_source is not None and expected_source != source_num:
+                            LOGGER.info(
+                                "%s: source changed to %d on bus while grouped with %s (source %s) — leaving group",
+                                self.entity_id,
+                                source_num,
+                                leader_id,
+                                expected_source,
+                            )
+                            dropping = True
+                            self.hass.async_create_task(
+                                self._async_drop_from_group(pool, leader_id)
+                            )
+                    elif pool.is_leader(self.entity_id) or self._active_decoder or pool.owned_decoder(self.entity_id):
+                        active_dec = self._active_decoder or pool.owned_decoder(self.entity_id)
+                        expected_source = None
+                        if active_dec:
+                            expected_source = pool.decoder_source(active_dec)
+                        if expected_source is None:
+                            expected_source = previous_source
+                        if expected_source is not None and expected_source != source_num:
+                            LOGGER.info(
+                                "%s: leader source changed to %d on bus while streaming on source %s — leaving group/session",
+                                self.entity_id,
+                                source_num,
+                                expected_source,
+                            )
+                            dropping = True
+                            self.hass.async_create_task(
+                                self._async_drop_leader_on_source_change(pool, source_num, environment)
+                            )
+                if (
+                    not dropping
+                    and not self._turning_off
+                    and not self._dropping_decoder
+                    and self._attr_state == MediaPlayerState.ON
+                ):
+                    trigger_auto_join = True
             else:
                 # The F441M has inputs S1-S4; anything else is not a source
                 # this zone can be on, so the label is left as it was, while

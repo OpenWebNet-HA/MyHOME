@@ -752,7 +752,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                 return
 
             decoder_id = pool.get_decoder_for_source(source_num)
-            if decoder_id is None:
+            if decoder_id is None or pool.is_borrowed(decoder_id):
                 return
 
             leader_id = pool.get_decoder_owner(decoder_id)
@@ -764,6 +764,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                 leader_ent is None
                 or leader_ent._turning_off
                 or leader_ent._dropping_decoder
+                or leader_ent._announcing
             ):
                 return
 
