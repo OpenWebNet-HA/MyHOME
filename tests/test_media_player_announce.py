@@ -1,0 +1,1348 @@
+"""Comprehensive tests for MyHOME native audio announcements (MEDIA_ANNOUNCE & engine)."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from aiohttp.test_utils import make_mocked_request
+from homeassistant.components.media_player.const import (
+    ATTR_MEDIA_ANNOUNCE,
+    ATTR_MEDIA_EXTRA,
+    MediaPlayerEntityFeature,
+    MediaPlayerState,
+    MediaType,
+)
+from homeassistant.const import ATTR_SUPPORTED_FEATURES
+from homeassistant.core import Context, Event, HomeAssistant, State
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import entity_registry as er
+from OWNd.message import OWNSoundEvent
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.myhome import async_setup, async_unload_entry
+from custom_components.myhome.const import (
+    CONF_SOURCE_NAME,
+    DATA_ANNOUNCE_AUDIO_VIEW,
+    DOMAIN,
+    MAX_PENDING_ANNOUNCEMENTS,
+)
+from custom_components.myhome.data import MyHOMERuntimeData
+from custom_components.myhome.decoder_pool import DecoderPool
+from custom_components.myhome.media_player_announce import (
+    ANNOUNCE_AUDIO_URL_BASE,
+    CAST_DEFAULT_RECEIVER_APP_ID,
+    AnnouncementCoordinator,
+    AnnouncementRequest,
+    MyHOMEAnnounceAudioView,
+    _async_download_audio,
+    _build_ffmpeg_args,
+    _detect_active_ma_queues,
+    _explicitly_supports_feature,
+    _is_future_failed,
+    _normalize_extra_volume,
+    _parse_byte_range,
+    _read_file_bytes,
+    _remove_temp_dir,
+    _resolve_ffmpeg_binary,
+    _snapshot_upstream_playback,
+    _write_temp_clips,
+    async_merge_audio_stream,
+    async_register_announce_audio_view,
+)
+from tests.test_component_media_player import _create_test_zone
+
+
+def _done_future(
+    *,
+    cancelled: bool = False,
+    exc: Exception | None = None,
+    not_written: bool = False,
+    nack: bool = False,
+    no_answer: bool = False,
+) -> asyncio.Future[float]:
+    """Create a resolved asyncio.Future simulating MyHOMEGatewayHandler.send()."""
+    fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    if cancelled:
+        fut.cancel()
+        return fut
+    if exc is not None:
+        fut.set_exception(exc)
+        return fut
+    fut.set_result(time.monotonic())
+    if not_written:
+        setattr(fut, "_not_written", True)
+    if nack:
+        setattr(fut, "_gateway_nack", True)
+    if no_answer:
+        setattr(fut, "_no_answer", True)
+    return fut
+
+
+def _make_gateway(*, future_factory=None) -> MagicMock:
+    """Create a mock gateway whose send() returns resolved delivery futures."""
+    gw = MagicMock()
+    gw.mac = "00:11:22:33:44:55"
+    gw.log_id = "[MYHOME gateway - 192.168.1.5]"
+
+    async def _send(cmd):
+        if future_factory is not None:
+            return future_factory(cmd)
+        return _done_future()
+
+    gw.send = AsyncMock(side_effect=_send)
+    gw.send_status_request = AsyncMock()
+    gw.close = AsyncMock()
+    gw.close_listener = AsyncMock(return_value=True)
+    return gw
+
+
+def _make_announce_env(
+    hass: HomeAssistant,
+    *,
+    decoders: dict[str, int] | None = None,
+    companion_map: dict[str, str] | None = None,
+    future_factory=None,
+):
+    """Build runtime, DecoderPool, AnnouncementCoordinator, and test zones."""
+    gw = _make_gateway(future_factory=future_factory)
+    runtime = MyHOMERuntimeData(gateway=gw)
+    pool = DecoderPool(
+        hass,
+        decoders if decoders is not None else {"media_player.dec1": 2},
+        companion_map=companion_map or {},
+    )
+    runtime.decoder_pool = pool
+    coord = AnnouncementCoordinator(hass, runtime, entry_title="Main Gateway")
+    runtime.announcement_coordinator = coord
+    return gw, runtime, pool, coord
+
+
+# ── Byte Range & HTTP View Tests (socketless via make_mocked_request) ────────
+
+
+def test_parse_byte_range_valid_and_invalid() -> None:
+    """_parse_byte_range parses valid RFC 9110 byte ranges and rejects malformed ones."""
+    assert _parse_byte_range("bytes=0-3", 10) == (0, 3)
+    assert _parse_byte_range("bytes=5-99", 10) == (5, 9)
+    assert _parse_byte_range("bytes=4-", 10) == (4, 9)
+    assert _parse_byte_range("bytes=-4", 10) == (6, 9)
+    assert _parse_byte_range("bytes=-50", 10) == (0, 9)
+    assert _parse_byte_range("bytes=0-1, 3-4", 10) == (0, 1)
+
+    assert _parse_byte_range("bytes=0-3", 0) is None
+    assert _parse_byte_range("items=0-3", 10) is None
+    assert _parse_byte_range("bytes=03", 10) is None
+    assert _parse_byte_range("bytes=-abc", 10) is None
+    assert _parse_byte_range("bytes=-0", 10) is None
+    assert _parse_byte_range("bytes=abc-3", 10) is None
+    assert _parse_byte_range("bytes=10-12", 10) is None
+    assert _parse_byte_range("bytes=2-xyz", 10) is None
+    assert _parse_byte_range("bytes=6-2", 10) is None
+
+
+@pytest.mark.asyncio
+async def test_announce_audio_view_head_get_range_ttl_and_revocation(hass: HomeAssistant) -> None:
+    """MyHOMEAnnounceAudioView serves HEAD/GET/Range, purges expired clips, and revokes tokens."""
+    view = MyHOMEAnnounceAudioView()
+    payload = b"0123456789"
+    token, url_path = view.store_clip(payload, ttl=30.0)
+    assert url_path == f"{ANNOUNCE_AUDIO_URL_BASE}/{token}.mp3"
+
+    # HEAD 200
+    head_resp = await view.head(make_mocked_request("HEAD", url_path), token)
+    assert head_resp.status == 200
+    assert head_resp.headers["Content-Type"] == "audio/mpeg"
+    assert head_resp.headers["Content-Length"] == "10"
+    assert head_resp.headers["Accept-Ranges"] == "bytes"
+    assert head_resp.headers["Cache-Control"] == "no-store"
+
+    # GET 200 full body
+    get_resp = await view.get(make_mocked_request("GET", url_path), token)
+    assert get_resp.status == 200
+    assert get_resp.body == payload
+
+    # GET 206 partial Range
+    range_req = make_mocked_request("GET", url_path, headers={"Range": "bytes=2-5"})
+    range_resp = await view.get(range_req, token)
+    assert range_resp.status == 206
+    assert range_resp.body == b"2345"
+    assert range_resp.headers["Content-Range"] == "bytes 2-5/10"
+
+    # GET 416 invalid Range
+    bad_range_req = make_mocked_request("GET", url_path, headers={"Range": "bytes=50-60"})
+    bad_range_resp = await view.get(bad_range_req, token)
+    assert bad_range_resp.status == 416
+    assert bad_range_resp.headers["Content-Range"] == "bytes */10"
+
+    # Revoke token -> 404 on both HEAD and GET
+    view.revoke_token(token)
+    assert (await view.head(make_mocked_request("HEAD", url_path), token)).status == 404
+    assert (await view.get(make_mocked_request("GET", url_path), token)).status == 404
+
+    # Expired clip lookup returns None and store_clip purges expired entries
+    view._clips["old_tok"] = (b"old", time.monotonic() - 1.0)
+    assert view._lookup("old_tok") is None
+    assert "old_tok" not in view._clips
+
+    view._clips["expired_tok"] = (b"exp", time.monotonic() - 5.0)
+    new_tok, _ = view.store_clip(b"fresh", ttl=20.0)
+    assert "expired_tok" not in view._clips
+    assert view._lookup(new_tok) == b"fresh"
+
+    # Singleton registration with and without hass.http
+    hass.data.pop(DOMAIN, None)
+    mock_http = MagicMock()
+    with patch.object(hass, "http", mock_http, create=True):
+        v1 = async_register_announce_audio_view(hass)
+        v2 = async_register_announce_audio_view(hass)
+        assert v1 is v2
+        mock_http.register_view.assert_called_once_with(v1)
+
+    hass.data[DOMAIN].pop(DATA_ANNOUNCE_AUDIO_VIEW, None)
+    with patch.object(hass, "http", None, create=True):
+        v3 = async_register_announce_audio_view(hass)
+        assert isinstance(v3, MyHOMEAnnounceAudioView)
+
+
+# ── FFmpeg Merger & Download Helpers ─────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_resolve_ffmpeg_binary_and_temp_helpers(hass: HomeAssistant) -> None:
+    """_resolve_ffmpeg_binary checks hass.data['ffmpeg'] first, then falls back to shutil.which."""
+    hass.data["ffmpeg"] = SimpleNamespace(binary="/custom/bin/ffmpeg")
+    assert await _resolve_ffmpeg_binary(hass) == "/custom/bin/ffmpeg"
+
+    hass.data.pop("ffmpeg")
+    with patch("custom_components.myhome.media_player_announce.shutil.which", return_value="/usr/bin/ffmpeg"):
+        assert await _resolve_ffmpeg_binary(hass) == "/usr/bin/ffmpeg"
+
+    tmpdir, paths = _write_temp_clips([("a.bin", b"hello")])
+    try:
+        assert os.path.isdir(tmpdir)
+        assert _read_file_bytes(paths[0]) == b"hello"
+    finally:
+        _remove_temp_dir(tmpdir)
+    assert not os.path.exists(tmpdir)
+
+
+def test_build_ffmpeg_args_single_and_dual_inputs() -> None:
+    """_build_ffmpeg_args builds safe argv with dynamic concat=n=<k> and -protocol_whitelist."""
+    args_1_lead = _build_ffmpeg_args("/usr/bin/ffmpeg", ["/tmp/a.bin"], "/tmp/out.mp3", 500)
+    assert "-protocol_whitelist" in args_1_lead
+    assert "file,pipe" in args_1_lead
+    fc_1 = args_1_lead[args_1_lead.index("-filter_complex") + 1]
+    assert "atrim=duration=0.500[pad]" in fc_1
+    assert "[pad][main][trail]concat=n=3:v=0:a=1[out]" in fc_1
+
+    args_2_lead = _build_ffmpeg_args(
+        "/usr/bin/ffmpeg", ["/tmp/chime.bin", "/tmp/tts.bin"], "/tmp/out.mp3", 500
+    )
+    fc_2 = args_2_lead[args_2_lead.index("-filter_complex") + 1]
+    assert "[pad][chime][gap][main][trail]concat=n=5:v=0:a=1[out]" in fc_2
+
+    args_1_nolead = _build_ffmpeg_args("/usr/bin/ffmpeg", ["/tmp/a.bin"], "/tmp/out.mp3", 0)
+    fc_0 = args_1_nolead[args_1_nolead.index("-filter_complex") + 1]
+    assert "[pad]" not in fc_0
+    assert "[main][trail]concat=n=2:v=0:a=1[out]" in fc_0
+
+
+def _fake_aiohttp_session(chunks: list[bytes], *, status_error: Exception | None = None) -> MagicMock:
+    """Create a mock aiohttp ClientSession yielding ``chunks``."""
+    resp = MagicMock()
+    if status_error is not None:
+        resp.raise_for_status = MagicMock(side_effect=status_error)
+    else:
+        resp.raise_for_status = MagicMock()
+
+    async def _iter_chunked(_size: int):
+        for chunk in chunks:
+            yield chunk
+
+    resp.content = MagicMock()
+    resp.content.iter_chunked = _iter_chunked
+
+    cm = MagicMock()
+    cm.__aenter__ = AsyncMock(return_value=resp)
+    cm.__aexit__ = AsyncMock(return_value=False)
+
+    session = MagicMock()
+    session.get = MagicMock(return_value=cm)
+    return session
+
+
+@pytest.mark.asyncio
+async def test_async_download_audio_validation_and_errors(hass: HomeAssistant) -> None:
+    """_async_download_audio enforces http/https scheme, size limit, non-empty body, and HTTP status."""
+    with pytest.raises(ValueError, match="Unsupported audio URL scheme"):
+        await _async_download_audio(hass, "file:///etc/passwd")
+
+    with patch(
+        "custom_components.myhome.media_player_announce.async_get_clientsession",
+        return_value=_fake_aiohttp_session([b"abc", b"def"]),
+    ):
+        assert await _async_download_audio(hass, "http://local/audio.mp3") == b"abcdef"
+
+    with patch(
+        "custom_components.myhome.media_player_announce.async_get_clientsession",
+        return_value=_fake_aiohttp_session([]),
+    ):
+        with pytest.raises(ValueError, match="empty"):
+            await _async_download_audio(hass, "https://local/empty.mp3")
+
+    with (
+        patch("custom_components.myhome.media_player_announce.MAX_AUDIO_DOWNLOAD_BYTES", 4),
+        patch(
+            "custom_components.myhome.media_player_announce.async_get_clientsession",
+            return_value=_fake_aiohttp_session([b"12345"]),
+        ),
+    ):
+        with pytest.raises(ValueError, match="25 MB"):
+            await _async_download_audio(hass, "http://local/big.mp3")
+
+    with patch(
+        "custom_components.myhome.media_player_announce.async_get_clientsession",
+        return_value=_fake_aiohttp_session([], status_error=RuntimeError("404")),
+    ):
+        with pytest.raises(RuntimeError, match="404"):
+            await _async_download_audio(hass, "http://local/missing.mp3")
+
+
+@pytest.mark.asyncio
+async def test_async_merge_audio_stream_success_fallback_error_and_timeout(
+    hass: HomeAssistant,
+) -> None:
+    """async_merge_audio_stream handles missing ffmpeg, success, non-zero exit, and timeout."""
+    # 1. Missing ffmpeg -> graceful None fallback
+    with patch(
+        "custom_components.myhome.media_player_announce._resolve_ffmpeg_binary",
+        AsyncMock(return_value=None),
+    ):
+        assert await async_merge_audio_stream(hass, ["http://local/a.mp3"], 500) is None
+
+    # 2. Success path writes output MP3 and computes duration from 192 kbps CBR
+    async def _fake_exec_ok(*args, **kwargs):
+        out_path = args[-1]
+        with open(out_path, "wb") as fh:
+            fh.write(b"\xff" * 48000)  # 48000 * 8 / 192000 = 2.0 s
+        proc = MagicMock()
+        proc.returncode = 0
+        proc.communicate = AsyncMock(return_value=(b"", b""))
+        return proc
+
+    with (
+        patch(
+            "custom_components.myhome.media_player_announce._resolve_ffmpeg_binary",
+            AsyncMock(return_value="/usr/bin/ffmpeg"),
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce._async_download_audio",
+            AsyncMock(return_value=b"raw_mp3"),
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce.asyncio.create_subprocess_exec",
+            side_effect=_fake_exec_ok,
+        ),
+    ):
+        merged = await async_merge_audio_stream(hass, ["http://local/a.mp3"], 500)
+        assert merged is not None
+        mp3_bytes, duration = merged
+        assert len(mp3_bytes) == 48000
+        assert duration == 2.0
+
+    # 3. Non-zero exit code -> RuntimeError
+    async def _fake_exec_fail(*args, **kwargs):
+        proc = MagicMock()
+        proc.returncode = 1
+        proc.communicate = AsyncMock(return_value=(b"", b"codec error"))
+        return proc
+
+    with (
+        patch(
+            "custom_components.myhome.media_player_announce._resolve_ffmpeg_binary",
+            AsyncMock(return_value="/usr/bin/ffmpeg"),
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce._async_download_audio",
+            AsyncMock(return_value=b"raw_mp3"),
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce.asyncio.create_subprocess_exec",
+            side_effect=_fake_exec_fail,
+        ),
+    ):
+        with pytest.raises(RuntimeError, match="ffmpeg exited with 1: codec error"):
+            await async_merge_audio_stream(hass, ["http://local/a.mp3"], 500)
+
+    # 4. Timeout -> kills process, awaits proc.wait(), raises RuntimeError
+    proc_timeout = MagicMock()
+    proc_timeout.kill = MagicMock()
+    proc_timeout.wait = AsyncMock(return_value=-9)
+
+    async def _slow_comm():
+        await asyncio.sleep(10)
+        return b"", b""
+
+    proc_timeout.communicate = _slow_comm
+
+    with (
+        patch(
+            "custom_components.myhome.media_player_announce._resolve_ffmpeg_binary",
+            AsyncMock(return_value="/usr/bin/ffmpeg"),
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce._async_download_audio",
+            AsyncMock(return_value=b"raw_mp3"),
+        ),
+        patch("custom_components.myhome.media_player_announce.FFMPEG_TIMEOUT", 0.01),
+        patch(
+            "custom_components.myhome.media_player_announce.asyncio.create_subprocess_exec",
+            AsyncMock(return_value=proc_timeout),
+        ),
+    ):
+        with pytest.raises(RuntimeError, match="ffmpeg merge timed out"):
+            await async_merge_audio_stream(hass, ["http://local/a.mp3"], 500)
+        proc_timeout.kill.assert_called_once()
+        proc_timeout.wait.assert_awaited_once()
+
+
+# ── MA Detection, Upstream Snapshot, & Helper Unit Tests ─────────────────────
+
+
+def test_detect_active_ma_queues_and_snapshot_helpers(hass: HomeAssistant) -> None:
+    """Two-hop Entity Registry lookup resolves MA sync_group and solo players accurately."""
+    ent_reg = er.async_get(hass)
+    ma_entry = MockConfigEntry(domain="music_assistant")
+    ma_entry.add_to_hass(hass)
+
+    # Register MA child players for zone_11, zone_21 (sync_group), zone_31 (solo), zone_41 (idle)
+    ma_z11 = ent_reg.async_get_or_create(
+        "media_player", "music_assistant", "media_player.zone_11", config_entry=ma_entry, suggested_object_id="ma_z11"
+    )
+    ma_z21 = ent_reg.async_get_or_create(
+        "media_player", "music_assistant", "media_player.zone_21", config_entry=ma_entry, suggested_object_id="ma_z21"
+    )
+    ma_z31 = ent_reg.async_get_or_create(
+        "media_player", "music_assistant", "media_player.zone_31", config_entry=ma_entry, suggested_object_id="ma_z31"
+    )
+    ma_z41 = ent_reg.async_get_or_create(
+        "media_player", "music_assistant", "media_player.zone_41", config_entry=ma_entry, suggested_object_id="ma_z41"
+    )
+    ma_sg = ent_reg.async_get_or_create(
+        "media_player", "music_assistant", "syncgroup_1", config_entry=ma_entry, suggested_object_id="ma_syncgroup"
+    )
+
+    hass.states.async_set(ma_z11.entity_id, MediaPlayerState.PLAYING, {"active_queue": "syncgroup_1"})
+    hass.states.async_set(ma_z21.entity_id, MediaPlayerState.PLAYING, {"active_queue": "syncgroup_1"})
+    hass.states.async_set(ma_z31.entity_id, MediaPlayerState.PLAYING, {})
+    hass.states.async_set(ma_z41.entity_id, MediaPlayerState.IDLE, {"active_queue": "syncgroup_1"})
+
+    owners = _detect_active_ma_queues(
+        hass,
+        [
+            "media_player.unregistered_zone",
+            "media_player.zone_11",
+            "media_player.zone_21",
+            "media_player.zone_31",
+            "media_player.zone_41",
+        ],
+    )
+    assert owners == (ma_sg.entity_id, ma_z31.entity_id)
+
+    # _snapshot_upstream_playback: Cast direct URL + seekable position
+    hass.states.async_set(
+        "media_player.cast1",
+        MediaPlayerState.PLAYING,
+        {
+            "app_id": CAST_DEFAULT_RECEIVER_APP_ID,
+            "media_content_id": "https://stream.example.com/podcast.mp3",
+            "media_content_type": MediaType.PODCAST,
+            "media_position": 42.5,
+            "media_duration": 300.0,
+            ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.SEEK),
+        },
+    )
+    snap_cast = _snapshot_upstream_playback(
+        hass, ["media_player.unregistered_zone"], "media_player.dec1", "media_player.cast1", from_music_assistant=False
+    )
+    assert snap_cast.replay_url == "https://stream.example.com/podcast.mp3"
+    assert snap_cast.replay_content_type == MediaType.PODCAST
+    assert snap_cast.replay_position == 42.5
+    assert snap_cast.replay_seekable is True
+
+    # Ephemeral TTS URL is NOT saved for replay
+    hass.states.async_set(
+        "media_player.cast1",
+        MediaPlayerState.PLAYING,
+        {
+            "app_id": CAST_DEFAULT_RECEIVER_APP_ID,
+            "media_content_id": "http://ha:8123/api/tts_proxy/abc.mp3",
+        },
+    )
+    snap_ephemeral = _snapshot_upstream_playback(
+        hass, ["media_player.unregistered_zone"], "media_player.dec1", "media_player.cast1", from_music_assistant=False
+    )
+    assert snap_ephemeral.replay_url is None
+
+    # Helper checks: _normalize_extra_volume & _explicitly_supports_feature
+    assert _normalize_extra_volume({"volume": 0.4}) == 0.4
+    assert _normalize_extra_volume({"announce_volume": 75}) == 0.75
+    assert _normalize_extra_volume({"volume": 150}) == 1.0
+    assert _normalize_extra_volume({"volume": -2.0}) == 0.0
+    assert _normalize_extra_volume({"volume": True}) is None
+    assert _normalize_extra_volume({"volume": float("nan")}) is None
+    assert _normalize_extra_volume({}) is None
+
+    assert _explicitly_supports_feature(hass, "media_player.missing", MediaPlayerEntityFeature.MEDIA_ANNOUNCE) is False
+    hass.states.async_set(
+        "media_player.announcer",
+        MediaPlayerState.IDLE,
+        {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.MEDIA_ANNOUNCE)},
+    )
+    assert _explicitly_supports_feature(hass, "media_player.announcer", MediaPlayerEntityFeature.MEDIA_ANNOUNCE) is True
+
+
+@pytest.mark.asyncio
+async def test_is_future_failed_cases() -> None:
+    """_is_future_failed detects cancelled, errored, NACKed, not-written, and no-answer futures."""
+    assert _is_future_failed(_done_future()) is False
+    assert _is_future_failed(_done_future(cancelled=True)) is True
+    err_fut = _done_future(exc=RuntimeError("bus err"))
+    assert _is_future_failed(err_fut) is True
+    assert _is_future_failed(_done_future(not_written=True)) is True
+    assert _is_future_failed(_done_future(nack=True)) is True
+    assert _is_future_failed(_done_future(no_answer=True)) is True
+
+
+# ── Feature Gating, Coalescing, Leader Expansion, & Queue Overflow ───────────
+
+
+@pytest.mark.asyncio
+async def test_media_announce_feature_gating_and_legacy_fallthrough(hass: HomeAssistant) -> None:
+    """MEDIA_ANNOUNCE is advertised only when pool.is_configured; legacy tests fall through when coord is None."""
+    gw, runtime, pool, _coord = _make_announce_env(hass, decoders={})
+    zone = _create_test_zone(hass, gw, runtime, "11", "media_player.zone_11")
+    assert not (zone.supported_features & MediaPlayerEntityFeature.MEDIA_ANNOUNCE)
+
+    # Configured pool advertises MEDIA_ANNOUNCE
+    runtime.decoder_pool = DecoderPool(hass, {"media_player.dec1": 2})
+    assert zone.supported_features & MediaPlayerEntityFeature.MEDIA_ANNOUNCE
+
+    # Without announcement_coordinator, announce=True falls through to normal _async_play_media
+    runtime.announcement_coordinator = None
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    with (
+        patch("asyncio.sleep", return_value=None),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock) as svc,
+    ):
+        await zone.async_play_media(
+            MediaType.MUSIC, "http://local/test.mp3", **{ATTR_MEDIA_ANNOUNCE: True}
+        )
+        assert any(c.args[1] == "play_media" for c in svc.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_coalescing_50ms_and_group_leader_expansion(hass: HomeAssistant) -> None:
+    """Concurrent play_media(announce=True) calls coalesce in 50 ms; leader calls expand to group members."""
+    gw, runtime, pool, coord = _make_announce_env(hass)
+    z1 = _create_test_zone(hass, gw, runtime, "11", "media_player.zone_11")
+    z2 = _create_test_zone(hass, gw, runtime, "21", "media_player.zone_21")
+    z3 = _create_test_zone(hass, gw, runtime, "31", "media_player.zone_31")
+
+    # Group z1 -> [z3] so leader expansion includes z3
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    await pool.claim("media_player.zone_11", preferred_source=2, environment="1")
+    await pool.add_member("media_player.zone_11", "media_player.zone_31", environment="3")
+
+    captured: list[AnnouncementRequest] = []
+
+    async def _record_announce(req: AnnouncementRequest) -> None:
+        captured.append(req)
+
+    ctx = Context(id="ctx_tts_burst")
+    z1._context = ctx
+    z2._context = ctx
+    z3._context = ctx
+
+    with (
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_COALESCE_WINDOW", 0.01),
+        patch.object(coord, "async_announce", side_effect=_record_announce),
+    ):
+        await asyncio.gather(
+            z1.async_play_media(
+                MediaType.MUSIC,
+                "http://ha/tts.mp3",
+                **{
+                    ATTR_MEDIA_ANNOUNCE: True,
+                    ATTR_MEDIA_EXTRA: {
+                        "volume": 0.5,
+                        "pre_announce_url": "  ",
+                        "timeout": 20,
+                        "lead_in_ms": 250,
+                    },
+                },
+            ),
+            z2.async_play_media(
+                MediaType.MUSIC,
+                "http://ha/tts.mp3",
+                **{
+                    ATTR_MEDIA_ANNOUNCE: True,
+                    ATTR_MEDIA_EXTRA: {"volume": 0.5},
+                },
+            ),
+            # Duplicate zone_31 (already expanded from leader z1) is deduplicated
+            z3.async_play_media(
+                MediaType.MUSIC,
+                "http://ha/tts.mp3",
+                **{
+                    ATTR_MEDIA_ANNOUNCE: True,
+                    ATTR_MEDIA_EXTRA: {"volume": 0.5},
+                },
+            ),
+        )
+
+    assert len(captured) == 1
+    assert captured[0].target_zones == (
+        "media_player.zone_11",
+        "media_player.zone_31",
+        "media_player.zone_21",
+    )
+    assert captured[0].volume == 0.5
+    assert captured[0].pre_announce_url is None
+    assert captured[0].timeout == 20.0
+    assert captured[0].lead_in_ms == 250
+
+    # Exception in _run_coalesced_bucket propagates to all awaiting callers
+    with (
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_COALESCE_WINDOW", 0.01),
+        patch.object(coord, "async_announce", AsyncMock(side_effect=RuntimeError("announce boom"))),
+    ):
+        with pytest.raises(RuntimeError, match="announce boom"):
+            await z2.async_play_media(
+                MediaType.MUSIC,
+                "http://ha/fail.mp3",
+                **{ATTR_MEDIA_ANNOUNCE: True, ATTR_MEDIA_EXTRA: "not-a-mapping"},
+            )
+
+
+@pytest.mark.asyncio
+async def test_announcement_queue_full_and_validation_errors(hass: HomeAssistant) -> None:
+    """Bounded FIFO raises announce_queue_full at MAX_PENDING_ANNOUNCEMENTS; invalid configs raise ServiceValidationError."""
+    gw, runtime, pool, coord = _make_announce_env(hass)
+    _create_test_zone(hass, gw, runtime, "11", "media_player.zone_11")
+
+    # 1. Queue full when 5 pending
+    gate = asyncio.Event()
+
+    async def _blocking_execute(_req):
+        await gate.wait()
+
+    with patch.object(coord, "_async_execute", side_effect=_blocking_execute):
+        req = AnnouncementRequest(target_zones=("media_player.zone_11",), media_content_id="http://a/b.mp3")
+        tasks = [asyncio.create_task(coord.async_announce(req)) for _ in range(MAX_PENDING_ANNOUNCEMENTS)]
+        await asyncio.sleep(0)
+        with pytest.raises(HomeAssistantError) as exc_full:
+            await coord.async_announce(req)
+        assert exc_full.value.translation_key == "announce_queue_full"
+        gate.set()
+        await asyncio.gather(*tasks)
+
+    # 2. No target zones -> announce_no_target_zones
+    with pytest.raises(ServiceValidationError) as exc_none:
+        await coord.async_announce(
+            AnnouncementRequest(target_zones=("media_player.unknown",), media_content_id="http://a/b.mp3")
+        )
+    assert exc_none.value.translation_key == "announce_no_target_zones"
+
+    # 3. No compatible decoder (borrow returns None) -> announce_no_decoders
+    with patch.object(pool, "borrow_for_announcement", AsyncMock(return_value=None)):
+        with pytest.raises(ServiceValidationError) as exc_borrow:
+            await coord.async_announce(
+                AnnouncementRequest(target_zones=("media_player.zone_11",), media_content_id="http://a/b.mp3")
+            )
+        assert exc_borrow.value.translation_key == "announce_no_decoders"
+
+    # 4. Pool unconfigured -> announce_no_decoders
+    runtime.decoder_pool = DecoderPool(hass, {})
+    with pytest.raises(ServiceValidationError) as exc_unconf:
+        await coord.async_announce(
+            AnnouncementRequest(target_zones=("media_player.zone_11",), media_content_id="http://a/b.mp3")
+        )
+    assert exc_unconf.value.translation_key == "announce_no_decoders"
+
+
+# ── End-to-End Execution: Mixed State, MA SyncGroup, Cast Replay, Hygiene ────
+
+
+@pytest.mark.asyncio
+async def test_mixed_state_snapshot_bus_barrier_merge_and_atomic_restore(hass: HomeAssistant) -> None:
+    """Full end-to-end mixed-state announcement: ON Radio, OFF vol restore, PARKED, Env 0, external wall-switch OFF."""
+    gw, runtime, pool, coord = _make_announce_env(hass)
+    z11 = _create_test_zone(hass, gw, runtime, "11", "media_player.zone_11")  # Env 1: ON Radio S1
+    z12 = _create_test_zone(hass, gw, runtime, "12", "media_player.zone_12")  # Env 1: ON Radio S1, manual OFF mid-announce
+    z21 = _create_test_zone(hass, gw, runtime, "21", "media_player.zone_21")  # Env 2: OFF (vol 0.2)
+    z22 = _create_test_zone(hass, gw, runtime, "22", "media_player.zone_22")  # Env 2: co-env ON Radio S1
+    z31 = _create_test_zone(hass, gw, runtime, "31", "media_player.zone_31")  # Env 3: PARKED
+    z01 = _create_test_zone(hass, gw, runtime, "01", "media_player.zone_01")  # Env 0: unroutable
+
+    for z in (z11, z12, z21, z22, z31, z01):
+        z.platform.config_entry.options = {
+            CONF_SOURCE_NAME.format(1): "Radio",
+            CONF_SOURCE_NAME.format(2): "Cambridge",
+        }
+
+    z11._attr_state = MediaPlayerState.ON
+    z11._attr_source = "Radio"
+    z11._attr_volume_level = 10 / 31.0
+
+    z12._attr_state = MediaPlayerState.ON
+    z12._attr_source = "Radio"
+    z12._attr_volume_level = 12 / 31.0
+
+    z21._attr_state = MediaPlayerState.OFF
+    z21._attr_source = "Radio"
+    z21._attr_volume_level = 6 / 31.0
+
+    z22._attr_state = MediaPlayerState.ON
+    z22._attr_source = "Radio"
+
+    z31._attr_state = MediaPlayerState.OFF
+    z31._parked = True
+    z31._attr_source = "Cambridge"
+
+    z01._attr_state = MediaPlayerState.OFF
+
+    # Decoder starts OFF -> must be woken and polled until non-OFF
+    hass.states.async_set(
+        "media_player.dec1",
+        MediaPlayerState.OFF,
+        {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.STOP | MediaPlayerEntityFeature.MEDIA_ANNOUNCE)},
+    )
+
+    played_urls: list[dict] = []
+
+    async def _fake_service_call(domain, service, data=None, blocking=False, **kwargs):
+        data = data or {}
+        if domain == "media_player" and service == "turn_on":
+            hass.states.async_set(
+                "media_player.dec1",
+                MediaPlayerState.IDLE,
+                {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.STOP | MediaPlayerEntityFeature.MEDIA_ANNOUNCE)},
+            )
+        elif domain == "media_player" and service == "play_media":
+            played_urls.append(dict(data))
+            # Simulate bus events during announcement:
+            # - routing echo and REAL_ON on z11 (must not trigger group drop/auto-join)
+            z11.handle_event(OWNSoundEvent.parse("*16*3*112##"))
+            z11.handle_event(OWNSoundEvent.parse("*16*3*11##"))
+            # - decoder state changed & auto-join guard while _announcing=True
+            z11._async_decoder_state_changed(
+                Event(
+                    "state_changed",
+                    {
+                        "entity_id": "media_player.dec1",
+                        "old_state": State("media_player.dec1", MediaPlayerState.IDLE),
+                        "new_state": State("media_player.dec1", MediaPlayerState.PLAYING),
+                    },
+                )
+            )
+            await z11._async_auto_join_active_stream()
+            # - manual wall-switch OFF on z12 during announcement
+            z12.handle_event(OWNSoundEvent.parse("*16*13*12##"))
+            # Immediate playing state with matching unique token, then idle
+            hass.states.async_set(
+                "media_player.dec1",
+                MediaPlayerState.PLAYING,
+                {
+                    "media_content_id": data["media_content_id"],
+                    ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.STOP | MediaPlayerEntityFeature.MEDIA_ANNOUNCE),
+                },
+            )
+            hass.loop.call_soon(
+                hass.states.async_set,
+                "media_player.dec1",
+                MediaPlayerState.IDLE,
+                {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.STOP | MediaPlayerEntityFeature.MEDIA_ANNOUNCE)},
+            )
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_IDLE_DEBOUNCE", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_TAIL_OUT_DELAY", 0.0),
+        patch("custom_components.myhome.media_player_announce.asyncio.sleep", AsyncMock()),
+        patch.dict(
+            sys.modules,
+            {
+                "homeassistant.components.tts.media_source": SimpleNamespace(
+                    generate_media_source_id=MagicMock(
+                        return_value="media-source://tts/demo?message=Dinner"
+                    )
+                )
+            },
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce.async_resolve_media",
+            AsyncMock(return_value=SimpleNamespace(url="/api/tts_proxy/dinner.mp3")),
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _hass, u: f"http://ha:8123{u}" if u.startswith("/") else u,
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce.async_merge_audio_stream",
+            AsyncMock(return_value=(b"\xff" * 24000, 1.0)),
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_fake_service_call),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=(
+                    "media_player.zone_11",
+                    "media_player.zone_21",
+                    "media_player.zone_31",
+                    "media_player.zone_01",
+                ),
+                message="Dinner is ready",
+                pre_announce_url="/local/chime.mp3",
+                volume=0.6,
+                lead_in_ms=500,
+                restore=True,
+            )
+        )
+
+    # Merged single MP3 served with announce=True forwarded to capable decoder
+    assert len(played_urls) == 1
+    assert f"{ANNOUNCE_AUDIO_URL_BASE}/" in played_urls[0]["media_content_id"]
+    assert played_urls[0]["announce"] is True
+
+    # Token immediately revoked after restore
+    view = async_register_announce_audio_view(hass)
+    token = played_urls[0]["media_content_id"].rsplit("/", 1)[-1].removesuffix(".mp3")
+    assert view._lookup(token) is None
+
+    # Restore assertions:
+    # - z11 restored to Radio S1, original volume 10/31, ON
+    assert z11._attr_state == MediaPlayerState.ON
+    assert z11._attr_source == "Radio"
+    assert z11._attr_volume_level == pytest.approx(10 / 31.0)
+    # - z12 respected external wall-switch OFF (stays OFF!)
+    assert z12._attr_state == MediaPlayerState.OFF
+    # - z21 restored to original OFF volume 6/31 and powered back OFF
+    assert z21._attr_state == MediaPlayerState.OFF
+    assert z21._attr_volume_level == pytest.approx(6 / 31.0)
+    # - z31 restored OFF with _parked=True preserved
+    assert z31._attr_state == MediaPlayerState.OFF
+    assert z31._parked is True
+    # - _announcing cleared on every zone
+    assert all(not z._announcing for z in (z11, z12, z21, z22, z31, z01))
+
+    sent = [str(c.args[0]) for c in gw.send.call_args_list]
+    assert "*16*3*102##" in sent
+    assert "*16*3*112##" in sent
+    assert "*16*3*122##" in sent
+    assert "*16*3*101##" in sent
+    assert "*16*3*111##" in sent
+    assert "*16*3*121##" in sent
+    # OFF zone 21 got original volume 6 restored before turn_off
+    assert "*#16*21*#1*6##" in sent
+    assert "*16*13*21##" in sent
+
+
+@pytest.mark.asyncio
+async def test_ma_sync_group_subset_zero_dissolution_and_resume(hass: HomeAssistant) -> None:
+    """MA sync_group subset announcement pauses MA once, silences non-targeted leader without reporting OFF, and resumes."""
+    gw, runtime, pool, coord = _make_announce_env(hass)
+    z11 = _create_test_zone(hass, gw, runtime, "11", "media_player.zone_11")  # Leader (NOT targeted!)
+    z21 = _create_test_zone(hass, gw, runtime, "21", "media_player.zone_21")  # Member (targeted)
+
+    z11._attr_state = MediaPlayerState.ON
+    z11._attr_source = "Cambridge"
+    z21._attr_state = MediaPlayerState.ON
+    z21._attr_source = "Cambridge"
+
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    await pool.claim("media_player.zone_11", preferred_source=2, environment="1")
+    await pool.add_member("media_player.zone_11", "media_player.zone_21", environment="2")
+    hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING)
+    z11._active_decoder = "media_player.dec1"
+
+    # Register Music Assistant entities in Entity Registry
+    ent_reg = er.async_get(hass)
+    ma_entry = MockConfigEntry(domain="music_assistant")
+    ma_entry.add_to_hass(hass)
+    ma_z11 = ent_reg.async_get_or_create(
+        "media_player", "music_assistant", "media_player.zone_11", config_entry=ma_entry, suggested_object_id="ma_z11"
+    )
+    ma_z21 = ent_reg.async_get_or_create(
+        "media_player", "music_assistant", "media_player.zone_21", config_entry=ma_entry, suggested_object_id="ma_z21"
+    )
+    ma_sg = ent_reg.async_get_or_create(
+        "media_player", "music_assistant", "syncgroup_home", config_entry=ma_entry, suggested_object_id="ma_syncgroup"
+    )
+    hass.states.async_set(ma_z11.entity_id, MediaPlayerState.PLAYING, {"active_queue": "syncgroup_home"})
+    hass.states.async_set(ma_z21.entity_id, MediaPlayerState.PLAYING, {"active_queue": "syncgroup_home"})
+
+    observed_leader_state_during_play: list[MediaPlayerState] = []
+    service_calls: list[tuple[str, str, dict]] = []
+
+    async def _fake_service_call(domain, service, data=None, blocking=False, **kwargs):
+        data = dict(data or {})
+        service_calls.append((domain, service, data))
+        if domain == "media_player" and service == "play_media":
+            # Leader z11 was physically silenced on the bus, yet HA state MUST NOT be OFF!
+            observed_leader_state_during_play.append(z11.state)
+            hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING, {"media_content_id": data["media_content_id"]})
+            hass.loop.call_soon(hass.states.async_set, "media_player.dec1", MediaPlayerState.IDLE)
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_IDLE_DEBOUNCE", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_TAIL_OUT_DELAY", 0.0),
+        patch("custom_components.myhome.media_player_announce.async_merge_audio_stream", AsyncMock(return_value=None)),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _hass, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_fake_service_call),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_21",),
+                media_content_id="http://ha:8123/local/alert.mp3",
+                pre_announce_url="http://ha:8123/local/chime.mp3",
+                lead_in_ms=500,
+                restore=True,
+            )
+        )
+
+    # Zero-dissolution invariant: leader z11 held PAUSED (never OFF) while silenced!
+    assert observed_leader_state_during_play == [MediaPlayerState.PAUSED, MediaPlayerState.PAUSED]
+    # Single media_pause before playback and single media_play after restore on syncgroup
+    assert ("media_player", "media_pause", {"entity_id": ma_sg.entity_id}) in service_calls
+    assert ("media_player", "media_play", {"entity_id": ma_sg.entity_id}) in service_calls
+    # Sequential fallback played both pre_announce_url and main media_content_id
+    play_calls = [c[2]["media_content_id"] for c in service_calls if c[1] == "play_media"]
+    assert play_calls == ["http://ha:8123/local/chime.mp3", "http://ha:8123/local/alert.mp3"]
+    # Leader z11 was silenced (*16*13*11##) and woken back ON (*16*3*11##)
+    sent = [str(c.args[0]) for c in gw.send.call_args_list]
+    assert "*16*13*11##" in sent
+    assert "*16*3*11##" in sent
+    assert z11._announce_hold_state is None
+    assert pool.get_members("media_player.zone_11") == ["media_player.zone_21"]
+
+
+@pytest.mark.asyncio
+async def test_cast_direct_url_replay_and_external_stream_anti_hiss(hass: HomeAssistant) -> None:
+    """Direct Cast URL replays with media_seek; non-resumable external stream arms pair-aware anti-hiss."""
+    gw, runtime, pool, coord = _make_announce_env(hass)
+    z11 = _create_test_zone(hass, gw, runtime, "11", "media_player.zone_11")
+    z11._attr_state = MediaPlayerState.ON
+    z11._attr_source = "Cambridge"
+    await pool.claim("media_player.zone_11", preferred_source=2, environment="1")
+    z11._active_decoder = "media_player.dec1"
+
+    # 1. Direct Cast URL replay + media_seek
+    hass.states.async_set(
+        "media_player.dec1",
+        MediaPlayerState.PLAYING,
+        {
+            "app_id": CAST_DEFAULT_RECEIVER_APP_ID,
+            "media_content_id": "https://radio.example/show.mp3",
+            "media_content_type": MediaType.MUSIC,
+            "media_position": 88.0,
+            "media_duration": 600.0,
+            ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.SEEK | MediaPlayerEntityFeature.STOP),
+        },
+    )
+
+    calls: list[tuple[str, str, dict]] = []
+
+    async def _svc(domain, service, data=None, blocking=False, **kwargs):
+        data = dict(data or {})
+        calls.append((domain, service, data))
+        if service == "play_media" and data["media_content_id"] == "http://ha/msg.mp3":
+            hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING, {"media_content_id": "http://ha/msg.mp3"})
+            hass.loop.call_soon(hass.states.async_set, "media_player.dec1", MediaPlayerState.IDLE)
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_IDLE_DEBOUNCE", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_TAIL_OUT_DELAY", 0.0),
+        patch("custom_components.myhome.media_player_announce.async_process_play_media_url", side_effect=lambda _h, u: u),
+        patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_svc),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_11",),
+                media_content_id="http://ha/msg.mp3",
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+
+    assert ("media_player", "play_media", {
+        "entity_id": "media_player.dec1",
+        "media_content_id": "https://radio.example/show.mp3",
+        "media_content_type": MediaType.MUSIC,
+    }) in calls
+    assert ("media_player", "media_seek", {"entity_id": "media_player.dec1", "seek_position": 88.0}) in calls
+
+    # 2. Non-resumable external stream (Spotify/StreamMagic) arms post-restore idle anti-hiss
+    hass.states.async_set(
+        "media_player.dec1",
+        MediaPlayerState.PLAYING,
+        {"app_id": "Spotify", ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.STOP)},
+    )
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_IDLE_DEBOUNCE", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_TAIL_OUT_DELAY", 0.0),
+        patch("custom_components.myhome.media_player_announce.async_process_play_media_url", side_effect=lambda _h, u: u),
+        patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_svc),
+        patch.object(z11, "_apply_decoder_state") as apply_state,
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_11",),
+                media_content_id="http://ha/msg.mp3",
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+        apply_state.assert_called_once_with(MediaPlayerState.IDLE, "media_player.dec1")
+
+    # 3. restore=False skips hardware restore and upstream resume cleanly
+    gw.send.reset_mock()
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_IDLE_DEBOUNCE", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_TAIL_OUT_DELAY", 0.0),
+        patch("custom_components.myhome.media_player_announce.async_process_play_media_url", side_effect=lambda _h, u: u),
+        patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_svc),
+    ):
+        z11._attr_state = MediaPlayerState.OFF
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_11",),
+                media_content_id="http://ha/msg.mp3",
+                lead_in_ms=0,
+                restore=False,
+            )
+        )
+        assert z11._attr_state == MediaPlayerState.ON
+
+
+# ── Bus Failure, TTS Failure, Playback Tracker Edge Cases, & Unload Stop ─────
+
+
+@pytest.mark.asyncio
+async def test_bus_barrier_failure_tts_errors_and_wake_poll_exhaustion(hass: HomeAssistant) -> None:
+    """NACK/timeout futures raise announce_bus_unreachable; TTS/media_source errors raise announce_tts_unavailable."""
+    # 1. NACKed bus future raises announce_bus_unreachable and still runs finally restore
+    gw, runtime, _pool, coord = _make_announce_env(
+        hass, future_factory=lambda _cmd: _done_future(nack=True)
+    )
+    z11 = _create_test_zone(hass, gw, runtime, "11", "media_player.zone_11")
+    z11._attr_state = MediaPlayerState.OFF
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+
+    with (
+        patch("custom_components.myhome.media_player_announce.async_process_play_media_url", side_effect=lambda _h, u: u),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+    ):
+        with pytest.raises(HomeAssistantError) as exc_bus:
+            await coord.async_announce(
+                AnnouncementRequest(
+                    target_zones=("media_player.zone_11",),
+                    media_content_id="http://ha/msg.mp3",
+                    lead_in_ms=0,
+                )
+            )
+        assert exc_bus.value.translation_key == "announce_bus_unreachable"
+        assert z11._announcing is False
+
+    # 2. _async_await_futures: empty list no-op, pending timeout strict=True vs strict=False
+    await coord._async_await_futures([], timeout=1.0, strict=True, entity_id="media_player.zone_11")
+    never_fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    with pytest.raises(HomeAssistantError) as exc_to:
+        await coord._async_await_futures([never_fut], timeout=0.01, strict=True, entity_id="media_player.zone_11")
+    assert exc_to.value.translation_key == "announce_bus_unreachable"
+    assert never_fut.cancelled()
+
+    never_fut2: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    await coord._async_await_futures([never_fut2], timeout=0.01, strict=False, entity_id="media_player.zone_11")
+    assert never_fut2.cancelled()
+
+    # 3. _async_resolve_media_url: TTS generate failure and media_source resolve failure
+    with patch.dict(
+        sys.modules,
+        {
+            "homeassistant.components.tts.media_source": SimpleNamespace(
+                generate_media_source_id=MagicMock(side_effect=RuntimeError("no tts engine"))
+            )
+        },
+    ):
+        with pytest.raises(HomeAssistantError) as exc_tts:
+            await coord._async_resolve_media_url(
+                message="Hello",
+                tts_entity=None,
+                language=None,
+                tts_options=None,
+                media_id=None,
+                target_zone_id="media_player.zone_11",
+            )
+        assert exc_tts.value.translation_key == "announce_tts_unavailable"
+
+    with patch(
+        "custom_components.myhome.media_player_announce.async_resolve_media",
+        AsyncMock(side_effect=RuntimeError("bad media source")),
+    ):
+        with pytest.raises(HomeAssistantError) as exc_ms:
+            await coord._async_resolve_media_url(
+                message=None,
+                tts_entity=None,
+                language=None,
+                tts_options=None,
+                media_id="media-source://media_source/local/missing.mp3",
+                target_zone_id="media_player.zone_11",
+            )
+        assert exc_ms.value.translation_key == "announce_tts_unavailable"
+
+    # 4. _async_wake_decoder when decoder stays OFF through all 10 poll ticks
+    hass.states.async_set("media_player.dec1", MediaPlayerState.OFF)
+    with (
+        patch("custom_components.myhome.media_player_announce.asyncio.sleep", AsyncMock()) as sleep_mock,
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock) as svc_mock,
+    ):
+        await coord._async_wake_decoder("media_player.dec1")
+        svc_mock.assert_awaited_once_with("media_player", "turn_on", {"entity_id": "media_player.dec1"})
+        assert sleep_mock.await_count == 10
+
+    # 5. _async_prepare_bus with DEFAULT_RELAY_SETTLE_DELAY > 0 awaits relay settle sleep
+    gw2, runtime2, _pool2, coord2 = _make_announce_env(hass)
+    z11_b = _create_test_zone(hass, gw2, runtime2, "11", "media_player.zone_11")
+    z11_b._attr_state = MediaPlayerState.OFF
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.25),
+        patch("custom_components.myhome.media_player_announce.asyncio.sleep", AsyncMock()) as settle_sleep,
+        patch("custom_components.myhome.media_player_announce.async_process_play_media_url", side_effect=lambda _h, u: u),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord2, "_async_wait_for_playback", AsyncMock()),
+    ):
+        await coord2.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_11",),
+                media_content_id="http://ha/msg.mp3",
+                lead_in_ms=0,
+            )
+        )
+        settle_sleep.assert_any_await(0.25)
+
+
+@pytest.mark.asyncio
+async def test_wait_for_playback_all_branches(hass: HomeAssistant) -> None:
+    """Exercise every branch of the two-phase unique-token playback tracker."""
+    _gw, _runtime, _pool, coord = _make_announce_env(hass)
+
+    # Case 1: Event-driven start with token mismatch, entity removal (new_state=None),
+    # token match, idle bounce back to playing during debounce, then final idle.
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+
+    async def _drive_case1():
+        await asyncio.sleep(0.01)
+        # Non-playing state ignored
+        hass.states.async_set("media_player.dec1", MediaPlayerState.PAUSED)
+        # Removal event -> new_state is None -> ignored
+        hass.states.async_remove("media_player.dec1")
+        # Playing with wrong token -> ignored
+        hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING, {"media_content_id": "http://ha/other.mp3"})
+        # Playing with matching token -> starts!
+        hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING, {"media_content_id": "http://ha/TOK123.mp3"})
+        await asyncio.sleep(0.01)
+        # Transition to IDLE, then bounce back to PLAYING before debounce finishes
+        hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+        await asyncio.sleep(0.005)
+        hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING, {"media_content_id": "http://ha/TOK123.mp3"})
+        await asyncio.sleep(0.03)
+        # Final IDLE
+        hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+
+    with (
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_IDLE_DEBOUNCE", 0.02),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_TAIL_OUT_DELAY", 0.0),
+    ):
+        driver = asyncio.create_task(_drive_case1())
+        await coord._async_wait_for_playback(
+            "media_player.dec1",
+            "media_player.dec1",
+            token="TOK123",
+            pre_play_content_id=None,
+            was_playing=False,
+            merged_duration=0.0,
+            timeout=5.0,
+        )
+        await driver
+
+    # Case 2: was_playing=True with pre_play_content_id (no token) -> waits until content_id changes
+    hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING, {"media_content_id": "http://old"})
+
+    async def _drive_case2():
+        await asyncio.sleep(0.01)
+        hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING, {"media_content_id": "http://new"})
+        await asyncio.sleep(0.01)
+        hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+
+    with (
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_IDLE_DEBOUNCE", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_TAIL_OUT_DELAY", 0.0),
+    ):
+        driver2 = asyncio.create_task(_drive_case2())
+        await coord._async_wait_for_playback(
+            "media_player.dec1",
+            "media_player.dec1",
+            token=None,
+            pre_play_content_id="http://old",
+            was_playing=True,
+            merged_duration=None,
+            timeout=5.0,
+        )
+        await driver2
+
+    # Case 3: Phase A timeout WITH merged_duration -> sleeps remaining fallback
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    with (
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_START_BUDGET_IDLE", 0.01),
+        patch("custom_components.myhome.media_player_announce.asyncio.sleep", AsyncMock()) as sleep_fb,
+    ):
+        await coord._async_wait_for_playback(
+            "media_player.dec1",
+            "media_player.dec1",
+            token="NEVER",
+            pre_play_content_id=None,
+            was_playing=False,
+            merged_duration=1.0,
+            timeout=5.0,
+        )
+        assert sleep_fb.await_count == 1
+
+    # Case 4: Phase A timeout WITHOUT merged_duration -> returns immediately
+    with patch("custom_components.myhome.media_player_announce.ANNOUNCE_START_BUDGET_IDLE", 0.01):
+        await coord._async_wait_for_playback(
+            "media_player.dec1",
+            "media_player.dec1",
+            token="NEVER",
+            pre_play_content_id=None,
+            was_playing=False,
+            merged_duration=None,
+            timeout=5.0,
+        )
+
+    # Case 5: Phase B deadline expired via rem <= 0 (after floor sleep) and via wait_for TimeoutError
+    hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING, {"media_content_id": "http://ha/TOK.mp3"})
+    await coord._async_wait_for_playback(
+        "media_player.dec1",
+        "media_player.dec1",
+        token="TOK",
+        pre_play_content_id=None,
+        was_playing=False,
+        merged_duration=0.52,
+        timeout=0.01,
+    )
+
+    await coord._async_wait_for_playback(
+        "media_player.dec1",
+        "media_player.dec1",
+        token="TOK",
+        pre_play_content_id=None,
+        was_playing=False,
+        merged_duration=None,
+        timeout=0.02,
+    )
+
+
+@pytest.mark.asyncio
+async def test_cancellation_shielded_cleanup_and_unload_stop_order(hass: HomeAssistant) -> None:
+    """Cancelling an active announcement runs shielded finally restore; unload stops coordinator before saving pool."""
+    gw, runtime, _pool, coord = _make_announce_env(hass)
+    z11 = _create_test_zone(hass, gw, runtime, "11", "media_player.zone_11")
+    z11._attr_state = MediaPlayerState.OFF
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+
+    in_playback = asyncio.Event()
+
+    async def _hang_playback(*args, **kwargs):
+        in_playback.set()
+        await asyncio.sleep(60)
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch("custom_components.myhome.media_player_announce.async_process_play_media_url", side_effect=lambda _h, u: u),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", side_effect=_hang_playback),
+    ):
+        # Also enqueue a coalesced waiter so async_stop cancels both bucket timers and active task
+        waiter_task = asyncio.create_task(
+            coord.async_enqueue_entity_announce(
+                ("media_player.zone_11",),
+                context_id="pending_ctx",
+                media_type=MediaType.MUSIC,
+                media_id="http://ha/queued.mp3",
+                extra={},
+            )
+        )
+        active_task = asyncio.create_task(
+            coord.async_announce(
+                AnnouncementRequest(
+                    target_zones=("media_player.zone_11",),
+                    media_content_id="http://ha/msg.mp3",
+                    lead_in_ms=0,
+                )
+            )
+        )
+        await in_playback.wait()
+        await coord.async_stop()
+        with pytest.raises(asyncio.CancelledError):
+            await active_task
+        with pytest.raises(asyncio.CancelledError):
+            await waiter_task
+
+    # Shielded cleanup restored zone back OFF and cleared _announcing
+    assert z11._attr_state == MediaPlayerState.OFF
+    assert z11._announcing is False
+
+    # Verify async_setup registers view and async_unload_entry calls coordinator.async_stop() before decoder_pool.async_save()
+    order: list[str] = []
+    mock_coord = MagicMock()
+    mock_coord.async_stop = AsyncMock(side_effect=lambda: order.append("announce_stop"))
+    mock_pool = MagicMock()
+    mock_pool.async_save = AsyncMock(side_effect=lambda: order.append("pool_save"))
+    mock_pool.get_all_decoders = MagicMock(return_value=[])
+
+    entry = MockConfigEntry(domain=DOMAIN, data={"mac": "00:11:22:33:44:55"})
+    entry.add_to_hass(hass)
+    unload_runtime = MyHOMERuntimeData(
+        gateway=gw,
+        decoder_pool=mock_pool,
+        announcement_coordinator=mock_coord,
+    )
+    entry.runtime_data = unload_runtime
+
+    with (
+        patch("custom_components.myhome.websocket.async_setup_websocket_api"),
+        patch("custom_components.myhome._async_register_frontend", AsyncMock()),
+        patch("custom_components.myhome.async_setup_services", AsyncMock()),
+        patch("custom_components.myhome._async_resolve_ownd_version", AsyncMock(return_value="2.0.3")),
+    ):
+        assert await async_setup(hass, {}) is True
+        assert isinstance(hass.data[DOMAIN][DATA_ANNOUNCE_AUDIO_VIEW], MyHOMEAnnounceAudioView)
+
+    with patch.object(hass.config_entries, "async_unload_platforms", AsyncMock(return_value=True)):
+        assert await async_unload_entry(hass, entry) is True
+    assert order == ["announce_stop", "pool_save"]
