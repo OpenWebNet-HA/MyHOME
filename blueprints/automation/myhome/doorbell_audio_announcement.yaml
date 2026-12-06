@@ -1,0 +1,177 @@
+blueprint:
+  name: "MyHOME: Doorbell Audio Announcement"
+  description: >-
+    Broadcasts a spoken Text-to-Speech alert or doorbell audio clip across selected
+    MyHOME room amplifiers (`WHO=16`) via `myhome.announce` whenever someone rings
+    the BTicino entrance panel (`WHO=6` or `WHO=8` `myhome_doorbell_event`), then
+    atomically restores prior amplifier power, matrix sources, volumes, and groups.
+  domain: automation
+  source_url: https://github.com/OpenWebNet-HA/MyHOME/blob/master/blueprints/automation/myhome/doorbell_audio_announcement.yaml
+  input:
+    target_zones:
+      name: "Target Audio Zones"
+      description: "MyHOME room amplifier media players (or areas/labels) where the doorbell announcement should play."
+      selector:
+        target:
+          entity:
+            domain: media_player
+            integration: myhome
+    entrance_where:
+      name: "Entrance Panel Address Filter (Optional)"
+      description: "Optional OpenWebNet WHERE address (e.g. 4000 or 74) to restrict announcements to a specific entrance panel. Leave empty to trigger on any entrance panel."
+      default: ""
+      selector:
+        text:
+    announcement_mode:
+      name: "Announcement Mode"
+      description: "Choose spoken Text-to-Speech (with optional chime) or an audio clip / chime file only."
+      default: "tts"
+      selector:
+        select:
+          options:
+            - label: "Spoken TTS announcement (with optional chime)"
+              value: "tts"
+            - label: "Audio clip / chime only (media_content_id)"
+              value: "media"
+    tts_entity:
+      name: "TTS Entity (Optional)"
+      description: "Home Assistant Text-to-Speech entity used in TTS mode (leave empty to use your default TTS engine)."
+      default: ""
+      selector:
+        entity:
+          domain: tts
+    language:
+      name: "Default Phrase Language"
+      description: "Language for the built-in doorbell message when Custom Spoken Message is empty (English, Italiano, Nederlands, Deutsch, Français)."
+      default: "en"
+      selector:
+        select:
+          options:
+            - label: "English"
+              value: "en"
+            - label: "Italiano"
+              value: "it"
+            - label: "Nederlands"
+              value: "nl"
+            - label: "Deutsch"
+              value: "de"
+            - label: "Français"
+              value: "fr"
+    tts_language:
+      name: "TTS Engine Language Override (Optional)"
+      description: "Optional BCP-47 language override passed to the TTS engine (e.g. en-US, nl-NL, fr-FR, it-IT)."
+      default: ""
+      selector:
+        text:
+    custom_message:
+      name: "Custom Spoken Message (Optional)"
+      description: "Custom text spoken in TTS mode. Leave empty to use the built-in translated doorbell phrase."
+      default: ""
+      selector:
+        text:
+          multiline: true
+    pre_announce_url:
+      name: "Pre-Announce Chime URL (Optional)"
+      description: "Optional chime URL, /local/... path, or media-source:// URI merged ahead of the announcement into a single gapless stream."
+      default: ""
+      selector:
+        text:
+    media_content_id:
+      name: "Audio Clip Media Content ID (Audio Clip Mode)"
+      description: "Audio URL, /local/... path, or media-source:// URI played when Announcement Mode is set to Audio clip / chime only."
+      default: ""
+      selector:
+        text:
+    volume:
+      name: "Announcement Volume"
+      description: "Temporary amplifier volume (0.0–1.0) applied to targeted zones during the announcement."
+      default: 0.65
+      selector:
+        number:
+          min: 0.0
+          max: 1.0
+          step: 0.05
+          mode: slider
+    lead_in_ms:
+      name: "Lead-In Silence"
+      description: "Leading silence in milliseconds (0–2000 ms, default 500 ms) prepended when merging audio so warm Cast/network DAC output unmute never clips the opening chime."
+      default: 500
+      selector:
+        number:
+          min: 0
+          max: 2000
+          step: 50
+          unit_of_measurement: ms
+          mode: box
+    restore:
+      name: "Restore Previous State"
+      description: "Restore pre-announcement amplifier power, matrix sources, volumes, and speaker groups after playback."
+      default: true
+      selector:
+        boolean:
+    timeout:
+      name: "Playback Timeout"
+      description: "Maximum seconds to wait for announcement playback to finish before restoring hardware state (5–300 s)."
+      default: 60
+      selector:
+        number:
+          min: 5
+          max: 300
+          step: 1
+          unit_of_measurement: s
+          mode: box
+
+# Ignore repeated button presses while a doorbell announcement is already active
+mode: single
+max_exceeded: silent
+
+trigger:
+  - platform: event
+    event_type: myhome_doorbell_event
+
+variables:
+  entrance_filter: !input entrance_where
+  mode_val: !input announcement_mode
+  tts_entity_val: !input tts_entity
+  lang: !input language
+  tts_language_val: !input tts_language
+  custom_message_val: !input custom_message
+  pre_announce_val: !input pre_announce_url
+  media_id_val: !input media_content_id
+  volume_val: !input volume
+  lead_in_ms_val: !input lead_in_ms
+  restore_val: !input restore
+  timeout_val: !input timeout
+  i18n:
+    en: "Someone is at the front door."
+    it: "Qualcuno sta suonando al citofono."
+    nl: "Er staat iemand aan de voordeur."
+    de: "Es klingelt an der Haustür."
+    fr: "Quelqu'un sonne à la porte d'entrée."
+  resolved_message: >-
+    {{ custom_message_val | default('', true) | trim if custom_message_val | default('', true) | trim != '' else (i18n[lang] if lang in i18n else i18n['en']) }}
+
+condition:
+  - condition: template
+    value_template: >-
+      {{ entrance_filter | default('', true) | trim == '' or (trigger.event.data.where | default('', true) | string) == (entrance_filter | default('', true) | trim) }}
+  - condition: template
+    value_template: >-
+      {{ mode_val != 'media' or (media_id_val | default('', true) | trim != '') }}
+
+action:
+  - action: myhome.announce
+    target: !input target_zones
+    data: >-
+      {{
+        {
+          "volume": volume_val | float,
+          "lead_in_ms": lead_in_ms_val | int,
+          "restore": restore_val | bool,
+          "timeout": timeout_val | int
+        }
+        | combine({"media_content_id": media_id_val | default('', true) | trim} if mode_val == "media" else {"message": resolved_message})
+        | combine({"tts_entity": tts_entity_val | default('', true) | trim} if mode_val != "media" and tts_entity_val | default('', true) | trim != "" else {})
+        | combine({"language": tts_language_val | default('', true) | trim} if mode_val != "media" and tts_language_val | default('', true) | trim != "" else {})
+        | combine({"pre_announce_url": pre_announce_val | default('', true) | trim} if pre_announce_val | default('', true) | trim != "" else {})
+      }}
