@@ -363,7 +363,7 @@ async def test_turn_on_and_turn_off_with_active_decoder(hass, player, mock_gatew
         await player.async_turn_off()
         assert player.state == MediaPlayerState.OFF
         mock_call.assert_called_once_with(
-            "media_player", "media_stop", {"entity_id": "media_player.squeezelite_1"}
+            "media_player", "media_stop", {"entity_id": "media_player.squeezelite_1"}, blocking=True
         )
         mock_pool.release.assert_called_once_with(player.entity_id)
         assert player._active_decoder is None
@@ -2145,7 +2145,7 @@ async def test_member_holding_decoder_releases_when_joining_group(hass, mock_gat
     with patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock) as mock_service:
         await z1.async_join_players(["media_player.zone22"])
         mock_service.assert_called_with(
-            "media_player", "media_stop", {"entity_id": "media_player.streamer2"}
+            "media_player", "media_stop", {"entity_id": "media_player.streamer2"}, blocking=True
         )
 
     assert z2._active_decoder is None
@@ -2644,7 +2644,7 @@ async def test_join_stops_the_decoder_a_joining_zone_held(hass, mock_gateway):
         await leader.async_join_players(["media_player.zone22"])
 
     service.assert_called_once_with(
-        "media_player", "media_stop", {"entity_id": "media_player.dec1"}
+        "media_player", "media_stop", {"entity_id": "media_player.dec1"}, blocking=True
     )
     assert joiner._active_decoder is None
     assert pool.get_assignment("media_player.zone22") is None
@@ -4308,7 +4308,9 @@ async def test_last_room_off_still_stops_and_releases_the_decoder(hass, mock_gat
 
     with patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock) as mock_service:
         await z2.async_turn_off()
-        mock_service.assert_called_with("media_player", "media_stop", {"entity_id": "media_player.streamer"})
+        mock_service.assert_called_with(
+            "media_player", "media_stop", {"entity_id": "media_player.streamer"}, blocking=True
+        )
     assert pool.get_assignment("media_player.zone2") is None
     assert z2._active_decoder is None
 
@@ -4920,7 +4922,7 @@ async def test_solo_leader_source_switch_releases_and_stops_decoder(hass, mock_g
         leader.handle_event(OWNSoundEvent.parse("*16*3*121##"))
         await hass.async_block_till_done()
         mock_service.assert_called_with(
-            "media_player", "media_stop", {"entity_id": "media_player.streamer"}
+            "media_player", "media_stop", {"entity_id": "media_player.streamer"}, blocking=True
         )
 
     assert leader._active_decoder is None
@@ -5436,10 +5438,14 @@ async def test_who22_routing_listener_updates_zone_source_on_hl4684_wake(hass, m
     assert zone21.source == "Radio"
     assert zone21.state == MediaPlayerState.OFF
 
+    # Pre-stamp stale Source 1 route; incoming WHO=22 switch to Source 2 must evict it
+    runtime.routing_recent["*16*3*121##"] = 123.0
+
     # 93 rx *22*23#4#2*5#2#2## (+118 ms: Amplifier 21 wakes on stored Source 2; bt_difson omits *16*3*122##!)
     listener(OWNMessage.parse("*22*23#4#2*5#2#2##"))
     assert zone21.source == "TV"
     assert zone21.state == MediaPlayerState.OFF
+    assert "*16*3*121##" not in runtime.routing_recent
 
     # 97 rx *16*3*21##, 98 rx *#16*21*1*16##
     zone21.handle_event(OWNSoundEvent.parse("*16*3*21##"))
@@ -5895,6 +5901,112 @@ async def test_auto_turn_off_rechecks_companion_playing_before_killing(hass, moc
     await asyncio.sleep(0)
     mock_gateway.send.assert_not_awaited()
     assert zone._attr_state == MediaPlayerState.ON
+
+
+@pytest.mark.asyncio
+async def test_stop_decoder_blocking_and_failed_companion_falls_back_to_hw_pause(
+    hass, mock_gateway
+):
+    """Audit #2: _async_call_decoder_service uses blocking=True; failed companion stop falls back to hw pause."""
+    from homeassistant.const import ATTR_SUPPORTED_FEATURES
+
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    pool = DecoderPool(
+        hass,
+        {"media_player.hw_cambridge": 2},
+        companion_map={"media_player.hw_cambridge": "media_player.cast_mxn10"},
+    )
+    runtime.decoder_pool = pool
+    zone = _create_test_zone(hass, mock_gateway, runtime, "21", "media_player.audio_zone_21")
+    zone._attr_state = MediaPlayerState.ON
+    zone._active_decoder = "media_player.hw_cambridge"
+
+    hass.states.async_set(
+        "media_player.cast_mxn10",
+        MediaPlayerState.PLAYING,
+        {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.STOP)},
+    )
+    hass.states.async_set(
+        "media_player.hw_cambridge",
+        MediaPlayerState.PLAYING,
+        {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.PAUSE)},
+    )
+
+    calls: list[tuple[tuple, dict]] = []
+
+    async def _fail_companion(domain, service, data, **kwargs):
+        calls.append(((domain, service, data), kwargs))
+        if data["entity_id"] == "media_player.cast_mxn10":
+            raise RuntimeError("cast socket dead")
+
+    with patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_fail_companion):
+        await zone._async_stop_decoder("media_player.hw_cambridge")
+
+    assert calls == [
+        (("media_player", "media_stop", {"entity_id": "media_player.cast_mxn10"}), {"blocking": True}),
+        (("media_player", "media_pause", {"entity_id": "media_player.hw_cambridge"}), {"blocking": True}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_non_tuner_source_off_and_unconfigured_source_evict_routing_recent(
+    hass, mock_gateway
+):
+    """Audit #11: non-tuner WHO=16/22 source-OFF and S5..S9 routing evict stale routing_recent stamps."""
+    from types import SimpleNamespace
+
+    from custom_components.myhome.media_player_routing import (
+        parse_source_off_address,
+        source_off_cache_listener,
+    )
+
+    # 1. parse_source_off_address branches (WHO=16 valid/invalid, WHO=22 valid/invalid, non-off, other WHO)
+    assert parse_source_off_address(OWNSoundEvent.parse("*16*3*102##")) is None
+    assert parse_source_off_address(OWNSoundEvent.parse("*16*13*102##")) == "102"
+    assert parse_source_off_address(OWNSoundEvent.parse("*16*13*21##")) is None
+    assert parse_source_off_address(OWNSoundEvent.parse("*16*13*100##")) is None
+    assert (
+        parse_source_off_address(
+            SimpleNamespace(who="22", is_off=True, where="2", where_param=["2"])
+        )
+        == "102"
+    )
+    assert (
+        parse_source_off_address(
+            SimpleNamespace(who="22", is_off=True, where="3", where_param=["1", "1"])
+        )
+        is None
+    )
+    assert parse_source_off_address(SimpleNamespace(who="1", is_off=True, where="102")) is None
+
+    # 2. source_off_cache_listener evicts *16*3*102## on both WHO=16 and WHO=22 source-OFF
+    routing_recent: dict[str, float] = {"*16*3*102##": 100.0, "*16*3*122##": 100.0}
+    listener = source_off_cache_listener(routing_recent)
+    listener(OWNSoundEvent.parse("*16*3*102##"))
+    assert "*16*3*102##" in routing_recent
+
+    listener(OWNSoundEvent.parse("*16*13*102##"))
+    assert "*16*3*102##" not in routing_recent
+    assert "*16*3*122##" in routing_recent
+
+    routing_recent["*16*3*102##"] = 101.0
+    listener(SimpleNamespace(who="22", is_off=True, where="5", where_param=["2", "2"]))
+    assert "*16*3*102##" not in routing_recent
+
+    # 3. Unconfigured source S5..S9 routing (WHO=16 *16*3*125## and WHO=22 *22*23#4#2*5#2#5##)
+    #    evicts stale S1..S4 routing stamps for that environment
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    zone = _create_test_zone(hass, mock_gateway, runtime, "21", "media_player.audio_zone_21")
+    zone._attr_state = MediaPlayerState.ON
+
+    runtime.routing_recent["*16*3*122##"] = 200.0
+    zone.handle_event(OWNSoundEvent.parse("*16*3*125##"))
+    assert "*16*3*122##" not in runtime.routing_recent
+
+    runtime.routing_recent["*16*3*122##"] = 201.0
+    zone.handle_event(OWNMessage.parse("*22*23#4#2*5#2#5##"))
+    assert "*16*3*122##" not in runtime.routing_recent
+
 
 
 

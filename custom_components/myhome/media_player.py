@@ -141,6 +141,7 @@ from .media_player_routing import (
     parse_routing_address,
     parse_who22_routing,
     route_pseudo_zones,
+    source_off_cache_listener,
     who22_routing_listener,
     zone_environment,
 )
@@ -273,6 +274,13 @@ async def async_setup_entry(
             hass,
             f"myhome_message_{mac}",
             who22_routing_listener(runtime.router, discovery.known),
+        )
+    )
+    config_entry.async_on_unload(
+        async_dispatcher_connect(
+            hass,
+            f"myhome_message_{mac}",
+            source_off_cache_listener(runtime.routing_recent),
         )
     )
 
@@ -1126,7 +1134,9 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                     trigger_auto_join = True
             else:
                 # The F441M has inputs S1-S4; anything else is not a source
-                # this zone can be on, so the label is left as it was.
+                # this zone can be on, so the label is left as it was, while
+                # stale S1-S4 routing stamps for this environment are evicted.
+                self._evict_env_routing_recent(environment, keep_source=None)
                 LOGGER.debug(
                     "%s: ignoring routing to matrix source %d outside S1-S%d",
                     self.entity_id,

@@ -205,10 +205,10 @@ class ZoneDecoderLayer(ZoneSourceLayer):
     async def _async_call_decoder_service(
         self, entity_id: str, service: str
     ) -> bool:
-        """Best-effort call of a media_player service on a backend decoder."""
+        """Best-effort blocking call of a media_player service on a backend decoder."""
         try:
             await self.hass.services.async_call(
-                "media_player", service, {"entity_id": entity_id}
+                "media_player", service, {"entity_id": entity_id}, blocking=True
             )
             return True
         except Exception as err:
