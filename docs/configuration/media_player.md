@@ -509,15 +509,15 @@ Every gateway runs a dedicated `AnnouncementCoordinator` (`asyncio.Lock` + bound
 ```mermaid
 stateDiagram-v2
     [*] --> IDLE
-    IDLE --> COALESCING: play_media(announce=True)\n(50 ms context window)
-    COALESCING --> QUEUED: Window elapsed\n(merged zones / leader expansion)
-    IDLE --> QUEUED: myhome.announce
-    QUEUED --> SNAPSHOTTING: Acquire per-gateway asyncio.Lock
-    SNAPSHOTTING --> PREPARING: Snapshot zones, envs, pool books & upstream playback\nSet _announcing=True & cancel anti-hiss/pending-off\nPause active MA sync_group/player (or stop decoder)
-    PREPARING --> PLAYING: Parallel:\n(A) Resolve TTS/media + optional ffmpeg merge (lead_in_ms=500)\n(B) Wake decoder + feed gain; silence non-targeted group rooms;\n    wake OFF targets, route envs, set vol; await written Futures + 0.5 s settle
-    PLAYING --> RESTORING: Unique-token start confirmed + min duration floor\n+ idle debounce (or timeout/error)
-    PREPARING --> RESTORING: Failure / Cancellation (guaranteed finally)
-    RESTORING --> IDLE: Revoke token + stop decoder\nRestore routes, volumes (incl. OFF amps), OFF power & silenced wakes\nAwait restore written Futures while _announcing=True\nRestore pool books & clear _announcing=False\nResume MA / Radio / direct stream (or arm anti-hiss if idle)\nRelease lock
+    IDLE --> COALESCING : play_media announce (50 ms window)
+    COALESCING --> QUEUED : Window elapsed (merged targets)
+    IDLE --> QUEUED : myhome.announce
+    QUEUED --> SNAPSHOTTING : Acquire per-gateway lock
+    SNAPSHOTTING --> PREPARING : Snapshot zones, scoped pool books & upstream
+    PREPARING --> PLAYING : Parallel ffmpeg merge + bus ACK + 0.5s settle
+    PLAYING --> RESTORING : Playback floor + idle debounce (or timeout)
+    PREPARING --> RESTORING : Error or cancellation
+    RESTORING --> IDLE : Revoke token, stop decoder, restore bus & books, resume upstream
 ```
 
 ### Multi-Target `tts.speak` Coalescing & Group Expansion
