@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import math
 import os
 import secrets
@@ -21,6 +22,7 @@ import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urljoin, urlparse
 
 import aiohttp
 from aiohttp import web
@@ -40,6 +42,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.http import HomeAssistantView
+from homeassistant.helpers.network import NoURLAvailableError, get_url
 from OWNd.message import OWNSoundCommand
 
 from .command_delivery import COMMAND_DELIVERY_TIMEOUT, _consume_future_exception
@@ -62,6 +65,7 @@ if TYPE_CHECKING:
 
 ANNOUNCE_AUDIO_URL_BASE = "/api/myhome/announce"
 MAX_AUDIO_DOWNLOAD_BYTES = 25 * 1024 * 1024
+MAX_AUDIO_REDIRECTS = 5
 AUDIO_DOWNLOAD_TIMEOUT = 15.0
 FFMPEG_TIMEOUT = 30.0
 ANNOUNCE_START_BUDGET_IDLE = 8.0
@@ -71,6 +75,7 @@ ANNOUNCE_TAIL_OUT_DELAY = 0.35
 ANNOUNCE_RESTORE_BUS_TIMEOUT = 10.0
 CAST_DEFAULT_RECEIVER_APP_ID = "CC1AD845"
 _EPHEMERAL_URL_MARKERS = ("/api/tts_proxy/", f"{ANNOUNCE_AUDIO_URL_BASE}/")
+_PLAYLIST_PREFIXES = (b"ffconcat", b"#extm3u")
 _DECODER_PLAYING_STATES = DECODER_PLAYING_STATES
 
 
@@ -88,6 +93,7 @@ class ZoneAnnouncementSnapshot:
     volume_level: float | None
     is_muted: bool
     active_decoder: str | None
+    had_pending_off: bool = False
 
 
 @dataclass(frozen=True)
@@ -132,6 +138,11 @@ class _CoalesceBucket:
     timer: asyncio.TimerHandle | None = None
 
 
+def _is_safe_decimal(value: str) -> bool:
+    """Return True for bounded ASCII decimal integers safe for ``int()``."""
+    return value.isascii() and value.isdecimal() and len(value) <= 16
+
+
 def _parse_byte_range(header: str, total: int) -> tuple[int, int] | None:
     """Parse a single RFC 9110 ``bytes=...`` Range header for ``total`` bytes."""
     if total <= 0 or not header.startswith("bytes="):
@@ -141,20 +152,20 @@ def _parse_byte_range(header: str, total: int) -> tuple[int, int] | None:
         return None
     start_s, end_s = spec.split("-", 1)
     if start_s == "":
-        if not end_s.isdigit():
+        if not _is_safe_decimal(end_s):
             return None
         suffix = int(end_s)
         if suffix <= 0:
             return None
         return (max(0, total - suffix), total - 1)
-    if not start_s.isdigit():
+    if not _is_safe_decimal(start_s):
         return None
     start = int(start_s)
     if start >= total:
         return None
     if end_s == "":
         return (start, total - 1)
-    if not end_s.isdigit():
+    if not _is_safe_decimal(end_s):
         return None
     end = min(int(end_s), total - 1)
     return (start, end) if end >= start else None
@@ -212,6 +223,7 @@ class MyHOMEAnnounceAudioView(HomeAssistantView):
                 "Content-Length": str(len(data)),
                 "Accept-Ranges": "bytes",
                 "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
             },
         )
 
@@ -240,6 +252,7 @@ class MyHOMEAnnounceAudioView(HomeAssistantView):
                     "Content-Range": f"bytes {start}-{end}/{total}",
                     "Accept-Ranges": "bytes",
                     "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
                 },
             )
         return web.Response(
@@ -250,6 +263,7 @@ class MyHOMEAnnounceAudioView(HomeAssistantView):
                 "Content-Length": str(total),
                 "Accept-Ranges": "bytes",
                 "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
             },
         )
 
@@ -277,22 +291,67 @@ async def _resolve_ffmpeg_binary(hass: HomeAssistant) -> str | None:
     return await hass.async_add_executor_job(shutil.which, "ffmpeg")
 
 
+def _is_local_or_private_host(hostname: str) -> bool:
+    """Return True if ``hostname`` is loopback, private, link-local, or local-only."""
+    host = hostname.strip().rstrip(".").lower()
+    if host in ("localhost", "supervisor", "hassio", "homeassistant") or host.endswith(
+        (".local", ".localhost", ".internal")
+    ):
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_unspecified
+        or addr.is_reserved
+    )
+
+
 async def _async_download_audio(hass: HomeAssistant, url: str) -> bytes:
-    """Download audio bytes from an ``http://`` or ``https://`` URL with size bounds."""
-    if not url.startswith(("http://", "https://")):
+    """Download audio bytes from an ``http://`` or ``https://`` URL with safety bounds."""
+    parsed_initial = urlparse(url)
+    if parsed_initial.scheme not in ("http", "https") or not parsed_initial.hostname:
         raise ValueError(f"Unsupported audio URL scheme: {url}")
+    initial_is_public = not _is_local_or_private_host(parsed_initial.hostname)
     session = async_get_clientsession(hass)
     timeout = aiohttp.ClientTimeout(total=AUDIO_DOWNLOAD_TIMEOUT)
-    async with session.get(url, timeout=timeout) as resp:
-        resp.raise_for_status()
-        buf = bytearray()
-        async for chunk in resp.content.iter_chunked(65536):
-            buf.extend(chunk)
-            if len(buf) > MAX_AUDIO_DOWNLOAD_BYTES:
-                raise ValueError("Announcement audio exceeds 25 MB safety limit")
-    if not buf:
-        raise ValueError("Announcement audio response is empty")
-    return bytes(buf)
+    current_url = url
+
+    for _ in range(MAX_AUDIO_REDIRECTS + 1):
+        async with session.get(
+            current_url, timeout=timeout, allow_redirects=False
+        ) as resp:
+            if resp.status in (301, 302, 303, 307, 308):
+                location = resp.headers.get("Location")
+                next_url = urljoin(current_url, location) if location else ""
+                parsed_next = urlparse(next_url)
+                if parsed_next.scheme not in ("http", "https") or not parsed_next.hostname:
+                    raise ValueError(f"Unsupported redirect URL: {next_url}")
+                if initial_is_public and _is_local_or_private_host(parsed_next.hostname):
+                    raise ValueError(
+                        f"Blocked redirect to private or local address: {parsed_next.hostname}"
+                    )
+                current_url = next_url
+                continue
+            resp.raise_for_status()
+            buf = bytearray()
+            async for chunk in resp.content.iter_chunked(65536):
+                buf.extend(chunk)
+                if len(buf) > MAX_AUDIO_DOWNLOAD_BYTES:
+                    raise ValueError("Announcement audio exceeds 25 MB safety limit")
+            if not buf:
+                raise ValueError("Announcement audio response is empty")
+            head = bytes(buf[:32]).lstrip().lower()
+            if head.startswith(_PLAYLIST_PREFIXES):
+                raise ValueError("Announcement audio payload must not be a playlist")
+            return bytes(buf)
+
+    raise ValueError("Announcement audio exceeded maximum redirect hops")
 
 
 def _write_temp_clips(clips: list[tuple[str, bytes]]) -> tuple[str, list[str]]:
@@ -332,7 +391,7 @@ def _build_ffmpeg_args(
         "error",
         "-y",
         "-protocol_whitelist",
-        "file,pipe",
+        "file",
     ]
     for path in input_paths:
         args.extend(["-i", path])
@@ -410,10 +469,12 @@ async def async_merge_audio_stream(
         )
         try:
             _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=FFMPEG_TIMEOUT)
-        except TimeoutError:
+        except BaseException as err:
             proc.kill()
             await proc.wait()
-            raise RuntimeError("ffmpeg merge timed out") from None
+            if isinstance(err, TimeoutError):
+                raise RuntimeError("ffmpeg merge timed out") from None
+            raise
         if proc.returncode != 0:
             err_msg = stderr_bytes.decode("utf-8", errors="replace").strip()
             raise RuntimeError(f"ffmpeg exited with {proc.returncode}: {err_msg}")
@@ -524,15 +585,48 @@ def _snapshot_upstream_playback(
 
 def _normalize_extra_volume(extra: Mapping[str, Any]) -> float | None:
     """Normalize HA ``extra['volume']`` (0..1) or MA ``extra['announce_volume']`` (0..100)."""
-    raw = extra.get("volume")
-    if raw is None:
-        raw = extra.get("announce_volume")
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
-        return None
-    val = float(raw)
-    if val > 1.0:
-        val = val / 100.0
-    return max(0.0, min(1.0, val))
+    if (raw := extra.get("volume")) is not None:
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+            return None
+        val = float(raw)
+        if val > 1.0:
+            val = val / 100.0
+        return max(0.0, min(1.0, val))
+    if (raw := extra.get("announce_volume")) is not None:
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+            return None
+        return max(0.0, min(1.0, float(raw) / 100.0))
+    return None
+
+
+def _build_announce_clip_url(hass: HomeAssistant, url_path: str) -> str:
+    """Build an absolute clip URL without appending HA ``?authSig=`` query parameters."""
+    try:
+        base = get_url(hass)
+    except NoURLAvailableError:
+        return async_process_play_media_url(hass, url_path)
+    return f"{base.rstrip('/')}{url_path}"
+
+
+def _muted_decoder_entities(
+    hass: HomeAssistant, decoder_id: str, target_decoder: str
+) -> list[str]:
+    """Return backend decoder entities currently reporting ``is_volume_muted=True``."""
+    entities = [target_decoder]
+    if decoder_id != target_decoder:
+        entities.append(decoder_id)
+    return [
+        eid
+        for eid in entities
+        if (st := hass.states.get(eid)) is not None
+        and st.attributes.get("is_volume_muted") is True
+    ]
+
+
+def _safe_write_zone_state(zone: MyHOMEMediaPlayer) -> None:
+    """Publish zone state unless the entity was already removed or detached."""
+    if not getattr(zone, "_has_been_removed", False) and zone.hass is not None:
+        zone.async_write_ha_state()
 
 
 def _explicitly_supports_feature(
@@ -575,7 +669,9 @@ class AnnouncementCoordinator:
         self._entry_title = entry_title
         self._lock = asyncio.Lock()
         self._pending_count = 0
-        self._active_task: asyncio.Task[None] | None = None
+        self._active_task: asyncio.Task[Any] | None = None
+        self._waiter_tasks: set[asyncio.Task[Any]] = set()
+        self._cleanup_task: asyncio.Task[None] | None = None
         self._externally_turned_off: set[str] = set()
         self._coalesce_buckets: dict[tuple[Any, ...], _CoalesceBucket] = {}
         self._coalesce_tasks: set[asyncio.Task[None]] = set()
@@ -585,8 +681,22 @@ class AnnouncementCoordinator:
         """Record a manual wall-switch OFF received during an active announcement."""
         self._externally_turned_off.add(entity_id)
 
+    def _is_stopped(self) -> bool:
+        """Return True once :meth:`async_stop` has been called."""
+        return self._stopped
+
+    def _ensure_queue_capacity(self) -> None:
+        """Raise translated ``HomeAssistantError`` if pending + coalescing jobs hit cap."""
+        if self._pending_count + len(self._coalesce_buckets) >= MAX_PENDING_ANNOUNCEMENTS:
+            raise HomeAssistantError(
+                f"Announcement queue is full (maximum {MAX_PENDING_ANNOUNCEMENTS} pending)",
+                translation_domain=DOMAIN,
+                translation_key="announce_queue_full",
+                translation_placeholders={"max_pending": str(MAX_PENDING_ANNOUNCEMENTS)},
+            )
+
     async def async_stop(self) -> None:
-        """Cancel pending coalesce windows and any active announcement during unload."""
+        """Cancel pending coalesce windows, queued waiters, and active announcement on unload."""
         self._stopped = True
         for bucket in list(self._coalesce_buckets.values()):
             if bucket.timer is not None:
@@ -595,13 +705,17 @@ class AnnouncementCoordinator:
                 if not waiter.done():
                     waiter.cancel()
         self._coalesce_buckets.clear()
-        tasks_to_cancel: list[asyncio.Task[None]] = list(self._coalesce_tasks)
+        tasks_to_cancel: set[asyncio.Task[Any]] = set(self._coalesce_tasks) | set(
+            self._waiter_tasks
+        )
         if self._active_task is not None and not self._active_task.done():
-            tasks_to_cancel.append(self._active_task)
+            tasks_to_cancel.add(self._active_task)
         for task in tasks_to_cancel:
             task.cancel()
         if tasks_to_cancel:
             await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
+        if self._cleanup_task is not None and not self._cleanup_task.done():
+            await asyncio.gather(self._cleanup_task, return_exceptions=True)
 
     async def async_enqueue_entity_announce(
         self,
@@ -613,6 +727,8 @@ class AnnouncementCoordinator:
         extra: Mapping[str, Any],
     ) -> None:
         """Coalesce concurrent ``play_media(..., announce=True)`` calls within 50 ms."""
+        if self._stopped:
+            return
         volume = _normalize_extra_volume(extra)
         pre_raw = extra.get("pre_announce_url")
         pre_announce_url = str(pre_raw).strip() if isinstance(pre_raw, str) and pre_raw.strip() else None
@@ -634,17 +750,27 @@ class AnnouncementCoordinator:
             else DEFAULT_ANNOUNCE_LEAD_IN_MS
         )
         from_ma = bool(extra.get("announce_volume") is not None or extra.get("pre_announce") is not None)
+        norm_media_type = media_type or MediaType.MUSIC
 
-        key = (context_id, media_id, pre_announce_url, volume)
+        key = (
+            context_id,
+            media_id,
+            norm_media_type,
+            pre_announce_url,
+            volume,
+            restore,
+            lead_in_ms,
+        )
         loop = asyncio.get_running_loop()
         waiter: asyncio.Future[None] = loop.create_future()
 
         bucket = self._coalesce_buckets.get(key)
         if bucket is None:
+            self._ensure_queue_capacity()
             request = AnnouncementRequest(
                 target_zones=entity_ids,
                 media_content_id=media_id,
-                media_content_type=media_type or MediaType.MUSIC,
+                media_content_type=norm_media_type,
                 pre_announce_url=pre_announce_url,
                 volume=volume,
                 restore=restore,
@@ -658,7 +784,7 @@ class AnnouncementCoordinator:
             @callback
             def _flush() -> None:
                 flushed = self._coalesce_buckets.pop(key, None)
-                if flushed is not None:
+                if flushed is not None and not self._stopped:
                     task = self._hass.async_create_task(
                         self._run_coalesced_bucket(flushed),
                         "myhome_announce_coalesced",
@@ -701,22 +827,25 @@ class AnnouncementCoordinator:
 
     async def async_announce(self, request: AnnouncementRequest) -> None:
         """Queue and execute one announcement request under the per-gateway lock."""
-        if self._pending_count >= MAX_PENDING_ANNOUNCEMENTS:
-            raise HomeAssistantError(
-                f"Announcement queue is full (maximum {MAX_PENDING_ANNOUNCEMENTS} pending)",
-                translation_domain=DOMAIN,
-                translation_key="announce_queue_full",
-                translation_placeholders={"max_pending": str(MAX_PENDING_ANNOUNCEMENTS)},
-            )
+        if self._stopped:
+            return
+        self._ensure_queue_capacity()
         self._pending_count += 1
+        cur_task = asyncio.current_task()
+        if cur_task is not None:
+            self._waiter_tasks.add(cur_task)
         try:
             async with self._lock:
-                self._active_task = asyncio.current_task()
+                if self._is_stopped():
+                    return
+                self._active_task = cur_task
                 try:
                     await self._async_execute(request)
                 finally:
                     self._active_task = None
         finally:
+            if cur_task is not None:
+                self._waiter_tasks.discard(cur_task)
             self._pending_count -= 1
 
     async def _async_resolve_media_url(
@@ -727,7 +856,7 @@ class AnnouncementCoordinator:
         language: str | None,
         tts_options: dict[str, Any] | None,
         media_id: str | None,
-        target_zone_id: str,
+        target_media_player: str,
     ) -> str:
         """Resolve a TTS message, ``media-source://`` URI, or relative path into a full URL."""
         raw_id = media_id
@@ -753,7 +882,7 @@ class AnnouncementCoordinator:
         resolved_url = raw_id
         if is_media_source_id(raw_id):
             try:
-                sourced = await async_resolve_media(self._hass, raw_id, target_zone_id)
+                sourced = await async_resolve_media(self._hass, raw_id, target_media_player)
                 resolved_url = sourced.url
             except Exception as err:
                 raise HomeAssistantError(
@@ -767,7 +896,7 @@ class AnnouncementCoordinator:
     async def _async_prepare_media(
         self,
         request: AnnouncementRequest,
-        leader_id: str,
+        target_decoder: str,
         tokens_to_revoke: list[str],
     ) -> tuple[list[str], float | None]:
         """Resolve URLs and optionally merge into one unique-token MP3 stream.
@@ -782,7 +911,7 @@ class AnnouncementCoordinator:
             language=request.language,
             tts_options=request.tts_options,
             media_id=request.media_content_id,
-            target_zone_id=leader_id,
+            target_media_player=target_decoder,
         )
         urls_to_merge: list[str] = []
         if request.pre_announce_url:
@@ -792,15 +921,29 @@ class AnnouncementCoordinator:
                 language=None,
                 tts_options=None,
                 media_id=request.pre_announce_url,
-                target_zone_id=leader_id,
+                target_media_player=target_decoder,
             )
             urls_to_merge.append(pre_url)
         urls_to_merge.append(main_url)
 
         if request.pre_announce_url or request.lead_in_ms > 0:
-            merged = await async_merge_audio_stream(
-                self._hass, urls_to_merge, request.lead_in_ms
-            )
+            try:
+                merged = await async_merge_audio_stream(
+                    self._hass, urls_to_merge, request.lead_in_ms
+                )
+            except (ValueError, RuntimeError, aiohttp.ClientError) as err:
+                if not request.pre_announce_url:
+                    LOGGER.debug(
+                        "MyHOME announce: single-clip merge failed (%s); falling back to unmerged playback",
+                        err,
+                    )
+                    return urls_to_merge, None
+                raise HomeAssistantError(
+                    f"Unable to prepare announcement audio: {err}",
+                    translation_domain=DOMAIN,
+                    translation_key="announce_tts_unavailable",
+                    translation_placeholders={"reason": str(err)},
+                ) from err
             if merged is not None:
                 mp3_bytes, duration = merged
                 view = async_register_announce_audio_view(self._hass)
@@ -808,7 +951,7 @@ class AnnouncementCoordinator:
                     mp3_bytes, ttl=max(60.0, duration + 30.0)
                 )
                 tokens_to_revoke.append(token)
-                full_url = async_process_play_media_url(self._hass, url_path)
+                full_url = _build_announce_clip_url(self._hass, url_path)
                 return [full_url], duration
         return urls_to_merge, None
 
@@ -855,7 +998,7 @@ class AnnouncementCoordinator:
         dec_state = self._hass.states.get(target_decoder)
         if dec_state is not None and dec_state.state == MediaPlayerState.OFF:
             await self._hass.services.async_call(
-                "media_player", "turn_on", {"entity_id": target_decoder}
+                "media_player", "turn_on", {"entity_id": target_decoder}, blocking=True
             )
             for _ in range(10):
                 await asyncio.sleep(0.5)
@@ -873,19 +1016,32 @@ class AnnouncementCoordinator:
         target_decoder: str,
         decoder_source: int,
         touched_envs: set[str],
+        unmuted_decoders: list[str],
     ) -> None:
-        """Wake decoder, silence unselected streaming zones, wake/route/volume targets."""
+        """Wake/unmute decoder, silence unselected streaming zones, wake/route/volume targets."""
         await self._async_wake_decoder(target_decoder)
         await leader._async_apply_decoder_feed_volume(decoder_id, suppress_errors=True)
+        for eid in _muted_decoder_entities(self._hass, decoder_id, target_decoder):
+            with contextlib.suppress(Exception):
+                await self._hass.services.async_call(
+                    "media_player",
+                    "volume_mute",
+                    {"entity_id": eid, "is_volume_muted": False},
+                    blocking=True,
+                )
+                unmuted_decoders.append(eid)
 
         futures: list[asyncio.Future[Any]] = []
         woke_or_routed = False
+        target_ids = {z.entity_id for z in target_zones}
 
         # 1. Physically silence non-targeted ON zones of an interrupted streaming group
         #    while holding HA state non-OFF so Music Assistant never dissolves its sync_group.
         for snap in snapshots.values():
             if snap.temporarily_silenced:
-                zone = self._runtime.media_players[snap.entity_id]
+                zone = self._runtime.media_players.get(snap.entity_id)
+                if zone is None:
+                    continue
                 zone._wake_off_sent_at = time.monotonic()
                 await self._async_send_frame(
                     zone,
@@ -921,7 +1077,11 @@ class AnnouncementCoordinator:
             if routing_address(zone._where, decoder_source) is not None:
                 touched_envs.add(env)
                 env_needs_route = any(
-                    s.environment == env and s.source_num != decoder_source
+                    s.environment == env
+                    and (
+                        s.source_num != decoder_source
+                        or (s.entity_id in target_ids and (not s.was_on or s.was_parked))
+                    )
                     for s in snapshots.values()
                 )
                 if env_needs_route:
@@ -938,7 +1098,12 @@ class AnnouncementCoordinator:
                 route_frame = f"*16*3*1{env}{decoder_source}##"
                 self._runtime.routing_recent[route_frame] = now
                 await self._async_send_frame(zone, OWNSoundCommand(route_frame), futures)
-                zone._attr_source = zone._source_label(decoder_source)
+                label = zone._source_label(decoder_source)
+                for snap in snapshots.values():
+                    if snap.environment == env:
+                        co_zone = self._runtime.media_players.get(snap.entity_id)
+                        if co_zone is not None:
+                            co_zone._attr_source = label
 
         # 4. Temporary announcement volume on targeted zones where needed.
         if request.volume is not None:
@@ -1089,10 +1254,16 @@ class AnnouncementCoordinator:
             )
             if orig_src is not None and orig_src != decoder_source:
                 env_zone = next(
-                    self._runtime.media_players[s.entity_id]
-                    for s in snapshots.values()
-                    if s.environment == env
+                    (
+                        z
+                        for s in snapshots.values()
+                        if s.environment == env
+                        and (z := self._runtime.media_players.get(s.entity_id)) is not None
+                    ),
+                    None,
                 )
+                if env_zone is None:
+                    continue
                 if orig_src not in restored_sources:
                     restored_sources.add(orig_src)
                     src_frame = f"*16*3*{100 + orig_src}##"
@@ -1101,47 +1272,61 @@ class AnnouncementCoordinator:
                 route_frame = f"*16*3*1{env}{orig_src}##"
                 self._runtime.routing_recent[route_frame] = time.monotonic()
                 await self._async_send_frame(env_zone, OWNSoundCommand(route_frame), futures)
+                label = env_zone._source_label(orig_src)
                 for s in snapshots.values():
                     if s.environment == env:
-                        self._runtime.media_players[s.entity_id]._attr_source = (
-                            env_zone._source_label(orig_src)
-                        )
+                        co_zone = self._runtime.media_players.get(s.entity_id)
+                        if co_zone is not None:
+                            co_zone._attr_source = label
 
         # 2. Restore hardware volumes on all targeted zones (including originally-OFF amps!).
         if request.volume is not None:
             for zone in target_zones:
+                if self._runtime.media_players.get(zone.entity_id) is None:
+                    continue
                 snap = snapshots[zone.entity_id]
-                if snap.volume_level is not None:
+                if snap.is_muted:
+                    await self._async_send_frame(
+                        zone, OWNSoundCommand.set_volume(zone._where, 0), futures
+                    )
+                    zone._attr_volume_level = 0.0
+                elif snap.volume_level is not None:
                     orig_hw = max(0, min(31, int(round(snap.volume_level * 31.0))))
                     await self._async_send_frame(
                         zone, OWNSoundCommand.set_volume(zone._where, orig_hw), futures
                     )
                     zone._attr_volume_level = snap.volume_level
 
-        # 3. Restore amplifier power state (OFF/parked off, silenced rooms woken, ON kept ON).
+        # 3. Restore amplifier power state (OFF/parked/grace off, silenced woken, ON kept ON).
         for snap in snapshots.values():
-            zone = self._runtime.media_players[snap.entity_id]
+            restored_zone = self._runtime.media_players.get(snap.entity_id)
+            if restored_zone is None:
+                continue
             if not snap.was_on or snap.was_parked:
-                if snap.entity_id in target_ids:
+                if snap.entity_id in target_ids or snap.had_pending_off:
+                    restored_zone._wake_off_sent_at = time.monotonic()
                     await self._async_send_frame(
-                        zone, OWNSoundCommand.turn_off(zone._where), futures
+                        restored_zone,
+                        OWNSoundCommand.turn_off(restored_zone._where),
+                        futures,
+                        stamp_wake_echo=True,
                     )
-                zone._attr_state = MediaPlayerState.OFF
-                zone._parked = snap.was_parked
+                restored_zone._attr_state = MediaPlayerState.OFF
+                restored_zone._parked = snap.was_parked
             elif snap.entity_id not in self._externally_turned_off:
                 if snap.temporarily_silenced:
-                    zone._wake_off_sent_at = time.monotonic()
+                    restored_zone._wake_off_sent_at = time.monotonic()
                     await self._async_send_frame(
-                        zone,
-                        OWNSoundCommand.turn_off(zone._where),
+                        restored_zone,
+                        OWNSoundCommand.turn_off(restored_zone._where),
                         futures,
                         stamp_wake_echo=True,
                     )
                     await self._async_send_frame(
-                        zone, OWNSoundCommand.turn_on(zone._where), futures
+                        restored_zone, OWNSoundCommand.turn_on(restored_zone._where), futures
                     )
-                zone._attr_state = MediaPlayerState.ON
-                zone._attr_is_volume_muted = snap.is_muted
+                restored_zone._attr_state = MediaPlayerState.ON
+                restored_zone._attr_is_volume_muted = snap.is_muted
 
         await self._async_await_futures(
             futures,
@@ -1153,18 +1338,19 @@ class AnnouncementCoordinator:
     async def _async_resume_upstream(
         self,
         upstream: UpstreamPlaybackSnapshot,
-        snapshots: dict[str, ZoneAnnouncementSnapshot],
-        decoder_id: str,
         target_decoder: str,
-    ) -> None:
-        """Resume Music Assistant or direct Cast stream, or arm anti-hiss if silent."""
+    ) -> bool:
+        """Resume Music Assistant or direct Cast stream; return True if resumed."""
         if upstream.ma_queue_entities:
             for ma_entity in upstream.ma_queue_entities:
                 with contextlib.suppress(Exception):
                     await self._hass.services.async_call(
-                        "media_player", "media_play", {"entity_id": ma_entity}
+                        "media_player",
+                        "media_play",
+                        {"entity_id": ma_entity},
+                        blocking=True,
                     )
-            return
+            return True
 
         if upstream.replay_url is not None:
             with contextlib.suppress(Exception):
@@ -1183,20 +1369,11 @@ class AnnouncementCoordinator:
                         "media_player",
                         "media_seek",
                         {"entity_id": target_decoder, "seek_position": upstream.replay_position},
+                        blocking=True,
                     )
-            return
+            return True
 
-        if upstream.decoder_was_playing:
-            owner_zone = next(
-                (
-                    self._runtime.media_players[s.entity_id]
-                    for s in snapshots.values()
-                    if s.active_decoder == decoder_id
-                ),
-                None,
-            )
-            if owner_zone is not None and not owner_zone._is_decoder_pair_playing(decoder_id):
-                owner_zone._apply_decoder_state(MediaPlayerState.IDLE, decoder_id)
+        return False
 
     async def _async_execute(self, request: AnnouncementRequest) -> None:
         """Execute one serialized announcement with atomic snapshot and guaranteed restore."""
@@ -1255,7 +1432,7 @@ class AnnouncementCoordinator:
             if eid in active_group_ids or zone_environment(zone._where) in target_envs:
                 affected_zones[eid] = zone
 
-        pool_books = await pool.snapshot_books()
+        pool_books = await pool.snapshot_books(decoder_id)
         upstream = _snapshot_upstream_playback(
             self._hass,
             affected_zones.keys(),
@@ -1267,9 +1444,14 @@ class AnnouncementCoordinator:
 
         snapshots: dict[str, ZoneAnnouncementSnapshot] = {}
         for eid, zone in affected_zones.items():
-            was_on = zone._attr_state == MediaPlayerState.ON
+            had_pending_off = zone._pending_off_task is not None
+            was_on = zone._attr_state == MediaPlayerState.ON and not had_pending_off
             temporarily_silenced = was_on and eid in active_group_ids and eid not in target_ids
-            src_num = zone._source_number(zone._attr_source) if zone._attr_source else None
+            src_num = (
+                zone._source_number(zone._attr_source)
+                if zone._attr_source
+                else zone._default_source()
+            )
             snapshots[eid] = ZoneAnnouncementSnapshot(
                 entity_id=eid,
                 where=zone._where,
@@ -1281,6 +1463,7 @@ class AnnouncementCoordinator:
                 volume_level=zone._attr_volume_level,
                 is_muted=zone._attr_is_volume_muted,
                 active_decoder=zone._active_decoder,
+                had_pending_off=had_pending_off,
             )
             zone._announcing = True
             zone._cancel_auto_off()
@@ -1288,24 +1471,27 @@ class AnnouncementCoordinator:
             if temporarily_silenced or (was_on and upstream.ma_queue_entities):
                 zone._announce_hold_state = MediaPlayerState.PAUSED
 
-        # Pause upstream MA queue (preserving track+position) or stop active decoder cleanly.
-        if upstream.ma_queue_entities:
-            for ma_entity in upstream.ma_queue_entities:
-                with contextlib.suppress(Exception):
-                    await self._hass.services.async_call(
-                        "media_player",
-                        "media_pause",
-                        {"entity_id": ma_entity},
-                        blocking=True,
-                    )
-        elif upstream.decoder_was_playing:
-            await leader._async_stop_decoder(decoder_id)
-
         tokens_to_revoke: list[str] = []
         touched_envs: set[str] = set()
+        unmuted_decoders: list[str] = []
         try:
-            (play_urls, merged_duration), _ = await asyncio.gather(
-                self._async_prepare_media(request, leader.entity_id, tokens_to_revoke),
+            # Pause upstream MA queue (preserving track+position) or stop active decoder cleanly.
+            if upstream.ma_queue_entities:
+                for ma_entity in upstream.ma_queue_entities:
+                    with contextlib.suppress(Exception):
+                        await self._hass.services.async_call(
+                            "media_player",
+                            "media_pause",
+                            {"entity_id": ma_entity},
+                            blocking=True,
+                        )
+            elif upstream.decoder_was_playing:
+                await leader._async_stop_decoder(decoder_id)
+
+            media_task = asyncio.create_task(
+                self._async_prepare_media(request, target_decoder, tokens_to_revoke)
+            )
+            bus_task = asyncio.create_task(
                 self._async_prepare_bus(
                     request,
                     leader,
@@ -1315,8 +1501,19 @@ class AnnouncementCoordinator:
                     target_decoder,
                     decoder_source,
                     touched_envs,
-                ),
+                    unmuted_decoders,
+                )
             )
+            try:
+                (play_urls, merged_duration), _ = await asyncio.gather(
+                    media_task, bus_task
+                )
+            except BaseException:
+                for task in (media_task, bus_task):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(media_task, bus_task, return_exceptions=True)
+                raise
             forward_announce = _explicitly_supports_feature(
                 self._hass, target_decoder, MediaPlayerEntityFeature.MEDIA_ANNOUNCE
             )
@@ -1347,30 +1544,63 @@ class AnnouncementCoordinator:
                 )
         finally:
             async def _cleanup() -> None:
-                if tokens_to_revoke:
-                    view = async_register_announce_audio_view(self._hass)
-                    for tok in tokens_to_revoke:
-                        view.revoke_token(tok)
-                await leader._async_stop_decoder(decoder_id)
-                if request.restore:
-                    await self._async_restore_hardware(
-                        request,
-                        leader,
-                        target_zones,
-                        snapshots,
-                        touched_envs,
-                        decoder_source,
-                    )
-                    await pool.restore_books(pool_books)
-                    for eid, snap in snapshots.items():
-                        self._runtime.media_players[eid]._active_decoder = snap.active_decoder
-                for zone in affected_zones.values():
-                    zone._announcing = False
-                    zone._announce_hold_state = None
-                    zone.async_write_ha_state()
-                if request.restore and not self._stopped:
-                    await self._async_resume_upstream(
-                        upstream, snapshots, decoder_id, target_decoder
-                    )
+                try:
+                    if tokens_to_revoke:
+                        view = async_register_announce_audio_view(self._hass)
+                        for tok in tokens_to_revoke:
+                            view.revoke_token(tok)
+                    await leader._async_stop_decoder(decoder_id)
+                    if request.restore:
+                        await self._async_restore_hardware(
+                            request,
+                            leader,
+                            target_zones,
+                            snapshots,
+                            touched_envs,
+                            decoder_source,
+                        )
+                        await pool.restore_books(pool_books)
+                        for eid, snap in snapshots.items():
+                            restored = self._runtime.media_players.get(eid)
+                            if restored is not None:
+                                restored._active_decoder = snap.active_decoder
+                    pool.release_borrowed_decoder(decoder_id)
+                    for az in affected_zones.values():
+                        az._announcing = False
+                        az._announce_hold_state = None
+                        _safe_write_zone_state(az)
+                    resumed = False
+                    if request.restore and not self._stopped:
+                        resumed = await self._async_resume_upstream(upstream, target_decoder)
+                    if request.restore and not self._stopped and not resumed:
+                        for eid in unmuted_decoders:
+                            with contextlib.suppress(Exception):
+                                await self._hass.services.async_call(
+                                    "media_player",
+                                    "volume_mute",
+                                    {"entity_id": eid, "is_volume_muted": True},
+                                    blocking=True,
+                                )
+                    if not resumed and not self._stopped:
+                        pair_paused = any(
+                            (st := self._hass.states.get(eid)) is not None
+                            and st.state in (MediaPlayerState.PAUSED, "paused")
+                            for eid in {decoder_id, target_decoder}
+                        )
+                        rearm_state = (
+                            MediaPlayerState.PAUSED if pair_paused else MediaPlayerState.IDLE
+                        )
+                        for az in affected_zones.values():
+                            if (
+                                self._runtime.media_players.get(az.entity_id) is az
+                                and az._attr_state == MediaPlayerState.ON
+                                and (az._active_decoder or az._stray_decoder()) == decoder_id
+                                and not az._is_decoder_pair_playing(decoder_id)
+                            ):
+                                az._apply_decoder_state(rearm_state, decoder_id)
+                finally:
+                    self._cleanup_task = None
 
-            await asyncio.shield(_cleanup())
+            cleanup_task = asyncio.ensure_future(_cleanup())
+            self._cleanup_task = cleanup_task
+            await asyncio.shield(cleanup_task)

@@ -503,6 +503,8 @@ async def test_ma_sync_group_announcement_expands_leader_and_preserves_group(has
     assert set(pool.get_members("media_player.a")) == {"media_player.b", "media_player.c"}
     assert pool.get_assignment("media_player.a") == "media_player.dec1"
     assert all(z[k]._attr_state == MediaPlayerState.ON for k in ("a", "b", "c"))
+    for zone in z.values():
+        zone._cancel_auto_off()
 
 
 # ── Options flow: the companion field ────────────────────────────────────────

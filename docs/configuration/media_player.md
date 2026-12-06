@@ -499,6 +499,9 @@ This works across all three standard Home Assistant announcement entry points:
 - **Music Assistant (`play_announcement`)**: automatically expands announcements sent to an active MyHOME group leader to every member of that group.
 - **`myhome.announce` action**: single-call multi-zone announcements with optional TTS synthesis, chime prepending (`pre_announce_url`), leading silence (`lead_in_ms`), temporary volume override, and guaranteed hardware restore — also ready to use with the [House Intercom Panel recipe](lovelace_recipes.md#recipe-8-house-intercom-panel) and the `doorbell_audio_announcement.yaml` automation blueprint.
 
+> [!NOTE]
+> **Gateway Prerequisite (`WHO = 16` Room Zones)**: Room amplifier discovery and announcement commands run over `WHO = 16`, so `WHO = 22`-only gateways (`MyHomeServer1`, `F461`, `3488`, `F460`) require a `WHO = 16`-capable shared-bus secondary gateway for room zones (see [Known Limitations → Sound system (WHO 16 / WHO 22)](known_limitations.md#sound-system-who-16-who-22)).
+
 ### Announcement State Machine
 
 Every gateway runs a dedicated `AnnouncementCoordinator` (`asyncio.Lock` + bounded FIFO queue of up to `5` pending announcements). Before touching the SCS bus or backend decoder, the coordinator snapshots every targeted zone, every active member of an interrupted streaming group, and every co-environment zone sharing an F441/F441M output, then suspends anti-hiss auto-off, auto-join, and bus-routing group teardowns (`_announcing = True`) until hardware restore frames have been written and acknowledged on the bus:
