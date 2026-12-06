@@ -402,8 +402,16 @@ def _resolve_templates_for_schema(
                 "transition",
             }:
                 return 20.0
-            if field_key in {"min_motor_pulse"}:
+            if field_key in {"min_motor_pulse", "volume"}:
                 return 0.5
+            if field_key == "lead_in_ms":
+                return 500
+            if field_key == "timeout":
+                return 60.0
+            if field_key == "restore":
+                return True
+            if field_key == "tts_entity":
+                return "tts.sample_tts"
             if field_key == "frequency":
                 return 98.5
             if field_key in {"hours"}:
