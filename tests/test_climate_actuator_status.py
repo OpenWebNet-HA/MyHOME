@@ -234,7 +234,7 @@ async def test_actuators_are_asked_after_the_startup_sweep(hass, fast_bus_pacing
     # The sweep itself asks every actuator in the place of the dropped *#4*0##: the zone that
     # was waiting for it is served by that request and does not put a second burst on the bus.
     assert queued.count("*#4*0#0*20##") == 1
-    assert queued[-1] == "*#18*51*113##"
+    assert queued[-2:] == ["*#18*51*113##", "*#22*5#3#0#0*12##"]
 
 
 async def test_reconnect_asks_the_actuators_again(hass, fast_bus_pacing):

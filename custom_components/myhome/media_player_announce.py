@@ -65,7 +65,7 @@ from homeassistant.helpers.network import NoURLAvailableError, get_url, is_hass_
 from homeassistant.util import dt as dt_util
 from homeassistant.util import ssl as ssl_util
 from homeassistant.util.hass_dict import HassKey
-from OWNd.message import OWNSoundCommand
+from OWNd.message import OWNSoundCommand, OWNSoundDiffusionCommand
 
 from .command_delivery import COMMAND_DELIVERY_TIMEOUT, _consume_future_exception
 from .const import (
@@ -81,7 +81,10 @@ from .const import (
     MAX_PENDING_ANNOUNCEMENTS,
 )
 from .media_player_power import DECODER_PLAYING_STATES
-from .media_player_routing import routing_address
+from .media_player_routing import (
+    record_who22_disconnect_echo,
+    refresh_who22_echo_when_written,
+)
 from .media_player_source import _ROUTE_REPEAT_WINDOW, _rollback_frame_stamp
 
 if TYPE_CHECKING:
@@ -1693,7 +1696,7 @@ class AnnouncementCoordinator:
     async def _async_send_frame(
         self,
         zone: MyHOMEMediaPlayer,
-        command: OWNSoundCommand,
+        command: OWNSoundCommand | OWNSoundDiffusionCommand,
         futures: list[asyncio.Future[Any]],
         *,
         stamp_wake_echo: bool = False,
@@ -1723,13 +1726,16 @@ class AnnouncementCoordinator:
         zone: MyHOMEMediaPlayer,
         frame: str,
         futures: list[asyncio.Future[Any]],
+        *,
+        command: OWNSoundCommand | OWNSoundDiffusionCommand | None = None,
     ) -> Any:
         """Queue a matrix routing frame with automatic ``routing_recent`` rollback on failure."""
         recent = self._runtime.routing_recent
         now = time.monotonic()
         recent[frame] = now
+        cmd = command if command is not None else OWNSoundCommand(frame)
         try:
-            written = await zone._gateway_handler.send(OWNSoundCommand(frame))
+            written = await zone._gateway_handler.send(cmd)
         except BaseException:
             _rollback_frame_stamp(recent, frame, now)
             raise
@@ -2025,7 +2031,7 @@ class AnnouncementCoordinator:
                 if env is None or env == "0" or env in seen_envs:
                     continue
                 seen_envs.add(env)
-                if routing_address(zone._where, decoder_source) is not None:
+                if zone._routing_frames(decoder_source) is not None:
                     env_needs_route = any(
                         s.environment == env
                         and (
@@ -2046,36 +2052,72 @@ class AnnouncementCoordinator:
 
             if envs_to_route:
                 woke_or_routed = True
-                source_frame = f"*16*3*{100 + decoder_source}##"
-                recent_src_ts = self._runtime.routing_recent.get(source_frame)
-                skip_source_frame = decoder_was_playing or (
-                    recent_src_ts is not None
-                    and time.monotonic() - recent_src_ts < _ROUTE_REPEAT_WINDOW
-                )
-                if not skip_source_frame:
-                    w_src = await self._async_send_routing_frame(
-                        leader, source_frame, futures
+                if leader._uses_who22_commands():
+                    for env, zone in envs_to_route:
+                        zone._evict_env_routing_recent(env, keep_source=decoder_source)
+                        disconnect_frame = f"*22*0#4#{env}*6##"
+                        route_frame = f"*22*1#4#{env}*2#{decoder_source}##"
+                        mutations.touched_envs.add(env)
+                        label = zone._source_label(decoder_source)
+                        for snap in snapshots.values():
+                            if snap.environment == env:
+                                co_zone = self._runtime.media_players.get(
+                                    self._resolve_zone_id(snap.entity_id)
+                                )
+                                if co_zone is not None:
+                                    co_zone._attr_source = label
+                                    co_zone._confirmed_hw_source = None
+                        now = time.monotonic()
+                        echo_token = record_who22_disconnect_echo(
+                            self._runtime.routing_recent, disconnect_frame, now
+                        )
+                        written = await self._async_send_frame(
+                            zone, OWNSoundDiffusionCommand(disconnect_frame), futures
+                        )
+                        if isinstance(written, asyncio.Future):
+                            wake_route_futures.append(written)
+                        refresh_who22_echo_when_written(
+                            self._runtime.routing_recent, echo_token, written
+                        )
+                        w_route = await self._async_send_routing_frame(
+                            zone,
+                            route_frame,
+                            futures,
+                            command=OWNSoundDiffusionCommand(route_frame),
+                        )
+                        if isinstance(w_route, asyncio.Future):
+                            wake_route_futures.append(w_route)
+                else:
+                    source_frame = f"*16*3*{100 + decoder_source}##"
+                    recent_src_ts = self._runtime.routing_recent.get(source_frame)
+                    skip_source_frame = decoder_was_playing or (
+                        recent_src_ts is not None
+                        and time.monotonic() - recent_src_ts < _ROUTE_REPEAT_WINDOW
                     )
-                    if isinstance(w_src, asyncio.Future):
-                        wake_route_futures.append(w_src)
-                for env, zone in envs_to_route:
-                    zone._evict_env_routing_recent(env, keep_source=decoder_source)
-                    route_frame = f"*16*3*1{env}{decoder_source}##"
-                    mutations.touched_envs.add(env)
-                    label = zone._source_label(decoder_source)
-                    for snap in snapshots.values():
-                        if snap.environment == env:
-                            co_zone = self._runtime.media_players.get(
-                                self._resolve_zone_id(snap.entity_id)
-                            )
-                            if co_zone is not None:
-                                co_zone._attr_source = label
-                                co_zone._confirmed_hw_source = None
-                    w_route = await self._async_send_routing_frame(
-                        zone, route_frame, futures
-                    )
-                    if isinstance(w_route, asyncio.Future):
-                        wake_route_futures.append(w_route)
+                    if not skip_source_frame:
+                        w_src = await self._async_send_routing_frame(
+                            leader, source_frame, futures
+                        )
+                        if isinstance(w_src, asyncio.Future):
+                            wake_route_futures.append(w_src)
+                    for env, zone in envs_to_route:
+                        zone._evict_env_routing_recent(env, keep_source=decoder_source)
+                        route_frame = f"*16*3*1{env}{decoder_source}##"
+                        mutations.touched_envs.add(env)
+                        label = zone._source_label(decoder_source)
+                        for snap in snapshots.values():
+                            if snap.environment == env:
+                                co_zone = self._runtime.media_players.get(
+                                    self._resolve_zone_id(snap.entity_id)
+                                )
+                                if co_zone is not None:
+                                    co_zone._attr_source = label
+                                    co_zone._confirmed_hw_source = None
+                        w_route = await self._async_send_routing_frame(
+                            zone, route_frame, futures
+                        )
+                        if isinstance(w_route, asyncio.Future):
+                            wake_route_futures.append(w_route)
 
             # 4. Query unknown original volumes (best-effort) then apply temporary volume.
             if request.volume is not None:
@@ -2431,18 +2473,39 @@ class AnnouncementCoordinator:
                     ),
                     None,
                 )
-                if env_zone is None or routing_address(env_zone._where, orig_src) is None:
+                if env_zone is None or env_zone._routing_frames(orig_src) is None:
                     continue
                 env_zone._evict_env_routing_recent(env, keep_source=orig_src)
-                if orig_src not in restored_sources:
-                    restored_sources.add(orig_src)
-                    src_frame = f"*16*3*{100 + orig_src}##"
-                    await self._async_send_routing_frame(leader, src_frame, futures)
-                route_frame = f"*16*3*1{env}{orig_src}##"
-                route_written = await self._async_send_routing_frame(
-                    env_zone, route_frame, futures
-                )
-                restored_env_futures.append((env, orig_src, route_written))
+                if leader._uses_who22_commands():
+                    disconnect_frame = f"*22*0#4#{env}*6##"
+                    route_frame = f"*22*1#4#{env}*2#{orig_src}##"
+                    now = time.monotonic()
+                    echo_token = record_who22_disconnect_echo(
+                        self._runtime.routing_recent, disconnect_frame, now
+                    )
+                    written = await self._async_send_frame(
+                        env_zone, OWNSoundDiffusionCommand(disconnect_frame), futures
+                    )
+                    refresh_who22_echo_when_written(
+                        self._runtime.routing_recent, echo_token, written
+                    )
+                    route_written = await self._async_send_routing_frame(
+                        env_zone,
+                        route_frame,
+                        futures,
+                        command=OWNSoundDiffusionCommand(route_frame),
+                    )
+                    restored_env_futures.append((env, orig_src, route_written))
+                else:
+                    if orig_src not in restored_sources:
+                        restored_sources.add(orig_src)
+                        src_frame = f"*16*3*{100 + orig_src}##"
+                        await self._async_send_routing_frame(leader, src_frame, futures)
+                    route_frame = f"*16*3*1{env}{orig_src}##"
+                    route_written = await self._async_send_routing_frame(
+                        env_zone, route_frame, futures
+                    )
+                    restored_env_futures.append((env, orig_src, route_written))
                 label = env_zone._source_label(orig_src)
                 for s in snapshots.values():
                     if s.environment == env:

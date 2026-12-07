@@ -64,6 +64,8 @@ def is_volume_rocker_up(message: Any) -> bool:
     """
     if getattr(message, "is_off", False) is True:
         return False
+    if getattr(message, "is_volume_up", False) is True:
+        return True
     delta = getattr(message, "volume_step_delta", None)
     if isinstance(delta, int) and not isinstance(delta, bool):
         return delta > 0
@@ -85,6 +87,8 @@ def is_volume_rocker_down(message: Any) -> bool:
     """
     if getattr(message, "is_off", False) is True:
         return False
+    if getattr(message, "is_volume_down", False) is True:
+        return True
     delta = getattr(message, "volume_step_delta", None)
     if isinstance(delta, int) and not isinstance(delta, bool):
         return delta < 0
@@ -168,7 +172,9 @@ def determine_power_transition(
         return PowerTransition.NO_CHANGE
 
     # 3. Source device events never affect amplifier zone power
-    if getattr(message, "is_source_event", False):
+    if getattr(message, "is_source_event", False) or getattr(
+        message, "target_type", None
+    ) in ("source", "all_sources"):
         return PowerTransition.NO_CHANGE
 
     # 4. Explicit OFF frames

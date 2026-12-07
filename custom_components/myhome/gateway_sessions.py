@@ -682,7 +682,7 @@ def _normalize_target_where(who: int, raw_where: str) -> str:
     where_s = str(raw_where).strip()
     if not where_s:
         return ""
-    if "#4#" in where_s:
+    if who != 22 and "#4#" in where_s:
         base, _, iface = where_s.rpartition("#4#")
         norm_iface = (iface.lstrip("0") or "0").zfill(2) if iface.isdigit() else iface
         suffix = f"#4#{norm_iface}"
