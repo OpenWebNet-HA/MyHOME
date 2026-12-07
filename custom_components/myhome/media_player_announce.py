@@ -473,57 +473,95 @@ def _is_local_or_private_host(hostname: str) -> bool:
     return not _is_public_ip(addr)
 
 
+def _extract_url_hostname(raw_url: str) -> str | None:
+    """Return the hostname component of ``raw_url``, or ``None`` if malformed."""
+    try:
+        return urlsplit(raw_url).hostname
+    except ValueError:
+        return None
+
+
+def _normalize_ma_host(
+    raw_host: str,
+    *,
+    ip_only: bool = False,
+    allow_loopback: bool = False,
+) -> str | None:
+    """Normalize a trusted or candidate Music Assistant host and reject unsafe IPs."""
+    host = raw_host.strip().lower()
+    if not ip_only:
+        host = host.rstrip(".")
+    if not host:
+        return None
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return None if ip_only else host
+    if isinstance(addr, ipaddress.IPv6Address):
+        addr = ipaddress.IPv6Address(int(addr))
+        if addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+    if addr.is_loopback:
+        return str(addr) if allow_loopback else None
+    if (
+        addr.is_link_local
+        or addr.is_multicast
+        or addr.is_unspecified
+        or addr.is_reserved
+        or (
+            isinstance(addr, ipaddress.IPv6Address)
+            and (addr in _IPV6_NAT64_WELL_KNOWN or addr in _IPV6_COMPAT_V4)
+        )
+    ):
+        return None
+    return str(addr)
+
+
 def _trusted_ma_hosts(hass: HomeAssistant) -> set[str]:
-    """Return lowercased hostnames of this HA instance and configured Music Assistant entries."""
+    """Return canonical hostnames/IPs of this HA instance and Music Assistant entries."""
     hosts: set[str] = set()
     config = getattr(hass, "config", None)
     for candidate in (
         getattr(config, "internal_url", None),
         getattr(config, "external_url", None),
     ):
-        if isinstance(candidate, str) and candidate:
-            host = urlsplit(candidate).hostname
-            if host:
-                hosts.add(host.rstrip(".").lower())
-    auto_hosts: list[tuple[str, bool]] = []
-    with contextlib.suppress(NoURLAvailableError, ValueError):
-        host = urlsplit(get_url(hass, allow_external=False)).hostname
-        if host:
-            auto_hosts.append((host.rstrip(".").lower(), False))
-    local_ip = getattr(getattr(config, "api", None), "local_ip", None)
-    if isinstance(local_ip, str) and local_ip:
-        auto_hosts.append((local_ip.strip(), True))
-    for raw_host, ip_only in auto_hosts:
-        try:
-            addr = ipaddress.ip_address(raw_host.split("%", 1)[0])
-        except ValueError:
-            if not ip_only:
-                hosts.add(raw_host)
-            continue
-        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-            addr = addr.ipv4_mapped
-        if not (
-            addr.is_loopback
-            or addr.is_link_local
-            or addr.is_multicast
-            or addr.is_unspecified
+        if (
+            isinstance(candidate, str)
+            and (host := _extract_url_hostname(candidate))
+            and (norm := _normalize_ma_host(host, allow_loopback=True))
         ):
-            hosts.add(str(addr))
+            hosts.add(norm)
+    with contextlib.suppress(NoURLAvailableError, ValueError):
+        if (host := _extract_url_hostname(get_url(hass, allow_external=False))) and (
+            norm := _normalize_ma_host(host, allow_loopback=False)
+        ):
+            hosts.add(norm)
+    local_ip = getattr(getattr(config, "api", None), "local_ip", None)
+    if isinstance(local_ip, str) and (
+        norm := _normalize_ma_host(local_ip, ip_only=True, allow_loopback=False)
+    ):
+        hosts.add(norm)
     entries = getattr(getattr(hass, "config_entries", None), "async_entries", None)
     if callable(entries):
         for entry in entries("music_assistant"):
             raw_url = entry.data.get("url")
-            if isinstance(raw_url, str) and raw_url:
-                host = urlsplit(raw_url).hostname
-                if host:
-                    hosts.add(host.rstrip(".").lower())
+            if (
+                isinstance(raw_url, str)
+                and (host := _extract_url_hostname(raw_url))
+                and (norm := _normalize_ma_host(host, allow_loopback=True))
+            ):
+                hosts.add(norm)
     return hosts
 
 
 def _is_ma_stream_url(hass: HomeAssistant, url: str) -> bool:
     """Return True when ``url`` is a trusted local Music Assistant ``/announcement/`` stream."""
-    parsed = urlsplit(url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    try:
+        parsed = urlsplit(url)
+        raw_host = parsed.hostname
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https") or not raw_host:
         return False
     norm_path = posixpath.normpath(unquote(parsed.path).replace("\\", "/"))
     if not norm_path.startswith("/announcement/"):
@@ -533,16 +571,9 @@ def _is_ma_stream_url(hass: HomeAssistant, url: str) -> bool:
     components = getattr(getattr(hass, "config", None), "components", ())
     if not ma_entries and "music_assistant" not in components:
         return False
-    host = parsed.hostname.strip().rstrip(".").lower()
-    try:
-        addr = ipaddress.ip_address(host.split("%", 1)[0])
-    except ValueError:
-        addr = None
-    if addr is not None:
-        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-            addr = addr.ipv4_mapped
-        if addr.is_link_local or addr.is_multicast or addr.is_unspecified:
-            return False
+    host = _normalize_ma_host(raw_host, allow_loopback=True)
+    if host is None:
+        return False
     return host in _trusted_ma_hosts(hass)
 
 
@@ -631,6 +662,14 @@ async def async_close_announce_http_session(hass: HomeAssistant) -> None:
         await session.close()
 
 
+def _is_hass_url_safe(hass: HomeAssistant, url: str) -> bool:
+    """Return True if ``url`` targets this HA instance, tolerating invalid api.local_ip."""
+    try:
+        return is_hass_url(hass, url)
+    except ValueError:
+        return False
+
+
 async def _async_validate_download_url(
     hass: HomeAssistant,
     url: str,
@@ -645,8 +684,14 @@ async def _async_validate_download_url(
     verified local Music Assistant ``/announcement/`` stream, or ``False`` for
     validated external public hosts.
     """
-    parsed = urlsplit(url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    try:
+        parsed = urlsplit(url)
+        hostname = parsed.hostname
+    except ValueError as err:
+        raise _InvalidMediaUrlError(
+            "Unsupported redirect URL" if is_redirect else "Invalid audio URL"
+        ) from err
+    if parsed.scheme not in ("http", "https") or not hostname:
         raise _InvalidMediaUrlError(
             "Unsupported redirect URL" if is_redirect else "Unsupported audio URL scheme"
         )
@@ -654,16 +699,16 @@ async def _async_validate_download_url(
         port = parsed.port
     except ValueError as err:
         raise _InvalidMediaUrlError("Invalid port in audio URL") from err
-    if is_hass_url(hass, url):
+    if allow_ma_local and not is_redirect and _is_ma_stream_url(hass, url):
+        return True
+    if _is_hass_url_safe(hass, url):
         if not allow_hass:
             raise _PrivateHostError("Blocked redirect to private or local address")
         norm_path = posixpath.normpath(unquote(parsed.path).replace("\\", "/"))
         if not norm_path.startswith(_ALLOWED_HASS_AUDIO_PREFIXES):
             raise _InvalidMediaUrlError("Blocked Home Assistant URL outside audio paths")
         return True
-    if allow_ma_local and not is_redirect and _is_ma_stream_url(hass, url):
-        return True
-    if _is_local_or_private_host(parsed.hostname):
+    if _is_local_or_private_host(hostname):
         raise _PrivateHostError(
             "Blocked redirect to private or local address"
             if is_redirect
@@ -673,7 +718,7 @@ async def _async_validate_download_url(
     loop = getattr(hass, "loop", None) or asyncio.get_running_loop()
     try:
         infos = await loop.getaddrinfo(
-            parsed.hostname,
+            hostname,
             effective_port,
             type=socket.SOCK_STREAM,
         )
@@ -701,7 +746,9 @@ async def _async_download_audio(
     is_local = await _async_validate_download_url(
         hass, url, allow_ma_local=allow_ma_local
     )
-    allow_hass = is_hass_url(hass, url)
+    allow_hass = _is_hass_url_safe(hass, url) and not (
+        allow_ma_local and _is_ma_stream_url(hass, url)
+    )
     timeout = aiohttp.ClientTimeout(total=AUDIO_DOWNLOAD_TIMEOUT)
     current_url = url
 

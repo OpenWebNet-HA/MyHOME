@@ -4289,27 +4289,88 @@ async def test_trusted_ma_hosts_includes_api_local_ip_with_mdns_and_ssl(
     hass.config.internal_url = "https://homeassistant.local:8123"
     assert _is_ma_stream_url(hass, "http://192.168.1.50:8097/announcement/clip.flac") is True
 
-    # 3. IPv6 ULA and IPv4-mapped IPv6 local_ip are normalized cleanly
+    # 3. IPv6 ULA (including non-compressed and scoped forms) and IPv4-mapped IPv6
+    #    are canonicalized consistently on both trusted-host and incoming-URL sides
     hass.config.internal_url = "http://homeassistant.local:8123"
-    hass.config.api = ApiConfig(local_ip="fd00::50", host="::", port=8123, use_ssl=False)
+    hass.config.api = ApiConfig(
+        local_ip="fd00::50%eth0", host="::", port=8123, use_ssl=False
+    )
+    assert "fd00::50" in _trusted_ma_hosts(hass)
     assert _is_ma_stream_url(hass, "http://[fd00::50]:8097/announcement/clip.flac") is True
+    assert (
+        _is_ma_stream_url(hass, "http://[fd00:0:0::50]:8097/announcement/clip.flac")
+        is True
+    )
     assert _is_ma_stream_url(hass, "http://[fd00::99]:8097/announcement/clip.flac") is False
 
+    hass.config.internal_url = "https://[fd00:0:0::51]:8123"
     hass.config.api = ApiConfig(
-        local_ip="::ffff:192.168.1.55", host="::", port=8123, use_ssl=False
+        local_ip="::ffff:192.168.1.55", host="::", port=8123, use_ssl=True
     )
-    assert "192.168.1.55" in _trusted_ma_hosts(hass)
+    assert {"fd00::51", "192.168.1.55"} <= _trusted_ma_hosts(hass)
+    assert _is_ma_stream_url(hass, "http://[fd00::51]:8097/announcement/clip.flac") is True
     assert _is_ma_stream_url(hass, "http://192.168.1.55:8097/announcement/clip.flac") is True
+    assert (
+        _is_ma_stream_url(
+            hass, "http://[::ffff:192.168.1.55]:8097/announcement/clip.flac"
+        )
+        is True
+    )
+
+    # 4. Reverse-proxy same-origin MA /announcement/ URL allowed only when
+    #    allow_ma_local=True and not a redirect
+    hass.config.external_url = "https://ha.example.com"
+    assert (
+        await _async_validate_download_url(
+            hass,
+            "https://ha.example.com/announcement/clip.flac",
+            allow_ma_local=True,
+        )
+        is True
+    )
+    with pytest.raises(_InvalidMediaUrlError):
+        await _async_validate_download_url(
+            hass,
+            "https://ha.example.com/announcement/clip.flac",
+            allow_ma_local=False,
+        )
+    with pytest.raises(_InvalidMediaUrlError):
+        await _async_validate_download_url(
+            hass,
+            "https://ha.example.com/announcement/clip.flac",
+            allow_ma_local=True,
+            is_redirect=True,
+        )
+    # Same-origin MA stream redirect into HA /local/ is blocked (allow_hass=False for MA streams)
+    with (
+        patch(
+            "custom_components.myhome.media_player_announce.async_get_clientsession",
+            return_value=_fake_aiohttp_session(
+                [],
+                responses=[
+                    (302, {"Location": "https://ha.example.com/local/secret.mp3"}, [])
+                ],
+            ),
+        ),
+        pytest.raises(_PrivateHostError, match="Blocked redirect to private or local address"),
+    ):
+        await _async_download_audio(
+            hass,
+            "https://ha.example.com/announcement/clip.flac",
+            allow_ma_local=True,
+        )
 
 
-def test_trusted_ma_hosts_rejects_unsafe_api_local_ip_and_allows_explicit_loopback_entry(
+@pytest.mark.asyncio
+async def test_trusted_ma_hosts_rejects_unsafe_api_local_ip_and_allows_explicit_loopback_entry(
     hass: HomeAssistant,
 ) -> None:
-    """Loopback, link-local, multicast, unspecified, and invalid api.local_ip values are never trusted."""
+    """Loopback, link-local, multicast, unspecified, reserved, NAT64, compat-v4, and invalid values are rejected."""
     from homeassistant.components.http import ApiConfig
 
     from custom_components.myhome.media_player_announce import (
         _is_ma_stream_url,
+        _PrivateHostError,
         _trusted_ma_hosts,
     )
 
@@ -4331,12 +4392,33 @@ def test_trusted_ma_hosts_rejects_unsafe_api_local_ip_and_allows_explicit_loopba
         "ff02::1",
         "0.0.0.0",
         "::",
+        "255.255.255.255",
+        "240.0.0.1",
+        "64:ff9b::169.254.169.254",
+        "64:ff9b::127.0.0.1",
+        "::169.254.169.254",
+        "192.168.1.50%garbage",
+        "192.168.1.50.",
         " not-an-ip ",
+        "   ",
     ):
         hass.config.api = ApiConfig(
             local_ip=bad_ip, host="0.0.0.0", port=8123, use_ssl=False
         )
         assert _trusted_ma_hosts(hass) == {"d5369777-music-assistant"}, bad_ip
+
+    # Malformed api.local_ip and malformed bracket URLs fail closed without raw ValueError crashes
+    hass.config.internal_url = "http://[invalid"
+    hass.config.api = ApiConfig(
+        local_ip="not-an-ip", host="0.0.0.0", port=8123, use_ssl=False
+    )
+    assert _trusted_ma_hosts(hass) == {"d5369777-music-assistant"}
+    assert _is_ma_stream_url(hass, "http://[invalid/announcement/clip.flac") is False
+    with pytest.raises(_InvalidMediaUrlError):
+        await _async_validate_download_url(hass, "http://[invalid/clip.mp3")
+    with pytest.raises(_PrivateHostError):
+        await _async_validate_download_url(hass, "http://192.168.1.99:8097/api/x")
+    hass.config.internal_url = None
 
     hass.config.api = ApiConfig(
         local_ip="127.0.0.1", host="0.0.0.0", port=8123, use_ssl=False
@@ -4346,12 +4428,37 @@ def test_trusted_ma_hosts_rejects_unsafe_api_local_ip_and_allows_explicit_loopba
     assert _is_ma_stream_url(hass, "http://169.254.169.254:8097/announcement/clip.flac") is False
     assert _is_ma_stream_url(hass, "http://224.0.0.1:8097/announcement/clip.flac") is False
     assert _is_ma_stream_url(hass, "http://0.0.0.0:8097/announcement/clip.flac") is False
+    assert _is_ma_stream_url(hass, "http://255.255.255.255:8097/announcement/clip.flac") is False
+    assert (
+        _is_ma_stream_url(hass, "http://[64:ff9b::a9fe:a9fe]:8097/announcement/clip.flac")
+        is False
+    )
 
-    # Loopback IS accepted when explicitly configured in the Music Assistant entry URL
+    # Unsafe NAT64 / reserved hosts are rejected even if present in an MA entry URL
+    MockConfigEntry(
+        domain="music_assistant",
+        data={"url": "http://[64:ff9b::a9fe:a9fe]:8095"},
+    ).add_to_hass(hass)
+    MockConfigEntry(
+        domain="music_assistant",
+        data={"url": "http://255.255.255.255:8095"},
+    ).add_to_hass(hass)
+    assert (
+        _is_ma_stream_url(hass, "http://[64:ff9b::a9fe:a9fe]:8097/announcement/clip.flac")
+        is False
+    )
+    assert _is_ma_stream_url(hass, "http://255.255.255.255:8097/announcement/clip.flac") is False
+
+    # Loopback IS accepted (with canonicalization) when explicitly configured in the MA entry URL
     MockConfigEntry(
         domain="music_assistant",
         data={"url": "http://127.0.0.1:8095"},
     ).add_to_hass(hass)
+    MockConfigEntry(
+        domain="music_assistant",
+        data={"url": "http://[0:0:0:0:0:0:0:1]:8095"},
+    ).add_to_hass(hass)
     assert _is_ma_stream_url(hass, "http://127.0.0.1:8097/announcement/clip.flac") is True
+    assert _is_ma_stream_url(hass, "http://[::1]:8097/announcement/clip.flac") is True
     assert _is_ma_stream_url(hass, "http://127.0.0.1:8097/api/secret") is False
 
