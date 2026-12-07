@@ -33,6 +33,9 @@ from homeassistant.components.light import (  # type: ignore[attr-defined, unuse
 from homeassistant.components.lock import (  # type: ignore[attr-defined, unused-ignore]
     DOMAIN as LOCK,
 )
+from homeassistant.components.media_player import (  # type: ignore[attr-defined, unused-ignore]
+    DOMAIN as MEDIA_PLAYER,
+)
 from homeassistant.components.sensor import (
     DOMAIN as SENSOR,
 )
@@ -116,6 +119,7 @@ from .const import (
     CONF_MIN_POSITION_DELTA,
     CONF_ON_STATES,
     CONF_OPEN_TILT_POSITION,
+    CONF_OUTPUT_AREA,
     CONF_PERIODIC_SEND,
     CONF_PIN_CODE,
     CONF_PLATFORMS,
@@ -169,6 +173,7 @@ from .where_grammar import (
     canonical_thermo_zone,
     is_four_zone_central_where,
     parse_thermo_actuator_where,
+    parse_who22_zone_where,
     split_zone_routing,
     validate_thermo_trigger_command,
 )
@@ -1122,6 +1127,60 @@ def _validate_locks(data: dict[str, typing.Any]) -> dict[str, typing.Any]:
 lock_schema = All(lock_schema, _validate_locks)  # type: ignore[assignment]
 
 
+def _validate_media_player_entry(entry: dict[str, typing.Any]) -> dict[str, typing.Any]:
+    """Validate WHO=16 or WHO=22 audio zone YAML entries."""
+    who = str(entry.get(CONF_WHO, "16"))
+    entry[CONF_WHO] = who
+    raw_where = str(entry[CONF_WHERE]).strip()
+    if who == "22":
+        parsed = parse_who22_zone_where(raw_where)
+        if parsed is not None:
+            entry[CONF_WHERE] = parsed
+            return entry
+        if (
+            len(raw_where) == 2
+            and raw_where.isascii()
+            and raw_where.isdigit()
+            and raw_where != "00"
+        ):
+            entry[CONF_WHERE] = raw_where
+            return entry
+        raise Invalid(
+            f"Invalid WHO=22 audio zone WHERE {raw_where!r}; expected '3#A#P' or two-digit '01'..'99'"
+        )
+    if CONF_OUTPUT_AREA in entry:
+        raise Invalid("output_area is only supported for WHO 22 media_player zones")
+    if (
+        raw_where.isascii()
+        and raw_where.isdigit()
+        and len(raw_where) <= 2
+        and 1 <= int(raw_where) <= 99
+    ):
+        entry[CONF_WHERE] = raw_where
+        return entry
+    raise Invalid(
+        f"Invalid WHO=16 audio zone WHERE {raw_where!r}; expected amplifier address '01'..'99'"
+    )
+
+
+media_player_schema = MyHomeDeviceSchema(
+    {
+        Required(str): All(
+            {
+                Optional(CONF_WHO, default="16"): All(Coerce(str), In(["16", "22"])),
+                Required(CONF_WHERE): Coerce(str),
+                Required(CONF_NAME): str,
+                Optional(CONF_ENTITY_NAME): str,
+                Optional(CONF_OUTPUT_AREA): All(_non_bool_int, Range(min=1, max=9)),
+                Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): str,
+                Optional(CONF_DEVICE_MODEL): Coerce(str),
+            },
+            _validate_media_player_entry,
+        )
+    }
+)
+
+
 def _finite_float(v: typing.Any) -> float:
     """Coerce ``v`` to a finite float, rejecting booleans and NaN/inf."""
     if isinstance(v, bool):
@@ -1386,6 +1445,7 @@ gateway_schema = Schema(
         Optional(CLIMATE): lambda v: climate_schema(v),
         Optional(ALARM_CONTROL_PANEL): lambda v: alarm_control_panel_schema(v),
         Optional(LOCK): lambda v: lock_schema(v),
+        Optional(MEDIA_PLAYER): lambda v: media_player_schema(v),
         Optional(CONF_EXPOSE): lambda v: expose_schema(v),
     }
 )

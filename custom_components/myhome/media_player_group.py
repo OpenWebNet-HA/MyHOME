@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any
 from homeassistant.components.media_player.const import MediaPlayerState
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
-from OWNd.message import OWNSoundCommand
 
 from .const import (
     CONF_AUTO_JOIN_STREAMING,
@@ -21,7 +20,6 @@ from .const import (
 from .data import MyHOMERuntimeData
 from .decoder_pool import DecoderPool, EnvironmentBusyError
 from .media_player_decoder import ZoneDecoderLayer
-from .media_player_routing import zone_environment
 
 if TYPE_CHECKING:
     from .media_player import MyHOMEMediaPlayer
@@ -94,7 +92,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                     },
                 )
             member_ent = runtime.media_players[member_id]
-            member_env = zone_environment(member_ent._where)
+            member_env = member_ent._matrix_environment()
             if member_env in (None, "0"):
                 raise HomeAssistantError(
                     f"{member_id}: amplifier {member_ent._where} has no matrix routing address",
@@ -143,7 +141,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         self._cancel_pending_off()
         self._cancel_auto_off()  # a stray-room timer must not take the new leader down
 
-        leader_env = zone_environment(self._where)
+        leader_env = self._matrix_environment()
         if leader_env in (None, "0"):
             raise HomeAssistantError(
                 f"{self.entity_id}: amplifier {self._where} has no matrix routing address",
@@ -183,7 +181,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                 change = await pool.set_group(
                     self.entity_id,
                     {
-                        member_id: zone_environment(runtime.media_players[member_id]._where)
+                        member_id: runtime.media_players[member_id]._matrix_environment()
                         for member_id in sorted(desired_members)
                     },
                 )
@@ -308,14 +306,14 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         self._cancel_pending_off()
         self._cancel_auto_off()
         self._clear_wake_echo()
-        env = zone_environment(self._where)
+        env = self._matrix_environment()
         if env is not None:
             self._evict_env_routing_recent(env)
         self._parked = False
         self._wake_pending = False
         self._active_decoder = None
         if not from_bus:
-            await self._gateway_handler.send(OWNSoundCommand.turn_off(self._where))
+            await self._gateway_handler.send(self._cmd_turn_off())
         self._attr_state = MediaPlayerState.OFF
         self.async_write_ha_state()
 
@@ -457,7 +455,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                     ent._clear_wake_echo()
                     ent._attr_state = MediaPlayerState.OFF
                     try:
-                        await ent._gateway_handler.send(OWNSoundCommand.turn_off(ent._where))
+                        await ent._gateway_handler.send(ent._cmd_turn_off())
                     except Exception as err:
                         LOGGER.debug(
                             "%s: could not switch off while parking: %s", ent.entity_id, err
@@ -593,7 +591,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                 m
                 for m in members
                 if m in runtime.media_players
-                and zone_environment(runtime.media_players[m]._where) == environment
+                and runtime.media_players[m]._matrix_environment() == environment
             ]
             for same_m in same_env_members:
                 await pool.remove_group_member(same_m)
@@ -674,7 +672,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         runtime = self._runtime_data
         for member_id in pool.get_members(self.entity_id):
             member_ent = runtime.media_players.get(member_id) if runtime else None
-            member_env = zone_environment(member_ent._where) if member_ent else None
+            member_env = member_ent._matrix_environment() if member_ent else None
             if member_env:
                 owner = pool.environment_owner(member_env, exclude=member_id)
                 if owner is not None and pool.get_assignment(owner) != decoder_id:
@@ -782,7 +780,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
             if dec_state not in (MediaPlayerState.PLAYING, MediaPlayerState.BUFFERING):
                 return
 
-            member_env = zone_environment(self._where)
+            member_env = self._matrix_environment()
             try:
                 await pool.add_member(leader_id, self.entity_id, member_env)
             except EnvironmentBusyError as err:

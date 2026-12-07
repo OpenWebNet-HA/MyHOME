@@ -348,7 +348,10 @@ def _registry_device_key(
                 if dev_id.endswith(suffix):
                     dev_id = dev_id[: -len(suffix)]
                     break
-    key_suffix = "#16" if reg_entry.domain == "media_player" else ""
+    if reg_entry.domain == "media_player":
+        key_suffix = "#22" if dev_id.endswith("#22") else "#16"
+    else:
+        key_suffix = ""
     addr = Address.from_device_id(dev_id, key_suffix)
     raw_who = who or _PLATFORM_DEFAULT_WHO.get(reg_entry.domain, "")
     clean_where = _canonical_match_where(reg_entry.domain, raw_who, addr.clean_where)

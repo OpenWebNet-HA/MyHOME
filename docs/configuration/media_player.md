@@ -6,7 +6,7 @@ This guide explains how to configure and automate the BTicino / Legrand **Diffus
 
 ## 🎵 Subsystem Architecture
 
-In MyHOME systems, multi-room audio is managed by dedicated hardware analog matrices, room amplifiers, and FM tuner sources communicating over the SCS bus using **OpenWebNet `WHO = 16`** and **`WHO = 22`** (amplifier zones and matrix routing use `WHO = 16` with `WHO = 22` active-source area tracking on dual-stack gateways, while F500/F500N FM RDS tuners support full control and telemetry across both `WHO = 16` and `WHO = 22`, including `WHO = 22`-only gateways such as `MyHomeServer1` and `F461`).
+In MyHOME systems, multi-room audio is managed by dedicated hardware analog matrices, room amplifiers, and FM tuner sources communicating over the SCS bus using **OpenWebNet `WHO = 16`** and **`WHO = 22`**. `WHO = 16` and dual-stack gateways control amplifier zones and matrix routing over `WHO = 16` with `WHO = 22` active-source area tracking; `WHO = 22`-only gateways (`MyHomeServer1`, `F461`, `F460`, `3488`) run full room amplifier zone discovery, power, volume, 2-frame immediate-ACK matrix routing, Dynamic Proxy streaming, speaker groups, and native announcements natively over `WHO = 22`; and F500/F500N FM RDS tuners support full control and telemetry across both `WHO = 16` and `WHO = 22`.
 
 ### Supported Hardware
 - **Audio Matrix**: F441, F441M (4 stereo source inputs S1–S4, up to 8 independent stereo room amplifier environment outputs over the 2-wire SCS bus)
@@ -31,7 +31,7 @@ Music Assistant / Home Assistant
         │  1. Play, pause, volume target the ROOM entity: media_player.<room> (e.g. Bathroom)
         ▼
 MyHOME Dynamic Proxy
-        ├──► OpenWebNet WHO=16 over 2-wire SCS Bus (CONTROL)
+        ├──► OpenWebNet WHO=16 / WHO=22 over 2-wire SCS Bus (CONTROL)
         │       ├── Routes matrix environment output to matrix input S1..S4
         │       └── Wakes & powers room amplifier ──► Speakers
         │
@@ -172,7 +172,7 @@ To bridge modern streaming platforms (such as **Music Assistant**, **Spotify Con
          │ - State & metadata mirror │
          └─────┬───────────────┬─────┘
                │               │
-      [IP Service Call]   [OpenWebNet WHO 16 Control]
+      [IP Service Call]   [OpenWebNet WHO 16 / 22 Control]
                │               │ (Power, Volume, Routing)
                ▼               ▼
        ┌───────────────┐ ┌───────────────┐
@@ -195,8 +195,9 @@ Selecting a source sends the same two frames a wall panel puts on the bus:
 
 | Frame | Meaning |
 | :--- | :--- |
-| `*16*3*10S##` | Activate source device `S` |
-| `*16*3*1ES##` | Route environment `E` to source `S` |
+| `*16*3*10S##` | Activate source device `S` (`WHO = 16` / dual-stack gateways) |
+| `*16*3*1ES##` | Route environment `E` to source `S` (`WHO = 16` / dual-stack gateways) |
+| `*22*0#4#E*6##` → `*22*1#4#E*2#S##` | Disconnect previous source on output area `E`, then connect source `S` (`WHO = 22`-only gateways: emits the exact same SCS matrix bus telegrams with immediate `ACK`) |
 
 On dual-stack gateways whose firmware omits or mis-translates `*16*3*1ES##` when an amplifier wakes on its stored source (such as `H/L4684` FW ≥ `6.0.0`), the integration also tracks canonical `WHO = 22` active-source area notifications (`*22*23#4#<E>*5#2#<S>##`, `*22*21#4#<E>*5#2#<S>##`, and `*22*1/2#4#<E>*2#<S>##`) so every zone in environment `E` stays synchronized with the active matrix input.
 
@@ -500,7 +501,7 @@ This works across all three standard Home Assistant announcement entry points:
 - **`myhome.announce` action**: single-call multi-zone announcements with optional TTS synthesis, chime prepending (`pre_announce_url`), leading silence (`lead_in_ms`), temporary volume override, and guaranteed hardware restore — also ready to use with the [House Intercom Panel recipe](lovelace_recipes.md#recipe-8-house-intercom-panel) and the `doorbell_audio_announcement.yaml` automation blueprint.
 
 > [!NOTE]
-> **Gateway Prerequisite (`WHO = 16` Room Zones)**: Room amplifier discovery and announcement commands run over `WHO = 16`, so `WHO = 22`-only gateways (`MyHomeServer1`, `F461`, `3488`, `F460`) require a `WHO = 16`-capable shared-bus secondary gateway for room zones (see [Known Limitations → Sound system (WHO 16 / WHO 22)](known_limitations.md#sound-system-who-16-who-22)).
+> **`WHO = 16` and `WHO = 22`-Only Gateway Support**: Native announcements (`MEDIA_ANNOUNCE` and `myhome.announce`) work identically on `WHO = 16` / dual-stack gateways and on `WHO = 22`-only gateways (`MyHomeServer1`, `F461`, `F460`, `3488`) using immediate-ACK `WHO = 22` power, volume, and 2-frame matrix routing commands. On a shared bus where `WHO = 16` is delegated away to a `WHO = 16` secondary gateway, room zones remain on `WHO = 16` to prevent duplicate entities (see [WHO = 22 Room Amplifier Zones](#who-22-room-amplifier-zones-myhomeserver1-f461-f460-3488)).
 
 ### Announcement State Machine
 
@@ -737,14 +738,14 @@ Every OpenWebNet frame received on the SCS bus is evaluated against the pure dec
 
 | Frame Pattern | Description | Power Transition | Handling & Rationale |
 | :--- | :--- | :--- | :--- |
-| `*16*3*<WHERE>##`<br>`*16*0*<WHERE>##` | Amplifier ON (stereo / mono) | `PowerTransition.WAKE_ON` | Powers the amplifier ON; cancels any pending auto-off or grace timers. |
-| `*16*1001*<WHERE>##`<br>to `*16*1015*<WHERE>##` | Wall switch Volume-UP rocker (+1 to +15) | `PowerTransition.WAKE_ON` | Physical volume-up rocker intentionally wakes and turns ON the amplifier ([#579](https://github.com/OpenWebNet-HA/MyHOME/issues/579)). |
-| `*16*1101*<WHERE>##`<br>to `*16*1115*<WHERE>##` | Wall switch Volume-DOWN rocker (−1 to −15) | `PowerTransition.NO_CHANGE` | Steps volume down only. Never powers on an inactive amplifier. |
-| `*#16*<WHERE>*1*<LEVEL>##`<br>`*#22*3#A#P*1*<LEVEL>##` | Dimension 1 volume status report (0–31) | `PowerTransition.NO_CHANGE` | **CRITICAL**: Updates `volume_level` only. Never wakes or turns on an OFF amplifier ([#669](https://github.com/OpenWebNet-HA/MyHOME/issues/669), [#682](https://github.com/OpenWebNet-HA/MyHOME/issues/682)). |
-| `*#16*<WHERE>*#1*<LEVEL>##` | Dimension #1 volume set command | `PowerTransition.NO_CHANGE` | Writes target volume level. Does not alter amplifier power state. |
-| `*16*3*1ES##`<br>`*22*1/2/21/23#4#<E>*...##` | Matrix environment routing frame (`WHO 16` / `WHO 22` area active-source notification) | `PowerTransition.NO_CHANGE` | Routes environment `E` to source `S`. Handled by routing logic; does not change power state. |
-| `*16*3*10S##` | Source device activation frame | `PowerTransition.NO_CHANGE` | Toggles source hardware `S`. Does not alter room amplifier power. |
-| `*16*13*<WHERE>##`<br>`*16*10*<WHERE>##` | Amplifier OFF (stereo / mono) | `PowerTransition.WAKE_ECHO_OFF`<br>`PowerTransition.PARKED_CONFIRM_OFF`<br>`PowerTransition.REAL_OFF` | • If within 3.0s of wake: ignored as self-echo.<br>• If amplifier is parked: acknowledged as auto-off echo.<br>• Otherwise: real OFF from wall switch or gateway; powers off entity and disbands group. |
+| `*16*3*<WHERE>##`<br>`*16*0*<WHERE>##`<br>`*22*1#4#<area>*3#A#P##`<br>`*#22*3#A#P*12*1*<X>##` | Amplifier ON (stereo / mono / `WHO 22` Dim 12 active) | `PowerTransition.WAKE_ON` | Powers the amplifier ON; cancels any pending auto-off or grace timers. On `WHO 22`, `12*1*<X>` updates power ON only and never overwrites `_attr_source` (`<X>` is `4` = Stereo on `F441M` vs channel `1`/`2` on `F441`). |
+| `*16*1001*<WHERE>##` to `*16*1015*<WHERE>##`<br>`*22*3#<N>*3#A#P##` | Wall switch Volume-UP rocker (+1 to +15) | `PowerTransition.WAKE_ON` | Physical volume-up rocker intentionally wakes and turns ON the amplifier ([#579](https://github.com/OpenWebNet-HA/MyHOME/issues/579)). |
+| `*16*1101*<WHERE>##` to `*16*1115*<WHERE>##`<br>`*22*4#<N>*3#A#P##` | Wall switch Volume-DOWN rocker (−1 to −15) | `PowerTransition.NO_CHANGE` | Steps volume down only. Never powers on an inactive amplifier. |
+| `*#16*<WHERE>*1*<LEVEL>##`<br>`*#22*3#A#P*1*<LEVEL>##`<br>`*#22*5#3#A#P*1*<LEVEL>##` | Dimension 1 volume status report (0–31) | `PowerTransition.NO_CHANGE` | **CRITICAL**: Updates `volume_level` only. Never wakes or turns on an OFF amplifier ([#669](https://github.com/OpenWebNet-HA/MyHOME/issues/669), [#682](https://github.com/OpenWebNet-HA/MyHOME/issues/682)). |
+| `*#16*<WHERE>*#1*<LEVEL>##`<br>`*#22*3#A#P*#1*<LEVEL>##` | Dimension #1 volume set command | `PowerTransition.NO_CHANGE` | Writes target volume level. Does not alter amplifier power state. |
+| `*16*3*1ES##`<br>`*22*1/2/21/23#4#<E>*2#<S>##`<br>`*22*35#4#<E>#<S>*3#A#P##` | Matrix environment / zone routing frame (`WHO 16` / `WHO 22`) | `PowerTransition.NO_CHANGE` | Routes environment `E` (or updates zone source) to source `S`. Handled by routing logic; does not change power state. |
+| `*16*3*10S##`<br>`*22*0#4#<E>*6##` | Source activation / `WHO 22` area disconnect | `PowerTransition.NO_CHANGE` | Toggles source hardware `S` or clears stale routing coalescing cache. Does not alter room amplifier power or clear `_attr_source`. |
+| `*16*13*<WHERE>##`<br>`*16*10*<WHERE>##`<br>`*22*0#4#<0..9>*3#A#P##`<br>`*#22*3#A#P*12*0*10##` | Amplifier OFF (stereo / mono / `WHO 22` standby) | `PowerTransition.WAKE_ECHO_OFF`<br>`PowerTransition.PARKED_CONFIRM_OFF`<br>`PowerTransition.REAL_OFF` | • If within 3.0s of wake: ignored as self-echo.<br>• If amplifier is parked: acknowledged as auto-off echo.<br>• Otherwise: real OFF from wall switch or gateway; powers off entity and disbands group. |
 
 ### Video Door Entry (Intercom Ducking) & Sound Diffusion Interaction
 
@@ -758,21 +759,44 @@ In installations equipped with both BTicino Sound Diffusion (F441/F441M, WHO = 1
 
 ---
 
-## 📜 OpenWebNet WHO = 16 Reference Frames
+<a id="who-22-room-amplifier-zones-myhomeserver1-f461-f460-3488"></a>
+## 🎛️ WHO = 22 Room Amplifier Zones (MyHomeServer1, F461, F460, 3488)
 
-`<WHERE>` is an amplifier (`01`–`99`), an environment (`#0`–`#9`) or `0` for
-all amplifiers. The integration addresses individual amplifiers.
+Gateways that run `bt_multi` without `bt_difson` (**`MyHomeServer1`**, **`F461`**, **`F460`**, and **`HomeTouch 3488`**) drop every `WHO = 16` command. On these `WHO = 22`-only gateways, MyHOME automatically switches room amplifier discovery, control, Dynamic Proxy streaming, speaker grouping, and native announcements (`MEDIA_ANNOUNCE` / `myhome.announce`) to native `WHO = 22` (`OWNSoundDiffusionEvent` / `OWNSoundDiffusionCommand`).
 
-| Action | OpenWebNet Frame | Description |
-| :--- | :--- | :--- |
-| **Amplifier ON** | `*16*3*<WHERE>##` | Stereo channel ON. `*16*0*<WHERE>##` is the base-band form. |
-| **Amplifier OFF** | `*16*13*<WHERE>##` | Stereo channel OFF. `*16*10*<WHERE>##` is the base-band form. |
-| **Volume UP** | `*16*1001*<WHERE>##` | One step up; `1001`–`1015` step +1 to +15. |
-| **Volume DOWN** | `*16*1101*<WHERE>##` | One step down; `1101`–`1115` step −1 to −15. |
-| **Set Exact Volume** | `*#16*<WHERE>*#1*<LEVEL>##` | Writes the volume, `<LEVEL>` 0–31. |
-| **Volume Report** | `*#16*<WHERE>*1*<LEVEL>##` | Amplifier reporting its volume, 0–31. |
-| **Activate Source `S`** | `*16*3*10S##` | Switches source device `S` on (`101`–`109`). |
-| **Route Environment to Source** | `*16*3*1ES##` | Routes every amplifier of environment `E` to source `S`. Not in `WHO_16.pdf`; established from bus captures on two installations. |
+- **Zero impact on `WHO = 16` / dual-stack gateways**: Gateways with `WHO = 16` support (`MH200`, `MH200N`, `F454`, `MH202`, `H4684`, etc.) stay on `WHO = 16` unchanged, avoiding duplicate entities. On a shared bus where `MyHomeServer1` (Primary) delegates `WHO = 16` to a `WHO = 16` secondary gateway, `WHO = 22` room-zone discovery and startup polling are automatically suppressed on the Primary so existing shared-bus setups never gain duplicate `#22` room entities.
+- **Canonical addressing (`3#A#P` / `5#3#A#P` ↔ `EA`)**: Individual speaker addresses `3#A#P` and local control frames `5#3#A#P` (`A` and `P` in `0..9`, excluding broadcast `3#0#0` and `5#3#0#0`) normalize to the same canonical two-digit `EA` room address (`3#7#5` → `75`, `3#4#1` → `41`, `3#0#6` → `06`) under entity unique ID `{mac}-22-{EA}#22`. Non-zone targets (`2#S`, `5#2#S`, `4#A`, `6`, `5#3#0#0`) never create room entities.
+- **Startup discovery & bus sweep**: At startup, a `WHO = 22`-only gateway sends `*#22*5#3#0#0*12##` (which produces the exact SCS broadcast status query `$04B500808F` of `*#16*0*5##`; an empty-bus `NACK` after `bt_multi`'s 2 s timeout is benign and never marks `WHO = 22` unsupported). Calling `myhome.sweep_bus` additionally queries `*#22*5#3#0#0*12##` and `*#22*5#3#0#0*1##`.
+- **2-frame immediate-ACK matrix routing & safe commands**: Rather than `WHAT 35` (`*22*35#4#<area>#<S>*3#A#P##`, which waits 750 ms for an SCS smart-source reply and returns `NACK` on passive analog line-in decoders), MyHOME routes environments using explicit `*22*0#4#<area>*6##` followed by `*22*1#4#<area>*2#<S>##`, emitting the exact same SCS matrix telegrams with immediate `ACK`. Bare `*22*0*WHERE##` / `*22*1*WHERE##` power frames (which crash `bt_multi` on 9 of 13 gateway models) are never emitted.
+- **2-channel `F441` vs 4-output `F441M` (`output_area`)**: On an `F441M`, room address area `A` equals the matrix output (`1..8`). On a 2-channel `F441`, a room amplifier such as `3#7#5` can be wired to matrix output `1` or `2`. MyHOME automatically learns `output_area` from bus frames (`WHAT 1/2/0/34` or `WHAT 35`), aligns `DecoderPool` environment locks and `AnnouncementCoordinator` co-environment snapshots onto that matrix output, and also supports declaring `output_area` (`1`–`9`) in `myhome.yaml` for deterministic cold-boot routing (including for `3#0#P` zones whose address area is `0`):
+
+```yaml
+00:03:50:20:00:01:
+  media_player:
+    living_room_sound:
+      who: "22"
+      where: "3#7#5"
+      name: "Living Room Sound"
+      output_area: 1
+```
+
+---
+
+## 📜 OpenWebNet WHO = 16 & WHO = 22 Reference Frames
+
+For `WHO = 16`, `<WHERE>` is an amplifier (`01`–`99`), an environment (`#0`–`#9`), or `0` for all amplifiers. For `WHO = 22`, individual speakers are addressed `3#A#P` (`A, P` in `0..9`, excluding `0#0`), sources are `2#S`, and all amplifiers are `5#3#0#0`. The integration addresses individual amplifiers for zone control.
+
+| Action | `WHO = 16` Frame | `WHO = 22` Frame (`MyHomeServer1`, `F461`, `F460`, `3488`) | Description |
+| :--- | :--- | :--- | :--- |
+| **Amplifier ON** | `*16*3*<WHERE>##` | `*22*1#4#<area>*3#A#P##` | Stereo channel ON (`*16*0*<WHERE>##` is the base-band `WHO 16` form). Never send bare `*22*1*WHERE##`. |
+| **Amplifier OFF** | `*16*13*<WHERE>##` | `*22*0#4#0*3#A#P##` | Area-agnostic stereo channel OFF (`*16*10*<WHERE>##` is base-band `WHO 16`). Never send bare `*22*0*WHERE##`. |
+| **Volume UP** | `*16*1001*<WHERE>##` | `*22*3#1*3#A#P##` | One step up (`#1` required on `WHO 22`; bare `*22*3*` is translated by `bt_multi` as a step-0 no-op). |
+| **Volume DOWN** | `*16*1101*<WHERE>##` | `*22*4#1*3#A#P##` | One step down (`1101`–`1115` on `WHO 16`; `#1` step on `WHO 22`). |
+| **Set Exact Volume** | `*#16*<WHERE>*#1*<LEVEL>##` | `*#22*3#A#P*#1*<LEVEL>##` | Writes the amplifier volume (`<LEVEL>` `0`–`31`). |
+| **Volume Report** | `*#16*<WHERE>*1*<LEVEL>##` | `*#22*3#A#P*1*<LEVEL>##` | Amplifier reporting its volume (`0`–`31`; never wakes an OFF amplifier). |
+| **Status Poll** | `*#16*<WHERE>*5##` / `*#16*0*5##` | `*#22*3#A#P*12##` / `*#22*5#3#0#0*12##` | Per-zone or general broadcast amplifier status query. |
+| **Activate Source `S`** | `*16*3*10S##` | `*22*1#4#<area>*2#<S>##` | Switches source device `S` on (`101`–`109` / `2#S`). |
+| **Route Environment to Source** | `*16*3*1ES##` | `*22*0#4#<E>*6##` → `*22*1#4#<E>*2#<S>##` | Routes every amplifier of matrix output/environment `E` to source `S` with immediate `ACK`. |
 
 > OWNd 2.0.0b8 and earlier send volume down as `*16*1000*<WHERE>##`, which the
 > specification does not define; OWNd 2.0.0b9 sends `*16*1101*<WHERE>##`.

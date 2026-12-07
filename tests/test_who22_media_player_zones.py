@@ -1,0 +1,1810 @@
+"""Comprehensive tests for WHO=22-only media player zones, streaming, announcements, and traces.
+
+Covers stacked PR #3 (``feat/who22-media-player-zones-v2.1``):
+- ``where_grammar.py`` (`parse_who22_zone_where`, `who22_event_zone`, `who22_speaker_address`)
+- ``gateway_sessions.py`` (`_normalize_target_where` Area-4 `#4#` guard for `who == 22`)
+- ``ignored.py`` (`3#A#P` / `5#3#A#P` <-> `EA` normalization including `"06"`)
+- ``validate.py`` (`media_player_schema` for WHO=16 & WHO=22, optional `output_area` 1..9)
+- ``sound_source.py`` (`who22_zones_enabled`, shared-bus `16 in delegated_away_whos`, WHO=22 cache eviction)
+- ``gateway.py`` (`WHO22_GENERAL_STATUS_REQUEST` startup discovery, empty-bus NACK tolerance)
+- ``services.py`` (`handle_sweep_bus` WHO=22 queries + `myhome.announce` on `#22` zones)
+- ``config_flow_audio.py``, ``diagnostics.py``, ``media_player_pool.py`` (`#22` parity)
+- ``media_player_zone.py``, ``media_player_power.py``, ``media_player_routing.py``,
+  ``media_player_source.py``, ``media_player_group.py``, ``media_player.py``,
+  ``media_player_announce.py``
+- Real hardware traces (`who22_myhomeserver1_f500_h4562/trace1..3.json`) and
+  synthetic firmware-oracle contract trace (`oracle_who22_zones/`).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+import warnings
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
+
+import pytest
+import voluptuous as vol
+from homeassistant.components.media_player.const import (
+    ATTR_MEDIA_ANNOUNCE,
+    MediaPlayerEntityFeature,
+    MediaPlayerState,
+    MediaType,
+)
+from homeassistant.const import (
+    ATTR_SUPPORTED_FEATURES,
+    CONF_HOST,
+    CONF_MAC,
+    CONF_NAME,
+    CONF_PASSWORD,
+    CONF_PORT,
+    Platform,
+)
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.dispatcher import async_dispatcher_send
+from OWNd.message import (
+    OWNMessage,
+    OWNSoundDiffusionCommand,
+)
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.myhome.config_flow_audio import OptionsFlowAudioMixin
+from custom_components.myhome.const import (
+    ATTR_GATEWAY,
+    CONF_DECODER_ENTITY,
+    CONF_DECODER_SOURCE,
+    CONF_ENTITY,
+    CONF_FIRMWARE,
+    CONF_OUTPUT_AREA,
+    CONF_PLATFORMS,
+    CONF_SOURCE_DEFAULTS,
+    CONF_SOURCE_NAME,
+    CONF_SOURCE_TUNER,
+    DOMAIN,
+)
+from custom_components.myhome.data import MyHOMERuntimeData
+from custom_components.myhome.decoder_pool import DecoderPool
+from custom_components.myhome.diagnostics import _registry_device_key
+from custom_components.myhome.gateway import (
+    WHO22_GENERAL_STATUS_REQUEST,
+    MyHOMEGatewayHandler,
+)
+from custom_components.myhome.gateway_sessions import _normalize_target_where
+from custom_components.myhome.ignored import IgnoredAddresses
+from custom_components.myhome.media_player import (
+    MyHOMEMediaPlayer,
+    _is_valid_who22_zone_where,
+    _who22_registry_address,
+    _who22_zone_address,
+    async_setup_entry,
+)
+from custom_components.myhome.media_player_announce import (
+    AnnouncementCoordinator,
+    AnnouncementRequest,
+)
+from custom_components.myhome.media_player_pool import sync_multiple_audio_gateways
+from custom_components.myhome.media_player_power import (
+    WAKE_ECHO_WINDOW,
+    PowerTransition,
+    determine_power_transition,
+    is_volume_rocker_down,
+    is_volume_rocker_up,
+)
+from custom_components.myhome.media_player_routing import (
+    _who22_areas_for_eviction,
+    consume_who22_disconnect_echo,
+    parse_who22_zone_routing,
+    record_who22_disconnect_echo,
+    refresh_who22_echo_when_written,
+    source_off_cache_listener,
+    who22_routing_listener,
+)
+from custom_components.myhome.services import (
+    SERVICE_ANNOUNCE,
+    SERVICE_SWEEP_BUS,
+    async_setup_services,
+)
+from custom_components.myhome.sound_source import (
+    MyHOMESoundSource,
+    who22_zones_enabled,
+)
+from custom_components.myhome.validate import config_schema, media_player_schema
+from custom_components.myhome.where_grammar import (
+    parse_who22_zone_where,
+    who22_event_zone,
+    who22_speaker_address,
+)
+from tests.conftest import attach_platform, attach_runtime
+
+SYNTHETIC_MAC = "00:03:50:00:22:01"
+SYNTHETIC_MAC_2 = "00:03:50:00:22:02"
+SYNTHETIC_HOST = "192.0.2.22"
+
+TRACES_ROOT = Path(__file__).parent / "fixtures" / "traces"
+COMMUNITY_WHO22_DIR = TRACES_ROOT / "who22_myhomeserver1_f500_h4562"
+ORACLE_WHO22_ZONES_FILE = (
+    TRACES_ROOT / "oracle_who22_zones" / "myhome_trace_oracle_myhomeserver1_who22_zones.json"
+)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _done_future() -> asyncio.Future[float]:
+    fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    fut.set_result(time.monotonic())
+    return fut
+
+
+def _make_gateway(
+    *,
+    model: str = "MyHomeServer1",
+    mac: str = SYNTHETIC_MAC,
+    delegated_away_whos: set[int] | None = None,
+    profile_who22: bool = True,
+) -> MagicMock:
+    gw = MagicMock()
+    gw.mac = mac
+    gw.model = model
+    gw.name = model
+    gw.log_id = f"[MYHOME gateway - {SYNTHETIC_HOST}]"
+    gw.device_registry_id = None
+    gw.delegated_away_whos = set(delegated_away_whos or ())
+    gw.profile_supports_who = MagicMock(side_effect=lambda who: profile_who22 if who == 22 else False)
+
+    async def _send(_cmd):
+        return _done_future()
+
+    gw.send = AsyncMock(side_effect=_send)
+    gw.send_status_request = AsyncMock()
+    gw.close = AsyncMock()
+    gw.close_listener = AsyncMock(return_value=True)
+    return gw
+
+
+def _make_who22_zone(
+    hass: HomeAssistant,
+    gateway: MagicMock,
+    *,
+    where: str = "75",
+    name: str | None = None,
+    entity_id: str | None = None,
+    output_area: int | None = None,
+    entry: MagicMock | None = None,
+    runtime: MyHOMERuntimeData | None = None,
+    who: str = "22",
+) -> MyHOMEMediaPlayer:
+    suffix = "#22" if who == "22" else "#16"
+    dev_id = f"{where}{suffix}"
+    zone = MyHOMEMediaPlayer(
+        hass=hass,
+        name=name or f"Audio Zone {where}",
+        entity_name=None,
+        device_id=dev_id,
+        who=who,
+        where=where,
+        manufacturer="BTicino",
+        model="Audio System",
+        gateway=gateway,
+        output_area=output_area,
+    )
+    zone.hass = hass
+    zone.entity_id = entity_id or f"media_player.audio_zone_{where}"
+    zone.async_write_ha_state = MagicMock()
+    zone.async_schedule_update_ha_state = MagicMock()
+
+    if entry is None:
+        entry = MagicMock()
+        entry.entry_id = f"entry_{gateway.mac.replace(':', '_')}"
+        entry.data = {CONF_MAC: gateway.mac}
+        entry.options = {}
+    if runtime is None:
+        runtime = getattr(entry, "runtime_data", None) or MyHOMERuntimeData(gateway=gateway)
+    entry.runtime_data = runtime
+    attach_platform(zone, entry)
+    runtime.media_players[zone.entity_id] = zone
+    return zone
+
+
+def _sent_frames(gateway: MagicMock) -> list[str]:
+    return [str(call.args[0]) for call in gateway.send.call_args_list]
+
+
+def _make_real_handler(
+    hass: HomeAssistant,
+    model: str,
+    *,
+    host: str = SYNTHETIC_HOST,
+    mac: str = SYNTHETIC_MAC,
+) -> MyHOMEGatewayHandler:
+    entry = MagicMock()
+    entry.entry_id = f"entry-{model}-{host}"
+    entry.data = {
+        CONF_HOST: host,
+        CONF_PORT: 20000,
+        CONF_PASSWORD: "x",
+        CONF_NAME: model,
+        CONF_FIRMWARE: "2.82.6",
+        CONF_MAC: mac,
+    }
+    entry.runtime_data = None
+    return MyHOMEGatewayHandler(hass, entry)
+
+
+# ===========================================================================
+# 1. Grammar, Session Normalization & Ignored Addresses
+# ===========================================================================
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("3#7#5", "75"),
+        (" 3#4#1 ", "41"),
+        ("3#0#6", "06"),
+        ("3#2#0", "20"),
+        ("5#3#7#6", "76"),
+        ("5#3#0#1", "01"),
+        ("3#0#0", None),
+        ("5#3#0#0", None),
+        ("2#1", None),
+        ("5#2#1", None),
+        ("4#1", None),
+        ("6", None),
+        ("3#10#1", None),
+        ("3#1#10", None),
+        ("3#a#1", None),
+        ("3#1#b", None),
+        ("5#2#3#1", None),
+        ("", None),
+    ],
+)
+def test_parse_who22_zone_where(raw: str, expected: str | None) -> None:
+    assert parse_who22_zone_where(raw) == expected
+
+
+def test_who22_event_zone_handles_split_prejoined_and_real_ownd() -> None:
+    assert who22_event_zone(SimpleNamespace(who="16", where="3#7#5")) is None
+    assert who22_event_zone(SimpleNamespace(who="22", where=None)) is None
+    assert who22_event_zone(SimpleNamespace(who="22", where="")) is None
+    assert who22_event_zone(SimpleNamespace(who="22", where="3#4#1")) == "41"
+    assert who22_event_zone(SimpleNamespace(who="22", where="3", where_param=["7", "5"])) == "75"
+    assert who22_event_zone(SimpleNamespace(who="22", where="5", where_param=["3", "7", "6"])) == "76"
+    assert who22_event_zone(SimpleNamespace(who="22", where="6", where_param=[])) is None
+
+    # Real OWNd parsed frames (Area 4 must never be mangled as F422 #4#II)
+    assert who22_event_zone(OWNMessage.parse("*22*1#4#1*3#4#1##")) == "41"
+    assert who22_event_zone(OWNMessage.parse("*22*9*5#3#7#6##")) == "76"
+    assert who22_event_zone(OWNMessage.parse("*#22*5#3#0#0*12##")) is None
+    assert who22_event_zone(OWNMessage.parse("*22*1#4#1*2#1##")) is None
+
+
+@pytest.mark.parametrize(
+    ("zone", "expected"),
+    [
+        ("75", "3#7#5"),
+        ("06", "3#0#6"),
+        ("41", "3#4#1"),
+        ("00", None),
+        ("5", None),
+        ("101", None),
+        ("ab", None),
+    ],
+)
+def test_who22_speaker_address(zone: str, expected: str | None) -> None:
+    assert who22_speaker_address(zone) == expected
+
+
+def test_gateway_sessions_normalize_target_where_preserves_who22_area4() -> None:
+    """WHO=22 Area-4 ``3#4#1`` must not be rewritten as F422 ``3#4#01``."""
+    assert _normalize_target_where(22, "3#4#1") == "3#4#1"
+    assert _normalize_target_where(22, "5#3#4#1") == "5#3#4#1"
+    # WHO=1 still normalizes F422 bus interface suffixes as before
+    assert _normalize_target_where(1, "11#4#1") == "11#4#01"
+
+
+def test_ignored_addresses_who22_zone_aliases_and_leading_zero() -> None:
+    ignored = IgnoredAddresses(["22:3#7#5", "22:5#3#0#6", "22:41", "22:2#1", "22:00"])
+
+    # 3#7#5 <-> 5#3#7#5 <-> 75
+    assert ignored.is_ignored("22", "75") is True
+    assert ignored.is_ignored("22", "3#7#5") is True
+    assert ignored.is_ignored("22", "5#3#7#5") is True
+
+    # Leading zero preserved: 3#0#6 <-> 5#3#0#6 <-> 06
+    assert ignored.is_ignored("22", "06") is True
+    assert ignored.is_ignored("22", "3#0#6") is True
+    assert ignored.is_ignored("22", "5#3#0#6") is True
+
+    # Area-4 3#4#1 <-> 41 (no F422 collision)
+    assert ignored.is_ignored("22", "3#4#1") is True
+    assert ignored.is_ignored("22", "41") is True
+
+    # Non-zone WHO=22 addresses fall through cleanly
+    assert ignored.is_ignored("22", "2#1") is True
+    assert ignored.is_ignored("22", "76") is False
+
+
+# ===========================================================================
+# 2. YAML Validation (`validate.py`)
+# ===========================================================================
+
+
+def test_validate_media_player_schema_who22_and_who16() -> None:
+    cfg = config_schema(
+        {
+            SYNTHETIC_MAC: {
+                "media_player": {
+                    "living": {
+                        "who": "22",
+                        "where": "3#7#5",
+                        "name": "Living Sound",
+                        "output_area": 1,
+                    },
+                    "bath_area0": {
+                        "who": "22",
+                        "where": "5#3#0#6",
+                        "name": "Bath Sound",
+                        "output_area": 2,
+                    },
+                    "area4_two_digit": {
+                        "who": "22",
+                        "where": "41",
+                        "name": "Office Sound",
+                    },
+                    "legacy_who16": {
+                        "where": "21",
+                        "name": "Hall Sound",
+                    },
+                }
+            }
+        }
+    )
+    mps = cfg[SYNTHETIC_MAC][CONF_PLATFORMS]["media_player"]
+    assert mps["22-75"]["who"] == "22"
+    assert mps["22-75"]["where"] == "75"
+    assert mps["22-75"][CONF_OUTPUT_AREA] == 1
+    assert mps["22-06"]["where"] == "06"
+    assert mps["22-06"][CONF_OUTPUT_AREA] == 2
+    assert mps["22-41"]["where"] == "41"
+    assert mps["16-21"]["who"] == "16"
+    assert mps["16-21"]["where"] == "21"
+
+
+@pytest.mark.parametrize(
+    "bad_entry",
+    [
+        {"who": "22", "where": "00", "name": "Bad Broadcast"},
+        {"who": "22", "where": "3#0#0", "name": "Bad Broadcast"},
+        {"who": "22", "where": "2#1", "name": "Tuner Not Zone"},
+        {"who": "22", "where": "5", "name": "Single Digit"},
+        {"who": "16", "where": "0", "name": "Broadcast 0"},
+        {"who": "16", "where": "101", "name": "Source Not Zone"},
+        {"who": "16", "where": "3#7#5", "name": "Wrong Syntax For 16"},
+        {"who": "16", "where": "21", "name": "WHO16 With Area", "output_area": 1},
+        {"where": "21", "name": "Default WHO16 With Area", "output_area": 2},
+        {"who": "22", "where": "3#7#5", "name": "Bool Area", "output_area": True},
+        {"who": "22", "where": "3#7#5", "name": "Zero Area", "output_area": 0},
+        {"who": "22", "where": "3#7#5", "name": "Ten Area", "output_area": 10},
+        {"who": "4", "where": "21", "name": "Wrong Who"},
+    ],
+)
+def test_validate_media_player_schema_rejects_invalid(bad_entry: dict) -> None:
+    with pytest.raises(vol.Invalid):
+        media_player_schema({"bad": bad_entry})
+
+
+# ===========================================================================
+# 3. Gateway Gating, Startup Discovery & Bus Sweep
+# ===========================================================================
+
+
+@pytest.mark.parametrize(
+    ("model", "delegated_away", "expected"),
+    [
+        ("MyHomeServer1", set(), True),
+        ("F461", set(), True),
+        ("F460", set(), True),
+        ("3488", set(), True),
+        ("MyHomeServer1", {16}, False),  # Refinement 1: shared-bus WHO=16 delegated away
+        ("MyHomeServer1", {1, 2}, True),
+        ("MH200N", set(), False),
+        ("MH200", set(), False),
+        ("MH202", set(), False),
+        ("F454", set(), False),
+        ("F459", set(), False),
+        ("H4684", set(), False),
+        ("Generic", set(), False),
+    ],
+)
+def test_who22_zones_enabled_gating(
+    hass: HomeAssistant, model: str, delegated_away: set[int], expected: bool
+) -> None:
+    handler = _make_real_handler(hass, model)
+    with patch.object(
+        MyHOMEGatewayHandler, "delegated_away_whos", new_callable=PropertyMock, return_value=delegated_away
+    ):
+        assert who22_zones_enabled(handler) is expected
+
+
+def test_gateway_should_discover_who22_zones_all_branches(hass: HomeAssistant) -> None:
+    mhs1 = _make_real_handler(hass, "MyHomeServer1")
+    assert mhs1._should_discover_who22_zones() is True
+    assert WHO22_GENERAL_STATUS_REQUEST in mhs1._discovery_frames()
+
+    # Dual-stack / WHO=16 gateway never sends WHO22_GENERAL_STATUS_REQUEST
+    f454 = _make_real_handler(hass, "F454")
+    assert f454._should_discover_who22_zones() is False
+    assert WHO22_GENERAL_STATUS_REQUEST not in f454._discovery_frames()
+
+    # Shared-bus Primary delegating WHO=16 away suppresses WHO=22 discovery
+    with patch.object(
+        MyHOMEGatewayHandler, "delegated_away_whos", new_callable=PropertyMock, return_value={16}
+    ):
+        assert mhs1._should_discover_who22_zones() is False
+        assert WHO22_GENERAL_STATUS_REQUEST not in mhs1._discovery_frames()
+
+    # Delegating WHO=22 away suppresses WHO=22 discovery
+    with patch.object(
+        MyHOMEGatewayHandler, "delegated_away_whos", new_callable=PropertyMock, return_value={22}
+    ):
+        assert mhs1._should_discover_who22_zones() is False
+
+    # Follower without WHO=22 delegation suppresses; follower with WHO=22 delegation enables
+    with (
+        patch.object(MyHOMEGatewayHandler, "is_follower", new_callable=PropertyMock, return_value=True),
+        patch.object(MyHOMEGatewayHandler, "delegated_whos", new_callable=PropertyMock, return_value=set()),
+    ):
+        assert mhs1._should_discover_who22_zones() is False
+    with (
+        patch.object(MyHOMEGatewayHandler, "is_follower", new_callable=PropertyMock, return_value=True),
+        patch.object(MyHOMEGatewayHandler, "delegated_whos", new_callable=PropertyMock, return_value={22}),
+    ):
+        assert mhs1._should_discover_who22_zones() is True
+
+    # Remote F460 LAN TCP drops WHO 22 TX via BlockWho
+    f460_lan = _make_real_handler(hass, "F460", host=SYNTHETIC_HOST)
+    assert f460_lan._should_discover_who22_zones() is False
+
+
+@pytest.mark.asyncio
+async def test_sweep_bus_who22_shared_bus_and_who16_gate(
+    hass: HomeAssistant, attach_gateway
+) -> None:
+    await async_setup_services(hass)
+
+    # Shared-bus MyHomeServer1 with WHO=16 delegated away:
+    # force=False skips WHO=22 queries; force=True includes them.
+    mhs1 = _make_real_handler(hass, "MyHomeServer1")
+    mhs1.send_status_request = AsyncMock()
+    mhs1.send_paced = AsyncMock()
+    attach_gateway(SYNTHETIC_MAC, mhs1)
+
+    with patch.object(
+        MyHOMEGatewayHandler, "delegated_away_whos", new_callable=PropertyMock, return_value={16}
+    ):
+        await hass.services.async_call(
+            DOMAIN, SERVICE_SWEEP_BUS, {ATTR_GATEWAY: SYNTHETIC_MAC, "force": False}, blocking=True
+        )
+        sent_normal = mhs1.send_paced.await_args.args[0]
+        assert "*#22*5#3#0#0*12##" not in sent_normal
+        assert "*#22*5#3#0#0*1##" not in sent_normal
+
+        mhs1.send_paced.reset_mock()
+        await hass.services.async_call(
+            DOMAIN, SERVICE_SWEEP_BUS, {ATTR_GATEWAY: SYNTHETIC_MAC, "force": True}, blocking=True
+        )
+        sent_forced = mhs1.send_paced.await_args.args[0]
+        assert "*#22*5#3#0#0*12##" in sent_forced
+        assert "*#22*5#3#0#0*1##" in sent_forced
+
+    # WHO=16 gateway (F454) never sends WHO=22 queries even when forced
+    f454 = _make_real_handler(hass, "F454", mac=SYNTHETIC_MAC_2)
+    f454.send_status_request = AsyncMock()
+    f454.send_paced = AsyncMock()
+    attach_gateway(SYNTHETIC_MAC_2, f454)
+    await hass.services.async_call(
+        DOMAIN, SERVICE_SWEEP_BUS, {ATTR_GATEWAY: SYNTHETIC_MAC_2, "force": True}, blocking=True
+    )
+    sent_f454 = f454.send_paced.await_args.args[0]
+    assert "*#22*5#3#0#0*12##" not in sent_f454
+    assert "*#22*5#3#0#0*1##" not in sent_f454
+
+
+# ===========================================================================
+# 4. Audio Parity (config_flow_audio, diagnostics, media_player_pool, sound_source)
+# ===========================================================================
+
+
+def test_config_flow_audio_environments_includes_who22_and_matrix_env(
+    hass: HomeAssistant,
+) -> None:
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: SYNTHETIC_MAC}, entry_id="cfg_who22")
+    entry.add_to_hass(hass)
+    gw = _make_gateway()
+    runtime = MyHOMERuntimeData(gateway=gw)
+    entry.runtime_data = runtime
+
+    # F441 zone 3#7#5 with learned output_area=1 plus 3#0#6 (area 0, skipped)
+    z75 = _make_who22_zone(hass, gw, where="75", output_area=1, entry=entry, runtime=runtime)
+    _make_who22_zone(hass, gw, where="06", output_area=None, entry=entry, runtime=runtime)
+
+    ent_reg = er.async_get(hass)
+    # 75#22 is BOTH registered and loaded in runtime.media_players (output_area=1):
+    # registry zone[0]="7" must be suppressed so Options UI does not show phantom env "7".
+    ent_reg.async_get_or_create(
+        "media_player", DOMAIN, str(z75.unique_id), config_entry=entry
+    )
+    ent_reg.async_get_or_create(
+        "media_player", DOMAIN, f"{SYNTHETIC_MAC}-22-41#22", config_entry=entry
+    )
+    ent_reg.async_get_or_create(
+        "media_player", DOMAIN, f"{SYNTHETIC_MAC}-16-101#16", config_entry=entry
+    )
+
+    flow = OptionsFlowAudioMixin()
+    flow.hass = hass
+    flow.config_entry = entry
+
+    envs = flow._audio_environments()
+    assert envs == ["1", "4"]  # runtime output_area="1" + unloaded registry "4"; no "7" or "0"
+
+
+def test_diagnostics_registry_device_key_and_output_area(hass: HomeAssistant) -> None:
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: SYNTHETIC_MAC}, entry_id="diag_who22")
+    entry.add_to_hass(hass)
+    ent_reg = er.async_get(hass)
+    reg_22 = ent_reg.async_get_or_create(
+        "media_player", DOMAIN, f"{SYNTHETIC_MAC}-22-41#22", config_entry=entry
+    )
+    reg_16 = ent_reg.async_get_or_create(
+        "media_player", DOMAIN, f"{SYNTHETIC_MAC}-16-21#16", config_entry=entry
+    )
+    reg_light = ent_reg.async_get_or_create(
+        "light", DOMAIN, f"{SYNTHETIC_MAC}-1-11", config_entry=entry
+    )
+
+    assert _registry_device_key(reg_22, SYNTHETIC_MAC, SYNTHETIC_MAC) == ("22", "41", "", "")
+    assert _registry_device_key(reg_16, SYNTHETIC_MAC, SYNTHETIC_MAC) == ("16", "21", "", "")
+    assert _registry_device_key(reg_light, SYNTHETIC_MAC, SYNTHETIC_MAC) == ("1", "11", "", "")
+
+    gw = _make_gateway()
+    z_with_area = _make_who22_zone(hass, gw, where="75", output_area=1)
+    z_no_area = _make_who22_zone(hass, gw, where="41", output_area=None)
+    assert z_with_area.diagnostics_state()["output_area"] == 1
+    assert "output_area" not in z_no_area.diagnostics_state()
+
+
+def test_sync_multiple_audio_gateways_detects_who22_zones(hass: HomeAssistant) -> None:
+    e1 = MockConfigEntry(domain=DOMAIN, title="GW1", data={CONF_MAC: SYNTHETIC_MAC}, entry_id="e1")
+    e2 = MockConfigEntry(domain=DOMAIN, title="GW2", data={CONF_MAC: SYNTHETIC_MAC_2}, entry_id="e2")
+    e1.add_to_hass(hass)
+    e2.add_to_hass(hass)
+    ent_reg = er.async_get(hass)
+    ent_reg.async_get_or_create("media_player", DOMAIN, f"{SYNTHETIC_MAC}-22-75#22", config_entry=e1)
+    ent_reg.async_get_or_create("media_player", DOMAIN, f"{SYNTHETIC_MAC_2}-22-41#22", config_entry=e2)
+
+    with patch(
+        "custom_components.myhome.media_player_pool.async_sync_multiple_audio_gateways_issue"
+    ) as mock_issue:
+        sync_multiple_audio_gateways(hass)
+        mock_issue.assert_called_once()
+        assert sorted(mock_issue.call_args.args[1]) == ["GW1", "GW2"]
+
+
+@pytest.mark.asyncio
+async def test_sound_source_turn_off_evicts_who22_routing_recent(hass: HomeAssistant) -> None:
+    gw = _make_gateway()
+    runtime = MyHOMERuntimeData(gateway=gw)
+    entry = MagicMock()
+    entry.data = {CONF_MAC: gw.mac}
+    entry.runtime_data = runtime
+
+    now = time.monotonic()
+    runtime.routing_recent["*16*3*102##"] = now
+    runtime.routing_recent["*22*1#4#1*2#2##"] = now
+    runtime.routing_recent["*22*1#4#2*2#3##"] = now
+
+    tuner = MyHOMESoundSource(
+        hass=hass,
+        name="Tuner 2",
+        device_id="102#16",
+        who="16",
+        where="102",
+        manufacturer="BTicino",
+        model="Audio Source",
+        gateway=gw,
+    )
+    tuner.hass = hass
+    tuner.entity_id = "media_player.tuner_2"
+    tuner.async_write_ha_state = MagicMock()
+    attach_platform(tuner, entry)
+
+    await tuner.async_turn_off()
+    assert "*16*3*102##" not in runtime.routing_recent
+    assert "*22*1#4#1*2#2##" not in runtime.routing_recent
+    # Unrelated environment 2 / source 3 remains intact
+    assert "*22*1#4#2*2#3##" in runtime.routing_recent
+
+
+# ===========================================================================
+# 5. Zone Core Commands, Power & Routing
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+async def test_who22_zone_commands_and_helpers(hass: HomeAssistant) -> None:
+    gw = _make_gateway()
+    # F441 zone 3#7#5 with configured output_area=1
+    zone = _make_who22_zone(hass, gw, where="75", output_area=1)
+    assert zone._uses_who22_commands() is True
+    assert zone._who22_speaker_addr() == "3#7#5"
+    assert zone._who22_power_area() == 1
+    assert zone._matrix_environment() == "1"
+
+    # Area-0 zone 3#0#6 without output_area -> power area defaults to 1, matrix env is "0"
+    z06 = _make_who22_zone(hass, gw, where="06", output_area=None)
+    assert z06._who22_power_area() == 1
+    assert z06._matrix_environment() == "0"
+    assert not (z06.supported_features & MediaPlayerEntityFeature.GROUPING)
+
+    # Normal F441M zone 3#4#1 without explicit output_area -> power area 4, matrix env "4"
+    z41 = _make_who22_zone(hass, gw, where="41", output_area=None)
+    assert z41._who22_power_area() == 4
+    assert z41._matrix_environment() == "4"
+    assert bool(z41.supported_features & MediaPlayerEntityFeature.GROUPING)
+
+    # Non-two-digit fallback speaker address
+    z_fallback = _make_who22_zone(hass, gw, where="5", output_area=True)  # type: ignore[arg-type]
+    assert z_fallback._who22_output_area is None
+    assert z_fallback._who22_speaker_addr() == "3#0#5"
+    assert z_fallback._who22_power_area() == 1
+
+    # Power ON (waking OFF zone sends atomic OFF then power-on with area)
+    zone._attr_state = MediaPlayerState.OFF
+    await zone.async_turn_on()
+    assert _sent_frames(gw) == ["*22*0#4#0*3#7#5##", "*22*1#4#1*3#7#5##"]
+    for call in gw.send.call_args_list:
+        assert isinstance(call.args[0], OWNSoundDiffusionCommand)
+        assert not str(call.args[0]).startswith(("*22*0*", "*22*1*"))
+
+    # Volume up / down / absolute set / turn off / status poll
+    gw.send.reset_mock()
+    await zone.async_volume_up()
+    await zone.async_volume_down()
+    await zone.async_set_volume_level(20 / 31.0)
+    await zone.async_turn_off()
+    assert _sent_frames(gw) == [
+        "*22*3#1*3#7#5##",
+        "*22*4#1*3#7#5##",
+        "*#22*3#7#5*#1*20##",
+        "*22*0#4#0*3#7#5##",
+    ]
+
+    await zone.async_update()
+    status_frames = [str(c.args[0]) for c in gw.send_status_request.call_args_list]
+    assert status_frames == ["*#22*3#7#5*12##", "*#22*3#7#5*1##"]
+
+
+@pytest.mark.asyncio
+async def test_who22_zone_async_added_to_hass_polls_when_profile_lacks_who22(
+    hass: HomeAssistant,
+) -> None:
+    gw = _make_gateway(profile_who22=False)
+    zone = _make_who22_zone(hass, gw, where="75", output_area=1)
+    with patch.object(zone, "async_get_last_state", new=AsyncMock(return_value=None)):
+        await zone.async_added_to_hass()
+    status_frames = [str(c.args[0]) for c in gw.send_status_request.call_args_list]
+    assert status_frames == ["*#22*3#7#5*12##", "*#22*3#7#5*1##"]
+
+
+def test_who22_power_rockers_and_source_target_guards() -> None:
+    vol_up = OWNMessage.parse("*22*3#1*3#7#5##")
+    vol_down = OWNMessage.parse("*22*4#1*3#7#5##")
+    all_src_off = OWNMessage.parse("*22*0#4#1*6##")
+    src_on = OWNMessage.parse("*22*1#4#1*2#1##")
+    dim1_vol = OWNMessage.parse("*#22*3#7#5*1*14##")
+    dim12_on = OWNMessage.parse("*#22*3#7#5*12*1*4##")
+    dim12_off = OWNMessage.parse("*#22*3#7#5*12*0*10##")
+    keypad = OWNMessage.parse("*22*9*5#3#7#6##")
+
+    assert is_volume_rocker_up(vol_up) is True
+    assert is_volume_rocker_down(vol_down) is True
+    assert determine_power_transition(vol_up, is_parked=False, is_wake_echo=False) == PowerTransition.WAKE_ON
+    assert determine_power_transition(vol_down, is_parked=False, is_wake_echo=False) == PowerTransition.NO_CHANGE
+    assert determine_power_transition(all_src_off, is_parked=False, is_wake_echo=False) == PowerTransition.NO_CHANGE
+    assert determine_power_transition(src_on, is_parked=False, is_wake_echo=False) == PowerTransition.NO_CHANGE
+    assert determine_power_transition(dim1_vol, is_parked=False, is_wake_echo=False) == PowerTransition.NO_CHANGE
+    assert determine_power_transition(dim12_on, is_parked=False, is_wake_echo=False) == PowerTransition.WAKE_ON
+    assert determine_power_transition(dim12_off, is_parked=False, is_wake_echo=False) == PowerTransition.REAL_OFF
+    assert determine_power_transition(keypad, is_parked=False, is_wake_echo=False) == PowerTransition.NO_CHANGE
+
+
+def test_parse_who22_zone_routing_and_zero_deprecation_warnings() -> None:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        route_msg = OWNMessage.parse("*22*35#4#1#2*3#7#5##")
+        power_on_msg = OWNMessage.parse("*22*1#4#1*3#7#5##")
+        assert parse_who22_zone_routing(route_msg) == (2, "1")
+        assert parse_who22_zone_routing(power_on_msg) is None
+    assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
+
+    assert parse_who22_zone_routing(SimpleNamespace(who="16", is_route_source=True)) is None
+    assert parse_who22_zone_routing(
+        SimpleNamespace(who="22", is_route_source=True, requested_source=True, matrix_area=1)
+    ) is None
+    assert parse_who22_zone_routing(
+        SimpleNamespace(who="22", is_route_source=True, requested_source=2, matrix_area=0)
+    ) is None
+
+
+@pytest.mark.asyncio
+async def test_who22_routing_listener_and_source_off_cache_listener(hass: HomeAssistant) -> None:
+    gw = _make_gateway()
+    runtime = MyHOMERuntimeData(gateway=gw)
+    # Zone 75#22 is on F441 output_area=1 (matrix_env == "1", address env == "7")
+    z75 = _make_who22_zone(hass, gw, where="75", output_area=1, runtime=runtime)
+    z75._attr_state = MediaPlayerState.ON
+    z75._attr_source = "Source 1"
+
+    router = MagicMock()
+    # MEDIUM-1: include bare clean_key "75" and YAML alias "22-75" as PlatformDiscovery stores in known
+    listener = who22_routing_listener(
+        router,
+        ["75#22", "75", "22-75", "11#22", "41#22"],
+        target_who="22",
+        media_players=runtime.media_players,
+    )
+    # Unrelated area-7 route must NOT match "75" or "22-75" because output_area overrides env to "1"
+    listener(OWNMessage.parse("*22*1#4#7*2#3##"))
+    router.publish.assert_not_called()
+
+    # Area-1 route matches all aliases of zone 75 plus unloaded zone 11#22, never 41#22
+    msg = OWNMessage.parse("*22*23#4#1*5#2#2##")
+    listener(msg)
+    router.publish.assert_called_once_with("22", ["75#22", "75", "22-75", "11#22"], msg)
+
+    # _who22_areas_for_eviction
+    assert _who22_areas_for_eviction(SimpleNamespace(output_area=3)) == ("3",)
+    assert _who22_areas_for_eviction(SimpleNamespace(output_area=0)) == tuple(str(i) for i in range(1, 10))
+    assert _who22_areas_for_eviction(SimpleNamespace(output_area=True)) == tuple(str(i) for i in range(1, 10))
+
+    # HIGH-1 helper checks: expired token pruning in record + consume, and refresh_who22_echo_when_written
+    now = time.monotonic()
+    recent: dict[str, float] = {
+        "*16*3*102##": now,
+        "*22*1#4#1*2#2##": now,
+        "*22*1#4#2*2#2##": now,
+    }
+    # Seed an already-expired echo token -> record prunes it when adding a fresh one
+    stale_key = record_who22_disconnect_echo(recent, "*22*0#4#1*6##", now - WAKE_ECHO_WINDOW - 5.0)
+    assert stale_key in recent
+    fresh_key = record_who22_disconnect_echo(recent, "*22*0#4#1*6##", now)
+    assert stale_key not in recent
+    assert fresh_key in recent
+
+    # Non-Future written is a safe no-op
+    refresh_who22_echo_when_written(recent, fresh_key, None)
+    # Resolved Future updates the recorded echo timestamp
+    written_fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    refresh_who22_echo_when_written(recent, fresh_key, written_fut)
+    written_fut.set_result(now + 0.25)
+    await asyncio.sleep(0)
+    assert recent[fresh_key] == now + 0.25
+
+    # Cancelled Future is a safe no-op
+    cancelled_fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    refresh_who22_echo_when_written(recent, fresh_key, cancelled_fut)
+    cancelled_fut.cancel()
+    await asyncio.sleep(0)
+    assert recent[fresh_key] == now + 0.25
+
+    # Expired token skipped by consume_who22_disconnect_echo -> returns False
+    exp_only: dict[str, float] = {}
+    record_who22_disconnect_echo(exp_only, "*22*0#4#3*6##", now - WAKE_ECHO_WINDOW - 1.0)
+    assert consume_who22_disconnect_echo(exp_only, "*22*0#4#3*6##", now) is False
+    assert exp_only == {}
+
+    cache_listener = source_off_cache_listener(recent)
+
+    # Area-1 source-2 OFF evicts area 1 only (area 2 stays cached)
+    cache_listener(OWNMessage.parse("*22*0#4#1*2#2##"))
+    assert "*16*3*102##" not in recent
+    assert "*22*1#4#1*2#2##" not in recent
+    assert "*22*1#4#2*2#2##" in recent
+
+    # Single-area *22*0#4#1*6## with live self-echo token consumes token and preserves area-1 route!
+    recent["*22*1#4#1*2#1##"] = now
+    cache_listener(OWNMessage.parse("*22*0#4#1*6##"))
+    assert fresh_key not in recent
+    assert "*22*1#4#1*2#1##" in recent
+
+    # External *22*0#4#2*6## (no self-echo token) evicts area-2 routing stamps ONLY without touching area 1
+    cache_listener(OWNMessage.parse("*22*0#4#2*6##"))
+    assert "*22*1#4#2*2#2##" not in recent
+    assert "*22*1#4#1*2#1##" in recent
+
+    # Broadcast *22*0#4#0*6## (output_area=0 -> not single env) evicts ALL areas immediately
+    record_who22_disconnect_echo(recent, "*22*0#4#1*6##", now)
+    cache_listener(OWNMessage.parse("*22*0#4#0*6##"))
+    assert "*22*1#4#1*2#1##" not in recent
+
+    # Passing echoed *22*0#4#1*6## into zone.handle_event leaves zone ON and source intact!
+    z75.handle_event(OWNMessage.parse("*22*0#4#1*6##"))
+    assert z75.state == MediaPlayerState.ON
+    assert z75.source == "Source 1"
+
+
+@pytest.mark.asyncio
+async def test_who22_routing_self_echo_race_never_emits_orphan_disconnect_or_breaks_coalescing(
+    hass: HomeAssistant,
+) -> None:
+    """HIGH-1 regression: self-echoed ``*22*0#4#1*6##`` between/after TX never causes orphan disconnect."""
+    gw = _make_gateway()
+    entry = MagicMock()
+    entry.entry_id = "who22_high1_entry"
+    entry.data = {CONF_MAC: gw.mac}
+    entry.options = {CONF_SOURCE_NAME.format(2): "Streamer"}
+    runtime = MyHOMERuntimeData(gateway=gw)
+    entry.runtime_data = runtime
+    cache_listener = source_off_cache_listener(runtime.routing_recent)
+
+    z75 = _make_who22_zone(hass, gw, where="75", output_area=1, entry=entry, runtime=runtime)
+    z76 = _make_who22_zone(hass, gw, where="76", output_area=1, entry=entry, runtime=runtime)
+
+    # Case A: monitor-session echoes *22*0#4#1*6## BETWEEN frame 1 and frame 2!
+    async def _send_with_interleaved_echo(cmd):
+        fut = _done_future()
+        if str(cmd) == "*22*0#4#1*6##":
+            cache_listener(OWNMessage.parse("*22*0#4#1*6##"))
+        return fut
+
+    gw.send = AsyncMock(side_effect=_send_with_interleaved_echo)
+    assert await z75._route_to(2, coalesce=True) is True
+    assert _sent_frames(gw) == ["*22*0#4#1*6##", "*22*1#4#1*2#2##"]
+
+    # Co-area room z76 immediately joins/routes to source 2 -> MUST coalesce to 0 TX frames (no orphan disconnect!)
+    gw.send.reset_mock()
+    assert await z76._route_to(2, coalesce=True) is True
+    assert _sent_frames(gw) == []
+    assert z76.source == "Streamer"
+
+    # Case B: `sent` batch set deduplication skips BOTH frames atomically
+    batch_sent: set[str] = set()
+    runtime.routing_recent.clear()
+    gw.send.reset_mock()
+    assert await z75._route_to(2, sent=batch_sent) is True
+    assert _sent_frames(gw) == ["*22*0#4#1*6##", "*22*1#4#1*2#2##"]
+    assert "*22*1#4#1*2#2##" in batch_sent
+    gw.send.reset_mock()
+    assert await z76._route_to(2, sent=batch_sent) is True
+    assert _sent_frames(gw) == []
+
+    # Case C: monitor-session echoes *22*0#4#1*6## AFTER frame 2 completes -> still coalesces to 0 TX frames!
+    runtime.routing_recent.clear()
+    gw.send = AsyncMock(side_effect=lambda _cmd: _done_future())
+    assert await z75._route_to(2, coalesce=True) is True
+    cache_listener(OWNMessage.parse("*22*0#4#1*6##"))  # late self-echo after frame 2
+    gw.send.reset_mock()
+    assert await z76._route_to(2, coalesce=True) is True
+    assert _sent_frames(gw) == []
+
+    # Case D: an EXTERNAL *22*0#4#1*6## (no pending self-echo token) immediately evicts cache -> re-sends full pair!
+    cache_listener(OWNMessage.parse("*22*0#4#1*6##"))
+    gw.send.reset_mock()
+    assert await z76._route_to(2, coalesce=True) is True
+    assert _sent_frames(gw) == ["*22*0#4#1*6##", "*22*1#4#1*2#2##"]
+
+
+@pytest.mark.asyncio
+async def test_who22_announce_back_to_back_prepare_and_restore_self_echoes(
+    hass: HomeAssistant,
+) -> None:
+    """HIGH-1 regression: back-to-back prepare & restore ``*22*0#4#1*6##`` self-echoes preserve restored stamp."""
+    gw = _make_gateway(model="MyHomeServer1")
+    entry = MagicMock()
+    entry.entry_id = "who22_announce_echo"
+    entry.data = {CONF_MAC: gw.mac}
+    entry.options = {
+        CONF_SOURCE_NAME.format(1): "Radio",
+        CONF_SOURCE_NAME.format(2): "Streamer",
+    }
+    pool = DecoderPool(hass, {"media_player.cast_2": 2})
+    runtime = MyHOMERuntimeData(gateway=gw, decoder_pool=pool)
+    entry.runtime_data = runtime
+    coordinator = AnnouncementCoordinator(hass, runtime)
+    runtime.announcement_coordinator = coordinator
+    cache_listener = source_off_cache_listener(runtime.routing_recent)
+
+    # Echo every *22*0#4#1*6## back into source_off_cache_listener as soon as it is sent
+    async def _send_with_echo(cmd):
+        fut = _done_future()
+        if str(cmd) == "*22*0#4#1*6##":
+            cache_listener(OWNMessage.parse("*22*0#4#1*6##"))
+        return fut
+
+    gw.send = AsyncMock(side_effect=_send_with_echo)
+    living = _make_who22_zone(
+        hass, gw, where="75", output_area=1, entity_id="media_player.living_75", entry=entry, runtime=runtime
+    )
+    living._attr_state = MediaPlayerState.ON
+    living._attr_source = "Radio"
+    hass.states.async_set(
+        "media_player.cast_2",
+        MediaPlayerState.IDLE,
+        {ATTR_SUPPORTED_FEATURES: MediaPlayerEntityFeature.PLAY_MEDIA | MediaPlayerEntityFeature.STOP},
+    )
+
+    async def _fake_play_media(call):
+        url = call.data.get("media_content_id", "")
+
+        def _finish():
+            hass.states.async_set("media_player.cast_2", MediaPlayerState.IDLE, {})
+
+        def _start():
+            hass.states.async_set("media_player.cast_2", MediaPlayerState.PLAYING, {"media_content_id": url})
+            hass.loop.call_later(0.01, _finish)
+
+        hass.loop.call_later(0.01, _start)
+
+    hass.services.async_register("media_player", "play_media", _fake_play_media)
+    hass.services.async_register("media_player", "volume_set", AsyncMock())
+    hass.services.async_register("media_player", "media_stop", AsyncMock())
+
+    try:
+        with (
+            patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+            patch("custom_components.myhome.media_player_announce.ANNOUNCE_COALESCE_WINDOW", 0.0),
+        ):
+            await coordinator.async_announce(
+                AnnouncementRequest(
+                    target_zones=(living.entity_id,),
+                    media_content_id="http://192.0.2.50/chime.mp3",
+                    media_content_type=MediaType.MUSIC,
+                    restore=True,
+                    lead_in_ms=0,
+                )
+            )
+        # Restored route stamp *22*1#4#1*2#1## survived its own *22*0#4#1*6## restore self-echo!
+        assert "*22*1#4#1*2#1##" in runtime.routing_recent
+        # A subsequent co-area coalesce to source 1 sends 0 frames!
+        gw.send.reset_mock()
+        assert await living._route_to(1, coalesce=True) is True
+        assert _sent_frames(gw) == []
+    finally:
+        await coordinator.async_stop()
+        living._cancel_auto_off()
+        living._cancel_pending_off()
+
+
+@pytest.mark.asyncio
+async def test_who22_two_frame_routing_coalescing_and_default_source(
+    hass: HomeAssistant,
+) -> None:
+    gw = _make_gateway()
+    entry = MagicMock()
+    entry.entry_id = "who22_route_entry"
+    entry.data = {CONF_MAC: gw.mac}
+    entry.options = {CONF_SOURCE_DEFAULTS: {"7": 2}}  # configured on zone_env "7", matrix_env is "1"
+    runtime = MyHOMERuntimeData(gateway=gw)
+    entry.runtime_data = runtime
+
+    z75 = _make_who22_zone(hass, gw, where="75", output_area=1, entry=entry, runtime=runtime)
+    # _default_source falls back from matrix_env "1" to zone_env "7"
+    assert z75._default_source() == 2
+    entry.options[CONF_SOURCE_DEFAULTS] = "not-a-dict"
+    assert z75._default_source() is None
+
+    # 2-frame WHO=22 routing
+    assert z75._routing_frames(2) == ["*22*0#4#1*6##", "*22*1#4#1*2#2##"]
+    assert z75._routing_frames(99) is None
+
+    # First select_source sends 2-frame WHO=22 route
+    z75._attr_state = MediaPlayerState.ON
+    await z75.async_select_source("Source 2")
+    assert _sent_frames(gw) == ["*22*0#4#1*6##", "*22*1#4#1*2#2##"]
+
+    # Duplicate route within coalesce window is skipped cleanly
+    gw.send.reset_mock()
+    assert await z75._route_to(2, coalesce=True) is True
+    assert _sent_frames(gw) == []
+
+    # Flipping S2 -> S1 -> S2 evicts S2 and *22*0#4#1*6## so S2 is NOT skipped
+    await z75._route_to(1, coalesce=True)
+    assert _sent_frames(gw) == ["*22*0#4#1*6##", "*22*1#4#1*2#1##"]
+    gw.send.reset_mock()
+    await z75._route_to(2, coalesce=True)
+    assert _sent_frames(gw) == ["*22*0#4#1*6##", "*22*1#4#1*2#2##"]
+
+    # Area-0 speaker 3#0#6 refuses select_source while matrix_env == "0", succeeds after learning area
+    z06 = _make_who22_zone(hass, gw, where="06", output_area=None, entry=entry, runtime=runtime)
+    assert z06._routing_frames(1) is None
+    gw.send.reset_mock()
+    z06._attr_state = MediaPlayerState.ON
+    with pytest.raises(HomeAssistantError):
+        await z06.async_select_source("Source 1")
+    assert _sent_frames(gw) == []  # refused while env is "0"
+
+    # Learn output_area=1 via WHAT 35 (matrix_area fallback when output_area is None)
+    z06.handle_event(OWNMessage.parse("*22*35#4#1#2*3#0#6##"))
+    assert z06._who22_output_area == 1
+    assert z06._matrix_environment() == "1"
+    assert z06.source == "Source 2"
+    assert bool(z06.supported_features & MediaPlayerEntityFeature.GROUPING)
+    gw.send.reset_mock()
+    await z06.async_select_source("Source 1")
+    assert _sent_frames(gw) == ["*22*0#4#1*6##", "*22*1#4#1*2#1##"]
+
+
+def test_who22_environment_busy_error_and_fallback_zone(hass: HomeAssistant) -> None:
+    gw = _make_gateway()
+    runtime = MyHOMERuntimeData(gateway=gw)
+    z75 = _make_who22_zone(hass, gw, where="75", output_area=1, runtime=runtime)
+    z76 = _make_who22_zone(hass, gw, where="76", output_area=1, runtime=runtime)
+    # Include a bare object without _matrix_environment to cover fallback branch
+    runtime.media_players["media_player.legacy_12"] = SimpleNamespace(_where="12")
+
+    err = z75._environment_busy_error(z76.entity_id, "1")
+    assert isinstance(err, HomeAssistantError)
+    assert z76.entity_id in str(err)
+    assert "media_player.legacy_12" in str(err)
+
+
+# ===========================================================================
+# 6. async_setup_entry Discovery, Registry Restore & Shared-Bus Deduplication
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+async def test_setup_entry_who22_discovery_and_tuner_preservation(
+    hass: HomeAssistant,
+) -> None:
+    gw = _make_gateway(model="MyHomeServer1")
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_MAC: SYNTHETIC_MAC},
+        options={
+            CONF_SOURCE_NAME.format(1): "FM Radio",
+            CONF_SOURCE_TUNER.format(1): True,
+        },
+        entry_id="mhs1_setup",
+    )
+    entry.add_to_hass(hass)
+
+    ent_reg = er.async_get(hass)
+    # Pre-existing WHO=22 zone, WHO=16 tuner (must NOT be pruned!), and invalid WHO=22 entry (pruned)
+    reg_zone = ent_reg.async_get_or_create(
+        Platform.MEDIA_PLAYER, DOMAIN, f"{SYNTHETIC_MAC}-22-41#22", config_entry=entry
+    )
+    reg_tuner = ent_reg.async_get_or_create(
+        Platform.MEDIA_PLAYER, DOMAIN, f"{SYNTHETIC_MAC}-16-101#16", config_entry=entry
+    )
+    reg_bad = ent_reg.async_get_or_create(
+        Platform.MEDIA_PLAYER, DOMAIN, f"{SYNTHETIC_MAC}-22-00#22", config_entry=entry
+    )
+
+    hass.data.setdefault(DOMAIN, {})[SYNTHETIC_MAC] = {
+        CONF_ENTITY: gw,
+        CONF_PLATFORMS: {
+            "media_player": {
+                "living": {
+                    "who": "22",
+                    "where": "75",
+                    "name": "Living YAML",
+                    CONF_OUTPUT_AREA: 1,
+                }
+            }
+        },
+    }
+    attach_runtime(hass, entry, gateway=gw)
+
+    added: list = []
+
+    def _add(entities, _update=False):
+        added.extend(entities)
+
+    await async_setup_entry(hass, entry, _add)
+    await hass.async_block_till_done()
+
+    # Tuner (101#16), YAML zone (75#22 with output_area=1), and restored zone (41#22) all exist
+    ids = {e._device_id: e for e in added}
+    assert "101#16" in ids and isinstance(ids["101#16"], MyHOMESoundSource)
+    assert "75#22" in ids and ids["75#22"]._who22_output_area == 1
+    assert ids["75#22"]._device_name == "Living YAML"
+    assert "41#22" in ids and ids["41#22"]._who == "22"
+
+    # Tuner registry entry was preserved; invalid 00#22 was pruned!
+    assert ent_reg.async_get(reg_tuner.entity_id) is not None
+    assert ent_reg.async_get(reg_zone.entity_id) is not None
+    assert ent_reg.async_get(reg_bad.entity_id) is None
+
+    # Live bus discovery of 3#7#6 creates 76#22; broadcast 5#3#0#0 and source 2#1 do NOT
+    async_dispatcher_send(hass, f"myhome_message_{SYNTHETIC_MAC}", OWNMessage.parse("*22*19#1*5#3#0#0##"))
+    async_dispatcher_send(hass, f"myhome_message_{SYNTHETIC_MAC}", OWNMessage.parse("*22*1#4#1*2#1##"))
+    async_dispatcher_send(hass, f"myhome_message_{SYNTHETIC_MAC}", OWNMessage.parse("*22*1#4#1*3#7#6##"))
+    await hass.async_block_till_done()
+
+    zone_ids = {e._device_id for e in added if isinstance(e, MyHOMEMediaPlayer)}
+    assert "76#22" in zone_ids
+    assert "00#22" not in zone_ids
+
+    # Direct unit checks on helper predicates
+    assert _is_valid_who22_zone_where("75") is True
+    assert _is_valid_who22_zone_where("00") is False
+    assert _who22_zone_address(OWNMessage.parse("*22*1#4#1*3#7#5##")) is not None
+    assert _who22_zone_address(OWNMessage.parse("*22*1#4#1*2#1##")) is None
+    parser = _who22_registry_address(SYNTHETIC_MAC, SYNTHETIC_MAC)
+    assert parser(reg_tuner) is None
+    assert parser(reg_zone) is not None
+
+    # Clean up entry unload hooks
+    for unsub in entry._on_unload:
+        unsub()
+
+
+@pytest.mark.asyncio
+async def test_setup_entry_shared_bus_who16_delegation_suppresses_who22_zones(
+    hass: HomeAssistant,
+) -> None:
+    """MyHomeServer1 delegating WHO=16 away creates zero duplicate #22 room entities."""
+    gw = _make_gateway(model="MyHomeServer1", delegated_away_whos={16})
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_MAC: SYNTHETIC_MAC},
+        options={
+            CONF_SOURCE_NAME.format(1): "FM Radio",
+            CONF_SOURCE_TUNER.format(1): True,
+        },
+        entry_id="mhs1_shared_bus",
+    )
+    entry.add_to_hass(hass)
+    hass.data.setdefault(DOMAIN, {})[SYNTHETIC_MAC] = {CONF_ENTITY: gw}
+    attach_runtime(hass, entry, gateway=gw)
+
+    added: list = []
+    await async_setup_entry(hass, entry, lambda ents, _u=False: added.extend(ents))
+    await hass.async_block_till_done()
+
+    # Tuner still attaches, but incoming WHO=22 speaker frames create zero room zones
+    assert [type(e) for e in added] == [MyHOMESoundSource]
+    async_dispatcher_send(hass, f"myhome_message_{SYNTHETIC_MAC}", OWNMessage.parse("*22*1#4#1*3#7#5##"))
+    async_dispatcher_send(hass, f"myhome_message_{SYNTHETIC_MAC}", OWNMessage.parse("*#22*3#7#5*12*1*4##"))
+    await hass.async_block_till_done()
+    assert [e for e in added if isinstance(e, MyHOMEMediaPlayer)] == []
+
+    for unsub in entry._on_unload:
+        unsub()
+
+
+# ===========================================================================
+# 7. Dynamic Proxy Streaming, Speaker Groups & Anti-Hiss on WHO=22
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+async def test_who22_streaming_groups_parking_and_teardown(hass: HomeAssistant) -> None:
+    gw = _make_gateway(model="MyHomeServer1")
+    entry = MagicMock()
+    entry.entry_id = "who22_group_entry"
+    entry.data = {CONF_MAC: gw.mac}
+    entry.options = {
+        CONF_DECODER_ENTITY.format(1): "media_player.cast_1",
+        CONF_DECODER_SOURCE.format(1): 1,
+        CONF_SOURCE_NAME.format(1): "Cast 1",
+    }
+    pool = DecoderPool(hass, {"media_player.cast_1": 1})
+    runtime = MyHOMERuntimeData(gateway=gw, decoder_pool=pool)
+    entry.runtime_data = runtime
+
+    hass.states.async_set(
+        "media_player.cast_1",
+        MediaPlayerState.IDLE,
+        {ATTR_SUPPORTED_FEATURES: MediaPlayerEntityFeature.PLAY_MEDIA | MediaPlayerEntityFeature.STOP},
+    )
+
+    # F441 living (3#7#5 -> area 1) and bedroom (3#2#1 -> area 2), plus area-0 (3#0#6 -> "0")
+    living = _make_who22_zone(
+        hass, gw, where="75", output_area=1, entity_id="media_player.living_75", entry=entry, runtime=runtime
+    )
+    bedroom = _make_who22_zone(
+        hass, gw, where="21", output_area=2, entity_id="media_player.bedroom_21", entry=entry, runtime=runtime
+    )
+    bath_06 = _make_who22_zone(
+        hass, gw, where="06", output_area=None, entity_id="media_player.bath_06", entry=entry, runtime=runtime
+    )
+
+    # Area-0 speaker 3#0#6 cannot lead or join a group until output_area is learned
+    with pytest.raises(HomeAssistantError):
+        await bath_06.async_join_players([bedroom.entity_id])
+    with pytest.raises(HomeAssistantError):
+        await living.async_join_players([bath_06.entity_id])
+
+    # Register mock media_player backend services so ServiceRegistry executes cleanly
+    hass.services.async_register("media_player", "play_media", AsyncMock())
+    hass.services.async_register("media_player", "volume_set", AsyncMock())
+    hass.services.async_register("media_player", "media_stop", AsyncMock())
+
+    # Stream play_media on living claims decoder, wakes 3#7#5, routes area 1 -> S1 via 2-frame WHO=22
+    await living.async_play_media(MediaType.MUSIC, "http://192.0.2.99/track.mp3")
+    frames = _sent_frames(gw)
+    assert "*22*0#4#0*3#7#5##" in frames
+    assert "*22*1#4#1*3#7#5##" in frames
+    assert "*22*0#4#1*6##" in frames
+    assert "*22*1#4#1*2#1##" in frames
+
+    # Join bedroom (area 2) -> routes area 2 -> S1 and wakes 3#2#1
+    gw.send.reset_mock()
+    await living.async_join_players([bedroom.entity_id])
+    join_frames = _sent_frames(gw)
+    assert "*22*0#4#2*6##" in join_frames
+    assert "*22*1#4#2*2#1##" in join_frames
+    assert "*22*1#4#2*3#2#1##" in join_frames
+    assert pool.get_members(living.entity_id) == [bedroom.entity_id]
+
+    # Park group -> both rooms powered off using atomic WHO=22 OFF
+    gw.send.reset_mock()
+    await living._async_park_group()
+    park_frames = _sent_frames(gw)
+    assert "*22*0#4#0*3#7#5##" in park_frames
+    assert "*22*0#4#0*3#2#1##" in park_frames
+    assert living._parked is True
+
+    # Wake group back up on decoder PLAYING -> both rooms wake with WHO=22 ON
+    gw.send.reset_mock()
+    hass.states.async_set("media_player.cast_1", MediaPlayerState.PLAYING)
+    wake_task = await living._async_unpark_group()
+    if wake_task is not None:
+        await wake_task
+    wake_frames = _sent_frames(gw)
+    assert "*22*1#4#1*3#7#5##" in wake_frames
+    assert "*22*1#4#2*3#2#1##" in wake_frames
+
+    # Leader hand-over powers off the departing leader using atomic WHO=22 OFF
+    gw.send.reset_mock()
+    await living._async_hand_over_leadership(pool, [bedroom.entity_id], from_bus=False)
+    assert "*22*0#4#0*3#7#5##" in _sent_frames(gw)
+
+    # New leader (bedroom) re-joins living while cast_1 is PLAYING -> turning bedroom off hands over to living
+    await bedroom.async_join_players([living.entity_id])
+    gw.send.reset_mock()
+    await bedroom.async_turn_off()
+    assert _sent_frames(gw) == ["*22*0#4#0*3#2#1##"]
+    assert pool.get_decoder_owner("media_player.cast_1") == living.entity_id
+
+    # Turning off a parked leader dissolves the whole group with atomic WHO=22 OFF on both rooms
+    await living.async_join_players([bedroom.entity_id])
+    living._parked = True
+    gw.send.reset_mock()
+    await living.async_turn_off()
+    off_frames = _sent_frames(gw)
+    assert "*22*0#4#0*3#7#5##" in off_frames
+    assert "*22*0#4#0*3#2#1##" in off_frames
+
+    # Ensure zero lingering timers
+    for z in (living, bedroom, bath_06):
+        z._cancel_auto_off()
+        z._cancel_pending_off()
+
+
+# ===========================================================================
+# 8. Native MEDIA_ANNOUNCE, myhome.announce & MA sync_group on WHO=22
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+async def test_who22_announce_prepare_restore_co_env_and_ma_sync_group(
+    hass: HomeAssistant,
+) -> None:
+    """End-to-end WHO=22 announcement:
+    - Living (3#7#5, F441 output_area=1) is OFF; targeted for announce at volume 0.5
+    - Kitchen (3#7#6, F441 output_area=1 — SAME matrix output!) is ON on Source 1 at muted/vol -> silenced & restored!
+    - Bedroom (3#2#1, area 2) is ON on Source 1 with active MA sync_group -> zero-dissolution silence & resume!
+    """
+    gw = _make_gateway(model="MyHomeServer1")
+    entry = MagicMock()
+    entry.entry_id = "who22_announce_entry"
+    entry.data = {CONF_MAC: gw.mac}
+    entry.options = {
+        CONF_SOURCE_NAME.format(1): "Radio",
+        CONF_SOURCE_NAME.format(2): "Streamer",
+    }
+    pool = DecoderPool(hass, {"media_player.cast_2": 2})
+    runtime = MyHOMERuntimeData(gateway=gw, decoder_pool=pool)
+    entry.runtime_data = runtime
+    coordinator = AnnouncementCoordinator(hass, runtime)
+    runtime.announcement_coordinator = coordinator
+
+    living = _make_who22_zone(
+        hass, gw, where="75", output_area=1, entity_id="media_player.living_75", entry=entry, runtime=runtime
+    )
+    kitchen = _make_who22_zone(
+        hass, gw, where="76", output_area=1, entity_id="media_player.kitchen_76", entry=entry, runtime=runtime
+    )
+    bedroom = _make_who22_zone(
+        hass, gw, where="21", output_area=2, entity_id="media_player.bedroom_21", entry=entry, runtime=runtime
+    )
+
+    # Initial states: living OFF, kitchen ON (Source 1, vol 10/31), bedroom ON (Source 1, muted)
+    living._attr_state = MediaPlayerState.OFF
+    living._attr_source = "Radio"
+    living._attr_volume_level = 8 / 31.0
+
+    kitchen._attr_state = MediaPlayerState.ON
+    kitchen._attr_source = "Radio"
+    kitchen._attr_volume_level = 10 / 31.0
+
+    bedroom._attr_state = MediaPlayerState.ON
+    bedroom._attr_source = "Radio"
+    bedroom._attr_volume_level = 12 / 31.0
+    bedroom._attr_is_volume_muted = True
+
+    hass.states.async_set(
+        "media_player.cast_2",
+        MediaPlayerState.IDLE,
+        {ATTR_SUPPORTED_FEATURES: MediaPlayerEntityFeature.PLAY_MEDIA | MediaPlayerEntityFeature.STOP},
+    )
+
+    async def _fake_play_media(call):
+        url = call.data.get("media_content_id", "")
+
+        def _finish():
+            hass.states.async_set("media_player.cast_2", MediaPlayerState.IDLE, {})
+
+        def _start():
+            hass.states.async_set(
+                "media_player.cast_2",
+                MediaPlayerState.PLAYING,
+                {"media_content_id": url},
+            )
+            hass.loop.call_later(0.01, _finish)
+
+        hass.loop.call_later(0.01, _start)
+
+    hass.services.async_register("media_player", "play_media", _fake_play_media)
+    hass.services.async_register("media_player", "volume_set", AsyncMock())
+    hass.services.async_register("media_player", "media_stop", AsyncMock())
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_COALESCE_WINDOW", 0.0),
+    ):
+        # Target living (OFF, env 1) and bedroom (ON muted, env 2); kitchen (ON, env 1) is co-env bystander!
+        await coordinator.async_announce(
+            AnnouncementRequest(
+                target_zones=(living.entity_id, bedroom.entity_id),
+                media_content_id="http://192.0.2.50/chime.mp3",
+                media_content_type=MediaType.MUSIC,
+                volume=0.5,
+                restore=True,
+                lead_in_ms=0,
+            )
+        )
+
+    frames = _sent_frames(gw)
+    # 1. OFF living (3#7#5) woken with WHO=22 atomic OFF + ON (output_area=1)
+    assert "*22*0#4#0*3#7#5##" in frames
+    assert "*22*1#4#1*3#7#5##" in frames
+    # 2. 2-frame WHO=22 routing for env 1 and env 2 -> decoder source 2
+    assert "*22*0#4#1*6##" in frames
+    assert "*22*1#4#1*2#2##" in frames
+    assert "*22*0#4#2*6##" in frames
+    assert "*22*1#4#2*2#2##" in frames
+    # 3. Temporary volume override on living & bedroom (0.5 -> 16/31)
+    assert "*#22*3#7#5*#1*16##" in frames
+    assert "*#22*3#2#1*#1*16##" in frames
+    # 4. Restore routing back to Source 1 via 2-frame WHO=22 (restoring co-env kitchen too!)
+    assert "*22*1#4#1*2#1##" in frames
+    assert "*22*1#4#2*2#1##" in frames
+    # 5. Restore volume: living back to 8/31, bedroom back to muted 0
+    assert "*#22*3#7#5*#1*8##" in frames
+    assert "*#22*3#2#1*#1*0##" in frames
+    # 6. Restore power: living OFF, kitchen stays ON on Radio, bedroom stays ON muted
+    assert living.state == MediaPlayerState.OFF
+    assert kitchen.state == MediaPlayerState.ON
+    assert kitchen.source == "Radio"
+    assert bedroom.state == MediaPlayerState.ON
+    assert bedroom.is_volume_muted is True
+    # Zero WHO=16 frames emitted on WHO=22 gateway!
+    assert not any(f.startswith(("*16*", "*#16*")) for f in frames)
+
+    await coordinator.async_stop()
+    for z in (living, kitchen, bedroom):
+        z._cancel_auto_off()
+        z._cancel_pending_off()
+
+
+@pytest.mark.asyncio
+async def test_who22_media_announce_service_and_feature_flag(
+    hass: HomeAssistant, attach_gateway
+) -> None:
+    """`myhome.announce` service and `MEDIA_ANNOUNCE` feature flag work on WHO=22 zones."""
+    await async_setup_services(hass)
+    gw = _make_gateway(model="MyHomeServer1")
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: SYNTHETIC_MAC}, entry_id="svc_who22")
+    entry.add_to_hass(hass)
+    pool = DecoderPool(hass, {"media_player.cast_1": 1})
+    runtime = MyHOMERuntimeData(gateway=gw, decoder_pool=pool)
+    entry.runtime_data = runtime
+    coordinator = AnnouncementCoordinator(hass, runtime)
+    coordinator.async_announce = AsyncMock()
+    runtime.announcement_coordinator = coordinator
+    attach_gateway(SYNTHETIC_MAC, gw)
+    hass.data.setdefault(DOMAIN, {})[SYNTHETIC_MAC] = {CONF_ENTITY: gw}
+
+    z75 = _make_who22_zone(
+        hass, gw, where="75", output_area=1, entity_id="media_player.living_75", entry=entry, runtime=runtime
+    )
+    assert bool(z75.supported_features & MediaPlayerEntityFeature.MEDIA_ANNOUNCE)
+
+    # Calling play_media with announce=True routes to coordinator
+    await z75.async_play_media(
+        MediaType.MUSIC,
+        "http://192.0.2.50/bell.mp3",
+        **{ATTR_MEDIA_ANNOUNCE: True},
+    )
+    coordinator.async_announce.assert_awaited_once()
+
+    # Calling myhome.announce service targeting the WHO=22 zone
+    coordinator.async_announce.reset_mock()
+    await hass.services.async_call(
+        DOMAIN,
+        SERVICE_ANNOUNCE,
+        {
+            "entity_id": [z75.entity_id],
+            "media_content_id": "http://192.0.2.50/bell.mp3",
+        },
+        blocking=True,
+    )
+    coordinator.async_announce.assert_awaited_once()
+    req = coordinator.async_announce.await_args.args[0]
+    assert isinstance(req, AnnouncementRequest)
+    assert req.target_zones == (z75.entity_id,)
+
+
+@pytest.mark.asyncio
+async def test_who22_ma_sync_group_zero_dissolution_announcement(hass: HomeAssistant) -> None:
+    """MA sync_group announcement on WHO=22 silences bystanders physically with 0 unjoin calls."""
+    gw = _make_gateway(model="MyHomeServer1")
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: SYNTHETIC_MAC}, entry_id="ma_who22")
+    entry.add_to_hass(hass)
+    pool = DecoderPool(hass, {"media_player.cast_1": 1})
+    runtime = MyHOMERuntimeData(gateway=gw, decoder_pool=pool)
+    entry.runtime_data = runtime
+    coordinator = AnnouncementCoordinator(hass, runtime)
+    runtime.announcement_coordinator = coordinator
+
+    living = _make_who22_zone(
+        hass, gw, where="75", output_area=1, entity_id="media_player.living_75", entry=entry, runtime=runtime
+    )
+    bedroom = _make_who22_zone(
+        hass, gw, where="21", output_area=2, entity_id="media_player.bedroom_21", entry=entry, runtime=runtime
+    )
+    living._attr_state = MediaPlayerState.ON
+    living._attr_source = "Source 1"
+    bedroom._attr_state = MediaPlayerState.ON
+    bedroom._attr_source = "Source 1"
+
+    # Register MA sync_group entity referencing bedroom (two-hop Entity Registry link)
+    ent_reg = er.async_get(hass)
+    ma_entry = MockConfigEntry(domain="music_assistant", data={}, entry_id="ma_cfg")
+    ma_entry.add_to_hass(hass)
+    ent_reg.async_get_or_create(
+        Platform.MEDIA_PLAYER,
+        "music_assistant",
+        "sync_group_house",
+        config_entry=ma_entry,
+        suggested_object_id="ma_house_group",
+    )
+    hass.states.async_set(
+        "media_player.ma_house_group",
+        MediaPlayerState.PLAYING,
+        {
+            "group_members": [living.entity_id, bedroom.entity_id],
+            "active_queue": "sync_group_house",
+            ATTR_SUPPORTED_FEATURES: (
+                MediaPlayerEntityFeature.PLAY_MEDIA
+                | MediaPlayerEntityFeature.PAUSE
+                | MediaPlayerEntityFeature.PLAY
+            ),
+        },
+    )
+    hass.states.async_set(
+        "media_player.cast_1",
+        MediaPlayerState.IDLE,
+        {ATTR_SUPPORTED_FEATURES: MediaPlayerEntityFeature.PLAY_MEDIA | MediaPlayerEntityFeature.STOP},
+    )
+
+    # Living owns decoder 1 with bedroom grouped (claim while IDLE, then mark PLAYING)
+    assert await pool.claim(living.entity_id, environment="1") is not None
+    await pool.add_member(living.entity_id, bedroom.entity_id, environment="2")
+    living._active_decoder = "media_player.cast_1"
+    hass.states.async_set(
+        "media_player.cast_1",
+        MediaPlayerState.PLAYING,
+        {ATTR_SUPPORTED_FEATURES: MediaPlayerEntityFeature.PLAY_MEDIA | MediaPlayerEntityFeature.STOP},
+    )
+
+    unjoin_mock = AsyncMock()
+    pause_mock = AsyncMock()
+    play_mock = AsyncMock()
+
+    async def _fake_play_media(call):
+        url = call.data.get("media_content_id", "")
+
+        def _finish():
+            hass.states.async_set("media_player.cast_1", MediaPlayerState.IDLE, {})
+
+        def _start():
+            hass.states.async_set("media_player.cast_1", MediaPlayerState.PLAYING, {"media_content_id": url})
+            hass.loop.call_later(0.01, _finish)
+
+        hass.loop.call_later(0.01, _start)
+
+    hass.services.async_register("media_player", "play_media", _fake_play_media)
+    hass.services.async_register("media_player", "media_pause", pause_mock)
+    hass.services.async_register("media_player", "media_play", play_mock)
+    hass.services.async_register("media_player", "media_stop", AsyncMock())
+    hass.services.async_register("media_player", "unjoin", unjoin_mock)
+
+    try:
+        with (
+            patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+            patch("custom_components.myhome.media_player_announce.ANNOUNCE_COALESCE_WINDOW", 0.0),
+        ):
+            # Announce ONLY in living; bedroom is an active group member and must be physically silenced!
+            await coordinator.async_announce(
+                AnnouncementRequest(
+                    target_zones=(living.entity_id,),
+                    media_content_id="http://192.0.2.50/doorbell.mp3",
+                    media_content_type=MediaType.MUSIC,
+                    restore=True,
+                    lead_in_ms=0,
+                )
+            )
+
+        frames = _sent_frames(gw)
+        # Zero group dissolution (unjoin NEVER called)
+        unjoin_mock.assert_not_awaited()
+        # Bedroom physically silenced with WHO=22 atomic OFF, then re-woken with WHO=22 ON
+        assert "*22*0#4#0*3#2#1##" in frames
+        assert "*22*1#4#2*3#2#1##" in frames
+        assert bedroom.state == MediaPlayerState.ON
+        assert pool.get_members(living.entity_id) == [bedroom.entity_id]
+    finally:
+        await coordinator.async_stop()
+        for z in (living, bedroom):
+            z._cancel_auto_off()
+            z._cancel_pending_off()
+
+
+@pytest.mark.asyncio
+async def test_who22_startup_discovery_empty_bus_nack_is_harmless(hass: HomeAssistant) -> None:
+    """Empty-bus NACK to ``*#22*5#3#0#0*12##`` during initial_discovery leaves WHO=22 supported."""
+    mhs1 = _make_real_handler(hass, "MyHomeServer1")
+    sent: list[str] = []
+
+    async def _send_status(frame: object):
+        raw = str(frame)
+        sent.append(raw)
+        fut = _done_future()
+        if raw == WHO22_GENERAL_STATUS_REQUEST:
+            setattr(fut, "_gateway_nack", True)
+        return fut
+
+    mhs1.send_status_request = AsyncMock(side_effect=_send_status)  # type: ignore[method-assign]
+    await mhs1.initial_discovery()
+    assert WHO22_GENERAL_STATUS_REQUEST in sent
+    # Empty-bus NACK must NOT disable WHO=22 support on the gateway
+    assert mhs1.profile_supports_who(22) is True
+
+
+# ===========================================================================
+# 9. Real Community Trace Replay + Synthetic Firmware Oracle Trace Replay
+# ===========================================================================
+
+
+async def _setup_mhs1_trace_harness(
+    hass: HomeAssistant, *, with_tuner: bool = True
+) -> tuple[MockConfigEntry, MyHOMERuntimeData, dict[str, MyHOMEMediaPlayer], MyHOMESoundSource | None]:
+    gw = _make_gateway(model="MyHomeServer1")
+    options: dict = {
+        CONF_SOURCE_NAME.format(1): "FM Radio",
+        CONF_SOURCE_NAME.format(2): "AUX 2",
+    }
+    if with_tuner:
+        options[CONF_SOURCE_TUNER.format(1)] = True
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_MAC: SYNTHETIC_MAC},
+        options=options,
+        entry_id="mhs1_trace_harness",
+    )
+    entry.add_to_hass(hass)
+    hass.data.setdefault(DOMAIN, {})[SYNTHETIC_MAC] = {CONF_ENTITY: gw}
+    runtime = attach_runtime(hass, entry, gateway=gw)
+
+    zones: dict[str, MyHOMEMediaPlayer] = {}
+    tuner_holder: list[MyHOMESoundSource] = []
+
+    def _add(entities, _update=False):
+        for ent in entities:
+            ent.hass = hass
+            ent.async_write_ha_state = MagicMock()
+            ent.async_schedule_update_ha_state = MagicMock()
+            if isinstance(ent, MyHOMEMediaPlayer):
+                ent.entity_id = f"media_player.zone_{ent._where}"
+                attach_platform(ent, entry)
+                runtime.media_players[ent.entity_id] = ent
+                zones[ent._where] = ent
+            elif isinstance(ent, MyHOMESoundSource):
+                ent.entity_id = f"media_player.tuner_{ent._where}"
+                attach_platform(ent, entry)
+                tuner_holder.append(ent)
+
+    await async_setup_entry(hass, entry, _add)
+    await hass.async_block_till_done()
+    return entry, runtime, zones, (tuner_holder[0] if tuner_holder else None)
+
+
+@pytest.mark.asyncio
+async def test_replay_community_trace1_living_room_3_7_5(hass: HomeAssistant) -> None:
+    """Replay real MyHomeServer1 + F500 + F441 + H4562 capture trace1_living_room_3-7-5.json."""
+    entry, _runtime, zones, tuner = await _setup_mhs1_trace_harness(hass)
+    assert tuner is not None
+    data = json.loads((COMMUNITY_WHO22_DIR / "trace1_living_room_3-7-5.json").read_text(encoding="utf-8"))
+    frames = [f["raw"] for f in data["frames"]]
+
+    # Replay step by step checking state invariants at key checkpoints
+    for idx, raw in enumerate(frames):
+        msg = OWNMessage.parse(raw)
+        assert msg is not None, f"Failed to parse {raw}"
+        async_dispatcher_send(hass, f"myhome_message_{SYNTHETIC_MAC}", msg)
+        await hass.async_block_till_done()
+
+        if idx == 0:
+            # *22*1#4#1*3#7#5## -> discovered 75#22, ON, learned output_area=1
+            assert "75" in zones
+            assert zones["75"].state == MediaPlayerState.ON
+            assert zones["75"]._who22_output_area == 1
+            assert zones["75"]._matrix_environment() == "1"
+        elif idx == 7:
+            # *22*35#4#1#2*3#7#5## -> matrix switched to Source 2 ("AUX 2")
+            assert zones["75"].source == "AUX 2"
+        elif idx == 18:
+            # *#22*3#7#5*1*18## -> hardware volume 18/31
+            assert zones["75"].volume_level == pytest.approx(18 / 31.0)
+
+    # Final state after *22*0#4#0*3#7#5## and *#22*3#7#5*12*0*10##
+    assert set(zones) == {"75"}  # zero phantom entities from F500 tuner frames
+    assert zones["75"].state == MediaPlayerState.OFF
+    assert zones["75"]._who22_output_area == 1  # preserved across 0#4#0 atomic OFF!
+    assert tuner.extra_state_attributes.get("station") == 1
+
+    for unsub in entry._on_unload:
+        unsub()
+
+
+@pytest.mark.asyncio
+async def test_replay_community_trace2_kitchen_3_7_6(hass: HomeAssistant) -> None:
+    """Replay real capture trace2_kitchen_3-7-6.json (includes physical H4562 5#3#7#6 keypress)."""
+    entry, _runtime, zones, tuner = await _setup_mhs1_trace_harness(hass)
+    assert tuner is not None
+    data = json.loads((COMMUNITY_WHO22_DIR / "trace2_kitchen_3-7-6.json").read_text(encoding="utf-8"))
+    frames = [f["raw"] for f in data["frames"]]
+
+    for idx, raw in enumerate(frames):
+        msg = OWNMessage.parse(raw)
+        assert msg is not None
+        async_dispatcher_send(hass, f"myhome_message_{SYNTHETIC_MAC}", msg)
+        await hass.async_block_till_done()
+
+        if idx == 2:
+            # *22*9*5#3#7#6## physical keypress: safe no-op, no duplicate entity
+            assert set(zones) == {"76"}
+            assert zones["76"].state == MediaPlayerState.ON
+        elif idx == 3:
+            # *22*35#4#1#1*3#7#6## -> FM Radio
+            assert zones["76"].source == "FM Radio"
+        elif idx == 8:
+            # *22*35#4#1#2*3#7#6## -> AUX 2
+            assert zones["76"].source == "AUX 2"
+
+    assert set(zones) == {"76"}
+    assert zones["76"].state == MediaPlayerState.OFF
+    assert zones["76"]._who22_output_area == 1
+    assert tuner.extra_state_attributes.get("station") == 3
+
+    for unsub in entry._on_unload:
+        unsub()
+
+
+@pytest.mark.asyncio
+async def test_replay_community_trace3_whole_house_paging(hass: HomeAssistant) -> None:
+    """Replay trace3_whole_house_paging.json: broadcast 5#3#0#0 ignored, ducking OFF, #669 Dim 1 guard."""
+    entry, _runtime, zones, _tuner = await _setup_mhs1_trace_harness(hass, with_tuner=False)
+    data = json.loads((COMMUNITY_WHO22_DIR / "trace3_whole_house_paging.json").read_text(encoding="utf-8"))
+
+    for raw in (f["raw"] for f in data["frames"]):
+        msg = OWNMessage.parse(raw)
+        assert msg is not None
+        async_dispatcher_send(hass, f"myhome_message_{SYNTHETIC_MAC}", msg)
+        await hass.async_block_till_done()
+
+    # Broadcast 5#3#0#0 MUST NOT create a phantom zone "00"
+    assert set(zones) == {"51", "72", "18"}
+    # After 12*0*10 ducking + trailing Dim 1 (*#22*3#5#1*1*1##, *#22*3#7#2*1*1##),
+    # all three zones MUST remain OFF (#669 guard), while volume updated to 1/31!
+    assert zones["51"].state == MediaPlayerState.OFF
+    assert zones["51"].volume_level == pytest.approx(1 / 31.0)
+    assert zones["72"].state == MediaPlayerState.OFF
+    assert zones["72"].volume_level == pytest.approx(1 / 31.0)
+    assert zones["18"].state == MediaPlayerState.OFF
+
+    for unsub in entry._on_unload:
+        unsub()
+
+
+@pytest.mark.asyncio
+async def test_replay_synthetic_oracle_myhomeserver1_who22_zones_trace(
+    hass: HomeAssistant,
+) -> None:
+    """Replay synthetic firmware-oracle WHO=22 zone trace end-to-end."""
+    data = json.loads(ORACLE_WHO22_ZONES_FILE.read_text(encoding="utf-8"))
+    capture = data["capture"]
+    assert capture["synthetic"] is True
+    assert capture["kind"] == "synthetic-firmware-oracle-trace"
+    assert capture["source"] == "firmware-oracle-contract"
+    assert "SYNTHETIC TRACE" in capture["provenance"]
+    assert data["gateway"]["model"] == "MyHomeServer1"
+
+    entry, _runtime, zones, _tuner = await _setup_mhs1_trace_harness(hass, with_tuner=False)
+
+    rx_frames = [f["raw"] for f in data["frames"] if f["direction"] == "rx"]
+    for idx, raw in enumerate(rx_frames):
+        msg = OWNMessage.parse(raw)
+        assert msg is not None, f"OWNd failed to parse {raw}"
+        async_dispatcher_send(hass, f"myhome_message_{SYNTHETIC_MAC}", msg)
+        await hass.async_block_till_done()
+
+        if idx == 0:
+            # *#22*3#1#1*12*1*4## -> ON, but mm_type=4 (Stereo) MUST NOT infer source 4!
+            assert zones["11"].state == MediaPlayerState.ON
+            assert zones["11"].source is None
+        elif idx == 2:
+            # *#22*3#4#1*12*1*4## -> Area-4 normalized to "41" (never F422 #4#!)
+            assert "41" in zones
+            assert zones["41"].state == MediaPlayerState.ON
+            assert zones["41"].source is None
+        elif idx == 5:
+            # *22*23#4#1*5#2#1## -> active source 1 ("FM Radio") on area 1
+            assert zones["11"].source == "FM Radio"
+        elif idx == 6:
+            # *22*21#4#1*5#2#2## -> switched to source 2 ("AUX 2") on area 1
+            assert zones["11"].source == "AUX 2"
+        elif idx == 7:
+            # *#22*3#1#1*1*20## -> volume 20/31
+            assert zones["11"].volume_level == pytest.approx(20 / 31.0)
+
+    # Final state assertions across all 4 discovered zones
+    assert set(zones) == {"11", "41", "21", "06"}
+    assert zones["11"].state == MediaPlayerState.ON
+    assert zones["41"].state == MediaPlayerState.ON
+    assert zones["41"].volume_level == pytest.approx(6 / 31.0)
+    # Zone 21 received atomic OFF + 12*0*10 + Dim 1 volume 17 -> MUST stay OFF (#669 guard!)
+    assert zones["21"].state == MediaPlayerState.OFF
+    assert zones["21"].volume_level == pytest.approx(17 / 31.0)
+    assert zones["21"]._who22_output_area == 2
+    # Zone 06 preserved canonical leading zero
+    assert zones["06"]._where == "06"
+    assert zones["06"].state == MediaPlayerState.OFF
+
+    for unsub in entry._on_unload:
+        unsub()

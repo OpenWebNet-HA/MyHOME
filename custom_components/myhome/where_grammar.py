@@ -231,6 +231,7 @@ __all__ = [
     "padded_contact_where",
     "parse_apl_where",
     "parse_thermo_actuator_where",
+    "parse_who22_zone_where",
     "split_zone_routing",
     "thermo_dim19_status",
     "thermo_dim20_actuator_target",
@@ -247,6 +248,8 @@ __all__ = [
     "validate_standalone_zones",
     "validate_thermo_trigger_command",
     "where_param",
+    "who22_event_zone",
+    "who22_speaker_address",
     "zone_number",
 ]
 
@@ -1606,4 +1609,57 @@ def validate_thermo_trigger_command(raw: str | None) -> str:
     if parsed is None or not parsed.is_valid:
         raise ValueError(f"Invalid OpenWebNet command frame: {frame}")
     return frame
+
+
+def parse_who22_zone_where(raw: str) -> str | None:
+    """Parse a WHO=22 speaker/zone-control WHERE (``3#A#P`` or ``5#3#A#P``) into ``EA``.
+
+    Both ``A`` and ``P`` are single ASCII digits ``0``..``9``; broadcast ``0#0``
+    (``3#0#0`` / ``5#3#0#0``) is rejected and returns ``None``.
+    """
+    text = raw.strip()
+    parts = text.split("#")
+    if len(parts) == 3 and parts[0] == "3":
+        area_tok, point_tok = parts[1], parts[2]
+    elif len(parts) == 4 and parts[0] == "5" and parts[1] == "3":
+        area_tok, point_tok = parts[2], parts[3]
+    else:
+        return None
+    if (
+        len(area_tok) == 1
+        and len(point_tok) == 1
+        and _is_ascii_uint(area_tok)
+        and _is_ascii_uint(point_tok)
+        and not (area_tok == "0" and point_tok == "0")
+    ):
+        return f"{area_tok}{point_tok}"
+    return None
+
+
+def who22_event_zone(message: Any) -> str | None:
+    """Extract canonical two-digit zone ``EA`` from a WHO=22 speaker or zone-control frame.
+
+    Handles both OWNd's split representation (``where="3"``, ``where_param=["A", "P"]``;
+    ``where="5"``, ``where_param=["3", "A", "P"]``) and pre-joined test strings
+    (``where="3#A#P"``). Never misparses Area 4 (``3#4#P``) as an F422 ``#4#II`` suffix.
+    """
+    if str(getattr(message, "who", "")) != "22":
+        return None
+    raw_where = getattr(message, "where", None)
+    if not raw_where:
+        return None
+    where_str = str(raw_where).strip()
+    if "#" not in where_str:
+        params = _where_params(message)
+        if params:
+            where_str = f"{where_str}#{'#'.join(params)}"
+    return parse_who22_zone_where(where_str)
+
+
+def who22_speaker_address(zone: str) -> str | None:
+    """Format a canonical two-digit audio zone ``EA`` (``01``..``99``) as WHO=22 ``3#E#A``."""
+    if len(zone) == 2 and _is_ascii_uint(zone) and zone != "00":
+        return f"3#{zone[0]}#{zone[1]}"
+    return None
+
 

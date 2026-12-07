@@ -1881,6 +1881,7 @@ def check_discovery_and_subsystem_docs() -> tuple[bool, list[str]]:
         ("sensor", "1"): True,
         ("sensor", "4"): True,
         ("media_player", "16"): True,
+        ("media_player", "22"): True,
         ("alarm_control_panel", "5"): True,
         ("lock", "6"): False,
     }

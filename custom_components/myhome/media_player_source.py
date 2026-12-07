@@ -8,7 +8,7 @@ from typing import Any
 
 from homeassistant.components.media_player.const import MediaPlayerState
 from homeassistant.exceptions import HomeAssistantError
-from OWNd.message import OWNSoundCommand
+from OWNd.message import OWNSoundCommand, OWNSoundDiffusionCommand
 
 from .const import (
     CONF_SOURCE_DEFAULTS,
@@ -18,7 +18,12 @@ from .const import (
     LOGGER,
     SOURCE_UNCONFIGURED_SUFFIX,
 )
-from .media_player_routing import routing_address, zone_environment
+from .media_player_routing import (
+    record_who22_disconnect_echo,
+    refresh_who22_echo_when_written,
+    routing_address,
+    zone_environment,
+)
 from .media_player_zone import ZoneBase
 
 # Music Assistant turns on and joins the rooms of a group one call at a time. A routing
@@ -128,10 +133,13 @@ class ZoneSourceLayer(ZoneBase):
         routing alone", which is the default.
         """
         defaults = self._options().get(CONF_SOURCE_DEFAULTS) or {}
-        environment = zone_environment(self._where)
-        if not isinstance(defaults, dict) or environment is None:
+        if not isinstance(defaults, dict):
             return None
-        value = defaults.get(environment)
+        matrix_env = self._matrix_environment()
+        zone_env = zone_environment(self._where)
+        value = defaults.get(matrix_env) if matrix_env is not None else None
+        if value is None and zone_env is not None and zone_env != matrix_env:
+            value = defaults.get(zone_env)
         try:
             source = int(value)  # type: ignore[arg-type]
         except (TypeError, ValueError):
@@ -154,9 +162,19 @@ class ZoneSourceLayer(ZoneBase):
         ``None`` when no valid pair exists: the source is outside S1-S4 (for
         instance a decoder slot saved as ``0`` by an older options form), or
         the zone has no routing address (see :func:`routing_address`).
+
+        On WHO=22-only gateways, emits the two immediate-ACK matrix frames
+        (``*22*0#4#<env>*6##`` followed by ``*22*1#4#<env>*2#<S>##``), matching
+        the exact two SCS telegrams produced by ``*16*3*1ES##`` without
+        triggering ``bt_multi``'s ``WHAT 35`` 750 ms passive-AUX NACK.
         """
         if isinstance(source_num, bool) or not 1 <= source_num <= CONF_SOURCE_SLOTS:
             return None
+        if self._uses_who22_commands():
+            env = self._matrix_environment()
+            if env is None or env == "0":
+                return None
+            return [f"*22*0#4#{env}*6##", f"*22*1#4#{env}*2#{source_num}##"]
         route = routing_address(self._where, source_num)
         if route is None:
             return None
@@ -172,6 +190,7 @@ class ZoneSourceLayer(ZoneBase):
         for slot in range(1, CONF_SOURCE_SLOTS + 1):
             if slot != keep_source:
                 recent.pop(f"*16*3*1{environment}{slot}##", None)
+                recent.pop(f"*22*1#4#{environment}*2#{slot}##", None)
 
     async def _route_to(
         self, source_num: int, sent: set[str] | None = None, *, coalesce: bool = False
@@ -194,7 +213,40 @@ class ZoneSourceLayer(ZoneBase):
                 source_num,
             )
             return False
-        env = zone_environment(self._where)
+        env = self._matrix_environment()
+        if self._uses_who22_commands():
+            if env is not None:
+                self._evict_env_routing_recent(env, keep_source=source_num)
+            disconnect_frame, route_frame = frames
+            if sent is not None:
+                if route_frame in sent:
+                    self._attr_source = self._source_label(source_num)
+                    return True
+                sent.add(route_frame)
+            echo_token: str | None = None
+            if self._runtime_data is not None:
+                recent = self._runtime_data.routing_recent
+                now = time.monotonic()
+                last = recent.get(route_frame)
+                recent[route_frame] = now
+                if (
+                    (coalesce or sent is not None)
+                    and last is not None
+                    and now - last < _ROUTE_REPEAT_WINDOW
+                ):
+                    self._attr_source = self._source_label(source_num)
+                    return True
+                echo_token = record_who22_disconnect_echo(recent, disconnect_frame, now)
+            written = await self._gateway_handler.send(
+                OWNSoundDiffusionCommand(disconnect_frame)
+            )
+            if echo_token is not None and self._runtime_data is not None:
+                refresh_who22_echo_when_written(
+                    self._runtime_data.routing_recent, echo_token, written
+                )
+            await self._gateway_handler.send(OWNSoundDiffusionCommand(route_frame))
+            self._attr_source = self._source_label(source_num)
+            return True
         for frame in frames:
             if sent is not None:
                 if frame in sent:
@@ -247,7 +299,7 @@ class ZoneSourceLayer(ZoneBase):
     def _environment_streamer(self) -> str | None:
         """Return another zone that streams from a decoder in this environment."""
         pool = self._get_pool()
-        environment = zone_environment(self._where)
+        environment = self._matrix_environment()
         if pool is None or environment is None:
             return None
         return pool.environment_owner(environment, exclude=self.entity_id)
@@ -270,7 +322,12 @@ class ZoneSourceLayer(ZoneBase):
                 label(entity_id)
                 for entity_id, zone in (runtime.media_players.items() if runtime else ())
                 if entity_id not in (self.entity_id, owner)
-                and zone_environment(getattr(zone, "_where", "")) == environment
+                and (
+                    zone._matrix_environment()
+                    if hasattr(zone, "_matrix_environment")
+                    else zone_environment(getattr(zone, "_where", ""))
+                )
+                == environment
             }
         )
         rooms = ", ".join(sharing) if sharing else "no other room"
@@ -374,7 +431,7 @@ class ZoneSourceLayer(ZoneBase):
             )
         streamer = self._environment_streamer()
         if streamer is not None:
-            environment = str(zone_environment(self._where))
+            environment = str(self._matrix_environment())
             raise self._environment_busy_error(streamer, environment)
 
         self._selected_source_while_off = (

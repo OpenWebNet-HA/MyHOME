@@ -21,6 +21,7 @@ from .const import (
     CONF_SOURCE_TUNER,
     CONF_TUNER_PICTURES,
 )
+from .data import get_runtime_data
 from .decoder_companion import async_get_excluded_decoders
 
 
@@ -57,10 +58,25 @@ class OptionsFlowAudioMixin:
             )
         except Exception:  # pylint: disable=broad-except
             return []
+        loaded_uids: set[str] = set()
+        runtime = get_runtime_data(self.config_entry)
+        if runtime is not None:
+            for player in runtime.media_players.values():
+                if uid := getattr(player, "unique_id", None):
+                    loaded_uids.add(str(uid))
+                env_fn = getattr(player, "_matrix_environment", None)
+                env = env_fn() if callable(env_fn) else None
+                if isinstance(env, str) and len(env) == 1 and env.isdigit() and env != "0":
+                    environments.add(env)
         for entry in entries:
-            if entry.domain != "media_player" or "#16" not in (entry.unique_id or ""):
+            uid = entry.unique_id or ""
+            if (
+                entry.domain != "media_player"
+                or ("#16" not in uid and "#22" not in uid)
+                or uid in loaded_uids
+            ):
                 continue
-            zone = (entry.unique_id or "").rsplit("-", 1)[-1].split("#")[0]
+            zone = uid.rsplit("-", 1)[-1].split("#")[0]
             # Only two-digit amplifiers (01-99) have an environment digit
             if len(zone) == 2 and zone.isdigit():
                 environments.add(zone[0])
