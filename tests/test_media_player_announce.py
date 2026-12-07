@@ -3965,5 +3965,245 @@ async def test_audit2_finding10_playback_tracking_2clip_cast_position_and_featur
     assert len(seen_wait_calls) == 1
 
 
+async def test_review_hardening_rename_restore_deleted_hw_and_announcing_guards(
+    hass: HomeAssistant,
+) -> None:
+    """Cover live rename restore/resume, deleted-zone hw restore, announcing transport/REAL_OFF guards, and shielded waiter cancel."""
+    from custom_components.myhome.media_player_announce import (
+        UpstreamPlaybackSnapshot,
+        ZoneAnnouncementSnapshot,
+        _BusMutations,
+        _is_ma_stream_url,
+    )
+
+    gw, runtime, pool, coord = _make_announce_env(
+        hass, decoders={"media_player.dec1": 1, "media_player.dec2": 2}
+    )
+    opts = {"source_1_name": "Dec1", "source_2_name": "Dec2", "source_3_name": "FM Radio"}
+    z11 = _create_test_zone(hass, gw, runtime, "11", "media_player.zone_11")
+    z12 = _create_test_zone(hass, gw, runtime, "12", "media_player.zone_12")
+    z11._gateway_handler.config_entry.options = opts
+    z12._gateway_handler.config_entry.options = opts
+
+    # 1. _routing_frames rejects bool (parity with routing_address)
+    assert z11._routing_frames(True) is None  # type: ignore[arg-type]
+
+    # 2. _is_ma_stream_url unwraps IPv4-mapped IPv6 link-local addresses
+    hass.config.components.add("music_assistant")
+    assert _is_ma_stream_url(hass, "http://[::ffff:169.254.169.254]:8097/announcement/a.mp3") is False
+
+    # 3. Bus REAL_OFF during _announcing clears _announce_hold_state so state reports OFF,
+    #    and transport / mute calls during _announcing never hit the borrowed decoder
+    hass.states.async_set(
+        "media_player.dec1",
+        MediaPlayerState.PLAYING,
+        {ATTR_SUPPORTED_FEATURES: 0xFFFF, "is_volume_muted": False},
+    )
+    z12._attr_state = MediaPlayerState.ON
+    z12._active_decoder = "media_player.dec1"
+    z12._announcing = True
+    z12._announce_hold_state = MediaPlayerState.PAUSED
+    pool.reserve_borrowed_decoder("media_player.dec1")
+    with patch(
+        "homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock
+    ) as mock_svc:
+        await z12.async_media_stop()
+        await z12.async_media_pause()
+        await z12.async_mute_volume(True)
+    mock_svc.assert_not_awaited()
+    z12.handle_event(OWNSoundEvent("*16*13*12##"))
+    assert z12._attr_state == MediaPlayerState.OFF
+    assert z12._announce_hold_state is None
+    assert z12.state == MediaPlayerState.OFF
+    z12._announcing = False
+    z12._active_decoder = None
+    pool.release_borrowed_decoder("media_player.dec1")
+
+    # 4. Live entity rename mid-announcement restores routing, volume, and power on renamed entity,
+    #    and when renamed + externally turned OFF suppresses MA upstream resume
+    z11._attr_state = MediaPlayerState.OFF
+    z11._attr_volume_level = 0.2
+    z11._attr_is_volume_muted = False
+    z11._attr_source = "FM Radio"
+    z12._attr_state = MediaPlayerState.OFF
+    z12._attr_volume_level = 0.3
+    z12._attr_is_volume_muted = True
+    z12._attr_source = "FM Radio"
+
+    snap11 = ZoneAnnouncementSnapshot(
+        entity_id="media_player.zone_11",
+        where="11",
+        environment="1",
+        was_on=False,
+        was_parked=False,
+        temporarily_silenced=False,
+        source_num=3,
+        volume_level=0.2,
+        is_muted=False,
+        active_decoder=None,
+        had_pending_off=False,
+        source_known=True,
+    )
+    snap12 = ZoneAnnouncementSnapshot(
+        entity_id="media_player.zone_12",
+        where="12",
+        environment="1",
+        was_on=False,
+        was_parked=False,
+        temporarily_silenced=False,
+        source_num=3,
+        volume_level=0.3,
+        is_muted=True,
+        active_decoder=None,
+        had_pending_off=False,
+        source_known=True,
+    )
+    # Rename z11 -> living_room and delete z12 mid-announcement
+    z11.entity_id = "media_player.living_room"
+    runtime.media_players.pop("media_player.zone_11")
+    runtime.media_players["media_player.living_room"] = z11
+    await pool.rename_zone("media_player.zone_11", "media_player.living_room")
+    runtime.media_players.pop("media_player.zone_12")
+
+    gw.send.reset_mock()
+    await coord._async_restore_hardware(
+        AnnouncementRequest(
+            target_zones=("media_player.zone_11", "media_player.zone_12"),
+            media_content_id="http://ha:8123/local/a.mp3",
+            volume=0.8,
+        ),
+        z11,
+        [z11, z12],
+        {"media_player.zone_11": snap11, "media_player.zone_12": snap12},
+        _BusMutations(
+            woken_zones={"media_player.zone_11", "media_player.zone_12"},
+            volume_changed_zones={"media_player.zone_11", "media_player.zone_12"},
+            touched_envs={"1"},
+        ),
+        decoder_source=1,
+        affected_zones={"media_player.zone_11": z11, "media_player.zone_12": z12},
+    )
+    sent_frames = [str(c.args[0]) for c in gw.send.call_args_list]
+    assert "*16*3*103##" in sent_frames
+    assert "*16*3*113##" in sent_frames
+    assert "*16*13*11##" in sent_frames
+    assert "*16*13*12##" in sent_frames
+    assert "*#16*12*#1*0##" in sent_frames
+    assert z11._attr_state == MediaPlayerState.OFF
+    assert z11._attr_volume_level == 0.2
+
+    # Direct _async_restore_hardware call without affected_zones skips missing hw_zone cleanly
+    gw.send.reset_mock()
+    await coord._async_restore_hardware(
+        AnnouncementRequest(
+            target_zones=("media_player.zone_12",),
+            media_content_id="http://ha:8123/local/a.mp3",
+            volume=0.8,
+        ),
+        z11,
+        [z12],
+        {"media_player.zone_12": snap12},
+        _BusMutations(touched_envs={"1"}, volume_changed_zones={"media_player.zone_12"}),
+        decoder_source=1,
+    )
+    assert gw.send.call_count == 0
+
+    # Renamed zone externally turned OFF suppresses MA upstream resume
+    hass.states.async_set("media_player.ma_living", MediaPlayerState.PAUSED)
+    coord._externally_turned_off.clear()
+    coord.record_external_off("media_player.living_room")
+    snap11_on = ZoneAnnouncementSnapshot(
+        entity_id="media_player.zone_11",
+        where="11",
+        environment="1",
+        was_on=True,
+        was_parked=False,
+        temporarily_silenced=False,
+        source_num=1,
+        volume_level=0.5,
+        is_muted=False,
+        active_decoder="media_player.dec1",
+        had_pending_off=False,
+        source_known=True,
+    )
+    upstream = UpstreamPlaybackSnapshot(
+        ma_queue_entities=("media_player.ma_living",),
+        decoder_was_playing=True,
+        replay_url=None,
+        replay_content_type=None,
+        replay_position=None,
+        replay_seekable=False,
+        pre_play_content_id=None,
+        ma_queue_zones=(("media_player.ma_living", ("media_player.zone_11",)),),
+        decoder_listeners=("media_player.zone_11",),
+    )
+    with patch(
+        "homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock
+    ) as mock_resume_svc:
+        resumed = await coord._async_resume_upstream(
+            upstream,
+            "media_player.dec1",
+            paused_ma_entities=["media_player.ma_living"],
+            snapshots={"media_player.zone_11": snap11_on},
+        )
+    assert resumed is False
+    mock_resume_svc.assert_not_awaited()
+
+    # 5. Announcement #2 cancelled while awaiting asyncio.shield(prior_cleanup) leaves
+    #    prior_cleanup running intact for Announcement #3
+    cleanup_gate = asyncio.Event()
+    cleanup_finished = False
+
+    async def _slow_prior_cleanup() -> None:
+        nonlocal cleanup_finished
+        try:
+            await cleanup_gate.wait()
+            cleanup_finished = True
+        finally:
+            if coord._cleanup_task is asyncio.current_task():
+                coord._cleanup_task = None
+
+    prior_task = asyncio.create_task(_slow_prior_cleanup())
+    coord._cleanup_task = prior_task
+    exec_order: list[str] = []
+
+    async def _record_exec(req: AnnouncementRequest) -> None:
+        assert cleanup_finished is True
+        exec_order.append(req.media_content_id or "")
+
+    with patch.object(coord, "_async_execute", side_effect=_record_exec):
+        t2 = asyncio.create_task(
+            coord.async_announce(
+                AnnouncementRequest(
+                    target_zones=("media_player.living_room",),
+                    media_content_id="http://ha/ann2.mp3",
+                )
+            )
+        )
+        t3 = asyncio.create_task(
+            coord.async_announce(
+                AnnouncementRequest(
+                    target_zones=("media_player.living_room",),
+                    media_content_id="http://ha/ann3.mp3",
+                )
+            )
+        )
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        # Cancel Ann2 while it waits on shield(prior_task) — prior_task must stay alive!
+        t2.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t2
+        assert not prior_task.cancelled()
+        assert not prior_task.done()
+        assert exec_order == []
+        # Now let prior_task complete — Ann3 must run cleanly afterward
+        cleanup_gate.set()
+        await t3
+    assert cleanup_finished is True
+    assert exec_order == ["http://ha/ann3.mp3"]
+
+
+
 
 
