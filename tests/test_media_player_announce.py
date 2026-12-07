@@ -2041,6 +2041,7 @@ async def test_cancellation_shielded_cleanup_and_unload_stop_order(hass: HomeAss
         await asyncio.sleep(60)
 
     with (
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_COALESCE_WINDOW", 60.0),
         patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
         patch("custom_components.myhome.media_player_announce.async_process_play_media_url", side_effect=lambda _h, u: u),
         patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
