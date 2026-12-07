@@ -102,7 +102,8 @@ def test_sweep_skips_requests_the_gateway_refuses(hass, model, zone_sweep, sound
         assert frames == []
         local_frames = _handler(hass, model, host="127.0.0.1")._discovery_frames()
         assert local_frames == [
-            "*#1*0##", "*#2*0##", "*#4*#0##", "*#4*0#0*20##", "*#18*51*51##", "*#18*51*113##",
+            "*#1*0##", "*#2*0##", "*#4*#0##", "*#4*0#0*20##",
+            "*#18*51*51##", "*#18*51*113##", "*#22*5#3#0#0*12##",
         ]
     else:
         assert frames[:2] == ["*#1*0##", "*#2*0##"]
@@ -131,17 +132,25 @@ def test_hardware_compatibility_table_matches_the_sweep(hass):
 
 
 def test_f461_sweep_in_full(hass):
-    """In the place of the dropped ``*#4*0##``: the central unit's status and the all-actuator request."""
+    """In the place of the dropped ``*#4*0##``: the central unit's status, actuators, and WHO=22 zones."""
     assert _handler(hass, "F461")._discovery_frames() == [
-        "*#1*0##", "*#2*0##", "*#4*#0##", "*#4*0#0*20##", "*#18*51*51##", "*#18*51*113##",
+        "*#1*0##", "*#2*0##", "*#4*#0##", "*#4*0#0*20##",
+        "*#18*51*51##", "*#18*51*113##", "*#22*5#3#0#0*12##",
     ]
 
 
 @pytest.mark.parametrize(
     ("force", "general"),
     [
-        (False, ["*#1*0##", "*#2*0##"]),  # the F461 firmware drops *#4*0## and *#16*0*5##, no WHO 5 in the profile
-        (True, ["*#1*0##", "*#2*0##", "*#4*0##", "*#5*0##", "*#16*0*5##"]),
+        # F461 drops *#4*0## and *#16*0*5## (no WHO 5 in profile), and queries WHO=22 speaker zones.
+        (False, ["*#1*0##", "*#2*0##", "*#22*5#3#0#0*12##", "*#22*5#3#0#0*1##"]),
+        (
+            True,
+            [
+                "*#1*0##", "*#2*0##", "*#4*0##", "*#5*0##", "*#16*0*5##",
+                "*#22*5#3#0#0*12##", "*#22*5#3#0#0*1##",
+            ],
+        ),
     ],
 )
 async def test_sweep_bus_leaves_out_the_refused_requests_unless_forced(hass, attach_gateway, force, general):
