@@ -43,6 +43,10 @@ from .discovery import install_removed_entity_companion_pruner
 from .expose import ExposeManager
 from .gateway import MyHOMEGatewayHandler, command_session_limit
 from .legacy_yaml import load_legacy_myhome_yaml
+from .media_player_announce import (
+    async_close_announce_http_session,
+    async_register_announce_audio_view,
+)
 from .migrate import migrate_entry_and_registries, prune_stale_devices
 from .services import async_setup_services
 from .thermo_switch import load_thermo_switch_subentries
@@ -229,7 +233,6 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
         await _async_resolve_ownd_version(hass),
     )
 
-    from .media_player_announce import async_register_announce_audio_view
     from .websocket import async_setup_websocket_api
     async_setup_websocket_api(hass)
     async_register_announce_audio_view(hass)
@@ -553,11 +556,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> b
         e.entry_id != entry.entry_id and e.state is ConfigEntryState.LOADED
         for e in hass.config_entries.async_entries(DOMAIN)
     ):
-        from .media_player_announce import MyHOMEAnnounceAudioView
-
-        view = domain_data.get(DATA_ANNOUNCE_AUDIO_VIEW)
-        if isinstance(view, MyHOMEAnnounceAudioView):
+        view = hass.data.get(DATA_ANNOUNCE_AUDIO_VIEW)
+        if view is not None:
             view.clear()
+        await async_close_announce_http_session(hass)
 
     include_primary = getattr(entry, "disabled_by", None) is not None
     if not isinstance(runtime, MyHOMERuntimeData):

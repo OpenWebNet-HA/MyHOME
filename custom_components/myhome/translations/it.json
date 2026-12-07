@@ -1258,7 +1258,16 @@
       "message": "{entity_id}: impossibile inviare i comandi di annuncio sul bus SCS; lo stato hardware è stato ripristinato"
     },
     "announce_tts_unavailable": {
-      "message": "Impossibile risolvere l'audio di sintesi vocale per l'annuncio: {reason}"
+      "message": "Impossibile risolvere l'audio di sintesi vocale per {entity_id}: {error}"
+    },
+    "announce_invalid_media_url": {
+      "message": "URL audio dell'annuncio non valido per {entity_id}: {error}"
+    },
+    "announce_media_prepare_failed": {
+      "message": "Impossibile preparare l'audio dell'annuncio per {entity_id}: {error}"
+    },
+    "announce_no_compatible_decoders": {
+      "message": "Nessun decoder compatibile con lo streaming disponibile sul gateway {gateway} per l'annuncio."
     }
   },
   "entity": {

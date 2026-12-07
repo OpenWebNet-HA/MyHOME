@@ -296,8 +296,6 @@ class DecoderPool(DecoderAllocationMixin):
         preferred_source: int | None = None,
         environment: str | None = None,
         exclude: Collection[str] = (),
-        *,
-        ignore_pause_lock: bool = False,
     ) -> tuple[str, int] | None:
         """Claim an idle decoder for *zone_entity_id*."""
         displaced_owner: str | None = None
@@ -344,7 +342,7 @@ class DecoderPool(DecoderAllocationMixin):
                 if dec_id in exclude or dec_id in self._borrowed_decoders:
                     continue
                 owner = self._assignments[dec_id]
-                if owner is None and not ignore_pause_lock and self._recently_paused(dec_id):
+                if owner is None and self._recently_paused(dec_id):
                     LOGGER.info(
                         "DecoderPool: %s was paused by another player less than %d s ago — not taking it over",
                         dec_id,

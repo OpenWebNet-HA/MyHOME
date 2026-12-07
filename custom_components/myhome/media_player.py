@@ -101,7 +101,7 @@ from homeassistant.components.media_player.const import (
     MediaPlayerEntityFeature,
     MediaPlayerState,
 )
-from homeassistant.const import CONF_MAC, Platform
+from homeassistant.const import CONF_MAC, EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
@@ -192,8 +192,16 @@ async def async_setup_entry(
     ent_reg = er.async_get(hass)
     await pool.drop_unregistered(lambda entity_id: ent_reg.async_get(entity_id) is not None)
     runtime.decoder_pool = pool
-    runtime.announcement_coordinator = AnnouncementCoordinator(
-        hass, runtime, entry_title=config_entry.title
+    coord = AnnouncementCoordinator(
+        hass, runtime, config_entry=config_entry, entry_title=config_entry.title
+    )
+    runtime.announcement_coordinator = coord
+
+    async def _async_stop_announcements(_event: Any) -> None:
+        await coord.async_stop()
+
+    config_entry.async_on_unload(
+        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _async_stop_announcements)
     )
     if pool.has_unconfirmed:
 

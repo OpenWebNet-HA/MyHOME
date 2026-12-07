@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import socket
 import sys
 import time
 from types import SimpleNamespace
@@ -18,7 +19,11 @@ from homeassistant.components.media_player.const import (
     MediaPlayerState,
     MediaType,
 )
-from homeassistant.const import ATTR_SUPPORTED_FEATURES
+from homeassistant.const import (
+    ATTR_SUPPORTED_FEATURES,
+    EVENT_HOMEASSISTANT_CLOSE,
+    EVENT_HOMEASSISTANT_STOP,
+)
 from homeassistant.core import Context, Event, HomeAssistant, State
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
@@ -30,12 +35,14 @@ from custom_components.myhome import async_setup, async_unload_entry
 from custom_components.myhome.const import (
     CONF_SOURCE_NAME,
     DATA_ANNOUNCE_AUDIO_VIEW,
+    DATA_ANNOUNCE_HTTP_SESSION,
     DOMAIN,
     MAX_PENDING_ANNOUNCEMENTS,
 )
 from custom_components.myhome.data import MyHOMERuntimeData
 from custom_components.myhome.decoder_pool import DecoderPool
 from custom_components.myhome.media_player_announce import (
+    _DATA_ANNOUNCE_HTTP_SESSION_UNSUB,
     ANNOUNCE_AUDIO_URL_BASE,
     CAST_DEFAULT_RECEIVER_APP_ID,
     MAX_ANNOUNCE_CLIPS,
@@ -43,25 +50,31 @@ from custom_components.myhome.media_player_announce import (
     AnnouncementRequest,
     MyHOMEAnnounceAudioView,
     _async_download_audio,
+    _async_get_external_session,
+    _async_validate_download_url,
     _build_announce_clip_url,
     _build_ffmpeg_args,
     _BusMutations,
     _detect_active_ma_queues,
     _explicitly_supports_feature,
+    _InvalidMediaUrlError,
     _is_future_failed,
+    _is_global_ip_str,
     _is_local_or_private_host,
     _is_ma_announcement_stream,
     _muted_decoder_entities,
     _normalize_extra_volume,
     _parse_byte_range,
+    _PrivateHostError,
     _read_file_bytes,
     _redact_url_secrets,
     _remove_temp_dir,
     _resolve_ffmpeg_binary,
     _safe_write_zone_state,
     _snapshot_upstream_playback,
-    _validate_download_url,
+    _ValidatedPublicResolver,
     _write_temp_clips,
+    async_close_announce_http_session,
     async_merge_audio_stream,
     async_register_announce_audio_view,
 )
@@ -163,11 +176,12 @@ def test_parse_byte_range_valid_and_invalid() -> None:
 
 @pytest.mark.asyncio
 async def test_announce_audio_view_head_get_range_ttl_and_revocation(hass: HomeAssistant) -> None:
-    """MyHOMEAnnounceAudioView serves HEAD/GET/Range, purges expired clips, and revokes tokens."""
-    view = MyHOMEAnnounceAudioView()
+    """MyHOMEAnnounceAudioView serves HEAD/GET/Range, enforces token/size/TTL bounds, and clears on HA stop."""
+    view = MyHOMEAnnounceAudioView(hass)
     payload = b"0123456789"
     token, url_path = view.store_clip(payload, ttl=30.0)
     assert url_path == f"{ANNOUNCE_AUDIO_URL_BASE}/{token}.mp3"
+    assert len(token) >= 32
 
     # HEAD 200
     head_resp = await view.head(make_mocked_request("HEAD", url_path), token)
@@ -182,6 +196,7 @@ async def test_announce_audio_view_head_get_range_ttl_and_revocation(hass: HomeA
     get_resp = await view.get(make_mocked_request("GET", url_path), token)
     assert get_resp.status == 200
     assert get_resp.body == payload
+    assert get_resp.headers["Cache-Control"] == "no-store"
     assert get_resp.headers["X-Content-Type-Options"] == "nosniff"
 
     # GET 206 partial Range
@@ -190,31 +205,62 @@ async def test_announce_audio_view_head_get_range_ttl_and_revocation(hass: HomeA
     assert range_resp.status == 206
     assert range_resp.body == b"2345"
     assert range_resp.headers["Content-Range"] == "bytes 2-5/10"
+    assert range_resp.headers["Cache-Control"] == "no-store"
     assert range_resp.headers["X-Content-Type-Options"] == "nosniff"
 
-    # GET 416 invalid Range (including Unicode superscript -> 416, never 500)
+    # GET 416 invalid Range (including Unicode superscript -> 416 with no-store headers, never 500)
     bad_range_req = make_mocked_request("GET", url_path, headers={"Range": "bytes=50-60"})
     bad_range_resp = await view.get(bad_range_req, token)
     assert bad_range_resp.status == 416
     assert bad_range_resp.headers["Content-Range"] == "bytes */10"
+    assert bad_range_resp.headers["Cache-Control"] == "no-store"
+    assert bad_range_resp.headers["X-Content-Type-Options"] == "nosniff"
     uni_range_req = make_mocked_request("GET", url_path, headers={"Range": "bytes=²-5"})
     assert (await view.get(uni_range_req, token)).status == 416
 
-    # Revoke token -> 404 on both HEAD and GET
+    # Malformed / short token rejected cleanly with 404 + no-store headers
+    assert view._lookup("short") is None
+    assert view._lookup("bad!token" * 5) is None
+    malformed_resp = await view.get(make_mocked_request("GET", "/bad"), "short")
+    assert malformed_resp.status == 404
+    assert malformed_resp.headers["Cache-Control"] == "no-store"
+    assert malformed_resp.headers["X-Content-Type-Options"] == "nosniff"
+
+    # Revoke token -> 404 with no-store headers on both HEAD and GET
     view.revoke_token(token)
-    assert (await view.head(make_mocked_request("HEAD", url_path), token)).status == 404
-    assert (await view.get(make_mocked_request("GET", url_path), token)).status == 404
+    head_404 = await view.head(make_mocked_request("HEAD", url_path), token)
+    get_404 = await view.get(make_mocked_request("GET", url_path), token)
+    assert head_404.status == 404
+    assert head_404.headers["Cache-Control"] == "no-store"
+    assert head_404.headers["X-Content-Type-Options"] == "nosniff"
+    assert get_404.status == 404
+    assert get_404.headers["Cache-Control"] == "no-store"
 
     # Expired clip lookup returns None and store_clip purges expired entries
-    view._clips["old_tok"] = (b"old", time.monotonic() - 1.0)
-    assert view._lookup("old_tok") is None
-    assert "old_tok" not in view._clips
+    old_tok = "a" * 43
+    view._clips[old_tok] = (b"old", time.monotonic() - 1.0)
+    assert view._lookup(old_tok) is None
+    assert old_tok not in view._clips
 
-    view._clips["expired_tok"] = (b"exp", time.monotonic() - 5.0)
+    exp_tok = "b" * 43
+    view._clips[exp_tok] = (b"exp", time.monotonic() - 5.0)
     new_tok, _ = view.store_clip(b"fresh", ttl=20.0)
-    assert "expired_tok" not in view._clips
+    assert exp_tok not in view._clips
     assert view._lookup(new_tok) == b"fresh"
-    assert new_tok in view._expiry_handles
+    assert new_tok in view._expiry_unsubs
+
+    # async_call_later expiry callback purges clip automatically
+    with patch("custom_components.myhome.media_player_announce.MIN_ANNOUNCE_CLIP_TTL", 0.01):
+        auto_tok, _ = view.store_clip(b"ephemeral", ttl=0.01)
+        assert auto_tok in view._clips
+        await asyncio.sleep(0.03)
+        assert auto_tok not in view._clips
+        assert auto_tok not in view._expiry_unsubs
+
+    # Oversized clip rejected before eviction
+    with patch("custom_components.myhome.media_player_announce.MAX_ANNOUNCE_CLIP_BYTES", 4):
+        with pytest.raises(ValueError, match="safety limit"):
+            view.store_clip(b"12345", ttl=20.0)
 
     # A3-1: clip count cap evicts oldest clips; byte cap evicts oldest clips; clear() cancels all timers
     for idx in range(MAX_ANNOUNCE_CLIPS):
@@ -228,23 +274,36 @@ async def test_announce_audio_view_head_get_range_ttl_and_revocation(hass: HomeA
         assert tok_a not in view._clips
         assert view._lookup(tok_b) == b"abcdef"
 
+    # EVENT_HOMEASSISTANT_STOP triggers clear() and releases stop listener; store_clip re-arms it
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
+    await hass.async_block_till_done()
+    assert not view._clips
+    assert not view._expiry_unsubs
+    assert view._unsub_stop is None
+
+    re_tok, _ = view.store_clip(b"after_stop", ttl=20.0)
+    assert view._unsub_stop is not None
+    assert view._lookup(re_tok) == b"after_stop"
     view.clear()
     assert not view._clips
-    assert not view._expiry_handles
+    assert not view._expiry_unsubs
 
-    # Singleton registration with and without hass.http
-    hass.data.pop(DOMAIN, None)
+    # Singleton registration: deferred hass.http registration, then idempotent once registered
+    hass.data.pop(DATA_ANNOUNCE_AUDIO_VIEW, None)
+    with patch.object(hass, "http", None, create=True):
+        v1 = async_register_announce_audio_view(hass)
+        assert isinstance(v1, MyHOMEAnnounceAudioView)
+        assert v1._registered is False
+
     mock_http = MagicMock()
     with patch.object(hass, "http", mock_http, create=True):
-        v1 = async_register_announce_audio_view(hass)
         v2 = async_register_announce_audio_view(hass)
-        assert v1 is v2
-        mock_http.register_view.assert_called_once_with(v1)
-
-    hass.data[DOMAIN].pop(DATA_ANNOUNCE_AUDIO_VIEW, None)
-    with patch.object(hass, "http", None, create=True):
         v3 = async_register_announce_audio_view(hass)
-        assert isinstance(v3, MyHOMEAnnounceAudioView)
+        assert v1 is v2 is v3
+        assert v1._registered is True
+        mock_http.register_view.assert_called_once_with(v1)
+    v1.clear()
+    hass.data.pop(DATA_ANNOUNCE_AUDIO_VIEW, None)
 
 
 # ── FFmpeg Merger & Download Helpers ─────────────────────────────────────────
@@ -252,11 +311,26 @@ async def test_announce_audio_view_head_get_range_ttl_and_revocation(hass: HomeA
 
 @pytest.mark.asyncio
 async def test_resolve_ffmpeg_binary_and_temp_helpers(hass: HomeAssistant) -> None:
-    """_resolve_ffmpeg_binary checks hass.data['ffmpeg'] first, then falls back to shutil.which."""
-    hass.data["ffmpeg"] = SimpleNamespace(binary="/custom/bin/ffmpeg")
-    assert await _resolve_ffmpeg_binary(hass) == "/custom/bin/ffmpeg"
+    """_resolve_ffmpeg_binary checks loaded HA ffmpeg manager first, then falls back to shutil.which."""
+    hass.config.components.add("ffmpeg")
+    fake_ffmpeg_mod = SimpleNamespace(
+        get_ffmpeg_manager=lambda _h: SimpleNamespace(binary="/custom/bin/ffmpeg")
+    )
+    with patch.dict(sys.modules, {"homeassistant.components.ffmpeg": fake_ffmpeg_mod}):
+        assert await _resolve_ffmpeg_binary(hass) == "/custom/bin/ffmpeg"
 
-    hass.data.pop("ffmpeg")
+    # Manager raising KeyError falls back to shutil.which
+    bad_ffmpeg_mod = SimpleNamespace(
+        get_ffmpeg_manager=MagicMock(side_effect=KeyError("ffmpeg"))
+    )
+    with (
+        patch.dict(sys.modules, {"homeassistant.components.ffmpeg": bad_ffmpeg_mod}),
+        patch("custom_components.myhome.media_player_announce.shutil.which", return_value="/usr/bin/ffmpeg"),
+    ):
+        assert await _resolve_ffmpeg_binary(hass) == "/usr/bin/ffmpeg"
+
+    # Without ffmpeg component loaded -> directly falls back to shutil.which
+    hass.config.components.remove("ffmpeg")
     with patch("custom_components.myhome.media_player_announce.shutil.which", return_value="/usr/bin/ffmpeg"):
         assert await _resolve_ffmpeg_binary(hass) == "/usr/bin/ffmpeg"
 
@@ -264,23 +338,32 @@ async def test_resolve_ffmpeg_binary_and_temp_helpers(hass: HomeAssistant) -> No
     try:
         assert os.path.isdir(tmpdir)
         assert _read_file_bytes(paths[0]) == b"hello"
+        with patch("custom_components.myhome.media_player_announce.MAX_ANNOUNCE_CLIP_BYTES", 3):
+            with pytest.raises(ValueError, match="safety limit"):
+                _read_file_bytes(paths[0])
     finally:
         _remove_temp_dir(tmpdir)
     assert not os.path.exists(tmpdir)
 
 
 def test_build_ffmpeg_args_single_and_dual_inputs() -> None:
-    """_build_ffmpeg_args builds safe argv with dynamic concat=n=<k> and -protocol_whitelist."""
+    """_build_ffmpeg_args builds safe argv with dynamic concat=n=<k>, -t cap, and -protocol_whitelist."""
     args_1_lead = _build_ffmpeg_args("/usr/bin/ffmpeg", ["/tmp/a.bin"], "/tmp/out.mp3", 500)
     assert "-protocol_whitelist" in args_1_lead
     assert args_1_lead[args_1_lead.index("-protocol_whitelist") + 1] == "file"
+    assert args_1_lead[args_1_lead.index("-t") + 1] == "315.000"
     fc_1 = args_1_lead[args_1_lead.index("-filter_complex") + 1]
     assert "atrim=duration=0.500[pad]" in fc_1
     assert "[pad][main][trail]concat=n=3:v=0:a=1[out]" in fc_1
 
     args_2_lead = _build_ffmpeg_args(
-        "/usr/bin/ffmpeg", ["/tmp/chime.bin", "/tmp/tts.bin"], "/tmp/out.mp3", 500
+        "/usr/bin/ffmpeg",
+        ["/tmp/chime.bin", "/tmp/tts.bin"],
+        "/tmp/out.mp3",
+        500,
+        max_duration=45.0,
     )
+    assert args_2_lead[args_2_lead.index("-t") + 1] == "45.000"
     fc_2 = args_2_lead[args_2_lead.index("-filter_complex") + 1]
     assert "[pad][chime][gap][main][trail]concat=n=5:v=0:a=1[out]" in fc_2
 
@@ -346,23 +429,80 @@ def _fake_aiohttp_session(
     return session
 
 
+def _addrinfo_for(ip: str, port: int = 443) -> list[tuple]:
+    """Return a synthetic ``loop.getaddrinfo`` result tuple for ``ip``."""
+    fam = socket.AF_INET6 if ":" in ip else socket.AF_INET
+    sockaddr = (ip, port, 0, 0) if fam == socket.AF_INET6 else (ip, port)
+    return [(fam, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", sockaddr)]
+
+
 @pytest.mark.asyncio
 async def test_async_download_audio_validation_and_errors(hass: HomeAssistant) -> None:
-    """_async_download_audio enforces scheme, direct+redirect SSRF guards, HA path allowlist, and size bounds."""
+    """_async_download_audio enforces scheme, DNS+connect SSRF guards, sticky allow_hass, HA path allowlist, and size bounds."""
+    assert _is_global_ip_str("93.184.216.34") is True
+    assert _is_global_ip_str("not-an-ip") is False
+    assert _is_global_ip_str("::ffff:127.0.0.1") is False
+    assert _is_global_ip_str("::ffff:93.184.216.34") is True
+    assert _is_global_ip_str("fe80::1%eth0") is False
+    assert _is_global_ip_str("224.0.0.1") is False
+
     assert _is_local_or_private_host("") is True
     assert _is_local_or_private_host("localhost") is True
     assert _is_local_or_private_host("supervisor") is True
     assert _is_local_or_private_host("home.local") is True
+    assert _is_local_or_private_host("svc.internal") is True
     assert _is_local_or_private_host("127.0.0.1") is True
+    assert _is_local_or_private_host("::ffff:127.0.0.1") is True
+    assert _is_local_or_private_host("::ffff:93.184.216.34") is False
+    assert _is_local_or_private_host("fe80::1%eth0") is True
     assert _is_local_or_private_host("172.30.32.2") is True
     assert _is_local_or_private_host("169.254.169.254") is True
     assert _is_local_or_private_host("224.0.0.1") is True
     assert _is_local_or_private_host("cdn.example.com") is False
     assert _is_local_or_private_host("8.8.8.8") is False
 
-    # A2-1: direct scheme/SSRF checks without echoing raw URLs
-    with pytest.raises(ValueError, match="^Unsupported audio URL scheme$"):
+    # Connect-time _ValidatedPublicResolver enforces public-unicast DNS resolution
+    fake_loop = MagicMock()
+    resolver = _ValidatedPublicResolver(fake_loop)
+    with pytest.raises(_PrivateHostError, match="Blocked download from private or local address"):
+        await resolver.resolve("127.0.0.1", 443)
+    fake_loop.getaddrinfo = AsyncMock(return_value=[])
+    with pytest.raises(_PrivateHostError, match="resolved to no addresses"):
+        await resolver.resolve("empty.example.com", 443)
+    fake_loop.getaddrinfo = AsyncMock(return_value=_addrinfo_for("127.0.0.1", 443))
+    with pytest.raises(_PrivateHostError, match="Blocked download from private or local address"):
+        await resolver.resolve("127.0.0.1.nip.io", 443)
+    fake_loop.getaddrinfo = AsyncMock(return_value=_addrinfo_for("93.184.216.34", 443))
+    resolved = await resolver.resolve("cdn.example.com", 443)
+    assert len(resolved) == 1
+    assert resolved[0]["host"] == "93.184.216.34"
+    assert resolved[0]["flags"] == (socket.AI_NUMERICHOST | socket.AI_NUMERICSERV)
+    await resolver.close()
+
+    # _async_get_external_session caches session, replaces unsub if recreated, and closes on EVENT_HOMEASSISTANT_CLOSE
+    await async_close_announce_http_session(hass)
+    s1 = _async_get_external_session(hass)
+    s2 = _async_get_external_session(hass)
+    assert s1 is s2
+    assert hass.data[DATA_ANNOUNCE_HTTP_SESSION] is s1
+    assert _DATA_ANNOUNCE_HTTP_SESSION_UNSUB in hass.data
+    await s1.close()
+    s3 = _async_get_external_session(hass)
+    assert s3 is not s1
+    assert not s3.closed
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_CLOSE)
+    await hass.async_block_till_done()
+    assert s3.closed
+    assert DATA_ANNOUNCE_HTTP_SESSION not in hass.data
+    assert _DATA_ANNOUNCE_HTTP_SESSION_UNSUB not in hass.data
+    await async_close_announce_http_session(hass)
+
+    # A2-1 / F-1: direct scheme/port/SSRF checks without echoing raw URLs
+    with pytest.raises(_InvalidMediaUrlError, match="^Unsupported audio URL scheme$"):
         await _async_download_audio(hass, "file:///etc/passwd?token=secret")
+
+    with pytest.raises(_InvalidMediaUrlError, match="Invalid port in audio URL"):
+        await _async_validate_download_url(hass, "https://cdn.example.com:99999/a.mp3")
 
     for ssrf_url in (
         "http://127.0.0.1:8123/api/config",
@@ -370,113 +510,199 @@ async def test_async_download_audio_validation_and_errors(hass: HomeAssistant) -
         "http://169.254.169.254/latest/meta-data/",
         "http://local/audio.mp3",
     ):
-        with pytest.raises(ValueError, match="Blocked download from private or local address"):
+        with pytest.raises(_PrivateHostError, match="Blocked download from private or local address"):
             await _async_download_audio(hass, ssrf_url)
 
-    # A2-1: HA-owned URL allowed ONLY for /api/tts_proxy/, /local/, /media/ (rejecting traversal & /api/config)
-    hass.config.internal_url = "http://192.168.1.10:8123"
-    assert _validate_download_url(hass, "http://192.168.1.10:8123/local/chime.mp3") is True
-    assert _validate_download_url(hass, "http://192.168.1.10:8123/api/tts_proxy/x.mp3") is True
-    for bad_ha_url in (
-        "http://192.168.1.10:8123/api/config",
-        "http://192.168.1.10:8123/local/../api/config",
-        "http://192.168.1.10:8123/local/%2e%2e/api/hassio",
+    # Non-standard numeric & DNS-rebinding forms blocked via getaddrinfo resolution
+    for alias_url, resolved_ip in (
+        ("http://127.1/secret", "127.0.0.1"),
+        ("http://0177.0.0.1/secret", "127.0.0.1"),
+        ("http://0x7f.0.0.1/secret", "127.0.0.1"),
+        ("http://169.254.43518/meta-data", "169.254.169.254"),
+        ("http://127.0.0.1.nip.io/clip.mp3", "127.0.0.1"),
     ):
-        with pytest.raises(ValueError, match="Blocked Home Assistant URL outside audio paths"):
-            _validate_download_url(hass, bad_ha_url)
+        with patch.object(
+            hass.loop, "getaddrinfo", AsyncMock(return_value=_addrinfo_for(resolved_ip, 80))
+        ):
+            with pytest.raises(_PrivateHostError, match="Blocked download from private or local address"):
+                await _async_validate_download_url(hass, alias_url)
 
-    # Public redirect into this HA instance is blocked (allow_hass=False)
-    with patch(
-        "custom_components.myhome.media_player_announce.async_get_clientsession",
-        return_value=_fake_aiohttp_session(
-            [],
-            responses=[(302, {"Location": "http://192.168.1.10:8123/local/chime.mp3"}, [])],
+    with patch.object(hass.loop, "getaddrinfo", AsyncMock(side_effect=OSError("NXDOMAIN"))):
+        with pytest.raises(ValueError, match="Unable to resolve audio host"):
+            await _async_validate_download_url(hass, "https://missing.example.com/a.mp3")
+
+    with patch.object(hass.loop, "getaddrinfo", AsyncMock(return_value=[])):
+        with pytest.raises(_PrivateHostError, match="resolved to no addresses"):
+            await _async_validate_download_url(hass, "https://empty.example.com/a.mp3")
+
+    # A2-1: HA-owned URL allowed ONLY for /api/tts_proxy/, /local/, /media/ (rejecting traversal & /api/config)
+    hass.config.internal_url = "http://192.0.2.10:8123"
+    assert await _async_validate_download_url(hass, "http://192.0.2.10:8123/local/chime.mp3") is True
+    assert await _async_validate_download_url(hass, "http://192.0.2.10:8123/api/tts_proxy/x.mp3") is True
+    for bad_ha_url in (
+        "http://192.0.2.10:8123/api/config",
+        "http://192.0.2.10:8123/local/../api/config",
+        "http://192.0.2.10:8123/local/%2e%2e/api/hassio",
+    ):
+        with pytest.raises(_InvalidMediaUrlError, match="Blocked Home Assistant URL outside audio paths"):
+            await _async_validate_download_url(hass, bad_ha_url)
+
+    public_dns = AsyncMock(return_value=_addrinfo_for("93.184.216.34", 443))
+
+    # HA -> public -> HA redirect is blocked (leaving HA clears allow_hass permanently!)
+    ha_session = _fake_aiohttp_session(
+        [],
+        responses=[(302, {"Location": "https://cdn1.example.com/hop.mp3"}, [])],
+    )
+    ext_session = _fake_aiohttp_session(
+        [],
+        responses=[(302, {"Location": "http://192.0.2.10:8123/local/secret.mp3"}, [])],
+    )
+    with (
+        patch.object(hass.loop, "getaddrinfo", public_dns),
+        patch(
+            "custom_components.myhome.media_player_announce.async_get_clientsession",
+            return_value=ha_session,
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce._async_get_external_session",
+            return_value=ext_session,
         ),
     ):
-        with pytest.raises(ValueError, match="Blocked redirect to private or local address"):
+        with pytest.raises(_PrivateHostError, match="Blocked redirect to private or local address"):
+            await _async_download_audio(hass, "http://192.0.2.10:8123/local/start.mp3")
+
+    # Public redirect into this HA instance is blocked (allow_hass=False)
+    with (
+        patch.object(hass.loop, "getaddrinfo", public_dns),
+        patch(
+            "custom_components.myhome.media_player_announce._async_get_external_session",
+            return_value=_fake_aiohttp_session(
+                [],
+                responses=[(302, {"Location": "http://192.0.2.10:8123/local/chime.mp3"}, [])],
+            ),
+        ),
+    ):
+        with pytest.raises(_PrivateHostError, match="Blocked redirect to private or local address"):
             await _async_download_audio(hass, "https://cdn1.example.com/a.mp3")
 
     with patch(
         "custom_components.myhome.media_player_announce.async_get_clientsession",
         return_value=_fake_aiohttp_session([b"abc", b"def"]),
     ):
-        assert await _async_download_audio(hass, "http://192.168.1.10:8123/local/audio.mp3") == b"abcdef"
+        assert await _async_download_audio(hass, "http://192.0.2.10:8123/local/audio.mp3") == b"abcdef"
 
     # Valid public -> public redirect succeeds
-    with patch(
-        "custom_components.myhome.media_player_announce.async_get_clientsession",
-        return_value=_fake_aiohttp_session(
-            [],
-            responses=[
-                (302, {"Location": "https://cdn2.example.com/clip.mp3"}, []),
-                (200, {}, [b"ID3mp3"]),
-            ],
+    with (
+        patch.object(hass.loop, "getaddrinfo", public_dns),
+        patch(
+            "custom_components.myhome.media_player_announce._async_get_external_session",
+            return_value=_fake_aiohttp_session(
+                [],
+                responses=[
+                    (302, {"Location": "https://cdn2.example.com/clip.mp3"}, []),
+                    (200, {}, [b"ID3mp3"]),
+                ],
+            ),
         ),
     ):
         assert await _async_download_audio(hass, "https://cdn1.example.com/a.mp3") == b"ID3mp3"
 
     # Unsupported redirect scheme rejected (without echoing raw URL)
-    with patch(
-        "custom_components.myhome.media_player_announce.async_get_clientsession",
-        return_value=_fake_aiohttp_session(
-            [],
-            responses=[(302, {"Location": "file:///etc/passwd"}, [])],
+    with (
+        patch.object(hass.loop, "getaddrinfo", public_dns),
+        patch(
+            "custom_components.myhome.media_player_announce._async_get_external_session",
+            return_value=_fake_aiohttp_session(
+                [],
+                responses=[(302, {"Location": "file:///etc/passwd"}, [])],
+            ),
         ),
     ):
-        with pytest.raises(ValueError, match="^Unsupported redirect URL$"):
+        with pytest.raises(_InvalidMediaUrlError, match="^Unsupported redirect URL$"):
             await _async_download_audio(hass, "https://cdn1.example.com/a.mp3")
 
-    # Public -> private/link-local SSRF redirect blocked
-    with patch(
-        "custom_components.myhome.media_player_announce.async_get_clientsession",
-        return_value=_fake_aiohttp_session(
-            [],
-            responses=[(302, {"Location": "http://169.254.169.254/latest/meta-data/"}, [])],
+    # Public -> private/link-local SSRF redirect blocked (both literal & DNS-resolved)
+    with (
+        patch.object(hass.loop, "getaddrinfo", public_dns),
+        patch(
+            "custom_components.myhome.media_player_announce._async_get_external_session",
+            return_value=_fake_aiohttp_session(
+                [],
+                responses=[(302, {"Location": "http://169.254.169.254/latest/meta-data/"}, [])],
+            ),
         ),
     ):
-        with pytest.raises(ValueError, match="Blocked redirect"):
+        with pytest.raises(_PrivateHostError, match="Blocked redirect"):
+            await _async_download_audio(hass, "https://cdn1.example.com/a.mp3")
+
+    dns_hops = [_addrinfo_for("93.184.216.34", 443), _addrinfo_for("127.0.0.1", 80)]
+    with (
+        patch.object(hass.loop, "getaddrinfo", AsyncMock(side_effect=dns_hops)),
+        patch(
+            "custom_components.myhome.media_player_announce._async_get_external_session",
+            return_value=_fake_aiohttp_session(
+                [],
+                responses=[(302, {"Location": "http://127.0.0.1.nip.io/secret.mp3"}, [])],
+            ),
+        ),
+    ):
+        with pytest.raises(_PrivateHostError, match="Blocked redirect to private or local address"):
             await _async_download_audio(hass, "https://cdn1.example.com/a.mp3")
 
     # Excess redirect hops rejected
-    with patch(
-        "custom_components.myhome.media_player_announce.async_get_clientsession",
-        return_value=_fake_aiohttp_session(
-            [],
-            responses=[(302, {"Location": f"https://cdn.example.com/r{i}.mp3"}, []) for i in range(6)],
+    with (
+        patch.object(hass.loop, "getaddrinfo", public_dns),
+        patch(
+            "custom_components.myhome.media_player_announce._async_get_external_session",
+            return_value=_fake_aiohttp_session(
+                [],
+                responses=[(302, {"Location": f"https://cdn.example.com/r{i}.mp3"}, []) for i in range(6)],
+            ),
         ),
     ):
         with pytest.raises(ValueError, match="maximum redirect hops"):
             await _async_download_audio(hass, "https://cdn.example.com/start.mp3")
 
-    # Playlist magic headers rejected (ffconcat / #EXTM3U)
+    # Playlist magic headers rejected (ffconcat / #EXTM3U) as _InvalidMediaUrlError
     for bad_payload in (b"ffconcat version 1.0\nfile '/etc/passwd'\n", b"  #EXTM3U\n"):
-        with patch(
-            "custom_components.myhome.media_player_announce.async_get_clientsession",
-            return_value=_fake_aiohttp_session([bad_payload]),
+        with (
+            patch.object(hass.loop, "getaddrinfo", public_dns),
+            patch(
+                "custom_components.myhome.media_player_announce._async_get_external_session",
+                return_value=_fake_aiohttp_session([bad_payload]),
+            ),
         ):
-            with pytest.raises(ValueError, match="playlist"):
+            with pytest.raises(_InvalidMediaUrlError, match="playlist"):
                 await _async_download_audio(hass, "https://cdn.example.com/list.mp3")
 
-    with patch(
-        "custom_components.myhome.media_player_announce.async_get_clientsession",
-        return_value=_fake_aiohttp_session([]),
+    with (
+        patch.object(hass.loop, "getaddrinfo", public_dns),
+        patch(
+            "custom_components.myhome.media_player_announce._async_get_external_session",
+            return_value=_fake_aiohttp_session([]),
+        ),
     ):
         with pytest.raises(ValueError, match="empty"):
             await _async_download_audio(hass, "https://cdn.example.com/empty.mp3")
 
     with (
+        patch.object(hass.loop, "getaddrinfo", public_dns),
         patch("custom_components.myhome.media_player_announce.MAX_AUDIO_DOWNLOAD_BYTES", 4),
         patch(
-            "custom_components.myhome.media_player_announce.async_get_clientsession",
+            "custom_components.myhome.media_player_announce._async_get_external_session",
             return_value=_fake_aiohttp_session([b"12345"]),
         ),
     ):
         with pytest.raises(ValueError, match="25 MB"):
             await _async_download_audio(hass, "https://cdn.example.com/big.mp3")
 
-    with patch(
-        "custom_components.myhome.media_player_announce.async_get_clientsession",
-        return_value=_fake_aiohttp_session([], status_error=RuntimeError("404")),
+    with (
+        patch.object(hass.loop, "getaddrinfo", public_dns),
+        patch(
+            "custom_components.myhome.media_player_announce._async_get_external_session",
+            return_value=_fake_aiohttp_session([], status_error=RuntimeError("404")),
+        ),
     ):
         with pytest.raises(RuntimeError, match="404"):
             await _async_download_audio(hass, "https://cdn.example.com/missing.mp3")
@@ -487,12 +713,18 @@ async def test_async_merge_audio_stream_success_fallback_error_and_timeout(
     hass: HomeAssistant,
 ) -> None:
     """async_merge_audio_stream handles missing ffmpeg, success, non-zero exit, and timeout."""
-    # 1. Missing ffmpeg -> graceful None fallback
+    # 1. Missing ffmpeg -> graceful None fallback (warning once, then debug)
     with patch(
         "custom_components.myhome.media_player_announce._resolve_ffmpeg_binary",
         AsyncMock(return_value=None),
     ):
         assert await async_merge_audio_stream(hass, ["http://local/a.mp3"], 500) is None
+        assert (
+            await async_merge_audio_stream(
+                hass, ["http://local/a.mp3"], 500, log_missing_as_warning=False
+            )
+            is None
+        )
 
     # 2. Success path writes output MP3 and computes duration from 192 kbps CBR
     async def _fake_exec_ok(*args, **kwargs):
@@ -548,9 +780,9 @@ async def test_async_merge_audio_stream_success_fallback_error_and_timeout(
         with pytest.raises(RuntimeError, match="ffmpeg exited with 1: codec error"):
             await async_merge_audio_stream(hass, ["http://local/a.mp3"], 500)
 
-    # 4. Timeout -> kills process, awaits proc.wait(), raises RuntimeError
+    # 4. Timeout -> kills process (suppressing ProcessLookupError), awaits proc.wait(), raises RuntimeError
     proc_timeout = MagicMock()
-    proc_timeout.kill = MagicMock()
+    proc_timeout.kill = MagicMock(side_effect=ProcessLookupError)
     proc_timeout.wait = AsyncMock(return_value=-9)
 
     async def _slow_comm():
@@ -677,18 +909,35 @@ def test_detect_active_ma_queues_and_snapshot_helpers(hass: HomeAssistant) -> No
         hass, ["media_player.zone_11"], "http://other/clip.mp3"
     ) is False
 
-    # A3-2: _redact_url_secrets masks announce tokens, query auth params, and userinfo
+    # A3-2 / F-17: _redact_url_secrets masks announce tokens, query auth/cloud params, and userinfo
     raw_err = (
         "Failed GET https://alice:s3cr3t@example.com/api/myhome/announce/AbC123_tok.mp3"
         "?authSig=eyJhbGci&token=xyz&key=k1&password=p1&secret=s1&sig=g1"
+        "&api_key=ak9&access_token=at9&X-Amz-Signature=amzsig"
+        "&X-Amz-Security-Token=amztok&X-Amz-Credential=amzcred&signature=sig9"
     )
     redacted = _redact_url_secrets(raw_err)
-    assert "alice:s3cr3t" not in redacted
-    assert "AbC123_tok" not in redacted
-    assert "eyJhbGci" not in redacted
-    assert "xyz" not in redacted
+    for leak in (
+        "alice:s3cr3t",
+        "AbC123_tok",
+        "eyJhbGci",
+        "xyz",
+        "ak9",
+        "at9",
+        "amzsig",
+        "amztok",
+        "amzcred",
+        "sig9",
+    ):
+        assert leak not in redacted
     assert f"{ANNOUNCE_AUDIO_URL_BASE}/[REDACTED].mp3" in redacted
     assert "authSig=[REDACTED]" in redacted
+    assert "api_key=[REDACTED]" in redacted
+    assert "access_token=[REDACTED]" in redacted
+    assert "X-Amz-Signature=[REDACTED]" in redacted
+    assert "X-Amz-Security-Token=[REDACTED]" in redacted
+    assert "X-Amz-Credential=[REDACTED]" in redacted
+    assert "signature=[REDACTED]" in redacted
     assert "://[REDACTED]@" in redacted
 
     # _snapshot_upstream_playback: Cast direct URL + seekable position
@@ -827,7 +1076,7 @@ async def test_coalescing_50ms_and_group_leader_expansion(hass: HomeAssistant) -
 
     captured: list[AnnouncementRequest] = []
 
-    async def _record_announce(req: AnnouncementRequest) -> None:
+    async def _record_announce(req: AnnouncementRequest, **_kwargs) -> None:
         captured.append(req)
 
     ctx = Context(id="ctx_tts_burst")
@@ -895,6 +1144,114 @@ async def test_coalescing_50ms_and_group_leader_expansion(hass: HomeAssistant) -
                 **{ATTR_MEDIA_ANNOUNCE: True, ATTR_MEDIA_EXTRA: "not-a-mapping"},
             )
 
+    # F-5 / F-6: cancelled waiter before flush skips execution; cancelled coalesce task cancels waiters & frees slot
+    # 1. All waiters cancelled before coalesce timer fires -> _flush skips spawning task
+    skip_mock = AsyncMock()
+    with (
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_COALESCE_WINDOW", 0.01),
+        patch.object(coord, "async_announce", skip_mock),
+    ):
+        t_cancelled = asyncio.create_task(
+            coord.async_enqueue_entity_announce(
+                ("media_player.zone_11",),
+                context_id="cancel_before_flush",
+                media_type=MediaType.MUSIC,
+                media_id="http://ha/cancel.mp3",
+                extra={},
+            )
+        )
+        await asyncio.sleep(0)
+        t_cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_cancelled
+        await asyncio.sleep(0.025)
+    skip_mock.assert_not_awaited()
+    assert coord._pending_count == 0
+
+    # 2. _run_coalesced_bucket CancelledError cancels waiter and releases reserved slot
+    in_announce = asyncio.Event()
+
+    async def _block_announce(_req: AnnouncementRequest, **_kwargs) -> None:
+        in_announce.set()
+        await asyncio.sleep(60)
+
+    with (
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_COALESCE_WINDOW", 0.01),
+        patch.object(coord, "async_announce", side_effect=_block_announce),
+    ):
+        waiter_task = asyncio.create_task(
+            coord.async_enqueue_entity_announce(
+                ("media_player.zone_11",),
+                context_id="cancel_in_bucket",
+                media_type=MediaType.MUSIC,
+                media_id="http://ha/bucket.mp3",
+                extra={},
+            )
+        )
+        await in_announce.wait()
+        assert coord._pending_count == 1
+        bucket_task = next(iter(coord._coalesce_tasks))
+        bucket_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter_task
+        await asyncio.sleep(0)
+    assert coord._pending_count == 0
+
+    # 3. Task cancelled before _run_coalesced_bucket body starts -> _on_coalesced_done cancels waiter
+    #    (Use non-eager loop.create_task so cancellation lands before _run_coalesced_bucket enters try:)
+    entry = MockConfigEntry(domain=DOMAIN, title="Gateway Entry")
+    entry.add_to_hass(hass)
+    coord_ce = AnnouncementCoordinator(hass, runtime, config_entry=entry, entry_title="Gateway Entry")
+    # Also exercise config_entry.async_create_background_task directly
+    bg_ran = asyncio.Event()
+
+    async def _noop_bg() -> None:
+        bg_ran.set()
+
+    bg_task = coord_ce._create_background_task(_noop_bg(), "myhome_test_bg")
+    await bg_task
+    assert bg_ran.is_set()
+
+    def _create_non_eager_and_cancel(coro, _name):
+        task = asyncio.get_running_loop().create_task(coro)
+        task.cancel()
+        return task
+
+    with (
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_COALESCE_WINDOW", 0.01),
+        patch.object(coord_ce, "_create_background_task", side_effect=_create_non_eager_and_cancel),
+    ):
+        with pytest.raises(asyncio.CancelledError):
+            await coord_ce.async_enqueue_entity_announce(
+                ("media_player.zone_11",),
+                context_id="prestart_cancel",
+                media_type=MediaType.MUSIC,
+                media_id="http://ha/pre.mp3",
+                extra={},
+            )
+        await asyncio.sleep(0)
+    assert coord_ce._pending_count == 0
+
+    # 4. _flush returns early if coordinator was marked stopped before callback ran
+    coord_stopped = AnnouncementCoordinator(hass, runtime, entry_title="Stopped")
+    with patch("custom_components.myhome.media_player_announce.ANNOUNCE_COALESCE_WINDOW", 0.01):
+        t_st = asyncio.create_task(
+            coord_stopped.async_enqueue_entity_announce(
+                ("media_player.zone_11",),
+                context_id="stopped_flush",
+                media_type=MediaType.MUSIC,
+                media_id="http://ha/stop.mp3",
+                extra={},
+            )
+        )
+        await asyncio.sleep(0)
+        coord_stopped._stopped = True
+        await asyncio.sleep(0.025)
+        t_st.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_st
+    assert coord_stopped._pending_count == 0
+
 
 @pytest.mark.asyncio
 async def test_announcement_queue_full_and_validation_errors(hass: HomeAssistant) -> None:
@@ -925,13 +1282,14 @@ async def test_announcement_queue_full_and_validation_errors(hass: HomeAssistant
         )
     assert exc_none.value.translation_key == "announce_no_target_zones"
 
-    # 3. No compatible decoder (borrow returns None) -> announce_no_decoders
+    # 3. No compatible decoder (borrow returns None) -> announce_no_compatible_decoders
     with patch.object(pool, "borrow_for_announcement", AsyncMock(return_value=None)):
         with pytest.raises(ServiceValidationError) as exc_borrow:
             await coord.async_announce(
                 AnnouncementRequest(target_zones=("media_player.zone_11",), media_content_id="http://a/b.mp3")
             )
-        assert exc_borrow.value.translation_key == "announce_no_decoders"
+        assert exc_borrow.value.translation_key == "announce_no_compatible_decoders"
+        assert exc_borrow.value.translation_placeholders == {"gateway": "Main Gateway"}
 
     # 4. Pool unconfigured -> announce_no_decoders
     runtime.decoder_pool = DecoderPool(hass, {})
@@ -983,11 +1341,17 @@ async def test_mixed_state_snapshot_bus_barrier_merge_and_atomic_restore(hass: H
 
     z01._attr_state = MediaPlayerState.OFF
 
-    # Decoder starts OFF -> must be woken and polled until non-OFF
+    # Decoder starts OFF with TURN_ON -> must be woken via event-driven _async_wake_decoder
+    hass.config.components.add("tts")
+    dec_feats = int(
+        MediaPlayerEntityFeature.TURN_ON
+        | MediaPlayerEntityFeature.STOP
+        | MediaPlayerEntityFeature.MEDIA_ANNOUNCE
+    )
     hass.states.async_set(
         "media_player.dec1",
         MediaPlayerState.OFF,
-        {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.STOP | MediaPlayerEntityFeature.MEDIA_ANNOUNCE)},
+        {ATTR_SUPPORTED_FEATURES: dec_feats},
     )
 
     played_urls: list[dict] = []
@@ -998,7 +1362,7 @@ async def test_mixed_state_snapshot_bus_barrier_merge_and_atomic_restore(hass: H
             hass.states.async_set(
                 "media_player.dec1",
                 MediaPlayerState.IDLE,
-                {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.STOP | MediaPlayerEntityFeature.MEDIA_ANNOUNCE)},
+                {ATTR_SUPPORTED_FEATURES: dec_feats},
             )
         elif domain == "media_player" and service == "play_media":
             played_urls.append(dict(data))
@@ -1026,14 +1390,14 @@ async def test_mixed_state_snapshot_bus_barrier_merge_and_atomic_restore(hass: H
                 MediaPlayerState.PLAYING,
                 {
                     "media_content_id": data["media_content_id"],
-                    ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.STOP | MediaPlayerEntityFeature.MEDIA_ANNOUNCE),
+                    ATTR_SUPPORTED_FEATURES: dec_feats,
                 },
             )
             hass.loop.call_soon(
                 hass.states.async_set,
                 "media_player.dec1",
                 MediaPlayerState.IDLE,
-                {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.STOP | MediaPlayerEntityFeature.MEDIA_ANNOUNCE)},
+                {ATTR_SUPPORTED_FEATURES: dec_feats},
             )
 
     with (
@@ -1348,7 +1712,74 @@ async def test_bus_barrier_failure_tts_errors_and_wake_poll_exhaustion(hass: Hom
     await coord._async_await_futures([never_fut2], timeout=0.01, strict=False, entity_id="media_player.zone_11")
     assert never_fut2.cancelled()
 
-    # 3. _async_resolve_media_url: TTS generate failure and media_source resolve failure
+    # 3. _async_resolve_media_url: TTS missing, executor import, generate failure, empty raw_id,
+    #    media-source://tts/ failure -> announce_tts_unavailable, non-TTS media-source -> announce_media_prepare_failed
+    if "tts" in hass.config.components:
+        hass.config.components.remove("tts")
+    with pytest.raises(HomeAssistantError) as exc_no_tts:
+        await coord._async_resolve_media_url(
+            message="Hello",
+            tts_entity=None,
+            language=None,
+            tts_options=None,
+            media_id=None,
+            target_media_player="media_player.dec1",
+            entity_id="media_player.zone_11",
+        )
+    assert exc_no_tts.value.translation_key == "announce_tts_unavailable"
+    assert exc_no_tts.value.translation_placeholders["entity_id"] == "media_player.zone_11"
+
+    hass.config.components.add("tts")
+    # Lazy executor import when homeassistant.components.tts.media_source is not yet in sys.modules
+    fake_tts_mod = SimpleNamespace(
+        generate_media_source_id=MagicMock(return_value="media-source://tts/demo?message=Hi")
+    )
+    saved_tts_mod = sys.modules.pop("homeassistant.components.tts.media_source", None)
+    try:
+        with (
+            patch(
+                "custom_components.myhome.media_player_announce.async_resolve_media",
+                AsyncMock(return_value=SimpleNamespace(url="http://ha/tts_hi.mp3")),
+            ),
+            patch(
+                "custom_components.myhome.media_player_announce.async_process_play_media_url",
+                side_effect=lambda _h, u: u,
+            ),
+            patch(
+                "custom_components.myhome.media_player_announce.importlib.import_module",
+                return_value=fake_tts_mod,
+            ) as import_mock,
+        ):
+            assert (
+                await coord._async_resolve_media_url(
+                    message="Hi",
+                    tts_entity=None,
+                    language=None,
+                    tts_options=None,
+                    media_id=None,
+                    target_media_player="media_player.dec1",
+                    entity_id="media_player.zone_11",
+                )
+                == "http://ha/tts_hi.mp3"
+            )
+            import_mock.assert_called_once_with("homeassistant.components.tts.media_source")
+    finally:
+        if saved_tts_mod is not None:
+            sys.modules["homeassistant.components.tts.media_source"] = saved_tts_mod
+
+    # Empty raw_id raises ServiceValidationError("announce_invalid_media_url")
+    with pytest.raises(ServiceValidationError) as exc_empty_id:
+        await coord._async_resolve_media_url(
+            message=None,
+            tts_entity=None,
+            language=None,
+            tts_options=None,
+            media_id="",
+            target_media_player="media_player.dec1",
+            entity_id="media_player.zone_11",
+        )
+    assert exc_empty_id.value.translation_key == "announce_invalid_media_url"
+
     with patch.dict(
         sys.modules,
         {
@@ -1365,8 +1796,25 @@ async def test_bus_barrier_failure_tts_errors_and_wake_poll_exhaustion(hass: Hom
                 tts_options=None,
                 media_id=None,
                 target_media_player="media_player.dec1",
+                entity_id="media_player.zone_11",
             )
         assert exc_tts.value.translation_key == "announce_tts_unavailable"
+
+    with patch(
+        "custom_components.myhome.media_player_announce.async_resolve_media",
+        AsyncMock(side_effect=RuntimeError("tts engine broken")),
+    ):
+        with pytest.raises(HomeAssistantError) as exc_tts_ms:
+            await coord._async_resolve_media_url(
+                message=None,
+                tts_entity=None,
+                language=None,
+                tts_options=None,
+                media_id="media-source://tts/demo?message=Hello",
+                target_media_player="media_player.dec1",
+                entity_id="media_player.zone_11",
+            )
+        assert exc_tts_ms.value.translation_key == "announce_tts_unavailable"
 
     with patch(
         "custom_components.myhome.media_player_announce.async_resolve_media",
@@ -1380,23 +1828,57 @@ async def test_bus_barrier_failure_tts_errors_and_wake_poll_exhaustion(hass: Hom
                 tts_options=None,
                 media_id="media-source://media_source/local/missing.mp3",
                 target_media_player="media_player.dec1",
+                entity_id="media_player.zone_11",
             )
-        assert exc_ms.value.translation_key == "announce_tts_unavailable"
+        assert exc_ms.value.translation_key == "announce_media_prepare_failed"
         resolve_mock.assert_awaited_once_with(
             hass, "media-source://media_source/local/missing.mp3", "media_player.dec1"
         )
 
-    # 4. _async_wake_decoder when decoder stays OFF through all 10 poll ticks
-    hass.states.async_set("media_player.dec1", MediaPlayerState.OFF)
+    # 4. _async_wake_decoder (F-10): TURN_ON feature gate, HomeAssistantError handling, event wake, & timeout
+    # 4a. Without TURN_ON support -> skips turn_on call completely
+    hass.states.async_set("media_player.dec1", MediaPlayerState.OFF, {ATTR_SUPPORTED_FEATURES: 0})
+    with patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock) as svc_skip:
+        await coord._async_wake_decoder("media_player.dec1")
+        svc_skip.assert_not_awaited()
+
+    # 4b. With TURN_ON support, turn_on raising HomeAssistantError is suppressed cleanly
+    turn_on_feat = {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.TURN_ON)}
+    hass.states.async_set("media_player.dec1", MediaPlayerState.OFF, turn_on_feat)
+    with patch(
+        "homeassistant.core.ServiceRegistry.async_call",
+        new_callable=AsyncMock,
+        side_effect=HomeAssistantError("wake rejected"),
+    ):
+        await coord._async_wake_decoder("media_player.dec1")
+
+    # 4c. Event-driven wake: decoder stays OFF during turn_on, then fires state_changed -> IDLE
+    hass.states.async_set("media_player.dec1", MediaPlayerState.OFF, turn_on_feat)
+
+    async def _delayed_wake(*_args, **_kwargs):
+        hass.loop.call_later(
+            0.01, hass.states.async_set, "media_player.dec1", MediaPlayerState.IDLE, turn_on_feat
+        )
+
+    with patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_delayed_wake):
+        await coord._async_wake_decoder("media_player.dec1")
+    assert hass.states.get("media_player.dec1").state == MediaPlayerState.IDLE
+
+    # 4d. Decoder stays OFF until wait_for timeout expires
+    hass.states.async_set("media_player.dec1", MediaPlayerState.OFF, turn_on_feat)
+    orig_wait_for = asyncio.wait_for
+
+    async def _fast_wait_for(aw, timeout):
+        return await orig_wait_for(aw, timeout=0.01)
+
     with (
-        patch("custom_components.myhome.media_player_announce.asyncio.sleep", AsyncMock()) as sleep_mock,
         patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock) as svc_mock,
+        patch("custom_components.myhome.media_player_announce.asyncio.wait_for", side_effect=_fast_wait_for),
     ):
         await coord._async_wake_decoder("media_player.dec1")
         svc_mock.assert_awaited_once_with(
             "media_player", "turn_on", {"entity_id": "media_player.dec1"}, blocking=True
         )
-        assert sleep_mock.await_count == 10
 
     # 5. _async_prepare_bus with DEFAULT_RELAY_SETTLE_DELAY > 0 awaits relay settle sleep
     gw2, runtime2, _pool2, coord2 = _make_announce_env(hass)
@@ -1615,15 +2097,19 @@ async def test_cancellation_shielded_cleanup_and_unload_stop_order(hass: HomeAss
         patch("custom_components.myhome._async_resolve_ownd_version", AsyncMock(return_value="2.0.3")),
     ):
         assert await async_setup(hass, {}) is True
-        assert isinstance(hass.data[DOMAIN][DATA_ANNOUNCE_AUDIO_VIEW], MyHOMEAnnounceAudioView)
+        assert isinstance(hass.data[DATA_ANNOUNCE_AUDIO_VIEW], MyHOMEAnnounceAudioView)
 
+    ext_session = _async_get_external_session(hass)
+    assert not ext_session.closed
     with patch.object(hass.config_entries, "async_unload_platforms", AsyncMock(return_value=True)):
-        view = hass.data[DOMAIN][DATA_ANNOUNCE_AUDIO_VIEW]
+        view = hass.data[DATA_ANNOUNCE_AUDIO_VIEW]
         view.store_clip(b"unload_me", ttl=30.0)
         assert view._clips
         assert await async_unload_entry(hass, entry) is True
         assert not view._clips
-        assert not view._expiry_handles
+        assert not view._expiry_unsubs
+        assert ext_session.closed
+        assert DATA_ANNOUNCE_HTTP_SESSION not in hass.data
     assert order == ["announce_stop", "pool_save"]
 
 
@@ -1742,7 +2228,8 @@ async def test_step_b_auto_join_guards_merge_fallback_and_muted_decoder_restore(
     assert z11._attr_state == MediaPlayerState.OFF
     assert z31._attr_state == MediaPlayerState.OFF
 
-    # 3. Audit #8: Multi-URL (with pre_announce_url) merge failure raises translated HomeAssistantError
+    # 3. Audit #8 / F-3: Multi-URL (with pre_announce_url) merge failure raises announce_media_prepare_failed;
+    #    Single-URL _InvalidMediaUrlError ALWAYS raises ServiceValidationError("announce_invalid_media_url") (never falls back!)
     with (
         patch(
             "custom_components.myhome.media_player_announce.async_merge_audio_stream",
@@ -1763,7 +2250,28 @@ async def test_step_b_auto_join_guards_merge_fallback_and_muted_decoder_restore(
                     lead_in_ms=500,
                 )
             )
-        assert exc_multi.value.translation_key == "announce_tts_unavailable"
+        assert exc_multi.value.translation_key == "announce_media_prepare_failed"
+
+    with (
+        patch(
+            "custom_components.myhome.media_player_announce.async_merge_audio_stream",
+            AsyncMock(side_effect=_InvalidMediaUrlError("Unsupported audio URL scheme")),
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+    ):
+        with pytest.raises(ServiceValidationError) as exc_invalid:
+            await coord.async_announce(
+                AnnouncementRequest(
+                    target_zones=("media_player.zone_11",),
+                    media_content_id="file:///etc/passwd",
+                    lead_in_ms=500,
+                )
+            )
+        assert exc_invalid.value.translation_key == "announce_invalid_media_url"
 
 
 @pytest.mark.asyncio
@@ -1993,7 +2501,7 @@ async def test_step_c_cleanup_resilience_partial_prepare_restore_false_and_ma_re
                     lead_in_ms=500,
                 )
             )
-        assert exc_chime.value.translation_key == "announce_tts_unavailable"
+        assert exc_chime.value.translation_key == "announce_media_prepare_failed"
         assert "LEAKED" not in str(exc_chime.value)
     # Zero wake/off/volume frames sent during restore because _BusMutations was empty!
     gw.send.assert_not_awaited()
@@ -2020,6 +2528,9 @@ async def test_step_c_cleanup_resilience_partial_prepare_restore_false_and_ma_re
             )
         )
     assert z11._attr_state == MediaPlayerState.OFF
+    assert z11._active_decoder is None
+    assert pool.owned_decoder("media_player.zone_21") == "media_player.dec1"
+    assert z21._active_decoder == "media_player.dec1"
     z11._cancel_auto_off()
     z21._cancel_auto_off()
 
@@ -2112,7 +2623,7 @@ async def test_step_c_cleanup_resilience_partial_prepare_restore_false_and_ma_re
     # 6. A1-5: use_pre_announce & /announcement/ set from_music_assistant=True on coalesced bucket
     seen_reqs: list[AnnouncementRequest] = []
 
-    async def _capture_req(req: AnnouncementRequest) -> None:
+    async def _capture_req(req: AnnouncementRequest, **_kwargs) -> None:
         seen_reqs.append(req)
 
     with (
@@ -2129,5 +2640,249 @@ async def test_step_c_cleanup_resilience_partial_prepare_restore_false_and_ma_re
     assert len(seen_reqs) == 1
     assert seen_reqs[0].from_music_assistant is True
     assert isinstance(_BusMutations(), _BusMutations)
+
+
+@pytest.mark.asyncio
+async def test_frenck_audit_hardening_rollback_priority_detach_and_stop(
+    hass: HomeAssistant,
+) -> None:
+    """Cover F-9/R-4 restore priority, R-3B wake rollback, F-16 pre-armed playback, F-19 pool detach, & HA stop."""
+    from OWNd.message import OWNSoundCommand
+
+    from custom_components.myhome.media_player_announce import ZoneAnnouncementSnapshot
+
+    gw, runtime, pool, coord = _make_announce_env(hass)
+    z11 = _create_test_zone(hass, gw, runtime, "11", "media_player.zone_11")
+    z12 = _create_test_zone(hass, gw, runtime, "12", "media_player.zone_12")
+    z13 = _create_test_zone(hass, gw, runtime, "13", "media_player.zone_13")
+    z21 = _create_test_zone(hass, gw, runtime, "21", "media_player.zone_21")
+
+    for z in (z11, z12, z13, z21):
+        z.platform.config_entry.options = {
+            CONF_SOURCE_NAME.format(1): "Radio",
+            CONF_SOURCE_NAME.format(2): "Cambridge",
+            CONF_SOURCE_NAME.format(3): "Vinyl",
+        }
+
+    # 1. R-3B: _async_send_frame(stamp_wake_echo=True) rolls back _wake_off_pending on send() error
+    gw.send.side_effect = RuntimeError("gateway write failed")
+    with pytest.raises(RuntimeError, match="gateway write failed"):
+        await coord._async_send_frame(
+            z11, OWNSoundCommand.turn_off("11"), [], stamp_wake_echo=True
+        )
+    assert z11._wake_off_pending is False
+    assert z11._wake_off_sent_at is None
+    gw.send.side_effect = lambda _cmd: _done_future()
+
+    # 2. F-16: _async_wait_for_playback pre-arms state listener before start_playback()
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+
+    async def _fast_play() -> None:
+        hass.states.async_set(
+            "media_player.dec1", MediaPlayerState.PLAYING, {"media_content_id": "http://ha/PRE.mp3"}
+        )
+        hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+
+    with (
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_IDLE_DEBOUNCE", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_TAIL_OUT_DELAY", 0.0),
+    ):
+        await coord._async_wait_for_playback(
+            "media_player.dec1",
+            "media_player.dec1",
+            token="PRE",
+            pre_play_content_id=None,
+            was_playing=False,
+            merged_duration=None,
+            timeout=5.0,
+            start_playback=_fast_play,
+        )
+
+    # 3. F-9 & R-4: 4-tier env restore priority (was_on & source_known > was_on > source_known > default)
+    #    plus eviction of stale routing_recent for the restored environment
+    runtime.routing_recent["*16*3*112##"] = time.monotonic()
+    snaps = {
+        "media_player.zone_11": ZoneAnnouncementSnapshot(
+            entity_id="media_player.zone_11",
+            where="11",
+            environment="1",
+            was_on=False,
+            was_parked=False,
+            temporarily_silenced=False,
+            source_num=1,
+            volume_level=0.5,
+            is_muted=False,
+            active_decoder=None,
+            source_known=True,
+        ),
+        "media_player.zone_12": ZoneAnnouncementSnapshot(
+            entity_id="media_player.zone_12",
+            where="12",
+            environment="1",
+            was_on=True,
+            was_parked=False,
+            temporarily_silenced=False,
+            source_num=1,
+            volume_level=0.5,
+            is_muted=False,
+            active_decoder=None,
+            source_known=False,
+        ),
+        "media_player.zone_13": ZoneAnnouncementSnapshot(
+            entity_id="media_player.zone_13",
+            where="13",
+            environment="1",
+            was_on=True,
+            was_parked=False,
+            temporarily_silenced=False,
+            source_num=3,
+            volume_level=0.5,
+            is_muted=False,
+            active_decoder=None,
+            source_known=True,
+        ),
+    }
+    gw.send.reset_mock()
+    await coord._async_restore_hardware(
+        AnnouncementRequest(target_zones=("media_player.zone_11",)),
+        z11,
+        [z11],
+        snaps,
+        _BusMutations(touched_envs={"1"}),
+        decoder_source=2,
+    )
+    sent_restore = [str(c.args[0]) for c in gw.send.call_args_list]
+    assert "*16*3*103##" in sent_restore
+    assert "*16*3*113##" in sent_restore
+    assert "*16*3*112##" not in runtime.routing_recent
+    assert "*16*3*113##" in runtime.routing_recent
+
+    # 4. F-19: _cleanup detaches externally turned-off member (remove_member),
+    #    leader with surviving member (transfer_leadership), and solo leader (release)
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+
+    # 4a. Member z21 turned OFF externally during announce -> pool.remove_member(z21), z11 stays leader
+    z11._attr_state = MediaPlayerState.ON
+    z11._attr_source = "Cambridge"
+    z21._attr_state = MediaPlayerState.ON
+    z21._attr_source = "Cambridge"
+    await pool.claim("media_player.zone_11", preferred_source=2, environment="1")
+    await pool.add_member("media_player.zone_11", "media_player.zone_21", environment="2")
+    z11._active_decoder = "media_player.dec1"
+
+    async def _play_ext_off_member(*_args, **_kwargs) -> None:
+        z21.handle_event(OWNSoundEvent.parse("*16*13*21##"))
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", side_effect=_play_ext_off_member),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_11", "media_player.zone_21"),
+                media_content_id="https://cdn.example.com/m.mp3",
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+    assert pool.owned_decoder("media_player.zone_11") == "media_player.dec1"
+    assert pool.get_leader("media_player.zone_21") is None
+    assert z21._active_decoder is None
+    z11._cancel_auto_off()
+
+    # 4b. Leader z11 turned OFF externally with surviving member z21 -> transfer_leadership(z11 -> z21)
+    await pool.add_member("media_player.zone_11", "media_player.zone_21", environment="2")
+    z21._attr_state = MediaPlayerState.ON
+    z21._attr_source = "Cambridge"
+
+    async def _play_ext_off_leader(*_args, **_kwargs) -> None:
+        z11.handle_event(OWNSoundEvent.parse("*16*13*11##"))
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", side_effect=_play_ext_off_leader),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_11", "media_player.zone_21"),
+                media_content_id="https://cdn.example.com/l.mp3",
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+    assert pool.owned_decoder("media_player.zone_11") is None
+    assert pool.owned_decoder("media_player.zone_21") == "media_player.dec1"
+    assert z11._active_decoder is None
+    assert z21._active_decoder == "media_player.dec1"
+    z21._cancel_auto_off()
+
+    # 4c. Solo leader z21 turned OFF externally -> pool.release(z21)
+    async def _play_ext_off_solo(*_args, **_kwargs) -> None:
+        z21.handle_event(OWNSoundEvent.parse("*16*13*21##"))
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", side_effect=_play_ext_off_solo),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_21",),
+                media_content_id="https://cdn.example.com/s.mp3",
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+    assert pool.owned_decoder("media_player.zone_21") is None
+    assert z21._active_decoder is None
+    for z in (z11, z12, z13, z21):
+        z._cancel_auto_off()
+
+    # 5. _warned_no_ffmpeg warns once and uses DEBUG on subsequent calls
+    assert coord._warned_no_ffmpeg is False
+    with (
+        patch(
+            "custom_components.myhome.media_player_announce.async_merge_audio_stream",
+            AsyncMock(return_value=None),
+        ) as merge_mock,
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+    ):
+        req_single = AnnouncementRequest(
+            target_zones=("media_player.zone_11",),
+            media_content_id="https://cdn.example.com/a.mp3",
+            lead_in_ms=500,
+        )
+        await coord._async_prepare_media(req_single, "media_player.dec1", entity_id="media_player.zone_11")
+        assert coord._warned_no_ffmpeg is True
+        await coord._async_prepare_media(req_single, "media_player.dec1", entity_id="media_player.zone_11")
+        assert merge_mock.await_args_list[0].kwargs["log_missing_as_warning"] is True
+        assert merge_mock.await_args_list[1].kwargs["log_missing_as_warning"] is False
+
+    # 6. media_player.async_setup_entry wires EVENT_HOMEASSISTANT_STOP -> coord.async_stop()
+    from custom_components.myhome import media_player as mp_platform
+
+    mp_entry = MockConfigEntry(domain=DOMAIN, data={"mac": "00:03:50:00:00:99"}, title="Stop Test")
+    mp_entry.add_to_hass(hass)
+    mp_runtime = MyHOMERuntimeData(gateway=gw)
+    mp_entry.runtime_data = mp_runtime
+    with (
+        patch.object(DecoderPool, "async_load", AsyncMock()),
+        patch.object(DecoderPool, "drop_unregistered", AsyncMock()),
+    ):
+        await mp_platform.async_setup_entry(hass, mp_entry, MagicMock())
+    mp_coord = mp_runtime.announcement_coordinator
+    assert mp_coord is not None
+    assert mp_coord._stopped is False
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
+    await hass.async_block_till_done()
+    assert mp_coord._stopped is True
+    for unsub in list(mp_entry._on_unload):
+        unsub()
+    mp_entry._on_unload.clear()
 
 

@@ -1085,9 +1085,10 @@ async def test_announce_service_schema_and_validation(
     await async_setup_services(hass)
     assert hass.services.has_service(DOMAIN, SERVICE_ANNOUNCE)
 
-    # 1. Closed schema rejects unknown keys; bools and out-of-range numerics rejected
+    # 1. Closed schema rejects unknown keys; bools, non-tts tts_entity, and out-of-range numerics rejected
     for bad_data in (
         {"entity_id": "media_player.z1", "message": "Hi", "unknown_field": 1},
+        {"entity_id": "media_player.z1", "message": "Hi", "tts_entity": "light.not_tts"},
         {"entity_id": "media_player.z1", "message": "Hi", "volume": True},
         {"entity_id": "media_player.z1", "message": "Hi", "volume": 1.5},
         {"entity_id": "media_player.z1", "message": "Hi", "lead_in_ms": False},
@@ -1108,15 +1109,25 @@ async def test_announce_service_schema_and_validation(
             await hass.services.async_call(DOMAIN, SERVICE_ANNOUNCE, xor_bad, blocking=True)
         assert exc_xor.value.translation_key == "announce_invalid_source"
 
-    # 3. Entry without runtime_data is skipped; non-zone/tuner entities yield announce_no_target_zones
+    def _mock_zone(entity_id: str, *, available: bool = True) -> MagicMock:
+        z = MagicMock()
+        z.entity_id = entity_id
+        z.available = available
+        return z
+
+    # 3. Entry without runtime_data is skipped; non-zone/tuner/unavailable entities yield announce_no_target_zones
     attach_gateway("00:03:50:11:11:01", MagicMock(), legacy_only=True)
     entry_gw1 = attach_gateway("00:03:50:11:11:02", MagicMock())
-    entry_gw1.runtime_data.media_players["media_player.z1"] = MagicMock()
+    entry_gw1.runtime_data.media_players["media_player.z1"] = _mock_zone("media_player.z1")
+    entry_gw1.runtime_data.media_players["media_player.z1_b"] = _mock_zone("media_player.z1_b")
+    entry_gw1.runtime_data.media_players["media_player.z_unavail"] = _mock_zone(
+        "media_player.z_unavail", available=False
+    )
     with pytest.raises(ServiceValidationError) as exc_no_zones:
         await hass.services.async_call(
             DOMAIN,
             SERVICE_ANNOUNCE,
-            {"entity_id": "media_player.radio_tuner", "message": "Hello"},
+            {"entity_id": ["media_player.radio_tuner", "media_player.z_unavail"], "message": "Hello"},
             blocking=True,
         )
     assert exc_no_zones.value.translation_key == "announce_no_target_zones"
@@ -1131,14 +1142,14 @@ async def test_announce_service_schema_and_validation(
         )
     assert exc_no_dec.value.translation_key == "announce_no_decoders"
 
-    # 5. Multi-gateway fan-out with tuner filtering and full optional parameter forwarding
+    # 5. Multi-gateway fan-out with tuner filtering, explicit caller order, and full parameter forwarding
     coord1 = MagicMock()
     coord1.async_announce = AsyncMock()
     entry_gw1.runtime_data.decoder_pool = DecoderPool(hass, {"media_player.dec1": 1})
     entry_gw1.runtime_data.announcement_coordinator = coord1
 
     entry_gw2 = attach_gateway("00:03:50:11:11:03", MagicMock())
-    entry_gw2.runtime_data.media_players["media_player.z2"] = MagicMock()
+    entry_gw2.runtime_data.media_players["media_player.z2"] = _mock_zone("media_player.z2")
     coord2 = MagicMock()
     coord2.async_announce = AsyncMock()
     entry_gw2.runtime_data.decoder_pool = DecoderPool(hass, {"media_player.dec2": 1})
@@ -1148,7 +1159,7 @@ async def test_announce_service_schema_and_validation(
         DOMAIN,
         SERVICE_ANNOUNCE,
         {
-            "entity_id": ["media_player.z1", "media_player.radio_tuner", "media_player.z2"],
+            "entity_id": ["media_player.z1_b", "media_player.radio_tuner", "media_player.z1", "media_player.z2"],
             "message": "  Doorbell  ",
             "tts_entity": "tts.piper",
             "language": "nl",
@@ -1162,9 +1173,10 @@ async def test_announce_service_schema_and_validation(
         blocking=True,
     )
 
+    # Explicit entity_id order preserved: z1_b precedes z1 deterministically
     coord1.async_announce.assert_awaited_once_with(
         AnnouncementRequest(
-            target_zones=("media_player.z1",),
+            target_zones=("media_player.z1_b", "media_player.z1"),
             message="Doorbell",
             tts_entity="tts.piper",
             language="nl",
@@ -1194,5 +1206,20 @@ async def test_announce_service_schema_and_validation(
             timeout=45.0,
         )
     )
+
+    # 6. F-2: entity_id: all expands to all available MyHOME zones in deterministic sorted order
+    coord1.async_announce.reset_mock()
+    coord2.async_announce.reset_mock()
+    await hass.services.async_call(
+        DOMAIN,
+        SERVICE_ANNOUNCE,
+        {"entity_id": "all", "message": "Whole house"},
+        blocking=True,
+    )
+    assert coord1.async_announce.await_args.args[0].target_zones == (
+        "media_player.z1",
+        "media_player.z1_b",
+    )
+    assert coord2.async_announce.await_args.args[0].target_zones == ("media_player.z2",)
 
 

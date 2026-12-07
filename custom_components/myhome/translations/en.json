@@ -654,11 +654,11 @@
       "fields": {
         "message": {
           "name": "Message",
-          "description": "Text to synthesize via Text-to-Speech (mutually exclusive with media_content_id)."
+          "description": "Text to synthesize via text-to-speech (mutually exclusive with media_content_id)."
         },
         "tts_entity": {
           "name": "TTS entity",
-          "description": "Text-to-Speech entity to synthesize message (required when message is set and no default TTS engine is configured)."
+          "description": "Text-to-speech entity to synthesize message (required when message is set and no default TTS engine is configured)."
         },
         "language": {
           "name": "Language",
@@ -674,7 +674,7 @@
         },
         "media_content_type": {
           "name": "Media content type",
-          "description": "Media MIME or HA content type for media_content_id."
+          "description": "Media MIME or Home Assistant content type for media_content_id."
         },
         "pre_announce_url": {
           "name": "Pre-announce chime URL",
@@ -1258,7 +1258,16 @@
       "message": "{entity_id}: could not deliver announcement commands to the SCS bus; hardware state was restored"
     },
     "announce_tts_unavailable": {
-      "message": "Could not resolve Text-to-Speech audio for the announcement: {reason}"
+      "message": "Could not resolve text-to-speech audio for {entity_id}: {error}"
+    },
+    "announce_invalid_media_url": {
+      "message": "Invalid announcement audio URL for {entity_id}: {error}"
+    },
+    "announce_media_prepare_failed": {
+      "message": "Could not prepare announcement audio for {entity_id}: {error}"
+    },
+    "announce_no_compatible_decoders": {
+      "message": "No stream-compatible decoders are available on gateway {gateway} for announcement."
     }
   },
   "entity": {

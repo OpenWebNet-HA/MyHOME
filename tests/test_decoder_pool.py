@@ -1317,7 +1317,7 @@ async def test_snapshot_and_restore_books(hass):
 
 
 @pytest.mark.asyncio
-async def test_borrow_for_announcement_and_ignore_pause_lock(hass):
+async def test_borrow_for_announcement_and_pause_lock(hass):
     """borrow_for_announcement reserves decoders against concurrent claim/release without mutating books."""
     pool = DecoderPool(hass, {"media_player.dec1": 1, "media_player.dec2": 2})
     hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
@@ -1360,14 +1360,13 @@ async def test_borrow_for_announcement_and_ignore_pause_lock(hass):
     assert pool.get_decoder_owner("media_player.dec2") == "media_player.zone_21"
     pool.release_borrowed_decoder("media_player.dec2")
 
-    # claim(ignore_pause_lock=True) bypasses PAUSE_TAKEOVER_AFTER on an externally paused decoder
+    # Recently paused decoder is protected from normal claim(), while borrow_for_announcement() can still use it
     pool_paused = DecoderPool(hass, {"media_player.dec1": 1})
     hass.states.async_set("media_player.dec1", MediaPlayerState.PAUSED)
-    state_obj = hass.states.get("media_player.dec1")
-    assert state_obj is not None
     assert await pool_paused.claim("media_player.zone_11") is None
-    assert await pool_paused.claim("media_player.zone_11", ignore_pause_lock=True) == (
+    assert await pool_paused.borrow_for_announcement(preferred_source=1) == (
         "media_player.dec1",
         1,
     )
+    pool_paused.release_borrowed_decoder("media_player.dec1")
 

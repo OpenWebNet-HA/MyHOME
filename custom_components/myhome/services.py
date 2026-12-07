@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 import OWNd.connection.command_session as _ownd_command_session
 import OWNd.message as _ownd_message
 import voluptuous as vol
-from homeassistant.const import CONF_MAC
+from homeassistant.const import ATTR_ENTITY_ID, CONF_MAC
 from homeassistant.core import (
     HomeAssistant,
     ServiceCall,
@@ -219,7 +219,7 @@ TURN_ON_TIMED_SCHEMA = cv.make_entity_service_schema(
 ANNOUNCE_SCHEMA = cv.make_entity_service_schema(
     {
         vol.Optional("message"): cv.string,
-        vol.Optional("tts_entity"): cv.entity_id,
+        vol.Optional("tts_entity"): cv.entity_domain("tts"),
         vol.Optional("language"): cv.string,
         vol.Optional("tts_options"): dict,
         vol.Optional("media_content_id"): cv.string,
@@ -863,7 +863,32 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 translation_key="announce_invalid_source",
             )
 
-        extracted = await service_helper.async_extract_entity_ids(call)
+        zones_by_id: dict[str, Any] = {}
+        zone_to_entry: dict[str, tuple[Any, Any]] = {}
+        for entry in hass.config_entries.async_entries(DOMAIN):
+            runtime = get_runtime_data(entry)
+            if runtime is None:
+                continue
+            for eid, zone in runtime.media_players.items():
+                zones_by_id[eid] = zone
+                zone_to_entry[eid] = (entry, runtime)
+
+        raw_ent_ids = call.data.get(ATTR_ENTITY_ID)
+        explicit_order = (
+            [eid for eid in raw_ent_ids if isinstance(eid, str)]
+            if isinstance(raw_ent_ids, (list, tuple))
+            else []
+        )
+        ordered_ids = list(dict.fromkeys([*explicit_order, *sorted(zones_by_id)]))
+        all_myhome_zones = [zones_by_id[eid] for eid in ordered_ids if eid in zones_by_id]
+
+        extracted_zones = await service_helper.async_extract_entities(all_myhome_zones, call)
+        by_entry: dict[str, tuple[Any, Any, list[str]]] = {}
+        for zone in extracted_zones:
+            entry, runtime = zone_to_entry[zone.entity_id]
+            bucket = by_entry.setdefault(entry.entry_id, (entry, runtime, []))
+            bucket[2].append(zone.entity_id)
+
         jobs: list[tuple[Any, AnnouncementRequest]] = []
         raw_pre = call.data.get("pre_announce_url")
         pre_url = (
@@ -872,13 +897,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         raw_opts = call.data.get("tts_options")
         tts_opts = dict(raw_opts) if isinstance(raw_opts, dict) else None
 
-        for entry in hass.config_entries.async_entries(DOMAIN):
-            runtime = get_runtime_data(entry)
-            if runtime is None:
-                continue
-            matched = [eid for eid in extracted if eid in runtime.media_players]
-            if not matched:
-                continue
+        for entry, runtime, matched in by_entry.values():
             coord = runtime.announcement_coordinator
             pool = runtime.decoder_pool
             if coord is None or pool is None or not pool.is_configured:
@@ -892,7 +911,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 (
                     coord,
                     AnnouncementRequest(
-                        target_zones=tuple(dict.fromkeys(matched)),
+                        target_zones=tuple(matched),
                         message=message,
                         tts_entity=call.data.get("tts_entity"),
                         language=call.data.get("language"),

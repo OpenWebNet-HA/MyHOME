@@ -1258,7 +1258,16 @@
       "message": "{entity_id} : impossible de transmettre les commandes d'annonce sur le bus SCS ; l'état matériel a été restauré"
     },
     "announce_tts_unavailable": {
-      "message": "Impossible de résoudre l'audio de synthèse vocale pour l'annonce : {reason}"
+      "message": "Impossible de résoudre l'audio de synthèse vocale pour {entity_id} : {error}"
+    },
+    "announce_invalid_media_url": {
+      "message": "URL audio d'annonce invalide pour {entity_id} : {error}"
+    },
+    "announce_media_prepare_failed": {
+      "message": "Impossible de préparer l'audio de l'annonce pour {entity_id} : {error}"
+    },
+    "announce_no_compatible_decoders": {
+      "message": "Aucun décodeur compatible avec le streaming n'est disponible sur la passerelle {gateway} pour l'annonce."
     }
   },
   "entity": {
