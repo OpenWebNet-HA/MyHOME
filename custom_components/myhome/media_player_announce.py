@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib
 import ipaddress
 import math
 import os
@@ -19,15 +20,18 @@ import posixpath
 import re
 import secrets
 import shutil
+import socket
+import sys
 import tempfile
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urljoin, urlparse
 
 import aiohttp
 from aiohttp import web
+from aiohttp.abc import AbstractResolver, ResolveResult
 from homeassistant.components.media_player.browse_media import (
     async_process_play_media_url,
 )
@@ -37,20 +41,35 @@ from homeassistant.components.media_player.const import (
     MediaType,
 )
 from homeassistant.components.media_source import async_resolve_media, is_media_source_id
-from homeassistant.const import ATTR_SUPPORTED_FEATURES, STATE_UNAVAILABLE, STATE_UNKNOWN
-from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
+from homeassistant.const import (
+    ATTR_SUPPORTED_FEATURES,
+    EVENT_HOMEASSISTANT_CLOSE,
+    EVENT_HOMEASSISTANT_STOP,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
+)
+from homeassistant.core import (
+    CALLBACK_TYPE,
+    Event,
+    EventStateChangedData,
+    HomeAssistant,
+    callback,
+)
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.helpers.http import HomeAssistantView
 from homeassistant.helpers.network import NoURLAvailableError, get_url, is_hass_url
+from homeassistant.util import ssl as ssl_util
+from homeassistant.util.hass_dict import HassKey
 from OWNd.message import OWNSoundCommand
 
 from .command_delivery import COMMAND_DELIVERY_TIMEOUT, _consume_future_exception
 from .const import (
     ANNOUNCE_COALESCE_WINDOW,
     DATA_ANNOUNCE_AUDIO_VIEW,
+    DATA_ANNOUNCE_HTTP_SESSION,
     DEFAULT_ANNOUNCE_LEAD_IN_MS,
     DEFAULT_ANNOUNCE_TIMEOUT,
     DEFAULT_RELAY_SETTLE_DELAY,
@@ -62,7 +81,7 @@ from .media_player_power import DECODER_PLAYING_STATES
 from .media_player_routing import routing_address, zone_environment
 
 if TYPE_CHECKING:
-    from .data import MyHOMERuntimeData
+    from .data import MyHOMEConfigEntry, MyHOMERuntimeData
     from .media_player import MyHOMEMediaPlayer
 
 ANNOUNCE_AUDIO_URL_BASE = "/api/myhome/announce"
@@ -83,14 +102,30 @@ _EPHEMERAL_URL_MARKERS = ("/api/tts_proxy/", f"{ANNOUNCE_AUDIO_URL_BASE}/")
 _ALLOWED_HASS_AUDIO_PREFIXES = ("/api/tts_proxy/", "/local/", "/media/")
 _PLAYLIST_PREFIXES = (b"ffconcat", b"#extm3u")
 _DECODER_PLAYING_STATES = DECODER_PLAYING_STATES
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,64}$")
+_NO_STORE_HEADERS = {
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+}
+_DATA_ANNOUNCE_HTTP_SESSION_UNSUB: HassKey[CALLBACK_TYPE] = HassKey(
+    f"{DOMAIN}_announce_http_session_unsub"
+)
 _REDACT_ANNOUNCE_TOKEN_RE = re.compile(
     rf"{re.escape(ANNOUNCE_AUDIO_URL_BASE)}/[^/\s'\"]+\.mp3"
 )
 _REDACT_QUERY_SECRET_RE = re.compile(
-    r"(?<=[?&])(authSig|token|key|password|secret|sig)=[^&\s'\"]+",
+    r"(?<=[?&])([^=&\s'\"]*(?:sig|token|key|pass|secret|auth|cred)[^=&\s'\"]*)=[^&\s'\"]+",
     re.IGNORECASE,
 )
 _REDACT_USERINFO_RE = re.compile(r"://[^/\s@]+@")
+
+
+class _InvalidMediaUrlError(ValueError):
+    """Caller-supplied audio URL is malformed, uses an unsupported scheme, or is a playlist."""
+
+
+class _PrivateHostError(ValueError):
+    """Target URL or DNS resolution points to a blocked private, local, or multicast address."""
 
 
 @dataclass(frozen=True)
@@ -108,6 +143,7 @@ class ZoneAnnouncementSnapshot:
     is_muted: bool
     active_decoder: str | None
     had_pending_off: bool = False
+    source_known: bool = False
 
 
 @dataclass(frozen=True)
@@ -150,7 +186,7 @@ class _CoalesceBucket:
     request: AnnouncementRequest
     from_music_assistant: bool = False
     waiters: list[asyncio.Future[None]] = field(default_factory=list)
-    timer: asyncio.TimerHandle | None = None
+    timer: CALLBACK_TYPE | None = None
 
 
 @dataclass
@@ -213,10 +249,29 @@ class MyHOMEAnnounceAudioView(HomeAssistantView):
     name = "api:myhome:announce_audio"
     requires_auth = False
 
-    def __init__(self) -> None:
+    def __init__(self, hass: HomeAssistant) -> None:
         """Initialise the in-memory ephemeral clip registry."""
+        self._hass = hass
         self._clips: dict[str, tuple[bytes, float]] = {}
-        self._expiry_handles: dict[str, asyncio.TimerHandle] = {}
+        self._expiry_unsubs: dict[str, CALLBACK_TYPE] = {}
+        self._registered = False
+        self._unsub_stop: CALLBACK_TYPE | None = None
+        self._ensure_stop_listener()
+
+    @callback
+    def _ensure_stop_listener(self) -> None:
+        """Subscribe :meth:`clear` to ``EVENT_HOMEASSISTANT_STOP`` if not armed."""
+        if self._unsub_stop is not None:
+            return
+
+        @callback
+        def _on_stop(_event: Event) -> None:
+            self._unsub_stop = None
+            self.clear()
+
+        self._unsub_stop = self._hass.bus.async_listen_once(
+            EVENT_HOMEASSISTANT_STOP, _on_stop
+        )
 
     def _purge_expired(self) -> None:
         """Drop expired audio clips and cancel any associated expiry timers."""
@@ -231,6 +286,11 @@ class MyHOMEAnnounceAudioView(HomeAssistantView):
 
     def store_clip(self, audio_bytes: bytes, ttl: float) -> tuple[str, str]:
         """Store ``audio_bytes`` under a cryptographic token and return ``(token, url_path)``."""
+        if len(audio_bytes) > MAX_ANNOUNCE_CLIP_BYTES:
+            raise ValueError(
+                f"Merged announcement clip exceeds {MAX_ANNOUNCE_CLIP_BYTES} byte safety limit"
+            )
+        self._ensure_stop_listener()
         self._purge_expired()
         while self._clips and (
             len(self._clips) >= MAX_ANNOUNCE_CLIPS
@@ -239,28 +299,40 @@ class MyHOMEAnnounceAudioView(HomeAssistantView):
             oldest = next(iter(self._clips))
             self.revoke_token(oldest)
         effective_ttl = max(MIN_ANNOUNCE_CLIP_TTL, ttl)
-        token = secrets.token_urlsafe(24)
+        token = secrets.token_urlsafe(32)
         self._clips[token] = (audio_bytes, time.monotonic() + effective_ttl)
-        with contextlib.suppress(RuntimeError):
-            self._expiry_handles[token] = asyncio.get_running_loop().call_later(
-                effective_ttl, self.revoke_token, token
-            )
+
+        @callback
+        def _on_expire(_now: Any) -> None:
+            self._expiry_unsubs.pop(token, None)
+            self._clips.pop(token, None)
+
+        self._expiry_unsubs[token] = async_call_later(
+            self._hass, effective_ttl, _on_expire
+        )
         return token, f"{ANNOUNCE_AUDIO_URL_BASE}/{token}.mp3"
 
+    @callback
     def revoke_token(self, token: str) -> None:
         """Immediately remove ``token`` and cancel its expiry timer."""
-        handle = self._expiry_handles.pop(token, None)
-        if handle is not None:
-            handle.cancel()
+        unsub = self._expiry_unsubs.pop(token, None)
+        if unsub is not None:
+            unsub()
         self._clips.pop(token, None)
 
+    @callback
     def clear(self) -> None:
-        """Revoke all stored clips and cancel all expiry timers."""
-        for token in set(self._clips) | set(self._expiry_handles):
+        """Revoke all stored clips, cancel expiry timers, and detach stop listener."""
+        if self._unsub_stop is not None:
+            self._unsub_stop()
+            self._unsub_stop = None
+        for token in set(self._clips) | set(self._expiry_unsubs):
             self.revoke_token(token)
 
     def _lookup(self, token: str) -> bytes | None:
-        """Return active bytes for ``token`` or ``None`` if absent/expired."""
+        """Return active bytes for ``token`` or ``None`` if malformed/absent/expired."""
+        if not _TOKEN_RE.fullmatch(token):
+            return None
         entry = self._clips.get(token)
         if entry is None:
             return None
@@ -274,15 +346,14 @@ class MyHOMEAnnounceAudioView(HomeAssistantView):
         """Respond to ``HEAD`` probes required by Cast and DLNA renderers."""
         data = self._lookup(token)
         if data is None:
-            return web.Response(status=404)
+            return web.Response(status=404, headers=_NO_STORE_HEADERS)
         return web.Response(
             status=200,
             headers={
                 "Content-Type": "audio/mpeg",
                 "Content-Length": str(len(data)),
                 "Accept-Ranges": "bytes",
-                "Cache-Control": "no-store",
-                "X-Content-Type-Options": "nosniff",
+                **_NO_STORE_HEADERS,
             },
         )
 
@@ -290,7 +361,7 @@ class MyHOMEAnnounceAudioView(HomeAssistantView):
         """Serve full or byte-range MP3 audio for ``token``."""
         data = self._lookup(token)
         if data is None:
-            return web.Response(status=404)
+            return web.Response(status=404, headers=_NO_STORE_HEADERS)
         total = len(data)
         range_header = request.headers.get("Range")
         if range_header:
@@ -298,7 +369,7 @@ class MyHOMEAnnounceAudioView(HomeAssistantView):
             if parsed is None:
                 return web.Response(
                     status=416,
-                    headers={"Content-Range": f"bytes */{total}"},
+                    headers={"Content-Range": f"bytes */{total}", **_NO_STORE_HEADERS},
                 )
             start, end = parsed
             chunk = data[start : end + 1]
@@ -310,8 +381,7 @@ class MyHOMEAnnounceAudioView(HomeAssistantView):
                     "Content-Length": str(len(chunk)),
                     "Content-Range": f"bytes {start}-{end}/{total}",
                     "Accept-Ranges": "bytes",
-                    "Cache-Control": "no-store",
-                    "X-Content-Type-Options": "nosniff",
+                    **_NO_STORE_HEADERS,
                 },
             )
         return web.Response(
@@ -321,33 +391,54 @@ class MyHOMEAnnounceAudioView(HomeAssistantView):
                 "Content-Type": "audio/mpeg",
                 "Content-Length": str(total),
                 "Accept-Ranges": "bytes",
-                "Cache-Control": "no-store",
-                "X-Content-Type-Options": "nosniff",
+                **_NO_STORE_HEADERS,
             },
         )
 
 
+@callback
 def async_register_announce_audio_view(hass: HomeAssistant) -> MyHOMEAnnounceAudioView:
     """Register the singleton :class:`MyHOMEAnnounceAudioView` once per HA instance."""
-    domain_data = hass.data.setdefault(DOMAIN, {})
-    existing = domain_data.get(DATA_ANNOUNCE_AUDIO_VIEW)
+    existing = hass.data.get(DATA_ANNOUNCE_AUDIO_VIEW)
     if isinstance(existing, MyHOMEAnnounceAudioView):
-        return existing
-    view = MyHOMEAnnounceAudioView()
-    http = getattr(hass, "http", None)
-    if http is not None:
-        http.register_view(view)
-    domain_data[DATA_ANNOUNCE_AUDIO_VIEW] = view
+        view = existing
+        view._ensure_stop_listener()
+    else:
+        view = MyHOMEAnnounceAudioView(hass)
+        hass.data[DATA_ANNOUNCE_AUDIO_VIEW] = view
+    if not view._registered:
+        http = getattr(hass, "http", None)
+        if http is not None:
+            http.register_view(view)
+            view._registered = True
     return view
 
 
 async def _resolve_ffmpeg_binary(hass: HomeAssistant) -> str | None:
     """Locate the host ``ffmpeg`` binary without hard-importing HA's ffmpeg component."""
-    ffmpeg_mgr = hass.data.get("ffmpeg")
-    binary = getattr(ffmpeg_mgr, "binary", None) if ffmpeg_mgr is not None else None
-    if isinstance(binary, str) and binary:
-        return binary
+    components = getattr(getattr(hass, "config", None), "components", ())
+    if "ffmpeg" in components:
+        ffmpeg_mod = sys.modules.get("homeassistant.components.ffmpeg")
+        get_manager = getattr(ffmpeg_mod, "get_ffmpeg_manager", None)
+        if callable(get_manager):
+            with contextlib.suppress(KeyError, ValueError):
+                manager = get_manager(hass)
+                binary = getattr(manager, "binary", None)
+                if isinstance(binary, str) and binary:
+                    return binary
     return await hass.async_add_executor_job(shutil.which, "ffmpeg")
+
+
+def _is_global_ip_str(ip_str: str) -> bool:
+    """Return True only when ``ip_str`` parses to a globally routable unicast IP."""
+    clean = ip_str.split("%", 1)[0].strip()
+    try:
+        addr = ipaddress.ip_address(clean)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr.is_global and not addr.is_multicast
 
 
 def _is_local_or_private_host(hostname: str) -> bool:
@@ -355,59 +446,180 @@ def _is_local_or_private_host(hostname: str) -> bool:
     host = hostname.strip().rstrip(".").lower()
     if not host or host.endswith((".local", ".localhost", ".internal")):
         return True
+    clean = host.split("%", 1)[0]
     try:
-        addr = ipaddress.ip_address(host)
+        addr = ipaddress.ip_address(clean)
     except ValueError:
         return "." not in host
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
     return not addr.is_global or addr.is_multicast
 
 
-def _validate_download_url(
+class _ValidatedPublicResolver(AbstractResolver):
+    """Connect-time DNS resolver enforcing public-unicast SSRF bounds."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+
+    async def resolve(
+        self,
+        host: str,
+        port: int = 0,
+        family: socket.AddressFamily = socket.AF_INET,
+    ) -> list[ResolveResult]:
+        """Resolve ``host`` and reject unless every address is globally routable."""
+        if _is_local_or_private_host(host):
+            raise _PrivateHostError("Blocked download from private or local address")
+        infos = await self._loop.getaddrinfo(
+            host,
+            port,
+            type=socket.SOCK_STREAM,
+            family=family,
+        )
+        if not infos:
+            raise _PrivateHostError("Audio host resolved to no addresses")
+        results: list[ResolveResult] = []
+        for fam, _socktype, proto, _canon, sockaddr in infos:
+            ip_str = str(sockaddr[0])
+            if not _is_global_ip_str(ip_str):
+                raise _PrivateHostError(
+                    "Blocked download from private or local address"
+                )
+            results.append(
+                {
+                    "hostname": host,
+                    "host": ip_str,
+                    "port": int(sockaddr[1]),
+                    "family": int(fam),
+                    "proto": int(proto),
+                    "flags": socket.AI_NUMERICHOST | socket.AI_NUMERICSERV,
+                }
+            )
+        return results
+
+    async def close(self) -> None:
+        """No persistent resolver resources to close."""
+
+
+@callback
+def _async_get_external_session(hass: HomeAssistant) -> aiohttp.ClientSession:
+    """Return a cached external ``ClientSession`` with connect-time SSRF validation."""
+    existing = hass.data.get(DATA_ANNOUNCE_HTTP_SESSION)
+    if existing is not None and not existing.closed:
+        return existing
+    loop = getattr(hass, "loop", None) or asyncio.get_running_loop()
+    connector = aiohttp.TCPConnector(
+        resolver=_ValidatedPublicResolver(loop),
+        ssl=ssl_util.client_context(),
+        use_dns_cache=False,
+    )
+    session = aiohttp.ClientSession(connector=connector)
+    hass.data[DATA_ANNOUNCE_HTTP_SESSION] = session
+
+    old_unsub = hass.data.pop(_DATA_ANNOUNCE_HTTP_SESSION_UNSUB, None)
+    if old_unsub is not None:
+        old_unsub()
+
+    async def _on_close(_event: Event) -> None:
+        hass.data.pop(_DATA_ANNOUNCE_HTTP_SESSION_UNSUB, None)
+        await async_close_announce_http_session(hass)
+
+    hass.data[_DATA_ANNOUNCE_HTTP_SESSION_UNSUB] = hass.bus.async_listen_once(
+        EVENT_HOMEASSISTANT_CLOSE, _on_close
+    )
+    return session
+
+
+async def async_close_announce_http_session(hass: HomeAssistant) -> None:
+    """Close and clear the cached SSRF-hardened external announcement session."""
+    unsub = hass.data.pop(_DATA_ANNOUNCE_HTTP_SESSION_UNSUB, None)
+    if unsub is not None:
+        unsub()
+    session = hass.data.pop(DATA_ANNOUNCE_HTTP_SESSION, None)
+    if session is not None and not session.closed:
+        await session.close()
+
+
+async def _async_validate_download_url(
     hass: HomeAssistant,
     url: str,
     *,
     allow_hass: bool = True,
     is_redirect: bool = False,
 ) -> bool:
-    """Enforce HTTP(S) scheme and SSRF bounds; return True if URL targets this HA instance."""
+    """Enforce HTTP(S) scheme, HA audio path allowlist, and DNS-resolved SSRF bounds.
+
+    Returns ``True`` when ``url`` targets this Home Assistant instance (and is
+    allowed), or ``False`` for validated external public hosts.
+    """
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise ValueError(
+        raise _InvalidMediaUrlError(
             "Unsupported redirect URL" if is_redirect else "Unsupported audio URL scheme"
         )
+    try:
+        port = parsed.port
+    except ValueError as err:
+        raise _InvalidMediaUrlError("Invalid port in audio URL") from err
     if is_hass_url(hass, url):
         if not allow_hass:
-            raise ValueError("Blocked redirect to private or local address")
+            raise _PrivateHostError("Blocked redirect to private or local address")
         norm_path = posixpath.normpath(unquote(parsed.path).replace("\\", "/"))
         if not norm_path.startswith(_ALLOWED_HASS_AUDIO_PREFIXES):
-            raise ValueError("Blocked Home Assistant URL outside audio paths")
+            raise _InvalidMediaUrlError("Blocked Home Assistant URL outside audio paths")
         return True
     if _is_local_or_private_host(parsed.hostname):
-        raise ValueError(
+        raise _PrivateHostError(
             "Blocked redirect to private or local address"
             if is_redirect
             else "Blocked download from private or local address"
         )
+    effective_port = port or (443 if parsed.scheme == "https" else 80)
+    loop = getattr(hass, "loop", None) or asyncio.get_running_loop()
+    try:
+        infos = await loop.getaddrinfo(
+            parsed.hostname,
+            effective_port,
+            type=socket.SOCK_STREAM,
+        )
+    except OSError as err:
+        raise ValueError(f"Unable to resolve audio host: {err}") from err
+    if not infos:
+        raise _PrivateHostError("Audio host resolved to no addresses")
+    for _fam, _socktype, _proto, _canon, sockaddr in infos:
+        if not _is_global_ip_str(str(sockaddr[0])):
+            raise _PrivateHostError(
+                "Blocked redirect to private or local address"
+                if is_redirect
+                else "Blocked download from private or local address"
+            )
     return False
 
 
 async def _async_download_audio(hass: HomeAssistant, url: str) -> bytes:
     """Download audio bytes from an ``http://`` or ``https://`` URL with safety bounds."""
-    initial_is_hass = _validate_download_url(hass, url)
-    session = async_get_clientsession(hass)
+    is_ha = await _async_validate_download_url(hass, url)
+    allow_hass = is_ha
     timeout = aiohttp.ClientTimeout(total=AUDIO_DOWNLOAD_TIMEOUT)
     current_url = url
 
     for _ in range(MAX_AUDIO_REDIRECTS + 1):
+        session = (
+            async_get_clientsession(hass)
+            if is_ha
+            else _async_get_external_session(hass)
+        )
         async with session.get(
             current_url, timeout=timeout, allow_redirects=False
         ) as resp:
             if resp.status in (301, 302, 303, 307, 308):
                 location = resp.headers.get("Location")
                 next_url = urljoin(current_url, location) if location else ""
-                _validate_download_url(
-                    hass, next_url, allow_hass=initial_is_hass, is_redirect=True
+                is_ha = await _async_validate_download_url(
+                    hass, next_url, allow_hass=allow_hass, is_redirect=True
                 )
+                allow_hass = is_ha
                 current_url = next_url
                 continue
             resp.raise_for_status()
@@ -420,7 +632,9 @@ async def _async_download_audio(hass: HomeAssistant, url: str) -> bytes:
                 raise ValueError("Announcement audio response is empty")
             head = bytes(buf[:32]).lstrip().lower()
             if head.startswith(_PLAYLIST_PREFIXES):
-                raise ValueError("Announcement audio payload must not be a playlist")
+                raise _InvalidMediaUrlError(
+                    "Announcement audio payload must not be a playlist"
+                )
             return bytes(buf)
 
     raise ValueError("Announcement audio exceeded maximum redirect hops")
@@ -439,7 +653,12 @@ def _write_temp_clips(clips: list[tuple[str, bytes]]) -> tuple[str, list[str]]:
 
 
 def _read_file_bytes(path: str) -> bytes:
-    """Read merged output file bytes off the event loop."""
+    """Read merged output file bytes off the event loop with a hard byte-size cap."""
+    size = os.path.getsize(path)
+    if size > MAX_ANNOUNCE_CLIP_BYTES:
+        raise ValueError(
+            f"Merged announcement audio exceeds {MAX_ANNOUNCE_CLIP_BYTES} byte safety limit"
+        )
     with open(path, "rb") as fh:
         return fh.read()
 
@@ -454,6 +673,8 @@ def _build_ffmpeg_args(
     input_paths: list[str],
     output_path: str,
     lead_in_ms: int,
+    *,
+    max_duration: float = 315.0,
 ) -> list[str]:
     """Construct safe, non-shell ``ffmpeg`` argv with dynamic ``concat=n=<k>``."""
     args: list[str] = [
@@ -504,6 +725,8 @@ def _build_ffmpeg_args(
             "44100",
             "-ac",
             "2",
+            "-t",
+            f"{max_duration:.3f}",
             output_path,
         ]
     )
@@ -514,6 +737,9 @@ async def async_merge_audio_stream(
     hass: HomeAssistant,
     urls: list[str],
     lead_in_ms: int,
+    *,
+    max_duration: float = 315.0,
+    log_missing_as_warning: bool = True,
 ) -> tuple[bytes, float] | None:
     """Merge 1–2 audio URLs with lead-in/trailing silence into a single CBR 192k MP3.
 
@@ -521,7 +747,8 @@ async def async_merge_audio_stream(
     """
     ffmpeg_bin = await _resolve_ffmpeg_binary(hass)
     if not ffmpeg_bin:
-        LOGGER.warning(
+        log = LOGGER.warning if log_missing_as_warning else LOGGER.debug
+        log(
             "MyHOME announce: ffmpeg binary not found; falling back to unmerged playback"
         )
         return None
@@ -533,7 +760,13 @@ async def async_merge_audio_stream(
     tmpdir, input_paths = await hass.async_add_executor_job(_write_temp_clips, downloaded)
     output_path = os.path.join(tmpdir, "out.mp3")
     try:
-        args = _build_ffmpeg_args(ffmpeg_bin, input_paths, output_path, lead_in_ms)
+        args = _build_ffmpeg_args(
+            ffmpeg_bin,
+            input_paths,
+            output_path,
+            lead_in_ms,
+            max_duration=max_duration,
+        )
         proc = await asyncio.create_subprocess_exec(
             *args,
             stdout=asyncio.subprocess.PIPE,
@@ -542,7 +775,8 @@ async def async_merge_audio_stream(
         try:
             _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=FFMPEG_TIMEOUT)
         except BaseException as err:
-            proc.kill()
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
             await proc.wait()
             if isinstance(err, TimeoutError):
                 raise RuntimeError("ffmpeg merge timed out") from None
@@ -755,11 +989,13 @@ class AnnouncementCoordinator:
         hass: HomeAssistant,
         runtime: MyHOMERuntimeData,
         *,
+        config_entry: MyHOMEConfigEntry | None = None,
         entry_title: str = "MyHOME",
     ) -> None:
         """Initialise the coordinator for one gateway config entry."""
         self._hass = hass
         self._runtime = runtime
+        self._config_entry = config_entry
         self._entry_title = entry_title
         self._lock = asyncio.Lock()
         self._pending_count = 0
@@ -769,8 +1005,20 @@ class AnnouncementCoordinator:
         self._externally_turned_off: set[str] = set()
         self._coalesce_buckets: dict[tuple[Any, ...], _CoalesceBucket] = {}
         self._coalesce_tasks: set[asyncio.Task[None]] = set()
+        self._warned_no_ffmpeg = False
         self._stopped = False
 
+    def _create_background_task(
+        self, coro: Coroutine[Any, Any, None], name: str
+    ) -> asyncio.Task[None]:
+        """Create a named background task tied to ``config_entry`` when available."""
+        if self._config_entry is not None:
+            return self._config_entry.async_create_background_task(
+                self._hass, coro, name=name
+            )
+        return self._hass.async_create_background_task(coro, name=name)
+
+    @callback
     def record_external_off(self, entity_id: str) -> None:
         """Record a manual wall-switch OFF received during an active announcement."""
         self._externally_turned_off.add(entity_id)
@@ -794,7 +1042,8 @@ class AnnouncementCoordinator:
         self._stopped = True
         for bucket in list(self._coalesce_buckets.values()):
             if bucket.timer is not None:
-                bucket.timer.cancel()
+                bucket.timer()
+                bucket.timer = None
             for waiter in bucket.waiters:
                 if not waiter.done():
                     waiter.cancel()
@@ -887,17 +1136,36 @@ class AnnouncementCoordinator:
             self._coalesce_buckets[key] = bucket
 
             @callback
-            def _flush() -> None:
+            def _flush(_now: Any) -> None:
                 flushed = self._coalesce_buckets.pop(key, None)
-                if flushed is not None and not self._stopped:
-                    task = self._hass.async_create_task(
-                        self._run_coalesced_bucket(flushed),
-                        "myhome_announce_coalesced",
-                    )
-                    self._coalesce_tasks.add(task)
-                    task.add_done_callback(self._coalesce_tasks.discard)
+                if flushed is None or self._stopped:
+                    return
+                flushed.timer = None
+                if not any(not w.done() for w in flushed.waiters):
+                    return
+                # Reserve the pending slot synchronously before handing off so a
+                # concurrent myhome.announce cannot steal the freed bucket slot.
+                self._pending_count += 1
+                task = self._create_background_task(
+                    self._run_coalesced_bucket(flushed),
+                    "myhome_announce_coalesced",
+                )
+                self._coalesce_tasks.add(task)
 
-            bucket.timer = loop.call_later(ANNOUNCE_COALESCE_WINDOW, _flush)
+                @callback
+                def _on_coalesced_done(done_task: asyncio.Task[None]) -> None:
+                    self._coalesce_tasks.discard(done_task)
+                    self._pending_count -= 1
+                    if done_task.cancelled():
+                        for w in flushed.waiters:
+                            if not w.done():
+                                w.cancel()
+
+                task.add_done_callback(_on_coalesced_done)
+
+            bucket.timer = async_call_later(
+                self._hass, ANNOUNCE_COALESCE_WINDOW, _flush
+            )
         else:
             for eid in entity_ids:
                 if eid not in bucket.zones:
@@ -921,8 +1189,13 @@ class AnnouncementCoordinator:
             from_music_assistant=bucket.from_music_assistant,
         )
         try:
-            await self.async_announce(req)
-        except BaseException as err:
+            await self.async_announce(req, _slot_reserved=True)
+        except asyncio.CancelledError:
+            for waiter in bucket.waiters:
+                if not waiter.done():
+                    waiter.cancel()
+            raise
+        except Exception as err:
             for waiter in bucket.waiters:
                 if not waiter.done():
                     waiter.set_exception(err)
@@ -931,12 +1204,18 @@ class AnnouncementCoordinator:
                 if not waiter.done():
                     waiter.set_result(None)
 
-    async def async_announce(self, request: AnnouncementRequest) -> None:
+    async def async_announce(
+        self,
+        request: AnnouncementRequest,
+        *,
+        _slot_reserved: bool = False,
+    ) -> None:
         """Queue and execute one announcement request under the per-gateway lock."""
         if self._stopped:
             return
-        self._ensure_queue_capacity()
-        self._pending_count += 1
+        if not _slot_reserved:
+            self._ensure_queue_capacity()
+            self._pending_count += 1
         cur_task = asyncio.current_task()
         if cur_task is not None:
             self._waiter_tasks.add(cur_task)
@@ -952,7 +1231,8 @@ class AnnouncementCoordinator:
         finally:
             if cur_task is not None:
                 self._waiter_tasks.discard(cur_task)
-            self._pending_count -= 1
+            if not _slot_reserved:
+                self._pending_count -= 1
 
     async def _async_resolve_media_url(
         self,
@@ -963,14 +1243,29 @@ class AnnouncementCoordinator:
         tts_options: dict[str, Any] | None,
         media_id: str | None,
         target_media_player: str,
+        entity_id: str,
     ) -> str:
         """Resolve a TTS message, ``media-source://`` URI, or relative path into a full URL."""
         raw_id = media_id
-        if message is not None:
+        is_tts = message is not None
+        if is_tts:
+            components = getattr(getattr(self._hass, "config", None), "components", ())
+            if "tts" not in components:
+                reason = "TTS integration is not loaded"
+                raise HomeAssistantError(
+                    f"Could not resolve text-to-speech audio for {entity_id}: {reason}",
+                    translation_domain=DOMAIN,
+                    translation_key="announce_tts_unavailable",
+                    translation_placeholders={"entity_id": entity_id, "error": reason},
+                )
             try:
-                from homeassistant.components.tts.media_source import generate_media_source_id
-
-                raw_id = generate_media_source_id(
+                tts_ms = sys.modules.get("homeassistant.components.tts.media_source")
+                if tts_ms is None:
+                    tts_ms = await self._hass.async_add_executor_job(
+                        importlib.import_module,
+                        "homeassistant.components.tts.media_source",
+                    )
+                raw_id = tts_ms.generate_media_source_id(
                     self._hass,
                     message,
                     engine=tts_entity,
@@ -980,24 +1275,39 @@ class AnnouncementCoordinator:
             except Exception as err:
                 reason = _redact_url_secrets(str(err))
                 raise HomeAssistantError(
-                    f"Unable to synthesize announcement speech: {reason}",
+                    f"Could not resolve text-to-speech audio for {entity_id}: {reason}",
                     translation_domain=DOMAIN,
                     translation_key="announce_tts_unavailable",
-                    translation_placeholders={"reason": reason},
+                    translation_placeholders={"entity_id": entity_id, "error": reason},
                 ) from err
-        assert raw_id is not None
+        if not raw_id:
+            reason = "no media URL or message provided"
+            raise ServiceValidationError(
+                f"Invalid announcement audio URL for {entity_id}: {reason}",
+                translation_domain=DOMAIN,
+                translation_key="announce_invalid_media_url",
+                translation_placeholders={"entity_id": entity_id, "error": reason},
+            )
         resolved_url = raw_id
         if is_media_source_id(raw_id):
+            is_tts_source = is_tts or raw_id.startswith("media-source://tts/")
             try:
                 sourced = await async_resolve_media(self._hass, raw_id, target_media_player)
                 resolved_url = sourced.url
             except Exception as err:
                 reason = _redact_url_secrets(str(err))
+                if is_tts_source:
+                    raise HomeAssistantError(
+                        f"Could not resolve text-to-speech audio for {entity_id}: {reason}",
+                        translation_domain=DOMAIN,
+                        translation_key="announce_tts_unavailable",
+                        translation_placeholders={"entity_id": entity_id, "error": reason},
+                    ) from err
                 raise HomeAssistantError(
-                    f"Unable to resolve announcement media: {reason}",
+                    f"Could not prepare announcement audio for {entity_id}: {reason}",
                     translation_domain=DOMAIN,
-                    translation_key="announce_tts_unavailable",
-                    translation_placeholders={"reason": reason},
+                    translation_key="announce_media_prepare_failed",
+                    translation_placeholders={"entity_id": entity_id, "error": reason},
                 ) from err
         return async_process_play_media_url(self._hass, resolved_url)
 
@@ -1005,13 +1315,13 @@ class AnnouncementCoordinator:
         self,
         request: AnnouncementRequest,
         target_decoder: str,
-        tokens_to_revoke: list[str],
-    ) -> tuple[list[str], float | None]:
-        """Resolve URLs and optionally merge into one unique-token MP3 stream.
+        *,
+        entity_id: str,
+    ) -> tuple[list[str], tuple[bytes, float] | None]:
+        """Resolve URLs and optionally merge into one MP3 payload (stored after bus wake).
 
-        Returns ``(play_urls, merged_duration)``. Any newly stored ephemeral token
-        is appended to ``tokens_to_revoke`` immediately so ``finally:`` revokes it
-        even if a sibling task in ``asyncio.gather`` or URL processing fails.
+        Returns ``(play_urls, merged_clip)`` where ``merged_clip`` is ``(mp3_bytes, duration)``
+        when ``ffmpeg`` produced a merged buffer, or ``None`` for direct playback.
         """
         main_url = await self._async_resolve_media_url(
             message=request.message,
@@ -1020,6 +1330,7 @@ class AnnouncementCoordinator:
             tts_options=request.tts_options,
             media_id=request.media_content_id,
             target_media_player=target_decoder,
+            entity_id=entity_id,
         )
         urls_to_merge: list[str] = []
         if request.pre_announce_url:
@@ -1030,16 +1341,36 @@ class AnnouncementCoordinator:
                 tts_options=None,
                 media_id=request.pre_announce_url,
                 target_media_player=target_decoder,
+                entity_id=entity_id,
             )
             urls_to_merge.append(pre_url)
         urls_to_merge.append(main_url)
 
         if request.pre_announce_url or request.lead_in_ms > 0:
+            max_duration = min(request.timeout + 15.0, 315.0)
             try:
                 merged = await async_merge_audio_stream(
-                    self._hass, urls_to_merge, request.lead_in_ms
+                    self._hass,
+                    urls_to_merge,
+                    request.lead_in_ms,
+                    max_duration=max_duration,
+                    log_missing_as_warning=not self._warned_no_ffmpeg,
                 )
-            except (ValueError, RuntimeError, aiohttp.ClientError) as err:
+            except _InvalidMediaUrlError as err:
+                reason = _redact_url_secrets(str(err))
+                raise ServiceValidationError(
+                    f"Invalid announcement audio URL for {entity_id}: {reason}",
+                    translation_domain=DOMAIN,
+                    translation_key="announce_invalid_media_url",
+                    translation_placeholders={"entity_id": entity_id, "error": reason},
+                ) from err
+            except (
+                _PrivateHostError,
+                ValueError,
+                RuntimeError,
+                OSError,
+                aiohttp.ClientError,
+            ) as err:
                 reason = _redact_url_secrets(str(err))
                 if not request.pre_announce_url:
                     LOGGER.debug(
@@ -1048,21 +1379,15 @@ class AnnouncementCoordinator:
                     )
                     return urls_to_merge, None
                 raise HomeAssistantError(
-                    f"Unable to prepare announcement audio: {reason}",
+                    f"Could not prepare announcement audio for {entity_id}: {reason}",
                     translation_domain=DOMAIN,
-                    translation_key="announce_tts_unavailable",
-                    translation_placeholders={"reason": reason},
+                    translation_key="announce_media_prepare_failed",
+                    translation_placeholders={"entity_id": entity_id, "error": reason},
                 ) from err
-            if merged is not None:
-                mp3_bytes, duration = merged
-                view = async_register_announce_audio_view(self._hass)
-                token, url_path = view.store_clip(
-                    mp3_bytes,
-                    ttl=min(max(30.0, duration + 15.0), request.timeout + 15.0),
-                )
-                tokens_to_revoke.append(token)
-                full_url = _build_announce_clip_url(self._hass, url_path)
-                return [full_url], duration
+            if merged is None:
+                self._warned_no_ffmpeg = True
+                return urls_to_merge, None
+            return urls_to_merge, merged
         return urls_to_merge, None
 
     async def _async_send_frame(
@@ -1074,7 +1399,16 @@ class AnnouncementCoordinator:
         stamp_wake_echo: bool = False,
     ) -> None:
         """Queue one SCS frame and record its delivery future if present."""
-        written = await zone._gateway_handler.send(command)
+        if stamp_wake_echo:
+            zone._wake_off_sent_at = time.monotonic()
+            zone._wake_off_pending = True
+        try:
+            written = await zone._gateway_handler.send(command)
+        except BaseException:
+            if stamp_wake_echo:
+                zone._wake_off_pending = False
+                zone._wake_off_sent_at = None
+            raise
         if stamp_wake_echo:
             zone._stamp_wake_echo_when_written(written)
         if isinstance(written, asyncio.Future):
@@ -1104,17 +1438,45 @@ class AnnouncementCoordinator:
             )
 
     async def _async_wake_decoder(self, target_decoder: str) -> None:
-        """Wake ``target_decoder`` if currently ``OFF`` (up to 5 s poll)."""
+        """Wake ``target_decoder`` if currently ``OFF`` using an event-driven wait (up to 5 s)."""
         dec_state = self._hass.states.get(target_decoder)
-        if dec_state is not None and dec_state.state == MediaPlayerState.OFF:
-            await self._hass.services.async_call(
-                "media_player", "turn_on", {"entity_id": target_decoder}, blocking=True
-            )
-            for _ in range(10):
-                await asyncio.sleep(0.5)
-                dec_state = self._hass.states.get(target_decoder)
-                if dec_state is not None and dec_state.state != MediaPlayerState.OFF:
-                    break
+        if dec_state is None or dec_state.state != MediaPlayerState.OFF:
+            return
+        if not _explicitly_supports_feature(
+            self._hass, target_decoder, MediaPlayerEntityFeature.TURN_ON
+        ):
+            return
+        woke_ev = asyncio.Event()
+
+        @callback
+        def _on_wake(event: Event[EventStateChangedData]) -> None:
+            new_st = event.data.get("new_state")
+            if new_st is not None and new_st.state != MediaPlayerState.OFF:
+                woke_ev.set()
+
+        unsub = async_track_state_change_event(self._hass, [target_decoder], _on_wake)
+        try:
+            try:
+                await self._hass.services.async_call(
+                    "media_player",
+                    "turn_on",
+                    {"entity_id": target_decoder},
+                    blocking=True,
+                )
+            except HomeAssistantError as err:
+                LOGGER.debug(
+                    "MyHOME announce: failed to wake decoder %s: %s",
+                    target_decoder,
+                    err,
+                )
+                return
+            cur = self._hass.states.get(target_decoder)
+            if cur is not None and cur.state != MediaPlayerState.OFF:
+                return
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(woke_ev.wait(), timeout=5.0)
+        finally:
+            unsub()
 
     async def _async_prepare_bus(
         self,
@@ -1151,7 +1513,6 @@ class AnnouncementCoordinator:
                 zone = self._runtime.media_players.get(snap.entity_id)
                 if zone is None:
                     continue
-                zone._wake_off_sent_at = time.monotonic()
                 await self._async_send_frame(
                     zone,
                     OWNSoundCommand.turn_off(zone._where),
@@ -1165,7 +1526,6 @@ class AnnouncementCoordinator:
             snap = snapshots[zone.entity_id]
             if not snap.was_on or snap.was_parked:
                 woke_or_routed = True
-                zone._wake_off_sent_at = time.monotonic()
                 await self._async_send_frame(
                     zone,
                     OWNSoundCommand.turn_off(zone._where),
@@ -1254,11 +1614,13 @@ class AnnouncementCoordinator:
         was_playing: bool,
         merged_duration: float | None,
         timeout: float,
+        start_playback: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
-        """Two-phase unique-token tracker: confirm start, enforce duration floor, await idle."""
+        """Two-phase unique-token tracker: pre-arm listener, confirm start, enforce floor, await idle."""
         loop = asyncio.get_running_loop()
         started_ev = asyncio.Event()
         idle_ev = asyncio.Event()
+        started_at: float | None = None
         watched = {decoder_id, target_decoder}
 
         def _matches_new_start(entity_id: str, state_val: str, content_id: Any) -> bool:
@@ -1276,6 +1638,7 @@ class AnnouncementCoordinator:
 
         @callback
         def _on_state(event: Event[EventStateChangedData]) -> None:
+            nonlocal started_at
             ent = event.data.get("entity_id")
             new_st = event.data.get("new_state")
             if not isinstance(ent, str) or new_st is None:
@@ -1284,24 +1647,32 @@ class AnnouncementCoordinator:
                 if _matches_new_start(
                     ent, new_st.state, new_st.attributes.get("media_content_id")
                 ):
+                    started_at = loop.time()
                     started_ev.set()
             elif ent == target_decoder and new_st.state not in _DECODER_PLAYING_STATES:
                 idle_ev.set()
 
         unsub = async_track_state_change_event(self._hass, watched, _on_state)
         try:
+            play_start = loop.time()
+            if start_playback is not None:
+                await start_playback()
             # Check immediate state right after blocking play_media returned.
             cur = self._hass.states.get(target_decoder)
-            if cur is not None and _matches_new_start(
-                target_decoder, cur.state, cur.attributes.get("media_content_id")
+            if (
+                not started_ev.is_set()
+                and cur is not None
+                and _matches_new_start(
+                    target_decoder, cur.state, cur.attributes.get("media_content_id")
+                )
             ):
+                started_at = loop.time()
                 started_ev.set()
 
             start_budget = min(
                 timeout,
                 ANNOUNCE_START_BUDGET_SWITCH if was_playing else ANNOUNCE_START_BUDGET_IDLE,
             )
-            play_start = loop.time()
             try:
                 await asyncio.wait_for(started_ev.wait(), timeout=start_budget)
             except TimeoutError:
@@ -1311,13 +1682,13 @@ class AnnouncementCoordinator:
                         await asyncio.sleep(remaining)
                 return
 
-            started_at = loop.time()
+            actual_start = started_at if started_at is not None else loop.time()
             if merged_duration is not None:
-                floor = max(0.0, merged_duration - 0.5)
+                floor = max(0.0, (merged_duration - 0.5) - (loop.time() - actual_start))
                 if floor > 0:
                     await asyncio.sleep(floor)
 
-            deadline = started_at + (
+            deadline = actual_start + (
                 min(timeout, merged_duration + 10.0) if merged_duration is not None else timeout
             )
             while True:
@@ -1355,14 +1726,17 @@ class AnnouncementCoordinator:
         # 1. Restore matrix environment routing where original source != decoder_source.
         restored_sources: set[int] = set()
         for env in sorted(mutations.touched_envs):
-            orig_src = next(
-                (
-                    s.source_num
-                    for s in snapshots.values()
-                    if s.environment == env and s.source_num is not None
-                ),
-                None,
+            env_snaps = [
+                s
+                for s in snapshots.values()
+                if s.environment == env and s.source_num is not None
+            ]
+            best_snap = min(
+                env_snaps,
+                key=lambda s: (not s.was_on, not s.source_known),
+                default=None,
             )
+            orig_src = best_snap.source_num if best_snap is not None else None
             if orig_src is not None and orig_src != decoder_source:
                 env_zone = next(
                     (
@@ -1375,6 +1749,7 @@ class AnnouncementCoordinator:
                 )
                 if env_zone is None:
                     continue
+                env_zone._evict_env_routing_recent(env, keep_source=orig_src)
                 if orig_src not in restored_sources:
                     restored_sources.add(orig_src)
                     src_frame = f"*16*3*{100 + orig_src}##"
@@ -1418,7 +1793,6 @@ class AnnouncementCoordinator:
                 continue
             if not snap.was_on or snap.was_parked:
                 if snap.entity_id in mutations.woken_zones or snap.had_pending_off:
-                    restored_zone._wake_off_sent_at = time.monotonic()
                     await self._async_send_frame(
                         restored_zone,
                         OWNSoundCommand.turn_off(restored_zone._where),
@@ -1429,7 +1803,6 @@ class AnnouncementCoordinator:
                 restored_zone._parked = snap.was_parked
             elif snap.entity_id not in self._externally_turned_off:
                 if snap.entity_id in mutations.silenced_zones:
-                    restored_zone._wake_off_sent_at = time.monotonic()
                     await self._async_send_frame(
                         restored_zone,
                         OWNSoundCommand.turn_off(restored_zone._where),
@@ -1536,10 +1909,10 @@ class AnnouncementCoordinator:
         )
         if borrowed is None:
             raise ServiceValidationError(
-                f"{self._entry_title}: no compatible streaming decoders available for announcements",
+                f"No stream-compatible decoders are available on gateway {self._entry_title} for announcement.",
                 translation_domain=DOMAIN,
-                translation_key="announce_no_decoders",
-                translation_placeholders={"entry_title": self._entry_title},
+                translation_key="announce_no_compatible_decoders",
+                translation_placeholders={"gateway": self._entry_title},
             )
         decoder_id, decoder_source = borrowed
         target_decoder = leader._streaming_target(decoder_id) or decoder_id
@@ -1584,11 +1957,13 @@ class AnnouncementCoordinator:
                 had_pending_off = zone._pending_off_task is not None
                 was_on = zone._attr_state == MediaPlayerState.ON and not had_pending_off
                 temporarily_silenced = was_on and eid in active_group_ids and eid not in target_ids
-                src_num = (
+                known_src = (
                     zone._source_number(zone._attr_source)
-                    if zone._attr_source
-                    else zone._default_source()
+                    if zone._attr_source is not None
+                    else None
                 )
+                source_known = known_src is not None
+                src_num = known_src if source_known else zone._default_source()
                 snapshots[eid] = ZoneAnnouncementSnapshot(
                     entity_id=eid,
                     where=zone._where,
@@ -1601,6 +1976,7 @@ class AnnouncementCoordinator:
                     is_muted=zone._attr_is_volume_muted,
                     active_decoder=zone._active_decoder,
                     had_pending_off=had_pending_off,
+                    source_known=source_known,
                 )
                 zone._announcing = True
                 zone._cancel_auto_off()
@@ -1622,10 +1998,13 @@ class AnnouncementCoordinator:
             elif upstream.decoder_was_playing:
                 await leader._async_stop_decoder(decoder_id)
 
-            media_task = asyncio.create_task(
-                self._async_prepare_media(request, target_decoder, tokens_to_revoke)
+            media_task = self._hass.async_create_task(
+                self._async_prepare_media(
+                    request, target_decoder, entity_id=leader.entity_id
+                ),
+                name="myhome_announce_prepare_media",
             )
-            bus_task = asyncio.create_task(
+            bus_task = self._hass.async_create_task(
                 self._async_prepare_bus(
                     request,
                     leader,
@@ -1635,10 +2014,11 @@ class AnnouncementCoordinator:
                     target_decoder,
                     decoder_source,
                     mutations,
-                )
+                ),
+                name="myhome_announce_prepare_bus",
             )
             try:
-                (play_urls, merged_duration), _ = await asyncio.gather(
+                (play_urls, merged_clip), _ = await asyncio.gather(
                     media_task, bus_task
                 )
             except BaseException:
@@ -1647,6 +2027,18 @@ class AnnouncementCoordinator:
                         task.cancel()
                 await asyncio.gather(media_task, bus_task, return_exceptions=True)
                 raise
+
+            merged_duration: float | None = None
+            if merged_clip is not None:
+                mp3_bytes, merged_duration = merged_clip
+                view = async_register_announce_audio_view(self._hass)
+                token, url_path = view.store_clip(
+                    mp3_bytes,
+                    ttl=min(max(30.0, merged_duration + 15.0), request.timeout + 15.0),
+                )
+                tokens_to_revoke.append(token)
+                play_urls = [_build_announce_clip_url(self._hass, url_path)]
+
             forward_announce = _explicitly_supports_feature(
                 self._hass, target_decoder, MediaPlayerEntityFeature.MEDIA_ANNOUNCE
             )
@@ -1662,10 +2054,13 @@ class AnnouncementCoordinator:
                 }
                 if forward_announce:
                     svc_data["announce"] = True
-                await self._hass.services.async_call(
-                    "media_player", "play_media", svc_data, blocking=True
-                )
                 clip_token = tokens_to_revoke[0] if (tokens_to_revoke and idx == 0) else None
+
+                async def _call_play(data: dict[str, Any] = svc_data) -> None:
+                    await self._hass.services.async_call(
+                        "media_player", "play_media", data, blocking=True
+                    )
+
                 await self._async_wait_for_playback(
                     decoder_id,
                     target_decoder,
@@ -1674,6 +2069,7 @@ class AnnouncementCoordinator:
                     was_playing=upstream.decoder_was_playing,
                     merged_duration=merged_duration if idx == 0 else None,
                     timeout=request.timeout,
+                    start_playback=_call_play,
                 )
         finally:
             async def _best_effort(label: str, awaitable: Any) -> Any:
@@ -1686,6 +2082,29 @@ class AnnouncementCoordinator:
                         _redact_url_secrets(str(err)),
                     )
                     return None
+
+            async def _async_detach_zone_from_pool(eid: str) -> None:
+                if pool.get_leader(eid) is not None:
+                    await pool.remove_member(eid)
+                    return
+                if pool.owned_decoder(eid) is not None:
+                    excluded = (
+                        self._externally_turned_off
+                        if request.restore
+                        else self._externally_turned_off | mutations.silenced_zones
+                    )
+                    remaining = [
+                        m for m in sorted(pool.get_members(eid)) if m not in excluded
+                    ]
+                    if remaining:
+                        new_leader = remaining[0]
+                        transferred = await pool.transfer_leadership(eid, new_leader)
+                        if transferred is not None:
+                            new_leader_ent = self._runtime.media_players.get(new_leader)
+                            if new_leader_ent is not None:
+                                new_leader_ent._active_decoder = transferred[0]
+                        return
+                    await pool.release(eid)
 
             async def _cleanup() -> None:
                 try:
@@ -1710,19 +2129,39 @@ class AnnouncementCoordinator:
                                     await _best_effort(
                                         "restore_books", pool.restore_books(pool_books)
                                     )
+                    finally:
+                        if tokens_to_revoke:
+                            view = self._hass.data.get(DATA_ANNOUNCE_AUDIO_VIEW)
+                            if isinstance(view, MyHOMEAnnounceAudioView):
+                                for tok in tokens_to_revoke:
+                                    view.revoke_token(tok)
+                        pool.release_borrowed_decoder(decoder_id)
+                        if snapshots:
+                            if request.restore:
                                 for eid, snap in snapshots.items():
                                     restored = self._runtime.media_players.get(eid)
                                     if restored is not None:
-                                        restored._active_decoder = snap.active_decoder
-                    finally:
-                        if tokens_to_revoke:
-                            view = async_register_announce_audio_view(self._hass)
-                            for tok in tokens_to_revoke:
-                                view.revoke_token(tok)
-                        pool.release_borrowed_decoder(decoder_id)
-                        if not request.restore:
-                            for eid in mutations.silenced_zones:
-                                affected_zones[eid]._attr_state = MediaPlayerState.OFF
+                                        restored._active_decoder = (
+                                            None
+                                            if eid in self._externally_turned_off
+                                            else snap.active_decoder
+                                        )
+                                for eid in sorted(
+                                    self._externally_turned_off & snapshots.keys()
+                                ):
+                                    await _best_effort(
+                                        "detach_external_off",
+                                        _async_detach_zone_from_pool(eid),
+                                    )
+                            else:
+                                for eid in sorted(mutations.silenced_zones):
+                                    zone = affected_zones[eid]
+                                    zone._attr_state = MediaPlayerState.OFF
+                                    zone._active_decoder = None
+                                    await _best_effort(
+                                        "detach_silenced_zone",
+                                        _async_detach_zone_from_pool(eid),
+                                    )
                         for az in affected_zones.values():
                             az._announcing = False
                             az._announce_hold_state = None
@@ -1774,6 +2213,8 @@ class AnnouncementCoordinator:
                 finally:
                     self._cleanup_task = None
 
-            cleanup_task = asyncio.ensure_future(_cleanup())
+            cleanup_task = self._create_background_task(
+                _cleanup(), "myhome_announce_cleanup"
+            )
             self._cleanup_task = cleanup_task
             await asyncio.shield(cleanup_task)

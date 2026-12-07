@@ -446,17 +446,19 @@ announce:
     entity:
       domain: media_player
       integration: myhome
+      supported_features:
+        - media_player.MediaPlayerEntityFeature.MEDIA_ANNOUNCE
   fields:
     message:
       name: Message
-      description: Text to synthesize via Text-to-Speech (mutually exclusive with media_content_id).
+      description: Text to synthesize via text-to-speech (mutually exclusive with media_content_id).
       example: "Dinner is ready!"
       selector:
         text:
           multiline: true
     tts_entity:
       name: TTS entity
-      description: Text-to-Speech entity to synthesize message (required when message is set and no default TTS engine is configured).
+      description: Text-to-speech entity to synthesize message (required when message is set and no default TTS engine is configured).
       example: "tts.piper"
       selector:
         entity:
@@ -470,6 +472,7 @@ announce:
     tts_options:
       name: TTS options
       description: Optional engine-specific TTS options (for example voice name).
+      advanced: true
       selector:
         object:
     media_content_id:
@@ -480,9 +483,10 @@ announce:
         text:
     media_content_type:
       name: Media content type
-      description: Media MIME or HA content type for media_content_id.
+      description: Media MIME or Home Assistant content type for media_content_id.
       default: music
       example: music
+      advanced: true
       selector:
         text:
     pre_announce_url:
@@ -512,6 +516,7 @@ announce:
       description: Optional leading silence (0–2000 ms, default 500 ms) prepended before the chime/speech when merging audio so warm Cast/network DAC output unmute (~300–500 ms) never clips the opening of the announcement.
       default: 500
       example: 500
+      advanced: true
       selector:
         number:
           min: 0
@@ -524,6 +529,7 @@ announce:
       description: Maximum seconds to wait for announcement playback to finish before restoring hardware state (5–300 s).
       default: 60
       example: 60
+      advanced: true
       selector:
         number:
           min: 5
