@@ -1,7 +1,10 @@
 """Automated test suite enforcing Home Assistant architectural standards."""
 
 import json
+import shutil
 import struct
+import subprocess
+import sys
 import zlib
 from pathlib import Path
 
@@ -332,6 +335,50 @@ def test_ruff_static_analysis_standards():
     checker = StandardsChecker()
     check_ruff_standards(checker)
     assert not checker.errors, f"Ruff static analysis violations found: {checker.errors}"
+
+
+def test_check_ruff_standards_prefers_python_module_and_explicit_targets(monkeypatch):
+    """Verify check_ruff_standards runs `sys.executable -m ruff` before PATH and scans explicit targets."""
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/local/bin/stale-ruff")
+
+    checker = StandardsChecker()
+    check_ruff_standards(checker, require_ruff=True)
+    assert not checker.errors
+    assert len(calls) == 1
+    assert calls[0][:4] == [sys.executable, "-m", "ruff", "check"]
+    assert "." not in calls[0][4:]
+    assert "custom_components" in calls[0][4:]
+    assert "sitecustomize.py" in calls[0][4:]
+
+
+def test_check_ruff_standards_missing_ruff_respects_require_flag(monkeypatch):
+    """Verify missing Ruff skips when optional (even under CI env) and fails only with require_ruff=True."""
+    monkeypatch.setenv("CI", "true")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+
+    def _missing_module(cmd, **kwargs):
+        return subprocess.CompletedProcess(
+            cmd, 1, stdout="", stderr=f"{sys.executable}: No module named ruff\n"
+        )
+
+    monkeypatch.setattr(subprocess, "run", _missing_module)
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+
+    optional_checker = StandardsChecker()
+    check_ruff_standards(optional_checker)
+    assert not optional_checker.errors
+
+    strict_checker = StandardsChecker()
+    check_ruff_standards(strict_checker, require_ruff=True)
+    assert len(strict_checker.errors) == 1
+    assert "RULE_RUFF_STATIC_ANALYSIS" in strict_checker.errors[0]
 
 
 def test_manifest_requirements_consistency():

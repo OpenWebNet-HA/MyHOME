@@ -245,7 +245,7 @@ try:
 
     if hasattr(_ha_rs.RestoreStateData, "_async_load_stored_states"):
         from homeassistant.helpers.json import JSONEncoder as _HAJSONEncoder
-        from homeassistant.util import dt as _ha_dt_util
+        from homeassistant.util import dt as _ha_dt_util  # noqa: ICN001
         from pytest_homeassistant_custom_component import common as _phcc_common
 
         _bridge_phcc_restore_cache(_phcc_common, _ha_rs, _HAJSONEncoder, _ha_dt_util)

@@ -19,3 +19,17 @@ repos:
         entry: ruff check
         language: system
         types: [python]
+      - id: frenck-standards
+        name: "@frenck standards (whole tree + ratchet)"
+        entry: python scripts/verify_frenck_standards.py --tree --no-ruff
+        language: system
+        stages: [pre-commit]
+        pass_filenames: false
+        always_run: true
+      - id: frenck-commits
+        name: "@frenck commit history & net diff audit"
+        entry: python scripts/verify_frenck_standards.py --commits auto --diff auto --no-ruff
+        language: system
+        stages: [pre-push]
+        pass_filenames: false
+        always_run: true

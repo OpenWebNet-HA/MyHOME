@@ -30,7 +30,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from functools import partial
 from types import SimpleNamespace
 from typing import Any, cast
@@ -920,7 +920,7 @@ def _keeps_thermo_pump_device(
     )
 
 
-_EPOCH_MIN = datetime.min.replace(tzinfo=timezone.utc)
+_EPOCH_MIN = datetime.min.replace(tzinfo=UTC)
 
 
 def _climate_health_where(unique_id: str, macs: set[str]) -> str:

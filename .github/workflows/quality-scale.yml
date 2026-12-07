@@ -32,6 +32,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -39,7 +40,11 @@ jobs:
           python-version: "3.14"
 
       - name: Install audit dependencies
-        run: python -m pip install --upgrade pip pyyaml jsonschema ruff
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUFF_PIN="$(python -c 'import pathlib, tomllib; deps = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["optional-dependencies"]["test"]; print(next(d for d in deps if d.startswith("ruff==")))')"
+          python -m pip install --upgrade pip pyyaml jsonschema "${RUFF_PIN}"
 
       - name: Validate OpenWebNet Golden Corpus sync
         run: python tools/golden/validate_corpus.py --check
@@ -47,7 +52,61 @@ jobs:
       - name: Automated rule checks (verify_ha_standards.py)
         # Mechanical checks behind the rules the manifest marks as done
         # (action-setup, parallel-updates, reconfiguration-flow, diagnostics, manifest pin, ...).
-        run: python scripts/verify_ha_standards.py
+        run: python scripts/verify_ha_standards.py --require-ruff
+
+      - name: "@frenck Standards, Diff & Commit-History Audit"
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REF: ${{ github.head_ref }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_AFTER_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=(--tree --require-ruff --step-summary)
+          if [ "${EVENT_NAME:-}" = "pull_request" ]; then
+            DIFF_RANGE=""
+            if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+              BASE="$(git rev-parse HEAD^1)"
+              HEAD_COMMIT="$(git rev-parse HEAD^2)"
+              DIFF_RANGE="${BASE}..HEAD"
+            elif [ -n "${PR_BASE_SHA:-}" ] && [ -n "${PR_HEAD_SHA:-}" ] \
+                 && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null \
+                 && git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+              BASE="${PR_BASE_SHA}"
+              HEAD_COMMIT="${PR_HEAD_SHA}"
+              DIFF_RANGE="${BASE}...${HEAD_COMMIT}"
+            else
+              BASE=""
+              HEAD_COMMIT=""
+            fi
+            if [ -n "${BASE}" ] && [ "${BASE}" != "${HEAD_COMMIT}" ]; then
+              case "${PR_HEAD_REF:-}" in
+                release/*|chore/release-*|v2-*)
+                  EXTRA_ARGS+=(--allow-merge-commits)
+                  ;;
+              esac
+              EXTRA_ARGS+=(--commits "${BASE}..${HEAD_COMMIT}" --diff "${DIFF_RANGE}")
+            fi
+          elif [ "${EVENT_NAME:-}" = "push" ]; then
+            HEAD_COMMIT="${PUSH_AFTER_SHA:-HEAD}"
+            BASE=""
+            if [ -n "${PUSH_BEFORE_SHA:-}" ] \
+               && [ "${PUSH_BEFORE_SHA}" != "0000000000000000000000000000000000000000" ] \
+               && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null \
+               && git merge-base --is-ancestor "${PUSH_BEFORE_SHA}" "${HEAD_COMMIT}" 2>/dev/null; then
+              BASE="${PUSH_BEFORE_SHA}"
+            elif git rev-parse --verify refs/remotes/origin/master >/dev/null 2>&1; then
+              BASE="$(git merge-base refs/remotes/origin/master "${HEAD_COMMIT}" || true)"
+            fi
+            if [ -n "${BASE}" ] && [ "${BASE}" != "${HEAD_COMMIT}" ]; then
+              EXTRA_ARGS+=(--allow-merge-commits --commits "${BASE}..${HEAD_COMMIT}" --diff "${BASE}...${HEAD_COMMIT}")
+            fi
+          fi
+          # On schedule / workflow_dispatch: run --tree --require-ruff cleanly without historical range breakage.
+          python scripts/verify_frenck_standards.py "${EXTRA_ARGS[@]}"
 
       - name: Translation anti-drift check (manage_translations.py check -v)
         run: python scripts/manage_translations.py check -v

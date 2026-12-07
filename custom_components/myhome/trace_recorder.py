@@ -22,7 +22,7 @@ import re
 import stat
 import time
 from collections.abc import Callable, Iterable, Mapping
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -35,6 +35,7 @@ from homeassistant.const import (
 )
 from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant
 from homeassistant.helpers import device_registry as dr
+from homeassistant.util import dt as dt_util
 from OWNd.message import OWNMessage
 
 from .const import (
@@ -1503,7 +1504,7 @@ class BusTraceRecorder:
             self._schedule_flush()
             return
 
-        now_utc = datetime.now(timezone.utc)
+        now_utc = dt_util.utcnow()
         mono_ns = time.monotonic_ns()
         day_str = now_utc.strftime("%Y%m%d")
         need_rotate = (
@@ -1600,7 +1601,7 @@ class BusTraceRecorder:
             self._schedule_flush()
             return
 
-        now_utc = datetime.now(timezone.utc)
+        now_utc = dt_util.utcnow()
         mono_ns = time.monotonic_ns()
         day_str = now_utc.strftime("%Y%m%d")
         need_rotate = (
@@ -1880,7 +1881,7 @@ class BusTraceRecorder:
                 )
 
                 now_epoch = time.time()
-                now_utc = datetime.now(timezone.utc)
+                now_utc = dt_util.utcnow()
                 mono_ns = time.monotonic_ns()
 
                 self._redact = bool(redact)
@@ -1999,7 +2000,7 @@ class BusTraceRecorder:
                         )
                     return False
 
-                now_utc = datetime.now(timezone.utc)
+                now_utc = dt_util.utcnow()
                 mono_ns = time.monotonic_ns()
 
                 self._restore_saved_metadata(
@@ -2096,12 +2097,12 @@ class BusTraceRecorder:
         """Return safe, PII-free recording status summary."""
         now_epoch = time.time()
         started_iso = (
-            datetime.fromtimestamp(self._started_epoch, tz=timezone.utc).isoformat()
+            datetime.fromtimestamp(self._started_epoch, tz=UTC).isoformat()
             if self._started_epoch is not None
             else None
         )
         end_iso = (
-            datetime.fromtimestamp(self._end_epoch, tz=timezone.utc).isoformat()
+            datetime.fromtimestamp(self._end_epoch, tz=UTC).isoformat()
             if self._end_epoch is not None
             else None
         )

@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import collections
 import logging
-from datetime import datetime, timezone
-from typing import Any, Callable, Optional
+from collections.abc import Callable
+from typing import Any
 
+from homeassistant.util import dt as dt_util
 from OWNd.message import OWNMessage, OWNSignaling
 
 from .where_grammar import where_param
@@ -41,10 +42,10 @@ class BusFrame:
         self,
         direction: str,
         raw: str,
-        parsed: Optional[OWNMessage] = None,
-        timestamp: Optional[float] = None,
+        parsed: OWNMessage | None = None,
+        timestamp: float | None = None,
     ) -> None:
-        now = datetime.now(timezone.utc)
+        now = dt_util.utcnow()
         self.timestamp = timestamp if timestamp is not None else now.timestamp()
         self.iso_time = now.isoformat()
         self.direction = direction.lower()
@@ -130,7 +131,7 @@ class BusMonitor:
         self,
         direction: str,
         raw: str,
-        parsed: Optional[OWNMessage] = None,
+        parsed: OWNMessage | None = None,
     ) -> BusFrame:
         """Record a frame into the circular buffer and notify subscribers."""
         frame = BusFrame(direction=direction, raw=raw, parsed=parsed)

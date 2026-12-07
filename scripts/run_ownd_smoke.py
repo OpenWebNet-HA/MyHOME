@@ -23,7 +23,6 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import List, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
@@ -50,7 +49,7 @@ def get_pinned_version() -> str:
 
 
 def run_cmd(
-    cmd: List[str],
+    cmd: list[str],
     check: bool = True,
     extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess:
@@ -84,7 +83,7 @@ def is_pypi_released(package: str, version: str) -> bool:
     return False
 
 
-def install_target(target: str, pinned_version: str, dev_ref: str = None) -> Tuple[bool, bool]:
+def install_target(target: str, pinned_version: str, dev_ref: str | None = None) -> tuple[bool, bool]:
     """Install the specified OWNd target.
 
     Returns (success, dev_fallback).
@@ -128,7 +127,7 @@ def install_target(target: str, pinned_version: str, dev_ref: str = None) -> Tup
         raise ValueError(f"Unknown target: {target}")
 
 
-def verify_metadata(target: str, pinned_version: str, dev_fallback: bool = False) -> Tuple[bool, str]:
+def verify_metadata(target: str, pinned_version: str, dev_fallback: bool = False) -> tuple[bool, str]:
     """Gate 1: Verify version and manifest lockstep."""
     try:
         installed_ver = importlib.metadata.version("OWNd")
@@ -155,7 +154,7 @@ def verify_metadata(target: str, pinned_version: str, dev_fallback: bool = False
     return True, f"Installed OWNd: {installed_ver} (manifest required: {expected_req})"
 
 
-def verify_golden_corpus() -> Tuple[bool, str]:
+def verify_golden_corpus() -> tuple[bool, str]:
     """Gate 2: Run Golden Corpus Validation, Sync, Privacy & Trace-Shape Coverage."""
     check_res = run_cmd([sys.executable, "tools/golden/validate_corpus.py", "--check"], check=False)
     if check_res.returncode != 0:
@@ -195,7 +194,7 @@ def verify_golden_corpus() -> Tuple[bool, str]:
     return True, f"{count} Golden Corpus fixtures verified (schema, sync, privacy, conformance & trace-shape ratchet passed)"
 
 
-def verify_platform_imports() -> Tuple[bool, str]:
+def verify_platform_imports() -> tuple[bool, str]:
     """Gate 3: Verify integration platform import cleanliness."""
     platforms = [
         "myhome", "myhome.const", "myhome.gateway", "myhome.light", "myhome.switch",
@@ -213,7 +212,7 @@ def verify_platform_imports() -> Tuple[bool, str]:
     return True, f"All {len(platforms)} integration platforms imported cleanly without symbol or deprecation errors"
 
 
-async def run_loopback_async() -> Tuple[bool, str]:
+async def run_loopback_async() -> tuple[bool, str]:
     """Gate 4: Test mock gateway TCP handshake and event loopback."""
     from OWNd.message import OWNLightingCommand, OWNLightingEvent, OWNMessage
 
@@ -260,7 +259,7 @@ async def run_loopback_async() -> Tuple[bool, str]:
         await harness.stop()
 
 
-def verify_firmware_oracle(target: str = "pinned") -> Tuple[bool, str]:
+def verify_firmware_oracle(target: str = "pinned") -> tuple[bool, str]:
     """Gate 5: Run Firmware Oracle Conformance Suite."""
     cmd = [
         sys.executable,
@@ -288,7 +287,7 @@ def verify_firmware_oracle(target: str = "pinned") -> Tuple[bool, str]:
     return True, f"{count} oracle inputs checked across {gws} firmware targets (parser extraction & rejection guarantees verified)"
 
 
-def run_smoke_suite(target: str, skip_install: bool = False, dev_ref: str = None) -> bool:
+def run_smoke_suite(target: str, skip_install: bool = False, dev_ref: str | None = None) -> bool:
     """Execute all smoke test gates for the specified target."""
     pinned = get_pinned_version()
     print(f"\n{'='*75}")

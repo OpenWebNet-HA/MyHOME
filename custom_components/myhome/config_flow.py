@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import typing
-from typing import Dict, Optional
 
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigSubentryFlow
@@ -66,8 +65,8 @@ class MyhomeFlowHandler(
 
     def __init__(self):  # type: ignore
         """Initialize the MyHome flow."""
-        self.gateway_handler: Optional[OWNGateway] = None
-        self.discovered_gateways: Optional[Dict[str, dict[str, typing.Any]]] = None
+        self.gateway_handler: OWNGateway | None = None
+        self.discovered_gateways: dict[str, dict[str, typing.Any]] | None = None
         self._existing_entry: ConfigEntry | None = None
         # Set by the manual step: the MAC and model were typed, not discovered.
         self._identify_after_auth = False

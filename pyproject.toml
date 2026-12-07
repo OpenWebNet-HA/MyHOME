@@ -34,7 +34,7 @@ test = [
     "twine>=5.0.0",
     "check-wheel-contents>=0.6.0",
     "validate-pyproject[all]>=0.16",
-    "ruff>=0.4.0",
+    "ruff==0.16.7",
     "OWNd==2.0.3",
 ]
 
@@ -103,7 +103,46 @@ exclude = [
 ]
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I"]
+logger-objects = ["custom_components.myhome.const.LOGGER"]
+external = ["BLE001", "PLC0415", "S310", "SLF001", "FRENCK"]
+select = [
+    "E",
+    "F",
+    "W",
+    "I",
+    "G",        # flake8-logging-format: forbid f-strings / .format() / + in LOGGER calls
+    "LOG002",   # forbid hardcoded string in logging.getLogger(...)
+    "LOG015",   # forbid root logging.*() calls
+    "PLE1205",  # too many arguments for logging format string
+    "PLE1206",  # not enough arguments for logging format string
+    "TRY401",   # forbid redundant exception object in LOGGER.exception(..., err)
+    "B904",     # require `raise ... from err` inside except blocks
+    "ICN001",   # Home Assistant standard import aliases
+    "T10",      # forbid debugger / breakpoint()
+    "T20",      # forbid print() / pprint() in integration & tests
+    "RUF006",   # forbid dangling asyncio.create_task without storing reference
+    "RUF012",   # mutable class attributes annotated with ClassVar
+    "RUF013",   # forbid implicit Optional
+    "RUF100",   # forbid unused # noqa directives (external codes protected above)
+    "UP006",    # PEP 585 builtin collection generics
+    "UP017",    # datetime.UTC alias
+    "UP035",    # collections.abc imports
+    "UP045",    # X | None instead of Optional[X]
+    "PT001",    # @pytest.fixture without empty parentheses
+]
 ignore = [
     "E501",  # Line length handled by inspection/formatting
 ]
+
+[tool.ruff.lint.per-file-ignores]
+"scripts/**/*.py" = ["T20"]
+"tools/**/*.py" = ["T20"]
+"tests/**/*.py" = ["RUF012"]
+
+[tool.ruff.lint.flake8-import-conventions.extend-aliases]
+"homeassistant.helpers.area_registry" = "ar"
+"homeassistant.helpers.config_validation" = "cv"
+"homeassistant.helpers.device_registry" = "dr"
+"homeassistant.helpers.entity_registry" = "er"
+"homeassistant.helpers.issue_registry" = "ir"
+"homeassistant.util.dt" = "dt_util"

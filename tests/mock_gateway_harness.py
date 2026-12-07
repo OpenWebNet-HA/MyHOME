@@ -1,23 +1,23 @@
 """Mock OpenWebNet gateway harness for testing network and protocol interactions."""
 import asyncio
-from typing import Callable, List, Optional
+from collections.abc import Callable
 
 
 class MockGatewayHarness:
     """Simulates an OpenWebNet gateway TCP server."""
 
-    def __init__(self, host: str = "127.0.0.1", port: int = 0, password: Optional[str] = None):
+    def __init__(self, host: str = "127.0.0.1", port: int = 0, password: str | None = None):
         self.host = host
         self.port = port
         self.password = password
-        self.server: Optional[asyncio.Server] = None
-        self.received_messages: List[str] = []
-        self.connected_clients: List[asyncio.StreamWriter] = []
-        self._custom_handler: Optional[Callable[[str, asyncio.StreamWriter], Optional[str]]] = None
+        self.server: asyncio.Server | None = None
+        self.received_messages: list[str] = []
+        self.connected_clients: list[asyncio.StreamWriter] = []
+        self._custom_handler: Callable[[str, asyncio.StreamWriter], str | None] | None = None
         self._disconnect_on_connect: bool = False
         self._nack_commands: bool = False
         self._response_delay: float = 0.0
-        self._disconnect_after_messages: Optional[int] = None
+        self._disconnect_after_messages: int | None = None
         self._messages_processed: int = 0
 
     async def start(self) -> int:
@@ -43,7 +43,7 @@ class MockGatewayHarness:
                 pass
         self.connected_clients.clear()
 
-    def set_custom_handler(self, handler: Callable[[str, asyncio.StreamWriter], Optional[str]]):
+    def set_custom_handler(self, handler: Callable[[str, asyncio.StreamWriter], str | None]):
         """Register custom protocol handler."""
         self._custom_handler = handler
 
@@ -59,7 +59,7 @@ class MockGatewayHarness:
         """Simulate network latency or slow gateway response."""
         self._response_delay = delay
 
-    def set_disconnect_after_messages(self, count: Optional[int]):
+    def set_disconnect_after_messages(self, count: int | None):
         """Disconnect client after processing a specified count of messages."""
         self._disconnect_after_messages = count
 
