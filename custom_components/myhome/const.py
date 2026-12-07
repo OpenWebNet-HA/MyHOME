@@ -293,6 +293,7 @@ SERVICE_ANNOUNCE = "announce"
 # ── Audio announcements (MEDIA_ANNOUNCE & myhome.announce) ──────────────────
 DEFAULT_ANNOUNCE_TIMEOUT = 60.0        # max seconds to wait for announcement playback
 DEFAULT_ANNOUNCE_LEAD_IN_MS = 500      # ms of leading silence for warm DAC/Cast unmute
+COLD_ANNOUNCE_LEAD_IN_MS = 1800        # ms of leading silence when waking a cold/standby decoder
 DEFAULT_RELAY_SETTLE_DELAY = 0.5       # s after final bus ACK for F441M relay unmute
 MAX_PENDING_ANNOUNCEMENTS = 5          # bounded per-gateway announcement FIFO queue
 ANNOUNCE_COALESCE_WINDOW = 0.05        # s window to merge concurrent tts.speak targets

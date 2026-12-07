@@ -68,6 +68,7 @@ from OWNd.message import OWNSoundCommand
 from .command_delivery import COMMAND_DELIVERY_TIMEOUT, _consume_future_exception
 from .const import (
     ANNOUNCE_COALESCE_WINDOW,
+    COLD_ANNOUNCE_LEAD_IN_MS,
     DATA_ANNOUNCE_AUDIO_VIEW,
     DATA_ANNOUNCE_HTTP_SESSION,
     DEFAULT_ANNOUNCE_LEAD_IN_MS,
@@ -98,6 +99,8 @@ ANNOUNCE_IDLE_DEBOUNCE = 0.5
 ANNOUNCE_TAIL_OUT_DELAY = 0.35
 ANNOUNCE_RESTORE_BUS_TIMEOUT = 10.0
 CAST_DEFAULT_RECEIVER_APP_ID = "CC1AD845"
+_DECODER_COLD_STATES = frozenset({MediaPlayerState.OFF, "standby"})
+_CAST_IDLE_APP_IDS = frozenset({"", "E8C28D3C"})
 _EPHEMERAL_URL_MARKERS = ("/api/tts_proxy/", f"{ANNOUNCE_AUDIO_URL_BASE}/")
 _ALLOWED_HASS_AUDIO_PREFIXES = ("/api/tts_proxy/", "/local/", "/media/")
 _PLAYLIST_PREFIXES = (b"ffconcat", b"#extm3u")
@@ -173,7 +176,7 @@ class AnnouncementRequest:
     pre_announce_url: str | None = None
     volume: float | None = None
     restore: bool = True
-    lead_in_ms: int = DEFAULT_ANNOUNCE_LEAD_IN_MS
+    lead_in_ms: int | None = None
     timeout: float = DEFAULT_ANNOUNCE_TIMEOUT
     from_music_assistant: bool = False
 
@@ -792,6 +795,29 @@ async def async_merge_audio_stream(
     return mp3_bytes, duration
 
 
+def _is_decoder_cold(
+    hass: HomeAssistant,
+    decoder_id: str,
+    target_decoder: str,
+) -> bool:
+    """Return True when a decoder or Cast companion needs cold-start DAC/receiver lock."""
+    targets = (
+        (decoder_id, target_decoder)
+        if decoder_id != target_decoder
+        else (target_decoder,)
+    )
+    for eid in targets:
+        st = hass.states.get(eid)
+        if st is not None and st.state in _DECODER_COLD_STATES:
+            return True
+    target_st = hass.states.get(target_decoder)
+    if target_st is not None and "app_id" in target_st.attributes:
+        raw_app = target_st.attributes.get("app_id")
+        if raw_app is None or str(raw_app) in _CAST_IDLE_APP_IDS:
+            return True
+    return False
+
+
 def _is_ma_announcement_stream(
     hass: HomeAssistant, entity_ids: Iterable[str], media_id: str
 ) -> bool:
@@ -1084,13 +1110,13 @@ class AnnouncementCoordinator:
             and 5.0 <= float(raw_timeout) <= 300.0
             else DEFAULT_ANNOUNCE_TIMEOUT
         )
-        raw_lead = extra.get("lead_in_ms", DEFAULT_ANNOUNCE_LEAD_IN_MS)
-        lead_in_ms = (
+        raw_lead = extra.get("lead_in_ms")
+        lead_in_ms: int | None = (
             int(raw_lead)
             if isinstance(raw_lead, int)
             and not isinstance(raw_lead, bool)
             and 0 <= raw_lead <= 2000
-            else DEFAULT_ANNOUNCE_LEAD_IN_MS
+            else None
         )
         from_ma = bool(
             extra.get("announce_volume") is not None
@@ -1317,6 +1343,7 @@ class AnnouncementCoordinator:
         target_decoder: str,
         *,
         entity_id: str,
+        lead_in_ms: int | None = None,
     ) -> tuple[list[str], tuple[bytes, float] | None]:
         """Resolve URLs and optionally merge into one MP3 payload (stored after bus wake).
 
@@ -1346,13 +1373,22 @@ class AnnouncementCoordinator:
             urls_to_merge.append(pre_url)
         urls_to_merge.append(main_url)
 
-        if request.pre_announce_url or request.lead_in_ms > 0:
+        effective_lead_in_ms = (
+            lead_in_ms
+            if lead_in_ms is not None
+            else (
+                request.lead_in_ms
+                if request.lead_in_ms is not None
+                else DEFAULT_ANNOUNCE_LEAD_IN_MS
+            )
+        )
+        if request.pre_announce_url or effective_lead_in_ms > 0:
             max_duration = min(request.timeout + 15.0, 315.0)
             try:
                 merged = await async_merge_audio_stream(
                     self._hass,
                     urls_to_merge,
-                    request.lead_in_ms,
+                    effective_lead_in_ms,
                     max_duration=max_duration,
                     log_missing_as_warning=not self._warned_no_ffmpeg,
                 )
@@ -1438,9 +1474,9 @@ class AnnouncementCoordinator:
             )
 
     async def _async_wake_decoder(self, target_decoder: str) -> None:
-        """Wake ``target_decoder`` if currently ``OFF`` using an event-driven wait (up to 5 s)."""
+        """Wake ``target_decoder`` if ``OFF`` or ``STANDBY`` using an event-driven wait (up to 5 s)."""
         dec_state = self._hass.states.get(target_decoder)
-        if dec_state is None or dec_state.state != MediaPlayerState.OFF:
+        if dec_state is None or dec_state.state not in _DECODER_COLD_STATES:
             return
         if not _explicitly_supports_feature(
             self._hass, target_decoder, MediaPlayerEntityFeature.TURN_ON
@@ -1451,7 +1487,7 @@ class AnnouncementCoordinator:
         @callback
         def _on_wake(event: Event[EventStateChangedData]) -> None:
             new_st = event.data.get("new_state")
-            if new_st is not None and new_st.state != MediaPlayerState.OFF:
+            if new_st is not None and new_st.state not in _DECODER_COLD_STATES:
                 woke_ev.set()
 
         unsub = async_track_state_change_event(self._hass, [target_decoder], _on_wake)
@@ -1471,7 +1507,7 @@ class AnnouncementCoordinator:
                 )
                 return
             cur = self._hass.states.get(target_decoder)
-            if cur is not None and cur.state != MediaPlayerState.OFF:
+            if cur is not None and cur.state not in _DECODER_COLD_STATES:
                 return
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(woke_ev.wait(), timeout=5.0)
@@ -1490,7 +1526,13 @@ class AnnouncementCoordinator:
         mutations: _BusMutations,
     ) -> None:
         """Wake/unmute decoder, silence unselected streaming zones, wake/route/volume targets."""
-        await self._async_wake_decoder(target_decoder)
+        wake_targets = (
+            (decoder_id, target_decoder)
+            if decoder_id != target_decoder
+            else (target_decoder,)
+        )
+        for wake_eid in wake_targets:
+            await self._async_wake_decoder(wake_eid)
         await leader._async_apply_decoder_feed_volume(decoder_id, suppress_errors=True)
         for eid in _muted_decoder_entities(self._hass, decoder_id, target_decoder):
             with contextlib.suppress(Exception):
@@ -1998,9 +2040,24 @@ class AnnouncementCoordinator:
             elif upstream.decoder_was_playing:
                 await leader._async_stop_decoder(decoder_id)
 
+            decoder_is_cold = not upstream.decoder_was_playing and _is_decoder_cold(
+                self._hass, decoder_id, target_decoder
+            )
+            effective_lead_in_ms = (
+                request.lead_in_ms
+                if request.lead_in_ms is not None
+                else (
+                    COLD_ANNOUNCE_LEAD_IN_MS
+                    if decoder_is_cold
+                    else DEFAULT_ANNOUNCE_LEAD_IN_MS
+                )
+            )
             media_task = self._hass.async_create_task(
                 self._async_prepare_media(
-                    request, target_decoder, entity_id=leader.entity_id
+                    request,
+                    target_decoder,
+                    entity_id=leader.entity_id,
+                    lead_in_ms=effective_lead_in_ms,
                 ),
                 name="myhome_announce_prepare_media",
             )

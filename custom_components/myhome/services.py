@@ -32,7 +32,6 @@ from .const import (
     ATTR_GATEWAY,
     ATTR_MESSAGE,
     ATTR_WHERE,
-    DEFAULT_ANNOUNCE_LEAD_IN_MS,
     DEFAULT_ANNOUNCE_TIMEOUT,
     DOMAIN,
     SERVICE_ANNOUNCE,
@@ -231,7 +230,7 @@ ANNOUNCE_SCHEMA = cv.make_entity_service_schema(
             vol.Range(min=0.0, max=1.0),
         ),
         vol.Optional("restore", default=True): cv.boolean,
-        vol.Optional("lead_in_ms", default=DEFAULT_ANNOUNCE_LEAD_IN_MS): vol.All(
+        vol.Optional("lead_in_ms"): vol.All(
             _reject_bool_value,
             vol.Coerce(int),
             vol.Range(min=0, max=2000),
@@ -897,6 +896,9 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         raw_opts = call.data.get("tts_options")
         tts_opts = dict(raw_opts) if isinstance(raw_opts, dict) else None
 
+        raw_lead = call.data.get("lead_in_ms")
+        lead_in_ms = int(raw_lead) if raw_lead is not None else None
+
         for entry, runtime, matched in by_entry.values():
             coord = runtime.announcement_coordinator
             pool = runtime.decoder_pool
@@ -923,9 +925,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                         pre_announce_url=pre_url,
                         volume=call.data.get("volume"),
                         restore=bool(call.data.get("restore", True)),
-                        lead_in_ms=int(
-                            call.data.get("lead_in_ms", DEFAULT_ANNOUNCE_LEAD_IN_MS)
-                        ),
+                        lead_in_ms=lead_in_ms,
                         timeout=float(
                             call.data.get("timeout", DEFAULT_ANNOUNCE_TIMEOUT)
                         ),

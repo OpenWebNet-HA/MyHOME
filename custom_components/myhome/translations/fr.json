@@ -690,7 +690,7 @@
         },
         "lead_in_ms": {
           "name": "Silence d'amorce",
-          "description": "Silence initial facultatif (0–2000 ms, par défaut 500 ms) inséré avant le carillon ou la voix lors de la fusion audio afin que le réveil de la sortie DAC réseau/Cast (~300–500 ms) ne coupe jamais le début de l'annonce."
+          "description": "Silence initial facultatif (0–2000 ms ; automatique 500 ms à chaud / 1800 ms à froid si omis) inséré avant le carillon ou la voix lors de la fusion audio afin que le réveil de la sortie DAC réseau/Cast ne coupe jamais le début de l'annonce."
         },
         "timeout": {
           "name": "Délai maximal de lecture",

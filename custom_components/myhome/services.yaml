@@ -513,8 +513,7 @@ announce:
         boolean:
     lead_in_ms:
       name: Lead-in silence
-      description: Optional leading silence (0–2000 ms, default 500 ms) prepended before the chime/speech when merging audio so warm Cast/network DAC output unmute (~300–500 ms) never clips the opening of the announcement.
-      default: 500
+      description: Optional leading silence (0–2000 ms; automatic 500 ms warm / 1800 ms cold when omitted) prepended before the chime/speech when merging audio so Cast/network DAC output unmute never clips the opening of the announcement.
       example: 500
       advanced: true
       selector:

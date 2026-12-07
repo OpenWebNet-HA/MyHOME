@@ -690,7 +690,7 @@
         },
         "lead_in_ms": {
           "name": "Aanloopstilte",
-          "description": "Optionele stilte vooraf (0–2000 ms, standaard 500 ms) vóór het geluid of de spraak bij het samenvoegen, zodat het vrijgeven van een warme Cast-/netwerk-DAC-uitgang (~300–500 ms) het begin nooit afsnijdt."
+          "description": "Optionele stilte vooraf (0–2000 ms; automatisch 500 ms warm / 1800 ms koud indien weggelaten) vóór het geluid of de spraak bij het samenvoegen, zodat het vrijgeven van een Cast-/netwerk-DAC-uitgang het begin nooit afsnijdt."
         },
         "timeout": {
           "name": "Afspeeltime-out",

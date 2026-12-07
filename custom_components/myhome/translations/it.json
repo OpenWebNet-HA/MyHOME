@@ -690,7 +690,7 @@
         },
         "lead_in_ms": {
           "name": "Silenzio iniziale",
-          "description": "Silenzio iniziale facoltativo (0–2000 ms, predefinito 500 ms) anteposto al segnale/messaggio durante l'unione audio affinché lo sblocco dell'uscita DAC Cast/di rete (~300–500 ms) non tagli l'inizio dell'annuncio."
+          "description": "Silenzio iniziale facoltativo (0–2000 ms; automatico 500 ms a caldo / 1800 ms a freddo se omesso) anteposto al segnale/messaggio durante l'unione audio affinché lo sblocco dell'uscita DAC Cast/di rete non tagli l'inizio dell'annuncio."
         },
         "timeout": {
           "name": "Timeout di riproduzione",
