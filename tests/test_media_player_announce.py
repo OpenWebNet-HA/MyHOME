@@ -33,9 +33,11 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.myhome import async_setup, async_unload_entry
 from custom_components.myhome.const import (
+    COLD_ANNOUNCE_LEAD_IN_MS,
     CONF_SOURCE_NAME,
     DATA_ANNOUNCE_AUDIO_VIEW,
     DATA_ANNOUNCE_HTTP_SESSION,
+    DEFAULT_ANNOUNCE_LEAD_IN_MS,
     DOMAIN,
     MAX_PENDING_ANNOUNCEMENTS,
 )
@@ -58,6 +60,7 @@ from custom_components.myhome.media_player_announce import (
     _detect_active_ma_queues,
     _explicitly_supports_feature,
     _InvalidMediaUrlError,
+    _is_decoder_cold,
     _is_future_failed,
     _is_global_ip_str,
     _is_local_or_private_host,
@@ -2884,5 +2887,167 @@ async def test_frenck_audit_hardening_rollback_priority_detach_and_stop(
     for unsub in list(mp_entry._on_unload):
         unsub()
     mp_entry._on_unload.clear()
+
+
+@pytest.mark.asyncio
+async def test_cold_decoder_wake_and_adaptive_lead_in_ms(hass: HomeAssistant) -> None:
+    """Cold hardware+Cast decoders wake both entities and auto-boost lead_in_ms to 1800 ms."""
+    # 1. _is_decoder_cold covers same/separate entities, OFF/STANDBY, missing state, and Cast app_id.
+    assert _is_decoder_cold(hass, "media_player.missing", "media_player.missing") is False
+
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    assert _is_decoder_cold(hass, "media_player.dec1", "media_player.dec1") is False
+
+    hass.states.async_set("media_player.dec1", "standby")
+    assert _is_decoder_cold(hass, "media_player.dec1", "media_player.dec1") is True
+
+    hass.states.async_set("media_player.hw_dec", MediaPlayerState.IDLE)
+    hass.states.async_set(
+        "media_player.cast_dec",
+        MediaPlayerState.IDLE,
+        {"app_id": CAST_DEFAULT_RECEIVER_APP_ID},
+    )
+    assert _is_decoder_cold(hass, "media_player.hw_dec", "media_player.cast_dec") is False
+
+    # Cast entity with unloaded/None or Backdrop app_id is cold even when state == idle.
+    hass.states.async_set("media_player.cast_dec", MediaPlayerState.IDLE, {"app_id": None})
+    assert _is_decoder_cold(hass, "media_player.hw_dec", "media_player.cast_dec") is True
+    hass.states.async_set("media_player.cast_dec", MediaPlayerState.IDLE, {"app_id": "E8C28D3C"})
+    assert _is_decoder_cold(hass, "media_player.hw_dec", "media_player.cast_dec") is True
+
+    # Separate hardware streamer in standby with warm Cast is still cold.
+    hass.states.async_set("media_player.hw_dec", "standby")
+    hass.states.async_set(
+        "media_player.cast_dec",
+        MediaPlayerState.IDLE,
+        {"app_id": CAST_DEFAULT_RECEIVER_APP_ID},
+    )
+    assert _is_decoder_cold(hass, "media_player.hw_dec", "media_player.cast_dec") is True
+
+    # 2. End-to-end: separate hardware decoder (standby) + Cast companion (OFF) both wake via
+    #    turn_on before bus routing, and omitted lead_in_ms upgrades from 500 ms -> 1800 ms;
+    #    warm decoders keep 500 ms, and explicit lead_in_ms=0 is never overridden.
+    hass.states.async_set(
+        "media_player.hw_dec",
+        "standby",
+        {ATTR_SUPPORTED_FEATURES: MediaPlayerEntityFeature.TURN_ON},
+    )
+    hass.states.async_set(
+        "media_player.cast_dec",
+        MediaPlayerState.OFF,
+        {ATTR_SUPPORTED_FEATURES: MediaPlayerEntityFeature.TURN_ON},
+    )
+    pool = DecoderPool(
+        hass,
+        {"media_player.hw_dec": 2},
+        companion_map={"media_player.hw_dec": "media_player.cast_dec"},
+    )
+    gw = MagicMock()
+    gw.send = AsyncMock(side_effect=lambda _cmd: _done_future())
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={"mac": "00:03:50:00:00:aa"},
+        options={CONF_SOURCE_NAME.format(2): "Cambridge"},
+    )
+    entry.add_to_hass(hass)
+    runtime = MyHOMERuntimeData(gateway=gw, decoder_pool=pool)
+    entry.runtime_data = runtime
+    zone = _create_test_zone(hass, gw, runtime, "22", "media_player.zone_22")
+    zone.platform = SimpleNamespace(config_entry=entry)
+    zone._attr_state = MediaPlayerState.OFF
+    runtime.media_players[zone.entity_id] = zone
+    coord = AnnouncementCoordinator(hass, runtime, entry_title="Cold GW", config_entry=entry)
+
+    woken_entities: list[str] = []
+    seen_lead_in: list[int] = []
+
+    async def _fake_service(
+        domain: str, service: str, data: dict[str, object] | None = None, **_kw: object
+    ) -> None:
+        if domain == "media_player" and service == "turn_on" and data:
+            eid = str(data["entity_id"])
+            woken_entities.append(eid)
+            attrs = (
+                {"app_id": CAST_DEFAULT_RECEIVER_APP_ID}
+                if eid == "media_player.cast_dec"
+                else {}
+            )
+            hass.states.async_set(eid, MediaPlayerState.IDLE, attrs)
+
+    async def _fake_merge(
+        _hass: HomeAssistant, _urls: list[str], lead_in_ms: int, **_kw: object
+    ) -> tuple[bytes, float]:
+        seen_lead_in.append(lead_in_ms)
+        return (b"MP3" * 100, 2.5)
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_fake_service),
+        patch(
+            "custom_components.myhome.media_player_announce.async_merge_audio_stream",
+            side_effect=_fake_merge,
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce._build_announce_clip_url",
+            return_value="http://ha.local:8123/api/myhome/announce/tok.mp3",
+        ),
+        patch.object(coord, "_async_wait_for_playback", AsyncMock()),
+    ):
+        # 2a. Cold start (both STANDBY + OFF, omitted lead_in_ms) -> wakes both + 1800 ms
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_22",),
+                media_content_id="https://cdn.example.com/msg.mp3",
+                restore=True,
+            )
+        )
+        assert woken_entities == ["media_player.hw_dec", "media_player.cast_dec"]
+        assert seen_lead_in == [COLD_ANNOUNCE_LEAD_IN_MS]
+
+        # 2b. Warm start immediately after (IDLE + CC1AD845, omitted lead_in_ms) -> 500 ms
+        woken_entities.clear()
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_22",),
+                media_content_id="https://cdn.example.com/msg.mp3",
+                restore=True,
+            )
+        )
+        assert woken_entities == []
+        assert seen_lead_in == [COLD_ANNOUNCE_LEAD_IN_MS, DEFAULT_ANNOUNCE_LEAD_IN_MS]
+
+        # 2c. Cold again, but caller passes explicit lead_in_ms=0 -> never overridden
+        hass.states.async_set(
+            "media_player.cast_dec",
+            MediaPlayerState.OFF,
+            {ATTR_SUPPORTED_FEATURES: MediaPlayerEntityFeature.TURN_ON},
+        )
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_22",),
+                media_content_id="https://cdn.example.com/msg.mp3",
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+        assert len(seen_lead_in) == 2  # lead_in_ms=0 skipped merge completely
+
+        # 2d. Direct _async_prepare_media with lead_in_ms=None falls back to DEFAULT_ANNOUNCE_LEAD_IN_MS
+        await coord._async_prepare_media(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_22",),
+                media_content_id="https://cdn.example.com/msg.mp3",
+            ),
+            "media_player.cast_dec",
+            entity_id="media_player.zone_22",
+        )
+        assert seen_lead_in[-1] == DEFAULT_ANNOUNCE_LEAD_IN_MS
+
+    zone._cancel_auto_off()
+
 
 
