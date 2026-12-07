@@ -6,7 +6,7 @@ blueprint:
     the BTicino entrance panel (`WHO=6` or `WHO=8` `myhome_doorbell_event`), then
     atomically restores prior amplifier power, matrix sources, volumes, and groups.
   domain: automation
-  source_url: https://github.com/OpenWebNet-HA/MyHOME/blob/master/blueprints/automation/myhome/doorbell_audio_announcement.yaml
+  source_url: https://github.com/OpenWebNet-HA/MyHOME/blob/chore/release-2.1.0/blueprints/automation/myhome/doorbell_audio_announcement.yaml
   input:
     target_zones:
       name: "Target audio zones"

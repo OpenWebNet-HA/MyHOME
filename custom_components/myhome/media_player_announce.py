@@ -1435,18 +1435,20 @@ class AnnouncementCoordinator:
         stamp_wake_echo: bool = False,
     ) -> None:
         """Queue one SCS frame and record its delivery future if present."""
+        wake_gen: int | None = None
         if stamp_wake_echo:
+            zone._wake_off_gen += 1
+            wake_gen = zone._wake_off_gen
             zone._wake_off_sent_at = time.monotonic()
             zone._wake_off_pending = True
         try:
             written = await zone._gateway_handler.send(command)
         except BaseException:
             if stamp_wake_echo:
-                zone._wake_off_pending = False
-                zone._wake_off_sent_at = None
+                zone._clear_wake_echo()
             raise
         if stamp_wake_echo:
-            zone._stamp_wake_echo_when_written(written)
+            zone._stamp_wake_echo_when_written(written, wake_gen)
         if isinstance(written, asyncio.Future):
             written.add_done_callback(_consume_future_exception)
             futures.append(written)
