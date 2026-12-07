@@ -192,18 +192,29 @@ class ZoneSourceLayer(ZoneBase):
                 if frame in sent:
                     continue
                 sent.add(frame)
+            recent: dict[str, float] | None = None
+            prev_ts: float | None = None
             if self._runtime_data is not None:
                 recent = self._runtime_data.routing_recent
                 now = time.monotonic()
-                last = recent.get(frame)
-                recent[frame] = now
+                prev_ts = recent.get(frame)
                 if (
                     (coalesce or sent is not None)
-                    and last is not None
-                    and now - last < _ROUTE_REPEAT_WINDOW
+                    and prev_ts is not None
+                    and now - prev_ts < _ROUTE_REPEAT_WINDOW
                 ):
+                    recent[frame] = now
                     continue
-            await self._gateway_handler.send(OWNSoundCommand(frame))
+                recent[frame] = now
+            try:
+                await self._gateway_handler.send(OWNSoundCommand(frame))
+            except BaseException:
+                if recent is not None:
+                    if prev_ts is None:
+                        recent.pop(frame, None)
+                    else:
+                        recent[frame] = prev_ts
+                raise
         self._attr_source = self._source_label(source_num)
         return True
 

@@ -161,6 +161,7 @@ PARALLEL_UPDATES = 0
 # that frame back on the event session like any other bus traffic. An OFF that
 # arrives this soon after a wake is our own and must not tear the zone down.
 _WAKE_ECHO_WINDOW = WAKE_ECHO_WINDOW  # seconds (centralised in media_player_power)
+_WAKE_ECHO_PENDING_CAP = 60.0  # safety cap while wake OFF waits in the command queue
 _RESTORE_CONFIRM_WINDOW = 120.0  # seconds a restored zone has to show up on the bus
 
 __all__ = [
@@ -828,6 +829,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         self._mark_status_seen()  # switched on from here: not a leftover of before
         if self._attr_state != MediaPlayerState.ON or was_parked:
             self._wake_off_sent_at = time.monotonic()
+            self._wake_off_pending = True
             try:
                 # No pause between the two: the command worker waits for the
                 # gateway's ACK (~0.8 s per audio frame) after each frame.
@@ -836,6 +838,8 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                 await self._gateway_handler.send(OWNSoundCommand.turn_on(self._where))
             except BaseException:
                 self._parked = was_parked  # cancelled mid-wake: the amplifier is not on
+                self._wake_off_pending = False
+                self._wake_off_sent_at = None
                 raise
             self._attr_state = MediaPlayerState.ON
         self._wake_pending = False
@@ -1036,10 +1040,19 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         seconds later, and its echo would otherwise arrive after the window.
         """
         if not isinstance(written, asyncio.Future):
+            self._wake_off_pending = False
             return
 
         def _on_written(fut: asyncio.Future[float]) -> None:
-            if not fut.cancelled() and fut.exception() is None:
+            self._wake_off_pending = False
+            if (
+                fut.cancelled()
+                or fut.exception() is not None
+                or getattr(fut, "_not_written", False)
+                or getattr(fut, "_gateway_nack", False)
+            ):
+                self._wake_off_sent_at = None
+            else:
                 self._wake_off_sent_at = fut.result()
 
         written.add_done_callback(_on_written)
@@ -1047,11 +1060,17 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
     def _is_wake_echo(self) -> bool:
         """Return ``True`` while an OFF frame is most likely our wake sequence's own.
 
-        A wall-switch OFF inside the same window is taken for the echo too;
-        the zone's next status report corrects that rare case.
+        While the wake OFF is still queued (``_wake_off_pending``), the echo
+        window stays open up to ``_WAKE_ECHO_PENDING_CAP`` so an event-session
+        echo arriving before the command ACK after a >3 s queue wait is still
+        recognized. A wall-switch OFF inside the same window is taken for the
+        echo too; the zone's next status report corrects that rare case.
         """
         sent = self._wake_off_sent_at
-        return sent is not None and time.monotonic() - sent < _WAKE_ECHO_WINDOW
+        if sent is None:
+            return False
+        window = _WAKE_ECHO_PENDING_CAP if self._wake_off_pending else _WAKE_ECHO_WINDOW
+        return time.monotonic() - sent < window
 
     @callback
     def handle_event(self, message: OWNSoundEvent) -> None:

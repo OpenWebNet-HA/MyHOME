@@ -193,10 +193,10 @@ class ZoneDecoderLayer(ZoneSourceLayer):
     def _entity_supports_feature(
         self, entity_id: str, feature: MediaPlayerEntityFeature
     ) -> bool:
-        """Return True if ``entity_id`` advertises ``feature``, or omits supported_features."""
+        """Return True if ``entity_id`` exists and advertises ``feature`` (or omits supported_features)."""
         state = self.hass.states.get(entity_id) if self.hass else None
         if state is None:
-            return True
+            return False
         raw_features = state.attributes.get(ATTR_SUPPORTED_FEATURES)
         if isinstance(raw_features, bool) or not isinstance(raw_features, int):
             return True
@@ -228,20 +228,24 @@ class ZoneDecoderLayer(ZoneSourceLayer):
         players without stop support (such as ``cambridge_audio`` on Cast/Spotify/idle)
         never trigger HA Core ``ServiceNotSupported`` error logs. Falls back to
         ``media_pause`` only while the player is actively playing/buffering, lacks
-        ``STOP``, supports ``PAUSE``, and no companion stop is already handling it.
+        ``STOP``, supports ``PAUSE``, and no actively playing companion stop is
+        already handling it.
         """
         if not decoder_id:
             return
         target_dec = self._streaming_target(decoder_id) or decoder_id
         companion_stopped = False
+        target_state = self.hass.states.get(target_dec)
+        target_was_playing = (
+            target_state is not None and target_state.state in _DECODER_PLAYING_STATES
+        )
 
         if self._entity_supports_feature(target_dec, MediaPlayerEntityFeature.STOP):
             if await self._async_call_decoder_service(target_dec, "media_stop"):
-                companion_stopped = target_dec != decoder_id
+                companion_stopped = target_dec != decoder_id and target_was_playing
         elif (
-            self._entity_supports_feature(target_dec, MediaPlayerEntityFeature.PAUSE)
-            and (st := self.hass.states.get(target_dec)) is not None
-            and st.state in _DECODER_PLAYING_STATES
+            target_was_playing
+            and self._entity_supports_feature(target_dec, MediaPlayerEntityFeature.PAUSE)
         ):
             if await self._async_call_decoder_service(target_dec, "media_pause"):
                 companion_stopped = target_dec != decoder_id

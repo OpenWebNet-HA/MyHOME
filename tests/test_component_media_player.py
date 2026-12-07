@@ -320,6 +320,7 @@ async def test_play_media_failure_releases_decoder(hass, player, mock_gateway):
 @pytest.mark.asyncio
 async def test_transport_controls_forwarding(hass, player):
     """Test forwarding play/pause/stop/next/prev controls to active decoder."""
+    hass.states.async_set("media_player.squeezelite_1", MediaPlayerState.PLAYING)
     player._active_decoder = "media_player.squeezelite_1"
 
     with patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock) as mock_call:
@@ -356,6 +357,7 @@ async def test_turn_on_and_turn_off_with_active_decoder(hass, player, mock_gatew
     assert mock_gateway.send.call_count >= 2
 
     # Set active decoder and turn off
+    hass.states.async_set("media_player.squeezelite_1", MediaPlayerState.PLAYING)
     player._active_decoder = "media_player.squeezelite_1"
     player._attr_state = MediaPlayerState.ON
 
@@ -2634,6 +2636,7 @@ async def test_join_stops_the_decoder_a_joining_zone_held(hass, mock_gateway):
     leader = _create_test_zone(hass, mock_gateway, runtime, "11", "media_player.zone11")
     joiner = _create_test_zone(hass, mock_gateway, runtime, "22", "media_player.zone22")
     await pool.claim("media_player.zone22")
+    hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING)
     joiner._active_decoder = "media_player.dec1"
 
     with patch("asyncio.sleep", return_value=None), patch(
@@ -5546,8 +5549,8 @@ async def test_media_stop_skips_hardware_decoder_without_stop_feature(hass, mock
     zone._attr_state = MediaPlayerState.ON
     zone._active_decoder = "media_player.hw_cambridge"
 
-    # _entity_supports_feature edge cases: missing state, missing/bool features, integer bitmask
-    assert zone._entity_supports_feature("media_player.nonexistent", MediaPlayerEntityFeature.STOP) is True
+    # _entity_supports_feature edge cases: missing state -> False (F-21), missing/bool features -> True
+    assert zone._entity_supports_feature("media_player.nonexistent", MediaPlayerEntityFeature.STOP) is False
     hass.states.async_set("media_player.legacy_no_feat", MediaPlayerState.PLAYING, {})
     assert zone._entity_supports_feature("media_player.legacy_no_feat", MediaPlayerEntityFeature.STOP) is True
     hass.states.async_set(
@@ -6006,6 +6009,136 @@ async def test_non_tuner_source_off_and_unconfigured_source_evict_routing_recent
     runtime.routing_recent["*16*3*122##"] = 201.0
     zone.handle_event(OWNMessage.parse("*22*23#4#2*5#2#5##"))
     assert "*16*3*122##" not in runtime.routing_recent
+
+
+@pytest.mark.asyncio
+async def test_stop_decoder_idle_companion_does_not_suppress_playing_hardware_pause(
+    hass, mock_gateway
+):
+    """F-4: stopping an idle Cast companion must still fall back to media_pause on playing hardware."""
+    from homeassistant.const import ATTR_SUPPORTED_FEATURES
+
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    pool = DecoderPool(
+        hass,
+        {"media_player.hw_cambridge": 2},
+        companion_map={"media_player.hw_cambridge": "media_player.cast_mxn10"},
+    )
+    runtime.decoder_pool = pool
+    zone = _create_test_zone(hass, mock_gateway, runtime, "21", "media_player.audio_zone_21")
+    zone._attr_state = MediaPlayerState.ON
+    zone._active_decoder = "media_player.hw_cambridge"
+
+    # Companion is IDLE (supports STOP); hardware decoder is PLAYING native stream (PAUSE only)
+    hass.states.async_set(
+        "media_player.cast_mxn10",
+        MediaPlayerState.IDLE,
+        {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.STOP | MediaPlayerEntityFeature.PAUSE)},
+    )
+    hass.states.async_set(
+        "media_player.hw_cambridge",
+        MediaPlayerState.PLAYING,
+        {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.PAUSE)},
+    )
+
+    with patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock) as svc:
+        await zone._async_stop_decoder("media_player.hw_cambridge")
+
+    assert [
+        (c.args[1], c.args[2]["entity_id"]) for c in svc.call_args_list
+    ] == [
+        ("media_stop", "media_player.cast_mxn10"),
+        ("media_pause", "media_player.hw_cambridge"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_route_to_rolls_back_routing_recent_on_send_failure(hass, mock_gateway):
+    """F-12: failed gateway.send() rolls back routing_recent (pops new stamp, restores prior stamp)."""
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    zone = _create_test_zone(hass, mock_gateway, runtime, "21", "media_player.audio_zone_21")
+    zone._attr_state = MediaPlayerState.ON
+
+    # Case 1: no prior stamp -> failed send pops the newly stamped key so retries are not skipped
+    mock_gateway.send = AsyncMock(side_effect=RuntimeError("bus disconnect"))
+    with pytest.raises(RuntimeError, match="bus disconnect"):
+        await zone._route_to(2, coalesce=True)
+    assert "*16*3*102##" not in runtime.routing_recent
+    assert "*16*3*122##" not in runtime.routing_recent
+
+    # Case 2: prior timestamp exists -> failed send restores prev_ts instead of keeping fresh now
+    old_ts = 1.0
+    runtime.routing_recent["*16*3*102##"] = old_ts
+    with pytest.raises(RuntimeError, match="bus disconnect"):
+        await zone._route_to(2, coalesce=False)
+    assert runtime.routing_recent["*16*3*102##"] == old_ts
+
+
+@pytest.mark.asyncio
+async def test_wake_echo_pending_window_and_failure_rollback(hass, mock_gateway):
+    """R-2B / R-3B: pending wake OFF tolerates >3 s queue wait; NACK/cancel/failure clears echo."""
+    import time
+
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    zone = _create_test_zone(hass, mock_gateway, runtime, "21", "media_player.audio_zone_21")
+    zone._attr_state = MediaPlayerState.OFF
+
+    # 1. Queued OFF (>3 s old, still pending) stays within _WAKE_ECHO_PENDING_CAP (60 s)
+    pending_fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    now = time.monotonic()
+    zone._wake_off_sent_at = now - 5.0
+    zone._wake_off_pending = True
+    zone._stamp_wake_echo_when_written(pending_fut)
+    assert zone._is_wake_echo() is True
+
+    # Past 60 s pending cap -> False
+    zone._wake_off_sent_at = now - 65.0
+    assert zone._is_wake_echo() is False
+
+    # 2. Clean Future resolution clears _wake_off_pending and adopts write timestamp
+    zone._wake_off_sent_at = now - 5.0
+    pending_fut.set_result(now)
+    await asyncio.sleep(0)
+    assert zone._wake_off_pending is False
+    assert zone._wake_off_sent_at == now
+    assert zone._is_wake_echo() is True
+
+    # 3. Cancelled, exception, _not_written, and _gateway_nack futures all clear _wake_off_sent_at
+    for mode in ("cancel", "exc", "not_written", "nack"):
+        fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+        zone._wake_off_sent_at = time.monotonic()
+        zone._wake_off_pending = True
+        zone._stamp_wake_echo_when_written(fut)
+        if mode == "cancel":
+            fut.cancel()
+        elif mode == "exc":
+            fut.set_exception(RuntimeError("io error"))
+        elif mode == "not_written":
+            setattr(fut, "_not_written", True)
+            fut.set_result(time.monotonic())
+        else:
+            setattr(fut, "_gateway_nack", True)
+            fut.set_result(time.monotonic())
+        await asyncio.sleep(0)
+        assert zone._wake_off_pending is False
+        assert zone._wake_off_sent_at is None
+        assert zone._is_wake_echo() is False
+
+    # 4. Non-Future mock return clears _wake_off_pending immediately
+    zone._wake_off_sent_at = time.monotonic()
+    zone._wake_off_pending = True
+    zone._stamp_wake_echo_when_written(None)
+    assert zone._wake_off_pending is False
+    assert zone._is_wake_echo() is True
+
+    # 5. Mid-wake exception in _async_wake_zone rolls back both _wake_off_pending and _wake_off_sent_at
+    mock_gateway.send = AsyncMock(side_effect=[None, RuntimeError("turn_on failed")])
+    zone._attr_state = MediaPlayerState.OFF
+    with pytest.raises(RuntimeError, match="turn_on failed"):
+        await zone._async_wake_zone()
+    assert zone._wake_off_pending is False
+    assert zone._wake_off_sent_at is None
+    assert zone._is_wake_echo() is False
 
 
 
