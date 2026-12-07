@@ -167,13 +167,13 @@ actions:
     data: >-
       {{
         {
-          "volume": volume_val | float,
-          "lead_in_ms": lead_in_ms_val | int,
-          "restore": restore_val | bool,
-          "timeout": timeout_val | int
+          "volume": volume_val | float(0.65),
+          "lead_in_ms": lead_in_ms_val | int(500),
+          "restore": restore_val | bool(true),
+          "timeout": timeout_val | int(60)
         }
         | combine({"media_content_id": media_id_val | default('', true) | trim} if mode_val == "media" else {"message": resolved_message})
         | combine({"tts_entity": tts_entity_val | default('', true) | trim} if mode_val != "media" and tts_entity_val | default('', true) | trim != "" else {})
         | combine({"language": tts_language_val | default('', true) | trim} if mode_val != "media" and tts_language_val | default('', true) | trim != "" else {})
-        | combine({"pre_announce_url": pre_announce_val | default('', true) | trim} if pre_announce_val | default('', true) | trim != "" else {})
+        | combine({"pre_announce_url": pre_announce_val | default('', true) | trim} if mode_val != "media" and pre_announce_val | default('', true) | trim != "" else {})
       }}

@@ -523,7 +523,7 @@ stateDiagram-v2
 ### Multi-Target `tts.speak` Coalescing & Group Expansion
 
 - **50 ms same-context coalescing**: When Home Assistant's `tts.speak` or `media_player.play_media(..., announce=True)` targets several MyHOME rooms in one call, Home Assistant invokes each entity concurrently with the same context. `AnnouncementCoordinator` coalesces matching requests arriving within a `50 ms` window into **one** synchronized multi-zone broadcast (deduplicating matrix routing frames and playing the clip once instead of repeating it room by room).
-- **Active group-leader expansion**: When `play_media(..., announce=True)` targets a MyHOME zone that currently leads an active streaming group (such as a Music Assistant `sync_group`), the coordinator expands the broadcast to `[leader, *members]` automatically. Explicit `myhome.announce` calls always honor the exact caller-supplied target list instead.
+- **Active group-leader expansion (Music Assistant)**: When a Music Assistant announcement (`play_announcement`) targets a MyHOME zone that currently leads an active streaming group, the coordinator expands the broadcast to `[leader, *members]` automatically. Standard Home Assistant `tts.speak` / `play_media(..., announce=True)` calls and explicit `myhome.announce` calls honor the exact caller-supplied target room(s).
 
 ### Single-Stream `ffmpeg` Chime Merging & `lead_in_ms`
 
