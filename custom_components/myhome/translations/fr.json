@@ -1255,7 +1255,7 @@
       "message": "La file d'annonces est pleine ({max_pending} annonces en attente) ; réessayez une fois l'annonce en cours terminée"
     },
     "announce_bus_unreachable": {
-      "message": "{entity_id} : impossible de transmettre les commandes d'annonce sur le bus SCS ; l'état matériel a été restauré"
+      "message": "{entity_id} : impossible de transmettre les commandes d'annonce sur le bus SCS ; vérifiez la connexion à la passerelle"
     },
     "announce_tts_unavailable": {
       "message": "Impossible de résoudre l'audio de synthèse vocale pour {entity_id} : {error}"

@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING, Any, cast
 import OWNd.connection.command_session as _ownd_command_session
 import OWNd.message as _ownd_message
 import voluptuous as vol
-from homeassistant.const import ATTR_ENTITY_ID, CONF_MAC
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.const import ATTR_ENTITY_ID, CONF_MAC, ENTITY_MATCH_ALL
 from homeassistant.core import (
     HomeAssistant,
     ServiceCall,
@@ -865,19 +866,30 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         zones_by_id: dict[str, Any] = {}
         zone_to_entry: dict[str, tuple[Any, Any]] = {}
         for entry in hass.config_entries.async_entries(DOMAIN):
+            if entry.state is not ConfigEntryState.LOADED:
+                continue
             runtime = get_runtime_data(entry)
             if runtime is None:
+                continue
+            coord = runtime.announcement_coordinator
+            if coord is not None and coord._is_stopped() is True:
                 continue
             for eid, zone in runtime.media_players.items():
                 zones_by_id[eid] = zone
                 zone_to_entry[eid] = (entry, runtime)
 
         raw_ent_ids = call.data.get(ATTR_ENTITY_ID)
-        explicit_order = (
-            [eid for eid in raw_ent_ids if isinstance(eid, str)]
-            if isinstance(raw_ent_ids, (list, tuple))
-            else []
-        )
+        if isinstance(raw_ent_ids, str):
+            explicit_order = [] if raw_ent_ids == ENTITY_MATCH_ALL else [raw_ent_ids]
+        elif isinstance(raw_ent_ids, (list, tuple)):
+            explicit_order = [
+                eid
+                for eid in raw_ent_ids
+                if isinstance(eid, str) and eid != ENTITY_MATCH_ALL
+            ]
+        else:
+            explicit_order = []
+        explicit_ids = set(explicit_order)
         ordered_ids = list(dict.fromkeys([*explicit_order, *sorted(zones_by_id)]))
         all_myhome_zones = [zones_by_id[eid] for eid in ordered_ids if eid in zones_by_id]
 
@@ -889,9 +901,20 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             bucket[2].append(zone.entity_id)
 
         jobs: list[tuple[Any, AnnouncementRequest]] = []
+        unconfigured_entries: list[Any] = []
         raw_pre = call.data.get("pre_announce_url")
         pre_url = (
             raw_pre.strip() if isinstance(raw_pre, str) and raw_pre.strip() else None
+        )
+        raw_lang = call.data.get("language")
+        language = (
+            raw_lang.strip() if isinstance(raw_lang, str) and raw_lang.strip() else None
+        )
+        raw_media_type = call.data.get("media_content_type")
+        media_content_type = (
+            raw_media_type.strip()
+            if isinstance(raw_media_type, str) and raw_media_type.strip()
+            else "music"
         )
         raw_opts = call.data.get("tts_options")
         tts_opts = dict(raw_opts) if isinstance(raw_opts, dict) else None
@@ -903,12 +926,15 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             coord = runtime.announcement_coordinator
             pool = runtime.decoder_pool
             if coord is None or pool is None or not pool.is_configured:
-                raise ServiceValidationError(
-                    f"{entry.title}: no streaming decoders configured for announcements",
-                    translation_domain=DOMAIN,
-                    translation_key="announce_no_decoders",
-                    translation_placeholders={"entry_title": entry.title},
-                )
+                if any(eid in explicit_ids for eid in matched):
+                    raise ServiceValidationError(
+                        f"{entry.title}: no streaming decoders configured for announcements",
+                        translation_domain=DOMAIN,
+                        translation_key="announce_no_decoders",
+                        translation_placeholders={"entry_title": entry.title},
+                    )
+                unconfigured_entries.append(entry)
+                continue
             jobs.append(
                 (
                     coord,
@@ -916,12 +942,10 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                         target_zones=tuple(matched),
                         message=message,
                         tts_entity=call.data.get("tts_entity"),
-                        language=call.data.get("language"),
+                        language=language,
                         tts_options=tts_opts,
                         media_content_id=media_id,
-                        media_content_type=str(
-                            call.data.get("media_content_type", "music")
-                        ),
+                        media_content_type=media_content_type,
                         pre_announce_url=pre_url,
                         volume=call.data.get("volume"),
                         restore=bool(call.data.get("restore", True)),
@@ -934,13 +958,42 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             )
 
         if not jobs:
+            if unconfigured_entries:
+                first_entry = unconfigured_entries[0]
+                raise ServiceValidationError(
+                    f"{first_entry.title}: no streaming decoders configured for announcements",
+                    translation_domain=DOMAIN,
+                    translation_key="announce_no_decoders",
+                    translation_placeholders={"entry_title": first_entry.title},
+                )
             raise ServiceValidationError(
                 "No valid MyHOME audio zones targeted for announcement",
                 translation_domain=DOMAIN,
                 translation_key="announce_no_target_zones",
             )
 
-        await asyncio.gather(*(coord.async_announce(req) for coord, req in jobs))
+        if len(jobs) == 1:
+            coord, req = jobs[0]
+            await coord.async_announce(req)
+            return
+
+        tasks = [
+            hass.async_create_task(
+                coord.async_announce(req),
+                name="myhome_announce_gateway",
+            )
+            for coord, req in jobs
+        ]
+        try:
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
     hass.services.async_register(
         DOMAIN,

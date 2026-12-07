@@ -63,6 +63,8 @@ class DecoderAllocationMixin:
     _released_at: dict[str, datetime]
     _unconfirmed: set[str]
     _displaced_zones: set[str]
+    _borrowed_decoders: set[str]
+    _renamed_zones: dict[str, str]
 
     def _snapshot(self) -> dict[str, Any]:
         """Return the books in the form that is saved."""
@@ -140,6 +142,19 @@ class DecoderAllocationMixin:
                 self._unassign_locked(dec_id)
         self._environments.pop(zone_entity_id, None)
 
+    def has_compatible_decoder(self, exclude: Collection[str] = ()) -> bool:
+        """Return ``True`` if at least one configured decoder is not in ``exclude``."""
+        return any(dec not in exclude for dec in self._assignments)
+
+    def resolve_zone_id(self, entity_id: str) -> str:
+        """Return the latest entity_id for ``entity_id`` after any live renames."""
+        return self._renamed_zones.get(entity_id, entity_id)
+
+    def _is_zone_on_borrowed_decoder(self, zone_entity_id: str) -> bool:
+        """Return ``True`` if ``zone_entity_id`` owns or belongs to a borrowed decoder."""
+        dec = self.get_assignment(zone_entity_id)
+        return dec is not None and dec in self._borrowed_decoders
+
     @property
     def is_configured(self) -> bool:
         """Return ``True`` if at least one decoder has been mapped."""
@@ -206,6 +221,9 @@ class DecoderAllocationMixin:
         """Transfer group leadership while holding self._lock."""
         if old_leader not in self._groups or new_leader not in self._groups[old_leader]:
             return None
+        owned = self._owned_decoder(old_leader)
+        if owned is not None and owned in self._borrowed_decoders:
+            return None
         current_members = self._groups.pop(old_leader, set())
         remaining = current_members - {new_leader}
         if remaining:
@@ -236,6 +254,11 @@ class DecoderAllocationMixin:
         """Re-key every pool record from ``old_entity_id`` to ``new_entity_id``."""
         if not old_entity_id or not new_entity_id or old_entity_id == new_entity_id:
             return False
+        for prior_old, prior_new in list(self._renamed_zones.items()):
+            if prior_new == old_entity_id:
+                self._renamed_zones[prior_old] = new_entity_id
+        self._renamed_zones[old_entity_id] = new_entity_id
+        self._renamed_zones.pop(new_entity_id, None)
         changed = False
         for dec_id, owner in self._assignments.items():
             if owner == old_entity_id:
@@ -375,6 +398,12 @@ class DecoderAllocationMixin:
             vacated.add(leader_entity_id)
 
         decoder = self._owned_decoder(leader_entity_id)
+        if (
+            (decoder is not None and decoder in self._borrowed_decoders)
+            or self._is_zone_on_borrowed_decoder(leader_entity_id)
+            or any(self._is_zone_on_borrowed_decoder(z) for z in joining)
+        ):
+            return GroupChange()
         for zone, environment in members.items():
             if environment is None:
                 continue

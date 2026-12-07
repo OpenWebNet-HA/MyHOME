@@ -1,4 +1,5 @@
 """Test services module directly."""
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1115,45 +1116,90 @@ async def test_announce_service_schema_and_validation(
         z.available = available
         return z
 
-    # 3. Entry without runtime_data is skipped; non-zone/tuner/unavailable entities yield announce_no_target_zones
-    attach_gateway("00:03:50:11:11:01", MagicMock(), legacy_only=True)
-    entry_gw1 = attach_gateway("00:03:50:11:11:02", MagicMock())
+    # 3. Entry without runtime_data / non-LOADED / stopped coordinator are skipped;
+    #    non-zone/tuner/unavailable entities yield announce_no_target_zones
+    from homeassistant.config_entries import ConfigEntryState
+    from homeassistant.exceptions import HomeAssistantError
+
+    entry_legacy = attach_gateway("00:03:50:11:11:01", MagicMock(), legacy_only=True)
+    entry_legacy.mock_state(hass, ConfigEntryState.LOADED)
+    entry_unloaded = attach_gateway("00:03:50:11:11:09", MagicMock())
+    entry_unloaded.mock_state(hass, ConfigEntryState.FAILED_UNLOAD)
+    entry_unloaded.runtime_data.media_players["media_player.z_failed"] = _mock_zone(
+        "media_player.z_failed"
+    )
+    entry_stopping = attach_gateway("00:03:50:11:11:08", MagicMock())
+    entry_stopping.mock_state(hass, ConfigEntryState.LOADED)
+    stopped_coord = MagicMock()
+    stopped_coord._is_stopped.return_value = True
+    stopped_coord.async_stop = AsyncMock()
+    entry_stopping.runtime_data.announcement_coordinator = stopped_coord
+    entry_stopping.runtime_data.media_players["media_player.z_stopping"] = _mock_zone(
+        "media_player.z_stopping"
+    )
+
+    gw1_mock = MagicMock()
+    gw1_mock.close_listener = AsyncMock(return_value=True)
+    entry_gw1 = attach_gateway("00:03:50:11:11:02", gw1_mock)
+    entry_gw1.mock_state(hass, ConfigEntryState.LOADED)
     entry_gw1.runtime_data.media_players["media_player.z1"] = _mock_zone("media_player.z1")
     entry_gw1.runtime_data.media_players["media_player.z1_b"] = _mock_zone("media_player.z1_b")
     entry_gw1.runtime_data.media_players["media_player.z_unavail"] = _mock_zone(
         "media_player.z_unavail", available=False
     )
-    with pytest.raises(ServiceValidationError) as exc_no_zones:
-        await hass.services.async_call(
-            DOMAIN,
-            SERVICE_ANNOUNCE,
-            {"entity_id": ["media_player.radio_tuner", "media_player.z_unavail"], "message": "Hello"},
-            blocking=True,
-        )
-    assert exc_no_zones.value.translation_key == "announce_no_target_zones"
+    for ignored_target in (
+        ["media_player.radio_tuner", "media_player.z_unavail"],
+        "media_player.z_failed",
+        "media_player.z_stopping",
+    ):
+        with pytest.raises(ServiceValidationError) as exc_no_zones:
+            await hass.services.async_call(
+                DOMAIN,
+                SERVICE_ANNOUNCE,
+                {"entity_id": ignored_target, "message": "Hello"},
+                blocking=True,
+            )
+        assert exc_no_zones.value.translation_key == "announce_no_target_zones"
 
-    # 4. Matched gateway with no configured decoder pool -> announce_no_decoders
-    with pytest.raises(ServiceValidationError) as exc_no_dec:
-        await hass.services.async_call(
-            DOMAIN,
-            SERVICE_ANNOUNCE,
-            {"entity_id": "media_player.z1", "message": "Hello"},
-            blocking=True,
-        )
-    assert exc_no_dec.value.translation_key == "announce_no_decoders"
+    # 4. Matched gateway with no configured decoder pool -> announce_no_decoders (explicit & wildcard)
+    for uncfg_target in ("media_player.z1", "all"):
+        with pytest.raises(ServiceValidationError) as exc_no_dec:
+            await hass.services.async_call(
+                DOMAIN,
+                SERVICE_ANNOUNCE,
+                {"entity_id": uncfg_target, "message": "Hello"},
+                blocking=True,
+            )
+        assert exc_no_dec.value.translation_key == "announce_no_decoders"
 
     # 5. Multi-gateway fan-out with tuner filtering, explicit caller order, and full parameter forwarding
     coord1 = MagicMock()
+    coord1._is_stopped.return_value = False
     coord1.async_announce = AsyncMock()
+    coord1.async_stop = AsyncMock()
     entry_gw1.runtime_data.decoder_pool = DecoderPool(hass, {"media_player.dec1": 1})
     entry_gw1.runtime_data.announcement_coordinator = coord1
 
-    entry_gw2 = attach_gateway("00:03:50:11:11:03", MagicMock())
+    gw2_mock = MagicMock()
+    gw2_mock.close_listener = AsyncMock(return_value=True)
+    entry_gw2 = attach_gateway("00:03:50:11:11:03", gw2_mock)
+    entry_gw2.mock_state(hass, ConfigEntryState.LOADED)
     entry_gw2.runtime_data.media_players["media_player.z2"] = _mock_zone("media_player.z2")
     coord2 = MagicMock()
+    coord2._is_stopped.return_value = False
     coord2.async_announce = AsyncMock()
+    coord2.async_stop = AsyncMock()
     entry_gw2.runtime_data.decoder_pool = DecoderPool(hass, {"media_player.dec2": 1})
     entry_gw2.runtime_data.announcement_coordinator = coord2
+
+    # Unconfigured third gateway does NOT poison entity_id: "all" / area_id, while explicit targeting still raises
+    gw3_mock = MagicMock()
+    gw3_mock.close_listener = AsyncMock(return_value=True)
+    entry_gw3 = attach_gateway("00:03:50:11:11:04", gw3_mock)
+    entry_gw3.mock_state(hass, ConfigEntryState.LOADED)
+    entry_gw3.runtime_data.media_players["media_player.z3_nodec"] = _mock_zone(
+        "media_player.z3_nodec"
+    )
 
     await hass.services.async_call(
         DOMAIN,
@@ -1207,19 +1253,123 @@ async def test_announce_service_schema_and_validation(
         )
     )
 
-    # 6. F-2: entity_id: all expands to all available MyHOME zones in deterministic sorted order
+    # 6. F-2 / Audit #6: entity_id: all expands to configured gateways and skips unconfigured GW3
     coord1.async_announce.reset_mock()
     coord2.async_announce.reset_mock()
     await hass.services.async_call(
         DOMAIN,
         SERVICE_ANNOUNCE,
-        {"entity_id": "all", "message": "Whole house"},
+        {
+            "entity_id": "all",
+            "message": "Whole house",
+            "language": "   ",
+            "media_content_type": "   ",
+        },
         blocking=True,
     )
     assert coord1.async_announce.await_args.args[0].target_zones == (
         "media_player.z1",
         "media_player.z1_b",
     )
+    assert coord1.async_announce.await_args.args[0].language is None
+    assert coord1.async_announce.await_args.args[0].media_content_type == "music"
     assert coord2.async_announce.await_args.args[0].target_zones == ("media_player.z2",)
+
+    # Single-gateway direct execution path + explicit unconfigured gateway still raises announce_no_decoders
+    coord1.async_announce.reset_mock()
+    await hass.services.async_call(
+        DOMAIN,
+        SERVICE_ANNOUNCE,
+        {"entity_id": "media_player.z1", "media_content_id": "  /local/chime.mp3  "},
+        blocking=True,
+    )
+    coord1.async_announce.assert_awaited_once()
+    assert coord1.async_announce.await_args.args[0].media_content_id == "/local/chime.mp3"
+
+    with pytest.raises(ServiceValidationError) as exc_explicit_gw3:
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_ANNOUNCE,
+            {"entity_id": ["media_player.z1", "media_player.z3_nodec"], "message": "Hi"},
+            blocking=True,
+        )
+    assert exc_explicit_gw3.value.translation_key == "announce_no_decoders"
+
+    # 7. Audit #6: partial multi-gateway failure awaits sibling task cleanly before re-raising
+    gw2_finished = False
+
+    async def _gw1_fail(_req: AnnouncementRequest) -> None:
+        raise HomeAssistantError("gw1 queue full")
+
+    async def _gw2_slow(_req: AnnouncementRequest) -> None:
+        nonlocal gw2_finished
+        await asyncio.sleep(0.01)
+        gw2_finished = True
+
+    coord1.async_announce = AsyncMock(side_effect=_gw1_fail)
+    coord2.async_announce = AsyncMock(side_effect=_gw2_slow)
+    with pytest.raises(HomeAssistantError, match="gw1 queue full"):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_ANNOUNCE,
+            {"entity_id": ["media_player.z1", "media_player.z2"], "message": "Partial fail"},
+            blocking=True,
+        )
+    assert gw2_finished is True
+
+    # 8. Audit #6: external cancellation of multi-gateway announce cancels & awaits all sibling tasks
+    gw_started = asyncio.Event()
+    gw_cancelled = 0
+
+    async def _gw_hang(_req: AnnouncementRequest) -> None:
+        nonlocal gw_cancelled
+        gw_started.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            gw_cancelled += 1
+            raise
+
+    coord1.async_announce = AsyncMock(side_effect=_gw_hang)
+    coord2.async_announce = AsyncMock(side_effect=_gw_hang)
+    call_task = asyncio.create_task(
+        hass.services.async_call(
+            DOMAIN,
+            SERVICE_ANNOUNCE,
+            {"entity_id": ["media_player.z1", "media_player.z2"], "message": "Cancel me"},
+            blocking=True,
+        )
+    )
+    await gw_started.wait()
+    await asyncio.sleep(0)
+    call_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call_task
+    assert gw_cancelled == 2
+
+    # 9. area_id target spanning configured GW1 + unconfigured GW3 succeeds on GW1 (and exercises no-entity_id path)
+    from homeassistant.helpers import area_registry as ar
+    from homeassistant.helpers import entity_registry as er
+
+    area_reg = ar.async_get(hass)
+    ent_reg = er.async_get(hass)
+    living = area_reg.async_get_or_create("Living")
+    e_z1 = ent_reg.async_get_or_create("media_player", DOMAIN, "uid_z1", suggested_object_id="z1")
+    e_z3 = ent_reg.async_get_or_create(
+        "media_player", DOMAIN, "uid_z3_nodec", suggested_object_id="z3_nodec"
+    )
+    ent_reg.async_update_entity(e_z1.entity_id, area_id=living.id)
+    ent_reg.async_update_entity(e_z3.entity_id, area_id=living.id)
+    coord1.async_announce = AsyncMock()
+    await hass.services.async_call(
+        DOMAIN,
+        SERVICE_ANNOUNCE,
+        {"area_id": living.id, "message": "Area broadcast"},
+        blocking=True,
+    )
+    coord1.async_announce.assert_awaited_once()
+    assert coord1.async_announce.await_args.args[0].target_zones == ("media_player.z1",)
+    for e in (entry_legacy, entry_stopping, entry_gw1, entry_gw2, entry_gw3):
+        e.mock_state(hass, ConfigEntryState.NOT_LOADED)
 
 

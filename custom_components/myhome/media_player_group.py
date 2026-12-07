@@ -124,7 +124,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         validated before any of them is touched.
         """
         runtime = self._runtime_data
-        if runtime is None:
+        if runtime is None or self._announcing:
             return
 
         pool = self._get_pool()
@@ -170,6 +170,8 @@ class ZoneGroupLayer(ZoneDecoderLayer):
             current_members = set(pool.get_members(self.entity_id))
             desired_members = current_members | requested_members
             self._validate_join_members(runtime, desired_members)
+            if any(runtime.media_players[m]._announcing for m in desired_members):
+                return
 
             # Book the whole group in one step. The pool checks every member's
             # environment before it changes anything, so a refused join leaves
@@ -201,7 +203,10 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         # orphaned rooms are powered off even if a blocking stop is cancelled.
         try:
             for decoder_id in change.released:
-                if pool.get_decoder_owner(decoder_id) is None:
+                if (
+                    pool.get_decoder_owner(decoder_id) is None
+                    and not pool.is_borrowed(decoder_id)
+                ):
                     await self._async_stop_decoder(decoder_id)
         finally:
             # change.left is always empty via this additive call (desired_members
@@ -258,7 +263,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         deselecting the group leader gives a short gap"); do not try to hide it
         here.
         """
-        if self._turning_off:
+        if self._turning_off or self._announcing:
             return  # a second OFF (HA plus the bus echo) while the first is handing over
         self._turning_off = True
         try:
@@ -325,7 +330,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         group right before becoming a new leader elsewhere.
         """
         pool = self._get_pool()
-        if not pool:
+        if not pool or self._announcing:
             return
         runtime = self._runtime_data
         members = pool.get_members(self.entity_id)

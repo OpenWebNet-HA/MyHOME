@@ -60,6 +60,7 @@ Things the integration does not do, or does with a caveat, and the reason. Where
 | **`HomeTouch 3488` (`067259`) indoor video displays do not bridge `AV` door-entry unlock (`WHO 6`) onto `MH`.** (Discussion #833) | `HomeTouch 3488` has physically isolated `MH SCS BUS` and `AV SCS BUS` 2-wire terminals. Its firmware (`SMARTDES`, verified live on `3.2.5` and in `own-firmware-oracle` `3488/030205`) **does** run a local HMAC-authenticated OpenWebNet server on TCP port `20000` (`IsGateway=1`, `ForceHMAC=1`) for `MH` lights, covers, climate, energy, and `WHO 22`, but its `bt_vct` translator routes only `WHO 8` and NACKs `WHO 6` (`*6*10*<where>##`), just like `F454` / `F459`. | You can connect Home Assistant directly to `3488` on port `20000` (with HMAC password) for `MH` automation and climate; for door/gate strikes, use an `MH`-bus dry-contact impulse relay (`F411/2`, `F411/1N`) or a `WHO 6`-capable secondary gateway on the door-entry riser (see above). |
 | **Door entry locks (`lock`) are never auto-discovered from bus traffic.** | Creating a code-less `lock` entity automatically whenever someone presses an indoor door-release button would let anyone with dashboard access unlatch the strike. | Declare door entry locks explicitly under `lock:` in `myhome.yaml` (with an optional `code:` PIN). |
 
+<a id="sound-system-who-16-who-22"></a>
 ## Sound system (WHO 16 / WHO 22)
 
 | Limitation | Why | Workaround |

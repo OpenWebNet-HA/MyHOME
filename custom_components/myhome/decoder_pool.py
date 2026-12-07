@@ -113,6 +113,7 @@ class DecoderPool(DecoderAllocationMixin):
         self._unconfirmed: set[str] = set()
         self._displaced_zones: set[str] = set()
         self._borrowed_decoders: set[str] = set()
+        self._renamed_zones: dict[str, str] = {}
 
     # ── Persistence ───────────────────────────────────────────────────────────
 
@@ -212,6 +213,11 @@ class DecoderPool(DecoderAllocationMixin):
         """Return True while ``decoder_id`` is reserved by an active announcement."""
         return decoder_id in self._borrowed_decoders
 
+    def reserve_borrowed_decoder(self, decoder_id: str) -> None:
+        """Mark an additional affected decoder reserved for the active announcement."""
+        if decoder_id in self._assignments:
+            self._borrowed_decoders.add(decoder_id)
+
     def release_borrowed_decoder(self, decoder_id: str) -> None:
         """Clear the active announcement reservation on ``decoder_id``."""
         self._borrowed_decoders.discard(decoder_id)
@@ -233,22 +239,50 @@ class DecoderPool(DecoderAllocationMixin):
                 },
             }
 
-    async def restore_books(self, snapshot: dict[str, Any]) -> None:
+    async def restore_books(
+        self,
+        snapshot: dict[str, Any],
+        *,
+        valid_zones: Collection[str] | None = None,
+    ) -> None:
         """Restore only the ``decoder_id`` slice captured by :meth:`snapshot_books`.
 
         Concurrent assignments/groups on untouched decoders and startup
         ``_unconfirmed`` tracking are preserved intact without emitting startup
-        restore logs.
+        restore logs. Live renames recorded via :meth:`rename_zone` are followed,
+        and zones absent from ``valid_zones`` (disabled/deleted mid-announcement)
+        are omitted or replaced by a surviving group member so the decoder is
+        never left deadlocked on a nonexistent owner.
         """
         decoder_id = snapshot.get("decoder_id")
         if not isinstance(decoder_id, str) or decoder_id not in self._assignments:
             return
-        owner = snapshot.get("owner")
-        owner_id = owner if isinstance(owner, str) and owner else None
-        members = [m for m in (snapshot.get("members") or ()) if isinstance(m, str)]
+        raw_owner = snapshot.get("owner")
+        raw_owner_id = raw_owner if isinstance(raw_owner, str) and raw_owner else None
+        raw_members = [m for m in (snapshot.get("members") or ()) if isinstance(m, str)]
         envs = snapshot.get("environments")
-        env_map = envs if isinstance(envs, dict) else {}
+        raw_env_map = envs if isinstance(envs, dict) else {}
+        valid_set = set(valid_zones) if valid_zones is not None else None
         async with self._books():
+            owner_id = self.resolve_zone_id(raw_owner_id) if raw_owner_id else None
+            members: list[str] = []
+            for m in raw_members:
+                resolved_m = self.resolve_zone_id(m)
+                if resolved_m and resolved_m != owner_id and resolved_m not in members:
+                    members.append(resolved_m)
+            env_map = {
+                self.resolve_zone_id(z): env
+                for z, env in raw_env_map.items()
+                if isinstance(z, str) and isinstance(env, str)
+            }
+            if valid_set is not None:
+                for z in (owner_id, *members):
+                    if z is not None and z not in valid_set:
+                        self._groups.pop(z, None)
+                        self._environments.pop(z, None)
+                members = [m for m in members if m in valid_set]
+                if owner_id is not None and owner_id not in valid_set:
+                    owner_id = members.pop(0) if members else None
             cur_owner = self._assignments[decoder_id]
             if cur_owner is not None and cur_owner != owner_id:
                 self._groups.pop(cur_owner, None)
@@ -258,8 +292,9 @@ class DecoderPool(DecoderAllocationMixin):
                     self._groups[owner_id] = set(members)
                 else:
                     self._groups.pop(owner_id, None)
+                active_zones = {owner_id, *members}
                 for zone_id, env in env_map.items():
-                    if isinstance(zone_id, str) and isinstance(env, str):
+                    if zone_id in active_zones:
                         self._environments[zone_id] = env
 
     async def borrow_for_announcement(
@@ -272,10 +307,16 @@ class DecoderPool(DecoderAllocationMixin):
         Prefers an unassigned idle decoder matching ``preferred_source`` so an idle
         second decoder is used when available; falls back to the first non-excluded
         configured decoder (ignoring ``PAUSE_TAKEOVER_AFTER`` and active ownership)
-        so urgent announcements succeed on single-decoder installations.
+        so urgent announcements succeed on single-decoder installations. Decoders
+        already reserved in ``_borrowed_decoders`` are excluded to guarantee mutual
+        exclusion.
         """
         async with self._lock:
-            candidates = [dec for dec in self._assignments if dec not in exclude]
+            candidates = [
+                dec
+                for dec in self._assignments
+                if dec not in exclude and dec not in self._borrowed_decoders
+            ]
             if not candidates:
                 return None
             if preferred_source is not None:
@@ -453,6 +494,10 @@ class DecoderPool(DecoderAllocationMixin):
     ) -> tuple[str, int] | None:
         """Add a member zone to the group of leader_entity_id."""
         async with self._books():
+            if self._is_zone_on_borrowed_decoder(
+                leader_entity_id
+            ) or self._is_zone_on_borrowed_decoder(member_entity_id):
+                return None
             members: dict[str, str | None] = {
                 zone: self._environments.get(zone)
                 for zone in self._groups.get(leader_entity_id, set())
@@ -470,6 +515,8 @@ class DecoderPool(DecoderAllocationMixin):
     async def remove_member(self, member_entity_id: str) -> str | None:
         """Remove a member zone from whichever group it joined."""
         async with self._books():
+            if self._is_zone_on_borrowed_decoder(member_entity_id):
+                return None
             return self._remove_member_locked(member_entity_id)
 
     remove_group_member = remove_member
@@ -477,6 +524,8 @@ class DecoderPool(DecoderAllocationMixin):
     async def disband_group(self, leader_entity_id: str) -> list[str]:
         """Disband a group owned by leader_entity_id."""
         async with self._books():
+            if self._is_zone_on_borrowed_decoder(leader_entity_id):
+                return []
             return self._disband_group_locked(leader_entity_id)
 
     async def transfer_leadership(
@@ -494,6 +543,8 @@ class DecoderPool(DecoderAllocationMixin):
     async def release(self, zone_entity_id: str) -> str | None:
         """Release the decoder assigned to *zone_entity_id* or detach from group."""
         async with self._books():
+            if self._is_zone_on_borrowed_decoder(zone_entity_id):
+                return None
             leader_decoder = self._remove_member_locked(zone_entity_id)
             if leader_decoder is not None:
                 return leader_decoder
@@ -501,7 +552,7 @@ class DecoderPool(DecoderAllocationMixin):
             self._disband_group_locked(zone_entity_id)
 
             for dec_id, owner in self._assignments.items():
-                if owner == zone_entity_id and dec_id not in self._borrowed_decoders:
+                if owner == zone_entity_id:
                     self._unassign_locked(dec_id)
                     self._environments.pop(zone_entity_id, None)
                     LOGGER.info(

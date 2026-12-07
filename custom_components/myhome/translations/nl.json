@@ -1255,7 +1255,7 @@
       "message": "De wachtrij voor aankondigingen is vol ({max_pending} wachtende aankondigingen); probeer het opnieuw zodra de huidige aankondiging is afgelopen"
     },
     "announce_bus_unreachable": {
-      "message": "{entity_id}: kon de aankondigingsopdrachten niet op de SCS-bus afleveren; de hardwarestatus is hersteld"
+      "message": "{entity_id}: kon de aankondigingsopdrachten niet op de SCS-bus afleveren; controleer de gatewayverbinding"
     },
     "announce_tts_unavailable": {
       "message": "Kon de tekst-naar-spraak-audio voor {entity_id} niet ophalen: {error}"

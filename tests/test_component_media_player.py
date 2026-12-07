@@ -1172,10 +1172,13 @@ def test_routing_to_a_source_outside_the_matrix_is_not_labelled(hass, player, mo
 
 
 def test_environment_zero_has_no_routing_address():
-    """``10S`` is a source device; environment 0 has no ``1ES`` form."""
+    """``10S`` is a source device; environment 0 and invalid source slots have no ``1ES`` form."""
     from custom_components.myhome.media_player_routing import routing_address
 
     assert routing_address("05", 2) is None
+    assert routing_address("15", 0) is None
+    assert routing_address("15", 5) is None
+    assert routing_address("15", True) is None
     assert routing_address("15", 2) == "112"
 
 

@@ -1368,5 +1368,74 @@ async def test_borrow_for_announcement_and_pause_lock(hass):
         "media_player.dec1",
         1,
     )
+    # Already-borrowed decoder is excluded from a second borrow_for_announcement()
+    assert await pool_paused.borrow_for_announcement(preferred_source=1) is None
     pool_paused.release_borrowed_decoder("media_player.dec1")
+
+
+@pytest.mark.asyncio
+async def test_borrowed_decoder_guards_and_restore_books_rename_delete(hass):
+    """Borrowed decoders block concurrent group/release ops; restore_books handles renames & deletions."""
+    pool = DecoderPool(hass, {"media_player.dec1": 1, "media_player.dec2": 2})
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    hass.states.async_set("media_player.dec2", MediaPlayerState.IDLE)
+
+    assert pool.has_compatible_decoder() is True
+    assert pool.has_compatible_decoder({"media_player.dec1", "media_player.dec2"}) is False
+
+    # Setup group on dec1 (zone_11 leads [zone_21]) and solo zone_31 on dec2
+    await pool.claim("media_player.zone_11", preferred_source=1, environment="1")
+    await pool.add_member("media_player.zone_11", "media_player.zone_21", environment="2")
+    await pool.claim("media_player.zone_31", preferred_source=2, environment="3")
+
+    snap_dec1 = await pool.snapshot_books("media_player.dec1")
+    pool.reserve_borrowed_decoder("media_player.dec1")
+    pool.reserve_borrowed_decoder("media_player.nonexistent")
+    assert pool.is_borrowed("media_player.dec1") is True
+    assert pool.is_borrowed("media_player.nonexistent") is False
+
+    # All concurrent mutation paths must refuse to touch borrowed dec1's owner/group
+    assert await pool.release("media_player.zone_11") is None
+    assert await pool.release("media_player.zone_21") is None
+    assert await pool.remove_member("media_player.zone_21") is None
+    assert await pool.disband_group("media_player.zone_11") == []
+    assert await pool.transfer_leadership("media_player.zone_11", "media_player.zone_21") is None
+    assert await pool.add_member("media_player.zone_11", "media_player.zone_41", "4") is None
+    assert await pool.add_member("media_player.zone_31", "media_player.zone_21", "2") is None
+    chg_leader = await pool.set_group("media_player.zone_11", {"media_player.zone_41": "4"})
+    assert chg_leader.joined == [] and chg_leader.released == []
+    chg_join_borrowed = await pool.set_group(
+        "media_player.zone_31", {"media_player.zone_11": "1"}
+    )
+    assert chg_join_borrowed.joined == [] and chg_join_borrowed.released == []
+    # Books remained completely intact
+    assert pool.get_decoder_owner("media_player.dec1") == "media_player.zone_11"
+    assert pool.get_members("media_player.zone_11") == ["media_player.zone_21"]
+    pool.release_borrowed_decoder("media_player.dec1")
+
+    # 1. Owner deleted/disabled mid-announcement -> restore_books promotes surviving member zone_21
+    await pool.restore_books(snap_dec1, valid_zones={"media_player.zone_21"})
+    assert pool.get_decoder_owner("media_player.dec1") == "media_player.zone_21"
+    assert pool.get_members("media_player.zone_21") == []
+
+    # 2. All zones in snapshot deleted/disabled -> restore_books unassigns decoder (no deadlock!)
+    await pool.restore_books(snap_dec1, valid_zones=set())
+    assert pool.get_decoder_owner("media_player.dec1") is None
+    assert await pool.claim("media_player.zone_99", preferred_source=1, environment="9") == (
+        "media_player.dec1",
+        1,
+    )
+    await pool.release("media_player.zone_99")
+
+    # 3. Chained live rename (zone_11 -> zone_mid -> zone_renamed) followed by restore_books
+    assert await pool.rename_zone("media_player.zone_11", "media_player.zone_mid") is False
+    assert await pool.rename_zone("media_player.zone_mid", "media_player.zone_renamed") is False
+    assert await pool.rename_zone("media_player.zone_21", "media_player.zone_21_new") is False
+    await pool.restore_books(
+        snap_dec1,
+        valid_zones={"media_player.zone_renamed", "media_player.zone_21_new"},
+    )
+    assert pool.get_decoder_owner("media_player.dec1") == "media_player.zone_renamed"
+    assert pool.get_members("media_player.zone_renamed") == ["media_player.zone_21_new"]
+
 

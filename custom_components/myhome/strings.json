@@ -1255,7 +1255,7 @@
       "message": "Announcement queue is full ({max_pending} pending announcements); try again once the current announcement finishes"
     },
     "announce_bus_unreachable": {
-      "message": "{entity_id}: could not deliver announcement commands to the SCS bus; hardware state was restored"
+      "message": "{entity_id}: could not deliver announcement commands to the SCS bus; check the gateway connection"
     },
     "announce_tts_unavailable": {
       "message": "Could not resolve text-to-speech audio for {entity_id}: {error}"

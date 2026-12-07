@@ -100,6 +100,7 @@ from homeassistant.components.media_player.const import (
     ATTR_MEDIA_EXTRA,
     MediaPlayerEntityFeature,
     MediaPlayerState,
+    MediaType,
 )
 from homeassistant.const import CONF_MAC, EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import HomeAssistant, callback
@@ -125,9 +126,9 @@ from .const import (
     SERVICE_TUNER_STORE_STATION,
 )
 from .data import MyHOMEConfigEntry, get_runtime_data
-from .decoder_pool import EnvironmentBusyError
+from .decoder_pool import DecoderPool, EnvironmentBusyError
 from .discovery import Address, DeviceContext, PlatformDiscovery, prune_entity
-from .media_player_announce import AnnouncementCoordinator
+from .media_player_announce import AnnouncementCoordinator, is_music_assistant_announce
 from .media_player_decoder import DEFAULT_DECODER_FEED_LEVEL, decoder_feed_volume
 from .media_player_group import ZoneGroupLayer
 from .media_player_pool import (
@@ -488,6 +489,11 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
             "announcing": self._announcing,
         }
 
+    def _has_announce_compatible_decoder(self, pool: DecoderPool) -> bool:
+        """Return True if at least one configured decoder can stream announcements."""
+        exclude = self._decoders_refusing(pool, MediaType.MUSIC) if self.hass else set()
+        return pool.has_compatible_decoder(exclude)
+
     @property
     def supported_features(self) -> MediaPlayerEntityFeature:
         """Return supported features, adding streaming controls when decoders are configured.
@@ -504,13 +510,14 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         if pool and pool.is_configured:
             features |= (
                 MediaPlayerEntityFeature.PLAY_MEDIA
-                | MediaPlayerEntityFeature.MEDIA_ANNOUNCE
                 | MediaPlayerEntityFeature.PAUSE
                 | MediaPlayerEntityFeature.PLAY
                 | MediaPlayerEntityFeature.STOP
                 | MediaPlayerEntityFeature.NEXT_TRACK
                 | MediaPlayerEntityFeature.PREVIOUS_TRACK
             )
+            if self._has_announce_compatible_decoder(pool):
+                features |= MediaPlayerEntityFeature.MEDIA_ANNOUNCE
         return features
 
     async def async_added_to_hass(self) -> None:
@@ -610,10 +617,13 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                 and runtime is not None
                 and runtime.announcement_coordinator is not None
             ):
-                members = pool.get_members(self.entity_id)
-                target_ids = (self.entity_id, *members) if members else (self.entity_id,)
                 extra = kwargs.get(ATTR_MEDIA_EXTRA)
                 extra_map: Mapping[str, Any] = extra if isinstance(extra, Mapping) else {}
+                from_ma = is_music_assistant_announce(
+                    self.hass, (self.entity_id,), media_id, extra_map
+                )
+                members = pool.get_members(self.entity_id) if from_ma else []
+                target_ids = (self.entity_id, *members) if members else (self.entity_id,)
                 context_id = self._context.id if self._context is not None else None
                 await runtime.announcement_coordinator.async_enqueue_entity_announce(
                     target_ids,
@@ -926,6 +936,20 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         """Coordinated turn-off sequence for zones, groups, and decoders."""
         self._cancel_auto_off()
         if self._turning_off:
+            return
+        if self._announcing:
+            self._cancel_pending_off()
+            self._clear_wake_echo()
+            self._parked = False
+            self._wake_pending = False
+            self._announce_hold_state = None
+            self._attr_state = MediaPlayerState.OFF
+            runtime = self._runtime_data
+            if runtime is not None and runtime.announcement_coordinator is not None:
+                runtime.announcement_coordinator.record_external_off(self.entity_id)
+            if not from_bus:
+                await self._gateway_handler.send(OWNSoundCommand.turn_off(self._where))
+            self.async_write_ha_state()
             return
         self._turning_off = True
         try:

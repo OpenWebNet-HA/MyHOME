@@ -1255,7 +1255,7 @@
       "message": "La coda degli annunci è piena ({max_pending} annunci in sospeso); riprova al termine dell'annuncio corrente"
     },
     "announce_bus_unreachable": {
-      "message": "{entity_id}: impossibile inviare i comandi di annuncio sul bus SCS; lo stato hardware è stato ripristinato"
+      "message": "{entity_id}: impossibile inviare i comandi di annuncio sul bus SCS; verifica la connessione del gateway"
     },
     "announce_tts_unavailable": {
       "message": "Impossibile risolvere l'audio di sintesi vocale per {entity_id}: {error}"
