@@ -497,7 +497,7 @@ Announcements on each gateway are serialized by a per-gateway `AnnouncementCoord
 | `pre_announce_url` | string | No | Optional chime URL, `/local/...` path, or `media-source://` URI merged ahead of the announcement into a single gapless stream. | `"/local/sounds/chime.mp3"` |
 | `volume` | float | No | Temporary amplifier volume (`0.0`–`1.0`) applied to targeted zones during the announcement. | `0.65` |
 | `restore` | boolean | No | Restore pre-announcement amplifier power, matrix sources, volumes, and groups after playback (default `true`). | `true` |
-| `lead_in_ms` | integer | No | Optional leading silence (`0`–`2000` ms, default `500` ms) prepended before the chime/speech when merging audio so warm Cast/network DAC output unmute (~300–500 ms) never clips the opening of the announcement. | `500` |
+| `lead_in_ms` | integer | No | Optional leading silence (`0`–`2000` ms; automatic `500` ms warm / `1800` ms cold when omitted) prepended before the chime/speech when merging audio so Cast/network DAC output unmute never clips the opening of the announcement. | `500` |
 | `timeout` | integer | No | Maximum seconds to wait for announcement playback to finish before restoring hardware state (`5`–`300` s, default `60` s). | `60` |
 
 \* Exactly one of `message` or `media_content_id` must be provided.
