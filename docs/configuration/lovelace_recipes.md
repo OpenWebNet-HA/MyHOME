@@ -673,7 +673,7 @@ cards:
 <a id="recipe-8-house-intercom-panel"></a>
 ## 📢 Recipe 8: House Intercom Panel
 
-Turn any Home Assistant dashboard into a whole-home intercom for your BTicino `WHO = 16` speakers using [`myhome.announce`](services.md#21-myhomeannounce) and built-in stock Lovelace cards (zero custom cards required). When you broadcast a message, MyHOME wakes sleeping rooms, routes the matrix, merges an optional chime with `lead_in_ms` silence, plays your TTS announcement, and atomically restores every room's prior power state, source (FM Radio or Music Assistant), volume, and speaker group.
+Turn any Home Assistant dashboard into a whole-home intercom for your BTicino `WHO = 16` / `WHO = 22` speakers using [`myhome.announce`](services.md#21-myhomeannounce) and built-in stock Lovelace cards (zero custom cards required). When you broadcast a message, MyHOME wakes sleeping rooms, routes the matrix, merges an optional chime with `lead_in_ms` silence, plays your TTS announcement, and atomically restores every room's prior power state, source (FM Radio or Music Assistant), volume, and speaker group.
 
 ### 1. Helpers (`configuration.yaml` or **Settings → Devices & Services → Helpers**)
 

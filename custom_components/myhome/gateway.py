@@ -81,6 +81,7 @@ from .repairs import (
     async_delete_unconfigured_timezone_issue,
     async_delete_unknown_model_issue,
 )
+from .sound_source import who22_zones_enabled
 from .topology import (
     DOOR_ENTRY_AV_MODELS,
     DOOR_ENTRY_MH_BRIDGE_AV_MODELS,
@@ -2103,8 +2104,6 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
 
     def _should_discover_who22_zones(self) -> bool:
         """Return True when the startup sweep should query WHO=22 speaker amplifiers."""
-        from .sound_source import who22_zones_enabled
-
         if not who22_zones_enabled(self):
             return False
         if getattr(self, "is_follower", False) is True and 22 not in getattr(

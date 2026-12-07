@@ -610,7 +610,7 @@ def _build_audio_diagnostics(
     entry: ConfigEntry,
     runtime: MyHOMERuntimeData | None,
 ) -> dict[str, Any]:
-    """Describe the WHO=16 sound system: zones, decoders, groups and what is parked.
+    """Describe the WHO=16 / WHO=22 sound system: zones, decoders, groups and what is parked.
 
     Rooms and decoders are user-named, so they never appear by entity id: a zone
     is ``zone_<WHERE>`` (its bus address) and a decoder is ``decoder_<slot>``,

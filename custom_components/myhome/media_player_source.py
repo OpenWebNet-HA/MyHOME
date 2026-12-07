@@ -8,7 +8,7 @@ from typing import Any
 
 from homeassistant.components.media_player.const import MediaPlayerState
 from homeassistant.exceptions import HomeAssistantError
-from OWNd.message import OWNSoundCommand, OWNSoundDiffusionCommand
+from OWNd.message import OWNSoundCommand
 
 from .const import (
     CONF_SOURCE_DEFAULTS,
@@ -19,8 +19,7 @@ from .const import (
     SOURCE_UNCONFIGURED_SUFFIX,
 )
 from .media_player_routing import (
-    record_who22_disconnect_echo,
-    refresh_who22_echo_when_written,
+    async_send_who22_route,
     routing_address,
     zone_environment,
 )
@@ -214,37 +213,26 @@ class ZoneSourceLayer(ZoneBase):
             )
             return False
         env = self._matrix_environment()
-        if self._uses_who22_commands():
-            if env is not None:
-                self._evict_env_routing_recent(env, keep_source=source_num)
-            disconnect_frame, route_frame = frames
+        if self._uses_who22_commands() and env is not None:
+            route_frame = frames[1]
             if sent is not None:
                 if route_frame in sent:
                     self._attr_source = self._source_label(source_num)
                     return True
                 sent.add(route_frame)
-            echo_token: str | None = None
-            if self._runtime_data is not None:
-                recent = self._runtime_data.routing_recent
-                now = time.monotonic()
-                last = recent.get(route_frame)
-                recent[route_frame] = now
-                if (
-                    (coalesce or sent is not None)
-                    and last is not None
-                    and now - last < _ROUTE_REPEAT_WINDOW
-                ):
-                    self._attr_source = self._source_label(source_num)
-                    return True
-                echo_token = record_who22_disconnect_echo(recent, disconnect_frame, now)
-            written = await self._gateway_handler.send(
-                OWNSoundDiffusionCommand(disconnect_frame)
+            runtime = self._runtime_data
+            await async_send_who22_route(
+                self._gateway_handler.send,
+                env,
+                source_num,
+                routing_recent=runtime.routing_recent if runtime is not None else None,
+                who22_disconnect_echoes=(
+                    runtime.who22_disconnect_echoes if runtime is not None else None
+                ),
+                coalesce_window=(
+                    _ROUTE_REPEAT_WINDOW if (coalesce or sent is not None) else None
+                ),
             )
-            if echo_token is not None and self._runtime_data is not None:
-                refresh_who22_echo_when_written(
-                    self._runtime_data.routing_recent, echo_token, written
-                )
-            await self._gateway_handler.send(OWNSoundDiffusionCommand(route_frame))
             self._attr_source = self._source_label(source_num)
             return True
         for frame in frames:

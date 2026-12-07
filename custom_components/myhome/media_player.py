@@ -351,7 +351,9 @@ async def async_setup_entry(
         async_dispatcher_connect(
             hass,
             f"myhome_message_{mac}",
-            source_off_cache_listener(runtime.routing_recent),
+            source_off_cache_listener(
+                runtime.routing_recent, runtime.who22_disconnect_echoes
+            ),
         )
     )
 
@@ -1313,9 +1315,11 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
             return
         # Learn dynamic WHO=22 matrix output area (1..9) from zone-addressed
         # frames (WHAT 1/2/0/34 output_area, WHAT 35 matrix_area) for 2-channel
-        # F441 and area-0 (3#0#P) installations; ignore broadcast area 0.
+        # F441 and area-0 (3#0#P) installations; ignore broadcast area 0 and
+        # frames arriving while an announcement is mutating the matrix.
         if (
-            str(getattr(message, "who", "")) == "22"
+            not self._announcing
+            and str(getattr(message, "who", "")) == "22"
             and getattr(message, "target_type", None) not in ("source", "all_sources")
         ):
             learned_area = getattr(message, "output_area", None)
@@ -1330,7 +1334,11 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                 and not isinstance(learned_area, bool)
                 and 1 <= learned_area <= 9
             ):
+                old_env = self._matrix_environment()
                 self._who22_output_area = learned_area
+                new_env = self._matrix_environment()
+                if new_env != old_env and (pool := self._get_pool()) is not None:
+                    pool.update_zone_environment(self.entity_id, new_env)
         # Parse matrix routing events (e.g. 121 -> route the amplifiers of
         # environment 2 to source 1). These come from wall panels or
         # scenarios.

@@ -8,12 +8,14 @@ pure functions of an address, kept apart from the entities that use them.
 from __future__ import annotations
 
 import asyncio
-import itertools
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections import deque
+from collections.abc import Awaitable, Callable, Iterable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from homeassistant.core import callback
+from OWNd.message import OWNSoundDiffusionCommand
 
 from .const import CONF_SOURCE_SLOTS
 from .discovery import Address, KnownDevices
@@ -21,7 +23,18 @@ from .media_player_power import WAKE_ECHO_WINDOW
 from .sound_source import who22_source_id
 from .where_grammar import bus_interface_from_message
 
-_WHO22_ECHO_SEQ = itertools.count(1)
+# Maximum time an un-ACKed (still queued) WHO=22 disconnect echo stays live
+# before pruning, preventing >3 s command-queue backlogs from prematurely
+# expiring self-echoes while bounding memory if a write callback never arrives.
+_WHO22_ECHO_PENDING_CAP = 60.0
+
+
+@dataclass
+class PendingWho22Echo:
+    """In-flight WHO=22 all-sources disconnect self-echo for an output environment."""
+
+    enqueued_at: float
+    written_at: float | None = None
 
 # WHO=22 WHAT base codes that announce or command an active area-to-source route:
 # 1 = Turn On (baseband), 2 = Turn On (high quality),
@@ -268,66 +281,194 @@ def _who22_areas_for_eviction(message: Any) -> tuple[str, ...]:
     return tuple(str(i) for i in range(1, 10))
 
 
+def _is_who22_echo_expired(entry: PendingWho22Echo, now: float) -> bool:
+    """Return True if ``entry`` exceeded its pending cap or post-write echo window."""
+    if entry.written_at is None:
+        return now - entry.enqueued_at >= _WHO22_ECHO_PENDING_CAP
+    return now - entry.written_at >= WAKE_ECHO_WINDOW
+
+
 def record_who22_disconnect_echo(
-    routing_recent: dict[str, float],
-    disconnect_frame: str,
+    echoes: dict[str, deque[PendingWho22Echo]],
+    env: str,
     now: float,
-) -> str:
-    """Record one expected self-echo for a WHO=22 disconnect frame and return its key."""
-    prefix = f"echo:{disconnect_frame}:"
-    for key in [
-        k
-        for k, ts in routing_recent.items()
-        if k.startswith(prefix) and now - ts >= WAKE_ECHO_WINDOW
-    ]:
-        routing_recent.pop(key, None)
-    token_key = f"{prefix}{next(_WHO22_ECHO_SEQ)}"
-    routing_recent[token_key] = now
-    return token_key
+) -> PendingWho22Echo:
+    """Record one expected self-echo for a WHO=22 disconnect frame in ``env``."""
+    queue = echoes.setdefault(env, deque())
+    while queue and _is_who22_echo_expired(queue[0], now):
+        queue.popleft()
+    pending = PendingWho22Echo(enqueued_at=now)
+    queue.append(pending)
+    return pending
+
+
+def discard_who22_disconnect_echo(
+    echoes: dict[str, deque[PendingWho22Echo]],
+    env: str,
+    pending: PendingWho22Echo,
+) -> None:
+    """Remove the exact ``pending`` echo entry for ``env`` if still queued."""
+    queue = echoes.get(env)
+    if queue is None:
+        return
+    for idx, item in enumerate(queue):
+        if item is pending:
+            del queue[idx]
+            break
+    if not queue:
+        echoes.pop(env, None)
 
 
 def refresh_who22_echo_when_written(
-    routing_recent: dict[str, float],
-    token_key: str,
+    echoes: dict[str, deque[PendingWho22Echo]],
+    env: str,
+    pending: PendingWho22Echo,
     written: Any,
 ) -> None:
-    """Refresh ``token_key`` with the wire-write timestamp when ``written`` resolves."""
+    """Stamp ``pending.written_at`` when ``written`` resolves, or discard on failure."""
     if not isinstance(written, asyncio.Future):
+        pending.written_at = time.monotonic()
         return
 
     def _on_written(fut: asyncio.Future[float]) -> None:
         if (
-            not fut.cancelled()
-            and fut.exception() is None
-            and token_key in routing_recent
+            fut.cancelled()
+            or fut.exception() is not None
+            or getattr(fut, "_not_written", False)
+            or getattr(fut, "_gateway_nack", False)
+            or getattr(fut, "_no_answer", False)
         ):
-            routing_recent[token_key] = fut.result()
+            discard_who22_disconnect_echo(echoes, env, pending)
+        else:
+            pending.written_at = fut.result()
 
     written.add_done_callback(_on_written)
 
 
 def consume_who22_disconnect_echo(
-    routing_recent: dict[str, float],
-    disconnect_frame: str,
+    echoes: dict[str, deque[PendingWho22Echo]],
+    env: str,
     now: float,
 ) -> bool:
-    """Consume the oldest unexpired self-echo token for ``disconnect_frame``."""
-    prefix = f"echo:{disconnect_frame}:"
-    for key in [k for k in routing_recent if k.startswith(prefix)]:
-        if now - routing_recent.pop(key) < WAKE_ECHO_WINDOW:
+    """Consume the oldest unexpired self-echo entry for ``env``."""
+    queue = echoes.get(env)
+    if not queue:
+        return False
+    while queue:
+        entry = queue.popleft()
+        if not _is_who22_echo_expired(entry, now):
+            if not queue:
+                echoes.pop(env, None)
             return True
+    echoes.pop(env, None)
     return False
 
 
-def source_off_cache_listener(routing_recent: dict[str, float]) -> Callable[[Any], None]:
+def _rollback_route_stamp(
+    routing_recent: dict[str, float],
+    frame: str,
+    stamped_at: float,
+    prev_ts: float | None,
+) -> None:
+    """Revert ``routing_recent[frame]`` only if no newer concurrent task overwrote it."""
+    if routing_recent.get(frame) != stamped_at:
+        return
+    if prev_ts is None:
+        routing_recent.pop(frame, None)
+    else:
+        routing_recent[frame] = prev_ts
+
+
+async def async_send_who22_route(
+    send_command: Callable[[OWNSoundDiffusionCommand], Awaitable[Any]],
+    env: str,
+    source_num: int,
+    *,
+    routing_recent: dict[str, float] | None = None,
+    who22_disconnect_echoes: dict[str, deque[PendingWho22Echo]] | None = None,
+    coalesce_window: float | None = None,
+) -> bool:
+    """Send a 2-frame WHO=22 matrix route (disconnect + connect) with echo tracking.
+
+    Evicts stale routing stamps for other sources in ``env``, optionally
+    coalesces repeat routes within ``coalesce_window`` seconds, records a
+    :class:`PendingWho22Echo` for ``*22*0#4#<env>*6##``, stamps it when
+    ``written`` resolves, and rolls back both the pending echo and
+    ``routing_recent`` stamp if sending raises, is cancelled, or fails delivery.
+
+    Returns ``True`` if frames were sent, or ``False`` if skipped by coalescing.
+    """
+    disconnect_frame = f"*22*0#4#{env}*6##"
+    route_frame = f"*22*1#4#{env}*2#{source_num}##"
+    prev_ts: float | None = None
+    now = time.monotonic()
+    if routing_recent is not None:
+        for slot in range(1, CONF_SOURCE_SLOTS + 1):
+            if slot != source_num:
+                routing_recent.pop(f"*16*3*1{env}{slot}##", None)
+                routing_recent.pop(f"*22*1#4#{env}*2#{slot}##", None)
+        prev_ts = routing_recent.get(route_frame)
+        if (
+            coalesce_window is not None
+            and prev_ts is not None
+            and now - prev_ts < coalesce_window
+        ):
+            routing_recent[route_frame] = now
+            return False
+        routing_recent[route_frame] = now
+
+    pending_echo: PendingWho22Echo | None = None
+    if who22_disconnect_echoes is not None:
+        pending_echo = record_who22_disconnect_echo(who22_disconnect_echoes, env, now)
+
+    try:
+        written = await send_command(OWNSoundDiffusionCommand(disconnect_frame))
+        if pending_echo is not None and who22_disconnect_echoes is not None:
+            refresh_who22_echo_when_written(
+                who22_disconnect_echoes, env, pending_echo, written
+            )
+        route_written = await send_command(OWNSoundDiffusionCommand(route_frame))
+    except BaseException:
+        if pending_echo is not None and who22_disconnect_echoes is not None:
+            discard_who22_disconnect_echo(who22_disconnect_echoes, env, pending_echo)
+        if routing_recent is not None:
+            _rollback_route_stamp(routing_recent, route_frame, now, prev_ts)
+        raise
+    if isinstance(route_written, asyncio.Future) and routing_recent is not None:
+
+        def _on_route_written(
+            fut: asyncio.Future[Any],
+            *,
+            _recent: dict[str, float] = routing_recent,
+            _frame: str = route_frame,
+            _stamped_at: float = now,
+            _prev_ts: float | None = prev_ts,
+        ) -> None:
+            if (
+                fut.cancelled()
+                or fut.exception() is not None
+                or getattr(fut, "_not_written", False)
+                or getattr(fut, "_gateway_nack", False)
+                or getattr(fut, "_no_answer", False)
+            ):
+                _rollback_route_stamp(_recent, _frame, _stamped_at, _prev_ts)
+
+        route_written.add_done_callback(_on_route_written)
+    return True
+
+
+def source_off_cache_listener(
+    routing_recent: dict[str, float],
+    who22_disconnect_echoes: dict[str, deque[PendingWho22Echo]] | None = None,
+) -> Callable[[Any], None]:
     """Evict stale routing stamps from ``routing_recent`` on WHO=16/22 source-OFF bus events.
 
     Echoed ``*22*0#4#<area>*6##`` (all-sources disconnect, which precedes
     ``*22*1#4#<area>*2#<S>##`` in our own 2-frame WHO=22 route) consumes one
-    recorded self-echo token without evicting the environment's route stamp,
-    while any external ``*22*0#4#<area>*6##`` (or broadcast ``*22*0#4#0*6##``)
-    evicts the environment's recent routing cache immediately without touching
-    zone state.
+    recorded self-echo entry from ``who22_disconnect_echoes`` without evicting
+    the environment's route stamp, while any external ``*22*0#4#<area>*6##``
+    (or broadcast ``*22*0#4#0*6##``) evicts the environment's recent routing
+    cache immediately without touching zone state.
     """
 
     @callback
@@ -353,8 +494,10 @@ def source_off_cache_listener(routing_recent: dict[str, float]) -> Callable[[Any
             )
             now = time.monotonic()
             for env in _who22_areas_for_eviction(message):
-                if is_single_env and consume_who22_disconnect_echo(
-                    routing_recent, f"*22*0#4#{env}*6##", now
+                if (
+                    is_single_env
+                    and who22_disconnect_echoes is not None
+                    and consume_who22_disconnect_echo(who22_disconnect_echoes, env, now)
                 ):
                     continue
                 for slot in range(1, CONF_SOURCE_SLOTS + 1):

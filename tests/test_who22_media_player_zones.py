@@ -22,8 +22,10 @@ import asyncio
 import json
 import time
 import warnings
+from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
@@ -34,6 +36,7 @@ from homeassistant.components.media_player.const import (
     MediaPlayerState,
     MediaType,
 )
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import (
     ATTR_SUPPORTED_FEATURES,
     CONF_HOST,
@@ -96,8 +99,12 @@ from custom_components.myhome.media_player_power import (
     is_volume_rocker_up,
 )
 from custom_components.myhome.media_player_routing import (
+    _WHO22_ECHO_PENDING_CAP,
+    PendingWho22Echo,
     _who22_areas_for_eviction,
+    async_send_who22_route,
     consume_who22_disconnect_echo,
+    discard_who22_disconnect_echo,
     parse_who22_zone_routing,
     record_who22_disconnect_echo,
     refresh_who22_echo_when_written,
@@ -371,11 +378,13 @@ def test_validate_media_player_schema_who22_and_who16() -> None:
     assert mps["22-75"]["who"] == "22"
     assert mps["22-75"]["where"] == "75"
     assert mps["22-75"][CONF_OUTPUT_AREA] == 1
+    assert mps["22-75"]["manufacturer"] == "BTicino"
     assert mps["22-06"]["where"] == "06"
     assert mps["22-06"][CONF_OUTPUT_AREA] == 2
     assert mps["22-41"]["where"] == "41"
     assert mps["16-21"]["who"] == "16"
     assert mps["16-21"]["where"] == "21"
+    assert mps["16-21"]["manufacturer"] == "BTicino"
 
 
 @pytest.mark.parametrize(
@@ -394,6 +403,7 @@ def test_validate_media_player_schema_who22_and_who16() -> None:
         {"who": "22", "where": "3#7#5", "name": "Zero Area", "output_area": 0},
         {"who": "22", "where": "3#7#5", "name": "Ten Area", "output_area": 10},
         {"who": "4", "where": "21", "name": "Wrong Who"},
+        {"who": "22", "where": "3#7#5", "name": "Unused Entity Name", "entity_name": "living"},
     ],
 )
 def test_validate_media_player_schema_rejects_invalid(bad_entry: dict) -> None:
@@ -776,43 +786,77 @@ async def test_who22_routing_listener_and_source_off_cache_listener(hass: HomeAs
     assert _who22_areas_for_eviction(SimpleNamespace(output_area=0)) == tuple(str(i) for i in range(1, 10))
     assert _who22_areas_for_eviction(SimpleNamespace(output_area=True)) == tuple(str(i) for i in range(1, 10))
 
-    # HIGH-1 helper checks: expired token pruning in record + consume, and refresh_who22_echo_when_written
+    # R-1 / R-2 / R-3 helper checks: PendingWho22Echo pending cap, post-write window, discard, and failure rollback
     now = time.monotonic()
     recent: dict[str, float] = {
         "*16*3*102##": now,
         "*22*1#4#1*2#2##": now,
         "*22*1#4#2*2#2##": now,
     }
-    # Seed an already-expired echo token -> record prunes it when adding a fresh one
-    stale_key = record_who22_disconnect_echo(recent, "*22*0#4#1*6##", now - WAKE_ECHO_WINDOW - 5.0)
-    assert stale_key in recent
-    fresh_key = record_who22_disconnect_echo(recent, "*22*0#4#1*6##", now)
-    assert stale_key not in recent
-    assert fresh_key in recent
+    echoes: dict[str, deque[PendingWho22Echo]] = {}
 
-    # Non-Future written is a safe no-op
-    refresh_who22_echo_when_written(recent, fresh_key, None)
-    # Resolved Future updates the recorded echo timestamp
+    # Stale un-ACKed entry past 60 s pending cap is pruned when recording a fresh one
+    stale_pending = record_who22_disconnect_echo(echoes, "1", now - _WHO22_ECHO_PENDING_CAP - 1.0)
+    assert stale_pending in echoes["1"]
+    fresh_pending = record_who22_disconnect_echo(echoes, "1", now)
+    assert stale_pending not in echoes["1"]
+    assert list(echoes["1"]) == [fresh_pending]
+
+    # Queued (>3 s but <60 s, written_at=None) survives WAKE_ECHO_WINDOW (R-2A/R-2B)
+    slow_queue_echoes: dict[str, deque[PendingWho22Echo]] = {}
+    slow_pending = record_who22_disconnect_echo(slow_queue_echoes, "1", now - WAKE_ECHO_WINDOW - 5.0)
+    assert slow_pending.written_at is None
+    assert consume_who22_disconnect_echo(slow_queue_echoes, "1", now) is True
+    assert slow_queue_echoes == {}
+
+    # Non-Future written stamps written_at = time.monotonic() immediately
+    non_fut_echoes: dict[str, deque[PendingWho22Echo]] = {}
+    non_fut_p = record_who22_disconnect_echo(non_fut_echoes, "4", now)
+    refresh_who22_echo_when_written(non_fut_echoes, "4", non_fut_p, None)
+    assert non_fut_p.written_at is not None
+
+    # Resolved Future updates written_at to fut.result()
     written_fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
-    refresh_who22_echo_when_written(recent, fresh_key, written_fut)
+    refresh_who22_echo_when_written(echoes, "1", fresh_pending, written_fut)
     written_fut.set_result(now + 0.25)
     await asyncio.sleep(0)
-    assert recent[fresh_key] == now + 0.25
+    assert fresh_pending.written_at == now + 0.25
 
-    # Cancelled Future is a safe no-op
-    cancelled_fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
-    refresh_who22_echo_when_written(recent, fresh_key, cancelled_fut)
-    cancelled_fut.cancel()
-    await asyncio.sleep(0)
-    assert recent[fresh_key] == now + 0.25
+    # Cancelled / errored / _not_written / _gateway_nack Futures discard their exact PendingWho22Echo (R-3)
+    discard_who22_disconnect_echo(echoes, "9", fresh_pending)  # missing env is safe no-op
+    for fail_kind in ("cancel", "exc", "not_written", "nack"):
+        p_fail = record_who22_disconnect_echo(echoes, "1", now)
+        f_fail: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+        refresh_who22_echo_when_written(echoes, "1", p_fail, f_fail)
+        if fail_kind == "cancel":
+            f_fail.cancel()
+        elif fail_kind == "exc":
+            f_fail.set_exception(RuntimeError("tx error"))
+            f_fail.exception()  # consume
+        elif fail_kind == "not_written":
+            setattr(f_fail, "_not_written", True)
+            f_fail.set_result(now)
+        else:
+            setattr(f_fail, "_gateway_nack", True)
+            f_fail.set_result(now)
+        await asyncio.sleep(0)
+        assert p_fail not in echoes["1"]
+    assert list(echoes["1"]) == [fresh_pending]
 
-    # Expired token skipped by consume_who22_disconnect_echo -> returns False
-    exp_only: dict[str, float] = {}
-    record_who22_disconnect_echo(exp_only, "*22*0#4#3*6##", now - WAKE_ECHO_WINDOW - 1.0)
-    assert consume_who22_disconnect_echo(exp_only, "*22*0#4#3*6##", now) is False
+    # Expired post-write echo skipped by consume_who22_disconnect_echo -> returns False & cleans env key
+    exp_only: dict[str, deque[PendingWho22Echo]] = {}
+    p_exp = record_who22_disconnect_echo(exp_only, "3", now - WAKE_ECHO_WINDOW - 2.0)
+    p_exp.written_at = now - WAKE_ECHO_WINDOW - 1.0
+    assert consume_who22_disconnect_echo(exp_only, "3", now) is False
     assert exp_only == {}
+    assert consume_who22_disconnect_echo(exp_only, "3", now) is False
 
-    cache_listener = source_off_cache_listener(recent)
+    # Two queued echoes in same env: consuming oldest leaves second queued
+    second_pending = record_who22_disconnect_echo(echoes, "1", now)
+    assert consume_who22_disconnect_echo(echoes, "1", now) is True
+    assert list(echoes["1"]) == [second_pending]
+
+    cache_listener = source_off_cache_listener(recent, echoes)
 
     # Area-1 source-2 OFF evicts area 1 only (area 2 stays cached)
     cache_listener(OWNMessage.parse("*22*0#4#1*2#2##"))
@@ -820,19 +864,19 @@ async def test_who22_routing_listener_and_source_off_cache_listener(hass: HomeAs
     assert "*22*1#4#1*2#2##" not in recent
     assert "*22*1#4#2*2#2##" in recent
 
-    # Single-area *22*0#4#1*6## with live self-echo token consumes token and preserves area-1 route!
+    # Single-area *22*0#4#1*6## with live PendingWho22Echo consumes echo and preserves area-1 route!
     recent["*22*1#4#1*2#1##"] = now
     cache_listener(OWNMessage.parse("*22*0#4#1*6##"))
-    assert fresh_key not in recent
+    assert "1" not in echoes
     assert "*22*1#4#1*2#1##" in recent
 
-    # External *22*0#4#2*6## (no self-echo token) evicts area-2 routing stamps ONLY without touching area 1
+    # External *22*0#4#2*6## (no PendingWho22Echo) evicts area-2 routing stamps ONLY without touching area 1
     cache_listener(OWNMessage.parse("*22*0#4#2*6##"))
     assert "*22*1#4#2*2#2##" not in recent
     assert "*22*1#4#1*2#1##" in recent
 
     # Broadcast *22*0#4#0*6## (output_area=0 -> not single env) evicts ALL areas immediately
-    record_who22_disconnect_echo(recent, "*22*0#4#1*6##", now)
+    record_who22_disconnect_echo(echoes, "1", now)
     cache_listener(OWNMessage.parse("*22*0#4#0*6##"))
     assert "*22*1#4#1*2#1##" not in recent
 
@@ -846,7 +890,7 @@ async def test_who22_routing_listener_and_source_off_cache_listener(hass: HomeAs
 async def test_who22_routing_self_echo_race_never_emits_orphan_disconnect_or_breaks_coalescing(
     hass: HomeAssistant,
 ) -> None:
-    """HIGH-1 regression: self-echoed ``*22*0#4#1*6##`` between/after TX never causes orphan disconnect."""
+    """HIGH-1 / R-1 regression: self-echoed ``*22*0#4#1*6##`` survives routing_recent.clear() and never causes orphan disconnect."""
     gw = _make_gateway()
     entry = MagicMock()
     entry.entry_id = "who22_high1_entry"
@@ -854,7 +898,9 @@ async def test_who22_routing_self_echo_race_never_emits_orphan_disconnect_or_bre
     entry.options = {CONF_SOURCE_NAME.format(2): "Streamer"}
     runtime = MyHOMERuntimeData(gateway=gw)
     entry.runtime_data = runtime
-    cache_listener = source_off_cache_listener(runtime.routing_recent)
+    cache_listener = source_off_cache_listener(
+        runtime.routing_recent, runtime.who22_disconnect_echoes
+    )
 
     z75 = _make_who22_zone(hass, gw, where="75", output_area=1, entry=entry, runtime=runtime)
     z76 = _make_who22_zone(hass, gw, where="76", output_area=1, entry=entry, runtime=runtime)
@@ -887,16 +933,22 @@ async def test_who22_routing_self_echo_race_never_emits_orphan_disconnect_or_bre
     assert await z76._route_to(2, sent=batch_sent) is True
     assert _sent_frames(gw) == []
 
-    # Case C: monitor-session echoes *22*0#4#1*6## AFTER frame 2 completes -> still coalesces to 0 TX frames!
+    # Case C: R-1 — even if routing_recent is cleared (e.g. _forget_recent_routing), pending echo survives!
     runtime.routing_recent.clear()
+    runtime.who22_disconnect_echoes.clear()
     gw.send = AsyncMock(side_effect=lambda _cmd: _done_future())
     assert await z75._route_to(2, coalesce=True) is True
+    saved_ts = runtime.routing_recent["*22*1#4#1*2#2##"]
+    runtime.routing_recent.clear()
+    runtime.routing_recent["*22*1#4#1*2#2##"] = saved_ts
+    assert "1" in runtime.who22_disconnect_echoes
     cache_listener(OWNMessage.parse("*22*0#4#1*6##"))  # late self-echo after frame 2
+    assert "1" not in runtime.who22_disconnect_echoes
     gw.send.reset_mock()
     assert await z76._route_to(2, coalesce=True) is True
     assert _sent_frames(gw) == []
 
-    # Case D: an EXTERNAL *22*0#4#1*6## (no pending self-echo token) immediately evicts cache -> re-sends full pair!
+    # Case D: an EXTERNAL *22*0#4#1*6## (no pending self-echo) immediately evicts cache -> re-sends full pair!
     cache_listener(OWNMessage.parse("*22*0#4#1*6##"))
     gw.send.reset_mock()
     assert await z76._route_to(2, coalesce=True) is True
@@ -921,7 +973,9 @@ async def test_who22_announce_back_to_back_prepare_and_restore_self_echoes(
     entry.runtime_data = runtime
     coordinator = AnnouncementCoordinator(hass, runtime)
     runtime.announcement_coordinator = coordinator
-    cache_listener = source_off_cache_listener(runtime.routing_recent)
+    cache_listener = source_off_cache_listener(
+        runtime.routing_recent, runtime.who22_disconnect_echoes
+    )
 
     # Echo every *22*0#4#1*6## back into source_off_cache_listener as soon as it is sent
     async def _send_with_echo(cmd):
@@ -1429,6 +1483,7 @@ async def test_who22_media_announce_service_and_feature_flag(
     gw = _make_gateway(model="MyHomeServer1")
     entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: SYNTHETIC_MAC}, entry_id="svc_who22")
     entry.add_to_hass(hass)
+    entry.mock_state(hass, ConfigEntryState.LOADED)
     pool = DecoderPool(hass, {"media_player.cast_1": 1})
     runtime = MyHOMERuntimeData(gateway=gw, decoder_pool=pool)
     entry.runtime_data = runtime
@@ -1443,29 +1498,32 @@ async def test_who22_media_announce_service_and_feature_flag(
     )
     assert bool(z75.supported_features & MediaPlayerEntityFeature.MEDIA_ANNOUNCE)
 
-    # Calling play_media with announce=True routes to coordinator
-    await z75.async_play_media(
-        MediaType.MUSIC,
-        "http://192.0.2.50/bell.mp3",
-        **{ATTR_MEDIA_ANNOUNCE: True},
-    )
-    coordinator.async_announce.assert_awaited_once()
+    try:
+        # Calling play_media with announce=True routes to coordinator
+        await z75.async_play_media(
+            MediaType.MUSIC,
+            "http://192.0.2.50/bell.mp3",
+            **{ATTR_MEDIA_ANNOUNCE: True},
+        )
+        coordinator.async_announce.assert_awaited_once()
 
-    # Calling myhome.announce service targeting the WHO=22 zone
-    coordinator.async_announce.reset_mock()
-    await hass.services.async_call(
-        DOMAIN,
-        SERVICE_ANNOUNCE,
-        {
-            "entity_id": [z75.entity_id],
-            "media_content_id": "http://192.0.2.50/bell.mp3",
-        },
-        blocking=True,
-    )
-    coordinator.async_announce.assert_awaited_once()
-    req = coordinator.async_announce.await_args.args[0]
-    assert isinstance(req, AnnouncementRequest)
-    assert req.target_zones == (z75.entity_id,)
+        # Calling myhome.announce service targeting the WHO=22 zone
+        coordinator.async_announce.reset_mock()
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_ANNOUNCE,
+            {
+                "entity_id": [z75.entity_id],
+                "media_content_id": "http://192.0.2.50/bell.mp3",
+            },
+            blocking=True,
+        )
+        coordinator.async_announce.assert_awaited_once()
+        req = coordinator.async_announce.await_args.args[0]
+        assert isinstance(req, AnnouncementRequest)
+        assert req.target_zones == (z75.entity_id,)
+    finally:
+        entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
 
 
 @pytest.mark.asyncio
@@ -1808,3 +1866,291 @@ async def test_replay_synthetic_oracle_myhomeserver1_who22_zones_trace(
 
     for unsub in entry._on_unload:
         unsub()
+
+
+@pytest.mark.asyncio
+async def test_who22_stage3_async_send_route_rollback_and_pool_env_sync(
+    hass: HomeAssistant,
+) -> None:
+    """Cover R-3/F-12 async_send_who22_route rollback & R-5 DecoderPool.update_zone_environment + _announcing guard."""
+    # 1. R-3 / F-12: async_send_who22_route rolls back both PendingWho22Echo & routing_recent (prev_ts None vs restored)
+    routing_recent: dict[str, float] = {
+        "*16*3*111##": 100.0,
+        "*22*1#4#1*2#1##": 100.0,
+    }
+    echoes: dict[str, deque[PendingWho22Echo]] = {}
+
+    async def _fail_on_send(_cmd: OWNSoundDiffusionCommand) -> None:
+        raise RuntimeError("socket closed")
+
+    with pytest.raises(RuntimeError, match="socket closed"):
+        await async_send_who22_route(
+            _fail_on_send,
+            "1",
+            2,
+            routing_recent=routing_recent,
+            who22_disconnect_echoes=echoes,
+        )
+    # Other source stamps evicted (R-4); failed route stamp rolled back (popped); PendingWho22Echo discarded!
+    assert "*16*3*111##" not in routing_recent
+    assert "*22*1#4#1*2#1##" not in routing_recent
+    assert "*22*1#4#1*2#2##" not in routing_recent
+    assert echoes == {}
+
+    # When prev_ts was present before send() failed (e.g. expired window or coalesce_window=None), prev_ts is restored!
+    routing_recent["*22*1#4#1*2#2##"] = 42.5
+    with pytest.raises(RuntimeError, match="socket closed"):
+        await async_send_who22_route(
+            _fail_on_send,
+            "1",
+            2,
+            routing_recent=routing_recent,
+            who22_disconnect_echoes=echoes,
+            coalesce_window=None,
+        )
+    assert routing_recent["*22*1#4#1*2#2##"] == 42.5
+    assert echoes == {}
+
+    # Async delivery future NACK rolls back routing_recent; newer overwrite is preserved;
+    # successful delivery keeps the stamp intact.
+    loop = asyncio.get_running_loop()
+    futs: list[asyncio.Future[float]] = []
+
+    async def _send_future(_cmd: OWNSoundDiffusionCommand) -> asyncio.Future[float]:
+        fut: asyncio.Future[float] = loop.create_future()
+        futs.append(fut)
+        return fut
+
+    routing_recent.clear()
+    await async_send_who22_route(
+        _send_future,
+        "1",
+        2,
+        routing_recent=routing_recent,
+        who22_disconnect_echoes=echoes,
+    )
+    assert "*22*1#4#1*2#2##" in routing_recent
+    futs[0].set_result(time.monotonic())
+    futs[1]._gateway_nack = True  # type: ignore[attr-defined]
+    futs[1].set_result(time.monotonic())
+    await asyncio.sleep(0)
+    assert "*22*1#4#1*2#2##" not in routing_recent
+
+    # Concurrent newer stamp must not be clobbered by an older failed delivery future
+    futs.clear()
+    await async_send_who22_route(
+        _send_future,
+        "1",
+        2,
+        routing_recent=routing_recent,
+        who22_disconnect_echoes=echoes,
+    )
+    routing_recent["*22*1#4#1*2#2##"] = 999999.0
+    futs[0].set_result(time.monotonic())
+    futs[1].cancel()
+    await asyncio.sleep(0)
+    assert routing_recent["*22*1#4#1*2#2##"] == 999999.0
+
+    # Successful delivery future preserves the new stamp
+    futs.clear()
+    routing_recent.clear()
+    await async_send_who22_route(
+        _send_future,
+        "1",
+        2,
+        routing_recent=routing_recent,
+        who22_disconnect_echoes=echoes,
+    )
+    futs[0].set_result(time.monotonic())
+    futs[1].set_result(time.monotonic())
+    await asyncio.sleep(0)
+    assert "*22*1#4#1*2#2##" in routing_recent
+    echoes.clear()
+
+    # 2. R-5: DecoderPool.update_zone_environment + _announcing guard on _who22_output_area learning
+    gw = _make_gateway(model="MyHomeServer1")
+    pool = DecoderPool(hass, {"media_player.cast_1": 1})
+    runtime = MyHOMERuntimeData(gateway=gw, decoder_pool=pool)
+    z06 = _make_who22_zone(
+        hass, gw, where="06", output_area=None, entity_id="media_player.bath_06", runtime=runtime
+    )
+    hass.states.async_set("media_player.cast_1", MediaPlayerState.IDLE)
+
+    # Untracked zone is a safe no-op
+    pool.update_zone_environment("media_player.untracked", "3")
+    assert pool.environment_owner("3") is None
+
+    # Claim decoder on initial environment "0"
+    assert await pool.claim(z06.entity_id, environment="0") is not None
+    assert pool.environment_owner("0") == z06.entity_id
+
+    # While _announcing=True, incoming WHO=22 frame must NOT mutate _who22_output_area or pool environment
+    z06._announcing = True
+    z06.handle_event(OWNMessage.parse("*22*1#4#3*3#0#6##"))
+    assert z06._who22_output_area is None
+    assert pool.environment_owner("0") == z06.entity_id
+    assert pool.environment_owner("3") is None
+
+    # Once _announcing=False, learning output_area=3 syncs pool._environments -> "3"
+    z06._announcing = False
+    z06.handle_event(OWNMessage.parse("*22*1#4#3*3#0#6##"))
+    assert z06._who22_output_area == 3
+    assert z06._matrix_environment() == "3"
+    assert pool.environment_owner("3") == z06.entity_id
+    assert pool.environment_owner("0") is None
+
+    # Passing environment=None clears tracked environment
+    pool.update_zone_environment(z06.entity_id, None)
+    assert pool.environment_owner("3") is None
+    await pool.release(z06.entity_id)
+    z06._cancel_auto_off()
+    z06._cancel_pending_off()
+
+    # 3. _no_answer on disconnect delivery future discards pending WHO=22 disconnect echo
+    echoes_na: dict[str, Any] = {}
+    futs_na: list[asyncio.Future[float]] = []
+
+    async def _send_na(_cmd: Any) -> asyncio.Future[float]:
+        fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+        futs_na.append(fut)
+        return fut
+
+    await async_send_who22_route(
+        _send_na, "2", 1, routing_recent={}, who22_disconnect_echoes=echoes_na
+    )
+    assert "2" in echoes_na
+    futs_na[0]._no_answer = True  # type: ignore[attr-defined]
+    futs_na[0].set_result(time.monotonic())
+    futs_na[1].set_result(time.monotonic())
+    await asyncio.sleep(0)
+    assert "2" not in echoes_na
+
+
+async def test_who22_f441_multidecoder_restore_false_and_live_rename_restore(
+    hass: HomeAssistant,
+) -> None:
+    """WHO=22 2-channel F441 multi-decoder restore=False + live rename restore preserve WHO=22 frames and pool invariants."""
+    from custom_components.myhome.media_player_announce import (
+        AnnouncementCoordinator,
+        AnnouncementRequest,
+    )
+
+    gw = _make_gateway(model="MyHomeServer1")
+    pool = DecoderPool(hass, {"media_player.cast_1": 1, "media_player.cast_2": 2})
+    runtime = MyHOMERuntimeData(gateway=gw, decoder_pool=pool)
+    coord = AnnouncementCoordinator(hass, runtime, entry_title="MyHomeServer1")
+    runtime.announcement_coordinator = coord
+
+    opts = {
+        CONF_SOURCE_NAME.format(1): "Cast 1",
+        CONF_SOURCE_NAME.format(2): "Cast 2",
+        CONF_SOURCE_NAME.format(3): "FM Radio",
+    }
+    entry = MagicMock()
+    entry.entry_id = f"entry_{gw.mac.replace(':', '_')}"
+    entry.data = {CONF_MAC: gw.mac}
+    entry.options = opts
+    entry.runtime_data = runtime
+    # 2-channel F441: z11 (where=11) & z31 (where=31) share output_area=1; z41 (where=41) uses output_area=2
+    z11 = _make_who22_zone(
+        hass, gw, where="11", output_area=1, entity_id="media_player.living_11", entry=entry, runtime=runtime
+    )
+    z31 = _make_who22_zone(
+        hass, gw, where="31", output_area=1, entity_id="media_player.dining_31", entry=entry, runtime=runtime
+    )
+    z41 = _make_who22_zone(
+        hass, gw, where="41", output_area=2, entity_id="media_player.patio_41", entry=entry, runtime=runtime
+    )
+
+    hass.states.async_set("media_player.cast_1", MediaPlayerState.IDLE)
+    hass.states.async_set("media_player.cast_2", MediaPlayerState.IDLE)
+    z11._attr_state = MediaPlayerState.OFF
+    z31._attr_state = MediaPlayerState.ON
+    z31._attr_source = "Cast 2"
+    z31._active_decoder = "media_player.cast_2"
+    z41._attr_state = MediaPlayerState.ON
+    z41._attr_source = "Cast 2"
+
+    # z31 (output_area=1) leads group [z41 (output_area=2)] on cast_2; cast_1 is idle
+    assert await pool.claim(z31.entity_id, preferred_source=2, environment="1") == (
+        "media_player.cast_2",
+        2,
+    )
+    assert await pool.add_member(z31.entity_id, z41.entity_id, environment="2") == (
+        "media_player.cast_2",
+        2,
+    )
+    hass.states.async_set("media_player.cast_2", MediaPlayerState.PLAYING)
+
+    # 1. Target z11 (output_area=1) with restore=False:
+    #    - cast_1 borrowed; z31 silenced via WHO=22 turn_off and detached from cast_2
+    #    - cast_2 leadership transfers to z41 (output_area=2) without stopping cast_2!
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", new_callable=AsyncMock),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=(z11.entity_id,),
+                media_content_id="http://ha:8123/local/bell.mp3",
+                lead_in_ms=0,
+                restore=False,
+            )
+        )
+
+    sent_frames = [str(c.args[0]) for c in gw.send.call_args_list]
+    assert "*22*0#4#0*3#3#1##" in sent_frames  # z31 silenced with WHO=22 turn_off
+    assert "*22*1#4#1*2#1##" in sent_frames  # output_area=1 routed to cast_1 (S1)
+    assert z31._attr_state == MediaPlayerState.OFF
+    assert z31._active_decoder is None
+    assert pool.get_decoder_owner("media_player.cast_2") == z41.entity_id
+    assert z41._active_decoder == "media_player.cast_2"
+    assert z41._attr_state == MediaPlayerState.ON
+
+    # 2. Live entity rename mid-announcement on WHO=22 restores WHO=22 routing, volume, and power
+    gw.send.reset_mock()
+    z11._attr_state = MediaPlayerState.OFF
+    z11._attr_volume_level = 0.25
+    z11._attr_source = "FM Radio"
+
+    async def _rename_during_play(*_args: Any, **_kwargs: Any) -> None:
+        z11.entity_id = "media_player.living_renamed"
+        runtime.media_players.pop("media_player.living_11")
+        runtime.media_players["media_player.living_renamed"] = z11
+        await pool.rename_zone("media_player.living_11", "media_player.living_renamed")
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", side_effect=_rename_during_play),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.living_11",),
+                media_content_id="http://ha:8123/local/bell.mp3",
+                volume=0.8,
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+
+    restore_frames = [str(c.args[0]) for c in gw.send.call_args_list]
+    assert "*22*0#4#1*6##" in restore_frames
+    assert "*22*1#4#1*2#3##" in restore_frames  # WHO=22 route restored to FM Radio (S3)
+    assert "*22*0#4#0*3#1#1##" in restore_frames  # WHO=22 turn_off sent to renamed z11
+    assert z11._attr_state == MediaPlayerState.OFF
+    assert z11._attr_volume_level == 0.25
+    assert z11._announcing is False
+    for z in (z11, z31, z41):
+        z._cancel_auto_off()
+        z._cancel_pending_off()
+

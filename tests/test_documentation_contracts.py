@@ -1522,7 +1522,9 @@ async def test_announce_blueprint_recipe8_templates_and_doc_anchors(
         )
         assert "(lovelace_recipes.md#recipe-8-house-intercom-panel)" in media_md
         assert '<a id="recipe-8-house-intercom-panel"></a>' in recipes_md
-        assert "(known_limitations.md#sound-system-who-16-who-22)" in media_md
+        assert "(#who-22-room-amplifier-zones-myhomeserver1-f461-f460-3488)" in media_md
+        assert '<a id="who-22-room-amplifier-zones-myhomeserver1-f461-f460-3488"></a>' in media_md
+        assert "(media_player.md#who-22-room-amplifier-zones-myhomeserver1-f461-f460-3488)" in known_md
         assert '<a id="sound-system-who-16-who-22"></a>' in known_md
     finally:
         await hass.config_entries.async_unload(entry.entry_id)
