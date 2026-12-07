@@ -1164,7 +1164,14 @@ def evaluate_gateway_rows(summary: FixtureCorpusSummary) -> list[EvaluatedRow]:
 
         functional_whos = phys_whos - DIAGNOSTIC_ONLY_WHOS
 
-        if phys_rx > 0 and functional_whos:
+        if spec.unsupported_note:
+            status_cell = "⛔ **Unsupported (LAN)**"
+            mermaid_class = "needed"
+            active_in_harness = False
+            evidence_cell = spec.unsupported_note
+            target_cell = spec.missing_target
+            mermaid_subtitle = f"⛔ {spec.mermaid_title}<br/>(Unsupported over LAN · #1080)"
+        elif phys_rx > 0 and functional_whos:
             status_cell = "🟢 **Covered**"
             mermaid_class = "covered"
             active_in_harness = True
@@ -1207,13 +1214,6 @@ def evaluate_gateway_rows(summary: FixtureCorpusSummary) -> list[EvaluatedRow]:
             )
             target_cell = spec.missing_target
             mermaid_subtitle = f"🟡 {spec.mermaid_title}<br/>(Diagnostic WHOs only)"
-        elif spec.unsupported_note:
-            status_cell = "⛔ **Unsupported (LAN)**"
-            mermaid_class = "needed"
-            active_in_harness = False
-            evidence_cell = spec.unsupported_note
-            target_cell = spec.missing_target
-            mermaid_subtitle = f"⛔ {spec.mermaid_title}<br/>(Unsupported over LAN · #1080)"
         elif spec.deferred_note:
             status_cell = "🔴 **Deferred (v2.1+)**"
             mermaid_class = "needed"

@@ -68,7 +68,7 @@
         }
       },
       "unsupported_gateway": {
-        "title": "Niet-ondersteunde gateway gedetecteerd: {name}",
+        "title": "Niet-ondersteunde gateway gedetecteerd",
         "description": "De gateway op {host} is herkend als **{name}**{firmware_info}.\n\n**{name} wordt niet ondersteund voor lokale OpenWebNet-bediening via LAN.** BTicino beperkt de F460 tot de Home + Control-app en blokkeert OpenWebNet-subsystemen vanaf het LAN (`BlockWho`: WHO {blocked_whos}). Hoewel authenticatie slaagt, worden verlichting, raambedekkingen, klimaat, energie en audio **niet** ontdekt of bediend.\n\nVoor lokale OpenWebNet-integratie met Home Assistant levert BTicino de **F461** (of een andere ondersteunde OpenWebNet-gateway). Volgens de BTicino-documentatie zijn **F460 en F461 incompatibel in dezelfde installatie** en kunnen ze niet samen worden gebruikt.\n\nKies of u de installatie wilt annuleren of toch wilt doorgaan (alleen diagnostiek / niet-geblokkeerde CEN+):",
         "menu_options": {
           "cancel_unsupported_gateway": "Installatie annuleren (aanbevolen)",

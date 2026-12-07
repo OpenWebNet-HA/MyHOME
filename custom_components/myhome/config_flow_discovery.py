@@ -844,9 +844,10 @@ class ConfigFlowDiscoveryMixin:
         _title, data, _options = self._pending_entry
         model = str(data.get(CONF_NAME) or "Gateway")
         host = str(data.get(CONF_HOST) or "")
-        firmware = str(
-            data.get(CONF_FIRMWARE) or getattr(self.gateway_handler, "firmware", None) or ""
-        )
+        raw_firmware = data.get(CONF_FIRMWARE)
+        if _no_stored_firmware(raw_firmware):
+            raw_firmware = getattr(self.gateway_handler, "firmware", None)
+        firmware = "" if _no_stored_firmware(raw_firmware) else str(raw_firmware).strip()
         blocked_whos = gateway_remote_blocked_whos(
             model,
             host,

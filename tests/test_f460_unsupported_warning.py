@@ -1,12 +1,16 @@
 """Tests for BTicino F460 remote LAN unsupported-gateway warning and repair issue (#1080)."""
 from __future__ import annotations
 
+import json
 import logging
+import re
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from homeassistant import config_entries
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import issue_registry as ir
@@ -14,14 +18,22 @@ from OWNd.message import OWNGatewayDiagnosticEvent, OWNGatewayEvent
 from OWNd.profiles import F460Profile, GenericGatewayProfile
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.myhome.config_flow import GatewayIdentity
-from custom_components.myhome.const import DOMAIN
+from custom_components.myhome.config_flow import GatewayIdentity, MyhomeConfigFlow
+from custom_components.myhome.const import (
+    CONF_FIRMWARE,
+    CONF_SSDP_LOCATION,
+    CONF_UDN,
+    DOMAIN,
+    IDENTIFICATION_SSDP,
+)
 from custom_components.myhome.gateway import (
     MyHOMEGatewayHandler,
     gateway_remote_blocked_whos,
     is_remote_tcp_host,
 )
+from custom_components.myhome.identity import CodeReading, GatewayIdentityResolution
 from custom_components.myhome.repairs import (
+    ISSUE_GATEWAY_IDENTITY,
     ISSUE_UNSUPPORTED_GATEWAY,
     async_create_unsupported_gateway_issue,
     async_delete_unsupported_gateway_issue,
@@ -330,6 +342,19 @@ async def test_inband_who1013_correction_to_f460_raises_and_clears_repair(
     assert issue_reg.async_get_issue(DOMAIN, issue_id) is None
     assert handler._remote_blocked_warned is False
 
+    # Returning to LAN re-raises the issue, then switching model to F461 clears it.
+    handler.gateway.address = "192.0.2.60"
+    handler.sync_remote_blocked_gateway_issue()
+    assert issue_reg.async_get_issue(DOMAIN, issue_id) is not None
+    assert handler._remote_blocked_warned is True
+
+    handler._handle_gateway_identity_diagnostics(
+        OWNGatewayDiagnosticEvent.parse("*#1013**1*134*15*5*0##")
+    )
+    assert handler.model == "F461"
+    assert issue_reg.async_get_issue(DOMAIN, issue_id) is None
+    assert handler._remote_blocked_warned is False
+
     # Missing config_entry is a clean no-op.
     handler.config_entry = SimpleNamespace(entry_id=None)
     handler.sync_remote_blocked_gateway_issue()
@@ -347,3 +372,273 @@ async def test_inband_who1013_correction_to_f460_raises_and_clears_repair(
         issue_reg.async_get_issue(DOMAIN, f"{ISSUE_UNSUPPORTED_GATEWAY}_direct_entry")
         is None
     )
+
+
+def test_menu_titles_contain_no_intl_placeholders() -> None:
+    """HA Frontend renderMenuHeader() does not pass description_placeholders to menu titles."""
+    integration_dir = Path(__file__).resolve().parent.parent / "custom_components" / "myhome"
+    files = [
+        integration_dir / "strings.json",
+        *(integration_dir / "translations" / f"{lang}.json" for lang in ("en", "fr", "it", "nl")),
+    ]
+    placeholder_re = re.compile(r"\{[^{}]+\}")
+
+    def _iter_menu_steps(node: object, path: str = "") -> list[tuple[str, dict[str, object]]]:
+        found: list[tuple[str, dict[str, object]]] = []
+        if isinstance(node, dict):
+            if "menu_options" in node:
+                found.append((path, node))
+            for key, value in node.items():
+                found.extend(_iter_menu_steps(value, f"{path}.{key}" if path else str(key)))
+        return found
+
+    for path in files:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        step = data["config"]["step"]["unsupported_gateway"]
+        assert step["title"]
+        assert not placeholder_re.search(step["title"]), f"{path}: menu title has placeholder"
+        assert "{name}" in step["description"]
+        assert "{name}" in data["config"]["abort"]["unsupported_gateway"]
+
+        for step_path, menu_step in _iter_menu_steps(data):
+            title = str(menu_step.get("title") or "")
+            assert not placeholder_re.search(title), (
+                f"{path} ({step_path}): menu title {title!r} must not contain placeholders"
+            )
+
+
+@pytest.mark.asyncio
+async def test_config_flow_f460_firmware_placeholders_ignored(
+    hass: HomeAssistant,
+) -> None:
+    """Placeholder firmware values ('unknown', 'none', 'null') must not render '(firmware unknown)'."""
+    result = await _start_manual_flow(
+        hass,
+        address="192.0.2.60",
+        serial="00:03:50:f4:60:04",
+        model_name="F460",
+        identity=GatewayIdentity(None, "200", "132", False, "unknown"),
+    )
+    assert result["type"] == FlowResultType.MENU
+    assert result["step_id"] == "unsupported_gateway"
+    placeholders = result["description_placeholders"]
+    assert isinstance(placeholders, dict)
+    assert placeholders["firmware_info"] == ""
+
+    # When entry data holds a placeholder ('unknown'), fall back to gateway_handler.firmware.
+    flow = MyhomeConfigFlow()
+    flow.hass = hass
+    flow.gateway_handler = SimpleNamespace(firmware="2.0.18", profile=F460Profile())
+    flow._pending_entry = (
+        "F460 Gateway",
+        {"host": "192.0.2.60", "name": "F460", CONF_FIRMWARE: "unknown"},
+        {},
+    )
+    menu = await flow.async_step_unsupported_gateway()
+    assert menu["description_placeholders"]["firmware_info"] == " (firmware 2.0.18)"
+
+    # When both entry data and gateway_handler hold placeholders, omit firmware_info.
+    flow.gateway_handler = SimpleNamespace(firmware="null", profile=F460Profile())
+    flow._pending_entry = (
+        "F460 Gateway",
+        {"host": "192.0.2.60", "name": "F460", CONF_FIRMWARE: "none"},
+        {},
+    )
+    menu_none = await flow.async_step_unsupported_gateway()
+    assert menu_none["description_placeholders"]["firmware_info"] == ""
+
+
+@pytest.mark.asyncio
+async def test_stale_f460_repair_cleared_before_early_setup_failure(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Switching away from F460 clears a stale ERROR repair even if reload fails auth or times out."""
+    caplog.set_level(logging.WARNING, logger="custom_components.myhome")
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="F460 Gateway",
+        data={
+            "host": "192.0.2.60",
+            "port": 20000,
+            "mac": "00:03:50:f4:60:30",
+            "name": "F460",
+            "firmware": "2.0.18",
+        },
+        unique_id="00:03:50:f4:60:30",
+    )
+    entry.add_to_hass(hass)
+    issue_reg = ir.async_get(hass)
+    issue_id = f"{ISSUE_UNSUPPORTED_GATEWAY}_{entry.entry_id}"
+
+    # 1. Still LAN F460, unreachable -> ConfigEntryNotReady preserves existing repair without re-logging.
+    async_create_unsupported_gateway_issue(
+        hass, entry.entry_id, "F460 Gateway", "F460", "0, 1, 2, 4, 9, 14, 15, 18, 22, 29"
+    )
+    assert issue_reg.async_get_issue(DOMAIN, issue_id) is not None
+    caplog.clear()
+    with patch.object(
+        MyHOMEGatewayHandler, "test", AsyncMock(side_effect=TimeoutError("offline"))
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id) is False
+        await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert issue_reg.async_get_issue(DOMAIN, issue_id) is not None
+    assert not any(
+        "blocks remote LAN OpenWebNet traffic" in rec.message for rec in caplog.records
+    )
+
+    # 2. User switches model to F461, but replacement unit rejects old password -> ConfigEntryAuthFailed.
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, "name": "F461"}, title="F461 Gateway"
+    )
+    with patch.object(
+        MyHOMEGatewayHandler,
+        "test",
+        AsyncMock(return_value={"Success": False, "Message": "password_error"}),
+    ):
+        assert await hass.config_entries.async_reload(entry.entry_id) is False
+        await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert issue_reg.async_get_issue(DOMAIN, issue_id) is None
+
+    # 3. Re-seed F460 LAN repair, then switch host to loopback while unreachable -> ConfigEntryNotReady.
+    hass.config_entries.async_update_entry(
+        entry,
+        data={**entry.data, "name": "F460", "host": "127.0.0.1"},
+        title="F460 Gateway",
+    )
+    async_create_unsupported_gateway_issue(
+        hass, entry.entry_id, "F460 Gateway", "F460", "0, 1, 2, 4, 9, 14, 15, 18, 22, 29"
+    )
+    assert issue_reg.async_get_issue(DOMAIN, issue_id) is not None
+    with patch.object(
+        MyHOMEGatewayHandler, "test", AsyncMock(side_effect=TimeoutError("offline"))
+    ):
+        assert await hass.config_entries.async_reload(entry.entry_id) is False
+        await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert issue_reg.async_get_issue(DOMAIN, issue_id) is None
+
+
+@pytest.mark.asyncio
+async def test_ssdp_entry_reconfigured_to_f460_raises_and_clears_unsupported_repair(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An SSDP entry repointed to an F460 via Reconfigure raises unsupported_gateway_remote_blocked."""
+    caplog.set_level(logging.WARNING, logger="custom_components.myhome")
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="MyHomeServer1 Gateway",
+        data={
+            "host": "192.0.2.50",
+            "port": 20000,
+            "mac": "00:03:50:f4:60:40",
+            "name": "MyHomeServer1",
+            CONF_SSDP_LOCATION: "http://192.0.2.50:49152/description.xml",
+            CONF_UDN: "uuid:myhomeserver1-original",
+        },
+        unique_id="00:03:50:f4:60:40",
+    )
+    entry.add_to_hass(hass)
+
+    # Reconfigure preserves SSDP metadata (ssdp_location / udn) while pointing at the F460 IP.
+    with patch("custom_components.myhome.async_setup_entry", return_value=True):
+        init_res = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={
+                "source": config_entries.SOURCE_RECONFIGURE,
+                "entry_id": entry.entry_id,
+            },
+        )
+        assert init_res["type"] == FlowResultType.FORM
+        assert init_res["step_id"] == "reconfigure"
+        done_res = await hass.config_entries.flow.async_configure(
+            init_res["flow_id"],
+            {"host": "192.0.2.60", "port": 20000, "password": ""},
+        )
+        await hass.async_block_till_done()
+    assert done_res["type"] == FlowResultType.ABORT
+    assert done_res["reason"] == "reconfigure_successful"
+    assert entry.data["host"] == "192.0.2.60"
+    assert entry.data[CONF_SSDP_LOCATION] == "http://192.0.2.50:49152/description.xml"
+    assert entry.data[CONF_UDN] == "uuid:myhomeserver1-original"
+
+    handler = MyHOMEGatewayHandler(hass=hass, config_entry=entry)
+    assert handler.identification_source == IDENTIFICATION_SSDP
+
+    issue_reg = ir.async_get(hass)
+    unsupported_id = f"{ISSUE_UNSUPPORTED_GATEWAY}_{entry.entry_id}"
+    mismatch_id = f"{ISSUE_GATEWAY_IDENTITY}_{entry.entry_id}"
+
+    # F460 reports WHO=13 200 + WHO=1013 OBJECT_MODEL 132 -> SSDP keeps MyHomeServer1,
+    # records certain F460 conflict, and raises BOTH mismatch and unsupported_gateway repairs.
+    caplog.clear()
+    handler._handle_gateway_diagnostics(OWNGatewayEvent.parse("*#13**15*200##"))
+    handler._handle_gateway_identity_diagnostics(
+        OWNGatewayDiagnosticEvent.parse("*#1013**1*132*15*5*0##")
+    )
+    assert handler.model == "MyHomeServer1"
+    assert issue_reg.async_get_issue(DOMAIN, mismatch_id) is not None
+    unsupported = issue_reg.async_get_issue(DOMAIN, unsupported_id)
+    assert unsupported is not None
+    assert unsupported.severity == ir.IssueSeverity.ERROR
+    assert unsupported.translation_placeholders == {
+        "gateway": "MyHomeServer1 Gateway",
+        "model": "F460",
+        "blocked_whos": "0, 1, 2, 4, 9, 14, 15, 18, 22, 29",
+    }
+    warn_lines = [
+        rec.message
+        for rec in caplog.records
+        if "Gateway model `F460` blocks remote LAN OpenWebNet traffic" in rec.message
+    ]
+    assert len(warn_lines) == 1
+
+    # Re-syncing does not duplicate the warning.
+    handler.sync_remote_blocked_gateway_issue()
+    assert (
+        len(
+            [
+                rec
+                for rec in caplog.records
+                if "Gateway model `F460` blocks remote LAN OpenWebNet traffic" in rec.message
+            ]
+        )
+        == 1
+    )
+
+    # Switching to loopback clears the conflict-triggered repair issue too.
+    handler.gateway.address = "127.0.0.1"
+    handler.sync_remote_blocked_gateway_issue()
+    assert issue_reg.async_get_issue(DOMAIN, unsupported_id) is None
+    assert handler._remote_blocked_warned is False
+
+    # Back on LAN: re-raises, then resolving the conflict to MyHomeServer1 (67) clears it.
+    handler.gateway.address = "192.0.2.60"
+    handler.sync_remote_blocked_gateway_issue()
+    assert issue_reg.async_get_issue(DOMAIN, unsupported_id) is not None
+
+    handler._handle_gateway_identity_diagnostics(
+        OWNGatewayDiagnosticEvent.parse("*#1013**1*67*15*5*0##")
+    )
+    assert issue_reg.async_get_issue(DOMAIN, mismatch_id) is None
+    assert issue_reg.async_get_issue(DOMAIN, unsupported_id) is None
+    assert handler._remote_blocked_warned is False
+
+    # An uncertain (field-evidence) conflict reading must NOT raise the unsupported repair.
+    handler._identity_resolution = GatewayIdentityResolution(
+        model="MyHomeServer1",
+        source=IDENTIFICATION_SSDP,
+        conflict="uncertain conflict",
+        conflict_reading=CodeReading(
+            label="WHO=1013 OBJECT_MODEL",
+            code="132",
+            raw="1013-1-132",
+            models=("F460",),
+            basis="field evidence",
+            certain=False,
+            shared=False,
+        ),
+    )
+    handler.sync_remote_blocked_gateway_issue()
+    assert issue_reg.async_get_issue(DOMAIN, unsupported_id) is None

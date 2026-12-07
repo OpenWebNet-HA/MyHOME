@@ -291,6 +291,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> bo
         broadcast_resync=_broadcast_resync,
         reapply_actuator_locks=_reapply_actuator_locks,
     )
+    # Clear any stale F460 unsupported-gateway repair before gateway.test() so
+    # switching to a supported model or loopback does not leave an ERROR repair
+    # stuck if the replacement unit initially fails auth or is unreachable.
+    gateway.sync_remote_blocked_gateway_issue(allow_create=False)
     runtime = MyHOMERuntimeData(
         gateway=gateway,
         platforms=configured_platforms,
