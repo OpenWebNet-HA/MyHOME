@@ -518,10 +518,11 @@ def _is_ma_stream_url(hass: HomeAssistant, url: str) -> bool:
         addr = ipaddress.ip_address(host.split("%", 1)[0])
     except ValueError:
         addr = None
-    if addr is not None and (
-        addr.is_link_local or addr.is_multicast or addr.is_unspecified
-    ):
-        return False
+    if addr is not None:
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        if addr.is_link_local or addr.is_multicast or addr.is_unspecified:
+            return False
     return host in _trusted_ma_hosts(hass)
 
 
@@ -1391,7 +1392,9 @@ class AnnouncementCoordinator:
                     try:
                         await asyncio.shield(prior_cleanup)
                     except asyncio.CancelledError:
-                        if not prior_cleanup.cancelled():
+                        if not prior_cleanup.cancelled() or (
+                            cur_task is not None and cur_task.cancelling() > 0
+                        ):
                             raise
                 if self._is_stopped():
                     return
@@ -1990,6 +1993,11 @@ class AnnouncementCoordinator:
         finally:
             unsub()
 
+    def _resolve_zone_id(self, entity_id: str) -> str:
+        """Return the latest entity_id after any live pool renames."""
+        pool = self._runtime.decoder_pool
+        return pool.resolve_zone_id(entity_id) if pool is not None else entity_id
+
     async def _async_restore_hardware(
         self,
         request: AnnouncementRequest,
@@ -1998,12 +2006,27 @@ class AnnouncementCoordinator:
         snapshots: dict[str, ZoneAnnouncementSnapshot],
         mutations: _BusMutations,
         decoder_source: int,
+        affected_zones: Mapping[str, MyHOMEMediaPlayer] | None = None,
     ) -> None:
         """Queue and await SCS restore frames while ``_announcing`` remains armed."""
         for env in mutations.touched_envs:
             leader._evict_env_routing_recent(env, keep_source=None)
 
         futures: list[asyncio.Future[Any]] = []
+        fallback_zones: Mapping[str, MyHOMEMediaPlayer] = (
+            affected_zones if affected_zones is not None else {}
+        )
+        ext_off_resolved = {
+            self._resolve_zone_id(eid) for eid in self._externally_turned_off
+        }
+
+        def _lookup_zone(
+            snap_eid: str,
+        ) -> tuple[MyHOMEMediaPlayer | None, MyHOMEMediaPlayer | None]:
+            res_eid = self._resolve_zone_id(snap_eid)
+            live = self._runtime.media_players.get(res_eid)
+            hw = live if live is not None else fallback_zones.get(snap_eid)
+            return live, hw
 
         # 1. Restore matrix environment routing where original source != decoder_source.
         restored_sources: set[int] = set()
@@ -2022,10 +2045,10 @@ class AnnouncementCoordinator:
             if orig_src is not None and orig_src != decoder_source:
                 env_zone = next(
                     (
-                        z
+                        hw
                         for s in snapshots.values()
                         if s.environment == env
-                        and (z := self._runtime.media_players.get(s.entity_id)) is not None
+                        and (hw := _lookup_zone(s.entity_id)[1]) is not None
                     ),
                     None,
                 )
@@ -2041,61 +2064,63 @@ class AnnouncementCoordinator:
                 label = env_zone._source_label(orig_src)
                 for s in snapshots.values():
                     if s.environment == env:
-                        co_zone = self._runtime.media_players.get(s.entity_id)
+                        co_zone = _lookup_zone(s.entity_id)[0]
                         if co_zone is not None:
                             co_zone._attr_source = label
 
         # 2. Restore hardware volumes only on targeted zones whose volume we actually changed.
         if request.volume is not None:
-            for zone in target_zones:
-                if (
-                    zone.entity_id not in mutations.volume_changed_zones
-                    or self._runtime.media_players.get(zone.entity_id) is None
-                ):
+            for eid in sorted(mutations.volume_changed_zones):
+                snap = snapshots[eid]
+                live_zone, hw_zone = _lookup_zone(eid)
+                if hw_zone is None:
                     continue
-                snap = snapshots[zone.entity_id]
                 if snap.is_muted:
                     await self._async_send_frame(
-                        zone, OWNSoundCommand.set_volume(zone._where, 0), futures
+                        hw_zone, OWNSoundCommand.set_volume(hw_zone._where, 0), futures
                     )
-                    zone._attr_volume_level = 0.0
-                    zone._attr_is_volume_muted = True
+                    if live_zone is not None:
+                        live_zone._attr_volume_level = 0.0
+                        live_zone._attr_is_volume_muted = True
                 elif snap.volume_level is not None:
                     orig_hw = max(0, min(31, int(round(snap.volume_level * 31.0))))
                     await self._async_send_frame(
-                        zone, OWNSoundCommand.set_volume(zone._where, orig_hw), futures
+                        hw_zone, OWNSoundCommand.set_volume(hw_zone._where, orig_hw), futures
                     )
-                    zone._attr_volume_level = snap.volume_level
+                    if live_zone is not None:
+                        live_zone._attr_volume_level = snap.volume_level
 
         # 3. Restore amplifier power state only for mutations actually issued.
         for snap in snapshots.values():
-            restored_zone = self._runtime.media_players.get(snap.entity_id)
-            if restored_zone is None:
+            res_eid = self._resolve_zone_id(snap.entity_id)
+            live_zone, hw_zone = _lookup_zone(snap.entity_id)
+            if hw_zone is None:
                 continue
             if not snap.was_on or snap.was_parked:
                 if snap.entity_id in mutations.woken_zones or snap.had_pending_off:
                     await self._async_send_frame(
-                        restored_zone,
-                        OWNSoundCommand.turn_off(restored_zone._where),
+                        hw_zone,
+                        OWNSoundCommand.turn_off(hw_zone._where),
                         futures,
                         stamp_wake_echo=True,
                     )
-                restored_zone._attr_state = MediaPlayerState.OFF
-                restored_zone._parked = snap.was_parked
-                restored_zone._attr_is_volume_muted = snap.is_muted
-            elif snap.entity_id not in self._externally_turned_off:
+                if live_zone is not None:
+                    live_zone._attr_state = MediaPlayerState.OFF
+                    live_zone._parked = snap.was_parked
+                    live_zone._attr_is_volume_muted = snap.is_muted
+            elif live_zone is not None and res_eid not in ext_off_resolved:
                 if snap.entity_id in mutations.silenced_zones:
                     await self._async_send_frame(
-                        restored_zone,
-                        OWNSoundCommand.turn_off(restored_zone._where),
+                        live_zone,
+                        OWNSoundCommand.turn_off(live_zone._where),
                         futures,
                         stamp_wake_echo=True,
                     )
                     await self._async_send_frame(
-                        restored_zone, OWNSoundCommand.turn_on(restored_zone._where), futures
+                        live_zone, OWNSoundCommand.turn_on(live_zone._where), futures
                     )
-                restored_zone._attr_state = MediaPlayerState.ON
-                restored_zone._attr_is_volume_muted = snap.is_muted
+                live_zone._attr_state = MediaPlayerState.ON
+                live_zone._attr_is_volume_muted = snap.is_muted
 
         restore_deadline = max(ANNOUNCE_RESTORE_BUS_TIMEOUT, len(futures) * 2.5)
         await self._async_await_futures(
@@ -2115,6 +2140,9 @@ class AnnouncementCoordinator:
     ) -> bool:
         """Resume Music Assistant or direct Cast stream; return True if playback is active."""
         all_on_ids = [s.entity_id for s in snapshots.values() if s.was_on]
+        ext_off_resolved = {
+            self._resolve_zone_id(eid) for eid in self._externally_turned_off
+        }
 
         def _all_listeners_turned_off(listener_ids: Iterable[str] | None) -> bool:
             if listener_ids is not None:
@@ -2126,7 +2154,7 @@ class AnnouncementCoordinator:
             else:
                 on_ids = all_on_ids
             return bool(on_ids) and all(
-                eid in self._externally_turned_off for eid in on_ids
+                self._resolve_zone_id(eid) in ext_off_resolved for eid in on_ids
             )
 
         if upstream.ma_queue_entities:
@@ -2515,6 +2543,7 @@ class AnnouncementCoordinator:
                                         snapshots,
                                         mutations,
                                         decoder_source,
+                                        affected_zones=affected_zones,
                                     ),
                                 )
                                 if pool_books is not None:
@@ -2523,6 +2552,49 @@ class AnnouncementCoordinator:
                                         pool.restore_books(
                                             pool_books,
                                             valid_zones=self._runtime.media_players.keys(),
+                                        ),
+                                    )
+                            else:
+                                ext_off_bus = {
+                                    pool.resolve_zone_id(eid)
+                                    for eid in self._externally_turned_off
+                                }
+                                pending_off_bus = sorted(
+                                    {
+                                        pool.resolve_zone_id(eid)
+                                        for eid, snap in snapshots.items()
+                                        if snap.had_pending_off
+                                        and eid not in target_ids
+                                    }
+                                    - ext_off_bus
+                                )
+                                off_futures: list[asyncio.Future[Any]] = []
+                                for res_eid in pending_off_bus:
+                                    pzone = self._runtime.media_players.get(res_eid)
+                                    if pzone is not None:
+                                        await _best_effort(
+                                            "pending_off_turn_off",
+                                            self._async_send_frame(
+                                                pzone,
+                                                OWNSoundCommand.turn_off(
+                                                    pzone._where
+                                                ),
+                                                off_futures,
+                                                stamp_wake_echo=True,
+                                            ),
+                                        )
+                                        pzone._attr_state = MediaPlayerState.OFF
+                                if off_futures:
+                                    await _best_effort(
+                                        "pending_off_wait",
+                                        self._async_await_futures(
+                                            off_futures,
+                                            timeout=max(
+                                                ANNOUNCE_RESTORE_BUS_TIMEOUT,
+                                                len(off_futures) * 2.5,
+                                            ),
+                                            strict=False,
+                                            entity_id=leader.entity_id,
                                         ),
                                     )
                     finally:
@@ -2606,37 +2678,6 @@ class AnnouncementCoordinator:
                                         | rerouted_other_dec_resolved
                                         | removed_eids
                                     )
-                                    off_futures: list[asyncio.Future[Any]] = []
-                                    for res_eid in sorted(
-                                        pending_off_resolved - ext_off_resolved
-                                    ):
-                                        pzone = self._runtime.media_players.get(res_eid)
-                                        if pzone is not None:
-                                            await _best_effort(
-                                                "pending_off_turn_off",
-                                                self._async_send_frame(
-                                                    pzone,
-                                                    OWNSoundCommand.turn_off(
-                                                        pzone._where
-                                                    ),
-                                                    off_futures,
-                                                    stamp_wake_echo=True,
-                                                ),
-                                            )
-                                            pzone._attr_state = MediaPlayerState.OFF
-                                    if off_futures:
-                                        await _best_effort(
-                                            "pending_off_wait",
-                                            self._async_await_futures(
-                                                off_futures,
-                                                timeout=max(
-                                                    ANNOUNCE_RESTORE_BUS_TIMEOUT,
-                                                    len(off_futures) * 2.5,
-                                                ),
-                                                strict=False,
-                                                entity_id=leader.entity_id,
-                                            ),
-                                        )
                                     for res_eid in sorted(detach_eids):
                                         zone = self._runtime.media_players.get(res_eid)
                                         if zone is not None:
@@ -2695,17 +2736,21 @@ class AnnouncementCoordinator:
                                 )
                     if snapshots and not resumed and not self._is_stopped():
                         affected_dec_set = set(borrowed_decoders)
-                        for az in affected_zones.values():
+                        for res_eid in dict.fromkeys(
+                            pool.resolve_zone_id(eid) for eid in snapshots
+                        ):
+                            rearm_z = self._runtime.media_players.get(res_eid)
                             if (
-                                self._runtime.media_players.get(az.entity_id) is az
-                                and az._attr_state == MediaPlayerState.ON
+                                rearm_z is not None
+                                and rearm_z._attr_state == MediaPlayerState.ON
                                 and (
-                                    az_dec := az._active_decoder or az._stray_decoder()
+                                    az_dec := rearm_z._active_decoder
+                                    or rearm_z._stray_decoder()
                                 )
                                 in affected_dec_set
-                                and not az._is_decoder_pair_playing(az_dec)
+                                and not rearm_z._is_decoder_pair_playing(az_dec)
                             ):
-                                az_target = az._streaming_target(az_dec) or az_dec
+                                az_target = rearm_z._streaming_target(az_dec) or az_dec
                                 pair_paused = any(
                                     (st := self._hass.states.get(eid)) is not None
                                     and st.state == MediaPlayerState.PAUSED
@@ -2716,7 +2761,7 @@ class AnnouncementCoordinator:
                                     if pair_paused
                                     else MediaPlayerState.IDLE
                                 )
-                                az._apply_decoder_state(rearm_state, az_dec)
+                                rearm_z._apply_decoder_state(rearm_state, az_dec)
                 finally:
                     if self._cleanup_task is asyncio.current_task():
                         self._cleanup_task = None

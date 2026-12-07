@@ -1395,6 +1395,10 @@ async def test_borrowed_decoder_guards_and_restore_books_rename_delete(hass):
     assert pool.is_borrowed("media_player.nonexistent") is False
 
     # All concurrent mutation paths must refuse to touch borrowed dec1's owner/group
+    hass.states.async_set("media_player.zone_11", MediaPlayerState.PAUSED)
+    assert pool.environment_owner("1") == "media_player.zone_11"
+    assert await pool.claim("media_player.zone_11", preferred_source=2, environment="1") is None
+    assert await pool.claim("media_player.zone_21", preferred_source=2, environment="2") is None
     assert await pool.release("media_player.zone_11") is None
     assert await pool.release("media_player.zone_21") is None
     assert await pool.remove_member("media_player.zone_21") is None

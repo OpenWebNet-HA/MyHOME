@@ -902,6 +902,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
         jobs: list[tuple[Any, AnnouncementRequest]] = []
         unconfigured_entries: list[Any] = []
+        incompatible_entries: list[Any] = []
         raw_pre = call.data.get("pre_announce_url")
         pre_url = (
             raw_pre.strip() if isinstance(raw_pre, str) and raw_pre.strip() else None
@@ -935,6 +936,18 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                     )
                 unconfigured_entries.append(entry)
                 continue
+            first_zone = runtime.media_players.get(matched[0])
+            compat_check = getattr(first_zone, "_has_announce_compatible_decoder", None)
+            if callable(compat_check) and compat_check(pool) is False:
+                if any(eid in explicit_ids for eid in matched):
+                    raise ServiceValidationError(
+                        f"No stream-compatible decoders are available on gateway {entry.title} for announcement.",
+                        translation_domain=DOMAIN,
+                        translation_key="announce_no_compatible_decoders",
+                        translation_placeholders={"gateway": entry.title},
+                    )
+                incompatible_entries.append(entry)
+                continue
             jobs.append(
                 (
                     coord,
@@ -958,6 +971,14 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             )
 
         if not jobs:
+            if incompatible_entries:
+                first_entry = incompatible_entries[0]
+                raise ServiceValidationError(
+                    f"No stream-compatible decoders are available on gateway {first_entry.title} for announcement.",
+                    translation_domain=DOMAIN,
+                    translation_key="announce_no_compatible_decoders",
+                    translation_placeholders={"gateway": first_entry.title},
+                )
             if unconfigured_entries:
                 first_entry = unconfigured_entries[0]
                 raise ServiceValidationError(

@@ -456,11 +456,15 @@ class DecoderAllocationMixin:
         """Return every zone outside ``exclude`` actively streaming from a decoder in ``environment``."""
         active = []
         for zone, zone_environment in self._environments.items():
+            zone_dec = self.get_assignment(zone)
             if (
                 zone_environment == environment
                 and zone not in exclude
-                and self.get_assignment(zone) is not None
+                and zone_dec is not None
             ):
+                if zone_dec in self._borrowed_decoders:
+                    active.append(zone)
+                    continue
                 state = self._hass.states.get(zone)
                 state_val = state.state if state else None
                 if state_val not in (

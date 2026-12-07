@@ -1127,7 +1127,8 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         self._attr_is_volume_muted = mute
 
         # Propagate mute to decoder only when this zone is not leading a group
-        if self._active_decoder:
+        # and not currently participating in an active announcement.
+        if self._active_decoder and not self._announcing:
             pool = self._get_pool()
             members = pool.get_members(self.entity_id) if pool else []
             if not (isinstance(members, list) and members):
@@ -1321,6 +1322,9 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                 self._selected_source_while_off = None
                 self._attr_state = MediaPlayerState.OFF
                 if self._announcing:
+                    self._parked = False
+                    self._wake_pending = False
+                    self._announce_hold_state = None
                     runtime = self._runtime_data
                     if runtime is not None and runtime.announcement_coordinator is not None:
                         runtime.announcement_coordinator.record_external_off(self.entity_id)

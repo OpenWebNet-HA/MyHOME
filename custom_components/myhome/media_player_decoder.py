@@ -275,6 +275,8 @@ class ZoneDecoderLayer(ZoneSourceLayer):
         Args:
             service: HA service name e.g. ``"media_pause"``.
         """
+        if self._announcing:
+            return
         pool = self._get_pool()
         if pool:
             leader_id = pool.get_leader(self.entity_id)
@@ -288,7 +290,7 @@ class ZoneDecoderLayer(ZoneSourceLayer):
                 return
 
         eff_dec = self._effective_decoder
-        if eff_dec:
+        if eff_dec and not (pool is not None and pool.is_borrowed(eff_dec)):
             if service == "media_stop":
                 await self._async_stop_decoder(eff_dec)
                 return

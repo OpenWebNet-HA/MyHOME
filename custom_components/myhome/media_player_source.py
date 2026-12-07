@@ -155,7 +155,7 @@ class ZoneSourceLayer(ZoneBase):
         instance a decoder slot saved as ``0`` by an older options form), or
         the zone has no routing address (see :func:`routing_address`).
         """
-        if not 1 <= source_num <= CONF_SOURCE_SLOTS:
+        if isinstance(source_num, bool) or not 1 <= source_num <= CONF_SOURCE_SLOTS:
             return None
         route = routing_address(self._where, source_num)
         if route is None:

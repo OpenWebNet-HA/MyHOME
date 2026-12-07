@@ -1192,7 +1192,8 @@ async def test_announce_service_schema_and_validation(
     entry_gw2.runtime_data.decoder_pool = DecoderPool(hass, {"media_player.dec2": 1})
     entry_gw2.runtime_data.announcement_coordinator = coord2
 
-    # Unconfigured third gateway does NOT poison entity_id: "all" / area_id, while explicit targeting still raises
+    # Unconfigured third gateway & incompatible-only fourth gateway do NOT poison
+    # entity_id: "all" / area_id, while explicit targeting still raises
     gw3_mock = MagicMock()
     gw3_mock.close_listener = AsyncMock(return_value=True)
     entry_gw3 = attach_gateway("00:03:50:11:11:04", gw3_mock)
@@ -1200,6 +1201,20 @@ async def test_announce_service_schema_and_validation(
     entry_gw3.runtime_data.media_players["media_player.z3_nodec"] = _mock_zone(
         "media_player.z3_nodec"
     )
+
+    gw4_mock = MagicMock()
+    gw4_mock.close_listener = AsyncMock(return_value=True)
+    entry_gw4 = attach_gateway("00:03:50:11:11:05", gw4_mock)
+    entry_gw4.mock_state(hass, ConfigEntryState.LOADED)
+    z4_incompat = _mock_zone("media_player.z4_incompat")
+    z4_incompat._has_announce_compatible_decoder = MagicMock(return_value=False)
+    entry_gw4.runtime_data.media_players["media_player.z4_incompat"] = z4_incompat
+    coord4 = MagicMock()
+    coord4._is_stopped.return_value = False
+    coord4.async_announce = AsyncMock()
+    coord4.async_stop = AsyncMock()
+    entry_gw4.runtime_data.decoder_pool = DecoderPool(hass, {"media_player.dec4": 1})
+    entry_gw4.runtime_data.announcement_coordinator = coord4
 
     await hass.services.async_call(
         DOMAIN,
@@ -1295,6 +1310,16 @@ async def test_announce_service_schema_and_validation(
         )
     assert exc_explicit_gw3.value.translation_key == "announce_no_decoders"
 
+    with pytest.raises(ServiceValidationError) as exc_explicit_gw4:
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_ANNOUNCE,
+            {"entity_id": ["media_player.z1", "media_player.z4_incompat"], "message": "Hi"},
+            blocking=True,
+        )
+    assert exc_explicit_gw4.value.translation_key == "announce_no_compatible_decoders"
+    coord4.async_announce.assert_not_awaited()
+
     # 7. Audit #6: partial multi-gateway failure awaits sibling task cleanly before re-raising
     gw2_finished = False
 
@@ -1347,19 +1372,24 @@ async def test_announce_service_schema_and_validation(
         await call_task
     assert gw_cancelled == 2
 
-    # 9. area_id target spanning configured GW1 + unconfigured GW3 succeeds on GW1 (and exercises no-entity_id path)
+    # 9. area_id target spanning configured GW1 + unconfigured GW3 + incompatible GW4 succeeds on GW1
     from homeassistant.helpers import area_registry as ar
     from homeassistant.helpers import entity_registry as er
 
     area_reg = ar.async_get(hass)
     ent_reg = er.async_get(hass)
     living = area_reg.async_get_or_create("Living")
+    incompat_only_area = area_reg.async_get_or_create("IncompatOnly")
     e_z1 = ent_reg.async_get_or_create("media_player", DOMAIN, "uid_z1", suggested_object_id="z1")
     e_z3 = ent_reg.async_get_or_create(
         "media_player", DOMAIN, "uid_z3_nodec", suggested_object_id="z3_nodec"
     )
+    e_z4 = ent_reg.async_get_or_create(
+        "media_player", DOMAIN, "uid_z4_incompat", suggested_object_id="z4_incompat"
+    )
     ent_reg.async_update_entity(e_z1.entity_id, area_id=living.id)
     ent_reg.async_update_entity(e_z3.entity_id, area_id=living.id)
+    ent_reg.async_update_entity(e_z4.entity_id, area_id=incompat_only_area.id)
     coord1.async_announce = AsyncMock()
     await hass.services.async_call(
         DOMAIN,
@@ -1369,7 +1399,16 @@ async def test_announce_service_schema_and_validation(
     )
     coord1.async_announce.assert_awaited_once()
     assert coord1.async_announce.await_args.args[0].target_zones == ("media_player.z1",)
-    for e in (entry_legacy, entry_stopping, entry_gw1, entry_gw2, entry_gw3):
+
+    with pytest.raises(ServiceValidationError) as exc_incompat_area:
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_ANNOUNCE,
+            {"area_id": incompat_only_area.id, "message": "Only incompatible"},
+            blocking=True,
+        )
+    assert exc_incompat_area.value.translation_key == "announce_no_compatible_decoders"
+    for e in (entry_legacy, entry_stopping, entry_gw1, entry_gw2, entry_gw3, entry_gw4):
         e.mock_state(hass, ConfigEntryState.NOT_LOADED)
 
 

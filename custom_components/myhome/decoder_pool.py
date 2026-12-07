@@ -342,6 +342,8 @@ class DecoderPool(DecoderAllocationMixin):
         displaced_owner: str | None = None
         claimed: tuple[str, int] | None = None
         async with self._books():
+            if self._is_zone_on_borrowed_decoder(zone_entity_id):
+                return None
             for dec_id, owner in self._assignments.items():
                 if owner == zone_entity_id and dec_id not in self._borrowed_decoders:
                     LOGGER.debug(
