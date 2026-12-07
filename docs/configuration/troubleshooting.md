@@ -33,6 +33,13 @@ Home Assistant opens the reauth flow itself; enter the OpenWebNet password confi
 
 The model decides pacing and which subsystems are queried. See [How the gateway model is identified](gateway-identification.md): SSDP is authoritative, a manual choice is corrected when the WHO 13 device type contradicts it with an official code, and a repair issue asks you to confirm otherwise. Open **Configure** (Options Flow) on the integration card to set the hardware `model` explicitly (**⋮ → Reconfigure** updates `host`, `port`, and `password`). If the diagnostics show an unknown `who13_code`, please attach the download to an issue so the code can be documented.
 
+### BTicino F460 connects and authenticates, but discovers no lights, shutters, or climate entities
+
+Log: `Gateway model 'F460' blocks remote LAN OpenWebNet traffic (BlockWho: 0, 1, 2, 4, 9, 14, 15, 18, 22, 29)` and/or `Gateway rejected status request *#1*0## (NACK, 0 response(s))`; Repair issue: `unsupported_gateway_remote_blocked`.
+
+- **Cause**: BTicino's **F460** is exclusively for the **Home + Control** app and does **not** support OpenWebNet over LAN ([#1080](https://github.com/OpenWebNet-HA/MyHOME/issues/1080)). Even though TCP port `20000`, HMAC-SHA256 authentication, and gateway identification (`WHO=1013` `OBJECT_MODEL = 132`, firmware `2.0.12` / `2.0.18`) succeed, stock F460 firmware blocks `WHO 0, 1, 2, 4, 9, 14, 15, 18, 22, 29` (`BlockWho`) for every non-localhost client, so the gateway rejects status queries with `*#*0##` and suppresses bus events.
+- **Resolution**: There is no software setting or profile change that enables LAN OpenWebNet on a stock F460. For Home Assistant, replace the F460 with a **BTicino F461** (the dedicated third-party OpenWebNet server — note that per BTicino `ST-00002702`, **F460 and F461 cannot coexist on the same installation**) or use another supported OpenWebNet gateway (`F454`, `F455`, `F459`, `MyHomeServer1`, `MH202`, etc.). See [Hardware Compatibility](../getting-started/hardware-compatibility.md).
+
 ### `No module named 'custom_components.myhome.backup'`
 
 A backup folder inside `/config/custom_components/` is loaded as an integration. Move it out:

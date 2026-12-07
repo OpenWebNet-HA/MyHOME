@@ -106,6 +106,7 @@ class GatewayRoadmapRowSpec:
     covered_note: str
     missing_target: str
     deferred_note: str = ""
+    unsupported_note: str = ""
     optional_submodel_families: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
@@ -173,12 +174,20 @@ GATEWAY_ROADMAP_ROWS: tuple[GatewayRoadmapRowSpec, ...] = (
     ),
     GatewayRoadmapRowSpec(
         key="f460",
-        display_name="**F460 Web Server**",
+        display_name="**F460 Web Server** *(Unsupported over LAN)*",
         mermaid_id="GW_F460",
         mermaid_title="F460",
         models=("F460",),
         covered_note="*None needed — DIN Ethernet Web Server plant active in CI.*",
-        missing_target="**Production plant trace**: Physical WHO 1013 & OpenWebNet capture from an F460 gateway (oracle-verified on `020012`).",
+        missing_target=(
+            "*Not applicable — use BTicino **F461** (mutually exclusive with F460 per "
+            "`ST-00002702`) or another supported OpenWebNet gateway.*"
+        ),
+        unsupported_note=(
+            "Home + Control only — stock `cfg/openserver` sets `BlockWho` on all non-localhost "
+            "LAN clients (emulated `020012` & live fw `2.0.18`, "
+            "[#1080](https://github.com/OpenWebNet-HA/MyHOME/issues/1080))"
+        ),
     ),
     GatewayRoadmapRowSpec(
         key="f461",
@@ -1198,6 +1207,13 @@ def evaluate_gateway_rows(summary: FixtureCorpusSummary) -> list[EvaluatedRow]:
             )
             target_cell = spec.missing_target
             mermaid_subtitle = f"🟡 {spec.mermaid_title}<br/>(Diagnostic WHOs only)"
+        elif spec.unsupported_note:
+            status_cell = "⛔ **Unsupported (LAN)**"
+            mermaid_class = "needed"
+            active_in_harness = False
+            evidence_cell = spec.unsupported_note
+            target_cell = spec.missing_target
+            mermaid_subtitle = f"⛔ {spec.mermaid_title}<br/>(Unsupported over LAN · #1080)"
         elif spec.deferred_note:
             status_cell = "🔴 **Deferred (v2.1+)**"
             mermaid_class = "needed"

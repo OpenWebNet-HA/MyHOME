@@ -569,6 +569,54 @@ class GatewayIdentityMixin:
         else:
             self._set_conflict(None, entry_id)
         self._sync_device_registry_model(model)
+        self.sync_remote_blocked_gateway_issue()
+
+    def sync_remote_blocked_gateway_issue(self) -> None:
+        """Create or clear the unsupported remote-blocked gateway repair issue (e.g. F460 over LAN)."""
+        from . import gateway as _gw
+
+        entry = getattr(self, "config_entry", None)
+        entry_id = getattr(entry, "entry_id", None)
+        if not isinstance(entry_id, str) or not entry_id:
+            return
+        host = getattr(self.gateway, "host", None) or getattr(self, "host", None)
+        model = str(getattr(self.gateway, "model_name", None) or getattr(self, "model", "") or "")
+        firmware = getattr(self.gateway, "firmware", None)
+        profile_fn = getattr(self, "_effective_profile", None)
+        effective_profile = (
+            profile_fn() if callable(profile_fn) else getattr(self.gateway, "profile", None)
+        )
+        blocked_whos = _gw.gateway_remote_blocked_whos(
+            model,
+            str(host) if host is not None else None,
+            firmware if isinstance(firmware, str) else None,
+            profile=effective_profile,
+        )
+        if blocked_whos:
+            gateway_title = str(getattr(entry, "title", None) or model or "MyHOME Gateway")
+            whos_text = ", ".join(str(w) for w in blocked_whos)
+            if not getattr(self, "_remote_blocked_warned", False):
+                self._remote_blocked_warned = True
+                getattr(_gw, "LOGGER").warning(
+                    "%s Gateway model `%s` blocks remote LAN OpenWebNet traffic (BlockWho: %s). "
+                    "Lights, shutters, climate, energy, and audio cannot be discovered or controlled "
+                    "over LAN on this gateway. BTicino F460 is for Home + Control only; use BTicino "
+                    "F461 (incompatible alongside F460 on the same installation) or another "
+                    "supported OpenWebNet gateway.",
+                    self.log_id,
+                    model,
+                    whos_text,
+                )
+            _gw.async_create_unsupported_gateway_issue(
+                self.hass,
+                entry_id,
+                gateway_name=gateway_title,
+                model=model,
+                blocked_whos=whos_text,
+            )
+            return
+        self._remote_blocked_warned = False
+        _gw.async_delete_unsupported_gateway_issue(self.hass, entry_id)
 
     def _apply_model(self, model: str) -> None:
         """Make ``model`` the entry's model: handler, profile, log id, config entry and title."""

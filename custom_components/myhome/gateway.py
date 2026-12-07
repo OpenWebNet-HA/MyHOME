@@ -77,9 +77,11 @@ from .repairs import (
     async_create_identity_issue,
     async_create_unconfigured_timezone_issue,
     async_create_unknown_model_issue,
+    async_create_unsupported_gateway_issue,
     async_delete_identity_issue,
     async_delete_unconfigured_timezone_issue,
     async_delete_unknown_model_issue,
+    async_delete_unsupported_gateway_issue,
 )
 from .topology import (
     DOOR_ENTRY_AV_MODELS,
@@ -131,16 +133,20 @@ __all__ = [
     "async_create_identity_issue",
     "async_create_unconfigured_timezone_issue",
     "async_create_unknown_model_issue",
+    "async_create_unsupported_gateway_issue",
     "async_delete_identity_issue",
     "async_delete_unconfigured_timezone_issue",
     "async_delete_unknown_model_issue",
+    "async_delete_unsupported_gateway_issue",
     "async_dispatcher_send",
     "command_session_default",
     "command_session_limit",
     "dr",
     "er",
     "gateway_emits_cover_pre_move_stop",
+    "gateway_remote_blocked_whos",
     "get_gateway_profile",
+    "is_remote_tcp_host",
     "read_who13",
     "read_who1013",
     "resolve_gateway_identity",
@@ -227,6 +233,35 @@ def command_session_default(model: str | None) -> int:
     default = int(getattr(profile, "default_command_sessions", 1))
     limit = command_session_limit(model)
     return max(1, min(default, limit) if limit is not None else 1)
+
+
+def is_remote_tcp_host(host: str | None) -> bool:
+    """Return True when ``host`` is a non-loopback LAN address."""
+    cleaned = str(host or "").strip().lower()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    return bool(cleaned) and cleaned not in ("127.0.0.1", "::1", "localhost")
+
+
+def gateway_remote_blocked_whos(
+    model: str | None,
+    host: str | None,
+    firmware: str | None = None,
+    *,
+    profile: Any = None,
+) -> tuple[int, ...]:
+    """Return sorted WHO codes blocked over non-loopback LAN TCP (e.g. F460 ``BlockWho``)."""
+    if not is_remote_tcp_host(host):
+        return ()
+    resolved_profile = profile
+    if resolved_profile is None or isinstance(resolved_profile, GenericGatewayProfile):
+        model_key = _resolve_model_key(model, profile=resolved_profile)
+        lookup_model = model_key if model_key in _ZONE_REQUEST_MODELS else model
+        resolved_profile = _profile_for_model(lookup_model, firmware)
+    remote_blocked = getattr(resolved_profile, "remote_blocked_who", ())
+    if not isinstance(remote_blocked, (tuple, list, set, frozenset)) or not remote_blocked:
+        return ()
+    return tuple(sorted(int(w) for w in remote_blocked))
 
 
 AVAILABILITY_GRACE = 60
@@ -745,6 +780,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
     _cancel_listener_handle: asyncio.Handle | None = None
     _event_trace_open: bool = False
     _event_trace_disconnects: int = 0
+    _remote_blocked_warned: bool = False
 
     def __init__(
         self,
@@ -784,6 +820,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         # Set when the gateway refused the stored password while the entry was loaded.
         self._auth_refused = False
         self._auth_refused_session: str | None = None
+        self._remote_blocked_warned: bool = False
         self._cancel_listener_handle: asyncio.Handle | None = None
         self.listening_worker: asyncio.Task[None] | None = None
         self.bus_monitor = BusMonitor()
@@ -1754,10 +1791,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
 
     def _is_remote_tcp(self) -> bool:
         """Return True when the gateway is reached over a non-loopback LAN address."""
-        host = str(getattr(self.gateway, "host", None) or getattr(self, "host", None) or "").strip().lower()
-        if host.startswith("[") and host.endswith("]"):
-            host = host[1:-1]
-        return bool(host) and host not in ("127.0.0.1", "::1", "localhost")
+        host = getattr(self.gateway, "host", None) or getattr(self, "host", None)
+        return is_remote_tcp_host(str(host) if host is not None else None)
 
     def profile_supports_who(self, who: int) -> bool:
         """Return whether this gateway's profile supports receiving/handling ``who``."""

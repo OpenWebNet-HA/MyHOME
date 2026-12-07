@@ -168,8 +168,9 @@ Two repair issues exist for this:
 
 - **Gateway model mismatch for …** (`gateway_identity_mismatch`) — the reported and configured models disagree and the integration is *not* sure enough to act. It names the code, what the specification or field evidence says it means, and how to fix it via **Configure** (Options Flow; **Reconfigure** updates `host`/`port`/`password`) if the reported model is what you own.
 - **Gateway model corrected to …** (`gateway_identity_corrected`) — a manually chosen model was contradicted by an official 2006 code or by a catalogue `WHO=1013` OBJECT_MODEL and was corrected; open **Configure** (Options Flow) if you need to override the model manually.
+- **Unsupported gateway …: OpenWebNet blocked over LAN** (`unsupported_gateway_remote_blocked`) — the gateway was recognized (for example via `WHO=1013` `OBJECT_MODEL = 132` for **BTicino F460**) as a model whose stock firmware blocks remote LAN OpenWebNet subsystems (`BlockWho`). During initial setup the Config Flow also pauses on an explicit warning step so you can cancel before creating a non-functional entry.
 
-Neither issue is raised twice for the same finding, and a mismatch issue is withdrawn automatically if the gateway later reports a code that no longer contradicts.
+Neither identity issue is raised twice for the same finding, and both mismatch and unsupported-gateway issues are withdrawn automatically if the gateway identity or host changes to a supported setup.
 
 ---
 

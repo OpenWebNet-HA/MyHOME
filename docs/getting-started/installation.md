@@ -8,7 +8,10 @@ This guide covers installing and updating the **MyHOME** integration in Home Ass
 
 - **Home Assistant**: Home Assistant Core 2026.8 or newer.
 - **Python Runtime**: Python 3.14+ (or official Home Assistant OS / Container).
-- **Physical Gateway**: An OpenWebNet IP gateway (F454, F455, F461, MyHomeServer1, MH200, MH200N, MH201, MH202, H4890/AM4890, H/L4684, F452/F453/F453AV) connected via local Ethernet.
+- **Physical Gateway**: An OpenWebNet IP gateway (F454, F455, F459, F461, MyHomeServer1, 3488, MH200, MH200N, MH201, MH202, H4890/AM4890, H/L4684, F452/F453/F453AV) connected via local Ethernet.
+
+> [!WARNING]
+> **BTicino F460 is NOT supported over LAN**: The **F460** is exclusively for the Legrand/BTicino **Home + Control** app and blocks remote LAN OpenWebNet subsystems (`BlockWho`, confirmed live on firmware `2.0.18`, [#1080](https://github.com/OpenWebNet-HA/MyHOME/issues/1080)). Use a **BTicino F461** (third-party OpenWebNet server — note that F460 and F461 cannot coexist on the same installation per BTicino `ST-00002702`) or another supported gateway listed in [Hardware Compatibility](hardware-compatibility.md).
 
 ---
 

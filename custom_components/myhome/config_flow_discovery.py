@@ -38,7 +38,11 @@ from .const import (
     DOMAIN,
     LOGGER,
 )
-from .gateway import _profile_for_model, command_session_default
+from .gateway import (
+    _profile_for_model,
+    command_session_default,
+    gateway_remote_blocked_whos,
+)
 from .identity import (
     UNTRUSTED_MODEL_LABELS,
     CodeReading,
@@ -701,6 +705,28 @@ class ConfigFlowDiscoveryMixin:
                 CONF_WORKER_COUNT: command_session_default(gateway.model_name),
             }
 
+            blocked_whos = gateway_remote_blocked_whos(
+                gateway.model_name,
+                gateway.address,
+                gateway.firmware,
+                profile=getattr(gateway, "profile", None),
+            )
+            if blocked_whos:
+                LOGGER.warning(
+                    "Recognized %s at %s:%s, which blocks remote LAN OpenWebNet subsystems (%s); "
+                    "showing unsupported-gateway warning in config flow",
+                    gateway.model_name,
+                    gateway.address,
+                    gateway.port,
+                    ", ".join(str(w) for w in blocked_whos),
+                )
+                self._pending_entry = (
+                    f"{gateway.model_name} Gateway",
+                    _new_entry_data,
+                    _new_entry_options,
+                )
+                return await self.async_step_unsupported_gateway()
+
             if self._bus_primaries():  # type: ignore[attr-defined]
                 self._pending_entry = (
                     f"{gateway.model_name} Gateway",
@@ -809,6 +835,65 @@ class ConfigFlowDiscoveryMixin:
             gateway.profile = _profile_for_model(model, gateway.firmware)
             gateway._log_id = f"[{model} gateway - {gateway.host}]"  # pylint: disable=protected-access
         return resolution.source
+
+    async def async_step_unsupported_gateway(
+        self, user_input: dict[str, typing.Any] | None = None
+    ) -> typing.Any:
+        """Warn when the recognized gateway blocks remote LAN OpenWebNet traffic (e.g. F460)."""
+        assert self._pending_entry is not None
+        _title, data, _options = self._pending_entry
+        model = str(data.get(CONF_NAME) or "Gateway")
+        host = str(data.get(CONF_HOST) or "")
+        firmware = str(
+            data.get(CONF_FIRMWARE) or getattr(self.gateway_handler, "firmware", None) or ""
+        )
+        blocked_whos = gateway_remote_blocked_whos(
+            model,
+            host,
+            firmware or None,
+            profile=getattr(self.gateway_handler, "profile", None),
+        )
+        return self.async_show_menu(  # type: ignore[attr-defined]
+            step_id="unsupported_gateway",
+            menu_options=[
+                "cancel_unsupported_gateway",
+                "confirm_unsupported_gateway",
+            ],
+            description_placeholders={
+                CONF_HOST: host,
+                CONF_NAME: model,
+                "firmware_info": f" (firmware {firmware})" if firmware else "",
+                "blocked_whos": ", ".join(str(w) for w in blocked_whos),
+            },
+        )
+
+    async def async_step_cancel_unsupported_gateway(
+        self, user_input: dict[str, typing.Any] | None = None
+    ) -> typing.Any:
+        """Abort setup when the user cancels after the unsupported-gateway warning."""
+        assert self._pending_entry is not None
+        _title, data, _options = self._pending_entry
+        model = str(data.get(CONF_NAME) or "Gateway")
+        self._pending_entry = None
+        return self.async_abort(  # type: ignore[attr-defined]
+            reason="unsupported_gateway",
+            description_placeholders={CONF_NAME: model},
+        )
+
+    async def async_step_confirm_unsupported_gateway(
+        self, user_input: dict[str, typing.Any] | None = None
+    ) -> typing.Any:
+        """Continue setup after the user explicitly acknowledges the unsupported-gateway warning."""
+        assert self._pending_entry is not None
+        title, data, options = self._pending_entry
+        if self._bus_primaries():  # type: ignore[attr-defined]
+            return await self.async_step_bus_topology()  # type: ignore[attr-defined]
+        self._pending_entry = None
+        return self.async_create_entry(  # type: ignore[attr-defined]
+            title=title,
+            data=data,
+            options=options,
+        )
 
     async def async_step_port(self, user_input=None, errors=None):  # type: ignore
         """Port information for the gateway is missing."""

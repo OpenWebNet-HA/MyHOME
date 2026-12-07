@@ -366,6 +366,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> bo
     )
 
     gateway.device_registry_id = gateway_device_entry.id
+    gateway.sync_remote_blocked_gateway_issue()
 
     # entry.runtime_data is the only source of truth for the platforms. The
     # hass.data[DOMAIN][mac] mapping is a deprecated alias sharing the same dict

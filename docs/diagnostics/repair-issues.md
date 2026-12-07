@@ -85,6 +85,34 @@ No action is required unless the correction was incorrect. If your physical hard
 
 ---
 
+## Unsupported Gateway Blocks LAN OpenWebNet (BTicino F460)
+
+**Repair Key**: `unsupported_gateway_remote_blocked`  
+**Severity**: `ERROR`  
+**Auto-Resolving**: Yes
+
+### What it means
+The gateway was recognized (via `WHO=1013` `OBJECT_MODEL = 132` or manual configuration) as a model whose stock firmware blocks remote LAN OpenWebNet clients — specifically the **BTicino F460 (MyHOME Server)**.
+
+Although TCP port `20000`, HMAC-SHA256 authentication (`*98*2##`), and gateway identification (`*#13**15##`, `*#13**16##`, `*#1013**1##`) succeed, stock F460 firmware configures `cfg/openserver` with `BlockWho=0,1,2,9,4,14,15,18,22,29` for every non-localhost client (verified on emulated firmware `2.0.12` and confirmed live on physical firmware `2.0.18` in [#1080](https://github.com/OpenWebNet-HA/MyHOME/issues/1080)). As a result:
+
+- Status requests such as `*#1*0##` are immediately rejected with `*#*0##` (`NACK`).
+- Lighting (`WHO 1`), automation/shutters (`WHO 2`), thermoregulation (`WHO 4`), auxiliary (`WHO 9`), actuator lock (`WHO 14`), CEN (`WHO 15`), energy (`WHO 18`), and sound diffusion (`WHO 22`) events are hidden from the monitor session.
+- Home Assistant cannot discover or control devices through this gateway over LAN.
+
+### Why this happens
+Per BTicino official documentation and developer support, the **F460** is exclusively for the **Home + Control** app and does not support third-party OpenWebNet integration over LAN.
+
+### How to resolve
+1. Replace the **F460** with a **BTicino F461** (the dedicated DIN-rail MyHOME server for local third-party OpenWebNet integration) or use another supported OpenWebNet IP gateway (`F454`, `F455`, `F459`, `MyHomeServer1`, `MH202`, `MH201`, `MH200N`, etc.).
+   - **Important hardware constraint**: Per BTicino's F461 technical sheet (`ST-00002702`), **F460 and F461 are mutually exclusive and cannot be installed together on the same installation**.
+2. Remove the F460 gateway entry from **Settings → Devices & Services → MyHOME** (or update its host/model if you replaced the unit at the same IP).
+
+### How it clears
+Automatically, once the F460 entry is removed, or when its configured gateway model is updated to a supported OpenWebNet gateway (or connected over loopback `127.0.0.1` in local test environments).
+
+---
+
 ## Gateway Authentication Failed
 
 **Repair Key**: `gateway_authentication_failed`  
