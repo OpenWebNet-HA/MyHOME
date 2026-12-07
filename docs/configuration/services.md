@@ -474,7 +474,7 @@ response_variable: trace_status
 
 ## 21. `myhome.announce`
 
-Plays a Text-to-Speech (`message`) or audio clip (`media_content_id`) announcement across one or more MyHOME `WHO = 16` room amplifier zones, optionally prepending a chime (`pre_announce_url`) and leading DAC wake-up silence (`lead_in_ms`) merged into a single gapless MP3 stream, then atomically restores prior amplifier power states, matrix source routing, hardware volumes (including previously-OFF rooms), and `DecoderPool` groups.
+Plays a text-to-speech (`message`) or audio clip (`media_content_id`) announcement across one or more MyHOME `WHO = 16` room amplifier zones, optionally prepending a chime (`pre_announce_url`) and leading DAC wake-up silence (`lead_in_ms`) merged into a single gapless MP3 stream, then atomically restores prior amplifier power states, matrix source routing, hardware volumes (including previously-OFF rooms), and `DecoderPool` groups.
 
 Announcements on each gateway are serialized by a per-gateway `AnnouncementCoordinator` with a bounded FIFO queue (up to `5` pending announcements; exceeding the queue raises `announce_queue_full`). Before starting playback on the backend decoder, the coordinator suspends anti-hiss auto-off and auto-join timers, pauses any active owning Music Assistant player or `sync_group` without reporting `off` (preventing `sync_group` dissolution), awaits deterministic SCS bus delivery (`written` futures) plus an F441M relay-settle delay, and guarantees cleanup and hardware restore in a `finally` block even on error or cancellation.
 
@@ -488,7 +488,7 @@ Announcements on each gateway are serialized by a per-gateway `AnnouncementCoord
 | Parameter | Type | Required | Description | Example |
 | :--- | :---: | :---: | :--- | :--- |
 | `entity_id` | target | **Yes** | One or more MyHOME `media_player` room amplifier entities (also accepts `area_id`, `device_id`, `floor_id`, or `label_id`). | `media_player.living_room_sound` |
-| `message` | string | No* | Text to synthesize via Home Assistant Text-to-Speech (mutually exclusive with `media_content_id`). | `"Dinner is ready!"` |
+| `message` | string | No* | Text to synthesize via Home Assistant text-to-speech (mutually exclusive with `media_content_id`). | `"Dinner is ready!"` |
 | `tts_entity` | entity id | No | Target `tts.*` entity used to synthesize `message` (required when `message` is set and no default TTS engine is configured). | `tts.piper` |
 | `language` | string | No | Optional language override passed to the TTS engine (e.g. `en-US`, `nl-NL`, `fr-FR`, `it-IT`). | `"en-US"` |
 | `tts_options` | mapping | No | Optional engine-specific TTS options dictionary (for example a voice name). | `{"voice": "en_US-lessac-medium"}` |

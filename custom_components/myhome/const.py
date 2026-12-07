@@ -1,10 +1,13 @@
 """Constants for the MyHome component."""
+from __future__ import annotations
+
 import logging
 import re
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.const import Platform
+from homeassistant.util.hass_dict import HassKey
 
 from .where_grammar import (
     area_of_where as area_of_where,
@@ -16,6 +19,11 @@ from .where_grammar import (
     normalize_where as normalize_where,
 )
 
+if TYPE_CHECKING:
+    import aiohttp
+
+    from .media_player_announce import MyHOMEAnnounceAudioView
+
 LOGGER = logging.getLogger(__package__)
 DOMAIN = "myhome"
 
@@ -26,8 +34,14 @@ ATTR_ACTION = "action"
 INTEGRATION_VERSION = "2.1.0b1"
 # hass.data[DOMAIN] key holding the OWNd version resolved off the event loop
 DATA_OWND_VERSION = "_ownd_version"
-# hass.data[DOMAIN] key holding the singleton ephemeral announcement HTTP view
-DATA_ANNOUNCE_AUDIO_VIEW = "_announce_audio_view"
+# Typed HassKey holding the singleton ephemeral announcement HTTP view
+DATA_ANNOUNCE_AUDIO_VIEW: HassKey[MyHOMEAnnounceAudioView] = HassKey(
+    f"{DOMAIN}_announce_audio_view"
+)
+# Typed HassKey holding the SSRF-hardened external aiohttp ClientSession
+DATA_ANNOUNCE_HTTP_SESSION: HassKey[aiohttp.ClientSession] = HassKey(
+    f"{DOMAIN}_announce_http_session"
+)
 
 
 @lru_cache(maxsize=1)
