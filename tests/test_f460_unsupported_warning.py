@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from homeassistant import config_entries
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import issue_registry as ir
@@ -20,9 +20,18 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.myhome.config_flow import GatewayIdentity, MyhomeConfigFlow
 from custom_components.myhome.const import (
+    CONF_AUTO_JOIN_STREAMING,
+    CONF_BROADCAST_RESYNC,
     CONF_FIRMWARE,
+    CONF_GENERATE_EVENTS,
+    CONF_OWN_PASSWORD,
+    CONF_REAPPLY_ACTUATOR_LOCKS,
     CONF_SSDP_LOCATION,
+    CONF_TRANSITION_MODE,
     CONF_UDN,
+    CONF_WORKER_COUNT,
+    DEFAULT_AUTO_JOIN_STREAMING,
+    DEFAULT_TRANSITION_MODE,
     DOMAIN,
     IDENTIFICATION_SSDP,
 )
@@ -425,6 +434,16 @@ async def test_config_flow_f460_firmware_placeholders_ignored(
     assert isinstance(placeholders, dict)
     assert placeholders["firmware_info"] == ""
 
+    # Confirming setup must not persist the 'unknown' placeholder into entry.data.
+    with patch("custom_components.myhome.async_setup_entry", return_value=True):
+        created = await hass.config_entries.flow.async_configure(
+            str(result["flow_id"]),
+            {"next_step_id": "confirm_unsupported_gateway"},
+        )
+        await hass.async_block_till_done()
+    assert created["type"] == FlowResultType.CREATE_ENTRY
+    assert created["data"][CONF_FIRMWARE] is None
+
     # When entry data holds a placeholder ('unknown'), fall back to gateway_handler.firmware.
     flow = MyhomeConfigFlow()
     flow.hass = hass
@@ -642,3 +661,139 @@ async def test_ssdp_entry_reconfigured_to_f460_raises_and_clears_unsupported_rep
     )
     handler.sync_remote_blocked_gateway_issue()
     assert issue_reg.async_get_issue(DOMAIN, unsupported_id) is None
+@pytest.mark.asyncio
+async def test_options_and_reconfigure_clear_stale_f460_repair_including_disabled_entries(
+    hass: HomeAssistant,
+) -> None:
+    """OptionsFlow and Reconfigure clear stale F460 repairs even when auth fails or entry is disabled."""
+
+    def _options_payload(
+        *, model: str, address: str, password: str | None = None
+    ) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "name": model,
+            "address": address,
+            CONF_WORKER_COUNT: 1,
+            CONF_GENERATE_EVENTS: False,
+            CONF_BROADCAST_RESYNC: True,
+            CONF_REAPPLY_ACTUATOR_LOCKS: False,
+            CONF_TRANSITION_MODE: DEFAULT_TRANSITION_MODE,
+            CONF_AUTO_JOIN_STREAMING: DEFAULT_AUTO_JOIN_STREAMING,
+        }
+        if password is not None:
+            payload[CONF_OWN_PASSWORD] = password
+        return payload
+
+    issue_reg = ir.async_get(hass)
+
+    # 1. Active F460 entry switched to F461 via OptionsFlow while replacement fails auth -> cleared.
+    active = MockConfigEntry(
+        domain=DOMAIN,
+        title="F460 Gateway",
+        data={
+            "host": "192.0.2.60",
+            "port": 20000,
+            "mac": "00:03:50:f4:60:51",
+            "name": "F460",
+            CONF_FIRMWARE: "2.0.18",
+        },
+        options={CONF_WORKER_COUNT: 1},
+        unique_id="00:03:50:f4:60:51",
+    )
+    active.add_to_hass(hass)
+    active_issue_id = f"{ISSUE_UNSUPPORTED_GATEWAY}_{active.entry_id}"
+    with (
+        patch.object(MyHOMEGatewayHandler, "test", AsyncMock(return_value={"Success": True})),
+        patch.object(MyHOMEGatewayHandler, "listening_loop", AsyncMock()),
+        patch.object(MyHOMEGatewayHandler, "sending_loop", AsyncMock()),
+        patch.object(MyHOMEGatewayHandler, "initial_discovery", AsyncMock()),
+    ):
+        assert await hass.config_entries.async_setup(active.entry_id) is True
+        await hass.async_block_till_done()
+    assert issue_reg.async_get_issue(DOMAIN, active_issue_id) is not None
+
+    with patch.object(
+        MyHOMEGatewayHandler,
+        "test",
+        AsyncMock(return_value={"Success": False, "Message": "password_error"}),
+    ):
+        opt1 = await hass.config_entries.options.async_init(active.entry_id)
+        opt2 = await hass.config_entries.options.async_configure(
+            opt1["flow_id"],
+            _options_payload(model="F461", address="192.0.2.60"),
+        )
+        await hass.async_block_till_done()
+    assert opt2["type"] == FlowResultType.CREATE_ENTRY
+    assert active.state is ConfigEntryState.SETUP_ERROR
+    assert issue_reg.async_get_issue(DOMAIN, active_issue_id) is None
+
+    # 2. Disabled F460 entry (async_reload skips async_setup_entry):
+    #    - Reconfigure keeping LAN F460 preserves repair; switching to loopback clears it.
+    #    - OptionsFlow keeping LAN F460 preserves repair; switching model to F461 clears it.
+    disabled = MockConfigEntry(
+        domain=DOMAIN,
+        title="F460 Gateway",
+        data={
+            "host": "192.0.2.60",
+            "port": 20000,
+            "mac": "00:03:50:f4:60:52",
+            "name": "F460",
+            CONF_FIRMWARE: "2.0.18",
+        },
+        options={CONF_WORKER_COUNT: 1},
+        unique_id="00:03:50:f4:60:52",
+        disabled_by=ConfigEntryDisabler.USER,
+    )
+    disabled.add_to_hass(hass)
+    disabled_issue_id = f"{ISSUE_UNSUPPORTED_GATEWAY}_{disabled.entry_id}"
+    async_create_unsupported_gateway_issue(
+        hass, disabled.entry_id, "F460 Gateway", "F460", "0, 1, 2, 4, 9, 14, 15, 18, 22, 29"
+    )
+
+    rec1 = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": config_entries.SOURCE_RECONFIGURE, "entry_id": disabled.entry_id},
+    )
+    rec_lan = await hass.config_entries.flow.async_configure(
+        rec1["flow_id"], {"host": "192.0.2.60", "port": 20000, "password": "12345"}
+    )
+    await hass.async_block_till_done()
+    assert rec_lan["type"] == FlowResultType.ABORT
+    assert issue_reg.async_get_issue(DOMAIN, disabled_issue_id) is not None
+
+    rec2 = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": config_entries.SOURCE_RECONFIGURE, "entry_id": disabled.entry_id},
+    )
+    rec_loopback = await hass.config_entries.flow.async_configure(
+        rec2["flow_id"], {"host": "127.0.0.1", "port": 20000, "password": "12345"}
+    )
+    await hass.async_block_till_done()
+    assert rec_loopback["type"] == FlowResultType.ABORT
+    assert issue_reg.async_get_issue(DOMAIN, disabled_issue_id) is None
+
+    # Restore LAN F460 + repair on disabled entry, then test OptionsFlow preserve vs clear.
+    hass.config_entries.async_update_entry(
+        disabled, data={**disabled.data, "host": "192.0.2.60"}
+    )
+    async_create_unsupported_gateway_issue(
+        hass, disabled.entry_id, "F460 Gateway", "F460", "0, 1, 2, 4, 9, 14, 15, 18, 22, 29"
+    )
+
+    opt_lan1 = await hass.config_entries.options.async_init(disabled.entry_id)
+    opt_lan2 = await hass.config_entries.options.async_configure(
+        opt_lan1["flow_id"],
+        _options_payload(model="F460", address="192.0.2.60", password="54321"),
+    )
+    await hass.async_block_till_done()
+    assert opt_lan2["type"] == FlowResultType.CREATE_ENTRY
+    assert issue_reg.async_get_issue(DOMAIN, disabled_issue_id) is not None
+
+    opt_f461_1 = await hass.config_entries.options.async_init(disabled.entry_id)
+    opt_f461_2 = await hass.config_entries.options.async_configure(
+        opt_f461_1["flow_id"],
+        _options_payload(model="F461", address="192.0.2.60", password="54321"),
+    )
+    await hass.async_block_till_done()
+    assert opt_f461_2["type"] == FlowResultType.CREATE_ENTRY
+    assert issue_reg.async_get_issue(DOMAIN, disabled_issue_id) is None

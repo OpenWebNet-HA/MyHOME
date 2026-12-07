@@ -40,6 +40,7 @@ from .const import (
 )
 from .gateway import (
     _profile_for_model,
+    async_delete_unsupported_gateway_issue,
     command_session_default,
     gateway_remote_blocked_whos,
 )
@@ -415,6 +416,12 @@ class ConfigFlowDiscoveryMixin:
                 new_data[CONF_HOST] = address
                 new_data[CONF_PORT] = port
                 new_data[CONF_PASSWORD] = user_input.get(CONF_PASSWORD) or None
+                if not gateway_remote_blocked_whos(
+                    new_data.get(CONF_NAME),
+                    new_data.get(CONF_HOST),
+                    new_data.get(CONF_FIRMWARE),
+                ):
+                    async_delete_unsupported_gateway_issue(self.hass, entry.entry_id)
                 return self.async_update_reload_and_abort(  # type: ignore[attr-defined]
                     entry,
                     data=new_data,
@@ -695,7 +702,11 @@ class ConfigFlowDiscoveryMixin:
                 CONF_MANUFACTURER: gateway.manufacturer,
                 CONF_MANUFACTURER_URL: gateway.manufacturer_url,
                 CONF_NAME: gateway.model_name,
-                CONF_FIRMWARE: gateway.model_number,
+                CONF_FIRMWARE: (
+                    None
+                    if _no_stored_firmware(gateway.model_number)
+                    else str(gateway.model_number).strip()
+                ),
                 CONF_MAC: dr.format_mac(gateway.serial),
                 CONF_UDN: gateway.udn,
             }
@@ -708,7 +719,11 @@ class ConfigFlowDiscoveryMixin:
             blocked_whos = gateway_remote_blocked_whos(
                 gateway.model_name,
                 gateway.address,
-                gateway.firmware,
+                (
+                    None
+                    if _no_stored_firmware(gateway.firmware)
+                    else str(gateway.firmware).strip()
+                ),
                 profile=getattr(gateway, "profile", None),
             )
             if blocked_whos:
@@ -793,8 +808,8 @@ class ConfigFlowDiscoveryMixin:
         mac, code13, code, password_required, firmware = GatewayIdentity(*await _cf.identify_gateway(gateway))
         if password_required and not gateway.password:
             return None
-        if firmware:
-            gateway.firmware = firmware
+        if isinstance(firmware, str) and not _no_stored_firmware(firmware):
+            gateway.firmware = firmware.strip()
             gateway.profile = _profile_for_model(gateway.model_name, gateway.firmware)
         # A refusal after a password was given is a refusal, not a question: nothing reported
         reported_mac = validated_reported_mac(mac)
