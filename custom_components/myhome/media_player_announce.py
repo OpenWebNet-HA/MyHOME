@@ -485,10 +485,30 @@ def _trusted_ma_hosts(hass: HomeAssistant) -> set[str]:
             host = urlsplit(candidate).hostname
             if host:
                 hosts.add(host.rstrip(".").lower())
-    with contextlib.suppress(NoURLAvailableError):
+    auto_hosts: list[tuple[str, bool]] = []
+    with contextlib.suppress(NoURLAvailableError, ValueError):
         host = urlsplit(get_url(hass, allow_external=False)).hostname
         if host:
-            hosts.add(host.rstrip(".").lower())
+            auto_hosts.append((host.rstrip(".").lower(), False))
+    local_ip = getattr(getattr(config, "api", None), "local_ip", None)
+    if isinstance(local_ip, str) and local_ip:
+        auto_hosts.append((local_ip.strip(), True))
+    for raw_host, ip_only in auto_hosts:
+        try:
+            addr = ipaddress.ip_address(raw_host.split("%", 1)[0])
+        except ValueError:
+            if not ip_only:
+                hosts.add(raw_host)
+            continue
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        if not (
+            addr.is_loopback
+            or addr.is_link_local
+            or addr.is_multicast
+            or addr.is_unspecified
+        ):
+            hosts.add(str(addr))
     entries = getattr(getattr(hass, "config_entries", None), "async_entries", None)
     if callable(entries):
         for entry in entries("music_assistant"):
