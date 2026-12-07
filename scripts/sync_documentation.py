@@ -29,6 +29,7 @@ import sys
 import tomllib
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CUSTOM_COMPONENTS_DIR = REPO_ROOT / "custom_components" / "myhome"
@@ -2200,10 +2201,18 @@ def check_bus_monitor_and_ws_docs() -> tuple[bool, list[str]]:
 # 13. Blueprint Schema & Version-Aware Branch-URL Sentinel (Gate 6)
 # ─────────────────────────────────────────────────────────────────────────────
 
+_KNOWN_BRANCH_PLAIN_RE = r"(?:master|v2-phase1-architecture|chore/release-\d+\.\d+\.\d+)"
+_KNOWN_BRANCH_ENC_RE = r"(?:master|v2-phase1-architecture|chore%2Frelease-\d+\.\d+\.\d+)"
+
+
 def _expected_repo_branch(manifest_version: str) -> tuple[str, str]:
     """Return (expected_branch, stale_branch) from manifest.json version."""
-    if re.search(r"(?:a|b|rc)\d+", manifest_version):
-        return "v2-phase1-architecture", "master"
+    m = re.match(r"^(\d+\.\d+\.\d+)(?:a|b|rc)\d+$", manifest_version.strip())
+    if m:
+        base_ver = m.group(1)
+        if base_ver == "2.0.0":
+            return "v2-phase1-architecture", "master"
+        return f"chore/release-{base_ver}", "master"
     return "master", "v2-phase1-architecture"
 
 
@@ -2242,7 +2251,8 @@ def sync_blueprints_and_branch_urls(update: bool = False) -> tuple[bool, list[st
     if not manifest_version:
         return False, ["Could not read version from manifest.json for branch-URL check"]
 
-    expected_branch, stale_branch = _expected_repo_branch(manifest_version)
+    expected_branch, _ = _expected_repo_branch(manifest_version)
+    expected_branch_enc = quote(expected_branch, safe="")
 
     # 1. Blueprint YAML schema, source_url, and lock-only "Open Gate" safety check
     if BLUEPRINTS_DIR.exists():
@@ -2252,16 +2262,18 @@ def sync_blueprints_and_branch_urls(update: bool = False) -> tuple[bool, list[st
                 f"https://github.com/OpenWebNet-HA/MyHOME/blob/{expected_branch}/"
                 f"blueprints/automation/myhome/{bp_file.name}"
             )
-            stale_url = (
-                f"https://github.com/OpenWebNet-HA/MyHOME/blob/{stale_branch}/"
-                f"blueprints/automation/myhome/{bp_file.name}"
+            bp_url_re = re.compile(
+                rf"https://github\.com/OpenWebNet-HA/MyHOME/blob/{_KNOWN_BRANCH_PLAIN_RE}/"
+                rf"blueprints/automation/myhome/{re.escape(bp_file.name)}"
             )
-            if stale_url in raw_text and update:
-                raw_text = raw_text.replace(stale_url, expected_url)
-                bp_file.write_text(raw_text, encoding="utf-8")
-                messages.append(
-                    f"Updated blueprint source_url branch to '{expected_branch}' in {rel_path(bp_file)}"
-                )
+            if update:
+                new_text = bp_url_re.sub(lambda _: expected_url, raw_text)
+                if new_text != raw_text:
+                    raw_text = new_text
+                    bp_file.write_text(raw_text, encoding="utf-8")
+                    messages.append(
+                        f"Updated blueprint source_url branch to '{expected_branch}' in {rel_path(bp_file)}"
+                    )
 
             try:
                 bp_data = yaml.load(raw_text, Loader=_BlueprintLoader) or {}
@@ -2323,18 +2335,24 @@ def sync_blueprints_and_branch_urls(update: bool = False) -> tuple[bool, list[st
             continue
         mk_text = mk_file.read_text(encoding="utf-8")
         expected_uri = f"edit/{expected_branch}/{expected_dir_slug}/"
-        stale_uri = f"edit/{stale_branch}/{expected_dir_slug}/"
-        if stale_uri in mk_text:
+        edit_uri_re = re.compile(
+            rf"edit/{_KNOWN_BRANCH_PLAIN_RE}/{re.escape(expected_dir_slug)}/"
+        )
+        found_uris = edit_uri_re.findall(mk_text)
+        stale_uris = [uri for uri in found_uris if uri != expected_uri]
+        if stale_uris:
             if update:
-                mk_text = mk_text.replace(stale_uri, expected_uri)
+                mk_text = edit_uri_re.sub(lambda _: expected_uri, mk_text)
                 mk_file.write_text(mk_text, encoding="utf-8")
-                messages.append(f"Updated edit_uri branch to '{expected_branch}' in {rel_path(mk_file)}")
+                messages.append(
+                    f"Updated edit_uri branch to '{expected_branch}' in {rel_path(mk_file)}"
+                )
             else:
                 messages.append(
-                    f"Outdated edit_uri in {rel_path(mk_file)}: found {stale_uri!r}, expected {expected_uri!r}"
+                    f"Outdated edit_uri in {rel_path(mk_file)}: found {stale_uris[0]!r}, expected {expected_uri!r}"
                 )
                 all_ok = False
-        elif f"edit_uri: {expected_uri}" not in mk_text:
+        if (not stale_uris or update) and f"edit_uri: {expected_uri}" not in mk_text:
             messages.append(
                 f"{rel_path(mk_file)} missing expected 'edit_uri: {expected_uri}'"
             )
@@ -2344,24 +2362,30 @@ def sync_blueprints_and_branch_urls(update: bool = False) -> tuple[bool, list[st
     hw_sensors_doc = DOCS_DIR / "guides" / "hardware-coupled-sensors.md"
     if hw_sensors_doc.exists():
         hw_text = hw_sensors_doc.read_text(encoding="utf-8")
-        stale_enc = f"blob%2F{stale_branch}%2Fblueprints%2F"
-        exp_enc = f"blob%2F{expected_branch}%2Fblueprints%2F"
-        stale_plain = f"blob/{stale_branch}/blueprints/"
+        exp_enc = f"blob%2F{expected_branch_enc}%2Fblueprints%2F"
         exp_plain = f"blob/{expected_branch}/blueprints/"
-        if stale_enc in hw_text or stale_plain in hw_text:
+        enc_re = re.compile(rf"blob%2F{_KNOWN_BRANCH_ENC_RE}%2Fblueprints%2F")
+        plain_re = re.compile(rf"blob/{_KNOWN_BRANCH_PLAIN_RE}/blueprints/")
+        stale_enc_matches = [m for m in enc_re.findall(hw_text) if m != exp_enc]
+        stale_plain_matches = [m for m in plain_re.findall(hw_text) if m != exp_plain]
+        if stale_enc_matches or stale_plain_matches:
             if update:
-                hw_text = hw_text.replace(stale_enc, exp_enc).replace(stale_plain, exp_plain)
+                hw_text = enc_re.sub(lambda _: exp_enc, hw_text)
+                hw_text = plain_re.sub(lambda _: exp_plain, hw_text)
                 hw_sensors_doc.write_text(hw_text, encoding="utf-8")
                 messages.append(
                     f"Updated blueprint import URL branch to '{expected_branch}' in {rel_path(hw_sensors_doc)}"
                 )
             else:
+                stale_sample = (stale_enc_matches or stale_plain_matches)[0]
                 messages.append(
-                    f"Outdated blueprint import branch '{stale_branch}' in {rel_path(hw_sensors_doc)} "
+                    f"Outdated blueprint import URL {stale_sample!r} in {rel_path(hw_sensors_doc)} "
                     f"(expected '{expected_branch}' for version {manifest_version})"
                 )
                 all_ok = False
-        elif exp_enc not in hw_text and exp_plain not in hw_text:
+        if (not (stale_enc_matches or stale_plain_matches) or update) and (
+            exp_enc not in hw_text and exp_plain not in hw_text
+        ):
             messages.append(
                 f"{rel_path(hw_sensors_doc)} missing blueprint URL targeting branch '{expected_branch}'"
             )
