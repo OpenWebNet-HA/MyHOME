@@ -14,6 +14,7 @@ from homeassistant.core import callback
 
 from .discovery import Address, KnownDevices
 from .sound_source import who22_source_id
+from .where_grammar import bus_interface_from_message
 
 # WHO=22 WHAT base codes that announce or command an active area-to-source route:
 # 1 = Turn On (baseband), 2 = Turn On (high quality),
@@ -169,6 +170,9 @@ def parse_source_off_address(message: Any) -> str | None:
         return None
     who = str(getattr(message, "who", ""))
     if who == "16":
+        iface_ok, bus_iface = bus_interface_from_message(message)
+        if not iface_ok or bus_iface is not None:
+            return None
         where = str(getattr(message, "where", "") or "")
         if (
             len(where) == 3

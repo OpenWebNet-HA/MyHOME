@@ -173,21 +173,31 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         self._write_zone_state(old_leader)
         self._reconcile_pool_loss(pool)
 
-        # Decoders the joining zones held are no longer anyone's: stop them.
-        for decoder_id in change.released:
-            await self._async_stop_decoder(decoder_id)
+        # Clear joined members' old decoder ownership & anti-hiss timers BEFORE any
+        # blocking stop call so a >3 s stop cannot arm anti-hiss and power them off.
         for member_id in change.joined:
-            runtime.media_players[member_id]._active_decoder = None
+            member_ent = runtime.media_players[member_id]
+            member_ent._active_decoder = None
+            member_ent._cancel_pending_off()
+            member_ent._cancel_auto_off()
 
-        # change.left is always empty via this additive call (desired_members
-        # is a superset of current_members); kept for symmetry with
-        # set_group's general contract. Rooms of a group a joining zone used
-        # to lead (change.orphaned) would keep listening to a stream nobody
-        # controls any more.
-        for zone_id in [*change.left, *change.orphaned]:
-            zone_ent = runtime.media_players.get(zone_id)
-            if zone_ent:
-                await self._async_power_off_zone(zone_ent)
+        # Decoders the joining zones held are no longer anyone's: stop them only
+        # if still unowned (skip if another zone claimed them meanwhile). Ensure
+        # orphaned rooms are powered off even if a blocking stop is cancelled.
+        try:
+            for decoder_id in change.released:
+                if pool.get_decoder_owner(decoder_id) is None:
+                    await self._async_stop_decoder(decoder_id)
+        finally:
+            # change.left is always empty via this additive call (desired_members
+            # is a superset of current_members); kept for symmetry with
+            # set_group's general contract. Rooms of a group a joining zone used
+            # to lead (change.orphaned) would keep listening to a stream nobody
+            # controls any more.
+            for zone_id in [*change.left, *change.orphaned]:
+                zone_ent = runtime.media_players.get(zone_id)
+                if zone_ent:
+                    await self._async_power_off_zone(zone_ent)
 
         source_num: int | None = None
         if self._active_decoder:
@@ -554,16 +564,25 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                 new_leader_id,
             )
         else:
-            # Standalone leader or solo player on decoder: release the decoder and stop playback
+            # Standalone leader or solo player on decoder: detach local state and guard
+            # against concurrent dual-stack WHO=16/WHO=22 frames BEFORE stopping playback,
+            # keeping the pool claim held until the stop finishes (and releasing in finally).
+            if self._dropping_decoder:
+                return
             active_dec = self._active_decoder or pool.owned_decoder(self.entity_id)
-            await self._async_stop_decoder(active_dec)
-            await pool.release(self.entity_id)
             self._active_decoder = None
             self._cancel_pending_off()
             self._cancel_auto_off()
             self._parked = False
             self._wake_pending = False
-            self.async_write_ha_state()
+            self._dropping_decoder = True
+            try:
+                if active_dec:
+                    await self._async_stop_decoder(active_dec)
+            finally:
+                self._dropping_decoder = False
+                await pool.release(self.entity_id)
+                self.async_write_ha_state()
             LOGGER.info(
                 "%s: source changed to %d on bus — released streaming decoder",
                 self.entity_id,

@@ -161,7 +161,7 @@ PARALLEL_UPDATES = 0
 # that frame back on the event session like any other bus traffic. An OFF that
 # arrives this soon after a wake is our own and must not tear the zone down.
 _WAKE_ECHO_WINDOW = WAKE_ECHO_WINDOW  # seconds (centralised in media_player_power)
-_WAKE_ECHO_PENDING_CAP = 60.0  # safety cap while wake OFF waits in the command queue
+_WAKE_ECHO_PENDING_CAP = 15.0  # safety cap while wake OFF waits in the command queue
 _RESTORE_CONFIRM_WINDOW = 120.0  # seconds a restored zone has to show up on the bus
 
 __all__ = [
@@ -720,6 +720,8 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         sent: set[str] = set()
         if route:
             await self._route_to(source_num, sent)
+        else:
+            self._forget_recent_routing()
 
         # If this zone is a group leader, wake and route the members too. The
         # gateway takes ~0.8 s per frame, so this runs next to the stream start
@@ -828,18 +830,19 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         self._cancel_auto_off()  # put to work: a timer from before no longer applies
         self._mark_status_seen()  # switched on from here: not a leftover of before
         if self._attr_state != MediaPlayerState.ON or was_parked:
+            self._wake_off_gen += 1
+            wake_gen = self._wake_off_gen
             self._wake_off_sent_at = time.monotonic()
             self._wake_off_pending = True
             try:
                 # No pause between the two: the command worker waits for the
                 # gateway's ACK (~0.8 s per audio frame) after each frame.
                 written = await self._gateway_handler.send(OWNSoundCommand.turn_off(self._where))
-                self._stamp_wake_echo_when_written(written)
+                self._stamp_wake_echo_when_written(written, wake_gen)
                 await self._gateway_handler.send(OWNSoundCommand.turn_on(self._where))
             except BaseException:
                 self._parked = was_parked  # cancelled mid-wake: the amplifier is not on
-                self._wake_off_pending = False
-                self._wake_off_sent_at = None
+                self._clear_wake_echo()
                 raise
             self._attr_state = MediaPlayerState.ON
         self._wake_pending = False
@@ -868,6 +871,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
             self._auto_off_unsub = None
         if self._turning_off:
             return
+        self._clear_wake_echo()
         # A leader that goes off while rooms are still listening hands the
         # group on instead of stopping it (same path as unjoin). A parked
         # group is silent already: turning its leader off is the "I want
@@ -881,49 +885,49 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         self._turning_off = True
         self._parked = False
         self._wake_pending = False
-        # A room that merely leaves a group does not change what the others listen to;
-        # a leader that stops does.
+        # A room that merely leaves an active group does not change what the others
+        # listen to; a leader or standalone/non-decoder zone turning off clears stale
+        # routing stamps so the next turn-on/select_source is not coalesced away.
         leaving_pool = self._get_pool()
-        if self._active_decoder or (leaving_pool is not None and leaving_pool.is_leader(self.entity_id)):
+        if leaving_pool is None or leaving_pool.get_leader(self.entity_id) is None:
             self._forget_recent_routing()
+        active_dec = self._active_decoder
+        self._active_decoder = None
         try:
             self._attr_state = MediaPlayerState.OFF
-            if not from_bus:
-                await self._gateway_handler.send(OWNSoundCommand.turn_off(self._where))
-
             pool = self._get_pool()
             runtime = self._runtime_data
-
-            if self._active_decoder:
-                await self._async_stop_decoder(self._active_decoder)
-
-            if pool:
-                members = pool.get_members(self.entity_id)
-                if members:
-                    for member_id in members:
-                        member_ent = runtime.media_players.get(member_id) if runtime else None
-                        if member_ent:
-                            # The member's OFF echo runs its own turn-off later;
-                            # all that does is leave a group released below.
-                            try:
-                                await member_ent._gateway_handler.send(
-                                    OWNSoundCommand.turn_off(member_ent._where)
-                                )
-                            except Exception:
-                                pass
-                            member_ent._attr_state = MediaPlayerState.OFF
-                            member_ent.async_write_ha_state()
-                    await pool.release(self.entity_id)
-                else:
-                    leader_id = pool.get_leader(self.entity_id)
-                    await pool.release(self.entity_id)
-                    if leader_id and runtime:
-                        leader_ent = runtime.media_players.get(leader_id)
-                        if leader_ent:
-                            leader_ent.async_write_ha_state()
-
-            self._active_decoder = None
-            self.async_schedule_update_ha_state()
+            try:
+                if not from_bus:
+                    await self._gateway_handler.send(OWNSoundCommand.turn_off(self._where))
+                if active_dec:
+                    await self._async_stop_decoder(active_dec)
+            finally:
+                if pool:
+                    members = pool.get_members(self.entity_id)
+                    if members:
+                        for member_id in members:
+                            member_ent = runtime.media_players.get(member_id) if runtime else None
+                            if member_ent:
+                                # The member's OFF echo runs its own turn-off later;
+                                # all that does is leave a group released below.
+                                try:
+                                    await member_ent._gateway_handler.send(
+                                        OWNSoundCommand.turn_off(member_ent._where)
+                                    )
+                                except Exception:
+                                    pass
+                                member_ent._attr_state = MediaPlayerState.OFF
+                                member_ent.async_write_ha_state()
+                        await pool.release(self.entity_id)
+                    else:
+                        leader_id = pool.get_leader(self.entity_id)
+                        await pool.release(self.entity_id)
+                        if leader_id and runtime:
+                            leader_ent = runtime.media_players.get(leader_id)
+                            if leader_ent:
+                                leader_ent.async_write_ha_state()
+                self.async_schedule_update_ha_state()
         finally:
             self._turning_off = False
 
@@ -1033,23 +1037,34 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         """Request a status update from the gateway."""
         await self._gateway_handler.send_status_request(OWNSoundCommand.status(self._where))
 
-    def _stamp_wake_echo_when_written(self, written: Any) -> None:
+    def _clear_wake_echo(self) -> None:
+        """Invalidate any in-flight or active wake OFF echo window."""
+        self._wake_off_gen += 1
+        self._wake_off_pending = False
+        self._wake_off_sent_at = None
+
+    def _stamp_wake_echo_when_written(self, written: Any, gen: int | None = None) -> None:
         """Start the echo window when the OFF is written, not when it is queued.
 
         ``send`` only queues; behind a few audio frames the OFF reaches the bus
         seconds later, and its echo would otherwise arrive after the window.
         """
+        expected_gen = self._wake_off_gen if gen is None else gen
         if not isinstance(written, asyncio.Future):
-            self._wake_off_pending = False
+            if self._wake_off_gen == expected_gen:
+                self._wake_off_pending = False
             return
 
         def _on_written(fut: asyncio.Future[float]) -> None:
+            if self._wake_off_gen != expected_gen:
+                return
             self._wake_off_pending = False
             if (
                 fut.cancelled()
                 or fut.exception() is not None
                 or getattr(fut, "_not_written", False)
                 or getattr(fut, "_gateway_nack", False)
+                or getattr(fut, "_no_answer", False)
             ):
                 self._wake_off_sent_at = None
             else:

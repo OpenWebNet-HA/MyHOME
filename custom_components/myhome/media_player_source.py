@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any
 
@@ -21,9 +22,23 @@ from .media_player_routing import routing_address, zone_environment
 from .media_player_zone import ZoneBase
 
 # Music Assistant turns on and joins the rooms of a group one call at a time. A routing
-# frame is not sent again while the previous copy is younger than this (seconds); a
-# skipped repeat refreshes the stamp, so a burst with gaps shorter than this stays merged.
+# frame is not sent again while the previous copy is younger than this (seconds).
 _ROUTE_REPEAT_WINDOW = 8.0
+
+
+def _rollback_frame_stamp(
+    recent: dict[str, float],
+    frame: str,
+    stamped_at: float,
+    prev_ts: float | None,
+) -> None:
+    """Revert ``recent[frame]`` only if no newer concurrent task overwrote it."""
+    if recent.get(frame) != stamped_at:
+        return
+    if prev_ts is None:
+        recent.pop(frame, None)
+    else:
+        recent[frame] = prev_ts
 
 
 class ZoneSourceLayer(ZoneBase):
@@ -185,15 +200,16 @@ class ZoneSourceLayer(ZoneBase):
             )
             return False
         env = zone_environment(self._where)
-        if env is not None:
-            self._evict_env_routing_recent(env, keep_source=source_num)
         for frame in frames:
             if sent is not None:
                 if frame in sent:
                     continue
                 sent.add(frame)
+            if env is not None and frame == frames[-1]:
+                self._evict_env_routing_recent(env, keep_source=source_num)
             recent: dict[str, float] | None = None
             prev_ts: float | None = None
+            now = 0.0
             if self._runtime_data is not None:
                 recent = self._runtime_data.routing_recent
                 now = time.monotonic()
@@ -203,18 +219,34 @@ class ZoneSourceLayer(ZoneBase):
                     and prev_ts is not None
                     and now - prev_ts < _ROUTE_REPEAT_WINDOW
                 ):
-                    recent[frame] = now
                     continue
                 recent[frame] = now
             try:
-                await self._gateway_handler.send(OWNSoundCommand(frame))
+                written = await self._gateway_handler.send(OWNSoundCommand(frame))
             except BaseException:
                 if recent is not None:
-                    if prev_ts is None:
-                        recent.pop(frame, None)
-                    else:
-                        recent[frame] = prev_ts
+                    _rollback_frame_stamp(recent, frame, now, prev_ts)
                 raise
+            if isinstance(written, asyncio.Future) and recent is not None:
+
+                def _on_route_written(
+                    fut: asyncio.Future[float],
+                    *,
+                    _recent: dict[str, float] = recent,
+                    _frame: str = frame,
+                    _stamped_at: float = now,
+                    _prev_ts: float | None = prev_ts,
+                ) -> None:
+                    if (
+                        fut.cancelled()
+                        or fut.exception() is not None
+                        or getattr(fut, "_not_written", False)
+                        or getattr(fut, "_gateway_nack", False)
+                        or getattr(fut, "_no_answer", False)
+                    ):
+                        _rollback_frame_stamp(_recent, _frame, _stamped_at, _prev_ts)
+
+                written.add_done_callback(_on_route_written)
         self._attr_source = self._source_label(source_num)
         return True
 

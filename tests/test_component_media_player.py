@@ -2646,9 +2646,12 @@ async def test_join_stops_the_decoder_a_joining_zone_held(hass, mock_gateway):
     ) as service:
         await leader.async_join_players(["media_player.zone22"])
 
-    service.assert_called_once_with(
-        "media_player", "media_stop", {"entity_id": "media_player.dec1"}, blocking=True
-    )
+    assert [
+        (c.args[0], c.args[1], c.args[2], c.kwargs) for c in service.call_args_list
+    ] == [
+        ("media_player", "media_stop", {"entity_id": "media_player.dec1"}, {"blocking": True}),
+        ("media_player", "media_pause", {"entity_id": "media_player.dec1"}, {"blocking": True}),
+    ]
     assert joiner._active_decoder is None
     assert pool.get_assignment("media_player.zone22") is None
     assert pool.get_members("media_player.zone11") == ["media_player.zone22"]
@@ -6083,7 +6086,7 @@ async def test_wake_echo_pending_window_and_failure_rollback(hass, mock_gateway)
     zone = _create_test_zone(hass, mock_gateway, runtime, "21", "media_player.audio_zone_21")
     zone._attr_state = MediaPlayerState.OFF
 
-    # 1. Queued OFF (>3 s old, still pending) stays within _WAKE_ECHO_PENDING_CAP (60 s)
+    # 1. Queued OFF (>3 s old, still pending) stays within _WAKE_ECHO_PENDING_CAP (15 s)
     pending_fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
     now = time.monotonic()
     zone._wake_off_sent_at = now - 5.0
@@ -6091,8 +6094,8 @@ async def test_wake_echo_pending_window_and_failure_rollback(hass, mock_gateway)
     zone._stamp_wake_echo_when_written(pending_fut)
     assert zone._is_wake_echo() is True
 
-    # Past 60 s pending cap -> False
-    zone._wake_off_sent_at = now - 65.0
+    # Past 15 s pending cap -> False
+    zone._wake_off_sent_at = now - 20.0
     assert zone._is_wake_echo() is False
 
     # 2. Clean Future resolution clears _wake_off_pending and adopts write timestamp
@@ -6103,8 +6106,8 @@ async def test_wake_echo_pending_window_and_failure_rollback(hass, mock_gateway)
     assert zone._wake_off_sent_at == now
     assert zone._is_wake_echo() is True
 
-    # 3. Cancelled, exception, _not_written, and _gateway_nack futures all clear _wake_off_sent_at
-    for mode in ("cancel", "exc", "not_written", "nack"):
+    # 3. Cancelled, exception, _not_written, _gateway_nack, and _no_answer futures clear echo
+    for mode in ("cancel", "exc", "not_written", "nack", "no_answer"):
         fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
         zone._wake_off_sent_at = time.monotonic()
         zone._wake_off_pending = True
@@ -6116,8 +6119,11 @@ async def test_wake_echo_pending_window_and_failure_rollback(hass, mock_gateway)
         elif mode == "not_written":
             setattr(fut, "_not_written", True)
             fut.set_result(time.monotonic())
-        else:
+        elif mode == "nack":
             setattr(fut, "_gateway_nack", True)
+            fut.set_result(time.monotonic())
+        else:
+            setattr(fut, "_no_answer", True)
             fut.set_result(time.monotonic())
         await asyncio.sleep(0)
         assert zone._wake_off_pending is False
@@ -6131,17 +6137,366 @@ async def test_wake_echo_pending_window_and_failure_rollback(hass, mock_gateway)
     assert zone._wake_off_pending is False
     assert zone._is_wake_echo() is True
 
-    # 5. Mid-wake exception in _async_wake_zone rolls back both _wake_off_pending and _wake_off_sent_at
-    mock_gateway.send = AsyncMock(side_effect=[None, RuntimeError("turn_on failed")])
+    # 5. Mid-wake exception in _async_wake_zone invalidates fut1 (no failed-wake resurrection)
+    failed_wake_fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    mock_gateway.send = AsyncMock(side_effect=[failed_wake_fut, RuntimeError("turn_on failed")])
     zone._attr_state = MediaPlayerState.OFF
     with pytest.raises(RuntimeError, match="turn_on failed"):
         await zone._async_wake_zone()
     assert zone._wake_off_pending is False
     assert zone._wake_off_sent_at is None
     assert zone._is_wake_echo() is False
+    # Even when fut1 completes later, stale generation must NOT resurrect _wake_off_sent_at
+    failed_wake_fut.set_result(time.monotonic())
+    await asyncio.sleep(0)
+    assert zone._wake_off_sent_at is None
+    assert zone._is_wake_echo() is False
+
+    # 6. Stale Wake #1 future cannot clobber Wake #2 pending window
+    fut1: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    fut2: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    mock_gateway.send = AsyncMock(side_effect=[fut1, None, fut2, None])
+    zone._attr_state = MediaPlayerState.OFF
+    await zone._async_wake_zone()
+    zone._attr_state = MediaPlayerState.OFF
+    await zone._async_wake_zone()
+    wake2_ts = zone._wake_off_sent_at
+    assert zone._wake_off_pending is True
+    fut1.cancel()
+    await asyncio.sleep(0)
+    assert zone._wake_off_pending is True
+    assert zone._wake_off_sent_at == wake2_ts
+    # And non-Future with stale gen does not clear current pending
+    zone._stamp_wake_echo_when_written(None, gen=zone._wake_off_gen - 1)
+    assert zone._wake_off_pending is True
+    fut2.set_result(time.monotonic())
+    await asyncio.sleep(0)
+    assert zone._wake_off_pending is False
+
+    # 7. Immediate async_turn_off() clears wake echo so real OFF echo is not swallowed
+    fut3: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    mock_gateway.send = AsyncMock(side_effect=[fut3, None, None])
+    zone._attr_state = MediaPlayerState.OFF
+    await zone._async_wake_zone()
+    assert zone._wake_off_pending is True
+    await zone.async_turn_off()
+    assert zone._wake_off_pending is False
+    assert zone._wake_off_sent_at is None
+    assert zone._is_wake_echo() is False
+    fut3.set_result(time.monotonic())
+    await asyncio.sleep(0)
+    assert zone._wake_off_sent_at is None
 
 
+@pytest.mark.asyncio
+async def test_route_to_async_future_rollback_and_interleaving(hass, mock_gateway):
+    """PR #1078 High #1: async Future delivery failures roll back without clobbering newer stamps."""
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    zone = _create_test_zone(hass, mock_gateway, runtime, "21", "media_player.audio_zone_21")
+    zone._attr_state = MediaPlayerState.ON
+
+    # 1. Async delivery future failures (cancel, exc, _not_written, _gateway_nack, _no_answer)
+    for mode in ("cancel", "exc", "not_written", "nack", "no_answer"):
+        f1: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+        f2: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+        mock_gateway.send = AsyncMock(side_effect=[f1, f2])
+        runtime.routing_recent.clear()
+        await zone._route_to(2, coalesce=True)
+        assert "*16*3*102##" in runtime.routing_recent
+        assert "*16*3*122##" in runtime.routing_recent
+        if mode == "cancel":
+            f1.cancel()
+            f2.cancel()
+        elif mode == "exc":
+            f1.set_exception(RuntimeError("tx err"))
+            f2.set_exception(RuntimeError("tx err"))
+        else:
+            flag = {
+                "not_written": "_not_written",
+                "nack": "_gateway_nack",
+                "no_answer": "_no_answer",
+            }[mode]
+            setattr(f1, flag, True)
+            setattr(f2, flag, True)
+            f1.set_result(1.0)
+            f2.set_result(1.0)
+        await asyncio.sleep(0)
+        assert "*16*3*102##" not in runtime.routing_recent
+        assert "*16*3*122##" not in runtime.routing_recent
+
+    # 2. Failed Task A future does NOT clobber newer Task B stamp on the same frame
+    fa1: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    fa2: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    mock_gateway.send = AsyncMock(side_effect=[fa1, fa2])
+    runtime.routing_recent.clear()
+    await zone._route_to(2, coalesce=False)
+    # Task B overwrites stamp with a newer monotonic value
+    newer_ts = runtime.routing_recent["*16*3*122##"] + 10.0
+    runtime.routing_recent["*16*3*122##"] = newer_ts
+    fa2.cancel()
+    await asyncio.sleep(0)
+    assert runtime.routing_recent["*16*3*122##"] == newer_ts
+    fa1.set_result(1.0)
+    await asyncio.sleep(0)
+
+    # 3. Coalesced hit does NOT extend the original stamp timestamp
+    runtime.routing_recent.clear()
+    mock_gateway.send = AsyncMock(return_value=None)
+    with patch("custom_components.myhome.media_player_source.time.monotonic", return_value=100.0):
+        await zone._route_to(2, coalesce=True)
+    assert runtime.routing_recent["*16*3*122##"] == 100.0
+    with patch("custom_components.myhome.media_player_source.time.monotonic", return_value=105.0):
+        await zone._route_to(2, coalesce=True)
+    # Stamp stayed at 100.0, NOT refreshed to 105.0
+    assert runtime.routing_recent["*16*3*122##"] == 100.0
+    mock_gateway.send.reset_mock()
+    with patch("custom_components.myhome.media_player_source.time.monotonic", return_value=108.5):
+        await zone._route_to(2, coalesce=True)
+    assert len(mock_gateway.send.call_args_list) == 2
+
+    # 4. Concurrent interleaving: Task 1 (S2) pauses after frame 1 while Task 2 (S1) completes;
+    #    when Task 1 resumes frame 2 (*16*3*122##), it evicts *16*3*121## before stamping 122.
+    runtime.routing_recent.clear()
+    gate = asyncio.Event()
+    entered_t1 = asyncio.Event()
+
+    async def _interleaved_send(cmd):
+        raw = str(cmd)
+        if raw == "*16*3*102##":
+            entered_t1.set()
+            await gate.wait()
+        return None
+
+    mock_gateway.send = AsyncMock(side_effect=_interleaved_send)
+    t1 = asyncio.create_task(zone._route_to(2, coalesce=True))
+    await entered_t1.wait()
+    await zone._route_to(1, coalesce=True)
+    assert "*16*3*121##" in runtime.routing_recent
+    gate.set()
+    await t1
+    assert "*16*3*122##" in runtime.routing_recent
+    assert "*16*3*121##" not in runtime.routing_recent
 
 
+@pytest.mark.asyncio
+async def test_decoder_stop_timeout_fallback_and_cleanup_races(hass, mock_gateway):
+    """PR #1078 High #3 & Medium #5/#6/#7: timeout, cleanup order, cancellation, unavailable, F422."""
+    from homeassistant.const import ATTR_SUPPORTED_FEATURES, STATE_UNAVAILABLE, STATE_UNKNOWN
+    from OWNd.message import OWNMessage
 
+    from custom_components.myhome.media_player_routing import parse_source_off_address
+
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    pool = DecoderPool(
+        hass,
+        {"media_player.hw_dec": 2, "media_player.dec_b": 3},
+        companion_map={"media_player.hw_dec": "media_player.cast_dec"},
+    )
+    runtime.decoder_pool = pool
+    z21 = _create_test_zone(hass, mock_gateway, runtime, "21", "media_player.audio_zone_21")
+    z22 = _create_test_zone(hass, mock_gateway, runtime, "22", "media_player.audio_zone_22")
+    z31 = _create_test_zone(hass, mock_gateway, runtime, "31", "media_player.audio_zone_31")
+    runtime.media_players.update(
+        {
+            z21.entity_id: z21,
+            z22.entity_id: z22,
+            z31.entity_id: z31,
+        }
+    )
+
+    # Medium #5a: _entity_supports_feature rejects unavailable/unknown even without supported_features
+    hass.states.async_set("media_player.hw_dec", STATE_UNAVAILABLE)
+    assert z21._entity_supports_feature("media_player.hw_dec", MediaPlayerEntityFeature.STOP) is False
+    hass.states.async_set("media_player.hw_dec", STATE_UNKNOWN)
+    assert z21._entity_supports_feature("media_player.hw_dec", MediaPlayerEntityFeature.STOP) is False
+
+    # Medium #5b: _async_stop_decoder guards missing hass
+    orig_hass = z21.hass
+    z21.hass = None  # type: ignore[assignment]
+    await z21._async_stop_decoder("media_player.hw_dec")
+    z21.hass = orig_hass
+
+    # High #3a: _async_call_decoder_service times out cleanly on stalled socket
+    async def _hang(*_args, **_kwargs):
+        await asyncio.sleep(10.0)
+
+    with (
+        patch("custom_components.myhome.media_player_decoder._DECODER_STOP_TIMEOUT", 0.02),
+        patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_hang),
+    ):
+        assert await z21._async_call_decoder_service("media_player.hw_dec", "media_stop") is False
+
+    # Medium #5c: single-entity decoder (STOP | PAUSE) falls back to media_pause when media_stop fails
+    hass.states.async_set(
+        "media_player.dec_b",
+        MediaPlayerState.PLAYING,
+        {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.STOP | MediaPlayerEntityFeature.PAUSE)},
+    )
+    calls: list[tuple[str, str]] = []
+
+    async def _fail_stop_ok_pause(_domain, service, data, **_kw):
+        calls.append((service, data["entity_id"]))
+        if service == "media_stop":
+            raise RuntimeError("stop unsupported at runtime")
+
+    with patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_fail_stop_ok_pause):
+        await z21._async_stop_decoder("media_player.dec_b")
+    assert calls == [
+        ("media_stop", "media_player.dec_b"),
+        ("media_pause", "media_player.dec_b"),
+    ]
+
+    # Companion pair: idle companion stop fails, playing hw STOP fails -> falls back to hw PAUSE
+    hass.states.async_set(
+        "media_player.cast_dec",
+        MediaPlayerState.IDLE,
+        {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.STOP)},
+    )
+    hass.states.async_set(
+        "media_player.hw_dec",
+        MediaPlayerState.PLAYING,
+        {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.STOP | MediaPlayerEntityFeature.PAUSE)},
+    )
+    calls.clear()
+    with patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_fail_stop_ok_pause):
+        await z21._async_stop_decoder("media_player.hw_dec")
+    assert calls == [
+        ("media_stop", "media_player.cast_dec"),
+        ("media_stop", "media_player.hw_dec"),
+        ("media_pause", "media_player.hw_dec"),
+    ]
+
+    # Medium #6: _effective_pair_auto_off_state ignores unavailable/unknown new_state_val
+    hass.states.async_set("media_player.hw_dec", MediaPlayerState.PAUSED)
+    assert (
+        z21._effective_pair_auto_off_state(
+            "media_player.hw_dec",
+            "media_player.cast_dec",
+            "media_player.cast_dec",
+            STATE_UNAVAILABLE,
+        )
+        == STATE_UNAVAILABLE
+    )
+    assert (
+        z21._effective_pair_auto_off_state(
+            "media_player.hw_dec",
+            "media_player.cast_dec",
+            "media_player.cast_dec",
+            STATE_UNKNOWN,
+        )
+        == STATE_UNKNOWN
+    )
+
+    # Medium #7: parse_source_off_address ignores remote F422 bus frames (*16*13*102#4#01##)
+    f422_off = OWNMessage.parse("*16*13*102#4#01##")
+    assert parse_source_off_address(f422_off) is None
+
+    # High #3b: _async_drop_leader_on_source_change clears _active_decoder before stop,
+    #           deduplicates concurrent dual-stack calls, and releases pool on CancelledError
+    hass.states.async_set("media_player.hw_dec", MediaPlayerState.IDLE)
+    await pool.claim(z21.entity_id, preferred_source=2, environment="2")
+    z21._attr_state = MediaPlayerState.ON
+    z21._active_decoder = "media_player.hw_dec"
+    stop_started = asyncio.Event()
+    stop_release = asyncio.Event()
+    stop_count = 0
+
+    async def _slow_stop(_dec_id):
+        nonlocal stop_count
+        stop_count += 1
+        assert z21._active_decoder is None  # already cleared before stop!
+        stop_started.set()
+        await stop_release.wait()
+
+    with patch.object(z21, "_async_stop_decoder", side_effect=_slow_stop):
+        t_drop1 = asyncio.create_task(z21._async_drop_leader_on_source_change(pool, 1, "2"))
+        await stop_started.wait()
+        # Concurrent dual-stack WHO=22 frame arrives while drop1 is awaiting stop
+        await z21._async_drop_leader_on_source_change(pool, 1, "2")
+        assert stop_count == 1
+        # Cancelling drop1 still releases pool and resets _dropping_decoder
+        t_drop1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_drop1
+    assert z21._dropping_decoder is False
+    assert pool.owned_decoder(z21.entity_id) is None
+
+    # High #3c: async_join_players clears joined member's _active_decoder before stop,
+    #           skips stopping already-reclaimed decoders, and powers off orphans on cancel
+    hass.states.async_set("media_player.dec_b", MediaPlayerState.IDLE)
+    await pool.claim(z21.entity_id, preferred_source=2, environment="2")
+    z21._attr_state = MediaPlayerState.ON
+    z21._active_decoder = "media_player.hw_dec"
+    await pool.claim(z31.entity_id, preferred_source=3, environment="3")
+    z31._attr_state = MediaPlayerState.ON
+    z31._active_decoder = "media_player.dec_b"
+    await pool.add_member(z31.entity_id, z22.entity_id)
+    z22._attr_state = MediaPlayerState.ON
+
+    async def _cancel_on_stop(_dec_id):
+        assert z31._active_decoder is None  # cleared before stop!
+        raise asyncio.CancelledError
+
+    with (
+        patch.object(z21, "_async_stop_decoder", side_effect=_cancel_on_stop),
+        patch.object(z21, "_async_power_off_zone", new_callable=AsyncMock) as power_off_mock,
+    ):
+        with pytest.raises(asyncio.CancelledError):
+            await z21.async_join_players([z31.entity_id])
+    # Orphaned z22 was still powered off in finally despite cancellation!
+    power_off_mock.assert_awaited_once_with(z22)
+
+    # High #3d: _async_handle_turn_off releases pool and powers off members on CancelledError
+    await pool.release(z21.entity_id)
+    await pool.claim(z21.entity_id, preferred_source=2, environment="2")
+    await pool.add_member(z21.entity_id, z31.entity_id)
+    z21._attr_state = MediaPlayerState.ON
+    z21._parked = True  # parked leader dissolves group on turn_off rather than handover
+    z21._active_decoder = "media_player.hw_dec"
+    z31._attr_state = MediaPlayerState.ON
+    mock_gateway.send = AsyncMock(return_value=None)
+
+    async def _cancel_turn_off_stop(_dec_id):
+        assert z21._active_decoder is None
+        raise asyncio.CancelledError
+
+    with patch.object(z21, "_async_stop_decoder", side_effect=_cancel_turn_off_stop):
+        with pytest.raises(asyncio.CancelledError):
+            await z21._async_handle_turn_off(from_bus=True)
+    assert z21._turning_off is False
+    assert pool.owned_decoder(z21.entity_id) is None
+    assert z31._attr_state == MediaPlayerState.OFF
+
+
+@pytest.mark.asyncio
+async def test_select_source_after_non_decoder_power_cycle_and_unconfigured_routing(
+    hass, mock_gateway
+):
+    """PR #1078 High #4: non-decoder turn_off and unconfigured-routing play_media clear cache."""
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    zone = _create_test_zone(hass, mock_gateway, runtime, "21", "media_player.audio_zone_21")
+    zone._attr_state = MediaPlayerState.ON
+
+    # 1. Standalone non-decoder zone: select S1 -> turn OFF -> turn ON -> select S1 must send!
+    zone._options = lambda: {}
+    mock_gateway.send = AsyncMock(return_value=None)
+    await zone.async_select_source("Source 1")
+    assert "*16*3*121##" in runtime.routing_recent
+    await zone.async_turn_off()
+    assert runtime.routing_recent == {}
+    await zone.async_turn_on()
+    mock_gateway.send.reset_mock()
+    await zone.async_select_source("Source 1")
+    sent_frames = [str(c.args[0]) for c in mock_gateway.send.call_args_list]
+    assert "*16*3*121##" in sent_frames
+
+    # 2. Unconfigured routing (_routing_configured() == False): play_media forgets prior route
+    pool = DecoderPool(hass, {"media_player.dec1": 2})
+    runtime.decoder_pool = pool
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    runtime.routing_recent["*16*3*121##"] = 999999.0
+    with patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock):
+        await zone.async_play_media("music", "http://example.com/a.mp3")
+    assert runtime.routing_recent == {}
+    await pool.release(zone.entity_id)
 

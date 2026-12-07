@@ -82,6 +82,8 @@ class ZoneBase(MyHOMEEntity, MediaPlayerEntity):
         self._wake_pending: bool = False  # a parked room whose wake-up has been asked for
         self._wake_off_sent_at: float | None = None  # monotonic time of the wake sequence's OFF
         self._wake_off_pending: bool = False  # True until wake OFF delivery future resolves
+        self._wake_off_gen: int = 0  # generation counter invalidating stale wake OFF futures
+        self._dropping_decoder: bool = False  # guard flag — prevents overlapping source-change drops
         self._unsub_decoders: Callable[[], None] | None = None  # decoder state watch
         self._auto_off_unsub: Callable[[], None] | None = None  # auto-off when decoder stops (anti-hiss)
         self._auto_off_key: tuple[float, str | None] | None = None  # (delay, decoder) of that timer

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 from typing import Any
 
@@ -9,7 +10,7 @@ from homeassistant.components.media_player.const import (
     MediaPlayerEntityFeature,
     MediaPlayerState,
 )
-from homeassistant.const import ATTR_SUPPORTED_FEATURES
+from homeassistant.const import ATTR_SUPPORTED_FEATURES, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import Event, EventStateChangedData, callback
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 
@@ -32,6 +33,7 @@ _DECODER_PLAYING_STATES = DECODER_PLAYING_STATES
 # Baseline line-level feed volume (75%) applied to backend streaming decoders
 # before adding the configured pre-gain offset (0 = Pre-Amp OFF / untouched).
 DEFAULT_DECODER_FEED_LEVEL = 0.75
+_DECODER_STOP_TIMEOUT = 5.0  # seconds cap for blocking decoder stop/pause calls
 
 
 def decoder_feed_volume(pre_gain_pct: Any) -> float | None:
@@ -193,9 +195,9 @@ class ZoneDecoderLayer(ZoneSourceLayer):
     def _entity_supports_feature(
         self, entity_id: str, feature: MediaPlayerEntityFeature
     ) -> bool:
-        """Return True if ``entity_id`` exists and advertises ``feature`` (or omits supported_features)."""
+        """Return True if ``entity_id`` is available and advertises ``feature``."""
         state = self.hass.states.get(entity_id) if self.hass else None
-        if state is None:
+        if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
             return False
         raw_features = state.attributes.get(ATTR_SUPPORTED_FEATURES)
         if isinstance(raw_features, bool) or not isinstance(raw_features, int):
@@ -205,11 +207,12 @@ class ZoneDecoderLayer(ZoneSourceLayer):
     async def _async_call_decoder_service(
         self, entity_id: str, service: str
     ) -> bool:
-        """Best-effort blocking call of a media_player service on a backend decoder."""
+        """Best-effort bounded blocking call of a media_player service on a backend decoder."""
         try:
-            await self.hass.services.async_call(
-                "media_player", service, {"entity_id": entity_id}, blocking=True
-            )
+            async with asyncio.timeout(_DECODER_STOP_TIMEOUT):
+                await self.hass.services.async_call(
+                    "media_player", service, {"entity_id": entity_id}, blocking=True
+                )
             return True
         except Exception as err:
             LOGGER.debug(
@@ -228,10 +231,10 @@ class ZoneDecoderLayer(ZoneSourceLayer):
         players without stop support (such as ``cambridge_audio`` on Cast/Spotify/idle)
         never trigger HA Core ``ServiceNotSupported`` error logs. Falls back to
         ``media_pause`` only while the player is actively playing/buffering, lacks
-        ``STOP``, supports ``PAUSE``, and no actively playing companion stop is
-        already handling it.
+        ``STOP`` (or ``media_stop`` failed at runtime), supports ``PAUSE``, and no
+        actively playing companion stop is already handling it.
         """
-        if not decoder_id:
+        if not decoder_id or not self.hass:
             return
         target_dec = self._streaming_target(decoder_id) or decoder_id
         companion_stopped = False
@@ -240,21 +243,26 @@ class ZoneDecoderLayer(ZoneSourceLayer):
             target_state is not None and target_state.state in _DECODER_PLAYING_STATES
         )
 
+        target_stopped = False
         if self._entity_supports_feature(target_dec, MediaPlayerEntityFeature.STOP):
-            if await self._async_call_decoder_service(target_dec, "media_stop"):
+            target_stopped = await self._async_call_decoder_service(target_dec, "media_stop")
+            if target_stopped:
                 companion_stopped = target_dec != decoder_id and target_was_playing
-        elif (
-            target_was_playing
+        if (
+            not target_stopped
+            and target_was_playing
             and self._entity_supports_feature(target_dec, MediaPlayerEntityFeature.PAUSE)
         ):
             if await self._async_call_decoder_service(target_dec, "media_pause"):
                 companion_stopped = target_dec != decoder_id
 
         if target_dec != decoder_id:
+            hw_stopped = False
             if self._entity_supports_feature(decoder_id, MediaPlayerEntityFeature.STOP):
-                await self._async_call_decoder_service(decoder_id, "media_stop")
-            elif (
-                not companion_stopped
+                hw_stopped = await self._async_call_decoder_service(decoder_id, "media_stop")
+            if (
+                not hw_stopped
+                and not companion_stopped
                 and self._entity_supports_feature(decoder_id, MediaPlayerEntityFeature.PAUSE)
                 and (hw_st := self.hass.states.get(decoder_id)) is not None
                 and hw_st.state in _DECODER_PLAYING_STATES
@@ -423,7 +431,11 @@ class ZoneDecoderLayer(ZoneSourceLayer):
         ``paused`` partner preserves the 60 s pause delay against an ``idle``/``off``
         partner.
         """
-        if target_dec == watched or not self.hass:
+        if (
+            target_dec == watched
+            or not self.hass
+            or new_state_val in (STATE_UNAVAILABLE, STATE_UNKNOWN)
+        ):
             return new_state_val
         partner_id = target_dec if event_entity == watched else watched
         partner_state = self.hass.states.get(partner_id)
