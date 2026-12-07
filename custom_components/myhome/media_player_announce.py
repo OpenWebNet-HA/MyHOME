@@ -81,10 +81,7 @@ from .const import (
     MAX_PENDING_ANNOUNCEMENTS,
 )
 from .media_player_power import DECODER_PLAYING_STATES
-from .media_player_routing import (
-    record_who22_disconnect_echo,
-    refresh_who22_echo_when_written,
-)
+from .media_player_routing import async_send_who22_route
 from .media_player_source import _ROUTE_REPEAT_WINDOW, _rollback_frame_stamp
 
 if TYPE_CHECKING:
@@ -1726,16 +1723,13 @@ class AnnouncementCoordinator:
         zone: MyHOMEMediaPlayer,
         frame: str,
         futures: list[asyncio.Future[Any]],
-        *,
-        command: OWNSoundCommand | OWNSoundDiffusionCommand | None = None,
     ) -> Any:
         """Queue a matrix routing frame with automatic ``routing_recent`` rollback on failure."""
         recent = self._runtime.routing_recent
         now = time.monotonic()
         recent[frame] = now
-        cmd = command if command is not None else OWNSoundCommand(frame)
         try:
-            written = await zone._gateway_handler.send(cmd)
+            written = await zone._gateway_handler.send(OWNSoundCommand(frame))
         except BaseException:
             _rollback_frame_stamp(recent, frame, now)
             raise
@@ -2054,9 +2048,6 @@ class AnnouncementCoordinator:
                 woke_or_routed = True
                 if leader._uses_who22_commands():
                     for env, zone in envs_to_route:
-                        zone._evict_env_routing_recent(env, keep_source=decoder_source)
-                        disconnect_frame = f"*22*0#4#{env}*6##"
-                        route_frame = f"*22*1#4#{env}*2#{decoder_source}##"
                         mutations.touched_envs.add(env)
                         label = zone._source_label(decoder_source)
                         for snap in snapshots.values():
@@ -2067,26 +2058,23 @@ class AnnouncementCoordinator:
                                 if co_zone is not None:
                                     co_zone._attr_source = label
                                     co_zone._confirmed_hw_source = None
-                        now = time.monotonic()
-                        echo_token = record_who22_disconnect_echo(
-                            self._runtime.routing_recent, disconnect_frame, now
+
+                        async def _send_prepare(
+                            cmd: OWNSoundDiffusionCommand,
+                            z: MyHOMEMediaPlayer = zone,
+                        ) -> Any:
+                            written = await self._async_send_frame(z, cmd, futures)
+                            if isinstance(written, asyncio.Future):
+                                wake_route_futures.append(written)
+                            return written
+
+                        await async_send_who22_route(
+                            _send_prepare,
+                            env,
+                            decoder_source,
+                            routing_recent=self._runtime.routing_recent,
+                            who22_disconnect_echoes=self._runtime.who22_disconnect_echoes,
                         )
-                        written = await self._async_send_frame(
-                            zone, OWNSoundDiffusionCommand(disconnect_frame), futures
-                        )
-                        if isinstance(written, asyncio.Future):
-                            wake_route_futures.append(written)
-                        refresh_who22_echo_when_written(
-                            self._runtime.routing_recent, echo_token, written
-                        )
-                        w_route = await self._async_send_routing_frame(
-                            zone,
-                            route_frame,
-                            futures,
-                            command=OWNSoundDiffusionCommand(route_frame),
-                        )
-                        if isinstance(w_route, asyncio.Future):
-                            wake_route_futures.append(w_route)
                 else:
                     source_frame = f"*16*3*{100 + decoder_source}##"
                     recent_src_ts = self._runtime.routing_recent.get(source_frame)
@@ -2475,28 +2463,29 @@ class AnnouncementCoordinator:
                 )
                 if env_zone is None or env_zone._routing_frames(orig_src) is None:
                     continue
-                env_zone._evict_env_routing_recent(env, keep_source=orig_src)
                 if leader._uses_who22_commands():
-                    disconnect_frame = f"*22*0#4#{env}*6##"
-                    route_frame = f"*22*1#4#{env}*2#{orig_src}##"
-                    now = time.monotonic()
-                    echo_token = record_who22_disconnect_echo(
-                        self._runtime.routing_recent, disconnect_frame, now
+                    sent_restore: list[Any] = []
+
+                    async def _send_restore(
+                        cmd: OWNSoundDiffusionCommand,
+                        z: MyHOMEMediaPlayer = env_zone,
+                        _sent: list[Any] = sent_restore,
+                    ) -> Any:
+                        written = await self._async_send_frame(z, cmd, futures)
+                        _sent.append(written)
+                        return written
+
+                    await async_send_who22_route(
+                        _send_restore,
+                        env,
+                        orig_src,
+                        routing_recent=self._runtime.routing_recent,
+                        who22_disconnect_echoes=self._runtime.who22_disconnect_echoes,
                     )
-                    written = await self._async_send_frame(
-                        env_zone, OWNSoundDiffusionCommand(disconnect_frame), futures
-                    )
-                    refresh_who22_echo_when_written(
-                        self._runtime.routing_recent, echo_token, written
-                    )
-                    route_written = await self._async_send_routing_frame(
-                        env_zone,
-                        route_frame,
-                        futures,
-                        command=OWNSoundDiffusionCommand(route_frame),
-                    )
+                    route_written = sent_restore[-1] if sent_restore else None
                     restored_env_futures.append((env, orig_src, route_written))
                 else:
+                    env_zone._evict_env_routing_recent(env, keep_source=orig_src)
                     if orig_src not in restored_sources:
                         restored_sources.add(orig_src)
                         src_frame = f"*16*3*{100 + orig_src}##"
