@@ -599,7 +599,7 @@ class GatewayIdentityMixin:
                 self._remote_blocked_warned = True
                 getattr(_gw, "LOGGER").warning(
                     "%s Gateway model `%s` blocks remote LAN OpenWebNet traffic (BlockWho: %s). "
-                    "Lights, shutters, climate, energy, and audio cannot be discovered or controlled "
+                    "Lights, covers, climate, energy, and audio cannot be discovered or controlled "
                     "over LAN on this gateway. BTicino F460 is for Home + Control only; use BTicino "
                     "F461 (incompatible alongside F460 on the same installation) or another "
                     "supported OpenWebNet gateway.",

@@ -69,7 +69,7 @@
       },
       "unsupported_gateway": {
         "title": "Unsupported gateway detected: {name}",
-        "description": "The gateway at {host} was recognized as **{name}**{firmware_info}.\n\n**{name} is not supported for local OpenWebNet control over LAN.** BTicino restricts the F460 to the Home + Control app and blocks remote LAN OpenWebNet subsystems (`BlockWho`: WHO {blocked_whos}). Even though authentication succeeds, lights, shutters, climate, energy, and audio will **not** be discovered or controlled.\n\nFor local third-party OpenWebNet integration with Home Assistant, BTicino provides the **F461** (or another supported OpenWebNet gateway). Per BTicino documentation, **F460 and F461 are incompatible on the same installation** and cannot be used together.\n\nChoose whether to cancel setup or continue anyway (diagnostics / unblocked CEN+ only):",
+        "description": "The gateway at {host} was recognized as **{name}**{firmware_info}.\n\n**{name} is not supported for local OpenWebNet control over LAN.** BTicino restricts the F460 to the Home + Control app and blocks remote LAN OpenWebNet subsystems (`BlockWho`: WHO {blocked_whos}). Even though authentication succeeds, lights, covers, climate, energy, and audio will **not** be discovered or controlled.\n\nFor local third-party OpenWebNet integration with Home Assistant, BTicino provides the **F461** (or another supported OpenWebNet gateway). Per BTicino documentation, **F460 and F461 are incompatible on the same installation** and cannot be used together.\n\nChoose whether to cancel setup or continue anyway (diagnostics / unblocked CEN+ only):",
         "menu_options": {
           "cancel_unsupported_gateway": "Cancel setup (recommended)",
           "confirm_unsupported_gateway": "Continue setup anyway (limited to diagnostics / CEN+)"
@@ -717,7 +717,7 @@
     },
     "unsupported_gateway_remote_blocked": {
       "title": "Unsupported gateway {model}: OpenWebNet blocked over LAN ({gateway})",
-      "description": "{gateway} is recognized as **{model}**, whose firmware blocks remote LAN OpenWebNet traffic (`BlockWho`: WHO {blocked_whos}). Although TCP authentication and gateway identification succeed, lights, shutters, climate, energy, and audio cannot be discovered or controlled over LAN.\n\nBTicino restricts the F460 exclusively to the Home + Control app. For Home Assistant / OpenWebNet integration, replace it with a **BTicino F461** (note: per BTicino documentation, F460 and F461 cannot be used together on the same installation) or another supported OpenWebNet gateway."
+      "description": "{gateway} is recognized as **{model}**, whose firmware blocks remote LAN OpenWebNet traffic (`BlockWho`: WHO {blocked_whos}). Although TCP authentication and gateway identification succeed, lights, covers, climate, energy, and audio cannot be discovered or controlled over LAN.\n\nBTicino restricts the F460 exclusively to the Home + Control app. For Home Assistant / OpenWebNet integration, replace it with a **BTicino F461** (note: per BTicino documentation, F460 and F461 cannot be used together on the same installation) or another supported OpenWebNet gateway."
     },
     "shared_bus_detected": {
       "title": "Shared OpenWebNet bus detected ({gateway_a} & {gateway_b})",
