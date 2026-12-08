@@ -201,6 +201,7 @@ from .discovery import (
     Address,
     DeviceContext,
     PlatformDiscovery,
+    _routed_symbolic_config,
     config_for,
     default_known_keys,
     parse_unique_id,
@@ -214,8 +215,10 @@ from .gateway import (
 from .ignored import IgnoredAddresses
 from .myhome_device import MyHOMEEntity
 from .repairs import (
+    async_create_cover_cutoff_issue,
     async_delete_cover_cutoff_issue,
     async_sync_legacy_cover_cutoff_issues,
+    resolve_cover_label,
 )
 from .typing_compat import as_any
 from .where_grammar import (
@@ -490,6 +493,30 @@ def is_native_point_cover(
     return False
 
 
+def is_explicit_simple_cover(
+    config_entry: MyHOMEConfigEntry | None,
+    device_id: str,
+) -> bool:
+    """Return True when ``device_id`` is configured with explicit ``strategy: simple``."""
+    runtime = get_runtime_data(config_entry) if config_entry is not None else None
+    if runtime is None:
+        return False
+    raw_covers = runtime.entities.get(PLATFORM)
+    if isinstance(raw_covers, Mapping):
+        for key in _ordered_cover_option_keys(device_id):
+            live = raw_covers.get(key)
+            if live is not None:
+                return getattr(live, "_strategy_name", None) == "simple"
+    cover_platforms = runtime.platforms.get(PLATFORM, {})
+    address = Address.from_device_id(device_id)
+    cfg = config_for(
+        cover_platforms, address, *_ordered_cover_option_keys(device_id)
+    )
+    if not cfg:
+        cfg = _routed_symbolic_config(cover_platforms, address, "2")
+    return cfg.get(CONF_STRATEGY) == "simple"
+
+
 def _legacy_zero_padded_key(device_id: str) -> str | None:
     """Return the legacy 4-digit ``00XX`` key for canonical ``01``..``09`` covers, if any."""
     base, sep, rest = str(device_id).partition("#")
@@ -687,7 +714,9 @@ def async_sync_cover_calibration_issues(
         live_cov = live_covers.get(dev_key)
         if (
             getattr(live_cov, "_advanced", False)
+            or (live_cov is not None and getattr(live_cov, "_strategy_name", None) == "simple")
             or _is_stored_advanced_cover(config_entry, dev_key)
+            or is_explicit_simple_cover(config_entry, dev_key)
             or is_native_point_cover(
                 hass, config_entry, gw_mac, dev_key, entity_id=entity_id
             )
@@ -1700,6 +1729,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._cancel_manual_timing_failsafe()
         self._manual_timing_owner = None
         self._settles_on_timer = True
+        self._recompute_active_settle()
 
     @property
     def strategy(self) -> CoverKinematicsStrategy:
@@ -3366,6 +3396,15 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         """Return True when this cover uses native Dimension 10/11 positioning."""
         return self._advanced
 
+    def _cover_not_calibratable_error(self) -> HomeAssistantError:
+        """Build the error raised when calibration is called on a scope or explicit simple cover."""
+        return HomeAssistantError(
+            f"{self._display_name}: travel-time calibration does not apply to group, area, general, or explicit simple covers.",
+            translation_domain=DOMAIN,
+            translation_key="cover_not_calibratable",
+            translation_placeholders={"name": self._display_name},
+        )
+
     def _cover_reports_position_error(self) -> HomeAssistantError:
         """Build the error raised when travel-time calibration is called on a native cover."""
         return HomeAssistantError(
@@ -3386,6 +3425,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._check_panel_timing_owner()
         if self._advanced:
             raise self._cover_reports_position_error()
+        if self.scope is not None or self._strategy_name == "simple":
+            raise self._cover_not_calibratable_error()
         if self.actuator_locked is True:
             raise HomeAssistantError(
                 f"{self._display_name}: cannot calibrate while actuator is locked (WHO=14)"
@@ -3443,6 +3484,23 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     up = await self._calibration_run("open")
                 except HomeAssistantError as err:
                     extra = {"actuator_limit": err.limit} if isinstance(err, CalibrationCutoff) else {}
+                    if isinstance(err, CalibrationCutoff):
+                        entry = getattr(self._gateway_handler, "config_entry", None)
+                        entry_id = getattr(entry, "entry_id", None)
+                        target_hass = self.hass or self._hass
+                        if isinstance(entry_id, str) and entry_id and target_hass is not None:
+                            cover_name = resolve_cover_label(
+                                target_hass, self.entity_id, self._display_name, cover=self
+                            )
+                            async_create_cover_cutoff_issue(
+                                target_hass,
+                                entry_id,
+                                str(self._device_id),
+                                self.entity_id,
+                                cover_name,
+                                err.limit,
+                                err.seconds,
+                            )
                     self._fire_calibration_event("failed", error=str(err), **extra)
                     raise
                 finally:
@@ -3503,6 +3561,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
     @callback
     def confirm_open_end_stop(self) -> None:
         """Confirm the cover reached its 100% open end stop after guided calibration."""
+        if self._strategy.assumed_state:
+            return
         self._attr_is_closed = False
         self._attr_current_cover_position = 100
         self._start_position = 100
@@ -3977,6 +4037,11 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             "%s Cover %s travel times reset to %s (%.1f s, min_pulse %.2f s).",
             self._gateway_handler.log_id, self._full_where, source, base_travel, self._min_motor_pulse,
         )
+
+    def stored_record(self) -> dict[str, Any] | None:
+        """Return the persisted calibration record of this cover, if any."""
+        record: dict[str, Any] | None = self._stored_record()
+        return record
 
     def _stored_record(self) -> dict | None:  # type: ignore
         """The persisted calibration record of this cover, if any."""
@@ -4813,6 +4878,20 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             written.add_done_callback(_settle)
         else:
             _settle(written if isinstance(written, asyncio.Future) else None)
+
+    async def async_stop_and_wait_written(
+        self, timeout: float = WRITE_TIMEOUT
+    ) -> bool:
+        """Queue a stop command and wait up to ``timeout`` seconds for socket delivery."""
+        written = await self._async_stop()
+        if isinstance(written, asyncio.Future):
+            done, _ = await asyncio.wait({written}, timeout=timeout)
+            return (
+                bool(done)
+                and not written.cancelled()
+                and written.exception() is None
+            )
+        return True
 
     def _interpolated_tilt(self, at: float) -> int | None:
         """The tilt angle ``at`` a moment of the running pulse (the last known angle if none runs).

@@ -783,7 +783,7 @@
         "step": {
           "init": {
             "title": "Imposta il tempo di corsa della tapparella",
-            "description": "La calibrazione automatica è terminata dopo {seconds} s al limite di {limit} s dell'attuatore anziché al finecorsa fisico.\n\nScegli come calibrare **{name}**:",
+            "description": "La calibrazione automatica è terminata dopo {seconds} s al limite di {limit} s dell'attuatore anziché al finecorsa fisico.\n\nPer la calibrazione di base guidata, il perfezionamento con il metro e i profili condivisi, [apri il pannello MyHOME]({panel_url}) (**Tapparelle · WHO 2 → Calibrazione**). Puoi anche calibrare **{name}** direttamente qui come alternativa:",
             "menu_options": {
               "timed_close_ready": "Misurazione guidata Avvia → Ferma",
               "manual_entry": "Inserisci manualmente i tempi di corsa",
@@ -792,15 +792,17 @@
           },
           "timed_close_ready": {
             "title": "Passaggio 1 di 2: pronto per misurare la chiusura",
-            "description": "Assicurati che la tapparella **{name}** sia completamente aperta, quindi fai clic su **Invia** per avviare la chiusura. Preparati a fare di nuovo clic su **Invia** non appena raggiunge il finecorsa inferiore."
+            "description": "Assicurati che la tapparella **{name}** sia completamente aperta, quindi fai clic su **Avvia chiusura**. Preparati a fare clic su **Ferma** non appena raggiunge il finecorsa inferiore.",
+            "submit": "Avvia chiusura"
           },
           "timed_close_stop": {
-            "title": "Passaggio 1 di 2: chiusura in corso — fai clic su Invia al finecorsa",
-            "description": "**{name}** si sta chiudendo. Fai clic su **Invia** non appena raggiunge il finecorsa inferiore (chiudere questa finestra ferma subito il motore)."
+            "title": "Passaggio 1 di 2: chiusura in corso — fai clic su Ferma al finecorsa inferiore",
+            "description": "**{name}** si sta chiudendo. Fai clic su **Ferma** non appena raggiunge il finecorsa inferiore (chiudere questa finestra ferma subito il motore).",
+            "submit": "Ferma"
           },
           "timed_close_retry": {
             "title": "Passaggio 1 di 2: corsa di chiusura scartata",
-            "description": "La tapparella **{name}** si è fermata prima del clic su **Invia** (ad esempio al limite di tempo dell'attuatore o per un comando esterno), oppure la durata misurata è fuori dall'intervallo valido di 1–300 s: la corsa è stata quindi scartata.\n\nAssicurati che **{name}** sia completamente aperta e ferma, poi ripeti la misurazione in chiusura o inserisci i tempi manualmente:",
+            "description": "La tapparella **{name}** si è fermata prima del clic su **Ferma** (ad esempio al limite di tempo dell'attuatore o per un comando esterno), oppure la durata misurata è fuori dall'intervallo valido di 1–300 s: la corsa è stata quindi scartata.\n\nAssicurati che **{name}** sia completamente aperta e ferma, poi ripeti la misurazione in chiusura o inserisci i tempi manualmente:",
             "menu_options": {
               "timed_close_ready": "Ripeti la misurazione in chiusura",
               "manual_entry": "Inserisci manualmente i tempi di corsa"
@@ -808,7 +810,7 @@
           },
           "timed_close_check": {
             "title": "Passaggio 1 di 2: conferma il finecorsa inferiore",
-            "description": "Tempo di chiusura registrato per **{name}**: **{down} s**.\n\nLa tapparella **{name}** ha raggiunto fisicamente il finecorsa **completamente chiuso** nell'istante in cui hai fatto clic su **Invia**?",
+            "description": "Tempo di chiusura registrato per **{name}**: **{down} s**.\n\nLa tapparella **{name}** ha raggiunto fisicamente il finecorsa **completamente chiuso** nell'istante in cui hai fatto clic su **Ferma**?",
             "menu_options": {
               "timed_open_ready": "Sì — passa alla misurazione in apertura",
               "timed_close_ready": "No — ripeti la misurazione in chiusura",
@@ -817,15 +819,17 @@
           },
           "timed_open_ready": {
             "title": "Passaggio 2 di 2: pronto per misurare l'apertura",
-            "description": "Tempo di chiusura confermato per **{name}**: **{down} s**. L'apertura si misura separatamente perché sollevare il peso della tapparella contro la gravità richiede di solito più tempo.\n\nAssicurati che **{name}** sia completamente chiusa, quindi fai clic su **Invia** per avviare l'apertura. Preparati a fare di nuovo clic su **Invia** non appena raggiunge il finecorsa superiore."
+            "description": "Tempo di chiusura confermato per **{name}**: **{down} s**. L'apertura si misura separatamente perché sollevare il peso della tapparella contro la gravità richiede di solito più tempo.\n\nAssicurati che **{name}** sia completamente chiusa, quindi fai clic su **Avvia apertura**. Preparati a fare clic su **Ferma** non appena raggiunge il finecorsa superiore.",
+            "submit": "Avvia apertura"
           },
           "timed_open_stop": {
-            "title": "Passaggio 2 di 2: apertura in corso — fai clic su Invia al finecorsa",
-            "description": "**{name}** si sta aprendo. Fai clic su **Invia** non appena raggiunge il finecorsa superiore (chiudere questa finestra ferma subito il motore)."
+            "title": "Passaggio 2 di 2: apertura in corso — fai clic su Ferma al finecorsa superiore",
+            "description": "**{name}** si sta aprendo. Fai clic su **Ferma** non appena raggiunge il finecorsa superiore (chiudere questa finestra ferma subito il motore).",
+            "submit": "Ferma"
           },
           "timed_open_retry": {
             "title": "Passaggio 2 di 2: corsa di apertura scartata",
-            "description": "La tapparella **{name}** si è fermata prima del clic su **Invia** (ad esempio al limite di tempo dell'attuatore o per un comando esterno), oppure la durata misurata è fuori dall'intervallo valido di 1–300 s: la corsa è stata quindi scartata.\n\nAssicurati che **{name}** sia completamente chiusa e ferma, poi ripeti la misurazione in apertura o inserisci i tempi manualmente:",
+            "description": "La tapparella **{name}** si è fermata prima del clic su **Ferma** (ad esempio al limite di tempo dell'attuatore o per un comando esterno), oppure la durata misurata è fuori dall'intervallo valido di 1–300 s: la corsa è stata quindi scartata.\n\nAssicurati che **{name}** sia completamente chiusa e ferma, poi ripeti la misurazione in apertura o inserisci i tempi manualmente:",
             "menu_options": {
               "timed_open_ready": "Ripeti la misurazione in apertura",
               "manual_entry": "Inserisci manualmente i tempi di corsa"
@@ -833,7 +837,7 @@
           },
           "timed_open_check": {
             "title": "Passaggio 2 di 2: conferma il finecorsa superiore",
-            "description": "Tempo di apertura registrato per **{name}**: **{up} s**.\n\nLa tapparella **{name}** ha raggiunto fisicamente il finecorsa **completamente aperto** nell'istante in cui hai fatto clic su **Invia**?",
+            "description": "Tempo di apertura registrato per **{name}**: **{up} s**.\n\nLa tapparella **{name}** ha raggiunto fisicamente il finecorsa **completamente aperto** nell'istante in cui hai fatto clic su **Ferma**?",
             "menu_options": {
               "confirm_save": "Sì — verifica e salva i tempi di corsa",
               "timed_open_ready": "No — ripeti la misurazione in apertura",
@@ -846,19 +850,22 @@
             "data": {
               "travel_time_down": "Tempo di corsa in chiusura (secondi)",
               "travel_time_up": "Tempo di corsa in apertura (secondi)"
-            }
+            },
+            "submit": "Salva"
           },
           "confirm_save": {
             "title": "Verifica e salva i tempi di corsa",
-            "description": "Tempi di corsa misurati per **{name}**: chiusura **{down} s**, apertura **{up} s**.\n\nModificali se necessario e fai clic su **Invia** per salvare.",
+            "description": "Tempi di corsa misurati per **{name}**: chiusura **{down} s**, apertura **{up} s**.\n\nModificali se necessario e fai clic su **Salva**.",
             "data": {
               "travel_time_down": "Tempo di corsa in chiusura (secondi)",
               "travel_time_up": "Tempo di corsa in apertura (secondi)"
-            }
+            },
+            "submit": "Salva"
           },
           "reset_default": {
             "title": "Reimposta il tempo di corsa della tapparella",
-            "description": "Fai clic su **Invia** per cancellare i tempi di corsa salvati per **{name}** e tornare a `myhome.yaml` o al valore predefinito di 25 s."
+            "description": "Fai clic su **Reimposta** per cancellare i tempi di corsa salvati per **{name}** e tornare a `myhome.yaml` o al valore predefinito di 25 s.",
+            "submit": "Reimposta"
           }
         },
         "abort": {
@@ -867,6 +874,7 @@
           "cover_locked": "L'attuatore della tapparella è attualmente bloccato (WHO=14). Sbloccalo prima di avviare la misurazione guidata.",
           "calibration_in_progress": "Un'altra calibrazione o sessione di misurazione guidata è già attiva per questa tapparella o questo gateway.",
           "cover_reports_position": "Questa tapparella segnala nativamente la propria posizione; la calibrazione del tempo di corsa non si applica e la voce obsoleta è stata rimossa.",
+          "cover_not_calibratable": "La calibrazione del tempo di corsa non si applica alle tapparelle di gruppo, di area, generali o configurate esplicitamente in modalità semplice.",
           "save_failed": "Impossibile salvare i tempi di corsa della tapparella."
         },
         "error": {
@@ -882,7 +890,7 @@
         "step": {
           "init": {
             "title": "Imposta il tempo di corsa della tapparella",
-            "description": "I tempi di corsa salvati sono {down} s (chiusura) e {up} s (apertura), valori che corrispondono a un limite dell'attuatore.\n\nScegli come calibrare **{name}**:",
+            "description": "I tempi di corsa salvati sono {down} s (chiusura) e {up} s (apertura), valori che corrispondono a un limite dell'attuatore.\n\nPer la calibrazione di base guidata, il perfezionamento con il metro e i profili condivisi, [apri il pannello MyHOME]({panel_url}) (**Tapparelle · WHO 2 → Calibrazione**). Puoi anche calibrare **{name}** direttamente qui come alternativa:",
             "menu_options": {
               "timed_close_ready": "Misurazione guidata Avvia → Ferma",
               "manual_entry": "Inserisci manualmente i tempi di corsa",
@@ -891,15 +899,17 @@
           },
           "timed_close_ready": {
             "title": "Passaggio 1 di 2: pronto per misurare la chiusura",
-            "description": "Assicurati che la tapparella **{name}** sia completamente aperta, quindi fai clic su **Invia** per avviare la chiusura. Preparati a fare di nuovo clic su **Invia** non appena raggiunge il finecorsa inferiore."
+            "description": "Assicurati che la tapparella **{name}** sia completamente aperta, quindi fai clic su **Avvia chiusura**. Preparati a fare clic su **Ferma** non appena raggiunge il finecorsa inferiore.",
+            "submit": "Avvia chiusura"
           },
           "timed_close_stop": {
-            "title": "Passaggio 1 di 2: chiusura in corso — fai clic su Invia al finecorsa",
-            "description": "**{name}** si sta chiudendo. Fai clic su **Invia** non appena raggiunge il finecorsa inferiore (chiudere questa finestra ferma subito il motore)."
+            "title": "Passaggio 1 di 2: chiusura in corso — fai clic su Ferma al finecorsa inferiore",
+            "description": "**{name}** si sta chiudendo. Fai clic su **Ferma** non appena raggiunge il finecorsa inferiore (chiudere questa finestra ferma subito il motore).",
+            "submit": "Ferma"
           },
           "timed_close_retry": {
             "title": "Passaggio 1 di 2: corsa di chiusura scartata",
-            "description": "La tapparella **{name}** si è fermata prima del clic su **Invia** (ad esempio al limite di tempo dell'attuatore o per un comando esterno), oppure la durata misurata è fuori dall'intervallo valido di 1–300 s: la corsa è stata quindi scartata.\n\nAssicurati che **{name}** sia completamente aperta e ferma, poi ripeti la misurazione in chiusura o inserisci i tempi manualmente:",
+            "description": "La tapparella **{name}** si è fermata prima del clic su **Ferma** (ad esempio al limite di tempo dell'attuatore o per un comando esterno), oppure la durata misurata è fuori dall'intervallo valido di 1–300 s: la corsa è stata quindi scartata.\n\nAssicurati che **{name}** sia completamente aperta e ferma, poi ripeti la misurazione in chiusura o inserisci i tempi manualmente:",
             "menu_options": {
               "timed_close_ready": "Ripeti la misurazione in chiusura",
               "manual_entry": "Inserisci manualmente i tempi di corsa"
@@ -907,7 +917,7 @@
           },
           "timed_close_check": {
             "title": "Passaggio 1 di 2: conferma il finecorsa inferiore",
-            "description": "Tempo di chiusura registrato per **{name}**: **{down} s**.\n\nLa tapparella **{name}** ha raggiunto fisicamente il finecorsa **completamente chiuso** nell'istante in cui hai fatto clic su **Invia**?",
+            "description": "Tempo di chiusura registrato per **{name}**: **{down} s**.\n\nLa tapparella **{name}** ha raggiunto fisicamente il finecorsa **completamente chiuso** nell'istante in cui hai fatto clic su **Ferma**?",
             "menu_options": {
               "timed_open_ready": "Sì — passa alla misurazione in apertura",
               "timed_close_ready": "No — ripeti la misurazione in chiusura",
@@ -916,15 +926,17 @@
           },
           "timed_open_ready": {
             "title": "Passaggio 2 di 2: pronto per misurare l'apertura",
-            "description": "Tempo di chiusura confermato per **{name}**: **{down} s**. L'apertura si misura separatamente perché sollevare il peso della tapparella contro la gravità richiede di solito più tempo.\n\nAssicurati che **{name}** sia completamente chiusa, quindi fai clic su **Invia** per avviare l'apertura. Preparati a fare di nuovo clic su **Invia** non appena raggiunge il finecorsa superiore."
+            "description": "Tempo di chiusura confermato per **{name}**: **{down} s**. L'apertura si misura separatamente perché sollevare il peso della tapparella contro la gravità richiede di solito più tempo.\n\nAssicurati che **{name}** sia completamente chiusa, quindi fai clic su **Avvia apertura**. Preparati a fare clic su **Ferma** non appena raggiunge il finecorsa superiore.",
+            "submit": "Avvia apertura"
           },
           "timed_open_stop": {
-            "title": "Passaggio 2 di 2: apertura in corso — fai clic su Invia al finecorsa",
-            "description": "**{name}** si sta aprendo. Fai clic su **Invia** non appena raggiunge il finecorsa superiore (chiudere questa finestra ferma subito il motore)."
+            "title": "Passaggio 2 di 2: apertura in corso — fai clic su Ferma al finecorsa superiore",
+            "description": "**{name}** si sta aprendo. Fai clic su **Ferma** non appena raggiunge il finecorsa superiore (chiudere questa finestra ferma subito il motore).",
+            "submit": "Ferma"
           },
           "timed_open_retry": {
             "title": "Passaggio 2 di 2: corsa di apertura scartata",
-            "description": "La tapparella **{name}** si è fermata prima del clic su **Invia** (ad esempio al limite di tempo dell'attuatore o per un comando esterno), oppure la durata misurata è fuori dall'intervallo valido di 1–300 s: la corsa è stata quindi scartata.\n\nAssicurati che **{name}** sia completamente chiusa e ferma, poi ripeti la misurazione in apertura o inserisci i tempi manualmente:",
+            "description": "La tapparella **{name}** si è fermata prima del clic su **Ferma** (ad esempio al limite di tempo dell'attuatore o per un comando esterno), oppure la durata misurata è fuori dall'intervallo valido di 1–300 s: la corsa è stata quindi scartata.\n\nAssicurati che **{name}** sia completamente chiusa e ferma, poi ripeti la misurazione in apertura o inserisci i tempi manualmente:",
             "menu_options": {
               "timed_open_ready": "Ripeti la misurazione in apertura",
               "manual_entry": "Inserisci manualmente i tempi di corsa"
@@ -932,7 +944,7 @@
           },
           "timed_open_check": {
             "title": "Passaggio 2 di 2: conferma il finecorsa superiore",
-            "description": "Tempo di apertura registrato per **{name}**: **{up} s**.\n\nLa tapparella **{name}** ha raggiunto fisicamente il finecorsa **completamente aperto** nell'istante in cui hai fatto clic su **Invia**?",
+            "description": "Tempo di apertura registrato per **{name}**: **{up} s**.\n\nLa tapparella **{name}** ha raggiunto fisicamente il finecorsa **completamente aperto** nell'istante in cui hai fatto clic su **Ferma**?",
             "menu_options": {
               "confirm_save": "Sì — verifica e salva i tempi di corsa",
               "timed_open_ready": "No — ripeti la misurazione in apertura",
@@ -945,19 +957,22 @@
             "data": {
               "travel_time_down": "Tempo di corsa in chiusura (secondi)",
               "travel_time_up": "Tempo di corsa in apertura (secondi)"
-            }
+            },
+            "submit": "Salva"
           },
           "confirm_save": {
             "title": "Verifica e salva i tempi di corsa",
-            "description": "Tempi di corsa misurati per **{name}**: chiusura **{down} s**, apertura **{up} s**.\n\nModificali se necessario e fai clic su **Invia** per salvare.",
+            "description": "Tempi di corsa misurati per **{name}**: chiusura **{down} s**, apertura **{up} s**.\n\nModificali se necessario e fai clic su **Salva**.",
             "data": {
               "travel_time_down": "Tempo di corsa in chiusura (secondi)",
               "travel_time_up": "Tempo di corsa in apertura (secondi)"
-            }
+            },
+            "submit": "Salva"
           },
           "reset_default": {
             "title": "Reimposta il tempo di corsa della tapparella",
-            "description": "Fai clic su **Invia** per cancellare i tempi di corsa salvati per **{name}** e tornare a `myhome.yaml` o al valore predefinito di 25 s."
+            "description": "Fai clic su **Reimposta** per cancellare i tempi di corsa salvati per **{name}** e tornare a `myhome.yaml` o al valore predefinito di 25 s.",
+            "submit": "Reimposta"
           }
         },
         "abort": {
@@ -966,6 +981,7 @@
           "cover_locked": "L'attuatore della tapparella è attualmente bloccato (WHO=14). Sbloccalo prima di avviare la misurazione guidata.",
           "calibration_in_progress": "Un'altra calibrazione o sessione di misurazione guidata è già attiva per questa tapparella o questo gateway.",
           "cover_reports_position": "Questa tapparella segnala nativamente la propria posizione; la calibrazione del tempo di corsa non si applica e la voce obsoleta è stata rimossa.",
+          "cover_not_calibratable": "La calibrazione del tempo di corsa non si applica alle tapparelle di gruppo, di area, generali o configurate esplicitamente in modalità semplice.",
           "save_failed": "Impossibile salvare i tempi di corsa della tapparella."
         },
         "error": {
@@ -1048,6 +1064,9 @@
     },
     "cover_reports_position": {
       "message": "{name} segnala la propria posizione (Dimension 10 / advanced: true); la calibrazione del tempo di corsa non si applica. Se si tratta di un attuatore temporizzato standard (es. F411) che non supporta la dimensione 10, impostare advanced: false o rimuovere advanced: true da myhome.yaml."
+    },
+    "cover_not_calibratable": {
+      "message": "{name}: la calibrazione del tempo di corsa non si applica alle tapparelle di gruppo, di area, generali o configurate esplicitamente in modalità semplice."
     },
     "calibration_in_progress": {
       "message": "{name} è già in fase di calibrazione"
