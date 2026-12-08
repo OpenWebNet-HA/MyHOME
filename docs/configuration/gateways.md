@@ -13,13 +13,13 @@ The MyHOME integration communicates with SCS bus gateways over TCP/IP:
 |---|---|---|---|---|---|
 | **F454** | OpenWebNet / HMAC | 4 workers | 50 ms | ✅ Port 49153 | Full high-speed multi-session support |
 | **F459** | OpenWebNet / HMAC | 4 workers | 50 ms | ❌ Manual | Web server gateway (F454 successor; WHO 4 humidity DIM 60, WHO 5/8/16/22) |
-| **F455** | OpenWebNet / HMAC | 4 workers | 50 ms | ✅ Port 49153 | Basic gateway (single SCS bus; HMAC-SHA1 / numeric OPEN) |
+| **F455** | OpenWebNet / HMAC | 4 workers | 50 ms | ✅ Port 80 | Basic gateway (single SCS bus; HMAC-SHA1 / numeric OPEN) |
 | **F450** | OpenWebNet | 1 worker | 100 ms | ❌ Manual | BACnet / OpenWebNet thermoregulation gateway (WHO 4 only via bacclient) |
 | **F460** | OpenWebNet / HMAC | 4 workers | 50 ms | ❌ Manual | DIN Ethernet Web Server (mandatory HMAC-SHA256; non-localhost BlockWho restricted) |
 | **F461** | OpenWebNet / HMAC | 4 workers | 50 ms | ❌ Manual | Compact DIN Ethernet Web Server |
 | **3488 / 067259** | OpenWebNet / HMAC | 2 workers | 50 ms | ❌ Manual | 7" HOMETOUCH colour touch screen (SMARTDES, local OpenWebNet server on port 20000) |
 | **MH202** | OpenWebNet / HMAC | 2 workers | 100 ms | ✅ Port 49153 | Modern scenario programmer gateway |
-| **MH201** | OpenWebNet | 1 worker | 100 ms | ✅ Port 49153 | Second-generation scenario programmer |
+| **MH201** | OpenWebNet | 1 worker | 100 ms | ✅ Port 80 | Second-generation scenario programmer |
 | **MyHomeServer1** | OpenWebNet / HMAC | 4 workers | 20 ms | ✅ SSDP | Cloud/local hybrid gateway |
 | **MH200N** | OpenWebNet | 1 worker | 150 ms | ✅ SSDP | Second-generation scenario programmer |
 | **MH200** *(Legacy)* | OpenWebNet | 1 worker | 150 ms | ✅ SSDP | Strict single-session pacing; watchdog hardened |
@@ -39,8 +39,8 @@ The MyHOME integration communicates with SCS bus gateways over TCP/IP:
 - On local networks, MyHOME gateways announce themselves via **SSDP / UPnP** (mDNS / `.local` hostnames are not used by OpenWebNet gateways).
 - If discovered automatically over SSDP, Home Assistant displays a discovery card prompting you to **Configure** the gateway, or lists discovered gateways in the setup picker alongside **"Custom (IP Gateway)"**.
 - If configuring manually: Go to **Settings** -> **Devices & Services** -> **Add Integration** -> search **MyHOME** -> choose **Custom (IP Gateway)**.
-- A later announcement of a configured gateway that was found over SSDP updates its address when that changed, and the change reloads the entry. The port is not announced and stays as configured. The friendly name, the UDN and the firmware are stored only while the entry has none: the firmware kept is the version the gateway reports over `WHO=13` dimension 16, not the announced UPnP `modelNumber`. A gateway added by hand (**Custom (IP Gateway)**) and an ignored gateway are not updated by SSDP.
-- An `F455` is found under the manufacturer names `BTicino S.p.A.` and `Legrand S.p.A.`. An F455 1.0.76 that reports `Legrand S.p.A.` answers Home Assistant's search with `ST: ssdp:all` and announces itself with `NT: upnp:rootdevice` every 6 to 7 minutes; it has a matcher for each of the two.
+- A later announcement of a configured gateway that was found over SSDP updates its address (and keeps `ssdp_location` in sync) when that changed, and the change reloads the entry. The port is not announced and stays as configured. The friendly name, the UDN and the firmware are stored only while the entry has none: the firmware kept is the version the gateway reports over `WHO=13` dimension 16, not the announced UPnP `modelNumber`. A gateway added by hand (**Custom (IP Gateway)**) and an ignored gateway are not updated by SSDP.
+- Every SSDP-capable gateway in `manifest.json` is matched by `manufacturer` and `modelName` without restricting on `st`/`nt`, so both `M-SEARCH` replies (including bare-metal `MH201` and `F455` gateways that echo `ST: ssdp:all`) and unsolicited `NOTIFY` announcements (`NT: upnp:rootdevice` and sibling advertisements) are matched reliably regardless of packet order. An `F455` is matched under both `BTicino S.p.A.` and `Legrand S.p.A.`.
 
 ### Step 2: Installation Parameters Reference
 

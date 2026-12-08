@@ -6,11 +6,21 @@ import contextlib
 import ipaddress
 import logging
 import re
+import time
 import typing
 from typing import TYPE_CHECKING
+from urllib.parse import urlparse
 
 import voluptuous as vol
-from homeassistant.config_entries import SOURCE_IGNORE, SOURCE_REAUTH
+from homeassistant.config_entries import (
+    DISCOVERY_SOURCES,
+    SIGNAL_CONFIG_ENTRY_CHANGED,
+    SOURCE_IGNORE,
+    SOURCE_REAUTH,
+    ConfigEntry,
+    ConfigEntryChange,
+    ConfigEntryState,
+)
 from homeassistant.const import (
     CONF_FRIENDLY_NAME,
     CONF_HOST,
@@ -20,8 +30,10 @@ from homeassistant.const import (
     CONF_PASSWORD,
     CONF_PORT,
 )
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import selector
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from OWNd.connection import OWNCommandSession
 from OWNd.message import OWNGatewayCommand, OWNGatewayDiagnosticCommand, OWNSignaling
 from voluptuous import All, Coerce, Range, Required
@@ -246,6 +258,88 @@ def _no_stored_firmware(value: typing.Any) -> bool:
     return not isinstance(value, str) or value.strip().lower() in ("", "none", "null", "unknown")
 
 
+_DATA_SSDP_RETRY_RELOADS = "_ssdp_retry_reloads"
+# Coalesce multi-packet SSDP bursts arriving while an entry is in SETUP_RETRY — including
+# when a fast failure (e.g. ConnectionRefusedError during gateway reboot) returns the entry
+# to SETUP_RETRY before the remaining packets of the same burst finish processing (#1089).
+_SSDP_RETRY_BURST_COALESCE_S: float = 2.0
+
+
+class _PendingSsdpRetryReload:
+    """State for a coalesced SSDP SETUP_RETRY reload."""
+
+    __slots__ = ("host", "scheduled_at", "started", "unsub")
+
+    def __init__(self, host: str | None, scheduled_at: float) -> None:
+        self.host = host
+        self.scheduled_at = scheduled_at
+        self.started = False
+        self.unsub: CALLBACK_TYPE | None = None
+
+
+def _ssdp_retry_reloads(hass: HomeAssistant) -> dict[str, _PendingSsdpRetryReload]:
+    """Return the per-hass map of entry IDs with a queued or recent SSDP SETUP_RETRY reload."""
+    domain_data: dict[str, typing.Any] = hass.data.setdefault(DOMAIN, {})
+    pending: dict[str, _PendingSsdpRetryReload] | None = domain_data.get(
+        _DATA_SSDP_RETRY_RELOADS
+    )
+    if pending is None:
+        pending = {}
+        domain_data[_DATA_SSDP_RETRY_RELOADS] = pending
+    return pending
+
+
+def _clear_pending_ssdp_retry_reload(hass: HomeAssistant, entry_id: str) -> None:
+    """Clear a queued SSDP SETUP_RETRY reload record and unsubscribe its listener."""
+    domain_data = hass.data.get(DOMAIN)
+    if not isinstance(domain_data, dict):
+        return
+    pending = domain_data.get(_DATA_SSDP_RETRY_RELOADS)
+    if not isinstance(pending, dict):
+        return
+    record = pending.pop(entry_id, None)
+    if isinstance(record, _PendingSsdpRetryReload) and callable(record.unsub):
+        unsub = record.unsub
+        record.unsub = None
+        unsub()
+
+
+def _mark_pending_ssdp_retry_reload(
+    hass: HomeAssistant, entry_id: str, host: str | None
+) -> _PendingSsdpRetryReload:
+    """Record a queued SETUP_RETRY reload and clear it once the entry leaves SETUP_RETRY."""
+    _clear_pending_ssdp_retry_reload(hass, entry_id)
+    pending = _ssdp_retry_reloads(hass)
+    record = _PendingSsdpRetryReload(host=host, scheduled_at=time.monotonic())
+
+    @callback
+    def _on_config_entry_changed(
+        change_type: ConfigEntryChange, changed_entry: ConfigEntry
+    ) -> None:
+        if changed_entry.entry_id != entry_id:
+            return
+        if (
+            change_type is ConfigEntryChange.REMOVED
+            or changed_entry.disabled_by is not None
+        ):
+            _clear_pending_ssdp_retry_reload(hass, entry_id)
+        elif changed_entry.state is ConfigEntryState.SETUP_IN_PROGRESS or (
+            changed_entry.state is ConfigEntryState.NOT_LOADED
+            and changed_entry.setup_lock.locked()
+        ):
+            # Reload has begun: keep the record across a fast SETUP_RETRY return only for
+            # the short burst window on the same host, while clearing on any terminal state.
+            record.started = True
+        elif changed_entry.state is not ConfigEntryState.SETUP_RETRY:
+            _clear_pending_ssdp_retry_reload(hass, entry_id)
+
+    record.unsub = async_dispatcher_connect(
+        hass, SIGNAL_CONFIG_ENTRY_CHANGED, _on_config_entry_changed
+    )
+    pending[entry_id] = record
+    return record
+
+
 class ConfigFlowDiscoveryMixin:
     """SSDP discovery, reconfigure, reauth, connection test, port, and password steps."""
 
@@ -270,7 +364,16 @@ class ConfigFlowDiscoveryMixin:
         _discovery_info = dict(discovery_info.upnp)
         _discovery_info["ssdp_st"] = discovery_info.ssdp_st
         _discovery_info["ssdp_location"] = discovery_info.ssdp_location
-        _discovery_info["address"] = discovery_info.ssdp_headers["_host"]
+        ssdp_headers = getattr(discovery_info, "ssdp_headers", None) or {}
+        address = ssdp_headers.get("_host")
+        if not address and isinstance(discovery_info.ssdp_location, str):
+            try:
+                address = urlparse(discovery_info.ssdp_location).hostname
+            except ValueError:
+                address = None
+                # Avoid forwarding an unparseable location into OWNd's urlparse() fallback.
+                _discovery_info["ssdp_location"] = None
+        _discovery_info["address"] = address
         _discovery_info["port"] = 20000
 
         gateway = await _cf.OWNGateway.build_from_discovery_info(_discovery_info)
@@ -286,18 +389,78 @@ class ConfigFlowDiscoveryMixin:
         # the stored one) is not reloaded: the reload would present the refused password
         # again. The metadata is still stored; the reauth's own reload applies it.
         entry = self.hass.config_entries.async_entry_for_domain_unique_id(DOMAIN, self.unique_id)  # type: ignore[attr-defined]
-        waits_for_password = entry is not None and (
-            any(entry.async_get_active_flows(self.hass, {SOURCE_REAUTH}))
-            or getattr(getattr(getattr(entry, "runtime_data", None), "gateway", None), "_auth_refused", False)
-        )
-        if waits_for_password:
-            self._abort_if_unique_id_configured(  # type: ignore[attr-defined]
-                updates=self._ssdp_entry_updates(gateway), reload_on_update=False
+        updates = self._ssdp_entry_updates(gateway)
+        if entry is not None:
+            waits_for_password = any(
+                entry.async_get_active_flows(self.hass, {SOURCE_REAUTH})
+            ) or getattr(
+                getattr(getattr(entry, "runtime_data", None), "gateway", None),
+                "_auth_refused",
+                False,
             )
-        else:
-            self._abort_if_unique_id_configured(  # type: ignore[attr-defined]
-                updates=self._ssdp_entry_updates(gateway)
-            )
+            if waits_for_password:
+                if updates:
+                    self.hass.config_entries.async_update_entry(
+                        entry, data={**entry.data, **updates}
+                    )
+                return self.async_abort(reason="already_configured")  # type: ignore[attr-defined]
+            if (
+                entry.state is ConfigEntryState.SETUP_RETRY
+                and entry.source != SOURCE_IGNORE
+            ):
+                # FlowDispatcher flushes all matching SSDP packets of a cold-start burst
+                # concurrently while the entry is still in SETUP_RETRY; coalesce them into
+                # a single scheduled reload so low-socket gateways (e.g. MH201) are not hit
+                # by N back-to-back setup/unload cycles (#1089).
+                pending = _ssdp_retry_reloads(self.hass)
+                target_host = (
+                    updates[CONF_HOST]
+                    if updates and CONF_HOST in updates
+                    else entry.data.get(CONF_HOST)
+                )
+                existing = pending.get(entry.entry_id)
+                should_coalesce = False
+                if existing is not None:
+                    if not existing.started:
+                        # Reload task has not entered async_unload/async_setup yet: updating
+                        # entry.data is picked up by the already-queued reload.
+                        should_coalesce = True
+                        existing.host = target_host
+                    elif (
+                        target_host == existing.host
+                        and (time.monotonic() - existing.scheduled_at)
+                        < _SSDP_RETRY_BURST_COALESCE_S
+                    ):
+                        # Reload for this exact host just returned to SETUP_RETRY within the
+                        # same SSDP burst window; suppress duplicate burst packets.
+                        should_coalesce = True
+                if should_coalesce:
+                    if updates:
+                        self.hass.config_entries.async_update_entry(
+                            entry, data={**entry.data, **updates}
+                        )
+                    LOGGER.debug(
+                        "Coalescing duplicate SSDP reload for entry %s already reloading from SETUP_RETRY",
+                        entry.entry_id,
+                    )
+                    return self.async_abort(reason="already_configured")  # type: ignore[attr-defined]
+                updated = bool(
+                    updates
+                    and self.hass.config_entries.async_update_entry(
+                        entry, data={**entry.data, **updates}
+                    )
+                )
+                if updated or self.source in DISCOVERY_SOURCES:  # type: ignore[attr-defined]
+                    _mark_pending_ssdp_retry_reload(
+                        self.hass, entry.entry_id, entry.data.get(CONF_HOST)
+                    )
+                    try:
+                        self.hass.config_entries.async_schedule_reload(entry.entry_id)
+                    except Exception:
+                        _clear_pending_ssdp_retry_reload(self.hass, entry.entry_id)
+                        raise
+                return self.async_abort(reason="already_configured")  # type: ignore[attr-defined]
+        self._abort_if_unique_id_configured(updates=updates)  # type: ignore[attr-defined]
         LOGGER.info("Found gateway: %s", gateway.address)
 
         self.gateway_handler = gateway
@@ -319,9 +482,10 @@ class ConfigFlowDiscoveryMixin:
     def _ssdp_entry_updates(self, gateway: OWNGateway) -> dict[str, typing.Any] | None:
         """What an SSDP announcement may write to the existing entry of ``gateway`` (#947).
 
-        Only a new address changes a configured entry, and that change reloads it. Home
-        Assistant reloads a loaded entry whose data a discovery step changed, so every other
-        field is written at most once, while the entry has no value for it:
+        Only a new address changes a configured entry (updating ``host`` and keeping
+        ``ssdp_location`` in sync), and that change reloads it. Home Assistant reloads a
+        loaded entry whose data a discovery step changed, so every other field is written
+        at most once, while the entry has no value for it:
 
         - the firmware: the announcement carries the UPnP ``modelNumber``, while a running
           entry stores the firmware the gateway reports over WHO=13 dimension 16
@@ -354,6 +518,8 @@ class ConfigFlowDiscoveryMixin:
                 data.get(CONF_HOST),
             )
             updates[CONF_HOST] = gateway.address
+            if gateway.ssdp_location:
+                updates[CONF_SSDP_LOCATION] = gateway.ssdp_location
         if gateway.friendly_name and not data.get(CONF_FRIENDLY_NAME):
             updates[CONF_FRIENDLY_NAME] = gateway.friendly_name
         if gateway.udn and not data.get(CONF_UDN):
