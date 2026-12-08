@@ -1,6 +1,6 @@
 /** Display saved profile evidence without deriving it from editable drafts. */
 const url = new URL("panel-dom.js", import.meta.url); url.search = new URL(import.meta.url).search;
-const { escapeHtml: esc, decimal } = await import(url.href);
+const { escapeHtml: esc, decimal, normalizeLocale } = await import(url.href);
 
 /** Display only, to a tenth (a decimal comma in Italian); stored values keep full precision. */
 export function duration(value, language = "en") {
@@ -15,7 +15,7 @@ export function savedEvidence(profile, t, language = "en") {
     if (["manual", "guided", "automatic"].includes(source)) {
       date = t("profileDateUnknown");
       if (evidence?.recorded_at && !Number.isNaN(Date.parse(evidence.recorded_at))) {
-        try { date = new Intl.DateTimeFormat(language, { dateStyle: "medium", timeStyle: "short" }).format(new Date(evidence.recorded_at)); }
+        try { date = new Intl.DateTimeFormat(normalizeLocale(language), { dateStyle: "medium", timeStyle: "short" }).format(new Date(evidence.recorded_at)); }
         catch { date = new Date(evidence.recorded_at).toISOString(); }
       }
     }

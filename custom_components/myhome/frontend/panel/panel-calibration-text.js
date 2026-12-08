@@ -1,7 +1,7 @@
 /** Text helpers shared by the Calibration tab and the calibration wizard. Strings never carry HTML. */
 const url = new URL("panel-dom.js", import.meta.url);
 url.search = new URL(import.meta.url).search;
-const { escapeHtml: esc } = await import(url.href);
+const { escapeHtml: esc, normalizeLocale } = await import(url.href);
 
 /** `{name}` placeholders from `values`; a missing value keeps the placeholder visible to tests. */
 export function fill(text, values = {}) {
@@ -35,7 +35,7 @@ export function units(html) { return String(html).replace(UNIT, UNIT_HTML); }
 export function fixed(value, language = "en", digits = 1) {
   if (value == null || !Number.isFinite(Number(value))) return "—";
   try {
-    return new Intl.NumberFormat(language, { maximumFractionDigits: digits, minimumFractionDigits: digits, useGrouping: false }).format(Number(value));
+    return new Intl.NumberFormat(normalizeLocale(language), { maximumFractionDigits: digits, minimumFractionDigits: digits, useGrouping: false }).format(Number(value));
   } catch {
     return Number(value).toFixed(digits);
   }
@@ -44,7 +44,7 @@ export function fixed(value, language = "en", digits = 1) {
 export function number(value, language = "en", digits = 1) {
   if (value == null || !Number.isFinite(Number(value))) return "—";
   try {
-    return new Intl.NumberFormat(language, { maximumFractionDigits: digits, minimumFractionDigits: 0, useGrouping: false }).format(Number(value));
+    return new Intl.NumberFormat(normalizeLocale(language), { maximumFractionDigits: digits, minimumFractionDigits: 0, useGrouping: false }).format(Number(value));
   } catch {
     return `${Number(Number(value).toFixed(digits))}`;
   }
@@ -57,7 +57,7 @@ export function number(value, language = "en", digits = 1) {
 export function decimals(value, language = "en", min = 1, max = min) {
   if (value == null || !Number.isFinite(Number(value))) return "—";
   try {
-    return new Intl.NumberFormat(language, { minimumFractionDigits: min, maximumFractionDigits: max, useGrouping: false }).format(Number(value));
+    return new Intl.NumberFormat(normalizeLocale(language), { minimumFractionDigits: min, maximumFractionDigits: max, useGrouping: false }).format(Number(value));
   } catch {
     const shown = String(Number(Number(value).toFixed(max)));
     const [whole, part = ""] = shown.split(".");
@@ -149,7 +149,7 @@ export function savedGap(record) {
 /** A date in the browser's time zone; unknown or invalid dates are left to the caller. */
 export function dateText(value, language = "en") {
   if (!value || Number.isNaN(Date.parse(value))) return "";
-  try { return new Intl.DateTimeFormat(language, { dateStyle: "medium" }).format(new Date(value)); }
+  try { return new Intl.DateTimeFormat(normalizeLocale(language), { dateStyle: "medium" }).format(new Date(value)); }
   catch { return new Date(value).toISOString().slice(0, 10); }
 }
 
@@ -159,21 +159,21 @@ export function dateTimeText(value, language = "en") {
   if (!/T\d{2}:\d{2}/.test(String(value))) return dateText(value, language);
   try {
     const date = new Date(value);
-    return `${new Intl.DateTimeFormat(language, { dateStyle: "medium" }).format(date)} ${timeText(value, language)}`;
+    return `${new Intl.DateTimeFormat(normalizeLocale(language), { dateStyle: "medium" }).format(date)} ${timeText(value, language)}`;
   } catch { return new Date(value).toISOString().slice(0, 16).replace("T", " "); }
 }
 
 /** The time alone («12:18»), "" when the value has none (the list's phone line drops it when it does not fit). */
 export function timeText(value, language = "en") {
   if (!value || Number.isNaN(Date.parse(value)) || !/T\d{2}:\d{2}/.test(String(value))) return "";
-  try { return new Intl.DateTimeFormat(language, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(value)); }
+  try { return new Intl.DateTimeFormat(normalizeLocale(language), { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(value)); }
   catch { return new Date(value).toISOString().slice(11, 16); }
 }
 
 /** Day and short month ("29 set", "Sep 29"), for compact labels. */
 export function shortDate(value, language = "en") {
   if (!value || Number.isNaN(Date.parse(value))) return "";
-  try { return new Intl.DateTimeFormat(language, { day: "numeric", month: "short" }).format(new Date(value)); }
+  try { return new Intl.DateTimeFormat(normalizeLocale(language), { day: "numeric", month: "short" }).format(new Date(value)); }
   catch { return new Date(value).toISOString().slice(5, 10); }
 }
 
@@ -213,7 +213,7 @@ export function plural(t, count, one, many, values = {}) {
 export function names(list, language = "en") {
   // A name's closing number stays with it («Lounge Shutter 1» never ends a line on «Lounge»).
   const kept = list.map((name) => String(name).replace(/ (\d+)$/, "\u00a0$1"));
-  try { return new Intl.ListFormat(language, { style: "long", type: "conjunction" }).format(kept); }
+  try { return new Intl.ListFormat(normalizeLocale(language), { style: "long", type: "conjunction" }).format(kept); }
   catch { return kept.join(", "); }
 }
 

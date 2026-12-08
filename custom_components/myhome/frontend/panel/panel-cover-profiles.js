@@ -1,7 +1,7 @@
 /** Single-cover profile editor. Navigation/connection changes invalidate all UI work. */
 const url = new URL("panel-dom.js", import.meta.url);
 url.search = new URL(import.meta.url).search;
-const { escapeHtml: esc, decimal } = await import(url.href);
+const { escapeHtml: esc, decimal, normalizeLocale } = await import(url.href);
 const geometryUrl = new URL("panel-cover-geometry.js", import.meta.url); geometryUrl.search = url.search;
 const geometry = await import(geometryUrl.href);
 const presentationUrl = new URL("panel-profile-presentation.js", import.meta.url); presentationUrl.search = url.search;
@@ -224,6 +224,8 @@ export class CoverProfileEditor {
       const button = this.dialog.querySelector(`#${id}`);
       if (button) button.disabled = !!session || !data.writable || this._stale;
     }
+    const unlinkButton = this.dialog.querySelector("#profile-unlink");
+    if (unlinkButton) unlinkButton.disabled = busy || this._stale;
   }
 
   async _selectBatch() {
@@ -304,7 +306,7 @@ export class CoverProfileEditor {
     const host = this.dialog.querySelector("#profile-provenance");
     const dateText = (value) => {
       if (!value || Number.isNaN(new Date(value).getTime())) return t("profileDateUnknown");
-      try { return new Intl.DateTimeFormat(hass.language || "en", { dateStyle: "medium", timeStyle: "short" }).format(new Date(value)); }
+      try { return new Intl.DateTimeFormat(normalizeLocale(hass.language), { dateStyle: "medium", timeStyle: "short" }).format(new Date(value)); }
       catch { return new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short" }).format(new Date(value)); }
     };
     const icons = { manual: "mdi:pencil-outline", guided: "mdi:timer-outline", automatic: "mdi:robot-outline", unknown: "mdi:help-circle-outline", configured: "mdi:file-code-outline" };
@@ -342,6 +344,7 @@ export class CoverProfileEditor {
     this._preview = null;
     const assigned = data.profiles.find((profile) => profile.id === data.assigned_profile_id);
     const disabled = data.writable ? "" : "disabled";
+    const canUnlinkOnly = !data.writable && data.reason !== "advanced_cover" && Boolean(data.assigned_profile_id);
     this._sections ??= new Set();
     const open = (name) => this._sections.has(name) ? "open" : "";
     const chevron = `<ha-icon class="section-chevron" icon="mdi:chevron-down" aria-hidden="true"></ha-icon>`;
@@ -465,6 +468,15 @@ export class CoverProfileEditor {
         <p id="profile-error" class="error" role="alert" hidden></p>
         <button type="button" id="profile-reload" hidden><ha-icon icon="mdi:reload" aria-hidden="true"></ha-icon><span>${esc(t("profileReload"))}</span></button>
       </form>`;
+    if (canUnlinkOnly) {
+      const unlinkButton = document.createElement("button");
+      unlinkButton.type = "button";
+      unlinkButton.id = "profile-unlink";
+      unlinkButton.className = "ghost";
+      unlinkButton.dataset.profileAction = "unlink";
+      unlinkButton.textContent = t("profileUnlink");
+      host.querySelector(".profile-summary-actions")?.append(unlinkButton);
+    }
     for (const section of host.querySelectorAll(".profile-details")) {
       section.addEventListener("toggle", () => {
         if (section.open) this._sections.add(section.dataset.section);
@@ -545,7 +557,7 @@ export class CoverProfileEditor {
       form.querySelector("#profile-delete").hidden = !data.writable || !profile || profile.uses !== 0;
       form.querySelector("#profile-usage").classList.toggle("is-warning", profile?.uses > 0);
       form.querySelector("#profile-usage").textContent = profile?.uses > 0
-        ? `${t("profileInUse")}: ${(profile.assigned_to || []).map((item) => item.name || item.entity_id || t("profileMissingCover")).join(", ") || profile.uses}. ${t("profileDeleteHelp")}`
+        ? `${t("profileInUse")}: ${(profile.assigned_to || []).map((item) => `${item.name || item.entity_id || t("profileMissingCover")}${item.disabled ? ` (${t("disabled")})` : ""}`).join(", ") || profile.uses}. ${t("profileDeleteHelp")}`
         : profile ? t("profileUnused") : "";
       form.querySelector('[data-profile-action="shared"]').hidden = !data.writable || !profile
         || profile.id !== data.assigned_profile_id || profile.uses <= 1;
@@ -634,13 +646,23 @@ export class CoverProfileEditor {
         }).join(" · ")}</p></li>`).join("")}</ul>
       <div class="actions"><button type="button" class="primary" data-profile-action="confirm_shared">${esc(t("profileConfirmShared"))}</button>
         <button type="button" id="profile-impact-cancel">${esc(t("cancel"))}</button></div>`;
+    box.querySelectorAll("li").forEach((row, index) => {
+      const item = data.followers[index];
+      if (!item?.disabled) return;
+      const badge = document.createElement("span");
+      badge.className = "badge";
+      badge.textContent = t("disabled");
+      row.querySelector("strong")?.after(" ", badge);
+    });
     box.querySelector('[data-profile-action="confirm_shared"]').onclick = () => this._save("confirm_shared");
     box.querySelector("#profile-impact-cancel").onclick = () => { this._preview = null; box.hidden = true; };
   }
 
   async _save(action) {
     const { hass, entity, host, onSaved, generation, t } = this._context;
-    if (this._saving === generation || !this._data.writable || this._stale) return;
+    const canUnlink = !this._data.writable && this._data.reason !== "advanced_cover" && Boolean(this._data.assigned_profile_id);
+    const unlinking = action === "unlink" && canUnlink;
+    if (this._saving === generation || (!this._data.writable && !unlinking) || this._stale) return;
     const form = host.querySelector("#profile-form");
     const savingProfile = ["new", "update", "shared"].includes(action);
     if (savingProfile && !["profile_name", "opening_time", "closing_time"].every((key) => form.elements[key].reportValidity())) return;
@@ -653,8 +675,8 @@ export class CoverProfileEditor {
     }
     let message = {
       type: "myhome/cover_profiles/write", entry_id: entity.entry_id, entity_id: entity.entity_id,
-      revision: this._data.revision, action: savingProfile ? "save" : action,
-      profile_id: action === "new" ? null : form.elements.profile.value || null,
+      revision: this._data.revision, action: savingProfile ? "save" : unlinking ? "assign" : action,
+      profile_id: (action === "new" || unlinking) ? null : form.elements.profile.value || null,
     };
     if (savingProfile) message.profile = {
       ...geometry.readGeometry(form),
@@ -704,11 +726,16 @@ export class CoverProfileEditor {
       errorBox.textContent = this._error(error);
       errorBox.hidden = false;
       form.querySelector("#profile-reload").hidden = false;
-      if (error.code === "revision_conflict") this._data.writable = false;
+      if (error.code === "revision_conflict") { this._stale = true; this._data.writable = false; }
     } finally {
       if (this._current(generation)) {
         this._saving = null;
-        for (const [index, control] of controls.entries()) control.disabled = control.id === "profile-reload" ? false : disabledBefore[index] || !this._data.writable;
+        const unlinkAllowed = !this._data.writable && this._data.reason !== "advanced_cover" && Boolean(this._data.assigned_profile_id) && !this._stale;
+        for (const [index, control] of controls.entries()) {
+          control.disabled = control.id === "profile-reload" ? false
+            : (control.dataset.profileAction === "unlink" && unlinkAllowed) ? false
+              : disabledBefore[index] || !this._data.writable;
+        }
         this._refresh();
       }
     }
