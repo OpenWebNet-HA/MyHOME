@@ -920,10 +920,10 @@ li[data-step-state="current"] > .wiz-step-label { font-weight: 600; }
 .wiz-sheet.is-leaving { animation: wiz-scrim-out 220ms ease-in forwards; }
 @media (prefers-reduced-motion: reduce) { .wiz-sheet, .wiz-sheet .wiz-sheet-card { animation: none !important; } }
 .wiz-dialog { align-items: center; justify-content: center; padding: 20px; }
-/* Dialogs: centred cards 560 px wide, 24 px inside, the buttons on the right; as
+/* Dialogs: centred cards 480 px wide (the wizard's buttons' own width), 24 px inside, the buttons on the right; as
    sheets (phone, landscape) a handle on top, the title with ✕, the buttons stacked with the primary first (phone) or
    side by side (landscape, the sheet 560 px wide and centred). */
-.wiz-dialog-card { box-sizing: border-box; width: min(100%, 560px); padding: 24px; border-radius: 18px; background: var(--panel-surface); box-shadow: var(--panel-shadow-hover); }
+.wiz-dialog-card { box-sizing: border-box; width: min(100%, 480px); padding: 24px; border-radius: 18px; background: var(--panel-surface); box-shadow: var(--panel-shadow-hover); }
 .wiz-dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 0 8px; }
 .wiz-dialog-card h4 { margin: 0; font-size: var(--cal-fs-18); }
 .wiz-dialog-x, .cal-dialog-x { display: inline-flex; flex: none; width: 44px; min-width: 44px; height: 44px; min-height: 44px; padding: 0; margin: -10px -10px -10px 0;
@@ -944,9 +944,13 @@ dialog.cal-dialog .dialog-icon { display: none; }
 /* The title band as much above as below (it was 24 px above, 12 px below: the card's inset on a band). */
 dialog.cal-dialog .dialog-head { justify-content: space-between; padding-block: 18px; }
 .wiz-dialog-card .actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: end; margin-top: 16px; }
-/* "Calibration in progress": wide enough on desktop for its three buttons on one row (Figma S-08b, 592 px). */
-.wiz-nav-dialog .wiz-dialog-card { width: min(100%, 592px); box-sizing: border-box; }
-@media (min-width: 512px) { .wiz-nav-dialog .wiz-dialog-card .actions { flex-wrap: nowrap; } }
+/* "Calibration in progress": 480 px as the other dialog, its three buttons stacked as wide as the card, one label per
+   line, centred: «Continua la calibrazione» on top, «Esci e riprendi dopo», «Esci senza salvare» at the bottom (the
+   DOM order reversed, as on the phone's sheet), in the centred card and the landscape sheet too. */
+@media (min-width: 512px) {
+  .wiz-nav-dialog .wiz-dialog-card .actions { flex-direction: column-reverse; align-items: stretch; flex-wrap: nowrap; }
+  .wiz-nav-dialog .wiz-dialog-card .actions button { width: 100%; justify-content: center; white-space: nowrap; }
+}
 /* S-08: "Exit without saving" as red text beside the primary, both on the right, as the dialogs above. */
 .wiz-leave { color: var(--cal-red-ink); border: 1px solid var(--cal-red-ink); background: transparent; box-shadow: none; }
 @media (hover: hover) { .wiz-leave:hover { background: color-mix(in srgb, var(--panel-error) 8%, transparent); } }
@@ -1062,11 +1066,12 @@ dialog.cal-dialog .dialog-head { justify-content: space-between; padding-block: 
 }
 /* A window under 500 px high (a landscape phone) keeps the bands of its width: the dialogs and
    the confirmations centred, within the window less 8 px above and below, their body scrolling; the maintainer's view
-   keeps its title row tight. */
+   keeps its title row tight. The wizard's two dialogs keep their 560 px there (fewer lines of text, a lower card). */
 @media (max-height: 499px) {
   dialog.cal-dialog { max-height: calc(100vh - 16px); max-height: calc(100dvh - 16px); }
   dialog.cal-dialog:has(.calibration-safety-actions) .dialog-head { padding-block: 8px; }
   .wiz-dialog { padding-block: 8px; }
+  .wiz-dialog-card { width: min(100%, 560px); }
   .wiz-dialog .wiz-dialog-card { max-height: 100%; overflow-y: auto; overscroll-behavior: contain; }
 }
 /* ONE recipe for every note and notice of the calibration list, the wizard and

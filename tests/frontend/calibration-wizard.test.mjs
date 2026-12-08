@@ -4,7 +4,7 @@ import { after, afterEach, test } from "node:test";
 
 import { translations } from "../../custom_components/myhome/frontend/panel/panel-translations.js";
 import { sampleOverview } from "./fake-calibration.mjs";
-import { dom, mount, move, refineCover, reset, settle, tick } from "./wizard-harness.mjs";
+import { dom, mount, move, refineCover, reset, settle, tick, waitFor } from "./wizard-harness.mjs";
 import { panelCss } from "./panel-css.mjs";
 
 const { parseReading } = await import("../../custom_components/myhome/frontend/panel/panel-calibration-wizard.js");
@@ -2047,9 +2047,12 @@ test("the profile switch is a 36×20 track with a 16 px thumb 2 px from every ed
 });
 
 test("on the phone the confirmations are sheets that slide down before they hide", async () => {
-  const { wiz, press, startFor } = await mount();
+  const { backend, wiz, press, startFor } = await mount();
   await startFor("cover.living_one");
   await press("begin");
+  // At rest: with the motor on, leaving stops the run and cancels the session without asking (its own test).
+  backend.started(); backend.tick(30); backend.emit(); await tick();
+  await press("endpoint"); backend.stopped(); await tick();
   const original = globalThis.matchMedia;
   try {
     globalThis.matchMedia = (query) => ({ matches: query.includes("max-width") });
@@ -2787,6 +2790,9 @@ test("«Start over» while «Cancel the measurement» is still on its way: the n
   backend.hass.states["cover.living_one"] = { state: "closed", attributes: { current_position: 0 } };
   await press("begin");
   assert.ok(backend.session && backend.session.phase !== "cancelled", "a new session is open");
+  // At rest: with the motor on, leaving stops the run and cancels the session without asking (its own test).
+  backend.started(); backend.tick(30); backend.emit(); await tick();
+  await press("endpoint"); backend.stopped(); await tick();
   wiz().querySelector('[data-wiz="exit"]').click(); await tick();
   wiz().querySelector('[data-wiz="leave"]').click(); await tick(12);
   assert.equal(backend.session.phase, "cancelled");
@@ -3383,10 +3389,11 @@ test("a landscape phone has the phone's layout in the 480 px dialog (its band by
   assert.match(css, /\.cal-flow \.wiz \.wiz-main \{ flex: 1 1 auto; \}/, "between the header and the footer, which stay");
 });
 
-test("the Calibration in progress dialog is 592 px wide when centred, its three buttons on one row", async () => {
+test("the Calibration in progress dialog is 480 px wide when centred as the other, its three buttons stacked", async () => {
   const css = panelCss;
-  assert.match(css, /\.wiz-nav-dialog \.wiz-dialog-card \{ width: min\(100%, 592px\);/);
-  assert.match(css, /@media \(min-width: 512px\) \{ \.wiz-nav-dialog \.wiz-dialog-card \.actions \{ flex-wrap: nowrap; \} \}/, "wherever it is centred (from 512 px)");
+  assert.doesNotMatch(css, /\.wiz-nav-dialog \.wiz-dialog-card \{ width:/, "no width of its own: the cards' 480 px");
+  assert.doesNotMatch(css, /\.wiz-nav-dialog \.wiz-dialog-card \.actions \{ flex-wrap: nowrap; \} \}/, "no row of three any more");
+  assert.match(css, /@media \(min-width: 512px\) \{\s*\.wiz-nav-dialog \.wiz-dialog-card \.actions \{ flex-direction: column-reverse; align-items: stretch; flex-wrap: nowrap; \}/, "wherever it is centred (from 512 px)");
 });
 
 test("a click on a confirmation's backdrop is Continue the calibration", async () => {
@@ -3408,30 +3415,66 @@ test("a click on a confirmation's backdrop is Continue the calibration", async (
   assert.equal(await answer, false, "Calibration in progress: the backdrop stays");
 });
 
-for (const how of ["the ✕", "Escape", "another tab"]) {
-  test(`with the motor on, ${how} sends the red Stop first, then asks; the stopped run is repeated as after any Stop`, async () => {
-    const { backend, wiz, code, press, startFor, panel, root } = await mount();
-    const exit = () => wiz().querySelector(".wiz-dialog:not(.wiz-nav-dialog)"), nav = () => wiz().querySelector(".wiz-nav-dialog");
-    const window_ = how === "another tab" ? nav : exit;
-    // Each Stop, with whether the question was already in view when it left.
-    const stops = [], callWS = backend.hass.callWS;
-    backend.hass.callWS = (message) => { if (message.action === "stop") stops.push(window_().hidden === false); return callWS(message); };
+// With the motor on in a run, Home Assistant's Stop ends the whole measurement (S-01, nothing to save or resume):
+// leaving stops the cover, then cancels the session, without asking.
+for (const how of ["the ✕", "Escape", "the browser's Back", "another tab"]) {
+  test(`with the motor on, ${how} sends the red Stop, then cancels the session, without asking`, async () => {
+    const { backend, wiz, code, press, startFor, panel, root, tab } = await mount();
+    // Each verb sent, with whether a question was in view when it left.
+    const asked = () => [...(tab()?.querySelectorAll(".wiz .wiz-dialog") || [])].some((dialog) => !dialog.hidden);
+    const sent = [], callWS = backend.hass.callWS;
+    backend.hass.callWS = (message) => {
+      if (message.type === "myhome/cover_calibration/action" && ["stop", "cancel"].includes(message.action)) sent.push([message.action, asked()]);
+      return callWS(message);
+    };
     await startFor("cover.living_one");
     await press("begin"); await tick();
     assert.equal(code(), "A-04");
     assert.ok(wiz().querySelector('.wiz-actions [data-wiz="stop"]:not(:disabled)'), "the motor on: the red Stop is offered");
     if (how === "the ✕") wiz().querySelector(".wiz-head .wiz-x").click();
     else if (how === "Escape") wiz().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    else if (how === "the browser's Back") window.history.back();
     else root.querySelector('[data-action="cover-view"][data-id="devices"]').click();
-    await tick();
-    assert.deepEqual(stops, [false], "one Stop, sent before the question");
-    assert.equal(window_().hidden, false, "then the question");
-    assert.equal(backend.session.reason, "stopped", "the run is stopped, as by the red button");
-    // «Continua»: back to the stopped run, which is repeated as after any Stop (no screen of its own).
-    window_().querySelector(how === "another tab" ? '[data-wiz="nav-stay"]' : '[data-wiz="stay"]').click(); await tick(4);
+    await waitFor(() => sent.length === 2, "the Stop and the cancel");
+    await settle();
+    assert.deepEqual(sent, [["stop", false], ["cancel", false]], "the Stop, then the cancel; no question in view");
+    assert.equal(backend.session.phase, "cancelled", "the session cancelled");
+    if (how === "another tab") assert.equal(panel._coverView, "devices", "the panel moved on, no «Calibration in progress»");
+    else assert.equal(wiz(), null, "the wizard closed");
+  });
+}
+
+// The check of the measured model is the one run whose Stop keeps the measurement (back to the summary): leaving it
+// stops the cover first, then asks, as before.
+for (const how of ["the ✕", "another tab"]) {
+  test(`during the check run, ${how} sends the red Stop, then still asks; the measurement stays`, async () => {
+    const { backend, press, type, startFor, code, wiz, root, panel } = await mount();
+    backend.realisticCheck = true;
+    await startFor("cover.living_one");
+    await press("begin"); await move(backend); await press("endpoint"); backend.stopped(); await tick();
+    await press("ack:lift"); await press("next"); await move(backend, { seconds: 4.4 }); await press("lift"); backend.stopped(); await tick();
+    await type("3"); await move(backend); await press("endpoint"); backend.stopped(); await tick();
+    await press("next"); await move(backend, { seconds: 22.2 }); await press("endpoint"); backend.stopped(); await tick();
+    await type("198"); await press("ack:ascent");
+    await press("next"); await move(backend, { seconds: 21.7 }); await press("endpoint"); backend.stopped(); await tick();
+    await press("ack:descent"); await press("ack:readings"); await move(backend, { auto: true, stop: true });
+    await type("97"); await move(backend, { seconds: 24 }); await press("endpoint"); backend.stopped(); await tick();
+    await move(backend, { auto: true, stop: true }); await type("101");
+    await press("check-start"); await tick(6);
+    backend.started(); backend.tick(5); backend.emit(); await tick();
+    assert.equal(code(), "A-30");
+    assert.ok(wiz().querySelector('.wiz-actions [data-wiz="stop"]:not(:disabled)'), "the motor on: the red Stop is offered");
+    const window_ = () => wiz().querySelector(how === "the ✕" ? ".wiz-dialog:not(.wiz-nav-dialog)" : ".wiz-nav-dialog");
+    if (how === "the ✕") wiz().querySelector(".wiz-head .wiz-x").click();
+    else root.querySelector('[data-action="cover-view"][data-id="devices"]').click();
+    await settle();
+    assert.equal(window_().hidden, false, how === "the ✕" ? "«Exit without saving?»" : "«Calibration in progress»");
+    assert.equal(backend.calls.filter((message) => message.action === "stop").length, 1, "one Stop");
+    assert.equal(backend.calls.some((message) => message.action === "cancel"), false, "nothing cancelled");
+    assert.deepEqual([backend.session.phase, backend.session.travel_cm], ["review", 198], "back to the summary, the measurement kept");
     assert.equal(panel._coverView, "calibration");
-    assert.equal(code(), "S-01");
-    assert.deepEqual(stops, [false], "no second Stop");
+    window_().querySelector(how === "the ✕" ? '[data-wiz="stay"]' : '[data-wiz="nav-stay"]').click(); await tick(4);
+    assert.equal(code(), "A-21v", "the check, to be done again");
   });
 }
 
@@ -3460,6 +3503,9 @@ test("the time it stays open comes from Home Assistant's lease: 10 minutes after
   const { backend, wiz, press, startFor, panel } = await mount();
   await startFor("cover.living_one");
   await press("begin"); await tick();
+  // At rest: with the motor on, leaving stops the run and cancels the session without asking (its own test).
+  backend.started(); backend.tick(30); backend.emit(); await tick();
+  await press("endpoint"); backend.stopped(); await tick();
   Object.assign(backend.session, { recovery_seconds: 600 }); backend.emit(); await tick();
   const answer = panel._beforeLeave();
   assert.match(wiz().querySelector("#wiz-nav-body").textContent, /will stay open for 10 minutes/);
@@ -4332,10 +4378,13 @@ test("every wizard, block and dialog button centres its label and takes the shel
   assert.match(css, /\.wiz-action, \.wiz-take, \.wiz-dialog-card \.actions button, dialog\.cal-dialog \.dialog-foot button \{\s*justify-content: center; text-align: center; border-radius: var\(--cal-btn-radius\); \}/);
 });
 
-test("dialogs are 560 px centred cards, and sheets with a ✕ that keeps the calibration and stacked buttons", async () => {
-  const { wiz, press, startFor } = await mount();
+test("dialogs are 480 px centred cards (560 px in landscape), and sheets with a ✕ that keeps the calibration and stacked buttons", async () => {
+  const { backend, wiz, press, startFor } = await mount();
   await startFor("cover.living_one");
   await press("begin");
+  // At rest: with the motor on, leaving stops the run and cancels the session without asking (its own test).
+  backend.started(); backend.tick(30); backend.emit(); await tick();
+  await press("endpoint"); backend.stopped(); await tick();
   const original = globalThis.matchMedia;
   try {
     globalThis.matchMedia = (query) => ({ matches: query.includes("max-width") });
@@ -4347,7 +4396,8 @@ test("dialogs are 560 px centred cards, and sheets with a ✕ that keeps the cal
     assert.equal(exit.hidden, true, "✕ keeps the calibration");
   } finally { globalThis.matchMedia = original; }
   const css = panelCss;
-  assert.match(css, /\.wiz-dialog-card \{ box-sizing: border-box; width: min\(100%, 560px\); padding: 24px;/);
+  assert.match(css, /\.wiz-dialog-card \{ box-sizing: border-box; width: min\(100%, 480px\); padding: 24px;/);
+  assert.match(css, /@media \(max-height: 499px\) \{[^@]*\.wiz-dialog-card \{ width: min\(100%, 560px\); \}/, "the landscape sheet keeps its 560 px");
   assert.doesNotMatch(css, /width: 40px; height: 4px; border-radius: 2px;/, "no drag handle on the confirmations (only the tendina's)");
   assert.doesNotMatch(css, /dialog\.cal-dialog \{ width: min\(100%, 560px\); margin: auto auto 0; \}/, "no landscape sheet any more, centred by its width");
 });

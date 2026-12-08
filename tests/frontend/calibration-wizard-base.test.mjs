@@ -1151,25 +1151,51 @@ describe("Stop, the close and who ended a run", async () => {
     });
   }
 
+  // The close before a repeated ascent (C-40) is a run of the session: its Stop ends the whole measurement (the
+  // ascent's time goes too, S-01), as every run's. Leaving it stops the cover and cancels, without asking.
   for (const how of ["the ✕", "another tab"]) {
-    test(`after the first run, the close before a repeated ascent: ${how} still sends the Stop, then asks`, async () => {
+    test(`after the first run, the close before a repeated ascent: ${how} sends the Stop, then cancels, without asking`, async () => {
       const context = await mount({ language: "it" });
-      const { backend, wiz, code, press, panel, root, actions } = context;
+      const { backend, wiz, code, press, panel, root } = context;
       await toBasic(context);
       await press("begin");
       await press("run:open"); backend.started(); backend.tick(14.2); await press("endpoint");
       await press("repeat:opening");
       assert.deepEqual([backend.session.phase, code(), backend.session.values], ["rehoming", "C-40", {}]);
+      const asked = () => [...(context.tab()?.querySelectorAll(".wiz .wiz-dialog") || [])].some((dialog) => !dialog.hidden);
+      const sent = [], callWS = backend.hass.callWS;
+      backend.hass.callWS = (message) => {
+        if (message.type === "myhome/cover_calibration/action" && ["stop", "cancel"].includes(message.action)) sent.push([message.action, asked()]);
+        return callWS(message);
+      };
       if (how === "the ✕") wiz().querySelector(".wiz-head .wiz-x").click();
       else root.querySelector('[data-action="cover-view"][data-id="devices"]').click();
+      await waitFor(() => sent.length === 2, "the Stop and the cancel");
       await settle();
-      assert.equal(actions().at(-1), "stop", "the Stop, no cancel");
-      assert.notEqual(backend.session.phase, "cancelled");
-      const dialog = wiz().querySelector(how === "the ✕" ? ".wiz-dialog:not(.wiz-nav-dialog)" : ".wiz-nav-dialog");
-      assert.equal(dialog.hidden, false, how === "the ✕" ? "«Esci senza salvare?»" : "«Calibrazione in corso»");
-      assert.notEqual(panel._coverView, "devices");
+      assert.deepEqual(sent, [["stop", false], ["cancel", false]], "the Stop, then the cancel; no question in view");
+      assert.equal(backend.session.phase, "cancelled");
+      if (how === "another tab") assert.equal(panel._coverView, "devices", "the panel moved on");
+      else assert.equal(wiz(), null, "the wizard closed");
     });
   }
+
+  // At rest after a run (C-12, the ascent's time kept: nothing moves, no Stop on offer) both questions stay.
+  test("at rest after the ascent, the ✕ and another tab still ask, with no Stop", async () => {
+    const context = await mount({ language: "it" });
+    const { backend, wiz, code, press, panel, root } = context;
+    await toBasic(context);
+    await press("begin");
+    await press("run:open"); backend.started(); backend.tick(14.2); await press("endpoint");
+    assert.equal(code(), "C-12");
+    assert.equal(wiz().querySelector('.wiz-actions [data-wiz="stop"]:not(:disabled)'), null, "nothing moves");
+    wiz().querySelector(".wiz-head .wiz-x").click(); await tick();
+    assert.equal(wiz().querySelector(".wiz-dialog:not(.wiz-nav-dialog)").hidden, false, "«Esci senza salvare?»");
+    wiz().querySelector('[data-wiz="stay"]').click(); await tick();
+    root.querySelector('[data-action="cover-view"][data-id="devices"]').click(); await settle();
+    assert.equal(wiz().querySelector(".wiz-nav-dialog").hidden, false, "«Calibrazione in corso»");
+    assert.equal(panel._coverView, "calibration");
+    assert.equal(backend.calls.some((message) => ["stop", "cancel"].includes(message.action)), false, "no Stop, nothing cancelled");
+  });
 
   test("a full run the actuator's own stop ended says so, never «Se hai premuto ② al momento giusto»", async () => {
     const context = await mount({ language: "it" });

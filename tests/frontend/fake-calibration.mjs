@@ -384,6 +384,13 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
         if (action === "heartbeat") return backend.view();
         // As Home Assistant: every verb but Stop (and the reading ones) belongs to the owner.
         if (!owner && !["stop", "detach"].includes(action)) throw Object.assign(new Error("owned"), { code: "calibration_owned" });
+        // As the geometry session's `_leave_check`: a Stop during the check ends only the check, back to review with the
+        // measurement (the check to be done again).
+        if (action === "stop" && session.check && session.phase !== "review" && (session.step === "check" || session._after_position === "check")) {
+          Object.assign(session, { phase: "review", step: "half_close", check: null, check_interrupted: "stopped", _after_position: "half_close" });
+          delete session.motor_stopped; delete session.stopped_elapsed;
+          refresh(); session.sequence += 1; return backend.view();
+        }
         if (action === "stop") { if (session.phase !== "review") { session.phase = "interrupted"; session.reason = "stopped"; forgetTap(); } session.sequence += 1; return backend.view(); }
         if (action === "cancel") { session.phase = "cancelled"; session.reason = "cancelled"; session.sequence += 1; return backend.view(); }
         if (action === "detach") return backend.view();

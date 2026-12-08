@@ -2076,12 +2076,13 @@ export class CalibrationWizard {
    */
   beforeLeave() {
     if (!this._root) return null;
-    // With the motor on, the red Stop first (`_stopFirst`), then «Calibrazione in corso»: leaving it open and
-    // resuming later never leaves a motor running. Home Assistant's close before «Solo i tempi» is no session: once
-    // stopped, the panel moves on. So does the basic calibration's first close (nothing measured): Stop, then its
-    // session cancelled, as by «Esci senza salvare», with nothing to resume later.
+    // With the motor on in a run of this tab's session, that Stop ends the whole measurement (`_stopEnds`): Stop, then
+    // the session cancelled, as by «Esci senza salvare», and the panel moves on, with nothing to resume later. So does
+    // the basic calibration's first close (nothing measured). Home Assistant's close before «Solo i tempi» is no
+    // session: once stopped, the panel moves on. Where a Stop keeps the measurement (the check), the red Stop first
+    // (`_stopFirst`), then «Calibrazione in corso».
     if (this._dropping) return this._dropping;
-    if (!this._navResolve && this._firstPositioning()) return this._dropSession(this._stopFirst());
+    if (!this._navResolve && this._dropsOnLeave()) return this._dropSession(this._stopFirst());
     if (!this._navResolve) this._stopFirst();
     if (!this._liveOpen()) return null;
     if (this._navResolve) return this._navPromise;
@@ -2141,16 +2142,16 @@ export class CalibrationWizard {
   }
 
   _exit() {
-    // ✕, Escape and Back with the motor on: the red Stop first, then «Esci senza salvare?» (its «Continua» goes back to
-    // the stopped run, repeated as after any Stop). Home Assistant's close before «Solo i tempi» is no session yet:
-    // nothing to lose, so once stopped the wizard closes, as the change of tab does there. The basic calibration's
-    // first close is its session's (`rehoming`), nothing measured either: Stop, then the session cancelled as by
-    // «Esci senza salvare», without asking.
+    // ✕, Escape and Back with the motor on in a run of this tab's session: that Stop ends the whole measurement
+    // (`_stopEnds`), so the red Stop, then the session cancelled as by «Esci senza salvare», without asking. So does
+    // the basic calibration's first close (`rehoming`, nothing measured). Home Assistant's close before «Solo i tempi»
+    // is no session yet: once stopped the wizard closes, as the change of tab does there. Where a Stop keeps the
+    // measurement (the check), the red Stop first, then «Esci senza salvare?».
     if (this._dropping) return;
-    const homing = !!this._local.homing, positioning = this._firstPositioning();
+    const homing = !!this._local.homing, drop = this._dropsOnLeave();
     const stopped = this._stopFirst();
     if (stopped && homing) { this._finish(); return; }
-    if (positioning) { this._dropSession(stopped); return; }
+    if (drop) { this._dropSession(stopped); return; }
     // An interrupted session still open in Home Assistant is cancelled on the way out, not left holding the cover.
     const view = this._gateway?.view;
     // A reader's exit only stops following (it never cancels another device's session).
@@ -2174,8 +2175,29 @@ export class CalibrationWizard {
   _stopFirst() {
     const gateway = this._gateway;
     if (!this._root || gateway?.preview || gateway?.view?.read_only) return false;
-    if (!this._screen().actions.some((action) => action.id === "stop" && !action.disabled)) return false;
+    if (!this._stopOffered()) return false;
     return this._act("stop").catch(() => {});
+  }
+
+  /** The red Stop on offer, enabled: the motor on (the screens' one rule, `IN_MOTION`). */
+  _stopOffered() { return this._screen().actions.some((action) => action.id === "stop" && !action.disabled); }
+
+  /** Leaving cancels the session without asking: its first close (`_firstPositioning`), or a run whose Stop ends it (`_stopEnds`). */
+  _dropsOnLeave() { return this._firstPositioning() || this._stopEnds(); }
+
+  /**
+   * A run of a session this tab owns, with the motor on (the red Stop on offer): Home Assistant's Stop interrupts the
+   * whole measurement there (`interrupt`: every value goes, S-01 offers «Ricomincia»), nothing left to save or to resume.
+   * So in the basic calibration, «Solo i tempi», the fine-tuning with the tape (Perfeziona too) and their repeated runs.
+   * Not the check of the measured model (`view.check`): its Stop goes back to the summary with the measurement. Not
+   * while the view is still the summary or a pause (a run asked for there, its answer not back yet): Home Assistant
+   * keeps the measurement there at rest, so the wizard does not guess and asks, as before.
+   */
+  _stopEnds() {
+    const gateway = this._gateway, view = gateway?.view;
+    if (!this._root || !gateway || gateway.preview || !view?.owner || view.read_only) return false;
+    if (view.check || ["review", "paused"].includes(view.phase)) return false;
+    return this._stopOffered();
   }
 
   /**
@@ -2190,8 +2212,8 @@ export class CalibrationWizard {
   }
 
   /**
-   * Leaving the first close: once the Stop (`stopping`) is answered, the session is cancelled as by «Esci senza
-   * salvare» (`_leave`, its refused cancel included). Returns a promise of whether the wizard is closed.
+   * Leaving without asking (`_dropsOnLeave`): once the Stop (`stopping`) is answered, the session is cancelled as by
+   * «Esci senza salvare» (`_leave`, its refused cancel included). Returns a promise of whether the wizard is closed.
    */
   _dropSession(stopping) {
     const generation = this._generation;

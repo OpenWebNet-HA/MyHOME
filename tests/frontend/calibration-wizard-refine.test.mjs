@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { after, afterEach, describe, test } from "node:test";
 
 import { translations } from "../../custom_components/myhome/frontend/panel/panel-translations.js";
-import { dom, mount, move, refineCover, reset, tick } from "./wizard-harness.mjs";
+import { dom, mount, move, refineCover, reset, settle, tick, waitFor } from "./wizard-harness.mjs";
 
 afterEach(reset);
 after(() => dom.window.close());
@@ -151,6 +151,33 @@ describe("automatic runs and arrivals", async () => {
     ["the check's way to its end stop", { step: "top", check: { direction: "closing", target_cm: 80, planned_seconds: 10.4 } }, { ackReadings: true }, "wiz_T718"],
     ["the check's run up", { step: "check", check: { direction: "opening", target_cm: 80, planned_seconds: 10.4 } }, { ackReadings: true }, "wiz_T719"],
   ];
+
+  // Perfeziona's runs are the session's too: Home Assistant's Stop ends the whole measurement there (S-01).
+  for (const how of ["the ✕", "another tab"]) {
+    test(`Perfeziona, during its run up: ${how} sends the red Stop, then cancels the session, without asking`, async () => {
+      const context = await mount({ language: "it" });
+      const { backend, wiz, panel, root, tab } = context;
+      await toFineTuning(context);
+      await tick();
+      backend.started(); backend.tick(6); backend.emit(); await tick();
+      assert.equal(backend.session.phase, "opening");
+      assert.ok(wiz().querySelector('.wiz-actions [data-wiz="stop"]:not(:disabled)'), "the red Stop is offered");
+      const asked = () => [...(tab()?.querySelectorAll(".wiz .wiz-dialog") || [])].some((dialog) => !dialog.hidden);
+      const sent = [], callWS = backend.hass.callWS;
+      backend.hass.callWS = (message) => {
+        if (message.type === "myhome/cover_calibration/action" && ["stop", "cancel"].includes(message.action)) sent.push([message.action, asked()]);
+        return callWS(message);
+      };
+      if (how === "the ✕") wiz().querySelector(".wiz-head .wiz-x").click();
+      else root.querySelector('[data-action="cover-view"][data-id="devices"]').click();
+      await waitFor(() => sent.length === 2, "the Stop and the cancel");
+      await settle();
+      assert.deepEqual(sent, [["stop", false], ["cancel", false]], "the Stop, then the cancel; no question in view");
+      assert.equal(backend.session.phase, "cancelled");
+      if (how === "another tab") assert.equal(panel._coverView, "devices");
+      else assert.equal(wiz(), null, "the wizard closed");
+    });
+  }
 
   test("Perfeziona on an actuator that stops by itself: its stop at the top is the arrival, the travel is read", async () => {
     const context = await mount({ language: "it" });
