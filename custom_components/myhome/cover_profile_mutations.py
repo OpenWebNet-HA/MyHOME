@@ -54,12 +54,15 @@ def shared_preview(store: Any, entity: Any, profile_id: str, profile: dict[str, 
         before = resolve(profile=previous, native=None, overrides=overrides, default=None, travel_cm=travel)
         after = resolve(profile={**profile, "provenance": previous["provenance"]}, native=None,
                         overrides=remaining, default=None, travel_cm=travel)
+        if record is None:
+            continue
         followers.append({
             **({"loses_check": bool(clears_checks) and unique != target_unique
                 and store.data["covers"].get(unique, {}).get("check_cm") is not None} if clears_checks is not None else {}),
-            "entity_id": record.entity_id if record else None,
-            "name": (record.name or record.original_name or record.entity_id) if record else None,
-            "available": bool(record and not record.disabled_by and cover and cover.available),
+            "entity_id": record.entity_id,
+            "name": record.name or record.original_name or record.entity_id,
+            "available": bool(not record.disabled_by and cover and cover.available),
+            "disabled": record.disabled_by is not None,
             **geometry_impact(before, after),
             "changes": {direction: {
                 "before": before[direction]["value"],
