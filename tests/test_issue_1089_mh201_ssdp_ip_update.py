@@ -53,7 +53,10 @@ from homeassistant.helpers.service_info.ssdp import (
 )
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.myhome.config_flow_discovery import _DATA_SSDP_RETRY_RELOADS
+from custom_components.myhome.config_flow_discovery import (
+    _DATA_SSDP_RETRY_RELOADS,
+    _clear_pending_ssdp_retry_reload,
+)
 from custom_components.myhome.const import CONF_FIRMWARE, CONF_SSDP_LOCATION, CONF_UDN, DOMAIN
 from custom_components.myhome.identity import IDENTIFICATION_MANUAL
 
@@ -885,3 +888,97 @@ async def test_ignored_gateway_never_updates_or_reloads(hass: HomeAssistant) -> 
     assert result["reason"] == "already_configured"
     assert entry.data == {}
     schedule_reload.assert_not_called()
+
+
+async def test_clear_pending_ssdp_retry_reload_is_noop_when_domain_or_map_absent(
+    hass: HomeAssistant,
+) -> None:
+    """Clearing a pending reload before domain data or the tracking map exists is a safe no-op."""
+    hass.data.pop(DOMAIN, None)
+    _clear_pending_ssdp_retry_reload(hass, "missing-entry")
+
+    hass.data[DOMAIN] = {}
+    _clear_pending_ssdp_retry_reload(hass, "missing-entry")
+    assert _DATA_SSDP_RETRY_RELOADS not in hass.data[DOMAIN]
+
+
+async def test_coalesced_setup_retry_burst_applies_later_updates_and_ignores_unrelated_entries(
+    hass: HomeAssistant,
+) -> None:
+    """A coalesced SETUP_RETRY packet still persists newer data, and unrelated entry changes leave the guard intact."""
+    entry = _make_mh201_entry(
+        hass,
+        host=OLD_HOST,
+        state=ConfigEntryState.SETUP_RETRY,
+        ssdp_location=f"http://{OLD_HOST}/scenMod.xml",
+        udn=None,
+    )
+    other_entry = MockConfigEntry(
+        domain=DOMAIN,
+        source=config_entries.SOURCE_USER,
+        title="F454 Gateway",
+        data={CONF_HOST: "192.168.1.50", CONF_PORT: 20000, CONF_MAC: "00:03:50:aa:bb:cc"},
+        unique_id="00:03:50:aa:bb:cc",
+    )
+    other_entry.add_to_hass(hass)
+    other_entry.mock_state(hass, ConfigEntryState.LOADED)
+
+    with patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload:
+        # Packet 1 schedules reload #1 (without UDN) and arms the pending guard.
+        res1 = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP},
+            data=_mh201_service_info(NEW_HOST, udn=None),
+        )
+        assert res1["reason"] == "already_configured"
+        schedule_reload.assert_called_once_with(entry.entry_id)
+
+        # State change on a different entry must NOT clear entry's pending guard.
+        other_entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
+        assert entry.entry_id in hass.data[DOMAIN][_DATA_SSDP_RETRY_RELOADS]
+
+        # Packet 2 arrives while reload #1 is still queued, carrying a newer IP and UDN:
+        # coalesced (no 2nd reload), yet entry.data is updated so reload #1 picks up the latest data.
+        res2 = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP},
+            data=_mh201_service_info(THIRD_HOST, udn=MH201_UDN),
+        )
+        assert res2["reason"] == "already_configured"
+        schedule_reload.assert_called_once_with(entry.entry_id)
+        assert entry.data[CONF_HOST] == THIRD_HOST
+        assert entry.data[CONF_SSDP_LOCATION] == f"http://{THIRD_HOST}/scenMod.xml"
+        assert entry.data[CONF_UDN] == MH201_UDN
+        assert hass.data[DOMAIN][_DATA_SSDP_RETRY_RELOADS][entry.entry_id].host == THIRD_HOST
+
+    entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
+    assert entry.entry_id not in hass.data.get(DOMAIN, {}).get(_DATA_SSDP_RETRY_RELOADS, {})
+
+
+async def test_schedule_reload_exception_rolls_back_pending_setup_retry_guard(
+    hass: HomeAssistant,
+) -> None:
+    """If async_schedule_reload raises, the pending guard and listener are rolled back cleanly."""
+    entry = _make_mh201_entry(
+        hass,
+        host=OLD_HOST,
+        state=ConfigEntryState.SETUP_RETRY,
+        ssdp_location=f"http://{OLD_HOST}/scenMod.xml",
+        udn=MH201_UDN,
+    )
+
+    with (
+        patch.object(
+            hass.config_entries,
+            "async_schedule_reload",
+            side_effect=RuntimeError("reload scheduling failed"),
+        ),
+        pytest.raises(RuntimeError, match="reload scheduling failed"),
+    ):
+        await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP},
+            data=_mh201_service_info(NEW_HOST),
+        )
+
+    assert entry.entry_id not in hass.data.get(DOMAIN, {}).get(_DATA_SSDP_RETRY_RELOADS, {})
