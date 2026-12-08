@@ -131,7 +131,13 @@ async def test_shared_confirmation_is_bound_to_session_proposal_and_revision(has
         with pytest.raises(profiles.ProfileError, match="preview_required"):
             await act(quick, "save", save_mode="shared", confirmation=confirmation)
     preview = (await act(quick, "preview_save", save_mode="shared"))["save_preview"]
-    quick.session.store.data["revision"] += 1
+    store = quick.session.store
+    # A write elsewhere on the gateway: the preview's confirmation is stale, the save itself is no conflict.
+    store.data["revision"] += 1
+    with pytest.raises(profiles.ProfileError, match="preview_required"):
+        await act(quick, "save", save_mode="shared", confirmation=preview["confirmation"])
+    # The profile this save writes changed since the start: a conflict.
+    store.data["profiles"][quick.original_id]["name"] = "Renamed elsewhere"
     with pytest.raises(profiles.ProfileError, match="revision_conflict"):
         await act(quick, "save", save_mode="shared", confirmation=preview["confirmation"])
 
@@ -218,3 +224,63 @@ async def test_real_websocket_saves_a_new_profile_and_rejects_browser_timings(ha
         assert plant.covers[0]._travel_time_up == 20.5
     finally:
         await client.close()
+
+
+async def written_elsewhere(hass, quick, change):
+    """Another tab or device writes the profiles of this gateway during the session (the revision moves on)."""
+    store = quick.session.store
+    data = copy.deepcopy(store.data)
+    change(data)
+    await profiles.commit_profiles(hass, store, quick.request["entry_id"], data, [])
+
+
+def another_profile(data):
+    data["profiles"]["other"] = {**copy.deepcopy(next(iter(data["profiles"].values()))), "name": "Other"}
+
+
+@pytest.mark.parametrize("mode", ["new", "shared"])
+async def test_a_write_elsewhere_on_the_gateway_does_not_block_the_save(hass, quick, mode):
+    """Only what the save writes or starts from is compared: another profile changed meanwhile, the save goes on."""
+    await measure(quick)
+    session = quick.session
+    await written_elsewhere(hass, quick, another_profile)
+    revision = session.store.data["revision"]
+    assert revision != session.revision
+    if mode == "shared":
+        preview = (await act(quick, "preview_save", save_mode="shared"))["save_preview"]
+        await act(quick, "save", save_mode="shared", confirmation=preview["confirmation"])
+    else:
+        await act(quick, "save", save_mode="new", name="Measured")
+    assert session.phase == "saved"
+    data = session.store.data
+    assert data["revision"] == revision + 1
+    assert data["profiles"]["other"]["name"] == "Other"
+
+
+@pytest.mark.parametrize(("mode", "change"), [
+    ("new", "profile"), ("new", "assignment"), ("shared", "profile"), ("shared", "follower")])
+async def test_a_change_to_what_the_save_writes_still_blocks_it(hass, quick, mode, change):
+    """The profile followed (and updated by `shared`), the cover's assignment, the covers that follow the profile."""
+    await measure(quick)
+    session, original = quick.session, quick.original_id
+
+    def edit(data):
+        if change == "profile":
+            data["profiles"][original]["name"] = "Renamed elsewhere"
+        elif change == "assignment":
+            another_profile(data)
+            data["assignments"][quick.cover.unique_id] = "other"
+        else:
+            data["assignments"].pop(quick.plant.covers[1].unique_id)
+
+    await written_elsewhere(hass, quick, edit)
+    before = copy.deepcopy(session.store.data)
+    if mode == "shared":
+        with pytest.raises(profiles.ProfileError, match="revision_conflict"):
+            await act(quick, "preview_save", save_mode="shared")
+        with pytest.raises(profiles.ProfileError, match="revision_conflict"):
+            await act(quick, "save", save_mode="shared", confirmation="any")
+    else:
+        with pytest.raises(profiles.ProfileError, match="revision_conflict"):
+            await act(quick, "save", save_mode="new", name="Measured")
+    assert (session.phase, session.store.data) == ("review", before)

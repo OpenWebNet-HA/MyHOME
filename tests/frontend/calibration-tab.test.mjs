@@ -201,7 +201,7 @@ test("a row opens the cover's details over the list, on every window: the values
     item.querySelector(".cal-measure-value").textContent.replace(/\s+/g, " ").trim()]), [["Opening time", "22.4 s"], ["Closing time", "21.9 s"], ["Slat time", "4.4 s"]]);
   // «Panoramica», «Caratteristiche»: the travel and the slats under the times, a follower's own travel «· set
   // here»; no coefficients (they are in «Dettagli»).
-  assert.deepEqual(pairsOf(details), { "Curtain travel": `196${nb}cm · set here`, Slats: "Not said" });
+  assert.deepEqual(pairsOf(details), { "Curtain travel": `196${nb}cm · set here`, Slats: "Not set" });
   assert.deepEqual(Object.keys(pairsOf(details.querySelector(".cal-page-traits"))), ["Curtain travel", "Slats"]);
   // «Dettagli»: «Ultima calibrazione» (the date, «Come»), «Ultima verifica», who else uses the profile.
   await showTab(tab, "details");

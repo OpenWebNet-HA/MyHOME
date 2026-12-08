@@ -2505,6 +2505,9 @@ test("full runs and the return to the top: once the motor stopped the stopwatch 
     assert.deepEqual([unpressed.results.at(-1).value, unpressed.results.at(-1).invalid, unpressed.notices[0].tone], ["21.4", true, "error"]);
     assert.match(unpressed.notices[0].text, /stopped before you pressed ②/);
     assert.match(screen({ ...view, motor_stopped: true, stopped_elapsed: 60.1 }).notices[0].text, /actuator's timer/, "59-65 s: the timer's notice");
+    // The relay of 120 s too, as the backend's `TIMER_STOP_WINDOWS`; between the two windows, a stop before ②.
+    assert.match(screen({ ...view, motor_stopped: true, stopped_elapsed: 120.4 }).notices[0].text, /actuator's timer/, "119-125 s: the timer's notice");
+    assert.match(screen({ ...view, motor_stopped: true, stopped_elapsed: 90 }).notices[0].text, /stopped before you pressed ②/, "90 s: no timer");
   }
   // The return to the top (A-19 first leg): the bar is complete once the motor stopped, before the expected time.
   const top = screen({ step: "top", phase: "opening", motor_stopped: false, stopped_elapsed: null }, { ackReadings: true }, 5);
@@ -3237,7 +3240,7 @@ test("the return to the bottom before a repeated half-ascent reading waits for t
 });
 
 test("the ✕ and Escape (the dialog's Escape is its ✕) always ask first while a session is open, on every step, preview included", async () => {
-  const { backend, wiz, code, press, type, startFor } = await mount();
+  const { backend, wiz, code, press, startFor } = await mount();
   const trigger = (context, selector) => {
     if (selector === "Escape") { context.wiz().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); return true; }
     const button = context.wiz().querySelector(selector);
@@ -3254,19 +3257,15 @@ test("the ✕ and Escape (the dialog's Escape is its ✕) always ask first while
       assert.ok(wiz(), `still open on ${label}`);
     }
   };
+  // On the steps at rest: with the motor on the ✕ stops it first (its own test below).
   await startFor("cover.living_one");
-  await press("begin");
-  await asks("A-04 before the first view arrives");
-  await tick();
-  await asks(code());
+  await press("begin"); await tick();
   backend.started(); backend.tick(30); backend.emit(); await tick();
-  await asks(code());
-  await press("endpoint"); await asks("the stop after A-05"); backend.stopped(); await tick();
+  await press("endpoint"); backend.stopped(); await tick();
   await asks(code());
   await press("ack:lift"); await asks(code());
-  await press("next"); await move(backend, { seconds: 4 }); await asks(code());
+  await press("next"); await move(backend, { seconds: 4 });
   await press("lift"); backend.stopped(); await tick(); await asks(code());
-  await type("3"); await asks(code());
   // A problem Home Assistant reports as a step keeps the session open: Abandon still asks.
   backend.session.problem = { reason: "unexpected_stop" }; backend.emit(); await tick();
   assert.equal(code(), "S-01");
@@ -3320,6 +3319,11 @@ test("leaving the tab with a live session open asks: continue, leave and resume 
     await press("begin"); await tick();
     assert.equal(code(), "A-04");
     assert.equal(unloads.length, 1, "the browser warns before the page closes while the session is open");
+    // At rest (with the motor on, Stop comes first: its own test below).
+    backend.started(); backend.tick(30); backend.emit(); await tick();
+    await press("endpoint"); backend.stopped(); await tick();
+    const rest = code();
+    assert.notEqual(rest, "A-04");
     const event = new window.Event("beforeunload", { cancelable: true });
     unloads[0](event);
     assert.equal(event.defaultPrevented, true);
@@ -3338,7 +3342,8 @@ test("leaving the tab with a live session open asks: continue, leave and resume 
     nav().querySelector('[data-wiz="nav-stay"]').click(); await tick();
     assert.equal(panel._coverView, "calibration", "Continue keeps the wizard");
     assert.equal(nav().hidden, true);
-    assert.equal(code(), "A-04");
+    assert.equal(code(), rest);
+    assert.equal(backend.calls.some((message) => message.action === "stop"), false, "nothing moved: no Stop");
     // The Bus monitor tab, then Escape: stays too.
     root.querySelector('[data-view="bus"]').click(); await tick();
     nav().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); await tick();
@@ -3387,7 +3392,9 @@ test("the Calibration in progress dialog is 592 px wide when centred, its three 
 test("a click on a confirmation's backdrop is Continue the calibration", async () => {
   const { backend, wiz, press, startFor, panel } = await mount();
   await startFor("cover.living_one");
-  await press("begin");
+  await press("begin"); await tick();
+  backend.started(); backend.tick(30); backend.emit(); await tick();
+  await press("endpoint"); backend.stopped(); await tick();
   wiz().querySelector(".wiz-head .wiz-x").click(); await tick();
   const exit = wiz().querySelector(".wiz-dialog:not(.wiz-nav-dialog)");
   assert.equal(exit.hidden, false);
@@ -3399,6 +3406,54 @@ test("a click on a confirmation's backdrop is Continue the calibration", async (
   const answer = panel._beforeLeave();
   wiz().querySelector(".wiz-nav-dialog").click();
   assert.equal(await answer, false, "Calibration in progress: the backdrop stays");
+});
+
+for (const how of ["the ✕", "Escape", "another tab"]) {
+  test(`with the motor on, ${how} sends the red Stop first, then asks; the stopped run is repeated as after any Stop`, async () => {
+    const { backend, wiz, code, press, startFor, panel, root } = await mount();
+    const exit = () => wiz().querySelector(".wiz-dialog:not(.wiz-nav-dialog)"), nav = () => wiz().querySelector(".wiz-nav-dialog");
+    const window_ = how === "another tab" ? nav : exit;
+    // Each Stop, with whether the question was already in view when it left.
+    const stops = [], callWS = backend.hass.callWS;
+    backend.hass.callWS = (message) => { if (message.action === "stop") stops.push(window_().hidden === false); return callWS(message); };
+    await startFor("cover.living_one");
+    await press("begin"); await tick();
+    assert.equal(code(), "A-04");
+    assert.ok(wiz().querySelector('.wiz-actions [data-wiz="stop"]:not(:disabled)'), "the motor on: the red Stop is offered");
+    if (how === "the ✕") wiz().querySelector(".wiz-head .wiz-x").click();
+    else if (how === "Escape") wiz().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    else root.querySelector('[data-action="cover-view"][data-id="devices"]').click();
+    await tick();
+    assert.deepEqual(stops, [false], "one Stop, sent before the question");
+    assert.equal(window_().hidden, false, "then the question");
+    assert.equal(backend.session.reason, "stopped", "the run is stopped, as by the red button");
+    // «Continua»: back to the stopped run, which is repeated as after any Stop (no screen of its own).
+    window_().querySelector(how === "another tab" ? '[data-wiz="nav-stay"]' : '[data-wiz="stay"]').click(); await tick(4);
+    assert.equal(panel._coverView, "calibration");
+    assert.equal(code(), "S-01");
+    assert.deepEqual(stops, [false], "no second Stop");
+  });
+}
+
+test("at rest the ✕, Escape and leaving the tab send no Stop: only the question", async () => {
+  const { backend, wiz, code, press, startFor, panel } = await mount();
+  await startFor("cover.living_one");
+  await press("begin"); await tick();
+  backend.started(); backend.tick(30); backend.emit(); await tick();
+  await press("endpoint"); backend.stopped(); await tick();
+  const rest = code();
+  assert.equal(wiz().querySelector('.wiz-actions [data-wiz="stop"]:not(:disabled)'), null, `${rest}: nothing moves`);
+  for (const trigger of [() => wiz().querySelector(".wiz-head .wiz-x").click(), () => wiz().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))]) {
+    trigger(); await tick();
+    assert.equal(wiz().querySelector(".wiz-dialog:not(.wiz-nav-dialog)").hidden, false);
+    wiz().querySelector('[data-wiz="stay"]').click(); await tick();
+  }
+  const answer = panel._beforeLeave();
+  assert.equal(wiz().querySelector(".wiz-nav-dialog").hidden, false);
+  wiz().querySelector('[data-wiz="nav-stay"]').click();
+  assert.equal(await answer, false);
+  assert.equal(code(), rest);
+  assert.equal(backend.calls.some((message) => message.action === "stop"), false, "no Stop");
 });
 
 test("the time it stays open comes from Home Assistant's lease: 10 minutes after a movement", async () => {

@@ -675,7 +675,7 @@ class GeometryCalibrationSession(guided.CalibrationSession):
         else:
             result = await write_profile(self.hass, {
                 "entry_id": self.entry_id, "entity_id": self.cover.entity_id,
-                "revision": self.revision, "action": "save", "profile_id": None,
+                "revision": self.save_revision(), "action": "save", "profile_id": None,
                 "profile": {"name": msg.get("name", ""), **self.values,
                             "reference_travel_cm": self.measured_travel, "geometry": self.geometry},
             }, calibration=self)

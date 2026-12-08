@@ -59,8 +59,8 @@ const HOME_FALLBACK_S = 120;
 /** After «È già chiusa, avanti» on that positioning, the session starts on a still cover this long after the press at
  * the earliest (seconds; the backend's ECHO_WINDOW), so the close's late statuses come first. */
 const HOME_EARLY_S = 1.5;
-/** A stop frame between these times is an actuator's timer (about 60 s), never the real end of the run. */
-export const TIMER_STOP_SECONDS = screens.TIMER_STOP_SECONDS;
+/** The windows of a stop frame that is an actuator's timer (about 60 s or 120 s), never the real end of the run. */
+export const TIMER_STOP_WINDOWS = screens.TIMER_STOP_WINDOWS;
 // Phases a press goes through before the cover stops again: the press that started them still counts.
 const TRANSIT = ["starting_open", "starting_close", "opening", "closing", "geometry_wait_stop"];
 
@@ -1582,14 +1582,15 @@ export class CalibrationWizard {
   }
 
   /**
-   * A start Home Assistant refused because the cover is moving (`calibration_moving`) or locked (`actuator_locked`):
-   * no session, nothing to wait for. Back to «Prima di iniziare», where its notice stands above the buttons and «Ho
-   * capito, inizia» tries again.
+   * A start Home Assistant refused, whatever the reason (the cover moving or locked, the gateway busy, another
+   * revision, the cover unavailable, another tab guiding, the connection): no session, nothing to wait for. Back to
+   * «Prima di iniziare», where its notice stands above the buttons and «Ho capito, inizia» tries again. Only the answer
+   * to this tab's own start (`begun`): never a resume, a claim or a reconnection, nor a session that had a view.
    */
   _startRefused() {
-    const gateway = this._gateway, local = this._local, code = gateway?.status.error?.code;
-    if (!gateway || gateway.preview || gateway.view || local.stage !== "session" || !["calibration_moving", "actuator_locked"].includes(code)) return false;
-    this._refuseStart(code);
+    const gateway = this._gateway, local = this._local, error = gateway?.status.error;
+    if (!gateway || gateway.preview || gateway.view || gateway.lastView || local.stage !== "session" || !local.begun || !error) return false;
+    this._refuseStart(error.code);
     return true;
   }
 
@@ -1633,7 +1634,7 @@ export class CalibrationWizard {
     const local = this._local, item = this._item();
     if (!item) return;
     this._dropGateway();
-    Object.assign(local, freshFlags(), { stage: "session" });
+    Object.assign(local, freshFlags(), { stage: "session", begun: true });
     this._arm(null, true);
     if (local.path === "B" || (local.path === "C" && local.scope === "points_only")) {
       // Path B skips the travel measurement when the cover's travel is already saved (only the check remains).
@@ -2073,7 +2074,12 @@ export class CalibrationWizard {
    * null when there is nothing to ask, otherwise a promise of whether the panel may leave.
    */
   beforeLeave() {
-    if (!this._root || !this._liveOpen()) return null;
+    if (!this._root) return null;
+    // With the motor on, the red Stop first (`_stopFirst`), then «Calibrazione in corso»: leaving it open and
+    // resuming later never leaves a motor running. Home Assistant's close before «Solo i tempi» is no session: once
+    // stopped, the panel moves on.
+    if (!this._navResolve) this._stopFirst();
+    if (!this._liveOpen()) return null;
     if (this._navResolve) return this._navPromise;
     const dialog = this._frame.querySelector(".wiz-nav-dialog"), { t } = this._context;
     // How long Home Assistant keeps it open for its owner (30 minutes at rest, 10 after a movement).
@@ -2131,19 +2137,35 @@ export class CalibrationWizard {
   }
 
   _exit() {
+    // ✕, Escape and Back with the motor on: the red Stop first, then «Esci senza salvare?» (its «Continua» goes back to
+    // the stopped run, repeated as after any Stop; on the close before «Solo i tempi», to «Prima di iniziare»).
+    const stopped = this._stopFirst();
     // An interrupted session still open in Home Assistant is cancelled on the way out, not left holding the cover.
     const view = this._gateway?.view;
     // A reader's exit only stops following (it never cancels another device's session).
     if (view?.read_only && !this._gateway.preview) { this._finish(); return; }
     if (this._gateway && !this._gateway.preview && view?.phase === "interrupted" && view.recoverable) { this._abortDead(); return; }
-    if (STAGES_BEFORE_SESSION.includes(this._local.stage) || !this._sessionOpen()) { this._finish(); return; }
+    if (!stopped && (STAGES_BEFORE_SESSION.includes(this._local.stage) || !this._sessionOpen())) { this._finish(); return; }
     const dialog = this._frame.querySelector(".wiz-dialog"), { t } = this._context;
-    dialog.querySelector("#wiz-dialog-body").textContent = t(this._gateway.preview ? "wiz_T497" : "wizExitBodyLive");
+    dialog.querySelector("#wiz-dialog-body").textContent = t(this._gateway?.preview ? "wiz_T497" : "wizExitBodyLive");
     // A sheet (window under 720 × 500 px) has its ✕ in the title row.
     dialog.querySelector(".wiz-dialog-x").hidden = !layout.sheets();
     dialog.hidden = false;
     this._root.classList.add("has-dialog");
     focusOnOpen(dialog.querySelector(".wiz-dialog-card"), dialog.querySelector('[data-wiz="stay"]'));
+  }
+
+  /**
+   * The motor on (the red Stop on offer: a run of this tab's live session, or Home Assistant's close before «Solo i
+   * tempi»): it is stopped the way that Stop is (`_act("stop")`). Never for a preview (nothing moves) nor a reader
+   * (its exit only stops following). Returns whether a Stop was sent.
+   */
+  _stopFirst() {
+    const gateway = this._gateway;
+    if (!this._root || gateway?.preview || gateway?.view?.read_only) return false;
+    if (!this._screen().actions.some((action) => action.id === "stop" && !action.disabled)) return false;
+    this._act("stop");
+    return true;
   }
 
   _closeDialog(focus = true) {
@@ -2285,9 +2307,8 @@ function freshFlags() {
     liftRun: null, legOne: null, waitStopAt: null,
     // A-35 (its choices) and to how many covers it gave the profile (A-35 is not a step).
     assign: null, assigned: 0,
-    // A start refused because the cover moved (`calibration_moving`) or is locked (`actuator_locked`), said on «Prima
-    // di iniziare».
-    startError: null };
+    // A start refused (any refusal of this tab's own start, `begun`), said on «Prima di iniziare».
+    startError: null, begun: false };
 }
 
 export { slug };

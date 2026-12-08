@@ -309,7 +309,7 @@ describe("«Misurato su» and «impostato qui»", async () => {
     assert.equal(source.textContent, `Tempi misurati su questa tapparella · ${when}`);
     assert.equal(source.querySelector("strong").textContent, "questa tapparella");
     assert.match(css, /\.cal-page-profile-head:has\(\.cal-page-role\) \{ gap: 7px; \}/);
-    assert.match(css, /\.cal-page-profile-head \.cal-page-role strong[^{]*\{ font-weight: 500; color: var\(--panel-text\); \}/);
+    assert.match(css, /\.cal-page-profile-head \.cal-page-role strong[^{]*\{ font-weight: 500; color: var\(--primary-text-color\); \}/);
     assert.deepEqual([en.calTabRoleSource, en.calTabRoleFollower, en.wiz_T371, it.wiz_T371],
       ["Times measured on **this cover** · {date}", "Times measured on the cover {cover} · {date}", "Measured on the cover {cover} · {date}", "Misurato sulla tapparella {cover} · {date}"]);
     assert.equal(it.calTabRoleFollowerNoDate, "Tempi misurati sulla tapparella {cover}", "unchanged when the date is missing");

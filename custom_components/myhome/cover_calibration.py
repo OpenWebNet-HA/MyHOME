@@ -144,6 +144,8 @@ class CalibrationSession:
         self.subscription_id = subscription_id
         self.id = uuid4().hex
         self.revision = store.data["revision"]
+        # What a save of this session writes or starts from, as read at the start (`save_revision`).
+        self.basis = save_scope(store.data, cover.unique_id)
         self.sequence = 0
         self.phase = "confirm_closed"
         self.reason: str | None = None
@@ -1278,13 +1280,22 @@ class CalibrationSession:
         geometry = self.base_geometry()
         result = await write_profile(self.hass, {
             "entry_id": self.entry_id, "entity_id": self.cover.entity_id,
-            "revision": self.revision, "action": "save", "profile_id": None,
+            "revision": self.save_revision(), "action": "save", "profile_id": None,
             "profile": {"name": self.profile_name(msg), **self.values,
                         **({"reference_travel_cm": travel} if travel is not None else {}),
                         **({"geometry": geometry} if geometry is not None else {})},
         }, calibration=self)
         self._apply_saved_times()
         return result["revision"]
+
+    def save_revision(self) -> int:
+        """The revision a save of this session writes on: the store's current one when nothing the save writes or
+        starts from changed since the start (`basis`); a change elsewhere on the gateway (another profile, another
+        cover's assignment) does not stop it. Otherwise `revision_conflict`."""
+        current = int(self.store.data["revision"])
+        if current != self.revision and save_scope(self.store.data, self.cover.unique_id) != self.basis:
+            raise ProfileError("revision_conflict")
+        return current
 
     def profile_name(self, msg: dict[str, Any]) -> str:
         """A new profile is named as the panel says (an empty name is refused by the store), or, without a name, after
@@ -1374,6 +1385,16 @@ class CalibrationSession:
             self.confirm_lifted()
         elif position in (0, 100):
             self.confirm_position(position)
+
+
+def save_scope(data: dict[str, Any], unique_id: str) -> dict[str, Any]:
+    """What a session's save on the cover `unique_id` writes or starts from: the cover's assignment, the profile it
+    follows, the covers that follow that profile (this one included) and their own records. A copy, compared whole."""
+    profile_id = data["assignments"].get(unique_id)
+    followers = sorted({unique_id} | {unique for unique, assigned in data["assignments"].items()
+                                      if profile_id is not None and assigned == profile_id})
+    return copy.deepcopy({"profile_id": profile_id, "profile": data["profiles"].get(profile_id),
+                          "covers": {unique: data["covers"].get(unique) for unique in followers}})
 
 
 def ready_cover(hass: Any, store: Any, entry_id: str, entity_id: str) -> Any:

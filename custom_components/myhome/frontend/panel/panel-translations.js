@@ -653,7 +653,7 @@ export const translations = {
     calTabSlatsMarkMeasured: "Yes · measured",
     calTabSlatsMarkYes: "Yes",
     calTabSlatsMarkNo: "No",
-    calTabSlatsMarkUnknown: "Not said",
+    calTabSlatsMarkUnknown: "Not set",
     calTabSlatsEdit: "Change whether it has slats",
     calTabSlatsToMeasure: "to be measured",
     // What the row «Lamelle» says where the cover follows a profile (read only), and the question before a

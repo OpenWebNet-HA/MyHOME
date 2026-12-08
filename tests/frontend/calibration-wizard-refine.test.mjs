@@ -370,3 +370,42 @@ describe("a start refused because the cover is moving", () => {
     });
   }
 });
+
+describe("any start refused goes back to «Prima di iniziare»", () => {
+  // Each refusal with the line it shows: its own text, the connection's when nothing came back.
+  const { it } = translations;
+  const refusals = [
+    ["calibration_busy", { code: "calibration_busy" }, it.profileError_calibration_busy],
+    ["revision_conflict", { code: "revision_conflict" }, it.profileError_revision_conflict],
+    ["cover_unavailable", { code: "cover_unavailable" }, it.profileError_cover_unavailable],
+    ["calibration_owned", { code: "calibration_owned" }, it.profileError_calibration_owned],
+    ["a connection error (no code)", new Error("Connection lost"), it.calConnectionError],
+  ];
+  for (const [label, error, line] of refusals) {
+    test(`${label}: its line above the buttons, never «Caricamento impianto…»; «Ho capito, inizia» starts again`, async () => {
+      const context = await mount({ language: "it" });
+      const { wiz, code, press, backend, startFor } = context;
+      await startFor("cover.living_one", "base");
+      const before = code(), buttons = () => [...wiz().querySelectorAll(".wiz-actions [data-wiz]")].map((button) => button.dataset.wiz);
+      const shown = buttons();
+      const connection = backend.hass.connection, subscribe = connection.subscribeMessage;
+      let refused = 0;
+      connection.subscribeMessage = async (callback, message) => {
+        if (message.type === "myhome/cover_calibration/start" && !refused++) throw error;
+        return subscribe(callback, message);
+      };
+      await press("begin"); await tick();
+      assert.equal(refused, 1);
+      assert.equal(backend.session, null, "nothing started");
+      assert.equal(code(), before, "«Prima di iniziare» again");
+      assert.deepEqual(buttons(), shown, "its own buttons, nothing new");
+      const notices = [...wiz().querySelectorAll(".wiz-notices .wiz-notice[data-tone=error]")].map((notice) => notice.textContent.trim());
+      assert.deepEqual(notices, [line]);
+      await press("begin"); await tick();
+      assert.equal(refused, 2);
+      assert.ok(backend.session, "the second press starts");
+      assert.notEqual(code(), before);
+      assert.equal(wiz().querySelector(".wiz-notice[data-tone=error]"), null, "the refusal is gone");
+    });
+  }
+});

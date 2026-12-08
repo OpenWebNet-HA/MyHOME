@@ -26,8 +26,8 @@ async def save_measurement(session: Any, msg: dict[str, Any], *, preview: bool =
     async with store.lock:
         if store.calibration is not session or not session.active:
             raise ProfileError("calibration_expired")
-        if session.revision != store.data["revision"]:
-            raise ProfileError("revision_conflict")
+        # Only a change to what this save writes or starts from stops it (`save_revision`).
+        session.save_revision()
         entry, entity = target(hass, session.entry_id, session.cover.entity_id)
         if ready_cover(hass, store, entry.entry_id, entity.entity_id) is not session.cover:
             raise ProfileError("cover_unavailable")
@@ -107,8 +107,8 @@ async def save_geometry(session: Any, msg: dict[str, Any], *, preview: bool = Fa
     async with store.lock:
         if store.calibration is not session or not session.active:
             raise ProfileError("calibration_expired")
-        if session.revision != store.data["revision"]:
-            raise ProfileError("revision_conflict")
+        # Only a change to what this save writes or starts from stops it (`save_revision`).
+        session.save_revision()
         entry, entity = target(hass, session.entry_id, session.cover.entity_id)
         if ready_cover(hass, store, entry.entry_id, entity.entity_id) is not session.cover:
             raise ProfileError("cover_unavailable")

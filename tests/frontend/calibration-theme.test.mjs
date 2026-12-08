@@ -179,6 +179,27 @@ describe("the chips' corners", async () => {
   });
 });
 
+describe("the filter chips on a touch screen", async () => {
+  test("a filter chip (a button) answers the finger over 44 px while it still looks 24 px; the label chips keep their size", () => {
+    assert.match(css, /\.cal-chip, \.cal-badge, \.cal-profile-chip \{[^}]*min-height: 24px;/, "the look stays 24 px");
+    const coarse = css.match(/@media \(any-pointer: coarse\) \{\s*button\.cal-chip \{[^}]*\}\s*button\.cal-chip::before \{[^}]*\}\s*\}/)?.[0];
+    assert.ok(coarse, "on a touch screen only");
+    assert.match(coarse, /button\.cal-chip \{ position: relative; \}/);
+    // 24 px with a 1 px border: 11 px past the padding box above and below make 44 px, its width unchanged.
+    assert.match(coarse, /button\.cal-chip::before \{ content: ""; position: absolute; inset: -11px -1px; \}/);
+    assert.doesNotMatch(coarse, /min-height|height:|padding|margin/, "nothing moves");
+    assert.doesNotMatch(coarse, /cal-badge|cal-profile-chip|cal-current-chip/, "the labels are not touched");
+  });
+});
+
+describe("the text colour", async () => {
+  test("no rule uses the undefined --panel-text: the theme's primary text colour, as --panel-text-2 uses its secondary", () => {
+    assert.doesNotMatch(css, /var\(--panel-text\)/);
+    assert.match(css, /--panel-text-2: var\(--secondary-text-color/);
+    assert.match(css, /\.cal-travel-confirm \{[^}]*color: var\(--primary-text-color\); \}/);
+  });
+});
+
 describe("Perfeziona's ruler", async () => {
   const { checkSentence, statusBadge, ICON } = await import("../../custom_components/myhome/frontend/panel/panel-calibration-tab.js");
   const text = await import("../../custom_components/myhome/frontend/panel/panel-calibration-text.js");

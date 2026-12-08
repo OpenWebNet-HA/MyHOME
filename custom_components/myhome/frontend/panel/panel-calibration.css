@@ -90,6 +90,13 @@
    colour on a white row, a selected (tinted) row or a dark card. */
 @media (hover: hover) { .cal-chip:hover { background: color-mix(in srgb, var(--cal-chip) 18%, var(--panel-surface)); } }
 .cal-chip[aria-pressed="true"] { --cal-chip: var(--panel-accent); }
+/* On a touch screen a filter chip (the buttons, never the labels) answers the finger over 44 px: a transparent band
+   10 px above and below its 24 px (11 px past the padding box, inside the 1 px border). Nothing moves, and the bar's
+   own room (14 px and more above and below) keeps the band off the other controls. */
+@media (any-pointer: coarse) {
+  button.cal-chip { position: relative; }
+  button.cal-chip::before { content: ""; position: absolute; inset: -11px -1px; }
+}
 /* On a selected or tinted row (A-01's chosen rows, a row of choices, a cover in progress)
    a chip keeps its coloured text and border on the card's own surface (white in light), never its tint over the row's
    tint; dark keeps the tinted chips. */
@@ -1721,7 +1728,7 @@ dialog.cal-dialog.cal-sheet .cal-assign-rows small { font-size: var(--cal-fs-14)
 .cal-travel-unit { font-weight: 400; color: var(--panel-text-2); }
 .cal-inline-below { flex: 1 0 100%; display: grid; gap: var(--cal-sp-8); justify-items: end; padding-block: 0 var(--cal-sp-10); }
 .cal-travel-buttons { display: inline-flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--cal-sp-8); }
-.cal-travel-confirm { margin: 0; font-weight: 400; text-align: start; justify-self: stretch; color: var(--panel-text); }
+.cal-travel-confirm { margin: 0; font-weight: 400; text-align: start; justify-self: stretch; color: var(--primary-text-color); }
 .cal-travel-error { margin: 0; font-weight: 400; text-align: start; justify-self: stretch; }
 
 /* An action of the flows may carry its icon (A-34's «Perfeziona» with the tape measure). */
@@ -1731,7 +1738,7 @@ dialog.cal-dialog.cal-sheet .cal-assign-rows small { font-size: var(--cal-fs-14)
    it was measured on in evidence (the text's colour, 500), the rest of the line as it was. */
 .cal-page-profile-head:has(.cal-page-role) { gap: 7px; }
 .cal-page-profile-head .cal-page-role { margin: 0; font-size: var(--cal-fs-12); line-height: var(--cal-lh-12); font-weight: 400; color: var(--panel-text-2); }
-.cal-page-profile-head .cal-page-role strong, .cal-assign-page .cal-assign-measured strong { font-weight: 500; color: var(--panel-text); }
+.cal-page-profile-head .cal-page-role strong, .cal-assign-page .cal-assign-measured strong { font-weight: 500; color: var(--primary-text-color); }
 /* «Seguito da»: the label at the top on the left, the covers one under another at the right, on every window. */
 .cal-pairs > .cal-pairs-followers { align-items: flex-start; padding-block: var(--cal-sp-10); }
 .cal-followers { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; text-align: end; }
@@ -1779,7 +1786,7 @@ dialog :is(.cal-pairs > div, .wiz-field, input, select) { scroll-margin-block: v
 /* «da misurare» under «Tempo lamelle»: amber (dark on a light card, light on a dark one) with its dot. */
 .cal-measure-caption.is-todo { display: inline-flex; align-items: center; gap: var(--cal-sp-4); color: color-mix(in srgb, var(--panel-warning, #ffa600) 55%, var(--primary-text-color, #182b37)); }
 .cal-todo-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--panel-warning, #ffa600); }
-/* As wide as its longest choice in either language («Non indicato» / "Not said") plus the room the shell keeps
+/* As wide as its longest choice in either language («Non indicato» / "Not set") plus the room the shell keeps
    for its arrow (34 px), so no text ever runs under the arrow; 32 px high, as the travel's field. */
 .cal-inline-field select { box-sizing: border-box; height: 32px; min-height: 0; min-width: calc(12ch + 34px + var(--cal-sp-8)); margin: -6px 0;
   padding: 0 34px 0 var(--cal-sp-8); font: inherit; font-weight: 500; }
@@ -1917,7 +1924,7 @@ details.cal-fold.is-closing[open] > summary .cal-help-chevron { transform: none;
 .cal-profile-text { display: grid; gap: 2px; min-width: 0; }
 .cal-profile-name { font-size: var(--cal-fs-16); line-height: var(--cal-lh-16); font-weight: 600; overflow-wrap: anywhere; }
 .cal-page-profile-head .cal-profile-text .cal-page-role { font-size: var(--cal-fs-14); line-height: var(--cal-lh-14); color: var(--panel-text-2); }
-.cal-page-profile-head .cal-page-role strong { font-weight: 500; color: var(--panel-text); }
+.cal-page-profile-head .cal-page-role strong { font-weight: 500; color: var(--primary-text-color); }
 .cal-page-profile-head + .cal-page-link { border-top: 1px solid var(--panel-border); }
 /* «Dettagli»: the table's box as a card of its own; «Ultima verifica» without one says so in grey. */
 .cal-page .cal-page-compare > .cal-compare { padding-top: var(--cal-sp-8); }

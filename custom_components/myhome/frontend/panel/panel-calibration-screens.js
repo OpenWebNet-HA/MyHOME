@@ -48,10 +48,13 @@ const MEASURED_RUN = (view) => view && ((view.mode === "geometry" && ["opening",
  * the run's time at that frame. Without the field the run counts as moving.
  */
 const MOTOR_STOPPED = (view) => view?.motor_stopped === true;
-/** A stop frame between these times is an actuator's timer (about 60 s), never the real end of the run. */
-export const TIMER_STOP_SECONDS = [59, 65];
+/**
+ * A stop frame within one of these windows is an actuator's timer (about 60 s or 120 s), never the real end of the
+ * run: the backend's `TIMER_STOP_WINDOWS`.
+ */
+export const TIMER_STOP_WINDOWS = [[59, 65], [119, 125]];
 /** Why a full run is not valid: stopped at the actuator's timer, or by anything else before ②. */
-export const stopVerdict = (seconds) => seconds >= TIMER_STOP_SECONDS[0] && seconds <= TIMER_STOP_SECONDS[1] ? "timer" : "late";
+export const stopVerdict = (seconds) => TIMER_STOP_WINDOWS.some(([low, high]) => seconds >= low && seconds <= high) ? "timer" : "late";
 /**
  * ② exists only while the motor runs. A full run whose motor stopped before ② was pressed in this tab (the
  * actuator's timer, a wall switch, any stop) is not valid at once, in the live view and on a resumed one: its result
@@ -342,8 +345,12 @@ export function buildScreen(ctx) {
     return finish();
   }
   if (stage === "before") {
-    // A start refused because the cover moved: its refusal, above the buttons; «Ho capito, inizia» tries again.
-    if (local.startError) screen.notices.push({ tone: "error", text: t(`profileError_${local.startError.code}`) });
+    // A start refused: its refusal, above the buttons, in the words the session's notices use (the connection's when
+    // nothing came back, the code named when there is no text for it); «Ho capito, inizia» tries again.
+    if (local.startError) {
+      const code = local.startError.code, key = `profileError_${code}`;
+      screen.notices.push({ tone: "error", text: t(key) !== key ? t(key) : code == null || typeof code === "number" ? t("calConnectionError") : fill(t("wiz_T574"), { code }) });
+    }
     const pointsOnly = path === "C" && scope === "points_only", timesOnly = path === "C" && scope === "times_only";
     const bModel = path === "B";
     if (bModel) {
