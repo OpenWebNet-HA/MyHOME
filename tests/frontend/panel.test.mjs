@@ -328,7 +328,8 @@ test("home groups mixed sensor WHOs numerically and filters categories without l
   assert.equal(root.querySelector('[data-who="99"] h2').textContent, "WHO 99");
   assert.equal(root.querySelector('[data-who="__unknown__"] h2').textContent, "Senza categoria WHO");
   assert.equal(root.querySelectorAll(".item-card").length, 6);
-  assert.deepEqual([...root.querySelectorAll("#who-buttons button")].map((button) => button.dataset.who), groups());
+  assert.deepEqual([...root.querySelectorAll("#who-buttons button")].map((button) => button.dataset.who), ["all", ...groups()]);
+  assert.equal(root.querySelector('#who-buttons [data-who="all"]').getAttribute("aria-pressed"), "true");
   root.querySelector('#who-buttons [data-who="__unknown__"]').click();
   assert.deepEqual(groups(), ["__unknown__"]);
   root.querySelector('#who-buttons [data-who="99"]').click();
@@ -345,13 +346,14 @@ test("home groups mixed sensor WHOs numerically and filters categories without l
   assert.deepEqual(groups(), ["1"]);
 });
 
-test("category buttons and layout toggle preserve selection, focus, filters and browser preference", async () => {
+test("category buttons and All pill preserve selection, focus, filters and browser preference", async () => {
   const { panel, root, hass, data } = await mount();
-  const toggle = root.querySelector('[data-action="toggle-category-view"]');
+  const allPill = () => root.querySelector('#who-buttons [data-who="all"]');
   const groups = () => [...root.querySelectorAll(".who-group")].map((group) => group.dataset.who);
-  assert.equal(toggle.textContent, "Tutte le categorie WHO");
-  assert.equal(toggle.getAttribute("title"), "Mostra solo categoria");
-  assert.equal(toggle.getAttribute("aria-pressed"), "true");
+  assert.equal(root.querySelector('[data-action="toggle-category-view"]'), null);
+  assert.equal(allPill().querySelector(".who-label").textContent, "Tutte");
+  assert.equal(allPill().querySelector(".count").textContent, "2");
+  assert.equal(allPill().getAttribute("aria-pressed"), "true");
   assert.equal(root.querySelector('#who-buttons [data-who="1"] .who-label').textContent, "Luci · WHO 1");
   root.querySelector('[data-view="entities"]').click();
   const cen = root.querySelector('#who-buttons [data-who="25"]');
@@ -359,13 +361,15 @@ test("category buttons and layout toggle preserve selection, focus, filters and 
   cen.click();
   assert.deepEqual(groups(), ["25"]);
   assert.equal(root.activeElement.dataset.who, "25");
-  assert.equal(toggle.textContent, "Solo categoria");
-  assert.equal(toggle.getAttribute("title"), "Mostra tutto");
-  assert.equal(toggle.getAttribute("aria-pressed"), "false");
-  toggle.click();
+  assert.equal(allPill().getAttribute("aria-pressed"), "false");
+  assert.equal(root.querySelector('#who-buttons [data-who="25"]').getAttribute("aria-pressed"), "true");
+  allPill().focus();
+  allPill().click();
   assert.deepEqual(groups(), ["1", "25"]);
-  assert.equal(root.querySelector('#who-buttons [aria-pressed="true"]'), null);
-  toggle.click();
+  assert.equal(root.activeElement.dataset.who, "all");
+  assert.equal(allPill().getAttribute("aria-pressed"), "true");
+  assert.equal(root.querySelector('#who-buttons [data-who="25"]').getAttribute("aria-pressed"), "false");
+  root.querySelector('#who-buttons [data-who="25"]').click();
   assert.deepEqual(groups(), ["25"]);
 
   // Unrelated live updates must not change the user's chosen category.
@@ -374,8 +378,8 @@ test("category buttons and layout toggle preserve selection, focus, filters and 
   assert.deepEqual(groups(), ["25"]);
   change(root.getElementById("search"), "missing");
   assert.equal(root.querySelectorAll(".item-card").length, 0);
-  assert.equal(root.querySelectorAll("#who-buttons button").length, 2);
-  toggle.click();
+  assert.equal(root.querySelectorAll("#who-buttons button").length, 3);
+  allPill().click();
   assert.equal(root.getElementById("search").value, "missing");
   assert.equal(root.querySelectorAll(".item-card").length, 0);
   change(root.getElementById("search"), "");
@@ -387,7 +391,7 @@ test("category buttons and layout toggle preserve selection, focus, filters and 
   root.querySelector('[data-view="entities"]').click();
   assert.deepEqual(groups(), ["25"]);
   panel.hass = { ...hass, language: "en" };
-  assert.equal(root.querySelector('[data-action="toggle-category-view"]').textContent, "Selected category");
+  assert.equal(allPill().querySelector(".who-label").textContent, "All");
   assert.deepEqual(groups(), ["25"]);
 
   // Reopening the panel restores the preference if the category is available.
@@ -422,7 +426,7 @@ test("category navigation recovers from removed categories, empty inventories an
     data.entities = inventory().entities;
     await panel._refresh();
     assert.equal(root.getElementById("who-navigation").hidden, false);
-    root.querySelector('[data-action="toggle-category-view"]').click();
+    root.querySelector('#who-buttons [data-who="all"]').click();
     assert.equal(root.querySelectorAll(".device-group").length, 2);
   } finally {
     Object.defineProperty(window, "localStorage", storage);
@@ -900,6 +904,14 @@ test("native bus section ignores the legacy resource and isolates gateway subscr
   assert.equal(streams[0].stopped, true);
   assert.equal(streams[1].mac, "00:03:50:00:00:01");
   root.querySelector('[data-view="entities"]').click();
+  assert.equal(root.getElementById("monitor").hidden, true);
+  assert.equal(streams[1].stopped, false);
+  assert.ok(root.querySelector("myhome-panel-bus-monitor"));
+  root.querySelector('[data-view="bus"]').click();
+  assert.equal(root.getElementById("monitor").hidden, false);
+  assert.equal(streams.length, 2);
+  root.querySelector('[data-view="entities"]').click();
+  selectGateway(root, "two");
   assert.equal(streams[1].stopped, true);
   assert.equal(root.querySelector("myhome-panel-bus-monitor"), null);
 });

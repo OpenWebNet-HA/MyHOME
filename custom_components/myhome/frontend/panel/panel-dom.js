@@ -22,10 +22,18 @@ export function replacePreservingFocus(container, html) {
   replacement?.focus({ preventScroll: true });
 }
 
+/** Normalize a browser/HA locale string ("it_IT.UTF-8" -> "it-IT") into a valid BCP 47 tag, falling back to "en". */
+export function normalizeLocale(language) {
+  const tag = String(language || "en").trim().replace(/\..*$/, "").replace(/_/g, "-");
+  if (!tag) return "en";
+  try { return Intl.getCanonicalLocales(tag)[0] || "en"; }
+  catch { return "en"; }
+}
+
 /** A number for display in the user's language (comma in Italian), trailing zeros dropped. */
 export function decimal(value, digits, language) {
   if (value == null || !Number.isFinite(Number(value))) return "—";
   const options = { maximumFractionDigits: digits, useGrouping: false };
-  try { return new Intl.NumberFormat(language || "en", options).format(Number(value)); }
+  try { return new Intl.NumberFormat(normalizeLocale(language), options).format(Number(value)); }
   catch { return new Intl.NumberFormat("en", options).format(Number(value)); }
 }
