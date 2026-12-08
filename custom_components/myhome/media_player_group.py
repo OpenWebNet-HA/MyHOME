@@ -676,6 +676,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                 pool is None
                 or self._turning_off
                 or self._dropping_decoder
+                or self._announcing
                 or self._attr_state == MediaPlayerState.OFF
                 or self._wake_pending
                 or not pool.get_members(self.entity_id)
@@ -810,7 +811,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         self, pool: DecoderPool, source_num: int, environment: str
     ) -> None:
         """Drop this leader from its streaming session when its source changes on the bus."""
-        if self._turning_off or self._dropping_decoder:
+        if self._turning_off or self._dropping_decoder or self._announcing:
             return
         self._dropping_decoder = True
         try:
@@ -825,7 +826,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         self, pool: DecoderPool, source_num: int, environment: str
     ) -> None:
         """Execute leader source-change drop while holding ``_teardown_lock``."""
-        if self._turning_off:
+        if self._turning_off or self._announcing:
             return
         runtime = self._runtime_data
         members = pool.get_members(self.entity_id)
