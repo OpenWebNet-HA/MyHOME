@@ -294,6 +294,7 @@ def test_real_async_upnp_client_tracker_live_dhcp_ip_change_and_steady_state(
     pytest.importorskip("async_upnp_client")
     from datetime import datetime, timezone
 
+    from async_upnp_client.const import SsdpSource
     from async_upnp_client.ssdp_listener import SsdpDeviceTracker
     from async_upnp_client.utils import CaseInsensitiveDict
     from homeassistant.components.ssdp.scanner import IntegrationMatchers
@@ -312,6 +313,20 @@ def test_real_async_upnp_client_tracker_live_dhcp_ip_change_and_steady_state(
                 "nts": "ssdp:alive",
                 "usn": udn if nt == udn else f"{udn}::{nt}",
                 "cache-control": "max-age=500",
+                "_udn": udn,
+                "_host": ip,
+                "_timestamp": datetime.now(timezone.utc),
+            }
+        )
+
+    def _search(ip: str, st: str = "ssdp:all") -> CaseInsensitiveDict:
+        return CaseInsensitiveDict(
+            {
+                "location": f"http://{ip}{xml_path}",
+                "st": st,
+                "usn": f"{udn}::{st}",
+                "cache-control": "max-age=500",
+                "_udn": udn,
                 "_host": ip,
                 "_timestamp": datetime.now(timezone.utc),
             }
@@ -319,27 +334,52 @@ def test_real_async_upnp_client_tracker_live_dhcp_ip_change_and_steady_state(
 
     # Initial cold-start advertisements on OLD_HOST register the device.
     for nt in ("upnp:rootdevice", udn, "urn:schemas-upnp-org:device:Basic:1"):
-        tracker.see_advertisement(_adv(OLD_HOST, nt))
+        propagate, dev, dst = tracker.see_advertisement(_adv(OLD_HOST, nt))
+        assert propagate is True
+        assert dev is not None
+        assert dst == nt
 
     # Steady-state NOTIFY burst on OLD_HOST: propagate is False -> 0 flows.
     for nt in ("upnp:rootdevice", udn, "urn:schemas-upnp-org:device:Basic:1"):
-        propagate, _dev = tracker.see_advertisement(_adv(OLD_HOST, nt))
+        propagate, dev, dst = tracker.see_advertisement(_adv(OLD_HOST, nt))
         assert propagate is False
+        assert dev is not None
+        assert dst == nt
 
     # Live DHCP IP change OLD_HOST -> NEW_HOST with UUID arriving first and
-    # upnp:rootdevice dropped on UDP multicast: must still match myhome once!
+    # upnp:rootdevice dropped on UDP multicast: must still match myhome!
     matched_flows = 0
     for nt in (udn, "urn:schemas-upnp-org:device:Basic:1"):
-        propagate, dev = tracker.see_advertisement(_adv(NEW_HOST, nt))
-        if propagate and dev is not None:
-            combined = dev.combined_headers(nt)
-            if combined is not None:
-                domains = matchers.async_matching_domains(
-                    CaseInsensitiveDict(combined.as_dict(), **desc)
-                )
-                if DOMAIN in domains:
-                    matched_flows += 1
+        propagate, dev, dst = tracker.see_advertisement(_adv(NEW_HOST, nt))
+        if propagate and dev is not None and dst is not None:
+            combined = dev.combined_headers(dst)
+            assert combined is not None
+            domains = matchers.async_matching_domains(
+                CaseInsensitiveDict(combined.as_dict(), **desc)
+            )
+            assert domains == {DOMAIN}
+            matched_flows += 1
     assert matched_flows == 1
+
+    # M-SEARCH reply echoing ST: ssdp:all (CMX/Delta4 bare-metal behavior) matches myhome
+    # via real IntegrationMatchers on discovery and returns SEARCH_ALIVE on steady-state repeat.
+    search_tracker = SsdpDeviceTracker()
+    propagate, dev, dst, source = search_tracker.see_search(_search(NEW_HOST, st="ssdp:all"))
+    assert propagate is True
+    assert dev is not None
+    assert dst == "ssdp:all"
+    assert source is SsdpSource.SEARCH_CHANGED
+    combined_search = dev.combined_headers(dst)
+    assert combined_search is not None
+    assert matchers.async_matching_domains(
+        CaseInsensitiveDict(combined_search.as_dict(), **desc)
+    ) == {DOMAIN}
+
+    propagate2, dev2, dst2, source2 = search_tracker.see_search(_search(NEW_HOST, st="ssdp:all"))
+    assert propagate2 is True
+    assert dev2 is not None
+    assert dst2 == "ssdp:all"
+    assert source2 is SsdpSource.SEARCH_ALIVE
 
 
 # ---------------------------------------------------------------------------
