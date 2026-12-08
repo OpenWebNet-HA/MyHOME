@@ -1242,6 +1242,9 @@
     },
     "bus_recording_io_error": {
       "message": "Impossible de démarrer l'enregistrement de trace du bus en raison d'une erreur d'E/S disque ; vérifiez les permissions et l'espace disque disponible"
+    },
+    "zigbee_timed_dim2_unsupported": {
+      "message": "{name} : l'allumage temporisé ZigBee ne prend en charge que les préréglages fixes (0,5 s, 30 s, 1 min, 2 min, 3 min, 4 min, 5 min, 15 min ; WHO=1 WHAT 11..18) ; les temporisations SCS variables (Dimension 2) ne sont pas prises en charge"
     }
   },
   "entity": {
@@ -1254,6 +1257,9 @@
       },
       "calibrate_travel_time": {
         "name": "Calibrer le temps de course"
+      },
+      "calibrate_travel_time_unit": {
+        "name": "Calibrer le temps de course (Unité {unit})"
       },
       "calibrate_all_covers": {
         "name": "Calibrer tous les ouvrants"

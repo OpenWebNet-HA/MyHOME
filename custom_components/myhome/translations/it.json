@@ -1242,6 +1242,9 @@
     },
     "bus_recording_io_error": {
       "message": "Impossibile avviare la registrazione della traccia del bus a causa di un errore di I/O su disco; verifica i permessi e lo spazio disponibile su disco"
+    },
+    "zigbee_timed_dim2_unsupported": {
+      "message": "{name}: l'accensione temporizzata ZigBee supporta solo i preset fissi (0,5 s, 30 s, 1 min, 2 min, 3 min, 4 min, 5 min, 15 min; WHO=1 WHAT 11..18); i timer SCS variabili (Dimensione 2) non sono supportati"
     }
   },
   "entity": {
@@ -1254,6 +1257,9 @@
       },
       "calibrate_travel_time": {
         "name": "Calibra il tempo di corsa"
+      },
+      "calibrate_travel_time_unit": {
+        "name": "Calibra il tempo di corsa (Unità {unit})"
       },
       "calibrate_all_covers": {
         "name": "Calibra tutte le tapparelle"

@@ -70,6 +70,7 @@ from .const import (
     CONF_WHO,
     CONF_WORKER_COUNT,
     DEFAULT_TRANSITION_MODE,
+    DOMAIN,
     LOGGER,
     TRANSITION_MODE_AUTO,
     TRANSITION_MODE_NATIVE,
@@ -1566,7 +1567,10 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
             raise ServiceValidationError(
                 f"{self._display_name}: ZigBee timed turn-on supports only fixed presets "
                 "(0.5s, 30s, 1m, 2m, 3m, 4m, 5m, 15m; WHO=1 WHAT 11..18); "
-                "variable SCS Dimension 2 timers are not supported"
+                "variable SCS Dimension 2 timers are not supported",
+                translation_domain=DOMAIN,
+                translation_key="zigbee_timed_dim2_unsupported",
+                translation_placeholders={"name": self._display_name},
             )
         self._cancel_zigbee_what1_debounce()
         self._zigbee_awaiting_status_until = 0.0

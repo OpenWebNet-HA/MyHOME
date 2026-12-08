@@ -1242,6 +1242,9 @@
     },
     "bus_recording_io_error": {
       "message": "Kan bustrace-opname niet starten vanwege een schijf-I/O-fout; controleer de schrijfrechten en beschikbare schijfruimte"
+    },
+    "zigbee_timed_dim2_unsupported": {
+      "message": "{name}: tijdgestuurd inschakelen via ZigBee ondersteunt alleen vaste voorinstellingen (0,5 s, 30 s, 1 m, 2 m, 3 m, 4 m, 5 m, 15 m; WHO=1 WHAT 11..18); variabele SCS Dimension 2-timers worden niet ondersteund"
     }
   },
   "entity": {
@@ -1254,6 +1257,9 @@
       },
       "calibrate_travel_time": {
         "name": "Looptijd kalibreren"
+      },
+      "calibrate_travel_time_unit": {
+        "name": "Looptijd kalibreren (Eenheid {unit})"
       },
       "calibrate_all_covers": {
         "name": "Alle raambedekkingen kalibreren"

@@ -1242,6 +1242,9 @@
     },
     "bus_recording_io_error": {
       "message": "Failed to start bus trace recording due to a disk I/O error; check storage permissions and available disk space"
+    },
+    "zigbee_timed_dim2_unsupported": {
+      "message": "{name}: ZigBee timed turn-on supports only fixed presets (0.5s, 30s, 1m, 2m, 3m, 4m, 5m, 15m; WHO=1 WHAT 11..18); variable SCS Dimension 2 timers are not supported"
     }
   },
   "entity": {
@@ -1254,6 +1257,9 @@
       },
       "calibrate_travel_time": {
         "name": "Calibrate travel time"
+      },
+      "calibrate_travel_time_unit": {
+        "name": "Calibrate travel time (Unit {unit})"
       },
       "calibrate_all_covers": {
         "name": "Calibrate all covers"

@@ -68,6 +68,7 @@ from .repairs import (
     cover_calibration_notification_id,
     resolve_cover_label,
 )
+from .services import normalize_gateway_mac
 from .sound_source import source_address, tuner_source, uses_who22_commands
 from .where_grammar import is_zigbee_where, parse_zigbee_where
 
@@ -569,7 +570,7 @@ async def async_setup_entry(
         config_entry.async_on_unload(
             async_dispatcher_connect(
                 hass,
-                f"myhome_new_device_{dr.format_mac(mac)}",
+                f"myhome_new_device_{normalize_gateway_mac(mac) or mac}",
                 _async_new_device_listener,
             )
         )
@@ -781,18 +782,46 @@ class CalibrateCoverButtonEntity(ButtonEntity, MyHOMEEntity):
             self._qualify_zigbee_unit()
 
     def _qualify_zigbee_unit(self) -> None:
-        """Qualify button name with ``Unit N`` on multi-unit ZigBee shutters."""
+        """Qualify button translation key with ``Unit N`` on multi-unit ZigBee shutters."""
         if self._zb_parts is None:
             return
-        qualified = f"Calibrate travel time (Unit {int(self._zb_parts[1])})"
-        if getattr(self, "_attr_name", None) == qualified:
+        unit = str(int(self._zb_parts[1]))
+        if (
+            getattr(self, "_attr_translation_key", None) == "calibrate_travel_time_unit"
+            and getattr(self, "_attr_translation_placeholders", None) == {"unit": unit}
+        ):
             return
-        self._attr_name = qualified
-        self.__dict__.pop("name", None)
+        self._attr_translation_key = "calibrate_travel_time_unit"
+        self._attr_translation_placeholders = {"unit": unit}
+        self.__dict__.pop("_attr_name", None)
+        for cached_attr in (
+            "translation_key",
+            "translation_placeholders",
+            "_name_translation_key",
+            "name",
+        ):
+            self.__dict__.pop(cached_attr, None)
         if self.hass is not None and self.entity_id:
             reg = er.async_get(self.hass)
             if reg.async_get(self.entity_id) is not None:
-                reg.async_update_entity(self.entity_id, original_name=qualified)
+                resolved = (
+                    self.name
+                    if getattr(self, "platform_data", None) is not None
+                    else None
+                )
+                if isinstance(resolved, str):
+                    reg.async_update_entity(
+                        self.entity_id,
+                        translation_key="calibrate_travel_time_unit",
+                        original_name=resolved,
+                    )
+                else:
+                    reg.async_update_entity(
+                        self.entity_id,
+                        translation_key="calibrate_travel_time_unit",
+                    )
+            if self.platform is not None:
+                self.async_write_ha_state()
 
     @property
     def available(self) -> bool:
