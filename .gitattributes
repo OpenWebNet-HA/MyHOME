@@ -6,3 +6,5 @@ tools/golden/** text eol=lf
 tests/test_golden_conformance.py text eol=lf
 tests/test_golden_privacy.py text eol=lf
 scripts/sync_golden_corpus.py text eol=lf
+custom_components/myhome/frontend/** text eol=lf
+tests/frontend/** text eol=lf

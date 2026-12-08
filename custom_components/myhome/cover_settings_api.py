@@ -9,12 +9,20 @@ from homeassistant.components.websocket_api.decorators import (
     require_admin,
     websocket_command,
 )
-from homeassistant.helpers import entity_registry as er
 
 from .const import DOMAIN
 from .cover_geometry import NONLINEAR_MODEL, model_name, public_geometry
 from .cover_profile_assignment import assignment_reason
-from .cover_profiles import WS_OVERVIEW, ProfileError, get_store, public_settings, respond
+from .cover_profile_provenance import public_provenance
+from .cover_profiles import (
+    WS_OVERVIEW,
+    ProfileError,
+    cover_records,
+    get_store,
+    public_settings,
+    registered_followers,
+    respond,
+)
 from .cover_settings import (
     CHECK_FIELDS,
     MODEL,
@@ -35,8 +43,7 @@ async def overview(hass: Any, entry_id: str) -> dict[str, Any]:
         await store.load()
         if hass.config_entries.async_get_entry(entry_id) is not entry:
             raise ProfileError("target_not_found")
-        records = {r.unique_id: r for r in er.async_entries_for_config_entry(er.async_get(hass), entry_id)
-                   if r.domain == "cover" and r.platform == DOMAIN}
+        records = cover_records(hass, entry_id)
         covers = []
         for unique, record in records.items():
             cover = store.covers.get(unique)
@@ -45,6 +52,7 @@ async def overview(hass: Any, entry_id: str) -> dict[str, Any]:
             covers.append({"entity_id": record.entity_id,
                            "assignment_reason": assignment_reason(entry, record, cover, store),
                            "name": record.name or record.original_name or record.entity_id,
+                           "disabled_by": record.disabled_by,
                            "profile_id": store.data["assignments"].get(unique),
                            "travel_cm": store.data["covers"].get(unique, {}).get("travel_cm"),
                            # The verified precision kept at the last calibration save (None: no check).
@@ -68,9 +76,8 @@ async def overview(hass: Any, entry_id: str) -> dict[str, Any]:
                            "slats_state": slats_state(store.data, unique)})
         profiles = []
         for profile_id, profile in store.data["profiles"].items():
-            followers = [unique for unique, assigned in store.data["assignments"].items() if assigned == profile_id]
+            followers = registered_followers(store.data, profile_id, records)
             # Public evidence uses registry identities; removed origins remain unknown.
-            from .cover_profile_provenance import public_provenance
             profiles.append({"id": profile_id, "name": profile["name"],
                              "opening_time": profile["opening_time"], "closing_time": profile["closing_time"],
                              "reference_travel_cm": profile.get("reference_travel_cm"),
@@ -79,7 +86,12 @@ async def overview(hass: Any, entry_id: str) -> dict[str, Any]:
                              "provenance": public_provenance(profile, records, None),
                              **public_geometry(profile, records),
                              "model": MODEL if linear_geometry(profile) else NONLINEAR_MODEL, "scaling": "height" if profile.get("reference_travel_cm") else "unscaled",
-                             "assigned_to": [records[unique].entity_id if unique in records else None for unique in followers]})
+                             "assigned_to": [records[unique].entity_id for unique in followers],
+                             "disabled_assigned_to": [
+                                 records[unique].entity_id
+                                 for unique in followers
+                                 if records[unique].disabled_by is not None
+                             ]})
         return {"entry_id": entry_id, "revision": store.data["revision"], "schema_version": 1,
                 "storage_version": 8, "model": "per_cover", "models": [MODEL, NONLINEAR_MODEL], "scaling": "optional_height",
                 "accuracy": {"kind": "not_measured"},

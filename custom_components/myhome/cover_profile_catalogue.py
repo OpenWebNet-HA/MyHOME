@@ -15,9 +15,20 @@ from homeassistant.core import CoreState
 
 from .const import DOMAIN
 from .cover_geometry import stamp_geometry
+from .cover_profile_assignment import SELECTION, assign_profiles
 from .cover_profile_mutations import shared_preview
 from .cover_profile_provenance import DIRECTIONS, evidence
-from .cover_profiles import MAX_PROFILES, PROFILE, ProfileError, commit_profiles, get_store, respond
+from .cover_profiles import (
+    MAX_PROFILES,
+    PROFILE,
+    ProfileError,
+    commit_profiles,
+    cover_records,
+    detach_orphans_for_delete,
+    get_store,
+    respond,
+    target,
+)
 from .cover_settings import clear_check, profile_times_changed, reference_profile
 from .typing_compat import as_any
 
@@ -50,11 +61,11 @@ async def manage_profile(hass: Any, msg: dict[str, Any]) -> dict[str, Any]:
             raise ProfileError("profile_not_found")
         allowed = {"preview": {"profile"}, "update": {"profile", "confirmation"},
                    "preview_assign": {"entity_ids"}, "assign": {"entity_ids", "confirmation"},
+                   "unlink": {"entity_ids"},
                    "duplicate": {"name"}, "delete": set()}
         if action not in allowed or set(msg) - {"id", "type", "entry_id", "profile_id", "revision", "action"} - allowed[action]:
             raise ProfileError("invalid_profile")
         if action in ("preview_assign", "assign"):
-            from .cover_profile_assignment import assign_profiles
             return await assign_profiles(hass, store, entry, msg)
         data = copy.deepcopy(store.data)
         previous = data["profiles"][profile_id]
@@ -87,10 +98,51 @@ async def manage_profile(hass: Any, msg: dict[str, Any]) -> dict[str, Any]:
                 raise ProfileError("profile_limit")
             profile_id = uuid4().hex
             data["profiles"][profile_id] = {**copy.deepcopy(previous), "name": name}
+        elif action == "unlink":
+            if "entity_ids" in msg:
+                try:
+                    entity_ids = sorted(SELECTION(msg["entity_ids"]))
+                except vol.Invalid as error:
+                    raise ProfileError("invalid_selection") from error
+                to_unlink: list[str] = []
+                for entity_id in entity_ids:
+                    _, record = target(hass, entry.entry_id, entity_id)
+                    cover = store.covers.get(record.unique_id)
+                    if cover is not None and cover._advanced:
+                        raise ProfileError("advanced_cover")
+                    if cover is not None and cover.native_calibration_busy():
+                        raise ProfileError("calibration_busy")
+                    if data["assignments"].get(record.unique_id) == profile_id:
+                        to_unlink.append(record.unique_id)
+            else:
+                records = cover_records(hass, entry.entry_id)
+                to_unlink = [unique for unique in followers if unique not in records]
+                if any(
+                    store.covers[unique].native_calibration_busy()
+                    for unique in to_unlink
+                    if unique in store.covers
+                ):
+                    raise ProfileError("calibration_busy")
+            if not to_unlink:
+                return {
+                    "entry_id": entry.entry_id,
+                    "revision": store.data["revision"],
+                    "profile_id": profile_id,
+                    "unlinked": 0,
+                }
+            for unique in to_unlink:
+                data["assignments"].pop(unique, None)
+                clear_check(data, unique)
+            affected = [unique for unique in to_unlink if unique in store.covers]
+            await commit_profiles(hass, store, entry.entry_id, data, affected)
+            return {
+                "entry_id": entry.entry_id,
+                "revision": data["revision"],
+                "profile_id": profile_id,
+                "unlinked": len(to_unlink),
+            }
         else:
-            if followers:
-                raise ProfileError("profile_in_use")
-            del data["profiles"][profile_id]
+            affected = detach_orphans_for_delete(hass, store, entry.entry_id, data, profile_id)
         await commit_profiles(hass, store, entry.entry_id, data, affected)
         return {"entry_id": entry.entry_id, "revision": data["revision"], "profile_id": profile_id}
 
@@ -98,7 +150,7 @@ async def manage_profile(hass: Any, msg: dict[str, Any]) -> dict[str, Any]:
 @websocket_command(as_any({
     vol.Required("type"): WS_MANAGE, vol.Required("entry_id"): str,
     vol.Required("revision"): vol.All(int, vol.Range(min=0)), vol.Required("profile_id"): str,
-    vol.Required("action"): vol.In(["preview", "update", "duplicate", "delete", "preview_assign", "assign"]),
+    vol.Required("action"): vol.In(["preview", "update", "duplicate", "delete", "preview_assign", "assign", "unlink"]),
     vol.Optional("entity_ids"): vol.All([str], vol.Length(min=1, max=200), vol.Unique()),
     vol.Optional("profile"): PROFILE, vol.Optional("name"): NAME, vol.Optional("confirmation"): str,
 }))

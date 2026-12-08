@@ -587,12 +587,104 @@ async def test_delete_racing_an_assignment_cannot_remove_an_assigned_profile(has
     assert isinstance(results[1], ProfileError)
     state = get_store(hass, plant.entries[0].entry_id).data
     assert all(value in state["profiles"] for value in state["assignments"].values())
-    # Missing registry rows remain counted, never silently orphaned by a delete.
+    # Once the assigned cover is removed from HA, the profile can be deleted cleanly
+    # and the orphaned assignment is pruned atomically.
     er.async_get(hass).async_remove(plant.records[1].entity_id)
     read = await read_profile(hass, plant.entries[0].entry_id, plant.records[0].entity_id)
-    assert read["profiles"][0]["assigned_to"] == [{"entity_id": None, "name": None}]
+    assert read["profiles"][0]["uses"] == 0
+    assert read["profiles"][0]["assigned_to"] == []
+    deleted = await write_profile(hass, message(plant, 3, action="delete", profile_id=profile_id))
+    assert deleted["profiles"] == []
+    assert deleted["revision"] == 4
+    assert get_store(hass, plant.entries[0].entry_id).data["assignments"] == {}
+
+
+async def test_unlink_disabled_and_offline_covers_preserves_guards_and_atomicity(hass, plant):
+    first = await write_profile(hass, message(plant))
+    profile_id = first["assigned_profile_id"]
+    await write_profile(hass, message(plant, 1, index=1, action="assign", profile_id=profile_id))
+    await write_profile(hass, message(plant, 2, index=1, action="overrides", overrides={"opening": 19}))
+    store = get_store(hass, plant.entries[0].entry_id)
+    store.data["covers"][plant.records[1].unique_id]["check_cm"] = 0.4
+    registry = er.async_get(hass)
+    registry.async_update_entity(plant.records[1].entity_id, disabled_by=er.RegistryEntryDisabler.USER)
+    # Disabled cover remains counted and surfaced so its calibration cannot be silently overwritten or deleted.
+    read_active = await read_profile(hass, plant.entries[0].entry_id, plant.records[0].entity_id)
+    assert read_active["profiles"][0]["uses"] == 2
+    assert read_active["profiles"][0]["disabled_assigned_to"] == [plant.records[1].entity_id]
+    assert [row["disabled"] for row in read_active["profiles"][0]["assigned_to"]] == [False, True]
+    with pytest.raises(ProfileError, match="cover_unavailable"):
+        await write_profile(hass, message(plant, 3, index=1, action="assign", profile_id=profile_id))
+    # Single-cover save must still reject with profile_shared while disabled cover follows the profile.
+    with pytest.raises(ProfileError, match="profile_shared"):
+        await write_profile(
+            hass,
+            message(plant, 3, index=0, profile_id=profile_id, profile={"name": "Edited", "travel_time": 45}),
+        )
+    assert store.data["covers"][plant.records[1].unique_id]["check_cm"] == 0.4
+    # Unloading the disabled cover still allows explicit unlinking while preserving guards.
+    store.covers.pop(plant.records[1].unique_id)
+    with pytest.raises(ProfileError, match="revision_conflict"):
+        await write_profile(hass, message(plant, 2, index=1, action="assign", profile_id=None))
+    store.calibration = SimpleNamespace(
+        active=True, client_id=None, closed=False, reservation=SimpleNamespace(pending=False)
+    )
+    with pytest.raises(ProfileError, match="calibration_busy"):
+        await write_profile(hass, message(plant, 3, index=1, action="assign", profile_id=None))
+    store.calibration = None
+    with patch.object(hass, "state", CoreState.stopping):
+        with pytest.raises(ProfileError, match="cover_unavailable"):
+            await write_profile(hass, message(plant, 3, index=1, action="assign", profile_id=None))
+    unlinked = await write_profile(hass, message(plant, 3, index=1, action="assign", profile_id=None))
+    assert unlinked["revision"] == 4
+    assert unlinked["assigned_profile_id"] is None
+    assert unlinked["profiles"][0]["uses"] == 1
+    assert unlinked["profiles"][0]["disabled_assigned_to"] == []
+    assert plant.records[1].unique_id not in store.data["assignments"]
+    assert "check_cm" not in store.data["covers"][plant.records[1].unique_id]
+    # Personal overrides survive unlinking.
+    assert store.data["covers"][plant.records[1].unique_id]["overrides"]["opening"]["value"] == 19.0
+    # Unlinking an offline (enabled) cover works; advanced covers remain rejected.
+    plant.gateways[0].available = False
+    unlinked_offline = await write_profile(hass, message(plant, 4, index=0, action="assign", profile_id=None))
+    assert unlinked_offline["assigned_profile_id"] is None
+    plant.gateways[0].available = True
+    plant.covers[0]._advanced = True
+    with pytest.raises(ProfileError, match="advanced_cover"):
+        await write_profile(hass, message(plant, 5, index=0, action="assign", profile_id=None))
+
+
+async def test_delete_profile_protects_disabled_and_prunes_removed_orphans(hass, plant):
+    first = await write_profile(hass, message(plant))
+    profile_id = first["assigned_profile_id"]
+    await write_profile(hass, message(plant, 1, index=1, action="assign", profile_id=profile_id))
+    await write_profile(hass, message(plant, 2, index=0, action="assign", profile_id=None))
+    store = get_store(hass, plant.entries[0].entry_id)
+    store.data["assignments"]["removed-orphan"] = profile_id
+    # Both offline-enabled and disabled registered covers still block deletion.
+    store.covers.pop(plant.records[1].unique_id)
     with pytest.raises(ProfileError, match="profile_in_use"):
-        await write_profile(hass, message(plant, 3, action="delete", profile_id=profile_id))
+        await write_profile(hass, message(plant, 3, index=0, action="delete", profile_id=profile_id))
+    er.async_get(hass).async_update_entity(
+        plant.records[1].entity_id, disabled_by=er.RegistryEntryDisabler.USER
+    )
+    with pytest.raises(ProfileError, match="profile_in_use"):
+        await write_profile(hass, message(plant, 3, index=0, action="delete", profile_id=profile_id))
+    # Removing the cover from HA leaves only removed orphans, which delete prunes atomically.
+    er.async_get(hass).async_remove(plant.records[1].entity_id)
+    store.covers[plant.records[1].unique_id] = plant.covers[1]
+    with patch.object(plant.covers[1], "native_calibration_busy", return_value=True):
+        with pytest.raises(ProfileError, match="calibration_busy"):
+            await write_profile(hass, message(plant, 3, index=0, action="delete", profile_id=profile_id))
+    before = copy.deepcopy(store.data)
+    with patch.object(Store, "_async_write_data", side_effect=WriteError("full")):
+        with pytest.raises(OSError, match="Could not persist cover profiles"):
+            await write_profile(hass, message(plant, 3, index=0, action="delete", profile_id=profile_id))
+    assert store.data == before
+    deleted = await write_profile(hass, message(plant, 3, index=0, action="delete", profile_id=profile_id))
+    assert deleted["profiles"] == []
+    assert store.data["assignments"] == {}
+    assert deleted["revision"] == 4
 
 
 async def test_profile_subscriptions_publish_only_commits_and_isolate_gateways(hass, plant, hass_ws_client):

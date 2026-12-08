@@ -236,6 +236,73 @@ def target(hass: Any, entry_id: str, entity_id: str) -> Any:
     return entry, entity
 
 
+def cover_records(hass: Any, entry_id: str) -> dict[str, er.RegistryEntry]:
+    """Return registered MyHOME cover entities for this config entry keyed by unique_id."""
+    return {
+        record.unique_id: record
+        for record in er.async_entries_for_config_entry(er.async_get(hass), entry_id)
+        if record.domain == "cover" and record.platform == DOMAIN
+    }
+
+
+def registered_followers(
+    data: dict[str, Any], profile_id: str, records: dict[str, er.RegistryEntry]
+) -> list[str]:
+    """Return unique_ids of registered covers (enabled or disabled) assigned to a profile."""
+    return [
+        unique
+        for unique, assigned in data["assignments"].items()
+        if assigned == profile_id and unique in records
+    ]
+
+
+def detach_orphans_for_delete(
+    hass: Any, store: Any, entry_id: str, data: dict[str, Any], profile_id: str
+) -> list[str]:
+    """Reject delete if any registered cover uses profile_id, else prune removed orphans."""
+    records = cover_records(hass, entry_id)
+    if registered_followers(data, profile_id, records):
+        raise ProfileError("profile_in_use")
+    orphans = [
+        unique
+        for unique, assigned in data["assignments"].items()
+        if assigned == profile_id and unique not in records
+    ]
+    if any(
+        store.covers[unique].native_calibration_busy()
+        for unique in orphans
+        if unique in store.covers
+    ):
+        raise ProfileError("calibration_busy")
+    for unique in orphans:
+        data["assignments"].pop(unique, None)
+        clear_check(data, unique)
+    del data["profiles"][profile_id]
+    return [unique for unique in orphans if unique in store.covers]
+
+
+def cached_has_profiles(hass: Any, entry_id: str) -> bool | None:
+    """Return whether entry_id has saved cover profiles if its store is loaded."""
+    store = hass.data.get(DATA_KEY, {}).get(entry_id)
+    if store is not None and store.loaded:
+        return bool(store.data.get("profiles"))
+    return None
+
+
+async def async_has_cover_profiles(hass: Any, entry_id: str) -> bool:
+    """Check whether entry_id has saved cover profiles without creating storage."""
+    cached = cached_has_profiles(hass, entry_id)
+    if cached is not None:
+        return cached
+    try:
+        saved = await ProfileStorage(
+            hass, 8, f"{DOMAIN}.cover_profiles.{entry_id}", atomic_writes=True
+        ).async_load()
+    except (OSError, vol.Invalid, NotImplementedError):
+        return False
+    return isinstance(saved, dict) and bool(saved.get("profiles"))
+
+
 def snapshot(hass: Any, store: Any, entry: Any, entity: Any, client_id: str | None = None) -> Any:
     """An allowlisted view; never expose gateway credentials or runtime objects.
 
@@ -250,15 +317,22 @@ def snapshot(hass: Any, store: Any, entry: Any, entity: Any, client_id: str | No
         writable, reason = False, "advanced_cover"
     assigned = store.profile(entity.unique_id)
     travel = store.data["covers"].get(entity.unique_id, {}).get("travel_cm")
-    records = {record.unique_id: record for record in
-               er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
-               if record.domain == "cover" and record.platform == DOMAIN}
+    records = cover_records(hass, entry.entry_id)
     effective = public_settings(store, entity, records, active=True)
-    def assignments(profile_id: Any) -> Any:
-        return [{"entity_id": records[unique].entity_id if unique in records else None,
-                 "name": (records[unique].name or records[unique].original_name
-                          or records[unique].entity_id) if unique in records else None}
-                for unique, value in store.data["assignments"].items() if value == profile_id]
+    def assignments(profile_id: Any) -> list[dict[str, Any]]:
+        return [
+            {
+                "entity_id": records[unique].entity_id,
+                "name": (
+                    records[unique].name
+                    or records[unique].original_name
+                    or records[unique].entity_id
+                ),
+                "disabled": records[unique].disabled_by is not None,
+            }
+            for unique in registered_followers(store.data, profile_id, records)
+        ]
+    profile_assignments = {key: assignments(key) for key in store.data["profiles"]}
     return {
         "entry_id": entry.entry_id, "entity_id": entity.entity_id,
         "calibration": ({**{key: value for key, value in store.calibration.view().items() if key != "attachment"},
@@ -273,8 +347,11 @@ def snapshot(hass: Any, store: Any, entry: Any, entity: Any, client_id: str | No
         "travel_cm": travel, "height_scaling": True, "accuracy": {"kind": "not_measured"},
         "profiles": [{"id": key, **value, **public_geometry(value, records, entity.unique_id), "model": MODEL if linear_geometry(value) else NONLINEAR_MODEL, "scaling": "height" if value.get("reference_travel_cm") else "unscaled",
                       "provenance": public_provenance(value, records, entity.unique_id),
-                      "uses": list(store.data["assignments"].values()).count(key),
-                      "assigned_to": assignments(key)}
+                      "uses": len(profile_assignments[key]),
+                      "assigned_to": profile_assignments[key],
+                      "disabled_assigned_to": [
+                          item["entity_id"] for item in profile_assignments[key] if item["disabled"]
+                      ]}
                      for key, value in store.data["profiles"].items()],
         "writable": writable, "reason": reason,
         "default_travel_time": cover._default_travel_time if cover else None,
@@ -336,9 +413,11 @@ async def write_profile(hass: Any, msg: dict[str, Any], *, calibration: Any=None
         if hass.state in (CoreState.stopping, CoreState.final_write, CoreState.stopped):
             raise ProfileError("cover_unavailable")
         current = snapshot(hass, store, entry, entity)
-        if not current["writable"]:
+        unlinking = msg["action"] == "assign" and msg.get("profile_id") is None
+        if not current["writable"] and not (unlinking and current["reason"] != "advanced_cover"):
             raise ProfileError(current["reason"])
-        if store.covers[entity.unique_id].native_calibration_busy():
+        cover = store.covers.get(entity.unique_id)
+        if cover is not None and cover.native_calibration_busy():
             raise ProfileError("calibration_busy")
         if store.calibration and (store.calibration.active or store.calibration.reservation.pending) and store.calibration is not calibration:
             raise ProfileError("calibration_busy")
@@ -365,8 +444,9 @@ async def write_profile(hass: Any, msg: dict[str, Any], *, calibration: Any=None
             previous = data["profiles"].get(source_id or profile_id)
             profile = reference_profile(profile, previous)
             if profile_id is not None:
+                records = cover_records(hass, entry_id)
                 if (data["assignments"].get(entity.unique_id) != profile_id
-                        or list(data["assignments"].values()).count(profile_id) > 1):
+                        or len(registered_followers(data, profile_id, records)) > 1):
                     raise ProfileError("profile_shared")
             else:
                 if len(data["profiles"]) >= MAX_PROFILES:
@@ -397,12 +477,11 @@ async def write_profile(hass: Any, msg: dict[str, Any], *, calibration: Any=None
                 record_check(data, entity.unique_id, getattr(calibration, "check", None))
         elif "copy_from_profile_id" in msg:
             raise ProfileError("invalid_profile")
+        affected = [entity.unique_id]
         if msg["action"] == "delete":
             if profile_id is None:
                 raise ProfileError("profile_not_found")
-            if profile_id in data["assignments"].values():
-                raise ProfileError("profile_in_use")
-            del data["profiles"][profile_id]
+            affected = detach_orphans_for_delete(hass, store, entry_id, data, profile_id)
         elif profile_id is None:
             data["assignments"].pop(entity.unique_id, None)
         else:
@@ -412,8 +491,7 @@ async def write_profile(hass: Any, msg: dict[str, Any], *, calibration: Any=None
         if calibration is None and msg["action"] != "delete" and (
                 times_changed or store.data["assignments"].get(entity.unique_id) != data["assignments"].get(entity.unique_id)):
             clear_check(data, entity.unique_id)
-        await commit_profiles(hass, store, entry_id, data,
-                              [entity.unique_id] if msg["action"] != "delete" else [])
+        await commit_profiles(hass, store, entry_id, data, affected)
         return snapshot(hass, store, entry, entity)
 
 

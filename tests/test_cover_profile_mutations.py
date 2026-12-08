@@ -76,7 +76,7 @@ async def test_invalid_override_does_not_mutate(hass, plant, values):
     assert store.data == before and plant.covers[0]._travel_time_up == 30
 
 
-async def test_shared_preview_covers_masked_orphan_and_offline_followers(hass, plant):
+async def test_shared_preview_covers_masked_disabled_and_offline_followers_excluding_orphans(hass, plant):
     profile_id = await shared(hass, plant)
     await write_profile(hass, message(plant, 2, index=1, action="overrides", overrides={"opening": 18}))
     store = get_store(hass, plant.entries[0].entry_id)
@@ -87,11 +87,21 @@ async def test_shared_preview_covers_masked_orphan_and_offline_followers(hass, p
                   profile={"name": "Shared new", "opening_time": 25, "closing_time": 42.5})
     preview = await write_profile(hass, msg)
     assert store.data == before and plant.covers[0]._travel_time_up == 42.5
-    assert len(preview["followers"]) == 3
+    # Removed orphans are excluded from shared_preview while registered offline followers stay included.
+    assert len(preview["followers"]) == 2
     masked = preview["followers"][1]
     assert masked["changes"]["opening"] == {"before": 18, "after": 18, "overridden": True, "scaled": False}
     assert not masked["available"]
-    assert preview["followers"][2]["entity_id"] is None
+    assert masked["disabled"] is False
+    # Registered disabled covers remain included in shared_preview with disabled=True.
+    er.async_get(hass).async_update_entity(
+        plant.records[1].entity_id, disabled_by=er.RegistryEntryDisabler.USER
+    )
+    disabled_preview = await write_profile(hass, msg)
+    assert len(disabled_preview["followers"]) == 2
+    assert disabled_preview["followers"][1]["available"] is False
+    assert disabled_preview["followers"][1]["disabled"] is True
+    er.async_get(hass).async_update_entity(plant.records[1].entity_id, disabled_by=None)
     serialized = json.dumps(preview)
     assert "removed-internal-id" not in serialized and plant.covers[0].unique_id not in serialized
     result = await write_profile(hass, {**msg, "action": "update_shared", "confirmation": preview["confirmation"]})
