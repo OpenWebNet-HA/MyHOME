@@ -349,6 +349,8 @@ class ZoneSourceLayer(ZoneBase):
                 zone has no routing address (environment 0, or not a two-digit
                 amplifier), or another zone of the environment is streaming.
         """
+        if self._announcing:
+            return
         source_num = self._source_number(source)
         if source_num is None:
             raise HomeAssistantError(

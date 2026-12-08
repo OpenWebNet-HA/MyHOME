@@ -209,6 +209,22 @@ class DecoderPool(DecoderAllocationMixin):
                 return True
         return False
 
+    def is_externally_paused(self, decoder_id: str) -> bool:
+        """Return True if ``decoder_id`` is unassigned and currently paused by an external player."""
+        return (
+            decoder_id in self._assignments
+            and self._assignments[decoder_id] is None
+            and self._recently_paused(decoder_id)
+        )
+
+    def mark_decoder_released(self, decoder_id: str) -> None:
+        """Stamp ``decoder_id`` as just released by us when it is currently unassigned."""
+        if (
+            decoder_id in self._assignments
+            and self._assignments[decoder_id] is None
+        ):
+            self._released_at[decoder_id] = dt_util.utcnow()
+
     def is_borrowed(self, decoder_id: str) -> bool:
         """Return True while ``decoder_id`` is reserved by an active announcement."""
         return decoder_id in self._borrowed_decoders
@@ -221,6 +237,8 @@ class DecoderPool(DecoderAllocationMixin):
     def release_borrowed_decoder(self, decoder_id: str) -> None:
         """Clear the active announcement reservation on ``decoder_id``."""
         self._borrowed_decoders.discard(decoder_id)
+        if not self._borrowed_decoders:
+            self._renamed_zones.clear()
 
     async def snapshot_books(self, decoder_id: str) -> dict[str, Any]:
         """Return a lock-protected snapshot scoped strictly to ``decoder_id``."""
@@ -286,7 +304,10 @@ class DecoderPool(DecoderAllocationMixin):
             cur_owner = self._assignments[decoder_id]
             if cur_owner is not None and cur_owner != owner_id:
                 self._groups.pop(cur_owner, None)
-            self._assignments[decoder_id] = owner_id
+            if owner_id is None and cur_owner is not None:
+                self._unassign_locked(decoder_id)
+            else:
+                self._assignments[decoder_id] = owner_id
             if owner_id is not None:
                 if members:
                     self._groups[owner_id] = set(members)

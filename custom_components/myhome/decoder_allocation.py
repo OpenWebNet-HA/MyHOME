@@ -150,6 +150,10 @@ class DecoderAllocationMixin:
         """Return the latest entity_id for ``entity_id`` after any live renames."""
         return self._renamed_zones.get(entity_id, entity_id)
 
+    def clear_renamed_zone(self, entity_id: str) -> None:
+        """Forget any active-announcement rename mapping originating at ``entity_id``."""
+        self._renamed_zones.pop(entity_id, None)
+
     def _is_zone_on_borrowed_decoder(self, zone_entity_id: str) -> bool:
         """Return ``True`` if ``zone_entity_id`` owns or belongs to a borrowed decoder."""
         dec = self.get_assignment(zone_entity_id)
@@ -254,11 +258,12 @@ class DecoderAllocationMixin:
         """Re-key every pool record from ``old_entity_id`` to ``new_entity_id``."""
         if not old_entity_id or not new_entity_id or old_entity_id == new_entity_id:
             return False
-        for prior_old, prior_new in list(self._renamed_zones.items()):
-            if prior_new == old_entity_id:
-                self._renamed_zones[prior_old] = new_entity_id
-        self._renamed_zones[old_entity_id] = new_entity_id
-        self._renamed_zones.pop(new_entity_id, None)
+        if self._borrowed_decoders:
+            for prior_old, prior_new in list(self._renamed_zones.items()):
+                if prior_new == old_entity_id:
+                    self._renamed_zones[prior_old] = new_entity_id
+            self._renamed_zones[old_entity_id] = new_entity_id
+            self._renamed_zones.pop(new_entity_id, None)
         changed = False
         for dec_id, owner in self._assignments.items():
             if owner == old_entity_id:

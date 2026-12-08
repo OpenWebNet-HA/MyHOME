@@ -531,7 +531,7 @@ Many Cast and network DAC streamers stutter between back-to-back short audio cli
 
 - When `pre_announce_url` is supplied (or audio merging is active), MyHOME uses the host `ffmpeg` binary asynchronously (no shell invocation, temp files offloaded from the event loop) to normalize and concatenate `[lead_in_ms silence] + [chime] + [200 ms gap] + [announcement] + [400 ms trail]` into a **single gapless 192 kbps 44.1 kHz stereo MP3**.
 - The merged stream is served ephemerally from `/api/myhome/announce/<token>.mp3` using a unique cryptographic token per run (`HEAD`, `GET`, and `Range` supported) and revoked immediately in `finally:`.
-- Combined with the post-ACK F441M relay-settle delay (`0.5 s`), the default `lead_in_ms: 500` prevents opening chime/speech clipping on both cold and warm back-to-back runs.
+- Combined with the post-ACK F441M relay-settle delay (`0.5 s`), automatic `lead_in_ms` (`500 ms` warm / `1800 ms` cold when omitted, or an explicit `0–2000 ms` override) prevents opening chime/speech clipping on both cold and warm back-to-back runs.
 - If `ffmpeg` is not installed on the host, MyHOME logs a warning and gracefully falls back to sequential playback without failing the announcement.
 
 ### Music Assistant `sync_group` Zero-Dissolution & Co-Environment Behavior

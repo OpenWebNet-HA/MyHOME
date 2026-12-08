@@ -1431,7 +1431,8 @@ async def test_borrowed_decoder_guards_and_restore_books_rename_delete(hass):
     )
     await pool.release("media_player.zone_99")
 
-    # 3. Chained live rename (zone_11 -> zone_mid -> zone_renamed) followed by restore_books
+    # 3. Chained live rename (zone_11 -> zone_mid -> zone_renamed) while borrowed followed by restore_books
+    pool.reserve_borrowed_decoder("media_player.dec1")
     assert await pool.rename_zone("media_player.zone_11", "media_player.zone_mid") is False
     assert await pool.rename_zone("media_player.zone_mid", "media_player.zone_renamed") is False
     assert await pool.rename_zone("media_player.zone_21", "media_player.zone_21_new") is False
@@ -1439,7 +1440,84 @@ async def test_borrowed_decoder_guards_and_restore_books_rename_delete(hass):
         snap_dec1,
         valid_zones={"media_player.zone_renamed", "media_player.zone_21_new"},
     )
+    pool.release_borrowed_decoder("media_player.dec1")
     assert pool.get_decoder_owner("media_player.dec1") == "media_player.zone_renamed"
     assert pool.get_members("media_player.zone_renamed") == ["media_player.zone_21_new"]
+    assert pool.resolve_zone_id("media_player.zone_11") == "media_player.zone_11"
+
+
+@pytest.mark.asyncio
+async def test_renamed_zones_scoped_to_active_borrows_and_clear_on_readd(hass):
+    """_renamed_zones only tracks renames while borrowed, clears on last release, and supports clear_renamed_zone."""
+    pool = DecoderPool(hass, {"media_player.dec1": 1, "media_player.dec2": 2})
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    hass.states.async_set("media_player.dec2", MediaPlayerState.IDLE)
+
+    # Rename outside any announcement re-keys books without populating _renamed_zones
+    await pool.claim("media_player.audio_zone_11", preferred_source=1, environment="1")
+    assert await pool.rename_zone("media_player.audio_zone_11", "media_player.kitchen") is True
+    assert pool.get_decoder_owner("media_player.dec1") == "media_player.kitchen"
+    assert pool.resolve_zone_id("media_player.audio_zone_11") == "media_player.audio_zone_11"
+    await pool.release("media_player.kitchen")
+
+    # Transitive chain A -> B -> C recorded while multiple decoders are borrowed
+    pool.reserve_borrowed_decoder("media_player.dec1")
+    pool.reserve_borrowed_decoder("media_player.dec2")
+    await pool.rename_zone("media_player.zone_a", "media_player.zone_b")
+    await pool.rename_zone("media_player.zone_b", "media_player.zone_c")
+    assert pool.resolve_zone_id("media_player.zone_a") == "media_player.zone_c"
+    assert pool.resolve_zone_id("media_player.zone_b") == "media_player.zone_c"
+
+    # Releasing one of two borrows keeps _renamed_zones intact
+    pool.release_borrowed_decoder("media_player.dec1")
+    assert pool.resolve_zone_id("media_player.zone_a") == "media_player.zone_c"
+
+    # Re-adding zone_a pops only zone_a (leaving zone_b -> zone_c)
+    pool.clear_renamed_zone("media_player.zone_a")
+    assert pool.resolve_zone_id("media_player.zone_a") == "media_player.zone_a"
+    assert pool.resolve_zone_id("media_player.zone_b") == "media_player.zone_c"
+
+    # Releasing the final borrow clears _renamed_zones completely
+    pool.release_borrowed_decoder("media_player.dec2")
+    assert pool.resolve_zone_id("media_player.zone_b") == "media_player.zone_b"
+
+
+@pytest.mark.asyncio
+async def test_restore_books_deleted_owner_and_mark_decoder_released_avoid_pause_lockout(hass):
+    """Deleted-owner unassign in restore_books and mark_decoder_released stamp _released_at."""
+    pool = DecoderPool(hass, {"media_player.dec1": 1})
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+
+    # 1. Deleted owner in restore_books stamps _released_at so a paused decoder is immediately claimable
+    await pool.claim("media_player.zone_11", preferred_source=1, environment="1")
+    snap = await pool.snapshot_books("media_player.dec1")
+    hass.states.async_set("media_player.dec1", MediaPlayerState.PAUSED)
+    assert pool.is_externally_paused("media_player.dec1") is False
+
+    await pool.restore_books(snap, valid_zones=set())
+    assert pool.get_decoder_owner("media_player.dec1") is None
+    assert await pool.claim("media_player.zone_99", preferred_source=1, environment="9") == (
+        "media_player.dec1",
+        1,
+    )
+
+    # 2. mark_decoder_released is a no-op for owned or unknown decoders
+    pool.mark_decoder_released("media_player.dec1")
+    pool.mark_decoder_released("media_player.unknown")
+    assert pool.is_externally_paused("media_player.unknown") is False
+    await pool.release("media_player.zone_99")
+
+    # 3. External pause on unassigned decoder locks claim until mark_decoder_released stamps it
+    later = dt_util.utcnow() + timedelta(seconds=5)
+    with patch("custom_components.myhome.decoder_pool.dt_util.utcnow", return_value=later):
+        hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING)
+        hass.states.async_set("media_player.dec1", MediaPlayerState.PAUSED)
+        assert pool.is_externally_paused("media_player.dec1") is True
+        assert await pool.claim("media_player.zone_22") is None
+
+        pool.mark_decoder_released("media_player.dec1")
+        assert pool.is_externally_paused("media_player.dec1") is False
+        assert await pool.claim("media_player.zone_22") == ("media_player.dec1", 1)
+
 
 

@@ -526,6 +526,9 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         runtime = self._runtime_data
         if runtime is not None:
             runtime.media_players[self.entity_id] = self
+        pool = self._get_pool()
+        if pool is not None:
+            pool.clear_renamed_zone(self.entity_id)
         sync_multiple_audio_gateways(self.hass)
 
         # ── Decoder state listener ────────────────────────────────────────
@@ -633,6 +636,8 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                     extra=extra_map,
                 )
                 return
+        if self._announcing:
+            return
         woken_group: list[MyHOMEMediaPlayer] = []
         try:
             await self._async_play_media(
@@ -688,6 +693,8 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         #    With routing configured the claim is per environment: the zones of one
         #    environment share a matrix output, so they cannot play two streams.
         async with self._teardown_lock:
+            if self._announcing:
+                return
             if _woken_group is not None:
                 _woken_group.extend(self._group_entities(pool))
                 self._begin_wake_of_parked_group(pool)
@@ -850,6 +857,8 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
 
     async def async_media_play(self) -> None:
         """Resume playback on the active decoder."""
+        if self._announcing:
+            return
         self._cancel_auto_off()
         members_task = None
         if self._parked:
@@ -861,6 +870,8 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
 
     async def async_media_stop(self) -> None:
         """Stop playback on the active decoder, or leave group if caller is a member."""
+        if self._announcing:
+            return
         pool = self._get_pool()
         if pool:
             leader_id = pool.get_leader(self.entity_id)
@@ -925,6 +936,8 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         and a zone that is already on is never re-routed: the route is shared
         by the whole environment and may be carrying a stream.
         """
+        if self._announcing:
+            return
         self._cancel_auto_off()
         if self._parked:
             await self._async_finish_group_wake(await self._async_unpark_group())
@@ -1099,7 +1112,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
 
         # Gain staging: maintain fixed high line-level feed on the backend decoder
         # when the room is audible (never pull the shared feed down to 0).
-        if volume > 0 and self._active_decoder:
+        if volume > 0 and self._active_decoder and not self._announcing:
             await self._async_apply_decoder_feed_volume(self._active_decoder)
 
     async def async_mute_volume(self, mute: bool) -> None:
