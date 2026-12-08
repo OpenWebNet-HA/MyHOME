@@ -196,7 +196,7 @@ The table below outlines supported hardware gateways, session concurrency, inter
 | **F459** | OpenWebNet / HMAC | 4 workers | 50 ms | ❌ Manual | Web server gateway (F454 successor; WHO 4 humidity DIM 60, WHO 5/8/16/22) |
 | **F455** | OpenWebNet / HMAC | 4 workers | 50 ms | ✅ Port 49153 | Basic gateway (single SCS bus; HMAC-SHA1 / numeric OPEN) |
 | **F450** | OpenWebNet | 1 worker | 100 ms | ❌ Manual | BACnet / OpenWebNet thermoregulation gateway (WHO 4 only via bacclient) |
-| **F460** | OpenWebNet / HMAC | 4 workers | 50 ms | ❌ Manual | DIN Ethernet Web Server (mandatory HMAC-SHA256; non-localhost BlockWho restricted) |
+| **F460** *(Unsupported over LAN)* | OpenWebNet / HMAC | 4 workers | 50 ms | ❌ Manual | ❌ **Not supported over LAN** — Home + Control only; stock firmware blocks WHO 0, 1, 2, 4, 9, 14, 15, 18, 22, 29 for non-localhost clients (`BlockWho`, confirmed live on fw 2.0.18, #1080). Use **F461** instead (F460 & F461 are mutually exclusive). |
 | **F461** | OpenWebNet / HMAC | 4 workers | 50 ms | ❌ Manual | Compact DIN Ethernet Web Server |
 | **3488 / 067259** | OpenWebNet / HMAC | 2 workers | 50 ms | ❌ Manual | 7" HOMETOUCH colour touch screen (SMARTDES, local OpenWebNet server on port 20000) |
 | **MH202** | OpenWebNet / HMAC | 2 workers | 100 ms | ✅ Port 49153 | Modern scenario programmer gateway |

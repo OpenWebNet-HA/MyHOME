@@ -1163,7 +1163,10 @@ def test_gate5_bus_monitor_and_ws_docs_catches_drift(
     orig_js = (
         REPO_ROOT / "custom_components" / "myhome" / "frontend" / "myhome-bus-card.js"
     ).read_text(encoding="utf-8")
-    extracted_btns = sync_doc._extract_bus_card_toolbar_buttons(orig_js)
+    extracted_btns = sync_doc._extract_bus_card_toolbar_buttons(
+        sync_doc.BUS_VIEW_JS.read_text(encoding="utf-8"),
+        sync_doc.BUS_TRANSLATIONS_JS.read_text(encoding="utf-8"),
+    )
     assert extracted_btns == [
         "🔴 Start Trace",
         "🧹 Sweep Bus",
@@ -1201,6 +1204,24 @@ def test_gate5_bus_monitor_and_ws_docs_catches_drift(
     )
     monkeypatch.setattr(sync_doc, "BUS_CARD_JS", fake_js)
     assert sync_doc.check_bus_monitor_and_ws_docs()[0] is False
+
+
+def test_monitor_docs_follow_shared_view_and_translated_labels(tmp_path, monkeypatch):
+    """A drift in the panel's actual labels/catalog cannot hide behind the adapter."""
+    translations = tmp_path / "panel-bus-translations.js"
+    translations.write_text(sync_doc.BUS_TRANSLATIONS_JS.read_text(encoding="utf-8").replace(
+        '"stopTrace": "⏹ Stop Trace"', '"stopTrace": "Finish capture"'), encoding="utf-8")
+    with monkeypatch.context() as patch:
+        patch.setattr(sync_doc, "BUS_TRANSLATIONS_JS", translations)
+        ok, messages = sync_doc.check_bus_monitor_and_ws_docs()
+        assert not ok
+        assert any("Finish capture" in item for item in messages)
+
+    view = tmp_path / "panel-bus-monitor-view.js"
+    view.write_text(sync_doc.BUS_VIEW_JS.read_text(encoding="utf-8").replace(
+        'name: "Auxiliary", short: "Auxiliary"', 'name: "Power", short: "Power"'), encoding="utf-8")
+    monkeypatch.setattr(sync_doc, "BUS_VIEW_JS", view)
+    assert sync_doc.check_who_labels_parity()[0] is False
 
 
 def test_gate6_blueprints_and_stable_version_branch_transition(
@@ -1255,12 +1276,13 @@ def test_gate6_blueprints_and_stable_version_branch_transition(
 
     # 2. Verify bidirectional branch transitions (beta <-> stable) regardless of
     #    whether the live repo is currently on a pre-release or stable version:
-    #    a) Put sandbox into beta ("2.0.0b18" -> v2-phase1-architecture)
+    #    a) Put sandbox into legacy v2.0 beta ("2.0.0b18" -> v2-phase1-architecture)
+    orig_ver, _ = sync_doc.extract_manifest_version_info()
     fake_manifest.write_text(
         re.sub(r'"version":\s*"[^"]+"', '"version": "2.0.0b18"', orig_manifest),
         encoding="utf-8",
     )
-    if not re.search(r'"version":\s*"[^"]*(?:a|b|rc)', orig_manifest):
+    if sync_doc._expected_repo_branch(orig_ver)[0] != "v2-phase1-architecture":
         assert sync_doc.sync_blueprints_and_branch_urls(update=False)[0] is False
     assert sync_doc.sync_blueprints_and_branch_urls(update=True)[0] is True
     assert sync_doc.sync_blueprints_and_branch_urls(update=False)[0] is True
@@ -1283,6 +1305,45 @@ def test_gate6_blueprints_and_stable_version_branch_transition(
     assert "edit_uri: edit/master/docs/" in mkdocs_main.read_text(encoding="utf-8")
     assert "edit_uri: edit/master/docs-v0.9/" in mkdocs_v09.read_text(encoding="utf-8")
     assert "v2-phase1-architecture" not in hw_guide.read_text(encoding="utf-8")
+
+    #    c) Transition sandbox from stable to v2.1 pre-release ("2.1.0b1" -> chore/release-2.1.0):
+    #       - check mode must FAIL while URLs point to master
+    #       - update mode must rewrite all 4 target groups to chore/release-2.1.0
+    #         (using percent-encoded chore%2Frelease-2.1.0 in hardware-coupled-sensors.md)
+    #       - subsequent check mode must PASS
+    assert sync_doc._expected_repo_branch("2.1.0b1") == ("chore/release-2.1.0", "master")
+    fake_manifest.write_text(
+        re.sub(r'"version":\s*"[^"]+"', '"version": "2.1.0b1"', orig_manifest),
+        encoding="utf-8",
+    )
+    assert sync_doc.sync_blueprints_and_branch_urls(update=False)[0] is False
+    assert sync_doc.sync_blueprints_and_branch_urls(update=True)[0] is True
+    assert sync_doc.sync_blueprints_and_branch_urls(update=False)[0] is True
+
+    assert "/blob/chore/release-2.1.0/blueprints/" in door_bp.read_text(encoding="utf-8")
+    assert "edit_uri: edit/chore/release-2.1.0/docs/" in mkdocs_main.read_text(encoding="utf-8")
+    assert "edit_uri: edit/chore/release-2.1.0/docs-v0.9/" in mkdocs_v09.read_text(encoding="utf-8")
+    hw_text_beta = hw_guide.read_text(encoding="utf-8")
+    assert "blob%2Fchore%2Frelease-2.1.0%2Fblueprints%2F" in hw_text_beta
+    assert "blob%2Fchore/release-2.1.0%2Fblueprints%2F" not in hw_text_beta
+
+    #    d) Transition sandbox from v2.1 pre-release back to stable ("2.1.0" -> master):
+    assert sync_doc._expected_repo_branch("2.1.0") == ("master", "v2-phase1-architecture")
+    fake_manifest.write_text(
+        re.sub(r'"version":\s*"[^"]+"', '"version": "2.1.0"', orig_manifest),
+        encoding="utf-8",
+    )
+    assert sync_doc.sync_blueprints_and_branch_urls(update=False)[0] is False
+    assert sync_doc.sync_blueprints_and_branch_urls(update=True)[0] is True
+    assert sync_doc.sync_blueprints_and_branch_urls(update=False)[0] is True
+
+    assert "chore/release-2.1.0" not in door_bp.read_text(encoding="utf-8")
+    assert "/blob/master/blueprints/" in door_bp.read_text(encoding="utf-8")
+    assert "edit_uri: edit/master/docs/" in mkdocs_main.read_text(encoding="utf-8")
+    assert "edit_uri: edit/master/docs-v0.9/" in mkdocs_v09.read_text(encoding="utf-8")
+    hw_text_stable = hw_guide.read_text(encoding="utf-8")
+    assert "chore%2Frelease-2.1.0" not in hw_text_stable
+    assert "blob%2Fmaster%2Fblueprints%2F" in hw_text_stable
 
 
 def test_gate7_packaging_metadata_drift_and_autofix(

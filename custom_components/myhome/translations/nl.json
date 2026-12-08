@@ -50,10 +50,12 @@
         "data": {
           "host": "IP-adres",
           "port": "Poort",
-          "password": "Wachtwoord"
+          "password": "Wachtwoord",
+          "clear_password": "Opgeslagen wachtwoord wissen"
         },
         "data_description": {
-          "password": "Laat leeg om het huidige wachtwoord te behouden."
+          "password": "Laat leeg om het huidige wachtwoord te behouden. Als een ander veld niet gevalideerd kan worden, voer dan een nieuw wachtwoord opnieuw in voordat u weer opslaat.",
+          "clear_password": "Verwijdert het opgeslagen wachtwoord van de gateway (bijvoorbeeld als de gateway open-LAN-verbindingen zonder wachtwoord toestaat). Kan niet worden gecombineerd met het invoeren van een nieuw wachtwoord."
         }
       },
       "bus_topology": {
@@ -69,6 +71,14 @@
           "gateway_role": "Voorgesteld op basis van de mogelijkheden van beide gateways: secundair als deze gateway subsystemen ondersteunt die de primaire mist, anders stand-by.",
           "delegated_whos": "Subsystemen waarvan deze gateway nieuwe apparaten detecteert. Apparaten die de primaire gateway al heeft, blijven bij de primaire."
         }
+      },
+      "unsupported_gateway": {
+        "title": "Niet-ondersteunde gateway gedetecteerd",
+        "description": "De gateway op {host} is herkend als **{name}**{firmware_info}.\n\n**{name} wordt niet ondersteund voor lokale OpenWebNet-bediening via LAN.** BTicino beperkt de F460 tot de Home + Control-app en blokkeert OpenWebNet-subsystemen vanaf het LAN (`BlockWho`: WHO {blocked_whos}). Hoewel authenticatie slaagt, worden verlichting, raambedekkingen, klimaat, energie en audio **niet** ontdekt of bediend.\n\nVoor lokale OpenWebNet-integratie met Home Assistant levert BTicino de **F461** (of een andere ondersteunde OpenWebNet-gateway). Volgens de BTicino-documentatie zijn **F460 en F461 incompatibel in dezelfde installatie** en kunnen ze niet samen worden gebruikt.\n\nKies of u de installatie wilt annuleren of toch wilt doorgaan (alleen diagnostiek / niet-geblokkeerde CEN+):",
+        "menu_options": {
+          "cancel_unsupported_gateway": "Installatie annuleren (aanbevolen)",
+          "confirm_unsupported_gateway": "Toch doorgaan (beperkt tot diagnostiek / CEN+)"
+        }
       }
     },
     "error": {
@@ -76,8 +86,10 @@
       "invalid_ip": "Ongeldig IP-adres",
       "invalid_mac": "Ongeldig MAC-adres",
       "invalid_password": "Ongeldig wachtwoord",
+      "password_required": "Er is een wachtwoord vereist om verbinding te maken met deze gateway.",
       "password_retry": "De gateway weigert de wachtwoordonderhandeling, wacht 60 s voordat u het opnieuw probeert.",
       "password_error": "Ongeldig wachtwoord",
+      "password_and_clear_conflict": "U kunt niet tegelijkertijd een nieuw wachtwoord invoeren en het opgeslagen wachtwoord wissen.",
       "primary_gateway_required": "Voor de rollen secundair en stand-by op een gedeelde bus moet een primaire gateway worden gekozen.",
       "primary_gateway_not_found": "De gekozen primaire gateway is niet gevonden.",
       "overlapping_delegated_whos": "Een of meer van de geselecteerde WHO-subsystemen zijn al gedelegeerd aan een andere secundaire gateway op deze bus.",
@@ -106,7 +118,8 @@
       "already_configured": "Deze gateway is reeds geconfigureerd",
       "already_in_progress": "De configuratie van deze gateway is reeds begonnen",
       "reauth_successful": "Paswoord is gewijzigd",
-      "reconfigure_successful": "Gatewayverbinding succesvol opnieuw geconfigureerd."
+      "reconfigure_successful": "Gatewayverbinding succesvol opnieuw geconfigureerd.",
+      "unsupported_gateway": "Installatie geannuleerd: {name} blokkeert OpenWebNet-verbindingen vanaf het LAN en wordt niet ondersteund. Gebruik een BTicino F461 (incompatibel naast F460 in dezelfde installatie) of een andere ondersteunde OpenWebNet-gateway."
     }
   },
   "config_subentries": {
@@ -335,6 +348,7 @@
           "address": "IP-adres",
           "name": "Gatewaymodel",
           "password": "Wachtwoord",
+          "clear_password": "Opgeslagen wachtwoord wissen",
           "command_worker_count": "Aantal open command sessies",
           "generate_events": "Genereer gebeurtenissen in Home Assistant voor elk ontvangen bericht",
           "broadcast_resync": "Bevraag groep-/gebied-/algemene adressen na een stille periode",
@@ -375,7 +389,8 @@
           "tuner_pictures": "Tunerafbeeldingen"
         },
         "data_description": {
-          "password": "Laat leeg om het huidige wachtwoord te behouden.",
+          "password": "Laat leeg om het huidige wachtwoord te behouden. Als een ander veld niet gevalideerd kan worden, voer dan een nieuw wachtwoord opnieuw in voordat u weer opslaat.",
+          "clear_password": "Verwijdert het opgeslagen wachtwoord van de gateway (bijvoorbeeld als de gateway open-LAN-verbindingen zonder wachtwoord toestaat). Kan niet worden gecombineerd met het invoeren van een nieuw wachtwoord.",
           "decoder_1_pre_gain": "Kalibreer aan de hand van de hardware, niet op gevoel: voedt de line-out van deze decoder een BTicino Ingresso RCA-module (L/N/NT4560) of Controllo Stereo (L4561), verhoog dan Pre-Gain tijdens het afspelen tot het signaal-ledje van die module oranje knippert — niet vast groen (signaal te laag) of vast rood/oranje (clipping). Sluit altijd de vaste line-out ('OUT') van de decoder aan, nooit een volume-afhankelijke hoofdtelefoon-/AUX-uitgang: een tweede ongecontroleerde versterkingstrap daar veroorzaakt precies de vervorming waar BTicino's eigen storingzoektabel voor waarschuwt.",
           "delegated_whos": "Alleen voor de rol secundair: subsystemen waarvan deze gateway nieuwe apparaten detecteert. Apparaten die de primaire gateway al heeft, blijven bij de primaire.",
           "auto_join_streaming": "Sluit automatisch aan bij een actieve streaminggroep wanneer een ruimte wordt aangezet of het volume wordt aangepast via een fysieke wandbediening.",
@@ -384,6 +399,20 @@
           "tuner_pictures": "Eén MHz=URL per regel (bijv. 96.2=/local/radio/one.png): de afbeelding die wordt getoond zolang een tuner op die frequentie staat. Je eigen afbeeldingen; er worden er geen meegeleverd.",
           "command_worker_count": "Aanbevolen voor de {model}: {session_default}. Hij accepteert maximaal {session_limit} commandosessie(s), en elke sessie gebruikt samen met de eventsessie een van de weinige verbindingen, die ook de Legrand/BTicino-app en andere clients nodig hebben. Verhoog alleen als commando's in de wachtrij komen.",
           "reapply_actuator_locks": "Verstuurt `*14*0*WHERE##` opnieuw bij opstarten (vóór de initiële busscan) en bij elke herverbinding van de eventsessie voor actuatoren die in Home Assistant als vergrendeld worden bijgehouden. Handig wanneer stroomonderbrekingen op de SCS-bus vluchtige actuatorvergrendelingen wissen; laat uitgeschakeld als externe clients actuatoren ontgrendelen terwijl Home Assistant niet verbonden is."
+        }
+      },
+      "init": {
+        "title": "MyHOME",
+        "menu_options": {
+          "panel": "MyHOME-paneel",
+          "user": "Gatewayinstellingen"
+        }
+      },
+      "panel": {
+        "title": "MyHOME-paneel",
+        "description": "[Open het MyHOME-paneel]({panel_url}) voor deze gateway.\n\nDe zichtbaarheid in de zijbalk geldt voor alle gateways en beheerders. Het paneel blijft via deze link bereikbaar wanneer de snelkoppeling verborgen is.",
+        "data": {
+          "show_sidebar": "MyHOME in de zijbalk tonen"
         }
       }
     },
@@ -395,6 +424,7 @@
       "invalid_config_path": "Ongeldig path voor configuratie bestand",
       "invalid_password": "Ongeldig wachtwoord",
       "password_error": "Ongeldig wachtwoord",
+      "password_and_clear_conflict": "U kunt niet tegelijkertijd een nieuw wachtwoord invoeren en het opgeslagen wachtwoord wissen.",
       "not_a_media_player": "Moet een media_player-entiteit zijn (bijv. media_player.cambridge_audio_cxn)",
       "companion_same_as_decoder": "De begeleidende streaming-entiteit moet een andere entiteit zijn dan de decoder zelf.",
       "companion_without_decoder": "Een begeleidende streaming-entiteit kan alleen worden geconfigureerd voor een slot met een decoderentiteit.",
@@ -412,6 +442,7 @@
       "secondary_requires_shared_topology": "Voor secundaire en warm-stand-by rollen moet de bustopologie zijn ingesteld op Gedeeld.",
       "multiple_shared_primaries": "Er is al een andere gateway ingesteld als primaire gateway voor deze gedeelde bus. Selecteer Secundair of Warm-stand-by.",
       "duplicate_decoder_source": "Elke decoder moet aangesloten zijn op een andere matrix broningang.",
+      "panel_save_failed": "De voorkeur kon niet worden opgeslagen. Probeer het opnieuw.",
       "invalid_ignored_address": "Ongeldig formaat voor genegeerd adres (verwacht 'WHO/WHERE', bijv. '1/74' of '1/74#4#01')"
     }
   },
@@ -728,6 +759,10 @@
       "title": "Gatewaymodel gecorrigeerd naar {corrected}",
       "description": "De gateway was geconfigureerd als {previous}, maar meldt modelcode {code} die {corrected} identificeert. Het profiel en het apparaatregister zijn bijgewerkt."
     },
+    "unsupported_gateway_remote_blocked": {
+      "title": "Niet-ondersteunde gateway {model}: OpenWebNet geblokkeerd via LAN ({gateway})",
+      "description": "{gateway} is herkend als **{model}**, waarvan de firmware extern OpenWebNet-verkeer via LAN blokkeert (`BlockWho`: WHO {blocked_whos}). Hoewel TCP-authenticatie en gateway-identificatie slagen, kunnen verlichting, raambedekkingen, klimaat, energie en audio niet via LAN worden ontdekt of bediend.\n\nBTicino beperkt de F460 uitsluitend tot de Home + Control-app. Vervang deze voor Home Assistant / OpenWebNet door een **BTicino F461** (let op: volgens de BTicino-documentatie kunnen F460 en F461 niet samen in dezelfde installatie worden gebruikt) of een andere ondersteunde OpenWebNet-gateway."
+    },
     "shared_bus_detected": {
       "title": "Gedeelde OpenWebNet-bus gedetecteerd ({gateway_a} & {gateway_b})",
       "fix_flow": {
@@ -848,6 +883,7 @@
           "save_failed": "Opslaan van de looptijden van de raambedekking is mislukt."
         },
         "error": {
+          "panel_timing_managed": "Het MyHOME-paneel beheert de looptijden. Rond de meting af en verwijder het toegewezen profiel voordat je de ingebouwde timingdiensten gebruikt.",
           "invalid_travel_time": "Voer geldige looptijden binnen het toegestane bereik in.",
           "cover_reports_position": "Deze raambedekking meldt zelf haar positie; looptijdkalibratie is niet van toepassing."
         }
@@ -946,6 +982,7 @@
           "save_failed": "Opslaan van de looptijden van de raambedekking is mislukt."
         },
         "error": {
+          "panel_timing_managed": "Het MyHOME-paneel beheert de looptijden. Rond de meting af en verwijder het toegewezen profiel voordat je de ingebouwde timingdiensten gebruikt.",
           "invalid_travel_time": "Voer geldige looptijden binnen het toegestane bereik in.",
           "cover_reports_position": "Deze raambedekking meldt zelf haar positie; looptijdkalibratie is niet van toepassing."
         }
@@ -953,6 +990,9 @@
     }
   },
   "exceptions": {
+    "panel_timing_managed": {
+      "message": "Het MyHOME-paneel beheert de looptijden. Rond de meting af en verwijder het toegewezen profiel voordat je de ingebouwde timingdiensten gebruikt."
+    },
     "alarm_read_only": {
       "message": "{name} is alleen-lezen: in- en uitschakelen gebeurt via de AUX-opdrachten waarvoor de centrale is geprogrammeerd"
     },

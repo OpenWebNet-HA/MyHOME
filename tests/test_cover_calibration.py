@@ -68,7 +68,7 @@ async def _yield(n=4):
 
 
 @pytest.fixture
-def gateway():
+def gateway(hass):
     gw = MagicMock()
     gw.mac = "00:03:50:00:00:01"
     gw.log_id = "[MH200 gateway - test]"
@@ -76,8 +76,11 @@ def gateway():
     gw.available = True
     gw.device_registry_id = None
     gw.send_status_request = AsyncMock()
-    gw.config_entry = MagicMock()
-    gw.config_entry.options = {}
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    from custom_components.myhome.const import DOMAIN
+    gw.config_entry = MockConfigEntry(domain=DOMAIN, data={"mac": gw.mac})
+    gw.config_entry.add_to_hass(hass)
     gw.deliveries = []
 
     async def _send(message):
@@ -159,12 +162,11 @@ async def test_calibration_measures_down_and_up_and_persists(hass, gateway, cloc
     assert cover.current_cover_position == 100 and cover.is_closed is False
     assert cover._calibrating is False
 
-    # persisted into the config entry options under the cover's device id
-    hass.config_entries.async_update_entry = MagicMock()
-    cover._persist_calibration(result)
-    entry, kwargs = hass.config_entries.async_update_entry.call_args.args[0], hass.config_entries.async_update_entry.call_args.kwargs
-    assert entry is gateway.config_entry
-    assert kwargs["options"][CONF_COVER_TRAVEL_TIMES]["21"] == result
+    # Native timing writes now use the shared durable store; options are a migration backup.
+    from custom_components.myhome.cover_profiles import get_store
+    store = get_store(hass, gateway.config_entry.entry_id)
+    assert {k: v for k, v in store.data["native_fallbacks"]["21"].items() if k != "provenance"} == result
+    assert CONF_COVER_TRAVEL_TIMES not in gateway.config_entry.options
 
     await hass.async_block_till_done()
     phases = [(e["phase"], e.get("direction")) for e in events]
@@ -559,11 +561,11 @@ async def test_calibrations_on_one_gateway_run_sequentially(hass, gateway, clock
             await t
 
 
-def test_persist_is_a_noop_without_config_entry(hass, gateway):
+async def test_persist_is_a_noop_without_config_entry(hass, gateway):
     cover = _make_cover(hass, gateway)
     gateway.config_entry = None
     hass.config_entries.async_update_entry = MagicMock()
-    cover._persist_calibration({"down": 1, "up": 1, "measured_at": "x"})
+    await cover._persist_calibration({"down": 1, "up": 1, "measured_at": "x"})
     hass.config_entries.async_update_entry.assert_not_called()
 
 
@@ -576,12 +578,15 @@ def test_calibration_event_is_skipped_without_hass(gateway):
 # ── button entities ──────────────────────────────────────────────────────
 
 
-async def test_calibrate_button_calls_the_service_for_its_cover(hass, gateway):
+@pytest.mark.parametrize("with_config_entry", [True, False])
+async def test_calibrate_button_calls_the_service_for_its_cover(hass, gateway, with_config_entry):
     from homeassistant.helpers import entity_registry as er
 
     from custom_components.myhome.button import CalibrateCoverButtonEntity
     from custom_components.myhome.const import DOMAIN
 
+    if not with_config_entry:
+        gateway.config_entry = None
     registry = er.async_get(hass)
     registry.async_get_or_create("cover", DOMAIN, f"{gateway.mac}-2-21", suggested_object_id="bedroom_shutter")
 
@@ -833,7 +838,7 @@ async def test_set_cover_travel_time_manual(hass, gateway):
     assert cover.extra_state_attributes["travel_time_up"] == 19.2
     assert cover.extra_state_attributes["calibration_source"] == "manual"
 
-    stored = _stored_calibration(gateway.config_entry, cover._device_id)
+    stored = cover.native_cover_fallback()
     assert stored["down"] == 18.5
     assert stored["up"] == 19.2
     assert stored["source"] == "manual"
@@ -860,7 +865,7 @@ async def test_reset_cover_travel_time(hass, gateway):
     assert cover.extra_state_attributes["calibration_source"] == "default"
     assert cover.extra_state_attributes["calibrated_at"] is None
 
-    stored = _stored_calibration(gateway.config_entry, cover._device_id)
+    stored = cover.native_cover_fallback()
     assert stored is None
 
 
@@ -979,15 +984,18 @@ async def test_stop_cover_calibration_service_handler(hass, gateway):
 # ── calibration trace is scoped to one gateway (#319 review) ──────────────
 
 
-def _second_gateway(gateway):
+def _second_gateway(gateway, hass):
     other = MagicMock()
     other.mac = "00:03:50:00:00:02"
     other.log_id = "[MH200 gateway - other]"
     other.availability_signal = gateway.availability_signal
     other.available = True
     other.device_registry_id = None
-    other.config_entry = MagicMock()
-    other.config_entry.options = {}
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    from custom_components.myhome.const import DOMAIN
+    other.config_entry = MockConfigEntry(domain=DOMAIN, data={"mac": other.mac})
+    other.config_entry.add_to_hass(hass)
     other.deliveries = []
 
     async def _send(message):
@@ -1011,7 +1019,7 @@ async def _calibrate_on(hass, gateway, clock, *, entity_id, run):
 
 async def test_calibration_trace_frames_carry_their_gateway(hass, gateway, clock, fake_time, sleeps):
     """Two gateways calibrate; each frame names the gateway that recorded it and reads filter on it."""
-    other = _second_gateway(gateway)
+    other = _second_gateway(gateway, hass)
     await _calibrate_on(hass, gateway, clock, entity_id="cover.a_shutter", run=20.0)
     await _calibrate_on(hass, other, clock, entity_id="cover.b_shutter", run=30.0)
 
@@ -1044,7 +1052,7 @@ async def test_websocket_calibration_trace_is_scoped_to_the_requested_gateway(
     hass, gateway, clock, fake_time, sleeps, attach_gateway
 ):
     """Exporting for gateway A never carries gateway B's frames; omitted mac is the primary gateway; unknown is not_found."""
-    other = _second_gateway(gateway)
+    other = _second_gateway(gateway, hass)
     attach_gateway(gateway.mac, gateway)
     attach_gateway(other.mac, other)
     await _calibrate_on(hass, gateway, clock, entity_id="cover.a_shutter", run=20.0)
@@ -1536,7 +1544,7 @@ async def test_copied_travel_time_reports_its_source(hass, gateway):
     assert attrs["calibration_source"] == "copied"
     assert attrs["copied_from"] == "cover.woonkamer_west"
 
-    stored = _stored_calibration(gateway.config_entry, cover._device_id)
+    stored = cover.native_cover_fallback()
     assert stored["source"] == "copied" and stored["copied_from"] == "cover.woonkamer_west"
 
     # A cover built from the stored calibration (restart) keeps the real source, not "measured"
@@ -1820,8 +1828,8 @@ async def test_concurrent_two_gateway_async_calibrate(hass):
 
     cover_a = _make_cover(hass, gw_a, name="Cover A", device_id="11", where="11")
     cover_b = _make_cover(hass, gw_b, name="Cover B", device_id="22", where="22")
-    cover_a._persist_calibration = MagicMock()
-    cover_b._persist_calibration = MagicMock()
+    cover_a._persist_calibration = AsyncMock()
+    cover_b._persist_calibration = AsyncMock()
 
     # Mock _calibration_run to simulate hardware runs and record trace frames
     async def mock_run_a(direction):
@@ -1878,6 +1886,10 @@ async def test_set_cover_travel_time_min_motor_pulse_only(hass, gateway):
     from pytest_homeassistant_custom_component.common import MockConfigEntry
 
     from custom_components.myhome.const import CONF_COVER_TRAVEL_TIMES, DOMAIN
+    from custom_components.myhome.cover_profiles import get_store
+
+    def stored_calibration(device_id):
+        return get_store(hass, entry.entry_id).data["native_fallbacks"].get(str(device_id))
 
     entry = MockConfigEntry(domain=DOMAIN, data={"mac": gateway.mac}, unique_id="entry_pulse_only_test", options={CONF_COVER_TRAVEL_TIMES: {}})
     entry.add_to_hass(hass)
@@ -1906,7 +1918,7 @@ async def test_set_cover_travel_time_min_motor_pulse_only(hass, gateway):
     assert cover.extra_state_attributes["travel_time_up"] == 25.0
     assert cover.extra_state_attributes["calibration_source"] == "default"
 
-    stored = _stored_calibration(gateway.config_entry, cover._device_id)
+    stored = stored_calibration(cover._device_id)
     assert stored is not None
     assert stored == {"min_motor_pulse": 0.25}
     assert "down" not in stored
@@ -1936,7 +1948,7 @@ async def test_set_cover_travel_time_min_motor_pulse_only(hass, gateway):
 
     assert cover_measured._calibration_source == "measured"
     assert cover_measured._calibrated_at == "2026-10-10T12:00:00"
-    stored_m = _stored_calibration(gateway.config_entry, "22")
+    stored_m = stored_calibration("22")
     assert stored_m["down"] == 19.5
     assert stored_m["up"] == 21.0
     assert stored_m["source"] == "measured"
@@ -1963,7 +1975,7 @@ async def test_set_cover_travel_time_min_motor_pulse_only(hass, gateway):
 
     assert cover_copied._calibration_source == "copied"
     assert cover_copied._copied_from == "cover.living_room_west"
-    stored_c = _stored_calibration(gateway.config_entry, "23")
+    stored_c = stored_calibration("23")
     assert stored_c["source"] == "copied"
     assert stored_c["copied_from"] == "cover.living_room_west"
     assert stored_c["min_motor_pulse"] == 0.15
@@ -1976,7 +1988,7 @@ async def test_set_cover_travel_time_min_motor_pulse_only(hass, gateway):
     assert res_y["source"] == "yaml"
     assert res_y["measured_at"] is None
 
-    stored_y = _stored_calibration(gateway.config_entry, "24")
+    stored_y = stored_calibration("24")
     assert stored_y == {"min_motor_pulse": 0.2}
 
     # Simulate YAML configuration edit on reload: travel_time changed to 30.0 s
@@ -2047,7 +2059,7 @@ async def test_reset_cover_travel_time_restores_min_motor_pulse(hass, gateway):
     assert cover.extra_state_attributes["min_motor_pulse"] == 0.4
     assert any(ev.get("phase") == "reset" and ev.get("min_motor_pulse") == 0.4 for ev in events)
 
-    stored = _stored_calibration(gateway.config_entry, cover._device_id)
+    stored = cover.native_cover_fallback()
     assert stored is None
 
 
@@ -2432,7 +2444,7 @@ async def test_calibrate_persists_source_measured(hass, gateway, clock, fake_tim
     result = await asyncio.wait_for(task, 5)
 
     assert result["source"] == "measured"
-    stored = entry.options[CONF_COVER_TRAVEL_TIMES]["21"]
+    stored = cover.native_cover_fallback()
     assert stored["source"] == "measured"
     assert stored["down"] == pytest.approx(19.2, abs=0.01)
     assert stored["up"] == pytest.approx(20.4, abs=0.01)
@@ -2704,10 +2716,11 @@ async def test_legacy_cutoff_sync_guards_native_scope_zero_padded_and_registry_r
     assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_05") is not None
     assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_06") is not None
 
-    # M3: Saving manual travel time on 05 pops stale '0005' alias so issue stays cleared
+    # Saving through the panel store supersedes the stale legacy option.
     await cover_05.async_set_travel_time(travel_time_down=18.0, travel_time_up=19.0)
-    assert "0005" not in entry.options[CONF_COVER_TRAVEL_TIMES]
-    assert entry.options[CONF_COVER_TRAVEL_TIMES]["05"]["source"] == "manual"
+    assert "0005" in entry.options[CONF_COVER_TRAVEL_TIMES]
+    assert cover_05.native_cover_fallback()["source"] == "manual"
+    async_sync_cover_calibration_issues(hass, entry)
     assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_05") is None
 
     # M4: Deleting cover 06 from registry cleans CONF_COVER_TRAVEL_TIMES, pops runtime entity, and clears issue
@@ -2997,7 +3010,8 @@ async def test_button_readiness_helpers_and_batch_interruption_edge_cases(hass, 
     # Third: async_reset_travel_time pops legacy 0007 key even when canonical 07 is absent from stored
     cov_07 = _make_cover(hass, gw2, device_id="07", where="07", name="Cover 07")
     await cov_07.async_reset_travel_time()
-    assert "0007" not in entry_live.options[CONF_COVER_TRAVEL_TIMES]
+    assert cov_07.native_cover_fallback() is None
+    assert "0007" not in cov_07._profile_store.data["native_fallbacks"]
 
 
 

@@ -709,6 +709,15 @@ async def test_mh201_f414_pr828_live_integration_replay_zero_bounce_1pct_and_cov
     handler: MyHOMEGatewayHandler = hass.data[DOMAIN][mac][CONF_ENTITY]
     handler._on_event_connection_state_change(True)
 
+    # The transport worker is mocked out. Complete probe writes explicitly so
+    # the brightness refresh can await delivery while the trace supplies replies.
+    async def status_written(_command):
+        written = hass.loop.create_future()
+        written.set_result(hass.loop.time())
+        return written
+
+    monkeypatch.setattr(handler, "send_status_request", AsyncMock(side_effect=status_written))
+
     async def _feed(raw: str) -> None:
         msg = OWNEvent.parse(raw) or OWNMessage.parse(raw)
         assert msg is not None

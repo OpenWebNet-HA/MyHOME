@@ -569,6 +569,84 @@ class GatewayIdentityMixin:
         else:
             self._set_conflict(None, entry_id)
         self._sync_device_registry_model(model)
+        self.sync_remote_blocked_gateway_issue()
+
+    def sync_remote_blocked_gateway_issue(self, *, allow_create: bool = True) -> None:
+        """Create or clear the unsupported remote-blocked gateway repair issue (e.g. F460 over LAN).
+
+        When ``allow_create`` is False (pre-connection setup check), clears a stale issue once
+        the configured model/host is no longer remote-blocked without logging or re-creating
+        issues during early ``ConfigEntryNotReady`` / ``ConfigEntryAuthFailed`` exits.
+        """
+        from . import gateway as _gw
+
+        entry = getattr(self, "config_entry", None)
+        entry_id = getattr(entry, "entry_id", None)
+        if not isinstance(entry_id, str) or not entry_id:
+            return
+        host = getattr(self.gateway, "host", None) or getattr(self, "host", None)
+        host_str = str(host) if host is not None else None
+        model = str(getattr(self.gateway, "model_name", None) or getattr(self, "model", "") or "")
+        firmware = getattr(self.gateway, "firmware", None)
+        firmware_str = firmware if isinstance(firmware, str) else None
+        profile_fn = getattr(self, "_effective_profile", None)
+        effective_profile = (
+            profile_fn() if callable(profile_fn) else getattr(self.gateway, "profile", None)
+        )
+        blocked_model = model
+        blocked_whos = _gw.gateway_remote_blocked_whos(
+            model,
+            host_str,
+            firmware_str,
+            profile=effective_profile,
+        )
+        if not blocked_whos:
+            resolution = getattr(self, "_identity_resolution", None)
+            conflict_reading = getattr(resolution, "conflict_reading", None)
+            if (
+                isinstance(conflict_reading, CodeReading)
+                and conflict_reading.certain
+                and conflict_reading.known
+            ):
+                who13 = getattr(self, "_who13", None)
+                inband_fw = who13.get("firmware") if isinstance(who13, dict) else None
+                conflict_whos = _gw.gateway_remote_blocked_whos(
+                    conflict_reading.canonical,
+                    host_str,
+                    inband_fw if isinstance(inband_fw, str) else None,
+                )
+                if conflict_whos:
+                    blocked_model = conflict_reading.canonical
+                    blocked_whos = conflict_whos
+        if blocked_whos:
+            if not allow_create:
+                return
+            gateway_title = str(
+                getattr(entry, "title", None) or blocked_model or "MyHOME Gateway"
+            )
+            whos_text = ", ".join(str(w) for w in blocked_whos)
+            if not getattr(self, "_remote_blocked_warned", False):
+                self._remote_blocked_warned = True
+                getattr(_gw, "LOGGER").warning(
+                    "%s Gateway model `%s` blocks remote LAN OpenWebNet traffic (BlockWho: %s). "
+                    "Lights, covers, climate, energy, and audio cannot be discovered or controlled "
+                    "over LAN on this gateway. BTicino F460 is for Home + Control only; use BTicino "
+                    "F461 (incompatible alongside F460 on the same installation) or another "
+                    "supported OpenWebNet gateway.",
+                    self.log_id,
+                    blocked_model,
+                    whos_text,
+                )
+            _gw.async_create_unsupported_gateway_issue(
+                self.hass,
+                entry_id,
+                gateway_name=gateway_title,
+                model=blocked_model,
+                blocked_whos=whos_text,
+            )
+            return
+        self._remote_blocked_warned = False
+        _gw.async_delete_unsupported_gateway_issue(self.hass, entry_id)
 
     def _apply_model(self, model: str) -> None:
         """Make ``model`` the entry's model: handler, profile, log id, config entry and title."""

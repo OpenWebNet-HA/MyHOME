@@ -447,13 +447,15 @@ def migrate_canonical_point_addresses(hass: HomeAssistant, entry: ConfigEntry) -
         }
         if not renamed:
             continue
-        twins = [
-            other
-            for new_ident in renamed.values()
-            if (other := _device_for_identifier(device_registry, entry, new_ident)) is not None
-            and other.id != device.id
-            and can_remove_entry_device(other, entry.entry_id)
-        ]
+        twins = list(
+            {
+                other.id: other
+                for new_ident in renamed.values()
+                if (other := _device_for_identifier(device_registry, entry, new_ident)) is not None
+                and other.id != device.id
+                and can_remove_entry_device(other, entry.entry_id)
+            }.values()
+        )
         # The registry refuses an identifier another device holds, so the bus-created twin
         # goes first: its entities move to the surviving device and it is removed, to come
         # back as it was (same id, area, labels, user-given name) if the rename is refused.
@@ -473,8 +475,21 @@ def migrate_canonical_point_addresses(hass: HomeAssistant, entry: ConfigEntry) -
         except Exception as err:  # pylint: disable=broad-except
             LOGGER.warning("Could not migrate device %s to the canonical address: %s", device.id, err)
             for other in twins:
+                via_device_id = (
+                    other.via_device_id
+                    if other.via_device_id
+                    and device_registry.async_get(other.via_device_id) is not None
+                    else None
+                )
                 restored = device_registry.async_get_or_create(
-                    config_entry_id=entry.entry_id, identifiers=set(other.identifiers)
+                    config_entry_id=entry.entry_id,
+                    config_subentry_id=other.config_subentry_id,
+                    connections=set(other.connections),
+                    identifiers=set(other.identifiers),
+                    manufacturer=other.manufacturer,
+                    model=other.model,
+                    name=other.name,
+                    via_device_id=via_device_id,
                 )
                 for entity_id in handed_over[other.id]:
                     entity_registry.async_update_entity(entity_id, device_id=restored.id)

@@ -29,6 +29,7 @@ import sys
 import tomllib
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CUSTOM_COMPONENTS_DIR = REPO_ROOT / "custom_components" / "myhome"
@@ -41,6 +42,8 @@ WEBSOCKET_PY = CUSTOM_COMPONENTS_DIR / "websocket.py"
 DEVICE_TRIGGER_PY = CUSTOM_COMPONENTS_DIR / "device_trigger.py"
 GATEWAY_PY = CUSTOM_COMPONENTS_DIR / "gateway.py"
 BUS_CARD_JS = CUSTOM_COMPONENTS_DIR / "frontend" / "myhome-bus-card.js"
+BUS_VIEW_JS = CUSTOM_COMPONENTS_DIR / "frontend" / "panel" / "panel-bus-monitor-view.js"
+BUS_TRANSLATIONS_JS = CUSTOM_COMPONENTS_DIR / "frontend" / "panel" / "panel-bus-translations.js"
 UPDATE_TRACE_MATRIX_PY = REPO_ROOT / "scripts" / "update_trace_matrix.py"
 BLUEPRINTS_DIR = REPO_ROOT / "blueprints" / "automation" / "myhome"
 MKDOCS_YML = REPO_ROOT / "mkdocs.yml"
@@ -1417,7 +1420,7 @@ def _extract_who_labels_ast(trace_script: Path) -> dict[int, str]:
 
 
 def _extract_bus_card_who_catalog(bus_card_js: Path) -> dict[int, tuple[str, str]]:
-    """Extract {who_int: (name, short)} from WHO_CATALOG in myhome-bus-card.js."""
+    """Extract {who_int: (name, short)} from the monitor implementation."""
     text = bus_card_js.read_text(encoding="utf-8")
     match = re.search(r"const\s+WHO_CATALOG\s*=\s*\{(.*?)\n\};", text, re.DOTALL)
     if not match:
@@ -1455,15 +1458,15 @@ def _who_labels_semantically_aligned(short_label: str, catalog_name: str, catalo
 
 
 def check_who_labels_parity() -> tuple[bool, list[str]]:
-    """Verify WHO_LABELS in update_trace_matrix.py aligns with myhome-bus-card.js WHO_CATALOG."""
+    """Verify WHO_LABELS in update_trace_matrix.py aligns with panel-bus-monitor-view.js WHO_CATALOG."""
     messages: list[str] = []
     if not UPDATE_TRACE_MATRIX_PY.exists():
         return False, [f"Trace matrix script missing: {rel_path(UPDATE_TRACE_MATRIX_PY)}"]
-    if not BUS_CARD_JS.exists():
-        return False, [f"Bus monitor card JS missing: {rel_path(BUS_CARD_JS)}"]
+    if not BUS_VIEW_JS.exists():
+        return False, [f"Bus monitor view JS missing: {rel_path(BUS_VIEW_JS)}"]
 
     who_labels = _extract_who_labels_ast(UPDATE_TRACE_MATRIX_PY)
-    who_catalog = _extract_bus_card_who_catalog(BUS_CARD_JS)
+    who_catalog = _extract_bus_card_who_catalog(BUS_VIEW_JS)
     if not who_labels or not who_catalog:
         return False, ["Could not parse WHO_LABELS or WHO_CATALOG for parity check"]
 
@@ -1495,14 +1498,14 @@ def check_who_labels_parity() -> tuple[bool, list[str]]:
             if not _who_labels_semantically_aligned(label, cat_name, cat_short):
                 messages.append(
                     f"WHO {who_code} label drift: update_trace_matrix.py has {label!r} vs "
-                    f"myhome-bus-card.js WHO_CATALOG {cat_name!r} ({cat_short!r})"
+                    f"panel-bus-monitor-view.js WHO_CATALOG {cat_name!r} ({cat_short!r})"
                 )
                 all_ok = False
 
     if all_ok:
         messages.append(
             f"Canonical WHO labels verified across update_trace_matrix.py ({len(who_labels)}) "
-            f"and myhome-bus-card.js WHO_CATALOG ({len(who_catalog)})."
+            f"and panel-bus-monitor-view.js WHO_CATALOG ({len(who_catalog)})."
         )
     return all_ok, messages
 
@@ -2076,8 +2079,10 @@ def _extract_websocket_contract(ws_py: Path) -> tuple[set[str], int | None]:
     return ws_types, history_max
 
 
-def _extract_bus_card_toolbar_buttons(js_text: str) -> list[str]:
-    """Extract toolbar action button labels (including dynamic Stop Trace toggle) from myhome-bus-card.js."""
+def _extract_bus_card_toolbar_buttons(js_text: str, translations_text: str = "") -> list[str]:
+    """Extract toolbar labels from the shared view and its English translations."""
+    english = re.search(r'"en"\s*:\s*(\{.*?\n  \})', translations_text, re.DOTALL)
+    translations = json.loads(english.group(1)) if english else {}
     labels: list[str] = []
     toolbar_match = re.search(
         r'<div class="toolbar\b[^>]*>(.*?)</div>\s*</div>\s*<div id="help-panel"',
@@ -2085,12 +2090,13 @@ def _extract_bus_card_toolbar_buttons(js_text: str) -> list[str]:
         re.DOTALL,
     )
     toolbar_html = toolbar_match.group(1) if toolbar_match else js_text
-    for btn_body in re.findall(
-        r'<button\s+id="btn-(?!help\b)[a-z0-9_-]+"[^>]*>(.*?)</button>',
+    for attrs, btn_body in re.findall(
+        r'<button\b([^>]*\bid="btn-(?!help\b)[a-z0-9_-]+"[^>]*)>(.*?)</button>',
         toolbar_html,
         re.DOTALL,
     ):
-        cleaned = " ".join(btn_body.split())
+        key = re.search(r'data-bus-text="([^"]+)"', attrs)
+        cleaned = translations.get(key.group(1), " ".join(btn_body.split())) if key else " ".join(btn_body.split())
         if cleaned and cleaned not in labels:
             labels.append(cleaned)
 
@@ -2100,6 +2106,7 @@ def _extract_bus_card_toolbar_buttons(js_text: str) -> list[str]:
     )
     if trace_toggle:
         for lbl in (trace_toggle.group(1).strip(), trace_toggle.group(2).strip()):
+            lbl = translations.get(lbl, lbl)
             if lbl and lbl not in labels:
                 labels.append(lbl)
     return labels
@@ -2108,14 +2115,16 @@ def _extract_bus_card_toolbar_buttons(js_text: str) -> list[str]:
 def check_bus_monitor_and_ws_docs() -> tuple[bool, list[str]]:
     """Verify Bus Monitor Lovelace card & WebSocket API contracts across docs."""
     messages: list[str] = []
-    if not WEBSOCKET_PY.exists() or not BUS_CARD_JS.exists():
-        return False, ["Missing websocket.py or myhome-bus-card.js for Bus Monitor check"]
+    if not all(path.exists() for path in (WEBSOCKET_PY, BUS_CARD_JS, BUS_VIEW_JS, BUS_TRANSLATIONS_JS)):
+        return False, ["Missing WebSocket, card, shared monitor view or translations for Bus Monitor check"]
 
     all_ok = True
     ws_types, ws_history_max = _extract_websocket_contract(WEBSOCKET_PY)
     js_text = BUS_CARD_JS.read_text(encoding="utf-8")
-    who_catalog = _extract_bus_card_who_catalog(BUS_CARD_JS)
-    toolbar_buttons = _extract_bus_card_toolbar_buttons(js_text)
+    who_catalog = _extract_bus_card_who_catalog(BUS_VIEW_JS)
+    toolbar_buttons = _extract_bus_card_toolbar_buttons(
+        BUS_VIEW_JS.read_text(encoding="utf-8"), BUS_TRANSLATIONS_JS.read_text(encoding="utf-8")
+    )
     card_tags = set(re.findall(r'\.define\(\s*"([^"]+)"', js_text))
     max_frames_match = re.search(
         r'name:\s*"max_frames".*?max:\s*(\d+)', js_text, re.DOTALL
@@ -2123,7 +2132,7 @@ def check_bus_monitor_and_ws_docs() -> tuple[bool, list[str]]:
     card_max_frames = int(max_frames_match.group(1)) if max_frames_match else None
 
     if not toolbar_buttons:
-        messages.append("Could not extract toolbar button labels from myhome-bus-card.js")
+        messages.append("Could not extract toolbar button labels from the shared monitor view")
         all_ok = False
 
     if ws_history_max is None or card_max_frames is None:
@@ -2160,7 +2169,7 @@ def check_bus_monitor_and_ws_docs() -> tuple[bool, list[str]]:
         missing_buttons = [btn for btn in toolbar_buttons if btn not in bus_text]
         if missing_buttons:
             messages.append(
-                f"{rel_path(bus_doc)} is missing toolbar button label(s) from myhome-bus-card.js: {missing_buttons}"
+                f"{rel_path(bus_doc)} is missing toolbar button label(s) from the shared monitor view: {missing_buttons}"
             )
             all_ok = False
 
@@ -2200,10 +2209,18 @@ def check_bus_monitor_and_ws_docs() -> tuple[bool, list[str]]:
 # 13. Blueprint Schema & Version-Aware Branch-URL Sentinel (Gate 6)
 # ─────────────────────────────────────────────────────────────────────────────
 
+_KNOWN_BRANCH_PLAIN_RE = r"(?:master|v2-phase1-architecture|chore/release-\d+\.\d+\.\d+)"
+_KNOWN_BRANCH_ENC_RE = r"(?:master|v2-phase1-architecture|chore%2Frelease-\d+\.\d+\.\d+)"
+
+
 def _expected_repo_branch(manifest_version: str) -> tuple[str, str]:
     """Return (expected_branch, stale_branch) from manifest.json version."""
-    if re.search(r"(?:a|b|rc)\d+", manifest_version):
-        return "v2-phase1-architecture", "master"
+    m = re.match(r"^(\d+\.\d+\.\d+)(?:a|b|rc)\d+$", manifest_version.strip())
+    if m:
+        base_ver = m.group(1)
+        if base_ver == "2.0.0":
+            return "v2-phase1-architecture", "master"
+        return f"chore/release-{base_ver}", "master"
     return "master", "v2-phase1-architecture"
 
 
@@ -2242,7 +2259,8 @@ def sync_blueprints_and_branch_urls(update: bool = False) -> tuple[bool, list[st
     if not manifest_version:
         return False, ["Could not read version from manifest.json for branch-URL check"]
 
-    expected_branch, stale_branch = _expected_repo_branch(manifest_version)
+    expected_branch, _ = _expected_repo_branch(manifest_version)
+    expected_branch_enc = quote(expected_branch, safe="")
 
     # 1. Blueprint YAML schema, source_url, and lock-only "Open Gate" safety check
     if BLUEPRINTS_DIR.exists():
@@ -2252,16 +2270,18 @@ def sync_blueprints_and_branch_urls(update: bool = False) -> tuple[bool, list[st
                 f"https://github.com/OpenWebNet-HA/MyHOME/blob/{expected_branch}/"
                 f"blueprints/automation/myhome/{bp_file.name}"
             )
-            stale_url = (
-                f"https://github.com/OpenWebNet-HA/MyHOME/blob/{stale_branch}/"
-                f"blueprints/automation/myhome/{bp_file.name}"
+            bp_url_re = re.compile(
+                rf"https://github\.com/OpenWebNet-HA/MyHOME/blob/{_KNOWN_BRANCH_PLAIN_RE}/"
+                rf"blueprints/automation/myhome/{re.escape(bp_file.name)}"
             )
-            if stale_url in raw_text and update:
-                raw_text = raw_text.replace(stale_url, expected_url)
-                bp_file.write_text(raw_text, encoding="utf-8")
-                messages.append(
-                    f"Updated blueprint source_url branch to '{expected_branch}' in {rel_path(bp_file)}"
-                )
+            if update:
+                new_text = bp_url_re.sub(lambda _: expected_url, raw_text)
+                if new_text != raw_text:
+                    raw_text = new_text
+                    bp_file.write_text(raw_text, encoding="utf-8")
+                    messages.append(
+                        f"Updated blueprint source_url branch to '{expected_branch}' in {rel_path(bp_file)}"
+                    )
 
             try:
                 bp_data = yaml.load(raw_text, Loader=_BlueprintLoader) or {}
@@ -2323,18 +2343,24 @@ def sync_blueprints_and_branch_urls(update: bool = False) -> tuple[bool, list[st
             continue
         mk_text = mk_file.read_text(encoding="utf-8")
         expected_uri = f"edit/{expected_branch}/{expected_dir_slug}/"
-        stale_uri = f"edit/{stale_branch}/{expected_dir_slug}/"
-        if stale_uri in mk_text:
+        edit_uri_re = re.compile(
+            rf"edit/{_KNOWN_BRANCH_PLAIN_RE}/{re.escape(expected_dir_slug)}/"
+        )
+        found_uris = edit_uri_re.findall(mk_text)
+        stale_uris = [uri for uri in found_uris if uri != expected_uri]
+        if stale_uris:
             if update:
-                mk_text = mk_text.replace(stale_uri, expected_uri)
+                mk_text = edit_uri_re.sub(lambda _: expected_uri, mk_text)
                 mk_file.write_text(mk_text, encoding="utf-8")
-                messages.append(f"Updated edit_uri branch to '{expected_branch}' in {rel_path(mk_file)}")
+                messages.append(
+                    f"Updated edit_uri branch to '{expected_branch}' in {rel_path(mk_file)}"
+                )
             else:
                 messages.append(
-                    f"Outdated edit_uri in {rel_path(mk_file)}: found {stale_uri!r}, expected {expected_uri!r}"
+                    f"Outdated edit_uri in {rel_path(mk_file)}: found {stale_uris[0]!r}, expected {expected_uri!r}"
                 )
                 all_ok = False
-        elif f"edit_uri: {expected_uri}" not in mk_text:
+        if (not stale_uris or update) and f"edit_uri: {expected_uri}" not in mk_text:
             messages.append(
                 f"{rel_path(mk_file)} missing expected 'edit_uri: {expected_uri}'"
             )
@@ -2344,24 +2370,30 @@ def sync_blueprints_and_branch_urls(update: bool = False) -> tuple[bool, list[st
     hw_sensors_doc = DOCS_DIR / "guides" / "hardware-coupled-sensors.md"
     if hw_sensors_doc.exists():
         hw_text = hw_sensors_doc.read_text(encoding="utf-8")
-        stale_enc = f"blob%2F{stale_branch}%2Fblueprints%2F"
-        exp_enc = f"blob%2F{expected_branch}%2Fblueprints%2F"
-        stale_plain = f"blob/{stale_branch}/blueprints/"
+        exp_enc = f"blob%2F{expected_branch_enc}%2Fblueprints%2F"
         exp_plain = f"blob/{expected_branch}/blueprints/"
-        if stale_enc in hw_text or stale_plain in hw_text:
+        enc_re = re.compile(rf"blob%2F{_KNOWN_BRANCH_ENC_RE}%2Fblueprints%2F")
+        plain_re = re.compile(rf"blob/{_KNOWN_BRANCH_PLAIN_RE}/blueprints/")
+        stale_enc_matches = [m for m in enc_re.findall(hw_text) if m != exp_enc]
+        stale_plain_matches = [m for m in plain_re.findall(hw_text) if m != exp_plain]
+        if stale_enc_matches or stale_plain_matches:
             if update:
-                hw_text = hw_text.replace(stale_enc, exp_enc).replace(stale_plain, exp_plain)
+                hw_text = enc_re.sub(lambda _: exp_enc, hw_text)
+                hw_text = plain_re.sub(lambda _: exp_plain, hw_text)
                 hw_sensors_doc.write_text(hw_text, encoding="utf-8")
                 messages.append(
                     f"Updated blueprint import URL branch to '{expected_branch}' in {rel_path(hw_sensors_doc)}"
                 )
             else:
+                stale_sample = (stale_enc_matches or stale_plain_matches)[0]
                 messages.append(
-                    f"Outdated blueprint import branch '{stale_branch}' in {rel_path(hw_sensors_doc)} "
+                    f"Outdated blueprint import URL {stale_sample!r} in {rel_path(hw_sensors_doc)} "
                     f"(expected '{expected_branch}' for version {manifest_version})"
                 )
                 all_ok = False
-        elif exp_enc not in hw_text and exp_plain not in hw_text:
+        if (not (stale_enc_matches or stale_plain_matches) or update) and (
+            exp_enc not in hw_text and exp_plain not in hw_text
+        ):
             messages.append(
                 f"{rel_path(hw_sensors_doc)} missing blueprint URL targeting branch '{expected_branch}'"
             )

@@ -27,6 +27,7 @@ from OWNd.message import OWNGatewayCommand, OWNGatewayDiagnosticCommand, OWNSign
 from voluptuous import All, Coerce, Range, Required
 
 from .const import (
+    CONF_CLEAR_PASSWORD,
     CONF_DEVICE_TYPE,
     CONF_FIRMWARE,
     CONF_MANUFACTURER,
@@ -39,7 +40,12 @@ from .const import (
     DOMAIN,
     LOGGER,
 )
-from .gateway import _profile_for_model, command_session_default
+from .gateway import (
+    _profile_for_model,
+    async_delete_unsupported_gateway_issue,
+    command_session_default,
+    gateway_remote_blocked_whos,
+)
 from .identity import (
     UNTRUSTED_MODEL_LABELS,
     CodeReading,
@@ -254,6 +260,7 @@ class ConfigFlowDiscoveryMixin:
     discovered_gateways: dict[str, dict[str, typing.Any]] | None
     _existing_entry: typing.Any
     _auth_refused_session: str | None = None
+    _password_step_submitted: bool = False
     _pending_entry: tuple[str, dict[str, typing.Any], dict[str, typing.Any]] | None
     _custom_address: str
     _custom_port: int
@@ -395,6 +402,8 @@ class ConfigFlowDiscoveryMixin:
         if entry is None:
             return self.async_abort(reason="unknown")  # type: ignore[attr-defined]
 
+        has_stored_password = bool(entry.data.get(CONF_PASSWORD))
+
         if user_input is not None:
             address = str(user_input.get(CONF_HOST, "")).strip()
             try:
@@ -410,12 +419,25 @@ class ConfigFlowDiscoveryMixin:
             except (ValueError, TypeError):
                 errors[CONF_PORT] = "invalid_port"
 
+            submitted_password = user_input.get(CONF_PASSWORD)
+            clear_password = bool(user_input.get(CONF_CLEAR_PASSWORD, False))
+            if clear_password and submitted_password:
+                errors[CONF_PASSWORD] = "password_and_clear_conflict"
+
             if not errors:
                 new_data = {**entry.data}
                 new_data[CONF_HOST] = address
                 new_data[CONF_PORT] = port
-                if submitted_password := user_input.get(CONF_PASSWORD):
+                if clear_password:
+                    new_data[CONF_PASSWORD] = None
+                elif submitted_password:
                     new_data[CONF_PASSWORD] = submitted_password
+                if not gateway_remote_blocked_whos(
+                    new_data.get(CONF_NAME),
+                    new_data.get(CONF_HOST),
+                    new_data.get(CONF_FIRMWARE),
+                ):
+                    async_delete_unsupported_gateway_issue(self.hass, entry.entry_id)
                 return self.async_update_reload_and_abort(  # type: ignore[attr-defined]
                     entry,
                     data=new_data,
@@ -423,27 +445,40 @@ class ConfigFlowDiscoveryMixin:
                 )
 
         submitted = user_input if (errors and user_input is not None) else None
-        schema = flow_schema(
-            {
-                Required(
-                    CONF_HOST,
-                    default=(
-                        submitted.get(CONF_HOST, "")
-                        if submitted is not None
-                        else entry.data.get(CONF_HOST, "")
-                    ),
-                ): str,
-                Required(
-                    CONF_PORT,
-                    default=(
-                        submitted.get(CONF_PORT, 20000)
-                        if submitted is not None
-                        else entry.data.get(CONF_PORT, 20000)
-                    ),
-                ): All(Coerce(int), Range(min=1, max=65535)),
-                vol.Optional(CONF_PASSWORD): vol.Maybe(_PASSWORD_SELECTOR),
-            }
-        )
+        schema_dict: dict[typing.Any, typing.Any] = {
+            Required(
+                CONF_HOST,
+                default=(
+                    submitted.get(CONF_HOST, "")
+                    if submitted is not None
+                    else entry.data.get(CONF_HOST, "")
+                ),
+            ): str,
+            Required(
+                CONF_PORT,
+                default=(
+                    submitted.get(CONF_PORT, 20000)
+                    if submitted is not None
+                    else entry.data.get(CONF_PORT, 20000)
+                ),
+            ): All(Coerce(int), Range(min=1, max=65535)),
+            vol.Optional(CONF_PASSWORD): vol.Maybe(_PASSWORD_SELECTOR),
+        }
+        if has_stored_password:
+            schema_dict[
+                vol.Optional(
+                    CONF_CLEAR_PASSWORD,
+                    description={
+                        "suggested_value": (
+                            bool(submitted.get(CONF_CLEAR_PASSWORD, False))
+                            if submitted is not None
+                            else False
+                        )
+                    },
+                    default=False,
+                )
+            ] = selector.BooleanSelector()
+        schema = flow_schema(schema_dict)
 
         return self.async_show_form(  # type: ignore[attr-defined]
             step_id="reconfigure",
@@ -511,6 +546,9 @@ class ConfigFlowDiscoveryMixin:
 
         if errors is None:
             errors = {}
+
+        password_submitted = self._password_step_submitted
+        self._password_step_submitted = False
 
         gateway = self.gateway_handler
         assert gateway is not None
@@ -687,7 +725,11 @@ class ConfigFlowDiscoveryMixin:
                 CONF_MANUFACTURER: gateway.manufacturer,
                 CONF_MANUFACTURER_URL: gateway.manufacturer_url,
                 CONF_NAME: gateway.model_name,
-                CONF_FIRMWARE: gateway.model_number,
+                CONF_FIRMWARE: (
+                    None
+                    if _no_stored_firmware(gateway.model_number)
+                    else str(gateway.model_number).strip()
+                ),
                 CONF_MAC: dr.format_mac(gateway.serial),
                 CONF_UDN: gateway.udn,
             }
@@ -696,6 +738,32 @@ class ConfigFlowDiscoveryMixin:
             _new_entry_options = {
                 CONF_WORKER_COUNT: command_session_default(gateway.model_name),
             }
+
+            blocked_whos = gateway_remote_blocked_whos(
+                gateway.model_name,
+                gateway.address,
+                (
+                    None
+                    if _no_stored_firmware(gateway.firmware)
+                    else str(gateway.firmware).strip()
+                ),
+                profile=getattr(gateway, "profile", None),
+            )
+            if blocked_whos:
+                LOGGER.warning(
+                    "Recognized %s at %s:%s, which blocks remote LAN OpenWebNet subsystems (%s); "
+                    "showing unsupported-gateway warning in config flow",
+                    gateway.model_name,
+                    gateway.address,
+                    gateway.port,
+                    ", ".join(str(w) for w in blocked_whos),
+                )
+                self._pending_entry = (
+                    f"{gateway.model_name} Gateway",
+                    _new_entry_data,
+                    _new_entry_options,
+                )
+                return await self.async_step_unsupported_gateway()
 
             if self._bus_primaries():  # type: ignore[attr-defined]
                 self._pending_entry = (
@@ -721,9 +789,12 @@ class ConfigFlowDiscoveryMixin:
                 msg,
             )
             if msg == "password_required":
+                if password_submitted:
+                    errors[CONF_OWN_PASSWORD] = "password_required"
+                    return await self.async_step_password(errors=errors)  # type: ignore
                 return await self.async_step_password()  # type: ignore
             elif msg in ("password_error", "password_retry"):
-                errors["password"] = msg
+                errors[CONF_OWN_PASSWORD] = msg
                 return await self.async_step_password(errors=errors)  # type: ignore
             else:
                 abort_reason = (
@@ -763,8 +834,8 @@ class ConfigFlowDiscoveryMixin:
         mac, code13, code, password_required, firmware = GatewayIdentity(*await _cf.identify_gateway(gateway))
         if password_required and not gateway.password:
             return None
-        if firmware:
-            gateway.firmware = firmware
+        if isinstance(firmware, str) and not _no_stored_firmware(firmware):
+            gateway.firmware = firmware.strip()
             gateway.profile = _profile_for_model(gateway.model_name, gateway.firmware)
         # A refusal after a password was given is a refusal, not a question: nothing reported
         reported_mac = validated_reported_mac(mac)
@@ -806,6 +877,66 @@ class ConfigFlowDiscoveryMixin:
             gateway._log_id = f"[{model} gateway - {gateway.host}]"  # pylint: disable=protected-access
         return resolution.source
 
+    async def async_step_unsupported_gateway(
+        self, user_input: dict[str, typing.Any] | None = None
+    ) -> typing.Any:
+        """Warn when the recognized gateway blocks remote LAN OpenWebNet traffic (e.g. F460)."""
+        assert self._pending_entry is not None
+        _title, data, _options = self._pending_entry
+        model = str(data.get(CONF_NAME) or "Gateway")
+        host = str(data.get(CONF_HOST) or "")
+        raw_firmware = data.get(CONF_FIRMWARE)
+        if _no_stored_firmware(raw_firmware):
+            raw_firmware = getattr(self.gateway_handler, "firmware", None)
+        firmware = "" if _no_stored_firmware(raw_firmware) else str(raw_firmware).strip()
+        blocked_whos = gateway_remote_blocked_whos(
+            model,
+            host,
+            firmware or None,
+            profile=getattr(self.gateway_handler, "profile", None),
+        )
+        return self.async_show_menu(  # type: ignore[attr-defined]
+            step_id="unsupported_gateway",
+            menu_options=[
+                "cancel_unsupported_gateway",
+                "confirm_unsupported_gateway",
+            ],
+            description_placeholders={
+                CONF_HOST: host,
+                CONF_NAME: model,
+                "firmware_info": f" (firmware {firmware})" if firmware else "",
+                "blocked_whos": ", ".join(str(w) for w in blocked_whos),
+            },
+        )
+
+    async def async_step_cancel_unsupported_gateway(
+        self, user_input: dict[str, typing.Any] | None = None
+    ) -> typing.Any:
+        """Abort setup when the user cancels after the unsupported-gateway warning."""
+        assert self._pending_entry is not None
+        _title, data, _options = self._pending_entry
+        model = str(data.get(CONF_NAME) or "Gateway")
+        self._pending_entry = None
+        return self.async_abort(  # type: ignore[attr-defined]
+            reason="unsupported_gateway",
+            description_placeholders={CONF_NAME: model},
+        )
+
+    async def async_step_confirm_unsupported_gateway(
+        self, user_input: dict[str, typing.Any] | None = None
+    ) -> typing.Any:
+        """Continue setup after the user explicitly acknowledges the unsupported-gateway warning."""
+        assert self._pending_entry is not None
+        title, data, options = self._pending_entry
+        if self._bus_primaries():  # type: ignore[attr-defined]
+            return await self.async_step_bus_topology()  # type: ignore[attr-defined]
+        self._pending_entry = None
+        return self.async_create_entry(  # type: ignore[attr-defined]
+            title=title,
+            data=data,
+            options=options,
+        )
+
     async def async_step_port(self, user_input=None, errors=None):  # type: ignore
         """Port information for the gateway is missing."""
         if errors is None:
@@ -846,6 +977,7 @@ class ConfigFlowDiscoveryMixin:
 
         if user_input is not None:
             self.gateway_handler.password = str(user_input.get(CONF_OWN_PASSWORD) or "")
+            self._password_step_submitted = True
             return await self.async_step_test_connection()
 
         return self.async_show_form(  # type: ignore[attr-defined]

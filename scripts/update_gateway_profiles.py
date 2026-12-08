@@ -93,7 +93,7 @@ GATEWAY_METADATA: list[dict[str, object]] = [
         "notes": "BACnet / OpenWebNet thermoregulation gateway (WHO 4 only via bacclient)",
     },
     {
-        "model": "**F460**",
+        "model": "**F460** *(Unsupported over LAN)*",
         "const_models": ["F460"],
         "ssdp_models": [],
         "profile_name": "F460",
@@ -101,7 +101,7 @@ GATEWAY_METADATA: list[dict[str, object]] = [
         "max_workers": "4 workers",
         "delay": "50 ms",
         "upnp": "❌ Manual",
-        "notes": "DIN Ethernet Web Server (mandatory HMAC-SHA256; non-localhost BlockWho restricted)",
+        "notes": "❌ **Not supported over LAN** — Home + Control only; stock firmware blocks WHO 0, 1, 2, 4, 9, 14, 15, 18, 22, 29 for non-localhost clients (`BlockWho`, confirmed live on fw 2.0.18, #1080). Use **F461** instead (F460 & F461 are mutually exclusive).",
     },
     {
         "model": "**F461**",
@@ -294,13 +294,13 @@ GATEWAY_DISCOVERY_METADATA: list[dict[str, object]] = [
         "notes_without_who16": "HOMETOUCH 7\" touch screen (SMARTDES, local HMAC OpenWebNet server on TCP port 20000): lighting, cover, climate, and energy meter 51 queries. Sound is WHO 22 only (no `bt_difson`; WHO 16 refused, own-firmware-oracle `030205`). The firmware drops `*#4*0##`, so the sweep asks the central unit's status (`*#4*#0##`) and every actuator (`*#4*0#0*20##`) in its place; zones are polled with `*#4*<WHERE>##` (confirmed live on fw 3.2.5). Alarm query omitted.",
     },
     {
-        "model": "**F460**",
+        "model": "**F460** *(Unsupported over LAN)*",
         "profile_name": "F460",
         "pinned_whos": [1, 2, 4, 18],
         "sweep_omits": [GENERAL_ZONE_STATUS],
         "sweep_replaces": [CENTRAL_UNIT_STATUS, ALL_ACTUATORS_STATUS],
-        "notes": "Same AArch64 translator stack as F461 (WHO 22 sound only, no `bt_difson`; drops `*#4*0##`, so the sweep asks `*#4*#0##` and `*#4*0#0*20##` in its place; alarm query omitted). Stock `cfg/openserver` sets `BlockWho` on non-localhost TCP clients (startup sweep skipped over remote LAN; full sweep runs on localhost/`127.0.0.1`).",
-        "notes_without_who16": "Same AArch64 translator stack as F461 (WHO 22 sound only, no `bt_difson`; drops `*#4*0##`, so the sweep asks `*#4*#0##` and `*#4*0#0*20##` in its place; alarm query omitted). Stock `cfg/openserver` sets `BlockWho` on non-localhost TCP clients (startup sweep skipped over remote LAN; full sweep runs on localhost/`127.0.0.1`).",
+        "notes": "❌ **Not supported over LAN**: BTicino restricts F460 exclusively to Home + Control — stock `cfg/openserver` sets `BlockWho=0,1,2,9,4,14,15,18,22,29` on all non-localhost TCP clients (confirmed live on fw 2.0.18, #1080), so no startup sweep runs and no lights, shutters, climate, energy, or audio devices are discovered or controlled over LAN (the WHO list above applies to localhost/`127.0.0.1` emulation only). Replace with **F461** (mutually exclusive with F460 per `ST-00002702`) or another supported OpenWebNet gateway.",
+        "notes_without_who16": "❌ **Not supported over LAN**: BTicino restricts F460 exclusively to Home + Control — stock `cfg/openserver` sets `BlockWho=0,1,2,9,4,14,15,18,22,29` on all non-localhost TCP clients (confirmed live on fw 2.0.18, #1080), so no startup sweep runs and no lights, shutters, climate, energy, or audio devices are discovered or controlled over LAN (the WHO list above applies to localhost/`127.0.0.1` emulation only). Replace with **F461** (mutually exclusive with F460 per `ST-00002702`) or another supported OpenWebNet gateway.",
     },
     {
         "model": "**F461**",
@@ -609,7 +609,16 @@ GATEWAY_OPTIONS_SPECS: list[dict[str, object]] = [
         "selector": "Password",
         "default": "Blank *(keeps current)*",
         "limits": "OPEN numeric / HMAC-SHA1 (F455) / HMAC-SHA256",
-        "description": "In-place update of the OpenWebNet password without deleting the config entry (leave blank to keep the current password).",
+        "description": "In-place update of the OpenWebNet password without deleting the config entry (leave blank to keep the current password; re-enter if another field fails validation).",
+    },
+    {
+        "keys": ("clear_password",),
+        "option": "**Clear Stored Password**",
+        "key_cell": "`clear_password` *(clears `entry.data[\"password\"]` to `None`; not persisted)*",
+        "selector": "Boolean",
+        "default": "`False`",
+        "limits": "Shown only when a password is stored; cannot be combined with a new password",
+        "description": "Removes the stored OpenWebNet password (for example after adding Home Assistant to the gateway's open-LAN IP whitelist) without reflecting the credential.",
     },
     {
         "keys": ("name",),

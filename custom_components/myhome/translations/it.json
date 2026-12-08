@@ -50,10 +50,12 @@
         "data": {
           "host": "Indirizzo IP",
           "port": "Porta",
-          "password": "Password"
+          "password": "Password",
+          "clear_password": "Cancella la password salvata"
         },
         "data_description": {
-          "password": "Lascia vuoto per mantenere la password attuale."
+          "password": "Lascia vuoto per mantenere la password attuale. Se un altro campo non supera la validazione, reinserisci l'eventuale nuova password prima di inviare nuovamente.",
+          "clear_password": "Rimuove la password salvata del gateway (ad esempio, se il gateway consente connessioni LAN aperte senza password). Non può essere combinato con l'inserimento di una nuova password."
         }
       },
       "bus_topology": {
@@ -69,6 +71,14 @@
           "gateway_role": "Suggerito in base alle capacità dei due gateway: secondario se questo gateway supporta sottosistemi che mancano al primario, altrimenti di riserva.",
           "delegated_whos": "Sottosistemi di cui questo gateway rileva i nuovi dispositivi. I dispositivi che il primario ha già restano sul primario."
         }
+      },
+      "unsupported_gateway": {
+        "title": "Gateway non supportato rilevato",
+        "description": "Il gateway all'indirizzo {host} è stato riconosciuto come **{name}**{firmware_info}.\n\n**{name} non è supportato per il controllo locale OpenWebNet su LAN.** BTicino limita F460 esclusivamente all'app Home + Control e blocca i sottosistemi OpenWebNet remoti su LAN (`BlockWho`: WHO {blocked_whos}). Anche se l'autenticazione riesce, luci, tapparelle, termoregolazione, energia e audio **non** verranno rilevati né controllati.\n\nPer l'integrazione locale OpenWebNet di terze parti con Home Assistant, BTicino fornisce **F461** (o un altro gateway OpenWebNet supportato). Secondo la documentazione BTicino, **F460 e F461 sono incompatibili sullo stesso impianto** e non possono essere usati insieme.\n\nScegli se annullare la configurazione o continuare comunque (solo diagnostica / CEN+ non bloccato):",
+        "menu_options": {
+          "cancel_unsupported_gateway": "Annulla configurazione (consigliato)",
+          "confirm_unsupported_gateway": "Continua comunque (limitato a diagnostica / CEN+)"
+        }
       }
     },
     "error": {
@@ -76,8 +86,10 @@
       "invalid_ip": "Indirizzo IP non valido",
       "invalid_mac": "Indirizzo MAC non valido",
       "invalid_password": "Password non valida",
+      "password_required": "È richiesta una password per connettersi a questo gateway.",
       "password_retry": "Il gateway non ha accettato la password, aspetta 60s prima di riprovare.",
       "password_error": "Password non valida",
+      "password_and_clear_conflict": "Impossibile inserire una nuova password e cancellare la password salvata contemporaneamente.",
       "primary_gateway_required": "Per i ruoli secondario o di riserva su un bus condiviso è necessario selezionare un gateway primario.",
       "primary_gateway_not_found": "Il gateway primario selezionato non è stato trovato.",
       "overlapping_delegated_whos": "Uno o più sottosistemi WHO selezionati sono già delegati a un altro gateway secondario su questo bus.",
@@ -106,7 +118,8 @@
       "already_configured": "Questo gateway è già configurato",
       "already_in_progress": "La configurazione di questo gateway è già in corso",
       "reauth_successful": "Nuova password accettata",
-      "reconfigure_successful": "Connessione del gateway riconfigurata con successo."
+      "reconfigure_successful": "Connessione del gateway riconfigurata con successo.",
+      "unsupported_gateway": "Configurazione annullata: {name} blocca le connessioni OpenWebNet su LAN e non è supportato. Usa un BTicino F461 (incompatibile insieme a F460 sullo stesso impianto) o un altro gateway OpenWebNet supportato."
     }
   },
   "config_subentries": {
@@ -335,6 +348,7 @@
           "address": "Indirizzo IP",
           "name": "Modello del gateway",
           "password": "Password",
+          "clear_password": "Cancella la password salvata",
           "command_worker_count": "Numero di sessioni di comando simultanee",
           "generate_events": "Genera eventi in Home Assistant per ogni messaggio ricevuto",
           "broadcast_resync": "Interroga gli indirizzi di gruppo/area/generale dopo una finestra di silenzio",
@@ -375,7 +389,8 @@
           "tuner_pictures": "Immagini dei sintonizzatori"
         },
         "data_description": {
-          "password": "Lascia vuoto per mantenere la password attuale.",
+          "password": "Lascia vuoto per mantenere la password attuale. Se un altro campo non supera la validazione, reinserisci l'eventuale nuova password prima di inviare nuovamente.",
+          "clear_password": "Rimuove la password salvata del gateway (ad esempio, se il gateway consente connessioni LAN aperte senza password). Non può essere combinato con l'inserimento di una nuova password.",
           "decoder_1_pre_gain": "Calibra in base all'hardware, non a occhio: se l'uscita di linea di questo decoder alimenta un modulo BTicino Ingresso RCA (L/N/NT4560) o Controllo Stereo (L4561), aumenta il Pre-Gain durante la riproduzione finché il led di segnale di quel modulo lampeggia arancione — non fisso verde (segnale troppo basso) né fisso rosso/arancione (distorsione). Collega sempre l'uscita di linea fissa ('OUT') del decoder, mai un'uscita cuffia/AUX dipendente dal volume: un secondo stadio di guadagno incontrollato in quel punto causa esattamente la distorsione contro cui mette in guardia la guida guasti BTicino.",
           "delegated_whos": "Solo per il ruolo secondario: sottosistemi di cui questo gateway rileva i nuovi dispositivi. I dispositivi che il primario ha già restano sul primario.",
           "auto_join_streaming": "Unisce automaticamente a un gruppo di streaming attivo quando si accende una stanza o si regola il volume da un comando fisico a parete.",
@@ -384,6 +399,20 @@
           "tuner_pictures": "Una voce MHz=URL per riga (es. 96.2=/local/radio/one.png): l'immagine mostrata finché un sintonizzatore è su quella frequenza. Immagini tue; nessuna è inclusa.",
           "command_worker_count": "Consigliato per il {model}: {session_default}. Accetta al massimo {session_limit} sessione/i di comando, e ognuna, insieme alla sessione eventi, occupa una delle sue poche connessioni, necessarie anche all'app Legrand/BTicino e ad altri client. Aumenta solo se i comandi si accodano.",
           "reapply_actuator_locks": "Invia nuovamente `*14*0*WHERE##` all'avvio (prima della scansione iniziale del bus) e a ogni riconnessione della sessione eventi per gli attuatori tracciati come bloccati in Home Assistant. Utile quando le interruzioni di alimentazione del bus SCS azzerano i blocchi volatili degli attuatori; lasciare disattivato se altri client sbloccano gli attuatori mentre Home Assistant è disconnesso."
+        }
+      },
+      "init": {
+        "title": "MyHOME",
+        "menu_options": {
+          "panel": "Pannello MyHOME",
+          "user": "Impostazioni gateway"
+        }
+      },
+      "panel": {
+        "title": "Pannello MyHOME",
+        "description": "[Apri il pannello MyHOME]({panel_url}) per questo gateway.\n\nLa visibilità nella barra laterale è condivisa da tutti i gateway e dagli amministratori. Il pannello resta accessibile da questo collegamento anche quando la voce è nascosta.",
+        "data": {
+          "show_sidebar": "Mostra MyHOME nella barra laterale"
         }
       }
     },
@@ -395,6 +424,7 @@
       "invalid_config_path": "Il file di configurazione non esiste in questo percorso",
       "invalid_password": "Password non valida",
       "password_error": "Errore password",
+      "password_and_clear_conflict": "Impossibile inserire una nuova password e cancellare la password salvata contemporaneamente.",
       "not_a_media_player": "Deve essere un'entità media_player (ad es. media_player.cambridge_audio_cxn)",
       "companion_same_as_decoder": "Il compagno di streaming deve essere un'entità diversa dal decoder stesso.",
       "companion_without_decoder": "È possibile configurare un compagno di streaming solo per uno slot che ha un'entità decoder.",
@@ -412,6 +442,7 @@
       "secondary_requires_shared_topology": "I ruoli secondario e di riserva richiedono che la topologia del bus sia impostata su Condiviso.",
       "multiple_shared_primaries": "Un altro gateway è già configurato come gateway primario per questo bus condiviso. Selezionare Secondario o Riserva attiva.",
       "duplicate_decoder_source": "Ciascun decoder deve essere collegato a un ingresso sorgente della matrice diverso.",
+      "panel_save_failed": "Impossibile salvare la preferenza. Riprova.",
       "invalid_ignored_address": "Formato indirizzo ignorato non valido (atteso 'WHO/WHERE', es. '1/74' o '1/74#4#01')"
     }
   },
@@ -728,6 +759,10 @@
       "title": "Modello del gateway corretto in {corrected}",
       "description": "Il gateway era configurato come {previous} ma segnala il codice modello {code} che identifica {corrected}. Il profilo e il registro del dispositivo sono stati aggiornati."
     },
+    "unsupported_gateway_remote_blocked": {
+      "title": "Gateway non supportato {model}: OpenWebNet bloccato su LAN ({gateway})",
+      "description": "{gateway} è riconosciuto come **{model}**, il cui firmware blocca il traffico OpenWebNet remoto su LAN (`BlockWho`: WHO {blocked_whos}). Sebbene l'autenticazione TCP e l'identificazione del gateway riescano, luci, tapparelle, termoregolazione, energia e audio non possono essere rilevati né controllati su LAN.\n\nBTicino limita F460 esclusivamente all'app Home + Control. Per l'integrazione con Home Assistant / OpenWebNet, sostituiscilo con un **BTicino F461** (nota: secondo la documentazione BTicino, F460 e F461 non possono essere usati insieme sullo stesso impianto) o con un altro gateway OpenWebNet supportato."
+    },
     "shared_bus_detected": {
       "title": "Rilevato bus OpenWebNet condiviso ({gateway_a} e {gateway_b})",
       "fix_flow": {
@@ -848,6 +883,7 @@
           "save_failed": "Impossibile salvare i tempi di corsa della tapparella."
         },
         "error": {
+          "panel_timing_managed": "I tempi di corsa sono gestiti dal pannello MyHOME. Termina la misurazione e rimuovi il profilo assegnato prima di usare i servizi di temporizzazione nativi.",
           "invalid_travel_time": "Inserisci tempi di corsa validi entro l'intervallo consentito.",
           "cover_reports_position": "Questa tapparella segnala nativamente la propria posizione; la calibrazione del tempo di corsa non si applica."
         }
@@ -946,6 +982,7 @@
           "save_failed": "Impossibile salvare i tempi di corsa della tapparella."
         },
         "error": {
+          "panel_timing_managed": "I tempi di corsa sono gestiti dal pannello MyHOME. Termina la misurazione e rimuovi il profilo assegnato prima di usare i servizi di temporizzazione nativi.",
           "invalid_travel_time": "Inserisci tempi di corsa validi entro l'intervallo consentito.",
           "cover_reports_position": "Questa tapparella segnala nativamente la propria posizione; la calibrazione del tempo di corsa non si applica."
         }
@@ -953,6 +990,9 @@
     }
   },
   "exceptions": {
+    "panel_timing_managed": {
+      "message": "I tempi di corsa sono gestiti dal pannello MyHOME. Termina la misurazione e rimuovi il profilo assegnato prima di usare i servizi di temporizzazione nativi."
+    },
     "alarm_read_only": {
       "message": "{name} è di sola lettura: inserisci e disinserisci l'allarme con i comandi AUX programmati sulla centrale"
     },

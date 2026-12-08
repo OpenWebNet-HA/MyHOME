@@ -23,7 +23,7 @@ ATTR_GATEWAY = "gateway"
 ATTR_MESSAGE = "message"
 ATTR_WHERE = "where"
 ATTR_ACTION = "action"
-INTEGRATION_VERSION = "2.0.4"
+INTEGRATION_VERSION = "2.1.0b1"
 # hass.data[DOMAIN] key holding the OWNd version resolved off the event loop
 DATA_OWND_VERSION = "_ownd_version"
 
@@ -64,6 +64,7 @@ PLATFORMS: tuple[Platform, ...] = (
 )
 CONF_ADDRESS = "address"
 CONF_OWN_PASSWORD = "password"
+CONF_CLEAR_PASSWORD = "clear_password"
 CONF_FIRMWARE = "firmware"
 CONF_SSDP_LOCATION = "ssdp_location"
 CONF_SSDP_ST = "ssdp_st"

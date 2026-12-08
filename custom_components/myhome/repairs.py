@@ -63,6 +63,7 @@ ISSUE_BUS_COLLISION = "bus_collision_storm"
 ISSUE_GATEWAY_IDENTITY = "gateway_identity_mismatch"
 ISSUE_UNKNOWN_GATEWAY_MODEL = "unknown_gateway_model"
 ISSUE_UNCONFIGURED_TIMEZONE = "unconfigured_timezone"
+ISSUE_UNSUPPORTED_GATEWAY = "unsupported_gateway_remote_blocked"
 
 ISSUE_GATEWAY_IDENTITY_CORRECTED = "gateway_identity_corrected"
 ISSUE_INCOMPATIBLE_DECODER = "incompatible_decoder_platform"
@@ -168,6 +169,35 @@ def async_create_identity_corrected_issue(
         translation_key=ISSUE_GATEWAY_IDENTITY_CORRECTED,
         translation_placeholders={"previous": previous, "corrected": corrected, "code": code},
     )
+
+
+def async_create_unsupported_gateway_issue(
+    hass: HomeAssistant,
+    entry_id: str,
+    gateway_name: str,
+    model: str,
+    blocked_whos: str,
+) -> None:
+    """Create a repair issue when a gateway blocks remote LAN OpenWebNet traffic (e.g. F460)."""
+    async_create_issue(
+        hass,
+        DOMAIN,
+        f"{ISSUE_UNSUPPORTED_GATEWAY}_{entry_id}",
+        is_fixable=False,
+        severity=IssueSeverity.ERROR,
+        translation_key=ISSUE_UNSUPPORTED_GATEWAY,
+        translation_placeholders={
+            "gateway": gateway_name,
+            "model": model,
+            "blocked_whos": blocked_whos,
+        },
+        learn_more_url="https://openwebnet-ha.github.io/MyHOME/latest/diagnostics/repair-issues/#unsupported-gateway-blocks-lan-openwebnet-bticino-f460",
+    )
+
+
+def async_delete_unsupported_gateway_issue(hass: HomeAssistant, entry_id: str) -> None:
+    """Delete the unsupported remote-blocked gateway repair issue."""
+    async_delete_issue(hass, DOMAIN, f"{ISSUE_UNSUPPORTED_GATEWAY}_{entry_id}")
 
 
 def async_create_auth_issue(hass: HomeAssistant, entry_id: str, gateway_name: str) -> None:
@@ -745,6 +775,7 @@ def _can_stop_reloaded_cover(cover: Any, direction: str | None) -> bool:
     stop_task = getattr(cover, "_stop_task", None)
     if (
         not hasattr(cover, "async_stop_cover")
+        or getattr(cover, "is_calibrating", False) is True
         or getattr(cover, "_manual_timing_owner", None) is not None
         or getattr(cover, "_pending_cmd", None) is not None
         or getattr(cover, "_provisional_write_ts", None) is not None
