@@ -125,7 +125,9 @@ export function loadCard() {
     const shared = readFileSync(path.join(path.dirname(CARD_PATH), "panel/panel-bus-monitor-view.js"), "utf8")
       .replace(/const textsUrl[\s\S]*?await import\(textsUrl.href\);/, "")
       .replace("export class BusMonitorView", "class BusMonitorView");
-    const adapter = readFileSync(CARD_PATH, "utf8").replace(/^import .*;$/m, "");
+    const adapter = readFileSync(CARD_PATH, "utf8")
+      .replace(/^import .*;$/m, "")
+      .replace(/const viewPath[\s\S]*?await import\(viewUrl\.href\);/, "");
     new Function("busText", "busLanguage", shared + "\n" + adapter)(busText, busLanguage);
   } finally {
     globalThis.console = realConsole;
