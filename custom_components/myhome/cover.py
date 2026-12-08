@@ -498,7 +498,7 @@ def is_native_point_cover(
 def _legacy_zero_padded_key(device_id: str) -> str | None:
     """Return the legacy 4-digit ``00XX`` key for canonical ``01``..``09`` covers, if any."""
     base, sep, rest = str(device_id).partition("#")
-    if len(base) == 2 and base[0] == "0" and base[1] != "0":
+    if rest != "9" and len(base) == 2 and base[0] == "0" and base[1] != "0":
         return f"00{base}{sep}{rest}"
     return None
 
@@ -506,7 +506,7 @@ def _legacy_zero_padded_key(device_id: str) -> str | None:
 def _canonical_from_zero_padded(device_id: str) -> str | None:
     """Return canonical ``0X`` key when ``device_id`` is a legacy 4-digit ``000X`` cover key."""
     base, sep, rest = str(device_id).partition("#")
-    if len(base) == 4 and base.startswith("00") and base[2] == "0" and base[3] != "0":
+    if rest != "9" and len(base) == 4 and base.startswith("00") and base[2] == "0" and base[3] != "0":
         return f"{base[2:]}{sep}{rest}"
     return None
 
@@ -2003,7 +2003,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
 
     def _arm_stop_pair(self, now: float, seen: Iterable[str] = ()) -> None:
         """Arm the paired-stop companion window for ``*2*0*`` <-> ``Dim 10``."""
-        self._stop_pair_until = now + ECHO_WINDOW
+        self._stop_pair_until = now + self._echo_window
         self._stop_pair_seen = set(seen)
         self._stop_pair_translation_seen = False
 
@@ -6021,12 +6021,19 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
 
         # Record frame to recent calibration trace if calibration is active on this gateway
         if self._calibrating or self.calibration_hub.is_calibrating:
+            trace_where = (
+                effective_message_where(
+                    message,
+                    address_family="zigbee" if self._is_zigbee else None,
+                )
+                or getattr(message, "where", getattr(message, "_where", self._full_where))
+            )
             _record_calibration_frame(
                 self._gateway_handler,
                 direction="rx",
                 raw=str(getattr(message, "raw", getattr(message, "_raw", str(message)))),
                 who=getattr(message, "who", getattr(message, "_who", 2)),
-                where=getattr(message, "where", getattr(message, "_where", self._full_where)),
+                where=trace_where,
                 what=getattr(message, "what", getattr(message, "_what", None)),
                 entity_id=self.entity_id,
             )

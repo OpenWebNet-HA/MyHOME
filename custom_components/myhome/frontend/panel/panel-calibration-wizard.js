@@ -1676,7 +1676,9 @@ export class CalibrationWizard {
     // cover fully closed on the next screen (C-11) before anything is measured.
     const closing = item.cover.effective?.closing?.value, position = knownPosition(state);
     const seconds = closing > 0 ? (position != null ? closing * position / 100 : closing) : null;
-    this._local.homing = { entity, started: Date.now(), seconds, moved: state?.state !== "closed" };
+    const rawEchoWindow = item.cover?.echo_window;
+    const echoWindow = Number.isFinite(rawEchoWindow) && rawEchoWindow > 0 ? rawEchoWindow : HOME_EARLY_S;
+    this._local.homing = { entity, started: Date.now(), seconds, moved: state?.state !== "closed", echoWindow };
     Promise.resolve(hass.callService?.("cover", "close_cover", { entity_id: entity })).catch(() => {});
     clearInterval(this._homeTimer);
     this._homeTimer = setInterval(() => this._homeTick(), 500);
@@ -1727,9 +1729,11 @@ export class CalibrationWizard {
       homing.stopSent = true;
       Promise.resolve(this._context.hass.callService?.("cover", "stop_cover", { entity_id: homing.entity })).catch(() => {});
     }
-    // Once «È già chiusa, avanti» is pressed, only its own rule ends the close: still AND the full HOME_EARLY_S (a
-    // «closed» right after the Stop is one of the close's late statuses too).
-    const early = homing.early != null && Date.now() - homing.early >= HOME_EARLY_S * 1000;
+    // Once «È già chiusa, avanti» is pressed, only its own rule ends the close: still AND the cover's full echo
+    // window (`homing.echoWindow`, falling back to `HOME_EARLY_S`; a «closed» right after the Stop is one of the
+    // close's late statuses too).
+    const echoWindow = homing.echoWindow ?? (this._item()?.cover?.echo_window ?? HOME_EARLY_S);
+    const early = homing.early != null && Date.now() - homing.early >= echoWindow * 1000;
     const done = homing.early != null ? early && still
       : (still && state.state === "closed" && homing.moved) || (estimated && still) || (homing.seconds == null && elapsed >= HOME_FALLBACK_S && still);
     if (!done) { this._patch(this._screen()); return; }

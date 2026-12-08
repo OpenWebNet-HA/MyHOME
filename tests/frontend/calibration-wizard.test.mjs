@@ -5101,3 +5101,43 @@ test("A-01's first step is «Scelta della tapparella»; once the cover is chosen
   assert.notEqual(code(), "A-01");
   assert.equal(first(), "Choosing the path");
 });
+
+test("«It is already closed, continue» during pre-session homing respects the cover's backend echo_window (4 s on ZigBee)", async () => {
+  const overview = sampleOverview();
+  overview.covers.find((cover) => cover.entity_id === "cover.kitchen_two").echo_window = 4.0;
+  const context = await mount({ overview });
+  const { backend, wiz, code, press, startFor, panel } = context;
+  backend.hass.states["cover.kitchen_two"] = { state: "closed", attributes: { current_position: 0 } };
+  await startFor("cover.kitchen_two", "base");
+  const radio = wiz().querySelector('input[name="slats"][value="no"]');
+  radio.checked = true; radio.dispatchEvent(new Event("change", { bubbles: true })); await tick();
+  Object.assign(panel._calibrationTab._wizard._local, { path: "C", scope: "times_only" });
+
+  backend.hass.states["cover.kitchen_two"] = { state: "open", attributes: { current_position: 100 } };
+  await press("begin");
+  assert.equal(code(), "C-04");
+  const wizard = panel._calibrationTab._wizard, homing = wizard._local.homing;
+  assert.equal(homing.echoWindow, 4.0, "captures the per-cover echo window from overview");
+  const started = () => backend.subscriptions.some((message) => message.type === "myhome/cover_calibration/start");
+
+  backend.hass.states["cover.kitchen_two"] = { state: "closing", attributes: { current_position: 60 } };
+  wizard.updateHass(backend.hass); await tick(4);
+  await settle();
+  await press("already-closed");
+
+  // Cover becomes still, and 1.6 s has passed (past the SCS 1.5 s window, still inside ZigBee's 4.0 s window).
+  backend.hass.states["cover.kitchen_two"] = { state: "closed", attributes: { current_position: 0 } };
+  homing.early = Date.now() - 1600;
+  wizard.updateHass(backend.hass); await tick(4);
+  assert.deepEqual([started(), code()], [false, "C-04"], "waits past 1.5 s when cover echo_window is 4.0 s");
+
+  // Still inside 4.0 s at 3.8 s.
+  homing.early = Date.now() - 3800;
+  wizard.updateHass(backend.hass); await tick(4);
+  assert.deepEqual([started(), code()], [false, "C-04"], "still waits at 3.8 s");
+
+  // Past 4.0 s: session starts cleanly on C-11.
+  homing.early = Date.now() - 4100;
+  wizard.updateHass(backend.hass); await tick(6);
+  assert.deepEqual([started(), code()], [true, "C-11"], "starts once the full 4.0 s echo window elapses");
+});

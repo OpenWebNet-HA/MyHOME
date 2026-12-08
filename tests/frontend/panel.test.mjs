@@ -1841,3 +1841,108 @@ test("the calibration's styles are a stylesheet of their own, linked right after
   const { root } = await mount();
   assert.deepEqual([...root.querySelectorAll('link[rel="stylesheet"]')].map((link) => new URL(link.href).pathname.split("/").pop()), PANEL_CSS_FILES);
 });
+
+test("ZigBee serial gateway, single-unit cover, and multi-unit node render addresses without A/PL and expose cover profiles", async () => {
+  const eui64 = "00:11:22:33:44:55:66:77";
+  const { root } = await mount({
+    prepare: (data) => {
+      data.gateways.push({
+        entry_id: "zb",
+        title: "ZigBee USB",
+        mac: eui64,
+        model: "Legrand 3578",
+        host: null,
+        port: null,
+        serial_port: "/dev/ttyUSB0",
+        state: "loaded",
+        connected: true,
+        monitor_available: true,
+      });
+      data.devices.push(
+        {
+          id: "zb-cover-dev",
+          entry_ids: ["zb"],
+          name: "ZigBee Shutter",
+          name_by_user: null,
+          area_id: "living",
+          who: "2",
+          address: { raw: "32818401#9", a: null, pl: null, interface: null },
+          identifiers: [`${eui64}-zigbee-328184`],
+        },
+        {
+          id: "zb-multi-dev",
+          entry_ids: ["zb"],
+          name: "ZigBee Dual Switch",
+          name_by_user: null,
+          area_id: null,
+          who: "1",
+          address: { raw: "1001", a: null, pl: null, interface: null },
+          identifiers: [`${eui64}-zigbee-1001`],
+        },
+      );
+      data.entities.push(
+        {
+          entity_id: "cover.zb_shutter",
+          entry_id: "zb",
+          domain: "cover",
+          who: "2",
+          address: { raw: "32818401#9", a: null, pl: null, interface: null },
+          name: null,
+          original_name: "ZigBee Shutter",
+          device_id: "zb-cover-dev",
+          area_id: null,
+          unique_id: `${eui64}-2-32818401#9`,
+        },
+        {
+          entity_id: "light.zb_gang_1",
+          entry_id: "zb",
+          domain: "light",
+          who: "1",
+          address: { raw: "100101#9", a: null, pl: null, interface: null },
+          name: null,
+          original_name: "Unit 1",
+          device_id: "zb-multi-dev",
+          area_id: null,
+          unique_id: `${eui64}-1-100101#9`,
+        },
+        {
+          entity_id: "light.zb_gang_2",
+          entry_id: "zb",
+          domain: "light",
+          who: "1",
+          address: { raw: "100102#9", a: null, pl: null, interface: null },
+          name: null,
+          original_name: "Unit 2",
+          device_id: "zb-multi-dev",
+          area_id: null,
+          unique_id: `${eui64}-1-100102#9`,
+        },
+      );
+    },
+  });
+
+  selectGateway(root, "zb");
+  const detailsToggle = root.querySelector('[data-action="gateway-details"][data-id="zb"]');
+  detailsToggle.click();
+  const details = root.getElementById(detailsToggle.getAttribute("aria-controls"));
+  assert.match(details.textContent, /\/dev\/ttyUSB0/);
+
+  // Single-unit ZigBee cover shows its ZigBee WHERE (no A/PL) and offers Cover Profiles.
+  const coverGroup = root.querySelector('.device-group[data-device="zb-cover-dev"]');
+  assert.ok(coverGroup);
+  coverGroup.querySelector('[data-action="toggle-device"]').click();
+  const coverAddr = coverGroup.querySelector(".address").textContent;
+  assert.match(coverAddr, /32818401#9/);
+  assert.doesNotMatch(coverAddr, /\bA:|\bPL:/);
+  assert.ok(coverGroup.querySelector('[data-action="cover-profile"][data-id="cover.zb_shutter"]'));
+
+  // Multi-unit ZigBee node renders distinct per-entity addresses without A/PL.
+  const multiGroup = root.querySelector('.device-group[data-device="zb-multi-dev"]');
+  assert.ok(multiGroup);
+  multiGroup.querySelector('[data-action="toggle-device"]').click();
+  const rowAddrs = [...multiGroup.querySelectorAll(".entity-row .address")].map((el) => el.textContent);
+  assert.equal(rowAddrs.length, 2);
+  assert.match(rowAddrs[0], /100101#9/);
+  assert.match(rowAddrs[1], /100102#9/);
+  for (const text of rowAddrs) assert.doesNotMatch(text, /\bA:|\bPL:/);
+});
