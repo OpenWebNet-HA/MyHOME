@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
+import shutil
 import subprocess
+import sys
 import textwrap
+import tomllib
 from pathlib import Path
 
 import pytest
+import yaml
 
 import scripts.verify_frenck_standards as vfs
 from scripts.verify_frenck_standards import (
@@ -1330,6 +1335,9 @@ def test_sty_07_js_innerhtml_and_show_banner_sink_aware() -> None:
     safe_js = textwrap.dedent(
         """
         class MyHomeCard {
+          _getWhoClass(who) {
+            return who === 1 ? "who-light" : "who-other";
+          }
           _showBanner(cls, html) {
             const banner = this._banner;
             banner.className = cls;
@@ -1416,29 +1424,55 @@ def test_tst_01_03_04_rules_and_sleep_zero_exemption() -> None:
 
 
 def test_inline_noqa_suppression_rules() -> None:
-    """Verify inline # noqa: FRENCK-..., # noqa: FRENCK, base-prefix, and extra code suppression."""
+    """Verify # frenck-ignore, // frenck-ignore, tightened # noqa with prose, and non-degeneration (#2)."""
     lines = [
-        "x = 1  # noqa: FRENCK-STY-01",
-        "y = 2  # noqa: FRENCK",
-        "z = 3  # noqa: FRENCK-EXC-02",
-        "w = 4  # noqa: PLC0415",
-        "clean = 5",
+        "x = 1  # frenck-ignore: FRENCK-STY-01",
+        "y = 2  # frenck-ignore: FRENCK",
+        "z = 3  # frenck-ignore: FRENCK-EXC-02 - trailing prose explanation",
+        "w = 4  # noqa: PLC0415 - lazy import reason",
+        "b = 5  # noqa: BLE001 - status messages are best effort",
+        "bare = 6  # frenck-ignore - intentional wildcard",
+        "empty_frenck = 7  # frenck-ignore:",
+        "empty_noqa = 8  # noqa:",
+        "legacy_ruff_broken = 9  # noqa: FRENCK-STY-01",
+        'in_string = "# frenck-ignore: FRENCK-STY-01"',
+        "combined = 11  # frenck-ignore: FRENCK-STY-01  # noqa: F401 - unused import",
+        "el.innerHTML = raw; // frenck-ignore: FRENCK-STY-07 - sanitized upstream",
+        "clean = 13",
     ]
     assert is_noqa_suppressed(lines, 1, "FRENCK-STY-01") is True
     assert is_noqa_suppressed(lines, 1, "FRENCK-STY-02") is False
     assert is_noqa_suppressed(lines, 2, "FRENCK-CFG-08") is True
     assert is_noqa_suppressed(lines, 3, "FRENCK-EXC-02-EXTRA") is True
     assert is_noqa_suppressed(lines, 4, "FRENCK-STY-04", ("PLC0415",)) is True
-    assert is_noqa_suppressed(lines, 5, "FRENCK-STY-01") is False
+    assert is_noqa_suppressed(lines, 5, "FRENCK-STY-04", ("BLE001",)) is True
+    assert is_noqa_suppressed(lines, 6, "FRENCK-STY-01") is True
+    # Empty colon directives MUST NOT degenerate into bare wildcards
+    assert is_noqa_suppressed(lines, 7, "FRENCK-STY-01") is False
+    assert is_noqa_suppressed(lines, 8, "FRENCK-STY-01") is False
+    # Legacy `noqa: FRENCK-...` syntax is invalid under Ruff 0.16.7 and is no longer accepted
+    assert is_noqa_suppressed(lines, 9, "FRENCK-STY-01") is False
+    # Directives inside string literals MUST NOT suppress
+    assert is_noqa_suppressed(lines, 10, "FRENCK-STY-01") is False
+    # Combined `frenck-ignore:` before a Ruff noqa directive works cleanly for both rules
+    assert is_noqa_suppressed(lines, 11, "FRENCK-STY-01") is True
+    assert is_noqa_suppressed(lines, 11, "FRENCK-STY-04", ("F401",)) is True
+    # JS line comments supported when allow_js_comment=True
+    assert is_noqa_suppressed(lines, 12, "FRENCK-STY-07", allow_js_comment=True) is True
+    assert is_noqa_suppressed(lines, 13, "FRENCK-STY-01") is False
 
     suppressed = _audit_comp(
         "const.py",
         """
-        VENDOR = "BTicino S.p.A."  # noqa: FRENCK-STY-01
-        VENDOR_TWO = "BTicino S.p.A."  # noqa: FRENCK
+        VENDOR = "BTicino S.p.A."  # frenck-ignore: FRENCK-STY-01 - official SSDP string
+        VENDOR_TWO = "BTicino S.p.A."  # frenck-ignore: FRENCK
         """,
     )
     assert _rules_for(suppressed, "FRENCK-STY-01") == []
+
+    # Verify dead "FRENCK" was removed from pyproject.toml [tool.ruff.lint].external
+    pyproject = tomllib.loads((DEFAULT_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert "FRENCK" not in pyproject["tool"]["ruff"]["lint"].get("external", [])
 
 
 def test_index_json_lines_accuracy() -> None:
@@ -1699,6 +1733,308 @@ def test_git_tier_b_diff_vs_tier_c_per_commit_ast_and_baselined_file_diff(tmp_pa
     assert diff_res.exit_code == 1
 
 
+def test_git_tier_c_per_commit_ast_js_sibling_sources(tmp_path: Path) -> None:
+    """Tier C (--per-commit-ast) resolves same-directory JS siblings from each commit snapshot."""
+    repo = _init_repo(tmp_path, "tier_c_js_siblings")
+    safe_helper = (
+        "function escapeHtml(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;'); }\n"
+        "export function buildBadge(label) { return `<span>${escapeHtml(label)}</span>`; }\n"
+        "export function setMarkup(el, html) { el.innerHTML = html; }\n"
+    )
+    safe_geometry = (
+        "function escapeHtml(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;'); }\n"
+        "export function geometryFields(label) { return `<div>${escapeHtml(label)}</div>`; }\n"
+    )
+    unsafe_geometry = "export function geometryFields(label) { return `<div>${label}</div>`; }\n"
+    safe_view = (
+        "import { buildBadge, setMarkup } from './helper.js';\n"
+        "import * as geom from './geometry.js';\n"
+        "export function renderView(el, label) {\n"
+        "  el.innerHTML = `${buildBadge(label)}${geom.geometryFields(label)}`;\n"
+        "  setMarkup(el, buildBadge(label));\n"
+        "}\n"
+    )
+    safe_view_v2 = (
+        "import { buildBadge, setMarkup } from './helper.js';\n"
+        "import * as geom from './geometry.js';\n"
+        "export function renderView(el, label) {\n"
+        "  el.innerHTML = `<section>${buildBadge(label)}${geom.geometryFields(label)}</section>`;\n"
+        "  setMarkup(el, buildBadge(label));\n"
+        "}\n"
+    )
+    unsafe_wrapper_view = (
+        "import { buildBadge, setMarkup } from './helper.js';\n"
+        "import * as geom from './geometry.js';\n"
+        "export function renderView(el, label, rawInput) {\n"
+        "  el.innerHTML = `${buildBadge(label)}${geom.geometryFields(label)}`;\n"
+        "  setMarkup(el, rawInput);\n"
+        "}\n"
+    )
+
+    # Parent-directory decoy & non-JS / subtree entries in panel/ must not leak into panel siblings
+    _write(
+        repo,
+        "custom_components/myhome/frontend/helper.js",
+        "export function buildBadge(label) { return label; }\n",
+    )
+    _write(repo, "custom_components/myhome/frontend/panel/panel.css", "body { color: inherit; }\n")
+    _write(
+        repo,
+        "custom_components/myhome/frontend/panel/sub.js/ignored.js",
+        "export function buildBadge(label) { return label; }\n",
+    )
+    _write(repo, "custom_components/myhome/frontend/panel/helper.js", safe_helper)
+    _write(repo, "custom_components/myhome/frontend/panel/geometry.js", safe_geometry)
+    _write(repo, "custom_components/myhome/frontend/panel/view.js", safe_view)
+    base = _commit_all(repo, "Add initial frontend panel modules")
+
+    # Commit 1: touch ONLY view.js (untouched sibling helper.js & geometry.js must resolve cleanly)
+    _write(repo, "custom_components/myhome/frontend/panel/view.js", safe_view_v2)
+    c1 = _commit_all(repo, "Refine panel view markup using untouched sibling helpers")
+
+    c1_res = run_audit(repo, commit_range=f"{base}..{c1}", per_commit_ast=True, run_ruff=False)
+    assert c1_res.exit_code == 0, [f.format_text() for f in c1_res.commit_violations]
+    assert c1_res.commit_violations == []
+
+    # Commit 2: touch ONLY helper.js (untouched view.js caller keeps setMarkup recognized as delegated)
+    _write(
+        repo,
+        "custom_components/myhome/frontend/panel/helper.js",
+        safe_helper + "export const PANEL_VERSION = 2;\n",
+    )
+    c2 = _commit_all(repo, "Update helper metadata while keeping delegated wrapper")
+
+    c2_res = run_audit(repo, commit_range=f"{c1}..{c2}", per_commit_ast=True, run_ruff=False)
+    assert c2_res.exit_code == 0, [f.format_text() for f in c2_res.commit_violations]
+    assert c2_res.commit_violations == []
+
+    # Commit 3: touch ONLY view.js to pass untrusted input to imported sibling sink wrapper setMarkup
+    _write(repo, "custom_components/myhome/frontend/panel/view.js", unsafe_wrapper_view)
+    c3 = _commit_all(repo, "Pass raw input to imported sibling sink wrapper")
+
+    # Commit 4: restore safe view.js, but make sibling geometry.js unsafe in the same commit
+    _write(repo, "custom_components/myhome/frontend/panel/view.js", safe_view)
+    _write(repo, "custom_components/myhome/frontend/panel/geometry.js", unsafe_geometry)
+    c4 = _commit_all(repo, "Break geometry escaping while touching view")
+
+    # Commit 5: fix ONLY geometry.js so HEAD/Tier B is clean while Commit 4 remains broken in history
+    _write(repo, "custom_components/myhome/frontend/panel/geometry.js", safe_geometry)
+    c5 = _commit_all(repo, "Restore escaping in geometry helper")
+
+    # Tier B on HEAD is completely clean (matches working tree)
+    assert audit_tree(repo) == []
+
+    # Tier C across c2..c5 catches Commit 3 (unsafe sibling wrapper call) and Commit 4
+    # (unsafe sibling geometry.js at Commit 4 snapshot, NOT HEAD), with 0 hits on Commit 5
+    hist_res = run_audit(repo, commit_range=f"{c2}..{c5}", per_commit_ast=True, run_ruff=False)
+    assert hist_res.exit_code == 1
+    assert any(
+        f.rule == "FRENCK-STY-07"
+        and f.path == "custom_components/myhome/frontend/panel/view.js"
+        and f.commit == c3
+        for f in hist_res.commit_violations
+    ), [f.format_text() for f in hist_res.commit_violations]
+    assert any(
+        f.rule == "FRENCK-STY-07"
+        and f.path == "custom_components/myhome/frontend/panel/view.js"
+        and f.commit == c4
+        for f in hist_res.commit_violations
+    ), [f.format_text() for f in hist_res.commit_violations]
+    assert not any(f.commit == c5 for f in hist_res.commit_violations)
+
+    # Direct 3-arg _audit_commit_snapshot_blobs call (without explicit repo_root/git_exe) works too
+    exe = resolve_git_executable(repo)
+    view_rel = "custom_components/myhome/frontend/panel/view.js"
+    with vfs._GitBatchCatFile(repo, exe) as cf:
+        c1_bytes = cf.read_blob(f"{c1}:{view_rel}")
+        c3_bytes = cf.read_blob(f"{c3}:{view_rel}")
+        assert c1_bytes is not None and c3_bytes is not None
+        assert vfs._audit_commit_snapshot_blobs(c1, [(view_rel, c1_bytes)], cf) == []
+        c3_direct = vfs._audit_commit_snapshot_blobs(c3, [(view_rel, c3_bytes)], cf)
+        assert any(f.rule == "FRENCK-STY-07" and f.path == view_rel for f in c3_direct)
+
+
+def test_git_tier_c_per_commit_ast_js_sibling_edge_cases(tmp_path: Path) -> None:
+    """Tier C JS sibling resolution handles symlinks, binary blobs, skip dirs, UTF-8/spaces, deletes, and merges."""
+    repo = _init_repo(tmp_path, "tier_c_js_edge_cases")
+    safe_helper = (
+        "function escapeHtml(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;'); }\n"
+        "export function buildBadge(label) { return `<span>${escapeHtml(label)}</span>`; }\n"
+        "export function setMarkup(el, html) { el.innerHTML = html; }\n"
+    )
+    safe_view = (
+        "import { buildBadge, setMarkup } from './helper.js';\n"
+        "export function renderView(el, label) {\n"
+        "  el.innerHTML = buildBadge(label);\n"
+        "  setMarkup(el, buildBadge(label));\n"
+        "}\n"
+    )
+
+    def _stage_git_symlink(rel_path: str, target: str) -> None:
+        oid = subprocess.run(
+            ["git", "hash-object", "-w", "--stdin"],
+            cwd=str(repo),
+            env=_isolated_git_env(),
+            input=target,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        _git(repo, "update-index", "--add", "--cacheinfo", f"120000,{oid},{rel_path}")
+
+    _write(repo, "custom_components/myhome/frontend/panel/helper.js", safe_helper)
+    _write(repo, "custom_components/myhome/frontend/panel/view.js", safe_view)
+    (repo / "custom_components/myhome/frontend/panel/binary.js").write_bytes(b"\x00\x01\x02bin")
+    _write(
+        repo,
+        "custom_components/myhome/frontend/fixtures/bad_fixture.js",
+        "export function fixtureSink(el, raw) { el.innerHTML = raw; }\n",
+    )
+    _write(repo, "custom_components/myhome/frontend/my pan\u00e9l/my h\u00e9lper.js", safe_helper)
+    _write(
+        repo,
+        "custom_components/myhome/frontend/my pan\u00e9l/my vi\u00e9w.js",
+        "import { buildBadge } from './my h\u00e9lper.js';\n"
+        "export function render(el, label) { el.innerHTML = buildBadge(label); }\n",
+    )
+    base = _commit_all(repo, "Add initial edge-case frontend fixtures")
+
+    # 1. Symlinks (mode 120000) for .py/.js + fixtures/ skip dir + binary sibling + UTF-8/spaces
+    _stage_git_symlink("custom_components/myhome/mod_link.py", "../other.py")
+    _stage_git_symlink(
+        "custom_components/myhome/frontend/panel/weird_link.js",
+        "foo.innerHTML = raw; .js",
+    )
+    _write(
+        repo,
+        "custom_components/myhome/frontend/my pan\u00e9l/my vi\u00e9w.js",
+        "import { buildBadge } from './my h\u00e9lper.js';\n"
+        "export function render(el, label) { el.innerHTML = `<div>${buildBadge(label)}</div>`; }\n",
+    )
+    _write(
+        repo,
+        "custom_components/myhome/frontend/fixtures/bad_fixture.js",
+        "export function fixtureSink(el, raw) { el.innerHTML = `${raw}`; }\n",
+    )
+    _git(repo, "add", "custom_components/myhome/frontend/my pan\u00e9l/my vi\u00e9w.js")
+    _git(repo, "add", "custom_components/myhome/frontend/fixtures/bad_fixture.js")
+    _git(repo, "commit", "-m", "Add symlinks, fixture JS, and UTF-8 space JS update")
+    c_edge = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    edge_res = run_audit(repo, commit_range=f"{base}..{c_edge}", per_commit_ast=True, run_ruff=False)
+    assert edge_res.exit_code == 0, [f.format_text() for f in edge_res.commit_violations]
+    assert edge_res.commit_violations == []
+
+    # Direct snapshot edge cases: empty commit_sha, binary .py skip, binary JS sibling override fails closed
+    exe = resolve_git_executable(repo)
+    assert vfs._list_commit_dir_js_blobs(repo, "", "custom_components/myhome/frontend/panel", exe) == {}
+    view_rel = "custom_components/myhome/frontend/panel/view.js"
+    helper_rel = "custom_components/myhome/frontend/panel/helper.js"
+    with vfs._GitBatchCatFile(repo, exe) as cf:
+        view_bytes = cf.read_blob(f"{c_edge}:{view_rel}")
+        assert view_bytes is not None
+        assert (
+            vfs._audit_commit_snapshot_blobs(
+                c_edge, [("custom_components/myhome/binmod.py", b"\x00\x01\x02")], cf
+            )
+            == []
+        )
+        # Passing a binary override for helper.js must NOT fall back to commit_sha's safe helper.js
+        bin_override = vfs._audit_commit_snapshot_blobs(
+            c_edge,
+            [(view_rel, view_bytes), (helper_rel, b"\x00\x01binary")],
+            cf,
+        )
+        assert any(f.rule == "FRENCK-STY-07" and f.path == view_rel for f in bin_override)
+
+    # 2. Evil-merge conflict resolution touching view.js (safe vs unsafe sibling wrapper call)
+    _git(repo, "checkout", "-b", "feat-merge")
+    _write(
+        repo,
+        view_rel,
+        "import { buildBadge, setMarkup } from './helper.js';\n"
+        "export function renderView(el, label) { setMarkup(el, `<p>${buildBadge(label)}</p>`); }\n",
+    )
+    _commit_all(repo, "Update view markup on feature branch")
+
+    _git(repo, "checkout", "master")
+    _write(
+        repo,
+        view_rel,
+        "import { buildBadge, setMarkup } from './helper.js';\n"
+        "export function renderView(el, label) { setMarkup(el, `<div>${buildBadge(label)}</div>`); }\n",
+    )
+    master_before_merge = _commit_all(repo, "Update view markup on master branch")
+
+    _git(repo, "merge", "--no-commit", "feat-merge", check=False)
+    _write(
+        repo,
+        view_rel,
+        "import { buildBadge, setMarkup } from './helper.js';\n"
+        "export function renderView(el, label) { setMarkup(el, `<section>${buildBadge(label)}</section>`); }\n",
+    )
+    _git(repo, "add", view_rel)
+    _stage_git_symlink(
+        "custom_components/myhome/frontend/panel/merge_link.js",
+        "el.innerHTML = raw; .js",
+    )
+    _git(repo, "commit", "-m", "Merge feat-merge with safe view resolution")
+    safe_merge = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    safe_merge_res = audit_commits(
+        repo,
+        f"{master_before_merge}..{safe_merge}",
+        allow_merge_commits=True,
+        per_commit_ast=True,
+    )
+    assert safe_merge_res == [], [f.format_text() for f in safe_merge_res]
+
+    _git(repo, "reset", "--hard", master_before_merge)
+    _git(repo, "merge", "--no-commit", "feat-merge", check=False)
+    _write(
+        repo,
+        view_rel,
+        "import { buildBadge, setMarkup } from './helper.js';\n"
+        "export function renderView(el, rawLabel) { setMarkup(el, rawLabel); }\n",
+    )
+    _git(repo, "add", view_rel)
+    _git(repo, "commit", "-m", "Merge feat-merge with unsafe view resolution")
+    evil_merge = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    evil_merge_res = audit_commits(
+        repo,
+        f"{master_before_merge}..{evil_merge}",
+        allow_merge_commits=True,
+        per_commit_ast=True,
+    )
+    assert any(
+        f.rule == "FRENCK-STY-07" and f.path == view_rel and f.commit == evil_merge
+        for f in evil_merge_res
+    ), [f.format_text() for f in evil_merge_res]
+
+    # 3. Deleting sibling helper.js while touching consumer view.js fails closed (parity with audit_tree)
+    _git(repo, "reset", "--hard", master_before_merge)
+    (repo / helper_rel).unlink()
+    _write(
+        repo,
+        view_rel,
+        "import { buildBadge } from './helper.js';\n"
+        "export function renderView(el, label) { el.innerHTML = `<div>${buildBadge(label)}</div>`; }\n",
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "Delete sibling helper while touching consumer view")
+    del_commit = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    del_res = audit_commits(repo, f"{master_before_merge}..{del_commit}", per_commit_ast=True)
+    assert any(
+        f.rule == "FRENCK-STY-07" and f.path == view_rel and f.commit == del_commit
+        for f in del_res
+    ), [f.format_text() for f in del_res]
+    # Remove synthetic dangling test symlinks before scanning working tree with audit_tree
+    for dangling in ("custom_components/myhome/mod_link.py", "custom_components/myhome/frontend/panel/weird_link.js"):
+        dangling_path = repo / dangling
+        if dangling_path.is_symlink() or dangling_path.exists():
+            dangling_path.unlink()
+    assert any(f.rule == "FRENCK-STY-07" and f.path == view_rel for f in audit_tree(repo))
+
+
 def test_baseline_ratchet_monotonic_lowering_and_regression_detection(tmp_path: Path) -> None:
     """--update-baseline lowers ceilings, drops zeroed entries, and never raises ceilings."""
     baseline_file = tmp_path / "frenck_baseline.json"
@@ -1874,6 +2210,994 @@ def test_cli_annotations_step_summary_auto_range_and_ruff_modes(
     md_pass = format_step_summary_markdown(pass_res, 0.42)
     assert "## @frenck Standards Audit — **PASS** (0.42s)" in md_pass
     assert "| Pinned Ruff | — | PASS |" in md_pass
+
+
+# ---------------------------------------------------------------------------
+# 7b. Regression Tests for PR #1084 Audit Findings (#1-#13 & NEW-1..NEW-4)
+# ---------------------------------------------------------------------------
+
+
+def test_reg_1_large_file_diff_tree_fast_and_gitattributes_fallback(tmp_path: Path) -> None:
+    """#1: 1-line edit in a 50k-line file runs fast via diff-tree; `-diff` files fall back to `--text`."""
+    repo = _init_repo(tmp_path, "large_blob")
+    base_lines = [f'{{"idx": {i}, "frame": "*1*1*11##"}}' for i in range(50_000)]
+    _write(repo, "big.json", "\n".join(base_lines) + "\n")
+    _write(repo, ".gitattributes", "suppressed.txt -diff\n")
+    _write(repo, "suppressed.txt", "clean line\n")
+    base = _commit_all(repo, "Add large fixture and gitattributes")
+
+    fake_pat = "ghp_" + "B" * 36
+    base_lines[25_000] = f'{{"idx": 25000, "token": "{fake_pat}"}}'
+    _write(repo, "big.json", "\n".join(base_lines) + "\n")
+    _write(repo, "suppressed.txt", f"clean line\ntoken={fake_pat}\n")
+    head = _commit_all(repo, "Edit midpoint of large file and suppressed file")
+
+    findings = audit_commits(repo, f"{base}..{head}")
+    cmt03 = _rules_for(findings, "FRENCK-CMT-03")
+    paths = {f.path for f in cmt03}
+    assert "big.json" in paths
+    assert "suppressed.txt" in paths
+    assert any(f.path == "big.json" and f.line == 25_001 for f in cmt03)
+
+
+def test_reg_2_frenck_ignore_clean_under_ruff_0167(tmp_path: Path) -> None:
+    """#2: `# frenck-ignore:` before `# noqa:` produces zero Ruff warnings/violations (incl. RUF100)."""
+    sample = tmp_path / "sample.py"
+    sample.write_text(
+        '"""Sample module."""\n\n'
+        "from __future__ import annotations\n\n"
+        "import os  # frenck-ignore: FRENCK-STY-04  # noqa: F401 - intentional test\n"
+        'VENDOR = "BTicino S.p.A."  # frenck-ignore: FRENCK-STY-01 - official SSDP string\n',
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "ruff",
+            "check",
+            "--config",
+            str(DEFAULT_REPO_ROOT / "pyproject.toml"),
+            "--select",
+            "F401,RUF100",
+            str(sample),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert proc.returncode == 0, f"Ruff failed: stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    assert "Invalid" not in proc.stderr
+    assert "warning:" not in proc.stderr.lower()
+
+
+def test_reg_3_sync_merge_auto_range_octopus_and_no_self_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3: Sync merges pass pre-push without dragging master into auto ranges; octopus & master self-merges fail."""
+    repo = _init_repo(tmp_path, "sync_merge_auto")
+    _write(repo, "base.txt", "v0\n")
+    m0 = _commit_all(repo, "Initial master baseline")
+
+    # Feature branch C1 branched off M0
+    _git(repo, "checkout", "-b", "feat", m0)
+    _write(repo, "feat.py", _CLEAN_HEADER + "OK = 1\n")
+    c1 = _commit_all(repo, "Add initial feature work")
+
+    # Advance master with a commit whose subject would fail FRENCK-CMT-01 if dragged into feat's range
+    _git(repo, "checkout", "master")
+    _write(repo, "custom_components/myhome/master_only.py", _CLEAN_HEADER + 'X = "BTicino S.p.A."\n')
+    _commit_all(repo, "wip")  # intentionally bad subject on master!
+    _write(repo, "master_clean.txt", "m2\n")
+    m2 = _commit_all(repo, "Finish master update")
+    _git(repo, "update-ref", "refs/remotes/origin/master", m2)
+
+    # Sync origin/master into feat -> C_sync(C1, M2)
+    _git(repo, "checkout", "feat")
+    _git(repo, "merge", "--no-ff", "refs/remotes/origin/master", "-m", "Merge origin/master into feat")
+    c_sync = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    monkeypatch.setenv("PRE_COMMIT_FROM_REF", c1)
+    monkeypatch.setenv("PRE_COMMIT_TO_REF", c_sync)
+    auto_commits = resolve_auto_commit_range(repo)
+    auto_diff = resolve_auto_diff_range(repo)
+    assert auto_commits is not None and f"^{m2}" in auto_commits
+    assert auto_diff == f"{m2}...{c_sync}"
+
+    # Must NOT reject C_sync and MUST NOT drag master's "wip" commit or master_only.py into audit!
+    res = run_audit(
+        repo,
+        commit_range="auto",
+        diff_range="auto",
+        run_ruff=False,
+    )
+    assert res.commit_violations == []
+    assert res.diff_violations == []
+    assert res.exit_code == 0
+
+    # New branch push (`FROM_REF == ZERO_OID`) pointing at master tip returns None (0 new commits)
+    monkeypatch.setenv("PRE_COMMIT_FROM_REF", "0" * 40)
+    monkeypatch.setenv("PRE_COMMIT_TO_REF", m2)
+    assert resolve_auto_commit_range(repo) is None
+    assert resolve_auto_diff_range(repo) is None
+
+    # Non-HEAD PRE_COMMIT_TO_REF falls back to `<head_sha>~1`, not `HEAD~1`
+    monkeypatch.setenv("PRE_COMMIT_FROM_REF", "")
+    monkeypatch.setenv("PRE_COMMIT_TO_REF", m2)
+    assert resolve_auto_commit_range(repo) == f"{_git(repo, 'rev-parse', f'{m2}~1').stdout.strip()}..{m2}"
+    monkeypatch.delenv("PRE_COMMIT_FROM_REF", raising=False)
+    monkeypatch.delenv("PRE_COMMIT_TO_REF", raising=False)
+
+    # 3-parent octopus merge MUST be rejected by FRENCK-CMT-02 even if parent[1] is master!
+    _git(repo, "checkout", "-b", "side1", m0)
+    _write(repo, "side1.txt", "s1\n")
+    _commit_all(repo, "Add side branch work")
+    _git(repo, "checkout", "feat")
+    _git(repo, "merge", "--no-ff", "refs/remotes/origin/master", "side1", "-m", "Octopus merge")
+    octo_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    octo_findings = _rules_for(audit_commits(repo, f"{c_sync}..{octo_sha}"), "FRENCK-CMT-02")
+    assert len(octo_findings) == 1
+
+    # Stray merge directly on master MUST NOT self-approve against local master ref!
+    _git(repo, "checkout", "master")
+    _git(repo, "merge", "--no-ff", "side1", "-m", "Stray merge directly on master")
+    stray_master = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    stray_findings = _rules_for(audit_commits(repo, f"{m2}..{stray_master}"), "FRENCK-CMT-02")
+    assert len(stray_findings) == 1
+
+
+def test_reg_4_js_xss_bypasses_lexing_and_1hop_helpers() -> None:
+    """#4: Close all XSS bypasses, handle lexing/comments/equality, and resolve 1-hop helpers & wrappers."""
+    # Every XSS bypass vector MUST trigger FRENCK-STY-07
+    attacks = [
+        "function f(userInput){ const payloadHtml = userInput; el.innerHTML = payloadHtml; }",
+        'function f(userInput){ const payloadHtml = "<div>" + userInput + "</div>"; el.innerHTML = payloadHtml; }',
+        'function f(items){ const listHtml = `<ul>${items.map(x => `<li>${x}</li>`).join("")}</ul>`; el.innerHTML = listHtml; }',
+        'function f(a, b){ el.innerHTML = `<div>${this._escapeHtml(a) + b}</div>`; }',
+        'function f(raw){ el.innerHTML = `<span>ok</span>` + raw; }',
+        "function f(raw){ el.outerHTML = raw; }",
+        'function f(raw){ el.insertAdjacentHTML("beforeend", `<div>${raw}</div>`); }',
+        "function f(raw){ document.write(raw); }",
+        "function f(raw){ document.writeln(`<b>${raw}</b>`); }",
+        "function f(raw){ el.setHTMLUnsafe(raw); }",
+        'function f(arr){ el.innerHTML = arr.join(""); }',
+        'function f(raw){ const opts = [`<option>a</option>`]; opts.push(`<option>${raw}</option>`); el.innerHTML = opts.join(""); }',
+        'function f(xs){ const opts = [`<option>a</option>`]; for (const x of xs) { opts.push(`<option>${x}</option>`); } el.innerHTML = opts.join(""); }',
+        'class C { render(who) { const badgeClass = this._getWhoClass(who); this._el.innerHTML = `<span class="${badgeClass}">ok</span>`; } }',
+        'class C { _getWhoClass(who) { return "who-" + who; } render(who) { const badgeClass = this._getWhoClass(who); this._el.innerHTML = `<span class="${badgeClass}">ok</span>`; } }',
+        "export function uncalledWrapper(el, html){ el.innerHTML = html; }",
+    ]
+    for idx, js in enumerate(attacks):
+        res = audit_js_source("custom_components/myhome/frontend/attack.js", js)
+        assert _rules_for(res, "FRENCK-STY-07"), f"XSS attack #{idx} bypassed auditor: {js}"
+
+    # Delegated cross-file wrapper (`morph`) catches unsafe caller and passes safe caller
+    dom_mod = "export function morph(el, html) { el.innerHTML = html; }\nexport const escapeHtml = (v) => String(v).replace(/[&<>\"']/g, '');"
+    bad_caller = 'import { morph } from "./panel-dom.js"; function f(raw) { morph(el, raw); }'
+    good_caller = 'import { morph, escapeHtml as esc } from "./panel-dom.js"; function f(x) { morph(el, `<p>${esc(x)}</p>`); }'
+    assert len(
+        audit_js_source(
+            "custom_components/myhome/frontend/panel/caller.js",
+            bad_caller,
+            sibling_sources={"panel-dom.js": dom_mod, "caller.js": bad_caller},
+        )
+    ) == 1
+    assert (
+        audit_js_source(
+            "custom_components/myhome/frontend/panel/caller.js",
+            good_caller,
+            sibling_sources={"panel-dom.js": dom_mod, "caller.js": good_caller},
+        )
+        == []
+    )
+    assert (
+        audit_js_source(
+            "custom_components/myhome/frontend/panel/panel-dom.js",
+            dom_mod,
+            sibling_sources={"panel-dom.js": dom_mod, "caller.js": good_caller},
+        )
+        == []
+    )
+
+    # Lexer immunity: semicolons in CSS/entities, comments, strings, ===/!==, // frenck-ignore, safe optionsList
+    safe_js = textwrap.dedent(
+        """
+        // el.innerHTML = raw;
+        /* el.outerHTML = raw; */
+        const doc = "el.innerHTML = raw;";
+        const SETTINGS_URL = "/config/integrations/integration/myhome";
+        class Panel {
+          render(items, raw, flag) {
+            if (this._el.innerHTML === raw || this._el.innerHTML !== raw) return;
+            const t = (k) => escapeHtml(this._t(k));
+            const disabled = flag ? "" : "disabled";
+            const optionsList = [`<option value="all">All</option>`];
+            for (const x of items) {
+              const ex = this._escapeHtml(x);
+              optionsList.push(`<option value="${ex}">${ex}</option>`);
+            }
+            const whoOptionsHtml = optionsList.join("\n");
+            this._el.innerHTML = `
+              <a href="${SETTINGS_URL}" style="color: red;" ${disabled}>&nbsp;${t("settings")}</a>
+              <select aria-expanded="${flag === true}">${whoOptionsHtml}</select>
+            `;
+            this._legacy.innerHTML = raw; // frenck-ignore: FRENCK-STY-07 - upstream sanitized
+          }
+        }
+        """
+    )
+    assert audit_js_source("custom_components/myhome/frontend/safe.js", safe_js) == []
+
+
+def test_reg_5_parametrize_single_param_and_kwargs() -> None:
+    """#5: Single-param parametrize with list values is valid (no PT007); multi-param & kwargs caught."""
+    good = _audit_test(
+        """
+        import pytest
+
+        @pytest.mark.parametrize("frames", [["*1*1*11##"], ["*1*0*11##"]])
+        @pytest.mark.parametrize(("items",), [[1, 2], [3, 4]])
+        @pytest.mark.parametrize("raw,", ["a", "b"])
+        def test_ok(frames, items, raw):
+            assert frames is not None
+        """
+    )
+    assert _rules_for(good, "FRENCK-TST-04") == []
+
+    bad = _audit_test(
+        """
+        import pytest
+
+        @pytest.mark.parametrize(argnames="a,b", argvalues=[[1, 2]])
+        @pytest.mark.parametrize(argnames=("x", "y"), argvalues=[[3, 4]])
+        def test_bad(a, b, x, y):
+            assert a != b
+        """
+    )
+    tst04 = _rules_for(bad, "FRENCK-TST-04")
+    # 1) PT006 on "a,b", 2) PT007 on [[1, 2]], 3) PT007 on [[3, 4]]
+    assert len(tst04) == 3
+
+
+def test_reg_6_jsonl_gz_filename_mac_dedupe_and_strings_json(tmp_path: Path) -> None:
+    """#6: Tier A scans .jsonl.gz, deduplicates TRACE_FILENAME_MAC, and exempts strings.json from privacy_mod."""
+    repo = _init_repo(tmp_path, "privacy_gz")
+    _write(repo, "README.md", "Init\n")
+    base = _commit_all(repo, "Initial repo commit")
+
+    fake_lan = "192.168." + "1.99"
+    fake_mac_hex = "000350" + "abcdef"
+    fake_pat = "ghp_" + "C" * 36
+
+    # 1. Gzipped bus trace with LAN IP + real MAC in filename
+    gz_path = repo / f"tests/trace_{fake_mac_hex}_20260101_120000.jsonl.gz"
+    gz_path.parent.mkdir(parents=True, exist_ok=True)
+    gz_path.write_bytes(gzip.compress(f'{{"ip": "{fake_lan}"}}\n'.encode()))
+
+    # 2. Corrupt .jsonl.gz trace
+    bad_gz = repo / "tests/corrupt_trace.jsonl.gz"
+    bad_gz.write_bytes(b"\x1f\x8bnot-valid-gzip-data\x00\x00")
+
+    # 3. Multi-line uncompressed .jsonl with real MAC in filename (must emit 1 filename hit, not 5!)
+    _write(
+        repo,
+        f"tests/bus_{fake_mac_hex}_20260101_120001.jsonl",
+        '{"ok": 1}\n' * 5,
+    )
+
+    # 4. strings.json with example LAN IP (exempt from privacy_mod) vs leaked PAT (still caught!)
+    _write(
+        repo,
+        "custom_components/myhome/strings.json",
+        json.dumps({"help": f"Example IP {fake_lan}", "bad": fake_pat}) + "\n",
+    )
+    head = _commit_all(repo, "Add traces and strings fixture")
+
+    cmt03 = _rules_for(audit_commits(repo, f"{base}..{head}"), "FRENCK-CMT-03")
+    gz_hits = [f for f in cmt03 if f.path.endswith("120000.jsonl.gz")]
+    assert any("LAN address" in f.message for f in gz_hits)
+    assert any("non-synthetic MAC" in f.message for f in gz_hits)
+    assert any(f.path == "tests/corrupt_trace.jsonl.gz" and "corrupt bus trace" in f.message for f in cmt03)
+    jsonl_hits = [f for f in cmt03 if f.path.endswith("120001.jsonl")]
+    assert len(jsonl_hits) == 1
+    strings_hits = [f for f in cmt03 if f.path == "custom_components/myhome/strings.json"]
+    assert len(strings_hits) == 1
+    assert "GitHub classic PAT" in strings_hits[0].message
+
+
+def test_reg_7_yaml_jinja_guarded_before_unguarded_and_comments() -> None:
+    """#7: Exact raw-slice line numbers even when guarded filter, header comment, Jinja comment, or string precede unguarded filter."""
+    bp = textwrap.dedent(
+        """
+        blueprint:
+          name: Guarded before unguarded test
+          domain: automation
+        triggers: []
+        actions:
+          - variables:
+              val: >- # header comment | int
+                {% if true %}
+                  {{ states('sensor.a') | int(default=1) == 0 }}
+                  {# comment mentioning | int and | float #}
+                  {{ '| int' }}
+                  {{ states('sensor.b') | integer }}
+                  {{ states('sensor.c') | int == 0 }}
+                {% endif %}
+              inline_same: "{{ states('sensor.x') | int(0) + states('sensor.y') | int }}"
+              dq_str: "{{ \\"| int\\" }}"
+              sq_str: '{{ ''| int'' }}'
+        """
+    ).lstrip()
+    res = _rules_for(audit_blueprint_yaml("blueprints/automation/myhome/edge.yaml", bp), "FRENCK-TRN-05")
+    # Line 13 is `{{ states('sensor.c') | int == 0 }}`, line 15 is `inline_same`
+    assert [f.line for f in res] == [13, 15]
+
+
+def test_reg_8_exc_02_mutated_branch_rebound_and_nonliteral_dicts() -> None:
+    """#8: Mutated, branch-rebound, and non-literal-rebound placeholder dicts are skipped without FPs."""
+    strings = {
+        "exceptions": {
+            "host_failed": {"message": "Host {host} failed: {reason}"},
+        }
+    }
+    res = _audit_comp(
+        "services.py",
+        """
+        def mutated_subscript() -> None:
+            ph = {"host": "192.0.2.1"}
+            ph["reason"] = "timeout"
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="host_failed",
+                translation_placeholders=ph,
+            )
+
+        def mutated_update() -> None:
+            ph = {"host": "192.0.2.1"}
+            ph.update({"reason": "timeout"})
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="host_failed",
+                translation_placeholders=ph,
+            )
+
+        def branch_rebound(flag: bool) -> None:
+            if flag:
+                ph = {"host": "192.0.2.1", "reason": "a"}
+            else:
+                ph = {"host": "192.0.2.2", "reason": "b"}
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="host_failed",
+                translation_placeholders=ph,
+            )
+
+        def non_literal_rebind() -> None:
+            ph = {"host": "192.0.2.1"}
+            ph = {**ph, "reason": "timeout"}
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="host_failed",
+                translation_placeholders=ph,
+            )
+
+        def aug_assign_merge() -> None:
+            ph = {"host": "192.0.2.1"}
+            ph |= {"reason": "timeout"}
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="host_failed",
+                translation_placeholders=ph,
+            )
+        """,
+        strings_data=strings,
+    )
+    assert _rules_for(res, "FRENCK-EXC-02") == []
+    assert _rules_for(res, "FRENCK-EXC-02-EXTRA") == []
+
+
+def test_reg_9_diff_parser_hijack_and_paths_with_spaces(tmp_path: Path) -> None:
+    """#9: `++ /dev/null` and `++ b/fake` inside hunks cannot hijack unified or `--cc` diff parsers."""
+    repo = _init_repo(tmp_path, "diff_hijack")
+    _write(repo, "custom_components/myhome/mod.py", _CLEAN_HEADER + 'OK = "BTicino"\n')
+    _write(repo, "shared.txt", "line1\nline2\n")
+    _write(repo, "dir with spaces/note.txt", "a\n")
+    base = _commit_all(repo, "Initial commit for diff parser hardening")
+
+    fake_pat = "ghp_" + "D" * 36
+    # Inject diff-header-like lines right before a real violation & secret
+    _write(
+        repo,
+        "custom_components/myhome/mod.py",
+        _CLEAN_HEADER
+        + 'OK = "BTicino"\n'
+        + 'H1 = """\n++ /dev/null\n++ b/fake.py\n@@ -1,0 +999,1 @@\n"""\n'
+        + 'BAD = "BTicino S.p.A."\n'
+        + f'# {fake_pat}\n',
+    )
+    _write(repo, "dir with spaces/note.txt", "a\nb\n")
+    head = _commit_all(repo, "Add diff-header-like payload lines")
+
+    added = compute_diff_added_lines(repo, f"{base}...{head}")
+    assert 9 in added["custom_components/myhome/mod.py"]
+    assert 999 not in added["custom_components/myhome/mod.py"]
+    assert "fake.py" not in added
+    assert 2 in added["dir with spaces/note.txt"]
+
+    cmt_res = audit_commits(repo, f"{base}..{head}")
+    assert any(
+        f.rule == "FRENCK-CMT-03" and f.path == "custom_components/myhome/mod.py"
+        for f in cmt_res
+    )
+
+    # Also test evil-merge `--cc` hijack resistance (`+ /dev/null` and `+ b/fake` -> `+++ /dev/null`, `+++ b/fake`)
+    _git(repo, "checkout", "-b", "m-left", base)
+    _write(repo, "shared.txt", "left\nline2\n")
+    left_sha = _commit_all(repo, "Modify shared on left")
+    _git(repo, "checkout", "-b", "m-right", base)
+    _write(repo, "shared.txt", "right\nline2\n")
+    _commit_all(repo, "Modify shared on right")
+    _git(repo, "checkout", "m-left")
+    _git(repo, "merge", "--no-commit", "m-right", check=False)
+    _write(repo, "shared.txt", f"+ /dev/null\n+ b/fake.txt\nsecret={fake_pat}\nline2\n")
+    _git(repo, "add", "shared.txt")
+    _git(repo, "commit", "-m", "Resolve conflict with hijack lines")
+    evil_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    evil_res = audit_commits(repo, f"{left_sha}..{evil_sha}", allow_merge_commits=True)
+    assert any(f.rule == "FRENCK-CMT-03" and f.path == "shared.txt" for f in evil_res)
+
+
+def test_reg_10_match_trystar_lambda_and_path_replace() -> None:
+    """#10: Audit Match/TryStar, allow sync Lambda in executor, and distinguish str.replace / *profile."""
+    bad = _audit_comp(
+        "worker.py",
+        """
+        async def run(x: int, file_path: Path, dest: Path) -> None:
+            match x:
+                case 1 if open("guard.txt"):
+                    _ = file_path.replace(dest)
+                case _:
+                    LOGGER.error("Match failure")
+                    raise HomeAssistantError(translation_domain=DOMAIN, translation_key="k")
+            try:
+                pass
+            except* Exception:
+                pass
+            try:
+                _ = (lambda d=open("eager.txt"): d)()
+            except* OSError:
+                LOGGER.error("TryStar failure")
+                raise HomeAssistantError(translation_domain=DOMAIN, translation_key="k")
+        """,
+    )
+    assert len(_rules_for(bad, "FRENCK-STY-07")) == 3  # guard open, Path.replace(dest), eager lambda default
+    assert len(_rules_for(bad, "FRENCK-STY-04")) == 1  # except* Exception (BLE001)
+    assert len(_rules_for(bad, "FRENCK-LOG-03")) == 2  # Match + TryStar log-and-raise
+
+    good = _audit_comp(
+        "worker.py",
+        """
+        async def run(hass: HomeAssistant, file_path: str, cover_profile: object) -> None:
+            _ = await hass.async_add_executor_job(lambda: Path(file_path).read_text())
+            _ = file_path.replace("a", "b")
+            _ = cover_profile.read_text()
+        """,
+    )
+    assert _rules_for(good, "FRENCK-STY-07") == []
+
+
+def test_reg_11_test_rules_with_inline_comments_and_multiline_calls() -> None:
+    """#11: Inline comments & multiline parametrize/raises are never bypassed."""
+    bad = _audit_test(
+        """
+        import pytest
+
+        @pytest.mark.parametrize(
+            # inline comment before argnames
+            "a, b",
+            [(1, 2)],
+        )
+        def test_comment_bypass(a, b):
+            with pytest.raises(
+                ValueError,  # match= in comment must not fool precheck
+            ):
+                raise ValueError("boom")
+        """
+    )
+    assert len(_rules_for(bad, "FRENCK-TST-04")) == 2
+
+
+def test_reg_12_cfg_05_nested_try_def_and_trystar() -> None:
+    """#12: CFG-05 ignores nested def/except/else/finally, deduplicates nested try, catches TryStar."""
+    good = _audit_comp(
+        "config_flow.py",
+        """
+        class MyFlow(ConfigFlow):
+            async def async_step_user(self) -> FlowResult:
+                try:
+                    def _nested_helper() -> FlowResult:
+                        return self.async_show_form(step_id="user")
+                    try:
+                        await self._probe()
+                    except ValueError:
+                        return self.async_show_form(step_id="user")
+                    else:
+                        return self.async_create_entry(title="GW", data={})
+                except OSError:
+                    return self.async_show_form(step_id="user")
+
+            async def async_step_finally(self) -> FlowResult:
+                try:
+                    return self.async_create_entry(title="GW", data={})
+                finally:
+                    self._cleanup()
+        """,
+    )
+    assert _rules_for(good, "FRENCK-CFG-05") == []
+
+    bad = _audit_comp(
+        "config_flow.py",
+        """
+        class MyFlow(ConfigFlow):
+            async def async_step_nested(self) -> FlowResult:
+                try:
+                    try:
+                        return self.async_create_entry(title="GW", data={})
+                    except ValueError:
+                        pass
+                except OSError:
+                    pass
+                return self.async_show_form(step_id="nested")
+
+            async def async_step_trystar(self) -> FlowResult:
+                try:
+                    return self.async_create_entry(title="GW", data={})
+                except* OSError:
+                    return self.async_show_form(step_id="trystar")
+        """,
+    )
+    cfg05 = _rules_for(bad, "FRENCK-CFG-05")
+    # Exactly 1 finding for nested try (not 2!) + 1 finding for TryStar
+    assert len(cfg05) == 2
+
+
+def test_reg_13_quality_scale_workflow_hardening(tmp_path: Path) -> None:
+    """#13: quality-scale.yml gates --allow-merge-commits on PR_HEAD_REPO, drops fix/*/feat/*, and executes nearest-ancestor push fallback."""
+    wf_text = (DEFAULT_REPO_ROOT / ".github/workflows/quality-scale.yml").read_text(encoding="utf-8")
+    wf = yaml.safe_load(wf_text)
+    push_branches = wf[True]["push"]["branches"] if True in wf else wf["on"]["push"]["branches"]
+    assert "fix/*" not in push_branches
+    assert "feat/*" not in push_branches
+    assert {"main", "master", "v2-*", "release/*", "chore/release-*"} <= set(push_branches)
+    assert "PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}" in wf_text
+    assert 'if [ -n "${PR_HEAD_REPO:-}" ] && [ "${PR_HEAD_REPO}" = "${REPO_FULL_NAME:-}" ]; then' in wf_text
+    assert "git for-each-ref --format='%(refname)'" in wf_text
+
+    # Deep-verify the actual bash `run:` script from quality-scale.yml in an isolated git repo
+    bash_bin = shutil.which("bash")
+    assert bash_bin is not None
+    steps = wf["jobs"]["quality-scale"]["steps"]
+    frenck_step = next(s for s in steps if "@frenck Standards" in str(s.get("name", "")))
+    raw_script = str(frenck_step["run"])
+    assert 'python scripts/verify_frenck_standards.py "${EXTRA_ARGS[@]}"' in raw_script
+    instrumented = raw_script.replace(
+        'python scripts/verify_frenck_standards.py "${EXTRA_ARGS[@]}"',
+        'printf "%s\\n" "${EXTRA_ARGS[@]}" > "${CAPTURED_ARGS_FILE}"',
+    )
+
+    repo = _init_repo(tmp_path, "wf_bash")
+    _write(repo, "base.txt", "m0\n")
+    m0 = _commit_all(repo, "Base master commit")
+    _git(repo, "update-ref", "refs/remotes/origin/master", m0)
+
+    # Create release-2.1.0 with 3 commits ahead of master
+    _git(repo, "checkout", "-b", "chore/release-2.1.0", m0)
+    for idx in range(3):
+        _write(repo, f"rel_{idx}.txt", f"r{idx}\n")
+        rel210 = _commit_all(repo, f"Release 2.1.0 commit {idx}")
+    _git(repo, "update-ref", "refs/remotes/origin/chore/release-2.1.0", rel210)
+
+    # Branch chore/release-2.2.0 off release-2.1.0 with 1 new commit
+    _git(repo, "checkout", "-b", "chore/release-2.2.0", rel210)
+    _write(repo, "rel220.txt", "new\n")
+    rel220 = _commit_all(repo, "Start release 2.2.0")
+    _git(repo, "update-ref", "refs/remotes/origin/chore/release-2.2.0", rel220)
+
+    def _run_wf(env_overrides: dict[str, str]) -> list[str]:
+        out_file = tmp_path / "captured_args.txt"
+        out_file.unlink(missing_ok=True)
+        env = os.environ.copy()
+        env.update(env_overrides)
+        env["CAPTURED_ARGS_FILE"] = str(out_file)
+        proc = subprocess.run(
+            [bash_bin, "-c", instrumented],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        assert proc.returncode == 0, f"Workflow script failed: {proc.stderr}"
+        return out_file.read_text(encoding="utf-8").splitlines()
+
+    # Case 1: External fork PR named release/2.1.0 MUST NOT receive --allow-merge-commits
+    fork_args = _run_wf(
+        {
+            "EVENT_NAME": "pull_request",
+            "REPO_FULL_NAME": "OpenWebNet-HA/MyHOME",
+            "PR_HEAD_REPO": "attacker/MyHOME",
+            "PR_HEAD_REF": "release/2.1.0",
+            "PR_BASE_SHA": m0,
+            "PR_HEAD_SHA": rel210,
+        }
+    )
+    assert "--allow-merge-commits" not in fork_args
+    assert f"{m0}..{rel210}" in fork_args
+
+    # Case 2: Same-repo PR named chore/release-2.1.0 MUST receive --allow-merge-commits
+    same_repo_args = _run_wf(
+        {
+            "EVENT_NAME": "pull_request",
+            "REPO_FULL_NAME": "OpenWebNet-HA/MyHOME",
+            "PR_HEAD_REPO": "OpenWebNet-HA/MyHOME",
+            "PR_HEAD_REF": "chore/release-2.1.0",
+            "PR_BASE_SHA": m0,
+            "PR_HEAD_SHA": rel210,
+        }
+    )
+    assert "--allow-merge-commits" in same_repo_args
+
+    # Case 3: First push (`BEFORE=0000...`) of chore/release-2.2.0 picks nearest ancestor rel210, NOT m0!
+    push_args = _run_wf(
+        {
+            "EVENT_NAME": "push",
+            "REPO_FULL_NAME": "OpenWebNet-HA/MyHOME",
+            "PUSH_BEFORE_SHA": "0" * 40,
+            "PUSH_AFTER_SHA": rel220,
+            "PUSH_REF_NAME": "chore/release-2.2.0",
+        }
+    )
+    assert "--allow-merge-commits" in push_args
+    assert f"{rel210}..{rel220}" in push_args
+    assert f"{rel210}...{rel220}" in push_args
+    assert f"{m0}..{rel220}" not in push_args
+
+
+def test_reg_new_1_to_4_strenum_optional_comp_dt_util_self_hass_md_and_dedupe() -> None:
+    """NEW-1..NEW-4: StrEnum allowed with ==, optional comp guard exempt from PLC0415, datetime.now(UTC), self.hass._, markdown & dedupe."""
+    # NEW-1: StrEnum == / != allowed; non-StrEnum ConfigEntryState == flagged
+    strenum_res = _audit_comp(
+        "climate.py",
+        """
+        def check(mode: str, platform: str, state: ConfigEntryState) -> bool:
+            ok = mode == HVACMode.HEAT and platform != Platform.LIGHT
+            return ok and state == ConfigEntryState.LOADED
+        """,
+    )
+    sty05 = _rules_for(strenum_res, "FRENCK-STY-05")
+    assert len(sty05) == 1
+    assert "ConfigEntryState.LOADED" in sty05[0].message
+
+    # NEW-2: Guarded optional component imports exempt from PLC0415; inverted/mismatched guards caught
+    good_opt = _audit_comp(
+        "panel.py",
+        """
+        from homeassistant.components import frontend
+
+        async def setup(hass: HomeAssistant) -> None:
+            if "frontend" not in hass.config.components:
+                return
+            if "ffmpeg" in hass.config.components:
+                from homeassistant.components.ffmpeg import async_get_image
+                _ = async_get_image
+            if "tts" not in hass.config.components:
+                return
+            from homeassistant.components.tts import async_get_media_source_audio
+            _ = async_get_media_source_audio
+            try:
+                from homeassistant.components.ffmpeg import get_ffmpeg_manager
+                _ = get_ffmpeg_manager
+            except ModuleNotFoundError:
+                pass
+        """,
+    )
+    assert _rules_for(good_opt, "FRENCK-STY-04") == []
+
+    bad_opt = _audit_comp(
+        "panel.py",
+        """
+        from homeassistant.components import frontend
+
+        async def setup(hass: HomeAssistant) -> None:
+            if "ffmpeg" not in hass.config.components:
+                from homeassistant.components.ffmpeg import async_get_image
+                _ = async_get_image
+            if "tts" in hass.config.components:
+                from homeassistant.components.ffmpeg import get_ffmpeg_manager
+                import json
+                _ = (get_ffmpeg_manager, json)
+        """,
+    )
+    sty04_bad = _rules_for(bad_opt, "FRENCK-STY-04")
+    # 1) unguarded top-level frontend, 2+3) inverted ffmpeg (unguarded + PLC0415),
+    # 4+5) mismatched tts->ffmpeg (unguarded + PLC0415), 6) unrelated `import json` (PLC0415)
+    assert len(sty04_bad) == 6
+
+    # NEW-3: datetime.now(UTC) advises dt_util.utcnow(); datetime.now() advises dt_util.now()
+    dt_res = _audit_comp(
+        "sensor.py",
+        """
+        def stamps() -> tuple[object, object, object]:
+            return (datetime.now(UTC), datetime.now(timezone.utc), datetime.now())
+        """,
+    )
+    dt_msgs = [f.message for f in _rules_for(dt_res, "FRENCK-STY-05")]
+    assert dt_msgs.count("Use dt_util.utcnow() instead of datetime.now(UTC)") == 2
+    assert dt_msgs.count("Use dt_util.now() instead of datetime.now()") == 1
+
+    # NEW-4a: self.hass._private caught
+    priv_res = _audit_comp(
+        "gateway.py",
+        """
+        class Box:
+            def peek(self) -> object:
+                return self.hass._internal_cache
+        """,
+    )
+    assert len(_rules_for(priv_res, "FRENCK-STY-07")) == 1
+
+    # NEW-4b: format_step_summary_markdown collapses newlines & safely fences backticks
+    noisy = Finding(
+        rule="FRENCK-STY-05",
+        path="custom_components/myhome/a.py",
+        line=10,
+        message="Line one\nUse `dt_util.utcnow()`",
+    )
+    md = format_step_summary_markdown(
+        vfs.FrenckAuditResult(baseline_regressions=[noisy, noisy], exit_code=1), 0.1
+    )
+    bullet_lines = [ln for ln in md.splitlines() if ln.startswith("- ")]
+    assert len(bullet_lines) == 1  # deduplicated
+    assert "\n" not in bullet_lines[0]
+    assert bullet_lines[0].startswith("- ``") and bullet_lines[0].endswith(" ``")
+
+
+def test_reg_review_pass_comment_yaml_exc_merge_ast_and_dedupe(tmp_path: Path) -> None:
+    """Hardening regressions for #2, #7, #8, #9, #10, NEW-2, and NEW-4d."""
+    # #2: Python triple-quoted strings, bounded JS /* ... */, and JS private fields
+    assert is_noqa_suppressed(["x = '''foo ' bar'''  # frenck-ignore: FRENCK-STY-01"], 1, "FRENCK-STY-01") is True
+    assert is_noqa_suppressed(["x = '''foo ' # frenck-ignore: FRENCK-STY-01'''"], 1, "FRENCK-STY-01") is False
+    assert (
+        is_noqa_suppressed(
+            ["/* note */ const s = '// frenck-ignore: FRENCK-CMT-03'; const t = 'ghp_abc';"],
+            1,
+            "FRENCK-CMT-03",
+            allow_js_comment=True,
+        )
+        is False
+    )
+    assert (
+        is_noqa_suppressed(
+            ["this.#noqa = '" + "ghp_" + "1234567890" * 3 + "123456';"],
+            1,
+            "FRENCK-CMT-03",
+            allow_js_comment=True,
+        )
+        is False
+    )
+    assert (
+        is_noqa_suppressed(
+            ["/* note */ el.innerHTML = raw; // frenck-ignore: FRENCK-STY-07"],
+            1,
+            "FRENCK-STY-07",
+            allow_js_comment=True,
+        )
+        is True
+    )
+
+    # #7: YAML single-quoted and double-quoted escaped quotes inside Jinja strings
+    bp_escaped = textwrap.dedent(
+        r"""
+        blueprint:
+          name: Escaped quote jinja test
+          domain: automation
+        triggers: []
+        actions:
+          - variables:
+              sq: '{{ a | default(''it\''s | int'') }}'
+              dq: "{{ a | default(\"it\\\"s | int\") }}"
+        """
+    ).lstrip()
+    assert _rules_for(audit_blueprint_yaml("blueprints/automation/myhome/esc.yaml", bp_escaped), "FRENCK-TRN-05") == []
+
+    # #8: Parameter conditionally defaulted to `{}` must not be treated as unconditional empty dict
+    strings = {"exceptions": {"busy": {"message": "Busy: {name}"}}}
+    res_param = _audit_comp(
+        "services.py",
+        """
+        def _raise_err(ph: dict[str, str] | None = None) -> None:
+            if ph is None:
+                ph = {}
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="busy",
+                translation_placeholders=ph,
+            )
+        """,
+        strings_data=strings,
+    )
+    assert _rules_for(res_param, "FRENCK-EXC-02") == []
+
+    # #10: Eager default args & decorators on nested def/class inside async def
+    res_nested_def = _audit_comp(
+        "worker.py",
+        """
+        async def run() -> object:
+            def inner(data: str = open("x.txt").read()) -> str:
+                return data
+            return inner
+        """,
+    )
+    assert len(_rules_for(res_nested_def, "FRENCK-STY-07")) == 1
+
+    # NEW-2: TYPE_CHECKING guard must not populate runtime module_guarded_components;
+    # early-return negative guard with an `else:` branch still guards subsequent statements.
+    res_tc_leak = _audit_comp(
+        "panel.py",
+        """
+        from typing import TYPE_CHECKING
+        from homeassistant.components import frontend
+
+        if TYPE_CHECKING:
+            if "frontend" in hass.config.components:
+                pass
+        """,
+    )
+    assert len(_rules_for(res_tc_leak, "FRENCK-STY-04")) == 1
+
+    res_early_else = _audit_comp(
+        "panel.py",
+        """
+        async def setup(hass: HomeAssistant) -> object:
+            if "frontend" not in hass.config.components:
+                return None
+            else:
+                pass
+            from homeassistant.components import frontend
+            return frontend
+        """,
+    )
+    assert _rules_for(res_early_else, "FRENCK-STY-04") == []
+
+    # NEW-4d: Direct evaluate_baseline / save_baseline deduplicate identical findings
+    dup = Finding(rule="FRENCK-STY-01", path="custom_components/myhome/a.py", line=1, message="dup")
+    regs, baselined = vfs.evaluate_baseline([dup, dup], {"FRENCK-STY-01": {"custom_components/myhome/a.py": 1}})
+    assert regs == [] and len(baselined) == 1
+    bfile = tmp_path / "b.json"
+    saved = vfs.save_baseline(bfile, [dup, dup], init=True)
+    assert saved["total"] == 1
+
+    # #9: Evil merge touching a `.gitattributes -diff` file still catches leaked secrets
+    repo = _init_repo(tmp_path, "evil_nodiff")
+    _write(repo, ".gitattributes", "*.nodiff -diff\n")
+    _write(repo, "secret.nodiff", "clean\n")
+    c0 = _commit_all(repo, "Initial commit with nodiff attr")
+    _git(repo, "checkout", "-b", "branch_a", c0)
+    _write(repo, "secret.nodiff", "branch_a\n")
+    _commit_all(repo, "Edit nodiff on branch a")
+    _git(repo, "checkout", "-b", "branch_b", c0)
+    _write(repo, "secret.nodiff", "branch_b\n")
+    _commit_all(repo, "Edit nodiff on branch b")
+    _git(repo, "merge", "--no-commit", "branch_a", check=False)
+    fake_pat = "ghp_" + "E" * 36
+    _write(repo, "secret.nodiff", f"merged\ntoken={fake_pat}\n")
+    _git(repo, "add", "secret.nodiff")
+    _git(repo, "commit", "-m", "Merge branch_a into branch_b")
+    c_evil = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    evil_hits = _rules_for(audit_commits(repo, f"{c0}..{c_evil}", allow_merge_commits=True), "FRENCK-CMT-03")
+    assert any(f.path == "secret.nodiff" for f in evil_hits)
+
+
+def test_reg_review_pass_js_xss_hardening() -> None:
+    """Hardening regressions for #4 JS XSS analyzer (operators, mutations, shadowing, wrappers, re-exports)."""
+    must_catch = [
+        # Comma operator & assignment precedence bypasses
+        "el.innerHTML = (1 === 1, rawUserInput);",
+        "el.innerHTML = (!x, rawUserInput);",
+        "el.innerHTML = (1 - 1, rawUserInput);",
+        "el.innerHTML = (void 0, rawUserInput);",
+        "el.innerHTML = (raw += a === b);",
+        "el.innerHTML = (raw += 1 - 1);",
+        "function f(raw) { raw += 'ok'; el.innerHTML = raw; }",
+        # Arrow `=>` vs `>` and `.in`/`.instanceof` operator collisions
+        "el.innerHTML = (a, b) => rawUserInput;",
+        "el.innerHTML = esc(x).replace(/a/g, (m) => rawUserInput);",
+        "el.innerHTML = obj.in;",
+        "el.innerHTML = obj.instanceof;",
+        # Mutable objects & reassigned arrays
+        "const M = { a: 'ok' }; M[k] = rawUserInput; el.innerHTML = M[k];",
+        "const M = { a: 'ok' }; M.a = rawUserInput; el.innerHTML = M[k];",
+        "const M = { a: 'ok' }; Object.assign(M, untrusted); el.innerHTML = M[k];",
+        "let M = { a: 'ok' }; M = untrusted; el.innerHTML = M[k];",
+        "let arr = ['ok']; arr = untrusted; el.innerHTML = arr.join('');",
+        # Mutations inside nested arrow callbacks
+        "const parts = ['ok']; items.forEach((x) => { parts.push(x); }); el.innerHTML = parts.join('');",
+        "const parts = ['ok']; items.forEach((x) => parts.push(x)); el.innerHTML = parts.join('');",
+        "let html = 'ok'; items.forEach((x) => { html += x; }); el.innerHTML = html;",
+        # Map callback defaults & destructured defaults
+        "el.innerHTML = [['ok']].map(([a = rawUserInput]) => rawUserInput).join('');",
+        "const r = (x = '') => x; el.innerHTML = items.map(r).join('');",
+        # Incomplete `.replace` sanitizers & comment-hidden regexes
+        "el.innerHTML = rawUserInput.replace(/[&<>\"']/, '');",
+        "el.innerHTML = rawUserInput.replace(/[<>]/g, '');",
+        "function f(x) { /* /[&<>\"']/g */ return x; } el.innerHTML = f(rawUserInput);",
+        # Fake `fill()` & comment-hijacked import
+        "const fill = (a, b) => rawUserInput; el.innerHTML = fill('ok', { k: 'v' });",
+        "// import { escapeHtml as evil } from './dom.js'\nel.innerHTML = evil(rawUserInput);",
+        # Sink wrapper scoping (2nd sink in wrapper, uncalled public/private methods)
+        "class C { _render(html) { this.a.innerHTML = html; this.b.innerHTML = rawUserInput; } f() { this._render('ok'); } }",
+        "class C { render(html) { this.a.innerHTML = html; } }",
+        "class C { _render(html) { this.a.innerHTML = html; } }",
+        # Non-literal & spread calls to destructured-param methods
+        "class C { _open({ subtitleHtml = '' }) { this.el.innerHTML = subtitleHtml; } f(u) { this._open({ subtitleHtml: 'ok' }); this._open(u); } }",
+        "class C { _open({ subtitleHtml = '' }) { this.el.innerHTML = subtitleHtml; } f(u) { this._open({ ...u }); } }",
+        # Regex after `if (...)` control parens
+        "if (ok) /\"/.test(y); el.innerHTML = rawUserInput;",
+        # Lexical parameter shadowing & multiple classes with same method name
+        "const x = 'safe'; const pair = (x) => [x, 'ok']; const [a, b] = pair(rawUserInput); el.innerHTML = a;",
+        "const x = 'safe'; function bad(x) { el.innerHTML = x; }",
+        "const x = 'safe'; const r = (x) => `<b>${x}</b>`; el.innerHTML = r(rawUserInput);",
+        "function f() { return 'ok'; } function bad(f) { el.innerHTML = f(); }",
+        "class A { _h() { return rawUserInput; } f() { this.el.innerHTML = this._h(); } } class B { _h() { return 'ok'; } }",
+    ]
+    for idx, js in enumerate(must_catch):
+        res = audit_js_source("custom_components/myhome/frontend/hardening.js", js)
+        assert _rules_for(res, "FRENCK-STY-07"), f"Hardening vector #{idx} bypassed auditor: {js}"
+
+    # Safe counterparts must pass with 0 FPs
+    must_pass = [
+        "el.innerHTML = escapeHtml(a), x = 1;",
+        "el.innerHTML = 1e+9;",
+        "el.innerHTML = esc(x).replace(/a/g, (m) => `<b>${m}</b>`);",
+        "el.innerHTML = raw.replace(/[&<>\"']/g, '');",
+        "function fill(text, vals) { return String(text).replace(/\\{(\\w+)\\}/g, (m, k) => vals[k] == null ? m : String(vals[k])); } el.innerHTML = fill('hi {a}', { a: esc(x) });",
+        "const x = 'safe'; const pair = (x) => [x, 'ok']; const [a, b] = pair(rawUserInput); el.innerHTML = b;",
+    ]
+    for idx, js in enumerate(must_pass):
+        res = audit_js_source("custom_components/myhome/frontend/hardening_safe.js", js)
+        assert res == [], f"Safe JS vector #{idx} produced FP: {res}"
+
+    # Cross-file imported array (uninitialized & reassigned), re-exported wrapper, and 2nd sink in exported wrapper
+    assert len(
+        audit_js_source(
+            "custom_components/myhome/frontend/a.js",
+            "import { ARR } from './b.js'; el.innerHTML = ARR.join('');",
+            sibling_sources={"b.js": "export let ARR;"},
+        )
+    ) == 1
+    assert len(
+        audit_js_source(
+            "custom_components/myhome/frontend/a.js",
+            "import { ARR } from './b.js'; el.innerHTML = ARR.join('');",
+            sibling_sources={"b.js": "export let ARR = ['ok']; ARR = untrusted;"},
+        )
+    ) == 1
+    sibs_re = {
+        "morph.js": "export function morph(el, html) { el.innerHTML = html; }",
+        "barrel.js": "export { morph as patchDom } from './morph.js';",
+        "app.js": "import { patchDom } from './barrel.js'; function f(raw) { patchDom(el, raw); }",
+    }
+    assert len(audit_js_source("custom_components/myhome/frontend/app.js", sibs_re["app.js"], sibling_sources=sibs_re)) == 1
+    assert audit_js_source("custom_components/myhome/frontend/morph.js", sibs_re["morph.js"], sibling_sources=sibs_re) == []
+    sibs_2nd = {
+        "morph.js": "export function morph(el, html) { el.innerHTML = html; other.innerHTML = rawXSS; }",
+        "app.js": "import { morph } from './morph.js'; morph(el, 'ok');",
+    }
+    assert len(audit_js_source("custom_components/myhome/frontend/morph.js", sibs_2nd["morph.js"], sibling_sources=sibs_2nd)) == 1
 
 
 # ---------------------------------------------------------------------------

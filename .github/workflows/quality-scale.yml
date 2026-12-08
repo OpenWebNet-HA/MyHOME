@@ -8,7 +8,7 @@ name: Integration Quality Scale
 
 on:
   push:
-    branches: [main, master, "v2-*", "fix/*", "feat/*", "release/*", "chore/release-*"]
+    branches: [main, master, "v2-*", "release/*", "chore/release-*"]
   pull_request:
     branches: [main, master, "v2-*", "release/*", "chore/release-*"]
   schedule:
@@ -58,11 +58,14 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
+          REPO_FULL_NAME: ${{ github.repository }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_HEAD_REF: ${{ github.head_ref }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
           PUSH_AFTER_SHA: ${{ github.sha }}
+          PUSH_REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           EXTRA_ARGS=(--tree --require-ruff --step-summary)
@@ -83,11 +86,13 @@ jobs:
               HEAD_COMMIT=""
             fi
             if [ -n "${BASE}" ] && [ "${BASE}" != "${HEAD_COMMIT}" ]; then
-              case "${PR_HEAD_REF:-}" in
-                release/*|chore/release-*|v2-*)
-                  EXTRA_ARGS+=(--allow-merge-commits)
-                  ;;
-              esac
+              if [ -n "${PR_HEAD_REPO:-}" ] && [ "${PR_HEAD_REPO}" = "${REPO_FULL_NAME:-}" ]; then
+                case "${PR_HEAD_REF:-}" in
+                  release/*|chore/release-*|v2-*)
+                    EXTRA_ARGS+=(--allow-merge-commits)
+                    ;;
+                esac
+              fi
               EXTRA_ARGS+=(--commits "${BASE}..${HEAD_COMMIT}" --diff "${DIFF_RANGE}")
             fi
           elif [ "${EVENT_NAME:-}" = "push" ]; then
@@ -98,8 +103,30 @@ jobs:
                && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null \
                && git merge-base --is-ancestor "${PUSH_BEFORE_SHA}" "${HEAD_COMMIT}" 2>/dev/null; then
               BASE="${PUSH_BEFORE_SHA}"
-            elif git rev-parse --verify refs/remotes/origin/master >/dev/null 2>&1; then
-              BASE="$(git merge-base refs/remotes/origin/master "${HEAD_COMMIT}" || true)"
+            else
+              BEST_DIST=""
+              SELF_REMOTE_REF="refs/remotes/origin/${PUSH_REF_NAME:-}"
+              while IFS= read -r cand_ref; do
+                [ -n "${cand_ref}" ] || continue
+                [ "${cand_ref}" = "${SELF_REMOTE_REF}" ] && continue
+                MB="$(git merge-base "${cand_ref}" "${HEAD_COMMIT}" 2>/dev/null || true)"
+                [ -n "${MB}" ] || continue
+                if [ "${MB}" = "${HEAD_COMMIT}" ]; then
+                  BASE="${MB}"
+                  BEST_DIST=0
+                  break
+                fi
+                DIST="$(git rev-list --count "${MB}..${HEAD_COMMIT}" 2>/dev/null || true)"
+                if [ -n "${DIST}" ] && { [ -z "${BEST_DIST}" ] || [ "${DIST}" -lt "${BEST_DIST}" ]; }; then
+                  BEST_DIST="${DIST}"
+                  BASE="${MB}"
+                fi
+              done < <(git for-each-ref --format='%(refname)' \
+                refs/remotes/origin/master \
+                refs/remotes/origin/main \
+                'refs/remotes/origin/release/*' \
+                'refs/remotes/origin/chore/release-*' \
+                'refs/remotes/origin/v2-*')
             fi
             if [ -n "${BASE}" ] && [ "${BASE}" != "${HEAD_COMMIT}" ]; then
               EXTRA_ARGS+=(--allow-merge-commits --commits "${BASE}..${HEAD_COMMIT}" --diff "${BASE}...${HEAD_COMMIT}")

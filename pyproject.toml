@@ -104,7 +104,7 @@ exclude = [
 
 [tool.ruff.lint]
 logger-objects = ["custom_components.myhome.const.LOGGER"]
-external = ["BLE001", "PLC0415", "S310", "SLF001", "FRENCK"]
+external = ["BLE001", "PLC0415", "S310", "SLF001"]
 select = [
     "E",
     "F",

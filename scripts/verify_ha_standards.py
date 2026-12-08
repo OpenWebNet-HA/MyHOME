@@ -1534,7 +1534,12 @@ def check_ruff_standards(checker: StandardsChecker, *, require_ruff: bool = Fals
     python_cmd = [sys.executable, "-m", "ruff", "check", *targets]
     try:
         candidate = subprocess.run(
-            python_cmd, capture_output=True, text=True, cwd=str(ROOT_DIR)
+            python_cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=str(ROOT_DIR),
         )
         if candidate.returncode == 0 or "No module named ruff" not in candidate.stderr:
             res = candidate
@@ -1549,6 +1554,8 @@ def check_ruff_standards(checker: StandardsChecker, *, require_ruff: bool = Fals
                     [ruff_bin, "check", *targets],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     cwd=str(ROOT_DIR),
                 )
             except FileNotFoundError:
