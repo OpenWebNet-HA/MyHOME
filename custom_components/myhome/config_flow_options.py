@@ -20,6 +20,7 @@ from .const import (
     CONF_AUTO_JOIN_STREAMING,
     CONF_BROADCAST_RESYNC,
     CONF_CLEAR_PASSWORD,
+    CONF_FIRMWARE,
     CONF_GENERATE_EVENTS,
     CONF_IGNORED_ADDRESSES,
     CONF_OWN_PASSWORD,
@@ -34,7 +35,12 @@ from .const import (
     IDENTIFICATION_MANUAL,
     SUPPORTED_GATEWAY_MODELS,
 )
-from .gateway import command_session_default, command_session_limit
+from .gateway import (
+    async_delete_unsupported_gateway_issue,
+    command_session_default,
+    command_session_limit,
+    gateway_remote_blocked_whos,
+)
 from .ignored import validate_ignored_addresses
 from .topology import (
     entry_for_mac,
@@ -232,6 +238,14 @@ class MyhomeOptionsFlowHandler(
                     self.hass.config_entries.async_update_entry(
                         self.config_entry, **update_kwargs
                     )
+                    if not gateway_remote_blocked_whos(
+                        self.data.get(CONF_NAME),
+                        self.data.get(CONF_HOST),
+                        self.data.get(CONF_FIRMWARE),
+                    ):
+                        async_delete_unsupported_gateway_issue(
+                            self.hass, self.config_entry.entry_id
+                        )
                     # OptionsFlowWithReload only schedules a reload when entry.options
                     # change. When only connection data changed (host, password, model)
                     # and options remain identical, schedule reload explicitly so the
