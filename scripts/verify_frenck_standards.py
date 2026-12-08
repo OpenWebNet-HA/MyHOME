@@ -35,12 +35,14 @@ import json
 import multiprocessing
 import os
 import re
+import secrets
 import shutil
 import string
 import subprocess
 import sys
 import threading
 import time
+import tokenize
 import zlib
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
@@ -150,128 +152,190 @@ HA_ENTITY_BASES: Final[frozenset[str]] = frozenset(
     }
 )
 
-# Explicit table of active Home Assistant base-entity `_attr_*` properties
-# (intentionally excludes removed legacy properties such as LightEntity.color_temp)
-HA_BASE_ENTITY_ATTR_PROPS: Final[frozenset[str]] = frozenset(
-    {
-        # Entity
-        "assumed_state",
-        "attribution",
-        "available",
-        "device_class",
-        "device_info",
-        "entity_category",
-        "entity_picture",
-        "entity_registry_enabled_default",
-        "entity_registry_visible_default",
-        "extra_state_attributes",
-        "force_update",
-        "has_entity_name",
-        "icon",
-        "name",
-        "should_poll",
-        "supported_features",
-        "translation_key",
-        "unique_id",
-        "unit_of_measurement",
-        # BinarySensor / Switch / Light
-        "is_on",
-        "brightness",
-        "color_mode",
-        "color_temp_kelvin",
-        "effect",
-        "effect_list",
-        "hs_color",
-        "max_color_temp_kelvin",
-        "min_color_temp_kelvin",
-        "rgb_color",
-        "rgbw_color",
-        "rgbww_color",
-        "supported_color_modes",
-        "xy_color",
-        # Cover
-        "current_cover_position",
-        "current_cover_tilt_position",
-        "is_closed",
-        "is_closing",
-        "is_opening",
-        # Climate
-        "current_humidity",
-        "current_temperature",
-        "fan_mode",
-        "fan_modes",
-        "hvac_action",
-        "hvac_mode",
-        "hvac_modes",
-        "max_humidity",
-        "max_temp",
-        "min_humidity",
-        "min_temp",
-        "preset_mode",
-        "preset_modes",
-        "swing_mode",
-        "swing_modes",
-        "target_humidity",
-        "target_temperature",
-        "target_temperature_high",
-        "target_temperature_low",
-        "target_temperature_step",
-        "temperature_unit",
-        # Sensor
-        "last_reset",
-        "native_unit_of_measurement",
-        "native_value",
-        "options",
-        "state_class",
-        "suggested_display_precision",
-        "suggested_unit_of_measurement",
-        # Number
-        "mode",
-        "native_max_value",
-        "native_min_value",
-        "native_step",
-        # MediaPlayer
-        "app_id",
-        "app_name",
-        "group_members",
-        "is_volume_muted",
-        "media_album_artist",
-        "media_album_name",
-        "media_artist",
-        "media_channel",
-        "media_content_id",
-        "media_content_type",
-        "media_duration",
-        "media_episode",
-        "media_image_remotely_accessible",
-        "media_image_url",
-        "media_playlist",
-        "media_position",
-        "media_position_updated_at",
-        "media_season",
-        "media_series_title",
-        "media_title",
-        "media_track",
-        "repeat",
-        "shuffle",
-        "sound_mode",
-        "sound_mode_list",
-        "source",
-        "source_list",
-        "state",
-        "volume_level",
-        "volume_step",
-        # AlarmControlPanel / Lock
-        "alarm_state",
-        "changed_by",
-        "code_arm_required",
-        "code_format",
-        "is_jammed",
-        "is_locked",
-        "is_locking",
-        "is_open",
-        "is_unlocking",
-    }
+# Per-platform table of active Home Assistant base-entity `_attr_*` properties
+# (verified against HA Core base classes; intentionally excludes removed legacy
+# properties such as LightEntity.color_temp and prevents cross-platform FPs such
+# as CoverEntity.is_open / SensorEntity.mode / LightEntity.options).
+HA_ENTITY_BASE_ATTR_PROPS: Final[dict[str, frozenset[str]]] = {
+    "Entity": frozenset(
+        {
+            "assumed_state",
+            "attribution",
+            "available",
+            "capability_attributes",
+            "device_class",
+            "device_info",
+            "entity_category",
+            "entity_picture",
+            "entity_registry_enabled_default",
+            "entity_registry_visible_default",
+            "extra_state_attributes",
+            "force_update",
+            "has_entity_name",
+            "icon",
+            "name",
+            "should_poll",
+            "supported_features",
+            "translation_key",
+            "translation_placeholders",
+            "unique_id",
+            "unit_of_measurement",
+        }
+    ),
+    "RestoreEntity": frozenset(),
+    "CoordinatorEntity": frozenset(),
+    "AlarmControlPanelEntity": frozenset(
+        {
+            "alarm_state",
+            "changed_by",
+            "code_arm_required",
+            "code_format",
+        }
+    ),
+    "BinarySensorEntity": frozenset({"is_on"}),
+    "ButtonEntity": frozenset(),
+    "ClimateEntity": frozenset(
+        {
+            "current_humidity",
+            "current_temperature",
+            "fan_mode",
+            "fan_modes",
+            "hvac_action",
+            "hvac_mode",
+            "hvac_modes",
+            "max_humidity",
+            "max_temp",
+            "min_humidity",
+            "min_temp",
+            "preset_mode",
+            "preset_modes",
+            "swing_horizontal_mode",
+            "swing_horizontal_modes",
+            "swing_mode",
+            "swing_modes",
+            "target_humidity",
+            "target_humidity_step",
+            "target_temperature",
+            "target_temperature_high",
+            "target_temperature_low",
+            "target_temperature_step",
+            "temperature_unit",
+        }
+    ),
+    "CoverEntity": frozenset(
+        {
+            "current_cover_position",
+            "current_cover_tilt_position",
+            "is_closed",
+            "is_closing",
+            "is_opening",
+            "supported_speeds",
+        }
+    ),
+    "EventEntity": frozenset({"event_types"}),
+    "LightEntity": frozenset(
+        {
+            "brightness",
+            "color_mode",
+            "color_temp_kelvin",
+            "effect",
+            "effect_list",
+            "hs_color",
+            "is_on",
+            "max_color_temp_kelvin",
+            "min_color_temp_kelvin",
+            "rgb_color",
+            "rgbw_color",
+            "rgbww_color",
+            "supported_color_modes",
+            "xy_color",
+        }
+    ),
+    "LockEntity": frozenset(
+        {
+            "changed_by",
+            "code_format",
+            "is_jammed",
+            "is_locked",
+            "is_locking",
+            "is_open",
+            "is_opening",
+            "is_unlocking",
+        }
+    ),
+    "MediaPlayerEntity": frozenset(
+        {
+            "app_id",
+            "app_name",
+            "group_members",
+            "is_volume_muted",
+            "media_album_artist",
+            "media_album_name",
+            "media_artist",
+            "media_channel",
+            "media_content_id",
+            "media_content_type",
+            "media_duration",
+            "media_episode",
+            "media_image_remotely_accessible",
+            "media_image_url",
+            "media_playlist",
+            "media_position",
+            "media_position_updated_at",
+            "media_season",
+            "media_series_title",
+            "media_title",
+            "media_track",
+            "repeat",
+            "shuffle",
+            "sound_mode",
+            "sound_mode_list",
+            "source",
+            "source_list",
+            "state",
+            "volume_level",
+            "volume_step",
+        }
+    ),
+    "NumberEntity": frozenset(
+        {
+            "mode",
+            "native_max_value",
+            "native_min_value",
+            "native_step",
+            "native_unit_of_measurement",
+            "native_value",
+        }
+    ),
+    "SelectEntity": frozenset({"current_option", "options"}),
+    "SensorEntity": frozenset(
+        {
+            "last_reset",
+            "native_unit_of_measurement",
+            "native_value",
+            "options",
+            "state_class",
+            "suggested_display_precision",
+            "suggested_unit_of_measurement",
+        }
+    ),
+    "SwitchEntity": frozenset({"is_on"}),
+    "UpdateEntity": frozenset(
+        {
+            "auto_update",
+            "display_precision",
+            "in_progress",
+            "installed_version",
+            "latest_version",
+            "release_summary",
+            "release_url",
+            "title",
+            "update_percentage",
+        }
+    ),
+}
+HA_BASE_ENTITY_ATTR_PROPS: Final[frozenset[str]] = frozenset().union(
+    *HA_ENTITY_BASE_ATTR_PROPS.values()
 )
 
 # Entity enum-only attributes (FRENCK-ENT-06)
@@ -729,20 +793,21 @@ _PRIVACY_MOD: Any | None = _load_privacy_module()
 # ---------------------------------------------------------------------------
 
 _FRENCK_IGNORE_RE: Final = re.compile(
-    r"(?:#|//|/\*)\s*frenck-ignore(?![A-Za-z0-9_-])(?P<colon>\s*:)?(?P<tail>.*)",
+    r"(?:#|//|/\*|\{#)[ \t]*frenck-ignore(?![A-Za-z0-9_-])(?P<colon>[ \t]*:)?",
     re.IGNORECASE,
 )
 _FRENCK_CODE_LIST_RE: Final = re.compile(
-    r"^\s*(FRENCK(?:-[A-Za-z0-9]+)*(?:\s*,\s*FRENCK(?:-[A-Za-z0-9]+)*)*)",
+    r"[ \t]*(FRENCK(?:-[A-Za-z0-9]+)*(?:[ \t]*,[ \t]*FRENCK(?:-[A-Za-z0-9]+)*)*)",
     re.IGNORECASE,
 )
 _NOQA_DIRECTIVE_RE: Final = re.compile(
-    r"#\s*noqa(?![A-Za-z0-9_-])(?P<colon>\s*:)?(?P<tail>.*)",
+    r"#[ \t]*noqa(?![A-Za-z0-9_-])(?P<colon>[ \t]*:)?",
     re.IGNORECASE,
 )
 _RUFF_CODE_LIST_RE: Final = re.compile(
-    r"^\s*([A-Za-z]+[0-9]+(?:\s*,\s*[A-Za-z]+[0-9]+)*)"
+    r"[ \t]*([A-Za-z]+[0-9]+(?:[ \t]*,[ \t]*[A-Za-z]+[0-9]+|[ \t]+[A-Z]+[0-9]+)*)"
 )
+_JS_PRIVATE_IDENT_RE: Final = re.compile(r"^#[A-Za-z_$][\w$]*\s*(?:[=;(,)]|$)")
 
 
 def _extract_comment_tail(
@@ -750,20 +815,53 @@ def _extract_comment_tail(
     *,
     allow_js_comment: bool = False,
     allow_hash_comment: bool = True,
+    yaml_mode: bool = False,
 ) -> str:
-    """Return actual comment segment(s) of ``line`` joined by ``\n``, ignoring string literals.
+    """Return actual comment segment(s) of ``line`` joined by ``\n``, ignoring string/regex literals.
 
-    Handles Python triple-quoted strings, bounded JS block comments
-    (``/* ... */`` without leaking subsequent code/strings), and ignores JS private fields
-    such as ``this.#noqa`` so non-comment code can never forge a suppression directive.
+    - JS mode (``allow_js_comment=True``): reuses ``_lex_js`` so regex literals (e.g. ``/a"b/``),
+      template literals, bounded ``/* ... */`` block comments, ``//`` line comments, and JS
+      private fields (``this.#field``) are all lexed accurately.
+    - YAML mode (``yaml_mode=True``): respects YAML ``''`` single-quote escapes, ``\"`` double-quote
+      escapes, and YAML 1.2 §6.8.1 (``#`` starts a comment only at column 0 or after whitespace).
+    - Python/default mode: handles Python triple-quoted strings (``\"\"\"`` / ``'''``), single/double
+      quoted strings with backslash escapes, and ``#`` comments.
     """
+    if allow_js_comment:
+        masked, line_comments, _ = _lex_js(line)
+        segments: list[str] = list(line_comments.get(1, ()))
+        if allow_hash_comment and "#" in masked:
+            pos = 0
+            while True:
+                idx = masked.find("#", pos)
+                if idx == -1:
+                    break
+                if (idx > 0 and masked[idx - 1] == ".") or (
+                    _JS_PRIVATE_IDENT_RE.match(masked[idx:]) is not None
+                ):
+                    pos = idx + 1
+                    continue
+                segments.append(line[idx:])
+                break
+        return "\n".join(segments)
+
+    if not allow_hash_comment:
+        return ""
+
     n = len(line)
     i = 0
     in_quote: str | None = None
-    segments: list[str] = []
     while i < n:
         ch = line[i]
         if in_quote is not None:
+            if yaml_mode and in_quote == "'":
+                if ch == "'":
+                    if i + 1 < n and line[i + 1] == "'":
+                        i += 2
+                        continue
+                    in_quote = None
+                i += 1
+                continue
             if ch == "\\":
                 i += 2
                 continue
@@ -775,41 +873,36 @@ def _extract_comment_tail(
             i += 1
             continue
         if ch in ('"', "'"):
-            if not allow_js_comment and line[i : i + 3] == ch * 3:
+            if not yaml_mode and line[i : i + 3] == ch * 3:
                 in_quote = ch * 3
                 i += 3
                 continue
             in_quote = ch
             i += 1
             continue
-        if allow_js_comment and ch == "`":
-            in_quote = "`"
-            i += 1
-            continue
-        if allow_js_comment and ch == "/" and i + 1 < n:
-            nxt = line[i + 1]
-            if nxt == "/":
-                segments.append(line[i:])
-                break
-            if nxt == "*":
-                end_blk = line.find("*/", i + 2)
-                if end_blk == -1:
-                    segments.append(line[i:])
-                    break
-                segments.append(line[i : end_blk + 2])
-                i = end_blk + 2
-                continue
-        if ch == "#" and allow_hash_comment:
-            # Ignore JS private property access (`this.#field`) and private field decls (`#field = ...`)
-            if allow_js_comment and (
-                (i > 0 and line[i - 1] == ".")
-                or re.match(r"^#[A-Za-z_$][\w$]*\s*(?:[=;(,)]|$)", line[i:]) is not None
-            ):
+        if ch == "#":
+            if yaml_mode and i > 0 and line[i - 1] not in (" ", "\t"):
                 i += 1
                 continue
-            segments.append(line[i:])
-            break
+            return line[i:]
         i += 1
+    return ""
+
+
+def _extract_jinja_comments(line: str) -> str:
+    """Extract ``{# ... #}`` Jinja comments from a single line, joined by ``\n``."""
+    segments: list[str] = []
+    pos = 0
+    while True:
+        start = line.find("{#", pos)
+        if start == -1:
+            break
+        end = line.find("#}", start + 2)
+        if end == -1:
+            segments.append(line[start:])
+            break
+        segments.append(line[start : end + 2])
+        pos = end + 2
     return "\n".join(segments)
 
 
@@ -817,6 +910,8 @@ def _comment_suppresses_rule(
     comment: str,
     rule_id: str,
     extra_codes: Sequence[str] = (),
+    *,
+    allow_noqa: bool = True,
 ) -> bool:
     """Check whether a comment string suppresses ``rule_id`` via ``frenck-ignore`` or ``# noqa``."""
     if not comment:
@@ -824,14 +919,13 @@ def _comment_suppresses_rule(
     low = comment.lower()
     target = rule_id.upper()
 
-    # 1. Dedicated `frenck-ignore` directive (`#`, `//`, or `/* ... */`).
+    # 1. Dedicated `frenck-ignore` directive (`#`, `//`, `/* ... */`, or `{# ... #}`).
     #    Safe under Ruff 0.16.7 + RUF100 + `ruff --fix` (place BEFORE any Ruff noqa comment).
     if "frenck-ignore" in low:
         for m in _FRENCK_IGNORE_RE.finditer(comment):
             if m.group("colon") is None:
                 return True
-            tail = m.group("tail") or ""
-            m_codes = _FRENCK_CODE_LIST_RE.match(tail)
+            m_codes = _FRENCK_CODE_LIST_RE.match(comment, m.end())
             if m_codes is None:
                 continue
             codes = {c.strip().upper() for c in m_codes.group(1).split(",") if c.strip()}
@@ -841,15 +935,14 @@ def _comment_suppresses_rule(
                 return True
 
     # 2. Ruff noqa directive (bare form or explicit Ruff codes matching ``extra_codes``).
-    if "noqa" in low:
+    if allow_noqa and "noqa" in low:
         for m in _NOQA_DIRECTIVE_RE.finditer(comment):
             if m.group("colon") is None:
                 return True
-            tail = m.group("tail") or ""
-            m_codes = _RUFF_CODE_LIST_RE.match(tail)
+            m_codes = _RUFF_CODE_LIST_RE.match(comment, m.end())
             if m_codes is None:
                 continue
-            codes = {c.strip().upper() for c in m_codes.group(1).split(",") if c.strip()}
+            codes = {c.upper() for c in re.split(r"[\s,]+", m_codes.group(1).strip()) if c}
             for extra in extra_codes:
                 if extra.upper() in codes:
                     return True
@@ -864,32 +957,49 @@ def is_noqa_suppressed(
     *,
     allow_js_comment: bool = False,
     allow_hash_comment: bool = True,
+    yaml_mode: bool = False,
+    allow_noqa: bool = True,
 ) -> bool:
     """Return True when line ``lineno`` (1-based) suppresses ``rule_id`` via ``frenck-ignore`` or ``# noqa``."""
     if lineno < 1 or lineno > len(lines):
         return False
     line = lines[lineno - 1]
     low = line.lower()
-    if "frenck-ignore" not in low and "noqa" not in low:
+    if "frenck-ignore" not in low and (not allow_noqa or "noqa" not in low):
         return False
     comment = _extract_comment_tail(
         line,
         allow_js_comment=allow_js_comment,
         allow_hash_comment=allow_hash_comment,
+        yaml_mode=yaml_mode,
     )
-    return _comment_suppresses_rule(comment, rule_id, extra_codes)
+    return _comment_suppresses_rule(comment, rule_id, extra_codes, allow_noqa=allow_noqa)
 
 
 def _filter_noqa(
     findings: list[Finding],
     lines: Sequence[str],
     extra_codes_by_idx: Mapping[int, Sequence[str]] | None = None,
+    *,
+    yaml_mode: bool = False,
+    allow_noqa: bool = True,
+    skip_indices: frozenset[int] = frozenset(),
 ) -> list[Finding]:
     """Drop findings suppressed by inline ``# frenck-ignore`` or ``# noqa`` directives."""
     kept: list[Finding] = []
     for idx, finding in enumerate(findings):
+        if idx in skip_indices:
+            kept.append(finding)
+            continue
         extras = extra_codes_by_idx.get(idx, ()) if extra_codes_by_idx else ()
-        if not is_noqa_suppressed(lines, finding.line, finding.rule, extras):
+        if not is_noqa_suppressed(
+            lines,
+            finding.line,
+            finding.rule,
+            extras,
+            yaml_mode=yaml_mode,
+            allow_noqa=allow_noqa,
+        ):
             kept.append(finding)
     return kept
 
@@ -1092,10 +1202,15 @@ def load_yaml_with_lines(raw_text: str) -> Any:
 # ---------------------------------------------------------------------------
 
 _GIT_EXE_CACHE: dict[str, str] = {}
+_GIT_CAT_FILE_Z_CACHE: dict[str, bool] = {}
 
-_DEFAULT_BASE_CANDIDATES: Final[tuple[str, ...]] = (
+_REMOTE_DEFAULT_BASE_CANDIDATES: Final[tuple[str, ...]] = (
     "refs/remotes/origin/master",
     "refs/remotes/origin/main",
+)
+
+_DEFAULT_BASE_CANDIDATES: Final[tuple[str, ...]] = (
+    *_REMOTE_DEFAULT_BASE_CANDIDATES,
     "master",
     "main",
 )
@@ -1222,6 +1337,16 @@ def _git_merge_base(repo_root: Path, ref_a: str, ref_b: str, git_exe: str) -> st
     return out or None
 
 
+def _collect_remote_default_base_shas(repo_root: Path, git_exe: str) -> list[str]:
+    """Return deduplicated commit SHAs for remote default base refs in priority order."""
+    shas: list[str] = []
+    for candidate in _REMOTE_DEFAULT_BASE_CANDIDATES:
+        sha = _git_rev_parse(repo_root, candidate, git_exe)
+        if sha and sha not in shas:
+            shas.append(sha)
+    return shas
+
+
 def _collect_default_base_shas(repo_root: Path, git_exe: str) -> list[str]:
     """Return deduplicated commit SHAs for existing default base refs in priority order."""
     shas: list[str] = []
@@ -1271,6 +1396,8 @@ def _resolve_auto_refs(
         # Branch deletion push (`git push --delete`): nothing to audit
         return None
 
+    remote_default_shas = _collect_remote_default_base_shas(repo_root, exe)
+
     head_sha = _git_rev_parse(repo_root, to_ref, exe) if to_ref else None
     if from_ref and to_ref and from_ref != ZERO_OID:
         base_sha = _git_rev_parse(repo_root, from_ref, exe)
@@ -1278,6 +1405,12 @@ def _resolve_auto_refs(
             if base_sha == head_sha:
                 return None
             if _git_is_ancestor(repo_root, base_sha, head_sha, exe):
+                if any(
+                    _git_is_ancestor(repo_root, head_sha, remote_sha, exe)
+                    for remote_sha in remote_default_shas
+                ):
+                    # Fast-forward sync onto already-published origin/master|origin/main: nothing new
+                    return None
                 extra_not, sync_diff_base = _compute_sync_exclusions(
                     repo_root, base_sha, head_sha, exe
                 )
@@ -1289,12 +1422,19 @@ def _resolve_auto_refs(
         if head_sha is None:
             return None
 
+    had_upstream = False
     if not from_ref:
         upstream_sha = _git_rev_parse(repo_root, "@{upstream}", exe)
         if upstream_sha:
+            had_upstream = True
             if upstream_sha == head_sha:
                 return None
             if _git_is_ancestor(repo_root, upstream_sha, head_sha, exe):
+                if any(
+                    _git_is_ancestor(repo_root, head_sha, remote_sha, exe)
+                    for remote_sha in remote_default_shas
+                ):
+                    return None
                 extra_not, sync_diff_base = _compute_sync_exclusions(
                     repo_root, upstream_sha, head_sha, exe
                 )
@@ -1306,8 +1446,9 @@ def _resolve_auto_refs(
         if mb_sha and mb_sha != head_sha:
             return (mb_sha, head_sha, (), None)
         if mb_sha == head_sha:
-            if from_ref == ZERO_OID:
-                # Newly pushed branch pointing at an existing default-branch commit -> nothing new
+            if from_ref or (had_upstream and cand_sha in remote_default_shas):
+                # New branch push, force-push reset, or diverged local branch reset onto an
+                # existing default-branch commit -> nothing new to audit.
                 return None
             # On the base branch itself: fall back to <head_sha>~1 if present
             break
@@ -1380,6 +1521,23 @@ def _extract_range_base(repo_root: Path, rev_range: str, git_exe: str) -> str | 
     return _git_rev_parse(repo_root, left, git_exe)
 
 
+def _git_supports_cat_file_batch_z(repo_root: Path, git_exe: str) -> bool:
+    """Return True when ``git cat-file --batch -Z`` (Git >= 2.38) is supported."""
+    cached = _GIT_CAT_FILE_Z_CACHE.get(git_exe)
+    if cached is not None:
+        return cached
+    probe = subprocess.run(
+        [git_exe, "cat-file", "--batch", "-Z"],
+        cwd=str(repo_root),
+        input=b"",
+        capture_output=True,
+        check=False,
+    )
+    supported = probe.returncode == 0
+    _GIT_CAT_FILE_Z_CACHE[git_exe] = supported
+    return supported
+
+
 class _GitBatchCatFile:
     """Single persistent ``git cat-file --batch`` pipe for fast blob reads."""
 
@@ -1387,6 +1545,7 @@ class _GitBatchCatFile:
         self._repo_root = repo_root
         self._git_exe = git_exe
         self._proc: subprocess.Popen[bytes] | None = None
+        self._nul_mode: bool = False
         self._cache: dict[str, bytes | None] = {}
 
     @property
@@ -1398,8 +1557,14 @@ class _GitBatchCatFile:
         return self._git_exe
 
     def __enter__(self) -> _GitBatchCatFile:
+        self._nul_mode = _git_supports_cat_file_batch_z(self._repo_root, self._git_exe)
+        cmd = (
+            [self._git_exe, "cat-file", "--batch", "-Z"]
+            if self._nul_mode
+            else [self._git_exe, "cat-file", "--batch"]
+        )
         self._proc = subprocess.Popen(
-            [self._git_exe, "cat-file", "--batch"],
+            cmd,
             cwd=str(self._repo_root),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -1426,22 +1591,39 @@ class _GitBatchCatFile:
                 self._proc.wait()
             self._proc = None
 
+    @staticmethod
+    def _read_until_nul(stream: Any) -> bytes:
+        buf = bytearray()
+        while True:
+            ch = stream.read(1)
+            if not ch or ch == b"\x00":
+                break
+            buf.extend(ch)
+        return bytes(buf)
+
     def read_blob(self, spec: str) -> bytes | None:
         """Read a git object (OID or ``<commit>:<path>``) via the persistent pipe."""
         if not spec or spec == ZERO_OID:
+            return None
+        if "\x00" in spec or (not self._nul_mode and ("\n" in spec or "\r" in spec)):
             return None
         if spec in self._cache:
             return self._cache[spec]
         if self._proc is None or self._proc.stdin is None or self._proc.stdout is None:
             return None
-        self._proc.stdin.write(f"{spec}\n".encode())
-        self._proc.stdin.flush()
-        header = self._proc.stdout.readline()
+        if self._nul_mode:
+            self._proc.stdin.write(spec.encode("utf-8") + b"\x00")
+            self._proc.stdin.flush()
+            header = self._read_until_nul(self._proc.stdout)
+        else:
+            self._proc.stdin.write(f"{spec}\n".encode())
+            self._proc.stdin.flush()
+            header = self._proc.stdout.readline()
         if not header:
             self._cache[spec] = None
             return None
         parts = header.decode("utf-8", errors="replace").strip().split()
-        if len(parts) < 3 or parts[-1] == "missing":
+        if len(parts) != 3 or parts[1] not in {"blob", "tree", "commit", "tag"}:
             self._cache[spec] = None
             return None
         try:
@@ -1450,7 +1632,7 @@ class _GitBatchCatFile:
             self._cache[spec] = None
             return None
         data = self._proc.stdout.read(size)
-        # Consume trailing newline emitted after each object payload to keep pipe synchronized
+        # Consume trailing record delimiter (NUL under -Z, LF otherwise) to keep pipe synchronized
         self._proc.stdout.read(1)
         if parts[1] != "blob":
             self._cache[spec] = None
@@ -1468,6 +1650,8 @@ def _stream_commits(
 ) -> list[CommitRecord]:
     """Stream commits and raw file changes via a single ``git log -z`` invocation."""
     rev_args = commit_range.split() if " " in commit_range else [commit_range]
+    sentinel_token = f"__FRENCK_CMT_{secrets.token_hex(12)}__"
+    sentinel_bytes = f"\x1e{sentinel_token}\x1e".encode()
     proc = _run_git(
         repo_root,
         [
@@ -1478,7 +1662,7 @@ def _stream_commits(
             "--raw",
             "--no-renames",
             "--full-index",
-            "--format=%x1e%H%x00%P%x00%B%x00",
+            f"--format=%x1e{sentinel_token}%x1e%H%x00%P%x00%B%x00",
             *rev_args,
         ],
         git_exe=git_exe,
@@ -1490,7 +1674,7 @@ def _stream_commits(
 
     raw: bytes = proc.stdout
     commits: list[CommitRecord] = []
-    for chunk in raw.split(b"\x1e"):
+    for chunk in raw.split(sentinel_bytes):
         if not chunk:
             continue
         first_split = chunk.split(b"\x00", 3)
@@ -1543,11 +1727,11 @@ def _stream_commits(
 
 def _inspect_merge_evil_diff(
     repo_root: Path, sha: str, num_parents: int, git_exe: str
-) -> tuple[list[tuple[str, str, str]], dict[str, list[tuple[int, str]]]]:
+) -> tuple[list[tuple[str, str, str, tuple[str, ...]]], dict[str, list[tuple[int, str]]]]:
     """Inspect a merge commit via ``git diff-tree --cc`` for evil-merge edits.
 
     Returns ``(touched_entries, added_lines_by_path)`` where each entry in
-    ``touched_entries`` is ``(path, new_mode, new_oid)`` and each item in
+    ``touched_entries`` is ``(path, new_mode, new_oid, parent_oids)`` and each item in
     ``added_lines_by_path[path]`` is ``(lineno, line_text)``.
     """
     raw_proc = _run_git(
@@ -1570,7 +1754,7 @@ def _inspect_merge_evil_diff(
     if raw_proc.returncode != 0 or not raw_proc.stdout:
         return [], {}
 
-    touched: list[tuple[str, str, str]] = []
+    touched: list[tuple[str, str, str, tuple[str, ...]]] = []
     tokens = raw_proc.stdout.lstrip(b"\x00\r\n").split(b"\x00")
     i = 0
     while i + 1 < len(tokens):
@@ -1584,8 +1768,9 @@ def _inspect_merge_evil_diff(
         expected = 2 * num_parents + 3
         if len(parts) >= expected:
             new_mode = parts[num_parents]
+            parent_oids = tuple(parts[num_parents + 1 : 2 * num_parents + 1])
             new_oid = parts[2 * num_parents + 1]
-            touched.append((path, new_mode, new_oid))
+            touched.append((path, new_mode, new_oid, parent_oids))
         i += 2
 
     if not touched:
@@ -1621,6 +1806,52 @@ _COMBINED_HUNK_RE: Final = re.compile(
     r"^(@{3,})\s+((?:-\d+(?:,\d+)?\s+)+)\+(\d+)(?:,(\d+))?\s+\1"
 )
 _COMBINED_PARENT_SPAN_RE: Final = re.compile(r"-\d+(?:,(\d+))?")
+
+_GIT_C_ESCAPES: Final[dict[str, int]] = {
+    "a": 0x07,
+    "b": 0x08,
+    "f": 0x0C,
+    "n": 0x0A,
+    "r": 0x0D,
+    "t": 0x09,
+    "v": 0x0B,
+    '"': ord('"'),
+    "\\": ord("\\"),
+}
+
+
+def _unquote_git_c_path(quoted: str) -> str:
+    """Decode git's C-style quoted path interior (without surrounding quotes)."""
+    out = bytearray()
+    i = 0
+    n = len(quoted)
+    while i < n:
+        ch = quoted[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = quoted[i + 1]
+            if nxt in _GIT_C_ESCAPES:
+                out.append(_GIT_C_ESCAPES[nxt])
+                i += 2
+                continue
+            if i + 3 < n and all(c in "01234567" for c in quoted[i + 1 : i + 4]):
+                out.append(int(quoted[i + 1 : i + 4], 8) & 0xFF)
+                i += 4
+                continue
+        out.extend(ch.encode("utf-8"))
+        i += 1
+    return out.decode("utf-8", errors="replace")
+
+
+def _parse_diff_plus_header(line: str) -> str | None:
+    """Extract target path from a ``+++ `` diff header (handles C-quoted paths and trailing tabs)."""
+    rest = line[4:].removesuffix("\t")
+    if rest == "/dev/null":
+        return None
+    if len(rest) >= 2 and rest.startswith('"') and rest.endswith('"'):
+        rest = _unquote_git_c_path(rest[1:-1])
+    if rest.startswith("b/"):
+        return rest[2:]
+    return None
 
 
 def _split_diff_lines(text: str) -> list[str]:
@@ -1661,12 +1892,10 @@ def _parse_unified_diff_added_lines(
         if line.startswith("diff --git "):
             current_path = None
             continue
-        if line.startswith("+++ b/"):
-            current_path = line[6:].removesuffix("\t")
-            added.setdefault(current_path, [])
-            continue
-        if line.startswith("+++ /dev/null"):
-            current_path = None
+        if line.startswith("+++ "):
+            current_path = _parse_diff_plus_header(line)
+            if current_path is not None:
+                added.setdefault(current_path, [])
             continue
         if current_path is None:
             continue
@@ -1716,19 +1945,17 @@ def _parse_combined_diff_added_lines(
         if line.startswith(("diff --cc ", "diff --combined ")):
             current_path = None
             continue
-        if line.startswith("+++ b/"):
-            current_path = line[6:].removesuffix("\t")
-            added_by_path.setdefault(current_path, [])
-            continue
-        if line.startswith("+++ /dev/null"):
-            current_path = None
+        if line.startswith("+++ "):
+            current_path = _parse_diff_plus_header(line)
+            if current_path is not None:
+                added_by_path.setdefault(current_path, [])
             continue
         if current_path is None:
             continue
         m_hunk = _COMBINED_HUNK_RE.match(line)
         if m_hunk is not None:
             parent_counts = [
-                int(c) if c is not None else 1
+                int(c) if c else 1
                 for c in _COMBINED_PARENT_SPAN_RE.findall(m_hunk.group(2))
             ]
             if len(parent_counts) == num_parents:
@@ -1873,7 +2100,76 @@ def compute_diff_added_lines(
 
     text = proc.stdout.decode("utf-8", errors="replace")
     parsed = _parse_unified_diff_added_lines(text)
-    return {path: {ln for ln, _ in lines} for path, lines in parsed.items() if lines}
+    result: dict[str, set[int]] = {
+        path: {ln for ln, _ in lines} for path, lines in parsed.items() if lines
+    }
+
+    # Fallback for text files suppressed from patch output by `.gitattributes -diff`
+    if "Binary files " in text:
+        raw_proc = _run_git(
+            repo_root,
+            [
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--raw",
+                "-z",
+                "--no-renames",
+                "--no-abbrev",
+                diff_range,
+            ],
+            git_exe=exe,
+            binary=True,
+        )
+        if raw_proc.returncode == 0 and raw_proc.stdout:
+            candidates: list[tuple[str, str, str, str, str]] = []
+            tokens = raw_proc.stdout.lstrip(b"\x00\r\n").split(b"\x00")
+            i = 0
+            while i + 1 < len(tokens):
+                meta_bytes = tokens[i].lstrip(b"\r\n")
+                if not meta_bytes:
+                    i += 1
+                    continue
+                meta = meta_bytes.decode("utf-8", errors="replace")
+                if not meta.startswith(":"):
+                    i += 1
+                    continue
+                path = tokens[i + 1].decode("utf-8", errors="replace")
+                parts = meta[1:].split()
+                if len(parts) >= 5:
+                    old_mode, new_mode, old_oid, new_oid, status = parts[:5]
+                    if (
+                        path not in parsed
+                        and status != "D"
+                        and new_oid != ZERO_OID
+                        and new_mode != "160000"
+                    ):
+                        candidates.append((old_mode, new_mode, old_oid, new_oid, path))
+                i += 2
+
+            if candidates:
+                with _GitBatchCatFile(repo_root, exe) as cat_file:
+                    for old_mode, _new_mode, old_oid, new_oid, path in candidates:
+                        new_bytes = cat_file.read_blob(new_oid)
+                        if new_bytes is None or _is_binary_bytes(new_bytes):
+                            continue
+                        is_new_or_bin_old = old_oid == ZERO_OID or old_mode == "160000"
+                        if not is_new_or_bin_old:
+                            old_bytes = cat_file.read_blob(old_oid)
+                            if old_bytes is None or _is_binary_bytes(old_bytes):
+                                is_new_or_bin_old = True
+                        if is_new_or_bin_old:
+                            line_count = len(new_bytes.decode("utf-8", errors="replace").splitlines())
+                            if line_count > 0:
+                                result[path] = set(range(1, line_count + 1))
+                        elif old_oid != new_oid:
+                            fb_lines = _extract_blob_pair_added_lines_via_git(
+                                repo_root, old_oid, new_oid, exe
+                            )
+                            if fb_lines:
+                                result[path] = {ln for ln, _ in fb_lines}
+
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1928,7 +2224,8 @@ def _check_commit_added_lines_privacy_and_secrets(
 
     # 2. High-confidence secret/token regexes on every added line (FRENCK-CMT-03)
     if not has_allow_samples:
-        is_js_like = Path(rel_path).suffix.lower() in {
+        suffix = Path(rel_path).suffix.lower()
+        is_js_like = suffix in {
             ".js",
             ".mjs",
             ".cjs",
@@ -1937,14 +2234,20 @@ def _check_commit_added_lines_privacy_and_secrets(
             ".cts",
             ".jsx",
             ".tsx",
+            ".css",
+            ".scss",
         }
+        is_yaml_like = suffix in {".yaml", ".yml"}
+        is_json_like = suffix in {".json", ".jsonl"}
         for lineno, line in added_lines:
             if is_noqa_suppressed(
                 [line],
                 1,
                 "FRENCK-CMT-03",
-                allow_js_comment=True,
-                allow_hash_comment=not is_js_like,
+                allow_js_comment=is_js_like,
+                allow_hash_comment=not is_js_like and not is_json_like,
+                yaml_mode=is_yaml_like,
+                allow_noqa=not is_yaml_like and not is_json_like,
             ):
                 continue
             for label, pat in SECRET_TOKEN_PATTERNS:
@@ -2070,6 +2373,7 @@ def audit_commits(
         return []
 
     findings: list[Finding] = []
+    py_index_cache: dict[str, RepoCodeIndex] = {}
     with _GitBatchCatFile(repo_root, exe) as cat_file:
         for commit in commits:
             is_merge = len(commit.parents) > 1
@@ -2152,12 +2456,22 @@ def audit_commits(
 
             touched_paths_all: list[str] = []
             tier_c_blobs: list[tuple[str, bytes]] = []
+            touched_js_dirs: set[str] = set()
 
             if not is_merge:
                 # Lazily run ONE hardened `git diff-tree -r -p -U0` per commit if any non-.jsonl.gz file is modified
                 diff_tree_added: dict[str, list[tuple[int, str]]] | None = None
                 for ch in commit.changes:
                     touched_paths_all.append(ch.path)
+                    if (
+                        per_commit_ast
+                        and ch.path.startswith(f"{FRONTEND_REL}/")
+                        and ch.path.endswith(".js")
+                        and (ch.new_mode.startswith("100") or ch.old_mode.startswith("100"))
+                        and not _is_in_skip_dir(ch.path)
+                    ):
+                        js_dir = PurePosixPath(ch.path).parent.as_posix()
+                        touched_js_dirs.add("" if js_dir == "." else js_dir)
                     # FRENCK-CMT-02: Forbidden local-only paths (even if deleted!)
                     if _is_forbidden_local_path(ch.path):
                         findings.append(
@@ -2222,8 +2536,17 @@ def audit_commits(
                 evil_touched, evil_added = _inspect_merge_evil_diff(
                     repo_root, commit.sha, len(commit.parents), exe
                 )
-                for path, new_mode, new_oid in evil_touched:
+                for path, new_mode, new_oid, parent_oids in evil_touched:
                     touched_paths_all.append(path)
+                    if (
+                        per_commit_ast
+                        and path.startswith(f"{FRONTEND_REL}/")
+                        and path.endswith(".js")
+                        and (new_mode.startswith("100") or new_oid == ZERO_OID)
+                        and not _is_in_skip_dir(path)
+                    ):
+                        js_dir = PurePosixPath(path).parent.as_posix()
+                        touched_js_dirs.add("" if js_dir == "." else js_dir)
                     if _is_forbidden_local_path(path):
                         findings.append(
                             Finding(
@@ -2247,8 +2570,10 @@ def audit_commits(
                         # Combine parent lines so only lines absent from all parents are audited
                         # (covers `.jsonl.gz` traces as well as `.gitattributes -diff` / binary->text evil merges)
                         parent_lines: list[str] = []
-                        for parent_sha in commit.parents:
-                            p_bytes = cat_file.read_blob(f"{parent_sha}:{path}")
+                        for p_oid in parent_oids:
+                            if not p_oid or p_oid == ZERO_OID:
+                                continue
+                            p_bytes = cat_file.read_blob(p_oid)
                             if p_bytes is not None:
                                 p_text, _ = _decode_commit_blob(path, p_bytes)
                                 if p_text:
@@ -2257,16 +2582,15 @@ def audit_commits(
                         added_lines = _compute_line_multiset_added(parent_text, new_text)
                     else:
                         added_lines = evil_added[path]
-                    if added_lines or extra_privacy_hits or is_gz_trace:
-                        findings.extend(
-                            _check_commit_added_lines_privacy_and_secrets(
-                                path,
-                                added_lines,
-                                new_text,
-                                commit.sha,
-                                extra_privacy_hits=extra_privacy_hits,
-                            )
+                    findings.extend(
+                        _check_commit_added_lines_privacy_and_secrets(
+                            path,
+                            added_lines,
+                            new_text,
+                            commit.sha,
+                            extra_privacy_hits=extra_privacy_hits,
                         )
+                    )
                     if per_commit_ast and not is_gz_trace and new_mode.startswith("100"):
                         tier_c_blobs.append((path, new_bytes))
 
@@ -2289,7 +2613,7 @@ def audit_commits(
                 )
 
             # Tier C: Opt-in per-commit AST, parity & rule verification
-            if per_commit_ast and tier_c_blobs:
+            if per_commit_ast and (tier_c_blobs or touched_js_dirs):
                 findings.extend(
                     _audit_commit_snapshot_blobs(
                         commit.sha,
@@ -2297,6 +2621,9 @@ def audit_commits(
                         cat_file,
                         repo_root=repo_root,
                         git_exe=exe,
+                        touched_js_dirs=touched_js_dirs,
+                        parent_shas=commit.parents,
+                        py_index_cache=py_index_cache,
                     )
                 )
 
@@ -2345,6 +2672,44 @@ def _list_commit_dir_js_blobs(
     return out
 
 
+def _list_commit_component_py_blobs(
+    repo_root: Path,
+    commit_sha: str,
+    git_exe: str,
+) -> dict[str, str]:
+    """Return ``{rel_path: blob_oid}`` for regular ``.py`` blobs under ``commit_sha:COMPONENT_REL``."""
+    if not commit_sha or not commit_sha.strip():
+        return {}
+    proc = _run_git(
+        repo_root,
+        ["-c", "core.quotepath=false", "ls-tree", "-r", "-z", f"{commit_sha}:{COMPONENT_REL}"],
+        git_exe=git_exe,
+        binary=True,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return {}
+    out: dict[str, str] = {}
+    for entry in proc.stdout.split(b"\x00"):
+        if not entry:
+            continue
+        meta, sep, name_bytes = entry.partition(b"\t")
+        if not sep or not name_bytes:
+            continue
+        parts = meta.decode("ascii", errors="replace").split()
+        if len(parts) != 3:
+            continue
+        mode, obj_type, oid = parts
+        if obj_type != "blob" or not mode.startswith("100"):
+            continue
+        sub_rel = name_bytes.decode("utf-8", errors="replace")
+        if not sub_rel.endswith(".py"):
+            continue
+        full_rel = f"{COMPONENT_REL}/{sub_rel}"
+        if not _is_in_skip_dir(full_rel):
+            out[full_rel] = oid
+    return out
+
+
 def _audit_commit_snapshot_blobs(
     commit_sha: str,
     blobs: Sequence[tuple[str, bytes]],
@@ -2352,6 +2717,9 @@ def _audit_commit_snapshot_blobs(
     *,
     repo_root: Path | None = None,
     git_exe: str | None = None,
+    touched_js_dirs: set[str] | None = None,
+    parent_shas: Sequence[str] | None = None,
+    py_index_cache: dict[str, RepoCodeIndex] | None = None,
 ) -> list[Finding]:
     """Tier C snapshot audit for every blob touched by ``commit_sha``."""
     out: list[Finding] = []
@@ -2366,6 +2734,56 @@ def _audit_commit_snapshot_blobs(
         )
     )
     js_siblings_by_dir: dict[str, dict[str, str]] = {}
+    commit_code_index_holder: list[RepoCodeIndex] = []
+
+    def _get_commit_code_index() -> RepoCodeIndex:
+        if commit_code_index_holder:
+            return commit_code_index_holder[0]
+        idx = RepoCodeIndex()
+        touched_py_blobs: dict[str, bytes] = {
+            b_path: b_bytes
+            for b_path, b_bytes in blobs
+            if b_path.startswith(f"{COMPONENT_REL}/")
+            and b_path.endswith(".py")
+            and not _is_in_skip_dir(b_path)
+        }
+        commit_py_oids = _list_commit_component_py_blobs(
+            eff_repo_root, commit_sha, eff_git_exe
+        )
+        for py_rel in sorted(set(commit_py_oids) | set(touched_py_blobs)):
+            if py_rel in touched_py_blobs:
+                raw_bytes = touched_py_blobs[py_rel]
+                if _is_binary_bytes(raw_bytes):
+                    continue
+                try:
+                    py_tree = ast.parse(
+                        raw_bytes.decode("utf-8", errors="replace"), filename=py_rel
+                    )
+                except SyntaxError:
+                    continue
+                _index_module_into(py_tree, idx)
+                continue
+            oid = commit_py_oids[py_rel]
+            cached_entry = py_index_cache.get(oid) if py_index_cache is not None else None
+            if cached_entry is not None:
+                _merge_code_index(idx, cached_entry)
+                continue
+            raw_bytes = cat_file.read_blob(oid)
+            entry_idx = RepoCodeIndex()
+            if raw_bytes is not None and not _is_binary_bytes(raw_bytes):
+                try:
+                    py_tree = ast.parse(
+                        raw_bytes.decode("utf-8", errors="replace"), filename=py_rel
+                    )
+                except SyntaxError:
+                    py_tree = None
+                if py_tree is not None:
+                    _index_module_into(py_tree, entry_idx)
+            if py_index_cache is not None:
+                py_index_cache[oid] = entry_idx
+            _merge_code_index(idx, entry_idx)
+        commit_code_index_holder.append(idx)
+        return idx
 
     def _get_js_siblings(dir_rel: str) -> dict[str, str]:
         cached = js_siblings_by_dir.get(dir_rel)
@@ -2406,14 +2824,18 @@ def _audit_commit_snapshot_blobs(
     strings_data: dict[str, Any] | None = None
     if strings_raw is not None:
         try:
-            strings_data = json.loads(strings_raw.decode("utf-8"))
+            loaded_str = json.loads(strings_raw.decode("utf-8"))
+            if isinstance(loaded_str, dict):
+                strings_data = loaded_str
         except (UnicodeDecodeError, json.JSONDecodeError):
             strings_data = None
 
     icons_data: dict[str, Any] | None = None
     if icons_raw is not None:
         try:
-            icons_data = json.loads(icons_raw.decode("utf-8"))
+            loaded_ic = json.loads(icons_raw.decode("utf-8"))
+            if isinstance(loaded_ic, dict):
+                icons_data = loaded_ic
         except (UnicodeDecodeError, json.JSONDecodeError):
             icons_data = None
 
@@ -2457,6 +2879,9 @@ def _audit_commit_snapshot_blobs(
                     )
                 )
 
+    audited_js_paths: set[str] = set()
+    all_touched_js_dirs: set[str] = set(touched_js_dirs or ())
+
     for rel_path, blob_bytes in blobs:
         if _is_binary_bytes(blob_bytes) or _is_in_skip_dir(rel_path):
             continue
@@ -2464,7 +2889,7 @@ def _audit_commit_snapshot_blobs(
         blob_findings: list[Finding] = []
         if rel_path.endswith(".py"):
             try:
-                ast.parse(text, filename=rel_path)
+                parsed_tree = ast.parse(text, filename=rel_path)
             except SyntaxError as err:
                 out.append(
                     Finding(
@@ -2476,12 +2901,19 @@ def _audit_commit_snapshot_blobs(
                     )
                 )
                 continue
+            snap_code_index = (
+                _get_commit_code_index()
+                if rel_path.startswith(f"{COMPONENT_REL}/")
+                else None
+            )
             blob_findings = audit_python_source(
                 rel_path,
                 text,
                 strings_data=strings_data,
                 icons_data=icons_data,
                 services_data=services_data,
+                code_index=snap_code_index,
+                _tree=parsed_tree,
             )
         elif rel_path == strings_path:
             try:
@@ -2523,6 +2955,8 @@ def _audit_commit_snapshot_blobs(
             js_dir = PurePosixPath(rel_path).parent.as_posix()
             if js_dir == ".":
                 js_dir = ""
+            all_touched_js_dirs.add(js_dir)
+            audited_js_paths.add(rel_path)
             blob_findings = audit_js_source(
                 rel_path,
                 text,
@@ -2540,6 +2974,74 @@ def _audit_commit_snapshot_blobs(
                     commit=commit_sha,
                 )
             )
+
+    # Re-audit untouched same-directory sibling `.js` files whenever any `.js` file in that
+    # directory was modified, replaced, or deleted so helper-only commits cannot weaken/break
+    # consumers without being caught by Tier C. Pre-existing findings already present in an
+    # untouched sibling at a parent snapshot are filtered out lazily so clean commits are not
+    # blamed for unrelated pre-existing findings in untouched files.
+    parent_js_siblings_cache: dict[tuple[str, str], dict[str, str]] = {}
+
+    def _get_parent_js_siblings(p_sha: str, dir_rel: str) -> dict[str, str]:
+        key = (p_sha, dir_rel)
+        cached = parent_js_siblings_cache.get(key)
+        if cached is not None:
+            return cached
+        p_sibs: dict[str, str] = {}
+        for p_name, p_oid in _list_commit_dir_js_blobs(
+            eff_repo_root, p_sha, dir_rel, eff_git_exe
+        ).items():
+            p_bytes = cat_file.read_blob(p_oid)
+            if p_bytes is None or _is_binary_bytes(p_bytes):
+                continue
+            p_sibs[p_name] = p_bytes.decode("utf-8", errors="replace")
+        parent_js_siblings_cache[key] = p_sibs
+        return p_sibs
+
+    for js_dir in sorted(all_touched_js_dirs):
+        sibs = _get_js_siblings(js_dir)
+        for sib_name in sorted(sibs):
+            sib_rel = f"{js_dir}/{sib_name}" if js_dir else sib_name
+            if sib_rel in audited_js_paths or _is_in_skip_dir(sib_rel):
+                continue
+            audited_js_paths.add(sib_rel)
+            sib_findings = audit_js_source(sib_rel, sibs[sib_name], sibling_sources=sibs)
+            if not sib_findings:
+                continue
+            if parent_shas:
+                parent_counts: Counter[tuple[str, int, str]] = Counter()
+                for p_sha in parent_shas:
+                    p_sibs = _get_parent_js_siblings(p_sha, js_dir)
+                    if sib_name not in p_sibs:
+                        continue
+                    p_findings = audit_js_source(
+                        sib_rel, p_sibs[sib_name], sibling_sources=p_sibs
+                    )
+                    p_c: Counter[tuple[str, int, str]] = Counter(
+                        (pf.rule, pf.line, pf.message) for pf in p_findings
+                    )
+                    for fk, cnt in p_c.items():
+                        if cnt > parent_counts[fk]:
+                            parent_counts[fk] = cnt
+                filtered_sib: list[Finding] = []
+                for bf in sib_findings:
+                    fk = (bf.rule, bf.line, bf.message)
+                    if parent_counts[fk] > 0:
+                        parent_counts[fk] -= 1
+                        continue
+                    filtered_sib.append(bf)
+                sib_findings = filtered_sib
+            for bf in sib_findings:
+                out.append(
+                    Finding(
+                        rule=bf.rule,
+                        path=bf.path,
+                        line=bf.line,
+                        message=bf.message,
+                        severity=bf.severity,
+                        commit=commit_sha,
+                    )
+                )
     return out
 
 
@@ -2553,7 +3055,7 @@ def _dotted_name(node: ast.AST) -> str:
         return node.id
     if isinstance(node, ast.Attribute):
         parent = _dotted_name(node.value)
-        return f"{parent}.{node.attr}" if parent else node.attr
+        return f"{parent}.{node.attr}" if parent else ""
     return ""
 
 
@@ -2837,32 +3339,92 @@ def _collect_conservative_dict_bindings(
 def _collect_helper_param_dict_keys(tree: ast.Module) -> dict[tuple[str, str], list[set[str]]]:
     """For module-level private helpers ``_fn(placeholders)``, collect caller dict keys conservatively."""
     func_params: dict[str, list[str]] = {}
+    func_posonly: dict[str, frozenset[str]] = {}
     for stmt in tree.body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            func_params[stmt.name] = [a.arg for a in stmt.args.args]
+            func_params[stmt.name] = [
+                a.arg for a in (*stmt.args.posonlyargs, *stmt.args.args)
+            ]
+            func_posonly[stmt.name] = frozenset(a.arg for a in stmt.args.posonlyargs)
     if not func_params:
         return {}
 
     result: dict[tuple[str, str], list[set[str]]] = defaultdict(list)
 
-    def _visit(node: ast.AST, local_dicts: dict[str, set[str]]) -> None:
+    def _scope_bound_names(stmts: Sequence[ast.stmt]) -> set[str]:
+        bound: set[str] = set()
+
+        def _scan(n: ast.AST) -> None:
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                bound.add(n.name)
+                return
+            if isinstance(n, ast.Lambda):
+                return
+            if isinstance(n, ast.Assign):
+                for tgt in n.targets:
+                    bound.update(_extract_target_var_names(tgt))
+            elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name):
+                bound.add(n.target.id)
+            elif isinstance(n, ast.NamedExpr):
+                bound.add(n.target.id)
+            elif isinstance(n, (ast.For, ast.AsyncFor)):
+                bound.update(_extract_target_var_names(n.target))
+            elif isinstance(n, (ast.With, ast.AsyncWith)):
+                for item in n.items:
+                    if item.optional_vars is not None:
+                        bound.update(_extract_target_var_names(item.optional_vars))
+            elif isinstance(n, ast.ExceptHandler) and n.name:
+                bound.add(n.name)
+            elif isinstance(n, (ast.Import, ast.ImportFrom)):
+                for alias in n.names:
+                    bound.add(alias.asname or alias.name.split(".", 1)[0])
+            for ch in ast.iter_child_nodes(n):
+                _scan(ch)
+
+        for st in stmts:
+            _scan(st)
+        return bound
+
+    def _visit(
+        node: ast.AST,
+        local_dicts: dict[str, set[str]],
+        shadowed: frozenset[str],
+    ) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                _visit(dec, local_dicts, shadowed)
+            for d_expr in (*node.args.defaults, *(k for k in node.args.kw_defaults if k is not None)):
+                _visit(d_expr, local_dicts, shadowed)
+            pnames = _func_param_names(node)
             fn_locals, _ = _collect_conservative_dict_bindings(
-                node.body, param_names=_func_param_names(node)
+                node.body, param_names=pnames
             )
+            fn_shadowed = shadowed | set(pnames) | _scope_bound_names(node.body)
             for child in node.body:
-                _visit(child, fn_locals)
+                _visit(child, fn_locals, fn_shadowed)
             return
         if isinstance(node, ast.ClassDef):
+            for dec in node.decorator_list:
+                _visit(dec, local_dicts, shadowed)
+            for base in node.bases:
+                _visit(base, local_dicts, shadowed)
+            for kw in node.keywords:
+                _visit(kw.value, local_dicts, shadowed)
+            cls_shadowed = shadowed | _scope_bound_names(node.body)
             for child in node.body:
-                _visit(child, {})
+                # Methods inside a class skip class-body scope in Python LEGB lookup
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    _visit(child, {}, shadowed)
+                else:
+                    _visit(child, {}, cls_shadowed)
             return
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             callee = node.func.id
-            if callee in func_params:
+            if callee in func_params and callee not in shadowed:
                 params = func_params[callee]
+                posonly = func_posonly[callee]
                 for idx, arg in enumerate(node.args):
-                    if idx >= len(params):
+                    if idx >= len(params) or isinstance(arg, ast.Starred):
                         break
                     keys = _dict_literal_keys(arg)
                     if keys is None and isinstance(arg, ast.Name):
@@ -2870,7 +3432,7 @@ def _collect_helper_param_dict_keys(tree: ast.Module) -> dict[tuple[str, str], l
                     if keys is not None:
                         result[(callee, params[idx])].append(keys)
                 for kw in node.keywords:
-                    if kw.arg is None:
+                    if kw.arg is None or kw.arg in posonly:
                         continue
                     keys = _dict_literal_keys(kw.value)
                     if keys is None and isinstance(kw.value, ast.Name):
@@ -2878,11 +3440,11 @@ def _collect_helper_param_dict_keys(tree: ast.Module) -> dict[tuple[str, str], l
                     if keys is not None:
                         result[(callee, kw.arg)].append(keys)
         for child in ast.iter_child_nodes(node):
-            _visit(child, local_dicts)
+            _visit(child, local_dicts, shadowed)
 
     top_locals, _ = _collect_conservative_dict_bindings(tree.body)
     for stmt in tree.body:
-        _visit(stmt, top_locals)
+        _visit(stmt, top_locals, frozenset())
     return result
 
 
@@ -2930,6 +3492,26 @@ class RepoCodeIndex:
                 return True
         return False
 
+    def ha_entity_bases(self, cls_name: str, seen: set[str] | None = None) -> set[str]:
+        """Return all inherited Home Assistant entity base classes (from ``HA_ENTITY_BASES``)."""
+        if seen is None:
+            seen = set()
+        if cls_name in seen:
+            return set()
+        seen.add(cls_name)
+        bases_found: set[str] = set()
+        if cls_name in HA_ENTITY_BASES:
+            bases_found.add(cls_name)
+        elif cls_name == "MyHOMEEntity":
+            bases_found.add("Entity")
+        for base in self.class_bases.get(cls_name, ()):
+            if base in HA_ENTITY_BASES:
+                bases_found.add(base)
+            elif base == "MyHOMEEntity":
+                bases_found.add("Entity")
+            bases_found.update(self.ha_entity_bases(base, seen))
+        return bases_found
+
     def all_step_methods(self, cls_name: str, seen: set[str] | None = None) -> set[str]:
         if seen is None:
             seen = set()
@@ -2940,6 +3522,13 @@ class RepoCodeIndex:
         for base in self.class_bases.get(cls_name, ()):
             steps.update(self.all_step_methods(base, seen))
         return steps
+
+
+def _merge_code_index(dst: RepoCodeIndex, src: RepoCodeIndex) -> None:
+    dst.class_bases.update(src.class_bases)
+    dst.class_has_entity_name.update(src.class_has_entity_name)
+    dst.class_step_methods.update(src.class_step_methods)
+    dst.const_strings.update(src.const_strings)
 
 
 def _index_module_into(tree: ast.Module, idx: RepoCodeIndex) -> None:
@@ -3108,8 +3697,12 @@ def _audit_entity_rules(
                 )
 
         # Collect class-level device_class & translation_key for FRENCK-ENT-03
+        # and platform-scoped HA `_attr_*` properties for FRENCK-ENT-09
         detected_dc_member: str | None = None
         detected_tkey: tuple[str, int] | None = None
+        entity_attr_props: set[str] = set(HA_ENTITY_BASE_ATTR_PROPS["Entity"])
+        for ha_base in code_index.ha_entity_bases(node.name):
+            entity_attr_props.update(HA_ENTITY_BASE_ATTR_PROPS.get(ha_base, ()))
 
         for item in node.body:
             # Check class-level attribute assignments
@@ -3187,7 +3780,7 @@ def _audit_entity_rules(
                         )
                     )
                 # FRENCK-ENT-09: trivial pass-through @property def <prop> -> return self._attr_<prop>
-                elif is_prop and item.name in HA_BASE_ENTITY_ATTR_PROPS:
+                elif is_prop and item.name in entity_attr_props:
                     stmts = item.body
                     if (
                         stmts
@@ -3375,7 +3968,8 @@ def _audit_config_and_lifecycle_rules(
             if (
                 isinstance(node, ast.Subscript)
                 and isinstance(node.value, ast.Subscript)
-                and _dotted_name(node.value.value) in {"hass.data", "self.hass.data"}
+                and _dotted_name(node.value.value)
+                in {"hass.data", "self.hass.data", "self._hass.data"}
                 and isinstance(node.value.slice, ast.Name)
                 and node.value.slice.id == "DOMAIN"
                 and isinstance(node.slice, ast.Constant)
@@ -3394,7 +3988,12 @@ def _audit_config_and_lifecycle_rules(
                 )
             elif (
                 isinstance(node, ast.Call)
-                and _call_name(node) in {"hass.data.setdefault", "self.hass.data.setdefault"}
+                and _call_name(node)
+                in {
+                    "hass.data.setdefault",
+                    "self.hass.data.setdefault",
+                    "self._hass.data.setdefault",
+                }
                 and node.args
                 and isinstance(node.args[0], ast.Name)
                 and node.args[0].id == "DOMAIN"
@@ -3662,9 +4261,9 @@ def _audit_config_and_lifecycle_rules(
                                 st.body, in_try_body=in_try_body or bool(st.handlers)
                             )
                             for h in st.handlers:
-                                _walk_step_stmts(h.body, in_try_body=False)
-                            _walk_step_stmts(st.orelse, in_try_body=False)
-                            _walk_step_stmts(st.finalbody, in_try_body=False)
+                                _walk_step_stmts(h.body, in_try_body=in_try_body)
+                            _walk_step_stmts(st.orelse, in_try_body=in_try_body)
+                            _walk_step_stmts(st.finalbody, in_try_body=in_try_body)
                         elif isinstance(st, ast.Match):
                             for case in st.cases:
                                 _walk_step_stmts(case.body, in_try_body=in_try_body)
@@ -3736,23 +4335,34 @@ def _audit_config_and_lifecycle_rules(
     if not isinstance(strings_data, Mapping):
         return
 
-    config_errors = set((strings_data.get("config", {}).get("error") or {}).keys())
-    config_aborts = set((strings_data.get("config", {}).get("abort") or {}).keys()) | HA_BUILTIN_ABORT_REASONS
-    options_errors = set((strings_data.get("options", {}).get("error") or {}).keys())
-    options_aborts = set((strings_data.get("options", {}).get("abort") or {}).keys()) | HA_BUILTIN_ABORT_REASONS
-    subentries = strings_data.get("config_subentries") or {}
-    expose_errors = set(((subentries.get("expose") or {}).get("error") or {}).keys())
-    expose_aborts = set(((subentries.get("expose") or {}).get("abort") or {}).keys()) | HA_BUILTIN_ABORT_REASONS
-    thermo_errors = set(((subentries.get("thermo_switch") or {}).get("error") or {}).keys())
-    thermo_aborts = set(((subentries.get("thermo_switch") or {}).get("abort") or {}).keys()) | HA_BUILTIN_ABORT_REASONS
+    def _sub_mapping(m: Mapping[str, Any] | None, key: str) -> Mapping[str, Any]:
+        if isinstance(m, Mapping):
+            val = m.get(key)
+            if isinstance(val, Mapping):
+                return val
+        return {}
+
+    config_sec = _sub_mapping(strings_data, "config")
+    options_sec = _sub_mapping(strings_data, "options")
+    subentries = _sub_mapping(strings_data, "config_subentries")
+    expose_sec = _sub_mapping(subentries, "expose")
+    thermo_sec = _sub_mapping(subentries, "thermo_switch")
+    config_errors = set(_sub_mapping(config_sec, "error").keys())
+    config_aborts = set(_sub_mapping(config_sec, "abort").keys()) | HA_BUILTIN_ABORT_REASONS
+    options_errors = set(_sub_mapping(options_sec, "error").keys())
+    options_aborts = set(_sub_mapping(options_sec, "abort").keys()) | HA_BUILTIN_ABORT_REASONS
+    expose_errors = set(_sub_mapping(expose_sec, "error").keys())
+    expose_aborts = set(_sub_mapping(expose_sec, "abort").keys()) | HA_BUILTIN_ABORT_REASONS
+    thermo_errors = set(_sub_mapping(thermo_sec, "error").keys())
+    thermo_aborts = set(_sub_mapping(thermo_sec, "abort").keys()) | HA_BUILTIN_ABORT_REASONS
     repair_errors: set[str] = set()
     repair_aborts: set[str] = set(HA_BUILTIN_ABORT_REASONS)
-    for issue_obj in (strings_data.get("issues") or {}).values():
+    for issue_obj in _sub_mapping(strings_data, "issues").values():
         if isinstance(issue_obj, Mapping):
-            ff = issue_obj.get("fix_flow")
-            if isinstance(ff, Mapping):
-                repair_errors.update((ff.get("error") or {}).keys())
-                repair_aborts.update((ff.get("abort") or {}).keys())
+            ff = _sub_mapping(issue_obj, "fix_flow")
+            if ff:
+                repair_errors.update(_sub_mapping(ff, "error").keys())
+                repair_aborts.update(_sub_mapping(ff, "abort").keys())
 
     def _scope_tables_for_class(cls_name: str | None) -> tuple[set[str], set[str]]:
         if filename == "repairs.py":
@@ -3846,15 +4456,15 @@ def _audit_logging_and_exceptions(
     helper_param_dicts = (
         _collect_helper_param_dict_keys(tree) if has_var_placeholders else {}
     )
-    st_exceptions = (
-        strings_data.get("exceptions", {}) if isinstance(strings_data, Mapping) else {}
-    )
-    st_selectors = (
-        strings_data.get("selector", {}) if isinstance(strings_data, Mapping) else {}
-    )
-    st_issues = (
-        strings_data.get("issues", {}) if isinstance(strings_data, Mapping) else {}
-    )
+    def _strings_section(key: str) -> Mapping[str, Any] | None:
+        if not isinstance(strings_data, Mapping):
+            return None
+        val = strings_data.get(key)
+        return val if isinstance(val, Mapping) else {}
+
+    st_exceptions = _strings_section("exceptions")
+    st_selectors = _strings_section("selector")
+    st_issues = _strings_section("issues")
 
     _LOG_METHODS = frozenset({"debug", "info", "warning", "error", "critical", "exception"})
     _LOG_RAISE_METHODS = frozenset({"warning", "error", "critical", "exception"})
@@ -3990,7 +4600,7 @@ def _audit_logging_and_exceptions(
                         message=f"{short_name} must specify translation_domain=DOMAIN and translation_key=...",
                     )
                 )
-            elif isinstance(st_exceptions, Mapping) and st_exceptions:
+            elif isinstance(st_exceptions, Mapping):
                 candidate_keys = _extract_string_constants(tk_expr, module_consts)
                 if candidate_keys:
                     ph_expr = _keyword_arg(node, "translation_placeholders")
@@ -4064,6 +4674,12 @@ def _audit_logging_and_exceptions(
                                     )
                                 )
 
+    top_level_funcs: set[ast.AST] = {
+        stmt
+        for stmt in tree.body
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+
     def _visit_calls(
         node: ast.AST,
         cur_func_name: str | None,
@@ -4076,8 +4692,11 @@ def _audit_logging_and_exceptions(
             )
             for dec in node.decorator_list:
                 _visit_calls(dec, cur_func_name, cur_locals, cur_tainted)
+            for d_expr in (*node.args.defaults, *(k for k in node.args.kw_defaults if k is not None)):
+                _visit_calls(d_expr, cur_func_name, cur_locals, cur_tainted)
+            callee_name = node.name if node in top_level_funcs else None
             for child in node.body:
-                _visit_calls(child, node.name, fn_locals, fn_tainted)
+                _visit_calls(child, callee_name, fn_locals, fn_tainted)
             return
         if isinstance(node, ast.ClassDef):
             for dec in node.decorator_list:
@@ -4144,10 +4763,23 @@ def _audit_privileged_services_python(
         if not isinstance(node, ast.Call):
             continue
         cname = _call_name(node)
-        if not cname.endswith("services.async_register"):
+        is_services_register = cname.endswith("services.async_register") or (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "async_register"
+            and isinstance(node.func.value, ast.Attribute)
+            and node.func.value.attr == "services"
+        )
+        if not is_services_register:
             continue
         # Exempt _AdminServiceRegistrar / admin_services.async_register
-        if "admin_services" in cname.lower() or "admin" in cname.lower():
+        if "admin" in cname.lower() or (
+            isinstance(node.func, ast.Attribute)
+            and any(
+                (isinstance(sub, ast.Name) and "admin" in sub.id.lower())
+                or (isinstance(sub, ast.Attribute) and "admin" in sub.attr.lower())
+                for sub in ast.walk(node.func.value)
+            )
+        ):
             continue
         svc_arg: ast.expr | None = None
         if len(node.args) >= 2:
@@ -4215,14 +4847,23 @@ def _audit_style_async_security_rules(
             extra_noqa[len(findings)] = extra_codes
         findings.append(finding)
 
-    # Line-based checks: # pylint:, bare # type: ignore (FRENCK-STY-02)
+    # Comment-based checks: # pylint:, bare # type: ignore (FRENCK-STY-02)
     if "pylint" in source or "type:" in source or "type :" in source:
         pylint_re = re.compile(r"#\s*pylint\s*:")
         bare_type_ignore_re = re.compile(r"#\s*type\s*:\s*ignore\b(?!\s*\[)")
-        for lineno, line in enumerate(lines, start=1):
-            if "#" not in line:
-                continue
-            if "pylint" in line and pylint_re.search(line):
+        comment_lines: list[tuple[int, str]] = []
+        try:
+            for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+                if tok.type == tokenize.COMMENT:
+                    comment_lines.append((tok.start[0], tok.string))
+        except (tokenize.TokenError, IndentationError):
+            for lineno, line in enumerate(lines, start=1):
+                if "#" in line:
+                    cmt = _extract_comment_tail(line)
+                    if cmt:
+                        comment_lines.append((lineno, cmt))
+        for lineno, cmt in comment_lines:
+            if "pylint" in cmt and pylint_re.search(cmt):
                 _add(
                     Finding(
                         rule="FRENCK-STY-02",
@@ -4231,7 +4872,7 @@ def _audit_style_async_security_rules(
                         message="Remove legacy `# pylint:` directive",
                     )
                 )
-            if "ignore" in line and bare_type_ignore_re.search(line):
+            if "ignore" in cmt and bare_type_ignore_re.search(cmt):
                 _add(
                     Finding(
                         rule="FRENCK-STY-02",
@@ -4390,10 +5031,10 @@ def _audit_style_async_security_rules(
             func = node.func
             if isinstance(func, ast.Attribute):
                 attr = func.attr
+                dt_recv = _dotted_name(func.value) if attr in {"utcnow", "now"} else ""
                 if (
                     attr in {"utcnow", "now"}
-                    and isinstance(func.value, ast.Name)
-                    and func.value.id == "datetime"
+                    and dt_recv in {"datetime", "datetime.datetime", "dt.datetime"}
                 ):
                     suggested = attr
                     if attr == "now":
@@ -4407,7 +5048,7 @@ def _audit_style_async_security_rules(
                             line=node.lineno,
                             message=(
                                 f"Use dt_util.{suggested}() instead of "
-                                f"datetime.{attr}({'UTC' if attr == 'now' and suggested == 'utcnow' else ''})"
+                                f"{dt_recv}.{attr}({'UTC' if attr == 'now' and suggested == 'utcnow' else ''})"
                             ),
                         )
                     )
@@ -4460,7 +5101,8 @@ def _audit_style_async_security_rules(
                         isinstance(node.args[0], ast.Constant)
                         and isinstance(node.args[0].value, str)
                         and node.args[0].value != "myhome"
-                        and _dotted_name(func.value) in {"hass.data", "self.hass.data"}
+                        and _dotted_name(func.value)
+                        in {"hass.data", "self.hass.data", "self._hass.data"}
                     ):
                         _add(
                             Finding(
@@ -4519,8 +5161,8 @@ def _audit_style_async_security_rules(
                 )
             elif not exempt_private_file and attr.startswith("_") and not attr.startswith("__"):
                 root_chain = _dotted_name(node.value)
-                if root_chain in {"hass", "self.hass"} or root_chain.startswith(
-                    ("hass.", "self.hass.")
+                if root_chain in {"hass", "self.hass", "self._hass"} or root_chain.startswith(
+                    ("hass.", "self.hass.", "self._hass.")
                 ):
                     _add(
                         Finding(
@@ -4537,7 +5179,8 @@ def _audit_style_async_security_rules(
                 and isinstance(node.slice, ast.Constant)
                 and isinstance(node.slice.value, str)
                 and node.slice.value != "myhome"
-                and _dotted_name(node.value) in {"hass.data", "self.hass.data"}
+                and _dotted_name(node.value)
+                in {"hass.data", "self.hass.data", "self._hass.data"}
             ):
                 _add(
                     Finding(
@@ -4772,7 +5415,12 @@ def _audit_style_async_security_rules(
             if isinstance(sub, ast.Call):
                 cname = _call_name(sub)
                 if has_cb_registrar:
-                    short = cname.rsplit(".", 1)[-1]
+                    if isinstance(sub.func, ast.Name):
+                        short = sub.func.id
+                    elif isinstance(sub.func, ast.Attribute):
+                        short = sub.func.attr
+                    else:
+                        short = ""
                     arg_idx = CALLBACK_REGISTRARS.get(short)
                     if arg_idx is not None:
                         cb_expr: ast.expr | None = None
@@ -4806,7 +5454,7 @@ def _audit_style_async_security_rules(
                                 )
                             )
                 if bio_active:
-                    if cname == "open":
+                    if isinstance(sub.func, ast.Name) and sub.func.id == "open":
                         _add(
                             Finding(
                                 rule="FRENCK-STY-07",
@@ -4970,7 +5618,7 @@ def _audit_style_async_security_rules(
                 _walk_scope(
                     stmt.body,
                     in_func=in_func,
-                    in_async=False,
+                    in_async=in_async,
                     in_type_checking=in_type_checking,
                     guarded_components=active_guarded,
                     cls_name=stmt.name,
@@ -5123,15 +5771,26 @@ def _audit_test_rules(
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             cname = _call_name(node)
-            short = cname.rsplit(".", 1)[-1]
+            if isinstance(node.func, ast.Name):
+                short = node.func.id
+            elif isinstance(node.func, ast.Attribute):
+                short = node.func.attr
+            else:
+                short = ""
 
             # FRENCK-TST-01: Direct async_setup_entry / async_unload_entry calls (W7421)
-            # Exclude hass.config_entries.async_setup / mock assertions / super()
+            # Exclude hass.config_entries.async_setup / self.* / super()
             if short in {"async_setup_entry", "async_unload_entry"}:
+                is_super_call = (
+                    isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Call)
+                    and isinstance(node.func.value.func, ast.Name)
+                    and node.func.value.func.id == "super"
+                )
                 if isinstance(node.func, ast.Name) or (
                     isinstance(node.func, ast.Attribute)
-                    and not cname.startswith(("hass.config_entries.", "self.", "super"))
-                    and not cname.endswith((".assert_called", ".assert_awaited"))
+                    and not is_super_call
+                    and not cname.startswith(("hass.config_entries.", "self.", "super."))
                 ):
                     findings.append(
                         Finding(
@@ -5475,7 +6134,6 @@ def audit_services_yaml(
     raw_text: str = "",
 ) -> list[Finding]:
     """Audit ``services.yaml`` ↔ ``strings.json['services']`` parity and target integration."""
-    del raw_text
     findings: list[Finding] = []
     st_services = strings_data.get("services") if isinstance(strings_data, Mapping) else {}
     if not isinstance(st_services, Mapping):
@@ -5489,14 +6147,13 @@ def audit_services_yaml(
         svc_line = key_lines.get(svc_name, getattr(svc_def, "line", 1))
         svc_key_lines: dict[str, int] = getattr(svc_def, "key_lines", {})
 
-        # 1. target.entity must specify integration: myhome
+        # 1. target.entity must specify integration: myhome (including empty/null/non-mapping forms)
         target = svc_def.get("target")
         if isinstance(target, Mapping) and "entity" in target:
             ent_target = target["entity"]
-            entries = ent_target if isinstance(ent_target, list) else [ent_target]
-            for entry in entries:
-                if isinstance(entry, Mapping) and entry.get("integration") != "myhome":
-                    t_line = svc_key_lines.get("target", svc_line)
+            t_line = svc_key_lines.get("target", svc_line)
+            if isinstance(ent_target, list):
+                if not ent_target:
                     findings.append(
                         Finding(
                             rule="FRENCK-SVC-01",
@@ -5505,6 +6162,26 @@ def audit_services_yaml(
                             message=f"Service '{svc_name}' target.entity must specify `integration: myhome`",
                         )
                     )
+                else:
+                    for entry in ent_target:
+                        if not isinstance(entry, Mapping) or entry.get("integration") != "myhome":
+                            findings.append(
+                                Finding(
+                                    rule="FRENCK-SVC-01",
+                                    path=rel_path,
+                                    line=t_line,
+                                    message=f"Service '{svc_name}' target.entity must specify `integration: myhome`",
+                                )
+                            )
+            elif not isinstance(ent_target, Mapping) or ent_target.get("integration") != "myhome":
+                findings.append(
+                    Finding(
+                        rule="FRENCK-SVC-01",
+                        path=rel_path,
+                        line=t_line,
+                        message=f"Service '{svc_name}' target.entity must specify `integration: myhome`",
+                    )
+                )
 
         # 2. services.yaml <-> strings.json['services'] description & field parity
         st_svc = st_services.get(svc_name)
@@ -5555,6 +6232,13 @@ def audit_services_yaml(
                                 )
                             )
 
+    if raw_text:
+        return _filter_noqa(
+            findings,
+            raw_text.splitlines(),
+            yaml_mode=True,
+            allow_noqa=False,
+        )
     return findings
 
 
@@ -5623,6 +6307,9 @@ def audit_blueprint_yaml(rel_path: str, raw_text: str) -> list[Finding]:
 
     _walk_triggers(doc)
 
+    raw_lines = raw_text.splitlines() if raw_text else []
+    block_scalar_finding_indices: set[int] = set()
+
     # 3. Unguarded Jinja `| int` / `| float` / `| bool` filters without defaults.
     # Slice each scalar's exact raw YAML span (skipping block scalar headers like `>- # ...`),
     # ignore `{# ... #}` comments and quoted Jinja string literals while preserving `\n`,
@@ -5635,24 +6322,41 @@ def audit_blueprint_yaml(rel_path: str, raw_text: str) -> list[Finding]:
             for item in obj:
                 _walk_jinja(item)
         elif isinstance(obj, str) and ("{{" in obj or "{%" in obj):
-            base_line: int = getattr(obj, "line", 1)
+            header_line: int = getattr(obj, "line", 1)
+            base_line: int = header_line
             start_idx: int = getattr(obj, "start_index", 0)
             end_idx: int = getattr(obj, "end_index", 0)
             style: str | None = getattr(obj, "style", None)
+            is_block_scalar = style in (">", "|")
             if raw_text and 0 <= start_idx < end_idx <= len(raw_text):
                 raw_slice = raw_text[start_idx:end_idx]
-                if style in (">", "|"):
+                if is_block_scalar:
                     nl = raw_slice.find("\n")
                     if nl != -1:
                         raw_slice = raw_slice[nl + 1 :]
                         base_line += 1
             else:
                 raw_slice = str(obj)
+            header_suppressed = is_block_scalar and is_noqa_suppressed(
+                raw_lines,
+                header_line,
+                "FRENCK-TRN-05",
+                yaml_mode=True,
+                allow_noqa=False,
+            )
             for blk_start, masked_blk in _scan_yaml_jinja_blocks(raw_slice, style):
                 for m in UNGUARDED_JINJA_FILTER_RE.finditer(masked_blk):
                     exact_line = base_line + raw_slice[: blk_start + m.start(1)].count("\n")
+                    if header_suppressed:
+                        continue
+                    if is_block_scalar and 1 <= exact_line <= len(raw_lines):
+                        jinja_cmt = _extract_jinja_comments(raw_lines[exact_line - 1])
+                        if _comment_suppresses_rule(jinja_cmt, "FRENCK-TRN-05", allow_noqa=False):
+                            continue
                     filter_name = m.group(1)
                     default_example = "false" if filter_name == "bool" else "0"
+                    if is_block_scalar:
+                        block_scalar_finding_indices.add(len(findings))
                     findings.append(
                         Finding(
                             rule="FRENCK-TRN-05",
@@ -5706,6 +6410,14 @@ def audit_blueprint_yaml(rel_path: str, raw_text: str) -> list[Finding]:
                             )
                         )
 
+    if raw_lines:
+        return _filter_noqa(
+            findings,
+            raw_lines,
+            yaml_mode=True,
+            allow_noqa=False,
+            skip_indices=frozenset(block_scalar_finding_indices),
+        )
     return findings
 
 
@@ -5789,6 +6501,17 @@ def _scan_yaml_jinja_blocks(raw_slice: str, style: str | None) -> list[tuple[int
                     i += 1
                     while i < n:
                         c = raw_slice[i]
+                        # Inside a YAML double-quoted scalar, Jinja `\'` is written `\\'`
+                        # (3 raw chars) and Jinja `\\` is written `\\\\` (4 raw chars).
+                        if style == '"' and q == "'":
+                            if raw_slice[i : i + 4] == "\\\\\\\\":
+                                chars.extend((" ", " ", " ", " "))
+                                i += 4
+                                continue
+                            if raw_slice[i : i + 3] == "\\\\'":
+                                chars.extend((" ", " ", " "))
+                                i += 3
+                                continue
                         if c == "\\" and i + 1 < n:
                             chars.append(" ")
                             chars.append("\n" if raw_slice[i + 1] == "\n" else " ")
@@ -5849,8 +6572,43 @@ _JS_REGEX_PREV_TOKENS: Final[frozenset[str]] = frozenset(
         "else",
         "do",
         "ctrl)",
+        "block}",
     }
 )
+_JS_EXPR_BRACE_PREV_TOKENS: Final[frozenset[str]] = frozenset(
+    {
+        "=",
+        "(",
+        "[",
+        ",",
+        ":",
+        "?",
+        "!",
+        "&",
+        "|",
+        "^",
+        "~",
+        "+",
+        "-",
+        "*",
+        "/",
+        "%",
+        "<",
+        ">",
+        "return",
+        "throw",
+        "yield",
+        "await",
+        "case",
+        "in",
+        "of",
+        "typeof",
+        "void",
+        "delete",
+        "new",
+    }
+)
+_JS_MAX_EXPR_DEPTH: Final = 64
 _JS_CONTROL_KEYWORDS: Final[frozenset[str]] = frozenset(
     {
         "if",
@@ -5904,19 +6662,34 @@ _JS_BOOL_CALLEES: Final[frozenset[str]] = frozenset(
     {"Array.isArray", "Number.isFinite", "Number.isNaN", "isNaN", "Boolean"}
 )
 _JS_IDENT_RE: Final = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
+_JS_MEMBER_IDENT_RE: Final = re.compile(r"^#?[A-Za-z_$][A-Za-z0-9_$]*$")
 _JS_NUMBER_RE: Final = re.compile(r"^(?:0[xXoObB][0-9A-Fa-f_]+|\d+(?:\.\d*)?(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)$")
 _JS_CHARCLASS_REGEX_RE: Final = re.compile(r"^/\[([^\]]+)\]/([a-zA-Z]*)$")
+_JS_SINGLE_CHAR_REGEX_RE: Final = re.compile(r"^/\\?([^/\[\\])/([a-zA-Z]*)$")
+_JS_REPLACE_BACKREF_RE: Final = re.compile(r"\$(?:[&`'<]|[0-9])")
+
+
+def _regex_html_escaped_chars(regex_text: str) -> frozenset[str]:
+    """Return HTML-special characters globally (non-sticky) matched by ``regex_text``."""
+    txt = regex_text.strip()
+    m = _JS_CHARCLASS_REGEX_RE.match(txt)
+    if m is not None:
+        cls_body, flags = m.group(1), m.group(2)
+        if "g" not in flags or "y" in flags or cls_body.startswith("^"):
+            return frozenset()
+        return frozenset(ch for ch in ("&", "<", ">", '"', "'") if ch in cls_body)
+    m2 = _JS_SINGLE_CHAR_REGEX_RE.match(txt)
+    if m2 is not None:
+        ch, flags = m2.group(1), m2.group(2)
+        if "g" not in flags or "y" in flags:
+            return frozenset()
+        return frozenset({ch}) if ch in {"&", "<", ">", '"', "'"} else frozenset()
+    return frozenset()
 
 
 def _is_full_html_escape_regex(regex_text: str) -> bool:
-    """Return True iff ``regex_text`` is a global char-class regex covering ``< > " '``."""
-    m = _JS_CHARCLASS_REGEX_RE.match(regex_text.strip())
-    if m is None:
-        return False
-    cls_body, flags = m.group(1), m.group(2)
-    if "g" not in flags or cls_body.startswith("^"):
-        return False
-    return all(ch in cls_body for ch in ("<", ">", '"', "'"))
+    """Return True iff ``regex_text`` is a global non-sticky char-class regex covering ``< > " '``."""
+    return {"<", ">", '"', "'"}.issubset(_regex_html_escaped_chars(regex_text))
 
 
 def _lex_js(raw_text: str) -> tuple[str, dict[int, list[str]], list[int]]:
@@ -6043,7 +6816,6 @@ def _lex_js(raw_text: str) -> tuple[str, dict[int, list[str]], list[int]]:
             continue
         # Regex literal vs division operator `/`
         if ch == "/" and last_sig in _JS_REGEX_PREV_TOKENS:
-            out[i] = "/"
             j = i + 1
             in_class = False
             closed = False
@@ -6059,15 +6831,18 @@ def _lex_js(raw_text: str) -> tuple[str, dict[int, list[str]], list[int]]:
                 elif c == "]":
                     in_class = False
                 elif c == "/" and not in_class:
-                    out[j] = "/"
                     j += 1
                     while j < n and raw_text[j].isalpha():
-                        out[j] = raw_text[j]
                         j += 1
                     closed = True
                     break
                 j += 1
             if closed:
+                # Mask regex literal delimiters/body/flags with non-space sentinel `\x01`
+                # at exact span endpoints so `/` is never misparsed as numeric division
+                # while `_trim_span` preserves exact `raw_text[s:e]` offsets.
+                out[i] = "\x01"
+                out[j - 1] = "\x01"
                 i = j
                 last_sig = "regex"
                 prev_was_dot = False
@@ -6076,13 +6851,16 @@ def _lex_js(raw_text: str) -> tuple[str, dict[int, list[str]], list[int]]:
             out[i] = "/"
             i += 1
             last_sig = "/"
+            prev_was_dot = False
             continue
-        # Braces (distinguish template interpolation closing `}` from code block `}`)
+        # Braces (distinguish template `${...}`, statement block `{...}`, and object literal `{...}`)
         if ch == "{":
             out[i] = "{"
-            brace_stack.append("code")
+            brace_kind = "obj" if last_sig in _JS_EXPR_BRACE_PREV_TOKENS else "block"
+            brace_stack.append(brace_kind)
             i += 1
             last_sig = "{"
+            prev_was_dot = False
             continue
         if ch == "}":
             out[i] = "}"
@@ -6091,9 +6869,9 @@ def _lex_js(raw_text: str) -> tuple[str, dict[int, list[str]], list[int]]:
                 brace_stack.pop()
                 _scan_template_static()
             else:
-                if brace_stack:
-                    brace_stack.pop()
-                last_sig = "}"
+                popped = brace_stack.pop() if brace_stack else "block"
+                last_sig = "block}" if popped == "block" else "obj}"
+            prev_was_dot = False
             continue
         # Arrow `=>`
         if ch == "=" and i + 1 < n and raw_text[i + 1] == ">":
@@ -6101,6 +6879,15 @@ def _lex_js(raw_text: str) -> tuple[str, dict[int, list[str]], list[int]]:
             out[i + 1] = ">"
             i += 2
             last_sig = "=>"
+            prev_was_dot = False
+            continue
+        # Postfix/prefix `++` and `--` (must NOT leave `+`/`-` in `last_sig`, so `a++ / b` is division!)
+        if ch in ("+", "-") and i + 1 < n and raw_text[i + 1] == ch:
+            out[i] = ch
+            out[i + 1] = ch
+            i += 2
+            last_sig = ch * 2
+            prev_was_dot = False
             continue
         # Identifiers & keywords
         if ch.isalpha() or ch in ("_", "$"):
@@ -6379,6 +7166,35 @@ def _split_top_level_spans(masked: str, start: int, end: int, sep: str = ",") ->
     return spans
 
 
+@dataclass(frozen=True, slots=True)
+class _JsParamSlot:
+    """Single positional JS parameter slot (simple, object/array destructured, or rest)."""
+
+    kind: Literal["ident", "object", "array", "rest"]
+    local_name: str = ""
+    default_span: tuple[int, int] | None = None
+    # For "object": tuple of (prop_key, local_name, default_span);
+    # For "array": tuple of ("", local_name, default_span).
+    fields: tuple[tuple[str, str, tuple[int, int] | None], ...] = ()
+    has_rest: bool = False
+
+
+def _param_slot_local_names(slots: Sequence[_JsParamSlot] | None) -> list[str]:
+    """Return all local binding names introduced by ``slots``."""
+    if not slots:
+        return []
+    out: list[str] = []
+    for slot in slots:
+        if slot.kind in ("ident", "rest"):
+            if slot.local_name:
+                out.append(slot.local_name)
+        else:
+            for _, local_name, _ in slot.fields:
+                if local_name:
+                    out.append(local_name)
+    return out
+
+
 @dataclass(slots=True)
 class _JsFuncDef:
     """Parsed JS function, arrow function, or class method definition."""
@@ -6394,7 +7210,7 @@ class _JsFuncDef:
     params_start: int = 0
     params_end: int = 0
     _return_spans: list[tuple[int, int]] | None = None
-    _param_specs: list[tuple[str, tuple[int, int] | None]] | None = None
+    _param_slots: list[_JsParamSlot] | None = None
 
 
 @dataclass(slots=True)
@@ -6405,6 +7221,7 @@ class _JsScope:
     span_start: int = 0
     span_end: int = 0
     children: list[_JsScope] = field(default_factory=list)
+    nested_funcs: list[_JsFuncDef] = field(default_factory=list)
     var_exprs: dict[str, list[tuple[int, int]]] = field(default_factory=dict)
     tainted_vars: set[str] = field(default_factory=set)
     array_elem_exprs: dict[str, list[tuple[int, int]]] = field(default_factory=dict)
@@ -6422,6 +7239,15 @@ class _JsScope:
     escaper_params: set[str] = field(default_factory=set)
     safe_fn_params: set[str] = field(default_factory=set)
     param_default_exprs: dict[str, tuple[int, int]] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class _JsEvalMemo:
+    """Per-audit memoization cache for JS expression/array/escaper safety checks."""
+
+    expr_cache: dict[tuple[str, str, int, int, int, int], bool] = field(default_factory=dict)
+    escaper_cache: dict[tuple[str, int], bool] = field(default_factory=dict)
+    has_sibling_context: bool = False
 
 
 @dataclass(slots=True)
@@ -6447,58 +7273,123 @@ class _JsFileModel:
     exported_sink_wrappers: dict[str, tuple[int, tuple[int, ...]]] = field(default_factory=dict)
 
 
-def _extract_js_param_specs(
+def _extract_js_param_slots(
     raw: str, masked: str, params_raw: str, params_base: int
-) -> list[tuple[str, tuple[int, int] | None]]:
-    """Parse JS parameter names and optional default expression spans (including destructuring)."""
-    specs: list[tuple[str, tuple[int, int] | None]] = []
+) -> list[_JsParamSlot]:
+    """Parse JS positional parameter slots, preserving destructured object property keys."""
+    slots: list[_JsParamSlot] = []
     p_len = len(params_raw)
     if not p_len:
-        return specs
-    # Extract spans directly inside masked[params_base : params_base + p_len]
+        return slots
     for s, e in _split_top_level_spans(masked, params_base, params_base + p_len):
         seg_m = masked[s:e]
         seg_r = raw[s:e]
         if seg_m.startswith("..."):
             nm = seg_r[3:].strip()
-            if _JS_IDENT_RE.match(nm):
-                specs.append((nm, None))
+            slots.append(_JsParamSlot(kind="rest", local_name=nm if _JS_IDENT_RE.match(nm) else ""))
             continue
         if seg_m.startswith("{"):
-            # Destructured object param `{ a, b = "" } = {}` -> extract each field name + default
             close_b = _find_matching_delim(masked, s, "{", "}")
+            fields: list[tuple[str, str, tuple[int, int] | None]] = []
+            has_rest = False
+            outer_def: tuple[int, int] | None = None
             if close_b != -1:
+                outer_eq = _find_top_level_char(masked, close_b + 1, e, "=")
+                if outer_eq != -1:
+                    outer_def = _trim_span(masked, outer_eq + 1, e)
                 for fs, fe in _split_top_level_spans(masked, s + 1, close_b):
+                    if masked[fs:fe].startswith("..."):
+                        has_rest = True
+                        rnm = raw[fs + 3 : fe].strip()
+                        if _JS_IDENT_RE.match(rnm):
+                            fields.append(("", rnm, None))
+                        continue
                     eq_pos = _find_top_level_char(masked, fs, fe, "=")
-                    colon_pos = _find_top_level_char(masked, fs, eq_pos if eq_pos != -1 else fe, ":")
+                    lhs_end = eq_pos if eq_pos != -1 else fe
+                    colon_pos = _find_top_level_char(masked, fs, lhs_end, ":")
                     if colon_pos != -1:
-                        lhs = raw[colon_pos + 1 : (eq_pos if eq_pos != -1 else fe)].strip()
+                        key_m = masked[fs:colon_pos].strip()
+                        prop_key = (
+                            ""
+                            if key_m.startswith("[")
+                            else raw[fs:colon_pos].strip().strip("'\"")
+                        )
+                        local_txt = raw[colon_pos + 1 : lhs_end].strip()
+                        local_m = masked[colon_pos + 1 : lhs_end].strip()
                     else:
-                        lhs = raw[fs : (eq_pos if eq_pos != -1 else fe)].strip()
-                    if _JS_IDENT_RE.match(lhs):
+                        prop_key = raw[fs:lhs_end].strip()
+                        local_txt = prop_key
+                        local_m = masked[fs:lhs_end].strip()
+                    if _JS_IDENT_RE.match(local_txt):
                         default_span = (
                             _trim_span(masked, eq_pos + 1, fe) if eq_pos != -1 else None
                         )
-                        specs.append((lhs, default_span))
+                        fields.append((prop_key, local_txt, default_span))
+                    else:
+                        # Nested destructuring pattern: record all bound identifiers with empty key
+                        # so they are conservatively shadowed/tainted.
+                        for nested_nm in re.findall(r"\b[A-Za-z_$][A-Za-z0-9_$]*\b", local_m):
+                            if nested_nm not in _JS_CONTROL_KEYWORDS:
+                                fields.append(("", nested_nm, None))
+            slots.append(
+                _JsParamSlot(
+                    kind="object",
+                    default_span=outer_def,
+                    fields=tuple(fields),
+                    has_rest=has_rest,
+                )
+            )
             continue
         if seg_m.startswith("["):
             close_b = _find_matching_delim(masked, s, "[", "]")
+            elems: list[tuple[str, str, tuple[int, int] | None]] = []
+            has_rest = False
+            outer_def = None
             if close_b != -1:
+                outer_eq = _find_top_level_char(masked, close_b + 1, e, "=")
+                if outer_eq != -1:
+                    outer_def = _trim_span(masked, outer_eq + 1, e)
                 for fs, fe in _split_top_level_spans(masked, s + 1, close_b):
+                    if masked[fs:fe].startswith("..."):
+                        has_rest = True
+                        rnm = raw[fs + 3 : fe].strip()
+                        if _JS_IDENT_RE.match(rnm):
+                            elems.append(("", rnm, None))
+                        continue
                     eq_pos = _find_top_level_char(masked, fs, fe, "=")
-                    lhs = raw[fs : (eq_pos if eq_pos != -1 else fe)].strip()
+                    lhs_end = eq_pos if eq_pos != -1 else fe
+                    lhs = raw[fs:lhs_end].strip()
                     if _JS_IDENT_RE.match(lhs):
                         default_span = (
                             _trim_span(masked, eq_pos + 1, fe) if eq_pos != -1 else None
                         )
-                        specs.append((lhs, default_span))
+                        elems.append(("", lhs, default_span))
+                    else:
+                        for nested_nm in re.findall(
+                            r"\b[A-Za-z_$][A-Za-z0-9_$]*\b", masked[fs:lhs_end]
+                        ):
+                            if nested_nm not in _JS_CONTROL_KEYWORDS:
+                                elems.append(("", nested_nm, None))
+            slots.append(
+                _JsParamSlot(
+                    kind="array",
+                    default_span=outer_def,
+                    fields=tuple(elems),
+                    has_rest=has_rest,
+                )
+            )
             continue
         eq_pos = _find_top_level_char(masked, s, e, "=")
         lhs = raw[s : (eq_pos if eq_pos != -1 else e)].strip()
-        if _JS_IDENT_RE.match(lhs):
-            default_span = _trim_span(masked, eq_pos + 1, e) if eq_pos != -1 else None
-            specs.append((lhs, default_span))
-    return specs
+        default_span = _trim_span(masked, eq_pos + 1, e) if eq_pos != -1 else None
+        slots.append(
+            _JsParamSlot(
+                kind="ident",
+                local_name=lhs if _JS_IDENT_RE.match(lhs) else "",
+                default_span=default_span,
+            )
+        )
+    return slots
 
 
 def _find_top_level_char(masked: str, start: int, end: int, target: str) -> int:
@@ -6640,7 +7531,7 @@ def _parse_arrow_or_func_expr(
             params_start=lp + 1,
             params_end=rp,
         )
-        fn._param_specs = _extract_js_param_specs(raw, masked, fn.params_raw, lp + 1)
+        fn._param_slots = _extract_js_param_slots(raw, masked, fn.params_raw, lp + 1)
         return fn
 
     # Arrow `(params) => ...` or `ident => ...`
@@ -6702,8 +7593,63 @@ def _parse_arrow_or_func_expr(
             params_start=params_start,
             params_end=params_end,
         )
-    fn._param_specs = _extract_js_param_specs(raw, masked, fn.params_raw, params_start)
+    fn._param_slots = _extract_js_param_slots(raw, masked, fn.params_raw, params_start)
     return fn
+
+
+_JS_OUTER_MUT_RE: Final = re.compile(
+    r"(?<![.\w$])([A-Za-z_$][\w$]*)\s*"
+    r"(?:\.(?:push|unshift|splice)\s*\(|"
+    r"\.[A-Za-z_$][\w$]*\s*(?:\+=|\|\|=|\?\?=|&&=|=(?![=>]))|"
+    r"\[[^\]]*\]\s*(?:\+=|\|\|=|\?\?=|&&=|=(?![=>]))|"
+    r"(?:\+=|\|\|=|\?\?=|&&=|=(?![=>])))"
+)
+_JS_OBJ_ASSIGN_RE: Final = re.compile(r"\bObject\.assign\s*\(\s*([A-Za-z_$][\w$]*)\b")
+
+
+def _taint_scope_mutations_from_span(
+    masked: str,
+    start_scope: _JsScope,
+    mutable_root: _JsScope,
+    sub_start: int,
+    sub_end: int,
+    param_names: set[str] | None = None,
+) -> None:
+    """Conservatively taint bindings within ``[start_scope .. mutable_root]`` mutated inside ``[sub_start:sub_end]``.
+
+    NEVER walks above ``mutable_root`` so cached ancestor scopes (like ``model.top_scope``) remain immutable.
+    """
+    sub_m = masked[sub_start:sub_end]
+    shadowed: set[str] = set(param_names or ())
+    for dm in re.finditer(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)", sub_m):
+        shadowed.add(dm.group(1))
+    for dm in re.finditer(r"\b(?:const|let|var)\s*[\{\[]([^\}\]]*)[\}\]]", sub_m):
+        for nm in re.findall(r"\b[A-Za-z_$][\w$]*\b", dm.group(1)):
+            if nm not in _JS_CONTROL_KEYWORDS:
+                shadowed.add(nm)
+
+    def _taint_name(nm: str) -> None:
+        if nm in _JS_CONTROL_KEYWORDS or nm in shadowed:
+            return
+        cur_s: _JsScope | None = start_scope
+        while cur_s is not None:
+            if (
+                nm in cur_s.var_exprs
+                or nm in cur_s.array_elem_exprs
+                or nm in cur_s.const_obj_exprs
+                or nm in cur_s.const_nested_obj_props
+                or nm in cur_s.local_funcs
+            ):
+                cur_s.tainted_vars.add(nm)
+                break
+            if cur_s is mutable_root:
+                break
+            cur_s = cur_s.parent
+
+    for mm in _JS_OUTER_MUT_RE.finditer(sub_m):
+        _taint_name(mm.group(1))
+    for mm in _JS_OBJ_ASSIGN_RE.finditer(sub_m):
+        _taint_name(mm.group(1))
 
 
 def _build_js_scope(
@@ -6714,61 +7660,49 @@ def _build_js_scope(
     *,
     file_name: str,
     parent: _JsScope | None = None,
+    mutable_root: _JsScope | None = None,
 ) -> _JsScope:
-    """Scan statements in ``[start:end]`` into a block-scoped ``_JsScope`` tree (without descending into nested functions)."""
+    """Scan statements in ``[start:end]`` into a block-scoped ``_JsScope`` tree (without mutating ancestors above ``mutable_root``)."""
     scope = _JsScope(parent=parent, span_start=start, span_end=end)
+    eff_root = scope if mutable_root is None else mutable_root
     i = start
 
-    def _find_binding_scope(vname: str) -> _JsScope:
+    def _find_mutable_binding_scope(vname: str) -> _JsScope | None:
         cur: _JsScope | None = scope
         while cur is not None:
             if (
                 vname in cur.var_exprs
                 or vname in cur.array_elem_exprs
+                or vname in cur.const_obj_exprs
+                or vname in cur.const_nested_obj_props
                 or vname in cur.local_funcs
                 or vname in cur.tainted_vars
             ):
                 return cur
+            if cur is eff_root:
+                return None
             cur = cur.parent
-        return scope
+        return None
 
     def _taint_outer_mutations(
         sub_start: int, sub_end: int, param_names: set[str] | None = None
     ) -> None:
-        """Conservatively taint outer bindings mutated inside a nested arrow/function body."""
-        sub_m = masked[sub_start:sub_end]
-        shadowed: set[str] = set(param_names or ())
-        for dm in re.finditer(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)", sub_m):
-            shadowed.add(dm.group(1))
-        mut_re = re.compile(
-            r"(?<![.\w$])([A-Za-z_$][\w$]*)\s*"
-            r"(?:\.(?:push|unshift|splice)\s*\(|"
-            r"\.[A-Za-z_$][\w$]*\s*(?:\+=|=(?![=>]))|"
-            r"\[[^\]]*\]\s*(?:\+=|=(?![=>]))|"
-            r"(?:\+=|=(?![=>])))"
-        )
-        for mm in mut_re.finditer(sub_m):
-            nm = mm.group(1)
-            if nm in _JS_CONTROL_KEYWORDS or nm in shadowed:
-                continue
-            cur_s: _JsScope | None = scope
-            while cur_s is not None:
-                if (
-                    nm in cur_s.var_exprs
-                    or nm in cur_s.array_elem_exprs
-                    or nm in cur_s.const_obj_exprs
-                    or nm in cur_s.const_nested_obj_props
-                    or nm in cur_s.local_funcs
-                ):
-                    cur_s.tainted_vars.add(nm)
-                    break
-                cur_s = cur_s.parent
+        _taint_scope_mutations_from_span(masked, scope, eff_root, sub_start, sub_end, param_names)
 
     def _record_var(vname: str, rhs_s: int, rhs_e: int, *, is_decl: bool = True) -> None:
         rs, re_ = _trim_span(masked, rhs_s, rhs_e)
         if rs >= re_:
             return
-        target = scope if is_decl else _find_binding_scope(vname)
+        if is_decl:
+            target = scope
+        else:
+            found_mut = _find_mutable_binding_scope(vname)
+            if found_mut is None:
+                # Reassigning a binding from an immutable ancestor/cached scope (or undeclared global):
+                # shadow-taint locally without ever mutating cached parent scopes!
+                scope.tainted_vars.add(vname)
+                return
+            target = found_mut
         if not is_decl:
             target.const_obj_exprs.pop(vname, None)
             target.const_nested_obj_props.pop(vname, None)
@@ -6783,7 +7717,7 @@ def _build_js_scope(
             _taint_outer_mutations(
                 fn_def.body_start,
                 fn_def.body_end,
-                {nm for nm, _ in (fn_def._param_specs or ())},
+                set(_param_slot_local_names(fn_def._param_slots)),
             )
             return
         target.var_exprs.setdefault(vname, []).append((rs, re_))
@@ -6898,13 +7832,30 @@ def _build_js_scope(
                                         params_start=k + 1,
                                         params_end=rp,
                                     )
-                                    fn._param_specs = _extract_js_param_specs(raw, masked, fn.params_raw, k + 1)
+                                    fn._param_slots = _extract_js_param_slots(raw, masked, fn.params_raw, k + 1)
                                     scope.local_funcs[fname] = fn
                                     _taint_outer_mutations(
-                                        lb + 1, rb, {nm for nm, _ in (fn._param_specs or ())}
+                                        lb + 1, rb, set(_param_slot_local_names(fn._param_slots))
                                     )
                                 else:
-                                    _taint_outer_mutations(lb + 1, rb)
+                                    anon_fn = _JsFuncDef(
+                                        name="<anon_fn>",
+                                        params_raw=raw[k + 1 : rp],
+                                        body_start=lb + 1,
+                                        body_end=rb,
+                                        is_expr_body=False,
+                                        file_name=file_name,
+                                        owner_scope=scope,
+                                        params_start=k + 1,
+                                        params_end=rp,
+                                    )
+                                    anon_fn._param_slots = _extract_js_param_slots(
+                                        raw, masked, anon_fn.params_raw, k + 1
+                                    )
+                                    scope.nested_funcs.append(anon_fn)
+                                    _taint_outer_mutations(
+                                        lb + 1, rb, set(_param_slot_local_names(anon_fn._param_slots))
+                                    )
                                 i = rb + 1
                                 continue
 
@@ -6960,7 +7911,7 @@ def _build_js_scope(
                         rb = _find_matching_delim(masked, body_k, "{", "}")
                         if rb != -1 and rb <= end:
                             child = _build_js_scope(
-                                raw, masked, body_k + 1, rb, file_name=file_name, parent=scope
+                                raw, masked, body_k + 1, rb, file_name=file_name, parent=scope, mutable_root=eff_root
                             )
                             for nm, spans in loop_bindings.items():
                                 child.var_exprs.setdefault(nm, []).extend(spans)
@@ -6970,7 +7921,7 @@ def _build_js_scope(
                     if loop_bindings:
                         stmt_end = _extract_js_expr_end(masked, body_k, end)
                         child = _build_js_scope(
-                            raw, masked, body_k, stmt_end, file_name=file_name, parent=scope
+                            raw, masked, body_k, stmt_end, file_name=file_name, parent=scope, mutable_root=eff_root
                         )
                         for nm, spans in loop_bindings.items():
                             child.var_exprs.setdefault(nm, []).extend(spans)
@@ -7096,7 +8047,8 @@ def _build_js_scope(
                         if oa_args:
                             t_nm = raw[oa_args[0][0] : oa_args[0][1]].strip()
                             if _JS_IDENT_RE.match(t_nm):
-                                _find_binding_scope(t_nm).tainted_vars.add(t_nm)
+                                oa_owner = _find_mutable_binding_scope(t_nm)
+                                (oa_owner if oa_owner is not None else scope).tainted_vars.add(t_nm)
                         i = rp + 1
                         continue
                 # `obj.prop = ...` / `obj.prop += ...` mutates `obj`
@@ -7116,28 +8068,36 @@ def _build_js_scope(
                             eq_p + 1 < end
                             and masked[eq_p : eq_p + 2] == "+="
                             and (eq_p + 2 >= end or masked[eq_p + 2] != "=")
+                        ) or (
+                            eq_p + 2 < end
+                            and masked[eq_p : eq_p + 3] in ("||=", "??=", "&&=")
                         ):
-                            _find_binding_scope(ident).tainted_vars.add(ident)
+                            p_owner = _find_mutable_binding_scope(ident)
+                            (p_owner if p_owner is not None else scope).tainted_vars.add(ident)
                 # `arr.push(...)` / `arr.unshift(...)` / `arr.splice(...)` / `arr[idx] = ...`
                 if masked.startswith((".push(", ".unshift("), j):
                     lp = masked.find("(", j, end)
                     rp = _find_matching_delim(masked, lp, "(", ")")
                     if rp != -1 and rp < end:
-                        arr_owner = _find_binding_scope(ident)
-                        if ident in arr_owner.array_elem_exprs:
+                        arr_owner = _find_mutable_binding_scope(ident)
+                        if arr_owner is not None and ident in arr_owner.array_elem_exprs:
                             arr_owner.array_elem_exprs[ident].extend(
                                 _split_top_level_spans(masked, lp + 1, rp)
                             )
+                        elif arr_owner is None:
+                            scope.tainted_vars.add(ident)
                         i = rp + 1
                         continue
                 if masked.startswith(".splice(", j):
                     lp = masked.find("(", j, end)
                     rp = _find_matching_delim(masked, lp, "(", ")")
                     if rp != -1 and rp < end:
-                        arr_owner = _find_binding_scope(ident)
-                        if ident in arr_owner.array_elem_exprs:
+                        arr_owner = _find_mutable_binding_scope(ident)
+                        if arr_owner is not None and ident in arr_owner.array_elem_exprs:
                             sp_args = _split_top_level_spans(masked, lp + 1, rp)
                             arr_owner.array_elem_exprs[ident].extend(sp_args[2:])
+                        elif arr_owner is None:
+                            scope.tainted_vars.add(ident)
                         i = rp + 1
                         continue
                 if k < end and masked[k] == "[":
@@ -7148,27 +8108,29 @@ def _build_js_scope(
                             eq_k += 1
                         if eq_k < end and masked[eq_k] == "=" and (eq_k + 1 >= end or masked[eq_k + 1] not in ("=", ">")):
                             rhs_end = _extract_js_expr_end(masked, eq_k + 1, end, stop_at_comma=True)
-                            arr_owner = _find_binding_scope(ident)
-                            if ident in arr_owner.array_elem_exprs:
+                            arr_owner = _find_mutable_binding_scope(ident)
+                            if arr_owner is not None and ident in arr_owner.array_elem_exprs:
                                 arr_owner.array_elem_exprs[ident].append(_trim_span(masked, eq_k + 1, rhs_end))
                             else:
-                                arr_owner.tainted_vars.add(ident)
+                                (arr_owner if arr_owner is not None else scope).tainted_vars.add(ident)
                             i = rhs_end
                             continue
-                # Bare assignment `ident = expr` or `ident += expr`
+                # Bare assignment `ident = expr` or `ident += / ||= / ??= / &&= expr`
                 op_len = 0
                 if k < end and masked[k] == "=" and (k + 1 >= end or masked[k + 1] not in ("=", ">")):
                     op_len = 1
                 elif k + 1 < end and masked[k : k + 2] == "+=" and (k + 2 >= end or masked[k + 2] != "="):
                     op_len = 2
+                elif k + 2 < end and masked[k : k + 3] in ("||=", "??=", "&&="):
+                    op_len = 3
                 if op_len > 0:
                     rhs_end = _extract_js_expr_end(masked, k + op_len, end, stop_at_comma=True)
-                    if op_len == 2:
-                        # `ident += rhs` depends on the prior value of `ident`: if `ident` was
-                        # never declared in any enclosing scope (e.g. parameter/global), taint it!
-                        owner = _find_binding_scope(ident)
-                        if ident not in owner.var_exprs:
-                            owner.tainted_vars.add(ident)
+                    if op_len >= 2:
+                        # Compound assignment depends on prior value of `ident`: only keep tracking
+                        # if `ident` is declared in our mutable scope chain; otherwise shadow-taint.
+                        owner = _find_mutable_binding_scope(ident)
+                        if owner is None or ident not in owner.var_exprs:
+                            (owner if owner is not None else scope).tainted_vars.add(ident)
                         else:
                             _record_var(ident, k + op_len, rhs_end, is_decl=False)
                     else:
@@ -7178,20 +8140,76 @@ def _build_js_scope(
             i = j
             continue
 
-        # Scan & skip arrow bodies inside expression statements (e.g. `.forEach(x => { parts.push(x); })`)
+        # Scan & record arrow bodies inside expression statements (e.g. `addEventListener`, `.forEach`)
         if ch == "=" and i + 1 < end and masked[i + 1] == ">":
+            # Recover arrow parameter span just before `=>`
+            p_end = i - 1
+            while p_end >= start and masked[p_end].isspace():
+                p_end -= 1
+            ap_s, ap_e = -1, -1
+            if p_end >= start and masked[p_end] == ")":
+                # Walk backwards to matching `(`
+                pd = 1
+                q = p_end - 1
+                while q >= start and pd > 0:
+                    if masked[q] == ")":
+                        pd += 1
+                    elif masked[q] == "(":
+                        pd -= 1
+                        if pd == 0:
+                            ap_s, ap_e = q + 1, p_end
+                            break
+                    q -= 1
+            elif p_end >= start and (masked[p_end].isalnum() or masked[p_end] in ("_", "$")):
+                q = p_end
+                while q >= start and (masked[q].isalnum() or masked[q] in ("_", "$")):
+                    q -= 1
+                ap_s, ap_e = q + 1, p_end + 1
+            arrow_slots = (
+                _extract_js_param_slots(raw, masked, raw[ap_s:ap_e], ap_s)
+                if ap_s != -1 and ap_e >= ap_s
+                else []
+            )
+            arrow_pnames = set(_param_slot_local_names(arrow_slots))
+
             j = i + 2
             while j < end and masked[j].isspace():
                 j += 1
             if j < end and masked[j] == "{":
                 rb = _find_matching_delim(masked, j, "{", "}")
                 if rb != -1 and rb <= end:
-                    _taint_outer_mutations(j + 1, rb)
+                    arrow_fn = _JsFuncDef(
+                        name="<arrow>",
+                        params_raw=raw[ap_s:ap_e] if ap_s != -1 else "",
+                        body_start=j + 1,
+                        body_end=rb,
+                        is_expr_body=False,
+                        file_name=file_name,
+                        owner_scope=scope,
+                        params_start=max(0, ap_s),
+                        params_end=max(0, ap_e),
+                    )
+                    arrow_fn._param_slots = arrow_slots
+                    scope.nested_funcs.append(arrow_fn)
+                    _taint_outer_mutations(j + 1, rb, arrow_pnames)
                 i = end if rb == -1 else rb + 1
                 continue
             expr_e = _extract_js_expr_end(masked, j, end, stop_at_comma=True)
             if expr_e > j:
-                _taint_outer_mutations(j, expr_e)
+                arrow_fn = _JsFuncDef(
+                    name="<arrow>",
+                    params_raw=raw[ap_s:ap_e] if ap_s != -1 else "",
+                    body_start=j,
+                    body_end=expr_e,
+                    is_expr_body=True,
+                    file_name=file_name,
+                    owner_scope=scope,
+                    params_start=max(0, ap_s),
+                    params_end=max(0, ap_e),
+                )
+                arrow_fn._param_slots = arrow_slots
+                scope.nested_funcs.append(arrow_fn)
+                _taint_outer_mutations(j, expr_e, arrow_pnames)
                 i = expr_e
                 continue
 
@@ -7212,7 +8230,7 @@ def _build_js_scope(
                     )
                 ):
                     child = _build_js_scope(
-                        raw, masked, i + 1, rb, file_name=file_name, parent=scope
+                        raw, masked, i + 1, rb, file_name=file_name, parent=scope, mutable_root=eff_root
                     )
                     scope.children.append(child)
                     i = rb + 1
@@ -7382,6 +8400,8 @@ def _extract_class_methods(
                     if not matched_mod:
                         break
                 nm_s = k
+                if k < rb and masked[k] == "#":
+                    k += 1
                 while k < rb and (masked[k].isalnum() or masked[k] in ("_", "$")):
                     k += 1
                 mname = raw[nm_s:k]
@@ -7407,11 +8427,28 @@ def _extract_class_methods(
                                     params_start=k + 1,
                                     params_end=rp,
                                 )
-                                fn._param_specs = _extract_js_param_specs(raw, masked, fn.params_raw, k + 1)
+                                fn._param_slots = _extract_js_param_slots(raw, masked, fn.params_raw, k + 1)
                                 cls_map[mname] = fn
                                 methods[mname] = fn
                                 j = b_end + 1
                                 continue
+                # Arrow or function-expression class field (`render = (el, raw) => { ... }`)
+                if (
+                    mname
+                    and mname not in _JS_CONTROL_KEYWORDS
+                    and k < rb
+                    and masked[k] == "="
+                    and (k + 1 >= rb or masked[k + 1] not in ("=", ">"))
+                ):
+                    rhs_end = _extract_js_expr_end(masked, k + 1, rb)
+                    field_fn = _parse_arrow_or_func_expr(
+                        raw, masked, k + 1, rhs_end, mname, file_name, top_scope
+                    )
+                    if field_fn is not None:
+                        cls_map[mname] = field_fn
+                        methods[mname] = field_fn
+                    j = max(j + 1, rhs_end + 1)
+                    continue
                 # Class field or unrecognized token: advance past statement
                 nxt_end = _extract_js_expr_end(masked, j, rb)
                 j = max(j + 1, nxt_end + 1)
@@ -7425,22 +8462,29 @@ def _extract_class_methods(
 def _detect_sink_wrappers(model: _JsFileModel) -> None:
     """Detect functions/methods whose body assigns ``<el>.innerHTML = <param_k>`` directly.
 
-    Records ONLY exact ``sink_pos`` offsets (never whole function bodies!) so any other
-    ``.innerHTML`` sink in the same function is still audited, and only delegates private
-    class methods that actually have same-file ``this.<method>(...)`` call sites.
+    Records ONLY exact ``sink_pos`` offsets (never whole function bodies!) and uses true
+    positional slot indices (so destructured params before ``html`` never shift ``p_idx``).
     """
-    inner_assign_re = re.compile(r"\.(?:innerHTML|outerHTML)\s*(?<![=!<>])=(?!=)\s*([A-Za-z_$][\w$]*)\s*(?:;|\n|\}|,)")
+    inner_assign_re = re.compile(
+        r"\.(?:innerHTML|outerHTML)\s*(?<![=!<>])(?:\+=|\|\|=|\?\?=|&&=|=(?!=))\s*([A-Za-z_$][\w$]*)\s*(?:;|\n|\}|,)"
+    )
 
     def _inspect_fn(fn: _JsFuncDef, is_method: bool) -> None:
-        if not fn._param_specs or fn.is_expr_body:
+        if not fn._param_slots or fn.is_expr_body:
             return
-        param_names = [nm for nm, _ in fn._param_specs]
+        simple_param_pos: dict[str, int] = {
+            slot.local_name: slot_idx
+            for slot_idx, slot in enumerate(fn._param_slots)
+            if slot.kind == "ident" and slot.local_name
+        }
+        if not simple_param_pos:
+            return
         body_m = model.masked[fn.body_start : fn.body_end]
         matches_by_idx: dict[int, list[int]] = defaultdict(list)
         for m in inner_assign_re.finditer(body_m):
             rhs_var = m.group(1)
-            if rhs_var in param_names:
-                p_idx = param_names.index(rhs_var)
+            if rhs_var in simple_param_pos:
+                p_idx = simple_param_pos[rhs_var]
                 sink_pos = fn.body_start + m.start()
                 if fn.is_exported and not is_method:
                     matches_by_idx[p_idx].append(sink_pos)
@@ -7452,7 +8496,7 @@ def _detect_sink_wrappers(model: _JsFileModel) -> None:
         for p_idx, positions in matches_by_idx.items():
             if fn.is_exported and not is_method:
                 model.exported_sink_wrappers[fn.name] = (p_idx, tuple(positions))
-            elif is_method and re.search(rf"\bthis\.{re.escape(fn.name)}\s*\(", model.masked):
+            elif is_method and re.search(rf"\bthis\.{re.escape(fn.name)}(?:\?\.)?\s*\(", model.masked):
                 model.local_sink_wrappers[fn.name] = (p_idx, tuple(positions))
 
     for fn in model.funcs.values():
@@ -7466,6 +8510,18 @@ def _build_js_file_model(file_name: str, raw: str) -> _JsFileModel:
     masked, line_comments, line_starts = _lex_js(raw)
     top_scope = _build_js_scope(raw, masked, 0, len(masked), file_name=file_name, parent=None)
     methods, class_methods = _extract_class_methods(raw, masked, file_name, top_scope)
+    # Deterministically taint any module-level bindings mutated inside class method bodies
+    # at model-build time (so cached `model.top_scope` is immutable thereafter!).
+    for _, _, cls_map in class_methods:
+        for m_fn in cls_map.values():
+            _taint_scope_mutations_from_span(
+                masked,
+                top_scope,
+                top_scope,
+                m_fn.body_start,
+                m_fn.body_end,
+                set(_param_slot_local_names(m_fn._param_slots)),
+            )
     imports_named, imports_ns = _parse_js_imports(raw, masked)
 
     exported_funcs: dict[str, _JsFuncDef] = {}
@@ -7749,6 +8805,69 @@ def _split_top_level_assignment(
     return None
 
 
+_JS_CALLEE_OP_KEYWORDS: Final[frozenset[str]] = frozenset(
+    {
+        "in",
+        "instanceof",
+        "typeof",
+        "void",
+        "delete",
+        "await",
+        "yield",
+        "new",
+        "return",
+        "throw",
+        "case",
+    }
+)
+
+
+def _has_top_level_operator(masked: str, start: int, end: int) -> bool:
+    """Return True if ``masked[start:end]`` contains any depth-0 operator (not valid in a bare callee)."""
+    i = start
+    paren = bracket = brace = 0
+    while i < end:
+        c = masked[i]
+        if c == "`":
+            eb = _find_masked_template_end(masked, i)
+            if eb == -1 or eb >= end:
+                return True
+            i = eb + 1
+            continue
+        if c == "(":
+            paren += 1
+        elif c == ")":
+            paren = max(0, paren - 1)
+        elif c == "[":
+            bracket += 1
+        elif c == "]":
+            bracket = max(0, bracket - 1)
+        elif c == "{":
+            brace += 1
+        elif c == "}":
+            brace = max(0, brace - 1)
+        elif paren == 0 and bracket == 0 and brace == 0:
+            if c in "+-*/%=,;:&|^~!<>":
+                return True
+            if c == "?" and not (i + 1 < end and masked[i + 1] == "."):
+                return True
+            if c.isalpha() or c in ("_", "$"):
+                j = i + 1
+                while j < end and (masked[j].isalnum() or masked[j] in ("_", "$")):
+                    j += 1
+                tok = masked[i:j]
+                if tok in _JS_CALLEE_OP_KEYWORDS:
+                    prev_k = i - 1
+                    while prev_k >= start and masked[prev_k].isspace():
+                        prev_k -= 1
+                    if prev_k < start or masked[prev_k] != ".":
+                        return True
+                i = j
+                continue
+        i += 1
+    return False
+
+
 def _find_top_level_call(masked: str, start: int, end: int) -> tuple[tuple[int, int], tuple[int, int]] | None:
     """If ``masked[start:end]`` is a single call ``callee(args)``, return ``((c_s, c_e), (a_s, a_e))``."""
     if start >= end or masked[end - 1] != ")":
@@ -7764,7 +8883,10 @@ def _find_top_level_call(masked: str, start: int, end: int) -> tuple[tuple[int, 
             depth -= 1
             if depth == 0:
                 cs, ce = _trim_span(masked, start, i)
-                if cs < ce:
+                # Strip optional call `callee?.(args)`
+                if ce >= cs + 2 and masked[ce - 2 : ce] == "?.":
+                    cs, ce = _trim_span(masked, cs, ce - 2)
+                if cs < ce and not _has_top_level_operator(masked, cs, ce):
                     return (cs, ce), (i + 1, end - 1)
                 return None
         i -= 1
@@ -7772,15 +8894,17 @@ def _find_top_level_call(masked: str, start: int, end: int) -> tuple[tuple[int, 
 
 
 def _split_top_level_member_tail(masked: str, start: int, end: int) -> tuple[tuple[int, int], str] | None:
-    """Split trailing ``.prop`` or ``?.prop`` at depth 0: returns ``((recv_s, recv_e), prop_name)``."""
+    """Split trailing ``.prop``, ``?.prop``, or ``.#prop`` at depth 0: returns ``((recv_s, recv_e), prop_name)``."""
     i = end - 1
     while i >= start and (masked[i].isalnum() or masked[i] in ("_", "$")):
+        i -= 1
+    if i >= start and masked[i] == "#":
         i -= 1
     prop_start = i + 1
     if prop_start >= end:
         return None
     prop = masked[prop_start:end]
-    if not _JS_IDENT_RE.match(prop):
+    if not _JS_MEMBER_IDENT_RE.match(prop):
         return None
     while i >= start and masked[i].isspace():
         i -= 1
@@ -7793,6 +8917,52 @@ def _split_top_level_member_tail(masked: str, start: int, end: int) -> tuple[tup
     if rs >= re_:
         return None
     return (rs, re_), prop
+
+
+def _parse_js_object_literal_keys(
+    raw: str, masked: str, obj_s: int, obj_e: int
+) -> tuple[dict[str, tuple[int, int]], set[str], bool] | None:
+    """Parse an object literal ``{ ... }`` left-to-right, tracking overwrites, spreads, and computed keys.
+
+    Returns ``(explicit_keys, spread_tainted_keys, has_any_spread_or_computed)`` or ``None`` if not an object literal.
+    """
+    os_, oe = _strip_outer_parens(masked, obj_s, obj_e)
+    if os_ >= oe or masked[os_] != "{" or masked[oe - 1] != "}":
+        return None
+    cb = _find_matching_delim(masked, os_, "{", "}")
+    if cb != oe - 1:
+        return None
+    explicit_keys: dict[str, tuple[int, int]] = {}
+    spread_tainted: set[str] = set()
+    has_spread_or_computed = False
+    for ps, pe in _split_top_level_spans(masked, os_ + 1, cb):
+        seg_m = masked[ps:pe]
+        if seg_m.startswith("..."):
+            has_spread_or_computed = True
+            spread_tainted.update(explicit_keys.keys())
+            continue
+        colon = _find_top_level_char(masked, ps, pe, ":")
+        if colon != -1:
+            key_m = masked[ps:colon].strip()
+            if key_m.startswith("["):
+                # Computed property `[expr]: val` may overwrite any key!
+                has_spread_or_computed = True
+                spread_tainted.update(explicit_keys.keys())
+                continue
+            kname = raw[ps:colon].strip().strip("'\"")
+            if kname:
+                explicit_keys[kname] = _trim_span(masked, colon + 1, pe)
+                spread_tainted.discard(kname)
+        else:
+            kname = raw[ps:pe].strip()
+            if _JS_IDENT_RE.match(kname):
+                explicit_keys[kname] = (ps, pe)
+                spread_tainted.discard(kname)
+            else:
+                # Method shorthand / getter / setter (e.g. `get subtitleHtml() { ... }`)
+                has_spread_or_computed = True
+                spread_tainted.update(explicit_keys.keys())
+    return explicit_keys, spread_tainted, has_spread_or_computed
 
 
 def _lookup_scope_var(scope: _JsScope | None, name: str) -> tuple[_JsScope, list[tuple[int, int]]] | None:
@@ -7884,24 +9054,107 @@ def _resolve_exported_sink_wrapper(
 
 
 def _is_js_escaper_expr(
-    model: _JsFileModel, scope: _JsScope | None, start: int, end: int, models_by_file: Mapping[str, _JsFileModel]
+    model: _JsFileModel,
+    scope: _JsScope | None,
+    start: int,
+    end: int,
+    models_by_file: Mapping[str, _JsFileModel],
+    visiting: frozenset[str] = frozenset(),
+    hop: int = 0,
+    *,
+    depth: int = 0,
+    memo: _JsEvalMemo | None = None,
+    cycle_flag: list[bool] | None = None,
 ) -> bool:
+    if depth >= _JS_MAX_EXPR_DEPTH:
+        if cycle_flag is not None:
+            cycle_flag[0] = True
+        return False
     s, e = _strip_outer_parens(model.masked, start, end)
     expr_raw = model.raw[s:e]
-    if expr_raw in _JS_BUILTIN_ESCAPERS:
-        return True
     if _is_in_scope_set(scope, "escaper_params", expr_raw):
         return True
+    # 1. Explicit import binding: verify the imported implementation rather than trusting the name!
     if expr_raw in model.imports_named:
         sib_name, orig = model.imports_named[expr_raw]
-        if orig in _JS_BUILTIN_ESCAPERS:
-            return True
         sib_model = models_by_file.get(sib_name)
         if sib_model is not None:
             resolved = _resolve_exported_func(sib_model, orig, models_by_file)
-            if resolved is not None and _fn_is_html_escaper(resolved[0], resolved[1], models_by_file):
-                return True
-    return False
+            return resolved is not None and _fn_is_html_escaper(
+                resolved[0],
+                resolved[1],
+                models_by_file,
+                visiting=visiting,
+                hop=hop + 1,
+                depth=depth + 1,
+                memo=memo,
+                cycle_flag=cycle_flag,
+            )
+        # Missing sibling file when directory/commit context was supplied -> deleted/broken import!
+        if memo is not None and memo.has_sibling_context:
+            return False
+        return orig in _JS_BUILTIN_ESCAPERS
+    # 2. Local binding in scope: verify actual function body if defined locally (never trust a fake `const esc = s => s`).
+    if _JS_IDENT_RE.match(expr_raw):
+        local_fn = _lookup_scope_func(scope, expr_raw)
+        if local_fn is not None:
+            return _fn_is_html_escaper(
+                model,
+                local_fn,
+                models_by_file,
+                visiting=visiting,
+                hop=hop,
+                depth=depth + 1,
+                memo=memo,
+                cycle_flag=cycle_flag,
+            )
+        if _lookup_scope_var(scope, expr_raw) is not None or _is_in_scope_set(scope, "tainted_vars", expr_raw):
+            return False
+    # 3. Same-file class method `this.<method>`: verify body if defined in this file!
+    if expr_raw.startswith("this."):
+        mname = expr_raw[5:]
+        target_m: _JsFuncDef | None = None
+        for c_start, c_end, cls_map in model.class_methods:
+            if c_start <= s <= c_end:
+                target_m = cls_map.get(mname)
+                break
+        if target_m is None:
+            target_m = model.methods.get(mname)
+        if target_m is not None:
+            return _fn_is_html_escaper(
+                model,
+                target_m,
+                models_by_file,
+                visiting=visiting,
+                hop=hop,
+                depth=depth + 1,
+                memo=memo,
+                cycle_flag=cycle_flag,
+            )
+    # 4. Fallback for true global `encodeURIComponent` or standalone snippets calling `escapeHtml`/`esc`/`this._escapeHtml`.
+    return expr_raw in _JS_BUILTIN_ESCAPERS
+
+
+def _is_static_replace_str_without_backrefs(raw: str, masked: str, start: int, end: int) -> bool:
+    """Return True iff ``[start:end]`` is a static string/template literal with no JS ``$`` backrefs."""
+    s, e = _strip_outer_parens(masked, start, end)
+    if s >= e:
+        return False
+    if masked[s] in ('"', "'") and masked[e - 1] == masked[s]:
+        q = masked[s]
+        if masked.find(q, s + 1, e - 1) != -1:
+            return False
+        body = raw[s + 1 : e - 1]
+    elif masked[s] == "`" and masked[e - 1] == "`":
+        parsed = _extract_masked_template_interpolations(masked, s)
+        if parsed is None or parsed[1] != e or parsed[0]:
+            return False
+        body = raw[s + 1 : e - 1]
+    else:
+        return False
+    # Strip escaped `$$` (which produces a single literal `$`) before checking `$&`, ``$` ``, `$'`, `$<`, `$1`..`$99`.
+    cleaned = body.replace("$$", "")
+    return _JS_REPLACE_BACKREF_RE.search(cleaned) is None
 
 
 def _is_safe_replace_arg(
@@ -7914,9 +9167,22 @@ def _is_safe_replace_arg(
     hop: int,
     *,
     recv_is_safe: bool,
+    depth: int = 0,
+    memo: _JsEvalMemo | None = None,
+    cycle_flag: list[bool] | None = None,
 ) -> bool:
     """Verify the 2nd argument of ``.replace(pat, repl)`` (safe string expr or safe callback)."""
-    if _is_js_expr_safe(model, scope, arg_s, arg_e, models_by_file, visiting, hop):
+    if depth >= _JS_MAX_EXPR_DEPTH:
+        if cycle_flag is not None:
+            cycle_flag[0] = True
+        return False
+    if recv_is_safe:
+        if _is_js_expr_safe(
+            model, scope, arg_s, arg_e, models_by_file, visiting, hop,
+            depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
+        ):
+            return True
+    elif _is_static_replace_str_without_backrefs(model.raw, model.masked, arg_s, arg_e):
         return True
     cb_fn = _parse_arrow_or_func_expr(
         model.raw, model.masked, arg_s, arg_e, "<replace_cb>", model.file_name, scope
@@ -7924,9 +9190,9 @@ def _is_safe_replace_arg(
     if cb_fn is None:
         return False
     extra_safe: set[str] | None = None
-    if recv_is_safe and cb_fn._param_specs:
+    if recv_is_safe and cb_fn._param_slots:
         # Every capture group passed to `.replace(re, cb)` is a substring of safe `recv`.
-        extra_safe = {nm for nm, _ in cb_fn._param_specs}
+        extra_safe = set(_param_slot_local_names(cb_fn._param_slots))
     return _is_func_call_result_safe(
         model,
         cb_fn,
@@ -7938,6 +9204,9 @@ def _is_safe_replace_arg(
         hop,
         extra_safe_params=extra_safe,
         bind_defaults_for_missing_args=False,
+        depth=depth + 1,
+        memo=memo,
+        cycle_flag=cycle_flag,
     )
 
 
@@ -7945,10 +9214,32 @@ def _fn_is_html_escaper(
     model: _JsFileModel,
     fn: _JsFuncDef,
     models_by_file: Mapping[str, _JsFileModel] | None = None,
+    visiting: frozenset[str] = frozenset(),
+    hop: int = 0,
+    *,
+    depth: int = 0,
+    memo: _JsEvalMemo | None = None,
+    cycle_flag: list[bool] | None = None,
 ) -> bool:
     """Return True iff every return expression of ``fn`` performs a global full HTML-escape ``.replace``."""
+    if depth >= _JS_MAX_EXPR_DEPTH:
+        if cycle_flag is not None:
+            cycle_flag[0] = True
+        return False
+    cache_key = (model.file_name, fn.body_start)
+    if memo is not None and cache_key in memo.escaper_cache:
+        return memo.escaper_cache[cache_key]
+    esc_key = f"esc:{model.file_name}:{fn.name}:{fn.body_start}"
+    if esc_key in visiting:
+        if cycle_flag is not None:
+            cycle_flag[0] = True
+        return False
+    next_v = visiting | {esc_key}
+    sub_cycle = [False]
     returns = _extract_func_return_spans(model.masked, fn)
     if not returns:
+        if memo is not None:
+            memo.escaper_cache[cache_key] = False
         return False
     m_map = models_by_file if models_by_file is not None else {model.file_name: model}
     fn_scope = (
@@ -7963,32 +9254,66 @@ def _fn_is_html_escaper(
             parent=fn.owner_scope or model.top_scope,
         )
     )
+    ok = True
     for rs, re_ in returns:
-        s, e = _strip_outer_parens(model.masked, rs, re_)
-        call_info = _find_top_level_call(model.masked, s, e)
-        if call_info is None:
-            return False
-        (cs, ce), (as_, ae) = call_info
-        mem = _split_top_level_member_tail(model.masked, cs, ce)
-        if mem is None or mem[1] not in {"replace", "replaceAll"}:
-            return False
-        args = _split_top_level_spans(model.masked, as_, ae)
-        if len(args) != 2:
-            return False
-        if not _is_full_html_escape_regex(model.raw[args[0][0] : args[0][1]]):
-            return False
-        if not _is_safe_replace_arg(
-            model, fn_scope, args[1][0], args[1][1], m_map, frozenset({f"esc:{model.file_name}:{fn.name}"}), 0, recv_is_safe=False
-        ):
-            return False
-    return True
+        # Support both single `.replace(/[&<>"']/g, ...)` and chained
+        # `.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;")`.
+        cur_s, cur_e = _strip_outer_parens(model.masked, rs, re_)
+        covered: set[str] = set()
+        steps = 0
+        while steps < 12:
+            steps += 1
+            call_info = _find_top_level_call(model.masked, cur_s, cur_e)
+            if call_info is None:
+                break
+            (cs, ce), (as_, ae) = call_info
+            mem = _split_top_level_member_tail(model.masked, cs, ce)
+            if mem is None or mem[1] not in {"replace", "replaceAll"}:
+                break
+            args = _split_top_level_spans(model.masked, as_, ae)
+            if len(args) != 2:
+                break
+            matched_chars = _regex_html_escaped_chars(model.raw[args[0][0] : args[0][1]])
+            if not matched_chars:
+                break
+            if not _is_safe_replace_arg(
+                model,
+                fn_scope,
+                args[1][0],
+                args[1][1],
+                m_map,
+                next_v,
+                hop,
+                recv_is_safe=False,
+                depth=depth + 1,
+                memo=memo,
+                cycle_flag=sub_cycle,
+            ):
+                covered.clear()
+                break
+            covered.update(matched_chars)
+            if {"<", ">", '"', "'"}.issubset(covered):
+                break
+            cur_s, cur_e = _strip_outer_parens(model.masked, mem[0][0], mem[0][1])
+        if not {"<", ">", '"', "'"}.issubset(covered):
+            ok = False
+            break
+    if sub_cycle[0] and cycle_flag is not None:
+        cycle_flag[0] = True
+    if memo is not None and (ok or not sub_cycle[0]):
+        memo.escaper_cache[cache_key] = ok
+    return ok
 
 
 def _fn_is_safe_placeholder_fill(model: _JsFileModel, fn: _JsFuncDef) -> bool:
     """Return True iff ``fn(text, values)`` only substitutes ``{key}`` tokens in ``text`` from ``values``."""
-    if not fn._param_specs or len(fn._param_specs) < 2:
+    if not fn._param_slots or len(fn._param_slots) < 2:
         return False
-    p0, p1 = fn._param_specs[0][0], fn._param_specs[1][0]
+    if fn._param_slots[0].kind != "ident" or fn._param_slots[1].kind != "ident":
+        return False
+    p0, p1 = fn._param_slots[0].local_name, fn._param_slots[1].local_name
+    if not p0 or not p1:
+        return False
     returns = _extract_func_return_spans(model.masked, fn)
     if len(returns) != 1:
         return False
@@ -8009,9 +9334,9 @@ def _fn_is_safe_placeholder_fill(model: _JsFileModel, fn: _JsFuncDef) -> bool:
     cb = _parse_arrow_or_func_expr(
         model.raw, model.masked, args[1][0], args[1][1], "<fill_cb>", model.file_name, fn.owner_scope
     )
-    if cb is None or not cb._param_specs:
+    if cb is None or not cb._param_slots:
         return False
-    cb_params = {nm for nm, _ in cb._param_specs}
+    cb_params = set(_param_slot_local_names(cb._param_slots))
     cb_rets = _extract_func_return_spans(model.masked, cb)
     if not cb_rets:
         return False
@@ -8031,133 +9356,230 @@ def _is_array_of_safe_elements(
     models_by_file: Mapping[str, _JsFileModel],
     visiting: frozenset[str],
     hop: int,
+    *,
+    depth: int = 0,
+    memo: _JsEvalMemo | None = None,
+    cycle_flag: list[bool] | None = None,
 ) -> bool:
     """Return True when ``model.masked[start:end]`` evaluates to an array whose elements are all safe."""
+    if depth >= _JS_MAX_EXPR_DEPTH:
+        if cycle_flag is not None:
+            cycle_flag[0] = True
+        return False
     s, e = _strip_outer_parens(model.masked, start, end)
     if s >= e:
         return False
-    # Ternary returning safe arrays: `cond ? [safe] : []`
-    tern = _split_top_level_ternary(model.masked, s, e)
-    if tern is not None:
-        _, ts, es = tern
-        return _is_array_of_safe_elements(model, scope, ts[0], ts[1], models_by_file, visiting, hop) and _is_array_of_safe_elements(
-            model, scope, es[0], es[1], models_by_file, visiting, hop
-        )
-    # Strip `.filter(...)` / `.slice(...)` / `.reverse()` / `.sort(...)` or check `.map` / `.split` / `.match` / fn call
-    call_info = _find_top_level_call(model.masked, s, e)
-    if call_info is not None:
-        (cs, ce), (as_, ae) = call_info
-        mem = _split_top_level_member_tail(model.masked, cs, ce)
-        if mem is not None:
-            (rs, re_), prop = mem
-            if prop in {"filter", "slice", "reverse", "sort", "flat"}:
-                return _is_array_of_safe_elements(model, scope, rs, re_, models_by_file, visiting, hop)
-            if prop in {"split", "match"}:
-                return _is_js_expr_safe(model, scope, rs, re_, models_by_file, visiting, hop)
-            if prop == "map":
-                args = _split_top_level_spans(model.masked, as_, ae)
-                if args:
-                    return _is_map_callback_safe(
-                        model, scope, rs, re_, args[0][0], args[0][1], models_by_file, visiting, hop
+    if memo is None:
+        memo = _JsEvalMemo()
+    mkey = ("arr", model.file_name, id(scope), s, e, hop)
+    if mkey in memo.expr_cache:
+        return memo.expr_cache[mkey]
+    sub_cycle = [False]
+
+    def _eval() -> bool:
+        # Iterative ternary flattening: `c1 ? [safe] : c2 ? [safe2] : []`
+        tern = _split_top_level_ternary(model.masked, s, e)
+        if tern is not None:
+            work: list[tuple[int, int]] = [tern[2], tern[1]]
+            branches: list[tuple[int, int]] = []
+            while work:
+                ws, we = _strip_outer_parens(model.masked, *work.pop())
+                sub_t = _split_top_level_ternary(model.masked, ws, we)
+                if sub_t is not None:
+                    work.append(sub_t[2])
+                    work.append(sub_t[1])
+                else:
+                    branches.append((ws, we))
+            return all(
+                _is_array_of_safe_elements(
+                    model, scope, bs, be, models_by_file, visiting, hop,
+                    depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                )
+                for bs, be in branches
+            )
+        # Logical `||` / `??`: safe array iff EVERY operand is a safe array
+        or_parts = _split_top_level_binary(model.masked, s, e, ("||", "??"))
+        if or_parts is not None:
+            return all(
+                _is_array_of_safe_elements(
+                    model, scope, ps, pe, models_by_file, visiting, hop,
+                    depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                )
+                for ps, pe in or_parts
+            )
+        # Logical `&&`: safe array iff LAST operand is a safe array
+        and_parts = _split_top_level_binary(model.masked, s, e, ("&&",))
+        if and_parts is not None:
+            return _is_array_of_safe_elements(
+                model, scope, and_parts[-1][0], and_parts[-1][1], models_by_file, visiting, hop,
+                depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+            )
+        # Strip `.filter(...)` / `.slice(...)` / `.reverse()` / `.sort(...)` or check `.map` / `.split` / `.match` / fn call
+        call_info = _find_top_level_call(model.masked, s, e)
+        if call_info is not None:
+            (cs, ce), (as_, ae) = call_info
+            mem = _split_top_level_member_tail(model.masked, cs, ce)
+            if mem is not None:
+                (rs, re_), prop = mem
+                if prop in {"filter", "slice", "reverse", "sort", "flat"}:
+                    return _is_array_of_safe_elements(
+                        model, scope, rs, re_, models_by_file, visiting, hop,
+                        depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
                     )
-            if prop == "concat":
-                if not _is_array_of_safe_elements(model, scope, rs, re_, models_by_file, visiting, hop):
-                    return False
-                for arg_s, arg_e in _split_top_level_spans(model.masked, as_, ae):
-                    if not (
-                        _is_array_of_safe_elements(model, scope, arg_s, arg_e, models_by_file, visiting, hop)
-                        or _is_js_expr_safe(model, scope, arg_s, arg_e, models_by_file, visiting, hop)
+                if prop in {"split", "match"}:
+                    return _is_js_expr_safe(
+                        model, scope, rs, re_, models_by_file, visiting, hop,
+                        depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                    )
+                if prop == "map":
+                    args = _split_top_level_spans(model.masked, as_, ae)
+                    if args:
+                        return _is_map_callback_safe(
+                            model, scope, rs, re_, args[0][0], args[0][1], models_by_file, visiting, hop,
+                            depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                        )
+                if prop == "concat":
+                    if not _is_array_of_safe_elements(
+                        model, scope, rs, re_, models_by_file, visiting, hop,
+                        depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                    ):
+                        return False
+                    for arg_s, arg_e in _split_top_level_spans(model.masked, as_, ae):
+                        if not (
+                            _is_array_of_safe_elements(
+                                model, scope, arg_s, arg_e, models_by_file, visiting, hop,
+                                depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                            )
+                            or _is_js_expr_safe(
+                                model, scope, arg_s, arg_e, models_by_file, visiting, hop,
+                                depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                            )
+                        ):
+                            return False
+                    return True
+            else:
+                # Direct function call returning a safe array (e.g. `addressParts(t, address)`)
+                cname = model.raw[cs:ce].strip()
+                if _JS_IDENT_RE.match(cname):
+                    arg_spans = _split_top_level_spans(model.masked, as_, ae)
+                    lfn = _lookup_scope_func(scope, cname)
+                    if lfn is not None:
+                        return _is_func_call_result_safe(
+                            model, lfn, arg_spans, model, scope, models_by_file, visiting, hop,
+                            expect_array=True, depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                        )
+                    if cname in model.imports_named and hop < 2:
+                        sib_name, orig = model.imports_named[cname]
+                        sib = models_by_file.get(sib_name)
+                        resolved = _resolve_exported_func(sib, orig, models_by_file) if sib is not None else None
+                        if resolved is not None:
+                            return _is_func_call_result_safe(
+                                resolved[0],
+                                resolved[1],
+                                arg_spans,
+                                model,
+                                scope,
+                                models_by_file,
+                                visiting,
+                                hop + 1,
+                                expect_array=True,
+                                depth=depth + 1,
+                                memo=memo,
+                                cycle_flag=sub_cycle,
+                            )
+        # Array literal `[e1, e2, ...]` (supports nested tuple literals `[["a", "b"], ...]` and `...spread`)
+        if model.masked[s] == "[" and model.masked[e - 1] == "]":
+            cb = _find_matching_delim(model.masked, s, "[", "]")
+            if cb == e - 1:
+                elems = _split_top_level_spans(model.masked, s + 1, cb)
+                for es, ee in elems:
+                    if model.masked[es:ee].startswith("..."):
+                        if not _is_array_of_safe_elements(
+                            model, scope, es + 3, ee, models_by_file, visiting, hop,
+                            depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                        ):
+                            return False
+                    elif model.masked[es] == "[" and model.masked[ee - 1] == "]":
+                        if not _is_array_of_safe_elements(
+                            model, scope, es, ee, models_by_file, visiting, hop,
+                            depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                        ):
+                            return False
+                    elif not _is_js_expr_safe(
+                        model, scope, es, ee, models_by_file, visiting, hop,
+                        depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
                     ):
                         return False
                 return True
-        else:
-            # Direct function call returning a safe array (e.g. `addressParts(t, address)`)
-            cname = model.raw[cs:ce].strip()
-            if _JS_IDENT_RE.match(cname):
-                arg_spans = _split_top_level_spans(model.masked, as_, ae)
-                lfn = _lookup_scope_func(scope, cname)
-                if lfn is not None:
-                    return _is_func_call_result_safe(
-                        model, lfn, arg_spans, model, scope, models_by_file, visiting, hop, expect_array=True
+        # Tracked local array variable (e.g. `optionsList`, `parts`, `geometryKeys`)
+        ident = model.raw[s:e]
+        if _JS_IDENT_RE.match(ident):
+            key = f"arr:{model.file_name}:{ident}"
+            if key in visiting:
+                sub_cycle[0] = True
+                return False
+            next_v = visiting | {key}
+            found_arr = _lookup_scope_array(scope, ident)
+            if found_arr is not None:
+                arr_scope, elem_spans = found_arr
+                return bool(elem_spans) and all(
+                    _is_js_expr_safe(
+                        model, _narrow_scope_to_offset(arr_scope, es), es, ee, models_by_file, next_v, hop,
+                        depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
                     )
-                if cname in model.imports_named and hop < 2:
-                    sib_name, orig = model.imports_named[cname]
-                    sib = models_by_file.get(sib_name)
-                    resolved = _resolve_exported_func(sib, orig, models_by_file) if sib is not None else None
-                    if resolved is not None:
-                        return _is_func_call_result_safe(
-                            resolved[0],
-                            resolved[1],
-                            arg_spans,
-                            model,
-                            scope,
-                            models_by_file,
-                            visiting,
-                            hop + 1,
-                            expect_array=True,
+                    or _is_array_of_safe_elements(
+                        model, _narrow_scope_to_offset(arr_scope, es), es, ee, models_by_file, next_v, hop,
+                        depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                    )
+                    for es, ee in elem_spans
+                )
+            found_var = _lookup_scope_var(scope, ident)
+            if found_var is not None:
+                var_scope, rhs_spans = found_var
+                if rhs_spans and all(
+                    _is_array_of_safe_elements(
+                        model, var_scope, rs, re_, models_by_file, next_v, hop,
+                        depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                    )
+                    for rs, re_ in rhs_spans
+                ):
+                    return True
+            if ident in model.imports_named and hop < 2:
+                sib_name, orig = model.imports_named[ident]
+                sib = models_by_file.get(sib_name)
+                if sib is not None and orig not in sib.top_scope.tainted_vars:
+                    sib_arr = _lookup_scope_array(sib.top_scope, orig)
+                    if sib_arr is not None:
+                        a_scope, a_spans = sib_arr
+                        return bool(a_spans) and all(
+                            _is_js_expr_safe(
+                                sib, a_scope, es, ee, models_by_file, next_v, hop + 1,
+                                depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                            )
+                            or _is_array_of_safe_elements(
+                                sib, a_scope, es, ee, models_by_file, next_v, hop + 1,
+                                depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                            )
+                            for es, ee in a_spans
                         )
-    # Array literal `[e1, e2, ...]` (supports nested tuple literals `[["a", "b"], ...]` and `...spread`)
-    if model.masked[s] == "[" and model.masked[e - 1] == "]":
-        cb = _find_matching_delim(model.masked, s, "[", "]")
-        if cb == e - 1:
-            elems = _split_top_level_spans(model.masked, s + 1, cb)
-            for es, ee in elems:
-                if model.masked[es:ee].startswith("..."):
-                    if not _is_array_of_safe_elements(model, scope, es + 3, ee, models_by_file, visiting, hop):
-                        return False
-                elif model.masked[es] == "[" and model.masked[ee - 1] == "]":
-                    if not _is_array_of_safe_elements(model, scope, es, ee, models_by_file, visiting, hop):
-                        return False
-                elif not _is_js_expr_safe(model, scope, es, ee, models_by_file, visiting, hop):
-                    return False
-            return True
-    # Tracked local array variable (e.g. `optionsList`, `parts`, `geometryKeys`)
-    ident = model.raw[s:e]
-    if _JS_IDENT_RE.match(ident):
-        key = f"arr:{model.file_name}:{ident}"
-        if key in visiting:
-            return False
-        next_v = visiting | {key}
-        found_arr = _lookup_scope_array(scope, ident)
-        if found_arr is not None:
-            arr_scope, elem_spans = found_arr
-            return bool(elem_spans) and all(
-                _is_js_expr_safe(
-                    model, _narrow_scope_to_offset(arr_scope, es), es, ee, models_by_file, next_v, hop
-                )
-                or _is_array_of_safe_elements(
-                    model, _narrow_scope_to_offset(arr_scope, es), es, ee, models_by_file, next_v, hop
-                )
-                for es, ee in elem_spans
-            )
-        found_var = _lookup_scope_var(scope, ident)
-        if found_var is not None:
-            var_scope, rhs_spans = found_var
-            if rhs_spans and all(
-                _is_array_of_safe_elements(model, var_scope, rs, re_, models_by_file, next_v, hop)
-                for rs, re_ in rhs_spans
-            ):
-                return True
-        if ident in model.imports_named and hop < 2:
-            sib_name, orig = model.imports_named[ident]
-            sib = models_by_file.get(sib_name)
-            if sib is not None and orig not in sib.top_scope.tainted_vars:
-                sib_arr = _lookup_scope_array(sib.top_scope, orig)
-                if sib_arr is not None:
-                    a_scope, a_spans = sib_arr
-                    return bool(a_spans) and all(
-                        _is_js_expr_safe(sib, a_scope, es, ee, models_by_file, next_v, hop + 1)
-                        or _is_array_of_safe_elements(sib, a_scope, es, ee, models_by_file, next_v, hop + 1)
-                        for es, ee in a_spans
-                    )
-                sib_var = _lookup_scope_var(sib.top_scope, orig)
-                if sib_var is not None:
-                    v_scope, v_spans = sib_var
-                    return bool(v_spans) and all(
-                        _is_array_of_safe_elements(sib, v_scope, rs, re_, models_by_file, next_v, hop + 1)
-                        for rs, re_ in v_spans
-                    )
-    return False
+                    sib_var = _lookup_scope_var(sib.top_scope, orig)
+                    if sib_var is not None:
+                        v_scope, v_spans = sib_var
+                        return bool(v_spans) and all(
+                            _is_array_of_safe_elements(
+                                sib, v_scope, rs, re_, models_by_file, next_v, hop + 1,
+                                depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                            )
+                            for rs, re_ in v_spans
+                        )
+        return False
+
+    res = _eval()
+    if sub_cycle[0] and cycle_flag is not None:
+        cycle_flag[0] = True
+    if res or not sub_cycle[0]:
+        memo.expr_cache[mkey] = res
+    return res
 
 
 def _is_map_callback_safe(
@@ -8170,13 +9592,27 @@ def _is_map_callback_safe(
     models_by_file: Mapping[str, _JsFileModel],
     visiting: frozenset[str],
     hop: int,
+    *,
+    depth: int = 0,
+    memo: _JsEvalMemo | None = None,
+    cycle_flag: list[bool] | None = None,
 ) -> bool:
     """Verify a ``.map(cb)`` callback returns safe HTML on every branch."""
+    if depth >= _JS_MAX_EXPR_DEPTH:
+        if cycle_flag is not None:
+            cycle_flag[0] = True
+        return False
     cs, ce = _strip_outer_parens(model.masked, cb_s, cb_e)
     # Direct escaper callback (e.g. `.map(esc)`, `.map(escapeHtml)`) always yields safe elements!
-    if _is_js_escaper_expr(model, scope, cs, ce, models_by_file):
+    if _is_js_escaper_expr(
+        model, scope, cs, ce, models_by_file, visiting, hop,
+        depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
+    ):
         return True
-    recv_safe = _is_array_of_safe_elements(model, scope, recv_s, recv_e, models_by_file, visiting, hop)
+    recv_safe = _is_array_of_safe_elements(
+        model, scope, recv_s, recv_e, models_by_file, visiting, hop,
+        depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
+    )
     fn = _parse_arrow_or_func_expr(model.raw, model.masked, cs, ce, "<map_cb>", model.file_name, scope)
     if fn is None:
         # Callback passed by name (e.g. `.map(radio)`)
@@ -8198,32 +9634,43 @@ def _is_map_callback_safe(
                         visiting,
                         hop + 1,
                         bind_defaults_for_missing_args=False,
+                        depth=depth + 1,
+                        memo=memo,
+                        cycle_flag=cycle_flag,
                     )
     if fn is None:
         return False
 
-    # Build child scope for callback body using masked param spans (never raw string regex!):
-    # - 1st param (or destructured bindings whose defaults are also safe) is safe ONLY if recv_safe!
-    # - 2nd param (array index in `.map((item, index, arr) => ...)`) is ALWAYS a safe integer (if default is safe)!
+    # - Slot 0 (element, or its destructured bindings with safe defaults) is safe ONLY if recv_safe!
+    # - Slot 1 (array index in `.map((item, index, arr) => ...)`) is ALWAYS a safe integer (if default is safe)!
     cb_safe_params: set[str] = set()
-    if fn.params_end > fn.params_start:
-        p_spans = _split_top_level_spans(model.masked, fn.params_start, fn.params_end)
-        if recv_safe and p_spans:
-            p0_s, p0_e = p_spans[0]
-            for nm, def_span in _extract_js_param_specs(model.raw, model.masked, model.raw[p0_s:p0_e], p0_s):
-                if def_span is None or _is_js_expr_safe(
-                    model, scope, def_span[0], def_span[1], models_by_file, visiting, hop
+    slots = fn._param_slots or []
+    if recv_safe and slots:
+        slot0 = slots[0]
+        if slot0.kind == "ident" and slot0.local_name:
+            if slot0.default_span is None or _is_js_expr_safe(
+                model, scope, slot0.default_span[0], slot0.default_span[1], models_by_file, visiting, hop,
+                depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
+            ):
+                cb_safe_params.add(slot0.local_name)
+        elif slot0.kind in ("object", "array"):
+            for _, lnm, def_span in slot0.fields:
+                if lnm and (
+                    def_span is None
+                    or _is_js_expr_safe(
+                        model, scope, def_span[0], def_span[1], models_by_file, visiting, hop,
+                        depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
+                    )
                 ):
-                    cb_safe_params.add(nm)
-        if len(p_spans) >= 2:
-            p1_s, p1_e = p_spans[1]
-            p1_specs = _extract_js_param_specs(model.raw, model.masked, model.raw[p1_s:p1_e], p1_s)
-            if len(p1_specs) == 1:
-                nm1, def1 = p1_specs[0]
-                if def1 is None or _is_js_expr_safe(
-                    model, scope, def1[0], def1[1], models_by_file, visiting, hop
-                ):
-                    cb_safe_params.add(nm1)
+                    cb_safe_params.add(lnm)
+    if len(slots) >= 2:
+        slot1 = slots[1]
+        if slot1.kind == "ident" and slot1.local_name:
+            if slot1.default_span is None or _is_js_expr_safe(
+                model, scope, slot1.default_span[0], slot1.default_span[1], models_by_file, visiting, hop,
+                depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
+            ):
+                cb_safe_params.add(slot1.local_name)
 
     return _is_func_call_result_safe(
         model,
@@ -8237,6 +9684,9 @@ def _is_map_callback_safe(
         extra_safe_params=cb_safe_params,
         allow_array_return=True,
         bind_defaults_for_missing_args=False,
+        depth=depth + 1,
+        memo=memo,
+        cycle_flag=cycle_flag,
     )
 
 
@@ -8255,14 +9705,32 @@ def _is_func_call_result_safe(
     expect_array: bool = False,
     bind_defaults_for_missing_args: bool = True,
     tuple_index: int | None = None,
+    depth: int = 0,
+    memo: _JsEvalMemo | None = None,
+    cycle_flag: list[bool] | None = None,
 ) -> bool:
     """Evaluate whether calling ``fn`` with ``arg_spans`` provably returns safe HTML/text."""
-    if _fn_is_html_escaper(target_model, fn, models_by_file):
-        return True
+    if depth >= _JS_MAX_EXPR_DEPTH:
+        if cycle_flag is not None:
+            cycle_flag[0] = True
+        return False
     visit_key = f"fn:{target_model.file_name}:{fn.name}:{fn.body_start}"
     if visit_key in visiting:
+        if cycle_flag is not None:
+            cycle_flag[0] = True
         return False
     next_v = visiting | {visit_key}
+    if _fn_is_html_escaper(
+        target_model,
+        fn,
+        models_by_file,
+        visiting=next_v,
+        hop=hop,
+        depth=depth + 1,
+        memo=memo,
+        cycle_flag=cycle_flag,
+    ):
+        return True
 
     fn_scope = (
         _JsScope(parent=fn.owner_scope or target_model.top_scope)
@@ -8279,71 +9747,119 @@ def _is_func_call_result_safe(
     if extra_safe_params:
         fn_scope.safe_params.update(extra_safe_params)
 
-    # Bind arguments (and defaults) to parameter names
-    if fn._param_specs:
-        # Check if single destructured object param `{ a, b = "" }`
-        p_stripped = fn.params_raw.strip()
-        if p_stripped.startswith("{") and len(arg_spans) == 1:
-            as_, ae = _strip_outer_parens(caller_model.masked, arg_spans[0][0], arg_spans[0][1])
-            passed_keys: dict[str, tuple[int, int]] = {}
-            if as_ < ae and caller_model.masked[as_] == "{" and caller_model.masked[ae - 1] == "}":
-                cb = _find_matching_delim(caller_model.masked, as_, "{", "}")
-                if cb == ae - 1:
-                    for ps, pe in _split_top_level_spans(caller_model.masked, as_ + 1, cb):
-                        colon = _find_top_level_char(caller_model.masked, ps, pe, ":")
-                        if colon != -1:
-                            kname = caller_model.raw[ps:colon].strip()
-                            passed_keys[kname] = _trim_span(caller_model.masked, colon + 1, pe)
-                        else:
-                            kname = caller_model.raw[ps:pe].strip()
-                            if _JS_IDENT_RE.match(kname):
-                                passed_keys[kname] = (ps, pe)
-            for pname, def_span in fn._param_specs:
-                if pname in passed_keys:
-                    vs, ve = passed_keys[pname]
-                    if _is_js_escaper_expr(caller_model, caller_scope, vs, ve, models_by_file):
-                        fn_scope.escaper_params.add(pname)
-                    if _is_js_expr_safe(caller_model, caller_scope, vs, ve, models_by_file, next_v, hop):
-                        fn_scope.safe_params.add(pname)
-                elif bind_defaults_for_missing_args and def_span is not None:
-                    if _is_js_expr_safe(target_model, fn_scope, def_span[0], def_span[1], models_by_file, next_v, hop):
-                        fn_scope.safe_params.add(pname)
-        else:
-            for idx_p, (pname, def_span) in enumerate(fn._param_specs):
-                if idx_p < len(arg_spans):
-                    vs, ve = arg_spans[idx_p]
-                    if _is_js_escaper_expr(caller_model, caller_scope, vs, ve, models_by_file):
-                        fn_scope.escaper_params.add(pname)
-                    elif _is_js_expr_safe(caller_model, caller_scope, vs, ve, models_by_file, next_v, hop):
-                        fn_scope.safe_params.add(pname)
-                    else:
-                        # If caller passed a known safe-returning local function as callback param
-                        arg_ident = caller_model.raw[vs:ve].strip()
-                        if _JS_IDENT_RE.match(arg_ident):
-                            local_cb = _lookup_scope_func(caller_scope, arg_ident)
-                            if local_cb is not None and _is_func_call_result_safe(
-                                caller_model,
-                                local_cb,
-                                [],
-                                caller_model,
-                                caller_scope,
-                                models_by_file,
-                                next_v,
-                                hop,
-                                bind_defaults_for_missing_args=False,
+    # Bind arguments strictly by positional parameter slot (preserving object prop keys & spread taint!)
+    slots = fn._param_slots or []
+    for slot_idx, slot in enumerate(slots):
+        has_arg = slot_idx < len(arg_spans)
+        if slot.kind == "object":
+            if has_arg:
+                parsed_obj = _parse_js_object_literal_keys(
+                    caller_model.raw, caller_model.masked, arg_spans[slot_idx][0], arg_spans[slot_idx][1]
+                )
+                if parsed_obj is not None:
+                    passed_keys, spread_tainted, has_spread = parsed_obj
+                    for prop_key, local_name, def_span in slot.fields:
+                        if not prop_key or not local_name:
+                            continue
+                        if prop_key in spread_tainted:
+                            continue
+                        if prop_key in passed_keys:
+                            vs, ve = passed_keys[prop_key]
+                            if _is_js_escaper_expr(
+                                caller_model, caller_scope, vs, ve, models_by_file, next_v, hop,
+                                depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
                             ):
-                                fn_scope.safe_fn_params.add(pname)
-                elif bind_defaults_for_missing_args and def_span is not None:
-                    if _is_js_expr_safe(target_model, fn_scope, def_span[0], def_span[1], models_by_file, next_v, hop):
-                        fn_scope.safe_params.add(pname)
+                                fn_scope.escaper_params.add(local_name)
+                            if _is_js_expr_safe(
+                                caller_model, caller_scope, vs, ve, models_by_file, next_v, hop,
+                                depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
+                            ):
+                                fn_scope.safe_params.add(local_name)
+                        elif (
+                            not has_spread
+                            and bind_defaults_for_missing_args
+                            and def_span is not None
+                            and _is_js_expr_safe(
+                                target_model, fn_scope, def_span[0], def_span[1], models_by_file, next_v, hop,
+                                depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
+                            )
+                        ):
+                            fn_scope.safe_params.add(local_name)
+            elif bind_defaults_for_missing_args and slot.default_span is not None:
+                # Caller omitted the entire destructured object param (e.g. `= {}`)
+                parsed_def = _parse_js_object_literal_keys(
+                    target_model.raw, target_model.masked, slot.default_span[0], slot.default_span[1]
+                )
+                if parsed_def is not None:
+                    def_keys, def_tainted, def_has_spread = parsed_def
+                    for prop_key, local_name, def_span in slot.fields:
+                        if not prop_key or not local_name or prop_key in def_tainted:
+                            continue
+                        if prop_key in def_keys:
+                            vs, ve = def_keys[prop_key]
+                            if _is_js_expr_safe(
+                                target_model, fn_scope, vs, ve, models_by_file, next_v, hop,
+                                depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
+                            ):
+                                fn_scope.safe_params.add(local_name)
+                        elif (
+                            not def_has_spread
+                            and def_span is not None
+                            and _is_js_expr_safe(
+                                target_model, fn_scope, def_span[0], def_span[1], models_by_file, next_v, hop,
+                                depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
+                            )
+                        ):
+                            fn_scope.safe_params.add(local_name)
+        elif slot.kind == "ident" and slot.local_name:
+            pname = slot.local_name
+            if has_arg:
+                vs, ve = arg_spans[slot_idx]
+                if _is_js_escaper_expr(
+                    caller_model, caller_scope, vs, ve, models_by_file, next_v, hop,
+                    depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
+                ):
+                    fn_scope.escaper_params.add(pname)
+                elif _is_js_expr_safe(
+                    caller_model, caller_scope, vs, ve, models_by_file, next_v, hop,
+                    depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
+                ):
+                    fn_scope.safe_params.add(pname)
+                else:
+                    arg_ident = caller_model.raw[vs:ve].strip()
+                    if _JS_IDENT_RE.match(arg_ident):
+                        local_cb = _lookup_scope_func(caller_scope, arg_ident)
+                        if local_cb is not None and _is_func_call_result_safe(
+                            caller_model,
+                            local_cb,
+                            [],
+                            caller_model,
+                            caller_scope,
+                            models_by_file,
+                            next_v,
+                            hop,
+                            bind_defaults_for_missing_args=False,
+                            depth=depth + 1,
+                            memo=memo,
+                            cycle_flag=cycle_flag,
+                        ):
+                            fn_scope.safe_fn_params.add(pname)
+            elif (
+                bind_defaults_for_missing_args
+                and slot.default_span is not None
+                and _is_js_expr_safe(
+                    target_model, fn_scope, slot.default_span[0], slot.default_span[1], models_by_file, next_v, hop,
+                    depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
+                )
+            ):
+                fn_scope.safe_params.add(pname)
 
     # Any function parameter NOT proven safe MUST shadow outer bindings of the same name!
-    if fn._param_specs:
-        for pname, _ in fn._param_specs:
-            if pname not in fn_scope.safe_params:
-                fn_scope.tainted_vars.add(pname)
-            if pname not in fn_scope.safe_fn_params and pname not in fn_scope.escaper_params:
-                fn_scope.local_funcs.pop(pname, None)
+    for pname in _param_slot_local_names(slots):
+        if pname not in fn_scope.safe_params:
+            fn_scope.tainted_vars.add(pname)
+        if pname not in fn_scope.safe_fn_params and pname not in fn_scope.escaper_params:
+            fn_scope.local_funcs.pop(pname, None)
 
     returns = _extract_func_return_spans(target_model.masked, fn)
     if not returns:
@@ -8361,19 +9877,34 @@ def _is_func_call_result_safe(
             if tuple_index >= len(elems):
                 return False
             es, ee = elems[tuple_index]
-            if not _is_js_expr_safe(target_model, r_scope, es, ee, models_by_file, next_v, hop):
+            if not _is_js_expr_safe(
+                target_model, r_scope, es, ee, models_by_file, next_v, hop,
+                depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
+            ):
                 return False
         elif expect_array:
-            if not _is_array_of_safe_elements(target_model, r_scope, rs, re_, models_by_file, next_v, hop):
+            if not _is_array_of_safe_elements(
+                target_model, r_scope, rs, re_, models_by_file, next_v, hop,
+                depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
+            ):
                 return False
         elif allow_array_return:
             if not (
-                _is_js_expr_safe(target_model, r_scope, rs, re_, models_by_file, next_v, hop)
-                or _is_array_of_safe_elements(target_model, r_scope, rs, re_, models_by_file, next_v, hop)
+                _is_js_expr_safe(
+                    target_model, r_scope, rs, re_, models_by_file, next_v, hop,
+                    depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
+                )
+                or _is_array_of_safe_elements(
+                    target_model, r_scope, rs, re_, models_by_file, next_v, hop,
+                    depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
+                )
             ):
                 return False
         else:
-            if not _is_js_expr_safe(target_model, r_scope, rs, re_, models_by_file, next_v, hop):
+            if not _is_js_expr_safe(
+                target_model, r_scope, rs, re_, models_by_file, next_v, hop,
+                depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
+            ):
                 return False
     return True
 
@@ -8475,7 +10006,15 @@ def _is_static_nested_obj_prop_safe(
     models_by_file: Mapping[str, _JsFileModel],
     visiting: frozenset[str],
     hop: int,
+    *,
+    depth: int = 0,
+    memo: _JsEvalMemo | None = None,
+    cycle_flag: list[bool] | None = None,
 ) -> bool:
+    if depth >= _JS_MAX_EXPR_DEPTH:
+        if cycle_flag is not None:
+            cycle_flag[0] = True
+        return False
     found = _expr_resolves_to_nested_obj(model, scope, recv_s, recv_e, visiting)
     if found is None:
         return False
@@ -8483,8 +10022,17 @@ def _is_static_nested_obj_prop_safe(
     val_spans = props_map.get(prop)
     if not val_spans:
         return False
+    nprop_key = f"nprop:{model.file_name}:{id(obj_scope)}:{prop}:{val_spans[0][0]}"
+    if nprop_key in visiting:
+        if cycle_flag is not None:
+            cycle_flag[0] = True
+        return False
+    next_v = visiting | {nprop_key}
     return all(
-        _is_js_expr_safe(model, obj_scope, vs, ve, models_by_file, visiting, hop)
+        _is_js_expr_safe(
+            model, obj_scope, vs, ve, models_by_file, next_v, hop,
+            depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
+        )
         for vs, ve in val_spans
     )
 
@@ -8495,10 +10043,20 @@ def _is_verified_sibling_prop_callback(
     models_by_file: Mapping[str, _JsFileModel],
     visiting: frozenset[str],
     hop: int,
+    *,
+    depth: int = 0,
+    memo: _JsEvalMemo | None = None,
+    cycle_flag: list[bool] | None = None,
 ) -> bool:
     """Return True iff sibling modules pass ``prop_name: (args) => safeHtml`` and EVERY such provider is verified safe."""
+    if depth >= _JS_MAX_EXPR_DEPTH:
+        if cycle_flag is not None:
+            cycle_flag[0] = True
+        return False
     key = f"ctx_cb:{prop_name}"
     if key in visiting:
+        if cycle_flag is not None:
+            cycle_flag[0] = True
         return False
     next_v = visiting | {key}
     pat = re.compile(rf"(?<![.\w$]){re.escape(prop_name)}\s*:\s*")
@@ -8525,6 +10083,9 @@ def _is_verified_sibling_prop_callback(
                 next_v,
                 hop + 1,
                 bind_defaults_for_missing_args=False,
+                depth=depth + 1,
+                memo=memo,
+                cycle_flag=cycle_flag,
             ):
                 return False
     return found_any
@@ -8538,391 +10099,517 @@ def _is_js_expr_safe(
     models_by_file: Mapping[str, _JsFileModel],
     visiting: frozenset[str] = frozenset(),
     hop: int = 0,
+    *,
+    depth: int = 0,
+    memo: _JsEvalMemo | None = None,
+    cycle_flag: list[bool] | None = None,
 ) -> bool:
     """Fail-closed recursive safety checker for a JS expression slice ``[start:end]``."""
+    if depth >= _JS_MAX_EXPR_DEPTH:
+        if cycle_flag is not None:
+            cycle_flag[0] = True
+        return False
     masked = model.masked
     raw = model.raw
     s, e = _strip_outer_parens(masked, start, end)
     if s >= e:
         return True
+    if memo is None:
+        memo = _JsEvalMemo()
+    mkey = ("expr", model.file_name, id(scope), s, e, hop)
+    if mkey in memo.expr_cache:
+        return memo.expr_cache[mkey]
+    sub_cycle = [False]
 
-    # 0a. Comma operator `a, b, c` (lowest precedence in JS -> evaluates to LAST operand)
-    comma_parts = _split_top_level_spans(masked, s, e, sep=",")
-    if len(comma_parts) > 1:
-        return _is_js_expr_safe(
-            model, scope, comma_parts[-1][0], comma_parts[-1][1], models_by_file, visiting, hop
-        )
-
-    # 0b. Assignment expressions (`=`, `+=`, `||=`, `??=`, `&&=`, numeric compound assigns)
-    #     Checked before `===` / `-` / `!` so `raw += (a === b)` or `raw += 1 - 1` cannot bypass!
-    assign_info = _split_top_level_assignment(masked, s, e)
-    if assign_info is not None:
-        a_op, (al_s, al_e), (ar_s, ar_e) = assign_info
-        if a_op in _JS_NUMERIC_ASSIGN_OPS:
-            return True
-        if a_op in ("=", "&&="):
-            return _is_js_expr_safe(model, scope, ar_s, ar_e, models_by_file, visiting, hop)
-        if a_op in ("+=", "||=", "??="):
+    def _eval() -> bool:
+        # 0a. Comma operator `a, b, c` (lowest precedence in JS -> evaluates to LAST operand)
+        comma_parts = _split_top_level_spans(masked, s, e, sep=",")
+        if len(comma_parts) > 1:
             return _is_js_expr_safe(
-                model, scope, al_s, al_e, models_by_file, visiting, hop
-            ) and _is_js_expr_safe(model, scope, ar_s, ar_e, models_by_file, visiting, hop)
-        return False
-
-    # 1. Ternary `cond ? thenExpr : elseExpr`
-    tern = _split_top_level_ternary(masked, s, e)
-    if tern is not None:
-        _, then_span, else_span = tern
-        return _is_js_expr_safe(model, scope, then_span[0], then_span[1], models_by_file, visiting, hop) and _is_js_expr_safe(
-            model, scope, else_span[0], else_span[1], models_by_file, visiting, hop
-        )
-
-    # 2. Logical `||` and `??`: safe iff EVERY operand is safe
-    or_parts = _split_top_level_binary(masked, s, e, ("||", "??"))
-    if or_parts is not None:
-        return all(
-            _is_js_expr_safe(model, scope, ps, pe, models_by_file, visiting, hop)
-            for ps, pe in or_parts
-        )
-
-    # 3. Logical `&&`: falsy JS values are always safe primitives -> safe iff LAST operand is safe
-    and_parts = _split_top_level_binary(masked, s, e, ("&&",))
-    if and_parts is not None:
-        last_s, last_e = and_parts[-1]
-        return _is_js_expr_safe(model, scope, last_s, last_e, models_by_file, visiting, hop)
-
-    # 4. Comparison operators -> always boolean ("true" / "false")
-    if _split_top_level_binary(masked, s, e, ("===", "!==", "==", "!=", "<=", ">=", "<", ">", "instanceof", "in")) is not None:
-        return True
-
-    # 5. Binary `+`: safe iff EVERY summand is safe (closes `esc(a) + b` and `` `ok` + raw ``!)
-    plus_parts = _split_top_level_binary(masked, s, e, ("+",))
-    if plus_parts is not None:
-        return all(
-            _is_js_expr_safe(model, scope, ps, pe, models_by_file, visiting, hop)
-            for ps, pe in plus_parts
-        )
-
-    # 6. Pure numeric / bitwise binary operators -> always number/BigInt
-    if _split_top_level_binary(masked, s, e, ("-", "*", "/", "%", "<<", ">>", ">>>", "&", "|", "^")) is not None:
-        return True
-
-    # 7. Unary operators (`!`, `+`, `-`, `~`, `typeof`, `void`)
-    if masked[s] in ("!", "+", "-", "~"):
-        return True
-    if re.match(r"^(?:typeof|void)\b", masked[s:e]):
-        return True
-
-    # 8. Static string literals (`"..."` / `'...'`) spanning the entire expression
-    if masked[s] in ('"', "'") and masked[e - 1] == masked[s]:
-        q = masked[s]
-        # Verify no interior quote closes early (masked strings have spaces inside quotes)
-        if masked.find(q, s + 1, e - 1) == -1:
-            return True
-
-    # 9. Template literal `` `...` `` spanning the entire expression
-    if masked[s] == "`" and masked[e - 1] == "`":
-        parsed = _extract_masked_template_interpolations(masked, s)
-        if parsed is not None and parsed[1] == e:
-            return all(
-                _is_js_expr_safe(model, scope, is_, ie, models_by_file, visiting, hop)
-                for is_, ie in parsed[0]
+                model, scope, comma_parts[-1][0], comma_parts[-1][1], models_by_file, visiting, hop,
+                depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
             )
 
-    expr_r = raw[s:e]
-
-    # 10. Numeric & boolean/nullish primitive literals
-    if expr_r in {"true", "false", "null", "undefined", "NaN", "Infinity"}:
-        return True
-    if _JS_NUMBER_RE.match(expr_r):
-        return True
-
-    # 11. Safe numeric properties (`.length`, `.size`) & static nested-table property (`entry.class`)
-    mem = _split_top_level_member_tail(masked, s, e)
-    if mem is not None:
-        (m_rs, m_re), m_prop = mem
-        if m_prop in {"length", "size"}:
-            return True
-        if _is_static_nested_obj_prop_safe(model, scope, m_rs, m_re, m_prop, models_by_file, visiting, hop):
-            return True
-
-    # 12. Constant lookup table indexing `OBJ[key]`, `{ a: "1" }[key]`, or `safeArrayExpr?.[idx]`
-    if masked[e - 1] == "]":
-        depth = 1
-        k = e - 2
-        while k >= s and depth > 0:
-            if masked[k] == "]":
-                depth += 1
-            elif masked[k] == "[":
-                depth -= 1
-                if depth == 0:
-                    base_end = k
-                    while base_end > s and masked[base_end - 1].isspace():
-                        base_end -= 1
-                    if base_end >= s + 2 and masked[base_end - 2 : base_end] == "?.":
-                        base_end -= 2
-                    obj_s, obj_e = _strip_outer_parens(masked, s, base_end)
-                    if obj_s < obj_e:
-                        obj_name = raw[obj_s:obj_e]
-                        if _JS_IDENT_RE.match(obj_name):
-                            found_obj = _lookup_scope_const_obj(scope, obj_name)
-                            if found_obj is not None:
-                                obj_scope, val_spans = found_obj
-                                key = f"obj:{model.file_name}:{obj_name}"
-                                if key not in visiting:
-                                    nv = visiting | {key}
-                                    if all(
-                                        _is_js_expr_safe(model, obj_scope, vs, ve, models_by_file, nv, hop)
-                                        for vs, ve in val_spans
-                                    ):
-                                        return True
-                            # Imported constant object lookup (e.g. `SVG[name]` in panel-calibration-illustration.js)
-                            if obj_name in model.imports_named and hop < 2:
-                                sib_name, orig = model.imports_named[obj_name]
-                                sib = models_by_file.get(sib_name)
-                                if sib is not None:
-                                    sib_obj = _lookup_scope_const_obj(sib.top_scope, orig)
-                                    if sib_obj is not None:
-                                        obj_scope, val_spans = sib_obj
-                                        key = f"obj:{sib.file_name}:{orig}"
-                                        if key not in visiting:
-                                            nv = visiting | {key}
-                                            if all(
-                                                _is_js_expr_safe(sib, obj_scope, vs, ve, models_by_file, nv, hop + 1)
-                                                for vs, ve in val_spans
-                                            ):
-                                                return True
-                        elif masked[obj_s] == "{" and masked[obj_e - 1] == "}":
-                            cb = _find_matching_delim(masked, obj_s, "{", "}")
-                            if cb == obj_e - 1:
-                                ok = True
-                                for ps, pe in _split_top_level_spans(masked, obj_s + 1, cb):
-                                    colon = _find_top_level_char(masked, ps, pe, ":")
-                                    if colon == -1 or not _is_js_expr_safe(
-                                        model, scope, colon + 1, pe, models_by_file, visiting, hop
-                                    ):
-                                        ok = False
-                                        break
-                                if ok:
-                                    return True
-                        elif _is_array_of_safe_elements(model, scope, obj_s, obj_e, models_by_file, visiting, hop):
-                            return True
-                        else:
-                            # `localFn(...)[idx]` where `localFn` returns an array literal of safe elements
-                            c_info = _find_top_level_call(masked, obj_s, obj_e)
-                            if c_info is not None:
-                                (lcs, lce), _ = c_info
-                                lname = raw[lcs:lce].strip()
-                                lfn = _lookup_scope_func(scope, lname) if _JS_IDENT_RE.match(lname) else None
-                                if lfn is not None:
-                                    lrets = _extract_func_return_spans(masked, lfn)
-                                    lscope = (
-                                        _JsScope(parent=lfn.owner_scope or model.top_scope)
-                                        if lfn.is_expr_body
-                                        else _build_js_scope(
-                                            raw,
-                                            masked,
-                                            lfn.body_start,
-                                            lfn.body_end,
-                                            file_name=model.file_name,
-                                            parent=lfn.owner_scope or model.top_scope,
-                                        )
-                                    )
-                                    if lrets and all(
-                                        _is_array_of_safe_elements(model, lscope, rs, re_, models_by_file, visiting, hop)
-                                        for rs, re_ in lrets
-                                    ):
-                                        return True
-                    break
-            k -= 1
-
-    # 13. Identifier lookup in lexical scope (strictly by verified RHS, never by variable name!)
-    if _JS_IDENT_RE.match(expr_r):
-        if _is_in_scope_set(scope, "safe_params", expr_r):
-            return True
-        key = f"var:{model.file_name}:{expr_r}"
-        if key in visiting:
+        # 0b. Assignment expressions (`=`, `+=`, `||=`, `??=`, `&&=`, numeric compound assigns)
+        assign_info = _split_top_level_assignment(masked, s, e)
+        if assign_info is not None:
+            a_op, (al_s, al_e), (ar_s, ar_e) = assign_info
+            if a_op in _JS_NUMERIC_ASSIGN_OPS:
+                return True
+            if a_op in ("=", "&&="):
+                return _is_js_expr_safe(
+                    model, scope, ar_s, ar_e, models_by_file, visiting, hop,
+                    depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                )
+            if a_op in ("+=", "||=", "??="):
+                return _is_js_expr_safe(
+                    model, scope, al_s, al_e, models_by_file, visiting, hop,
+                    depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                ) and _is_js_expr_safe(
+                    model, scope, ar_s, ar_e, models_by_file, visiting, hop,
+                    depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                )
             return False
-        found_var = _lookup_scope_var(scope, expr_r)
-        if found_var is not None:
-            var_scope, rhs_spans = found_var
-            if rhs_spans and all(
+
+        # 1. Ternary `cond ? thenExpr : elseExpr` — flattened iteratively so 1,000+ chains never recurse!
+        tern = _split_top_level_ternary(masked, s, e)
+        if tern is not None:
+            work: list[tuple[int, int]] = [tern[2], tern[1]]
+            branches: list[tuple[int, int]] = []
+            while work:
+                ws, we = _strip_outer_parens(masked, *work.pop())
+                sub_t = _split_top_level_ternary(masked, ws, we)
+                if sub_t is not None:
+                    work.append(sub_t[2])
+                    work.append(sub_t[1])
+                else:
+                    branches.append((ws, we))
+            return all(
                 _is_js_expr_safe(
-                    model, _narrow_scope_to_offset(var_scope, rs), rs, re_, models_by_file, visiting | {key}, hop
+                    model, scope, bs, be, models_by_file, visiting, hop,
+                    depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
                 )
-                for rs, re_ in rhs_spans
-            ):
-                return True
-        # Destructured variable from a safe array expression or tuple-returning call
-        cur_sc = scope
-        while cur_sc is not None:
-            if expr_r in cur_sc.tainted_vars:
-                return False
-            if expr_r in cur_sc.array_destruct_idx:
-                ds, de, elem_idx = cur_sc.array_destruct_idx[expr_r]
-                call_d = _find_top_level_call(masked, ds, de)
-                if call_d is not None:
-                    (dcs, dce), (das, dae) = call_d
-                    dcname = raw[dcs:dce].strip()
-                    if _JS_IDENT_RE.match(dcname):
-                        d_args = _split_top_level_spans(masked, das, dae)
-                        dfn = _lookup_scope_func(cur_sc, dcname)
-                        if dfn is not None and _is_func_call_result_safe(
-                            model, dfn, d_args, model, cur_sc, models_by_file, visiting | {key}, hop, tuple_index=elem_idx
-                        ):
-                            return True
-            if expr_r in cur_sc.array_destruct_src:
-                ds, de = cur_sc.array_destruct_src[expr_r]
-                if _is_array_of_safe_elements(model, cur_sc, ds, de, models_by_file, visiting | {key}, hop):
-                    return True
-                break
-            cur_sc = cur_sc.parent
-        return False
-
-    # 14. Function / method calls `callee(args...)` spanning the entire expression
-    call_info = _find_top_level_call(masked, s, e)
-    if call_info is not None:
-        (cs, ce), (as_, ae) = call_info
-        callee_r = raw[cs:ce].strip()
-        arg_spans = _split_top_level_spans(masked, as_, ae)
-
-        # 14a. Escapers (`escapeHtml`, `esc`, `this._escapeHtml`, escaper param, imported escaper)
-        if _is_js_escaper_expr(model, scope, cs, ce, models_by_file):
-            return True
-
-        # 14b. Safe numeric / boolean built-ins
-        if callee_r in _JS_NUMERIC_CALLEES or callee_r in _JS_BOOL_CALLEES or callee_r.startswith("Math."):
-            return True
-
-        # 14c. `String(x)` -> safe iff `x` is safe
-        if callee_r == "String" and len(arg_spans) == 1:
-            return _is_js_expr_safe(model, scope, arg_spans[0][0], arg_spans[0][1], models_by_file, visiting, hop)
-
-        # 14d. IIFE `((...) => ...)(args)` / `(function(...) { ... })(args)`
-        iife_fn = _parse_arrow_or_func_expr(raw, masked, cs, ce, "<iife>", model.file_name, scope)
-        if iife_fn is not None:
-            return _is_func_call_result_safe(
-                model, iife_fn, arg_spans, model, scope, models_by_file, visiting, hop
+                for bs, be in branches
             )
 
-        # 14e. Method calls `recv.method(args)`
-        call_mem = _split_top_level_member_tail(masked, cs, ce)
-        if call_mem is not None:
-            (rs, re_), mprop = call_mem
-            recv_r = raw[rs:re_].strip()
+        # 2. Logical `||` and `??`: safe iff EVERY operand is safe
+        or_parts = _split_top_level_binary(masked, s, e, ("||", "??"))
+        if or_parts is not None:
+            return all(
+                _is_js_expr_safe(
+                    model, scope, ps, pe, models_by_file, visiting, hop,
+                    depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                )
+                for ps, pe in or_parts
+            )
 
-            if mprop in _JS_BOOL_METHODS:
+        # 3. Logical `&&`: falsy JS values are always safe primitives -> safe iff LAST operand is safe
+        and_parts = _split_top_level_binary(masked, s, e, ("&&",))
+        if and_parts is not None:
+            last_s, last_e = and_parts[-1]
+            return _is_js_expr_safe(
+                model, scope, last_s, last_e, models_by_file, visiting, hop,
+                depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+            )
+
+        # 4. Comparison operators -> always boolean ("true" / "false")
+        if _split_top_level_binary(masked, s, e, ("===", "!==", "==", "!=", "<=", ">=", "<", ">", "instanceof", "in")) is not None:
+            return True
+
+        # 5. Binary `+`: safe iff EVERY summand is safe (closes `esc(a) + b` and `` `ok` + raw ``!)
+        plus_parts = _split_top_level_binary(masked, s, e, ("+",))
+        if plus_parts is not None:
+            return all(
+                _is_js_expr_safe(
+                    model, scope, ps, pe, models_by_file, visiting, hop,
+                    depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                )
+                for ps, pe in plus_parts
+            )
+
+        # 6. Pure numeric / bitwise binary operators -> always number/BigInt
+        if _split_top_level_binary(masked, s, e, ("-", "*", "/", "%", "<<", ">>", ">>>", "&", "|", "^")) is not None:
+            return True
+
+        # 7. Unary operators (`!`, `+`, `-`, `~`, `typeof`, `void`)
+        if masked[s] in ("!", "+", "-", "~"):
+            return True
+        if re.match(r"^(?:typeof|void)\b", masked[s:e]):
+            return True
+
+        # 8. Static string literals (`"..."` / `'...'`) spanning the entire expression
+        if masked[s] in ('"', "'") and masked[e - 1] == masked[s]:
+            q = masked[s]
+            if masked.find(q, s + 1, e - 1) == -1:
                 return True
 
-            # `.join(sep)` -> safe iff sep is safe AND receiver is a provably safe array / `.map(safeCb)`
-            if mprop == "join":
-                if arg_spans and not _is_js_expr_safe(
-                    model, scope, arg_spans[0][0], arg_spans[0][1], models_by_file, visiting, hop
-                ):
-                    return False
-                return _is_array_of_safe_elements(model, scope, rs, re_, models_by_file, visiting, hop)
-
-            # `.replace(pattern, replacement)` -> safe if global HTML-escaping regex OR safe recv & safe replacement/cb
-            if mprop in {"replace", "replaceAll"} and len(arg_spans) == 2:
-                pat_raw = raw[arg_spans[0][0] : arg_spans[0][1]]
-                if _is_full_html_escape_regex(pat_raw) and _is_safe_replace_arg(
-                    model, scope, arg_spans[1][0], arg_spans[1][1], models_by_file, visiting, hop, recv_is_safe=False
-                ):
-                    return True
-                if _is_js_expr_safe(model, scope, rs, re_, models_by_file, visiting, hop) and _is_safe_replace_arg(
-                    model, scope, arg_spans[1][0], arg_spans[1][1], models_by_file, visiting, hop, recv_is_safe=True
-                ):
-                    return True
-                return False
-
-            # `.trim()` / `.toLowerCase()` / `.toUpperCase()` / `.slice()` on a safe string
-            if mprop in {"trim", "toLowerCase", "toUpperCase", "toLocaleLowerCase", "slice", "padStart", "padEnd"}:
-                if _is_js_expr_safe(model, scope, rs, re_, models_by_file, visiting, hop):
-                    return all(
-                        _is_js_expr_safe(model, scope, a_s, a_e, models_by_file, visiting, hop)
-                        for a_s, a_e in arg_spans
+        # 9. Template literal `` `...` `` spanning the entire expression
+        if masked[s] == "`" and masked[e - 1] == "`":
+            parsed = _extract_masked_template_interpolations(masked, s)
+            if parsed is not None and parsed[1] == e:
+                return all(
+                    _is_js_expr_safe(
+                        model, scope, is_, ie, models_by_file, visiting, hop,
+                        depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
                     )
-                return False
+                    for is_, ie in parsed[0]
+                )
 
-            # Same-file class method `this._method(args)` (prefer enclosing class definition)
-            if recv_r == "this":
-                target_method: _JsFuncDef | None = None
-                for c_start, c_end, cls_map in model.class_methods:
-                    if c_start <= s <= c_end:
-                        target_method = cls_map.get(mprop)
-                        break
-                if target_method is None:
-                    target_method = model.methods.get(mprop)
-                if target_method is not None:
-                    return _is_func_call_result_safe(
-                        model, target_method, arg_spans, model, scope, models_by_file, visiting, hop
-                    )
+        expr_r = raw[s:e]
 
-            # Verified context callback `this._context.<cb>(args)` passed from a sibling host module
-            if recv_r == "this._context" and len(models_by_file) > 1 and hop < 2:
-                if _is_verified_sibling_prop_callback(mprop, model, models_by_file, visiting, hop):
-                    return True
+        # 10. Numeric & boolean/nullish primitive literals
+        if expr_r in {"true", "false", "null", "undefined", "NaN", "Infinity"}:
+            return True
+        if _JS_NUMBER_RE.match(expr_r):
+            return True
 
-            # Imported namespace helper `ns.helper(args)` (e.g. `geometry.geometrySummary(...)`, `text.units(...)`)
-            if recv_r in model.imports_ns and hop < 2:
-                sib_name = model.imports_ns[recv_r]
-                sib = models_by_file.get(sib_name)
-                resolved = _resolve_exported_func(sib, mprop, models_by_file) if sib is not None else None
-                if resolved is not None:
-                    return _is_func_call_result_safe(
-                        resolved[0], resolved[1], arg_spans, model, scope, models_by_file, visiting, hop + 1
-                    )
-
-        # 14f. Direct identifier function call `fn(args)`
-        if _JS_IDENT_RE.match(callee_r):
-            if _is_in_scope_set(scope, "safe_fn_params", callee_r):
+        # 11. Safe numeric properties (`.length`, `.size`) & static nested-table property (`entry.class`)
+        mem = _split_top_level_member_tail(masked, s, e)
+        if mem is not None:
+            (m_rs, m_re), m_prop = mem
+            if m_prop in {"length", "size"}:
                 return True
-            if _is_in_scope_set(scope, "context_props", callee_r) and len(models_by_file) > 1 and hop < 2:
-                if _is_verified_sibling_prop_callback(callee_r, model, models_by_file, visiting, hop):
-                    return True
-            local_fn = _lookup_scope_func(scope, callee_r)
-            resolved_imp: tuple[_JsFileModel, _JsFuncDef] | None = None
-            if local_fn is None and callee_r in model.imports_named and hop < 2:
-                sib_name, orig = model.imports_named[callee_r]
-                sib = models_by_file.get(sib_name)
-                if sib is not None:
-                    resolved_imp = _resolve_exported_func(sib, orig, models_by_file)
-
-            # Structurally verified placeholder-fill helper `fill(safeTemplate, { k: safeVal, ... })`
-            fill_target = (model, local_fn) if local_fn is not None else resolved_imp
-            if (
-                fill_target is not None
-                and len(arg_spans) == 2
-                and _fn_is_safe_placeholder_fill(fill_target[0], fill_target[1])
-                and _is_js_expr_safe(model, scope, arg_spans[0][0], arg_spans[0][1], models_by_file, visiting, hop)
+            if _is_static_nested_obj_prop_safe(
+                model, scope, m_rs, m_re, m_prop, models_by_file, visiting, hop,
+                depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
             ):
-                os_, oe = _strip_outer_parens(masked, arg_spans[1][0], arg_spans[1][1])
-                if os_ < oe and masked[os_] == "{" and masked[oe - 1] == "}":
-                    cb = _find_matching_delim(masked, os_, "{", "}")
-                    if cb == oe - 1:
-                        all_vals_safe = True
-                        for ps, pe in _split_top_level_spans(masked, os_ + 1, cb):
-                            if masked[ps:pe].startswith("..."):
-                                all_vals_safe = False
-                                break
-                            colon = _find_top_level_char(masked, ps, pe, ":")
-                            vs, ve = _trim_span(masked, colon + 1, pe) if colon != -1 else (ps, pe)
-                            if not _is_js_expr_safe(model, scope, vs, ve, models_by_file, visiting, hop):
-                                all_vals_safe = False
-                                break
-                        if all_vals_safe:
-                            return True
+                return True
 
-            if local_fn is not None:
-                return _is_func_call_result_safe(
-                    model, local_fn, arg_spans, model, scope, models_by_file, visiting, hop
-                )
-            if resolved_imp is not None:
-                return _is_func_call_result_safe(
-                    resolved_imp[0], resolved_imp[1], arg_spans, model, scope, models_by_file, visiting, hop + 1
+        # 12. Constant lookup table indexing `OBJ[key]`, `{ a: "1" }[key]`, or `safeArrayExpr?.[idx]`
+        if masked[e - 1] == "]":
+            depth_br = 1
+            k = e - 2
+            while k >= s and depth_br > 0:
+                if masked[k] == "]":
+                    depth_br += 1
+                elif masked[k] == "[":
+                    depth_br -= 1
+                    if depth_br == 0:
+                        idx_txt = raw[k + 1 : e - 1].strip()
+                        base_end = k
+                        while base_end > s and masked[base_end - 1].isspace():
+                            base_end -= 1
+                        if base_end >= s + 2 and masked[base_end - 2 : base_end] == "?.":
+                            base_end -= 2
+                        obj_s, obj_e = _strip_outer_parens(masked, s, base_end)
+                        if obj_s < obj_e:
+                            obj_name = raw[obj_s:obj_e]
+                            if _JS_IDENT_RE.match(obj_name):
+                                found_obj = _lookup_scope_const_obj(scope, obj_name)
+                                if found_obj is not None:
+                                    obj_scope, val_spans = found_obj
+                                    key = f"obj:{model.file_name}:{obj_name}"
+                                    if key in visiting:
+                                        sub_cycle[0] = True
+                                    else:
+                                        nv = visiting | {key}
+                                        if all(
+                                            _is_js_expr_safe(
+                                                model, obj_scope, vs, ve, models_by_file, nv, hop,
+                                                depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                                            )
+                                            for vs, ve in val_spans
+                                        ):
+                                            return True
+                                # Imported constant object lookup (e.g. `SVG[name]` in panel-calibration-illustration.js)
+                                if obj_name in model.imports_named and hop < 2:
+                                    sib_name, orig = model.imports_named[obj_name]
+                                    sib = models_by_file.get(sib_name)
+                                    if sib is not None:
+                                        sib_obj = _lookup_scope_const_obj(sib.top_scope, orig)
+                                        if sib_obj is not None:
+                                            obj_scope, val_spans = sib_obj
+                                            key = f"obj:{sib.file_name}:{orig}"
+                                            if key in visiting:
+                                                sub_cycle[0] = True
+                                            else:
+                                                nv = visiting | {key}
+                                                if all(
+                                                    _is_js_expr_safe(
+                                                        sib, obj_scope, vs, ve, models_by_file, nv, hop + 1,
+                                                        depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                                                    )
+                                                    for vs, ve in val_spans
+                                                ):
+                                                    return True
+                            elif masked[obj_s] == "{" and masked[obj_e - 1] == "}":
+                                cb = _find_matching_delim(masked, obj_s, "{", "}")
+                                if cb == obj_e - 1:
+                                    ok = True
+                                    for ps, pe in _split_top_level_spans(masked, obj_s + 1, cb):
+                                        if masked[ps:pe].startswith("..."):
+                                            ok = False
+                                            break
+                                        colon = _find_top_level_char(masked, ps, pe, ":")
+                                        if colon == -1 or not _is_js_expr_safe(
+                                            model, scope, colon + 1, pe, models_by_file, visiting, hop,
+                                            depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                                        ):
+                                            ok = False
+                                            break
+                                    if ok:
+                                        return True
+                            elif _is_array_of_safe_elements(
+                                model, scope, obj_s, obj_e, models_by_file, visiting, hop,
+                                depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                            ):
+                                return True
+                            elif idx_txt.isdigit():
+                                # Single-element tuple indexing `localFn(args)[0]` delegated safely
+                                # through `_is_func_call_result_safe` (enforcing `visiting` + param taint!).
+                                c_info = _find_top_level_call(masked, obj_s, obj_e)
+                                if c_info is not None:
+                                    (lcs, lce), (las, lae) = c_info
+                                    lname = raw[lcs:lce].strip()
+                                    lfn = _lookup_scope_func(scope, lname) if _JS_IDENT_RE.match(lname) else None
+                                    if lfn is not None and _is_func_call_result_safe(
+                                        model,
+                                        lfn,
+                                        _split_top_level_spans(masked, las, lae),
+                                        model,
+                                        scope,
+                                        models_by_file,
+                                        visiting,
+                                        hop,
+                                        tuple_index=int(idx_txt),
+                                        depth=depth + 1,
+                                        memo=memo,
+                                        cycle_flag=sub_cycle,
+                                    ):
+                                        return True
+                        break
+                k -= 1
+
+        # 13. Identifier lookup in lexical scope (strictly by verified RHS, never by variable name!)
+        if _JS_IDENT_RE.match(expr_r):
+            if _is_in_scope_set(scope, "safe_params", expr_r):
+                return True
+            key = f"var:{model.file_name}:{expr_r}"
+            if key in visiting:
+                sub_cycle[0] = True
+                return False
+            found_var = _lookup_scope_var(scope, expr_r)
+            if found_var is not None:
+                var_scope, rhs_spans = found_var
+                if rhs_spans and all(
+                    _is_js_expr_safe(
+                        model, _narrow_scope_to_offset(var_scope, rs), rs, re_, models_by_file, visiting | {key}, hop,
+                        depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                    )
+                    for rs, re_ in rhs_spans
+                ):
+                    return True
+            # Destructured variable from a safe array expression or tuple-returning call
+            cur_sc = scope
+            while cur_sc is not None:
+                if expr_r in cur_sc.tainted_vars:
+                    return False
+                if expr_r in cur_sc.array_destruct_idx:
+                    ds, de, elem_idx = cur_sc.array_destruct_idx[expr_r]
+                    call_d = _find_top_level_call(masked, ds, de)
+                    if call_d is not None:
+                        (dcs, dce), (das, dae) = call_d
+                        dcname = raw[dcs:dce].strip()
+                        if _JS_IDENT_RE.match(dcname):
+                            d_args = _split_top_level_spans(masked, das, dae)
+                            dfn = _lookup_scope_func(cur_sc, dcname)
+                            if dfn is not None and _is_func_call_result_safe(
+                                model, dfn, d_args, model, cur_sc, models_by_file, visiting | {key}, hop,
+                                tuple_index=elem_idx, depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                            ):
+                                return True
+                if expr_r in cur_sc.array_destruct_src:
+                    ds, de = cur_sc.array_destruct_src[expr_r]
+                    if _is_array_of_safe_elements(
+                        model, cur_sc, ds, de, models_by_file, visiting | {key}, hop,
+                        depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                    ):
+                        return True
+                    break
+                cur_sc = cur_sc.parent
+            return False
+
+        # 14. Function / method calls `callee(args...)` spanning the entire expression
+        call_info = _find_top_level_call(masked, s, e)
+        if call_info is not None:
+            (cs, ce), (as_, ae) = call_info
+            callee_r = raw[cs:ce].strip()
+            arg_spans = _split_top_level_spans(masked, as_, ae)
+
+            # 14a. Escapers (`escapeHtml`, `esc`, `this._escapeHtml`, escaper param, imported escaper)
+            if _is_js_escaper_expr(
+                model, scope, cs, ce, models_by_file, visiting, hop,
+                depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+            ):
+                return True
+
+            # 14b. Safe numeric / boolean built-ins
+            if callee_r in _JS_NUMERIC_CALLEES or callee_r in _JS_BOOL_CALLEES or callee_r.startswith("Math."):
+                return True
+
+            # 14c. `String(x)` -> safe iff `x` is safe
+            if callee_r == "String" and len(arg_spans) == 1:
+                return _is_js_expr_safe(
+                    model, scope, arg_spans[0][0], arg_spans[0][1], models_by_file, visiting, hop,
+                    depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
                 )
 
-    # Fail-closed on any unverified expression
-    return False
+            # 14d. IIFE `((...) => ...)(args)` / `(function(...) { ... })(args)`
+            iife_fn = _parse_arrow_or_func_expr(raw, masked, cs, ce, "<iife>", model.file_name, scope)
+            if iife_fn is not None:
+                return _is_func_call_result_safe(
+                    model, iife_fn, arg_spans, model, scope, models_by_file, visiting, hop,
+                    depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                )
+
+            # 14e. Method calls `recv.method(args)`
+            call_mem = _split_top_level_member_tail(masked, cs, ce)
+            if call_mem is not None:
+                (rs, re_), mprop = call_mem
+                recv_r = raw[rs:re_].strip()
+
+                if mprop in _JS_BOOL_METHODS:
+                    return True
+
+                # `.join(sep)` -> safe iff sep is safe AND receiver is a provably safe array / `.map(safeCb)`
+                if mprop == "join":
+                    if arg_spans and not _is_js_expr_safe(
+                        model, scope, arg_spans[0][0], arg_spans[0][1], models_by_file, visiting, hop,
+                        depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                    ):
+                        return False
+                    return _is_array_of_safe_elements(
+                        model, scope, rs, re_, models_by_file, visiting, hop,
+                        depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                    )
+
+                # `.replace(pattern, replacement)` -> safe if global non-sticky HTML-escaping regex OR safe recv & safe repl/cb
+                if mprop in {"replace", "replaceAll"} and len(arg_spans) == 2:
+                    pat_raw = raw[arg_spans[0][0] : arg_spans[0][1]]
+                    if _is_full_html_escape_regex(pat_raw) and _is_safe_replace_arg(
+                        model, scope, arg_spans[1][0], arg_spans[1][1], models_by_file, visiting, hop,
+                        recv_is_safe=False, depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                    ):
+                        return True
+                    if _is_js_expr_safe(
+                        model, scope, rs, re_, models_by_file, visiting, hop,
+                        depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                    ) and _is_safe_replace_arg(
+                        model, scope, arg_spans[1][0], arg_spans[1][1], models_by_file, visiting, hop,
+                        recv_is_safe=True, depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                    ):
+                        return True
+                    return False
+
+                # Safe string & numeric formatting methods on a provably safe receiver
+                if mprop in {
+                    "trim",
+                    "toLowerCase",
+                    "toUpperCase",
+                    "toLocaleLowerCase",
+                    "slice",
+                    "padStart",
+                    "padEnd",
+                    "toFixed",
+                    "toPrecision",
+                    "toExponential",
+                }:
+                    if _is_js_expr_safe(
+                        model, scope, rs, re_, models_by_file, visiting, hop,
+                        depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                    ):
+                        return all(
+                            _is_js_expr_safe(
+                                model, scope, a_s, a_e, models_by_file, visiting, hop,
+                                depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                            )
+                            for a_s, a_e in arg_spans
+                        )
+                    return False
+
+                # Same-file class method `this._method(args)` / `this.#method(args)` (prefer enclosing class)
+                if recv_r == "this":
+                    target_method: _JsFuncDef | None = None
+                    for c_start, c_end, cls_map in model.class_methods:
+                        if c_start <= s <= c_end:
+                            target_method = cls_map.get(mprop)
+                            break
+                    if target_method is None:
+                        target_method = model.methods.get(mprop)
+                    if target_method is not None:
+                        return _is_func_call_result_safe(
+                            model, target_method, arg_spans, model, scope, models_by_file, visiting, hop,
+                            depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                        )
+
+                # Verified context callback `this._context.<cb>(args)` passed from a sibling host module
+                if recv_r == "this._context" and len(models_by_file) > 1 and hop < 2:
+                    if _is_verified_sibling_prop_callback(
+                        mprop, model, models_by_file, visiting, hop,
+                        depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                    ):
+                        return True
+
+                # Imported namespace helper `ns.helper(args)` (e.g. `geometry.geometrySummary(...)`, `text.units(...)`)
+                if recv_r in model.imports_ns and hop < 2:
+                    sib_name = model.imports_ns[recv_r]
+                    sib = models_by_file.get(sib_name)
+                    resolved = _resolve_exported_func(sib, mprop, models_by_file) if sib is not None else None
+                    if resolved is not None:
+                        return _is_func_call_result_safe(
+                            resolved[0], resolved[1], arg_spans, model, scope, models_by_file, visiting, hop + 1,
+                            depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                        )
+
+            # 14f. Direct identifier function call `fn(args)`
+            if _JS_IDENT_RE.match(callee_r):
+                if _is_in_scope_set(scope, "safe_fn_params", callee_r):
+                    return True
+                if _is_in_scope_set(scope, "context_props", callee_r) and len(models_by_file) > 1 and hop < 2:
+                    if _is_verified_sibling_prop_callback(
+                        callee_r, model, models_by_file, visiting, hop,
+                        depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                    ):
+                        return True
+                local_fn = _lookup_scope_func(scope, callee_r)
+                resolved_imp: tuple[_JsFileModel, _JsFuncDef] | None = None
+                if local_fn is None and callee_r in model.imports_named and hop < 2:
+                    sib_name, orig = model.imports_named[callee_r]
+                    sib = models_by_file.get(sib_name)
+                    if sib is not None:
+                        resolved_imp = _resolve_exported_func(sib, orig, models_by_file)
+
+                # Structurally verified placeholder-fill helper `fill(safeTemplate, { k: safeVal, ... })`
+                fill_target = (model, local_fn) if local_fn is not None else resolved_imp
+                if (
+                    fill_target is not None
+                    and len(arg_spans) == 2
+                    and _fn_is_safe_placeholder_fill(fill_target[0], fill_target[1])
+                    and _is_js_expr_safe(
+                        model, scope, arg_spans[0][0], arg_spans[0][1], models_by_file, visiting, hop,
+                        depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                    )
+                ):
+                    os_, oe = _strip_outer_parens(masked, arg_spans[1][0], arg_spans[1][1])
+                    if os_ < oe and masked[os_] == "{" and masked[oe - 1] == "}":
+                        cb = _find_matching_delim(masked, os_, "{", "}")
+                        if cb == oe - 1:
+                            all_vals_safe = True
+                            for ps, pe in _split_top_level_spans(masked, os_ + 1, cb):
+                                if masked[ps:pe].startswith("..."):
+                                    all_vals_safe = False
+                                    break
+                                colon = _find_top_level_char(masked, ps, pe, ":")
+                                vs, ve = _trim_span(masked, colon + 1, pe) if colon != -1 else (ps, pe)
+                                if not _is_js_expr_safe(
+                                    model, scope, vs, ve, models_by_file, visiting, hop,
+                                    depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                                ):
+                                    all_vals_safe = False
+                                    break
+                            if all_vals_safe:
+                                return True
+
+                if local_fn is not None:
+                    return _is_func_call_result_safe(
+                        model, local_fn, arg_spans, model, scope, models_by_file, visiting, hop,
+                        depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                    )
+                if resolved_imp is not None:
+                    return _is_func_call_result_safe(
+                        resolved_imp[0], resolved_imp[1], arg_spans, model, scope, models_by_file, visiting, hop + 1,
+                        depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                    )
+
+        # Fail-closed on any unverified expression
+        return False
+
+    res = _eval()
+    if sub_cycle[0] and cycle_flag is not None:
+        cycle_flag[0] = True
+    if res or not sub_cycle[0]:
+        memo.expr_cache[mkey] = res
+    return res
 
 
 def _js_line_suppressed(model: _JsFileModel, lineno: int, sink_lineno: int) -> bool:
@@ -8948,12 +10635,30 @@ def _narrow_scope_to_offset(scope: _JsScope, offset: int) -> _JsScope:
         cur = nxt
 
 
+def _find_inner_enclosing_func(scope: _JsScope, offset: int) -> _JsFuncDef | None:
+    """Return the innermost local or nested callback function in ``scope`` (and child blocks) containing ``offset``."""
+    best: _JsFuncDef | None = None
+
+    def _visit(sc: _JsScope) -> None:
+        nonlocal best
+        for cand in (*sc.local_funcs.values(), *sc.nested_funcs):
+            if cand.body_start <= offset <= cand.body_end:
+                if best is None or (cand.body_end - cand.body_start) < (best.body_end - best.body_start):
+                    best = cand
+        for child in sc.children:
+            if child.span_start <= offset <= child.span_end:
+                _visit(child)
+
+    _visit(scope)
+    return best
+
+
 def _find_enclosing_method_or_func(
     model: _JsFileModel, offset: int
 ) -> tuple[_JsFuncDef | None, _JsScope]:
-    """Return ``(enclosing_fn, scope)`` for character ``offset`` inside ``model``."""
+    """Return ``(enclosing_fn, scope)`` for character ``offset``, descending into nested callbacks."""
     best: _JsFuncDef | None = None
-    all_fns: list[_JsFuncDef] = list(model.funcs.values())
+    all_fns: list[_JsFuncDef] = [*model.funcs.values(), *model.top_scope.nested_funcs]
     for _, _, cls_map in model.class_methods:
         all_fns.extend(cls_map.values())
     for fn in all_fns:
@@ -8961,16 +10666,50 @@ def _find_enclosing_method_or_func(
             if best is None or (fn.body_end - fn.body_start) < (best.body_end - best.body_start):
                 best = fn
     if best is None:
-        return None, _narrow_scope_to_offset(model.top_scope, offset)
-    scope = _build_js_scope(
-        model.raw,
-        model.masked,
-        best.body_start,
-        best.body_end,
-        file_name=model.file_name,
-        parent=best.owner_scope or model.top_scope,
+        cur_scope = _narrow_scope_to_offset(model.top_scope, offset)
+        inner = _find_inner_enclosing_func(model.top_scope, offset)
+        if inner is None:
+            return None, cur_scope
+        best = inner
+    cur_fn = best
+    cur_scope = (
+        _JsScope(parent=cur_fn.owner_scope or model.top_scope, span_start=cur_fn.body_start, span_end=cur_fn.body_end)
+        if cur_fn.is_expr_body
+        else _build_js_scope(
+            model.raw,
+            model.masked,
+            cur_fn.body_start,
+            cur_fn.body_end,
+            file_name=model.file_name,
+            parent=cur_fn.owner_scope or model.top_scope,
+        )
     )
-    return best, scope
+    # Descend through nested arrow/anonymous/local functions (e.g. `addEventListener`, `.forEach`)
+    seen_starts: set[int] = {cur_fn.body_start}
+    while True:
+        inner = _find_inner_enclosing_func(cur_scope, offset)
+        if inner is None or inner.body_start in seen_starts:
+            break
+        seen_starts.add(inner.body_start)
+        # Taint outer function's params before entering the nested callback
+        for pname in _param_slot_local_names(cur_fn._param_slots):
+            if pname not in cur_scope.safe_params:
+                cur_scope.tainted_vars.add(pname)
+        parent_block = _narrow_scope_to_offset(cur_scope, inner.body_start)
+        cur_fn = inner
+        cur_scope = (
+            _JsScope(parent=parent_block, span_start=cur_fn.body_start, span_end=cur_fn.body_end)
+            if cur_fn.is_expr_body
+            else _build_js_scope(
+                model.raw,
+                model.masked,
+                cur_fn.body_start,
+                cur_fn.body_end,
+                file_name=model.file_name,
+                parent=parent_block,
+            )
+        )
+    return cur_fn, cur_scope
 
 
 def _resolve_verified_caller_params(
@@ -8978,26 +10717,31 @@ def _resolve_verified_caller_params(
     fn: _JsFuncDef,
     fn_scope: _JsScope,
     models_by_file: Mapping[str, _JsFileModel],
+    *,
+    has_sibling_context: bool = False,
 ) -> None:
     """Propagate verified safe defaults / caller-supplied args (e.g. ``_openDialog({ subtitleHtml })``, ``render({ empty })``)."""
-    if not fn._param_specs:
+    slots = fn._param_slots or []
+    if len(slots) != 1 or slots[0].kind != "object":
         return
-    # 1. Check same-file callers for private methods (e.g. `this._openDialog({ title, subtitleHtml = "" })`)
-    call_pat = re.compile(rf"\bthis\.{re.escape(fn.name)}\s*\(")
-    same_file_calls = list(call_pat.finditer(model.masked))
+    obj_slot = slots[0]
+    if not fn.name or fn.name.startswith("<"):
+        return
+
+    # 1. Check ALL same-file member calls (`this.render(...)` AND `w.render(...)`)!
+    same_pat = re.compile(rf"\.{re.escape(fn.name)}(?:\?\.)?\s*\(")
+    same_file_calls = [
+        m for m in same_pat.finditer(model.masked) if m.end() != fn.params_start
+    ]
     # 2. Check sibling callers for public methods (e.g. `this._busMonitor.render({ container, entry, t, empty })`)
     sibling_calls: list[tuple[_JsFileModel, re.Match[str]]] = []
-    if not fn.name.startswith("_") and len(models_by_file) > 1:
-        sib_pat = re.compile(rf"\.{re.escape(fn.name)}\s*\(")
+    if not fn.name.startswith(("_", "#")) and len(models_by_file) > 1:
+        sib_pat = re.compile(rf"\.{re.escape(fn.name)}(?:\?\.)?\s*\(")
         for sib_name, sib in models_by_file.items():
             if sib_name == model.file_name:
                 continue
             for m in sib_pat.finditer(sib.masked):
                 sibling_calls.append((sib, m))
-
-    p_stripped = fn.params_raw.strip()
-    if not p_stripped.startswith("{"):
-        return
 
     all_call_sites: list[tuple[_JsFileModel, int, int]] = []
     for m in same_file_calls:
@@ -9013,11 +10757,13 @@ def _resolve_verified_caller_params(
     if not all_call_sites:
         return
 
-    # For each destructured param in `fn`, check whether EVERY matching call site passes a safe value
-    # (or omits it and the default expression is safe).
-    for pname, def_span in fn._param_specs:
+    # Use an isolated memo during parameter resolution so `fn_scope` mutations cannot poison sink memos.
+    param_memo = _JsEvalMemo(has_sibling_context=has_sibling_context)
+    for prop_key, local_name, def_span in obj_slot.fields:
+        if not prop_key or not local_name:
+            continue
         default_is_safe = def_span is not None and _is_js_expr_safe(
-            model, fn_scope, def_span[0], def_span[1], models_by_file
+            model, fn_scope, def_span[0], def_span[1], models_by_file, memo=param_memo
         )
         matched_any_obj_call = False
         all_safe_val = True
@@ -9029,42 +10775,30 @@ def _resolve_verified_caller_params(
                 all_safe_val = False
                 all_safe_fn = False
                 continue
-            os_, oe = _strip_outer_parens(c_model.masked, a_spans[0][0], a_spans[0][1])
-            if os_ >= oe or c_model.masked[os_] != "{" or c_model.masked[oe - 1] != "}":
-                all_safe_val = False
-                all_safe_fn = False
-                continue
-            cb = _find_matching_delim(c_model.masked, os_, "{", "}")
-            if cb != oe - 1:
+            parsed_obj = _parse_js_object_literal_keys(
+                c_model.raw, c_model.masked, a_spans[0][0], a_spans[0][1]
+            )
+            if parsed_obj is None:
                 all_safe_val = False
                 all_safe_fn = False
                 continue
             matched_any_obj_call = True
-            _, c_scope = _find_enclosing_method_or_func(c_model, os_)
-            c_scope = _narrow_scope_to_offset(c_scope, os_)
-            found_key_span: tuple[int, int] | None = None
-            has_spread = False
-            for ps, pe in _split_top_level_spans(c_model.masked, os_ + 1, cb):
-                if c_model.masked[ps:pe].startswith("..."):
-                    has_spread = True
-                    continue
-                colon = _find_top_level_char(c_model.masked, ps, pe, ":")
-                if colon != -1:
-                    if c_model.raw[ps:colon].strip() == pname:
-                        found_key_span = _trim_span(c_model.masked, colon + 1, pe)
-                        break
-                elif c_model.raw[ps:pe].strip() == pname:
-                    found_key_span = (ps, pe)
-                    break
-            if found_key_span is None:
+            passed_keys, spread_tainted, has_spread = parsed_obj
+            if prop_key in spread_tainted:
+                all_safe_val = False
+                all_safe_fn = False
+                continue
+            if prop_key not in passed_keys:
                 if has_spread or not default_is_safe:
                     all_safe_val = False
                 all_safe_fn = False
                 continue
-            vs, ve = found_key_span
-            if not _is_js_expr_safe(c_model, c_scope, vs, ve, models_by_file):
+            vs, ve = passed_keys[prop_key]
+            _, c_scope = _find_enclosing_method_or_func(c_model, vs)
+            c_scope = _narrow_scope_to_offset(c_scope, vs)
+            if not _is_js_expr_safe(c_model, c_scope, vs, ve, models_by_file, memo=param_memo):
                 all_safe_val = False
-            cb_fn = _parse_arrow_or_func_expr(c_model.raw, c_model.masked, vs, ve, pname, c_model.file_name, c_scope)
+            cb_fn = _parse_arrow_or_func_expr(c_model.raw, c_model.masked, vs, ve, local_name, c_model.file_name, c_scope)
             if cb_fn is not None and _is_func_call_result_safe(
                 c_model,
                 cb_fn,
@@ -9075,6 +10809,7 @@ def _resolve_verified_caller_params(
                 frozenset(),
                 0,
                 bind_defaults_for_missing_args=False,
+                memo=param_memo,
             ):
                 saw_fn_arg = True
             else:
@@ -9082,9 +10817,9 @@ def _resolve_verified_caller_params(
 
         if matched_any_obj_call:
             if all_safe_val:
-                fn_scope.safe_params.add(pname)
+                fn_scope.safe_params.add(local_name)
             if saw_fn_arg and all_safe_fn:
-                fn_scope.safe_fn_params.add(pname)
+                fn_scope.safe_fn_params.add(local_name)
 
 
 def _audit_js_sink_expr(
@@ -9097,6 +10832,7 @@ def _audit_js_sink_expr(
     sink_label: str,
     models_by_file: Mapping[str, _JsFileModel],
     findings: list[Finding],
+    memo: _JsEvalMemo | None = None,
 ) -> None:
     """Audit a single JS HTML sink argument/RHS and emit precise FRENCK-STY-07 findings."""
     s, e = _strip_outer_parens(model.masked, expr_s, expr_e)
@@ -9109,7 +10845,7 @@ def _audit_js_sink_expr(
         parsed = _extract_masked_template_interpolations(model.masked, s)
         if parsed is not None and parsed[1] == e:
             for is_, ie in parsed[0]:
-                if not _is_js_expr_safe(model, scope, is_, ie, models_by_file):
+                if not _is_js_expr_safe(model, scope, is_, ie, models_by_file, memo=memo):
                     interp_line = _js_offset_to_line(model.line_starts, is_)
                     if not _js_line_suppressed(model, interp_line, sink_line):
                         expr_preview = " ".join(model.raw[is_:ie].strip().splitlines())
@@ -9128,7 +10864,7 @@ def _audit_js_sink_expr(
                         )
             return
 
-    if not _is_js_expr_safe(model, scope, s, e, models_by_file):
+    if not _is_js_expr_safe(model, scope, s, e, models_by_file, memo=memo):
         expr_line = _js_offset_to_line(model.line_starts, sink_pos)
         if not _js_line_suppressed(model, expr_line, sink_line):
             rhs_preview = " ".join(model.raw[s:e].strip().splitlines())
@@ -9186,11 +10922,22 @@ def audit_js_source(
     delegated_sink_positions: set[int] = set()
     for _p_idx, positions in model.local_sink_wrappers.values():
         delegated_sink_positions.update(positions)
-    for w_name, (_p_idx, positions) in model.exported_sink_wrappers.items():
+    local_exported_wrapper_calls: dict[str, int] = {}
+    for w_name, (w_p_idx, positions) in model.exported_sink_wrappers.items():
+        w_fn = model.funcs.get(w_name)
+        w_decl_lp = (w_fn.params_start - 1) if w_fn is not None else -1
+        has_local_call = any(
+            (m.end() - 1) != w_decl_lp
+            for m in re.finditer(rf"(?<![.\w$]){re.escape(w_name)}(?:\?\.)?\s*\(", model.masked)
+        )
+        if has_local_call:
+            delegated_sink_positions.update(positions)
+            local_exported_wrapper_calls[w_name] = w_p_idx
         if len(models_by_file) > 1:
             for sib_name, sib in models_by_file.items():
                 if sib_name == file_name:
                     continue
+                found_sib = False
                 for local_alias, (imp_file, imp_orig) in sib.imports_named.items():
                     imp_model = models_by_file.get(imp_file)
                     resolved = (
@@ -9202,13 +10949,36 @@ def audit_js_source(
                         resolved is not None
                         and resolved[0].file_name == file_name
                         and resolved[1] == w_name
-                        and re.search(rf"(?<![.\w$]){re.escape(local_alias)}\s*\(", sib.masked) is not None
+                        and re.search(rf"(?<![.\w$]){re.escape(local_alias)}(?:\?\.)?\s*\(", sib.masked) is not None
+                    ):
+                        delegated_sink_positions.update(positions)
+                        found_sib = True
+                        break
+                if found_sib:
+                    break
+                for ns_alias, imp_file in sib.imports_ns.items():
+                    imp_model = models_by_file.get(imp_file)
+                    resolved = (
+                        _resolve_exported_sink_wrapper(imp_model, w_name, models_by_file)
+                        if imp_model is not None
+                        else None
+                    )
+                    if (
+                        resolved is not None
+                        and resolved[0].file_name == file_name
+                        and resolved[1] == w_name
+                        and re.search(
+                            rf"(?<![.\w$]){re.escape(ns_alias)}\.{re.escape(w_name)}(?:\?\.)?\s*\(",
+                            sib.masked,
+                        )
+                        is not None
                     ):
                         delegated_sink_positions.update(positions)
                         break
 
     # Cache per-function scopes (including verified caller-propagated params)
     scope_cache: dict[int, _JsScope] = {}
+    eval_memo = _JsEvalMemo(has_sibling_context=sibling_sources is not None)
 
     def _scope_for(offset: int) -> _JsScope:
         fn, base_scope = _find_enclosing_method_or_func(model, offset)
@@ -9216,17 +10986,22 @@ def audit_js_source(
             return _narrow_scope_to_offset(model.top_scope, offset)
         cached = scope_cache.get(fn.body_start)
         if cached is None:
-            _resolve_verified_caller_params(model, fn, base_scope, models_by_file)
-            if fn._param_specs:
-                for pname, _ in fn._param_specs:
-                    if pname not in base_scope.safe_params:
-                        base_scope.tainted_vars.add(pname)
+            _resolve_verified_caller_params(
+                model,
+                fn,
+                base_scope,
+                models_by_file,
+                has_sibling_context=sibling_sources is not None,
+            )
+            for pname in _param_slot_local_names(fn._param_slots):
+                if pname not in base_scope.safe_params:
+                    base_scope.tainted_vars.add(pname)
             scope_cache[fn.body_start] = base_scope
             cached = base_scope
         return _narrow_scope_to_offset(cached, offset)
 
-    # 1. Audit `.innerHTML =` / `.innerHTML +=` / `.outerHTML =` / `.outerHTML +=`
-    html_prop_re = re.compile(r"\.(innerHTML|outerHTML)\s*(?<![=!<>])(\+=|=)(?!=)\s*")
+    # 1. Audit `.innerHTML` / `.outerHTML` with `=`, `+=`, `||=`, `??=`, `&&=`
+    html_prop_re = re.compile(r"\.(innerHTML|outerHTML)\s*(?<![=!<>])(\+=|\|\|=|\?\?=|&&=|=)(?!=)\s*")
     for m in html_prop_re.finditer(model.masked):
         pos = m.start()
         rhs_start = m.end()
@@ -9245,10 +11020,11 @@ def audit_js_source(
             f".{prop_name}",
             models_by_file,
             findings,
+            eval_memo,
         )
 
-    # 2. Audit `.insertAdjacentHTML(position, html)` (2nd argument)
-    for m in re.finditer(r"\.insertAdjacentHTML\s*\(", model.masked):
+    # 2. Audit `.insertAdjacentHTML(position, html)` & `.insertAdjacentHTML?.(...)` (2nd argument)
+    for m in re.finditer(r"\.insertAdjacentHTML(?:\?\.)?\s*\(", model.masked):
         lp = m.end() - 1
         rp = _find_matching_delim(model.masked, lp, "(", ")")
         if rp == -1:
@@ -9265,10 +11041,11 @@ def audit_js_source(
                 ".insertAdjacentHTML",
                 models_by_file,
                 findings,
+                eval_memo,
             )
 
-    # 3. Audit `document.write(...)` / `document.writeln(...)` (all arguments)
-    for m in re.finditer(r"\bdocument\.(write(?:ln)?)\s*\(", model.masked):
+    # 3. Audit `document.write(...)` / `document.writeln(...)` (+ optional `?.(`) (all arguments)
+    for m in re.finditer(r"\bdocument\.(write(?:ln)?)(?:\?\.)?\s*\(", model.masked):
         lp = m.end() - 1
         rp = _find_matching_delim(model.masked, lp, "(", ")")
         if rp == -1:
@@ -9284,10 +11061,11 @@ def audit_js_source(
                 f"document.{m.group(1)}",
                 models_by_file,
                 findings,
+                eval_memo,
             )
 
-    # 4. Audit `.setHTMLUnsafe(html)` (1st argument)
-    for m in re.finditer(r"\.setHTMLUnsafe\s*\(", model.masked):
+    # 4. Audit `.setHTMLUnsafe(html)` & `.setHTMLUnsafe?.(html)` (1st argument)
+    for m in re.finditer(r"\.setHTMLUnsafe(?:\?\.)?\s*\(", model.masked):
         lp = m.end() - 1
         rp = _find_matching_delim(model.masked, lp, "(", ")")
         if rp == -1:
@@ -9304,9 +11082,10 @@ def audit_js_source(
                 ".setHTMLUnsafe",
                 models_by_file,
                 findings,
+                eval_memo,
             )
 
-    # 5. Audit local sink-wrapper call sites (e.g. `this._showBanner(cls, html)`)
+    # 5a. Audit local method sink-wrapper call sites (e.g. `this._showBanner(cls, html)`)
     local_wrapper_arg_idx: dict[str, int] = {
         w_name: p_idx for w_name, (p_idx, _positions) in model.local_sink_wrappers.items()
     }
@@ -9314,7 +11093,7 @@ def audit_js_source(
     if "_showBanner" not in local_wrapper_arg_idx and "_showBanner" not in model.methods:
         local_wrapper_arg_idx["_showBanner"] = 1
     for w_name, p_idx in local_wrapper_arg_idx.items():
-        for m in re.finditer(rf"\bthis\.{re.escape(w_name)}\s*\(", model.masked):
+        for m in re.finditer(rf"\bthis\.{re.escape(w_name)}(?:\?\.)?\s*\(", model.masked):
             lp = m.end() - 1
             rp = _find_matching_delim(model.masked, lp, "(", ")")
             if rp == -1:
@@ -9331,9 +11110,36 @@ def audit_js_source(
                     f"this.{w_name}(...)",
                     models_by_file,
                     findings,
+                    eval_memo,
                 )
 
-    # 6. Audit imported sibling sink-wrapper call sites (supports aliases & 1-hop re-exports)
+    # 5b. Audit same-file calls to locally defined exported sink wrappers (e.g. `morph(el, raw)` inside `morph.js`)
+    for w_name, p_idx in local_exported_wrapper_calls.items():
+        w_fn = model.funcs.get(w_name)
+        w_decl_lp = (w_fn.params_start - 1) if w_fn is not None else -1
+        for m in re.finditer(rf"(?<![.\w$]){re.escape(w_name)}(?:\?\.)?\s*\(", model.masked):
+            lp = m.end() - 1
+            if lp == w_decl_lp:
+                continue
+            rp = _find_matching_delim(model.masked, lp, "(", ")")
+            if rp == -1:
+                continue
+            args = _split_top_level_spans(model.masked, lp + 1, rp)
+            if p_idx < len(args):
+                _audit_js_sink_expr(
+                    rel_path,
+                    model,
+                    _scope_for(m.start()),
+                    args[p_idx][0],
+                    args[p_idx][1],
+                    args[p_idx][0],
+                    f"{w_name}(...)",
+                    models_by_file,
+                    findings,
+                    eval_memo,
+                )
+
+    # 6a. Audit imported sibling sink-wrapper call sites (named imports, aliases & re-exports)
     for local_name, (sib_name, orig_name) in model.imports_named.items():
         sib = models_by_file.get(sib_name)
         resolved_w = (
@@ -9344,7 +11150,7 @@ def audit_js_source(
         if resolved_w is None:
             continue
         p_idx = resolved_w[2]
-        for m in re.finditer(rf"(?<![.\w$]){re.escape(local_name)}\s*\(", model.masked):
+        for m in re.finditer(rf"(?<![.\w$]){re.escape(local_name)}(?:\?\.)?\s*\(", model.masked):
             lp = m.end() - 1
             rp = _find_matching_delim(model.masked, lp, "(", ")")
             if rp == -1:
@@ -9361,7 +11167,42 @@ def audit_js_source(
                     f"{local_name}(...)",
                     models_by_file,
                     findings,
+                    eval_memo,
                 )
+
+    # 6b. Audit namespace-imported sink-wrapper call sites (`import * as dom from ...; dom.morph(el, raw)`)
+    for ns_alias, sib_name in model.imports_ns.items():
+        sib = models_by_file.get(sib_name)
+        if sib is None:
+            continue
+        ns_candidates: set[str] = set(sib.exported_sink_wrappers) | set(sib.reexports)
+        for exp_name in sorted(ns_candidates):
+            resolved_w = _resolve_exported_sink_wrapper(sib, exp_name, models_by_file)
+            if resolved_w is None:
+                continue
+            p_idx = resolved_w[2]
+            for m in re.finditer(
+                rf"(?<![.\w$]){re.escape(ns_alias)}\.{re.escape(exp_name)}(?:\?\.)?\s*\(",
+                model.masked,
+            ):
+                lp = m.end() - 1
+                rp = _find_matching_delim(model.masked, lp, "(", ")")
+                if rp == -1:
+                    continue
+                args = _split_top_level_spans(model.masked, lp + 1, rp)
+                if p_idx < len(args):
+                    _audit_js_sink_expr(
+                        rel_path,
+                        model,
+                        _scope_for(m.start()),
+                        args[p_idx][0],
+                        args[p_idx][1],
+                        args[p_idx][0],
+                        f"{ns_alias}.{exp_name}(...)",
+                        models_by_file,
+                        findings,
+                        eval_memo,
+                    )
 
     return _dedupe_findings(findings)
 
@@ -9398,13 +11239,20 @@ def _fast_scan_files(root: Path, suffixes: tuple[str, ...]) -> list[Path]:
     return out
 
 
+def _safe_read_text(path: Path) -> str | None:
+    """Read UTF-8 text from ``path``, returning ``None`` on OS or UTF-8 decode errors."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
 def _audit_test_file_batch(items: Sequence[tuple[str, Path]]) -> list[Finding]:
     """Read and audit a slice of test files (top-level worker for fork pool)."""
     out: list[Finding] = []
     for rel, path in items:
-        try:
-            source = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+        source = _safe_read_text(path)
+        if source is None:
             continue
         out.extend(audit_python_source(rel, source))
     return out
@@ -9424,12 +11272,13 @@ def audit_tree(repo_root: Path) -> list[Finding]:
     bp_files = _fast_scan_files(repo_root / BLUEPRINTS_REL, (".yaml", ".yml"))
     test_py_files = _fast_scan_files(repo_root / TESTS_REL, (".py",))
 
-    # On single-threaded POSIX runs (CLI / CI), overlap test-file auditing in forked workers
-    # while the main process audits component/JSON/YAML/JS files (never forks if multithreaded).
+    # On single-threaded Linux runs (CLI / CI), overlap test-file auditing in forked workers
+    # while the main process audits component/JSON/YAML/JS files (never forks on macOS/Windows
+    # or when multithreaded).
     test_futures: list[Any] = []
     pool_ctx: ProcessPoolExecutor | None = None
     use_fork_pool = (
-        os.name == "posix"
+        sys.platform.startswith("linux")
         and threading.active_count() == 1
         and len(test_py_files) >= 40
         and (os.cpu_count() or 1) >= 2
@@ -9446,52 +11295,58 @@ def audit_tree(repo_root: Path) -> list[Finding]:
 
     try:
         strings_raw = ""
-        strings_data: dict[str, Any] = {}
+        strings_data: dict[str, Any] | None = None
         if strings_path.is_file():
-            strings_raw = strings_path.read_text(encoding="utf-8")
-            try:
-                loaded = json.loads(strings_raw)
-                if isinstance(loaded, dict):
-                    strings_data = loaded
-            except json.JSONDecodeError as err:
-                findings.append(
-                    Finding(
-                        rule="FRENCK-TRN-01",
-                        path=f"{COMPONENT_REL}/strings.json",
-                        line=err.lineno,
-                        message=f"Invalid JSON in strings.json: {err.msg}",
+            raw_str = _safe_read_text(strings_path)
+            if raw_str is not None:
+                strings_raw = raw_str
+                try:
+                    loaded = json.loads(strings_raw)
+                    if isinstance(loaded, dict):
+                        strings_data = loaded
+                except json.JSONDecodeError as err:
+                    findings.append(
+                        Finding(
+                            rule="FRENCK-TRN-01",
+                            path=f"{COMPONENT_REL}/strings.json",
+                            line=err.lineno,
+                            message=f"Invalid JSON in strings.json: {err.msg}",
+                        )
                     )
-                )
 
         icons_data: dict[str, Any] = {}
         if icons_path.is_file():
-            try:
-                loaded_ic = json.loads(icons_path.read_text(encoding="utf-8"))
-                if isinstance(loaded_ic, dict):
-                    icons_data = loaded_ic
-            except json.JSONDecodeError:
-                pass
+            raw_ic = _safe_read_text(icons_path)
+            if raw_ic is not None:
+                try:
+                    loaded_ic = json.loads(raw_ic)
+                    if isinstance(loaded_ic, dict):
+                        icons_data = loaded_ic
+                except json.JSONDecodeError:
+                    pass
 
         services_raw = ""
         services_data: dict[str, Any] = {}
         if services_path.is_file():
-            services_raw = services_path.read_text(encoding="utf-8")
-            try:
-                loaded_svc = load_yaml_with_lines(services_raw)
-                if isinstance(loaded_svc, dict):
-                    services_data = loaded_svc
-            except yaml.YAMLError as err:
-                findings.append(
-                    Finding(
-                        rule="FRENCK-SVC-01",
-                        path=f"{COMPONENT_REL}/services.yaml",
-                        line=1,
-                        message=f"Invalid YAML in services.yaml: {err}",
+            raw_svc = _safe_read_text(services_path)
+            if raw_svc is not None:
+                services_raw = raw_svc
+                try:
+                    loaded_svc = load_yaml_with_lines(services_raw)
+                    if isinstance(loaded_svc, dict):
+                        services_data = loaded_svc
+                except yaml.YAMLError as err:
+                    findings.append(
+                        Finding(
+                            rule="FRENCK-SVC-01",
+                            path=f"{COMPONENT_REL}/services.yaml",
+                            line=1,
+                            message=f"Invalid YAML in services.yaml: {err}",
+                        )
                     )
-                )
 
         # 1. strings.json rules
-        if strings_data:
+        if strings_data is not None:
             findings.extend(
                 audit_strings_json(
                     f"{COMPONENT_REL}/strings.json", strings_data, raw_text=strings_raw
@@ -9504,7 +11359,7 @@ def audit_tree(repo_root: Path) -> list[Finding]:
                 audit_services_yaml(
                     f"{COMPONENT_REL}/services.yaml",
                     services_data,
-                    strings_data,
+                    strings_data if strings_data is not None else {},
                     raw_text=services_raw,
                 )
             )
@@ -9516,15 +11371,21 @@ def audit_tree(repo_root: Path) -> list[Finding]:
         contents: dict[Path, str] = {}
         if read_paths:
             with ThreadPoolExecutor(max_workers=8) as tpool:
-                texts = list(tpool.map(lambda p: p.read_text(encoding="utf-8"), read_paths))
-            contents = dict(zip(read_paths, texts, strict=True))
+                texts = list(tpool.map(_safe_read_text, read_paths))
+            contents = {
+                path: text
+                for path, text in zip(read_paths, texts, strict=True)
+                if text is not None
+            }
 
         if comp_py_files:
             code_index = RepoCodeIndex()
             parsed_comp: list[tuple[str, str, ast.Module | None]] = []
             for py_file in comp_py_files:
+                source = contents.get(py_file)
+                if source is None:
+                    continue
                 rel = py_file.relative_to(repo_root).as_posix()
-                source = contents[py_file]
                 try:
                     tree = ast.parse(source, filename=rel)
                 except SyntaxError:
@@ -9549,21 +11410,29 @@ def audit_tree(repo_root: Path) -> list[Finding]:
         # 4. Frontend JS files (group by directory so 1-hop ES imports & sink wrappers resolve)
         js_by_dir: dict[Path, dict[str, str]] = defaultdict(dict)
         for js_file in js_files:
-            js_by_dir[js_file.parent][js_file.name] = contents[js_file]
+            js_src = contents.get(js_file)
+            if js_src is not None:
+                js_by_dir[js_file.parent][js_file.name] = js_src
         for js_file in js_files:
+            js_src = contents.get(js_file)
+            if js_src is None:
+                continue
             rel = js_file.relative_to(repo_root).as_posix()
             findings.extend(
                 audit_js_source(
                     rel,
-                    contents[js_file],
+                    js_src,
                     sibling_sources=js_by_dir[js_file.parent],
                 )
             )
 
         # 5. Blueprints YAML files
         for bp_file in bp_files:
+            bp_src = contents.get(bp_file)
+            if bp_src is None:
+                continue
             rel = bp_file.relative_to(repo_root).as_posix()
-            findings.extend(audit_blueprint_yaml(rel, contents[bp_file]))
+            findings.extend(audit_blueprint_yaml(rel, bp_src))
 
         # 6. Test Python files
         if use_fork_pool:
@@ -9571,8 +11440,11 @@ def audit_tree(repo_root: Path) -> list[Finding]:
                 findings.extend(fut.result())
         else:
             for py_file in test_py_files:
+                test_src = contents.get(py_file)
+                if test_src is None:
+                    continue
                 rel = py_file.relative_to(repo_root).as_posix()
-                findings.extend(audit_python_source(rel, contents[py_file]))
+                findings.extend(audit_python_source(rel, test_src))
     finally:
         if pool_ctx is not None:
             pool_ctx.shutdown(wait=True)
@@ -9687,6 +11559,27 @@ def evaluate_baseline(
 # ---------------------------------------------------------------------------
 
 
+def _resolve_ruff_cmd() -> list[str] | None:
+    """Return the command prefix to invoke Ruff, preferring ``sys.executable -m ruff``."""
+    try:
+        probe = subprocess.run(
+            [sys.executable, "-m", "ruff", "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if probe.returncode == 0:
+            return [sys.executable, "-m", "ruff"]
+    except OSError:
+        pass
+    ruff_bin = shutil.which("ruff")
+    if ruff_bin:
+        return [ruff_bin]
+    return None
+
+
 def run_ruff_check(
     repo_root: Path, *, require_ruff: bool = False
 ) -> tuple[bool, str]:
@@ -9699,27 +11592,13 @@ def run_ruff_check(
     if not targets:
         return True, "No Ruff targets present in repo_root"
 
-    cmd: list[str] | None = None
-    probe = subprocess.run(
-        [sys.executable, "-m", "ruff", "--version"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    if probe.returncode == 0:
-        cmd = [sys.executable, "-m", "ruff", "check", *targets]
-    else:
-        ruff_bin = shutil.which("ruff")
-        if ruff_bin:
-            cmd = [ruff_bin, "check", *targets]
-
-    if cmd is None:
+    ruff_prefix = _resolve_ruff_cmd()
+    if ruff_prefix is None:
         if require_ruff:
             return False, "ruff is required (--require-ruff) but not installed in this environment"
         return True, "ruff not installed; skipped"
 
+    cmd = [*ruff_prefix, "check", *targets]
     res = subprocess.run(
         cmd,
         cwd=str(repo_root),

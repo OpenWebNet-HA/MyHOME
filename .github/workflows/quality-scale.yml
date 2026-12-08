@@ -97,39 +97,104 @@ jobs:
             fi
           elif [ "${EVENT_NAME:-}" = "push" ]; then
             HEAD_COMMIT="${PUSH_AFTER_SHA:-HEAD}"
-            BASE=""
-            if [ -n "${PUSH_BEFORE_SHA:-}" ] \
-               && [ "${PUSH_BEFORE_SHA}" != "0000000000000000000000000000000000000000" ] \
-               && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null \
-               && git merge-base --is-ancestor "${PUSH_BEFORE_SHA}" "${HEAD_COMMIT}" 2>/dev/null; then
-              BASE="${PUSH_BEFORE_SHA}"
-            else
-              BEST_DIST=""
-              SELF_REMOTE_REF="refs/remotes/origin/${PUSH_REF_NAME:-}"
-              while IFS= read -r cand_ref; do
-                [ -n "${cand_ref}" ] || continue
-                [ "${cand_ref}" = "${SELF_REMOTE_REF}" ] && continue
-                MB="$(git merge-base "${cand_ref}" "${HEAD_COMMIT}" 2>/dev/null || true)"
-                [ -n "${MB}" ] || continue
-                if [ "${MB}" = "${HEAD_COMMIT}" ]; then
-                  BASE="${MB}"
-                  BEST_DIST=0
-                  break
+            DEFAULT_SHA=""
+            for default_ref in refs/remotes/origin/master refs/remotes/origin/main; do
+              if DEFAULT_SHA="$(git rev-parse --verify --quiet "${default_ref}^{commit}" 2>/dev/null)" && [ -n "${DEFAULT_SHA}" ]; then
+                break
+              fi
+              DEFAULT_SHA=""
+            done
+
+            COMMIT_RANGE=""
+            DIFF_RANGE=""
+            case "${PUSH_REF_NAME:-}" in
+              master|main)
+                if [ -n "${PUSH_BEFORE_SHA:-}" ] \
+                   && [ "${PUSH_BEFORE_SHA}" != "0000000000000000000000000000000000000000" ] \
+                   && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null \
+                   && git merge-base --is-ancestor "${PUSH_BEFORE_SHA}" "${HEAD_COMMIT}" 2>/dev/null \
+                   && [ "${PUSH_BEFORE_SHA}" != "${HEAD_COMMIT}" ]; then
+                  COMMIT_RANGE="${PUSH_BEFORE_SHA}..${HEAD_COMMIT}"
+                  DIFF_RANGE="${PUSH_BEFORE_SHA}...${HEAD_COMMIT}"
                 fi
-                DIST="$(git rev-list --count "${MB}..${HEAD_COMMIT}" 2>/dev/null || true)"
-                if [ -n "${DIST}" ] && { [ -z "${BEST_DIST}" ] || [ "${DIST}" -lt "${BEST_DIST}" ]; }; then
-                  BEST_DIST="${DIST}"
-                  BASE="${MB}"
+                # When PUSH_BEFORE_SHA is unavailable/non-ancestor on master/main, run --tree only
+                # rather than comparing against stale release/* or v2-* refs.
+                ;;
+              *)
+                if [ -n "${DEFAULT_SHA}" ] \
+                   && git merge-base --is-ancestor "${HEAD_COMMIT}" "${DEFAULT_SHA}" 2>/dev/null; then
+                  # Release/integration branch fast-forwarded or reset to default branch: nothing new.
+                  :
+                elif [ -n "${PUSH_BEFORE_SHA:-}" ] \
+                     && [ "${PUSH_BEFORE_SHA}" != "0000000000000000000000000000000000000000" ] \
+                     && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null \
+                     && git merge-base --is-ancestor "${PUSH_BEFORE_SHA}" "${HEAD_COMMIT}" 2>/dev/null; then
+                  if [ "${PUSH_BEFORE_SHA}" != "${HEAD_COMMIT}" ]; then
+                    SYNC_MB=""
+                    if [ -n "${DEFAULT_SHA}" ]; then
+                      SYNC_MB="$(git merge-base "${DEFAULT_SHA}" "${HEAD_COMMIT}" 2>/dev/null || true)"
+                    fi
+                    if [ -n "${SYNC_MB}" ] \
+                       && ! git merge-base --is-ancestor "${SYNC_MB}" "${PUSH_BEFORE_SHA}" 2>/dev/null; then
+                      # Default-branch commits were merged into this release branch since PUSH_BEFORE_SHA.
+                      COMMIT_RANGE="${PUSH_BEFORE_SHA}..${HEAD_COMMIT} ^${DEFAULT_SHA}"
+                      if [ "${SYNC_MB}" != "${HEAD_COMMIT}" ]; then
+                        DIFF_RANGE="${SYNC_MB}...${HEAD_COMMIT}"
+                      fi
+                    else
+                      COMMIT_RANGE="${PUSH_BEFORE_SHA}..${HEAD_COMMIT}"
+                      DIFF_RANGE="${PUSH_BEFORE_SHA}...${HEAD_COMMIT}"
+                    fi
+                  fi
+                else
+                  BASE=""
+                  BEST_DIST=""
+                  SELF_REMOTE_REF="refs/remotes/origin/${PUSH_REF_NAME:-}"
+                  while IFS= read -r cand_ref; do
+                    [ -n "${cand_ref}" ] || continue
+                    [ "${cand_ref}" = "${SELF_REMOTE_REF}" ] && continue
+                    MB="$(git merge-base "${cand_ref}" "${HEAD_COMMIT}" 2>/dev/null || true)"
+                    [ -n "${MB}" ] || continue
+                    if [ "${MB}" = "${HEAD_COMMIT}" ]; then
+                      BASE="${MB}"
+                      BEST_DIST=0
+                      break
+                    fi
+                    DIST="$(git rev-list --count "${MB}..${HEAD_COMMIT}" 2>/dev/null || true)"
+                    if [ -n "${DIST}" ] && { [ -z "${BEST_DIST}" ] || [ "${DIST}" -lt "${BEST_DIST}" ]; }; then
+                      BEST_DIST="${DIST}"
+                      BASE="${MB}"
+                    fi
+                  done < <(git for-each-ref --format='%(refname)' \
+                    refs/remotes/origin/master \
+                    refs/remotes/origin/main \
+                    'refs/remotes/origin/release/*' \
+                    'refs/remotes/origin/chore/release-*' \
+                    'refs/remotes/origin/v2-*')
+                  if [ -n "${BASE}" ] && [ "${BASE}" != "${HEAD_COMMIT}" ]; then
+                    SYNC_MB=""
+                    if [ -n "${DEFAULT_SHA}" ]; then
+                      SYNC_MB="$(git merge-base "${DEFAULT_SHA}" "${HEAD_COMMIT}" 2>/dev/null || true)"
+                    fi
+                    if [ -n "${SYNC_MB}" ] \
+                       && ! git merge-base --is-ancestor "${SYNC_MB}" "${BASE}" 2>/dev/null; then
+                      COMMIT_RANGE="${BASE}..${HEAD_COMMIT} ^${DEFAULT_SHA}"
+                      if [ "${SYNC_MB}" != "${HEAD_COMMIT}" ]; then
+                        DIFF_RANGE="${SYNC_MB}...${HEAD_COMMIT}"
+                      fi
+                    else
+                      COMMIT_RANGE="${BASE}..${HEAD_COMMIT}"
+                      DIFF_RANGE="${BASE}...${HEAD_COMMIT}"
+                    fi
+                  fi
                 fi
-              done < <(git for-each-ref --format='%(refname)' \
-                refs/remotes/origin/master \
-                refs/remotes/origin/main \
-                'refs/remotes/origin/release/*' \
-                'refs/remotes/origin/chore/release-*' \
-                'refs/remotes/origin/v2-*')
+                ;;
+            esac
+            if [ -n "${COMMIT_RANGE}" ]; then
+              EXTRA_ARGS+=(--allow-merge-commits --commits "${COMMIT_RANGE}")
             fi
-            if [ -n "${BASE}" ] && [ "${BASE}" != "${HEAD_COMMIT}" ]; then
-              EXTRA_ARGS+=(--allow-merge-commits --commits "${BASE}..${HEAD_COMMIT}" --diff "${BASE}...${HEAD_COMMIT}")
+            if [ -n "${DIFF_RANGE}" ]; then
+              EXTRA_ARGS+=(--diff "${DIFF_RANGE}")
             fi
           fi
           # On schedule / workflow_dispatch: run --tree --require-ruff cleanly without historical range breakage.

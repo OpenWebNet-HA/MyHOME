@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import time
 import tomllib
 from pathlib import Path
 
@@ -1737,12 +1738,14 @@ def test_git_tier_c_per_commit_ast_js_sibling_sources(tmp_path: Path) -> None:
     """Tier C (--per-commit-ast) resolves same-directory JS siblings from each commit snapshot."""
     repo = _init_repo(tmp_path, "tier_c_js_siblings")
     safe_helper = (
-        "function escapeHtml(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;'); }\n"
+        "function escapeHtml(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;')"
+        ".replace(/>/g, '&gt;').replace(/\"/g, '&quot;').replace(/'/g, '&#39;'); }\n"
         "export function buildBadge(label) { return `<span>${escapeHtml(label)}</span>`; }\n"
         "export function setMarkup(el, html) { el.innerHTML = html; }\n"
     )
     safe_geometry = (
-        "function escapeHtml(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;'); }\n"
+        "function escapeHtml(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;')"
+        ".replace(/>/g, '&gt;').replace(/\"/g, '&quot;').replace(/'/g, '&#39;'); }\n"
         "export function geometryFields(label) { return `<div>${escapeHtml(label)}</div>`; }\n"
     )
     unsafe_geometry = "export function geometryFields(label) { return `<div>${label}</div>`; }\n"
@@ -1858,7 +1861,8 @@ def test_git_tier_c_per_commit_ast_js_sibling_edge_cases(tmp_path: Path) -> None
     """Tier C JS sibling resolution handles symlinks, binary blobs, skip dirs, UTF-8/spaces, deletes, and merges."""
     repo = _init_repo(tmp_path, "tier_c_js_edge_cases")
     safe_helper = (
-        "function escapeHtml(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;'); }\n"
+        "function escapeHtml(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;')"
+        ".replace(/>/g, '&gt;').replace(/\"/g, '&quot;').replace(/'/g, '&#39;'); }\n"
         "export function buildBadge(label) { return `<span>${escapeHtml(label)}</span>`; }\n"
         "export function setMarkup(el, html) { el.innerHTML = html; }\n"
     )
@@ -2242,6 +2246,9 @@ def test_reg_1_large_file_diff_tree_fast_and_gitattributes_fallback(tmp_path: Pa
 
 def test_reg_2_frenck_ignore_clean_under_ruff_0167(tmp_path: Path) -> None:
     """#2: `# frenck-ignore:` before `# noqa:` produces zero Ruff warnings/violations (incl. RUF100)."""
+    ruff_prefix = vfs._resolve_ruff_cmd()
+    if ruff_prefix is None:
+        pytest.skip("ruff is not installed in this environment")
     sample = tmp_path / "sample.py"
     sample.write_text(
         '"""Sample module."""\n\n'
@@ -2252,9 +2259,7 @@ def test_reg_2_frenck_ignore_clean_under_ruff_0167(tmp_path: Path) -> None:
     )
     proc = subprocess.run(
         [
-            sys.executable,
-            "-m",
-            "ruff",
+            *ruff_prefix,
             "check",
             "--config",
             str(DEFAULT_REPO_ROOT / "pyproject.toml"),
@@ -2710,7 +2715,7 @@ def test_reg_11_test_rules_with_inline_comments_and_multiline_calls() -> None:
 
 
 def test_reg_12_cfg_05_nested_try_def_and_trystar() -> None:
-    """#12: CFG-05 ignores nested def/except/else/finally, deduplicates nested try, catches TryStar."""
+    """#12 + Follow-up #1: CFG-05 ignores nested def & top-level except/else/finally, flags nested try except/else/finally inside outer try/except, deduplicates nested try, catches TryStar."""
     good = _audit_comp(
         "config_flow.py",
         """
@@ -2719,14 +2724,13 @@ def test_reg_12_cfg_05_nested_try_def_and_trystar() -> None:
                 try:
                     def _nested_helper() -> FlowResult:
                         return self.async_show_form(step_id="user")
-                    try:
-                        await self._probe()
-                    except ValueError:
-                        return self.async_show_form(step_id="user")
-                    else:
+                    async def _nested_async_helper() -> FlowResult:
                         return self.async_create_entry(title="GW", data={})
+                    await self._probe()
                 except OSError:
                     return self.async_show_form(step_id="user")
+                else:
+                    return self.async_create_entry(title="GW", data={})
 
             async def async_step_finally(self) -> FlowResult:
                 try:
@@ -2746,7 +2750,11 @@ def test_reg_12_cfg_05_nested_try_def_and_trystar() -> None:
                     try:
                         return self.async_create_entry(title="GW", data={})
                     except ValueError:
-                        pass
+                        return self.async_show_form(step_id="nested")
+                    else:
+                        return self.async_create_entry(title="GW", data={})
+                    finally:
+                        return self.async_show_menu(step_id="nested", menu_options=[])
                 except OSError:
                     pass
                 return self.async_show_form(step_id="nested")
@@ -2759,8 +2767,9 @@ def test_reg_12_cfg_05_nested_try_def_and_trystar() -> None:
         """,
     )
     cfg05 = _rules_for(bad, "FRENCK-CFG-05")
-    # Exactly 1 finding for nested try (not 2!) + 1 finding for TryStar
-    assert len(cfg05) == 2
+    # 1 for inner try body (not 2!), 3 for inner except/else/finally inside outer try/except, + 1 for TryStar
+    assert len(cfg05) == 5
+    assert len({f.line for f in cfg05}) == 5
 
 
 def test_reg_13_quality_scale_workflow_hardening(tmp_path: Path) -> None:
@@ -3198,6 +3207,1352 @@ def test_reg_review_pass_js_xss_hardening() -> None:
         "app.js": "import { morph } from './morph.js'; morph(el, 'ok');",
     }
     assert len(audit_js_source("custom_components/myhome/frontend/morph.js", sibs_2nd["morph.js"], sibling_sources=sibs_2nd)) == 1
+
+
+def test_reg_r2_js_cache_immutability_and_determinism() -> None:
+    """Round-2 Blocking #2: Cached `_JsFileModel.top_scope` is immutable and class mutations are deterministic."""
+    vfs._JS_MODEL_CACHE.clear()
+    same_file_js = textwrap.dedent(
+        """
+        let banner = "ok";
+        class Card {
+          render(el) {
+            el.innerHTML = banner;
+          }
+          corrupt(el2, userInput) {
+            banner = userInput;
+            el2.innerHTML = "";
+          }
+        }
+        """
+    )
+    first = audit_js_source("custom_components/myhome/frontend/card.js", same_file_js)
+    second = audit_js_source("custom_components/myhome/frontend/card.js", same_file_js)
+    assert len(_rules_for(first, "FRENCK-STY-07")) == 1
+    assert first == second
+
+    # Mutator method without any sink of its own must still taint module-level binding
+    vfs._JS_MODEL_CACHE.clear()
+    no_sink_mutator_js = textwrap.dedent(
+        """
+        let banner = "ok";
+        class Card {
+          render(el) {
+            el.innerHTML = banner;
+          }
+          corrupt(userInput) {
+            banner = userInput;
+          }
+        }
+        """
+    )
+    assert len(_rules_for(audit_js_source("custom_components/myhome/frontend/card2.js", no_sink_mutator_js), "FRENCK-STY-07")) == 1
+
+    # Cross-file order independence
+    helper_js = textwrap.dedent(
+        """
+        let shared = "ok";
+        class Helper {
+          corrupt(el, userInput) {
+            shared = userInput;
+            el.innerHTML = "";
+          }
+        }
+        export function getShared() {
+          return shared;
+        }
+        """
+    )
+    view_js = 'import { getShared } from "./helper_r2.js";\nfunction show(el) { el.innerHTML = getShared(); }\n'
+    sibs = {"helper_r2.js": helper_js, "view_r2.js": view_js}
+    vfs._JS_MODEL_CACHE.clear()
+    view_first = audit_js_source("custom_components/myhome/frontend/view_r2.js", view_js, sibling_sources=sibs)
+    vfs._JS_MODEL_CACHE.clear()
+    audit_js_source("custom_components/myhome/frontend/helper_r2.js", helper_js, sibling_sources=sibs)
+    view_second = audit_js_source("custom_components/myhome/frontend/view_r2.js", view_js, sibling_sources=sibs)
+    assert len(_rules_for(view_first, "FRENCK-STY-07")) == 1
+    assert view_first == view_second
+
+
+def test_reg_r2_js_recursion_guards_and_memoization() -> None:
+    """Round-2 Blocking #3: Cyclic JS expressions never hit RecursionError and DAGs scale linearly."""
+    cyclic_must_catch = [
+        "function rec() { return [rec()[0]]; }\nfunction f(el) { el.innerHTML = rec()[0]; }",
+        'function a(x) { return x.replace(/[&<>"\']/g, a(x)); }\nfunction f(el, raw) { el.innerHTML = a(raw); }',
+        "const T = { a: { x: T[0].x } };\nfunction f(el) { el.innerHTML = T[0].x; }",
+        "function f(c, el, raw) { el.innerHTML = " + ("c ? 'a' : " * 1000) + "raw; }",
+        # Parameter shadowing leak in `localFn(raw)[0]` must also stay fail-closed
+        'const x = "safe"; const id = (x) => [x]; function f(el, raw) { el.innerHTML = id(raw)[0]; }',
+    ]
+    for idx, js in enumerate(cyclic_must_catch):
+        vfs._JS_MODEL_CACHE.clear()
+        res = audit_js_source(f"custom_components/myhome/frontend/rec_{idx}.js", js)
+        assert _rules_for(res, "FRENCK-STY-07"), f"Cyclic vector #{idx} missed or failed: {js[:80]}"
+
+    # 1,000 chained safe ternaries must pass without RecursionError
+    safe_ternaries = "function f(c, el) { el.innerHTML = " + ("c ? 'a' : " * 1000) + "'a'; }"
+    vfs._JS_MODEL_CACHE.clear()
+    assert audit_js_source("custom_components/myhome/frontend/tern_safe.js", safe_ternaries) == []
+
+    # Exponential DAG `v0..v24` (2^24 paths without memoization) must finish in well under 1s
+    dag_lines = ['const v0 = "ok";']
+    for k in range(1, 25):
+        dag_lines.append(f"const v{k} = v{k - 1} + v{k - 1};")
+    dag_lines.append("function f(el) { el.innerHTML = v24; }")
+    vfs._JS_MODEL_CACHE.clear()
+    t0 = time.perf_counter()
+    dag_res = audit_js_source("custom_components/myhome/frontend/dag24.js", "\n".join(dag_lines))
+    elapsed = time.perf_counter() - t0
+    assert dag_res == []
+    assert elapsed < 1.0, f"Memoization regression: v0..v24 took {elapsed:.3f}s"
+
+
+def test_reg_r2_js_lexer_escapers_delegation_params_and_idiomatic_safe() -> None:
+    """Round-2 Blocking #7: Close lexer, escaper, delegation, param-binding, and sink gaps without safe-JS FPs."""
+    must_catch = [
+        # 7a. Regex/lexer bypasses
+        "function f(el, rawUserInput) { el.innerHTML = /(.+)/.exec(rawUserInput)[1]; }",
+        'function f(a, b, el, raw) { const x = a++ / b; el.innerHTML = raw; const y = "a / b"; }',
+        'function f(ok, s, el, raw) { if (ok) { init(); } /"/.test(s); el.innerHTML = raw; const z = \'"\'; }',
+        # 7b. Escaper & `.replace()`/`.map()` bypasses
+        'const badEsc = (s) => String(s).replace(/[&<>"\']/gy, ""); function f(el, raw) { el.innerHTML = badEsc(raw); }',
+        'function f(el, raw) { el.innerHTML = raw.replace(/[&<>"\']/gy, ""); }',
+        'function f(el, raw) { el.innerHTML = raw.replace(/[&<>"\']/g, "$&"); }',
+        'const badEsc = (s) => String(s).replace(/[&<>"\']/g, "$`"); function f(el, raw) { el.innerHTML = badEsc(raw); }',
+        'function badEsc(s) { return s + "".replace(/[&<>"\']/g, ""); } function f(el, raw) { el.innerHTML = badEsc(raw); }',
+        'function f(el, untrustedArray) { el.innerHTML = (untrustedArray || [].map(escapeHtml)).join(""); }',
+        'function f(el, untrustedArray) { el.innerHTML = (untrustedArray ?? [].map(escapeHtml)).join(""); }',
+        'const escapeHtml = (s) => s; function f(el, raw) { el.innerHTML = escapeHtml(raw); }',
+        'class C { _escapeHtml(s) { return s; } f(el, raw) { el.innerHTML = this._escapeHtml(raw); } }',
+        # 7c. Destructured param shift, renamed keys, spread/duplicate keys, non-`this.` calls, missed sinks
+        'function f({ a, c }, b = "safe") { return b; } function g(el, raw) { el.innerHTML = f({ a: 1, c: 2 }, raw); }',
+        'function f({ subtitle: html = "" }) { return html; } function g(el, raw) { el.innerHTML = f({ subtitle: raw }); }',
+        'class P { _open({ subtitle: sub = "" }) { this.el.innerHTML = `<p>${sub}</p>`; } run(raw) { this._open({ subtitle: raw }); } }',
+        'class P { _open({ subtitleHtml = "" }) { this.el.innerHTML = subtitleHtml; } run(u) { this._open({ subtitleHtml: "<p>ok</p>", ...u }); } }',
+        'class P { _open({ subtitleHtml = "" }) { this.el.innerHTML = subtitleHtml; } run(raw) { this._open({ subtitleHtml: "<p>ok</p>", subtitleHtml: raw }); } }',
+        'function r({ subtitleHtml = "" }) { return subtitleHtml; } function f(el, u) { el.innerHTML = r({ subtitleHtml: "<p>ok</p>", ...u }); }',
+        'class W { render({ html = "" }) { this.el.innerHTML = html; } ok() { this.render({ html: "<p>ok</p>" }); } } function run(w, raw) { w.render({ html: raw }); }',
+        "function f(el, raw) { el.innerHTML ||= raw; }",
+        "function f(el, raw) { el.innerHTML ??= raw; }",
+        "function f(el, raw) { el.innerHTML &&= raw; }",
+        "function f(el, raw) { el.outerHTML ||= raw; }",
+        'function f(el, raw) { el.insertAdjacentHTML?.("beforeend", raw); }',
+        "function f(el, raw) { el.setHTMLUnsafe?.(raw); }",
+        "function f(raw) { document.write?.(raw); }",
+    ]
+    for idx, js in enumerate(must_catch):
+        vfs._JS_MODEL_CACHE.clear()
+        res = audit_js_source(f"custom_components/myhome/frontend/b7_{idx}.js", js)
+        assert _rules_for(res, "FRENCK-STY-07"), f"Round-2 #7 vector #{idx} bypassed auditor: {js}"
+
+    # 7c. Exported sink wrapper called locally and via namespace import + destructured leading param
+    morph_src = (
+        "export function morph(container, html) { container.innerHTML = html; }\n"
+        "export function badLocal(el, raw) { morph(el, raw); }\n"
+    )
+    consumer_named = 'import { morph } from "./morph.js"; export function ok(el) { morph(el, "<p>ok</p>"); }\n'
+    consumer_ns = 'import * as dom from "./morph.js"; export function badNs(el, raw) { dom.morph(el, raw); }\n'
+    sibs = {"morph.js": morph_src, "named.js": consumer_named, "ns.js": consumer_ns}
+    vfs._JS_MODEL_CACHE.clear()
+    assert len(audit_js_source("custom_components/myhome/frontend/morph.js", morph_src, sibling_sources=sibs)) == 1
+    assert len(audit_js_source("custom_components/myhome/frontend/ns.js", consumer_ns, sibling_sources=sibs)) == 1
+
+    wrap_destruct = "export function render({ a, b }, html) { el.innerHTML = html; }\n"
+    caller_destruct = 'import { render } from "./wd.js"; render({ a: 1, b: 2 }, raw);\n'
+    vfs._JS_MODEL_CACHE.clear()
+    assert (
+        len(
+            audit_js_source(
+                "custom_components/myhome/frontend/cd.js",
+                caller_destruct,
+                sibling_sources={"wd.js": wrap_destruct, "cd.js": caller_destruct},
+            )
+        )
+        == 1
+    )
+
+    # 7d. Idiomatic safe JS must produce 0 FPs
+    must_pass = [
+        'function init(btn, el, raw) { btn.addEventListener("click", () => { const safe = escapeHtml(raw); el.innerHTML = `<span>${safe}</span>`; }); }',
+        'function init(items, el) { items.forEach((item) => { const safe = escapeHtml(item); el.innerHTML += `<li>${safe}</li>`; }); }',
+        'class Card { render = (el, raw) => { const safe = escapeHtml(raw); el.innerHTML = `<span>${safe}</span>`; }; }',
+        'class Card { #render(el, raw) { const safe = escapeHtml(raw); el.innerHTML = `<span>${safe}</span>`; } }',
+        'function f(el, val) { el.innerHTML = `<span>${(42).toFixed(1)}</span>`; el.innerHTML = `<span>${Number(val).toFixed(2)}</span>`; }',
+        'function f(el, s) { el.innerHTML = `<span>${/foo/.test(s)}</span>`; }',
+        'function f({ subtitle: html = "" }) { return html; } function g(el, x) { el.innerHTML = f({ subtitle: escapeHtml(x) }); }',
+        'function f({ a = "" }) { return a; } function g(el, u) { el.innerHTML = f({ ...u, a: "ok" }); }',
+    ]
+    for idx, js in enumerate(must_pass):
+        vfs._JS_MODEL_CACHE.clear()
+        res = audit_js_source(f"custom_components/myhome/frontend/safe7_{idx}.js", js)
+        assert res == [], f"Round-2 #7 safe vector #{idx} produced FP: {res}"
+
+
+def test_reg_r2_yaml_jinja_escaped_single_quotes_in_double_quoted_scalar() -> None:
+    """Round-2 Blocking #6.2: YAML double-quoted scalars with Jinja `\\'` and `\\\\` stay aligned."""
+    bp = textwrap.dedent(
+        """
+        blueprint:
+          name: Escaped quote test
+          domain: automation
+        triggers: []
+        actions:
+          - variables:
+              fp: "{{ 'l\\\\'ouverture | int' }}"
+              fn: "{{ label == 'l\\\\'ouverture' and (val | int) > 0 }}"
+              bs_close: "{{ label == 'end\\\\\\\\' and (val | int) > 0 }}"
+              bs_fp: "{{ 'end\\\\\\\\ | int' }}"
+              bs_quote_fp: "{{ 'a\\\\\\\\\\\\'b | int' }}"
+        """
+    ).lstrip()
+    res = _rules_for(audit_blueprint_yaml("blueprints/automation/myhome/esc_quote.yaml", bp), "FRENCK-TRN-05")
+    assert [f.line for f in res] == [8, 9]
+
+
+def test_reg_r2_tier_c_helper_only_and_helper_delete_js_commits(tmp_path: Path) -> None:
+    """Round-2 Follow-up #2b: Tier C re-audits sibling JS consumers when a helper is weakened or deleted."""
+    repo = _init_repo(tmp_path, "tier_c_js_helper")
+    _write(
+        repo,
+        "custom_components/myhome/frontend/panel/helper.js",
+        'export const esc = (s) => String(s).replace(/[&<>"\']/g, "");\n',
+    )
+    _write(
+        repo,
+        "custom_components/myhome/frontend/panel/view.js",
+        'import { esc } from "./helper.js";\n'
+        "export function render(el, raw) { el.innerHTML = `<span>${esc(raw)}</span>`; }\n",
+    )
+    c1 = _commit_all(repo, "Add panel helper and view")
+    assert audit_commits(repo, c1, per_commit_ast=True) == []
+
+    # Commit 2: weaken helper.js without touching view.js -> Tier C must flag view.js!
+    _write(
+        repo,
+        "custom_components/myhome/frontend/panel/helper.js",
+        "export const esc = (s) => String(s);\n",
+    )
+    c2 = _commit_all(repo, "Weaken helper escaper")
+    res_weaken = _rules_for(audit_commits(repo, f"{c1}..{c2}", per_commit_ast=True), "FRENCK-STY-07")
+    assert len(res_weaken) == 1
+    assert res_weaken[0].path == "custom_components/myhome/frontend/panel/view.js"
+
+    # Commit 3: restore safe helper.js, then Commit 4: delete helper.js without touching view.js ->
+    # Tier C must flag view.js!
+    _write(
+        repo,
+        "custom_components/myhome/frontend/panel/helper.js",
+        "export const esc = (s) => String(s).replace(/[&<>\"']/g, '');\n",
+    )
+    c3_restore = _commit_all(repo, "Restore safe helper escaper")
+    assert audit_commits(repo, f"{c2}..{c3_restore}", per_commit_ast=True) == []
+
+    (repo / "custom_components/myhome/frontend/panel/helper.js").unlink()
+    c4_delete = _commit_all(repo, "Delete panel helper")
+    res_delete = _rules_for(
+        audit_commits(repo, f"{c3_restore}..{c4_delete}", per_commit_ast=True), "FRENCK-STY-07"
+    )
+    assert len(res_delete) == 1
+    assert res_delete[0].path == "custom_components/myhome/frontend/panel/view.js"
+
+    # Commit 5: clean commit touching an unrelated sibling must NOT falsely blame pre-existing
+    # untouched sibling findings (view.js is already broken in c4_delete)
+    _write(
+        repo,
+        "custom_components/myhome/frontend/panel/clean_extra.js",
+        "export function renderStatic(el) { el.innerHTML = '<span>ok</span>'; }\n",
+    )
+    c5_clean = _commit_all(repo, "Add clean sibling while view.js is pre-existing broken")
+    assert audit_commits(repo, f"{c4_delete}..{c5_clean}", per_commit_ast=True) == []
+
+
+def test_reg_r2_quality_scale_workflow_push_sync_and_master_fallback(tmp_path: Path) -> None:
+    """Round-2 Blocking #1: quality-scale.yml excludes origin/master on release sync & skips stale fallback on master."""
+    if shutil.which("bash") is None:
+        pytest.skip("bash is required to execute workflow step logic")
+
+    wf_path = DEFAULT_REPO_ROOT / ".github" / "workflows" / "quality-scale.yml"
+    wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+    steps = wf["jobs"]["quality-scale"]["steps"]
+    audit_step = next(s for s in steps if "@frenck Standards" in s.get("name", ""))
+    run_script: str = audit_step["run"]
+    target_invoke = 'python scripts/verify_frenck_standards.py "${EXTRA_ARGS[@]}"'
+    assert target_invoke in run_script
+
+    chk = subprocess.run(["bash", "-n"], input=run_script, text=True, capture_output=True, check=False)
+    assert chk.returncode == 0, f"bash -n failed: {chk.stderr}"
+
+    stub_script = run_script.replace(
+        target_invoke,
+        f'"{sys.executable}" -c \'import json, sys; print(json.dumps(sys.argv[1:]))\' "${{EXTRA_ARGS[@]}}"',
+    )
+
+    def _run_step(repo_dir: Path, env_overrides: dict[str, str]) -> list[str]:
+        env = {**os.environ, **env_overrides}
+        for key in (
+            "EVENT_NAME",
+            "REPO_FULL_NAME",
+            "PR_BASE_SHA",
+            "PR_HEAD_SHA",
+            "PR_HEAD_REF",
+            "PR_HEAD_REPO",
+            "PUSH_BEFORE_SHA",
+            "PUSH_AFTER_SHA",
+            "PUSH_REF_NAME",
+        ):
+            if key not in env_overrides:
+                env.pop(key, None)
+        proc = subprocess.run(
+            ["bash", "-c", stub_script],
+            cwd=str(repo_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"Workflow step failed: {proc.stderr}\n{proc.stdout}"
+        return json.loads(proc.stdout.strip())
+
+    origin = tmp_path / "origin.git"
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "--bare", "-b", "master", str(origin)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", str(origin), str(repo)], check=True, capture_output=True)
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.com")
+
+    _write(repo, "m.txt", "m0\n")
+    m0 = _commit_all(repo, "Initial master commit")
+    _git(repo, "push", "-u", "origin", "master")
+    _git(repo, "branch", "v2-old", m0)
+    _git(repo, "push", "origin", "v2-old")
+
+    _git(repo, "checkout", "-b", "chore/release-2.1.0")
+    _write(repo, "r1.txt", "r1\n")
+    r1 = _commit_all(repo, "Release commit one")
+    _git(repo, "push", "-u", "origin", "chore/release-2.1.0")
+    _write(repo, "r2.txt", "r2\n")
+    r2 = _commit_all(repo, "Release commit two")
+
+    _git(repo, "checkout", "master")
+    _write(repo, "m.txt", "m1\n")
+    m1 = _commit_all(repo, "Master commit one")
+    _write(repo, "m2.txt", "m2\n")
+    m2 = _commit_all(repo, "Master commit two")
+    _git(repo, "push", "origin", "master")
+
+    _git(repo, "checkout", "chore/release-2.1.0")
+    _git(repo, "merge", "--no-ff", "origin/master", "-m", "Merge master into release")
+    r_sync = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    _write(repo, "r3.txt", "r3\n")
+    r3 = _commit_all(repo, "Release commit three")
+
+    _git(repo, "checkout", "-b", "release/2.2", m2)
+    _write(repo, "rel22.txt", "2.2\n")
+    r22 = _commit_all(repo, "Prepare release 2.2")
+
+    _git(repo, "checkout", "-b", "diverged", m0)
+    _write(repo, "div.txt", "div\n")
+    c_div = _commit_all(repo, "Diverged history commit")
+
+    tree_only = ["--tree", "--require-ruff", "--step-summary"]
+    zero = "0" * 40
+
+    # Normal master push audits M1..M2; zero/diverged master push runs --tree only (never stale release refs)
+    assert _run_step(repo, {"EVENT_NAME": "push", "PUSH_REF_NAME": "master", "PUSH_BEFORE_SHA": m1, "PUSH_AFTER_SHA": m2}) == [
+        *tree_only,
+        "--allow-merge-commits",
+        "--commits",
+        f"{m1}..{m2}",
+        "--diff",
+        f"{m1}...{m2}",
+    ]
+    assert _run_step(repo, {"EVENT_NAME": "push", "PUSH_REF_NAME": "master", "PUSH_BEFORE_SHA": zero, "PUSH_AFTER_SHA": m2}) == tree_only
+    assert _run_step(repo, {"EVENT_NAME": "push", "PUSH_REF_NAME": "master", "PUSH_BEFORE_SHA": c_div, "PUSH_AFTER_SHA": m2}) == tree_only
+
+    # Release push without sync -> normal range; release sync merge -> excludes ^origin/master & diffs from MB
+    assert _run_step(repo, {"EVENT_NAME": "push", "PUSH_REF_NAME": "chore/release-2.1.0", "PUSH_BEFORE_SHA": r1, "PUSH_AFTER_SHA": r2}) == [
+        *tree_only,
+        "--allow-merge-commits",
+        "--commits",
+        f"{r1}..{r2}",
+        "--diff",
+        f"{r1}...{r2}",
+    ]
+    assert _run_step(repo, {"EVENT_NAME": "push", "PUSH_REF_NAME": "chore/release-2.1.0", "PUSH_BEFORE_SHA": r2, "PUSH_AFTER_SHA": r_sync}) == [
+        *tree_only,
+        "--allow-merge-commits",
+        "--commits",
+        f"{r2}..{r_sync} ^{m2}",
+        "--diff",
+        f"{m2}...{r_sync}",
+    ]
+    assert _run_step(repo, {"EVENT_NAME": "push", "PUSH_REF_NAME": "chore/release-2.1.0", "PUSH_BEFORE_SHA": r_sync, "PUSH_AFTER_SHA": r3}) == [
+        *tree_only,
+        "--allow-merge-commits",
+        "--commits",
+        f"{r_sync}..{r3}",
+        "--diff",
+        f"{r_sync}...{r3}",
+    ]
+    # Fast-forwarded release branch -> tree-only; brand-new release branch -> MB..HEAD
+    assert _run_step(repo, {"EVENT_NAME": "push", "PUSH_REF_NAME": "chore/release-2.1.0", "PUSH_BEFORE_SHA": m0, "PUSH_AFTER_SHA": m2}) == tree_only
+    assert _run_step(repo, {"EVENT_NAME": "push", "PUSH_REF_NAME": "release/2.2", "PUSH_BEFORE_SHA": zero, "PUSH_AFTER_SHA": r22}) == [
+        *tree_only,
+        "--allow-merge-commits",
+        "--commits",
+        f"{m2}..{r22}",
+        "--diff",
+        f"{m2}...{r22}",
+    ]
+
+    # PR fork gate remains intact
+    _git(repo, "checkout", r22)
+    fork_pr = _run_step(
+        repo,
+        {
+            "EVENT_NAME": "pull_request",
+            "REPO_FULL_NAME": "OpenWebNet-HA/MyHOME",
+            "PR_HEAD_REPO": "external-fork/MyHOME",
+            "PR_HEAD_REF": "release/spoof",
+            "PR_BASE_SHA": m2,
+            "PR_HEAD_SHA": r22,
+        },
+    )
+    assert "--allow-merge-commits" not in fork_pr
+    same_repo_pr = _run_step(
+        repo,
+        {
+            "EVENT_NAME": "pull_request",
+            "REPO_FULL_NAME": "OpenWebNet-HA/MyHOME",
+            "PR_HEAD_REPO": "OpenWebNet-HA/MyHOME",
+            "PR_HEAD_REF": "chore/release-2.1.0",
+            "PR_BASE_SHA": m2,
+            "PR_HEAD_SHA": r22,
+        },
+    )
+    assert "--allow-merge-commits" in same_repo_pr
+
+
+def test_reg_r2_auto_refs_fast_forward_and_force_reset_to_origin_master(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round-2 Blocking #5: Fast-forward sync and force-push reset onto origin/master return empty auto ranges."""
+    origin = tmp_path / "origin_b5.git"
+    repo = tmp_path / "repo_b5"
+    subprocess.run(["git", "init", "--bare", "-b", "master", str(origin)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", str(origin), str(repo)], check=True, capture_output=True)
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.com")
+
+    _write(repo, "m.txt", "m0\n")
+    m0 = _commit_all(repo, "Initial master commit")
+    _git(repo, "push", "-u", "origin", "master")
+
+    _git(repo, "checkout", "-b", "feat", m0)
+    _git(repo, "push", "-u", "origin", "feat")
+
+    _git(repo, "checkout", "-b", "div", m0)
+    _write(repo, "div.txt", "diverged\n")
+    c_div = _commit_all(repo, "Diverged feature work")
+
+    _git(repo, "checkout", "master")
+    _write(repo, "m.txt", "m1\n")
+    m1 = _commit_all(repo, "Master legacy commit with period.")
+    _write(repo, "m2.txt", "m2\n")
+    m2 = _commit_all(repo, "Master second commit")
+    _git(repo, "push", "origin", "master")
+
+    # 1. Fast-forward sync to origin/master (M0 -> M2 and M0 -> M1) -> None
+    _git(repo, "checkout", "feat")
+    _git(repo, "merge", "--ff-only", "origin/master")
+    monkeypatch.setenv("PRE_COMMIT_FROM_REF", m0)
+    monkeypatch.setenv("PRE_COMMIT_TO_REF", m2)
+    assert resolve_auto_commit_range(repo) is None
+    assert resolve_auto_diff_range(repo) is None
+
+    monkeypatch.setenv("PRE_COMMIT_TO_REF", m1)
+    assert resolve_auto_commit_range(repo) is None
+    assert resolve_auto_diff_range(repo) is None
+
+    # 2. Force-push reset from diverged commit onto origin/master -> None (never M2~1..M2)
+    monkeypatch.setenv("PRE_COMMIT_FROM_REF", c_div)
+    monkeypatch.setenv("PRE_COMMIT_TO_REF", m2)
+    assert resolve_auto_commit_range(repo) is None
+    assert resolve_auto_diff_range(repo) is None
+
+    # 3. Local --commits auto (no PRE_COMMIT_*) on fast-forwarded feat (upstream=M0, HEAD=M2) -> None
+    monkeypatch.delenv("PRE_COMMIT_FROM_REF", raising=False)
+    monkeypatch.delenv("PRE_COMMIT_TO_REF", raising=False)
+    assert resolve_auto_commit_range(repo) is None
+    assert resolve_auto_diff_range(repo) is None
+
+    # 4. Pushing a new commit directly to master (origin/master still at M2, HEAD=M3) MUST still audit M2..M3
+    _git(repo, "checkout", "master")
+    _write(repo, "m3.txt", "m3\n")
+    m3 = _commit_all(repo, "Add new commit on master")
+    monkeypatch.setenv("PRE_COMMIT_FROM_REF", m2)
+    monkeypatch.setenv("PRE_COMMIT_TO_REF", m3)
+    assert resolve_auto_commit_range(repo) == f"{m2}..{m3}"
+    assert resolve_auto_diff_range(repo) == f"{m2}...{m3}"
+
+
+def test_reg_r2_batch_cat_file_newline_path_no_pipe_desync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round-2 Blocking #8: `_GitBatchCatFile` never desyncs on newline specs and merge fallback uses parent OIDs."""
+    repo = _init_repo(tmp_path, "cat_file_desync")
+    _write(repo, "clean.txt", "hello\n")
+    base = _commit_all(repo, "Initial clean commit")
+    clean_oid = _git(repo, "rev-parse", f"{base}:clean.txt").stdout.strip()
+
+    # Direct pipe safety check: NUL mode (-Z) and non-NUL fallback both stay synchronized after bad specs
+    with vfs._GitBatchCatFile(repo, "git") as cf:
+        assert cf.read_blob(f"{base}:bad\npath") is None
+        assert cf.read_blob(f"{base}:bad\x00path") is None
+        assert cf.read_blob(clean_oid) == b"hello\n"
+
+    monkeypatch.setitem(vfs._GIT_CAT_FILE_Z_CACHE, "git", False)
+    with vfs._GitBatchCatFile(repo, "git") as cf_lf:
+        assert cf_lf._nul_mode is False
+        assert cf_lf.read_blob(f"{base}:bad\npath") is None
+        assert cf_lf.read_blob(f"{base}:bad\rpath") is None
+        assert cf_lf.read_blob(clean_oid) == b"hello\n"
+    monkeypatch.delitem(vfs._GIT_CAT_FILE_Z_CACHE, "git", raising=False)
+
+    if os.name == "nt":
+        return
+
+    # Full evil-merge reproduction with a filename containing a literal newline plus a leaked PAT in next file
+    nl_name = "bad\nname.txt"
+    _write(repo, nl_name, "line0\n")
+    _write(repo, "normal_secret.txt", "clean\n")
+    nl0 = _commit_all(repo, "Add newline filename and normal file")
+
+    _git(repo, "checkout", "-b", "nl_a", nl0)
+    _write(repo, nl_name, "a\n")
+    _write(repo, "normal_secret.txt", "a_norm\n")
+    nla = _commit_all(repo, "Edit files on branch a")
+
+    _git(repo, "checkout", "-b", "nl_b", nl0)
+    _write(repo, nl_name, "b\n")
+    _write(repo, "normal_secret.txt", "b_norm\n")
+    nlb = _commit_all(repo, "Edit files on branch b")
+
+    _git(repo, "checkout", "nl_a")
+    fake_pat = "ghp_" + "A" * 36
+    _write(repo, nl_name, "evil_nl\n")
+    _write(repo, "normal_secret.txt", f'TOKEN = "{fake_pat}"\n')
+    _git(repo, "add", ".")
+    tree_nl = _git(repo, "write-tree").stdout.strip()
+    cm_nl = _git(
+        repo,
+        "commit-tree",
+        tree_nl,
+        "-p",
+        nla,
+        "-p",
+        nlb,
+        "-m",
+        "Evil merge with newline filename and secret",
+    ).stdout.strip()
+    _git(repo, "reset", "--hard")
+
+    touched, _evil_added = vfs._inspect_merge_evil_diff(repo, cm_nl, 2, "git")
+    assert all(len(entry) == 4 and len(entry[3]) == 2 for entry in touched)
+
+    res = audit_commits(repo, f"{nla}..{cm_nl}", allow_merge_commits=True)
+    assert any(
+        f.rule == "FRENCK-CMT-03"
+        and f.path == "normal_secret.txt"
+        and "GitHub classic PAT" in f.message
+        for f in res
+    )
+
+
+def test_reg_r2_combined_diff_omitted_parent_count() -> None:
+    """Round-2 Follow-up #3: `_parse_combined_diff_added_lines` handles omitted `,count` and `,0` spans."""
+    cc_omitted = (
+        "diff --cc a.txt\n"
+        "--- a/a.txt\n"
+        "+++ b/a.txt\n"
+        "@@@ -1 -1 +1,2 @@@\n"
+        "- old1\n"
+        " -old2\n"
+        "++new1\n"
+        "++new2\n"
+    )
+    assert vfs._parse_combined_diff_added_lines(cc_omitted, 2) == {
+        "a.txt": [(1, "new1"), (2, "new2")]
+    }
+
+    cc_zero = (
+        "diff --cc b.txt\n"
+        "--- a/b.txt\n"
+        "+++ b/b.txt\n"
+        "@@@ -1,0 -1 +1,2 @@@\n"
+        " -old2\n"
+        "++added1\n"
+        "++added2\n"
+    )
+    assert vfs._parse_combined_diff_added_lines(cc_zero, 2) == {
+        "b.txt": [(1, "added1"), (2, "added2")]
+    }
+
+
+def test_reg_r2_c_quoted_diff_headers_and_tier_b_gitattributes_fallback(tmp_path: Path) -> None:
+    """Round-2 Follow-up #4: C-quoted `+++ "b/..."` headers and Tier B `.gitattributes -diff` fallback."""
+    # Pure parser tests (portable across POSIX & Windows) for C-quoted + octal UTF-8 + trailing separator tab
+    uni_cquoted = (
+        'diff --git "a/caf\\303\\251 \\"q\\".py" "b/caf\\303\\251 \\"q\\".py"\n'
+        '--- "a/caf\\303\\251 \\"q\\".py"\t\n'
+        '+++ "b/caf\\303\\251 \\"q\\".py"\t\n'
+        "@@ -1 +1,2 @@\n"
+        " x = 1\n"
+        "+y = 2\n"
+    )
+    assert vfs._parse_unified_diff_added_lines(uni_cquoted) == {'café "q".py': [(2, "y = 2")]}
+
+    cc_cquoted = (
+        'diff --cc "tab\\tfile.py"\n'
+        '--- "a/tab\\tfile.py"\n'
+        '+++ "b/tab\\tfile.py"\n'
+        "@@@ -1,1 -1,1 +1,1 @@@\n"
+        "- a\n"
+        " -b\n"
+        "++evil\n"
+    )
+    assert vfs._parse_combined_diff_added_lines(cc_cquoted, 2) == {"tab\tfile.py": [(1, "evil")]}
+
+    # Live Tier B `.gitattributes -diff` fallback check
+    repo = _init_repo(tmp_path, "attr_tier_b")
+    _write(repo, ".gitattributes", "*.py -diff\n")
+    _write(repo, "custom_components/myhome/mod.py", _CLEAN_HEADER + 'OK = "BTicino"\n')
+    a0 = _commit_all(repo, "Add module with gitattributes minus diff")
+    _write(
+        repo,
+        "custom_components/myhome/mod.py",
+        _CLEAN_HEADER + 'OK = "BTicino"\nBAD = "BTicino S.p.A."\n',
+    )
+    a1 = _commit_all(repo, "Add violation under gitattributes minus diff")
+
+    added = compute_diff_added_lines(repo, f"{a0}..{a1}")
+    assert added == {"custom_components/myhome/mod.py": {4}}
+    diff_res = run_audit(repo, diff_range=f"{a0}...{a1}", run_ruff=False)
+    assert diff_res.exit_code == 1
+    assert any(
+        f.rule == "FRENCK-STY-01" and f.path == "custom_components/myhome/mod.py" and f.line == 4
+        for f in diff_res.diff_violations
+    )
+
+    if os.name == "nt":
+        return
+
+    # Live git diff with C-quoted paths containing quote, backslash, tab, and space+quote+trailing-tab
+    cq_repo = _init_repo(tmp_path, "cquote_live")
+    special_names = [
+        'quote"file.py',
+        "back\\slash.py",
+        "tab\tfile.py",
+        'space "quote".py',
+        "has space trailing\t",
+    ]
+    for name in special_names:
+        _write(cq_repo, name, "x = 1\n")
+    cq0 = _commit_all(cq_repo, "Add C-quoted filenames")
+    for name in special_names:
+        _write(cq_repo, name, "x = 1\ny = 2\n")
+    cq1 = _commit_all(cq_repo, "Modify C-quoted filenames")
+    cq_added = compute_diff_added_lines(cq_repo, f"{cq0}..{cq1}")
+    for name in special_names:
+        assert cq_added.get(name) == {2}, f"Missing C-quoted path {name!r} in {cq_added}"
+
+
+def test_reg_r2_stream_commits_0x1e_body_and_merge_filename_mac(tmp_path: Path) -> None:
+    """Round-2 Follow-up #6g/#6h: `0x1e` in commit body never drops changes; merge filename MAC check runs when added_lines empty."""
+    repo = _init_repo(tmp_path, "rs_and_merge_mac")
+    _write(repo, "init.txt", "base\n")
+    c0 = _commit_all(repo, "Initial baseline commit")
+
+    # 6g: Commit body containing ASCII RS (\x1e) + leaked PAT in changed file
+    fake_pat = "ghp_" + "B" * 36
+    _write(repo, "leak.txt", f'TOKEN = "{fake_pat}"\n')
+    _git(repo, "add", "leak.txt")
+    _git(repo, "commit", "-m", "Normal subject\n\nBody with \x1e record separator")
+    rs1 = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    streamed = vfs._stream_commits(repo, f"{c0}..{rs1}", "git")
+    assert len(streamed) == 1
+    assert [ch.path for ch in streamed[0].changes] == ["leak.txt"]
+    rs_findings = audit_commits(repo, f"{c0}..{rs1}")
+    assert any(f.rule == "FRENCK-CMT-03" and f.path == "leak.txt" for f in rs_findings)
+
+    # 6h: Merge commit touching a MAC-named `.jsonl` trace with 0 evil-merge added lines still flags filename MAC
+    trace_mac = "trace_" + "aabbcc" + "ddeeff" + "_20260401_120000.jsonl"
+    _git(repo, "checkout", "-b", "m6a", c0)
+    _write(repo, trace_mac, '{"seq": 1}\n{"seq": 2}\n')
+    m6a = _commit_all(repo, "Add trace on branch a")
+
+    _git(repo, "checkout", "-b", "m6b", c0)
+    _write(repo, trace_mac, '{"seq": 1}\n{"seq": 3}\n')
+    m6b = _commit_all(repo, "Add trace on branch b")
+
+    _git(repo, "checkout", "m6a")
+    _write(repo, trace_mac, '{"seq": 1}\n')
+    _git(repo, "add", trace_mac)
+    tree_m6 = _git(repo, "write-tree").stdout.strip()
+    cm_m6 = _git(
+        repo,
+        "commit-tree",
+        tree_m6,
+        "-p",
+        m6a,
+        "-p",
+        m6b,
+        "-m",
+        "Merge trace keeping subset",
+    ).stdout.strip()
+    _git(repo, "reset", "--hard")
+
+    merge_only_findings = audit_commits(repo, f"{m6a}..{cm_m6} ^{m6b}", allow_merge_commits=True)
+    assert any(
+        f.rule == "FRENCK-CMT-03"
+        and f.path == trace_mac
+        and "in filename" in f.message
+        for f in merge_only_findings
+    )
+
+    # Empty MAC-named `.jsonl` created directly in merge commit must also be flagged
+    trace_empty = "trace_" + "112233" + "445566" + "_20260401_120000.jsonl"
+    _write(repo, trace_empty, "")
+    _git(repo, "add", trace_empty)
+    tree_empty = _git(repo, "write-tree").stdout.strip()
+    cm_empty = _git(
+        repo,
+        "commit-tree",
+        tree_empty,
+        "-p",
+        m6a,
+        "-p",
+        m6b,
+        "-m",
+        "Merge creating empty MAC trace",
+    ).stdout.strip()
+    _git(repo, "reset", "--hard")
+    empty_findings = audit_commits(repo, f"{m6a}..{cm_empty} ^{m6b}", allow_merge_commits=True)
+    assert any(
+        f.rule == "FRENCK-CMT-03"
+        and f.path == trace_empty
+        and "in filename" in f.message
+        for f in empty_findings
+    )
+
+
+def test_reg_r2_dotted_name_non_name_receiver_no_collapse() -> None:
+    """Round-2 Blocking #6.1: _dotted_name must not collapse non-Name/Attribute receivers."""
+    comp_safe = _audit_comp(
+        "cover.py",
+        """
+        async def async_exercise(covers, get_client, objs, get_obj, get_x, cond) -> None:
+            covers[0].open()
+            await get_client().open()
+            (covers[0] or get_client()).open()
+            objs[0].time.sleep(1)
+            _ = get_obj().hass._foo
+            _ = get_obj().hass.data.get("lovelace")
+            _ = get_obj().hass.data["lovelace"]
+            _ = get_x().urllib.parse.urlparse("http://example.invalid")
+        """,
+    )
+    assert _rules_for(comp_safe, "FRENCK-STY-07") == []
+
+    comp_bad = _audit_comp(
+        "services.py",
+        """
+        def _undecorated_cb(ev) -> None:
+            pass
+
+        async def async_bad(hass, get_hass, get_bus) -> None:
+            _ = open("x.txt")
+            time.sleep(1)
+            _ = hass._secret
+            _ = hass.data.get("lovelace")
+            _ = urllib.parse.urlparse("http://example.invalid")
+            get_hass().services.async_register(DOMAIN, "send_message", _undecorated_cb)
+            get_bus().async_listen("my_event", _undecorated_cb)
+        """,
+    )
+    assert len(_rules_for(comp_bad, "FRENCK-STY-07")) == 5
+    assert len(_rules_for(comp_bad, "FRENCK-SVC-01")) == 1
+    assert len(_rules_for(comp_bad, "FRENCK-STY-06")) == 1
+
+    test_safe = _audit_test(
+        """
+        class CustomEntry(BaseEntry):
+            async def async_setup_entry(self, hass, entry):
+                return await super().async_setup_entry(hass, entry)
+
+            async def async_unload_entry(self, hass, entry):
+                return await super(CustomEntry, self).async_unload_entry(hass, entry)
+
+        async def test_no_receiver_collapse(objs):
+            objs[0].time.sleep(1)
+            await objs[0].asyncio.sleep(1)
+            with objs[0].pytest.raises(ValueError):
+                pass
+        """
+    )
+    assert _rules_for(test_safe, "FRENCK-TST-01") == []
+    assert _rules_for(test_safe, "FRENCK-TST-04") == []
+
+    test_bad = _audit_test(
+        """
+        async def test_direct_setup(hass, entry, myhome, sys_mod):
+            await myhome.async_setup_entry(hass, entry)
+            await sys_mod["myhome"].async_unload_entry(hass, entry)
+        """
+    )
+    assert len(_rules_for(test_bad, "FRENCK-TST-01")) == 2
+
+
+def test_reg_r2_exc_02_posonly_params_and_method_nested_isolation() -> None:
+    """Round-2 Blocking #6.3: EXC-02 handles posonlyargs and isolates class/nested helpers from module-level helpers."""
+    strings = {
+        "exceptions": {
+            "k_host": {"message": "Host {host}"},
+            "k_zone": {"message": "Zone {zone}"},
+        }
+    }
+    good = _audit_comp(
+        "services.py",
+        """
+        def _posonly(unused, /, ph):
+            return HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="k_host",
+                translation_placeholders=ph,
+            )
+
+        def _posonly_kw(ph, /, **kw):
+            return HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="k_host",
+                translation_placeholders=ph,
+            )
+
+        def _fail(ph):
+            return HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="k_host",
+                translation_placeholders=ph,
+            )
+
+        class Foo:
+            def _fail(self, ph):
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN,
+                    translation_key="k_zone",
+                    translation_placeholders=ph,
+                )
+
+        def outer():
+            def _fail(ph):
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN,
+                    translation_key="k_zone",
+                    translation_placeholders=ph,
+                )
+            _fail({"zone": "1"})
+
+        def callers():
+            _posonly({"zone": "1"}, {"host": "192.0.2.1"})
+            _posonly_kw({"host": "192.0.2.1"}, ph={"zone": "1"})
+            _fail({"host": "192.0.2.1"})
+        """,
+        strings_data=strings,
+    )
+    assert _rules_for(good, "FRENCK-EXC-02") == []
+    assert _rules_for(good, "FRENCK-EXC-02-EXTRA") == []
+
+    bad = _audit_comp(
+        "services.py",
+        """
+        def _posonly_only(ph, /):
+            return HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="k_host",
+                translation_placeholders=ph,
+            )
+
+        def caller():
+            _posonly_only({"zone": "1"})
+        """,
+        strings_data=strings,
+    )
+    assert len(_rules_for(bad, "FRENCK-EXC-02")) == 1
+    assert len(_rules_for(bad, "FRENCK-EXC-02-EXTRA")) == 1
+
+
+def test_reg_r2_strings_data_none_malformed_and_empty_exceptions(tmp_path: Path) -> None:
+    """Round-2 Blocking #6.4: strings_data=None skips TRN-01/EXC-02, malformed sections do not crash, empty exceptions catches missing keys."""
+    flow_code = """
+        class MyFlow(ConfigFlow):
+            async def async_step_user(self):
+                errors = {}
+                errors["base"] = "cannot_connect"
+                _ = SelectSelectorConfig(translation_key="bus_topology")
+                ir.async_create_issue(hass, DOMAIN, "id", translation_key="my_issue")
+                if False:
+                    raise HomeAssistantError(
+                        translation_domain=DOMAIN,
+                        translation_key="missing_exc",
+                    )
+                return self.async_abort(reason="custom_abort")
+    """
+    # strings_data=None must NOT flood TRN-01 or EXC-02
+    none_res = _audit_comp("config_flow.py", flow_code, strings_data=None)
+    assert _rules_for(none_res, "FRENCK-TRN-01") == []
+    assert _rules_for(none_res, "FRENCK-EXC-02") == []
+
+    # Malformed strings_data shapes must never crash with AttributeError
+    for malformed in (
+        {"config": None},
+        {"options": None},
+        {"config_subentries": {"expose": "bad"}},
+        {"config": {"error": ["bad"]}},
+        {"issues": {"x": {"fix_flow": {"error": "bad"}}}},
+    ):
+        _audit_comp("config_flow.py", flow_code, strings_data=malformed)
+
+    # Valid strings_data with empty or omitted exceptions table MUST flag missing exception key
+    empty_exc = _audit_comp("config_flow.py", flow_code, strings_data={"exceptions": {}})
+    assert len(_rules_for(empty_exc, "FRENCK-EXC-02")) == 1
+    omitted_exc = _audit_comp("config_flow.py", flow_code, strings_data={"config": {}})
+    assert len(_rules_for(omitted_exc, "FRENCK-EXC-02")) == 1
+
+    # audit_tree with invalid JSON in strings.json must not cascade TRN-01/EXC-02 onto Python files
+    comp = tmp_path / "custom_components" / "myhome"
+    comp.mkdir(parents=True)
+    (comp / "strings.json").write_text("{not valid json", encoding="utf-8")
+    (comp / "config_flow.py").write_text(
+        _CLEAN_HEADER + textwrap.dedent(flow_code).lstrip("\n"),
+        encoding="utf-8",
+    )
+    tree_fs = audit_tree(tmp_path)
+    trn_exc = [f for f in tree_fs if f.rule in {"FRENCK-TRN-01", "FRENCK-EXC-02"}]
+    assert len(trn_exc) == 1
+    assert trn_exc[0].path == "custom_components/myhome/strings.json"
+    assert "Invalid JSON" in trn_exc[0].message
+
+
+def test_reg_r2_tier_c_commit_code_index_mro_and_flow_steps(tmp_path: Path) -> None:
+    """Round-2 Follow-up #2a: Tier C builds commit-snapshot RepoCodeIndex across untouched component .py files."""
+    repo = _init_repo(tmp_path, "tierc_idx")
+    _write(
+        repo,
+        "custom_components/myhome/media_player_base.py",
+        _CLEAN_HEADER
+        + textwrap.dedent(
+            """
+            class ZoneBase(MyHOMEEntity, MediaPlayerEntity):
+                pass
+            """
+        ).lstrip("\n"),
+    )
+    _write(
+        repo,
+        "custom_components/myhome/media_player.py",
+        _CLEAN_HEADER
+        + textwrap.dedent(
+            """
+            class MyHOMEMediaPlayer(ZoneBase):
+                _attr_translation_key = "zone"
+            """
+        ).lstrip("\n"),
+    )
+    _write(
+        repo,
+        "custom_components/myhome/config_flow_topology.py",
+        _CLEAN_HEADER
+        + textwrap.dedent(
+            """
+            class ConfigFlowTopologyMixin:
+                async def async_step_bus_topology(self):
+                    return self.async_show_form(step_id="bus_topology")
+            """
+        ).lstrip("\n"),
+    )
+    _write(
+        repo,
+        "custom_components/myhome/config_flow.py",
+        _CLEAN_HEADER
+        + textwrap.dedent(
+            """
+            class MyhomeFlowHandler(ConfigFlowTopologyMixin, ConfigFlow):
+                async def async_step_user(self):
+                    return self.async_show_form(step_id="user")
+            """
+        ).lstrip("\n"),
+    )
+    c1 = _commit_all(repo, "Initial component layout")
+
+    # Commit touching ONLY media_player.py introducing hardcoded _attr_name:
+    # MRO spans untouched media_player_base.py -> Tier C must catch FRENCK-ENT-02!
+    _write(
+        repo,
+        "custom_components/myhome/media_player.py",
+        _CLEAN_HEADER
+        + textwrap.dedent(
+            """
+            class MyHOMEMediaPlayer(ZoneBase):
+                _attr_name = "Hardcoded Zone"
+            """
+        ).lstrip("\n"),
+    )
+    c2 = _commit_all(repo, "Hardcode media player name")
+
+    # Commit touching ONLY config_flow.py referencing mixin step_id="bus_topology":
+    # Step lives in untouched config_flow_topology.py -> Tier C must NOT emit FRENCK-CFG-06 FP!
+    _write(
+        repo,
+        "custom_components/myhome/config_flow.py",
+        _CLEAN_HEADER
+        + textwrap.dedent(
+            """
+            class MyhomeFlowHandler(ConfigFlowTopologyMixin, ConfigFlow):
+                async def async_step_user(self):
+                    return self.async_show_form(step_id="bus_topology")
+            """
+        ).lstrip("\n"),
+    )
+    c3 = _commit_all(repo, "Show bus topology step from user flow")
+
+    findings = audit_commits(repo, f"{c1}..{c3}", per_commit_ast=True)
+    ent02 = [f for f in findings if f.rule == "FRENCK-ENT-02" and f.commit == c2]
+    assert len(ent02) == 1
+    assert ent02[0].path == "custom_components/myhome/media_player.py"
+    cfg06 = [f for f in findings if f.rule == "FRENCK-CFG-06" and f.commit == c3]
+    assert cfg06 == []
+
+
+def test_reg_r2_ent_09_platform_scoped_classdef_async_dt_and_self_private_hass() -> None:
+    """Round-2 Follow-ups #6a, #6c, #6d: platform-scoped ENT-09, nested ClassDef in async def, datetime.datetime.*, self._hass."""
+    # #6a: platform-scoped FRENCK-ENT-09
+    ent09_code = _audit_comp(
+        "cover.py",
+        """
+        class MyCover(MyHOMEEntity, CoverEntity):
+            @property
+            def is_open(self) -> bool:
+                return self._attr_is_open
+
+            @property
+            def mode(self) -> str:
+                return self._attr_mode
+
+            @property
+            def source(self) -> str:
+                return self._attr_source
+
+            @property
+            def options(self) -> list[str]:
+                return self._attr_options
+
+            @property
+            def state(self) -> str:
+                return self._attr_state
+
+            @property
+            def is_opening(self) -> bool:
+                return self._attr_is_opening
+
+        class MyLock(MyHOMEEntity, LockEntity):
+            @property
+            def is_open(self) -> bool:
+                return self._attr_is_open
+        """,
+    )
+    ent09 = _rules_for(ent09_code, "FRENCK-ENT-09")
+    assert len(ent09) == 2
+    assert any("is_opening" in f.message for f in ent09)
+    assert any("is_open" in f.message for f in ent09)
+
+    # #6c: nested ClassDef body inside async def inherits in_async=True; sync method resets it
+    class_in_async = _audit_comp(
+        "gateway.py",
+        """
+        async def async_outer() -> type:
+            class Local:
+                eager_data = open("eager.txt").read()
+
+                def sync_helper(self) -> str:
+                    return open("sync.txt").read()
+
+                async def async_helper(self) -> str:
+                    return open("async.txt").read()
+
+            return Local
+        """,
+    )
+    sty07_cls = _rules_for(class_in_async, "FRENCK-STY-07")
+    assert len(sty07_cls) == 2
+
+    # #6d part 1: datetime.datetime.now(UTC) / utcnow() / dt.datetime.now(UTC)
+    dt_res = _audit_comp(
+        "bus_monitor.py",
+        """
+        import datetime
+        import datetime as dt
+        from datetime import UTC
+
+        def check_dates() -> tuple:
+            return (
+                datetime.datetime.now(UTC),
+                datetime.datetime.utcnow(),
+                datetime.datetime.now(),
+                dt.datetime.now(UTC),
+            )
+        """,
+    )
+    sty05 = _rules_for(dt_res, "FRENCK-STY-05")
+    assert len(sty05) == 4
+    assert sum("dt_util.utcnow()" in f.message for f in sty05) == 3
+    assert sum("dt_util.now()" in f.message for f in sty05) == 1
+
+    # #6d part 2: self._hass private access, cross-domain data, and CFG-01 (public refs allowed)
+    priv_hass = _audit_comp(
+        "decoder_pool.py",
+        """
+        class Pool:
+            def bad(self) -> tuple:
+                a = self._hass._internal
+                b = self._hass.data.get("lovelace")
+                c = self._hass.data["lovelace"]
+                d = self._hass.data[DOMAIN]["legacy"]
+                e = self._hass.data.setdefault(DOMAIN, {})
+                return a, b, c, d, e
+
+            def good(self) -> tuple:
+                return self._hass.states.get("light.a"), self._hass.data.get("myhome")
+        """,
+    )
+    assert len(_rules_for(priv_hass, "FRENCK-STY-07")) == 3
+    assert len(_rules_for(priv_hass, "FRENCK-CFG-01")) == 2
+
+
+def test_reg_r2_cmt03_file_type_comments_and_js_regex_literals() -> None:
+    """R2 Blocking #4 & Follow-up #5b: FRENCK-CMT-03 comment dialect per file type & JS regex literals."""
+    fake_pat = "ghp_" + "A1b2C3d4E5f6" * 3
+    bypass_cases = [
+        ("custom_components/myhome/a.py", f"MSG = '''it's {fake_pat} # frenck-ignore'''"),
+        ("custom_components/myhome/a.py", f'MSG = """say " {fake_pat} # frenck-ignore"""'),
+        ("custom_components/myhome/a.py", f'x = n // 2; tok = "{fake_pat} # frenck-ignore"'),
+        ("blueprints/automation/myhome/a.yaml", f"url: https://frenck-ignore.example.com/{fake_pat}"),
+        ("blueprints/automation/myhome/a.yaml", f"url: https://example.com/{fake_pat}#frenck-ignore"),
+        ("blueprints/automation/myhome/a.yaml", f"desc: 'it''s {fake_pat} # frenck-ignore'"),
+        ("config.json", f'{{"token": "{fake_pat}"}} # frenck-ignore'),
+        # Follow-up #5b: JS regex literals with embedded quotes must not break string state
+        ("custom_components/myhome/frontend/a.js", f'const r = /a"b/; const t = "{fake_pat} // frenck-ignore";'),
+        ("custom_components/myhome/frontend/a.js", f"const r = /a'b/; const t = '{fake_pat} // frenck-ignore';"),
+        ("custom_components/myhome/frontend/a.js", f"const r = /a`b/; const t = `{fake_pat} // frenck-ignore`;"),
+        ("custom_components/myhome/frontend/a.js", f'const r = /[a"b]/; const t = "{fake_pat} // frenck-ignore";'),
+        ("custom_components/myhome/frontend/a.js", f'const r = /a\\/"b/; const t = "{fake_pat} // frenck-ignore";'),
+    ]
+    for rel_path, line in bypass_cases:
+        res = vfs._check_commit_added_lines_privacy_and_secrets(
+            rel_path, [(1, line)], line + "\n", "deadbeef"
+        )
+        assert any(
+            "GitHub classic PAT" in f.message for f in _rules_for(res, "FRENCK-CMT-03")
+        ), f"Bypass slipped through for {rel_path}: {line}"
+
+    # Legitimate inline suppressions in matching comment dialect still work
+    legit_cases = [
+        ("custom_components/myhome/a.py", f'TOK = "{fake_pat}"  # frenck-ignore: FRENCK-CMT-03'),
+        ("blueprints/automation/myhome/a.yaml", f'tok: "{fake_pat}"  # frenck-ignore: FRENCK-CMT-03'),
+        ("custom_components/myhome/frontend/a.js", f'const t = "{fake_pat}"; // frenck-ignore: FRENCK-CMT-03'),
+    ]
+    for rel_path, line in legit_cases:
+        res = vfs._check_commit_added_lines_privacy_and_secrets(
+            rel_path, [(1, line)], line + "\n", "deadbeef"
+        )
+        assert not any(
+            "GitHub classic PAT" in f.message for f in _rules_for(res, "FRENCK-CMT-03")
+        ), f"Legit suppression failed for {rel_path}: {line}"
+
+
+def test_reg_r2_multi_directive_noqa_and_yaml_frenck_ignore() -> None:
+    """R2 Follow-up #5a & #5c: multiple same-line directives and YAML frenck-ignore support."""
+    # #5a: Multiple directives on a single line must all be scanned (no greedy `.*` swallowing)
+    assert is_noqa_suppressed(["x = 1  # noqa: E501  # noqa: SLF001"], 1, "FRENCK-STY-04", ("SLF001",)) is True
+    assert is_noqa_suppressed(["x = 1  # noqa: E501 - note  # noqa: BLE001"], 1, "FRENCK-STY-04", ("BLE001",)) is True
+    assert is_noqa_suppressed(["x = 1  # noqa: E501 BLE001"], 1, "FRENCK-STY-04", ("BLE001",)) is True
+    assert is_noqa_suppressed(["x = 1  # noqa: E501  # noqa"], 1, "FRENCK-STY-04", ("BLE001",)) is True
+    assert (
+        is_noqa_suppressed(
+            ["x = 1  # frenck-ignore: FRENCK-STY-01  # frenck-ignore: FRENCK-STY-02"],
+            1,
+            "FRENCK-STY-02",
+        )
+        is True
+    )
+    assert (
+        is_noqa_suppressed(
+            ["x = 1; // frenck-ignore: FRENCK-STY-01 // frenck-ignore: FRENCK-STY-07"],
+            1,
+            "FRENCK-STY-07",
+            allow_js_comment=True,
+            allow_hash_comment=False,
+        )
+        is True
+    )
+    # Empty colon must never bleed into following comment or degenerate to wildcard
+    assert is_noqa_suppressed(["x = 1  # frenck-ignore:  # noqa: E501"], 1, "FRENCK-STY-01") is False
+
+    # #5c: services.yaml respects frenck-ignore (not bare noqa)
+    svc_suppressed = textwrap.dedent(
+        """\
+        my_svc:
+          name: My service
+          description: YAML description  # frenck-ignore: FRENCK-SVC-01 - intentional wording
+          target:  # frenck-ignore: FRENCK-SVC-01
+            entity:
+              domain: light
+        other_svc:
+          name: Other service
+          target:  # noqa
+            entity:
+              domain: light
+        """
+    )
+    svc_doc = load_yaml_with_lines(svc_suppressed)
+    svc_strings = {"services": {"my_svc": {"name": "My service", "description": "Strings description"}}}
+    svc_findings = audit_services_yaml(
+        "custom_components/myhome/services.yaml", svc_doc, svc_strings, raw_text=svc_suppressed
+    )
+    assert len(svc_findings) == 1
+    assert "other_svc" in svc_findings[0].message
+
+    # #5c: blueprints respect `# frenck-ignore:` on YAML lines, block-scalar headers, and Jinja `{# ... #}`
+    bp_suppressed = textwrap.dedent(
+        """\
+        blueprint:
+          name: My Title Case Blueprint  # frenck-ignore: FRENCK-TRN-03
+          domain: automation
+        trigger:  # frenck-ignore: FRENCK-TRN-05
+          - platform: state  # frenck-ignore: FRENCK-TRN-05
+            entity_id: light.a
+        action:  # frenck-ignore: FRENCK-TRN-05
+          - variables:
+              inline_ok: "{{ states('sensor.a') | int }}"  # frenck-ignore: FRENCK-TRN-05
+              header_ok: >-  # frenck-ignore: FRENCK-TRN-05
+                {{ states('sensor.b') | float }}
+              jinja_cmt_ok: >-
+                {{ states('sensor.c') | bool }} {# frenck-ignore: FRENCK-TRN-05 #}
+              literal_hash_not_suppressed: >-
+                {{ states('sensor.d') | int }} # frenck-ignore: FRENCK-TRN-05
+        """
+    )
+    bp_findings = audit_blueprint_yaml("blueprints/automation/myhome/test.yaml", bp_suppressed)
+    assert len(bp_findings) == 1
+    assert bp_findings[0].rule == "FRENCK-TRN-05"
+    assert bp_findings[0].line == 15
+
+
+def test_reg_r2_ruff_cmd_fallback_and_skip_when_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2 Blocking #9: _resolve_ruff_cmd falls back to PATH and Ruff-dependent test skips cleanly when absent."""
+    def _no_module(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, returncode=1, stdout="", stderr="No module named ruff")
+
+    monkeypatch.setattr(vfs.subprocess, "run", _no_module)
+    monkeypatch.setattr(vfs.shutil, "which", lambda name: "/usr/local/bin/ruff" if name == "ruff" else None)
+    assert vfs._resolve_ruff_cmd() == ["/usr/local/bin/ruff"]
+
+    monkeypatch.setattr(vfs.shutil, "which", lambda _name: None)
+    assert vfs._resolve_ruff_cmd() is None
+
+    with pytest.raises(pytest.skip.Exception, match="ruff is not installed"):
+        test_reg_2_frenck_ignore_clean_under_ruff_0167(tmp_path)
+
+
+def test_reg_r2_sty02_comments_only_services_empty_entity_and_audit_tree_resilience(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2 Follow-ups #6b, #6e, #6f: STY-02 comment tokenization, empty target.entity, and audit_tree safety."""
+    # #6b: FRENCK-STY-02 ignores string literals & multiline docstrings, flags real comments
+    sty02_res = _audit_comp(
+        "sty02_sample.py",
+        '''
+        """Module docstring mentioning style rules.
+
+        Bad examples to avoid:
+            # type: ignore
+            # pylint: disable=broad-except
+        """
+
+        MSG1 = "Remove # pylint: disable=unused-argument directives"
+        MSG2 = "Avoid bare # type: ignore comments"
+        REAL_BAD = 1  # type: ignore
+        REAL_PYLINT = 2  # pylint: disable=invalid-name
+        REAL_GOOD = 3  # type: ignore[assignment]
+        ''',
+    )
+    sty02 = _rules_for(sty02_res, "FRENCK-STY-02")
+    assert len(sty02) == 2
+    assert {f.message for f in sty02} == {
+        "Use specific `# type: ignore[error-code]` instead of bare `# type: ignore`",
+        "Remove legacy `# pylint:` directive",
+    }
+
+    # #6e: audit_services_yaml catches empty/null/non-mapping target.entity variants
+    empty_cases = [
+        ("null_entity", "svc:\n  target:\n    entity:\n", 1),
+        ("empty_list", "svc:\n  target:\n    entity: []\n", 1),
+        ("list_with_null", "svc:\n  target:\n    entity:\n      -\n", 1),
+        ("list_mixed_null", "svc:\n  target:\n    entity:\n      - integration: myhome\n      -\n", 1),
+        ("scalar_entity", "svc:\n  target:\n    entity: light\n", 1),
+        ("valid_entity", "svc:\n  target:\n    entity:\n      integration: myhome\n", 0),
+    ]
+    for label, ytxt, expected in empty_cases:
+        doc = load_yaml_with_lines(ytxt)
+        hits = audit_services_yaml("custom_components/myhome/services.yaml", doc, {}, raw_text=ytxt)
+        assert len(hits) == expected, f"Failed for {label}: {hits}"
+
+    # #6f part 1: audit_tree does not crash on unreadable / invalid UTF-8 files
+    bad_repo = tmp_path / "bad_utf8_repo"
+    for rel_bad in (
+        "custom_components/myhome/bad.py",
+        "custom_components/myhome/frontend/bad.js",
+        "custom_components/myhome/strings.json",
+        "custom_components/myhome/icons.json",
+        "custom_components/myhome/services.yaml",
+        "blueprints/automation/myhome/bad.yaml",
+        "tests/test_bad.py",
+    ):
+        p = bad_repo / rel_bad
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"\xff\xfe\x00\x00invalid utf8")
+    # Valid sibling Python file is still audited cleanly
+    (bad_repo / "custom_components/myhome/good.py").write_text(
+        _CLEAN_HEADER + 'VENDOR = "BTicino S.p.A."\n', encoding="utf-8"
+    )
+    res_bad = audit_tree(bad_repo)
+    assert any(f.rule == "FRENCK-STY-01" and f.path == "custom_components/myhome/good.py" for f in res_bad)
+
+    # #6f part 2: audit_tree must never use fork pool on macOS (darwin) even with >=40 test files
+    mac_repo = tmp_path / "mac_repo"
+    (mac_repo / "tests").mkdir(parents=True)
+    for idx in range(42):
+        (mac_repo / f"tests/test_m{idx}.py").write_text("def test_ok() -> None:\n    assert True\n", encoding="utf-8")
+    monkeypatch.setattr(vfs.sys, "platform", "darwin")
+    monkeypatch.setattr(vfs.os, "cpu_count", lambda: 4)
+
+    def _forbid_pool(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("ProcessPoolExecutor(fork) must not be used on darwin")
+
+    monkeypatch.setattr(vfs, "ProcessPoolExecutor", _forbid_pool)
+    assert audit_tree(mac_repo) == []
 
 
 # ---------------------------------------------------------------------------
