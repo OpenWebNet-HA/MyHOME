@@ -609,7 +609,16 @@ GATEWAY_OPTIONS_SPECS: list[dict[str, object]] = [
         "selector": "Password",
         "default": "Blank *(keeps current)*",
         "limits": "OPEN numeric / HMAC-SHA1 (F455) / HMAC-SHA256",
-        "description": "In-place update of the OpenWebNet password without deleting the config entry (leave blank to keep the current password).",
+        "description": "In-place update of the OpenWebNet password without deleting the config entry (leave blank to keep the current password; re-enter if another field fails validation).",
+    },
+    {
+        "keys": ("clear_password",),
+        "option": "**Clear Stored Password**",
+        "key_cell": "`clear_password` *(clears `entry.data[\"password\"]` to `None`; not persisted)*",
+        "selector": "Boolean",
+        "default": "`False`",
+        "limits": "Shown only when a password is stored; cannot be combined with a new password",
+        "description": "Removes the stored OpenWebNet password (for example after adding Home Assistant to the gateway's open-LAN IP whitelist) without reflecting the credential.",
     },
     {
         "keys": ("name",),

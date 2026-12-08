@@ -19,6 +19,7 @@ from .const import (
     CONF_ADDRESS,
     CONF_AUTO_JOIN_STREAMING,
     CONF_BROADCAST_RESYNC,
+    CONF_CLEAR_PASSWORD,
     CONF_GENERATE_EVENTS,
     CONF_IGNORED_ADDRESSES,
     CONF_OWN_PASSWORD,
@@ -126,6 +127,7 @@ class MyhomeOptionsFlowHandler(
         if self.options is None:
             self._initialize_options()
         assert self.options is not None and self.data is not None
+        has_stored_password = bool(self.data.get(CONF_PASSWORD))
 
         if user_input is not None:
             self._validate_audio_decoders(user_input, errors)
@@ -160,6 +162,11 @@ class MyhomeOptionsFlowHandler(
                 )
             except ipaddress.AddressValueError:
                 errors[CONF_ADDRESS] = "invalid_ip"
+
+            submitted_password = user_input.get(CONF_OWN_PASSWORD)
+            clear_password = bool(user_input.get(CONF_CLEAR_PASSWORD, False))
+            if clear_password and submitted_password:
+                errors[CONF_OWN_PASSWORD] = "password_and_clear_conflict"
 
             if not errors:
                 self._apply_topology(user_input, errors)
@@ -202,10 +209,12 @@ class MyhomeOptionsFlowHandler(
                     _model_update = True
 
                 current_password = self.data.get(CONF_PASSWORD) or None
-                submitted_password = user_input.get(CONF_OWN_PASSWORD)
-                normalized_password = (
-                    submitted_password if submitted_password else current_password
-                )
+                if clear_password:
+                    normalized_password = None
+                elif submitted_password:
+                    normalized_password = submitted_password
+                else:
+                    normalized_password = current_password
                 _data_update = (
                     not (
                         self.data.get(CONF_HOST) == normalized_host
@@ -322,10 +331,30 @@ class MyhomeOptionsFlowHandler(
                 default=current_model,
             ): vol.Any(In(model_options), cv.string),
             vol.Optional(CONF_OWN_PASSWORD): vol.Maybe(_PASSWORD_SELECTOR),
+        }
+
+        if has_stored_password:
+            schema_dict[
+                vol.Optional(
+                    CONF_CLEAR_PASSWORD,
+                    description={
+                        "suggested_value": (
+                            bool(submitted.get(CONF_CLEAR_PASSWORD, False))
+                            if submitted is not None
+                            else False
+                        )
+                    },
+                    default=False,
+                )
+            ] = selector.BooleanSelector()
+
+        schema_dict[
             Required(
                 CONF_WORKER_COUNT,
                 description={"suggested_value": suggested_workers},
-            ): All(Coerce(int), Range(min=1, max=10)),
+            )
+        ] = All(Coerce(int), Range(min=1, max=10))
+        schema_dict[
             Required(
                 CONF_GENERATE_EVENTS,
                 description={
@@ -335,7 +364,9 @@ class MyhomeOptionsFlowHandler(
                         else self.options.get(CONF_GENERATE_EVENTS, False)
                     )
                 },
-            ): bool,
+            )
+        ] = bool
+        schema_dict[
             vol.Optional(
                 CONF_BROADCAST_RESYNC,
                 description={
@@ -346,7 +377,9 @@ class MyhomeOptionsFlowHandler(
                     )
                 },
                 default=True,
-            ): bool,
+            )
+        ] = bool
+        schema_dict[
             vol.Optional(
                 CONF_TRANSITION_MODE,
                 description={
@@ -358,25 +391,27 @@ class MyhomeOptionsFlowHandler(
                         )
                     )
                 },
-            ): selector.SelectSelector(
-                selector.SelectSelectorConfig(
-                    options=[  # type: ignore
-                        {
-                            "value": "software_stepped",
-                            "label": "software_stepped (recommended - reliable stepped fades)",
-                        },
-                        {
-                            "value": "native",
-                            "label": "native (pass through hardware speed param - only if your dimmers support it)",
-                        },
-                        {
-                            "value": "auto",
-                            "label": "auto (alias for software_stepped)",
-                        },
-                    ],
-                    mode=selector.SelectSelectorMode.DROPDOWN,
-                )
-            ),
+            )
+        ] = selector.SelectSelector(
+            selector.SelectSelectorConfig(
+                options=[  # type: ignore
+                    {
+                        "value": "software_stepped",
+                        "label": "software_stepped (recommended - reliable stepped fades)",
+                    },
+                    {
+                        "value": "native",
+                        "label": "native (pass through hardware speed param - only if your dimmers support it)",
+                    },
+                    {
+                        "value": "auto",
+                        "label": "auto (alias for software_stepped)",
+                    },
+                ],
+                mode=selector.SelectSelectorMode.DROPDOWN,
+            )
+        )
+        schema_dict[
             vol.Optional(
                 CONF_AUTO_JOIN_STREAMING,
                 description={
@@ -391,17 +426,23 @@ class MyhomeOptionsFlowHandler(
                     )
                 },
                 default=DEFAULT_AUTO_JOIN_STREAMING,
-            ): selector.BooleanSelector(),
+            )
+        ] = selector.BooleanSelector()
+        schema_dict[
             vol.Optional(
                 CONF_IGNORED_ADDRESSES,
                 description={"suggested_value": suggested_ignored},
-            ): vol.Maybe(
-                selector.TextSelector(selector.TextSelectorConfig(multiline=True))
-            ),
+            )
+        ] = vol.Maybe(
+            selector.TextSelector(selector.TextSelectorConfig(multiline=True))
+        )
+        schema_dict[
             vol.Optional(
                 CONF_STANDALONE_ZONES,
                 description={"suggested_value": suggested_standalone},
-            ): vol.Maybe(selector.TextSelector()),
+            )
+        ] = vol.Maybe(selector.TextSelector())
+        schema_dict[
             vol.Optional(
                 CONF_TUNER_PICTURES,
                 description={
@@ -414,10 +455,10 @@ class MyhomeOptionsFlowHandler(
                         or ""
                     )
                 },
-            ): vol.Maybe(
-                selector.TextSelector(selector.TextSelectorConfig(multiline=True))
-            ),
-        }
+            )
+        ] = vol.Maybe(
+            selector.TextSelector(selector.TextSelectorConfig(multiline=True))
+        )
 
         if not entry_is_follower(self.config_entry):
             schema_dict[

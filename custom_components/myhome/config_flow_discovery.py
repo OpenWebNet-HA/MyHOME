@@ -27,6 +27,7 @@ from OWNd.message import OWNGatewayCommand, OWNGatewayDiagnosticCommand, OWNSign
 from voluptuous import All, Coerce, Range, Required
 
 from .const import (
+    CONF_CLEAR_PASSWORD,
     CONF_DEVICE_TYPE,
     CONF_FIRMWARE,
     CONF_MANUFACTURER,
@@ -254,6 +255,7 @@ class ConfigFlowDiscoveryMixin:
     discovered_gateways: dict[str, dict[str, typing.Any]] | None
     _existing_entry: typing.Any
     _auth_refused_session: str | None = None
+    _password_step_submitted: bool = False
     _pending_entry: tuple[str, dict[str, typing.Any], dict[str, typing.Any]] | None
     _custom_address: str
     _custom_port: int
@@ -395,6 +397,8 @@ class ConfigFlowDiscoveryMixin:
         if entry is None:
             return self.async_abort(reason="unknown")  # type: ignore[attr-defined]
 
+        has_stored_password = bool(entry.data.get(CONF_PASSWORD))
+
         if user_input is not None:
             address = str(user_input.get(CONF_HOST, "")).strip()
             try:
@@ -410,11 +414,18 @@ class ConfigFlowDiscoveryMixin:
             except (ValueError, TypeError):
                 errors[CONF_PORT] = "invalid_port"
 
+            submitted_password = user_input.get(CONF_PASSWORD)
+            clear_password = bool(user_input.get(CONF_CLEAR_PASSWORD, False))
+            if clear_password and submitted_password:
+                errors[CONF_PASSWORD] = "password_and_clear_conflict"
+
             if not errors:
                 new_data = {**entry.data}
                 new_data[CONF_HOST] = address
                 new_data[CONF_PORT] = port
-                if submitted_password := user_input.get(CONF_PASSWORD):
+                if clear_password:
+                    new_data[CONF_PASSWORD] = None
+                elif submitted_password:
                     new_data[CONF_PASSWORD] = submitted_password
                 return self.async_update_reload_and_abort(  # type: ignore[attr-defined]
                     entry,
@@ -423,27 +434,40 @@ class ConfigFlowDiscoveryMixin:
                 )
 
         submitted = user_input if (errors and user_input is not None) else None
-        schema = flow_schema(
-            {
-                Required(
-                    CONF_HOST,
-                    default=(
-                        submitted.get(CONF_HOST, "")
-                        if submitted is not None
-                        else entry.data.get(CONF_HOST, "")
-                    ),
-                ): str,
-                Required(
-                    CONF_PORT,
-                    default=(
-                        submitted.get(CONF_PORT, 20000)
-                        if submitted is not None
-                        else entry.data.get(CONF_PORT, 20000)
-                    ),
-                ): All(Coerce(int), Range(min=1, max=65535)),
-                vol.Optional(CONF_PASSWORD): vol.Maybe(_PASSWORD_SELECTOR),
-            }
-        )
+        schema_dict: dict[typing.Any, typing.Any] = {
+            Required(
+                CONF_HOST,
+                default=(
+                    submitted.get(CONF_HOST, "")
+                    if submitted is not None
+                    else entry.data.get(CONF_HOST, "")
+                ),
+            ): str,
+            Required(
+                CONF_PORT,
+                default=(
+                    submitted.get(CONF_PORT, 20000)
+                    if submitted is not None
+                    else entry.data.get(CONF_PORT, 20000)
+                ),
+            ): All(Coerce(int), Range(min=1, max=65535)),
+            vol.Optional(CONF_PASSWORD): vol.Maybe(_PASSWORD_SELECTOR),
+        }
+        if has_stored_password:
+            schema_dict[
+                vol.Optional(
+                    CONF_CLEAR_PASSWORD,
+                    description={
+                        "suggested_value": (
+                            bool(submitted.get(CONF_CLEAR_PASSWORD, False))
+                            if submitted is not None
+                            else False
+                        )
+                    },
+                    default=False,
+                )
+            ] = selector.BooleanSelector()
+        schema = flow_schema(schema_dict)
 
         return self.async_show_form(  # type: ignore[attr-defined]
             step_id="reconfigure",
@@ -511,6 +535,9 @@ class ConfigFlowDiscoveryMixin:
 
         if errors is None:
             errors = {}
+
+        password_submitted = self._password_step_submitted
+        self._password_step_submitted = False
 
         gateway = self.gateway_handler
         assert gateway is not None
@@ -721,9 +748,12 @@ class ConfigFlowDiscoveryMixin:
                 msg,
             )
             if msg == "password_required":
+                if password_submitted:
+                    errors[CONF_OWN_PASSWORD] = "password_required"
+                    return await self.async_step_password(errors=errors)  # type: ignore
                 return await self.async_step_password()  # type: ignore
             elif msg in ("password_error", "password_retry"):
-                errors["password"] = msg
+                errors[CONF_OWN_PASSWORD] = msg
                 return await self.async_step_password(errors=errors)  # type: ignore
             else:
                 abort_reason = (
@@ -846,6 +876,7 @@ class ConfigFlowDiscoveryMixin:
 
         if user_input is not None:
             self.gateway_handler.password = str(user_input.get(CONF_OWN_PASSWORD) or "")
+            self._password_step_submitted = True
             return await self.async_step_test_connection()
 
         return self.async_show_form(  # type: ignore[attr-defined]
