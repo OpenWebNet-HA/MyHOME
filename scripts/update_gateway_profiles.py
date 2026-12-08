@@ -606,10 +606,10 @@ GATEWAY_OPTIONS_SPECS: list[dict[str, object]] = [
         "keys": ("password",),
         "option": "**Gateway Password**",
         "key_cell": "`password` *(writes `entry.data[\"password\"]`)*",
-        "selector": "String",
-        "default": "Current `password`",
+        "selector": "Password",
+        "default": "Blank *(keeps current)*",
         "limits": "OPEN numeric / HMAC-SHA1 (F455) / HMAC-SHA256",
-        "description": "In-place update of the OpenWebNet password without deleting the config entry.",
+        "description": "In-place update of the OpenWebNet password without deleting the config entry (leave blank to keep the current password).",
     },
     {
         "keys": ("name",),

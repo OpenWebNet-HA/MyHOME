@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import probatio
+from homeassistant import config_entries
 from homeassistant.const import CONF_HOST, CONF_NAME, CONF_PASSWORD, CONF_PORT
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
@@ -33,6 +34,7 @@ from custom_components.myhome.const import (
     CONF_IGNORED_ADDRESSES,
     CONF_OWN_PASSWORD,
     CONF_PRIMARY_GATEWAY,
+    CONF_REAPPLY_ACTUATOR_LOCKS,
     CONF_SOURCE_DEFAULT_FIELD,
     CONF_SOURCE_DEFAULTS,
     CONF_SOURCE_NAME,
@@ -66,6 +68,17 @@ def _serialized_fields(schema: Any) -> dict[str, dict[str, Any]]:
     return {field["name"]: field for field in fields}
 
 
+def _assert_masked_unfilled_password_field(field: dict[str, Any]) -> None:
+    """Assert a serialized password field uses TextSelectorType.PASSWORD with no reflected value."""
+    assert field["selector"] == {
+        "text": {"type": "password", "multiline": False, "multiple": False}
+    }
+    assert field["optional"] is True
+    assert field["allow_none"] is True
+    assert "default" not in field
+    assert "suggested_value" not in field.get("description", {})
+
+
 def _register_audio_zone(hass: HomeAssistant, entry: MockConfigEntry, zone: str = "21") -> None:
     """Register a WHO=16 media_player zone so environment routing options appear."""
     ent_reg = er.async_get(hass)
@@ -96,6 +109,7 @@ def _full_default_options(workers: int = 1) -> dict[str, Any]:
         CONF_WORKER_COUNT: workers,
         CONF_GENERATE_EVENTS: False,
         CONF_BROADCAST_RESYNC: True,
+        CONF_REAPPLY_ACTUATOR_LOCKS: False,
         CONF_TRANSITION_MODE: DEFAULT_TRANSITION_MODE,
         CONF_AUTO_JOIN_STREAMING: DEFAULT_AUTO_JOIN_STREAMING,
         CONF_IGNORED_ADDRESSES: [],
@@ -614,10 +628,10 @@ async def test_options_data_only_change_after_rejection_schedules_reload(
     assert entry.title == "F455 Gateway"
 
 
-async def test_reconfigure_submit2_and_cleared_password_after_rejection(
+async def test_reconfigure_password_selector_no_reflection_and_blank_keeps_existing(
     hass: HomeAssistant,
 ) -> None:
-    """Reconfigure clears stored password when CONF_PASSWORD is omitted (real ha-form payload), '', or None."""
+    """Reconfigure masks password, never reflects stored or submitted passwords, and keeps existing password on blank submit."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         title="F454 Gateway",
@@ -639,14 +653,15 @@ async def test_reconfigure_submit2_and_cleared_password_after_rejection(
     )
     assert init["type"] == FlowResultType.FORM
     init_ser = _serialized_fields(init["data_schema"])
-    assert init_ser[CONF_PASSWORD]["description"]["suggested_value"] == "12345"
+    _assert_masked_unfilled_password_field(init_ser[CONF_PASSWORD])
 
-    # Submit 1 (real ha-form payload): clearing an optional string omits CONF_PASSWORD from user_input.
+    # Submit 1 (with invalid IP + newly typed password): host/port are preserved, password is NOT reflected.
     rejected = await hass.config_entries.flow.async_configure(
         init["flow_id"],
         user_input={
             CONF_HOST: "not-an-ip",
             CONF_PORT: 20005,
+            CONF_PASSWORD: "typed-new-secret",
         },
     )
     assert rejected["type"] == FlowResultType.FORM
@@ -654,11 +669,11 @@ async def test_reconfigure_submit2_and_cleared_password_after_rejection(
     serialized = _serialized_fields(rejected["data_schema"])
     assert serialized[CONF_HOST]["default"] == "not-an-ip"
     assert serialized[CONF_PORT]["default"] == 20005
-    assert serialized[CONF_PASSWORD]["description"]["suggested_value"] == ""
+    _assert_masked_unfilled_password_field(serialized[CONF_PASSWORD])
     assert entry.data[CONF_HOST] == "192.0.2.40"
     assert entry.data[CONF_PASSWORD] == "12345"
 
-    # Submit 2 (real ha-form payload): fix IP while leaving password empty (CONF_PASSWORD still omitted).
+    # Submit 2 (real ha-form payload): fix IP while leaving password blank (CONF_PASSWORD omitted) -> keeps existing password.
     with patch(
         "homeassistant.config_entries.ConfigEntries.async_reload", return_value=True
     ):
@@ -675,13 +690,10 @@ async def test_reconfigure_submit2_and_cleared_password_after_rejection(
     assert accepted["reason"] == "reconfigure_successful"
     assert entry.data[CONF_HOST] == "192.0.2.88"
     assert entry.data[CONF_PORT] == 20005
-    assert entry.data[CONF_PASSWORD] is None
+    assert entry.data[CONF_PASSWORD] == "12345"
 
-    # Untouched password is kept, single-submit omitted key clears to None, and "" / None also clear to None.
-    hass.config_entries.async_update_entry(
-        entry, data={**entry.data, CONF_PASSWORD: "77777"}
-    )
-    keep_init = await hass.config_entries.flow.async_init(
+    # Non-empty password updates entry.data[CONF_PASSWORD].
+    upd_init = await hass.config_entries.flow.async_init(
         DOMAIN,
         context={"source": "reconfigure", "entry_id": entry.entry_id},
     )
@@ -689,8 +701,8 @@ async def test_reconfigure_submit2_and_cleared_password_after_rejection(
         "homeassistant.config_entries.ConfigEntries.async_reload",
         return_value=True,
     ):
-        keep_done = await hass.config_entries.flow.async_configure(
-            keep_init["flow_id"],
+        upd_done = await hass.config_entries.flow.async_configure(
+            upd_init["flow_id"],
             user_input={
                 CONF_HOST: "192.0.2.90",
                 CONF_PORT: 20000,
@@ -698,10 +710,11 @@ async def test_reconfigure_submit2_and_cleared_password_after_rejection(
             },
         )
         await hass.async_block_till_done()
-    assert keep_done["type"] == FlowResultType.ABORT
+    assert upd_done["type"] == FlowResultType.ABORT
     assert entry.data[CONF_PASSWORD] == "77777"
 
-    for clear_payload in ({}, {CONF_PASSWORD: ""}, {CONF_PASSWORD: None}):
+    # Omitted key, empty string, and None all preserve the existing password.
+    for blank_payload in ({}, {CONF_PASSWORD: ""}, {CONF_PASSWORD: None}):
         hass.config_entries.async_update_entry(
             entry, data={**entry.data, CONF_PASSWORD: "99999"}
         )
@@ -718,13 +731,32 @@ async def test_reconfigure_submit2_and_cleared_password_after_rejection(
                 user_input={
                     CONF_HOST: "192.0.2.89",
                     CONF_PORT: 20000,
-                    **clear_payload,
+                    **blank_payload,
                 },
             )
             await hass.async_block_till_done()
         assert re_done["type"] == FlowResultType.ABORT
         assert re_done["reason"] == "reconfigure_successful"
-        assert entry.data[CONF_PASSWORD] is None
+        assert entry.data[CONF_PASSWORD] == "99999"
+
+    # Entry with no stored password stays None on blank submit and accepts setting one later.
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, CONF_PASSWORD: None}
+    )
+    none_init = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": "reconfigure", "entry_id": entry.entry_id},
+    )
+    with patch(
+        "homeassistant.config_entries.ConfigEntries.async_reload", return_value=True
+    ):
+        none_done = await hass.config_entries.flow.async_configure(
+            none_init["flow_id"],
+            user_input={CONF_HOST: "192.0.2.91", CONF_PORT: 20000},
+        )
+        await hass.async_block_till_done()
+    assert none_done["type"] == FlowResultType.ABORT
+    assert entry.data[CONF_PASSWORD] is None
 
 
 async def test_topology_cleared_primary_gateway_not_resurrected_and_rejected_on_follower(
@@ -1026,10 +1058,10 @@ async def test_async_step_custom_preserves_zero_and_custom_port_on_invalid_ip(
     )
 
 
-async def test_options_clearing_password_via_omitted_or_empty_string_persists_none(
+async def test_options_password_selector_no_reflection_and_blank_keeps_existing(
     hass: HomeAssistant,
 ) -> None:
-    """Options flow normalizes cleared CONF_OWN_PASSWORD (omitted or '') to None and schedules reload on data-only change."""
+    """Options flow masks password, never reflects stored/submitted values, keeps password on blank submit, and reloads on password update."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         title="F454 Gateway",
@@ -1045,28 +1077,28 @@ async def test_options_clearing_password_via_omitted_or_empty_string_persists_no
     )
     entry.add_to_hass(hass)
 
-    for clear_payload in ({}, {CONF_OWN_PASSWORD: ""}):
-        hass.config_entries.async_update_entry(
-            entry, data={**entry.data, CONF_PASSWORD: "12345"}
-        )
+    for blank_payload in ({}, {CONF_OWN_PASSWORD: ""}, {CONF_OWN_PASSWORD: None}):
         init = await hass.config_entries.options.async_init(entry.entry_id)
-        init = await hass.config_entries.options.async_configure(init["flow_id"], {"next_step_id": "user"})
+        init = await hass.config_entries.options.async_configure(
+            init["flow_id"], {"next_step_id": "user"}
+        )
+        assert init["type"] == FlowResultType.FORM
+        _assert_masked_unfilled_password_field(
+            _serialized_fields(init["data_schema"])[CONF_OWN_PASSWORD]
+        )
         rejected = await hass.config_entries.options.async_configure(
             init["flow_id"],
             user_input={
                 CONF_ADDRESS: "bad-ip",
                 CONF_WORKER_COUNT: 1,
                 CONF_GENERATE_EVENTS: False,
-                **clear_payload,
+                **blank_payload,
             },
         )
         assert rejected["type"] == FlowResultType.FORM
         assert rejected["errors"] == {CONF_ADDRESS: "invalid_ip"}
-        assert (
-            _serialized_fields(rejected["data_schema"])[CONF_OWN_PASSWORD][
-                "description"
-            ]["suggested_value"]
-            == ""
+        _assert_masked_unfilled_password_field(
+            _serialized_fields(rejected["data_schema"])[CONF_OWN_PASSWORD]
         )
         assert entry.data[CONF_PASSWORD] == "12345"
 
@@ -1079,14 +1111,180 @@ async def test_options_clearing_password_via_omitted_or_empty_string_persists_no
                     CONF_ADDRESS: "192.0.2.40",
                     CONF_WORKER_COUNT: 1,
                     CONF_GENERATE_EVENTS: False,
-                    **clear_payload,
+                    **blank_payload,
                 },
             )
             await hass.async_block_till_done()
 
         assert accepted["type"] == FlowResultType.CREATE_ENTRY
-        assert entry.data[CONF_PASSWORD] is None
-        mock_schedule_reload.assert_called_once_with(entry.entry_id)
+        assert entry.data[CONF_PASSWORD] == "12345"
+        mock_schedule_reload.assert_not_called()
+
+    # Providing a new password does not reflect it on validation error, and triggers data-only reload when saved.
+    init2 = await hass.config_entries.options.async_init(entry.entry_id)
+    init2 = await hass.config_entries.options.async_configure(
+        init2["flow_id"], {"next_step_id": "user"}
+    )
+    assert init2["type"] == FlowResultType.FORM
+    rejected2 = await hass.config_entries.options.async_configure(
+        init2["flow_id"],
+        user_input={
+            CONF_ADDRESS: "bad-ip",
+            CONF_WORKER_COUNT: 1,
+            CONF_GENERATE_EVENTS: False,
+            CONF_OWN_PASSWORD: "new-secret",
+        },
+    )
+    assert rejected2["type"] == FlowResultType.FORM
+    assert rejected2["errors"] == {CONF_ADDRESS: "invalid_ip"}
+    _assert_masked_unfilled_password_field(
+        _serialized_fields(rejected2["data_schema"])[CONF_OWN_PASSWORD]
+    )
+
+    with patch.object(
+        hass.config_entries, "async_schedule_reload"
+    ) as mock_schedule_reload:
+        accepted2 = await hass.config_entries.options.async_configure(
+            rejected2["flow_id"],
+            user_input={
+                CONF_ADDRESS: "192.0.2.40",
+                CONF_WORKER_COUNT: 1,
+                CONF_GENERATE_EVENTS: False,
+                CONF_OWN_PASSWORD: "new-secret",
+            },
+        )
+        await hass.async_block_till_done()
+
+    assert accepted2["type"] == FlowResultType.CREATE_ENTRY
+    assert entry.data[CONF_PASSWORD] == "new-secret"
+    mock_schedule_reload.assert_called_once_with(entry.entry_id)
+
+
+async def test_password_step_selector_no_reflection_and_blank_payloads(
+    hass: HomeAssistant,
+) -> None:
+    """Password step (initial setup + reauth) uses TextSelectorType.PASSWORD, never pre-fills stored/default/failed passwords, and handles empty payloads cleanly."""
+    # 1. Initial setup: password_required -> password form has NO 12345 default; empty {}, "", None normalize to None; password_error never reflects typed secret.
+    with (
+        patch("custom_components.myhome.config_flow.find_gateways", return_value=[]),
+        patch("custom_components.myhome.config_flow.get_gateway", return_value=None),
+        patch(
+            "custom_components.myhome.config_flow.OWNSession.test_connection",
+            side_effect=[
+                {"Success": False, "Message": "password_required"},
+                {"Success": False, "Message": "password_error"},
+                {"Success": False, "Message": "password_required"},
+                {"Success": False, "Message": "password_required"},
+                {"Success": True},
+            ],
+        ),
+        patch(
+            "custom_components.myhome.config_flow.identify_gateway",
+            AsyncMock(return_value=(None, None, None)),
+        ),
+        patch("custom_components.myhome.async_setup_entry", return_value=True),
+    ):
+        r0 = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": config_entries.SOURCE_USER}
+        )
+        r1 = await hass.config_entries.flow.async_configure(
+            r0["flow_id"], {"serial": "00:00:00:00:00:00"}
+        )
+        r2 = await hass.config_entries.flow.async_configure(
+            r1["flow_id"], {"address": "192.0.2.55", "port": 20000}
+        )
+        r3 = await hass.config_entries.flow.async_configure(
+            r2["flow_id"], {"serialNumber": "00:03:50:55:55:55", "modelName": "F454"}
+        )
+        assert r3["type"] == FlowResultType.FORM
+        assert r3["step_id"] == "password"
+        _assert_masked_unfilled_password_field(
+            _serialized_fields(r3["data_schema"])[CONF_OWN_PASSWORD]
+        )
+
+        # Wrong password retry must NOT reflect the failed attempt.
+        r4 = await hass.config_entries.flow.async_configure(
+            r3["flow_id"], {CONF_OWN_PASSWORD: "wrong-attempt"}
+        )
+        assert r4["type"] == FlowResultType.FORM
+        assert r4["step_id"] == "password"
+        assert r4["errors"] == {CONF_OWN_PASSWORD: "password_error"}
+        _assert_masked_unfilled_password_field(
+            _serialized_fields(r4["data_schema"])[CONF_OWN_PASSWORD]
+        )
+
+        # Omitted key {} (real ha-form empty optional) and explicit None must NOT raise or store "None".
+        r5 = await hass.config_entries.flow.async_configure(r4["flow_id"], {})
+        assert r5["type"] == FlowResultType.FORM
+        assert r5["step_id"] == "password"
+        r6 = await hass.config_entries.flow.async_configure(
+            r5["flow_id"], {CONF_OWN_PASSWORD: None}
+        )
+        assert r6["type"] == FlowResultType.FORM
+        assert r6["step_id"] == "password"
+
+        # Final empty submit succeeds and stores None (not "None").
+        r7 = await hass.config_entries.flow.async_configure(r6["flow_id"], {})
+        assert r7["type"] == FlowResultType.CREATE_ENTRY
+        assert r7["data"][CONF_PASSWORD] is None
+
+    # 2. Reauth: stored password must NEVER be reflected on init or after a failed attempt.
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="F454 Gateway",
+        data={
+            CONF_HOST: "192.0.2.56",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: "super-secret-stored",
+            "mac": "00:03:50:56:56:56",
+            CONF_NAME: "F454",
+        },
+        unique_id="00:03:50:56:56:56",
+    )
+    entry.add_to_hass(hass)
+
+    reauth_init = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={
+            "source": config_entries.SOURCE_REAUTH,
+            "entry_id": entry.entry_id,
+            "unique_id": entry.unique_id,
+        },
+        data=entry.data,
+    )
+    assert reauth_init["type"] == FlowResultType.FORM
+    assert reauth_init["step_id"] == "password"
+    _assert_masked_unfilled_password_field(
+        _serialized_fields(reauth_init["data_schema"])[CONF_OWN_PASSWORD]
+    )
+
+    with (
+        patch(
+            "custom_components.myhome.config_flow.OWNSession.test_connection",
+            side_effect=[
+                {"Success": False, "Message": "password_error"},
+                {"Success": True, "Message": None},
+            ],
+        ),
+        patch.object(hass.config_entries, "async_reload", return_value=True),
+    ):
+        reauth_err = await hass.config_entries.flow.async_configure(
+            reauth_init["flow_id"], {CONF_OWN_PASSWORD: "wrong-reauth-try"}
+        )
+        assert reauth_err["type"] == FlowResultType.FORM
+        assert reauth_err["step_id"] == "password"
+        _assert_masked_unfilled_password_field(
+            _serialized_fields(reauth_err["data_schema"])[CONF_OWN_PASSWORD]
+        )
+
+        reauth_ok = await hass.config_entries.flow.async_configure(
+            reauth_err["flow_id"], {CONF_OWN_PASSWORD: "rotated-secret"}
+        )
+        await hass.async_block_till_done()
+
+    assert reauth_ok["type"] == FlowResultType.ABORT
+    assert reauth_ok["reason"] == "reauth_successful"
+    assert entry.data[CONF_PASSWORD] == "rotated-secret"
 
 
 async def test_options_f454_to_mh200n_submit2_recovery(

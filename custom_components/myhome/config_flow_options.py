@@ -45,6 +45,10 @@ from .topology import (
 from .typing_compat import flow_schema
 from .where_grammar import validate_standalone_zones
 
+_PASSWORD_SELECTOR = selector.TextSelector(
+    selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+)
+
 
 class MyhomeOptionsFlowHandler(
     OptionsFlowAudioMixin, OptionsFlowTopologyMixin, OptionsFlowWithReload
@@ -197,12 +201,15 @@ class MyhomeOptionsFlowHandler(
                     self.data["model_source"] = IDENTIFICATION_MANUAL
                     _model_update = True
 
-                normalized_password = user_input.get(CONF_OWN_PASSWORD) or None
+                current_password = self.data.get(CONF_PASSWORD) or None
+                submitted_password = user_input.get(CONF_OWN_PASSWORD)
+                normalized_password = (
+                    submitted_password if submitted_password else current_password
+                )
                 _data_update = (
                     not (
                         self.data.get(CONF_HOST) == normalized_host
-                        and (self.data.get(CONF_PASSWORD) or None)
-                        == normalized_password
+                        and current_password == normalized_password
                     )
                     or _model_update
                 )
@@ -314,16 +321,7 @@ class MyhomeOptionsFlowHandler(
                 CONF_NAME,
                 default=current_model,
             ): vol.Any(In(model_options), cv.string),
-            vol.Optional(
-                CONF_OWN_PASSWORD,
-                description={
-                    "suggested_value": (
-                        submitted.get(CONF_OWN_PASSWORD) or ""
-                        if submitted is not None
-                        else (self.data.get(CONF_PASSWORD) or "")
-                    )
-                },
-            ): vol.Maybe(str),
+            vol.Optional(CONF_OWN_PASSWORD): vol.Maybe(_PASSWORD_SELECTOR),
             Required(
                 CONF_WORKER_COUNT,
                 description={"suggested_value": suggested_workers},

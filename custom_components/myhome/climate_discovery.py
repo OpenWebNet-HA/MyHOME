@@ -59,6 +59,7 @@ from .discovery import (
     prune_entity,
 )
 from .expose import is_exposed_on_bus
+from .migrate import can_remove_entry_device
 from .myhome_device import MyHOMEEntity
 from .where_grammar import (
     canonical_central_zone,
@@ -710,7 +711,10 @@ class ZoneDiscovery:
         for src_dev_id in source_device_ids:
             if src_dev_id == cu_device.id:
                 continue
-            if devices.async_get(src_dev_id) is not None and not er.async_entries_for_device(
+            src_dev = devices.async_get(src_dev_id)
+            if can_remove_entry_device(
+                src_dev, self._config_entry.entry_id
+            ) and not er.async_entries_for_device(
                 registry, src_dev_id, include_disabled_entities=True
             ):
                 devices.async_remove_device(src_dev_id)
@@ -983,7 +987,10 @@ class ZoneDiscovery:
                 registry.async_remove(entry.entity_id)
                 if removed_device_id:
                     devices = dr.async_get(self._hass)
-                    if devices.async_get(removed_device_id) is not None and not er.async_entries_for_device(
+                    removed_dev = devices.async_get(removed_device_id)
+                    if can_remove_entry_device(
+                        removed_dev, self._config_entry.entry_id
+                    ) and not er.async_entries_for_device(
                         registry, removed_device_id, include_disabled_entities=True
                     ):
                         devices.async_remove_device(removed_device_id)

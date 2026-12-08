@@ -35,13 +35,17 @@ from homeassistant.const import (
     STATE_OPENING,
     STATE_UNAVAILABLE,
 )
-from homeassistant.core import CALLBACK_TYPE, HassJob, HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, HassJob, HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_platform
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
+from homeassistant.helpers import service as service_helper
+from homeassistant.helpers.dispatcher import (
+    async_dispatcher_connect,
+    async_dispatcher_send,
+)
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import (
     async_call_later,
@@ -213,6 +217,7 @@ from .repairs import (
     async_delete_cover_cutoff_issue,
     async_sync_legacy_cover_cutoff_issues,
 )
+from .typing_compat import as_any
 from .where_grammar import (
     automation_dim10_info,
     canonical_point_spelling,
@@ -703,6 +708,59 @@ def async_sync_cover_calibration_issues(
     async_sync_legacy_cover_cutoff_issues(hass, config_entry.entry_id, flagged)
 
 
+class _AdminPlatformEntityServiceRegistrar:
+    """Register admin-only platform entity services across HA 2026.8 and HA >= 2026.9."""
+
+    def __init__(self, platform: entity_platform.EntityPlatform) -> None:
+        self._platform = platform
+
+    def async_register_platform_entity_service(
+        self,
+        hass: HomeAssistant,
+        service_domain: str,
+        service_name: str,
+        *,
+        entity_domain: str,
+        schema: Any,
+        func: str,
+    ) -> None:
+        """Register an entity service requiring an administrator user (or system context)."""
+        if hass.services.has_service(service_domain, service_name):
+            return
+        if (
+            "admin_only"
+            in inspect.signature(
+                service_helper.async_register_platform_entity_service
+            ).parameters
+        ):
+            service_helper.async_register_platform_entity_service(
+                hass,
+                service_domain,
+                service_name,
+                admin_only=True,
+                entity_domain=entity_domain,
+                schema=schema,
+                func=func,
+            )
+            return
+
+        async def _handle_admin_entity_service(call: ServiceCall) -> None:
+            await service_helper.entity_service_call(
+                hass,
+                self._platform.domain_platform_entities,
+                func,
+                call,
+            )
+
+        service_helper.async_register_admin_service(
+            hass,
+            service_domain,
+            service_name,
+            _handle_admin_entity_service,
+            schema=as_any(cv.make_entity_service_schema(schema)),
+        )
+
+
 async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
     """Set up the covers of a gateway: WHO=2 shutters and WHO=1 impulse covers."""
     from .cover_scope import CoverFamily, CoverScope, MyHOMEScopeCover
@@ -886,16 +944,30 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
 
     platform = entity_platform.current_platform.get()
     if platform is not None:
-        platform.async_register_entity_service(SERVICE_CALIBRATE_COVER, {}, "async_calibrate")
-        platform.async_register_entity_service(
-            SERVICE_SET_COVER_TRAVEL_TIME,
-            SCHEMA_SET_COVER_TRAVEL_TIME,  # type: ignore
-            "async_set_travel_time",
+        admin_entity_services = _AdminPlatformEntityServiceRegistrar(platform)
+        admin_entity_services.async_register_platform_entity_service(
+            hass,
+            DOMAIN,
+            SERVICE_CALIBRATE_COVER,
+            entity_domain=PLATFORM,
+            schema=as_any({}),
+            func="async_calibrate",
         )
-        platform.async_register_entity_service(
+        admin_entity_services.async_register_platform_entity_service(
+            hass,
+            DOMAIN,
+            SERVICE_SET_COVER_TRAVEL_TIME,
+            entity_domain=PLATFORM,
+            schema=as_any(SCHEMA_SET_COVER_TRAVEL_TIME),
+            func="async_set_travel_time",
+        )
+        admin_entity_services.async_register_platform_entity_service(
+            hass,
+            DOMAIN,
             SERVICE_RESET_COVER_TRAVEL_TIME,
-            {},
-            "async_reset_travel_time",
+            entity_domain=PLATFORM,
+            schema=as_any({}),
+            func="async_reset_travel_time",
         )
         platform.async_register_entity_service(
             SERVICE_CANCEL_COVER_REQUEST,
