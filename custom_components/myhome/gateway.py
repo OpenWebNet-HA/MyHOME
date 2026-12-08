@@ -259,7 +259,7 @@ DISCOVERY_REQUESTS: tuple[tuple[int, str], ...] = (
     (18, "*#18*51*51##"),
     (18, "*#18*51*113##"),
 )
-# General speaker status query for WHO=22-only gateways (MyHomeServer1, 3488, F460, F461).
+# General speaker status query for WHO=22-only gateways (MyHomeServer1, 3488, F461; loopback F460).
 # QEMU-verified across 6 firmwares: emits $04B500808F\r (byte-identical to *#16*0*5##).
 # Kept outside DISCOVERY_REQUESTS so WHO=16/dual-stack gateways and profile tables stay unchanged.
 WHO22_GENERAL_STATUS_REQUEST = "*#22*5#3#0#0*12##"
@@ -2106,13 +2106,10 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         """Return True when the startup sweep should query WHO=22 speaker amplifiers."""
         if not who22_zones_enabled(self):
             return False
-        if getattr(self, "is_follower", False) is True and 22 not in getattr(
-            self, "delegated_whos", set()
-        ):
-            return False
-        if 22 in getattr(self, "delegated_away_whos", set()):
-            return False
-        return self._profile_supports_who_tx(22)
+        return not (
+            getattr(self, "is_follower", False) is True
+            and 22 not in getattr(self, "delegated_whos", set())
+        )
 
     def _discovery_frames(self) -> list[str]:
         """The startup general requests this gateway sends, after topology and profile gates."""

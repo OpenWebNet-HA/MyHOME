@@ -156,6 +156,7 @@ from .media_player_routing import (
 from .myhome_device import bind_entity_lifecycle
 from .sound_source import (
     MyHOMESoundSource,
+    is_who_remote_blocked,
     parse_station_slot,
     source_address,
     uses_who22_commands,
@@ -628,7 +629,11 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         # restart, whatever the amplifier is doing. Gateways that do send it
         # get one frame for all zones instead of one per zone.
         active_who = 22 if self._uses_who22_commands() else 16
-        if not self._has_been_removed and not self._gateway_handler.profile_supports_who(active_who):
+        if (
+            not self._has_been_removed
+            and not self._gateway_handler.profile_supports_who(active_who)
+            and not is_who_remote_blocked(self._gateway_handler, active_who)
+        ):
             await self.async_update()
 
     async def async_will_remove_from_hass(self) -> None:
@@ -1000,16 +1005,21 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
             wake_gen = self._wake_off_gen
             self._wake_off_sent_at = time.monotonic()
             self._wake_off_pending = True
+            fallback_gen: int | None = None
             try:
                 # No pause between the two: the command worker waits for the
                 # gateway's ACK (~0.8 s per audio frame) after each frame.
                 written = await self._gateway_handler.send(self._cmd_turn_off())
                 self._stamp_wake_echo_when_written(written, wake_gen)
-                await self._gateway_handler.send(self._cmd_turn_on())
+                fallback_gen = self._arm_fallback_area_echo()
+                on_written = await self._gateway_handler.send(self._cmd_turn_on())
+                self._stamp_fallback_area_echo_when_written(on_written, fallback_gen)
             except BaseException:
                 if self._wake_off_gen == wake_gen:
                     self._parked = was_parked  # cancelled mid-wake: the amplifier is not on
                     self._clear_wake_echo()
+                if fallback_gen is not None:
+                    self._clear_fallback_area_echo(fallback_gen)
                 raise
             self._attr_state = MediaPlayerState.ON
         self._wake_pending = False
@@ -1303,6 +1313,69 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         window = _WAKE_ECHO_PENDING_CAP if self._wake_off_pending else _WAKE_ECHO_WINDOW
         return time.monotonic() - sent < window
 
+    def _arm_fallback_area_echo(self) -> int | None:
+        """Open a short self-echo window when WHO=22 power-on uses placeholder area 1."""
+        if not self._uses_who22_fallback_area():
+            return None
+        self._fallback_area_gen += 1
+        self._fallback_area_sent_at = time.monotonic()
+        self._fallback_area_pending = True
+        return self._fallback_area_gen
+
+    def _clear_fallback_area_echo(self, gen: int) -> None:
+        """Invalidate the fallback area-1 turn-on echo window if ``gen`` is still current."""
+        if self._fallback_area_gen != gen:
+            return
+        self._fallback_area_gen += 1
+        self._fallback_area_pending = False
+        self._fallback_area_sent_at = None
+
+    def _stamp_fallback_area_echo_when_written(
+        self, written: Any, gen: int | None
+    ) -> None:
+        """Anchor the fallback area-1 echo window when the ON frame is written, or clear on failure."""
+        if gen is None:
+            return
+        if not isinstance(written, asyncio.Future):
+            if self._fallback_area_gen == gen:
+                self._fallback_area_pending = False
+                self._fallback_area_sent_at = time.monotonic()
+            return
+
+        def _on_written(fut: asyncio.Future[float]) -> None:
+            if self._fallback_area_gen != gen:
+                return
+            self._fallback_area_pending = False
+            if (
+                fut.cancelled()
+                or fut.exception() is not None
+                or getattr(fut, "_not_written", False)
+                or getattr(fut, "_gateway_nack", False)
+                or getattr(fut, "_no_answer", False)
+            ):
+                self._fallback_area_sent_at = None
+            else:
+                self._fallback_area_sent_at = fut.result()
+
+        written.add_done_callback(_on_written)
+
+    def _is_fallback_area_echo(
+        self, message: OWNSoundEvent | OWNSoundDiffusionEvent
+    ) -> bool:
+        """Return ``True`` when ``message`` is our own area-1 fallback turn-on echo."""
+        sent = self._fallback_area_sent_at
+        if sent is None:
+            return False
+        window = (
+            _WAKE_ECHO_PENDING_CAP
+            if self._fallback_area_pending
+            else _WAKE_ECHO_WINDOW
+        )
+        if time.monotonic() - sent >= window:
+            return False
+        what = getattr(message, "what", getattr(message, "_what", None))
+        return what == 1 and getattr(message, "output_area", None) == 1
+
     @callback
     def handle_event(self, message: OWNSoundEvent | OWNSoundDiffusionEvent) -> None:
         """Handle incoming state updates directly from the bus."""
@@ -1321,6 +1394,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
             not self._announcing
             and str(getattr(message, "who", "")) == "22"
             and getattr(message, "target_type", None) not in ("source", "all_sources")
+            and not self._is_fallback_area_echo(message)
         ):
             learned_area = getattr(message, "output_area", None)
             if not (

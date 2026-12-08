@@ -96,6 +96,9 @@ class ZoneBase(MyHOMEEntity, MediaPlayerEntity):
         self._wake_off_sent_at: float | None = None  # monotonic time of the wake sequence's OFF
         self._wake_off_pending: bool = False  # True until wake OFF delivery future resolves
         self._wake_off_gen: int = 0  # generation counter invalidating stale wake OFF futures
+        self._fallback_area_sent_at: float | None = None  # monotonic time of area-1 fallback WHO=22 ON
+        self._fallback_area_pending: bool = False  # True until fallback ON delivery future resolves
+        self._fallback_area_gen: int = 0  # generation counter invalidating stale fallback ON futures
         self._dropping_decoder: bool = False  # guard flag — prevents overlapping source-change drops
         self._teardown_lock: asyncio.Lock = asyncio.Lock()  # serialises per-zone teardown & claim
         self._claim_gen: int = 0  # generation counter guarding failure release against reclaim
@@ -131,8 +134,16 @@ class ZoneBase(MyHOMEEntity, MediaPlayerEntity):
         return self._where
 
     def _uses_who22_commands(self) -> bool:
-        """Return True when this zone uses WHO=22 commands (MyHomeServer1, 3488, F460, F461)."""
+        """Return True when this zone uses WHO=22 commands (MyHomeServer1, 3488, F461; loopback F460)."""
         return self._who == "22"
+
+    def _uses_who22_fallback_area(self) -> bool:
+        """Return True when WHO=22 power-on falls back to placeholder output area 1."""
+        return (
+            self._uses_who22_commands()
+            and self._who22_output_area is None
+            and zone_environment(self._where) in (None, "0")
+        )
 
     def _who22_speaker_addr(self) -> str:
         """Return the WHO=22 speaker address ``3#A#P`` for this zone."""

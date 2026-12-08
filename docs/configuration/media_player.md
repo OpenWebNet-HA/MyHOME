@@ -6,7 +6,7 @@ This guide explains how to configure and automate the BTicino / Legrand **Diffus
 
 ## 🎵 Subsystem Architecture
 
-In MyHOME systems, multi-room audio is managed by dedicated hardware analog matrices, room amplifiers, and FM tuner sources communicating over the SCS bus using **OpenWebNet `WHO = 16`** and **`WHO = 22`**. `WHO = 16` and dual-stack gateways control amplifier zones and matrix routing over `WHO = 16` with `WHO = 22` active-source area tracking; `WHO = 22`-only gateways (`MyHomeServer1`, `F461`, `F460`, `3488`) run full room amplifier zone discovery, power, volume, 2-frame immediate-ACK matrix routing, Dynamic Proxy streaming, speaker groups, and native announcements natively over `WHO = 22`; and F500/F500N FM RDS tuners support full control and telemetry across both `WHO = 16` and `WHO = 22`.
+In MyHOME systems, multi-room audio is managed by dedicated hardware analog matrices, room amplifiers, and FM tuner sources communicating over the SCS bus using **OpenWebNet `WHO = 16`** and **`WHO = 22`**. `WHO = 16` and dual-stack gateways control amplifier zones and matrix routing over `WHO = 16` with `WHO = 22` active-source area tracking; `WHO = 22`-only gateways (`MyHomeServer1`, `F461`, `3488`; stock `F460` blocks `WHO = 22` over LAN via `BlockWho` and is unsupported over LAN) run full room amplifier zone discovery, power, volume, 2-frame immediate-ACK matrix routing, Dynamic Proxy streaming, speaker groups, and native announcements natively over `WHO = 22`; and F500/F500N FM RDS tuners support full control and telemetry across both `WHO = 16` and `WHO = 22`.
 
 ### Supported Hardware
 - **Audio Matrix**: F441, F441M (4 stereo source inputs S1–S4, up to 8 independent stereo room amplifier environment outputs over the 2-wire SCS bus)
@@ -501,7 +501,7 @@ This works across all three standard Home Assistant announcement entry points:
 - **`myhome.announce` action**: single-call multi-zone announcements with optional TTS synthesis, chime prepending (`pre_announce_url`), leading silence (`lead_in_ms`), temporary volume override, and guaranteed hardware restore — also ready to use with the [House Intercom Panel recipe](lovelace_recipes.md#recipe-8-house-intercom-panel) and the `doorbell_audio_announcement.yaml` automation blueprint.
 
 > [!NOTE]
-> **`WHO = 16` and `WHO = 22`-Only Gateway Support**: Native announcements (`MEDIA_ANNOUNCE` and `myhome.announce`) work identically on `WHO = 16` / dual-stack gateways and on `WHO = 22`-only gateways (`MyHomeServer1`, `F461`, `F460`, `3488`) using immediate-ACK `WHO = 22` power, volume, and 2-frame matrix routing commands. On a shared bus where `WHO = 16` is delegated away to a `WHO = 16` secondary gateway, room zones remain on `WHO = 16` to prevent duplicate entities (see [WHO = 22 Room Amplifier Zones](#who-22-room-amplifier-zones-myhomeserver1-f461-f460-3488)).
+> **`WHO = 16` and `WHO = 22`-Only Gateway Support**: Native announcements (`MEDIA_ANNOUNCE` and `myhome.announce`) work identically on `WHO = 16` / dual-stack gateways and on `WHO = 22`-only gateways (`MyHomeServer1`, `F461`, `3488`; stock `F460` blocks `WHO = 22` over LAN via `BlockWho`) using immediate-ACK `WHO = 22` power, volume, and 2-frame matrix routing commands. On a shared bus where `WHO = 16` or `WHO = 22` is delegated away to a secondary gateway, room zones remain on that secondary to prevent duplicate entities (see [WHO = 22 Room Amplifier Zones](#who-22-room-amplifier-zones-myhomeserver1-f461-3488)).
 
 ### Announcement State Machine
 
@@ -759,12 +759,12 @@ In installations equipped with both BTicino Sound Diffusion (F441/F441M, WHO = 1
 
 ---
 
-<a id="who-22-room-amplifier-zones-myhomeserver1-f461-f460-3488"></a>
-## 🎛️ WHO = 22 Room Amplifier Zones (MyHomeServer1, F461, F460, 3488)
+<a id="who-22-room-amplifier-zones-myhomeserver1-f461-3488"></a>
+## 🎛️ WHO = 22 Room Amplifier Zones (MyHomeServer1, F461, 3488)
 
-Gateways that run `bt_multi` without `bt_difson` (**`MyHomeServer1`**, **`F461`**, **`F460`**, and **`HomeTouch 3488`**) drop every `WHO = 16` command. On these `WHO = 22`-only gateways, MyHOME automatically switches room amplifier discovery, control, Dynamic Proxy streaming, speaker grouping, and native announcements (`MEDIA_ANNOUNCE` / `myhome.announce`) to native `WHO = 22` (`OWNSoundDiffusionEvent` / `OWNSoundDiffusionCommand`).
+Gateways that run `bt_multi` without `bt_difson` (**`MyHomeServer1`**, **`F461`**, and **`HomeTouch 3488`**) drop every `WHO = 16` command. On these `WHO = 22`-only gateways, MyHOME automatically switches room amplifier discovery, control, Dynamic Proxy streaming, speaker grouping, and native announcements (`MEDIA_ANNOUNCE` / `myhome.announce`) to native `WHO = 22` (`OWNSoundDiffusionEvent` / `OWNSoundDiffusionCommand`). *(Stock **BTicino F460** firmware ships the same `bt_multi` stack but sets `BlockWho=0,1,2,9,4,14,15,18,22,29` on all non-localhost LAN clients — see [Known Limitations](known_limitations.md) — so `WHO = 22` room zones are disabled over remote LAN and active only on loopback `127.0.0.1`.)*
 
-- **Zero impact on `WHO = 16` / dual-stack gateways**: Gateways with `WHO = 16` support (`MH200`, `MH200N`, `F454`, `MH202`, `H4684`, etc.) stay on `WHO = 16` unchanged, avoiding duplicate entities. On a shared bus where `MyHomeServer1` (Primary) delegates `WHO = 16` to a `WHO = 16` secondary gateway, `WHO = 22` room-zone discovery and startup polling are automatically suppressed on the Primary so existing shared-bus setups never gain duplicate `#22` room entities.
+- **Zero impact on `WHO = 16` / dual-stack gateways**: Gateways with `WHO = 16` support (`MH200`, `MH200N`, `F454`, `MH202`, `H4684`, etc.) stay on `WHO = 16` unchanged, avoiding duplicate entities. On a shared bus where the Primary delegates `WHO = 16` or `WHO = 22` to a secondary gateway, `WHO = 22` room-zone discovery and startup polling are automatically suppressed on the Primary so existing shared-bus setups never gain duplicate `#22` room entities.
 - **Canonical addressing (`3#A#P` / `5#3#A#P` ↔ `EA`)**: Individual speaker addresses `3#A#P` and local control frames `5#3#A#P` (`A` and `P` in `0..9`, excluding broadcast `3#0#0` and `5#3#0#0`) normalize to the same canonical two-digit `EA` room address (`3#7#5` → `75`, `3#4#1` → `41`, `3#0#6` → `06`) under entity unique ID `{mac}-22-{EA}#22`. Non-zone targets (`2#S`, `5#2#S`, `4#A`, `6`, `5#3#0#0`) never create room entities.
 - **Startup discovery & bus sweep**: At startup, a `WHO = 22`-only gateway sends `*#22*5#3#0#0*12##` (which produces the exact SCS broadcast status query `$04B500808F` of `*#16*0*5##`; an empty-bus `NACK` after `bt_multi`'s 2 s timeout is benign and never marks `WHO = 22` unsupported). Calling `myhome.sweep_bus` additionally queries `*#22*5#3#0#0*12##` and `*#22*5#3#0#0*1##`.
 - **2-frame immediate-ACK matrix routing & safe commands**: Rather than `WHAT 35` (`*22*35#4#<area>#<S>*3#A#P##`, which waits 750 ms for an SCS smart-source reply and returns `NACK` on passive analog line-in decoders), MyHOME routes environments using explicit `*22*0#4#<area>*6##` followed by `*22*1#4#<area>*2#<S>##`, emitting the exact same SCS matrix telegrams with immediate `ACK`. Bare `*22*0*WHERE##` / `*22*1*WHERE##` power frames (which crash `bt_multi` on 9 of 13 gateway models) are never emitted.
@@ -786,7 +786,7 @@ Gateways that run `bt_multi` without `bt_difson` (**`MyHomeServer1`**, **`F461`*
 
 For `WHO = 16`, `<WHERE>` is an amplifier (`01`–`99`), an environment (`#0`–`#9`), or `0` for all amplifiers. For `WHO = 22`, individual speakers are addressed `3#A#P` (`A, P` in `0..9`, excluding `0#0`), sources are `2#S`, and all amplifiers are `5#3#0#0`. The integration addresses individual amplifiers for zone control.
 
-| Action | `WHO = 16` Frame | `WHO = 22` Frame (`MyHomeServer1`, `F461`, `F460`, `3488`) | Description |
+| Action | `WHO = 16` Frame | `WHO = 22` Frame (`MyHomeServer1`, `F461`, `3488`) | Description |
 | :--- | :--- | :--- | :--- |
 | **Amplifier ON** | `*16*3*<WHERE>##` | `*22*1#4#<area>*3#A#P##` | Stereo channel ON (`*16*0*<WHERE>##` is the base-band `WHO 16` form). Never send bare `*22*1*WHERE##`. |
 | **Amplifier OFF** | `*16*13*<WHERE>##` | `*22*0#4#0*3#A#P##` | Area-agnostic stereo channel OFF (`*16*10*<WHERE>##` is base-band `WHO 16`). Never send bare `*22*0*WHERE##`. |

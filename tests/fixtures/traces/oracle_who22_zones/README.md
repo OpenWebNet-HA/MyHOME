@@ -10,7 +10,7 @@
 
 ## What Gaps This Synthetic Trace Covers
 
-Modern `WHO = 22`-only gateways (`MyHomeServer1`, `F461`, `F460`, `3488`) ship `bt_multi` only (`bt_difson` is absent) and NACK all `WHO = 16` zone traffic. This deterministic contract trace verifies the full `WHO = 22` room-amplifier lifecycle without any missing or elided frames:
+Modern `WHO = 22`-only gateways (`MyHomeServer1`, `F461`, `3488`, plus loopback-emulated `F460` — stock `F460` blocks `WHO = 22` over LAN via `BlockWho`) ship `bt_multi` only (`bt_difson` is absent) and NACK all `WHO = 16` zone traffic. This deterministic contract trace verifies the full `WHO = 22` room-amplifier lifecycle without any missing or elided frames:
 
 1. **Per-Zone Status & Volume Poll**: `*#22*3#1#1*12##` and `*#22*3#1#1*1##` answered by `*#22*3#1#1*12*1*4##` (Dimension 12 `STATE=1, TYPE=4` Stereo — must turn zone ON **without** inferring source 4) and `*#22*3#1#1*1*17##` (volume 17).
 2. **Area-4 Address Collision Safety (`3#4#1`)**: `*#22*3#4#1*12*1*4##` and `*#22*3#4#1*1*6##` must normalize to canonical zone `41` (`#22`), never an F422 `#4#` bus-interface suffix.
