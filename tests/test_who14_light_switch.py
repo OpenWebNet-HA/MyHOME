@@ -1707,10 +1707,20 @@ async def test_dali_combined_ct_brightness_f422_nack_poll_guard_and_coarse_quant
     pri_dali._promote_color_mode(ColorMode.COLOR_TEMP)
     pri_dali._attr_is_on = False
     pri_e.runtime_data.entities["light"] = {"27#4#02": pri_dali}
+
+    @callback
+    def handle_primary_dali_message(msg: Any) -> None:
+        # Match PlatformDiscovery.handle_message: dispatch must update the light
+        # on the event loop before the standby watchdog processes the same echo.
+        # An undecorated lambda runs in the executor and races that watchdog.
+        assert asyncio.get_running_loop() is hass.loop
+        if isinstance(msg, OWNEvent):
+            pri_dali.handle_event(msg)
+
     unsub_pri = async_dispatcher_connect(
         hass,
         f"myhome_message_{pri_mac}",
-        callback(lambda msg: pri_dali.handle_event(msg) if isinstance(msg, OWNEvent) else None),
+        handle_primary_dali_message,
     )
     try:
         done_stb = hass.loop.create_future()
@@ -2522,8 +2532,10 @@ async def test_lock_on_relay_and_pending_dim1_and_who1_scope_polls(
     assert relay_05.brightness is None
     assert relay_05._attr_brightness_pct is None
 
+    await hass.async_block_till_done()
     ev_relay.clear()
     assert handler._actuator_locks.observe(OWNCommand.parse("*14*0*05##")) is True
+    await hass.async_block_till_done()
     assert relay_05.actuator_locked is True
     assert relay_05.brightness is None
     assert relay_05._attr_brightness_pct is None
@@ -4316,7 +4328,8 @@ async def test_pr1032_review_fixes_inband_model_prune_case_mac_options_reload_an
     )
     entry_opt_s.add_to_hass(hass)
     with patch.object(hass.config_entries, "async_schedule_reload") as mock_reload:
-        result = await hass.config_entries.options.async_init(entry_opt_s.entry_id)
+        menu = await hass.config_entries.options.async_init(entry_opt_s.entry_id)
+        result = await hass.config_entries.options.async_configure(menu["flow_id"], {"next_step_id": "user"})
         result = await hass.config_entries.options.async_configure(
             result["flow_id"],
             user_input={
@@ -4875,7 +4888,8 @@ async def test_pr1032_audit_real_ha_secondary_lifecycle_model_change_disable_ree
             await orig_stop()
 
         sec.runtime_data.expose_manager.async_stop = _slow_stop  # type: ignore[method-assign]
-        res = await hass.config_entries.options.async_init(sec.entry_id)
+        menu = await hass.config_entries.options.async_init(sec.entry_id)
+        res = await hass.config_entries.options.async_configure(menu["flow_id"], {"next_step_id": "user"})
         res = await hass.config_entries.options.async_configure(
             res["flow_id"],
             user_input={
@@ -4895,7 +4909,8 @@ async def test_pr1032_audit_real_ha_secondary_lifecycle_model_change_disable_ree
         assert ent_reg.async_get_entity_id("button", DOMAIN, f"{mac_p}-2-06-disable") is None
 
         # 2b. Switch back to F461 -> primary reloads after sec unloads and recreates Lock/Unlock buttons
-        res = await hass.config_entries.options.async_init(sec.entry_id)
+        menu = await hass.config_entries.options.async_init(sec.entry_id)
+        res = await hass.config_entries.options.async_configure(menu["flow_id"], {"next_step_id": "user"})
         res = await hass.config_entries.options.async_configure(
             res["flow_id"],
             user_input={

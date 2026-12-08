@@ -381,6 +381,20 @@
           "command_worker_count": "Recommended for the {model}: {session_default}. It accepts at most {session_limit} command session(s), and each one plus the event session uses one of its few connections, which the Legrand/BTicino app and other clients need too. Raise it only if commands queue up.",
           "reapply_actuator_locks": "Re-send `*14*0*WHERE##` on startup (before the initial bus sweep) and every event-session reconnect for actuators tracked as locked in Home Assistant. Useful when SCS bus power cuts clear volatile actuator RAM locks; leave off if external clients unlock actuators while Home Assistant is disconnected."
         }
+      },
+      "init": {
+        "title": "MyHOME",
+        "menu_options": {
+          "panel": "MyHOME panel",
+          "user": "Gateway settings"
+        }
+      },
+      "panel": {
+        "title": "MyHOME panel",
+        "description": "[Open the MyHOME panel]({panel_url}) for this gateway.\n\nSidebar visibility is shared across all gateways and administrators. The panel remains accessible through this link when the shortcut is hidden.",
+        "data": {
+          "show_sidebar": "Show MyHOME in the sidebar"
+        }
       }
     },
     "error": {
@@ -408,6 +422,7 @@
       "secondary_requires_shared_topology": "Secondary and warm standby roles require the bus topology to be set to Shared.",
       "multiple_shared_primaries": "Another gateway is already configured as the primary gateway for this shared bus. Select Secondary or Warm standby.",
       "duplicate_decoder_source": "Each decoder must be connected to a different matrix source input.",
+      "panel_save_failed": "Could not save the preference. Try again.",
       "invalid_ignored_address": "Invalid ignored address format (expected 'WHO/WHERE', e.g. '1/74' or '1/74#4#01')"
     }
   },
@@ -844,6 +859,7 @@
           "save_failed": "Failed to save cover travel times."
         },
         "error": {
+          "panel_timing_managed": "Travel times are managed by the MyHOME panel. Finish its measurement and remove the assigned travel profile before using native timing services.",
           "invalid_travel_time": "Enter valid travel times within the allowed range.",
           "cover_reports_position": "This cover reports its position natively; travel-time calibration does not apply."
         }
@@ -942,6 +958,7 @@
           "save_failed": "Failed to save cover travel times."
         },
         "error": {
+          "panel_timing_managed": "Travel times are managed by the MyHOME panel. Finish its measurement and remove the assigned travel profile before using native timing services.",
           "invalid_travel_time": "Enter valid travel times within the allowed range.",
           "cover_reports_position": "This cover reports its position natively; travel-time calibration does not apply."
         }
@@ -1107,6 +1124,9 @@
     },
     "seek_not_supported": {
       "message": "{entity_id}: seek is only supported on tuner source entities"
+    },
+    "panel_timing_managed": {
+      "message": "Travel times are managed by the MyHOME panel. Finish its measurement and remove the assigned travel profile before using native timing services."
     },
     "tuner_only_operation": {
       "message": "{entity_id}: this action is only supported on tuner source entities"

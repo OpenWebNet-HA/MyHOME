@@ -1,7 +1,7 @@
 """WebSocket API for MyHOME OpenWebNet integration.
 
 Provides real-time bus streaming, historical frame inspection, and diagnostic
-injection for the Lovelace bus monitor card.
+injection for the administrator-only MyHOME panel and bus monitor card.
 """
 from __future__ import annotations
 
@@ -289,6 +289,7 @@ def _matches_filter(
 
 @require_admin
 @websocket_command(SCHEMA_WS_HISTORY)
+@require_admin
 @async_response
 async def ws_bus_monitor_history(
     hass: HomeAssistant,
@@ -331,6 +332,7 @@ async def ws_bus_monitor_history(
 
 @require_admin
 @websocket_command(SCHEMA_WS_STREAM)
+@require_admin
 @async_response
 async def ws_bus_monitor_stream(
     hass: HomeAssistant,
@@ -387,6 +389,7 @@ async def ws_bus_monitor_check_frame(
 
 @require_admin
 @websocket_command(SCHEMA_WS_SEND)
+@require_admin
 @async_response
 async def ws_bus_monitor_send(
     hass: HomeAssistant,
@@ -464,8 +467,8 @@ async def ws_bus_monitor_send(
     )
 
 
-@require_admin
 @websocket_command(SCHEMA_WS_CLEAR)
+@require_admin
 @async_response
 async def ws_bus_monitor_clear(
     hass: HomeAssistant,
@@ -488,6 +491,7 @@ async def ws_bus_monitor_clear(
 
 @require_admin
 @websocket_command(SCHEMA_WS_INFO)
+@require_admin
 @async_response
 async def ws_bus_monitor_info(
     hass: HomeAssistant,

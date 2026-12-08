@@ -1947,360 +1947,371 @@ class CommandWorkerPool:
                         )
                         _cancel_written(task, not_written=True)
                         continue
-                    # Reopening a closed session (e.g. after COMMAND_SESSION_IDLE_TIMEOUT
-                    # or a prior failed send) calls `connect()` directly, preserving
-                    # OWNd's full MAX_CONNECT_ATTEMPTS=5 (~13.3 s) retry loop when
-                    # single-slot gateways like MH201 momentarily close TCP during
-                    # negotiation (OpenWebNet-HA/OWNd#132). Only a mid-flight socket
-                    # drop inside `send()` uses OWNd's single-attempt fast reconnect;
-                    # if `send()` returns None, `_cancel_written(task)` aborts without
-                    # re-queuing so non-idempotent commands whose ACK was lost are
-                    # never replayed.
-                    if not session_is_open(_command_session):
-                        _sync_cmd_session_trace(False)
-                        res = await _command_session.connect()
-                        if (
-                            self._terminate_sender
-                            or self._auth_refused
-                            or self._connect_refused(res, worker_id)
-                        ):
+                    async with task.get("command_lock", asyncio.Lock()):
+                        guard = task.get("guard")
+                        if guard is not None and not guard():
                             _cancel_written(task, not_written=True)
-                            return
+                            continue
+                        # Reopening a closed session (e.g. after COMMAND_SESSION_IDLE_TIMEOUT
+                        # or a prior failed send) calls `connect()` directly, preserving
+                        # OWNd's full MAX_CONNECT_ATTEMPTS=5 (~13.3 s) retry loop when
+                        # single-slot gateways like MH201 momentarily close TCP during
+                        # negotiation (OpenWebNet-HA/OWNd#132). Only a mid-flight socket
+                        # drop inside `send()` uses OWNd's single-attempt fast reconnect;
+                        # if `send()` returns None, `_cancel_written(task)` aborts without
+                        # re-queuing so non-idempotent commands whose ACK was lost are
+                        # never replayed.
                         if not session_is_open(_command_session):
-                            LOGGER.warning(
-                                "%s Command session unavailable; message `%s` not sent.",
-                                self.log_id,
-                                task["message"],
-                            )
+                            _sync_cmd_session_trace(False)
+                            res = await _command_session.connect()
+                            if (
+                                self._terminate_sender
+                                or self._auth_refused
+                                or self._connect_refused(res, worker_id)
+                            ):
+                                _cancel_written(task, not_written=True)
+                                return
+                            if not session_is_open(_command_session):
+                                LOGGER.warning(
+                                    "%s Command session unavailable; message `%s` not sent.",
+                                    self.log_id,
+                                    task["message"],
+                                )
+                                _cancel_written(task, not_written=True)
+                                continue
+                            _sync_cmd_session_trace(True)
+                            if isinstance(written, asyncio.Future) and written.cancelled():
+                                # Re-check after `connect()`: OWNd's 5-attempt retry loop
+                                # (~13.3 s + handshake latency) can outlast LOCK_WRITE_TIMEOUT,
+                                # and zero bytes of this frame have been written yet.
+                                LOGGER.debug(
+                                    "%s Message `%s` was withdrawn while opening command session; not sending.",
+                                    self.log_id,
+                                    task["message"],
+                                )
+                                continue
+                        if guard is not None and not guard():
                             _cancel_written(task, not_written=True)
                             continue
-                        _sync_cmd_session_trace(True)
                         if isinstance(written, asyncio.Future) and written.cancelled():
-                            # Re-check after `connect()`: OWNd's 5-attempt retry loop
-                            # (~13.3 s + handshake latency) can outlast LOCK_WRITE_TIMEOUT,
-                            # and zero bytes of this frame have been written yet.
-                            LOGGER.debug(
-                                "%s Message `%s` was withdrawn while opening command session; not sending.",
-                                self.log_id,
-                                task["message"],
-                            )
                             continue
-                    task_start = time.time()
-                    tx_raw_str = str(task["message"])
-                    tx_parsed = (
-                        task["message"]
-                        if isinstance(task["message"], OWNMessage)
-                        else None
-                    )
-                    tx_mono_ns = time.monotonic_ns()
-                    _pre_wire_msg = (
-                        tx_parsed
-                        if tx_parsed is not None
-                        else OWNMessage.parse(tx_raw_str)
-                    )
-                    _skip_cmd_tx_trace = (
-                        self._auth_refused
-                        or self._terminate_sender
-                        or not session_is_open(_command_session)
-                        or (
-                            callable(_ownd_destructive_frame_reason)
-                            and _ownd_destructive_frame_reason(tx_raw_str) is not None
+                        task_start = time.time()
+                        tx_raw_str = str(task["message"])
+                        tx_parsed = (
+                            task["message"]
+                            if isinstance(task["message"], OWNMessage)
+                            else None
                         )
-                        or _pre_wire_msg is None
-                        or not getattr(_pre_wire_msg, "is_valid", False)
-                        or isinstance(_pre_wire_msg, OWNSignaling)
-                    )
-                    _cmd_tx_logged = False
-                    if (
-                        not _skip_cmd_tx_trace
-                        and (recorder := trace_recorder_of(self.handler)) is not None
-                    ):
-                        recorder.record_frame(
-                            channel="cmd",
+                        tx_mono_ns = time.monotonic_ns()
+                        _pre_wire_msg = (
+                            tx_parsed
+                            if tx_parsed is not None
+                            else OWNMessage.parse(tx_raw_str)
+                        )
+                        _skip_cmd_tx_trace = (
+                            self._auth_refused
+                            or self._terminate_sender
+                            or not session_is_open(_command_session)
+                            or (
+                                callable(_ownd_destructive_frame_reason)
+                                and _ownd_destructive_frame_reason(tx_raw_str) is not None
+                            )
+                            or _pre_wire_msg is None
+                            or not getattr(_pre_wire_msg, "is_valid", False)
+                            or isinstance(_pre_wire_msg, OWNSignaling)
+                        )
+                        _cmd_tx_logged = False
+                        if (
+                            not _skip_cmd_tx_trace
+                            and (recorder := trace_recorder_of(self.handler)) is not None
+                        ):
+                            recorder.record_frame(
+                                channel="cmd",
+                                direction="tx",
+                                raw=tx_raw_str,
+                                parsed=tx_parsed,
+                                worker_id=worker_id,
+                            )
+                            _cmd_tx_logged = True
+                        self.bus_monitor.record_frame(
                             direction="tx",
                             raw=tx_raw_str,
                             parsed=tx_parsed,
-                            worker_id=worker_id,
                         )
-                        _cmd_tx_logged = True
-                    self.bus_monitor.record_frame(
-                        direction="tx",
-                        raw=tx_raw_str,
-                        parsed=tx_parsed,
-                    )
-                    written_at = time.monotonic()
-                    is_exposed = self._is_exposed_target(task)
-                    if isinstance(written, asyncio.Future) and not written.done():
-                        # The gateway and the event session this frame is written under. A probe's
-                        # refused read is latched against them, however long it waited in the queue.
-                        setattr(
-                            written,
-                            "_written_under",
-                            (self.handler, getattr(self.handler, "event_connections", None)),
+                        written_at = time.monotonic()
+                        is_exposed = self._is_exposed_target(task)
+                        if isinstance(written, asyncio.Future) and not written.done():
+                            # The gateway and the event session this frame is written under. A probe's
+                            # refused read is latched against them, however long it waited in the queue.
+                            setattr(
+                                written,
+                                "_written_under",
+                                (self.handler, getattr(self.handler, "event_connections", None)),
+                            )
+                        sent_to_session = True
+                        had_open_streams = session_is_open(_command_session)
+                        prev_writer = getattr(_command_session, "_stream_writer", None)
+                        sent_msg = task["message"]
+                        if not task["is_status_request"]:
+                            tx_who = getattr(sent_msg, "who", None)
+                            if tx_who == 1:
+                                self._recent_who1_polls.clear()
+                            elif tx_who == 2:
+                                self._recent_who2_polls.clear()
+                        self._in_flight_messages.append(sent_msg)
+                        collected: Any = None
+                        try:
+                            collected = await _command_session.send(
+                                message=sent_msg,
+                                is_status_request=task["is_status_request"] or is_exposed,
+                            )
+                        except BaseException as send_exc:
+                            if not session_is_open(_command_session):
+                                _sync_cmd_session_trace(False)
+                            if _cmd_tx_logged and (
+                                recorder := trace_recorder_of(self.handler)
+                            ) is not None:
+                                cmd_latency_ms = (
+                                    time.monotonic_ns() - tx_mono_ns
+                                ) / 1_000_000.0
+                                recorder.record_session(
+                                    "cmd",
+                                    "cmd_done",
+                                    tx_raw=tx_raw_str,
+                                    outcome=(
+                                        "cancelled"
+                                        if isinstance(send_exc, asyncio.CancelledError)
+                                        else "error"
+                                    ),
+                                    latency_ms=cmd_latency_ms,
+                                    rx_frames=[],
+                                    worker_id=worker_id,
+                                )
+                            raise
+                        finally:
+                            with contextlib.suppress(ValueError):
+                                self._in_flight_messages.remove(sent_msg)
+                            if (collected is True or isinstance(collected, list)) and (
+                                getattr(sent_msg, "is_status_request", False) is True
+                                or getattr(sent_msg, "is_dimension_request", False) is True
+                            ):
+                                done_at = time.monotonic()
+                                poll_who = getattr(sent_msg, "who", None)
+                                if poll_who == 2:
+                                    self._recent_who2_polls.append((done_at, sent_msg))
+                                elif poll_who == 1:
+                                    self._recent_who1_polls.append((done_at, sent_msg))
+                                    if getattr(sent_msg, "is_status_request", False) is True:
+                                        raw_where = expose_message_where(sent_msg)
+                                        if (
+                                            raw_where == "0"
+                                            or raw_where.partition("#4#")[0].strip() == "0"
+                                        ):
+                                            self._recent_who2_polls.append((done_at, sent_msg))
+                        last_error = getattr(_command_session, "last_error", None)
+                        bleed_zones = (
+                            _mismatched_who4_reply_zones(task["message"], collected)
+                            if task["is_status_request"]
+                            else None
                         )
-                    sent_to_session = True
-                    had_open_streams = session_is_open(_command_session)
-                    prev_writer = getattr(_command_session, "_stream_writer", None)
-                    sent_msg = task["message"]
-                    if not task["is_status_request"]:
-                        tx_who = getattr(sent_msg, "who", None)
-                        if tx_who == 1:
-                            self._recent_who1_polls.clear()
-                        elif tx_who == 2:
-                            self._recent_who2_polls.clear()
-                    self._in_flight_messages.append(sent_msg)
-                    collected: Any = None
-                    try:
-                        collected = await _command_session.send(
-                            message=sent_msg,
-                            is_status_request=task["is_status_request"] or is_exposed,
-                        )
-                    except BaseException as send_exc:
-                        if not session_is_open(_command_session):
+                        if (
+                            had_open_streams
+                            and session_is_open(_command_session)
+                            and getattr(_command_session, "_stream_writer", None) is not prev_writer
+                        ):
                             _sync_cmd_session_trace(False)
-                        if _cmd_tx_logged and (
-                            recorder := trace_recorder_of(self.handler)
-                        ) is not None:
-                            cmd_latency_ms = (
-                                time.monotonic_ns() - tx_mono_ns
-                            ) / 1_000_000.0
+                            _sync_cmd_session_trace(True)
+                        now_still_open = session_is_open(_command_session) or (
+                            not had_open_streams
+                            and cmd_logged_open
+                            and not (
+                                collected is None
+                                and getattr(last_error, "reason", None)
+                                in ("command_timeout", "connection_lost", "session_crash")
+                            )
+                        )
+                        _sync_cmd_session_trace(now_still_open)
+                        if (recorder := trace_recorder_of(self.handler)) is not None:
+                            cmd_latency_ms = (time.monotonic_ns() - tx_mono_ns) / 1_000_000.0
+                            raw_cmd_replies: list[Any] = (
+                                collected
+                                if isinstance(collected, list)
+                                else list(getattr(last_error, "responses", None) or [])
+                                if collected is None
+                                else []
+                            )
+                            for cmd_resp in raw_cmd_replies:
+                                recorder.record_frame(
+                                    channel="cmd",
+                                    direction="rx",
+                                    raw=str(cmd_resp),
+                                    parsed=cmd_resp if isinstance(cmd_resp, OWNMessage) else None,
+                                    worker_id=worker_id,
+                                )
+                            if collected is None and isinstance(last_error, OWNAuthError):
+                                cmd_outcome = str(getattr(last_error, "reason", None) or "password_error")
+                            elif bleed_zones is not None:
+                                cmd_outcome = "fifo_desync"
+                            elif collected is None and not (
+                                is_exposed
+                                and last_error is None
+                                and session_is_open(_command_session)
+                            ):
+                                err_reason = getattr(last_error, "reason", None)
+                                if isinstance(err_reason, str) and err_reason:
+                                    cmd_outcome = err_reason
+                                elif type(last_error).__name__ == "OWNNackError":
+                                    cmd_outcome = "nack"
+                                else:
+                                    cmd_outcome = "error"
+                            else:
+                                cmd_outcome = "ack"
                             recorder.record_session(
                                 "cmd",
                                 "cmd_done",
                                 tx_raw=tx_raw_str,
-                                outcome=(
-                                    "cancelled"
-                                    if isinstance(send_exc, asyncio.CancelledError)
-                                    else "error"
-                                ),
+                                outcome=cmd_outcome,
                                 latency_ms=cmd_latency_ms,
-                                rx_frames=[],
-                                worker_id=worker_id,
-                            )
-                        raise
-                    finally:
-                        with contextlib.suppress(ValueError):
-                            self._in_flight_messages.remove(sent_msg)
-                        if (collected is True or isinstance(collected, list)) and (
-                            getattr(sent_msg, "is_status_request", False) is True
-                            or getattr(sent_msg, "is_dimension_request", False) is True
-                        ):
-                            done_at = time.monotonic()
-                            poll_who = getattr(sent_msg, "who", None)
-                            if poll_who == 2:
-                                self._recent_who2_polls.append((done_at, sent_msg))
-                            elif poll_who == 1:
-                                self._recent_who1_polls.append((done_at, sent_msg))
-                                if getattr(sent_msg, "is_status_request", False) is True:
-                                    raw_where = expose_message_where(sent_msg)
-                                    if (
-                                        raw_where == "0"
-                                        or raw_where.partition("#4#")[0].strip() == "0"
-                                    ):
-                                        self._recent_who2_polls.append((done_at, sent_msg))
-                    last_error = getattr(_command_session, "last_error", None)
-                    bleed_zones = (
-                        _mismatched_who4_reply_zones(task["message"], collected)
-                        if task["is_status_request"]
-                        else None
-                    )
-                    if (
-                        had_open_streams
-                        and session_is_open(_command_session)
-                        and getattr(_command_session, "_stream_writer", None) is not prev_writer
-                    ):
-                        _sync_cmd_session_trace(False)
-                        _sync_cmd_session_trace(True)
-                    now_still_open = session_is_open(_command_session) or (
-                        not had_open_streams
-                        and cmd_logged_open
-                        and not (
-                            collected is None
-                            and getattr(last_error, "reason", None)
-                            in ("command_timeout", "connection_lost", "session_crash")
-                        )
-                    )
-                    _sync_cmd_session_trace(now_still_open)
-                    if (recorder := trace_recorder_of(self.handler)) is not None:
-                        cmd_latency_ms = (time.monotonic_ns() - tx_mono_ns) / 1_000_000.0
-                        raw_cmd_replies: list[Any] = (
-                            collected
-                            if isinstance(collected, list)
-                            else list(getattr(last_error, "responses", None) or [])
-                            if collected is None
-                            else []
-                        )
-                        for cmd_resp in raw_cmd_replies:
-                            recorder.record_frame(
-                                channel="cmd",
-                                direction="rx",
-                                raw=str(cmd_resp),
-                                parsed=cmd_resp if isinstance(cmd_resp, OWNMessage) else None,
+                                rx_frames=[str(r) for r in raw_cmd_replies],
                                 worker_id=worker_id,
                             )
                         if collected is None and isinstance(last_error, OWNAuthError):
-                            cmd_outcome = str(getattr(last_error, "reason", None) or "password_error")
-                        elif bleed_zones is not None:
-                            cmd_outcome = "fifo_desync"
-                        elif collected is None and not (
-                            is_exposed
-                            and last_error is None
-                            and session_is_open(_command_session)
-                        ):
-                            err_reason = getattr(last_error, "reason", None)
-                            if isinstance(err_reason, str) and err_reason:
-                                cmd_outcome = err_reason
-                            elif type(last_error).__name__ == "OWNNackError":
-                                cmd_outcome = "nack"
-                            else:
-                                cmd_outcome = "error"
-                        else:
-                            cmd_outcome = "ack"
-                        recorder.record_session(
-                            "cmd",
-                            "cmd_done",
-                            tx_raw=tx_raw_str,
-                            outcome=cmd_outcome,
-                            latency_ms=cmd_latency_ms,
-                            rx_frames=[str(r) for r in raw_cmd_replies],
-                            worker_id=worker_id,
-                        )
-                    if collected is None and isinstance(last_error, OWNAuthError):
-                        # OWNd reopened the socket inside send() and the gateway refused the
-                        # password: the frame was not written. The next frame would open the
-                        # session again with the same password.
-                        LOGGER.error(
-                            "%s Command session authentication refused (%s). "
-                            "Terminating sending worker %s to prevent gateway lockout.",
-                            self.log_id,
-                            last_error.reason,
-                            worker_id,
-                        )
-                        _cancel_written(task, not_written=True)
-                        self.handler._on_auth_refused(last_error.reason, "command")
-                        return
-                    if bleed_zones is not None:
-                        LOGGER.warning(
-                            "%s Gateway FIFO desync on `%s`: command session returned delayed replies for zone(s) %s instead of target zone; backing off status queue.",
-                            self.log_id,
-                            task["message"],
-                            ", ".join(sorted(bleed_zones, key=int)),
-                        )
-                        if isinstance(written, asyncio.Future) and not written.done():
-                            setattr(written, "_gateway_desync", True)
-                        _cancel_written(task)
-                        self._pause_status_after_desync()
-                    elif collected is None and not (is_exposed and session_is_open(_command_session)):
-                        if (
-                            task["is_status_request"]
-                            and getattr(last_error, "reason", None) == "command_timeout"
-                        ):
-                            if isinstance(written, asyncio.Future) and not written.done():
-                                setattr(written, "_command_timeout", True)
-                            self._pause_status_after_desync()
-                        elif (
-                            getattr(last_error, "reason", None) == "command_timeout"
-                            and isinstance(written, asyncio.Future)
-                            and not written.done()
-                        ):
-                            # A written command the gateway did not answer in time.
-                            setattr(written, "_no_answer", True)
-                        elif (
-                            getattr(last_error, "reason", None) == "nack"
-                            and isinstance(written, asyncio.Future)
-                            and not written.done()
-                        ):
-                            # The gateway answered the frame, a read or a command, with a NACK
-                            # (OWNd's `OWNNackError` of a written frame; a refused negotiation
-                            # has another reason). Every other cancellation here is a frame that
-                            # was not written or whose socket was lost: a probe's fallback read,
-                            # a setpoint write and an action that reports the failure
-                            # (command_delivery.py) tell the two apart.
-                            setattr(written, "_gateway_nack", True)
-                        not_written = getattr(last_error, "reason", None) in _PRE_WIRE_SEND_REASONS
-                        _cancel_written(task, not_written=not_written)
-                    else:
-                        if (
-                            task["is_status_request"]
-                            and collected is True
-                            and isinstance(written, asyncio.Future)
-                            and not written.done()
-                        ):
-                            # OWNd returns True for an ACK that closed the request with no frame
-                            # on the command session. The silent-zone poll reads this mark.
-                            setattr(written, "_empty_reply", True)
-                        _resolve_written(task, written_at)
-                        self.handler._record_tx(written_at, task["message"])
-                        echo_watchdog = echo_watchdog_of(self.handler)
-                        if echo_watchdog is not None and not task["is_status_request"] and not is_exposed:
-                            # An acknowledged light command whose status never arrives is
-                            # read back, on every gateway model (measured on an F455, which
-                            # leaves statuses out of a burst).
-                            echo_watchdog.command_acknowledged(task["message"], written_at)
-                        if not task["is_status_request"] and not is_exposed:
-                            actuator_locks = actuator_locks_of(self.handler)
-                            if (
-                                actuator_locks is None
-                                and getattr(self.handler, "is_standby", False) is True
-                            ):
-                                pri_gw = self.handler._get_primary_gateway()
-                                if (
-                                    pri_gw is not None
-                                    and pri_gw._get_standby_gateway() is self.handler
-                                ):
-                                    actuator_locks = actuator_locks_of(pri_gw)
-                            if actuator_locks is not None:
-                                actuator_locks.observe(task["message"])
-                    responses_to_dispatch: Any = collected
-                    if responses_to_dispatch is None and task["is_status_request"]:
-                        # A standalone zone status request (*#4*Z##) that answers only some of
-                        # bt_H4690's four bus queries ends with *#*0## on the command session;
-                        # OWNd preserves the partial frames in OWNNackError.responses.
-                        responses_to_dispatch = getattr(
-                            getattr(_command_session, "last_error", None),
-                            "responses",
-                            None,
-                        )
-                    if responses_to_dispatch and isinstance(responses_to_dispatch, list):
-                        for resp in responses_to_dispatch:
-                            raw_resp = str(resp)
-                            if self.bus_monitor.has_frame_since(
-                                task_start, direction="rx", raw=raw_resp
-                            ):
-                                continue
-                            frame = self.bus_monitor.record_frame(
-                                direction="rx",
-                                raw=raw_resp,
-                                parsed=resp if isinstance(resp, OWNMessage) else None,
+                            # OWNd reopened the socket inside send() and the gateway refused the
+                            # password: the frame was not written. The next frame would open the
+                            # session again with the same password.
+                            LOGGER.error(
+                                "%s Command session authentication refused (%s). "
+                                "Terminating sending worker %s to prevent gateway lockout.",
+                                self.log_id,
+                                last_error.reason,
+                                worker_id,
                             )
-                            if not getattr(frame, "is_duplicate", False) and isinstance(resp, OWNMessage):
-                                if task["is_status_request"]:
-                                    setattr(resp, "_from_status_request", True)
-                                if isinstance(resp, OWNGatewayEvent):
-                                    self.handler._handle_gateway_diagnostics(resp)
-                                elif (
-                                    getattr(resp, "who", None) == 1013
-                                    and getattr(resp, "dimension", getattr(resp, "_dimension", None)) == 1
+                            _cancel_written(task, not_written=True)
+                            self.handler._on_auth_refused(last_error.reason, "command")
+                            return
+                        if bleed_zones is not None:
+                            LOGGER.warning(
+                                "%s Gateway FIFO desync on `%s`: command session returned delayed replies for zone(s) %s instead of target zone; backing off status queue.",
+                                self.log_id,
+                                task["message"],
+                                ", ".join(sorted(bleed_zones, key=int)),
+                            )
+                            if isinstance(written, asyncio.Future) and not written.done():
+                                setattr(written, "_gateway_desync", True)
+                            _cancel_written(task)
+                            self._pause_status_after_desync()
+                        elif collected is None and not (is_exposed and session_is_open(_command_session)):
+                            if (
+                                task["is_status_request"]
+                                and getattr(last_error, "reason", None) == "command_timeout"
+                            ):
+                                if isinstance(written, asyncio.Future) and not written.done():
+                                    setattr(written, "_command_timeout", True)
+                                self._pause_status_after_desync()
+                            elif (
+                                getattr(last_error, "reason", None) == "command_timeout"
+                                and isinstance(written, asyncio.Future)
+                                and not written.done()
+                            ):
+                                # A written command the gateway did not answer in time.
+                                setattr(written, "_no_answer", True)
+                            elif (
+                                getattr(last_error, "reason", None) == "nack"
+                                and isinstance(written, asyncio.Future)
+                                and not written.done()
+                            ):
+                                # The gateway answered the frame, a read or a command, with a NACK
+                                # (OWNd's `OWNNackError` of a written frame; a refused negotiation
+                                # has another reason). Every other cancellation here is a frame that
+                                # was not written or whose socket was lost: a probe's fallback read,
+                                # a setpoint write and an action that reports the failure
+                                # (command_delivery.py) tell the two apart.
+                                setattr(written, "_gateway_nack", True)
+                            not_written = getattr(last_error, "reason", None) in _PRE_WIRE_SEND_REASONS
+                            _cancel_written(task, not_written=not_written)
+                        else:
+                            if (
+                                task["is_status_request"]
+                                and collected is True
+                                and isinstance(written, asyncio.Future)
+                                and not written.done()
+                            ):
+                                # OWNd returns True for an ACK that closed the request with no frame
+                                # on the command session. The silent-zone poll reads this mark.
+                                setattr(written, "_empty_reply", True)
+                            _resolve_written(task, written_at)
+                            self.handler._record_tx(written_at, task["message"])
+                            echo_watchdog = echo_watchdog_of(self.handler)
+                            if echo_watchdog is not None and not task["is_status_request"] and not is_exposed:
+                                # An acknowledged light command whose status never arrives is
+                                # read back, on every gateway model (measured on an F455, which
+                                # leaves statuses out of a burst).
+                                echo_watchdog.command_acknowledged(task["message"], written_at)
+                            if not task["is_status_request"] and not is_exposed:
+                                actuator_locks = actuator_locks_of(self.handler)
+                                if (
+                                    actuator_locks is None
+                                    and getattr(self.handler, "is_standby", False) is True
                                 ):
-                                    self.handler._handle_gateway_identity_diagnostics(resp)
-                                # A central unit's report among the replies is noted before
-                                # the entities see it, as on the event session.
-                                events = getattr(self.handler, "_event_dispatcher", None)
-                                central = (
-                                    events.note_central_unit(resp)
-                                    if isinstance(events, GatewayEventDispatcher)
-                                    else (False, False)
+                                    pri_gw = self.handler._get_primary_gateway()
+                                    if (
+                                        pri_gw is not None
+                                        and pri_gw._get_standby_gateway() is self.handler
+                                    ):
+                                        actuator_locks = actuator_locks_of(pri_gw)
+                                if actuator_locks is not None:
+                                    actuator_locks.observe(task["message"])
+                        responses_to_dispatch: Any = collected
+                        if responses_to_dispatch is None and task["is_status_request"]:
+                            # A standalone zone status request (*#4*Z##) that answers only some of
+                            # bt_H4690's four bus queries ends with *#*0## on the command session;
+                            # OWNd preserves the partial frames in OWNNackError.responses.
+                            responses_to_dispatch = getattr(
+                                getattr(_command_session, "last_error", None),
+                                "responses",
+                                None,
+                            )
+                        if responses_to_dispatch and isinstance(responses_to_dispatch, list):
+                            for resp in responses_to_dispatch:
+                                raw_resp = str(resp)
+                                if self.bus_monitor.has_frame_since(
+                                    task_start, direction="rx", raw=raw_resp
+                                ):
+                                    continue
+                                frame = self.bus_monitor.record_frame(
+                                    direction="rx",
+                                    raw=raw_resp,
+                                    parsed=resp if isinstance(resp, OWNMessage) else None,
                                 )
-                                dispatcher_send(
-                                    self.hass, f"myhome_message_{self.mac}", resp
-                                )
-                                if isinstance(events, GatewayEventDispatcher):
-                                    events.tell_central_unit(resp, *central)
-                                # A reply to a request sent for an offline primary
-                                self.handler._bridge_to_primary(resp)
-                                echo_watchdog = echo_watchdog_of(self.handler)
-                                if echo_watchdog is not None:
-                                    echo_watchdog.status_seen(resp)
+                                if not getattr(frame, "is_duplicate", False) and isinstance(resp, OWNMessage):
+                                    if task["is_status_request"]:
+                                        setattr(resp, "_from_status_request", True)
+                                        setattr(resp, "myhome_status_reply", True)
+                                    if isinstance(resp, OWNGatewayEvent):
+                                        self.handler._handle_gateway_diagnostics(resp)
+                                    elif (
+                                        getattr(resp, "who", None) == 1013
+                                        and getattr(resp, "dimension", getattr(resp, "_dimension", None)) == 1
+                                    ):
+                                        self.handler._handle_gateway_identity_diagnostics(resp)
+                                    # A central unit's report among the replies is noted before
+                                    # the entities see it, as on the event session.
+                                    events = getattr(self.handler, "_event_dispatcher", None)
+                                    central = (
+                                        events.note_central_unit(resp)
+                                        if isinstance(events, GatewayEventDispatcher)
+                                        else (False, False)
+                                    )
+                                    dispatcher_send(
+                                        self.hass, f"myhome_message_{self.mac}", resp
+                                    )
+                                    if isinstance(events, GatewayEventDispatcher):
+                                        events.tell_central_unit(resp, *central)
+                                    # A reply to a request sent for an offline primary
+                                    self.handler._bridge_to_primary(resp)
+                                    echo_watchdog = echo_watchdog_of(self.handler)
+                                    if echo_watchdog is not None:
+                                        echo_watchdog.status_seen(resp)
                 except asyncio.CancelledError:
                     _cancel_written(task, not_written=not sent_to_session)
                     raise

@@ -195,6 +195,7 @@ class TimedCurtainStrategy(BaseCoverStrategy):
             and raw_elapsed >= self.travel_for_direction(is_opening)
             and reanchored is not None
             and not getattr(entity, "_calibrating", False)
+            and getattr(entity, "_calibration", None) is None
         ):
             entity._position_drift_bound = 0.0
         if end_stop_from_unknown and reanchored is not None:
