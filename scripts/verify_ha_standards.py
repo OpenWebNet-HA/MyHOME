@@ -2823,6 +2823,30 @@ def check_service_and_icon_parity(
                         node.lineno,
                         f"Admin service registration for {svc_name or '<unknown>'!r} must specify a non-None schema",
                     )
+            elif call_name == "async_register_platform_entity_service":
+                svc_node = node.args[2] if len(node.args) >= 3 else None
+                schema_arg = None
+                for kw in node.keywords:
+                    if kw.arg == "service_name":
+                        svc_node = kw.value
+                    elif kw.arg == "schema":
+                        schema_arg = kw.value
+                svc_name = (
+                    svc_node.value
+                    if isinstance(svc_node, ast.Constant) and isinstance(svc_node.value, str)
+                    else local_consts.get(svc_node.id)
+                    if isinstance(svc_node, ast.Name)
+                    else None
+                )
+                if svc_name:
+                    registered_services.add(svc_name)
+                if schema_arg is None or (isinstance(schema_arg, ast.Constant) and schema_arg.value is None):
+                    checker.log_error(
+                        "RULE_SERVICE_ICON_PARITY",
+                        py_file,
+                        node.lineno,
+                        f"Platform entity service registration for {svc_name or '<unknown>'!r} must specify a non-None schema",
+                    )
             elif (
                 call_name == "async_register_entity_service"
                 and isinstance(node.func, ast.Attribute)

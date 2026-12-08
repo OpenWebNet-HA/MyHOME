@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import logging
 import re
 import sys
@@ -26,6 +27,7 @@ from homeassistant.helpers import entity_platform
 from homeassistant.helpers import service as service_helper
 from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.service import async_register_admin_service
+from homeassistant.util import dt as dt_util
 
 from .const import (
     ATTR_ACTION,
@@ -335,8 +337,12 @@ def _handler_supports_who(handler: MyHOMEGatewayHandler, who: int) -> bool:
     return True
 
 
-def _build_time_sync_commands(timezone: str) -> tuple[Any, Any]:
-    """Build the WHO 13 datetime and time frames for ``timezone``.
+def _build_time_sync_commands(
+    time_zone: dt.tzinfo,
+    *,
+    tz_name: str | None = None,
+) -> tuple[Any, Any]:
+    """Build the WHO 13 datetime and time frames for ``time_zone``.
 
     The WHO 13 offset field (``0HH`` / ``1HH``) only carries whole hours, so
     OWNd >= 2.0.0b11 raises ``ValueError`` for zones such as Asia/Kolkata
@@ -344,18 +350,23 @@ def _build_time_sync_commands(timezone: str) -> tuple[Any, Any]:
     """
     from OWNd.message import OWNGatewayCommand
 
+    now = dt_util.now(time_zone)
     try:
         return (
-            OWNGatewayCommand.set_datetime_to_now(timezone),
-            OWNGatewayCommand.set_time_to_now(timezone),
+            OWNGatewayCommand.set_datetime(now, time_zone),
+            OWNGatewayCommand.set_time(now, time_zone),
         )
     except ValueError as err:
+        tz_key = getattr(time_zone, "key", None)
+        tz_label = tz_name or (
+            tz_key if isinstance(tz_key, str) and tz_key else str(time_zone)
+        )
         raise ServiceValidationError(
-            f'Cannot synchronise the gateway clock for time zone "{timezone}": {err}. '
+            f'Cannot synchronise the gateway clock for time zone "{tz_label}": {err}. '
             "OpenWebNet only carries whole-hour UTC offsets.",
             translation_domain=DOMAIN,
             translation_key="sync_time_unsupported_offset",
-            translation_placeholders={"timezone": timezone, "error": str(err)},
+            translation_placeholders={"timezone": tz_label, "error": str(err)},
         ) from err
 
 
@@ -392,7 +403,8 @@ async def async_setup_services(hass: HomeAssistant) -> None:
     async def handle_sync_time(call: ServiceCall) -> None:
         """Handle time synchronization service call."""
         gateway = call.data.get(ATTR_GATEWAY, None)
-        timezone = hass.config.as_dict().get("time_zone", "UTC")
+        tz = dt_util.get_default_time_zone()
+        tz_name = str(hass.config.time_zone or tz)
 
         async def _send_time_sync(gw_handler: Any, cmd_dt: Any, cmd_t: Any) -> None:
             await gw_handler.send(cmd_dt)
@@ -419,14 +431,14 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             ]
             if not primaries:
                 raise _no_gateway_error()
-            cmd_datetime, cmd_time = _build_time_sync_commands(timezone)
+            cmd_datetime, cmd_time = _build_time_sync_commands(tz, tz_name=tz_name)
             # Once per bus: a secondary/standby shares its primary's bus
             for gw_handler in primaries:
                 await _send_time_sync(gw_handler, cmd_datetime, cmd_time)
             return
 
         handler = _require_gateway_handler(hass, gateway)
-        cmd_datetime, cmd_time = _build_time_sync_commands(timezone)
+        cmd_datetime, cmd_time = _build_time_sync_commands(tz, tz_name=tz_name)
         await _send_time_sync(handler, cmd_datetime, cmd_time)
 
     async def handle_send_message(call: ServiceCall) -> None:
@@ -782,7 +794,8 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         handle_stop_cover_calibration,
         schema=as_any(STOP_COVER_CALIBRATION_SCHEMA),
     )
-    hass.services.async_register(
+    service_helper.async_register_admin_service(
+        hass,
         DOMAIN,
         SERVICE_SEND_SCENARIO_PLUS_COMMAND,
         handle_send_scenario_plus_command,

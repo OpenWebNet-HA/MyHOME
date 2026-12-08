@@ -1,6 +1,7 @@
 """Standalone unit tests for migrate module."""
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -19,6 +20,7 @@ from custom_components.myhome.migrate import (
     _device_for_identifier,
     async_migrate_entry_and_registries,
     async_prune_stale_devices,
+    can_remove_entry_device,
     migrate_entry_and_registries,
     prune_stale_devices,
 )
@@ -578,4 +580,155 @@ async def test_backwards_compatibility_aliases(hass: HomeAssistant, config_entry
     assert async_prune_stale_devices is prune_stale_devices
     # async_migrate_entry_and_registries is an awaitable coroutine wrapper
     await async_migrate_entry_and_registries(hass, config_entry, {})
+
+
+def test_can_remove_entry_device_ownership_and_composite_rules(
+    hass: HomeAssistant, config_entry: MockConfigEntry
+) -> None:
+    """can_remove_entry_device allows only non-composite devices owned solely by config_entry_id."""
+    dev_reg = dr.async_get(hass)
+    foreign_entry = MockConfigEntry(
+        domain="other_integration",
+        title="Other",
+        entry_id="foreign_entry_id",
+    )
+    foreign_entry.add_to_hass(hass)
+
+    own_dev = dev_reg.async_get_or_create(
+        config_entry_id=config_entry.entry_id,
+        identifiers={(DOMAIN, "00:03:50:81:22:33-1-10")},
+    )
+    foreign_dev = dev_reg.async_get_or_create(
+        config_entry_id=foreign_entry.entry_id,
+        identifiers={("other_integration", "dev-10")},
+    )
+
+    assert can_remove_entry_device(None, config_entry.entry_id) is False
+    assert can_remove_entry_device(own_dev, config_entry.entry_id) is True
+    assert can_remove_entry_device(foreign_dev, config_entry.entry_id) is False
+
+    composite_dev = SimpleNamespace(
+        id="comp-1",
+        is_composite_device=True,
+        config_entry_id=config_entry.entry_id,
+    )
+    assert can_remove_entry_device(composite_dev, config_entry.entry_id) is False
+
+    # Pre-HA 2026.8 fallback shape (no config_entry_id, multi-entry config_entries set)
+    legacy_sole = SimpleNamespace(id="leg-1", config_entries={config_entry.entry_id})
+    legacy_shared = SimpleNamespace(
+        id="leg-2", config_entries={config_entry.entry_id, foreign_entry.entry_id}
+    )
+    legacy_foreign = SimpleNamespace(id="leg-3", config_entries={foreign_entry.entry_id})
+    legacy_minimal = SimpleNamespace(id="leg-4")
+
+    assert can_remove_entry_device(legacy_sole, config_entry.entry_id) is True
+    assert can_remove_entry_device(legacy_shared, config_entry.entry_id) is False
+    assert can_remove_entry_device(legacy_foreign, config_entry.entry_id) is False
+    assert can_remove_entry_device(legacy_minimal, config_entry.entry_id) is True
+
+
+def test_prune_stale_devices_skips_composite_and_foreign_devices(
+    hass: HomeAssistant, config_entry: MockConfigEntry
+) -> None:
+    """prune_stale_devices removes sole-owner stale devices and skips composite/foreign ones cleanly."""
+    dev_reg = dr.async_get(hass)
+    mac = "00:03:50:81:22:33"
+    foreign_entry = MockConfigEntry(
+        domain="other_integration",
+        title="Other",
+        entry_id="foreign_prune_entry",
+    )
+    foreign_entry.add_to_hass(hass)
+
+    own_stale = dev_reg.async_get_or_create(
+        config_entry_id=config_entry.entry_id,
+        identifiers={(DOMAIN, f"{mac}-1-88")},
+        name="Stale Own Device",
+    )
+    foreign_dev = dev_reg.async_get_or_create(
+        config_entry_id=foreign_entry.entry_id,
+        identifiers={("other_integration", "shared-bus-device")},
+        name="Foreign Device",
+    )
+    composite_dev = SimpleNamespace(
+        id="composite-stale-id",
+        name="Composite Device",
+        model="Generic Actuator",
+        identifiers={(DOMAIN, f"{mac}-1-89")},
+        is_composite_device=True,
+        config_entry_id=config_entry.entry_id,
+    )
+    legacy_shared_dev = SimpleNamespace(
+        id="legacy-shared-stale-id",
+        name="Shared Legacy Device",
+        model="Generic Actuator",
+        identifiers={(DOMAIN, f"{mac}-1-90")},
+        config_entries={config_entry.entry_id, foreign_entry.entry_id},
+    )
+
+    real_remove = dev_reg.async_remove_device
+    removed_ids: list[str] = []
+
+    def _spy_remove(device_id: str) -> None:
+        removed_ids.append(device_id)
+        real_remove(device_id)
+
+    with (
+        patch.object(
+            dr,
+            "async_entries_for_config_entry",
+            return_value=[own_stale, foreign_dev, composite_dev, legacy_shared_dev],
+        ),
+        patch.object(dev_reg, "async_remove_device", side_effect=_spy_remove),
+    ):
+        prune_stale_devices(hass, config_entry)
+
+    assert removed_ids == [own_stale.id]
+    assert dev_reg.async_get(own_stale.id) is None
+    assert dev_reg.async_get(foreign_dev.id) is not None
+
+
+def test_migrate_canonical_point_twins_skips_composite_twin(
+    hass: HomeAssistant, config_entry: MockConfigEntry
+) -> None:
+    """Canonical point address migration never removes a composite/foreign twin device."""
+    dev_reg = dr.async_get(hass)
+    mac = "00:03:50:81:22:33"
+
+    legacy_dev = dev_reg.async_get_or_create(
+        config_entry_id=config_entry.entry_id,
+        identifiers={(DOMAIN, f"{mac}-1-0004")},
+        name="Legacy Padded Light",
+    )
+    composite_twin = SimpleNamespace(
+        id="composite-twin-id",
+        identifiers={(DOMAIN, f"{mac}-1-04")},
+        is_composite_device=True,
+        config_entry_id=config_entry.entry_id,
+        area_id=None,
+        name_by_user=None,
+        labels=set(),
+    )
+
+    def _fake_device_for_ident(
+        registry: dr.DeviceRegistry, entry: MockConfigEntry, identifier: tuple[str, str]
+    ) -> object | None:
+        if identifier == (DOMAIN, f"{mac}-1-04"):
+            return composite_twin
+        return _device_for_identifier(registry, entry, identifier)
+
+    with (
+        patch(
+            "custom_components.myhome.migrate._device_for_identifier",
+            side_effect=_fake_device_for_ident,
+        ),
+        patch.object(dev_reg, "async_remove_device", wraps=dev_reg.async_remove_device) as mock_rm,
+    ):
+        migrate_entry_and_registries(hass, config_entry, {})
+
+    mock_rm.assert_not_called()
+    migrated_dev = dev_reg.async_get(legacy_dev.id)
+    assert migrated_dev is not None
+    assert (DOMAIN, f"{mac}-1-04") in migrated_dev.identifiers
 

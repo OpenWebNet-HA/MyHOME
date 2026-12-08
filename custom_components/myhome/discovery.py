@@ -62,6 +62,7 @@ from .const import (
 from .data import MyHOMEConfigEntry, MyHOMERuntimeData, get_runtime_data
 from .expose import is_exposed_on_bus
 from .ignored import IgnoredAddresses
+from .migrate import can_remove_entry_device
 from .myhome_device import MyHOMEEntity, bind_entity_lifecycle
 from .thermo_switch import has_thermo_switch_subentry
 from .topology import entry_for_mac, peer_unique_id
@@ -673,22 +674,12 @@ def _prune_empty_devices(
     dev_reg = dr.async_get(hass)
     for dev_id in device_ids:
         dev = dev_reg.async_get(dev_id)
-        if dev is None or er.async_entries_for_device(
+        if not can_remove_entry_device(dev, config_entry_id):
+            continue
+        if er.async_entries_for_device(
             registry, dev_id, include_disabled_entities=True
         ):
             continue
-        if getattr(dev, "is_composite_device", False):
-            continue
-        owner_entry_id = getattr(dev, "config_entry_id", None)
-        if owner_entry_id is not None:
-            if owner_entry_id != config_entry_id:
-                continue
-        else:
-            entries = getattr(dev, "config_entries", None)
-            if isinstance(entries, (set, frozenset)) and not (
-                entries <= {config_entry_id}
-            ):
-                continue
         dev_reg.async_remove_device(dev_id)
 
 
