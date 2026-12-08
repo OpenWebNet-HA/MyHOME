@@ -314,7 +314,7 @@ def is_valid_ascii_own_frame(frame: str) -> bool:
 _ADDR_TOKEN_RE = re.compile(
     r"\[[0-9A-Fa-f:]+\](?::[0-9]+)?"
     r"|(?:[0-9A-Fa-f]{0,4}:){2,}[0-9A-Fa-f:]*"
-    r"|[0-9A-Fa-f]{2}(?:-[0-9A-Fa-f]{2}){5}"
+    r"|[0-9A-Fa-f]{2}(?:(?:-[0-9A-Fa-f]{2}){7}|(?:-[0-9A-Fa-f]{2}){5})"
     r"|[0-9A-Fa-f]+(?:[.:][0-9A-Fa-f]+)+",
     re.ASCII,
 )

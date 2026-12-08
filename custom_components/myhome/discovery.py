@@ -57,6 +57,7 @@ from .const import (
     CONF_ZONE,
     DOMAIN,
     LOGGER,
+    normalize_gateway_mac,
 )
 from .data import MyHOMEConfigEntry, MyHOMERuntimeData, get_runtime_data
 from .expose import is_exposed_on_bus
@@ -1479,7 +1480,7 @@ def announce_new_device(hass: HomeAssistant, mac: str, who: str, address: Addres
     """Tell the button and number platforms a lockable/native actuator exists."""
     async_dispatcher_send(
         hass,
-        f"myhome_new_device_{dr.format_mac(mac)}",
+        f"myhome_new_device_{normalize_gateway_mac(mac) or mac}",
         {"who": who, "where": address.where, "interface": address.interface, "name": name, "device_id": address.key},
     )
 

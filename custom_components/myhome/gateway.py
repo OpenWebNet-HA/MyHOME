@@ -45,6 +45,7 @@ from .const import (
     DEFAULT_BAUDRATE,
     DOMAIN,
     LOGGER,
+    normalize_gateway_mac,
     redact_serial_port_for_log,
 )
 from .device_health import DeviceHealth
@@ -561,7 +562,7 @@ _MODEL_SPELLINGS_SORTED = tuple(
 _NETWORK_ADDR_RE = re.compile(
     r"\[[0-9A-Fa-f:]+\](?::[0-9]+)?"
     r"|(?:[0-9A-Fa-f]{0,4}:){2,}[0-9A-Fa-f:]*"
-    r"|[0-9A-Fa-f]{2}(?:-[0-9A-Fa-f]{2}){5}"
+    r"|[0-9A-Fa-f]{2}(?:(?:-[0-9A-Fa-f]{2}){7}|(?:-[0-9A-Fa-f]{2}){5})"
     r"|[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?::[0-9]+)?",
     re.ASCII,
 )
@@ -979,13 +980,11 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
 
     @property
     def mac(self) -> str:
-        """Return normalized MAC address."""
+        """Return normalized MAC or EUI-64 address."""
         serial = self.gateway.serial
         if serial:
-            formatted = dr.format_mac(serial)
-            if formatted:
-                return formatted
-        return serial or ""
+            return normalize_gateway_mac(serial) or str(serial)
+        return ""
 
     @property
     def unique_id(self) -> str:

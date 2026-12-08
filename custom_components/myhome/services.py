@@ -23,7 +23,6 @@ from homeassistant.core import (
 )
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
-from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_platform
 from homeassistant.helpers import service as service_helper
 from homeassistant.helpers.entity import Entity
@@ -42,6 +41,9 @@ from .const import (
     SERVICE_STOP_BUS_RECORDING,
     SERVICE_STOP_COVER_CALIBRATION,
     SERVICE_TURN_ON_TIMED,
+)
+from .const import (
+    normalize_gateway_mac as normalize_gateway_mac,
 )
 from .cover_calibration import async_stop_cover_calibration
 from .data import get_runtime_data
@@ -246,30 +248,6 @@ def async_register_turn_on_timed_service(hass: HomeAssistant) -> None:
         handle_turn_on_timed,
         schema=as_any(TURN_ON_TIMED_SCHEMA),
     )
-
-
-_HEX_MAC_OR_EUI64_RE = re.compile(r"^[0-9a-fA-F]{12}(?:[0-9a-fA-F]{4})?$", re.ASCII)
-
-
-def normalize_gateway_mac(raw: object) -> str | None:
-    """Normalize a 6-octet MAC or 8-octet IEEE EUI-64 to lowercase ``xx:xx:...``."""
-    if not isinstance(raw, str):
-        return None
-    text = "".join(raw.split())
-    if not text:
-        return None
-    candidate = text
-    for sep in (":", "-", "."):
-        if sep in candidate:
-            parts = candidate.split(sep)
-            if len(parts) in (6, 8) and all(1 <= len(p) <= 2 for p in parts):
-                candidate = "".join(p.zfill(2) for p in parts)
-            break
-    stripped = re.sub(r"[.:-]", "", candidate)
-    if _HEX_MAC_OR_EUI64_RE.fullmatch(stripped) is not None:
-        lower = stripped.lower()
-        return ":".join(lower[i : i + 2] for i in range(0, len(lower), 2))
-    return dr.format_mac(text)
 
 
 def _redact_gateway_log_id(gateway: object) -> object:

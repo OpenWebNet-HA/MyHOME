@@ -813,7 +813,14 @@ def _strip_mac_prefix(unique_id: str, *macs: str) -> str:
 
 
 _FOREIGN_MAC_PREFIX_RE = re.compile(
-    r"^(?:[0-9a-f]{2}(?::[0-9a-f]{2}){5}|[0-9a-f]{2}(?:-[0-9a-f]{2}){5}|[0-9a-f]{12})-",
+    r"^(?:"
+    r"[0-9a-f]{2}(?::[0-9a-f]{2}){7}|"
+    r"[0-9a-f]{2}(?::[0-9a-f]{2}){5}|"
+    r"[0-9a-f]{2}(?:-[0-9a-f]{2}){7}|"
+    r"[0-9a-f]{2}(?:-[0-9a-f]{2}){5}|"
+    r"[0-9a-f]{16}|"
+    r"[0-9a-f]{12}"
+    r")-",
     re.ASCII | re.IGNORECASE,
 )
 

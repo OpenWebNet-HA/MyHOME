@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, Any
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_MAC, CONF_NAME
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import device_registry as dr
 
 from .const import (
     CONF_BUS_TOPOLOGY,
@@ -33,6 +32,7 @@ from .const import (
     SHARED_BUS_TX_ECHO_S,
     TOPOLOGY_SHARED,
     TOPOLOGY_STANDALONE,
+    normalize_gateway_mac,
 )
 
 if TYPE_CHECKING:
@@ -481,10 +481,10 @@ def _setting(entry: Any, key: str) -> Any:
 
 
 def entry_mac(entry: Any) -> str | None:
-    """The normalised MAC of a gateway entry."""
+    """The normalised MAC or EUI-64 of a gateway entry."""
     data = getattr(entry, "data", None)
     raw = (data.get(CONF_MAC) if isinstance(data, Mapping) else None) or getattr(entry, "unique_id", None)
-    return dr.format_mac(str(raw)) if raw else None
+    return (normalize_gateway_mac(str(raw)) or str(raw)) if raw else None
 
 
 def _is_serial_entry(entry: Any) -> bool:
@@ -517,7 +517,7 @@ def entry_primary_mac(entry: Any) -> str | None:
     if not entry_is_follower(entry):
         return None
     raw = _setting(entry, CONF_PRIMARY_GATEWAY)
-    return dr.format_mac(str(raw)) if raw else None
+    return (normalize_gateway_mac(str(raw)) or str(raw)) if raw else None
 
 
 def entry_delegated_whos(entry: Any) -> set[int]:
@@ -535,7 +535,8 @@ def entry_delegated_whos(entry: Any) -> set[int]:
 
 def dependents(hass: HomeAssistant, mac: str) -> list[Any]:
     """The secondary/standby entries that point at ``mac`` as their primary."""
-    return [e for e in hass.config_entries.async_entries(DOMAIN) if entry_primary_mac(e) == mac]
+    norm_mac = normalize_gateway_mac(mac) or mac
+    return [e for e in hass.config_entries.async_entries(DOMAIN) if entry_primary_mac(e) == norm_mac]
 
 
 def delegated_away_whos(hass: HomeAssistant, mac: str) -> set[int]:
@@ -585,7 +586,7 @@ def validate_shared_bus_topology(
         errors[CONF_GATEWAY_ROLE] = "secondary_requires_shared_topology"
         return errors
 
-    norm_pri = dr.format_mac(str(in_pri)) if in_pri else None
+    norm_pri = (normalize_gateway_mac(str(in_pri)) or str(in_pri)) if in_pri else None
 
     if follower:
         target = entry_for_mac(hass, norm_pri) if norm_pri and norm_pri != my_mac else None
@@ -607,9 +608,14 @@ def validate_shared_bus_topology(
                 if is_target_override and target_primary_options
                 else entry_role(target)
             )
+            raw_target_pri = (
+                target_primary_options.get(CONF_PRIMARY_GATEWAY)
+                if is_target_override and target_primary_options
+                else None
+            )
             target_pri_mac = (
-                dr.format_mac(str(target_primary_options.get(CONF_PRIMARY_GATEWAY)))
-                if is_target_override and target_primary_options and target_primary_options.get(CONF_PRIMARY_GATEWAY)
+                normalize_gateway_mac(str(raw_target_pri)) or str(raw_target_pri)
+                if raw_target_pri
                 else entry_primary_mac(target)
             )
             if target_topo == TOPOLOGY_SHARED and target_role in (ROLE_SECONDARY, ROLE_STANDBY) and target_pri_mac == my_mac:
@@ -676,8 +682,9 @@ def async_check_primary_links(hass: HomeAssistant, *, removed: str | None = None
 
 def entry_for_mac(hass: HomeAssistant, mac: str, *, exclude: str | None = None) -> Any | None:
     """The config entry of the gateway with ``mac`` (ignoring entry id ``exclude``)."""
+    norm_mac = normalize_gateway_mac(mac) or mac
     for entry in hass.config_entries.async_entries(DOMAIN):
-        if entry.entry_id != exclude and entry_mac(entry) == mac:
+        if entry.entry_id != exclude and entry_mac(entry) == norm_mac:
             return entry
     return None
 
@@ -1141,7 +1148,10 @@ class GatewayTopologyMixin:
 
     def _record_shared_bus_evidence(self, other_mac: str, now: float) -> None:
         """Count one correlated TX->RX echo; raise the repair issue on three echoes in the window."""
-        my_mac, other_mac = dr.format_mac(str(self.mac)), dr.format_mac(str(other_mac))
+        raw_self = str(self.mac)
+        raw_other = str(other_mac)
+        my_mac = normalize_gateway_mac(raw_self) or raw_self
+        other_mac = normalize_gateway_mac(raw_other) or raw_other
         if not other_mac or other_mac == my_mac:
             return
         domain_data = self.hass.data.setdefault(DOMAIN, {})

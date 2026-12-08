@@ -9,7 +9,6 @@ from typing import Any, cast
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_MAC, CONF_NAME, Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.json import json_bytes
 from homeassistant.util.json import json_loads
 from homeassistant.util.yaml import loader as yaml_loader
@@ -29,6 +28,7 @@ from .const import (
     DOMAIN,
     LOGGER,
     PLATFORMS,
+    normalize_gateway_mac,
 )
 from .repairs import async_create_legacy_yaml_imported_issue
 from .where_grammar import (
@@ -184,6 +184,13 @@ def _restore_shared_devices(
     return restored
 
 
+def _canonical_scs_point_address(address: str) -> str:
+    """Canonicalize SCS 4-digit points while leaving OpenZigBee ``#9`` addresses untouched."""
+    if address.endswith("#9") and "#4#" not in address:
+        return address
+    return canonical_point_address(address)
+
+
 def canonicalise_imported_platforms(
     snapshot: dict[str, dict[str, Any]],
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
@@ -255,10 +262,12 @@ def canonicalise_imported_platforms(
                 new_devices[d_id] = cfg
                 continue
             where = cfg[CONF_WHERE]
-            canonical = canonical_point_address(where)
+            canonical = _canonical_scs_point_address(where)
             members = cfg.get(CONF_MEMBERS)
             new_members = (
-                [canonical_point_address(str(m)) for m in members] if isinstance(members, list) else members
+                [_canonical_scs_point_address(str(m)) for m in members]
+                if isinstance(members, list)
+                else members
             )
             if canonical == where and new_members == members:
                 new_devices[d_id] = cfg
@@ -354,13 +363,15 @@ def _apply_imported_copy(
 
 
 def _same_mac(first: Any, second: Any) -> bool:
-    """Whether two MAC spellings (colons, hyphens, dots, raw hex) name the same gateway.
+    """Whether two MAC or EUI-64 spellings (colons, hyphens, dots, raw hex) name the same gateway.
 
-    ``dr.format_mac`` never raises: a value that is no MAC comes back as it went in, so two
-    equal malformed strings still compare equal. Such a section key never gets this far
-    anyway: ``validate.config_schema`` rejects it first with the "Failed to parse" error.
+    ``normalize_gateway_mac`` falls back via ``dr.format_mac`` and never raises on string inputs,
+    so two equal malformed strings still compare equal.
     """
-    return dr.format_mac(str(first)) == dr.format_mac(str(second))
+    first_str, second_str = str(first), str(second)
+    return (normalize_gateway_mac(first_str) or first_str) == (
+        normalize_gateway_mac(second_str) or second_str
+    )
 
 
 def _log_mac_mismatch(hass: HomeAssistant, entry: ConfigEntry, keys: list[Any]) -> None:
@@ -484,20 +495,18 @@ async def _load_live_yaml(
                             d_val["where"] = str(d_key)
 
         _validated = validate.config_schema(raw_yaml)
-        formatted_entry_mac = dr.format_mac(entry.data[CONF_MAC])
+        raw_entry_mac = entry.data[CONF_MAC]
+        formatted_entry_mac = normalize_gateway_mac(raw_entry_mac) or str(raw_entry_mac)
         mac_key = None
         if formatted_entry_mac in _validated:
             mac_key = formatted_entry_mac
-        elif entry.data[CONF_MAC] in _validated:
-            mac_key = entry.data[CONF_MAC]
+        elif raw_entry_mac in _validated:
+            mac_key = raw_entry_mac
         else:
             for k in _validated:
-                try:
-                    if dr.format_mac(k) == formatted_entry_mac:
-                        mac_key = k
-                        break
-                except Exception:
-                    continue
+                if normalize_gateway_mac(k) == formatted_entry_mac:
+                    mac_key = k
+                    break
         if mac_key is None:
             _log_mac_mismatch(hass, entry, list(_validated))
             return False
