@@ -956,7 +956,7 @@ async def test_who13_clock_passes_tzinfo_without_zoneinfo_io(hass: HomeAssistant
     await mgr.async_start()
     try:
         # Summer DST (UTC 14:30:45 -> Europe/Brussels 16:30:45+02:00 -> offset 002)
-        fixed_summer_utc = datetime(2026, 7, 15, 14, 30, 45, tzinfo=timezone.utc)
+        fixed_summer_utc = datetime(2026, 7, 15, 14, 30, 45, tzinfo=UTC)
         with (
             patch(
                 "OWNd.message.gateway.ZoneInfo",

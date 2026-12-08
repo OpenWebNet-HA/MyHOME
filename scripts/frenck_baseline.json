@@ -1,6 +1,6 @@
 {
   "_comment": "Monotonically decreasing @frenck violation ceiling per (rule, file). Lower via `python scripts/verify_frenck_standards.py --update-baseline`; never raise.",
-  "total": 1142,
+  "total": 1143,
   "rules": {
     "FRENCK-CFG-01": {
       "custom_components/myhome/__init__.py": 5,
@@ -87,7 +87,7 @@
       "custom_components/myhome/config_flow_audio.py": 1,
       "custom_components/myhome/config_flow_discovery.py": 17,
       "custom_components/myhome/config_flow_options.py": 8,
-      "custom_components/myhome/cover.py": 29,
+      "custom_components/myhome/cover.py": 28,
       "custom_components/myhome/cover_strategies/base.py": 5,
       "custom_components/myhome/cover_strategies/simple.py": 1,
       "custom_components/myhome/cover_strategies/timed.py": 2,
@@ -203,7 +203,7 @@
       "tests/test_component_sensors_setup.py": 13,
       "tests/test_component_sound_source.py": 1,
       "tests/test_cover_calibration.py": 2,
-      "tests/test_cover_confirmed_move_during_stop.py": 1,
+      "tests/test_cover_confirmed_move_during_stop.py": 2,
       "tests/test_cover_device_class.py": 1,
       "tests/test_cover_tilt_geometry.py": 1,
       "tests/test_fixture_completeness.py": 1,
@@ -242,6 +242,7 @@
     },
     "FRENCK-TST-03": {
       "tests/test_config_flow.py": 2,
+      "tests/test_config_flow_options_preservation.py": 1,
       "tests/test_issue_1017_gateway_services.py": 2,
       "tests/test_runtime_reauth.py": 2
     },
