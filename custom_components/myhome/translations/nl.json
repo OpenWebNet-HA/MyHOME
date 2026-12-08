@@ -50,7 +50,12 @@
         "data": {
           "host": "IP-adres",
           "port": "Poort",
-          "password": "Wachtwoord"
+          "password": "Wachtwoord",
+          "clear_password": "Opgeslagen wachtwoord wissen"
+        },
+        "data_description": {
+          "password": "Laat leeg om het huidige wachtwoord te behouden. Als een ander veld niet gevalideerd kan worden, voer dan een nieuw wachtwoord opnieuw in voordat u weer opslaat.",
+          "clear_password": "Verwijdert het opgeslagen wachtwoord van de gateway (bijvoorbeeld als de gateway open-LAN-verbindingen zonder wachtwoord toestaat). Kan niet worden gecombineerd met het invoeren van een nieuw wachtwoord."
         }
       },
       "bus_topology": {
@@ -73,8 +78,10 @@
       "invalid_ip": "Ongeldig IP-adres",
       "invalid_mac": "Ongeldig MAC-adres",
       "invalid_password": "Ongeldig wachtwoord",
+      "password_required": "Er is een wachtwoord vereist om verbinding te maken met deze gateway.",
       "password_retry": "De gateway weigert de wachtwoordonderhandeling, wacht 60 s voordat u het opnieuw probeert.",
       "password_error": "Ongeldig wachtwoord",
+      "password_and_clear_conflict": "U kunt niet tegelijkertijd een nieuw wachtwoord invoeren en het opgeslagen wachtwoord wissen.",
       "primary_gateway_required": "Voor de rollen secundair en stand-by op een gedeelde bus moet een primaire gateway worden gekozen.",
       "primary_gateway_not_found": "De gekozen primaire gateway is niet gevonden.",
       "overlapping_delegated_whos": "Een of meer van de geselecteerde WHO-subsystemen zijn al gedelegeerd aan een andere secundaire gateway op deze bus.",
@@ -332,6 +339,7 @@
           "address": "IP-adres",
           "name": "Gatewaymodel",
           "password": "Wachtwoord",
+          "clear_password": "Opgeslagen wachtwoord wissen",
           "command_worker_count": "Aantal open command sessies",
           "generate_events": "Genereer gebeurtenissen in Home Assistant voor elk ontvangen bericht",
           "broadcast_resync": "Bevraag groep-/gebied-/algemene adressen na een stille periode",
@@ -372,6 +380,8 @@
           "tuner_pictures": "Tunerafbeeldingen"
         },
         "data_description": {
+          "password": "Laat leeg om het huidige wachtwoord te behouden. Als een ander veld niet gevalideerd kan worden, voer dan een nieuw wachtwoord opnieuw in voordat u weer opslaat.",
+          "clear_password": "Verwijdert het opgeslagen wachtwoord van de gateway (bijvoorbeeld als de gateway open-LAN-verbindingen zonder wachtwoord toestaat). Kan niet worden gecombineerd met het invoeren van een nieuw wachtwoord.",
           "decoder_1_pre_gain": "Kalibreer aan de hand van de hardware, niet op gevoel: voedt de line-out van deze decoder een BTicino Ingresso RCA-module (L/N/NT4560) of Controllo Stereo (L4561), verhoog dan Pre-Gain tijdens het afspelen tot het signaal-ledje van die module oranje knippert — niet vast groen (signaal te laag) of vast rood/oranje (clipping). Sluit altijd de vaste line-out ('OUT') van de decoder aan, nooit een volume-afhankelijke hoofdtelefoon-/AUX-uitgang: een tweede ongecontroleerde versterkingstrap daar veroorzaakt precies de vervorming waar BTicino's eigen storingzoektabel voor waarschuwt.",
           "delegated_whos": "Alleen voor de rol secundair: subsystemen waarvan deze gateway nieuwe apparaten detecteert. Apparaten die de primaire gateway al heeft, blijven bij de primaire.",
           "auto_join_streaming": "Sluit automatisch aan bij een actieve streaminggroep wanneer een ruimte wordt aangezet of het volume wordt aangepast via een fysieke wandbediening.",
@@ -405,6 +415,7 @@
       "invalid_config_path": "Ongeldig path voor configuratie bestand",
       "invalid_password": "Ongeldig wachtwoord",
       "password_error": "Ongeldig wachtwoord",
+      "password_and_clear_conflict": "U kunt niet tegelijkertijd een nieuw wachtwoord invoeren en het opgeslagen wachtwoord wissen.",
       "not_a_media_player": "Moet een media_player-entiteit zijn (bijv. media_player.cambridge_audio_cxn)",
       "companion_same_as_decoder": "De begeleidende streaming-entiteit moet een andere entiteit zijn dan de decoder zelf.",
       "companion_without_decoder": "Een begeleidende streaming-entiteit kan alleen worden geconfigureerd voor een slot met een decoderentiteit.",
@@ -549,7 +560,7 @@
     },
     "calibrate_cover": {
       "name": "Looptijd raambedekking kalibreren",
-      "description": "Meet de op- en neerwaartse looptijden van een tijdgestuurde raambedekking op de SCS-bus en slaat ze op: de raambedekking gaat helemaal omhoog, dan helemaal omlaag (getimed) en daarna weer helemaal omhoog (getimed). Raambedekkingen worden per gateway één voor één gekalibreerd."
+      "description": "Meet de op- en neerwaartse looptijden van een tijdgestuurde raambedekking op de SCS-bus en slaat ze op: de raambedekking gaat helemaal omhoog, dan helemaal omlaag (getimed) en daarna weer helemaal omhoog (getimed). Raambedekkingen worden per gateway één voor één gekalibreerd (alleen voor beheerders)."
     },
     "stop_cover_calibration": {
       "name": "Kalibratie raambedekking stoppen",
@@ -563,7 +574,7 @@
     },
     "set_cover_travel_time": {
       "name": "Looptijd raambedekking instellen",
-      "description": "Slaat de fysieke looptijden van een tijdgestuurde raambedekking handmatig op in plaats van ze op de bus te kalibreren.",
+      "description": "Slaat de fysieke looptijden van een tijdgestuurde raambedekking handmatig op in plaats van ze op de bus te kalibreren (alleen voor beheerders).",
       "fields": {
         "travel_time": {
           "name": "Looptijd",
@@ -593,11 +604,11 @@
     },
     "reset_cover_travel_time": {
       "name": "Looptijd raambedekking terugzetten",
-      "description": "Vergeet de gemeten of handmatig ingestelde looptijden en valt terug op travel_time uit myhome.yaml of de standaardwaarde van 25 s."
+      "description": "Vergeet de gemeten of handmatig ingestelde looptijden en valt terug op travel_time uit myhome.yaml of de standaardwaarde van 25 s (alleen voor beheerders)."
     },
     "send_scenario_plus_command": {
       "name": "Scenario Plus-commando verzenden",
-      "description": "Stuur een WHO 25 Scenario Plus-commando (\"on\", \"off\", \"increase\", \"decrease\", \"stop\") naar een geadresseerd Scenario Plus-object.",
+      "description": "Stuur een WHO 25 Scenario Plus-commando (\"on\", \"off\", \"increase\", \"decrease\", \"stop\") naar een geadresseerd Scenario Plus-object (alleen voor beheerders).",
       "fields": {
         "gateway": {
           "name": "Gateway",

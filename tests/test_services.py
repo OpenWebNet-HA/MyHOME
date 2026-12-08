@@ -1071,3 +1071,267 @@ async def test_stop_cover_calibration_does_not_lazy_import_cover(hass: HomeAssis
         if saved_cover is not None:
             sys.modules["custom_components.myhome.cover"] = saved_cover
 
+
+async def test_sync_time_passes_tzinfo_without_zoneinfo_io(
+    hass: HomeAssistant, sending_gateway
+) -> None:
+    """myhome.sync_time passes cached tzinfo (no ZoneInfo I/O) and keeps str placeholder on error."""
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+
+    from homeassistant.util import dt as dt_util
+
+    sending_gateway.is_follower = False
+    await hass.config.async_update(time_zone="Europe/Brussels")
+    brussels_tz = dt_util.get_default_time_zone()
+    fixed_summer = dt.datetime(2026, 7, 15, 16, 30, 45, tzinfo=brussels_tz)
+
+    with (
+        patch(
+            "OWNd.message.gateway.ZoneInfo",
+            side_effect=AssertionError("ZoneInfo must not be called on the event loop"),
+        ),
+        patch("custom_components.myhome.services.dt_util.now", return_value=fixed_summer),
+    ):
+        await hass.services.async_call(DOMAIN, SERVICE_SYNC_TIME, {}, blocking=True)
+        await hass.services.async_call(
+            DOMAIN, SERVICE_SYNC_TIME, {ATTR_GATEWAY: "00:03:50:aa:bb:cc"}, blocking=True
+        )
+    assert [str(c.args[0]) for c in sending_gateway.send.await_args_list] == [
+        "*#13**#22*16*30*45*002*03*15*07*2026##",
+        "*#13**#0*16*30*45*002##",
+        "*#13**#22*16*30*45*002*03*15*07*2026##",
+        "*#13**#0*16*30*45*002##",
+    ]
+    sending_gateway.send.reset_mock()
+
+    # Non-whole-hour zone raises ServiceValidationError with a plain str placeholder and zero ZoneInfo I/O
+    await hass.config.async_update(time_zone="Asia/Kolkata")
+    with patch(
+        "OWNd.message.gateway.ZoneInfo",
+        side_effect=AssertionError("ZoneInfo must not be called on the event loop"),
+    ):
+        with pytest.raises(ServiceValidationError) as exc_info:
+            await hass.services.async_call(DOMAIN, SERVICE_SYNC_TIME, {}, blocking=True)
+        assert exc_info.value.translation_key == "sync_time_unsupported_offset"
+        assert exc_info.value.translation_placeholders is not None
+        assert type(exc_info.value.translation_placeholders["timezone"]) is str
+        assert exc_info.value.translation_placeholders["timezone"] == "Asia/Kolkata"
+
+        # Direct helper fallback label paths when tz_name is omitted (ZoneInfo.key & fixed-offset tzinfo)
+        kolkata_tz = dt_util.get_default_time_zone()
+        assert isinstance(kolkata_tz, ZoneInfo)
+        with pytest.raises(ServiceValidationError) as exc_key:
+            services._build_time_sync_commands(kolkata_tz)
+        assert exc_key.value.translation_placeholders == {
+            "timezone": "Asia/Kolkata",
+            "error": "UTC offset +05:30 is not a whole number of hours",
+        }
+
+        fixed_half = dt.timezone(dt.timedelta(hours=5, minutes=30))
+        with pytest.raises(ServiceValidationError) as exc_fixed:
+            services._build_time_sync_commands(fixed_half)
+        assert exc_fixed.value.translation_placeholders == {
+            "timezone": "UTC+05:30",
+            "error": "UTC offset +05:30 is not a whole number of hours",
+        }
+    sending_gateway.send.assert_not_awaited()
+
+
+async def test_send_scenario_plus_command_requires_admin_user(
+    hass: HomeAssistant, sending_gateway
+) -> None:
+    """myhome.send_scenario_plus_command rejects non-admin/unknown users and allows admins/system."""
+    from custom_components.myhome.const import SERVICE_SEND_SCENARIO_PLUS_COMMAND
+
+    owner_user = await hass.auth.async_create_user("Owner", group_ids=[GROUP_ID_ADMIN])
+    admin_user = await hass.auth.async_create_user("Admin User", group_ids=[GROUP_ID_ADMIN])
+    regular_user = await hass.auth.async_create_user("Regular User", group_ids=[GROUP_ID_USER])
+    assert owner_user.is_owner is True
+    assert admin_user.is_admin is True
+    assert regular_user.is_admin is False
+
+    payload = {"where": "11", "action": "on"}
+    with pytest.raises(Unauthorized):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_SEND_SCENARIO_PLUS_COMMAND,
+            payload,
+            blocking=True,
+            context=Context(user_id=regular_user.id),
+        )
+    with pytest.raises(UnknownUser):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_SEND_SCENARIO_PLUS_COMMAND,
+            payload,
+            blocking=True,
+            context=Context(user_id="nonexistent-user-id"),
+        )
+    sending_gateway.send.assert_not_awaited()
+
+    await hass.services.async_call(
+        DOMAIN,
+        SERVICE_SEND_SCENARIO_PLUS_COMMAND,
+        payload,
+        blocking=True,
+        context=Context(user_id=admin_user.id),
+    )
+    assert [str(c.args[0]) for c in sending_gateway.send.await_args_list] == ["*25*11#0*11##"]
+
+    sending_gateway.send.reset_mock()
+    await hass.services.async_call(
+        DOMAIN,
+        SERVICE_SEND_SCENARIO_PLUS_COMMAND,
+        {"where": "11", "action": "off"},
+        blocking=True,
+        context=Context(),
+    )
+    assert [str(c.args[0]) for c in sending_gateway.send.await_args_list] == ["*25*12*11##"]
+
+
+@pytest.mark.parametrize("simulate_ha_2026_8", [False, True])
+async def test_cover_admin_entity_services_enforce_admin_on_current_and_2026_8_ha(
+    hass: HomeAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    simulate_ha_2026_8: bool,
+) -> None:
+    """calibrate_cover, set_cover_travel_time, and reset_cover_travel_time require admin on HA >= 2026.9 and HA 2026.8."""
+    import voluptuous as vol
+    from homeassistant.helpers import config_validation as cv
+    from homeassistant.helpers import entity_platform
+    from homeassistant.helpers.entity import Entity
+    from homeassistant.helpers.entity_platform import DATA_DOMAIN_PLATFORM_ENTITIES
+
+    from custom_components.myhome import cover as cover_mod
+    from custom_components.myhome.const import (
+        SERVICE_CALIBRATE_COVER,
+        SERVICE_RESET_COVER_TRAVEL_TIME,
+        SERVICE_SET_COVER_TRAVEL_TIME,
+    )
+    from custom_components.myhome.typing_compat import as_any
+
+    class _DummyCover(Entity):
+        entity_id = "cover.test_shutter"
+
+        def __init__(self) -> None:
+            self.hass = hass
+            self.async_calibrate = AsyncMock()
+            self.async_set_travel_time = AsyncMock()
+            self.async_reset_travel_time = AsyncMock()
+
+    dummy_cover = _DummyCover()
+    platform_entities = hass.data.setdefault(DATA_DOMAIN_PLATFORM_ENTITIES, {}).setdefault(
+        ("cover", DOMAIN), {}
+    )
+    platform_entities[dummy_cover.entity_id] = dummy_cover
+
+    fake_platform = MagicMock(spec=entity_platform.EntityPlatform)
+    fake_platform.domain_platform_entities = platform_entities
+
+    if simulate_ha_2026_8:
+        def _legacy_register(
+            hass_arg,
+            service_domain,
+            service_name,
+            *,
+            entity_domain,
+            func,
+            schema,
+        ) -> None:  # pragma: no cover - never invoked once signature lacks admin_only
+            raise AssertionError("Legacy signature without admin_only must use fallback")
+
+        monkeypatch.setattr(
+            cover_mod.service_helper,
+            "async_register_platform_entity_service",
+            _legacy_register,
+        )
+
+    registrar = cover_mod._AdminPlatformEntityServiceRegistrar(fake_platform)
+    set_schema = {
+        vol.Optional("travel_time"): vol.Coerce(float),
+        vol.Optional("copied_from"): cv.string,
+    }
+    for svc_name, schema, func_name in (
+        (SERVICE_CALIBRATE_COVER, as_any({}), "async_calibrate"),
+        (SERVICE_SET_COVER_TRAVEL_TIME, as_any(set_schema), "async_set_travel_time"),
+        (SERVICE_RESET_COVER_TRAVEL_TIME, as_any({}), "async_reset_travel_time"),
+    ):
+        registrar.async_register_platform_entity_service(
+            hass,
+            DOMAIN,
+            svc_name,
+            entity_domain="cover",
+            schema=schema,
+            func=func_name,
+        )
+        # Re-registering an already registered service is a safe no-op
+        registrar.async_register_platform_entity_service(
+            hass,
+            DOMAIN,
+            svc_name,
+            entity_domain="cover",
+            schema=schema,
+            func=func_name,
+        )
+
+    owner_user = await hass.auth.async_create_user("Owner", group_ids=[GROUP_ID_ADMIN])
+    admin_user = await hass.auth.async_create_user("Admin User", group_ids=[GROUP_ID_ADMIN])
+    regular_user = await hass.auth.async_create_user("Regular User", group_ids=[GROUP_ID_USER])
+    assert owner_user.is_owner is True
+    assert admin_user.is_admin is True
+    assert regular_user.is_admin is False
+
+    service_cases = (
+        (SERVICE_CALIBRATE_COVER, {"entity_id": dummy_cover.entity_id}, dummy_cover.async_calibrate),
+        (
+            SERVICE_SET_COVER_TRAVEL_TIME,
+            {"entity_id": dummy_cover.entity_id, "travel_time": 24.5},
+            dummy_cover.async_set_travel_time,
+        ),
+        (
+            SERVICE_RESET_COVER_TRAVEL_TIME,
+            {"entity_id": dummy_cover.entity_id},
+            dummy_cover.async_reset_travel_time,
+        ),
+    )
+
+    for svc_name, data, mock_method in service_cases:
+        with pytest.raises(Unauthorized):
+            await hass.services.async_call(
+                DOMAIN,
+                svc_name,
+                data,
+                blocking=True,
+                context=Context(user_id=regular_user.id),
+            )
+        with pytest.raises(UnknownUser):
+            await hass.services.async_call(
+                DOMAIN,
+                svc_name,
+                data,
+                blocking=True,
+                context=Context(user_id="nonexistent-user-id"),
+            )
+        mock_method.assert_not_awaited()
+
+        await hass.services.async_call(
+            DOMAIN,
+            svc_name,
+            data,
+            blocking=True,
+            context=Context(user_id=admin_user.id),
+        )
+        assert mock_method.await_count == 1
+
+        await hass.services.async_call(
+            DOMAIN,
+            svc_name,
+            data,
+            blocking=True,
+            context=Context(),
+        )
+        assert mock_method.await_count == 2
+
+    dummy_cover.async_set_travel_time.assert_awaited_with(travel_time=24.5)
+

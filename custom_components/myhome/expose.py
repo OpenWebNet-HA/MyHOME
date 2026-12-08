@@ -1441,23 +1441,23 @@ class ExposeManager:
 
         if binding.who == 13:
             now_dt = raw if isinstance(raw, dt.datetime) else dt_util.now()
-            tz_name = str(self.hass.config.time_zone or "UTC")
+            tz = dt_util.get_default_time_zone()
             dim = query_dimension if query_dimension is not None else (binding.dimension if binding.dimension is not None else 22)
             try:
                 if is_reply:
                     if dim == 0:
-                        cmd = OWNGatewayCommand.report_time(now_dt, tz_name)
+                        cmd = OWNGatewayCommand.report_time(now_dt, tz)
                     elif dim == 1:
-                        cmd = OWNGatewayCommand.report_date(now_dt, tz_name)
+                        cmd = OWNGatewayCommand.report_date(now_dt, tz)
                     else:
-                        cmd = OWNGatewayCommand.report_datetime(now_dt, tz_name)
+                        cmd = OWNGatewayCommand.report_datetime(now_dt, tz)
                 else:
                     if dim == 0:
-                        cmd = OWNGatewayCommand.set_time(now_dt, tz_name)
+                        cmd = OWNGatewayCommand.set_time(now_dt, tz)
                     elif dim == 1:
-                        cmd = OWNGatewayCommand.set_date(now_dt, tz_name)
+                        cmd = OWNGatewayCommand.set_date(now_dt, tz)
                     else:
-                        cmd = OWNGatewayCommand.set_datetime(now_dt, tz_name)
+                        cmd = OWNGatewayCommand.set_datetime(now_dt, tz)
             except ValueError:
                 return [], None
             return [cmd], now_dt.isoformat()

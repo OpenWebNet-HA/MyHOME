@@ -1026,15 +1026,22 @@ async def test_cover_setup_does_not_register_shadowed_stop_calibration_entity_se
     token = entity_platform.current_platform.set(fake_platform)
     try:
         await cover_mod.async_setup_entry(hass, entry, lambda _ents: None)
+        # Second setup stays idempotent for the admin platform entity services
+        await cover_mod.async_setup_entry(hass, entry, lambda _ents: None)
     finally:
         entity_platform.current_platform.reset(token)
 
     registered = [call.args[0] for call in fake_platform.async_register_entity_service.call_args_list]
     assert SERVICE_STOP_COVER_CALIBRATION not in registered
+    assert not hass.services.has_service(DOMAIN, SERVICE_STOP_COVER_CALIBRATION)
     assert set(registered) == {
-        SERVICE_CALIBRATE_COVER,
-        SERVICE_SET_COVER_TRAVEL_TIME,
-        SERVICE_RESET_COVER_TRAVEL_TIME,
         SERVICE_CANCEL_COVER_REQUEST,
         SERVICE_ACKNOWLEDGE_COVER_FAULT,
     }
+    for admin_svc in (
+        SERVICE_CALIBRATE_COVER,
+        SERVICE_SET_COVER_TRAVEL_TIME,
+        SERVICE_RESET_COVER_TRAVEL_TIME,
+    ):
+        assert admin_svc not in registered
+        assert hass.services.has_service(DOMAIN, admin_svc)

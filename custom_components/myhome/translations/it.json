@@ -18,7 +18,7 @@
         }
       },
       "password": {
-        "title": "Porta del Gateway",
+        "title": "Password del Gateway",
         "description": "Inserisci la password OpenWebNet per il gateway {name} {host}",
         "data": {
           "password": "Password"
@@ -50,7 +50,12 @@
         "data": {
           "host": "Indirizzo IP",
           "port": "Porta",
-          "password": "Password"
+          "password": "Password",
+          "clear_password": "Cancella la password salvata"
+        },
+        "data_description": {
+          "password": "Lascia vuoto per mantenere la password attuale. Se un altro campo non supera la validazione, reinserisci l'eventuale nuova password prima di inviare nuovamente.",
+          "clear_password": "Rimuove la password salvata del gateway (ad esempio, se il gateway consente connessioni LAN aperte senza password). Non può essere combinato con l'inserimento di una nuova password."
         }
       },
       "bus_topology": {
@@ -73,8 +78,10 @@
       "invalid_ip": "Indirizzo IP non valido",
       "invalid_mac": "Indirizzo MAC non valido",
       "invalid_password": "Password non valida",
+      "password_required": "È richiesta una password per connettersi a questo gateway.",
       "password_retry": "Il gateway non ha accettato la password, aspetta 60s prima di riprovare.",
       "password_error": "Password non valida",
+      "password_and_clear_conflict": "Impossibile inserire una nuova password e cancellare la password salvata contemporaneamente.",
       "primary_gateway_required": "Per i ruoli secondario o di riserva su un bus condiviso è necessario selezionare un gateway primario.",
       "primary_gateway_not_found": "Il gateway primario selezionato non è stato trovato.",
       "overlapping_delegated_whos": "Uno o più sottosistemi WHO selezionati sono già delegati a un altro gateway secondario su questo bus.",
@@ -332,6 +339,7 @@
           "address": "Indirizzo IP",
           "name": "Modello del gateway",
           "password": "Password",
+          "clear_password": "Cancella la password salvata",
           "command_worker_count": "Numero di sessioni di comando simultanee",
           "generate_events": "Genera eventi in Home Assistant per ogni messaggio ricevuto",
           "broadcast_resync": "Interroga gli indirizzi di gruppo/area/generale dopo una finestra di silenzio",
@@ -372,6 +380,8 @@
           "tuner_pictures": "Immagini dei sintonizzatori"
         },
         "data_description": {
+          "password": "Lascia vuoto per mantenere la password attuale. Se un altro campo non supera la validazione, reinserisci l'eventuale nuova password prima di inviare nuovamente.",
+          "clear_password": "Rimuove la password salvata del gateway (ad esempio, se il gateway consente connessioni LAN aperte senza password). Non può essere combinato con l'inserimento di una nuova password.",
           "decoder_1_pre_gain": "Calibra in base all'hardware, non a occhio: se l'uscita di linea di questo decoder alimenta un modulo BTicino Ingresso RCA (L/N/NT4560) o Controllo Stereo (L4561), aumenta il Pre-Gain durante la riproduzione finché il led di segnale di quel modulo lampeggia arancione — non fisso verde (segnale troppo basso) né fisso rosso/arancione (distorsione). Collega sempre l'uscita di linea fissa ('OUT') del decoder, mai un'uscita cuffia/AUX dipendente dal volume: un secondo stadio di guadagno incontrollato in quel punto causa esattamente la distorsione contro cui mette in guardia la guida guasti BTicino.",
           "delegated_whos": "Solo per il ruolo secondario: sottosistemi di cui questo gateway rileva i nuovi dispositivi. I dispositivi che il primario ha già restano sul primario.",
           "auto_join_streaming": "Unisce automaticamente a un gruppo di streaming attivo quando si accende una stanza o si regola il volume da un comando fisico a parete.",
@@ -405,6 +415,7 @@
       "invalid_config_path": "Il file di configurazione non esiste in questo percorso",
       "invalid_password": "Password non valida",
       "password_error": "Errore password",
+      "password_and_clear_conflict": "Impossibile inserire una nuova password e cancellare la password salvata contemporaneamente.",
       "not_a_media_player": "Deve essere un'entità media_player (ad es. media_player.cambridge_audio_cxn)",
       "companion_same_as_decoder": "Il compagno di streaming deve essere un'entità diversa dal decoder stesso.",
       "companion_without_decoder": "È possibile configurare un compagno di streaming solo per uno slot che ha un'entità decoder.",
@@ -549,7 +560,7 @@
     },
     "calibrate_cover": {
       "name": "Calibra il tempo di corsa della tapparella",
-      "description": "Misura i tempi di corsa in apertura e in chiusura di una tapparella temporizzata sul bus SCS e li salva: la tapparella viene portata tutta aperta, poi tutta chiusa (misurata), poi di nuovo tutta aperta (misurata). Le tapparelle vengono calibrate una alla volta per gateway."
+      "description": "Misura i tempi di corsa in apertura e in chiusura di una tapparella temporizzata sul bus SCS e li salva: la tapparella viene portata tutta aperta, poi tutta chiusa (misurata), poi di nuovo tutta aperta (misurata). Le tapparelle vengono calibrate una alla volta per gateway (solo amministratori)."
     },
     "stop_cover_calibration": {
       "name": "Interrompi la calibrazione delle tapparelle",
@@ -563,7 +574,7 @@
     },
     "set_cover_travel_time": {
       "name": "Imposta il tempo di corsa della tapparella",
-      "description": "Salva manualmente i tempi di corsa fisici di una tapparella temporizzata invece di calibrarli sul bus.",
+      "description": "Salva manualmente i tempi di corsa fisici di una tapparella temporizzata invece di calibrarli sul bus (solo amministratori).",
       "fields": {
         "travel_time": {
           "name": "Tempo di corsa",
@@ -593,11 +604,11 @@
     },
     "reset_cover_travel_time": {
       "name": "Reimposta il tempo di corsa della tapparella",
-      "description": "Dimentica i tempi di corsa misurati o impostati manualmente e torna al travel_time di myhome.yaml o al valore predefinito di 25 s."
+      "description": "Dimentica i tempi di corsa misurati o impostati manualmente e torna al travel_time di myhome.yaml o al valore predefinito di 25 s (solo amministratori)."
     },
     "send_scenario_plus_command": {
       "name": "Invia comando scenario plus",
-      "description": "Invia un comando scenario plus WHO 25 (on, off, increase, decrease, stop) a un oggetto scenario plus indirizzato.",
+      "description": "Invia un comando scenario plus WHO 25 (on, off, increase, decrease, stop) a un oggetto scenario plus indirizzato (solo amministratori).",
       "fields": {
         "gateway": {
           "name": "Gateway",

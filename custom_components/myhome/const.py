@@ -64,6 +64,7 @@ PLATFORMS: tuple[Platform, ...] = (
 )
 CONF_ADDRESS = "address"
 CONF_OWN_PASSWORD = "password"
+CONF_CLEAR_PASSWORD = "clear_password"
 CONF_FIRMWARE = "firmware"
 CONF_SSDP_LOCATION = "ssdp_location"
 CONF_SSDP_ST = "ssdp_st"
