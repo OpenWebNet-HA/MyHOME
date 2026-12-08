@@ -51,6 +51,9 @@
           "host": "Adresse IP",
           "port": "Port",
           "password": "Mot de passe"
+        },
+        "data_description": {
+          "password": "Laissez vide pour conserver le mot de passe actuel."
         }
       },
       "bus_topology": {
@@ -372,6 +375,7 @@
           "tuner_pictures": "Images des tuners"
         },
         "data_description": {
+          "password": "Laissez vide pour conserver le mot de passe actuel.",
           "decoder_1_pre_gain": "Calibrez à partir du matériel, pas au jugé : si la sortie ligne de ce décodeur alimente un module BTicino Ingresso RCA (L/N/NT4560) ou Controllo Stereo (L4561), augmentez le Pre-Gain pendant la lecture jusqu'à ce que la led de signal de ce module clignote en orange — ni fixe vert (signal trop faible) ni fixe rouge/orange (écrêtage). Câblez toujours la sortie ligne fixe (« OUT ») du décodeur, jamais une sortie casque/AUX dépendante du volume : un second étage de gain incontrôlé à cet endroit provoque exactement la distorsion contre laquelle le guide de dépannage BTicino met en garde.",
           "delegated_whos": "Rôle secondaire uniquement : sous-systèmes dont cette passerelle découvre les nouveaux appareils. Les appareils que la principale possède déjà restent sur la principale.",
           "auto_join_streaming": "Rejoint automatiquement un groupe de streaming actif lors de l'allumage d'une pièce ou du réglage du volume depuis une commande murale physique.",
@@ -534,7 +538,7 @@
     },
     "send_scenario_plus_command": {
       "name": "Envoyer une commande scénario plus",
-      "description": "Envoyer une commande scénario plus WHO 25 (on, off, increase, decrease, stop) à un objet scénario plus adressé.",
+      "description": "Envoyer une commande scénario plus WHO 25 (on, off, increase, decrease, stop) à un objet scénario plus adressé (administrateurs uniquement).",
       "fields": {
         "gateway": {
           "name": "Passerelle",
@@ -552,7 +556,7 @@
     },
     "calibrate_cover": {
       "name": "Calibrer le temps de course de l'ouvrant",
-      "description": "Mesure les temps de course en ouverture et en fermeture d'un ouvrant temporisé sur le bus SCS et les enregistre : l'ouvrant est amené en fin de course haute, puis fermé complètement (mesuré), puis ouvert complètement (mesuré). Les ouvrants sont calibrés un par un pour chaque passerelle."
+      "description": "Mesure les temps de course en ouverture et en fermeture d'un ouvrant temporisé sur le bus SCS et les enregistre : l'ouvrant est amené en fin de course haute, puis fermé complètement (mesuré), puis ouvert complètement (mesuré). Les ouvrants sont calibrés un par un pour chaque passerelle (administrateurs uniquement)."
     },
     "stop_cover_calibration": {
       "name": "Arrêter la calibration des ouvrants",
@@ -566,7 +570,7 @@
     },
     "set_cover_travel_time": {
       "name": "Définir le temps de course de l'ouvrant",
-      "description": "Enregistre manuellement les temps de course physiques d'un ouvrant temporisé au lieu de les calibrer sur le bus.",
+      "description": "Enregistre manuellement les temps de course physiques d'un ouvrant temporisé au lieu de les calibrer sur le bus (administrateurs uniquement).",
       "fields": {
         "travel_time": {
           "name": "Temps de course",
@@ -596,7 +600,7 @@
     },
     "reset_cover_travel_time": {
       "name": "Réinitialiser le temps de course de l'ouvrant",
-      "description": "Oublie les temps de course mesurés ou définis manuellement et revient au travel_time de myhome.yaml ou à la valeur par défaut de 25 s."
+      "description": "Oublie les temps de course mesurés ou définis manuellement et revient au travel_time de myhome.yaml ou à la valeur par défaut de 25 s (administrateurs uniquement)."
     },
     "cancel_cover_request": {
       "name": "Annuler la demande de portail ou de porte de garage",

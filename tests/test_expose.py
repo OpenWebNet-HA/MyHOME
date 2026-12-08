@@ -933,6 +933,99 @@ async def test_who13_bus_clock_sync(hass: HomeAssistant):
         await mgr.async_stop()
 
 
+@pytest.mark.asyncio
+async def test_who13_clock_passes_tzinfo_without_zoneinfo_io(hass: HomeAssistant):
+    """WHO=13 expose passes a cached tzinfo (never calling ZoneInfo on the event loop) across DST and fractional zones."""
+    from homeassistant.util import dt as dt_util
+
+    await hass.config.async_set_time_zone("Europe/Brussels")
+    gw = _make_gateway()
+    entry = _make_entry(
+        hass,
+        gateway=gw,
+        expose_list=[
+            {
+                "who": 13,
+                "dimension": 22,
+                "respond_to_read": True,
+            }
+        ],
+    )
+
+    mgr = ExposeManager(hass, entry)
+    await mgr.async_start()
+    try:
+        # Summer DST (UTC 14:30:45 -> Europe/Brussels 16:30:45+02:00 -> offset 002)
+        fixed_summer_utc = datetime(2026, 7, 15, 14, 30, 45, tzinfo=timezone.utc)
+        with (
+            patch(
+                "OWNd.message.gateway.ZoneInfo",
+                side_effect=AssertionError("ZoneInfo must not be called on the event loop"),
+            ),
+            patch("custom_components.myhome.expose.dt_util.now", return_value=fixed_summer_utc),
+        ):
+            # 1. async_sync_all (write DIM #22)
+            await mgr.async_sync_all()
+            assert [str(c.args[0]) for c in gw.send_status_request.call_args_list] == [
+                "*#13**#22*16*30*45*002*03*15*07*2026##"
+            ]
+
+            # 2. Periodic send callback (write DIM #22)
+            gw.send_status_request.reset_mock()
+            periodic_cb = mgr._make_periodic_callback(mgr.bindings[0])
+            await periodic_cb(fixed_summer_utc)
+            assert [str(c.args[0]) for c in gw.send_status_request.call_args_list] == [
+                "*#13**#22*16*30*45*002*03*15*07*2026##"
+            ]
+
+            # 3. Bus queries for DIM 0, 1, and 22
+            for query, expected in (
+                ("*#13**0##", "*#13**0*16*30*45*002##"),
+                ("*#13**1##", "*#13**1*03*15*07*2026##"),
+                ("*#13**22##", "*#13**22*16*30*45*002*03*15*07*2026##"),
+            ):
+                gw.send.reset_mock()
+                await mgr.handle_bus_message(OWNMessage.parse(query))
+                assert [str(c.args[0]) for c in gw.send.call_args_list] == [expected]
+
+            # 4. Non-reply DIM 0 & DIM 1 frames
+            frames_s0, _ = mgr._build_frames(
+                ExposeBinding(who=13, where="", dimension=0), force=True, is_reply=False
+            )
+            assert [str(f) for f in frames_s0] == ["*#13**#0*16*30*45*002##"]
+            frames_s1, _ = mgr._build_frames(
+                ExposeBinding(who=13, where="", dimension=1), force=True, is_reply=False
+            )
+            assert [str(f) for f in frames_s1] == ["*#13**#1*03*15*07*2026##"]
+
+        # Winter standard time (Europe/Brussels +01:00 -> offset 001)
+        fixed_winter_local = datetime(
+            2026, 1, 15, 10, 20, 30, tzinfo=dt_util.get_default_time_zone()
+        )
+        with (
+            patch(
+                "OWNd.message.gateway.ZoneInfo",
+                side_effect=AssertionError("ZoneInfo must not be called on the event loop"),
+            ),
+            patch("custom_components.myhome.expose.dt_util.now", return_value=fixed_winter_local),
+        ):
+            frames_win, _ = mgr._build_frames(mgr.bindings[0], force=True, is_reply=False)
+            assert [str(f) for f in frames_win] == ["*#13**#22*10*20*30*001*04*15*01*2026##"]
+
+        # Non-whole-hour timezone (Asia/Kolkata, +05:30) degrades cleanly without ZoneInfo I/O
+        await hass.config.async_set_time_zone("Asia/Kolkata")
+        with (
+            patch(
+                "OWNd.message.gateway.ZoneInfo",
+                side_effect=AssertionError("ZoneInfo must not be called on the event loop"),
+            ),
+            patch("custom_components.myhome.expose.dt_util.now", return_value=fixed_summer_utc),
+        ):
+            assert mgr._build_frames(mgr.bindings[0], force=True, is_reply=False) == ([], None)
+    finally:
+        await mgr.async_stop()
+
+
 # ---------------------------------------------------------------------------
 # 5. Cooldown, Periodic Send, and Gateway Profile Guards
 # ---------------------------------------------------------------------------
