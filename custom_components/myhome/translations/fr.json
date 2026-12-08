@@ -7,7 +7,8 @@
         "title": "Choisisez votre serveur \"MyHome\"",
         "description": "MyHOME garde ouverte une connexion permanente pour les événements, plus une connexion par worker de commande (1 par défaut). Une passerelle n'accepte qu'un petit nombre de connexions OpenWebNet simultanées (4 sur une MH201, environ 10 sur une F455), partagées avec tout ce qui s'y connecte : l'application Legrand/BTicino Home+Project, d'autres instances Home Assistant, d'autres intégrations. Si les connexions sont épuisées, MyHOME ou l'autre client est refusé ou déconnecté. Fermez les clients inutiles et gardez un nombre de workers de commande faible.",
         "data": {
-          "host": "Adresse IP"
+          "host": "Adresse IP",
+          "serial": "Passerelle"
         }
       },
       "port": {
@@ -71,6 +72,21 @@
           "gateway_role": "Proposé d'après les capacités des deux passerelles : secondaire si cette passerelle prend en charge des sous-systèmes absents de la principale, sinon secours.",
           "delegated_whos": "Sous-systèmes dont cette passerelle découvre les nouveaux appareils. Les appareils que la principale possède déjà restent sur la principale."
         }
+      },
+      "serial": {
+        "title": "Passerelle USB / Série OpenZigBee",
+        "description": "Sélectionnez le port série USB BTicino 3578 / Legrand 088328 (ou saisissez une URL série telle que socket://hote:port). Un seul superviseur OpenWebNet peut fonctionner à la fois sur un réseau ZigBee ; arrêtez tout autre pont OpenWebNet avant de continuer.",
+        "data": {
+          "serial_port": "Port série ou URL",
+          "name": "Modèle de passerelle"
+        }
+      },
+      "reconfigure_serial": {
+        "title": "Reconfigurer la passerelle USB / Série {name}",
+        "description": "Mettez à jour le port série ou l'URL de votre passerelle OpenZigBee {name}.",
+        "data": {
+          "serial_port": "Port série ou URL"
+        }
       }
     },
     "error": {
@@ -91,7 +107,11 @@
       "circular_gateway_reference": "Référence circulaire : la passerelle principale sélectionnée pointe déjà vers cette passerelle.",
       "primary_gateway_not_shared_primary": "La passerelle sélectionnée doit d'abord être configurée avec la topologie de bus Partagé et le rôle Principale.",
       "secondary_requires_shared_topology": "Les rôles secondaire et veille active nécessitent que la topologie du bus soit définie sur Partagé.",
-      "gateway_has_dependents": "D'autres passerelles utilisent cette passerelle comme principale. Faites-les d'abord pointer vers une autre principale (ou rendez-les autonomes)."
+      "gateway_has_dependents": "D'autres passerelles utilisent cette passerelle comme principale. Faites-les d'abord pointer vers une autre principale (ou rendez-les autonomes).",
+      "cannot_connect": "Impossible de se connecter à la passerelle ou au port série.",
+      "port_busy": "Le port série est déjà utilisé par un autre processus ou une autre intégration.",
+      "no_zigbee_interface": "Le périphérique série n'a pas répondu comme coordinateur OpenZigBee (*13*60*## / *#13**12##).",
+      "different_device": "Le périphérique série sur ce port possède une adresse IEEE EUI-64 différente de cette entrée."
     },
     "abort": {
       "discovery_timeout": "Impossible de découvrir des serveurs MyHome",
@@ -530,52 +550,6 @@
         }
       }
     },
-    "tuner_seek_up": {
-      "name": "Recherche fréquence avant du tuner",
-      "description": "Recherche la fréquence radio FM captable suivante sur une source tuner F500."
-    },
-    "tuner_seek_down": {
-      "name": "Recherche fréquence arrière du tuner",
-      "description": "Recherche la fréquence radio FM captable précédente sur une source tuner F500."
-    },
-    "tuner_set_frequency": {
-      "name": "Régler la fréquence du tuner",
-      "description": "Règle directement une fréquence radio FM manuelle (87,50–108,00 MHz) sur une source tuner F500 / F500N.",
-      "fields": {
-        "frequency": {
-          "name": "Fréquence",
-          "description": "Fréquence radio FM cible en MHz (87,50–108,00 MHz, pas de 0,05 MHz)."
-        }
-      }
-    },
-    "tuner_store_station": {
-      "name": "Mémoriser une station du tuner",
-      "description": "Mémorise la fréquence radio FM actuelle dans un emplacement de station (1–15) sur une source tuner F500 / F500N.",
-      "fields": {
-        "station": {
-          "name": "Station",
-          "description": "Numéro d'emplacement mémoire (1–15). Les emplacements 6–15 nécessitent la prise en charge WHO = 22 par la passerelle (1–5 sur les passerelles WHO = 16 uniquement)."
-        }
-      }
-    },
-    "send_scenario_plus_command": {
-      "name": "Envoyer une commande scénario plus",
-      "description": "Envoyer une commande scénario plus WHO 25 (on, off, increase, decrease, stop) à un objet scénario plus adressé (administrateurs uniquement).",
-      "fields": {
-        "gateway": {
-          "name": "Passerelle",
-          "description": "Adresse MAC de la passerelle (facultatif ; passerelle principale par défaut)."
-        },
-        "where": {
-          "name": "Adresse WHERE",
-          "description": "Adresse de l'objet scénario plus sur le bus."
-        },
-        "action": {
-          "name": "Action",
-          "description": "Action scénario plus à exécuter (on, off, increase, decrease ou stop ; le pas et la vitesse pour increase/decrease sont fixés par le protocole)."
-        }
-      }
-    },
     "calibrate_cover": {
       "name": "Calibrer le temps de course de l'ouvrant",
       "description": "Mesure les temps de course en ouverture et en fermeture d'un ouvrant temporisé sur le bus SCS et les enregistre : l'ouvrant est amené en fin de course haute, puis fermé complètement (mesuré), puis ouvert complètement (mesuré). Les ouvrants sont calibrés un par un pour chaque passerelle (administrateurs uniquement)."
@@ -623,6 +597,52 @@
     "reset_cover_travel_time": {
       "name": "Réinitialiser le temps de course de l'ouvrant",
       "description": "Oublie les temps de course mesurés ou définis manuellement et revient au travel_time de myhome.yaml ou à la valeur par défaut de 25 s (administrateurs uniquement)."
+    },
+    "tuner_seek_up": {
+      "name": "Recherche fréquence avant du tuner",
+      "description": "Recherche la fréquence radio FM captable suivante sur une source tuner F500."
+    },
+    "tuner_seek_down": {
+      "name": "Recherche fréquence arrière du tuner",
+      "description": "Recherche la fréquence radio FM captable précédente sur une source tuner F500."
+    },
+    "tuner_set_frequency": {
+      "name": "Régler la fréquence du tuner",
+      "description": "Règle directement une fréquence radio FM manuelle (87,50–108,00 MHz) sur une source tuner F500 / F500N.",
+      "fields": {
+        "frequency": {
+          "name": "Fréquence",
+          "description": "Fréquence radio FM cible en MHz (87,50–108,00 MHz, pas de 0,05 MHz)."
+        }
+      }
+    },
+    "tuner_store_station": {
+      "name": "Mémoriser une station du tuner",
+      "description": "Mémorise la fréquence radio FM actuelle dans un emplacement de station (1–15) sur une source tuner F500 / F500N.",
+      "fields": {
+        "station": {
+          "name": "Station",
+          "description": "Numéro d'emplacement mémoire (1–15). Les emplacements 6–15 nécessitent la prise en charge WHO = 22 par la passerelle (1–5 sur les passerelles WHO = 16 uniquement)."
+        }
+      }
+    },
+    "send_scenario_plus_command": {
+      "name": "Envoyer une commande scénario plus",
+      "description": "Envoyer une commande scénario plus WHO 25 (on, off, increase, decrease, stop) à un objet scénario plus adressé (administrateurs uniquement).",
+      "fields": {
+        "gateway": {
+          "name": "Passerelle",
+          "description": "Adresse MAC de la passerelle (facultatif ; passerelle principale par défaut)."
+        },
+        "where": {
+          "name": "Adresse WHERE",
+          "description": "Adresse de l'objet scénario plus sur le bus."
+        },
+        "action": {
+          "name": "Action",
+          "description": "Action scénario plus à exécuter (on, off, increase, decrease ou stop ; le pas et la vitesse pour increase/decrease sont fixés par le protocole)."
+        }
+      }
     },
     "cancel_cover_request": {
       "name": "Annuler la demande de portail ou de porte de garage",
@@ -692,36 +712,6 @@
       "title": "La zone de chauffage {device} ne répond plus ({gateway})",
       "description": "La zone de chauffage {device} sur {gateway} n'a pas répondu à sa demande d'état lors de deux redémarrages consécutifs ; MyHOME a donc cessé de l'interroger au démarrage (chaque requête sans réponse bloque la file de commandes de la passerelle pendant plusieurs secondes). Si la zone n'existe plus, supprimez son appareil ou son entité dans Home Assistant. Si elle existe toujours, ce problème disparaîtra dès qu'elle émettra une trame, et elle sera de nouveau interrogée au bout d'une semaine."
     },
-    "unconfigured_timezone": {
-      "title": "Fuseau horaire non configuré sur la passerelle MyHOME ({gateway})",
-      "description": "La passerelle MyHOME {gateway} signale un fuseau horaire non configuré (code par défaut « 999 »). Cela peut provoquer des erreurs d'analyse de la date et de l'heure ou la perte de messages de diagnostic de la passerelle.\n\nVeuillez vous connecter à l'interface web de la passerelle ou à MyHOME Suite pour configurer un fuseau horaire valide, puis redémarrez la passerelle."
-    },
-    "unknown_gateway_model": {
-      "title": "Code de type d'appareil de passerelle inconnu ({code})",
-      "description": "La passerelle a signalé un code de type d'appareil matériel ({code}) inconnu pour l'intégration MyHOME. Veuillez cliquer sur « En savoir plus » pour ouvrir un ticket GitHub et joindre une trace de diagnostic afin que nous puissions ajouter la prise en charge de ce modèle."
-    },
-    "incompatible_decoder_platform": {
-      "title": "Le décodeur {decoder} utilise une intégration non prise en charge ({platform})",
-      "fix_flow": {
-        "step": {
-          "confirm_companion": {
-            "title": "Utiliser le compagnon de streaming DLNA",
-            "description": "Le décodeur configuré `{decoder}` ({platform}) ne prend pas en charge les URL de flux HTTP directes. Cependant, une entité DLNA Digital Media Renderer compatible a été détectée pour cet appareil : `{companion}`.\n\nCliquez sur **Valider** pour mettre à jour automatiquement la configuration de votre décodeur MyHOME afin d'utiliser `{companion}`."
-          },
-          "missing_companion": {
-            "title": "Moteur de rendu DLNA introuvable",
-            "description": "Le décodeur configuré `{decoder}` ({platform}) nécessite l'intégration DLNA Digital Media Renderer pour accepter les URL de flux provenant de Music Assistant.\n\nHome Assistant n'a pas encore configuré DLNA pour cet appareil. Veuillez accéder à **Paramètres → Appareils et services**, ajouter l'intégration **DLNA Digital Media Renderer** pour votre appareil, puis cliquer sur **Valider** pour terminer."
-          }
-        },
-        "abort": {
-          "companion_still_missing": "Aucune entité DLNA Digital Media Renderer n'a été trouvée pour cet appareil. Veuillez configurer DLNA et réessayer."
-        }
-      }
-    },
-    "gateway_authentication_failed": {
-      "title": "Échec de l'authentification de la passerelle MyHOME {gateway}",
-      "description": "La passerelle a rejeté les informations d'identification OpenWebNet. Veuillez reconfigurer le mot de passe."
-    },
     "central_remote_control_disabled": {
       "title": "Contrôle à distance désactivé sur la centrale de chauffage {device} ({gateway})",
       "description": "La centrale {device} (WHO {who}, adresse `{where}`) sur {gateway} a signalé l'état OpenWebNet `*4*20*{where}##` (`Remote control disabled` / *Telegestione disabilitata*).\n\nTant que le contrôle à distance est désactivé sur la centrale physique (ex. BTicino 3550 / 4695), la passerelle acquitte les commandes OpenWebNet avec `*#*1##`, mais la centrale ignore les modifications de consigne et de mode envoyées par Home Assistant.\n\nActivez le **Contrôle à distance** (*Telegestione*) dans le menu des paramètres de la centrale physique. Ce problème se résout automatiquement dès que la centrale signale `*4*21*{where}##` (`Remote control enabled`)."
@@ -729,6 +719,18 @@
     "central_battery_fault": {
       "title": "Défaut de batterie de secours sur la centrale de chauffage {device} ({gateway})",
       "description": "La centrale {device} (WHO {who}, adresse `{where}`) sur {gateway} a signalé l'état OpenWebNet `*4*31*{where}##` (`Central unit battery KO`).\n\nVérifiez ou remplacez la batterie de secours de la centrale physique (ex. BTicino 3550 / 4695) afin de préserver les programmes hebdomadaires et l'horloge en cas de coupure de courant. Ce problème se résout automatiquement au prochain rapport d'état (`*#4*{where}##`) lorsque `*4*31*{where}##` n'est plus émis."
+    },
+    "gateway_authentication_failed": {
+      "title": "Échec de l'authentification de la passerelle MyHOME {gateway}",
+      "description": "La passerelle a rejeté les informations d'identification OpenWebNet. Veuillez reconfigurer le mot de passe."
+    },
+    "unconfigured_timezone": {
+      "title": "Fuseau horaire non configuré sur la passerelle MyHOME ({gateway})",
+      "description": "La passerelle MyHOME {gateway} signale un fuseau horaire non configuré (code par défaut « 999 »). Cela peut provoquer des erreurs d'analyse de la date et de l'heure ou la perte de messages de diagnostic de la passerelle.\n\nVeuillez vous connecter à l'interface web de la passerelle ou à MyHOME Suite pour configurer un fuseau horaire valide, puis redémarrez la passerelle."
+    },
+    "unknown_gateway_model": {
+      "title": "Code de type d'appareil de passerelle inconnu ({code})",
+      "description": "La passerelle a signalé un code de type d'appareil matériel ({code}) inconnu pour l'intégration MyHOME. Veuillez cliquer sur « En savoir plus » pour ouvrir un ticket GitHub et joindre une trace de diagnostic afin que nous puissions ajouter la prise en charge de ce modèle."
     },
     "unmapped_device_status": {
       "title": "{device} signale un état non documenté",
@@ -776,6 +778,24 @@
     "legacy_yaml_imported": {
       "title": "Configuration myhome.yaml importée pour {gateway}",
       "description": "La configuration des appareils de `myhome.yaml` pour {gateway} a été copiée dans les options de l'entrée de configuration Home Assistant. Tant que `myhome.yaml` existe, il reste la référence et la copie suit ses modifications. Si le fichier est supprimé ou devient illisible, les appareils conservent la configuration de la dernière copie."
+    },
+    "incompatible_decoder_platform": {
+      "title": "Le décodeur {decoder} utilise une intégration non prise en charge ({platform})",
+      "fix_flow": {
+        "step": {
+          "confirm_companion": {
+            "title": "Utiliser le compagnon de streaming DLNA",
+            "description": "Le décodeur configuré `{decoder}` ({platform}) ne prend pas en charge les URL de flux HTTP directes. Cependant, une entité DLNA Digital Media Renderer compatible a été détectée pour cet appareil : `{companion}`.\n\nCliquez sur **Valider** pour mettre à jour automatiquement la configuration de votre décodeur MyHOME afin d'utiliser `{companion}`."
+          },
+          "missing_companion": {
+            "title": "Moteur de rendu DLNA introuvable",
+            "description": "Le décodeur configuré `{decoder}` ({platform}) nécessite l'intégration DLNA Digital Media Renderer pour accepter les URL de flux provenant de Music Assistant.\n\nHome Assistant n'a pas encore configuré DLNA pour cet appareil. Veuillez accéder à **Paramètres → Appareils et services**, ajouter l'intégration **DLNA Digital Media Renderer** pour votre appareil, puis cliquer sur **Valider** pour terminer."
+          }
+        },
+        "abort": {
+          "companion_still_missing": "Aucune entité DLNA Digital Media Renderer n'a été trouvée pour cet appareil. Veuillez configurer DLNA et réessayer."
+        }
+      }
     },
     "cover_calibration_cutoff": {
       "title": "{name} : l'actionneur s'est arrêté à la limite de {limit} s",
@@ -1025,6 +1045,15 @@
     "zone_cool_in_heating_season": {
       "message": "{name} suit la centrale, qui est en saison de chauffage : changez la saison sur la centrale"
     },
+    "command_rejected": {
+      "message": "{name} : la passerelle {gateway} a rejeté la commande ({frame}) avec NACK"
+    },
+    "command_not_delivered": {
+      "message": "{name} : la commande ({frame}) n'a pas pu être envoyée à la passerelle {gateway}, ou la connexion a été perdue avant sa réponse ; elle a peut-être été exécutée"
+    },
+    "command_not_confirmed": {
+      "message": "{name} : la passerelle {gateway} n'a pas confirmé la commande ({frame}) à temps ; elle a peut-être été exécutée"
+    },
     "command_delivery_cancelled": {
       "message": "{name} : l'envoi de la commande de direction a été annulé avant d'atteindre le bus"
     },
@@ -1106,14 +1135,14 @@
     "routing_unsupported": {
       "message": "{entity_id} : l'amplificateur {where} n'a pas d'adresse de routage dans la matrice (environnement 0, ou amplificateur non à deux chiffres) ; changez sa source depuis un panneau mural"
     },
+    "decoder_incompatible_platform": {
+      "message": "{entity_id}: le décodeur {decoder} ({platform}) ne prend pas en charge les URL de flux ; configurez-le plutôt via DLNA DMR"
+    },
     "foreign_entity_not_supported": {
       "message": "{entity_id}: impossible de rejoindre l'entité externe {member} ; seules les zones audio MyHOME peuvent être groupées"
     },
     "grouping_unavailable": {
       "message": "{entity_id}: le regroupement audio n'est pas encore disponible ; le pool de décodeurs n'a pas été initialisé"
-    },
-    "decoder_incompatible_platform": {
-      "message": "{entity_id}: le décodeur {decoder} ({platform}) ne prend pas en charge les URL de flux ; configurez-le plutôt via DLNA DMR"
     },
     "decoder_wake_timeout": {
       "message": "{entity_id}: le décodeur {decoder} ne s'est pas réveillé dans les 5 secondes"
@@ -1153,6 +1182,21 @@
     },
     "scenario_plus_command_invalid": {
       "message": "Impossible de construire la commande scénario plus pour l'adresse WHERE « {where} » et l'action « {action} »"
+    },
+    "gateway_not_found": {
+      "message": "Passerelle « {gateway} » introuvable"
+    },
+    "no_gateway_loaded": {
+      "message": "Aucune passerelle MyHOME n'est configurée"
+    },
+    "send_message_invalid_frame": {
+      "message": "« {message} » n'est pas une trame OpenWebNet valide ; rien n'a été envoyé"
+    },
+    "send_message_refused_frame": {
+      "message": "Refus d'envoyer « {message} » : cette trame est bloquée par mesure de sécurité ; rien n'a été envoyé"
+    },
+    "sync_time_unsupported_offset": {
+      "message": "Impossible de synchroniser l'horloge de la passerelle pour le fuseau horaire « {timezone} » : {error}. OpenWebNet ne prend en charge que les décalages UTC d'heures entières."
     },
     "thermo_switch_no_timer": {
       "message": "{name} est un actionneur thermique WHO=4 et ne prend pas en charge les temporisations matérielles sur bus WHO=1 ; utilisez plutôt un délai d'automatisation Home Assistant."
@@ -1195,30 +1239,6 @@
     },
     "lock_command_failed": {
       "message": "{name} : échec de la commande d'ouverture portier : {error}"
-    },
-    "command_rejected": {
-      "message": "{name} : la passerelle {gateway} a rejeté la commande ({frame}) avec NACK"
-    },
-    "command_not_delivered": {
-      "message": "{name} : la commande ({frame}) n'a pas pu être envoyée à la passerelle {gateway}, ou la connexion a été perdue avant sa réponse ; elle a peut-être été exécutée"
-    },
-    "command_not_confirmed": {
-      "message": "{name} : la passerelle {gateway} n'a pas confirmé la commande ({frame}) à temps ; elle a peut-être été exécutée"
-    },
-    "gateway_not_found": {
-      "message": "Passerelle « {gateway} » introuvable"
-    },
-    "no_gateway_loaded": {
-      "message": "Aucune passerelle MyHOME n'est configurée"
-    },
-    "send_message_invalid_frame": {
-      "message": "« {message} » n'est pas une trame OpenWebNet valide ; rien n'a été envoyé"
-    },
-    "send_message_refused_frame": {
-      "message": "Refus d'envoyer « {message} » : cette trame est bloquée par mesure de sécurité ; rien n'a été envoyé"
-    },
-    "sync_time_unsupported_offset": {
-      "message": "Impossible de synchroniser l'horloge de la passerelle pour le fuseau horaire « {timezone} » : {error}. OpenWebNet ne prend en charge que les décalages UTC d'heures entières."
     },
     "bus_recording_io_error": {
       "message": "Impossible de démarrer l'enregistrement de trace du bus en raison d'une erreur d'E/S disque ; vérifiez les permissions et l'espace disque disponible"
@@ -1267,6 +1287,19 @@
     "switch": {
       "invert_state": {
         "name": "Inverser l'état"
+      },
+      "zigbee_unit": {
+        "name": "Unité {unit}"
+      }
+    },
+    "light": {
+      "zigbee_unit": {
+        "name": "Unité {unit}"
+      }
+    },
+    "cover": {
+      "zigbee_unit": {
+        "name": "Unité {unit}"
       }
     }
   },

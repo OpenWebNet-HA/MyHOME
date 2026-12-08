@@ -68,7 +68,7 @@ Turns on an individual `WHO = 1` light or switch actuator with a **hardware-offl
 > **Why use this service?** Standard Home Assistant timers (e.g. `delay: 00:02:00` followed by `light.turn_off`) will fail if Home Assistant restarts or crashes during the delay. `myhome.turn_on_timed` programs the hardware actuator itself to count down and power off autonomously on the physical bus.
 
 > [!NOTE]
-> **Supported Entities**: `myhome.turn_on_timed` applies only to individual point-to-point `WHO = 1` light and switch actuators (`0.5–918,000` seconds via preset `WHAT` codes or `Dimension 2` `*#1*WHERE*#2*H*M*S##`). Calling it on an SCS group light (`#G`, `group_no_timer`), a `WHO = 4` probe-less thermo switch (`thermo_switch_no_timer`), or a `WHO = 9/25` **Invert state** configuration switch (`invert_switch_no_timer`) raises a `ServiceValidationError`.
+> **Supported Entities**: `myhome.turn_on_timed` applies only to individual point-to-point `WHO = 1` light and switch actuators (`0.5–918,000` seconds via preset `WHAT` codes or `Dimension 2` `*#1*WHERE*#2*H*M*S##`). On OpenZigBee USB gateways (`Legrand 3578` / `BTicino 3578`), only the fixed `WHO = 1` timed-ON presets (`0.5 s`, `30 s`, `1–5 min`, `15 min`; `WHAT = 11..18`) exist in the ZigBee protocol (`ownkb:claim:c001487`), so arbitrary `Dimension 2` durations raise a `ServiceValidationError`. Calling it on an SCS group light (`#G`, `group_no_timer`), a `WHO = 4` probe-less thermo switch (`thermo_switch_no_timer`), or a `WHO = 9/25` **Invert state** configuration switch (`invert_switch_no_timer`) also raises a `ServiceValidationError`.
 
 ### Fields
 | Parameter | Type | Required | Description | Example |
@@ -101,6 +101,7 @@ Asks the gateway to set its real-time clock (RTC) to Home Assistant's local time
 
 > [!NOTE]
 > - **Shared-Bus Topology**: When `gateway` is omitted, follower (`secondary` / `standby`) gateways on a shared SCS bus are automatically skipped so only primary gateways broadcast clock updates.
+> - **OpenZigBee Serial Gateways (`3578`)**: OpenZigBee USB coordinators (`Legrand 3578` / `BTicino 3578`) have no real-time clock and do not implement SCS/TCP `WHO = 13` clock dimensions (`0`, `1`, `22`; `ownkb:claim:c001851`), so they are automatically skipped.
 > - **Unknown or Missing Gateway**: A `gateway` MAC that matches no loaded gateway raises `ServiceValidationError` (`gateway_not_found`), and calling the action while no MyHOME gateway is set up raises `no_gateway_loaded`; no frame is queued in either case.
 > - **Whole-Hour UTC Offset Requirement**: Because the OpenWebNet `WHO = 13` timezone offset field (`0HH` / `1HH`) only encodes whole hours, calling `myhome.sync_time` when Home Assistant is configured in a fractional-hour timezone (such as `Asia/Kolkata` `+05:30`) raises `ServiceValidationError` (`sync_time_unsupported_offset`) rather than transmitting a truncated offset.
 

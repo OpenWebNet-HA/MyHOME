@@ -119,7 +119,7 @@ def test_hardware_compatibility_table_matches_the_sweep(hass):
 
     from custom_components.myhome.gateway import DISCOVERY_REQUESTS
 
-    assert len(ugp.GATEWAY_DISCOVERY_METADATA) == 16
+    assert len(ugp.GATEWAY_DISCOVERY_METADATA) == 17
     for row in ugp.calibrate_discovery_with_ownd():
         # F460's shipped translator table corresponds to loopback (127.0.0.1), where
         # openserver skips BlockWho; non-localhost LAN sweeps are explicitly tested above.

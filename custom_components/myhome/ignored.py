@@ -9,8 +9,15 @@ if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
 
 from .const import CONF_IGNORED_ADDRESSES, CONF_WHERE, CONF_WHO
-from .where_grammar import canonical_contact_where, canonical_point_spelling, is_apl_address
+from .where_grammar import (
+    canonical_contact_where,
+    canonical_point_spelling,
+    is_apl_address,
+    is_zigbee_where,
+    parse_zigbee_where,
+)
 
+_WHERE_PATTERN = re.compile(r"#?[0-9A-Za-z]+(?:#\d+)*(?:#4#[0-9A-Za-z]+)?")
 _PAIR_PATTERN = re.compile(
     r"^(?:who\s*[:=]?\s*)?(\d+)\s*(?:[/:\-,]|\s+(?:where\s*[:=]?\s*)?)\s*(?:where\s*[:=]?\s*)?(#?[0-9A-Za-z#]+)$",
     re.ASCII | re.IGNORECASE,
@@ -49,6 +56,8 @@ def _normalize_parsed_where(who: int, raw_where: str) -> str | None:
         base, iface, ok = _split_f422_suffix(where)
     if not ok:
         return None
+    if iface is None and who in (1, 2, 13) and is_zigbee_where(base, address_family="zigbee"):
+        return base
 
     if who == 4:
         if base.startswith("#"):
@@ -266,7 +275,13 @@ class IgnoredAddresses:
 
     @staticmethod
     def _norm_where(where: str, who: int | None = None) -> str:
-        """Normalize WHERE, preserving canonical A/PL, group ``#G``, and WHO=4 ``#0#N`` / ``Z#A`` forms."""
+        """Normalize WHERE, preserving canonical A/PL, group ``#G``, ZigBee ``#9``, and WHO=4 ``#0#N`` / ``Z#A`` forms."""
+        if (who is None or who in (1, 2, 13)) and is_zigbee_where(where, address_family="zigbee"):
+            parsed_zb = parse_zigbee_where(where, address_family="zigbee")
+            if parsed_zb is not None:
+                addr, unit = parsed_zb
+                return f"{addr.lstrip('0') or '0'}{unit}#9"
+            return where
         if who == 22:
             # WHO=22 speaker addresses use ``3#<area>#<point>`` (e.g. ``3#4#1``), never F422 ``#4#II`` routing.
             base, sep, iface = where, "", ""

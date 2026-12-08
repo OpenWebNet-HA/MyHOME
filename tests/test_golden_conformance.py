@@ -28,6 +28,7 @@ from OWNd.message import (
     _ensure_all_subsystems_registered,
 )
 from OWNd.message.base import _COMMAND_DISPATCH, _EVENT_DISPATCH
+from OWNd.profiles import Legrand3578Profile, get_gateway_profile
 
 _ensure_all_subsystems_registered()
 
@@ -169,7 +170,8 @@ def test_protocol_conformance_matrix_examples_in_corpus() -> None:
 def test_golden_frame_parsing(fixture: dict[str, Any]) -> None:
     """Verify that OWNd parses the golden frame and extracts complete semantic attributes."""
     frame_str = fixture["frame"]
-    parsed = OWNMessage.parse(frame_str)
+    gateway = Legrand3578Profile() if fixture.get("context") == "zigbee" else None
+    parsed = OWNMessage.parse(frame_str, gateway=gateway)
 
     assert parsed is not None, f"Failed to parse frame {frame_str}"
 
@@ -196,7 +198,7 @@ def test_golden_frame_parsing(fixture: dict[str, Any]) -> None:
             f"Frame {frame_str} (WHO={parsed.who}) fell back to generic OWNCommand"
         )
     if expected_direction == "command" and parsed.who in _COMMAND_DISPATCH:
-        cmd_parsed = OWNCommand.parse(frame_str)
+        cmd_parsed = OWNCommand.parse(frame_str, gateway=gateway)
         assert cmd_parsed is not None, f"OWNCommand.parse failed on command frame {frame_str}"
         assert type(cmd_parsed) is not OWNCommand, (
             f"Command frame {frame_str} (WHO={parsed.who}) was not specialized by OWNCommand.parse"
@@ -239,6 +241,8 @@ def test_golden_frame_parsing(fixture: dict[str, Any]) -> None:
             if parsed.is_area
             else "group"
             if parsed.is_group
+            else "broadcast"
+            if (parsed.is_zigbee and parsed.where == "0")
             else "point"
         )
         assert actual_scope == expected_scope, (
@@ -307,7 +311,8 @@ def test_golden_frame_parsing(fixture: dict[str, Any]) -> None:
 def test_golden_frame_roundtrip(fixture: dict[str, Any]) -> None:
     """Verify that string serialization of the parsed frame reproduces the raw wire frame."""
     frame_str = fixture["frame"]
-    parsed = OWNMessage.parse(frame_str)
+    gateway = Legrand3578Profile() if fixture.get("context") == "zigbee" else None
+    parsed = OWNMessage.parse(frame_str, gateway=gateway)
     assert str(parsed) == frame_str, (
         f"Roundtrip serialization failed: {str(parsed)} != {frame_str}"
     )
@@ -324,7 +329,16 @@ def test_golden_frame_builder_parity(fixture: dict[str, Any]) -> None:
     assert method is not None, f"Method {builder['method']} not found on {cls.__name__}"
 
     args = coerce_builder_args(cls, builder["method"], builder["args"])
-    kwargs = builder.get("kwargs") or {}
+    kwargs = dict(builder.get("kwargs") or {})
+    if isinstance(kwargs.get("gateway"), str):
+        kwargs["gateway"] = get_gateway_profile(kwargs["gateway"])
+    elif (
+        fixture.get("context") == "zigbee"
+        and "gateway" not in kwargs
+        and "zigbee" not in kwargs
+        and "gateway" in inspect.signature(method).parameters
+    ):
+        kwargs["gateway"] = Legrand3578Profile()
     built_message = method(*args, **kwargs)
     assert str(built_message) == fixture["frame"], (
         f"Builder {builder['class']}.{builder['method']}({builder['args']}, {kwargs}) produced "

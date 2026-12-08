@@ -32,21 +32,26 @@ from .actuator_lock import ActuatorLockManager, actuator_locks_of
 from .bus_monitor import BusMonitor
 from .const import (
     BUS_ROUTING,
+    CONF_BAUDRATE,
     CONF_DEVICE_TYPE,
     CONF_FIRMWARE,
     CONF_MANUFACTURER,
     CONF_MANUFACTURER_URL,
     CONF_REAPPLY_ACTUATOR_LOCKS,
+    CONF_SERIAL_PORT,
     CONF_SSDP_LOCATION,
     CONF_SSDP_ST,
     CONF_UDN,
+    DEFAULT_BAUDRATE,
     DOMAIN,
     LOGGER,
+    redact_serial_port_for_log,
 )
 from .device_health import DeviceHealth
 from .gateway_confirm import LightEchoWatchdog
 from .gateway_events import GatewayEventDispatcher
 from .gateway_resync import LightingResyncManager
+from .gateway_serial import SharedSerialRuntime
 from .gateway_sessions import (
     COMMAND_SESSION_IDLE_TIMEOUT,
     EVENT_INACTIVITY_TIMEOUT,
@@ -93,6 +98,7 @@ from .topology import (
     peer_handles_who_tx,
 )
 from .trace_recorder import BusTraceRecorder, trace_recorder_of
+from .zigbee_inventory import ZigbeeInventoryManager, zigbee_frame_proves_reachability
 
 __all__ = [
     "AVAILABILITY_GRACE",
@@ -466,7 +472,7 @@ HUMIDITY_REQUEST_REFUSED = frozenset(
 # and not left as the whole string. The same key on every table of #792 / #793 / #794.
 KNOWN_GATEWAY_MODELS = frozenset(
     {
-        "3488", "F450", "F452", "F452V", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461",
+        "3488", "3578", "F450", "F452", "F452V", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461",
         "H4684", "H4890", "L4686SDK", "MH200", "MH200N", "MH201", "MH202", "MYHOMESERVER1",
     }
 )
@@ -755,6 +761,14 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         reapply_actuator_locks: bool = False,
     ) -> None:
         """Initialize the MyHOME Gateway handler."""
+        raw_serial_port = config_entry.data.get(CONF_SERIAL_PORT)
+        serial_port: str | None = (
+            raw_serial_port
+            if isinstance(raw_serial_port, str) and raw_serial_port.strip()
+            else None
+        )
+        raw_host = config_entry.data.get(CONF_HOST)
+        has_host = isinstance(raw_host, str) and bool(raw_host.strip())
         build_info = {
             "address": config_entry.data.get(CONF_HOST),
             "port": config_entry.data.get(CONF_PORT, 20000),
@@ -765,7 +779,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             "friendlyName": config_entry.data.get(CONF_FRIENDLY_NAME, ""),
             "manufacturer": config_entry.data.get(CONF_MANUFACTURER, ""),
             "manufacturerURL": config_entry.data.get(CONF_MANUFACTURER_URL, ""),
-            "modelName": config_entry.data.get(CONF_NAME, "Generic"),
+            "modelName": config_entry.data.get(CONF_NAME)
+            or ("3578" if serial_port and not has_host else "Generic"),
             "modelNumber": config_entry.data.get(CONF_FIRMWARE, ""),
             "serialNumber": config_entry.data.get(CONF_MAC, ""),
             "UDN": config_entry.data.get(CONF_UDN, ""),
@@ -773,9 +788,21 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self.hass = hass
         self.config_entry = config_entry
         self.generate_events = generate_events
+        self.serial_port: str | None = serial_port
+        raw_baudrate = config_entry.data.get(CONF_BAUDRATE, DEFAULT_BAUDRATE)
+        self.baudrate: int = (
+            int(raw_baudrate)
+            if isinstance(raw_baudrate, (int, float))
+            and not isinstance(raw_baudrate, bool)
+            else DEFAULT_BAUDRATE
+        )
         self.gateway = OWNGateway(build_info)
         if isinstance(self.gateway.profile, GenericGatewayProfile):
             self.gateway.profile = _profile_for_model(self.gateway.model_name, self.gateway.firmware)
+        if self.serial_port and not has_host:
+            self.gateway.log_id = (
+                f"[{self.gateway.model_name} - {redact_serial_port_for_log(self.serial_port)}]"
+            )
         self.is_connected = False
         self._available = False
         self._failover_active = False
@@ -786,7 +813,11 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._auth_refused_session: str | None = None
         self._cancel_listener_handle: asyncio.Handle | None = None
         self.listening_worker: asyncio.Task[None] | None = None
-        self.bus_monitor = BusMonitor()
+        is_serial = (
+            bool(self.serial_port)
+            or getattr(self.gateway.profile, "transport_type", "tcp") == "serial"
+        )
+        self.bus_monitor = BusMonitor(dedup_window=0.0 if is_serial else 0.2)
         self.trace_recorder = BusTraceRecorder(self)
         self.device_health = DeviceHealth(self)
         self.device_registry_id = None
@@ -879,6 +910,14 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._actuator_only_reads_running = False
         # While ``climate_discovery`` confirms unconfigured candidate zones (#966 / #971).
         self._candidate_reads_running = False
+        self.serial_runtime: SharedSerialRuntime | None = (
+            SharedSerialRuntime(self, self.serial_port, self.baudrate, LOGGER)
+            if self.serial_port
+            else None
+        )
+        self.zigbee_inventory: ZigbeeInventoryManager | None = (
+            ZigbeeInventoryManager(self) if self.is_zigbee_address_family else None
+        )
 
     @property
     def central_season(self) -> str | None:
@@ -1408,7 +1447,11 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
     @property
     def _own_supports_who14_commands(self) -> bool:
         """Whether this gateway itself accepts outbound WHO=14 lock/unlock commands."""
-        if self._model_key in WHO14_COMMANDS_REFUSED:
+        if (
+            self._model_key == "3578"
+            or self._model_key in WHO14_COMMANDS_REFUSED
+            or getattr(self, "is_zigbee_address_family", False) is True
+        ):
             return False
         profile = self._effective_profile()
         remote_blocked = getattr(profile, "remote_blocked_who", ())
@@ -1521,15 +1564,60 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         return self.gateway.profile
 
     @property
-    def command_session_idle_timeout(self) -> float:
-        """Idle timeout before releasing the command session socket."""
+    def is_serial_transport(self) -> bool:
+        """Return True when this gateway uses a serial/USB transport."""
+        return (
+            isinstance(self.serial_port, str) and bool(self.serial_port)
+        ) or getattr(self.profile, "transport_type", "tcp") == "serial"
+
+    @property
+    def is_zigbee_address_family(self) -> bool:
+        """Return True when this gateway uses OpenZigBee ``#9`` addressing."""
+        gateway = getattr(self, "gateway", None)
+        profile = getattr(gateway, "profile", None)
+        return getattr(profile, "address_family", "scs") == "zigbee"
+
+    @property
+    def command_session_idle_timeout(self) -> float | None:
+        """Idle timeout before releasing the command session socket (``None`` disables idle close)."""
+        if self.is_serial_transport:
+            return None
         profile = getattr(self.gateway, "profile", None)
         profile_timeout = getattr(profile, "command_session_idle_timeout", None) if profile else None
         idle_timeout_default = float(COMMAND_SESSION_IDLE_TIMEOUT)
         return float(profile_timeout) if profile_timeout is not None else idle_timeout_default
 
+    def _sync_serial_transport_firmware(self) -> None:
+        """Sync coordinator firmware read during ``AsyncSerialTransport`` handshake."""
+        if self.serial_runtime is None:
+            return
+        fw = getattr(self.serial_runtime.transport, "firmware_version", None)
+        if not isinstance(fw, str) or not fw:
+            return
+        self._who13["firmware"] = fw
+        if fw != self.gateway.firmware:
+            self.gateway.firmware = fw
+            self.gateway.profile = _profile_for_model(self.gateway.model_name, fw)
+            if hasattr(self.serial_runtime.transport, "_gateway"):
+                self.serial_runtime.transport._gateway = self.gateway.profile
+            if self.config_entry is not None:
+                new_data = dict(self.config_entry.data)
+                if new_data.get(CONF_FIRMWARE) != fw:
+                    new_data[CONF_FIRMWARE] = fw
+                    self.hass.config_entries.async_update_entry(
+                        self.config_entry, data=new_data
+                    )
+            if self.device_registry_id:
+                dev_reg = dr.async_get(self.hass)
+                dev_reg.async_update_device(self.device_registry_id, sw_version=fw)
+
     async def test(self) -> dict[str, Any]:
         """Test gateway connection."""
+        if self.serial_runtime is not None:
+            res = await self.serial_runtime.test_connection()
+            if res.get("Success"):
+                self._sync_serial_transport_firmware()
+            return res
         result: dict[str, Any] = await OWNSession(gateway=self.gateway, logger=LOGGER).test_connection()
         return result
 
@@ -1548,6 +1636,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._update_event_watchdog(progress=False)
         if connected:
             self._failover_locks_resynced = False
+            self._sync_serial_transport_firmware()
             if self._failover_active:
                 self._clear_failover()
                 LOGGER.info(
@@ -1577,6 +1666,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 self.event_connections += 1
             _sync_event_session_trace(self, True)
             if not was_connected and self._initial_discovery_done.is_set():
+                if self.zigbee_inventory is not None and self.is_zigbee_address_family:
+                    self.zigbee_inventory.schedule_background_refresh()
                 runtime = getattr(self.config_entry, "runtime_data", None)
                 expose_mgr = getattr(runtime, "expose_manager", None)
                 sync_fn = getattr(expose_mgr, "async_sync_all", None)
@@ -1585,9 +1676,11 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 # Actuators that switched while the session was down sent their frame to nobody.
                 for where in list(self._actuator_zones):
                     self.request_zone_dimension(where, 20)
-                self._schedule_actuator_lock_resync(startup=False)
+                if getattr(self, "is_zigbee_address_family", False) is not True:
+                    self._schedule_actuator_lock_resync(startup=False)
             elif (
                 not was_connected
+                and getattr(self, "is_zigbee_address_family", False) is not True
                 and not self._awaiting_startup_event_session
                 and (self._deferred_startup_lock_keys or self._startup_sweep_disconnected)
             ):
@@ -1850,6 +1943,10 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
 
     async def _process_message(self, message: Any) -> None:
         """Process a received message and dispatch to Home Assistant."""
+        if self.zigbee_inventory is not None:
+            zb_addr = zigbee_frame_proves_reachability(message)
+            if zb_addr is not None:
+                self.zigbee_inventory.mark_reachable(zb_addr, source_message=message)
         await self._event_dispatcher.process_message(message)
 
     async def sending_loop(self, worker_id: int) -> None:
@@ -1973,7 +2070,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         delivered: list[str] = []
         try:
             for frame in frames:
-                cmd = OWNCommand.parse(frame)
+                cmd = OWNCommand.parse(frame, gateway=self.profile)
                 if cmd is None:
                     continue
                 written: object = await (self.send_status_request(cmd) if status_request else self.send(cmd))
@@ -2127,6 +2224,16 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
 
     async def initial_discovery(self) -> None:
         """Send the startup sweep that discovers devices missing from the config."""
+        if self.zigbee_inventory is not None:
+            try:
+                runtime = getattr(self.config_entry, "runtime_data", None)
+                platforms = getattr(runtime, "platforms", None)
+                if isinstance(platforms, dict):
+                    self.zigbee_inventory.seed_configured_platforms(platforms)
+            finally:
+                self._initial_discovery_done.set()
+            self.zigbee_inventory.schedule_background_refresh()
+            return
         frames = self._discovery_frames()
         self._startup_reapplied_keys.clear()
         try:
@@ -2167,7 +2274,10 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
 
     async def _run_startup_lock_reapply(self) -> None:
         """Re-apply restored WHO=14 actuator locks before the startup discovery sweep."""
-        if not self._reapply_actuator_locks_enabled():
+        if (
+            getattr(self, "is_zigbee_address_family", False) is True
+            or not self._reapply_actuator_locks_enabled()
+        ):
             return
         mgr = actuator_locks_of(self)
         if mgr is None:
@@ -2455,7 +2565,11 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
     @callback
     def _schedule_actuator_lock_resync(self, *, startup: bool = False) -> None:
         """Schedule post-reconnect WHO=14 lock re-apply and Dimension 10 lock re-read."""
-        if self._terminate_listener or not self.is_connected:
+        if (
+            self._terminate_listener
+            or not self.is_connected
+            or getattr(self, "is_zigbee_address_family", False) is True
+        ):
             return
         mgr = actuator_locks_of(self)
         if mgr is None:
@@ -2482,7 +2596,11 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
 
     def _can_resync_actuator_locks(self) -> bool:
         """Return True while the gateway listener is still active and connected."""
-        return not self._terminate_listener and self.is_connected
+        return (
+            not self._terminate_listener
+            and self.is_connected
+            and getattr(self, "is_zigbee_address_family", False) is not True
+        )
 
     async def _await_resync_write(self, written: Any, message: OWNCommand) -> None:
         """Wait for a lock-resync frame to finish on the wire, withdrawing it if cancelled."""
@@ -2661,10 +2779,14 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             if primary is not None:
                 async_dispatcher_send(self.hass, primary.availability_signal)
 
+        if self.zigbee_inventory is not None:
+            self.zigbee_inventory.cancel()
         self._event_runner.close()
         self._command_pool.close()
         if (recorder := trace_recorder_of(self)) is not None:
             await recorder.async_suspend()
+        if self.serial_runtime is not None:
+            await self.serial_runtime.shutdown()
         return True
 
     def async_queue_calibration(

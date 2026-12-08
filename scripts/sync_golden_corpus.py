@@ -80,6 +80,10 @@ def _record_payload_without_meta(rec: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in rec.items() if k != "_file"}
 
 
+def _frame_key(rec: dict[str, Any]) -> tuple[str, str]:
+    return (str(rec["frame"]), str(rec.get("context") or "scs"))
+
+
 def check_staged_superset(
     myhome_root: Path = MYHOME_ROOT,
     ownd_root: Path | None = DEFAULT_OWND_ROOT,
@@ -134,8 +138,8 @@ def check_staged_superset(
 
     myhome_by_id = {r["id"]: r for r in myhome_corpus}
     ownd_by_id = {r["id"]: r for r in ownd_corpus}
-    myhome_by_frame = {r["frame"]: r["id"] for r in myhome_corpus}
-    ownd_by_frame = {r["frame"]: r["id"] for r in ownd_corpus}
+    myhome_by_frame = {_frame_key(r): r["id"] for r in myhome_corpus}
+    ownd_by_frame = {_frame_key(r): r["id"] for r in ownd_corpus}
 
     missing_in_myhome = sorted(set(ownd_by_id) - set(myhome_by_id))
     if missing_in_myhome:
@@ -159,10 +163,12 @@ def check_staged_superset(
         ok = False
 
     frame_collisions: list[str] = []
-    for raw_frame in sorted(set(ownd_by_frame) & set(myhome_by_frame)):
-        if ownd_by_frame[raw_frame] != myhome_by_frame[raw_frame]:
+    for raw_frame, frame_ctx in sorted(set(ownd_by_frame) & set(myhome_by_frame)):
+        key = (raw_frame, frame_ctx)
+        if ownd_by_frame[key] != myhome_by_frame[key]:
             frame_collisions.append(
-                f"{raw_frame}: OWNd={ownd_by_frame[raw_frame]} vs MyHOME={myhome_by_frame[raw_frame]}"
+                f"{raw_frame} (context={frame_ctx!r}): "
+                f"OWNd={ownd_by_frame[key]} vs MyHOME={myhome_by_frame[key]}"
             )
     if frame_collisions:
         messages.append(
@@ -188,7 +194,7 @@ def sync_from_ownd(myhome_root: Path = MYHOME_ROOT, ownd_root: Path = DEFAULT_OW
     ownd_frames_dir = ownd_root / "tests" / "golden" / "frames"
     myhome_frames_dir = myhome_root / "tests" / "golden" / "frames"
 
-    ownd_frame_to_id: dict[str, str] = {}
+    ownd_frame_to_id: dict[tuple[str, str], str] = {}
     ownd_all_ids: set[str] = set()
     ownd_yaml_records: dict[str, list[dict[str, Any]]] = {}
     for yf in sorted(ownd_frames_dir.glob("*.yaml")):
@@ -196,7 +202,7 @@ def sync_from_ownd(myhome_root: Path = MYHOME_ROOT, ownd_root: Path = DEFAULT_OW
         ownd_yaml_records[yf.name] = recs
         for r in recs:
             ownd_all_ids.add(r["id"])
-            ownd_frame_to_id[r["frame"]] = r["id"]
+            ownd_frame_to_id[_frame_key(r)] = r["id"]
 
     planned_writes: dict[Path, str] = {}
     planned_unlinks: list[Path] = []
@@ -209,10 +215,12 @@ def sync_from_ownd(myhome_root: Path = MYHOME_ROOT, ownd_root: Path = DEFAULT_OW
             mh_recs = yaml.safe_load(mh_file.read_text(encoding="utf-8")) or []
             for r in mh_recs:
                 if r["id"] not in ownd_all_ids:
-                    if r["frame"] in ownd_frame_to_id:
+                    fkey = _frame_key(r)
+                    if fkey in ownd_frame_to_id:
                         print(
-                            f"[ERROR] Raw-frame ID collision during --from-ownd on {r['frame']}: "
-                            f"OWNd={ownd_frame_to_id[r['frame']]} vs MyHOME={r['id']}"
+                            f"[ERROR] Raw-frame ID collision during --from-ownd on {r['frame']} "
+                            f"(context={fkey[1]!r}): "
+                            f"OWNd={ownd_frame_to_id[fkey]} vs MyHOME={r['id']}"
                         )
                         return 1
                     staged_extras.append(r)
@@ -239,10 +247,12 @@ def sync_from_ownd(myhome_root: Path = MYHOME_ROOT, ownd_root: Path = DEFAULT_OW
             for r in mh_recs:
                 if r["id"] in ownd_all_ids:
                     continue
-                if r["frame"] in ownd_frame_to_id:
+                fkey = _frame_key(r)
+                if fkey in ownd_frame_to_id:
                     print(
-                        f"[ERROR] Raw-frame ID collision during --from-ownd on {r['frame']}: "
-                        f"OWNd={ownd_frame_to_id[r['frame']]} vs MyHOME={r['id']}"
+                        f"[ERROR] Raw-frame ID collision during --from-ownd on {r['frame']} "
+                        f"(context={fkey[1]!r}): "
+                        f"OWNd={ownd_frame_to_id[fkey]} vs MyHOME={r['id']}"
                     )
                     return 1
                 remaining_extras.append(r)

@@ -1246,4 +1246,145 @@ test("non-admin unauthorized subscribeMessage shows ADMIN ONLY without retry loo
   card.disconnectedCallback();
 });
 
+test("serial OpenZigBee diagnostic payload reports USB / Serial and zigbee context in trace export", async () => {
+  const card = create({ model: "3578" });
+  card._gatewayInfo = {
+    model: "3578",
+    manufacturer: "Legrand / BTicino",
+    firmware: "1.2.4",
+    host: "",
+    port: 0,
+    mac_prefix: "00:12:4b",
+    connection_type: "serial",
+    context: "zigbee",
+    integration_version: "2.1.0b1",
+    ownd_version: "2.1.0b1",
+    is_connected: true,
+  };
+  const bundle = card._generateDiagnosticPayload();
+  assert.match(bundle, /\*\*Connection:\*\* USB \/ Serial/);
+  assert.match(bundle, /\*\*MAC Prefix:\*\* 00:12:4b/);
 
+  card._frames = [frame("*1*1*32818401#9##", { timestamp: 200, who: "1", where: "32818401#9" })];
+  await card._handleExportTrace();
+  const { payload } = downloads.at(-1);
+  assert.equal(payload.context, "zigbee");
+  assert.equal(payload.gateway.connection_type, "serial");
+  assert.equal(payload.gateway.mac_prefix, "00:12:4b");
+});
+
+test("diagnostic payload connection fallback handles explicit tcp, legacy host, and unknown", async () => {
+  const card = create({ model: "F454" });
+  card._gatewayInfo = { model: "F454", connection_type: "tcp", host: "" };
+  assert.match(card._generateDiagnosticPayload(), /\*\*Connection:\*\* Ethernet TCP/);
+
+  card._gatewayInfo = { model: "F454", host: "192.0.2.10" };
+  assert.match(card._generateDiagnosticPayload(), /\*\*Connection:\*\* Ethernet TCP/);
+
+  card._gatewayInfo = { model: "Generic" };
+  assert.match(card._generateDiagnosticPayload(), /\*\*Connection:\*\* Unknown/);
+
+  await card._handleExportTrace();
+  const { payload } = downloads.at(-1);
+  assert.equal(payload.context, "scs");
+  assert.equal(payload.gateway.connection_type, "tcp");
+});
+
+test("Sweep Bus forwards configured gateway mac, stamps started_at before completion, and rolls back on failure", async () => {
+  const card = create({ model: "3578" });
+  card.setConfig({ title: "Serial ZigBee", mac: " 00:12:4b:00:01:02:03:04 " });
+  const calls = [];
+  let modeDuringCall = null;
+  let sweepAtDuringCall = null;
+  let bannerDuringCall = null;
+  card._hass.callService = async (domain, service, data) => {
+    calls.push({ domain, service, data });
+    modeDuringCall = card._captureKind();
+    sweepAtDuringCall = card._lastSweepAt;
+    bannerDuringCall = el("feedback-banner").innerHTML;
+    return data;
+  };
+  await card._handleSweepBus();
+  assert.deepEqual(calls, [
+    {
+      domain: "myhome",
+      service: "sweep_bus",
+      data: { gateway: "00:12:4b:00:01:02:03:04" },
+    },
+  ]);
+  assert.equal(modeDuringCall, "sweep");
+  assert.ok(sweepAtDuringCall > 0);
+  assert.match(bannerDuringCall, /Bus sweep initiated/);
+
+  // Failure rolls back capture mode and previous _lastSweepAt
+  await card._clearBuffer();
+  assert.equal(card._captureKind(), "trace");
+  card._hass.callService = async () => {
+    throw new Error("serial busy");
+  };
+  await card._handleSweepBus();
+  assert.equal(card._captureKind(), "trace");
+  assert.equal(card._lastSweepAt, null);
+});
+
+test("serial connection_type preserves consecutive identical frames < 1.0s while TCP suppresses them", async () => {
+  const serialCard = create({ model: "3578" });
+  serialCard._gatewayInfo = {
+    model: "3578",
+    model_key: "3578",
+    connection_type: "serial",
+    context: "zigbee",
+  };
+  serialCard._onNewFrame(frame("*#*1##", { timestamp: 10.0, direction: "rx" }));
+  serialCard._onNewFrame(frame("*#*1##", { timestamp: 10.05, direction: "rx" }));
+  serialCard._onNewFrame(frame("*#*6##", { timestamp: 10.10, direction: "rx" }));
+  serialCard._onNewFrame(frame("*#*6##", { timestamp: 10.12, direction: "rx" }));
+  assert.equal(serialCard._frames.length, 4);
+  assert.equal(serialCard._stats.total_rx, 4);
+
+  await serialCard._handleExportTrace();
+  const { payload } = downloads.at(-1);
+  assert.deepEqual(
+    payload.frames.map((f) => f.raw),
+    ["*#*1##", "*#*1##", "*#*6##", "*#*6##"]
+  );
+
+  const tcpCard = create({ model: "F454" });
+  tcpCard._gatewayInfo = {
+    model: "F454",
+    model_key: "F454",
+    connection_type: "tcp",
+    context: "scs",
+  };
+  tcpCard._onNewFrame(frame("*#*1##", { timestamp: 20.0, direction: "rx" }));
+  tcpCard._onNewFrame(frame("*#*1##", { timestamp: 20.2, direction: "rx" }));
+  assert.equal(tcpCard._frames.length, 1);
+  assert.equal(tcpCard._stats.total_rx, 1);
+});
+
+test("3578 is recognized as a known gateway model in _updateStats and CARD_VERSION matches manifest.json", async () => {
+  const { resolve } = await import("node:path");
+  const manifest = JSON.parse(readFileSync(resolve(CARD_PATH, "../../manifest.json"), "utf8"));
+  const cardSource = readFileSync(resolve(CARD_PATH, "../panel/panel-bus-monitor-view.js"), "utf8");
+  const versionMatch = cardSource.match(/const CARD_VERSION = "([^"]+)";/);
+  assert.ok(versionMatch, "CARD_VERSION constant must exist");
+  assert.equal(versionMatch[1], manifest.version);
+
+  const card = create({ model: "3578" });
+  card._gatewayInfo = {
+    model: "Legrand 3578",
+    model_key: "3578",
+    firmware: "1.2.3",
+    crash_protections: {
+      model_key: "3578",
+      model_known: false,
+      blanket_rule_count: 13,
+      gateway_rules: [],
+      delegated_peers: [],
+    },
+  };
+  card._updateStats();
+  assert.equal(el("stat-gateway").textContent, "3578 (1.2.3)");
+  assert.match(el("stat-gateway-wrap").title, /13 blanket crash guards active$/);
+  assert.doesNotMatch(el("stat-gateway-wrap").title, /model unknown/i);
+});
