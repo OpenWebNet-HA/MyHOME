@@ -875,6 +875,7 @@
           "calibration_in_progress": "Une autre calibration ou session de mesure guidée est déjà en cours pour cet ouvrant ou cette passerelle.",
           "cover_reports_position": "Cet ouvrant signale nativement sa position ; la calibration du temps de course ne s'applique pas et l'entrée obsolète a été supprimée.",
           "cover_not_calibratable": "La calibration du temps de course ne s'applique pas aux ouvrants de groupe, de zone, généraux ou explicitement configurés en mode simple.",
+          "panel_timing_managed": "Les temps de course sont gérés par le panneau MyHOME. Terminez la mesure et retirez le profil attribué avant d’utiliser les services de temporisation natifs.",
           "save_failed": "Échec de l'enregistrement des temps de course de l'ouvrant."
         },
         "error": {
@@ -982,6 +983,7 @@
           "calibration_in_progress": "Une autre calibration ou session de mesure guidée est déjà en cours pour cet ouvrant ou cette passerelle.",
           "cover_reports_position": "Cet ouvrant signale nativement sa position ; la calibration du temps de course ne s'applique pas et l'entrée obsolète a été supprimée.",
           "cover_not_calibratable": "La calibration du temps de course ne s'applique pas aux ouvrants de groupe, de zone, généraux ou explicitement configurés en mode simple.",
+          "panel_timing_managed": "Les temps de course sont gérés par le panneau MyHOME. Terminez la mesure et retirez le profil attribué avant d’utiliser les services de temporisation natifs.",
           "save_failed": "Échec de l'enregistrement des temps de course de l'ouvrant."
         },
         "error": {

@@ -875,6 +875,7 @@
           "calibration_in_progress": "Another calibration or guided timing session is already active for this cover or gateway.",
           "cover_reports_position": "This cover reports its position natively; travel-time calibration does not apply and the stale entry was cleared.",
           "cover_not_calibratable": "Travel-time calibration does not apply to group, area, general, or explicit simple covers.",
+          "panel_timing_managed": "Travel times are managed by the MyHOME panel. Finish its measurement and remove the assigned travel profile before using native timing services.",
           "save_failed": "Failed to save cover travel times."
         },
         "error": {
@@ -982,6 +983,7 @@
           "calibration_in_progress": "Another calibration or guided timing session is already active for this cover or gateway.",
           "cover_reports_position": "This cover reports its position natively; travel-time calibration does not apply and the stale entry was cleared.",
           "cover_not_calibratable": "Travel-time calibration does not apply to group, area, general, or explicit simple covers.",
+          "panel_timing_managed": "Travel times are managed by the MyHOME panel. Finish its measurement and remove the assigned travel profile before using native timing services.",
           "save_failed": "Failed to save cover travel times."
         },
         "error": {

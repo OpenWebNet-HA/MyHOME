@@ -81,3 +81,47 @@ async def test_full_run_applies_a_profile_waiting_for_the_end_stop(hass, plant):
     assert cover._pending_profile is None
     assert cover._travel_time_up == 42.5
     assert cover.current_cover_position == 100
+
+
+async def test_gateway_panel_calibration_blocks_begin_manual_timing_on_sibling_cover(hass, calibration):
+    """A panel calibration on Cover A blocks begin_manual_timing() on Cover A and sibling Cover B, not another gateway."""
+    cal = calibration
+    cover_a = cal.plant.covers[0]
+    cover_b = cal.plant.covers[1]  # Same gateway, _calibration is None.
+    cover_other_gw = cal.plant.covers[2]  # Independent gateway.
+    cal.plant.gateways[0].config_entry = cal.plant.entries[0]
+
+    assert cover_a._calibration is cal.session
+    assert cover_b._calibration is None
+    assert cal.session.store.calibration is cal.session
+
+    assert cover_a.is_panel_calibration_busy() is True
+    assert cover_b.is_panel_calibration_busy() is True
+    assert cover_other_gw.is_panel_calibration_busy() is False
+    assert cover_a.is_panel_timing_managed() is True
+    assert cover_b.is_panel_timing_managed() is True
+
+    # Both same cover and sibling cover on the same gateway reject begin_manual_timing().
+    assert cover_a.begin_manual_timing("repair_flow") is False
+    assert cover_b.begin_manual_timing("repair_flow") is False
+    # Another gateway remains independent.
+    assert cover_other_gw.begin_manual_timing("repair_flow") is True
+    cover_other_gw.end_manual_timing("repair_flow")
+
+    # During waiting_for_stop reservation (closed=True, active=False, reservation.pending=True), still blocked.
+    await act(cal, "open")
+    assert cal.queue[-1][1]()
+    await act(cal, "cancel")
+    assert cal.session.closed and cal.session.reservation.pending
+    assert cover_a.is_panel_calibration_busy() is True
+    assert cover_b.is_panel_calibration_busy() is True
+    assert cover_a.begin_manual_timing("repair_flow") is False
+    assert cover_b.begin_manual_timing("repair_flow") is False
+
+    # Once stop feedback arrives and releases store.calibration, both covers allow manual timing again.
+    bus(cal, "*2*0*11##")
+    assert cal.session.store.calibration is None
+    assert cover_a.is_panel_calibration_busy() is False
+    assert cover_b.is_panel_calibration_busy() is False
+    assert cover_b.begin_manual_timing("repair_flow") is True
+    cover_b.end_manual_timing("repair_flow")

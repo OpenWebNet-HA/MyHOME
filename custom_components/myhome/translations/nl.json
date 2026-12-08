@@ -875,6 +875,7 @@
           "calibration_in_progress": "Er is al een andere kalibratie of begeleide meting actief voor deze raambedekking of gateway.",
           "cover_reports_position": "Deze raambedekking meldt zelf haar positie; looptijdkalibratie is niet van toepassing en de verouderde instelling is gewist.",
           "cover_not_calibratable": "Looptijdkalibratie is niet van toepassing op groeps-, zone-, algemene of expliciet als eenvoudig ingestelde raambedekkingen.",
+          "panel_timing_managed": "Het MyHOME-paneel beheert de looptijden. Rond de meting af en verwijder het toegewezen profiel voordat je de ingebouwde timingdiensten gebruikt.",
           "save_failed": "Opslaan van de looptijden van de raambedekking is mislukt."
         },
         "error": {
@@ -982,6 +983,7 @@
           "calibration_in_progress": "Er is al een andere kalibratie of begeleide meting actief voor deze raambedekking of gateway.",
           "cover_reports_position": "Deze raambedekking meldt zelf haar positie; looptijdkalibratie is niet van toepassing en de verouderde instelling is gewist.",
           "cover_not_calibratable": "Looptijdkalibratie is niet van toepassing op groeps-, zone-, algemene of expliciet als eenvoudig ingestelde raambedekkingen.",
+          "panel_timing_managed": "Het MyHOME-paneel beheert de looptijden. Rond de meting af en verwijder het toegewezen profiel voordat je de ingebouwde timingdiensten gebruikt.",
           "save_failed": "Opslaan van de looptijden van de raambedekking is mislukt."
         },
         "error": {

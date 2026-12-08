@@ -875,6 +875,7 @@
           "calibration_in_progress": "Un'altra calibrazione o sessione di misurazione guidata è già attiva per questa tapparella o questo gateway.",
           "cover_reports_position": "Questa tapparella segnala nativamente la propria posizione; la calibrazione del tempo di corsa non si applica e la voce obsoleta è stata rimossa.",
           "cover_not_calibratable": "La calibrazione del tempo di corsa non si applica alle tapparelle di gruppo, di area, generali o configurate esplicitamente in modalità semplice.",
+          "panel_timing_managed": "I tempi di corsa sono gestiti dal pannello MyHOME. Termina la misurazione e rimuovi il profilo assegnato prima di usare i servizi di temporizzazione nativi.",
           "save_failed": "Impossibile salvare i tempi di corsa della tapparella."
         },
         "error": {
@@ -982,6 +983,7 @@
           "calibration_in_progress": "Un'altra calibrazione o sessione di misurazione guidata è già attiva per questa tapparella o questo gateway.",
           "cover_reports_position": "Questa tapparella segnala nativamente la propria posizione; la calibrazione del tempo di corsa non si applica e la voce obsoleta è stata rimossa.",
           "cover_not_calibratable": "La calibrazione del tempo di corsa non si applica alle tapparelle di gruppo, di area, generali o configurate esplicitamente in modalità semplice.",
+          "panel_timing_managed": "I tempi di corsa sono gestiti dal pannello MyHOME. Termina la misurazione e rimuovi il profilo assegnato prima di usare i servizi di temporizzazione nativi.",
           "save_failed": "Impossibile salvare i tempi di corsa della tapparella."
         },
         "error": {

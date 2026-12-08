@@ -60,6 +60,7 @@ EXPECTED_ABORT_REASONS = {
     "calibration_in_progress",
     "cover_reports_position",
     "cover_not_calibratable",
+    "panel_timing_managed",
     "save_failed",
 }
 EXPECTED_ERRORS = {"invalid_travel_time", "panel_timing_managed", "cover_reports_position"}

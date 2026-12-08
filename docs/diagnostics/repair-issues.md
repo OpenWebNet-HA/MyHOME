@@ -417,7 +417,7 @@ Because saving the actuator's relay cutoff as the cover's travel time would prod
    - Time a closing and opening run manually using the cover's `last_run_seconds` attribute and call `myhome.set_cover_travel_time` (see [Covers → Method 3](../configuration/covers.md#method-3-set-explicit-travel-time-via-service-action)).
 
 ### How it clears
-Automatically deleted (along with the cover's calibration persistent notification) as soon as travel times are saved via the Repair Flow or `myhome.set_cover_travel_time`, reset via `myhome.reset_cover_travel_time`, or replaced by a subsequent successful calibration.
+Automatically deleted (along with the cover's calibration persistent notification) as soon as you save a calibration, assign a shared cover profile, or set complete directional (opening and closing) travel-time overrides in the **MyHOME** panel (**Covers · WHO 2 → Calibration**), or when travel times are saved via the Repair Flow or `myhome.set_cover_travel_time`, reset via `myhome.reset_cover_travel_time`, or replaced by a subsequent successful calibration.
 
 ---
 
@@ -431,7 +431,7 @@ Automatically deleted (along with the cover's calibration persistent notificatio
 ### What it means
 At startup or entry reload, MyHOME inspects persisted `cover_travel_times` entries whose `source` is unset (saved by an older release before the cutoff guard) or `"measured"`. When a stored closing (`down`) or opening (`up`) duration matches a whole-minute actuator cutoff window (such as `59–65 s` for factory `M=0` `60 s` or `119–130 s` for `M=1` `120 s`), the saved duration is likely the actuator's hardware relay timer rather than the cover's real physical travel time.
 
-Entries saved with `source: "manual"` or `source: "copied"`, native `Dimension 10` position-reporting covers, explicit `strategy: simple` covers, disabled or deleted entities, ignored addresses, and `slat_time`- or `min_motor_pulse`-only records are never flagged.
+Entries governed by an assigned **MyHOME** panel profile or complete directional (opening and closing) panel overrides, entries saved with `source: "manual"` or `source: "copied"`, native `Dimension 10` position-reporting covers, explicit `strategy: simple` covers, disabled or deleted entities, ignored addresses, and `slat_time`- or `min_motor_pulse`-only records are never flagged.
 
 ### How to resolve
 1. **MyHOME Panel (Covers · WHO 2 → Calibration) (Recommended)**: Open the [**MyHOME** administration panel](../sidepanel.md) (directly via the link in the Repair dialog, or **Covers · WHO 2 → Calibration**, see [Calibration UI overview](../panel-calibration-screens.md#current-behaviour)) for guided basic calibration, optional tape-measure refinement, and reusable shared cover profiles across identical covers.
@@ -439,6 +439,6 @@ Entries saved with `source: "manual"` or `source: "copied"`, native `Dimension 1
 3. Alternatively, call `myhome.set_cover_travel_time` with the cover's measured travel times or `myhome.reset_cover_travel_time`.
 
 ### How it clears
-Automatically deleted (and any calibration persistent notification dismissed) as soon as the cover's travel times are saved manually (`source: "manual"`), re-calibrated cleanly, reset to default, or when the cover entity is removed, promoted to native `Dimension 10` positioning, or added to **Ignored addresses**.
+Automatically deleted (and any calibration persistent notification dismissed) as soon as you save a calibration, assign a shared cover profile, or set complete directional (opening and closing) travel-time overrides in the **MyHOME** panel (**Covers · WHO 2 → Calibration**), or as soon as the cover's travel times are saved manually (`source: "manual"`), re-calibrated cleanly, reset to default, or when the cover entity is removed, promoted to native `Dimension 10` positioning, or added to **Ignored addresses**.
 
 
