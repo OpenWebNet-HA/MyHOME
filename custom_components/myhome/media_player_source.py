@@ -30,15 +30,10 @@ def _rollback_frame_stamp(
     recent: dict[str, float],
     frame: str,
     stamped_at: float,
-    prev_ts: float | None,
 ) -> None:
-    """Revert ``recent[frame]`` only if no newer concurrent task overwrote it."""
-    if recent.get(frame) != stamped_at:
-        return
-    if prev_ts is None:
+    """Drop ``recent[frame]`` only if no newer concurrent task overwrote it."""
+    if recent.get(frame) == stamped_at:
         recent.pop(frame, None)
-    else:
-        recent[frame] = prev_ts
 
 
 class ZoneSourceLayer(ZoneBase):
@@ -171,7 +166,7 @@ class ZoneSourceLayer(ZoneBase):
         self, environment: str, keep_source: int | None = None
     ) -> None:
         """Drop stale routing stamps for ``environment`` targeting other sources."""
-        if self._runtime_data is None:
+        if self._runtime_data is None or environment == "0":
             return
         recent = self._runtime_data.routing_recent
         for slot in range(1, CONF_SOURCE_SLOTS + 1):
@@ -225,7 +220,7 @@ class ZoneSourceLayer(ZoneBase):
                 written = await self._gateway_handler.send(OWNSoundCommand(frame))
             except BaseException:
                 if recent is not None:
-                    _rollback_frame_stamp(recent, frame, now, prev_ts)
+                    _rollback_frame_stamp(recent, frame, now)
                 raise
             if isinstance(written, asyncio.Future) and recent is not None:
 
@@ -235,7 +230,6 @@ class ZoneSourceLayer(ZoneBase):
                     _recent: dict[str, float] = recent,
                     _frame: str = frame,
                     _stamped_at: float = now,
-                    _prev_ts: float | None = prev_ts,
                 ) -> None:
                     if (
                         fut.cancelled()
@@ -244,7 +238,7 @@ class ZoneSourceLayer(ZoneBase):
                         or getattr(fut, "_gateway_nack", False)
                         or getattr(fut, "_no_answer", False)
                     ):
-                        _rollback_frame_stamp(_recent, _frame, _stamped_at, _prev_ts)
+                        _rollback_frame_stamp(_recent, _frame, _stamped_at)
 
                 written.add_done_callback(_on_route_written)
         self._attr_source = self._source_label(source_num)

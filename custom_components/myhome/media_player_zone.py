@@ -84,6 +84,8 @@ class ZoneBase(MyHOMEEntity, MediaPlayerEntity):
         self._wake_off_pending: bool = False  # True until wake OFF delivery future resolves
         self._wake_off_gen: int = 0  # generation counter invalidating stale wake OFF futures
         self._dropping_decoder: bool = False  # guard flag — prevents overlapping source-change drops
+        self._teardown_lock: asyncio.Lock = asyncio.Lock()  # serialises per-zone teardown & claim
+        self._claim_gen: int = 0  # generation counter guarding failure release against reclaim
         self._unsub_decoders: Callable[[], None] | None = None  # decoder state watch
         self._auto_off_unsub: Callable[[], None] | None = None  # auto-off when decoder stops (anti-hiss)
         self._auto_off_key: tuple[float, str | None] | None = None  # (delay, decoder) of that timer
@@ -151,6 +153,12 @@ class ZoneBase(MyHOMEEntity, MediaPlayerEntity):
         zone = runtime.media_players.get(entity_id) if runtime and entity_id else None
         if zone is not None and zone is not self:
             zone.async_write_ha_state()
+
+    def _clear_wake_echo(self) -> None:
+        """Invalidate any in-flight or active wake OFF echo window."""
+        self._wake_off_gen += 1
+        self._wake_off_pending = False
+        self._wake_off_sent_at = None
 
     # ── Hooks implemented further up the chain ────────────────────────────────
     # A lower layer calls these; the layer that owns them sits above it, so they

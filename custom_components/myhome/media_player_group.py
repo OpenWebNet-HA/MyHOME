@@ -129,57 +129,58 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         # Additive: keep every current member, add the newly requested ones.
         # See the docstring for why — dropping to a snapshot of just
         # group_members is exactly the bug this guards against.
-        current_members = set(pool.get_members(self.entity_id))
-        desired_members = current_members | {m for m in group_members if m != self.entity_id}
+        async with self._teardown_lock:
+            current_members = set(pool.get_members(self.entity_id))
+            desired_members = current_members | {m for m in group_members if m != self.entity_id}
 
-        for member_id in desired_members:
-            if member_id not in runtime.media_players:
-                raise HomeAssistantError(
-                    f"{self.entity_id}: cannot join foreign entity {member_id}; only MyHOME sound zones can be grouped",
-                    translation_domain=DOMAIN,
-                    translation_key="foreign_entity_not_supported",
-                    translation_placeholders={
-                        "entity_id": str(self.entity_id),
-                        "member": str(member_id),
+            for member_id in desired_members:
+                if member_id not in runtime.media_players:
+                    raise HomeAssistantError(
+                        f"{self.entity_id}: cannot join foreign entity {member_id}; only MyHOME sound zones can be grouped",
+                        translation_domain=DOMAIN,
+                        translation_key="foreign_entity_not_supported",
+                        translation_placeholders={
+                            "entity_id": str(self.entity_id),
+                            "member": str(member_id),
+                        },
+                    )
+                member_ent = runtime.media_players[member_id]
+                member_env = zone_environment(member_ent._where)
+                if member_env in (None, "0"):
+                    raise HomeAssistantError(
+                        f"{member_id}: amplifier {member_ent._where} has no matrix routing address",
+                        translation_domain=DOMAIN,
+                        translation_key="routing_unsupported",
+                        translation_placeholders={
+                            "entity_id": str(member_id),
+                            "where": str(member_ent._where),
+                        },
+                    )
+
+            # Book the whole group in one step. The pool checks every member's
+            # environment before it changes anything, so a refused join leaves
+            # groups, decoders and amplifiers exactly as they were.
+            old_leader = pool.get_leader(self.entity_id)
+            try:
+                change = await pool.set_group(
+                    self.entity_id,
+                    {
+                        member_id: zone_environment(runtime.media_players[member_id]._where)
+                        for member_id in sorted(desired_members)
                     },
                 )
-            member_ent = runtime.media_players[member_id]
-            member_env = zone_environment(member_ent._where)
-            if member_env in (None, "0"):
-                raise HomeAssistantError(
-                    f"{member_id}: amplifier {member_ent._where} has no matrix routing address",
-                    translation_domain=DOMAIN,
-                    translation_key="routing_unsupported",
-                    translation_placeholders={
-                        "entity_id": str(member_id),
-                        "where": str(member_ent._where),
-                    },
-                )
+            except EnvironmentBusyError as err:
+                raise self._environment_busy_error(err.owner, err.environment) from err
+            self._write_zone_state(old_leader)
+            self._reconcile_pool_loss(pool)
 
-        # Book the whole group in one step. The pool checks every member's
-        # environment before it changes anything, so a refused join leaves
-        # groups, decoders and amplifiers exactly as they were.
-        old_leader = pool.get_leader(self.entity_id)
-        try:
-            change = await pool.set_group(
-                self.entity_id,
-                {
-                    member_id: zone_environment(runtime.media_players[member_id]._where)
-                    for member_id in sorted(desired_members)
-                },
-            )
-        except EnvironmentBusyError as err:
-            raise self._environment_busy_error(err.owner, err.environment) from err
-        self._write_zone_state(old_leader)
-        self._reconcile_pool_loss(pool)
-
-        # Clear joined members' old decoder ownership & anti-hiss timers BEFORE any
-        # blocking stop call so a >3 s stop cannot arm anti-hiss and power them off.
-        for member_id in change.joined:
-            member_ent = runtime.media_players[member_id]
-            member_ent._active_decoder = None
-            member_ent._cancel_pending_off()
-            member_ent._cancel_auto_off()
+            # Clear joined members' old decoder ownership & anti-hiss timers BEFORE any
+            # blocking stop call so a >3 s stop cannot arm anti-hiss and power them off.
+            for member_id in change.joined:
+                member_ent = runtime.media_players[member_id]
+                member_ent._active_decoder = None
+                member_ent._cancel_pending_off()
+                member_ent._cancel_auto_off()
 
         # Decoders the joining zones held are no longer anyone's: stop them only
         # if still unowned (skip if another zone claimed them meanwhile). Ensure
@@ -247,36 +248,47 @@ class ZoneGroupLayer(ZoneDecoderLayer):
             return  # a second OFF (HA plus the bus echo) while the first is handing over
         self._turning_off = True
         try:
-            runtime = self._runtime_data
-            new_leader_id = members[0]
-            new_leader_ent = runtime.media_players.get(new_leader_id) if runtime else None
-            if new_leader_ent is None:
-                LOGGER.warning(
-                    "%s: handing the group to %s, which is not a MyHOME sound zone here",
-                    self.entity_id,
-                    new_leader_id,
-                )
-
-            result = await pool.transfer_leadership(self.entity_id, new_leader_id)
-            if result is None:
-                LOGGER.debug("%s: the group was already handed on; nothing to do", self.entity_id)
-                return
-            if new_leader_ent:
-                new_leader_ent._active_decoder = result[0]
-                await new_leader_ent._async_apply_decoder_feed_volume(
-                    result[0], suppress_errors=True
-                )
-
-            self._cancel_pending_off()
-            self._cancel_auto_off()
-            self._parked = False
-            self._wake_pending = False
-            if not from_bus:
-                await self._gateway_handler.send(OWNSoundCommand.turn_off(self._where))
+            async with self._teardown_lock:
+                await self._async_hand_over_leadership_locked(pool, members, from_bus)
         finally:
             self._turning_off = False
-        self._attr_state = MediaPlayerState.OFF
+
+    async def _async_hand_over_leadership_locked(
+        self, pool: DecoderPool, members: list[str], from_bus: bool = False
+    ) -> None:
+        """Hand over group leadership while holding ``_teardown_lock`` and ``_turning_off``."""
+        runtime = self._runtime_data
+        new_leader_id = members[0]
+        new_leader_ent = runtime.media_players.get(new_leader_id) if runtime else None
+        if new_leader_ent is None:
+            LOGGER.warning(
+                "%s: handing the group to %s, which is not a MyHOME sound zone here",
+                self.entity_id,
+                new_leader_id,
+            )
+
+        result = await pool.transfer_leadership(self.entity_id, new_leader_id)
+        if result is None:
+            LOGGER.debug("%s: the group was already handed on; nothing to do", self.entity_id)
+            return
+        if new_leader_ent:
+            new_leader_ent._active_decoder = result[0]
+            await new_leader_ent._async_apply_decoder_feed_volume(
+                result[0], suppress_errors=True
+            )
+
+        self._cancel_pending_off()
+        self._cancel_auto_off()
+        self._clear_wake_echo()
+        env = zone_environment(self._where)
+        if env is not None:
+            self._evict_env_routing_recent(env)
+        self._parked = False
+        self._wake_pending = False
         self._active_decoder = None
+        if not from_bus:
+            await self._gateway_handler.send(OWNSoundCommand.turn_off(self._where))
+        self._attr_state = MediaPlayerState.OFF
         self.async_write_ha_state()
 
         if new_leader_ent:
@@ -387,25 +399,29 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         its members, and the next play, resume or turn-on wakes them all.
         """
         pool = self._get_pool()
-        if pool is None or self._turning_off:
+        if pool is None or self._turning_off or self._dropping_decoder:
             return
-        self._forget_recent_routing()
         self._turning_off = True
         try:
-            LOGGER.info(
-                "%s: decoder stopped — switching the group's amplifiers off and keeping the group",
-                self.entity_id,
-            )
-            for ent in self._group_entities(pool):
-                ent._parked = True  # before the frame: its OFF echo must not leave the group
-                ent._wake_pending = False
-                ent._cancel_auto_off()
-                ent._attr_state = MediaPlayerState.OFF
-                try:
-                    await ent._gateway_handler.send(OWNSoundCommand.turn_off(ent._where))
-                except Exception as err:
-                    LOGGER.debug("%s: could not switch off while parking: %s", ent.entity_id, err)
-                ent.async_write_ha_state()
+            async with self._teardown_lock:
+                self._forget_recent_routing()
+                LOGGER.info(
+                    "%s: decoder stopped — switching the group's amplifiers off and keeping the group",
+                    self.entity_id,
+                )
+                for ent in self._group_entities(pool):
+                    ent._parked = True  # before the frame: its OFF echo must not leave the group
+                    ent._wake_pending = False
+                    ent._cancel_auto_off()
+                    ent._clear_wake_echo()
+                    ent._attr_state = MediaPlayerState.OFF
+                    try:
+                        await ent._gateway_handler.send(OWNSoundCommand.turn_off(ent._where))
+                    except Exception as err:
+                        LOGGER.debug(
+                            "%s: could not switch off while parking: %s", ent.entity_id, err
+                        )
+                    ent.async_write_ha_state()
         finally:
             self._turning_off = False
 
@@ -509,6 +525,23 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         self, pool: DecoderPool, source_num: int, environment: str
     ) -> None:
         """Drop this leader from its streaming session when its source changes on the bus."""
+        if self._turning_off or self._dropping_decoder:
+            return
+        self._dropping_decoder = True
+        try:
+            async with self._teardown_lock:
+                await self._async_drop_leader_on_source_change_locked(
+                    pool, source_num, environment
+                )
+        finally:
+            self._dropping_decoder = False
+
+    async def _async_drop_leader_on_source_change_locked(
+        self, pool: DecoderPool, source_num: int, environment: str
+    ) -> None:
+        """Execute leader source-change drop while holding ``_teardown_lock``."""
+        if self._turning_off:
+            return
         runtime = self._runtime_data
         members = pool.get_members(self.entity_id)
 
@@ -564,24 +597,23 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                 new_leader_id,
             )
         else:
-            # Standalone leader or solo player on decoder: detach local state and guard
-            # against concurrent dual-stack WHO=16/WHO=22 frames BEFORE stopping playback,
-            # keeping the pool claim held until the stop finishes (and releasing in finally).
-            if self._dropping_decoder:
-                return
+            # Standalone leader or solo player on decoder: detach local state BEFORE
+            # stopping playback, keeping the pool claim held until the stop finishes
+            # (and releasing in finally while _dropping_decoder stays True).
             active_dec = self._active_decoder or pool.owned_decoder(self.entity_id)
             self._active_decoder = None
             self._cancel_pending_off()
             self._cancel_auto_off()
             self._parked = False
             self._wake_pending = False
-            self._dropping_decoder = True
             try:
                 if active_dec:
                     await self._async_stop_decoder(active_dec)
             finally:
-                self._dropping_decoder = False
-                await pool.release(self.entity_id)
+                if pool.get_leader(self.entity_id) is None and (
+                    active_dec is None or pool.owned_decoder(self.entity_id) == active_dec
+                ):
+                    await pool.release(self.entity_id)
                 self.async_write_ha_state()
             LOGGER.info(
                 "%s: source changed to %d on bus — released streaming decoder",
@@ -625,18 +657,29 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                 await member_ent._async_wake_zone()
                 member_ent.async_write_ha_state()
 
-    async def _async_release_after_failure(self, pool: DecoderPool) -> None:
+    async def _async_release_after_failure(
+        self,
+        pool: DecoderPool,
+        *,
+        decoder_id: str | None = None,
+        claim_gen: int | None = None,
+    ) -> None:
         """Give back a decoder that could not be started, and republish the group.
 
         Releasing a leader disbands its group, so the members' ``group_members``
         change as well as this zone's.
         """
-        members = pool.get_members(self.entity_id)
-        await pool.release(self.entity_id)
-        self._active_decoder = None
-        self.async_write_ha_state()
-        for member_id in members:
-            self._write_zone_state(member_id)
+        async with self._teardown_lock:
+            if claim_gen is not None and (
+                self._claim_gen != claim_gen or self._active_decoder != decoder_id
+            ):
+                return
+            members = pool.get_members(self.entity_id)
+            await pool.release(self.entity_id)
+            self._active_decoder = None
+            self.async_write_ha_state()
+            for member_id in members:
+                self._write_zone_state(member_id)
 
     async def _async_auto_join_active_stream(self) -> None:
         """Auto-join an active streaming group when this room turns on or adjusts volume."""
@@ -654,13 +697,19 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                 return
 
             # Already in a group or owns a decoder
-            if pool.get_leader(self.entity_id) or pool.is_leader(self.entity_id) or self._active_decoder:
+            if (
+                pool.get_leader(self.entity_id)
+                or pool.is_leader(self.entity_id)
+                or self._active_decoder
+                or pool.owned_decoder(self.entity_id)
+            ):
                 return
 
             if (
                 self._attr_state != MediaPlayerState.ON
                 or self._parked
                 or self._turning_off
+                or self._dropping_decoder
                 or self._pending_off_task is not None
             ):
                 return
@@ -680,7 +729,11 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                 return
 
             leader_ent = runtime.media_players.get(leader_id)
-            if leader_ent is None:
+            if (
+                leader_ent is None
+                or leader_ent._turning_off
+                or leader_ent._dropping_decoder
+            ):
                 return
 
             dec_state = self._resolve_playback_state(decoder_id, allow_idle=False)

@@ -551,7 +551,7 @@ class ZoneDecoderLayer(ZoneSourceLayer):
         decoder (the room was moved to another input) or another delay (a
         pause turned into a stop, or the other way round) is replaced.
         """
-        if self._attr_state == MediaPlayerState.OFF or self._turning_off:
+        if self._attr_state == MediaPlayerState.OFF or self._turning_off or self._dropping_decoder:
             return
         key = (delay, decoder_id)
         if self._auto_off_unsub:
@@ -564,7 +564,11 @@ class ZoneDecoderLayer(ZoneSourceLayer):
         def _auto_turn_off(_now: Any) -> None:
             self._auto_off_unsub = None
             self._auto_off_key = None
-            if self._attr_state == MediaPlayerState.OFF or self._turning_off:
+            if (
+                self._attr_state == MediaPlayerState.OFF
+                or self._turning_off
+                or self._dropping_decoder
+            ):
                 return
             if (self._active_decoder or self._stray_decoder()) != decoder_id:
                 return  # re-routed, grouped or given a decoder of its own meanwhile
