@@ -758,6 +758,14 @@ async def _async_stop_cover_and_wait(cover: Any) -> bool:
     return True
 
 
+def _panel_session_active(session: Any) -> bool:
+    """Return True if a panel calibration session is active or awaiting a stop reservation."""
+    return session is not None and bool(
+        getattr(session, "active", True)
+        or getattr(getattr(session, "reservation", None), "pending", False)
+    )
+
+
 def _can_stop_reloaded_cover(cover: Any, direction: str | None) -> bool:
     """Return True if a reloaded cover instance can be safely stopped for our interrupted run."""
     stop_task = getattr(cover, "_stop_task", None)
@@ -771,6 +779,7 @@ def _can_stop_reloaded_cover(cover: Any, direction: str | None) -> bool:
         or getattr(cover, "_pre_move_stop_gen", None) is not None
         or bool(getattr(cover, "_is_tilting", False))
         or bool(getattr(cover, "_calibrating", False))
+        or _panel_session_active(getattr(cover, "_calibration", None))
         or bool(getattr(cover, "_following_scope", False))
         or (stop_task is not None and not stop_task.done())
     ):
@@ -1013,13 +1022,27 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         return cover, entity_id, None
 
     def _is_busy_with_other_calibration(self, cover: Any) -> bool:
-        """Return True if another calibration or manual timing session owns ``cover``."""
+        """Return True if another calibration or manual timing session owns ``cover`` or its gateway."""
         owner = getattr(cover, "_manual_timing_owner", None)
         if owner is not None and owner is not self:
             return True
+        from .cover_profiles import DATA_KEY
+
+        stores = self.hass.data.get(DATA_KEY)
+        store = (
+            stores.get(self._entry_id)
+            if self._entry_id and isinstance(stores, Mapping)
+            else None
+        ) or getattr(cover, "_profile_store", None)
+        panel_busy: Any = getattr(cover, "is_panel_calibration_busy", None)
+        panel_calibrating: Any = getattr(cover, "_panel_calibrating", None)
         hub = getattr(cover, "calibration_hub", None)
         return bool(
             getattr(cover, "_calibrating", False)
+            or (callable(panel_busy) and panel_busy())
+            or _panel_session_active(getattr(cover, "_calibration", None))
+            or (callable(panel_calibrating) and panel_calibrating())
+            or _panel_session_active(getattr(store, "calibration", None))
             or getattr(hub, "is_calibrating", False)
             or bool(getattr(hub, "queued_covers", None))
             or bool(getattr(hub, "is_batch_running", False))
@@ -1032,13 +1055,19 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         return self.async_abort(reason="save_failed")
 
     def _preflight_motion(self, cover: Any) -> RepairsFlowResult | None:
-        """Verify cover availability, lock state, and exclusive timing ownership before moving."""
+        """Verify cover availability, lock state, timing ownership, and exclusive calibration access before moving."""
         if not bool(getattr(cover, "available", True)):
             return self.async_abort(reason="cover_unavailable")
         if getattr(cover, "actuator_locked", None) is True:
             return self.async_abort(reason="cover_locked")
         if self._is_busy_with_other_calibration(cover):
             return self.async_abort(reason="calibration_in_progress")
+        check_owner: Any = getattr(cover, "_check_panel_timing_owner", None)
+        if callable(check_owner):
+            try:
+                check_owner()
+            except ServiceValidationError:
+                return self.async_abort(reason="panel_timing_managed")
         if hasattr(cover, "begin_manual_timing") and not cover.begin_manual_timing(self):
             return self.async_abort(reason="calibration_in_progress")
         self._manual_timing_cover = cover
@@ -1613,22 +1642,32 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         cover, entity_id, abort_res = self._preflight_cover()
         if abort_res is not None or cover is None:
             return abort_res or self.async_abort(reason="cover_missing")
+        errors: dict[str, str] = {}
         if user_input is not None:
             if self._is_busy_with_other_calibration(cover):
                 return self.async_abort(reason="calibration_in_progress")
             try:
                 await cover.async_reset_travel_time()
+            except ServiceValidationError as err:
+                err_key = getattr(err, "translation_key", None)
+                if isinstance(err_key, str) and err_key:
+                    errors["base"] = err_key
+                else:
+                    _LOGGER.warning("Failed resetting travel times for %s: %s", entity_id, err)
+                    return self.async_abort(reason="save_failed")
             except HomeAssistantError as err:
                 _LOGGER.warning("Failed resetting travel times for %s: %s", entity_id, err)
                 return self.async_abort(reason="save_failed")
-            if self._entry_id and self._device_id:
-                async_delete_cover_cutoff_issue(
-                    self.hass, self._entry_id, self._device_id, entity_id
-                )
-            return self.async_create_entry(data={})
+            else:
+                if self._entry_id and self._device_id:
+                    async_delete_cover_cutoff_issue(
+                        self.hass, self._entry_id, self._device_id, entity_id
+                    )
+                return self.async_create_entry(data={})
         return self.async_show_form(
             step_id="reset_default",
             data_schema=flow_schema({}),
+            errors=errors or None,
             description_placeholders={"name": self._cover_name},
         )
 
