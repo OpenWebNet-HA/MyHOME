@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import inspect
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -34,12 +35,13 @@ from homeassistant.const import (
     STATE_OPENING,
     STATE_UNAVAILABLE,
 )
-from homeassistant.core import CALLBACK_TYPE, HassJob, HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, HassJob, HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_platform
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import service as service_helper
 from homeassistant.helpers.dispatcher import (
     async_dispatcher_connect,
     async_dispatcher_send,
@@ -144,6 +146,7 @@ from .cover_calibration import (
     get_calibration_hub,
     get_last_calibration_trace,
 )
+from .cover_geometry import model_name, motion_from_settings
 from .cover_motion import (
     DEFAULT_TILT_GEOMETRY,
     ECHO_WINDOW,
@@ -155,6 +158,8 @@ from .cover_motion import (
     PRE_MOVE_STOP_SETTLE_DELAY,
     TILT_ELAPSED_EPSILON,
     WRITE_TIMEOUT,
+    CoverMotionModel,
+    MotionPosition,
     TiltGeometry,
     accumulate_drift_bound,
     close_tilt_target,
@@ -179,6 +184,9 @@ from .cover_motion import (
 from .cover_motion import (
     SEGMENT_TRAVEL_DRIFT_FACTOR as SEGMENT_TRAVEL_DRIFT_FACTOR,
 )
+from .cover_motion_runtime import CoverMotionTracker
+from .cover_profiles import bind_cover, get_store, write_native_timing
+from .cover_settings import resolve
 from .cover_strategies import (
     CoverKinematicsStrategy,
     NativePositionStrategy,
@@ -187,6 +195,7 @@ from .cover_strategies import (
     clamp_slat_time,
     resolve_cover_strategy,
 )
+from .cover_translation import CoverTranslationRelay, event_age
 from .data import MyHOMEConfigEntry, get_runtime_data
 from .discovery import (
     Address,
@@ -208,6 +217,7 @@ from .repairs import (
     async_delete_cover_cutoff_issue,
     async_sync_legacy_cover_cutoff_issues,
 )
+from .typing_compat import as_any
 from .where_grammar import (
     automation_dim10_info,
     canonical_point_spelling,
@@ -277,6 +287,11 @@ _STANDARD_TIMED_SHUTTER_MODELS = (
 )
 
 
+def _motion_fingerprint(model: CoverMotionModel) -> dict[str, float]:
+    """The motion model a stored position was estimated with, as kept across restarts."""
+    return {key: round(float(value), 6) for key, value in dataclasses.asdict(model).items()}
+
+
 def _is_standard_timed_shutter_model(model: str | None) -> bool:
     """Return True if ``model`` identifies a standard timed relay actuator without Dimension 10."""
     if not isinstance(model, str):
@@ -286,6 +301,9 @@ def _is_standard_timed_shutter_model(model: str | None) -> bool:
 
 
 _TIMED_TRAVEL_ATTR_KEYS: tuple[str, ...] = (
+    "cover_motion_model",
+    "opening_time",
+    "closing_time",
     "travel_time",
     "travel_time_down",
     "travel_time_up",
@@ -385,6 +403,12 @@ def _can_auto_promote_advanced(
         return False
     return True
 
+
+def _has_panel_cover_settings(store: Any, unique_id: str | None) -> bool:
+    """An assigned profile or local positioning settings keep the timed model authoritative."""
+    record = store.data["covers"].get(unique_id, {})
+    return bool(store.profile(unique_id) or record.get("overrides")
+                or record.get("travel_cm") is not None or record.get("slats") is not None)
 
 def resolve_cover_min_position_delta(
     config_entry: Any,
@@ -547,6 +571,11 @@ def async_sync_cover_calibration_issues(
         return
     options = getattr(config_entry, "options", None)
     stored = options.get(CONF_COVER_TRAVEL_TIMES) if isinstance(options, Mapping) else None
+    from .cover_profiles import DATA_KEY
+
+    store = hass.data.get(DATA_KEY, {}).get(config_entry.entry_id)
+    if store is not None and store.loaded:
+        stored = store.data["native_fallbacks"]
     if not isinstance(stored, Mapping):
         stored = {}
 
@@ -679,6 +708,59 @@ def async_sync_cover_calibration_issues(
     async_sync_legacy_cover_cutoff_issues(hass, config_entry.entry_id, flagged)
 
 
+class _AdminPlatformEntityServiceRegistrar:
+    """Register admin-only platform entity services across HA 2026.8 and HA >= 2026.9."""
+
+    def __init__(self, platform: entity_platform.EntityPlatform) -> None:
+        self._platform = platform
+
+    def async_register_platform_entity_service(
+        self,
+        hass: HomeAssistant,
+        service_domain: str,
+        service_name: str,
+        *,
+        entity_domain: str,
+        schema: Any,
+        func: str,
+    ) -> None:
+        """Register an entity service requiring an administrator user (or system context)."""
+        if hass.services.has_service(service_domain, service_name):
+            return
+        if (
+            "admin_only"
+            in inspect.signature(
+                service_helper.async_register_platform_entity_service
+            ).parameters
+        ):
+            service_helper.async_register_platform_entity_service(
+                hass,
+                service_domain,
+                service_name,
+                admin_only=True,
+                entity_domain=entity_domain,
+                schema=schema,
+                func=func,
+            )
+            return
+
+        async def _handle_admin_entity_service(call: ServiceCall) -> None:
+            await service_helper.entity_service_call(
+                hass,
+                self._platform.domain_platform_entities,
+                func,
+                call,
+            )
+
+        service_helper.async_register_admin_service(
+            hass,
+            service_domain,
+            service_name,
+            _handle_admin_entity_service,
+            schema=as_any(cv.make_entity_service_schema(schema)),
+        )
+
+
 async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
     """Set up the covers of a gateway: WHO=2 shutters and WHO=1 impulse covers."""
     from .cover_scope import CoverFamily, CoverScope, MyHOMEScopeCover
@@ -687,6 +769,11 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
     runtime.entities.setdefault(PLATFORM, {})
     mac = config_entry.data[CONF_MAC]
     gateway = runtime.gateway
+    # Read migrated timings before discovery can select a native strategy. bind_cover
+    # runs after construction, which is too late for a first Dimension 10 report.
+    profile_store = get_store(hass, config_entry.entry_id)
+    async with profile_store.lock:
+        await profile_store.load()
     if runtime.calibration_hub is None:
         runtime.calibration_hub = get_calibration_hub(runtime.gateway)
     family = CoverFamily()
@@ -723,7 +810,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
     def build(ctx: DeviceContext) -> MyHOMECover:
         cfg = ctx.cfg
         kwargs: dict[str, Any] = {}
-        stored_cal = _stored_calibration(config_entry, ctx.key)
+        stored_cal = profile_store.data["native_fallbacks"].get(ctx.key)
         # Apply travel_time_source and stored calibration identically across first-start
         # YAML creation (ctx.source == "yaml") and registry restoration (ctx.source == "registry").
         # Partial stored records (slat_time / min_motor_pulse only) keep the YAML travel time
@@ -743,6 +830,9 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             cls = MyHOMEScopeCover
             kwargs["scope"] = scope
         allow_auto_advanced = _can_auto_promote_advanced(cfg, stored_cal, scope)
+        unique_id = profile_store.native_identity(ctx.key)
+        if unique_id is not None and _has_panel_cover_settings(profile_store, unique_id):
+            allow_auto_advanced = False
         configured_advanced = bool(cfg.get(CONF_ADVANCED_SHUTTER, cfg.get("advanced_shutter", False)))
         stored_advanced = allow_auto_advanced and _is_stored_advanced_cover(config_entry, ctx.key)
         detected_on_build = allow_auto_advanced and _message_has_calibrated_dim10(ctx.message)
@@ -820,14 +910,21 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
         """An area or group command moves the covers in it, and is the scope cover's own frame."""
         runtime.router.publish("2", [address.key, *family.keys_moved_by(address.where, address.interface)], message)
 
-    PlatformDiscovery(
+    shutters = PlatformDiscovery(
         hass, config_entry, async_add_entities,
         platform=PLATFORM, who="2", event_type=OWNAutomationEvent, build=build, announce=True,
         registry_address=cover_registry_address("2"), accept=accept_shutter,
         on_general=relay_general, on_scope=relay_scope,
         known_keys=lambda ctx: [*default_known_keys(ctx), "general"],
         route_translations=True,
-    ).start()
+    )
+    shutters.start()
+    # A direction translation no status followed stands for the shutter's movement.
+    translations = CoverTranslationRelay(hass, shutters.relay, group_members=family.group_members)
+    config_entry.async_on_unload(
+        async_dispatcher_connect(hass, f"myhome_message_{shutters.mac}", translations.handle_message)
+    )
+    config_entry.async_on_unload(translations.close)
 
     PlatformDiscovery(
         hass, config_entry, async_add_entities,
@@ -847,16 +944,30 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
 
     platform = entity_platform.current_platform.get()
     if platform is not None:
-        platform.async_register_entity_service(SERVICE_CALIBRATE_COVER, {}, "async_calibrate")
-        platform.async_register_entity_service(
-            SERVICE_SET_COVER_TRAVEL_TIME,
-            SCHEMA_SET_COVER_TRAVEL_TIME,  # type: ignore
-            "async_set_travel_time",
+        admin_entity_services = _AdminPlatformEntityServiceRegistrar(platform)
+        admin_entity_services.async_register_platform_entity_service(
+            hass,
+            DOMAIN,
+            SERVICE_CALIBRATE_COVER,
+            entity_domain=PLATFORM,
+            schema=as_any({}),
+            func="async_calibrate",
         )
-        platform.async_register_entity_service(
+        admin_entity_services.async_register_platform_entity_service(
+            hass,
+            DOMAIN,
+            SERVICE_SET_COVER_TRAVEL_TIME,
+            entity_domain=PLATFORM,
+            schema=as_any(SCHEMA_SET_COVER_TRAVEL_TIME),
+            func="async_set_travel_time",
+        )
+        admin_entity_services.async_register_platform_entity_service(
+            hass,
+            DOMAIN,
             SERVICE_RESET_COVER_TRAVEL_TIME,
-            {},
-            "async_reset_travel_time",
+            entity_domain=PLATFORM,
+            schema=as_any({}),
+            func="async_reset_travel_time",
         )
         platform.async_register_entity_service(
             SERVICE_CANCEL_COVER_REQUEST,
@@ -1011,7 +1122,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         # Direction-aware travel times. `_travel_time` stays the closing (down) time
         # for compatibility; a stored calibration overrides yaml / default values.
         base_travel = float(travel_time) if travel_time else float(DEFAULT_TRAVEL_TIME)
-        self._travel_time = travel_time if travel_time else DEFAULT_TRAVEL_TIME
+        self._travel_time: float = travel_time if travel_time else DEFAULT_TRAVEL_TIME
         down = base_travel
         up = base_travel
         raw_min_pulse = float(min_motor_pulse)
@@ -1030,6 +1141,15 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 self._copied_from = calibration.get("copied_from") or None
             if calibration.get("min_motor_pulse") is not None:
                 raw_min_pulse = float(calibration["min_motor_pulse"])
+        self._default_travel_time = base_travel
+        self._default_travel_source = travel_time_source
+        self._motion = CoverMotionTracker()
+        self._profile_store: Any = None
+        self._effective_cover_settings = resolve(profile=None, native=calibration, overrides={},
+                                                 default=base_travel, default_source=travel_time_source)
+        self._pending_profile: tuple[dict[str, Any] | None] | None = None
+        self._calibration: Any = None
+        self._active_cover_profile: dict[str, Any] | None = None
         self._calibrating = False
         self._calibration_interrupted: str | None = None
         self._stopped_event: asyncio.Event = asyncio.Event()
@@ -1245,6 +1365,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             apply_actuator_lock_state(self, lock_state)
         if lock_state:
             self._clear_relay_hold()
+            if self._calibration is not None:
+                # The panel's measurement ends with its Stop (as every interruption); the unlock restarts nothing.
+                self._calibration.interrupt("actuator_locked")
             self._cancel_tilt_followup(invalidate=True)
             calibrating_interrupted = False
             if self._calibrating:
@@ -1329,6 +1452,100 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._scope_run_opening = bool(opening)
         self._scope_run_active_until = now + max(M0_RELAY_HOLD_WINDOW, travel + END_SETTLE_MARGIN)
 
+    @callback
+    def async_apply_cover_profile(self, profile: dict[str, Any] | None) -> None:
+        """Apply only when stopped, preserving the timing of an in-flight movement."""
+        if self._attr_is_opening or self._attr_is_closing or self._move_start_time is not None:
+            self._pending_profile = (profile,)
+            self._attr_extra_state_attributes["cover_profile_pending"] = True
+            return
+        self._pending_profile = None
+        previous_timing = (self._travel_time_up, self._travel_time_down, self._slat_time, self._motion.model)
+        self._active_cover_profile = profile
+        baseline = self.native_cover_fallback()
+        self._apply_native_motor_settings(baseline)
+        if not baseline or "down" not in baseline:
+            baseline = None
+        self._effective_cover_settings = self.resolve_cover_settings(profile)
+        if any(item["origin"] in ("profile", "override", "native_fallback")
+               for item in self._effective_cover_settings.values()):
+            self._promote_to_timed_strategy()
+        self._motion.configure(motion_from_settings(self._effective_cover_settings))
+        self._travel_time_up = self._effective_cover_settings["opening"]["value"]
+        self._travel_time_down = self._effective_cover_settings["closing"]["value"]
+        self._travel_time = self._travel_time_down
+        if previous_timing != (self._travel_time_up, self._travel_time_down, self._slat_time, self._motion.model):
+            self._position_drift_bound = None
+        self._calibration_source = "panel_profile" if profile else (baseline or {}).get("source", "measured" if baseline else self._default_travel_source)
+        has_overrides = any(item["origin"] == "override" for item in self._effective_cover_settings.values())
+        if has_overrides:
+            self._calibration_source = "panel_override"
+        self._calibrated_at = None if profile or has_overrides else (baseline or {}).get("measured_at")
+        self._copied_from = None if profile or has_overrides else (baseline or {}).get("copied_from")
+        self._refresh_travel_attributes()
+        self._attr_extra_state_attributes["cover_profile"] = profile["name"] if profile else None
+        self._attr_extra_state_attributes["cover_profile_pending"] = False
+
+    def _apply_native_motor_settings(self, baseline: dict[str, Any] | None) -> None:
+        """Restore auxiliary motor settings even on a position-reporting blind."""
+        if baseline and "min_motor_pulse" in baseline:
+            self._min_motor_pulse = float(baseline["min_motor_pulse"])
+        if baseline and "slat_time" in baseline:
+            self._slat_time = _clamp_slat_time(baseline["slat_time"])
+            if self._slat_tilt:
+                self._attr_extra_state_attributes["slat_time"] = self._slat_time
+
+    def native_cover_fallback(self) -> dict[str, Any] | None:
+        """After binding, only the migrated store is authoritative."""
+        if self._profile_store is not None:
+            stored: dict[str, Any] | None = self._profile_store.data["native_fallbacks"].get(str(self._device_id))
+            return stored
+        entry = getattr(self._gateway_handler, "config_entry", None)
+        return _stored_calibration(entry, str(self._device_id)) if entry else None
+
+    def resolve_cover_settings(self, profile: dict[str, Any] | None) -> dict[str, Any]:
+        record = (self._profile_store.data["covers"].get(self.unique_id, {})
+                  if self._profile_store is not None else {})
+        return resolve(profile=profile, native=self.native_cover_fallback(), overrides=record.get("overrides", {}),
+                       default=self._default_travel_time, default_source=self._default_travel_source,
+                       travel_cm=record.get("travel_cm"))
+
+    def _apply_pending_cover_profile(self) -> None:
+        if self._pending_profile is not None:
+            self.async_apply_cover_profile(self._pending_profile[0])
+
+    def native_calibration_busy(self) -> bool:
+        """Whether a native calibration owns or is queued on this gateway."""
+        hub = self.calibration_hub
+        return hub.active_cover is not None or bool(hub.queued_covers)
+
+    def _check_panel_timing_owner(self, *, lock_held: bool = False) -> None:
+        """Native timing writes must not replace an assigned profile or its session."""
+        from .cover_profiles import DATA_KEY
+
+        entry = getattr(self._gateway_handler, "config_entry", None)
+        hass = self.hass or self._hass
+        store = hass.data.get(DATA_KEY, {}).get(getattr(entry, "entry_id", None)) if hass else None
+        if (self._active_cover_profile is not None or self._pending_profile is not None
+                or self._calibration is not None
+                or (store and (store.calibration is not None
+                            or (store.lock.locked() and not lock_held)
+                            or store.profile(self.unique_id) is not None
+                            or store.data["covers"].get(self.unique_id, {}).get("overrides")))):
+            raise ServiceValidationError(
+                "Travel times are managed by the MyHOME panel. Finish its measurement "
+                "and remove the assigned travel profile before using native timing services.",
+                translation_domain=DOMAIN,
+                translation_key="panel_timing_managed",
+            )
+
+    @callback
+    def _handle_availability_update(self) -> None:
+        if not self._advanced and not self.available:
+            self._position_drift_bound = None
+        super()._handle_availability_update()
+        if self._calibration and not self.available:
+            self._calibration.interrupt("cover_unavailable")
     def _scope_end_stop_min_elapsed(self, opening: bool) -> float:
         """Return minimum elapsed seconds for a per-actuator stop to prove end-of-travel / M=0 cutoff."""
         travel = self._travel_for(opening) if not self._advanced else 0.0
@@ -1408,7 +1625,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         the cover waits for the real stop frame instead of settling early on its
         stored travel timer.
         """
-        return self._timer_settle_enabled
+        return self._timer_settle_enabled and not (
+            self._calibration is not None and self._calibration.active
+        )
 
     @_settles_on_timer.setter
     def _settles_on_timer(self, value: bool) -> None:
@@ -1420,8 +1639,12 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
 
     @property
     def is_calibrating(self) -> bool:
-        """Return True if auto-calibration or a guided manual timing session owns this cover."""
-        return bool(self._calibrating or self._manual_timing_owner is not None)
+        """Return True if auto-calibration, a guided manual timing session or the panel's measurement owns this cover."""
+        return bool(self._calibrating or self._manual_timing_owner is not None or self._panel_calibrating())
+
+    def _panel_calibrating(self) -> bool:
+        """The MyHOME panel's calibration session measures this cover (until it ends: interrupted, cancelled, saved)."""
+        return self._calibration is not None and bool(self._calibration.active)
 
     def _cancel_manual_timing_failsafe(self) -> None:
         """Cancel any pending manual-timing failsafe timer."""
@@ -1435,7 +1658,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         if self._manual_timing_owner is not None and self._manual_timing_owner is not token:
             return False
         hub = getattr(self, "calibration_hub", None)
-        if self._calibrating or (
+        if self._calibrating or self._panel_calibrating() or (
             hub is not None
             and (hub.is_calibrating or bool(hub.queued_covers) or hub.is_batch_running)
         ):
@@ -1530,16 +1753,24 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         """Full-travel seconds for the given direction (motors are often slower going up)."""
         return self._strategy.travel_for_direction(opening)
 
+    def _settle_travel_for(self, opening: bool) -> float:
+        """Motor seconds from the run's start to its end stop, for the end-of-run settle.
+
+        With a motion model and a known start, the model's remaining time; otherwise
+        (an unknown model start or a run not yet anchored) the full travel time.
+        Linear covers use the upstream drift-bounded settle calculation.
+        """
+        motion = self._motion
+        if (motion.model is not None and motion.position is not None
+                and motion.anchor is not None and motion.opening == opening):
+            return motion.remaining(MotionPosition.at_height(1 if opening else 0))
+        if motion.model is not None:
+            return self._travel_for(opening)
+        return self._full_run_settle_travel(opening)
+
     def _curtain_travel_for(self, opening: bool) -> float:
         """Curtain-only travel seconds for the given direction (end-to-end travel minus slat rotation)."""
         return self._strategy.curtain_travel_for(opening)
-
-    @callback
-    def _handle_availability_update(self) -> None:
-        """Invalidate drift bound when unavailable so reconnect full runs re-home safely."""
-        if not self._advanced and not self.available:
-            self._position_drift_bound = None
-        super()._handle_availability_update()
 
     def _accumulate_position_drift(self, segment_seconds: float, opening: bool) -> None:
         """Widen the position-drift bound after an unconfirmed timed movement segment."""
@@ -1578,6 +1809,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
     def _refresh_travel_attributes(self) -> None:
         attrs = self._attr_extra_state_attributes
         if not self._advanced:
+            attrs["cover_motion_model"] = model_name(self._effective_cover_settings)
+            attrs["opening_time"] = self._travel_time_up
+            attrs["closing_time"] = self._travel_time_down
             # Through the strategy: a simple cover has no travel time to show.
             down = self._strategy.travel_for_direction(False)
             attrs["travel_time"] = int(round(down))
@@ -1846,7 +2080,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     self._anchor_run(write_ts)
                 elif not self._has_lock_tracking():
                     self._provisional_write_ts = write_ts
-                    self._anchor_run(write_ts)
+                    delay = MOTOR_START_DELAY if self._motion.model is not None and self._motion.position is None else 0
+                    self._anchor_run(write_ts + delay)
                 else:
                     self._provisional_write_ts = write_ts
                     if self._stop_task is None or self._stop_task.done():
@@ -1963,6 +2198,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
 
     def _anchor_run(self, at: float) -> None:
         """Anchor the running estimate and the run measurement on the motor start."""
+        if self._motion.model is not None:
+            self._motion.start(at)
         self._move_start_time = at
         self._run_started_at = at
         if self._run_start_position is None:
@@ -2022,6 +2259,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         END_STOP_TOLERANCE); 0 for a stop HA or a keypad commanded.
         """
         self._stop_live_refresh()
+        if self._calibration is not None:
+            # The panel is measuring these timings; they cannot confirm its drift.
+            self._position_drift_bound = None
         is_opening = bool(self._attr_is_opening)
         is_closing = bool(self._attr_is_closing)
         run_started_at = self._run_started_at
@@ -2091,6 +2331,10 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 is_closing,
                 self._attr_current_cover_position,
             )
+        if self._motion.model is not None:
+            self._motion.stop(at)
+            position = self._motion.position
+            frozen = round(position.height * 100) if position else None
         self._attr_current_cover_position = frozen
         if self._move_start_time is not None:
             if frozen is not None:
@@ -2102,7 +2346,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             self._strategy.on_run_ended(self, "end_stop" if end_stop else "stop", frozen, at)
             if end_stop and frozen is not None:
                 self._strategy.on_position_confirmed(self, frozen, "end_stop")
-                if not self._calibrating:
+                if not self._calibrating and self._calibration is None:
                     self._position_drift_bound = 0.0
             elif frozen is None:
                 self._position_drift_bound = None
@@ -2132,6 +2376,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         elif not self._advanced and (is_opening or is_closing):
             # A positioned cover whose position is still unknown: so is its state.
             self._attr_is_closed = None
+        self._apply_pending_cover_profile()
 
     def _settle_unconfirmed_stop(self) -> None:
         """Clear unconfirmed optimistic motion on stop without drifting position or slats."""
@@ -2203,6 +2448,12 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             self._start_position = None
             self._position_drift_bound = None
             self._attr_is_closed = self._is_closed_before_move
+        if self._motion.model is not None:
+            self._motion.abort()
+            if self._motion.anchor is not None:
+                self._attr_is_opening = self._motion.opening
+                self._attr_is_closing = not self._motion.opening
+        self._apply_pending_cover_profile()
         self._refresh_travel_attributes()
         self._publish_state()
 
@@ -2486,6 +2737,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
     @property
     def current_cover_position(self) -> int | None:
         """Return current cover position (interpolated if moving)."""
+        if not self._advanced and self._motion.model is not None:
+            position = self._motion.sample(time.monotonic())
+            return round(position.height * 100) if position else None
         return self._strategy.current_position(self, time.monotonic())
 
     def _enable_slat_tilt(self) -> None:
@@ -2573,6 +2827,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
     @property
     def is_closed(self) -> bool | None:
         """Return if the cover is closed (None while that is unknown)."""
+        if self._motion.model is not None:
+            position = self._motion.sample(time.monotonic())
+            return position == MotionPosition(0, 0) if position is not None else None
         if self.current_cover_position is not None:
             return self.current_cover_position == 0
         return self._attr_is_closed
@@ -2580,6 +2837,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
     async def async_added_to_hass(self) -> None:
         """Run when entity about to be added to hass."""
         self._unloading = False
+        target_hass = self.hass or self._hass
+        if target_hass is not None:
+            await bind_cover(target_hass, self)
         self._restored_in_add = False
         await super().async_added_to_hass()
         entry = getattr(self._gateway_handler, "config_entry", None)
@@ -2686,6 +2946,29 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             self._restore_tilt_from_state(
                 last_state, record, saved_unavailable=saved_unavailable
             )
+            self._restore_last_run(record)
+            self._restore_strategy_state(record)
+            return
+        if (model := self._motion.model) is not None:
+            # Only the model state saved with the same motion model gives both the
+            # curtain height and the slat phase; anything else is unknown, never
+            # open. It stays an estimate (the cover may have moved while Home
+            # Assistant was offline) until the next full run re-anchors it.
+            if self._ran_since_start or self._motion.anchor is not None:
+                self._restore_last_run(record)
+                return
+            self._motion.configure(model)
+            generation = self._run_generation
+            position = await self._async_restored_motion(model)
+            # A real frame can arrive while the restore cache is being read.
+            if generation != self._run_generation:
+                self._restore_last_run(record)
+                return
+            self._motion.position = position
+            self._attr_current_cover_position = self._start_position = (
+                round(position.height * 100) if position is not None else None
+            )
+            self._attr_is_closed = position == MotionPosition(0, 0) if position is not None else None
             self._restore_last_run(record)
             self._restore_strategy_state(record)
             return
@@ -2855,11 +3138,29 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 )
                 if level is not None:
                     data["tilt_level"] = level
+        motion_position, model = self._motion.position, self._motion.model
+        if (model is not None and motion_position is not None and self._motion.anchor is None
+                and not self._attr_is_opening and not self._attr_is_closing):
+            data["motion"] = {"height": motion_position.height, "slats": motion_position.slats, "model": _motion_fingerprint(model)}
         if self._last_run:
             data["last_run"] = dict(self._last_run)
         if self._actuator_locked is not None and self.scope is None:
             data["actuator_locked"] = self._actuator_locked
         return RestoredExtraData(data) if data else None
+
+    async def _async_restored_motion(self, model: CoverMotionModel) -> MotionPosition | None:
+        """The saved model position, only if it was estimated with the active motion model."""
+        try:
+            extra = await self.async_get_last_extra_data()
+        except Exception:  # pylint: disable=broad-except  # not registered with the restore cache
+            return None
+        motion = extra.as_dict().get("motion") if extra is not None else None
+        if not isinstance(motion, dict) or motion.get("model") != _motion_fingerprint(model):
+            return None
+        try:
+            return MotionPosition(motion["height"], motion["slats"])
+        except (KeyError, ValueError):
+            return None
 
     async def _async_last_restore_record(self) -> dict[str, Any]:
         """The record ``extra_restore_state_data`` stored before the restart (empty if none)."""
@@ -2899,6 +3200,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._cancel_stop_task()
         self._cancel_tilt_followup(invalidate=True)
         self._pending_stop_context = None
+        if self._calibration:
+            self._calibration.close("cover_unavailable")
+
         if self._min_delta_unsub is not None:
             self._min_delta_unsub()
             self._min_delta_unsub = None
@@ -3079,6 +3383,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         values are the actuator's run times, which equal the physical travel
         when the installer calibrated the actuator (the usual case).
         """
+        self._check_panel_timing_owner()
         if self._advanced:
             raise self._cover_reports_position_error()
         if self.actuator_locked is True:
@@ -3104,6 +3409,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
 
         try:
             async with lock:
+                self._check_panel_timing_owner()
                 hub.queued_covers.discard(self)
                 if self._is_promoted_native():
                     self._calibration_interrupted = None
@@ -3165,14 +3471,17 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     translation_placeholders=placeholders,
                 )
 
-        self._promote_to_timed_strategy()
-        self._allow_auto_advanced = False
-        self._travel_time_down = round(down, 2)
-        self._travel_time_up = round(up, 2)
-        self._travel_time = int(round(down))
-        self._calibration_source = "measured"
-        self._copied_from = None
-        self._calibrated_at = dt_util.utcnow().isoformat(timespec="seconds")
+        result: dict[str, Any] = {
+            "down": round(down, 2),
+            "up": round(up, 2),
+            "source": "measured",
+            "min_motor_pulse": self._min_motor_pulse,
+            "measured_at": dt_util.utcnow().isoformat(timespec="seconds"),
+        }
+        if (stored := self._stored_record()) and stored.get(CONF_SLAT_TIME) is not None:
+            result[CONF_SLAT_TIME] = stored[CONF_SLAT_TIME]
+        await self._persist_calibration(result)
+        self._apply_native_travel_times(result)
         # The sequence ends with the cover fully open.
         self._attr_current_cover_position = 100
         self._start_position = 100
@@ -3182,16 +3491,6 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             self._attr_current_cover_tilt_position = 100
         self._attr_is_closed = False
         self._refresh_travel_attributes()
-        result: dict[str, Any] = {
-            "down": self._travel_time_down,
-            "up": self._travel_time_up,
-            "min_motor_pulse": self._min_motor_pulse,
-            "measured_at": self._calibrated_at,
-            "source": "measured",
-        }
-        if (stored := self._stored_record()) and stored.get(CONF_SLAT_TIME) is not None:
-            result[CONF_SLAT_TIME] = stored[CONF_SLAT_TIME]
-        self._persist_calibration(result)
         if self.hass is not None:
             self.async_write_ha_state()
         self._fire_calibration_event("done", **result)
@@ -3411,6 +3710,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         ``copied_from`` records the entity the times were taken from; the source
         is then reported as ``copied`` instead of ``manual``.
         """
+        self._check_panel_timing_owner()
         has_travel = travel_time is not None or travel_time_down is not None or travel_time_up is not None
         if slat_time is not None and not self._slat_tilt:
             raise ServiceValidationError(
@@ -3438,7 +3738,11 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 translation_key="travel_time_missing",
             )
 
-        new_min_pulse: float | None = None
+        pulse = self._min_motor_pulse
+        slats = self._slat_time
+        down: float | None = self._travel_time_down
+        up: float | None = self._travel_time_up
+        source, measured_at, copied = self._calibration_source, self._calibrated_at, self._copied_from
         if min_motor_pulse is not None:
             if not CALIBRATION_MIN_MOTOR_PULSE <= min_motor_pulse <= CALIBRATION_MAX_MOTOR_PULSE:
                 raise ServiceValidationError(
@@ -3451,10 +3755,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                         "max": f"{CALIBRATION_MAX_MOTOR_PULSE:.1f}",
                     },
                 )
-            new_min_pulse = round(float(min_motor_pulse), 2)
+            pulse = round(float(min_motor_pulse), 2)
 
-        new_down: float | None = None
-        new_up: float | None = None
         if has_travel:
             down = travel_time_down if travel_time_down is not None else travel_time
             up = travel_time_up if travel_time_up is not None else (travel_time if travel_time is not None else down)
@@ -3474,10 +3776,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                         },
                     )
 
-            new_down = round(float(down), 2)
-            new_up = round(float(up), 2)
+            down, up = round(float(down), 2), round(float(up), 2)
 
-        new_slat_time: float | None = None
         if slat_time is not None:
             if not MIN_SLAT_TIME <= slat_time <= MAX_SLAT_TIME:
                 raise ServiceValidationError(
@@ -3488,11 +3788,11 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                         "field": "slat_time", "min": f"{MIN_SLAT_TIME:.1f}", "max": f"{MAX_SLAT_TIME:.1f}",
                     },
                 )
-            new_slat_time = round(float(slat_time), 2)
+            slats = round(float(slat_time), 2)
 
-        if self._slat_tilt and (new_min_pulse is not None or new_slat_time is not None):
-            eff_slat_time = new_slat_time if new_slat_time is not None else self._slat_time
-            eff_min_pulse = new_min_pulse if new_min_pulse is not None else self._min_motor_pulse
+        if self._slat_tilt and (min_motor_pulse is not None or slat_time is not None):
+            eff_slat_time = slats
+            eff_min_pulse = pulse
             geom = self._resolved_tilt_geometry()
             min_span, step_pulse = slat_min_step_pulse(eff_slat_time, geom)
             if pulse_below_minimum(step_pulse, eff_min_pulse):
@@ -3511,55 +3811,45 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     },
                 )
 
-        if new_min_pulse is not None:
-            self._min_motor_pulse = new_min_pulse
-            self._allow_auto_advanced = False
-
         if has_travel:
-            assert new_down is not None and new_up is not None
-            self._promote_to_timed_strategy()
-            self._allow_auto_advanced = False
-            self._travel_time_down = new_down
-            self._travel_time_up = new_up
-            self._travel_time = int(round(self._travel_time_down))
-
-        if new_slat_time is not None:
-            self._slat_time = new_slat_time
-            if getattr(self, "_attr_extra_state_attributes", None) is not None:
-                self._attr_extra_state_attributes["slat_time"] = self._slat_time
-
-        if not self._advanced and (has_travel or slat_time is not None):
-            self._position_drift_bound = None
-            self._recompute_active_settle()
-
-        if has_travel:
-            self._copied_from = str(copied_from) if copied_from else None
-            self._calibration_source = "copied" if self._copied_from else "manual"
-            self._calibrated_at = dt_util.utcnow().isoformat(timespec="seconds")
+            copied = str(copied_from) if copied_from else None
+            source = "copied" if copied else "manual"
+            measured_at = dt_util.utcnow().isoformat(timespec="seconds")
 
         result = {
-            "down": self._travel_time_down,
-            "up": self._travel_time_up,
-            "min_motor_pulse": self._min_motor_pulse,
-            "measured_at": self._calibrated_at,
-            "source": self._calibration_source,
+            "down": down,
+            "up": up,
+            "min_motor_pulse": pulse,
+            "measured_at": measured_at,
+            "source": source,
         }
         if self._slat_tilt:
-            result["slat_time"] = self._slat_time
-        if self._copied_from:
-            result["copied_from"] = self._copied_from
+            result["slat_time"] = slats
+        if copied:
+            result["copied_from"] = copied
         if has_travel:
-            self._persist_calibration(result)
+            await self._persist_calibration(result)
         else:
             # Slat time and/or min_motor_pulse only: keep the stored record's travel
             # times untouched (and do not turn the current defaults into a stored calibration).
             partial = dict(self._stored_record() or {})
             if min_motor_pulse is not None:
-                partial["min_motor_pulse"] = self._min_motor_pulse
+                partial["min_motor_pulse"] = pulse
             if slat_time is not None:
-                partial["slat_time"] = self._slat_time
-            self._persist_calibration(partial)
-        self._refresh_travel_attributes()
+                partial["slat_time"] = slats
+            await self._persist_calibration(partial)
+        if has_travel:
+            self._apply_native_travel_times(result)
+        else:
+            self._min_motor_pulse, self._slat_time = pulse, slats
+            if min_motor_pulse is not None:
+                self._allow_auto_advanced = False
+            if self._slat_tilt:
+                self._attr_extra_state_attributes["slat_time"] = slats
+            self._refresh_travel_attributes()
+        if not has_travel and not self._advanced and slat_time is not None:
+            self._position_drift_bound = None
+            self._recompute_active_settle()
         if self.hass is not None:
             self.async_write_ha_state()
 
@@ -3578,6 +3868,29 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             )
         return result
 
+    def _apply_native_travel_times(self, result: dict[str, Any]) -> None:
+        """Apply a durable native timing edit and recompute a run already in progress.
+
+        Native services deliberately edit the active travel timer. Profile
+        assignments and geometry edits retain their deferred-until-stopped path.
+        """
+        self._promote_to_timed_strategy()
+        self._allow_auto_advanced = False
+        self._apply_native_motor_settings(result)
+        self._effective_cover_settings = resolve(
+            profile=None, native=self.native_cover_fallback() or result, overrides={}, default=self._default_travel_time,
+            default_source=self._default_travel_source,
+        )
+        self._travel_time_down = float(result["down"])
+        self._travel_time_up = float(result["up"])
+        self._travel_time = int(round(self._travel_time_down))
+        self._calibration_source = result["source"]
+        self._calibrated_at = result.get("measured_at")
+        self._copied_from = result.get("copied_from")
+        self._position_drift_bound = None
+        self._recompute_active_settle()
+        self._refresh_travel_attributes()
+
     def _recompute_active_settle(self) -> None:
         """Recompute any in-flight end-of-run settle after a travel-time change."""
         if (
@@ -3593,6 +3906,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
 
     async def async_reset_travel_time(self) -> None:
         """Reset travel times back to default or YAML configuration."""
+        self._check_panel_timing_owner()
         if self._advanced and not self._slat_tilt:
             raise HomeAssistantError(
                 f"{self._display_name} reports its position (Dimension 10 / advanced: true); calibration is not applicable — if this is a standard timed actuator (e.g. F411) that does not support Dimension 10, set advanced: false or remove advanced: true in myhome.yaml",
@@ -3601,24 +3915,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 translation_placeholders={"name": self._display_name},
             )
 
-        entry = getattr(self._gateway_handler, "config_entry", None)
-        hass = self.hass or self._hass
-        if entry is not None and getattr(entry, "entry_id", None) and hass is not None and hasattr(hass, "config_entries"):
-            options = dict(getattr(entry, "options", None) or {})
-            stored = dict(options.get(CONF_COVER_TRAVEL_TIMES) or {})
-            key = str(self._device_id)
-            legacy_key = _legacy_zero_padded_key(key)
-            removed_any = key in stored
-            stored.pop(key, None)
-            if legacy_key is not None and legacy_key in stored:
-                stored.pop(legacy_key, None)
-                removed_any = True
-            if removed_any:
-                options[CONF_COVER_TRAVEL_TIMES] = stored
-                hass.config_entries.async_update_entry(entry, options=options)
-            if isinstance(getattr(entry, "entry_id", None), str):
-                async_delete_cover_cutoff_issue(hass, entry.entry_id, key)
-                async_sync_cover_calibration_issues(hass, entry)
+        await self._persist_calibration(None)
 
         cfg = self._device_config() or {}
         if self._advanced:
@@ -3648,6 +3945,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             # Back to the uncalibrated relay the yaml describes.
             self._demote_to_simple_strategy()
 
+        self._default_travel_time = base_travel
+        self._default_travel_source = source
+        self._effective_cover_settings = self.resolve_cover_settings(None)
         self._min_motor_pulse = float(cfg.get(CONF_MIN_MOTOR_PULSE, DEFAULT_MIN_MOTOR_PULSE))
         self._travel_time_down = base_travel
         self._travel_time_up = base_travel
@@ -3680,28 +3980,18 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
 
     def _stored_record(self) -> dict | None:  # type: ignore
         """The persisted calibration record of this cover, if any."""
-        return _stored_calibration(getattr(self._gateway_handler, "config_entry", None), str(self._device_id))
+        return self.native_cover_fallback()
 
-    def _persist_calibration(self, result: dict) -> None:  # type: ignore
-        """Store the measurement in the config entry options (survives restarts, applies to discovered covers)."""
+    async def _persist_calibration(self, result: dict[str, Any] | None) -> None:
+        """Publish native timings only after the shared transaction is durable."""
         entry = getattr(self._gateway_handler, "config_entry", None)
         hass = self.hass or self._hass
-        if entry is None or hass is None or not hasattr(hass, "config_entries"):
+        if entry is None or hass is None:
             return
-        try:
-            options = dict(getattr(entry, "options", None) or {})
-            stored = dict(options.get(CONF_COVER_TRAVEL_TIMES) or {})
-            key = str(self._device_id)
-            stored[key] = result
-            if (legacy_key := _legacy_zero_padded_key(key)) is not None:
-                stored.pop(legacy_key, None)
-            options[CONF_COVER_TRAVEL_TIMES] = stored
-            hass.config_entries.async_update_entry(entry, options=options)
-            if isinstance(getattr(entry, "entry_id", None), str):
-                async_delete_cover_cutoff_issue(hass, entry.entry_id, key)
-                async_sync_cover_calibration_issues(hass, entry)
-        except Exception as err:  # pragma: no cover - defensive
-            LOGGER.warning("%s Could not persist calibration for %s: %s", self._gateway_handler.log_id, self._full_where, err)
+        await write_native_timing(hass, entry, self, result)
+        if result is None or {"up", "down"} <= result.keys():
+            async_delete_cover_cutoff_issue(hass, entry.entry_id, str(self._device_id))
+        async_sync_cover_calibration_issues(hass, entry)
 
     def _persist_advanced_cover(self) -> None:
         """Record in config entry options that this cover natively reports Dimension 10."""
@@ -3750,6 +4040,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
 
     async def async_open_cover(self, **kwargs: Any) -> None:  # pylint: disable=unused-argument
         """Open the cover."""
+        if self._calibration:
+            self._calibration.interrupt("external_command")
         if self._settles_full_run(True):
             await self._async_run_to_end(True)
             return
@@ -3758,6 +4050,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
 
     async def async_close_cover(self, **kwargs: Any) -> None:  # pylint: disable=unused-argument
         """Close cover."""
+        if self._calibration:
+            self._calibration.interrupt("external_command")
         if self._settles_full_run(False):
             await self._async_run_to_end(False)
             return
@@ -3809,6 +4103,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 self._apply_tilt_moving_state()
         elif not self._advanced:
             self._end_curtain_for_takeover(time.monotonic())
+            if self._motion.model is not None:
+                self._motion.prepare(direction == "open")
             # None while the position is unknown: only an end stop anchors that run.
             self._start_position = self.current_cover_position
             self._run_start_position = self._start_position
@@ -3976,6 +4272,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._strategy.on_run_ended(self, "end_stop", self._start_position, time.monotonic())
         self._strategy.on_position_confirmed(self, self._start_position, "end_stop")
         self._position_drift_bound = 0.0
+        if self._motion.model is not None:
+            self._motion.confirm(self._start_position)
         self._move_written = None
         self._move_start_time = None
         self._run_started_at = None
@@ -3997,6 +4295,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._probing_p2p_direction = None
         self._following_scope = False
         self._refresh_travel_attributes()
+        self._apply_pending_cover_profile()
         self._publish_state()
 
     def _settle_run_to_end(self, opening: bool, written: asyncio.Future[Any] | None) -> None:
@@ -4019,7 +4318,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                         self._end_run_from_unknown = False
                         return
                     self._travel_recomputed.clear()
-                    delay = self._full_run_settle_travel(opening) + END_SETTLE_MARGIN - (time.monotonic() - anchor)
+                    delay = self._settle_travel_for(opening) + END_SETTLE_MARGIN - (time.monotonic() - anchor)
                     if delay <= 0:
                         break
                     sleep_task = asyncio.create_task(asyncio.sleep(delay))
@@ -4051,6 +4350,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 LOGGER.error("%s End-of-run settle aborted for %s: %s", self._gateway_handler.log_id, self._full_where, err)
             except (asyncio.CancelledError, _MoveSuperseded):
                 self._end_run_from_unknown = False
+            finally:
+                if self._stop_task is asyncio.current_task():
+                    self._stop_task = None
 
         self._stop_task = asyncio.create_task(_settle())
 
@@ -4062,7 +4364,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             return
         generation = self._run_generation
         elapsed = max(0.0, time.monotonic() - self._run_started_at) if self._run_started_at is not None else 0.0
-        delay = max(0.0, self._full_run_settle_travel(opening) + END_SETTLE_MARGIN - elapsed)
+        delay = max(0.0, self._settle_travel_for(opening) + END_SETTLE_MARGIN - elapsed)
         self._full_run_to_end = True
 
         @callback
@@ -4107,8 +4409,64 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             translation_placeholders={"name": self._display_name},
         )
 
+    async def _async_set_profile_position(self, target_position: float) -> None:
+        """Move with the panel geometry, including its hidden slat phase."""
+        target_motion = MotionPosition.at_height(float(target_position) / 100)
+        current_motion = self._motion.sample(time.monotonic())
+        if target_position in (0, 100) and current_motion != target_motion:
+            # A full run, the same as open / close: no Stop frame, the limit switch
+            # ends it and re-anchors the model, and it settles on the travel timer
+            # (a scope cover's members settle, as on its own open / close).
+            await (self.async_open_cover() if target_position == 100 else self.async_close_cover())
+            return
+        if current_motion is None:
+            raise HomeAssistantError("Complete a full opening or closing run before setting an intermediate position",
+                                     translation_domain=DOMAIN, translation_key="cover_position_unknown",
+                                     translation_placeholders={"name": self._display_name})
+        if current_motion == target_motion:
+            if self._attr_is_opening or self._attr_is_closing:
+                await self.async_stop_cover()
+            return
+        curr_pos = current_motion.height * 100
+        diff = target_position - curr_pos  # never 0: 0 % and 100 % are full runs above
+        self._cancel_stop_task()
+
+        gen_box: list[int] = []
+        try:
+            written = await self._async_move("open" if diff > 0 else "close", _gen_out=gen_box)
+        except _MoveSuperseded:
+            return
+        if not gen_box or self._run_generation != gen_box[0]:
+            return
+        generation = gen_box[0]
+
+        async def _auto_stop() -> None:
+            try:
+                anchor = await self._await_motion_anchor(written)
+                if generation != self._run_generation:
+                    return  # a newer command superseded this run
+                duration = self._motion.remaining(target_motion)
+                await asyncio.sleep(max(0.0, duration - (time.monotonic() - anchor)))
+                if generation != self._run_generation:
+                    return
+                # By the model we are at the target now; the motor keeps
+                # running until the stop frame is written, so re-anchor the
+                # run here and let the stop's write time freeze the estimate
+                # (target plus whatever the queue delay added).
+                await self.async_stop_cover()
+                if self.hass is not None:
+                    self.async_write_ha_state()
+            except HomeAssistantError as err:
+                LOGGER.error("%s Auto-stop aborted for %s: %s", self._gateway_handler.log_id, self._full_where, err)
+            except (asyncio.CancelledError, _MoveSuperseded):
+                pass
+
+        self._stop_task = asyncio.create_task(_auto_stop())
+
     async def async_set_cover_position(self, **kwargs: Any) -> None:
         """Move the cover to a specific position."""
+        if self._calibration:
+            self._calibration.interrupt("external_command")
         if ATTR_POSITION not in kwargs:
             return
         target_position = kwargs[ATTR_POSITION]
@@ -4177,6 +4535,10 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 translation_key="cover_busy_calibrating",
                 translation_placeholders={"entity_id": str(self.entity_id)},
             )
+
+        if self._motion.model is not None:
+            await self._async_set_profile_position(target_position)
+            return
 
         curr_pos = self.current_cover_position
         if curr_pos is None:
@@ -4410,6 +4772,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
 
     async def async_stop_cover(self, **kwargs: Any) -> None:  # pylint: disable=unused-argument
         """Stop the cover."""
+        if self._calibration:
+            self._calibration.interrupt("external_command")
         await self._async_stop(**kwargs)
 
     def _settle_pulse_on_write(self, written: Any, generation: int, not_before: float) -> None:
@@ -4732,6 +5096,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
 
     async def async_set_cover_tilt_position(self, **kwargs: Any) -> None:
         """Move the cover tilt to a specific position."""
+        if self._calibration:
+            self._calibration.interrupt("external_command")
         if ATTR_TILT_POSITION not in kwargs:
             return
         target_tilt = max(0, min(100, int(round(float(kwargs[ATTR_TILT_POSITION])))))
@@ -5366,7 +5732,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             self._auto_stop_duration = None
             self._last_stop_at = now
             self._stopped_event.set()
-            if ctx and ctx.get("run_started_at") is not None:
+            if self._motion.model is not None:
+                self._freeze_position(now)
+            elif ctx and ctx.get("run_started_at") is not None:
                 # run_start_position is None for a run from an unknown position.
                 self._strategy.reanchor_on_stop_echo(self, ctx, now)
             return True
@@ -5446,6 +5814,14 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         subsequent reversals after promotion increment `_run_generation` as an
         external takeover.
         """
+        # The panel's legacy relay can synthesize a direction from a command
+        # translation. With WHO 14 tracking this is not proof of physical motion:
+        # the upstream echo/probe path must decide whether the actuator moved.
+        if getattr(message, "translated", False) is True and self._has_lock_tracking():
+            # The panel's measurement still reads it: its run starts on it when no status follows (#1054).
+            if self._calibration is not None:
+                self._calibration.on_event(message)
+            return
         own_point = self._is_own_point_message(message)
         if not own_point and self._is_scope_excluded():
             if getattr(message, "is_translation", None) is not True:
@@ -5532,6 +5908,10 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         ):
             return
 
+        calibration_session = self._calibration
+        if calibration_session:
+            calibration_session.on_event(message)
+
         # Ignore general commands (WHERE=0) and groups/areas during active calibration
         if self._calibrating and (
             getattr(message, "is_general", False)
@@ -5563,7 +5943,12 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         if own_point and position is not None:
             self._live_position_seen = True
             self._bus_state_complete = True
-            if not self._advanced and self._allow_auto_advanced and not self._calibrating:
+            if (not self._advanced and self._allow_auto_advanced and not self._calibrating
+                    and calibration_session is None and self._active_cover_profile is None
+                    and self._pending_profile is None
+                    and _can_auto_promote_advanced({}, self.native_cover_fallback(), None)
+                    and (self._profile_store is None
+                         or not _has_panel_cover_settings(self._profile_store, self.unique_id))):
                 self._promote_to_native_strategy(reported_position=position)
                 promoted = True
         elif (
@@ -5585,7 +5970,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             self._gateway_handler.log_id,
             getattr(message, "human_readable_log", str(message)),
         )
-        now = time.monotonic()
+        # A command translation standing for a missing status is dated when it arrived.
+        now = time.monotonic() - event_age(message)
         moving = bool(is_opening or is_closing)
         if moving:
             self._clear_stop_pair()
@@ -5825,7 +6211,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                         self._attr_current_cover_position = position
                         if not self._advanced:
                             self._start_position = position
-                            if not self._calibrating:
+                            if not self._calibrating and self._calibration is None:
                                 self._position_drift_bound = 0.0
                     if (is_closed := getattr(message, "is_closed", None)) is not None:
                         self._attr_is_closed = bool(is_closed)
@@ -5848,6 +6234,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 and (own_point if self.scope is None else stop_where == self._full_where)
                 and self._pre_move_stop_gen == self._run_generation
             )
+            if not self._strategy.assumed_state and self._motion.model is not None:
+                self._motion.confirm(position)
             self._stop_live_refresh()
             self._cancel_stop_task()
             self._end_echo_window()
@@ -5869,7 +6257,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 self._clear_relay_hold()
                 if not self._strategy.assumed_state:
                     self._start_position = position
-                    if not self._calibrating:
+                    if not self._calibrating and self._calibration is None:
                         self._position_drift_bound = 0.0
                 self._move_written = None
                 self._run_start_position = None
@@ -6012,6 +6400,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                         self._motion_started_at = started.isoformat(timespec="milliseconds")
                         self._refresh_travel_attributes()
                     else:
+                        self._motion.prepare(True)
                         self._run_start_position = None
                         self._run_start_tilt = None
                         self._auto_stop_duration = None
@@ -6087,6 +6476,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                         self._motion_started_at = started.isoformat(timespec="milliseconds")
                         self._refresh_travel_attributes()
                     else:
+                        self._motion.prepare(False)
                         self._run_start_position = None
                         self._run_start_tilt = None
                         self._auto_stop_duration = None
@@ -6256,6 +6646,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
 
     def _finish_handle_event(self, promoted: bool) -> None:
         """Publish entity state and notify companion calibration buttons when promoted."""
+        self._apply_pending_cover_profile()
         self._publish_state()
         if promoted and (target_hass := (self.hass or self._hass)) is not None:
             async_dispatcher_send(

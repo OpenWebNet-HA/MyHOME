@@ -775,6 +775,7 @@ def _can_stop_reloaded_cover(cover: Any, direction: str | None) -> bool:
     stop_task = getattr(cover, "_stop_task", None)
     if (
         not hasattr(cover, "async_stop_cover")
+        or getattr(cover, "is_calibrating", False) is True
         or getattr(cover, "_manual_timing_owner", None) is not None
         or getattr(cover, "_pending_cmd", None) is not None
         or getattr(cover, "_provisional_write_ts", None) is not None

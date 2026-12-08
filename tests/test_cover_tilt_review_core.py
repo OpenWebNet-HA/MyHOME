@@ -485,7 +485,7 @@ class TestFinding7AdvancedSlatTiltMinMotorPulse:
         assert blind.extra_state_attributes["min_motor_pulse"] == 0.2
         assert blind._strategy.tilt_pulse_duration_for(0, 50) == pytest.approx(0.3)
 
-        stored1 = gw.config_entry.options[CONF_COVER_TRAVEL_TIMES]["2-21"]
+        stored1 = blind.native_cover_fallback()
         assert stored1 == {"min_motor_pulse": 0.2}
         assert "down" not in stored1 and "up" not in stored1
 
@@ -493,7 +493,7 @@ class TestFinding7AdvancedSlatTiltMinMotorPulse:
         res2 = await blind.async_set_travel_time(slat_time=1.0)
         assert res2["slat_time"] == 1.0
         assert res2["min_motor_pulse"] == 0.2
-        assert gw.config_entry.options[CONF_COVER_TRAVEL_TIMES]["2-21"] == {
+        assert blind.native_cover_fallback() == {
             "min_motor_pulse": 0.2,
             "slat_time": 1.0,
         }
@@ -502,7 +502,7 @@ class TestFinding7AdvancedSlatTiltMinMotorPulse:
         res3 = await blind.async_set_travel_time(slat_time=0.7, min_motor_pulse=0.35)
         assert res3["slat_time"] == 0.7
         assert res3["min_motor_pulse"] == 0.35
-        stored3 = gw.config_entry.options[CONF_COVER_TRAVEL_TIMES]["2-21"]
+        stored3 = blind.native_cover_fallback()
         assert stored3 == {"min_motor_pulse": 0.35, "slat_time": 0.7}
 
         # 4. Reload restores both slat_time and min_motor_pulse onto NativePositionStrategy
@@ -531,7 +531,8 @@ class TestFinding7AdvancedSlatTiltMinMotorPulse:
         assert blind._strategy.min_pulse_for() == 0.4
         assert blind.extra_state_attributes["slat_time"] == 2.0
         assert blind.extra_state_attributes["min_motor_pulse"] == 0.4
-        assert "2-21" not in gw.config_entry.options.get(CONF_COVER_TRAVEL_TIMES, {})
+        assert blind.native_cover_fallback() is None
+        assert CONF_COVER_TRAVEL_TIMES not in gw.config_entry.options
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

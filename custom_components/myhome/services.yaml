@@ -148,7 +148,7 @@ calibrate_cover:
   description: >-
     Measures a timed cover's up and down travel times on the SCS bus and stores them.
     The cover is driven fully up, then fully down (timed), then fully up again (timed).
-    Covers are calibrated one at a time per gateway. Do not run while the cover must stay put.
+    Covers are calibrated one at a time per gateway. Do not run while the cover must stay put (administrators only).
   target:
     entity:
       domain: cover
@@ -172,7 +172,7 @@ set_cover_travel_time:
   description: >-
     Stores the physical travel times of a timed cover by hand
     instead of calibrating on the bus. Values are kept in the config entry, survive
-    restarts and apply to discovered covers without YAML.
+    restarts and apply to discovered covers without YAML (administrators only).
   target:
     entity:
       domain: cover
@@ -246,7 +246,7 @@ reset_cover_travel_time:
   name: Reset cover travel time
   description: >-
     Forgets the measured or manually set travel times of a timed cover and returns to the
-    myhome.yaml travel_time or the 25 s default.
+    myhome.yaml travel_time or the 25 s default (administrators only).
   target:
     entity:
       domain: cover
@@ -311,7 +311,7 @@ tuner_store_station:
 
 send_scenario_plus_command:
   name: Send scenario plus command
-  description: Send a WHO 25 scenario plus command (on, off, increase, decrease, stop) to an addressed scenario plus object.
+  description: Send a WHO 25 scenario plus command (on, off, increase, decrease, stop) to an addressed scenario plus object (administrators only).
   fields:
     gateway:
       name: Gateway

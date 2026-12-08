@@ -50,7 +50,12 @@
         "data": {
           "host": "Adresse IP",
           "port": "Port",
-          "password": "Mot de passe"
+          "password": "Mot de passe",
+          "clear_password": "Effacer le mot de passe enregistré"
+        },
+        "data_description": {
+          "password": "Laissez vide pour conserver le mot de passe actuel. Si un autre champ échoue à la validation, ressaisissez tout nouveau mot de passe avant de valider à nouveau.",
+          "clear_password": "Supprime le mot de passe enregistré de la passerelle (par exemple, si la passerelle autorise les connexions en réseau local ouvert sans mot de passe). Ne peut pas être combiné avec la saisie d'un nouveau mot de passe."
         }
       },
       "bus_topology": {
@@ -81,8 +86,10 @@
       "invalid_ip": "Adresse IP invalide",
       "invalid_mac": "Adresse MAC invalide",
       "invalid_password": "Mot de passe invalide",
+      "password_required": "Un mot de passe est requis pour se connecter à cette passerelle.",
       "password_retry": "Le serveur refuse la négociation, attendez 60s avant de réessayer.",
       "password_error": "Mot de passe invalide",
+      "password_and_clear_conflict": "Impossible de saisir un nouveau mot de passe et d'effacer le mot de passe enregistré en même temps.",
       "primary_gateway_required": "Une passerelle principale doit être sélectionnée pour les rôles secondaire ou de secours sur un bus partagé.",
       "primary_gateway_not_found": "La passerelle principale sélectionnée est introuvable.",
       "overlapping_delegated_whos": "Un ou plusieurs des sous-systèmes WHO sélectionnés sont déjà délégués à une autre passerelle secondaire sur ce bus.",
@@ -341,6 +348,7 @@
           "address": "Adresse IP",
           "name": "Modèle de passerelle",
           "password": "Mot de passe",
+          "clear_password": "Effacer le mot de passe enregistré",
           "command_worker_count": "Nombre de session de commande simultanées",
           "generate_events": "Générer des événements dans Home Assistant pour chaque message reçu",
           "broadcast_resync": "Interroger les adresses de groupe/zone/générale après une fenêtre de silence",
@@ -381,6 +389,8 @@
           "tuner_pictures": "Images des tuners"
         },
         "data_description": {
+          "password": "Laissez vide pour conserver le mot de passe actuel. Si un autre champ échoue à la validation, ressaisissez tout nouveau mot de passe avant de valider à nouveau.",
+          "clear_password": "Supprime le mot de passe enregistré de la passerelle (par exemple, si la passerelle autorise les connexions en réseau local ouvert sans mot de passe). Ne peut pas être combiné avec la saisie d'un nouveau mot de passe.",
           "decoder_1_pre_gain": "Calibrez à partir du matériel, pas au jugé : si la sortie ligne de ce décodeur alimente un module BTicino Ingresso RCA (L/N/NT4560) ou Controllo Stereo (L4561), augmentez le Pre-Gain pendant la lecture jusqu'à ce que la led de signal de ce module clignote en orange — ni fixe vert (signal trop faible) ni fixe rouge/orange (écrêtage). Câblez toujours la sortie ligne fixe (« OUT ») du décodeur, jamais une sortie casque/AUX dépendante du volume : un second étage de gain incontrôlé à cet endroit provoque exactement la distorsion contre laquelle le guide de dépannage BTicino met en garde.",
           "delegated_whos": "Rôle secondaire uniquement : sous-systèmes dont cette passerelle découvre les nouveaux appareils. Les appareils que la principale possède déjà restent sur la principale.",
           "auto_join_streaming": "Rejoint automatiquement un groupe de streaming actif lors de l'allumage d'une pièce ou du réglage du volume depuis une commande murale physique.",
@@ -389,6 +399,20 @@
           "tuner_pictures": "Une entrée MHz=URL par ligne (ex. 96.2=/local/radio/one.png) : l'image affichée tant qu'un tuner est sur cette fréquence. Vos propres images ; aucune n'est fournie.",
           "command_worker_count": "Recommandé pour la {model} : {session_default}. Elle accepte au plus {session_limit} session(s) de commande, et chacune, avec la session d'événements, occupe l'une de ses rares connexions, dont l'application Legrand/BTicino et d'autres clients ont aussi besoin. N'augmentez que si les commandes s'accumulent.",
           "reapply_actuator_locks": "Renvoie `*14*0*WHERE##` au démarrage (avant le balayage initial du bus) et à chaque reconnexion de la session d'événements pour les actionneurs suivis comme verrouillés dans Home Assistant. Utile lorsque des coupures d'alimentation du bus SCS effacent la mémoire volatile des actionneurs ; laissez désactivé si d'autres clients déverrouillent des actionneurs pendant que Home Assistant est déconnecté."
+        }
+      },
+      "init": {
+        "title": "MyHOME",
+        "menu_options": {
+          "panel": "Panneau MyHOME",
+          "user": "Paramètres de la passerelle"
+        }
+      },
+      "panel": {
+        "title": "Panneau MyHOME",
+        "description": "[Ouvrir le panneau MyHOME]({panel_url}) pour cette passerelle.\n\nLa visibilité dans la barre latérale est partagée par toutes les passerelles et tous les administrateurs. Le panneau reste accessible par ce lien lorsque le raccourci est masqué.",
+        "data": {
+          "show_sidebar": "Afficher MyHOME dans la barre latérale"
         }
       }
     },
@@ -400,6 +424,7 @@
       "invalid_config_path": "Fichier de configuration inexistant à ce chemin",
       "invalid_password": "Mot de passe invalide",
       "password_error": "Mot de passe invalide",
+      "password_and_clear_conflict": "Impossible de saisir un nouveau mot de passe et d'effacer le mot de passe enregistré en même temps.",
       "not_a_media_player": "Doit être une entité media_player (par ex. media_player.cambridge_audio_cxn)",
       "companion_same_as_decoder": "Le compagnon de streaming doit être une entité différente du décodeur lui-même.",
       "companion_without_decoder": "Un compagnon de streaming ne peut être configuré que pour un emplacement disposant d'une entité décodeur.",
@@ -417,6 +442,7 @@
       "secondary_requires_shared_topology": "Les rôles secondaire et veille active nécessitent que la topologie du bus soit définie sur Partagé.",
       "multiple_shared_primaries": "Une autre passerelle est déjà configurée comme passerelle principale pour ce bus partagé. Sélectionnez Secondaire ou Veille active.",
       "duplicate_decoder_source": "Chaque décodeur doit être connecté à une entrée source de matrice différente.",
+      "panel_save_failed": "Impossible d’enregistrer la préférence. Réessayez.",
       "invalid_ignored_address": "Format d'adresse ignorée invalide (attendu 'WHO/WHERE', ex. '1/74' ou '1/74#4#01')"
     }
   },
@@ -543,7 +569,7 @@
     },
     "send_scenario_plus_command": {
       "name": "Envoyer une commande scénario plus",
-      "description": "Envoyer une commande scénario plus WHO 25 (on, off, increase, decrease, stop) à un objet scénario plus adressé.",
+      "description": "Envoyer une commande scénario plus WHO 25 (on, off, increase, decrease, stop) à un objet scénario plus adressé (administrateurs uniquement).",
       "fields": {
         "gateway": {
           "name": "Passerelle",
@@ -561,7 +587,7 @@
     },
     "calibrate_cover": {
       "name": "Calibrer le temps de course de l'ouvrant",
-      "description": "Mesure les temps de course en ouverture et en fermeture d'un ouvrant temporisé sur le bus SCS et les enregistre : l'ouvrant est amené en fin de course haute, puis fermé complètement (mesuré), puis ouvert complètement (mesuré). Les ouvrants sont calibrés un par un pour chaque passerelle."
+      "description": "Mesure les temps de course en ouverture et en fermeture d'un ouvrant temporisé sur le bus SCS et les enregistre : l'ouvrant est amené en fin de course haute, puis fermé complètement (mesuré), puis ouvert complètement (mesuré). Les ouvrants sont calibrés un par un pour chaque passerelle (administrateurs uniquement)."
     },
     "stop_cover_calibration": {
       "name": "Arrêter la calibration des ouvrants",
@@ -575,7 +601,7 @@
     },
     "set_cover_travel_time": {
       "name": "Définir le temps de course de l'ouvrant",
-      "description": "Enregistre manuellement les temps de course physiques d'un ouvrant temporisé au lieu de les calibrer sur le bus.",
+      "description": "Enregistre manuellement les temps de course physiques d'un ouvrant temporisé au lieu de les calibrer sur le bus (administrateurs uniquement).",
       "fields": {
         "travel_time": {
           "name": "Temps de course",
@@ -605,7 +631,7 @@
     },
     "reset_cover_travel_time": {
       "name": "Réinitialiser le temps de course de l'ouvrant",
-      "description": "Oublie les temps de course mesurés ou définis manuellement et revient au travel_time de myhome.yaml ou à la valeur par défaut de 25 s."
+      "description": "Oublie les temps de course mesurés ou définis manuellement et revient au travel_time de myhome.yaml ou à la valeur par défaut de 25 s (administrateurs uniquement)."
     },
     "cancel_cover_request": {
       "name": "Annuler la demande de portail ou de porte de garage",
@@ -857,6 +883,7 @@
           "save_failed": "Échec de l'enregistrement des temps de course de l'ouvrant."
         },
         "error": {
+          "panel_timing_managed": "Les temps de course sont gérés par le panneau MyHOME. Terminez la mesure et retirez le profil attribué avant d’utiliser les services de temporisation natifs.",
           "invalid_travel_time": "Veuillez saisir des temps de course valides dans la plage autorisée.",
           "cover_reports_position": "Cet ouvrant signale nativement sa position ; la calibration du temps de course ne s'applique pas."
         }
@@ -955,6 +982,7 @@
           "save_failed": "Échec de l'enregistrement des temps de course de l'ouvrant."
         },
         "error": {
+          "panel_timing_managed": "Les temps de course sont gérés par le panneau MyHOME. Terminez la mesure et retirez le profil attribué avant d’utiliser les services de temporisation natifs.",
           "invalid_travel_time": "Veuillez saisir des temps de course valides dans la plage autorisée.",
           "cover_reports_position": "Cet ouvrant signale nativement sa position ; la calibration du temps de course ne s'applique pas."
         }
@@ -962,6 +990,9 @@
     }
   },
   "exceptions": {
+    "panel_timing_managed": {
+      "message": "Les temps de course sont gérés par le panneau MyHOME. Terminez la mesure et retirez le profil attribué avant d’utiliser les services de temporisation natifs."
+    },
     "alarm_read_only": {
       "message": "{name} est en lecture seule : armez et désarmez via les commandes AUX programmées sur la centrale"
     },

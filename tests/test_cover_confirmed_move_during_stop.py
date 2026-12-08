@@ -774,6 +774,10 @@ async def test_failed_stop_write_during_unconfirmed_move_rearms_probe_not_wall_s
     monkeypatch.setattr("custom_components.myhome.cover.async_call_later", _capture_call_later)
 
     gw = _make_f461_gateway(with_lock_tracking=True)
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    gw.config_entry = MockConfigEntry(domain="myhome", data={})
+    gw.config_entry.add_to_hass(hass)
     gw.send_status_request = AsyncMock(side_effect=_send_status_req)
     cov = _make_cover(hass, gw, where="06", travel_time=10.0, pos=0)
     cov.hass = hass
@@ -1022,15 +1026,22 @@ async def test_cover_setup_does_not_register_shadowed_stop_calibration_entity_se
     token = entity_platform.current_platform.set(fake_platform)
     try:
         await cover_mod.async_setup_entry(hass, entry, lambda _ents: None)
+        # Second setup stays idempotent for the admin platform entity services
+        await cover_mod.async_setup_entry(hass, entry, lambda _ents: None)
     finally:
         entity_platform.current_platform.reset(token)
 
     registered = [call.args[0] for call in fake_platform.async_register_entity_service.call_args_list]
     assert SERVICE_STOP_COVER_CALIBRATION not in registered
+    assert not hass.services.has_service(DOMAIN, SERVICE_STOP_COVER_CALIBRATION)
     assert set(registered) == {
-        SERVICE_CALIBRATE_COVER,
-        SERVICE_SET_COVER_TRAVEL_TIME,
-        SERVICE_RESET_COVER_TRAVEL_TIME,
         SERVICE_CANCEL_COVER_REQUEST,
         SERVICE_ACKNOWLEDGE_COVER_FAULT,
     }
+    for admin_svc in (
+        SERVICE_CALIBRATE_COVER,
+        SERVICE_SET_COVER_TRAVEL_TIME,
+        SERVICE_RESET_COVER_TRAVEL_TIME,
+    ):
+        assert admin_svc not in registered
+        assert hass.services.has_service(DOMAIN, admin_svc)

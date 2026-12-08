@@ -19,6 +19,7 @@ from .const import (
     CONF_ADDRESS,
     CONF_AUTO_JOIN_STREAMING,
     CONF_BROADCAST_RESYNC,
+    CONF_CLEAR_PASSWORD,
     CONF_FIRMWARE,
     CONF_GENERATE_EVENTS,
     CONF_IGNORED_ADDRESSES,
@@ -51,6 +52,10 @@ from .topology import (
 from .typing_compat import flow_schema
 from .where_grammar import validate_standalone_zones
 
+_PASSWORD_SELECTOR = selector.TextSelector(
+    selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+)
+
 
 class MyhomeOptionsFlowHandler(
     OptionsFlowAudioMixin, OptionsFlowTopologyMixin, OptionsFlowWithReload
@@ -72,27 +77,53 @@ class MyhomeOptionsFlowHandler(
             return self.hass.config_entries.async_get_entry(self.handler)
         return None
 
-    async def async_step_init(self, user_input: typing.Any = None) -> typing.Any:  # pylint: disable=unused-argument  # type: ignore
-        """Manage the MyHome options."""
-        self.options = dict(self.config_entry.options)
+    async def async_step_init(self, user_input: dict[str, typing.Any] | None = None) -> typing.Any:  # pylint: disable=unused-argument
+        """Keep panel access separate from gateway connection settings."""
+        return self.async_show_menu(step_id="init", menu_options=["panel", "user"])
+
+    async def async_step_panel(self, user_input: dict[str, typing.Any] | None = None) -> typing.Any:
+        """Link to this gateway's panel and manage its shared sidebar shortcut."""
+        from urllib.parse import urlencode
+
+        from .panel import (
+            CONF_SHOW_SIDEBAR,
+            PANEL_URL,
+            async_get_panel_sidebar,
+            async_set_panel_sidebar,
+        )
+
+        errors = {}
+        if user_input is not None:
+            try:
+                await async_set_panel_sidebar(self.hass, user_input[CONF_SHOW_SIDEBAR])
+            except OSError:
+                errors["base"] = "panel_save_failed"
+            else:
+                return self.async_create_entry(title="", data=dict(self.config_entry.options))
+        visible = await async_get_panel_sidebar(self.hass)
+        return self.async_show_form(
+            step_id="panel",
+            data_schema=flow_schema({Required(CONF_SHOW_SIDEBAR, default=visible): bool}),
+            description_placeholders={
+                "panel_url": f"/{PANEL_URL}?{urlencode({'entry_id': self.config_entry.entry_id})}",
+            },
+            errors=errors,
+        )
+
+    def _initialize_options(self) -> None:
+        """Prepare gateway settings only when entering their existing form."""
+        options = dict(self.config_entry.options)
+        options.setdefault(
+            CONF_WORKER_COUNT, command_session_default(self.config_entry.data.get(CONF_NAME))
+        )
+        options.setdefault(CONF_REAPPLY_ACTUATOR_LOCKS, False)
+        options.setdefault(CONF_GENERATE_EVENTS, False)
+        options.setdefault(CONF_BROADCAST_RESYNC, True)
+        options.setdefault(CONF_TRANSITION_MODE, DEFAULT_TRANSITION_MODE)
+        options.setdefault(CONF_AUTO_JOIN_STREAMING, DEFAULT_AUTO_JOIN_STREAMING)
+        options.setdefault(CONF_IGNORED_ADDRESSES, [])
+        self.options = options
         self.data = dict(self.config_entry.data)
-        if CONF_WORKER_COUNT not in self.options:
-            self.options[CONF_WORKER_COUNT] = command_session_default(
-                self.data.get(CONF_NAME)
-            )
-        if CONF_GENERATE_EVENTS not in self.options:
-            self.options[CONF_GENERATE_EVENTS] = False
-        if CONF_BROADCAST_RESYNC not in self.options:
-            self.options[CONF_BROADCAST_RESYNC] = True
-        if CONF_REAPPLY_ACTUATOR_LOCKS not in self.options:
-            self.options[CONF_REAPPLY_ACTUATOR_LOCKS] = False
-        if CONF_TRANSITION_MODE not in self.options:
-            self.options[CONF_TRANSITION_MODE] = DEFAULT_TRANSITION_MODE
-        if CONF_AUTO_JOIN_STREAMING not in self.options:
-            self.options[CONF_AUTO_JOIN_STREAMING] = DEFAULT_AUTO_JOIN_STREAMING
-        if CONF_IGNORED_ADDRESSES not in self.options:
-            self.options[CONF_IGNORED_ADDRESSES] = []
-        return await self.async_step_user()  # type: ignore
 
     async def async_step_user(self, user_input=None, errors=None):  # type: ignore
         """Manage general settings and decoder mapping."""
@@ -100,11 +131,9 @@ class MyhomeOptionsFlowHandler(
         limit_model: str | None = None
 
         if self.options is None:
-            self.options = (
-                dict(self.config_entry.options) if self.config_entry else {}
-            )
-        if self.data is None:
-            self.data = dict(self.config_entry.data) if self.config_entry else {}
+            self._initialize_options()
+        assert self.options is not None and self.data is not None
+        has_stored_password = bool(self.data.get(CONF_PASSWORD))
 
         if user_input is not None:
             self._validate_audio_decoders(user_input, errors)
@@ -139,6 +168,11 @@ class MyhomeOptionsFlowHandler(
                 )
             except ipaddress.AddressValueError:
                 errors[CONF_ADDRESS] = "invalid_ip"
+
+            submitted_password = user_input.get(CONF_OWN_PASSWORD)
+            clear_password = bool(user_input.get(CONF_CLEAR_PASSWORD, False))
+            if clear_password and submitted_password:
+                errors[CONF_OWN_PASSWORD] = "password_and_clear_conflict"
 
             if not errors:
                 self._apply_topology(user_input, errors)
@@ -180,12 +214,17 @@ class MyhomeOptionsFlowHandler(
                     self.data["model_source"] = IDENTIFICATION_MANUAL
                     _model_update = True
 
-                normalized_password = user_input.get(CONF_OWN_PASSWORD) or None
+                current_password = self.data.get(CONF_PASSWORD) or None
+                if clear_password:
+                    normalized_password = None
+                elif submitted_password:
+                    normalized_password = submitted_password
+                else:
+                    normalized_password = current_password
                 _data_update = (
                     not (
                         self.data.get(CONF_HOST) == normalized_host
-                        and (self.data.get(CONF_PASSWORD) or None)
-                        == normalized_password
+                        and current_password == normalized_password
                     )
                     or _model_update
                 )
@@ -305,20 +344,31 @@ class MyhomeOptionsFlowHandler(
                 CONF_NAME,
                 default=current_model,
             ): vol.Any(In(model_options), cv.string),
-            vol.Optional(
-                CONF_OWN_PASSWORD,
-                description={
-                    "suggested_value": (
-                        submitted.get(CONF_OWN_PASSWORD) or ""
-                        if submitted is not None
-                        else (self.data.get(CONF_PASSWORD) or "")
-                    )
-                },
-            ): vol.Maybe(str),
+            vol.Optional(CONF_OWN_PASSWORD): vol.Maybe(_PASSWORD_SELECTOR),
+        }
+
+        if has_stored_password:
+            schema_dict[
+                vol.Optional(
+                    CONF_CLEAR_PASSWORD,
+                    description={
+                        "suggested_value": (
+                            bool(submitted.get(CONF_CLEAR_PASSWORD, False))
+                            if submitted is not None
+                            else False
+                        )
+                    },
+                    default=False,
+                )
+            ] = selector.BooleanSelector()
+
+        schema_dict[
             Required(
                 CONF_WORKER_COUNT,
                 description={"suggested_value": suggested_workers},
-            ): All(Coerce(int), Range(min=1, max=10)),
+            )
+        ] = All(Coerce(int), Range(min=1, max=10))
+        schema_dict[
             Required(
                 CONF_GENERATE_EVENTS,
                 description={
@@ -328,7 +378,9 @@ class MyhomeOptionsFlowHandler(
                         else self.options.get(CONF_GENERATE_EVENTS, False)
                     )
                 },
-            ): bool,
+            )
+        ] = bool
+        schema_dict[
             vol.Optional(
                 CONF_BROADCAST_RESYNC,
                 description={
@@ -339,7 +391,9 @@ class MyhomeOptionsFlowHandler(
                     )
                 },
                 default=True,
-            ): bool,
+            )
+        ] = bool
+        schema_dict[
             vol.Optional(
                 CONF_TRANSITION_MODE,
                 description={
@@ -351,25 +405,27 @@ class MyhomeOptionsFlowHandler(
                         )
                     )
                 },
-            ): selector.SelectSelector(
-                selector.SelectSelectorConfig(
-                    options=[  # type: ignore
-                        {
-                            "value": "software_stepped",
-                            "label": "software_stepped (recommended - reliable stepped fades)",
-                        },
-                        {
-                            "value": "native",
-                            "label": "native (pass through hardware speed param - only if your dimmers support it)",
-                        },
-                        {
-                            "value": "auto",
-                            "label": "auto (alias for software_stepped)",
-                        },
-                    ],
-                    mode=selector.SelectSelectorMode.DROPDOWN,
-                )
-            ),
+            )
+        ] = selector.SelectSelector(
+            selector.SelectSelectorConfig(
+                options=[  # type: ignore
+                    {
+                        "value": "software_stepped",
+                        "label": "software_stepped (recommended - reliable stepped fades)",
+                    },
+                    {
+                        "value": "native",
+                        "label": "native (pass through hardware speed param - only if your dimmers support it)",
+                    },
+                    {
+                        "value": "auto",
+                        "label": "auto (alias for software_stepped)",
+                    },
+                ],
+                mode=selector.SelectSelectorMode.DROPDOWN,
+            )
+        )
+        schema_dict[
             vol.Optional(
                 CONF_AUTO_JOIN_STREAMING,
                 description={
@@ -384,17 +440,23 @@ class MyhomeOptionsFlowHandler(
                     )
                 },
                 default=DEFAULT_AUTO_JOIN_STREAMING,
-            ): selector.BooleanSelector(),
+            )
+        ] = selector.BooleanSelector()
+        schema_dict[
             vol.Optional(
                 CONF_IGNORED_ADDRESSES,
                 description={"suggested_value": suggested_ignored},
-            ): vol.Maybe(
-                selector.TextSelector(selector.TextSelectorConfig(multiline=True))
-            ),
+            )
+        ] = vol.Maybe(
+            selector.TextSelector(selector.TextSelectorConfig(multiline=True))
+        )
+        schema_dict[
             vol.Optional(
                 CONF_STANDALONE_ZONES,
                 description={"suggested_value": suggested_standalone},
-            ): vol.Maybe(selector.TextSelector()),
+            )
+        ] = vol.Maybe(selector.TextSelector())
+        schema_dict[
             vol.Optional(
                 CONF_TUNER_PICTURES,
                 description={
@@ -407,10 +469,10 @@ class MyhomeOptionsFlowHandler(
                         or ""
                     )
                 },
-            ): vol.Maybe(
-                selector.TextSelector(selector.TextSelectorConfig(multiline=True))
-            ),
-        }
+            )
+        ] = vol.Maybe(
+            selector.TextSelector(selector.TextSelectorConfig(multiline=True))
+        )
 
         if not entry_is_follower(self.config_entry):
             schema_dict[

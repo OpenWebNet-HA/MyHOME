@@ -174,7 +174,7 @@ def test_check_reports_and_rejects(tmp_path, capsys):
 
 def test_card_exports_carry_no_fingerprint_or_address():
     """The issue bundle and the JSON export name the transport and the model, never the browser or the address."""
-    card = (Path(__file__).resolve().parents[1] / "custom_components" / "myhome" / "frontend" / "myhome-bus-card.js").read_text(encoding="utf-8")
+    card = (Path(__file__).resolve().parents[1] / "custom_components" / "myhome" / "frontend" / "panel" / "panel-bus-monitor-view.js").read_text(encoding="utf-8")
     assert "userAgent" not in card and "user_agent" not in card
     assert "${gw.host}" not in card and "${gw.port" not in card and "${gw.serial_port}" not in card
 

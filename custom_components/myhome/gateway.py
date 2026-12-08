@@ -883,6 +883,9 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._recent_ptp: collections.deque[tuple[float, str, str | None]] = self._resync_manager.recent_ptp
         self._sender_stop: asyncio.Event = self._command_pool.sender_stop
         self._initial_discovery_done: asyncio.Event = asyncio.Event()
+        # Told of every automation (WHO 2) status request sent through this handler, once queued, so that a
+        # calibration run can tell the actuator's reply to a request from the motor stopping.
+        self.automation_status_listeners: set[Callable[[OWNCommand], None]] = set()
         # Event sessions opened so far (counted when the session comes up after being down).
         self.event_connections = 0
         # Paced sweeps in flight; close_listener() bumps the epoch so a sweep that was
@@ -2699,6 +2702,25 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             await recorder.async_suspend()
         return True
 
+    def async_queue_calibration(
+        self,
+        message: OWNCommand,
+        guard: Callable[[], bool],
+        command_lock: asyncio.Lock,
+    ) -> asyncio.Future[float]:
+        """Queue a calibration command with a guard checked at write time."""
+        written: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+        self.send_buffer.put_nowait(
+            {
+                "message": message,
+                "is_status_request": False,
+                "guard": guard,
+                "command_lock": command_lock,
+                "written": written,
+            }
+        )
+        return written
+
     async def send(self, message: OWNCommand, *, is_cancel: bool = False) -> asyncio.Future[float]:
         """Queue a command; the returned future resolves to the monotonic write time."""
         delegated = self._delegated_target(message)
@@ -2731,6 +2753,13 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
 
     async def send_status_request(self, message: OWNCommand) -> asyncio.Future[float]:
         """Queue a status request; the returned future resolves to the monotonic write time."""
+        written = await self._send_status_request(message)
+        if getattr(message, "who", None) == 2:
+            for listener in tuple(self.automation_status_listeners):
+                listener(message)
+        return written
+
+    async def _send_status_request(self, message: OWNCommand) -> asyncio.Future[float]:
         delegated = self._delegated_target(message)
         if delegated is not None:
             return await delegated.send_status_request(message)

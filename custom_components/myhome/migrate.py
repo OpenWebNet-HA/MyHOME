@@ -82,6 +82,31 @@ def _device_for_identifier(
     return None
 
 
+def can_remove_entry_device(
+    device: object,
+    config_entry_id: str,
+) -> bool:
+    """Return True when ``device`` is non-composite and owned solely by ``config_entry_id``.
+
+    Since Home Assistant 2026.8, each non-composite device belongs to a single
+    config entry (``device.config_entry_id``) and ``async_update_device(...,
+    remove_config_entry_id=...)`` is deprecated (breaks in 2027.8.0). Checking
+    non-composite status and ownership before ``async_remove_device`` ensures a
+    pre-migration composite device or a device belonging to another config entry
+    is never removed.
+    """
+    if device is None or getattr(device, "is_composite_device", False) is True:
+        return False
+    owner_entry_id = getattr(device, "config_entry_id", None)
+    if owner_entry_id is not None:
+        return bool(owner_entry_id == config_entry_id)
+    entries = getattr(device, "config_entries", None)
+    return not (
+        isinstance(entries, (set, frozenset))
+        and not (entries <= {config_entry_id})
+    )
+
+
 def migrate_entry_and_registries(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -422,12 +447,15 @@ def migrate_canonical_point_addresses(hass: HomeAssistant, entry: ConfigEntry) -
         }
         if not renamed:
             continue
-        twins = [
-            other
-            for new_ident in renamed.values()
-            if (other := _device_for_identifier(device_registry, entry, new_ident)) is not None
-            and other.id != device.id
-        ]
+        twins = list(
+            {
+                other.id: other
+                for new_ident in renamed.values()
+                if (other := _device_for_identifier(device_registry, entry, new_ident)) is not None
+                and other.id != device.id
+                and can_remove_entry_device(other, entry.entry_id)
+            }.values()
+        )
         # The registry refuses an identifier another device holds, so the bus-created twin
         # goes first: its entities move to the surviving device and it is removed, to come
         # back as it was (same id, area, labels, user-given name) if the rename is refused.
@@ -447,8 +475,21 @@ def migrate_canonical_point_addresses(hass: HomeAssistant, entry: ConfigEntry) -
         except Exception as err:  # pylint: disable=broad-except
             LOGGER.warning("Could not migrate device %s to the canonical address: %s", device.id, err)
             for other in twins:
+                via_device_id = (
+                    other.via_device_id
+                    if other.via_device_id
+                    and device_registry.async_get(other.via_device_id) is not None
+                    else None
+                )
                 restored = device_registry.async_get_or_create(
-                    config_entry_id=entry.entry_id, identifiers=set(other.identifiers)
+                    config_entry_id=entry.entry_id,
+                    config_subentry_id=other.config_subentry_id,
+                    connections=set(other.connections),
+                    identifiers=set(other.identifiers),
+                    manufacturer=other.manufacturer,
+                    model=other.model,
+                    name=other.name,
+                    via_device_id=via_device_id,
                 )
                 for entity_id in handed_over[other.id]:
                     entity_registry.async_update_entity(entity_id, device_id=restored.id)
@@ -668,6 +709,8 @@ def prune_stale_devices(
                 )
             )
             if is_scenario_device:
+                continue
+            if not can_remove_entry_device(dev, entry.entry_id):
                 continue
             dev_entries = er.async_entries_for_device(
                 entity_registry, dev.id, include_disabled_entities=True

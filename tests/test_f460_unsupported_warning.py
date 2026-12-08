@@ -717,7 +717,10 @@ async def test_options_and_reconfigure_clear_stale_f460_repair_including_disable
         "test",
         AsyncMock(return_value={"Success": False, "Message": "password_error"}),
     ):
-        opt1 = await hass.config_entries.options.async_init(active.entry_id)
+        opt0 = await hass.config_entries.options.async_init(active.entry_id)
+        opt1 = await hass.config_entries.options.async_configure(
+            opt0["flow_id"], {"next_step_id": "user"}
+        )
         opt2 = await hass.config_entries.options.async_configure(
             opt1["flow_id"],
             _options_payload(model="F461", address="192.0.2.60"),
@@ -780,7 +783,10 @@ async def test_options_and_reconfigure_clear_stale_f460_repair_including_disable
         hass, disabled.entry_id, "F460 Gateway", "F460", "0, 1, 2, 4, 9, 14, 15, 18, 22, 29"
     )
 
-    opt_lan1 = await hass.config_entries.options.async_init(disabled.entry_id)
+    opt_lan0 = await hass.config_entries.options.async_init(disabled.entry_id)
+    opt_lan1 = await hass.config_entries.options.async_configure(
+        opt_lan0["flow_id"], {"next_step_id": "user"}
+    )
     opt_lan2 = await hass.config_entries.options.async_configure(
         opt_lan1["flow_id"],
         _options_payload(model="F460", address="192.0.2.60", password="54321"),
@@ -789,7 +795,10 @@ async def test_options_and_reconfigure_clear_stale_f460_repair_including_disable
     assert opt_lan2["type"] == FlowResultType.CREATE_ENTRY
     assert issue_reg.async_get_issue(DOMAIN, disabled_issue_id) is not None
 
-    opt_f461_1 = await hass.config_entries.options.async_init(disabled.entry_id)
+    opt_f461_0 = await hass.config_entries.options.async_init(disabled.entry_id)
+    opt_f461_1 = await hass.config_entries.options.async_configure(
+        opt_f461_0["flow_id"], {"next_step_id": "user"}
+    )
     opt_f461_2 = await hass.config_entries.options.async_configure(
         opt_f461_1["flow_id"],
         _options_payload(model="F461", address="192.0.2.60", password="54321"),

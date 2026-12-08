@@ -1,16 +1,24 @@
 """Standalone unit tests for migrate module."""
 from __future__ import annotations
 
+import logging
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 from homeassistant.const import CONF_MAC
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import (
+    area_registry as ar,
+)
+from homeassistant.helpers import (
     device_registry as dr,
 )
 from homeassistant.helpers import (
     entity_registry as er,
+)
+from homeassistant.helpers import (
+    label_registry as lr,
 )
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -19,6 +27,7 @@ from custom_components.myhome.migrate import (
     _device_for_identifier,
     async_migrate_entry_and_registries,
     async_prune_stale_devices,
+    can_remove_entry_device,
     migrate_entry_and_registries,
     prune_stale_devices,
 )
@@ -578,4 +587,324 @@ async def test_backwards_compatibility_aliases(hass: HomeAssistant, config_entry
     assert async_prune_stale_devices is prune_stale_devices
     # async_migrate_entry_and_registries is an awaitable coroutine wrapper
     await async_migrate_entry_and_registries(hass, config_entry, {})
+
+
+def test_can_remove_entry_device_ownership_and_composite_rules(
+    hass: HomeAssistant, config_entry: MockConfigEntry
+) -> None:
+    """can_remove_entry_device allows only non-composite devices owned solely by config_entry_id."""
+    dev_reg = dr.async_get(hass)
+    foreign_entry = MockConfigEntry(
+        domain="other_integration",
+        title="Other",
+        entry_id="foreign_entry_id",
+    )
+    foreign_entry.add_to_hass(hass)
+
+    own_dev = dev_reg.async_get_or_create(
+        config_entry_id=config_entry.entry_id,
+        identifiers={(DOMAIN, "00:03:50:81:22:33-1-10")},
+    )
+    foreign_dev = dev_reg.async_get_or_create(
+        config_entry_id=foreign_entry.entry_id,
+        identifiers={("other_integration", "dev-10")},
+    )
+
+    assert can_remove_entry_device(None, config_entry.entry_id) is False
+    assert can_remove_entry_device(own_dev, config_entry.entry_id) is True
+    assert can_remove_entry_device(foreign_dev, config_entry.entry_id) is False
+
+    composite_dev = SimpleNamespace(
+        id="comp-1",
+        is_composite_device=True,
+        config_entry_id=config_entry.entry_id,
+    )
+    assert can_remove_entry_device(composite_dev, config_entry.entry_id) is False
+
+    # Pre-HA 2026.8 fallback shape (no config_entry_id, multi-entry config_entries set)
+    legacy_sole = SimpleNamespace(id="leg-1", config_entries={config_entry.entry_id})
+    legacy_shared = SimpleNamespace(
+        id="leg-2", config_entries={config_entry.entry_id, foreign_entry.entry_id}
+    )
+    legacy_foreign = SimpleNamespace(id="leg-3", config_entries={foreign_entry.entry_id})
+    legacy_minimal = SimpleNamespace(id="leg-4")
+
+    assert can_remove_entry_device(legacy_sole, config_entry.entry_id) is True
+    assert can_remove_entry_device(legacy_shared, config_entry.entry_id) is False
+    assert can_remove_entry_device(legacy_foreign, config_entry.entry_id) is False
+    assert can_remove_entry_device(legacy_minimal, config_entry.entry_id) is True
+
+
+def test_prune_stale_devices_skips_composite_and_foreign_devices(
+    hass: HomeAssistant, config_entry: MockConfigEntry
+) -> None:
+    """prune_stale_devices removes sole-owner stale devices and skips composite/foreign ones cleanly."""
+    dev_reg = dr.async_get(hass)
+    mac = "00:03:50:81:22:33"
+    foreign_entry = MockConfigEntry(
+        domain="other_integration",
+        title="Other",
+        entry_id="foreign_prune_entry",
+    )
+    foreign_entry.add_to_hass(hass)
+
+    own_stale = dev_reg.async_get_or_create(
+        config_entry_id=config_entry.entry_id,
+        identifiers={(DOMAIN, f"{mac}-1-88")},
+        name="Stale Own Device",
+    )
+    foreign_dev = dev_reg.async_get_or_create(
+        config_entry_id=foreign_entry.entry_id,
+        identifiers={("other_integration", "shared-bus-device")},
+        name="Foreign Device",
+    )
+    composite_dev = SimpleNamespace(
+        id="composite-stale-id",
+        name="Composite Device",
+        model="Generic Actuator",
+        identifiers={(DOMAIN, f"{mac}-1-89")},
+        is_composite_device=True,
+        config_entry_id=config_entry.entry_id,
+    )
+    legacy_shared_dev = SimpleNamespace(
+        id="legacy-shared-stale-id",
+        name="Shared Legacy Device",
+        model="Generic Actuator",
+        identifiers={(DOMAIN, f"{mac}-1-90")},
+        config_entries={config_entry.entry_id, foreign_entry.entry_id},
+    )
+
+    real_remove = dev_reg.async_remove_device
+    removed_ids: list[str] = []
+
+    def _spy_remove(device_id: str) -> None:
+        removed_ids.append(device_id)
+        real_remove(device_id)
+
+    with (
+        patch.object(
+            dr,
+            "async_entries_for_config_entry",
+            return_value=[own_stale, foreign_dev, composite_dev, legacy_shared_dev],
+        ),
+        patch.object(dev_reg, "async_remove_device", side_effect=_spy_remove),
+    ):
+        prune_stale_devices(hass, config_entry)
+
+    assert removed_ids == [own_stale.id]
+    assert dev_reg.async_get(own_stale.id) is None
+    assert dev_reg.async_get(foreign_dev.id) is not None
+
+
+def test_migrate_canonical_point_twins_skips_composite_twin(
+    hass: HomeAssistant,
+    config_entry: MockConfigEntry,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Canonical point address migration skips a composite twin and hits real DeviceIdentifierCollisionError."""
+    dev_reg = dr.async_get(hass)
+    ent_reg = er.async_get(hass)
+    mac = "00:03:50:81:22:33"
+
+    legacy_dev = dev_reg.async_get_or_create(
+        config_entry_id=config_entry.entry_id,
+        identifiers={(DOMAIN, f"{mac}-1-0004")},
+        name="Legacy Padded Light",
+    )
+    legacy_ent = ent_reg.async_get_or_create(
+        "switch",
+        DOMAIN,
+        f"{mac}-custom-legacy",
+        config_entry=config_entry,
+        device_id=legacy_dev.id,
+    )
+    # Register the colliding canonical device for real in DeviceRegistry so
+    # async_update_device genuinely raises DeviceIdentifierCollisionError.
+    real_twin = dev_reg.async_get_or_create(
+        config_entry_id=config_entry.entry_id,
+        identifiers={(DOMAIN, f"{mac}-1-04")},
+        name="Composite Twin Light",
+    )
+    twin_ent = ent_reg.async_get_or_create(
+        "sensor",
+        DOMAIN,
+        f"{mac}-custom-twin",
+        config_entry=config_entry,
+        device_id=real_twin.id,
+    )
+    composite_proxy = SimpleNamespace(
+        id=real_twin.id,
+        identifiers=real_twin.identifiers,
+        is_composite_device=True,
+        config_entry_id=config_entry.entry_id,
+        area_id=None,
+        name_by_user=None,
+        labels=set(),
+    )
+
+    def _fake_device_for_ident(
+        registry: dr.DeviceRegistry, entry: MockConfigEntry, identifier: tuple[str, str]
+    ) -> object | None:
+        if identifier == (DOMAIN, f"{mac}-1-04"):
+            return composite_proxy
+        return _device_for_identifier(registry, entry, identifier)
+
+    with (
+        caplog.at_level(logging.WARNING),
+        patch(
+            "custom_components.myhome.migrate._device_for_identifier",
+            side_effect=_fake_device_for_ident,
+        ),
+        patch.object(dev_reg, "async_remove_device", wraps=dev_reg.async_remove_device) as mock_rm,
+    ):
+        migrate_entry_and_registries(hass, config_entry, {})
+
+    mock_rm.assert_not_called()
+    # Real DeviceIdentifierCollisionError was caught and logged without removing the composite twin
+    assert any(
+        f"Could not migrate device {legacy_dev.id} to the canonical address:" in rec.getMessage()
+        for rec in caplog.records
+        if rec.levelno == logging.WARNING
+    )
+    kept_legacy = dev_reg.async_get(legacy_dev.id)
+    assert kept_legacy is not None
+    assert kept_legacy.identifiers == {(DOMAIN, f"{mac}-1-0004")}
+    kept_twin = dev_reg.async_get(real_twin.id)
+    assert kept_twin is not None
+    assert kept_twin.identifiers == {(DOMAIN, f"{mac}-1-04")}
+    assert ent_reg.async_get(legacy_ent.entity_id).device_id == legacy_dev.id
+    assert ent_reg.async_get(twin_ent.entity_id).device_id == real_twin.id
+
+
+def test_migrate_canonical_point_real_collision_rolls_back_removable_twin(
+    hass: HomeAssistant,
+    config_entry: MockConfigEntry,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Real DeviceIdentifierCollisionError rolls back a removed twin, its metadata, and its entities."""
+    dev_reg = dr.async_get(hass)
+    ent_reg = er.async_get(hass)
+    area_reg = ar.async_get(hass)
+    label_reg = lr.async_get(hass)
+    mac = "00:03:50:81:22:33"
+
+    hall = area_reg.async_create("Hall")
+    ground_floor = label_reg.async_create("Ground Floor")
+    gw_dev = dev_reg.async_get_or_create(
+        config_entry_id=config_entry.entry_id,
+        identifiers={(DOMAIN, mac)},
+        name="Gateway",
+    )
+
+    legacy_dev = dev_reg.async_get_or_create(
+        config_entry_id=config_entry.entry_id,
+        identifiers={(DOMAIN, f"{mac}-1-0004"), (DOMAIN, f"{mac}-1-0005")},
+        name="Dual Padded Actuator",
+    )
+    keeper_ent = ent_reg.async_get_or_create(
+        "light",
+        DOMAIN,
+        f"{mac}-keeper-entity",
+        config_entry=config_entry,
+        device_id=legacy_dev.id,
+    )
+
+    # Removable canonical twin on 05 (will be removed before async_update_device runs)
+    removable_twin = dev_reg.async_get_or_create(
+        config_entry_id=config_entry.entry_id,
+        identifiers={(DOMAIN, f"{mac}-1-05")},
+        name="Bus Light 05",
+        manufacturer="BTicino",
+        model="F411",
+        via_device_id=gw_dev.id,
+    )
+    dev_reg.async_update_device(
+        removable_twin.id,
+        area_id=hall.id,
+        name_by_user="Hall Spot",
+        labels={ground_floor.label_id},
+    )
+    twin_ent = ent_reg.async_get_or_create(
+        "sensor",
+        DOMAIN,
+        f"{mac}-bus-05-aux",
+        config_entry=config_entry,
+        device_id=removable_twin.id,
+    )
+
+    # Real ChildDeviceEntry holding 04 causes DeviceRegistry.async_update_device to raise
+    # DeviceIdentifierCollisionError with zero mocks.
+    blocking_child = dev_reg.async_get_or_create_child(
+        config_entry_id=config_entry.entry_id,
+        parent_device_id=gw_dev.id,
+        identifiers={(DOMAIN, f"{mac}-1-04")},
+        name="Blocking Child 04",
+    )
+
+    with caplog.at_level(logging.WARNING):
+        migrate_entry_and_registries(hass, config_entry, {})
+
+    assert any(
+        f"Could not migrate device {legacy_dev.id} to the canonical address:" in rec.getMessage()
+        for rec in caplog.records
+        if rec.levelno == logging.WARNING
+    )
+    # Blocking child device was never removed and retains its canonical identifier
+    kept_child = dev_reg.async_get(blocking_child.id)
+    assert kept_child is not None
+    assert kept_child.identifiers == {(DOMAIN, f"{mac}-1-04")}
+
+    # Legacy device was not renamed and kept its own entity
+    kept_legacy = dev_reg.async_get(legacy_dev.id)
+    assert kept_legacy is not None
+    assert kept_legacy.identifiers == {(DOMAIN, f"{mac}-1-0004"), (DOMAIN, f"{mac}-1-0005")}
+    assert ent_reg.async_get(keeper_ent.entity_id).device_id == legacy_dev.id
+
+    # Removable twin was restored with identical ID, metadata, customisations, and moved entity
+    restored_twin = dev_reg.async_get(removable_twin.id)
+    assert restored_twin is not None
+    assert restored_twin.identifiers == {(DOMAIN, f"{mac}-1-05")}
+    assert restored_twin.name == "Bus Light 05"
+    assert restored_twin.manufacturer == "BTicino"
+    assert restored_twin.model == "F411"
+    assert restored_twin.via_device_id == gw_dev.id
+    assert restored_twin.area_id == hall.id
+    assert restored_twin.name_by_user == "Hall Spot"
+    assert restored_twin.labels == {ground_floor.label_id}
+    assert ent_reg.async_get(twin_ent.entity_id).device_id == removable_twin.id
+
+
+def test_migrate_canonical_point_deduplicates_multi_identifier_twin(
+    hass: HomeAssistant, config_entry: MockConfigEntry
+) -> None:
+    """A single twin matching multiple canonical targets is merged once without KeyError."""
+    dev_reg = dr.async_get(hass)
+    ent_reg = er.async_get(hass)
+    mac = "00:03:50:81:22:33"
+
+    legacy_dev = dev_reg.async_get_or_create(
+        config_entry_id=config_entry.entry_id,
+        identifiers={(DOMAIN, f"{mac}-1-0004"), (DOMAIN, f"{mac}-1-0005")},
+        name="Dual Padded Actuator",
+    )
+    shared_twin = dev_reg.async_get_or_create(
+        config_entry_id=config_entry.entry_id,
+        identifiers={(DOMAIN, f"{mac}-1-04"), (DOMAIN, f"{mac}-1-05")},
+        name="Dual Canonical Twin",
+    )
+    twin_ent = ent_reg.async_get_or_create(
+        "sensor",
+        DOMAIN,
+        f"{mac}-shared-twin-aux",
+        config_entry=config_entry,
+        device_id=shared_twin.id,
+    )
+
+    migrate_entry_and_registries(hass, config_entry, {})
+
+    assert dev_reg.async_get(shared_twin.id) is None
+    migrated = dev_reg.async_get(legacy_dev.id)
+    assert migrated is not None
+    assert migrated.identifiers == {(DOMAIN, f"{mac}-1-04"), (DOMAIN, f"{mac}-1-05")}
+    assert ent_reg.async_get(twin_ent.entity_id).device_id == legacy_dev.id
 
