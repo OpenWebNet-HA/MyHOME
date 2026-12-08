@@ -368,15 +368,10 @@ def _rollback_route_stamp(
     routing_recent: dict[str, float],
     frame: str,
     stamped_at: float,
-    prev_ts: float | None,
 ) -> None:
-    """Revert ``routing_recent[frame]`` only if no newer concurrent task overwrote it."""
-    if routing_recent.get(frame) != stamped_at:
-        return
-    if prev_ts is None:
+    """Drop ``routing_recent[frame]`` only if no newer concurrent task overwrote it."""
+    if routing_recent.get(frame) == stamped_at:
         routing_recent.pop(frame, None)
-    else:
-        routing_recent[frame] = prev_ts
 
 
 async def async_send_who22_route(
@@ -400,7 +395,6 @@ async def async_send_who22_route(
     """
     disconnect_frame = f"*22*0#4#{env}*6##"
     route_frame = f"*22*1#4#{env}*2#{source_num}##"
-    prev_ts: float | None = None
     now = time.monotonic()
     if routing_recent is not None:
         for slot in range(1, CONF_SOURCE_SLOTS + 1):
@@ -413,7 +407,6 @@ async def async_send_who22_route(
             and prev_ts is not None
             and now - prev_ts < coalesce_window
         ):
-            routing_recent[route_frame] = now
             return False
         routing_recent[route_frame] = now
 
@@ -432,7 +425,7 @@ async def async_send_who22_route(
         if pending_echo is not None and who22_disconnect_echoes is not None:
             discard_who22_disconnect_echo(who22_disconnect_echoes, env, pending_echo)
         if routing_recent is not None:
-            _rollback_route_stamp(routing_recent, route_frame, now, prev_ts)
+            _rollback_route_stamp(routing_recent, route_frame, now)
         raise
     if isinstance(route_written, asyncio.Future) and routing_recent is not None:
 
@@ -442,7 +435,6 @@ async def async_send_who22_route(
             _recent: dict[str, float] = routing_recent,
             _frame: str = route_frame,
             _stamped_at: float = now,
-            _prev_ts: float | None = prev_ts,
         ) -> None:
             if (
                 fut.cancelled()
@@ -451,7 +443,7 @@ async def async_send_who22_route(
                 or getattr(fut, "_gateway_nack", False)
                 or getattr(fut, "_no_answer", False)
             ):
-                _rollback_route_stamp(_recent, _frame, _stamped_at, _prev_ts)
+                _rollback_route_stamp(_recent, _frame, _stamped_at)
 
         route_written.add_done_callback(_on_route_written)
     return True

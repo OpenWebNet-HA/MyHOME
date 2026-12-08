@@ -1697,6 +1697,7 @@ class AnnouncementCoordinator:
         futures: list[asyncio.Future[Any]],
         *,
         stamp_wake_echo: bool = False,
+        stamp_fallback_area_echo: bool = False,
     ) -> Any:
         """Queue one SCS frame, record its delivery future if present, and return it."""
         wake_gen: int | None = None
@@ -1705,14 +1706,21 @@ class AnnouncementCoordinator:
             wake_gen = zone._wake_off_gen
             zone._wake_off_sent_at = time.monotonic()
             zone._wake_off_pending = True
+        fallback_gen: int | None = None
+        if stamp_fallback_area_echo:
+            fallback_gen = zone._arm_fallback_area_echo()
         try:
             written = await zone._gateway_handler.send(command)
         except BaseException:
             if stamp_wake_echo:
                 zone._clear_wake_echo()
+            if fallback_gen is not None:
+                zone._clear_fallback_area_echo(fallback_gen)
             raise
         if stamp_wake_echo:
             zone._stamp_wake_echo_when_written(written, wake_gen)
+        if fallback_gen is not None:
+            zone._stamp_fallback_area_echo_when_written(written, fallback_gen)
         if isinstance(written, asyncio.Future):
             written.add_done_callback(_consume_future_exception)
             futures.append(written)
@@ -2007,7 +2015,10 @@ class AnnouncementCoordinator:
                         stamp_wake_echo=True,
                     )
                     w_on = await self._async_send_frame(
-                        zone, zone._cmd_turn_on(), futures
+                        zone,
+                        zone._cmd_turn_on(),
+                        futures,
+                        stamp_fallback_area_echo=True,
                     )
                     if isinstance(w_off, asyncio.Future):
                         wake_route_futures.append(w_off)
@@ -2524,7 +2535,10 @@ class AnnouncementCoordinator:
                     stamp_wake_echo=True,
                 )
                 await self._async_send_frame(
-                    live_zone, live_zone._cmd_turn_on(), futures
+                    live_zone,
+                    live_zone._cmd_turn_on(),
+                    futures,
+                    stamp_fallback_area_echo=True,
                 )
             live_zone._attr_state = MediaPlayerState.ON
             live_zone._attr_is_volume_muted = snap.is_muted
