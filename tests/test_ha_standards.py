@@ -24,6 +24,7 @@ from scripts.verify_ha_standards import (
     check_no_deprecated_device_info_mapping,
     check_no_update_listener_reload_conflict,
     check_ruff_standards,
+    check_service_and_icon_parity,
     check_supported_domains_rule,
     check_translation_coverage,
 )
@@ -1252,3 +1253,81 @@ def test_marketplace_my_redirect_badge_in_readme_and_installation_docs():
         assert expected_markdown_badge in content, (
             f"{rel_doc} missing canonical My Home Assistant marketplace_repository markdown badge wrapper"
         )
+
+
+def test_service_icon_parity_supports_platform_entity_service_and_catches_none_schema(
+    tmp_path: Path,
+):
+    """Verify check_service_and_icon_parity parses async_register_platform_entity_service and flags schema=None."""
+    cc_dir = tmp_path / "custom_components" / "myhome"
+    cc_dir.mkdir(parents=True)
+    docs_cfg = tmp_path / "docs" / "configuration"
+    docs_cfg.mkdir(parents=True)
+
+    (cc_dir / "const.py").write_text(
+        'SERVICE_ALPHA = "alpha_action"\nSERVICE_BETA = "beta_action"\n',
+        encoding="utf-8",
+    )
+    (cc_dir / "services.yaml").write_text(
+        "alpha_action:\n  name: Alpha\n  description: Alpha\nbeta_action:\n  name: Beta\n  description: Beta\n",
+        encoding="utf-8",
+    )
+    (cc_dir / "strings.json").write_text(
+        json.dumps(
+            {
+                "services": {
+                    "alpha_action": {"name": "Alpha", "description": "Alpha"},
+                    "beta_action": {"name": "Beta", "description": "Beta"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (cc_dir / "icons.json").write_text(
+        json.dumps(
+            {
+                "services": {
+                    "alpha_action": {"service": "mdi:alpha"},
+                    "beta_action": {"service": "mdi:beta"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (docs_cfg / "services.md").write_text(
+        "## `myhome.alpha_action`\n\nAlpha.\n\n## `myhome.beta_action`\n\nBeta.\n",
+        encoding="utf-8",
+    )
+    (cc_dir / "services.py").write_text("", encoding="utf-8")
+    (cc_dir / "cover.py").write_text(
+        "def register(reg, hass, domain):\n"
+        "    reg.async_register_platform_entity_service(\n"
+        "        hass, domain, SERVICE_ALPHA, entity_domain='cover', schema={}, func='a'\n"
+        "    )\n"
+        "    reg.async_register_platform_entity_service(\n"
+        "        hass, domain, service_name=SERVICE_BETA, entity_domain='cover', schema={}, func='b'\n"
+        "    )\n",
+        encoding="utf-8",
+    )
+
+    checker_ok = StandardsChecker()
+    check_service_and_icon_parity(checker_ok, root_dir=tmp_path)
+    assert checker_ok.errors == []
+
+    # Replacing schema={} with schema=None must be flagged
+    (cc_dir / "cover.py").write_text(
+        "def register(reg, hass, domain):\n"
+        "    reg.async_register_platform_entity_service(\n"
+        "        hass, domain, SERVICE_ALPHA, entity_domain='cover', schema=None, func='a'\n"
+        "    )\n"
+        "    reg.async_register_platform_entity_service(\n"
+        "        hass, domain, service_name=SERVICE_BETA, entity_domain='cover', schema={}, func='b'\n"
+        "    )\n",
+        encoding="utf-8",
+    )
+    checker_bad = StandardsChecker()
+    check_service_and_icon_parity(checker_bad, root_dir=tmp_path)
+    assert any(
+        "Platform entity service registration for 'alpha_action' must specify a non-None schema" in err
+        for err in checker_bad.errors
+    )

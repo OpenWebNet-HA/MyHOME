@@ -21,6 +21,7 @@ from homeassistant.const import (
     CONF_PORT,
 )
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import selector
 from OWNd.connection import OWNCommandSession
 from OWNd.message import OWNGatewayCommand, OWNGatewayDiagnosticCommand, OWNSignaling
 from voluptuous import All, Coerce, Range, Required
@@ -75,6 +76,9 @@ MAC_REQUEST_SAFE_MODELS: frozenset[str] = frozenset({"F461", "MYHOMESERVER1"})
 # A reported MAC that names no interface: the all-zero factory value (also the
 # "Custom (IP Gateway)" sentinel of the first form) and the broadcast address.
 UNUSABLE_MACS: frozenset[str] = frozenset({"00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"})
+_PASSWORD_SELECTOR = selector.TextSelector(
+    selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+)
 
 
 
@@ -410,7 +414,8 @@ class ConfigFlowDiscoveryMixin:
                 new_data = {**entry.data}
                 new_data[CONF_HOST] = address
                 new_data[CONF_PORT] = port
-                new_data[CONF_PASSWORD] = user_input.get(CONF_PASSWORD) or None
+                if submitted_password := user_input.get(CONF_PASSWORD):
+                    new_data[CONF_PASSWORD] = submitted_password
                 return self.async_update_reload_and_abort(  # type: ignore[attr-defined]
                     entry,
                     data=new_data,
@@ -436,16 +441,7 @@ class ConfigFlowDiscoveryMixin:
                         else entry.data.get(CONF_PORT, 20000)
                     ),
                 ): All(Coerce(int), Range(min=1, max=65535)),
-                vol.Optional(
-                    CONF_PASSWORD,
-                    description={
-                        "suggested_value": (
-                            submitted.get(CONF_PASSWORD) or ""
-                            if submitted is not None
-                            else (entry.data.get(CONF_PASSWORD) or "")
-                        )
-                    },
-                ): vol.Maybe(str),
+                vol.Optional(CONF_PASSWORD): vol.Maybe(_PASSWORD_SELECTOR),
             }
         )
 
@@ -849,22 +845,14 @@ class ConfigFlowDiscoveryMixin:
             errors = {}
 
         if user_input is not None:
-            self.gateway_handler.password = str(user_input[CONF_OWN_PASSWORD])
+            self.gateway_handler.password = str(user_input.get(CONF_OWN_PASSWORD) or "")
             return await self.async_step_test_connection()
-        else:
-            if self.gateway_handler.password is not None:
-                _suggested_password = self.gateway_handler.password
-            else:
-                _suggested_password = 12345
 
         return self.async_show_form(  # type: ignore[attr-defined]
             step_id="password",
             data_schema=flow_schema(
                 {
-                    Required(
-                        CONF_OWN_PASSWORD,
-                        description={"suggested_value": _suggested_password},
-                    ): Coerce(str),
+                    vol.Optional(CONF_OWN_PASSWORD): vol.Maybe(_PASSWORD_SELECTOR),
                 }
             ),
             description_placeholders={
