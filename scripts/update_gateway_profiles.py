@@ -78,7 +78,7 @@ GATEWAY_METADATA: list[dict[str, object]] = [
         "protocol": "OpenWebNet / HMAC",
         "max_workers": "4 workers",
         "delay": "50 ms",
-        "upnp": "✅ Port 49153",
+        "upnp": "✅ Port 80",
         "notes": "Basic gateway (single SCS bus; HMAC-SHA1 / numeric OPEN)",
     },
     {
@@ -144,7 +144,7 @@ GATEWAY_METADATA: list[dict[str, object]] = [
         "protocol": "OpenWebNet",
         "max_workers": "1 worker",
         "delay": "100 ms",
-        "upnp": "✅ Port 49153",
+        "upnp": "✅ Port 80",
         "notes": "Second-generation scenario programmer",
     },
     {
@@ -488,8 +488,11 @@ def calibrate_metadata_with_ownd(
         )
 
         if has_ssdp:
-            if "Port 49153" in str(gw.get("upnp", "")):
+            upnp_label = str(gw.get("upnp", ""))
+            if "Port 49153" in upnp_label:
                 gw["upnp"] = "✅ Port 49153"
+            elif "Port 80" in upnp_label:
+                gw["upnp"] = "✅ Port 80"
             else:
                 gw["upnp"] = "✅ SSDP"
         else:
