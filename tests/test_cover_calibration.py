@@ -3313,5 +3313,80 @@ async def test_legacy_cutoff_excludes_explicit_simple_assumed_state_stop_written
     timed_23.handle_event(OWNEvent.parse("*2*0*23##"))
 
 
+async def test_sync_calibration_issues_clears_stale_cutoff_for_panel_governed_cover_without_registry(
+    hass, gateway
+) -> None:
+    """async_sync_cover_calibration_issues skips and cleans stale cutoff issues for panel-governed covers."""
+    from homeassistant.helpers import issue_registry as ir
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    from custom_components.myhome.const import DOMAIN
+    from custom_components.myhome.cover import async_sync_cover_calibration_issues
+    from custom_components.myhome.cover_profiles import get_store
+    from custom_components.myhome.data import MyHOMERuntimeData
+    from custom_components.myhome.repairs import (
+        ISSUE_COVER_CALIBRATION_CUTOFF,
+        ISSUE_COVER_LEGACY_CUTOFF,
+        async_create_cover_cutoff_issue,
+    )
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="F454 Panel Sync",
+        data={"mac": gateway.mac},
+        unique_id=gateway.mac,
+    )
+    entry.add_to_hass(hass)
+    gateway.config_entry = entry
+    gateway.unique_id = gateway.mac
+
+    # Live covers without entity registry entries (exercises live_covers fallback path with unique_id).
+    cov_21 = _make_cover(hass, gateway, device_id="21", where="21", name="Panel 21")
+    cov_22 = _make_cover(hass, gateway, device_id="22", where="22", name="TravelOnly 22")
+    runtime = MyHOMERuntimeData(gateway=gateway)
+    runtime.entities["cover"] = {"21": cov_21, "22": cov_22}
+    entry.runtime_data = runtime
+
+    store = get_store(hass, entry.entry_id)
+    async with store.lock:
+        await store.load()
+    store.data["profiles"]["p1"] = {
+        "name": "Standard",
+        "opening_time": 22.0,
+        "closing_time": 21.0,
+        "provenance": {
+            "opening": {"source": "manual", "recorded_at": None, "origin_unique_id": None},
+            "closing": {"source": "manual", "recorded_at": None, "origin_unique_id": None},
+        },
+    }
+    store.data["assignments"][cov_21.unique_id] = "p1"
+    # Cover 22 has only travel_cm (not complete panel timing) -> must NOT clear its cutoff issue.
+    store.data["covers"][cov_22.unique_id] = {"overrides": {}, "travel_cm": 180.0}
+    store.data["native_fallbacks"]["21"] = {"down": 61.0, "up": 61.0, "source": "measured"}
+    store.data["native_fallbacks"]["22"] = {"down": 61.0, "up": 61.0, "source": "measured"}
+
+    async_create_cover_cutoff_issue(hass, entry.entry_id, "21", cov_21.entity_id, "Panel 21", 60.0, 61.0)
+    async_create_cover_cutoff_issue(hass, entry.entry_id, "22", cov_22.entity_id, "TravelOnly 22", 60.0, 61.0)
+
+    issue_reg = ir.async_get(hass)
+    async_sync_cover_calibration_issues(hass, entry)
+
+    assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_21") is None
+    assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_21") is None
+    assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_22") is not None
+    assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_22") is not None
+
+    # Also verify _panel_profile_store() falls back to _profile_store when gateway has no config_entry.
+    gateway.config_entry = None
+    cov_21._profile_store = store
+    assert cov_21.is_panel_timing_managed() is True
+    assert cov_21.is_panel_calibration_busy() is False
+    store.calibration = object()
+    assert cov_21.is_panel_calibration_busy() is True
+    assert cov_21.begin_manual_timing("flow") is False
+    store.calibration = None
+    assert cov_21.is_panel_calibration_busy() is False
+
+
 
 
