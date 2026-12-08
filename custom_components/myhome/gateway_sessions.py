@@ -758,6 +758,11 @@ def _targets_overlap(first: tuple[int, str], second: tuple[int, str]) -> bool:
         return True
     if first[0] == 2:
         return _wheres_overlap(first[1], second[1])
+    if first[0] == 22:
+        # WHO=22 audio commands share a single F441/F441M matrix and bt_multi daemon:
+        # 2-frame routes (*22*0#4#<env>*6## -> *22*1#4#<env>*2#<S>##) and wake+route
+        # sequences must leave strictly in FIFO order across multi-worker gateways.
+        return True
     return False
 
 

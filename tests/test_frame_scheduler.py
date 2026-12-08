@@ -1677,3 +1677,106 @@ async def test_pool_stop_supersedes_held_scope_and_wakes_blocked_workers() -> No
         "*2*1*11##",
         "*2*0*1##",
     ]
+
+
+@pytest.mark.asyncio
+async def test_who22_targets_overlap_and_preserve_fifo_across_multi_worker_pool() -> None:
+    """PR #1081 HIGH #1: WHO=22 2-frame routes and wake+route sequences serialize FIFO across workers."""
+    # Direct predicate assertions: all WHO=22 targets overlap each other (never WHO 1/2/etc.),
+    # while _same_target stays exact so release/supersede never conflates distinct addresses.
+    assert _targets_overlap((22, "6"), (22, "2#1")) is True
+    assert _targets_overlap((22, "2#1"), (22, "6")) is True
+    assert _targets_overlap((22, "3#1#1"), (22, "6")) is True
+    assert _targets_overlap((22, "3#1#1"), (22, "2#1")) is True
+    assert _targets_overlap((22, "5#3#0#0"), (22, "3#1#1")) is True
+    assert _targets_overlap((22, "6"), (1, "11")) is False
+    assert _same_target((22, "6"), (22, "2#1")) is False
+
+    mock_handler = MagicMock()
+    mock_handler.mac = "00:03:50:aa:bb:22"
+    mock_handler.log_id = "[test-mhs1]"
+    mock_handler.config_entry = None
+    mock_handler.command_session_idle_timeout = 5.0
+    mock_handler.gateway = MagicMock()
+    mock_handler.gateway.profile.max_queue_size = 300
+    mock_handler.gateway.profile.command_queue_delay = 0.0
+    mock_handler.bus_monitor = MagicMock()
+
+    pool = CommandWorkerPool(mock_handler)
+    pool._event_session_ready.set()
+
+    wire_order: list[tuple[int, str]] = []
+    w0_disconnect_in_flight = asyncio.Event()
+    release_w0 = asyncio.Event()
+
+    class FakeSession:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self._stream_reader: object | None = object()
+            self._stream_writer: object | None = object()
+
+        async def connect(self) -> dict[str, Any]:
+            self._stream_reader = object()
+            self._stream_writer = object()
+            return {"Success": True}
+
+        async def send(self, message: Any, is_status_request: bool = False) -> list[Any]:
+            raw = str(message)
+            if self.idx == 0 and raw == "*22*0#4#1*6##":
+                w0_disconnect_in_flight.set()
+                await release_w0.wait()
+            wire_order.append((self.idx, raw))
+            return []
+
+        async def close(self) -> None:
+            self._stream_reader = None
+            self._stream_writer = None
+
+    sessions = iter([FakeSession(0), FakeSession(1)])
+
+    with patch(
+        "custom_components.myhome.gateway.OWNCommandSession",
+        side_effect=lambda **_: next(sessions),
+    ):
+        w0 = asyncio.create_task(pool.sending_loop(0))
+        w1 = asyncio.create_task(pool.sending_loop(1))
+        await asyncio.sleep(0)
+
+        # Back-to-back multi-env WHO=22 2-frame routing + speaker wake + unrelated WHO=1 light.
+        f_disc1 = await pool.send(OWNCommand("*22*0#4#1*6##"))
+        await w0_disconnect_in_flight.wait()
+        assert (22, "6") in pool.send_buffer.in_flight_targets
+
+        f_route1 = await pool.send(OWNCommand("*22*1#4#1*2#1##"))
+        f_disc2 = await pool.send(OWNCommand("*22*0#4#2*6##"))
+        f_route2 = await pool.send(OWNCommand("*22*1#4#2*2#3##"))
+        f_wake = await pool.send(OWNCommand("*22*1#4#1*3#1#1##"))
+        f_light = await pool.send(OWNCommand("*1*1*11##"))
+
+        # Worker 1 sends the unrelated WHO=1 light immediately, while ALL WHO=22 frames wait.
+        await asyncio.wait_for(f_light, timeout=1.0)
+        await asyncio.sleep(0.02)
+        assert wire_order == [(1, "*1*1*11##")]
+        assert not f_route1.done()
+        assert not f_disc2.done()
+        assert not f_route2.done()
+        assert not f_wake.done()
+
+        release_w0.set()
+        await asyncio.wait_for(
+            asyncio.gather(f_disc1, f_route1, f_disc2, f_route2, f_wake),
+            timeout=1.0,
+        )
+
+        await pool.send_buffer.put(None)
+        await pool.send_buffer.put(None)
+        await asyncio.wait_for(asyncio.gather(w0, w1), timeout=1.0)
+
+    who22_frames = [frame for _, frame in wire_order if frame.startswith("*22*")]
+    assert who22_frames == [
+        "*22*0#4#1*6##",
+        "*22*1#4#1*2#1##",
+        "*22*0#4#2*6##",
+        "*22*1#4#2*2#3##",
+        "*22*1#4#1*3#1#1##",
+    ]

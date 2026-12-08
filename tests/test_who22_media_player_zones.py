@@ -118,6 +118,7 @@ from custom_components.myhome.services import (
 )
 from custom_components.myhome.sound_source import (
     MyHOMESoundSource,
+    is_who_remote_blocked,
     who22_zones_enabled,
 )
 from custom_components.myhome.validate import config_schema, media_player_schema
@@ -417,27 +418,34 @@ def test_validate_media_player_schema_rejects_invalid(bad_entry: dict) -> None:
 
 
 @pytest.mark.parametrize(
-    ("model", "delegated_away", "expected"),
+    ("model", "host", "delegated_away", "expected"),
     [
-        ("MyHomeServer1", set(), True),
-        ("F461", set(), True),
-        ("F460", set(), True),
-        ("3488", set(), True),
-        ("MyHomeServer1", {16}, False),  # Refinement 1: shared-bus WHO=16 delegated away
-        ("MyHomeServer1", {1, 2}, True),
-        ("MH200N", set(), False),
-        ("MH200", set(), False),
-        ("MH202", set(), False),
-        ("F454", set(), False),
-        ("F459", set(), False),
-        ("H4684", set(), False),
-        ("Generic", set(), False),
+        ("MyHomeServer1", SYNTHETIC_HOST, set(), True),
+        ("F461", SYNTHETIC_HOST, set(), True),
+        ("F460", SYNTHETIC_HOST, set(), False),  # Remote LAN F460 BlockWho drops WHO=22
+        ("F460", "127.0.0.1", set(), True),  # Loopback F460 bypasses BlockWho
+        ("F460", "127.0.0.1", {22}, False),  # Loopback F460 delegating WHO=22 away
+        ("3488", SYNTHETIC_HOST, set(), True),
+        ("MyHomeServer1", SYNTHETIC_HOST, {16}, False),  # Shared-bus WHO=16 delegated away
+        ("MyHomeServer1", SYNTHETIC_HOST, {22}, False),  # Shared-bus WHO=22 delegated away
+        ("MyHomeServer1", SYNTHETIC_HOST, {1, 2}, True),
+        ("MH200N", SYNTHETIC_HOST, set(), False),
+        ("MH200", SYNTHETIC_HOST, set(), False),
+        ("MH202", SYNTHETIC_HOST, set(), False),
+        ("F454", SYNTHETIC_HOST, set(), False),
+        ("F459", SYNTHETIC_HOST, set(), False),
+        ("H4684", SYNTHETIC_HOST, set(), False),
+        ("Generic", SYNTHETIC_HOST, set(), False),
     ],
 )
 def test_who22_zones_enabled_gating(
-    hass: HomeAssistant, model: str, delegated_away: set[int], expected: bool
+    hass: HomeAssistant,
+    model: str,
+    host: str,
+    delegated_away: set[int],
+    expected: bool,
 ) -> None:
-    handler = _make_real_handler(hass, model)
+    handler = _make_real_handler(hass, model, host=host)
     with patch.object(
         MyHOMEGatewayHandler, "delegated_away_whos", new_callable=PropertyMock, return_value=delegated_away
     ):
@@ -479,9 +487,11 @@ def test_gateway_should_discover_who22_zones_all_branches(hass: HomeAssistant) -
     ):
         assert mhs1._should_discover_who22_zones() is True
 
-    # Remote F460 LAN TCP drops WHO 22 TX via BlockWho
+    # Remote F460 LAN TCP drops WHO 22 TX via BlockWho; loopback 127.0.0.1 runs discovery
     f460_lan = _make_real_handler(hass, "F460", host=SYNTHETIC_HOST)
     assert f460_lan._should_discover_who22_zones() is False
+    f460_local = _make_real_handler(hass, "F460", host="127.0.0.1")
+    assert f460_local._should_discover_who22_zones() is True
 
 
 @pytest.mark.asyncio
@@ -1897,7 +1907,8 @@ async def test_who22_stage3_async_send_route_rollback_and_pool_env_sync(
     assert "*22*1#4#1*2#2##" not in routing_recent
     assert echoes == {}
 
-    # When prev_ts was present before send() failed (e.g. expired window or coalesce_window=None), prev_ts is restored!
+    # When prev_ts was present before an uncoalesced send() failed (coalesce_window=None),
+    # the invalidated stamp is popped rather than restored so follow-up coalesced retries run!
     routing_recent["*22*1#4#1*2#2##"] = 42.5
     with pytest.raises(RuntimeError, match="socket closed"):
         await async_send_who22_route(
@@ -1908,7 +1919,7 @@ async def test_who22_stage3_async_send_route_rollback_and_pool_env_sync(
             who22_disconnect_echoes=echoes,
             coalesce_window=None,
         )
-    assert routing_recent["*22*1#4#1*2#2##"] == 42.5
+    assert "*22*1#4#1*2#2##" not in routing_recent
     assert echoes == {}
 
     # Async delivery future NACK rolls back routing_recent; newer overwrite is preserved;
@@ -2153,4 +2164,391 @@ async def test_who22_f441_multidecoder_restore_false_and_live_rename_restore(
     for z in (z11, z31, z41):
         z._cancel_auto_off()
         z._cancel_pending_off()
+
+
+# ===========================================================================
+# 12. PR #1081 Audit Regressions (Area-0 Echo, F460 LAN / Shared-Bus, Coalesce)
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+async def test_area0_fallback_turn_on_echo_does_not_poison_output_area(
+    hass: HomeAssistant,
+) -> None:
+    """PR #1081 HIGH #2: area-0 (3#0#P) fallback ON echo must never poison _who22_output_area = 1."""
+    gw = _make_gateway()
+    runtime = MyHOMERuntimeData(gateway=gw)
+    z06 = _make_who22_zone(
+        hass,
+        gw,
+        where="06",
+        output_area=None,
+        entity_id="media_player.bath_06",
+        runtime=runtime,
+    )
+    assert z06._matrix_environment() == "0"
+    assert z06._uses_who22_fallback_area() is True
+    assert MediaPlayerEntityFeature.GROUPING not in z06.supported_features
+
+    # 1. async_turn_on sends fallback *22*1#4#1*3#0#6##; its echoed WHAT=1/output_area=1 must NOT poison!
+    await z06.async_turn_on()
+    assert _sent_frames(gw) == ["*22*0#4#0*3#0#6##", "*22*1#4#1*3#0#6##"]
+    z06.handle_event(OWNMessage.parse("*22*1#4#1*3#0#6##"))
+    assert z06._who22_output_area is None
+    assert z06._matrix_environment() == "0"
+    assert MediaPlayerEntityFeature.GROUPING not in z06.supported_features
+    assert z06._attr_state == MediaPlayerState.ON
+    with pytest.raises(HomeAssistantError):
+        await z06.async_select_source("Source 1")
+
+    # 2. Slow queued delivery future (pending before ACK): echo arriving after 4 s (within 15 s cap)
+    #    is still suppressed, then genuine area-1 frame after NACK/cancel learns immediately.
+    loop = asyncio.get_running_loop()
+    pending_off: asyncio.Future[float] = loop.create_future()
+    pending_on: asyncio.Future[float] = loop.create_future()
+    futs = iter([pending_off, pending_on])
+    gw.send = AsyncMock(side_effect=lambda _cmd: next(futs))
+    z06._attr_state = MediaPlayerState.OFF
+
+    t_now = 1000.0
+    with patch("custom_components.myhome.media_player.time.monotonic", side_effect=lambda: t_now):
+        await z06.async_turn_on()
+        t_now = 1004.5  # > 3 s normal window, but < 15 s pending cap
+        z06.handle_event(OWNMessage.parse("*22*1#4#1*3#0#6##"))
+        assert z06._who22_output_area is None
+
+        # Simulate NACK on the ON future -> window closes immediately
+        setattr(pending_on, "_gateway_nack", True)
+        pending_on.set_result(t_now)
+        await asyncio.sleep(0)
+        assert z06._fallback_area_sent_at is None
+        assert z06._fallback_area_pending is False
+
+    # 3. Non-Future send() return + expired window + stale-gen clear/callback safety
+    gw.send = AsyncMock(return_value=True)
+    z06._attr_state = MediaPlayerState.OFF
+    t_now = 2000.0
+    with patch("custom_components.myhome.media_player.time.monotonic", side_effect=lambda: t_now):
+        await z06.async_turn_on()
+        assert z06._fallback_area_pending is False
+        assert z06._fallback_area_sent_at == 2000.0
+        # Genuine output_area=2 inside the 3 s window is NOT our fallback echo -> learns 2!
+        z06.handle_event(OWNMessage.parse("*22*1#4#2*3#0#6##"))
+        assert z06._who22_output_area == 2
+
+    # Reset and verify genuine WHAT=35 (matrix_area=1) inside window & expired WHAT=1 (area=1) both learn 1
+    z06._who22_output_area = None
+    z06._attr_state = MediaPlayerState.OFF
+    t_now = 3000.0
+    with patch("custom_components.myhome.media_player.time.monotonic", side_effect=lambda: t_now):
+        await z06.async_turn_on()
+        z06.handle_event(OWNMessage.parse("*22*35#4#1#3*3#0#6##"))
+        assert z06._who22_output_area == 1
+
+    z06._who22_output_area = None
+    z06._attr_state = MediaPlayerState.OFF
+    t_now = 4000.0
+    with patch("custom_components.myhome.media_player.time.monotonic", side_effect=lambda: t_now):
+        await z06.async_turn_on()
+        t_now = 4005.0  # past _WAKE_ECHO_WINDOW (3.0 s)
+        z06.handle_event(OWNMessage.parse("*22*1#4#1*3#0#6##"))
+        assert z06._who22_output_area == 1
+
+    # 4. send() failure during wake clears fallback echo; stale generation is ignored
+    z06._who22_output_area = None
+    z06._attr_state = MediaPlayerState.OFF
+    stale_fut: asyncio.Future[float] = loop.create_future()
+    gen1 = z06._arm_fallback_area_echo()
+    assert gen1 is not None
+    z06._stamp_fallback_area_echo_when_written(stale_fut, gen1)
+    gen2 = z06._arm_fallback_area_echo()
+    assert gen2 is not None
+    z06._clear_fallback_area_echo(gen1)  # stale gen -> no-op
+    assert z06._fallback_area_gen == gen2
+    stale_fut.set_result(9999.0)
+    await asyncio.sleep(0)
+    assert z06._fallback_area_gen == gen2  # stale _on_written callback -> no-op
+    z06._clear_fallback_area_echo(gen2)
+    assert z06._fallback_area_sent_at is None
+
+    call_n = 0
+
+    async def _fail_on_turn_on(_cmd: Any) -> Any:
+        nonlocal call_n
+        call_n += 1
+        if call_n == 2:
+            raise RuntimeError("bus down")
+        return _done_future()
+
+    gw.send = AsyncMock(side_effect=_fail_on_turn_on)
+    with pytest.raises(RuntimeError, match="bus down"):
+        await z06.async_turn_on()
+    assert z06._fallback_area_sent_at is None
+
+
+@pytest.mark.asyncio
+async def test_area0_announce_restore_turn_on_echo_after_announcing_false(
+    hass: HomeAssistant,
+) -> None:
+    """Announcement prepare/restore fallback ON echo arriving after _announcing=False stays guarded."""
+    gw = _make_gateway()
+    pool = DecoderPool(hass, {"media_player.cast_1": 1})
+    runtime = MyHOMERuntimeData(gateway=gw, decoder_pool=pool)
+    coord = AnnouncementCoordinator(hass, runtime, entry_title="MyHomeServer1")
+    runtime.announcement_coordinator = coord
+    entry = MagicMock()
+    entry.entry_id = "entry_announce_area0"
+    entry.data = {CONF_MAC: gw.mac}
+    entry.options = {}
+    entry.runtime_data = runtime
+    z06 = _make_who22_zone(
+        hass,
+        gw,
+        where="06",
+        output_area=None,
+        entity_id="media_player.bath_06",
+        entry=entry,
+        runtime=runtime,
+    )
+    z75 = _make_who22_zone(
+        hass,
+        gw,
+        where="75",
+        output_area=1,
+        entity_id="media_player.living_75",
+        entry=entry,
+        runtime=runtime,
+    )
+    hass.states.async_set("media_player.cast_1", MediaPlayerState.IDLE)
+    z06._attr_state = MediaPlayerState.OFF
+
+    # 1. Prepare wake (line 1841) on OFF Area-0 target zone
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", new_callable=AsyncMock),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=(z06.entity_id,),
+                media_content_id="http://ha:8123/local/bell.mp3",
+                lead_in_ms=0,
+                restore=False,
+            )
+        )
+
+    assert z06._announcing is False
+    # Late echo of prepare's *22*1#4#1*3#0#6## arrives after _announcing returned to False
+    z06.handle_event(OWNMessage.parse("*22*1#4#1*3#0#6##"))
+    assert z06._who22_output_area is None
+    assert z06._matrix_environment() == "0"
+
+    # 2. Restore wake (line 2228) on silenced Area-0 non-target zone that was streaming
+    z06._fallback_area_sent_at = None
+    z06._attr_state = MediaPlayerState.ON
+    z06._active_decoder = "media_player.cast_1"
+    z75._attr_state = MediaPlayerState.OFF
+    assert await pool.claim(z06.entity_id, preferred_source=1, environment=None) == (
+        "media_player.cast_1",
+        1,
+    )
+    hass.states.async_set("media_player.cast_1", MediaPlayerState.PLAYING)
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", new_callable=AsyncMock),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=(z75.entity_id,),
+                media_content_id="http://ha:8123/local/bell.mp3",
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+
+    assert z06._announcing is False
+    # Late echo of restore's *22*1#4#1*3#0#6## arrives after _announcing returned to False
+    z06.handle_event(OWNMessage.parse("*22*1#4#1*3#0#6##"))
+    assert z06._who22_output_area is None
+    assert z06._matrix_environment() == "0"
+
+    # Exception in _async_send_frame(..., stamp_fallback_area_echo=True) clears fallback window
+    z06._fallback_area_sent_at = None
+    gw.send = AsyncMock(side_effect=RuntimeError("send boom"))
+    with pytest.raises(RuntimeError, match="send boom"):
+        await coord._async_send_frame(
+            z06, z06._cmd_turn_on(), [], stamp_fallback_area_echo=True
+        )
+    assert z06._fallback_area_sent_at is None
+    for z in (z06, z75):
+        z._cancel_auto_off()
+        z._cancel_pending_off()
+
+
+@pytest.mark.asyncio
+async def test_remote_f460_blocks_who22_zones_and_shared_bus_who22_delegation(
+    hass: HomeAssistant, attach_gateway
+) -> None:
+    """PR #1081 MEDIUM #3: remote LAN F460 never polls blocked WHO=22; shared-bus WHO=22 delegation works."""
+    from types import SimpleNamespace
+
+    from custom_components.myhome.media_player import async_setup_entry
+    from custom_components.myhome.services import SERVICE_SWEEP_BUS, async_setup_services
+
+    # 1. Remote LAN F460 vs loopback 127.0.0.1 F460
+    f460_lan = _make_real_handler(hass, "F460", host=SYNTHETIC_HOST, mac="00:03:50:f4:60:11")
+    f460_lan.send = AsyncMock()
+    f460_lan.send_status_request = AsyncMock()
+    f460_lan.send_paced = AsyncMock()
+    f460_local = _make_real_handler(hass, "F460", host="127.0.0.1", mac="00:03:50:f4:60:12")
+    f460_local.send = AsyncMock()
+    f460_local.send_status_request = AsyncMock()
+    f460_local.send_paced = AsyncMock()
+
+    assert is_who_remote_blocked(f460_lan, 22) is True
+    assert is_who_remote_blocked(f460_local, 22) is False
+    assert is_who_remote_blocked(_make_gateway(), 22) is False
+    assert who22_zones_enabled(f460_lan) is False
+    assert who22_zones_enabled(f460_local) is True
+
+    # Stub gateway without profile_supports_who_tx falls back to profile_supports_who
+    stub_ok = SimpleNamespace(profile_supports_who=lambda w: w == 22)
+    assert who22_zones_enabled(stub_ok) is True
+    stub_blocked = SimpleNamespace(
+        profile_supports_who=lambda _w: False,
+        gateway=SimpleNamespace(profile=SimpleNamespace(supported_who=(22,))),
+    )
+    assert who22_zones_enabled(stub_blocked) is False
+
+    # Direct async_added_to_hass on remote LAN F460 must NOT poll blocked WHO=22
+    z_f460 = _make_who22_zone(hass, f460_lan, where="75", output_area=1)
+    with patch.object(z_f460, "async_get_last_state", new=AsyncMock(return_value=None)):
+        await z_f460.async_added_to_hass()
+    assert f460_lan.send_status_request.await_count == 0
+
+    # async_setup_entry on remote LAN F460 mounts NO WHO=22 or WHO=16 PlatformDiscovery
+    entry_f460 = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_HOST: SYNTHETIC_HOST, CONF_PORT: 20000, CONF_MAC: f460_lan.mac, CONF_NAME: "F460"},
+        options={},
+        unique_id=f460_lan.mac,
+    )
+    entry_f460.add_to_hass(hass)
+    rt_f460 = attach_runtime(hass, entry_f460, gateway=f460_lan)
+    rt_f460.platforms["media_player"] = {
+        "22-75": {"who": "22", "where": "75", "name": "Blocked Zone"}
+    }
+    added_f460: list[Any] = []
+    await async_setup_entry(hass, entry_f460, added_f460.extend)
+    assert added_f460 == []
+    assert rt_f460.media_players == {}
+
+    # 2. Shared-bus Primary delegating WHO=22 (without WHO=16) skips PlatformDiscovery(who="22")
+    #    so Secondary F461 owns #22 zones without _owned_by_primary() suppression.
+    mhs1_pri = _make_real_handler(hass, "MyHomeServer1", host=SYNTHETIC_HOST, mac="00:03:50:aa:22:01")
+    entry_pri = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_HOST: SYNTHETIC_HOST, CONF_PORT: 20000, CONF_MAC: mhs1_pri.mac, CONF_NAME: "MyHomeServer1"},
+        options={},
+        unique_id=mhs1_pri.mac,
+    )
+    entry_pri.add_to_hass(hass)
+    rt_pri = attach_runtime(hass, entry_pri, gateway=mhs1_pri)
+    rt_pri.platforms["media_player"] = {
+        "22-75": {"who": "22", "where": "75", "name": "Living"}
+    }
+    added_pri: list[Any] = []
+    with patch.object(
+        MyHOMEGatewayHandler, "delegated_away_whos", new_callable=PropertyMock, return_value={22}
+    ):
+        await async_setup_entry(hass, entry_pri, added_pri.extend)
+    assert added_pri == []
+
+    # 3. myhome.sweep_bus skips WHO=22 on remote LAN F460 (force=False), sends on loopback F460
+    await async_setup_services(hass)
+    attach_gateway(f460_lan.mac, f460_lan)
+    attach_gateway(f460_local.mac, f460_local)
+
+    await hass.services.async_call(
+        DOMAIN, SERVICE_SWEEP_BUS, {ATTR_GATEWAY: f460_lan.mac, "force": False}, blocking=True
+    )
+    assert f460_lan.send_paced.await_args.args[0] == []
+
+    await hass.services.async_call(
+        DOMAIN, SERVICE_SWEEP_BUS, {ATTR_GATEWAY: f460_local.mac, "force": False}, blocking=True
+    )
+    local_sent = f460_local.send_paced.await_args.args[0]
+    assert "*#22*5#3#0#0*12##" in local_sent
+    assert "*#22*5#3#0#0*1##" in local_sent
+
+
+@pytest.mark.asyncio
+async def test_async_send_who22_route_coalesce_does_not_slide_window() -> None:
+    """PR #1081 LOW #4: coalesced skip in async_send_who22_route must not push expiration forward."""
+    sent: list[str] = []
+
+    async def _send(cmd: OWNSoundDiffusionCommand) -> bool:
+        sent.append(str(cmd))
+        return True
+
+    routing_recent: dict[str, float] = {}
+    echoes: dict[str, deque[PendingWho22Echo]] = {}
+    t_now = 100.0
+
+    with patch("custom_components.myhome.media_player_routing.time.monotonic", side_effect=lambda: t_now):
+        assert (
+            await async_send_who22_route(
+                _send,
+                "1",
+                2,
+                routing_recent=routing_recent,
+                who22_disconnect_echoes=echoes,
+                coalesce_window=8.0,
+            )
+            is True
+        )
+        assert sent == ["*22*0#4#1*6##", "*22*1#4#1*2#2##"]
+        assert routing_recent["*22*1#4#1*2#2##"] == 100.0
+
+        # Retry at +5 s: coalesced (skipped), timestamp MUST remain 100.0 (not slide to 105.0)
+        t_now = 105.0
+        assert (
+            await async_send_who22_route(
+                _send,
+                "1",
+                2,
+                routing_recent=routing_recent,
+                who22_disconnect_echoes=echoes,
+                coalesce_window=8.0,
+            )
+            is False
+        )
+        assert len(sent) == 2
+        assert routing_recent["*22*1#4#1*2#2##"] == 100.0
+
+        # Retry at +8.1 s (< 105.0 + 8.0, >= 100.0 + 8.0): original window expired -> sends again!
+        t_now = 108.1
+        assert (
+            await async_send_who22_route(
+                _send,
+                "1",
+                2,
+                routing_recent=routing_recent,
+                who22_disconnect_echoes=echoes,
+                coalesce_window=8.0,
+            )
+            is True
+        )
+        assert len(sent) == 4
+        assert routing_recent["*22*1#4#1*2#2##"] == 108.1
 
