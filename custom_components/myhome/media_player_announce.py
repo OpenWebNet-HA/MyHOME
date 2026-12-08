@@ -496,7 +496,11 @@ def _normalize_ma_host(
     try:
         addr = ipaddress.ip_address(host)
     except ValueError:
-        return None if ip_only else host
+        if ip_only:
+            return None
+        if not allow_loopback and (host == "localhost" or host.endswith(".localhost")):
+            return None
+        return host
     if isinstance(addr, ipaddress.IPv6Address):
         addr = ipaddress.IPv6Address(int(addr))
         if addr.ipv4_mapped is not None:
@@ -1681,12 +1685,11 @@ class AnnouncementCoordinator:
         """Queue a matrix routing frame with automatic ``routing_recent`` rollback on failure."""
         recent = self._runtime.routing_recent
         now = time.monotonic()
-        prev_ts = recent.get(frame)
         recent[frame] = now
         try:
             written = await zone._gateway_handler.send(OWNSoundCommand(frame))
         except BaseException:
-            _rollback_frame_stamp(recent, frame, now, prev_ts)
+            _rollback_frame_stamp(recent, frame, now)
             raise
         if isinstance(written, asyncio.Future):
             def _on_route_written(
@@ -1695,10 +1698,9 @@ class AnnouncementCoordinator:
                 _recent: dict[str, float] = recent,
                 _frame: str = frame,
                 _stamped_at: float = now,
-                _prev_ts: float | None = prev_ts,
             ) -> None:
                 if _is_future_failed(fut):
-                    _rollback_frame_stamp(_recent, _frame, _stamped_at, _prev_ts)
+                    _rollback_frame_stamp(_recent, _frame, _stamped_at)
 
             written.add_done_callback(_on_route_written)
             written.add_done_callback(_consume_future_exception)
@@ -2204,12 +2206,20 @@ class AnnouncementCoordinator:
         *,
         paused_ma_entities: Iterable[str],
         snapshots: Mapping[str, ZoneAnnouncementSnapshot],
+        resolved_map: Mapping[str, str] | None = None,
+        ext_off_resolved: Collection[str] | None = None,
     ) -> bool:
         """Resume Music Assistant or direct Cast stream; return True if playback is active."""
         all_on_ids = [s.entity_id for s in snapshots.values() if s.was_on]
-        ext_off_resolved = {
-            self._resolve_zone_id(eid) for eid in self._externally_turned_off
-        }
+
+        def _resolve(eid: str) -> str:
+            if resolved_map is not None:
+                return resolved_map.get(eid, eid)
+            return self._resolve_zone_id(eid)
+
+        ext_off_set = {_resolve(eid) for eid in self._externally_turned_off}
+        if ext_off_resolved is not None:
+            ext_off_set |= set(ext_off_resolved)
 
         def _all_listeners_turned_off(listener_ids: Iterable[str] | None) -> bool:
             if listener_ids is not None:
@@ -2221,7 +2231,7 @@ class AnnouncementCoordinator:
             else:
                 on_ids = all_on_ids
             return bool(on_ids) and all(
-                self._resolve_zone_id(eid) in ext_off_resolved for eid in on_ids
+                _resolve(eid) in ext_off_set for eid in on_ids
             )
 
         if upstream.ma_queue_entities:
@@ -2317,6 +2327,7 @@ class AnnouncementCoordinator:
         affected_zones: dict[str, MyHOMEMediaPlayer] = {}
         snapshots: dict[str, ZoneAnnouncementSnapshot] = {}
         pool_books: dict[str, Any] | None = None
+        decoder_was_externally_paused = False
         upstream: UpstreamPlaybackSnapshot | None = None
         tokens_to_revoke: list[str] = []
         mutations = _BusMutations()
@@ -2387,6 +2398,7 @@ class AnnouncementCoordinator:
                 )
             )
             pool_books = await pool.snapshot_books(decoder_id)
+            decoder_was_externally_paused = pool.is_externally_paused(decoder_id)
             upstream = _snapshot_upstream_playback(
                 self._hass,
                 affected_zones.keys(),
@@ -2592,6 +2604,7 @@ class AnnouncementCoordinator:
                             "stop_released_decoder",
                             leader._async_stop_decoder(released_dec),
                         )
+                        pool.mark_decoder_released(released_dec)
 
             async def _cleanup() -> None:
                 try:
@@ -2600,6 +2613,11 @@ class AnnouncementCoordinator:
                             await _best_effort(
                                 "stop_decoder", leader._async_stop_decoder(decoder_id)
                             )
+                            if (
+                                not decoder_was_externally_paused
+                                and pool.get_decoder_owner(decoder_id) is None
+                            ):
+                                pool.mark_decoder_released(decoder_id)
                             if request.restore:
                                 await _best_effort(
                                     "restore_hardware",
@@ -2670,17 +2688,17 @@ class AnnouncementCoordinator:
                             if isinstance(view, MyHOMEAnnounceAudioView):
                                 for tok in tokens_to_revoke:
                                     view.revoke_token(tok)
+                        resolved_map = {
+                            eid: pool.resolve_zone_id(eid) for eid in snapshots
+                        }
+                        ext_off_resolved = {
+                            pool.resolve_zone_id(eid)
+                            for eid in self._externally_turned_off
+                        }
                         for b_dec in borrowed_decoders:
                             pool.release_borrowed_decoder(b_dec)
                         try:
                             if snapshots:
-                                resolved_map = {
-                                    eid: pool.resolve_zone_id(eid) for eid in snapshots
-                                }
-                                ext_off_resolved = {
-                                    pool.resolve_zone_id(eid)
-                                    for eid in self._externally_turned_off
-                                }
                                 removed_eids = {
                                     res
                                     for res in resolved_map.values()
@@ -2763,7 +2781,7 @@ class AnnouncementCoordinator:
                                 az._announce_hold_state = None
                                 _safe_write_zone_state(az)
                             for eid in snapshots:
-                                res_eid = pool.resolve_zone_id(eid)
+                                res_eid = resolved_map[eid]
                                 if (
                                     res_eid != eid
                                     and (
@@ -2789,6 +2807,8 @@ class AnnouncementCoordinator:
                                     target_decoder,
                                     paused_ma_entities=paused_ma_entities,
                                     snapshots=snapshots,
+                                    resolved_map=resolved_map,
+                                    ext_off_resolved=ext_off_resolved,
                                 ),
                             )
                         )
@@ -2803,9 +2823,7 @@ class AnnouncementCoordinator:
                                 )
                     if snapshots and not resumed and not self._is_stopped():
                         affected_dec_set = set(borrowed_decoders)
-                        for res_eid in dict.fromkeys(
-                            pool.resolve_zone_id(eid) for eid in snapshots
-                        ):
+                        for res_eid in dict.fromkeys(resolved_map.values()):
                             rearm_z = self._runtime.media_players.get(res_eid)
                             if (
                                 rearm_z is not None
