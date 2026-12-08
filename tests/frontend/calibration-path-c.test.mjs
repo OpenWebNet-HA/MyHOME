@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { after, afterEach, test } from "node:test";
 
 import { translations } from "../../custom_components/myhome/frontend/panel/panel-translations.js";
-import { dom, mount, move, reset, settle, tick } from "./wizard-harness.mjs";
+import { dom, mount, move, reset, settle, tick, waitFor } from "./wizard-harness.mjs";
 import { panelCss } from "./panel-css.mjs";
 
 afterEach(reset);
@@ -245,39 +245,38 @@ test("times only first closes an open cover, as path A does, then starts on «ch
   assert.equal(third.backend.hass.services.some((call) => call.service === "close_cover"), false, "no close of the panel's own");
 });
 
-for (const how of ["the ✕", "Escape", "another tab"]) {
-  test(`the close before times only: ${how} stops it first, with Home Assistant's Stop as the red button, then asks as usual`, async () => {
+for (const how of ["the ✕", "Escape", "the browser's Back", "another tab"]) {
+  test(`the close before times only: ${how} stops it with Home Assistant's Stop, the red button's, then leaves without asking (no session yet)`, async () => {
     const context = await mount();
     const { backend, wiz, code, press, panel, root } = context;
     await toTimesOnly(context);
-    const before = code();
     backend.hass.states["cover.kitchen_two"] = { state: "open", attributes: { current_position: 100 } };
     await press("begin");
     assert.equal(code(), "C-04");
     const exit = () => wiz()?.querySelector(".wiz-dialog:not(.wiz-nav-dialog)");
-    // Each Stop, with whether the question was already in view when it left.
+    // Each Stop, with whether a question was already in view when it left.
     const stops = [], callService = backend.hass.callService;
     backend.hass.callService = (domain, service, data) => {
-      if (service === "stop_cover") stops.push(exit()?.hidden === false);
+      if (service === "stop_cover") stops.push(exit()?.hidden === false || wiz()?.querySelector(".wiz-nav-dialog")?.hidden === false);
       return callService(domain, service, data);
     };
     if (how === "the ✕") wiz().querySelector(".wiz-head .wiz-x").click();
     else if (how === "Escape") wiz().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    else if (how === "the browser's Back") window.history.back();
     else root.querySelector('[data-action="cover-view"][data-id="devices"]').click();
+    if (how === "the browser's Back") await waitFor(() => stops.length > 0, "Back stops the cover");
     await tick(4);
-    assert.deepEqual(stops, [false], "one Stop, before any question");
+    assert.deepEqual(stops, [false], "one Stop, with no question in view");
+    assert.deepEqual(backend.hass.services.at(-1), { domain: "cover", service: "stop_cover", data: { entity_id: "cover.kitchen_two" } });
     assert.equal(backend.subscriptions.some((message) => message.type === "myhome/cover_calibration/start"), false, "no session");
     if (how === "another tab") {
       // No session to leave open or resume: once stopped, the panel moves on.
       assert.equal(panel._coverView, "devices");
       return;
     }
-    assert.equal(exit().hidden, false, "then «Esci senza salvare?»");
-    // «Continua»: back to «Prima di iniziare», as after the red Stop; its start goes again.
-    exit().querySelector('[data-wiz="stay"]').click(); await tick(4);
-    assert.equal(code(), before);
-    assert.deepEqual(stops, [false], "no second Stop");
-    assert.ok(wiz().querySelector('[data-wiz="begin"]'));
+    // Nothing to lose: no «Esci senza salvare?», the wizard is closed.
+    assert.equal(wiz(), null, "the wizard closed, no question");
+    assert.equal(panel._calibrationTab._mode.kind === "wizard", false);
   });
 }
 

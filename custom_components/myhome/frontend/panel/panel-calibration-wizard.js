@@ -101,6 +101,7 @@ export class CalibrationWizard {
     this._unloadGuard(false);
     this._generation++;
     this._staying = null;
+    this._dropping = null;
     clearTimeout(this._guardTimer);
     this._gateway?.close();
     this._gateway = null;
@@ -2077,7 +2078,10 @@ export class CalibrationWizard {
     if (!this._root) return null;
     // With the motor on, the red Stop first (`_stopFirst`), then «Calibrazione in corso»: leaving it open and
     // resuming later never leaves a motor running. Home Assistant's close before «Solo i tempi» is no session: once
-    // stopped, the panel moves on.
+    // stopped, the panel moves on. So does the basic calibration's first close (nothing measured): Stop, then its
+    // session cancelled, as by «Esci senza salvare», with nothing to resume later.
+    if (this._dropping) return this._dropping;
+    if (!this._navResolve && this._firstPositioning()) return this._dropSession(this._stopFirst());
     if (!this._navResolve) this._stopFirst();
     if (!this._liveOpen()) return null;
     if (this._navResolve) return this._navPromise;
@@ -2138,8 +2142,15 @@ export class CalibrationWizard {
 
   _exit() {
     // ✕, Escape and Back with the motor on: the red Stop first, then «Esci senza salvare?» (its «Continua» goes back to
-    // the stopped run, repeated as after any Stop; on the close before «Solo i tempi», to «Prima di iniziare»).
+    // the stopped run, repeated as after any Stop). Home Assistant's close before «Solo i tempi» is no session yet:
+    // nothing to lose, so once stopped the wizard closes, as the change of tab does there. The basic calibration's
+    // first close is its session's (`rehoming`), nothing measured either: Stop, then the session cancelled as by
+    // «Esci senza salvare», without asking.
+    if (this._dropping) return;
+    const homing = !!this._local.homing, positioning = this._firstPositioning();
     const stopped = this._stopFirst();
+    if (stopped && homing) { this._finish(); return; }
+    if (positioning) { this._dropSession(stopped); return; }
     // An interrupted session still open in Home Assistant is cancelled on the way out, not left holding the cover.
     const view = this._gateway?.view;
     // A reader's exit only stops following (it never cancels another device's session).
@@ -2158,14 +2169,36 @@ export class CalibrationWizard {
   /**
    * The motor on (the red Stop on offer: a run of this tab's live session, or Home Assistant's close before «Solo i
    * tempi»): it is stopped the way that Stop is (`_act("stop")`). Never for a preview (nothing moves) nor a reader
-   * (its exit only stops following). Returns whether a Stop was sent.
+   * (its exit only stops following). Returns the Stop's promise when one was sent, otherwise false.
    */
   _stopFirst() {
     const gateway = this._gateway;
     if (!this._root || gateway?.preview || gateway?.view?.read_only) return false;
     if (!this._screen().actions.some((action) => action.id === "stop" && !action.disabled)) return false;
-    this._act("stop");
-    return true;
+    return this._act("stop").catch(() => {});
+  }
+
+  /**
+   * The basic calibration's first close, before the first ascent (its session's `rehoming`, C-04 with «È già chiusa,
+   * avanti»), in a session this tab owns: nothing measured yet, so nothing to lose by leaving.
+   */
+  _firstPositioning() {
+    const gateway = this._gateway, view = gateway?.view;
+    if (!this._root || !gateway || gateway.preview || !view?.owner || view.read_only || view.phase !== "rehoming") return false;
+    if (Object.values(view.values || {}).some((value) => value != null)) return false;
+    return this._screen().code === "C-04";
+  }
+
+  /**
+   * Leaving the first close: once the Stop (`stopping`) is answered, the session is cancelled as by «Esci senza
+   * salvare» (`_leave`, its refused cancel included). Returns a promise of whether the wizard is closed.
+   */
+  _dropSession(stopping) {
+    const generation = this._generation;
+    this._dropping = Promise.resolve(stopping)
+      .then(() => (generation === this._generation ? this._leave() : null))
+      .then(() => { if (generation === this._generation) this._dropping = null; return !this._root; });
+    return this._dropping;
   }
 
   _closeDialog(focus = true) {
