@@ -2857,7 +2857,7 @@
 <td style="text-align: left;"><code>password</code> <em>(only when required by gateway)</em></td>
 <td style="text-align: left;"><strong>Password</strong></td>
 <td style="text-align: left;"><code>password</code></td>
-<td style="text-align: center;">String</td>
+<td style="text-align: center;">Password</td>
 <td style="text-align: center;">—</td>
 <td style="text-align: left;">Numeric OPEN password (<code>MH200</code>, <code>MH200N</code>, <code>MH201</code>, <code>F452</code>, <code>F453</code>, <code>F453AV</code>, <code>H4684</code>) or alphanumeric SHA-256 HMAC password (<code>3488</code>, <code>F454</code>, <code>F455</code>, <code>F461</code>, <code>MH202</code>, <code>MyHomeServer1</code>).</td>
 </tr>
@@ -2972,10 +2972,10 @@
 <tr>
 <td style="text-align: left;"><strong>Gateway Password</strong></td>
 <td style="text-align: left;"><code>password</code> <em>(writes <code>entry.data["password"]</code>)</em></td>
-<td style="text-align: center;">String</td>
-<td style="text-align: center;">Current <code>password</code></td>
+<td style="text-align: center;">Password</td>
+<td style="text-align: center;">Blank <em>(keeps current)</em></td>
 <td style="text-align: left;">OPEN numeric / HMAC-SHA1 (F455) / HMAC-SHA256</td>
-<td style="text-align: left;">In-place update of the OpenWebNet password without deleting the config entry.</td>
+<td style="text-align: left;">In-place update of the OpenWebNet password without deleting the config entry (leave blank to keep the current password).</td>
 </tr>
 <tr>
 <td style="text-align: left;"><strong>Gateway Hardware Model</strong></td>
