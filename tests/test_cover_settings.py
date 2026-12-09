@@ -315,7 +315,7 @@ async def test_overview_excludes_removed_orphans_and_surfaces_disabled_covers(ha
     data = await overview(hass, entry_id)
     profile = next(item for item in data["profiles"] if item["id"] == profile_id)
     assert profile["assigned_to"] == [plant.records[0].entity_id, plant.records[1].entity_id]
-    assert profile["disabled_assigned_to"] == [plant.records[1].entity_id]
+    assert "disabled_assigned_to" not in profile
     enabled_row = next(item for item in data["covers"] if item["entity_id"] == plant.records[0].entity_id)
     disabled_row = next(item for item in data["covers"] if item["entity_id"] == plant.records[1].entity_id)
     assert enabled_row["disabled_by"] is None

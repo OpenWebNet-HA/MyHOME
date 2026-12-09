@@ -135,73 +135,6 @@ async def test_delete_protects_registered_covers_and_prunes_removed_orphans(hass
     assert 'removed-cover' not in cat.store.data['covers']
 
 
-async def test_manage_unlink_prunes_orphans_unlinks_selected_and_avoids_noop_commits(hass, catalogue):
-    cat = catalogue
-    registry = er.async_get(hass)
-    cat.store.data['assignments']['removed-cover'] = cat.profile_id
-    registry.async_update_entity(cat.plant.records[1].entity_id, disabled_by=er.RegistryEntryDisabler.USER)
-    cat.store.data['covers'][cat.plant.records[1].unique_id] = {'overrides': {}, 'check_cm': 0.3}
-    # Active native calibration on an orphan cover still bound in runtime blocks pruning.
-    cat.store.covers['removed-cover'] = MagicMock(native_calibration_busy=MagicMock(return_value=True))
-    with pytest.raises(ProfileError, match='calibration_busy'):
-        await manage_profile(hass, request(cat, 'unlink'))
-    cat.store.covers.pop('removed-cover')
-    # Orphan-only unlink removes only removed orphans, leaving registered disabled covers intact.
-    pruned = await manage_profile(hass, request(cat, 'unlink'))
-    assert pruned['unlinked'] == 1
-    assert set(cat.store.data['assignments']) == {
-        cat.plant.records[0].unique_id,
-        cat.plant.records[1].unique_id,
-    }
-    # Repeating orphan unlink when none exist is a true no-op (no disk write or revision bump).
-    rev_before = cat.store.data['revision']
-    with patch.object(cat.store.store, 'async_save') as save_mock:
-        noop = await manage_profile(hass, request(cat, 'unlink'))
-    save_mock.assert_not_called()
-    assert noop == {
-        'entry_id': cat.store.entry_id,
-        'revision': rev_before,
-        'profile_id': cat.profile_id,
-        'unlinked': 0,
-    }
-    # Explicit unlink works on disabled covers even when unloaded from runtime.
-    cat.store.covers.pop(cat.plant.records[1].unique_id)
-    unlinked_disabled = await manage_profile(
-        hass, request(cat, 'unlink', entity_ids=[cat.plant.records[1].entity_id])
-    )
-    assert unlinked_disabled['unlinked'] == 1
-    assert cat.plant.records[1].unique_id not in cat.store.data['assignments']
-    assert cat.plant.records[1].unique_id not in cat.store.data['covers']
-    # Unlinking an already-unassigned cover is also a true no-op.
-    rev_after_disabled = cat.store.data['revision']
-    with patch.object(cat.store.store, 'async_save') as save_mock:
-        noop_selected = await manage_profile(
-            hass, request(cat, 'unlink', entity_ids=[cat.plant.records[1].entity_id])
-        )
-    save_mock.assert_not_called()
-    assert noop_selected['revision'] == rev_after_disabled and noop_selected['unlinked'] == 0
-    # Unlinking explicit entity_ids validates selection, ownership, advanced, and calibration guards.
-    with pytest.raises(ProfileError, match='invalid_selection'):
-        await manage_profile(hass, request(cat, 'unlink', entity_ids=[]))
-    with pytest.raises(ProfileError, match='target_not_found'):
-        await manage_profile(hass, request(cat, 'unlink', entity_ids=[cat.plant.records[2].entity_id]))
-    cat.plant.covers[0]._advanced = True
-    with pytest.raises(ProfileError, match='advanced_cover'):
-        await manage_profile(hass, request(cat, 'unlink', entity_ids=[cat.plant.records[0].entity_id]))
-    cat.plant.covers[0]._advanced = False
-    with patch.object(cat.plant.covers[0], 'native_calibration_busy', return_value=True):
-        with pytest.raises(ProfileError, match='calibration_busy'):
-            await manage_profile(hass, request(cat, 'unlink', entity_ids=[cat.plant.records[0].entity_id]))
-    # Unlinking the remaining active cover leaves the profile deletable.
-    result = await manage_profile(
-        hass,
-        request(cat, 'unlink', entity_ids=[cat.plant.records[0].entity_id, cat.plant.records[1].entity_id]),
-    )
-    assert result['unlinked'] == 1
-    assert cat.store.data['assignments'] == {}
-    assert cat.plant.covers[0]._travel_time_up == 30
-
-
 @pytest.mark.parametrize('action', ['duplicate', 'update', 'delete'])
 async def test_disk_failure_does_not_publish_revision_or_runtime_changes(hass, catalogue, action):
     cat = catalogue
@@ -222,7 +155,7 @@ async def test_disk_failure_does_not_publish_revision_or_runtime_changes(hass, c
 @pytest.mark.parametrize('extra,code', [
     ({'entry_id': 'missing'}, 'target_not_found'), ({'revision': -1}, 'revision_conflict'),
     ({'profile_id': 'missing'}, 'profile_not_found'), ({'action': 'unsafe'}, 'invalid_profile'),
-    ({'profile': {}}, 'invalid_profile'),
+    ({'action': 'unlink'}, 'invalid_profile'), ({'profile': {}}, 'invalid_profile'),
 ])
 async def test_invalid_scope_revision_profile_and_payload(hass, catalogue, extra, code):
     with pytest.raises(ProfileError, match=code):
@@ -303,10 +236,8 @@ async def test_real_websocket_validation_and_persistence(hass, catalogue, hass_w
     assert (await client.receive_json())['error']['code'] == 'invalid_format'
     await client.send_json({'id': 3, 'type': WS_MANAGE, **request(catalogue, 'delete', profile_id=copy_id)})
     assert (await client.receive_json())['success']
-    catalogue.store.data['assignments']['removed-ws-cover'] = catalogue.profile_id
     await client.send_json({'id': 4, 'type': WS_MANAGE, **request(catalogue, 'unlink')})
-    unlink_resp = await client.receive_json()
-    assert unlink_resp['success'] and unlink_resp['result']['unlinked'] == 1
+    assert (await client.receive_json())['error']['code'] == 'invalid_format'
     await client.close()
 
 

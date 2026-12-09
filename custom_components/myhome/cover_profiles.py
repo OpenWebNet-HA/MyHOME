@@ -20,11 +20,12 @@ from homeassistant.components.websocket_api.decorators import (
 )
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import CoreState, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 from homeassistant.helpers.storage import Store
 from homeassistant.util.file import WriteError
-from homeassistant.util.json import SerializationError
+from homeassistant.util.json import SerializationError, load_json
 
 from .const import CONF_COVER_TRAVEL_TIMES, DOMAIN
 from .cover_geometry import (
@@ -171,6 +172,23 @@ class ProfileStorage(Store[dict[str, Any]]):
             raise OSError("Could not persist cover profiles") from error
 
 
+class _ProfileProbeStorage(Store[dict[str, Any]]):
+    """Read-only probe for cover profile existence without migration or disk writes."""
+
+    async def _async_load_data(self) -> dict[str, Any] | None:
+        if self._data is not None:
+            envelope: Any = self._data
+        else:
+            envelope = await self.hass.async_add_executor_job(load_json, self.path)
+        if not isinstance(envelope, dict):
+            return None
+        version = envelope.get("version")
+        if type(version) is not int or not 1 <= version <= self.version:
+            return None
+        stored = envelope.get("data")
+        return stored if isinstance(stored, dict) else None
+
+
 class CoverProfileStore:
     """Persist a complete mutation before publishing its new revision in memory."""
 
@@ -181,6 +199,8 @@ class CoverProfileStore:
         )
         self.lock = asyncio.Lock()
         self.loaded = False
+        self._has_profiles: bool | None = None
+        self._unload_hooked = False
         self.data: dict[str, Any] = {"revision": 0, "profiles": {}, "assignments": {},
                                     "covers": {}, "native_fallbacks": {}}
         self.covers: dict[str, Any] = {}
@@ -197,6 +217,7 @@ class CoverProfileStore:
             self.data = STORED(saved)
             validate_scaling(self.data)
             self.loaded = True
+            self._has_profiles = bool(self.data.get("profiles"))
 
     def profile(self, unique_id: str) -> Any:
         """Resolve an explicit assignment, otherwise retain YAML/runtime defaults."""
@@ -282,25 +303,47 @@ def detach_orphans_for_delete(
 
 
 def cached_has_profiles(hass: Any, entry_id: str) -> bool | None:
-    """Return whether entry_id has saved cover profiles if its store is loaded."""
+    """Return cached cover profile presence for entry_id without disk I/O."""
     store = hass.data.get(DATA_KEY, {}).get(entry_id)
-    if store is not None and store.loaded:
+    if store is None:
+        return None
+    if store.loaded:
         return bool(store.data.get("profiles"))
-    return None
+    return store._has_profiles if isinstance(store._has_profiles, bool) else None
 
 
 async def async_has_cover_profiles(hass: Any, entry_id: str) -> bool:
-    """Check whether entry_id has saved cover profiles without creating storage."""
+    """Check whether entry_id has saved cover profiles without creating or migrating storage."""
     cached = cached_has_profiles(hass, entry_id)
     if cached is not None:
         return cached
-    try:
-        saved = await ProfileStorage(
-            hass, 8, f"{DOMAIN}.cover_profiles.{entry_id}", atomic_writes=True
-        ).async_load()
-    except (OSError, vol.Invalid, NotImplementedError):
+    entry = hass.config_entries.async_get_entry(entry_id)
+    if entry is None or entry.domain != DOMAIN:
         return False
-    return isinstance(saved, dict) and bool(saved.get("profiles"))
+    store = get_store(hass, entry_id)
+    async with store.lock:
+        cached = cached_has_profiles(hass, entry_id)
+        if cached is not None:
+            return cached
+        try:
+            saved = await _ProfileProbeStorage(
+                hass, 8, store.store.key, read_only=True
+            ).async_load()
+        except (HomeAssistantError, OSError, vol.Invalid, NotImplementedError):
+            return False
+        profiles = saved.get("profiles") if isinstance(saved, dict) else None
+        has_profiles = isinstance(profiles, dict) and bool(profiles)
+        store._has_profiles = has_profiles
+        if not store._unload_hooked:
+            store._unload_hooked = True
+
+            @callback
+            def _clear_probe_cache() -> None:
+                store._unload_hooked = False
+                store._has_profiles = None
+
+            entry.async_on_unload(_clear_probe_cache)
+        return has_profiles
 
 
 def snapshot(hass: Any, store: Any, entry: Any, entity: Any, client_id: str | None = None) -> Any:
@@ -348,10 +391,7 @@ def snapshot(hass: Any, store: Any, entry: Any, entity: Any, client_id: str | No
         "profiles": [{"id": key, **value, **public_geometry(value, records, entity.unique_id), "model": MODEL if linear_geometry(value) else NONLINEAR_MODEL, "scaling": "height" if value.get("reference_travel_cm") else "unscaled",
                       "provenance": public_provenance(value, records, entity.unique_id),
                       "uses": len(profile_assignments[key]),
-                      "assigned_to": profile_assignments[key],
-                      "disabled_assigned_to": [
-                          item["entity_id"] for item in profile_assignments[key] if item["disabled"]
-                      ]}
+                      "assigned_to": profile_assignments[key]}
                      for key, value in store.data["profiles"].items()],
         "writable": writable, "reason": reason,
         "default_travel_time": cover._default_travel_time if cover else None,
@@ -413,11 +453,9 @@ async def write_profile(hass: Any, msg: dict[str, Any], *, calibration: Any=None
         if hass.state in (CoreState.stopping, CoreState.final_write, CoreState.stopped):
             raise ProfileError("cover_unavailable")
         current = snapshot(hass, store, entry, entity)
-        unlinking = msg["action"] == "assign" and msg.get("profile_id") is None
-        if not current["writable"] and not (unlinking and current["reason"] != "advanced_cover"):
+        if not current["writable"]:
             raise ProfileError(current["reason"])
-        cover = store.covers.get(entity.unique_id)
-        if cover is not None and cover.native_calibration_busy():
+        if store.covers[entity.unique_id].native_calibration_busy():
             raise ProfileError("calibration_busy")
         if store.calibration and (store.calibration.active or store.calibration.reservation.pending) and store.calibration is not calibration:
             raise ProfileError("calibration_busy")
@@ -501,6 +539,7 @@ async def commit_profiles(hass: Any, store: Any, entry_id: str, data: Any, affec
     data["revision"] += 1
     await store.store.async_save(data)
     store.data = data
+    store._has_profiles = bool(data.get("profiles"))
     async_dispatcher_send(hass, f"{WS_SUBSCRIBE}:{entry_id}", {
         "entry_id": entry_id, "revision": data["revision"], "kind": "changed",
     })

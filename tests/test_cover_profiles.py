@@ -11,7 +11,11 @@ import voluptuous as vol
 from aiohttp.resolver import ThreadedResolver
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import CoreState
-from homeassistant.exceptions import Unauthorized
+from homeassistant.exceptions import (
+    HomeAssistantError,
+    Unauthorized,
+    UnsupportedStorageVersionError,
+)
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.storage import Store
 from homeassistant.util.file import WriteError
@@ -31,7 +35,10 @@ from custom_components.myhome.cover_profiles import (
     WS_WRITE,
     ProfileError,
     ProfileStorage,
+    _ProfileProbeStorage,
+    async_has_cover_profiles,
     bind_cover,
+    cached_has_profiles,
     get_store,
     read_profile,
     register_api,
@@ -599,7 +606,7 @@ async def test_delete_racing_an_assignment_cannot_remove_an_assigned_profile(has
     assert get_store(hass, plant.entries[0].entry_id).data["assignments"] == {}
 
 
-async def test_unlink_disabled_and_offline_covers_preserves_guards_and_atomicity(hass, plant):
+async def test_disabled_and_offline_covers_remain_protected_and_rejected_by_write_profile(hass, plant):
     first = await write_profile(hass, message(plant))
     profile_id = first["assigned_profile_id"]
     await write_profile(hass, message(plant, 1, index=1, action="assign", profile_id=profile_id))
@@ -611,7 +618,7 @@ async def test_unlink_disabled_and_offline_covers_preserves_guards_and_atomicity
     # Disabled cover remains counted and surfaced so its calibration cannot be silently overwritten or deleted.
     read_active = await read_profile(hass, plant.entries[0].entry_id, plant.records[0].entity_id)
     assert read_active["profiles"][0]["uses"] == 2
-    assert read_active["profiles"][0]["disabled_assigned_to"] == [plant.records[1].entity_id]
+    assert "disabled_assigned_to" not in read_active["profiles"][0]
     assert [row["disabled"] for row in read_active["profiles"][0]["assigned_to"]] == [False, True]
     with pytest.raises(ProfileError, match="cover_unavailable"):
         await write_profile(hass, message(plant, 3, index=1, action="assign", profile_id=profile_id))
@@ -621,37 +628,153 @@ async def test_unlink_disabled_and_offline_covers_preserves_guards_and_atomicity
             hass,
             message(plant, 3, index=0, profile_id=profile_id, profile={"name": "Edited", "travel_time": 45}),
         )
-    assert store.data["covers"][plant.records[1].unique_id]["check_cm"] == 0.4
-    # Unloading the disabled cover still allows explicit unlinking while preserving guards.
-    store.covers.pop(plant.records[1].unique_id)
-    with pytest.raises(ProfileError, match="revision_conflict"):
-        await write_profile(hass, message(plant, 2, index=1, action="assign", profile_id=None))
-    store.calibration = SimpleNamespace(
-        active=True, client_id=None, closed=False, reservation=SimpleNamespace(pending=False)
-    )
-    with pytest.raises(ProfileError, match="calibration_busy"):
+    # Unlinking a disabled cover (bound or unloaded) remains rejected by write_profile.
+    with pytest.raises(ProfileError, match="cover_unavailable"):
         await write_profile(hass, message(plant, 3, index=1, action="assign", profile_id=None))
-    store.calibration = None
-    with patch.object(hass, "state", CoreState.stopping):
-        with pytest.raises(ProfileError, match="cover_unavailable"):
-            await write_profile(hass, message(plant, 3, index=1, action="assign", profile_id=None))
-    unlinked = await write_profile(hass, message(plant, 3, index=1, action="assign", profile_id=None))
-    assert unlinked["revision"] == 4
-    assert unlinked["assigned_profile_id"] is None
-    assert unlinked["profiles"][0]["uses"] == 1
-    assert unlinked["profiles"][0]["disabled_assigned_to"] == []
-    assert plant.records[1].unique_id not in store.data["assignments"]
-    assert "check_cm" not in store.data["covers"][plant.records[1].unique_id]
-    # Personal overrides survive unlinking.
-    assert store.data["covers"][plant.records[1].unique_id]["overrides"]["opening"]["value"] == 19.0
-    # Unlinking an offline (enabled) cover works; advanced covers remain rejected.
+    store.covers.pop(plant.records[1].unique_id)
+    with pytest.raises(ProfileError, match="cover_unavailable"):
+        await write_profile(hass, message(plant, 3, index=1, action="assign", profile_id=None))
+    assert store.data["assignments"][plant.records[1].unique_id] == profile_id
+    assert store.data["covers"][plant.records[1].unique_id]["check_cm"] == 0.4
+    # Offline and advanced covers remain rejected by write_profile as well.
     plant.gateways[0].available = False
-    unlinked_offline = await write_profile(hass, message(plant, 4, index=0, action="assign", profile_id=None))
-    assert unlinked_offline["assigned_profile_id"] is None
+    with pytest.raises(ProfileError, match="cover_unavailable"):
+        await write_profile(hass, message(plant, 3, index=0, action="assign", profile_id=None))
     plant.gateways[0].available = True
     plant.covers[0]._advanced = True
     with pytest.raises(ProfileError, match="advanced_cover"):
-        await write_profile(hass, message(plant, 5, index=0, action="assign", profile_id=None))
+        await write_profile(hass, message(plant, 3, index=0, action="assign", profile_id=None))
+
+
+async def test_async_has_cover_profiles_probe_is_read_only_cached_and_consistent(
+    hass, hass_storage, plant, tmp_path
+):
+    # Unknown or foreign config entries return False without creating a store.
+    foreign = MockConfigEntry(domain="other", data={})
+    foreign.add_to_hass(hass)
+    assert await async_has_cover_profiles(hass, "nonexistent") is False
+    assert await async_has_cover_profiles(hass, foreign.entry_id) is False
+    assert "nonexistent" not in hass.data.get(DATA_KEY, {})
+    assert foreign.entry_id not in hass.data.get(DATA_KEY, {})
+
+    # Zero-cover gateway with no storage file: probe once, cache False, never create empty storage.
+    empty_entry = MockConfigEntry(domain=DOMAIN, data={"mac": "00:03:50:00:00:09"})
+    empty_entry.add_to_hass(hass)
+    empty_key = f"{DOMAIN}.cover_profiles.{empty_entry.entry_id}"
+    orig_probe_load = _ProfileProbeStorage.async_load
+    with patch.object(_ProfileProbeStorage, "async_load", autospec=True, wraps=orig_probe_load) as spy:
+        assert await async_has_cover_profiles(hass, empty_entry.entry_id) is False
+        assert await async_has_cover_profiles(hass, empty_entry.entry_id) is False
+    assert spy.call_count == 1
+    assert cached_has_profiles(hass, empty_entry.entry_id) is False
+    assert empty_key not in hass_storage
+
+    # Unloading the entry invalidates the probe cache so the next check re-probes storage.
+    await empty_entry._async_process_on_unload(hass)
+    assert cached_has_profiles(hass, empty_entry.entry_id) is None
+
+    # Legacy v4 storage is probed read-only: no migration write, no .pre_shared backup, version preserved.
+    legacy_entry = MockConfigEntry(domain=DOMAIN, data={"mac": "00:03:50:00:00:0a"})
+    legacy_entry.add_to_hass(hass)
+    legacy_key = f"{DOMAIN}.cover_profiles.{legacy_entry.entry_id}"
+    await Store(hass, 4, legacy_key).async_save({
+        "revision": 1,
+        "profiles": {"p1": {"name": "Legacy", "travel_time": 24}},
+        "assignments": {},
+    })
+    with patch.object(ProfileStorage, "_async_migrate_func", side_effect=AssertionError("must not migrate")):
+        assert await async_has_cover_profiles(hass, legacy_entry.entry_id) is True
+    assert hass_storage[legacy_key]["version"] == 4
+    assert f"{legacy_key}.pre_shared" not in hass_storage
+    assert cached_has_profiles(hass, legacy_entry.entry_id) is True
+
+    # Future v9 storage returns False cleanly without failing.
+    future_entry = MockConfigEntry(domain=DOMAIN, data={"mac": "00:03:50:00:00:0b"})
+    future_entry.add_to_hass(hass)
+    await Store(hass, 9, f"{DOMAIN}.cover_profiles.{future_entry.entry_id}").async_save({
+        "revision": 1,
+        "profiles": {"p1": {"name": "Future", "opening_time": 20, "closing_time": 20}},
+    })
+    assert await async_has_cover_profiles(hass, future_entry.entry_id) is False
+
+    # HomeAssistantError / UnsupportedStorageVersionError / OSError fall back to False cleanly.
+    err_entry = MockConfigEntry(domain=DOMAIN, data={"mac": "00:03:50:00:00:0c"})
+    err_entry.add_to_hass(hass)
+    for exc in (
+        HomeAssistantError("read failed"),
+        UnsupportedStorageVersionError("k", 9, 8),
+        OSError("io error"),
+    ):
+        with patch.object(_ProfileProbeStorage, "async_load", side_effect=exc):
+            assert await async_has_cover_profiles(hass, err_entry.entry_id) is False
+
+    # Concurrent CoverProfileStore.load() holding store.lock serializes with async_has_cover_profiles().
+    race_entry = plant.entries[0]
+    race_store = get_store(hass, race_entry.entry_id)
+    race_store.loaded = False
+    race_store._has_profiles = None
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    orig_store_load = race_store.store.async_load
+
+    async def slow_load():
+        entered.set()
+        await release.wait()
+        return await orig_store_load()
+
+    with (
+        patch.object(race_store.store, "async_load", side_effect=slow_load),
+        patch.object(_ProfileProbeStorage, "async_load", side_effect=AssertionError("should use loaded store")),
+    ):
+        async def run_load():
+            async with race_store.lock:
+                await race_store.load()
+
+        load_task = asyncio.create_task(run_load())
+        await entered.wait()
+        probe_task = asyncio.create_task(async_has_cover_profiles(hass, race_entry.entry_id))
+        await asyncio.sleep(0)
+        assert not probe_task.done()
+        release.set()
+        await load_task
+        assert await probe_task is False
+
+    # Cache stays consistent across commit_profiles (add/delete) and remove_entry.
+    created = await write_profile(hass, message(plant))
+    assert cached_has_profiles(hass, race_entry.entry_id) is True
+    assert await async_has_cover_profiles(hass, race_entry.entry_id) is True
+    profile_id = created["assigned_profile_id"]
+    await write_profile(hass, message(plant, 1, action="assign", profile_id=None))
+    await write_profile(hass, message(plant, 2, action="delete", profile_id=profile_id))
+    assert cached_has_profiles(hass, race_entry.entry_id) is False
+    assert await async_has_cover_profiles(hass, race_entry.entry_id) is False
+    await remove_entry(hass, race_entry.entry_id)
+    assert cached_has_profiles(hass, race_entry.entry_id) is None
+
+    # Real on-disk storage files (bypassing hass_storage): valid, missing, non-dict, future, corrupt.
+    storage_dir = tmp_path / ".storage"
+    storage_dir.mkdir()
+    with patch.object(hass.config, "path", side_effect=lambda *parts: str(tmp_path.joinpath(*parts))):
+        missing_probe = _ProfileProbeStorage(hass, 8, "missing_probe", read_only=True)
+        assert await missing_probe._async_load_data() is None
+        assert not (storage_dir / "missing_probe").exists()
+
+        (storage_dir / "v4_probe").write_text(
+            json.dumps({"version": 4, "data": {"profiles": {"p1": {"name": "Old"}}}}),
+            encoding="utf-8",
+        )
+        v4_data = await _ProfileProbeStorage(hass, 8, "v4_probe", read_only=True)._async_load_data()
+        assert v4_data == {"profiles": {"p1": {"name": "Old"}}}
+        assert json.loads((storage_dir / "v4_probe").read_text(encoding="utf-8"))["version"] == 4
+
+        (storage_dir / "list_probe").write_text("[]", encoding="utf-8")
+        assert await _ProfileProbeStorage(hass, 8, "list_probe", read_only=True)._async_load_data() is None
+
+        (storage_dir / "corrupt_probe").write_text("{not valid json", encoding="utf-8")
+        with pytest.raises(HomeAssistantError):
+            await _ProfileProbeStorage(hass, 8, "corrupt_probe", read_only=True)._async_load_data()
+        # Probe never renames corrupt files on disk.
+        assert (storage_dir / "corrupt_probe").exists()
 
 
 async def test_delete_profile_protects_disabled_and_prunes_removed_orphans(hass, plant):
