@@ -204,6 +204,7 @@ class _BusMutations:
     """Hardware and decoder mutations actually issued during announcement preparation."""
 
     touched_envs: set[str] = field(default_factory=set)
+    disconnected_envs: set[str] = field(default_factory=set)
     unmuted_decoders: list[str] = field(default_factory=list)
     silenced_zones: set[str] = field(default_factory=set)
     woken_zones: set[str] = field(default_factory=set)
@@ -1891,8 +1892,12 @@ class AnnouncementCoordinator:
                         async def _send_prepare(
                             cmd: OWNSoundDiffusionCommand,
                             z: MyHOMEMediaPlayer = zone,
+                            e: str = env,
                         ) -> Any:
-                            return await self._async_send_frame(z, cmd, futures)
+                            written = await self._async_send_frame(z, cmd, futures)
+                            mutations.touched_envs.add(e)
+                            mutations.disconnected_envs.add(e)
+                            return written
 
                         await async_send_who22_route(
                             _send_prepare,
@@ -1901,7 +1906,7 @@ class AnnouncementCoordinator:
                             routing_recent=self._runtime.routing_recent,
                             who22_disconnect_echoes=self._runtime.who22_disconnect_echoes,
                         )
-                        mutations.touched_envs.add(env)
+                        mutations.disconnected_envs.discard(env)
                         label = zone._source_label(decoder_source)
                         for snap in snapshots.values():
                             if snap.environment == env:
@@ -2153,7 +2158,9 @@ class AnnouncementCoordinator:
                 default=None,
             )
             orig_src = best_snap.source_num if best_snap is not None else None
-            if orig_src is not None and orig_src != decoder_source:
+            if orig_src is not None and (
+                orig_src != decoder_source or env in mutations.disconnected_envs
+            ):
                 env_zone = next(
                     (
                         hw

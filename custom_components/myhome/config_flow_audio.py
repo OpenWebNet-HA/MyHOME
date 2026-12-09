@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import typing
+from collections.abc import Mapping
 
 import voluptuous as vol
 from homeassistant.helpers import entity_registry as er
@@ -80,6 +81,20 @@ class OptionsFlowAudioMixin:
             # Only two-digit amplifiers (01-99) have an environment digit
             if len(zone) == 2 and zone.isdigit():
                 environments.add(zone[0])
+        raw_options = getattr(self, "options", None)
+        opts = (
+            raw_options
+            if raw_options is not None
+            else getattr(self.config_entry, "options", None)
+        )
+        stored_defaults = (
+            opts.get(CONF_SOURCE_DEFAULTS) if isinstance(opts, Mapping) else None
+        )
+        if isinstance(stored_defaults, Mapping):
+            for env_key in stored_defaults:
+                env_str = str(env_key).strip()
+                if len(env_str) == 1 and "1" <= env_str <= "9":
+                    environments.add(env_str)
         environments.discard("0")
         return sorted(environments)
 
