@@ -2552,3 +2552,291 @@ async def test_async_send_who22_route_coalesce_does_not_slide_window() -> None:
         assert len(sent) == 4
         assert routing_recent["*22*1#4#1*2#2##"] == 108.1
 
+
+@pytest.mark.asyncio
+async def test_options_flow_preserves_who22_source_defaults_across_reload_learning_and_unload(
+    hass: HomeAssistant,
+) -> None:
+    """PR #1081 Round-3 MEDIUM #1: saved CONF_SOURCE_DEFAULTS survive reload, dynamic learning, and unload."""
+    from homeassistant.data_entry_flow import FlowResultType
+
+    from custom_components.myhome.config_flow import MyhomeOptionsFlowHandler
+    from custom_components.myhome.const import CONF_SOURCE_DEFAULT_FIELD
+
+    ent_reg = er.async_get(hass)
+
+    # 1. Post-reload on 2-channel F441 (3#7#5): output_area=1 was saved before reload,
+    #    now _who22_output_area is None until next bus frame -> env "1" must stay in form & options!
+    entry_reload = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_HOST: SYNTHETIC_HOST,
+            CONF_PORT: 20000,
+            CONF_PASSWORD: "12345",
+            CONF_MAC: SYNTHETIC_MAC,
+            CONF_NAME: "MyHomeServer1",
+        },
+        options={CONF_SOURCE_DEFAULTS: {"1": 2}},
+        entry_id="cfg_who22_r3_reload",
+        unique_id=SYNTHETIC_MAC,
+    )
+    entry_reload.add_to_hass(hass)
+    gw = _make_gateway()
+    runtime = MyHOMERuntimeData(gateway=gw)
+    entry_reload.runtime_data = runtime
+    z75 = _make_who22_zone(
+        hass, gw, where="75", output_area=None, entry=entry_reload, runtime=runtime
+    )
+    ent_reg.async_get_or_create(
+        "media_player", DOMAIN, str(z75.unique_id), config_entry=entry_reload
+    )
+
+    flow_reload = MyhomeOptionsFlowHandler(entry_reload)
+    flow_reload.hass = hass
+    form = await flow_reload.async_step_init()
+    assert form["type"] == FlowResultType.FORM
+    assert flow_reload._audio_environments() == ["1", "7"]
+    schema_keys = {str(k) for k in form["data_schema"].schema}
+    assert CONF_SOURCE_DEFAULT_FIELD.format("1") in schema_keys
+    assert CONF_SOURCE_DEFAULT_FIELD.format("7") in schema_keys
+
+    with patch.object(hass.config_entries, "async_reload", return_value=True):
+        saved = await flow_reload.async_step_user(
+            {
+                "address": SYNTHETIC_HOST,
+                "password": "12345",
+                "command_worker_count": 2,
+                "generate_events": False,
+                CONF_SOURCE_DEFAULT_FIELD.format("1"): "2",
+                CONF_SOURCE_DEFAULT_FIELD.format("7"): "none",
+            }
+        )
+    assert saved["type"] == FlowResultType.CREATE_ENTRY
+    assert saved["data"][CONF_SOURCE_DEFAULTS] == {"1": 2}
+
+    # 2. Pre-learning fallback wipe: user saved default for env "7", then z75 learns output_area=1.
+    #    Env "7" must stay visible until the user explicitly clears it to "none".
+    entry_learned = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_HOST: SYNTHETIC_HOST,
+            CONF_PORT: 20000,
+            CONF_PASSWORD: "12345",
+            CONF_MAC: SYNTHETIC_MAC_2,
+            CONF_NAME: "MyHomeServer1",
+        },
+        options={CONF_SOURCE_DEFAULTS: {"7": 2}},
+        entry_id="cfg_who22_r3_learned",
+        unique_id=SYNTHETIC_MAC_2,
+    )
+    entry_learned.add_to_hass(hass)
+    gw2 = _make_gateway(mac=SYNTHETIC_MAC_2)
+    runtime2 = MyHOMERuntimeData(gateway=gw2)
+    entry_learned.runtime_data = runtime2
+    z75_learned = _make_who22_zone(
+        hass, gw2, where="75", output_area=1, entry=entry_learned, runtime=runtime2
+    )
+    ent_reg.async_get_or_create(
+        "media_player", DOMAIN, str(z75_learned.unique_id), config_entry=entry_learned
+    )
+
+    flow_learned = MyhomeOptionsFlowHandler(entry_learned)
+    flow_learned.hass = hass
+    assert flow_learned._audio_environments() == ["1", "7"]
+    flow_learned.options = dict(entry_learned.options)
+    flow_learned._persist_audio_options(
+        {
+            CONF_SOURCE_DEFAULT_FIELD.format("1"): "none",
+            CONF_SOURCE_DEFAULT_FIELD.format("7"): "none",
+        }
+    )
+    assert flow_learned.options[CONF_SOURCE_DEFAULTS] == {}
+    # Once explicitly cleared in self.options, env "7" must NOT be resurrected from config_entry.options
+    assert flow_learned._audio_environments() == ["1"]
+
+    # 3. Unloaded/retrying entry (runtime is None) with Area-0 3#0#6 and saved default on env "2"
+    #    (plus invalid keys filtered out and non-mapping CONF_SOURCE_DEFAULTS tolerated).
+    mac_unloaded = "00:03:50:00:22:03"
+    entry_unloaded = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_MAC: mac_unloaded},
+        options={CONF_SOURCE_DEFAULTS: {"2": 1, "0": 3, "10": 1, "bad": 2}},
+        entry_id="cfg_who22_r3_unloaded",
+        unique_id=mac_unloaded,
+    )
+    entry_unloaded.add_to_hass(hass)
+    ent_reg.async_get_or_create(
+        "media_player", DOMAIN, f"{mac_unloaded}-22-06#22", config_entry=entry_unloaded
+    )
+    flow_unloaded = MyhomeOptionsFlowHandler(entry_unloaded)
+    flow_unloaded.hass = hass
+    assert flow_unloaded.options is None
+    assert flow_unloaded._audio_environments() == ["2"]
+
+    flow_unloaded.options = {CONF_SOURCE_DEFAULTS: "not-a-mapping"}
+    assert flow_unloaded._audio_environments() == []
+
+
+@pytest.mark.asyncio
+async def test_who22_announce_partial_route_failure_restores_matrix_source(
+    hass: HomeAssistant,
+) -> None:
+    """PR #1081 Round-3 LOW #2: WHO=22 disconnect frame 1 marks env touched/disconnected so restore reconnects it."""
+    gw = _make_gateway()
+    pool = DecoderPool(hass, {"media_player.cast_1": 1})
+    runtime = MyHOMERuntimeData(gateway=gw, decoder_pool=pool)
+    coord = AnnouncementCoordinator(hass, runtime, entry_title="MyHomeServer1")
+    runtime.announcement_coordinator = coord
+    opts = {
+        CONF_SOURCE_NAME.format(1): "Cast 1",
+        CONF_SOURCE_NAME.format(3): "FM Radio",
+    }
+    entry = MagicMock()
+    entry.entry_id = "entry_who22_r3_partial_route"
+    entry.data = {CONF_MAC: gw.mac}
+    entry.options = opts
+    entry.runtime_data = runtime
+
+    z75 = _make_who22_zone(
+        hass,
+        gw,
+        where="75",
+        output_area=1,
+        entity_id="media_player.living_75",
+        entry=entry,
+        runtime=runtime,
+    )
+    z76 = _make_who22_zone(
+        hass,
+        gw,
+        where="76",
+        output_area=1,
+        entity_id="media_player.kitchen_76",
+        entry=entry,
+        runtime=runtime,
+    )
+    hass.states.async_set("media_player.cast_1", MediaPlayerState.IDLE)
+
+    # 1. Frame 1 (*22*0#4#1*6##) succeeds, Frame 2 (*22*1#4#1*2#1##) raises -> orig_src (3) MUST be restored!
+    z75._attr_state = MediaPlayerState.ON
+    z75._attr_source = "FM Radio"
+    z76._attr_state = MediaPlayerState.OFF
+    z76._attr_source = None
+
+    sent_case1: list[str] = []
+    failed_once = False
+
+    async def _fail_frame2_case1(cmd: Any) -> asyncio.Future[float]:
+        nonlocal failed_once
+        raw = str(cmd)
+        sent_case1.append(raw)
+        if raw == "*22*1#4#1*2#1##" and not failed_once:
+            failed_once = True
+            raise RuntimeError("frame 2 failed")
+        return _done_future()
+
+    gw.send = AsyncMock(side_effect=_fail_frame2_case1)
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        pytest.raises(RuntimeError, match="frame 2 failed"),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=(z75.entity_id,),
+                media_content_id="http://ha:8123/local/bell.mp3",
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+    # Prepare sent disconnect + failed on connect; restore MUST re-route env 1 back to S3!
+    assert sent_case1 == [
+        "*22*0#4#1*6##",
+        "*22*1#4#1*2#1##",
+        "*22*0#4#1*6##",
+        "*22*1#4#1*2#3##",
+    ]
+
+    # 2. Adjacent case: orig_src == decoder_source (1), OFF target z75 forces WHO=22 route on env 1,
+    #    Frame 1 disconnects env 1 (leaving co-env ON z76 silent), Frame 2 raises -> MUST restore S1!
+    z75._attr_state = MediaPlayerState.OFF
+    z75._attr_source = "Cast 1"
+    z76._attr_state = MediaPlayerState.ON
+    z76._attr_source = "Cast 1"
+
+    sent_case2: list[str] = []
+    failed_once_2 = False
+
+    async def _fail_frame2_case2(cmd: Any) -> asyncio.Future[float]:
+        nonlocal failed_once_2
+        raw = str(cmd)
+        sent_case2.append(raw)
+        if raw == "*22*1#4#1*2#1##" and not failed_once_2:
+            failed_once_2 = True
+            raise RuntimeError("frame 2 failed same src")
+        return _done_future()
+
+    gw.send = AsyncMock(side_effect=_fail_frame2_case2)
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        pytest.raises(RuntimeError, match="frame 2 failed same src"),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=(z75.entity_id,),
+                media_content_id="http://ha:8123/local/bell.mp3",
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+    # After prepare's wake + disconnect + failed connect, restore reconnects env 1 to S1 and turns OFF z75.
+    assert sent_case2.count("*22*1#4#1*2#1##") == 2
+    assert "*22*0#4#0*3#7#5##" in sent_case2
+
+    # 3. Frame 1 (*22*0#4#1*6##) raises BEFORE queuing -> env 1 untouched, no restore route sent!
+    z75._attr_state = MediaPlayerState.ON
+    z75._attr_source = "FM Radio"
+    z76._attr_state = MediaPlayerState.OFF
+    z76._attr_source = None
+
+    sent_case3: list[str] = []
+
+    async def _fail_frame1(cmd: Any) -> asyncio.Future[float]:
+        raw = str(cmd)
+        sent_case3.append(raw)
+        if raw == "*22*0#4#1*6##":
+            raise RuntimeError("frame 1 failed")
+        return _done_future()
+
+    gw.send = AsyncMock(side_effect=_fail_frame1)
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        pytest.raises(RuntimeError, match="frame 1 failed"),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=(z75.entity_id,),
+                media_content_id="http://ha:8123/local/bell.mp3",
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+    assert sent_case3 == ["*22*0#4#1*6##"]
+    for z in (z75, z76):
+        z._cancel_auto_off()
+        z._cancel_pending_off()
+

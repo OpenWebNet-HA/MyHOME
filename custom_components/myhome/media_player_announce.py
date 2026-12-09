@@ -212,6 +212,7 @@ class _BusMutations:
     """Hardware and decoder mutations actually issued during announcement preparation."""
 
     touched_envs: set[str] = field(default_factory=set)
+    disconnected_envs: set[str] = field(default_factory=set)
     unmuted_decoders: list[str] = field(default_factory=list)
     silenced_zones: set[str] = field(default_factory=set)
     woken_zones: set[str] = field(default_factory=set)
@@ -2059,22 +2060,32 @@ class AnnouncementCoordinator:
                 woke_or_routed = True
                 if leader._uses_who22_commands():
                     for env, zone in envs_to_route:
-                        mutations.touched_envs.add(env)
-                        label = zone._source_label(decoder_source)
-                        for snap in snapshots.values():
-                            if snap.environment == env:
-                                co_zone = self._runtime.media_players.get(
-                                    self._resolve_zone_id(snap.entity_id)
-                                )
-                                if co_zone is not None:
-                                    co_zone._attr_source = label
-                                    co_zone._confirmed_hw_source = None
+                        frame_count = 0
 
                         async def _send_prepare(
                             cmd: OWNSoundDiffusionCommand,
                             z: MyHOMEMediaPlayer = zone,
+                            e: str = env,
                         ) -> Any:
-                            written = await self._async_send_frame(z, cmd, futures)
+                            nonlocal frame_count
+                            first_frame = frame_count == 0
+                            frame_count += 1
+                            mutations.touched_envs.add(e)
+                            mutations.disconnected_envs.add(e)
+                            for snap in snapshots.values():
+                                if snap.environment == e:
+                                    co_zone = self._runtime.media_players.get(
+                                        self._resolve_zone_id(snap.entity_id)
+                                    )
+                                    if co_zone is not None:
+                                        co_zone._confirmed_hw_source = None
+                            try:
+                                written = await self._async_send_frame(z, cmd, futures)
+                            except Exception:
+                                if first_frame:
+                                    mutations.touched_envs.discard(e)
+                                    mutations.disconnected_envs.discard(e)
+                                raise
                             if isinstance(written, asyncio.Future):
                                 wake_route_futures.append(written)
                             return written
@@ -2086,6 +2097,15 @@ class AnnouncementCoordinator:
                             routing_recent=self._runtime.routing_recent,
                             who22_disconnect_echoes=self._runtime.who22_disconnect_echoes,
                         )
+                        mutations.disconnected_envs.discard(env)
+                        label = zone._source_label(decoder_source)
+                        for snap in snapshots.values():
+                            if snap.environment == env:
+                                co_zone = self._runtime.media_players.get(
+                                    self._resolve_zone_id(snap.entity_id)
+                                )
+                                if co_zone is not None:
+                                    co_zone._attr_source = label
                 else:
                     source_frame = f"*16*3*{100 + decoder_source}##"
                     recent_src_ts = self._runtime.routing_recent.get(source_frame)
@@ -2462,7 +2482,9 @@ class AnnouncementCoordinator:
                 default=None,
             )
             orig_src = best_snap.source_num if best_snap is not None else None
-            if orig_src is not None and orig_src != decoder_source:
+            if orig_src is not None and (
+                orig_src != decoder_source or env in mutations.disconnected_envs
+            ):
                 env_zone = next(
                     (
                         hw
