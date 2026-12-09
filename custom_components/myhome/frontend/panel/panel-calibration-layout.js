@@ -72,6 +72,18 @@ export const layout = {
 export const BAR_GAP = 16;
 const watched = new WeakSet();
 let observer = null;
+// The bars measured so far (dropped once out of the page), measured again when a web font arrives late: its labels
+// change width with it, and chips measured on the fallback font could wrap (their touch bands then overlap).
+const measured = new Set();
+let fontsWatched = false;
+function watchFonts() {
+  const fonts = globalThis.document?.fonts;
+  if (fontsWatched || typeof fonts?.addEventListener !== "function") return;
+  fontsWatched = true;
+  fonts.addEventListener("loadingdone", () => {
+    for (const bar of measured) if (bar.isConnected) fitBar(bar); else measured.delete(bar);
+  });
+}
 
 function fitBar(bar) {
   // The wizard's list (A-01) always has the two
@@ -90,8 +102,10 @@ function fitBar(bar) {
 }
 
 export function fitBars(root) {
+  watchFonts();
   for (const bar of root?.querySelectorAll?.(".cal-filterbar") || []) {
     fitBar(bar);
+    measured.add(bar);
     if (typeof ResizeObserver !== "function" || watched.has(bar)) continue;
     // Measured in the next frame, so a bar changing its own state never re-enters the observer's delivery
     // («ResizeObserver loop completed with undelivered notifications»).

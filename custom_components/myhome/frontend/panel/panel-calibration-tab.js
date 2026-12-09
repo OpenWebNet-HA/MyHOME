@@ -1729,12 +1729,29 @@ export class CalibrationTab {
     // The wheel on the scrim never scrolls the list under it (the details, «Cambia profilo», the wizard).
     const unwheel = holdScrimScroll(dialog);
     this._undragOverlay = () => { undrag(); unscrim(); unwheel(); };
-    // Escape reaches the tab's keydown first; any other close request (Android's back) is the ✕ too.
-    dialog.addEventListener("cancel", (event) => { event.preventDefault(); if (!this._escaped) this._overlayExit(); });
+    const show = () => { try { dialog.showModal(); } catch { dialog.setAttribute("open", ""); } };
+    // Escape reaches the tab's keydown first; any other close request (Android's back) is the ✕ too. A cancel that
+    // cannot be prevented (Chrome's second close request with no real gesture in between) closes the dialog right
+    // after: its ✕ is asked once, here, not again on `close`.
+    dialog.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      if (!event.cancelable) this._overlayAsked = dialog;
+      if (!this._escaped) this._overlayExit();
+    });
+    // Closed by the browser, not by the tab (`_dropOverlay` lets it go first): the frame never stays shut with its
+    // content alive. Open again, unless already on its way out, then the ✕ of what it holds, as its Escape: with the
+    // motor on the Stop and S-01, otherwise that screen's own exit (its question in view, or the list).
+    dialog.addEventListener("close", () => {
+      const asked = this._overlayAsked === dialog, frame = () => dialog.isConnected && [this._flow, this._pageDialog].includes(dialog);
+      this._overlayAsked = null;
+      if (!frame()) return;
+      if (!dialog.open && !dialog.classList.contains("is-leaving")) show();
+      if (!asked) this._overlayExit();
+    });
     this._context.host.append(dialog);
     // Nothing for the dialog to give the focus back to when it closes (Safari scrolled the page to it).
     releaseFocus(this._context.host);
-    try { dialog.showModal(); } catch { dialog.setAttribute("open", ""); }
+    show();
     return dialog;
   }
 
@@ -2069,6 +2086,8 @@ export class CalibrationTab {
 
   /** The flow is over: its dialog and its history entry go (unless what opens next keeps it), the list is the tab's view again. */
   _leaveFlow({ keepLayer = false, keepFrame = false } = {}) {
+    // A session's news queued for the wizard goes with it (the way back to the list reads everything again).
+    if (this._mode.kind === "wizard") for (const row of this._rows.values()) { clearTimeout(row.sessionTimer); row.sessionTimer = null; }
     this._mode = { kind: "list" };
     if (!keepLayer) this._layerPop();
     if (keepFrame) this._flow = null; else this._closeFlowDialog();
@@ -2134,7 +2153,12 @@ export class CalibrationTab {
     this._layer = null;
     if (this._mode.kind === "wizard") {
       this._flowExit();
-      // Still open (the wizard asks «Esci senza salvare?»): it keeps an entry for the next Back (not while it fades out).
+      // Leaving already (the session cancelled on the way out, the wizard closes by itself): no new entry, so a Back
+      // goes back once; one only if the wizard stays open after all (the cancel refused).
+      const dropping = this._wizard?.isDropping?.();
+      if (dropping) { Promise.resolve(dropping).then((closed) => { if (!closed && this._mode.kind === "wizard") this._layerPush(); }); return; }
+      // Still open (the wizard asks «Esci senza salvare?», or shows S-01 after its Stop): it keeps an entry for the next
+      // Back (not while it fades out).
       if (this._mode.kind !== "list" && !this._flow?.classList.contains("is-leaving")) this._layerPush();
     } else if (this._page || this._assign) this._closePage();
   }
@@ -2230,6 +2254,9 @@ export class CalibrationTab {
     dialog.querySelector(".cal-dialog-close").onclick = () => this._dialogDone();
     dialog.querySelector(".cal-dialog-x").onclick = () => this._dialogDone();
     dialog.oncancel = (event) => { event.preventDefault(); this._dialogDone(); };
+    // Closed by the browser (a cancel it would not let us prevent): the same way out, never a shut dialog still
+    // holding the page under it. Its own close (`_closeDialog`) has let it go first.
+    dialog.addEventListener("close", () => { if (this._dialog === dialog && !dialog.classList.contains("is-leaving")) this._dialogDone(); });
     // A sheet of ours closes on its scrim only while closing costs nothing (`data-closable`, the same
     // predicate as its handle and its drag: «Cambia profilo» with no new choice made). The maintainer's hosted views keep
     // their own rule: a click on the backdrop (outside the dialog's box) closes them as Escape does, applying nothing.

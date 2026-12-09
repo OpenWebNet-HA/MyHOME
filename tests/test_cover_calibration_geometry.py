@@ -28,7 +28,12 @@ from custom_components.myhome.cover_calibration_fit import (
     winding,
 )
 from custom_components.myhome.cover_calibration_geometry import READING_TOLERANCE_CM
-from custom_components.myhome.cover_profiles import ProfileError, get_store, read_profile
+from custom_components.myhome.cover_profiles import (
+    ProfileError,
+    commit_profiles,
+    get_store,
+    read_profile,
+)
 from tests.test_cover_profiles import plant as plant_fixture
 from tests.test_panel_cover_calibration import act, bus
 
@@ -160,6 +165,27 @@ async def test_basic_measurement_atomic_save_runtime_provenance_and_no_accuracy(
     assert cal.cover._motion.position.height == pytest.approx(.375)
     assert cal.session.store.data["revision"] == 1
     assert cal.session.store.calibration is None
+
+
+async def test_a_new_profile_without_a_name_is_named_after_its_cover_and_a_write_elsewhere_is_no_conflict(hass, geometry):
+    """As the timing session's save: no name, the cover's; another cover's travel written while the save waits for the lock."""
+    cal = geometry
+    await review(cal)
+    store, other = cal.session.store, cal.plant.covers[1].unique_id
+    async with store.lock:
+        pending = asyncio.create_task(act(cal, "save"))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        data = copy.deepcopy(store.data)
+        data["covers"][other] = {"travel_cm": 150}
+        await commit_profiles(hass, store, cal.session.entry_id, data, [])
+    result = await pending
+    assert result["phase"] == "saved"
+    profile_id = store.data["assignments"][cal.cover.unique_id]
+    name = store.data["profiles"][profile_id]["name"]
+    assert name and name == cal.session.profile_name({}), "the cover's name, never an empty one"
+    assert result["saved_profile_id"] == profile_id
+    assert store.data["covers"][other] == {"travel_cm": 150}
 
 
 async def test_lift_waits_for_both_write_and_stop_even_when_echo_arrives_first(geometry):

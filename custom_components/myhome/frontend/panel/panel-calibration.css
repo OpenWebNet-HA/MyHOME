@@ -90,6 +90,15 @@
    colour on a white row, a selected (tinted) row or a dark card. */
 @media (hover: hover) { .cal-chip:hover { background: color-mix(in srgb, var(--cal-chip) 18%, var(--panel-surface)); } }
 .cal-chip[aria-pressed="true"] { --cal-chip: var(--panel-accent); }
+/* On a touch screen a filter chip (the buttons, never the labels) answers the finger over 44 px: a transparent band
+   10 px above and below its 24 px (11 px past the padding box, inside the 1 px border). Nothing moves, and the bar's
+   own room (14 px and more above and below) keeps the band off the other controls. «Ordina per» beside them the same:
+   its invisible drop-down, over the whole chip, reaches 10 px above and below it. */
+@media (any-pointer: coarse) {
+  button.cal-chip { position: relative; }
+  button.cal-chip::before { content: ""; position: absolute; inset: -11px -1px; }
+  .cal-filterbar.is-chips label.cal-filterbar-sort select { inset: -11px -1px; width: auto; height: auto; }
+}
 /* On a selected or tinted row (A-01's chosen rows, a row of choices, a cover in progress)
    a chip keeps its coloured text and border on the card's own surface (white in light), never its tint over the row's
    tint; dark keeps the tinted chips. */
@@ -913,10 +922,10 @@ li[data-step-state="current"] > .wiz-step-label { font-weight: 600; }
 .wiz-sheet.is-leaving { animation: wiz-scrim-out 220ms ease-in forwards; }
 @media (prefers-reduced-motion: reduce) { .wiz-sheet, .wiz-sheet .wiz-sheet-card { animation: none !important; } }
 .wiz-dialog { align-items: center; justify-content: center; padding: 20px; }
-/* Dialogs: centred cards 560 px wide, 24 px inside, the buttons on the right; as
+/* Dialogs: centred cards 480 px wide (the wizard's buttons' own width), 24 px inside, the buttons on the right; as
    sheets (phone, landscape) a handle on top, the title with ✕, the buttons stacked with the primary first (phone) or
    side by side (landscape, the sheet 560 px wide and centred). */
-.wiz-dialog-card { box-sizing: border-box; width: min(100%, 560px); padding: 24px; border-radius: 18px; background: var(--panel-surface); box-shadow: var(--panel-shadow-hover); }
+.wiz-dialog-card { box-sizing: border-box; width: min(100%, 480px); padding: 24px; border-radius: 18px; background: var(--panel-surface); box-shadow: var(--panel-shadow-hover); }
 .wiz-dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 0 8px; }
 .wiz-dialog-card h4 { margin: 0; font-size: var(--cal-fs-18); }
 .wiz-dialog-x, .cal-dialog-x { display: inline-flex; flex: none; width: 44px; min-width: 44px; height: 44px; min-height: 44px; padding: 0; margin: -10px -10px -10px 0;
@@ -937,9 +946,15 @@ dialog.cal-dialog .dialog-icon { display: none; }
 /* The title band as much above as below (it was 24 px above, 12 px below: the card's inset on a band). */
 dialog.cal-dialog .dialog-head { justify-content: space-between; padding-block: 18px; }
 .wiz-dialog-card .actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: end; margin-top: 16px; }
-/* "Calibration in progress": wide enough on desktop for its three buttons on one row (Figma S-08b, 592 px). */
-.wiz-nav-dialog .wiz-dialog-card { width: min(100%, 592px); box-sizing: border-box; }
-@media (min-width: 512px) { .wiz-nav-dialog .wiz-dialog-card .actions { flex-wrap: nowrap; } }
+/* "Calibration in progress": 480 px as the other dialog, its three buttons stacked as wide as the card, one label per
+   line, centred: «Continua la calibrazione» on top, «Esci e riprendi dopo», «Esci senza salvare» at the bottom, in
+   the centred card, the landscape sheet and the phone's sheet alike. In the DOM in that order (`column`), so Tab goes
+   down the stack as it reads. */
+.wiz-nav-dialog .wiz-dialog-card .actions { flex-direction: column; }
+@media (min-width: 512px) {
+  .wiz-nav-dialog .wiz-dialog-card .actions { align-items: stretch; flex-wrap: nowrap; }
+  .wiz-nav-dialog .wiz-dialog-card .actions button { width: 100%; justify-content: center; white-space: nowrap; }
+}
 /* S-08: "Exit without saving" as red text beside the primary, both on the right, as the dialogs above. */
 .wiz-leave { color: var(--cal-red-ink); border: 1px solid var(--cal-red-ink); background: transparent; box-shadow: none; }
 @media (hover: hover) { .wiz-leave:hover { background: color-mix(in srgb, var(--panel-error) 8%, transparent); } }
@@ -1055,11 +1070,12 @@ dialog.cal-dialog .dialog-head { justify-content: space-between; padding-block: 
 }
 /* A window under 500 px high (a landscape phone) keeps the bands of its width: the dialogs and
    the confirmations centred, within the window less 8 px above and below, their body scrolling; the maintainer's view
-   keeps its title row tight. */
+   keeps its title row tight. The wizard's two dialogs keep their 560 px there (fewer lines of text, a lower card), 8 px
+   off the window's edges when centred (below, with the flows); the phone's sheet stays on the bottom edge. */
 @media (max-height: 499px) {
   dialog.cal-dialog { max-height: calc(100vh - 16px); max-height: calc(100dvh - 16px); }
   dialog.cal-dialog:has(.calibration-safety-actions) .dialog-head { padding-block: 8px; }
-  .wiz-dialog { padding-block: 8px; }
+  .wiz-dialog-card { width: min(100%, 560px); }
   .wiz-dialog .wiz-dialog-card { max-height: 100%; overflow-y: auto; overscroll-behavior: contain; }
 }
 /* ONE recipe for every note and notice of the calibration list, the wizard and
@@ -1510,6 +1526,7 @@ dialog.cal-flow.is-leaving::backdrop { animation: wiz-scrim-out 160ms ease-in fo
 @media (min-width: 512px) and (max-height: 499px) {
   dialog.cal-flow::before, dialog.cal-flow::after { flex: 1 1 0; }
   .cal-flow-box { height: calc(100% - 16px); }
+  .wiz-dialog { padding-block: 8px; }
 }
 /* Medium: the 880 px dialog, the header across without «Passi» nor segments (a hairline under it), the steps column of
    260 px (white, a hairline on its right; a flat list with the state marks and the values under each step, the current
@@ -1721,7 +1738,7 @@ dialog.cal-dialog.cal-sheet .cal-assign-rows small { font-size: var(--cal-fs-14)
 .cal-travel-unit { font-weight: 400; color: var(--panel-text-2); }
 .cal-inline-below { flex: 1 0 100%; display: grid; gap: var(--cal-sp-8); justify-items: end; padding-block: 0 var(--cal-sp-10); }
 .cal-travel-buttons { display: inline-flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--cal-sp-8); }
-.cal-travel-confirm { margin: 0; font-weight: 400; text-align: start; justify-self: stretch; color: var(--panel-text); }
+.cal-travel-confirm { margin: 0; font-weight: 400; text-align: start; justify-self: stretch; color: var(--primary-text-color); }
 .cal-travel-error { margin: 0; font-weight: 400; text-align: start; justify-self: stretch; }
 
 /* An action of the flows may carry its icon (A-34's «Perfeziona» with the tape measure). */
@@ -1731,7 +1748,7 @@ dialog.cal-dialog.cal-sheet .cal-assign-rows small { font-size: var(--cal-fs-14)
    it was measured on in evidence (the text's colour, 500), the rest of the line as it was. */
 .cal-page-profile-head:has(.cal-page-role) { gap: 7px; }
 .cal-page-profile-head .cal-page-role { margin: 0; font-size: var(--cal-fs-12); line-height: var(--cal-lh-12); font-weight: 400; color: var(--panel-text-2); }
-.cal-page-profile-head .cal-page-role strong, .cal-assign-page .cal-assign-measured strong { font-weight: 500; color: var(--panel-text); }
+.cal-page-profile-head .cal-page-role strong, .cal-assign-page .cal-assign-measured strong { font-weight: 500; color: var(--primary-text-color); }
 /* «Seguito da»: the label at the top on the left, the covers one under another at the right, on every window. */
 .cal-pairs > .cal-pairs-followers { align-items: flex-start; padding-block: var(--cal-sp-10); }
 .cal-followers { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; text-align: end; }
@@ -1779,7 +1796,7 @@ dialog :is(.cal-pairs > div, .wiz-field, input, select) { scroll-margin-block: v
 /* «da misurare» under «Tempo lamelle»: amber (dark on a light card, light on a dark one) with its dot. */
 .cal-measure-caption.is-todo { display: inline-flex; align-items: center; gap: var(--cal-sp-4); color: color-mix(in srgb, var(--panel-warning, #ffa600) 55%, var(--primary-text-color, #182b37)); }
 .cal-todo-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--panel-warning, #ffa600); }
-/* As wide as its longest choice in either language («Non indicato» / "Not said") plus the room the shell keeps
+/* As wide as its longest choice in either language («Non indicato» / "Not set") plus the room the shell keeps
    for its arrow (34 px), so no text ever runs under the arrow; 32 px high, as the travel's field. */
 .cal-inline-field select { box-sizing: border-box; height: 32px; min-height: 0; min-width: calc(12ch + 34px + var(--cal-sp-8)); margin: -6px 0;
   padding: 0 34px 0 var(--cal-sp-8); font: inherit; font-weight: 500; }
@@ -1917,7 +1934,7 @@ details.cal-fold.is-closing[open] > summary .cal-help-chevron { transform: none;
 .cal-profile-text { display: grid; gap: 2px; min-width: 0; }
 .cal-profile-name { font-size: var(--cal-fs-16); line-height: var(--cal-lh-16); font-weight: 600; overflow-wrap: anywhere; }
 .cal-page-profile-head .cal-profile-text .cal-page-role { font-size: var(--cal-fs-14); line-height: var(--cal-lh-14); color: var(--panel-text-2); }
-.cal-page-profile-head .cal-page-role strong { font-weight: 500; color: var(--panel-text); }
+.cal-page-profile-head .cal-page-role strong { font-weight: 500; color: var(--primary-text-color); }
 .cal-page-profile-head + .cal-page-link { border-top: 1px solid var(--panel-border); }
 /* «Dettagli»: the table's box as a card of its own; «Ultima verifica» without one says so in grey. */
 .cal-page .cal-page-compare > .cal-compare { padding-top: var(--cal-sp-8); }

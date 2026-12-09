@@ -23,6 +23,11 @@ describe("bands, sheets and menus", async () => {
     assert.match(sheet, /\.cal-flow-box \{ width: 100%; height: calc\(100% - var\(--cal-flow-safe-top\) - var\(--cal-sheet-strip\)\); border-radius: var\(--cal-r-14\) var\(--cal-r-14\) 0 0;/, "up to 511 px: the tendina");
     // A landscape phone (under 500 px high) gets the whole height but 8 px above and below.
     assert.match(cascadeCss, /@media \(min-width: 512px\) and \(max-height: 499px\) \{[^@]*\.cal-flow-box \{ height: calc\(100% - 16px\); \}/);
+    // The wizard's dialogs centred 8 px off a short window's edges; on a phone held sideways (511 px and less) the sheet
+    // stays on the bottom edge, flat, as its corners (no 8 px under it).
+    const block = (head) => { const from = cascadeCss.slice(cascadeCss.indexOf(head)); return from.slice(0, from.indexOf("\n}")); };
+    assert.match(block("@media (min-width: 512px) and (max-height: 499px) {"), /\.wiz-dialog \{ padding-block: 8px; \}/);
+    assert.doesNotMatch(block("@media (max-height: 499px) {"), /\.wiz-dialog \{ padding/, "never on the phone's sheet");
     // The shell fills the fixed height: the content scrolls between the header and the footer, which never move.
     assert.match(cascadeCss, /\.cal-flow \.wiz \{ flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0;/);
     assert.match(cascadeCss, /\.cal-flow \.wiz-frame, \.cal-flow \.wiz-columns \{ flex: 1 1 auto; min-height: 0; \}/);
@@ -512,7 +517,7 @@ describe("closing the wizard", async () => {
     radio.checked = true; radio.dispatchEvent(new Event("change", { bubbles: true })); await tick();
   }
 
-  test("closing costs nothing on A-02 and C-35 (✕, scrim, handle); during the runs ✕ asks first", async () => {
+  test("closing costs nothing on A-02 and C-35 (✕, scrim, handle); once a run is measured ✕ asks first", async () => {
     const context = await mount();
     const { backend, wiz, press } = context;
     await toBasic(context);
@@ -522,8 +527,58 @@ describe("closing the wizard", async () => {
     await press("run:open");
     await move(backend, { seconds: 3 });
     assert.equal(wiz().hasAttribute("data-closable"), false);
+    // At rest after the ascent (with the motor on, leaving stops the run and cancels without asking: its own test).
+    await press("endpoint");
     wiz().querySelector('.wiz-head [data-wiz="exit"]').click(); await tick();
     assert.equal(wiz().querySelector(".wiz-dialog:not([hidden])").getAttribute("role"), "alertdialog", "«Esci senza salvare?»");
+  });
+
+  test("the wizard's two dialogs: 480 px centred, «Calibrazione in corso» stacked on every width, the other in one row", () => {
+    /** The cascade as a window `width` × `height` reads it: the @media blocks it matches kept (their rules), the others dropped. */
+    const windowCss = (width, height, css = cascadeCss) => {
+      let out = "", from = 0;
+      for (let start = css.indexOf("@media", from); start >= 0; start = css.indexOf("@media", from)) {
+        const whole = block("@media", css.slice(start)), head = whole.slice(0, whole.indexOf("{"));
+        const fits = head.slice(6).split(",").some((part) => [...part.matchAll(/\(\s*([a-z-]+)\s*:\s*([^)]+?)\s*\)/g)].every(([, name, value]) =>
+          name === "min-width" ? width >= parseFloat(value) : name === "max-width" ? width <= parseFloat(value)
+            : name === "min-height" ? height >= parseFloat(value) : name === "max-height" ? height <= parseFloat(value) : false));
+        out += css.slice(from, start) + (fits ? windowCss(width, height, whole.slice(whole.indexOf("{") + 1, -1)) : "");
+        from = start + whole.length;
+      }
+      return out + css.slice(from);
+    };
+    const host = dom.window.document.createElement("div");
+    host.innerHTML = `<div class="wiz"><div class="wiz-dialog"><div class="wiz-dialog-card"><div class="actions"><button class="wiz-leave"></button><button class="primary"></button></div></div></div>
+      <div class="wiz-dialog wiz-nav-dialog"><div class="wiz-dialog-card"><div class="actions"><button class="primary"></button><button></button><button class="wiz-leave"></button></div></div></div></div>`;
+    const [question, nav] = host.querySelectorAll(".wiz-dialog");
+    const parts = (dialog) => [dialog.querySelector(".wiz-dialog-card"), dialog.querySelector(".actions"), dialog.querySelector(".actions button:not(.primary, .wiz-leave)") || dialog.querySelector(".primary")];
+    assert.ok(!/592px/.test(cascadeCss), "no 592 px card any more");
+    for (const [width, height, card] of [[1280, 800, "min(100%, 480px)"], [923, 800, "min(100%, 480px)"], [600, 800, "min(100%, 480px)"], [560, 800, "min(100%, 480px)"], [667, 375, "min(100%, 560px)"]]) {
+      const css = windowCss(width, height), at = `${width} × ${height}`;
+      for (const dialog of [question, nav]) assert.equal(winner(parts(dialog)[0], "width", css), card, `${at}: both cards ${card}`);
+      const [, navRow] = parts(nav), [, questionRow, questionButton] = parts(question);
+      // Stacked in the DOM's order (the primary first): what is seen is what Tab follows.
+      assert.equal(winner(navRow, "flex-direction", css), "column", `${at}: «Calibrazione in corso» stacked, the primary on top`);
+      assert.equal(winner(navRow, "align-items", css), "stretch", at);
+      assert.equal(winner(navRow, "flex-wrap", css), "nowrap", at);
+      for (const button of nav.querySelectorAll("button")) {
+        assert.equal(winner(button, "width", css), "100%", `${at}: as wide as the card`);
+        assert.equal(winner(button, "justify-content", css), "center", at);
+        assert.equal(winner(button, "white-space", css), "nowrap", `${at}: one line each`);
+      }
+      assert.notEqual(winner(questionRow, "flex-direction", css), "column-reverse", `${at}: «Vuoi chiudere senza salvare?» in one row`);
+      assert.equal(winner(questionRow, "justify-content", css), "end", `${at}: on the right`);
+      assert.notEqual(winner(questionButton, "width", css), "100%", at);
+    }
+    // The phone in portrait (and any window under 512 px wide): unchanged, both sheets full width with their buttons stacked.
+    for (const phone of [windowCss(375, 667), windowCss(420, 800), windowCss(480, 800)]) for (const dialog of [question, nav]) {
+      const [card, row, button] = parts(dialog);
+      assert.equal(winner(card, "width", phone), "100%");
+      // The primary on top in both: «Calibrazione in corso» has it first in the DOM, the other last (reversed).
+      assert.equal(winner(row, "flex-direction", phone), dialog === nav ? "column" : "column-reverse");
+      assert.equal(winner(button, "width", phone), "100%");
+    }
+    assert.equal(nav.querySelector(".actions button").className, "primary", "the primary first in the DOM");
   });
 });
 

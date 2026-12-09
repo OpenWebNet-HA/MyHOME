@@ -201,7 +201,7 @@ test("a row opens the cover's details over the list, on every window: the values
     item.querySelector(".cal-measure-value").textContent.replace(/\s+/g, " ").trim()]), [["Opening time", "22.4 s"], ["Closing time", "21.9 s"], ["Slat time", "4.4 s"]]);
   // «Panoramica», «Caratteristiche»: the travel and the slats under the times, a follower's own travel «· set
   // here»; no coefficients (they are in «Dettagli»).
-  assert.deepEqual(pairsOf(details), { "Curtain travel": `196${nb}cm · set here`, Slats: "Not said" });
+  assert.deepEqual(pairsOf(details), { "Curtain travel": `196${nb}cm · set here`, Slats: "Not set" });
   assert.deepEqual(Object.keys(pairsOf(details.querySelector(".cal-page-traits"))), ["Curtain travel", "Slats"]);
   // «Dettagli»: «Ultima calibrazione» (the date, «Come»), «Ultima verifica», who else uses the profile.
   await showTab(tab, "details");
@@ -507,7 +507,7 @@ test("a session in progress marks its cover, blocks new measurements and opens a
     reason: "owner_absent", sequence: 4, values: {}, recoverable: true, attached: false, owner_present: false, cover_index: 0, results: [],
     targets: [{ entity_id: "cover.bedroom", name: "Bedroom" }, { entity_id: "cover.living_one", name: "Living room shutter 1" }],
     next_step: { step: "next_cover", cover_index: 1, entity_id: "cover.living_one" } };
-  const { root, tab, subscriptions, calls } = await mount({ session });
+  const { root, tab, subscriptions, calls, panel } = await mount({ session });
   // Another tab's session (this tab does not own it): it is followed.
   // The row's action is one word, «Follow» (its whole label in its title); the notice names it as shown.
   assert.match(tab.querySelector(".cal-tab-busy").textContent, /follow it with «Follow», or cancel it from the ⋮ menu of its row/);
@@ -540,6 +540,15 @@ test("a session in progress marks its cover, blocks new measurements and opens a
   assert.ok(dialog.querySelector(".cal-resume-entity"), "the view's entity id line is marked, and hidden by the stylesheet");
   dialog.querySelector(".cal-dialog-x").click(); await tick();
   assert.equal(root.querySelector("#dialog-host dialog"), null);
+  // Closed by the browser (a cancel it would not let us prevent, then only `close`): the same way out, nothing left
+  // shut in the host and the page under it no longer held.
+  row(tab, "cover.bedroom").querySelector('[data-action="cal-tab-session"]').click(); await tick();
+  subscriptions.filter((item) => item.request.type === "myhome/cover_calibration/resume").at(-1).callback({ ...session, attachment: "reader", owner: false, read_only: true });
+  const again = root.querySelector("#dialog-host dialog.cal-dialog");
+  assert.equal(again.open, true);
+  again.close(); again.dispatchEvent(new Event("close")); await tick();
+  assert.equal(root.querySelector("#dialog-host dialog"), null, "no shut dialog left behind");
+  assert.equal(panel._calibrationTab._dialog, null);
 });
 
 test("an empty gateway explains which covers need calibration", async () => {
@@ -1176,6 +1185,17 @@ test("one filter and order bar for the list and A-01: chips and «Ordina per» f
   assert.equal(measure(list, 639, 430, 194), false, "one pixel short: the drop-downs");
   assert.equal(list.classList.contains("is-measuring"), false);
   assert.equal(measure(list, 450, 430, 0), true, "no order control (a table), only the chips count");
+  // A web font arriving after the first measure changes the labels' widths: the bars are measured again.
+  const fonts = new dom.window.EventTarget();
+  Object.defineProperty(document, "fonts", { configurable: true, value: fonts });
+  try {
+    assert.equal(measure(list, 640, 430, 194), true, "measured on the fallback font: the chips");
+    list.querySelector(".cal-tab-chips").getBoundingClientRect = () => ({ width: 470 });
+    fonts.dispatchEvent(new dom.window.Event("loadingdone"));
+    assert.equal(list.classList.contains("is-chips"), false, "the font made them wider: the drop-downs");
+  } finally {
+    delete document.fonts;
+  }
   assert.match(css, /@container caltab \(min-width: 1016px\) \{ \.cal-tab-filters \.cal-filterbar-sort \{ display: none; \} \}/);
   const chipSort = css.match(/\.cal-filterbar\.is-chips \.cal-filterbar-sort \{([^}]*)\}/)?.[1] || "";
   for (const part of ["height: 24px", "padding: 4px 8px 4px 10px", "gap: 6px", "border-radius: var(--cal-r-chip)", "font-size: var(--cal-fs-12)", "font-weight: 500"]) assert.ok(chipSort.includes(part), `the sort chip: ${part}`);

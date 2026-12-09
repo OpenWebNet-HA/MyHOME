@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { after, afterEach, describe, test } from "node:test";
 
 import { translations } from "../../custom_components/myhome/frontend/panel/panel-translations.js";
-import { dom, mount, move, refineCover, reset, tick } from "./wizard-harness.mjs";
+import { dom, mount, move, refineCover, reset, settle, tick, waitFor } from "./wizard-harness.mjs";
 
 afterEach(reset);
 after(() => dom.window.close());
@@ -151,6 +151,43 @@ describe("automatic runs and arrivals", async () => {
     ["the check's way to its end stop", { step: "top", check: { direction: "closing", target_cm: 80, planned_seconds: 10.4 } }, { ackReadings: true }, "wiz_T718"],
     ["the check's run up", { step: "check", check: { direction: "opening", target_cm: 80, planned_seconds: 10.4 } }, { ackReadings: true }, "wiz_T719"],
   ];
+
+  // Perfeziona's runs are the session's too: Home Assistant's Stop ends the whole measurement there (S-01). The ✕ is
+  // that Stop (S-01 follows, nothing cancelled); leaving the tab stops the cover, then cancels, without asking.
+  for (const how of ["the ✕", "another tab"]) {
+    test(`Perfeziona, during its run up: ${how} sends the red Stop, then ${how === "the ✕" ? "S-01" : "cancels the session"}, without asking`, async () => {
+      const context = await mount({ language: "it" });
+      const { backend, wiz, panel, root, tab } = context;
+      await toFineTuning(context);
+      await tick();
+      backend.started(); backend.tick(6); backend.emit(); await tick();
+      assert.equal(backend.session.phase, "opening");
+      assert.ok(wiz().querySelector('.wiz-actions [data-wiz="stop"]:not(:disabled)'), "the red Stop is offered");
+      const asked = () => [...(tab()?.querySelectorAll(".wiz .wiz-dialog") || [])].some((dialog) => !dialog.hidden);
+      const sent = [], callWS = backend.hass.callWS;
+      backend.hass.callWS = (message) => {
+        if (message.type === "myhome/cover_calibration/action" && ["stop", "cancel"].includes(message.action)) sent.push([message.action, asked()]);
+        return callWS(message);
+      };
+      if (how === "the ✕") wiz().querySelector(".wiz-head .wiz-x").click();
+      else root.querySelector('[data-action="cover-view"][data-id="devices"]').click();
+      if (how === "the ✕") {
+        // The ✕ is the red Stop and nothing else: S-01 follows, the session interrupted, not cancelled, the wizard open.
+        await waitFor(() => sent.length === 1, "the Stop");
+        await settle();
+        assert.deepEqual(sent, [["stop", false]], "the Stop only; no question in view");
+        assert.deepEqual([backend.session.phase, wiz()?.dataset.code], ["interrupted", "S-01"]);
+        assert.equal(asked(), false);
+        return;
+      }
+      await waitFor(() => sent.length === 2, "the Stop and the cancel");
+      await settle();
+      assert.deepEqual(sent, [["stop", false], ["cancel", false]], "the Stop, then the cancel; no question in view");
+      assert.equal(backend.session.phase, "cancelled");
+      if (how === "another tab") assert.equal(panel._coverView, "devices");
+      else assert.equal(wiz(), null, "the wizard closed");
+    });
+  }
 
   test("Perfeziona on an actuator that stops by itself: its stop at the top is the arrival, the travel is read", async () => {
     const context = await mount({ language: "it" });
@@ -369,4 +406,66 @@ describe("a start refused because the cover is moving", () => {
       assert.equal(wiz().querySelector(".wiz-notice[data-tone=error]"), null, "the refusal is gone");
     });
   }
+});
+
+describe("any start refused goes back to «Prima di iniziare»", () => {
+  // Each refusal with the line it shows: its own text, the connection's when nothing came back.
+  const { it } = translations;
+  const refusals = [
+    ["calibration_busy", { code: "calibration_busy" }, it.profileError_calibration_busy],
+    ["revision_conflict", { code: "revision_conflict" }, it.profileError_revision_conflict],
+    ["cover_unavailable", { code: "cover_unavailable" }, it.profileError_cover_unavailable],
+    ["calibration_owned", { code: "calibration_owned" }, it.profileError_calibration_owned],
+    ["a connection error (no code)", new Error("Connection lost"), it.calConnectionError],
+    ["an empty code", { code: "" }, it.calConnectionError],
+  ];
+  for (const [label, error, line] of refusals) {
+    test(`${label}: its line above the buttons, never «Caricamento impianto…»; «Ho capito, inizia» starts again`, async () => {
+      const context = await mount({ language: "it" });
+      const { wiz, code, press, backend, startFor } = context;
+      await startFor("cover.living_one", "base");
+      const before = code(), buttons = () => [...wiz().querySelectorAll(".wiz-actions [data-wiz]")].map((button) => button.dataset.wiz);
+      const shown = buttons();
+      const connection = backend.hass.connection, subscribe = connection.subscribeMessage;
+      let refused = 0;
+      connection.subscribeMessage = async (callback, message) => {
+        if (message.type === "myhome/cover_calibration/start" && !refused++) throw error;
+        return subscribe(callback, message);
+      };
+      await press("begin"); await tick();
+      assert.equal(refused, 1);
+      assert.equal(backend.session, null, "nothing started");
+      assert.equal(code(), before, "«Prima di iniziare» again");
+      assert.deepEqual(buttons(), shown, "its own buttons, nothing new");
+      const notices = [...wiz().querySelectorAll(".wiz-notices .wiz-notice[data-tone=error]")].map((notice) => notice.textContent.trim());
+      assert.deepEqual(notices, [line]);
+      await press("begin"); await tick();
+      assert.equal(refused, 2);
+      assert.ok(backend.session, "the second press starts");
+      assert.notEqual(code(), before);
+      assert.equal(wiz().querySelector(".wiz-notice[data-tone=error]"), null, "the refusal is gone");
+    });
+  }
+
+  test("another revision: the tab reads the gateways again, and «Ho capito, inizia» starts on the current one", async () => {
+    const context = await mount({ language: "it" });
+    const { press, backend, startFor, code } = context;
+    await startFor("cover.living_one", "base");
+    const before = code();
+    // A write elsewhere, not announced: Home Assistant refuses a start on the revision the tab read, as it does.
+    backend.overview.revision = 8;
+    const connection = backend.hass.connection, subscribe = connection.subscribeMessage, sent = [];
+    connection.subscribeMessage = async (callback, message) => {
+      if (message.type === "myhome/cover_calibration/start") {
+        sent.push(message.revision);
+        if (message.revision !== backend.overview.revision) throw { code: "revision_conflict" };
+      }
+      return subscribe(callback, message);
+    };
+    await press("begin"); await settle();
+    assert.equal(code(), before, "refused: «Prima di iniziare»");
+    await press("begin"); await tick();
+    assert.deepEqual(sent, [7, 8], "the second start on the revision read again");
+    assert.ok(backend.session, "started");
+  });
 });

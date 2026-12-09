@@ -59,8 +59,8 @@ const HOME_FALLBACK_S = 120;
 /** After «È già chiusa, avanti» on that positioning, the session starts on a still cover this long after the press at
  * the earliest (seconds; the backend's ECHO_WINDOW), so the close's late statuses come first. */
 const HOME_EARLY_S = 1.5;
-/** A stop frame between these times is an actuator's timer (about 60 s), never the real end of the run. */
-export const TIMER_STOP_SECONDS = screens.TIMER_STOP_SECONDS;
+/** The windows of a stop frame that is an actuator's timer (about 60 s or 120 s), never the real end of the run. */
+export const TIMER_STOP_WINDOWS = screens.TIMER_STOP_WINDOWS;
 // Phases a press goes through before the cover stops again: the press that started them still counts.
 const TRANSIT = ["starting_open", "starting_close", "opening", "closing", "geometry_wait_stop"];
 
@@ -101,6 +101,7 @@ export class CalibrationWizard {
     this._unloadGuard(false);
     this._generation++;
     this._staying = null;
+    this._dropping = null;
     clearTimeout(this._guardTimer);
     this._gateway?.close();
     this._gateway = null;
@@ -294,6 +295,9 @@ export class CalibrationWizard {
 
   _render() {
     if (!this._root) return;
+    // While the session is cancelled on the way out (`_dropSession`) the screen stays as it was: the Stop's answer
+    // (S-01) never flashes before the wizard closes. Drawn again if it stays open.
+    if (this._dropping) return;
     // While "Close without saving?" is open the screen behind it is not rebuilt: a tap meant for the
     // dialog never lands on a button that appeared under it. It is redrawn when the dialog closes.
     if (this._frame.querySelector(".wiz-dialog:not([hidden])")) { this._patch(this._screen()); return; }
@@ -397,9 +401,9 @@ export class CalibrationWizard {
             <button type="button" class="primary" data-wiz="stay">${esc(t("wiz_T269"))}</button></div></div></div>
         <div class="wiz-dialog wiz-nav-dialog" role="alertdialog" aria-modal="true" aria-labelledby="wiz-nav-title" aria-describedby="wiz-nav-body" hidden><div class="wiz-dialog-card" tabindex="-1">
           <div class="wiz-dialog-head"><h4 id="wiz-nav-title">${esc(t("wiz_T408"))}</h4><button type="button" class="icon-button wiz-dialog-x" data-wiz="dialog-x" hidden aria-label="${esc(t("close"))}" title="${esc(t("close"))}"><ha-icon icon="mdi:close" aria-hidden="true"></ha-icon></button></div><p id="wiz-nav-body"></p>
-          <div class="actions"><button type="button" class="wiz-leave" data-wiz="nav-discard">${esc(t("wiz_T411"))}</button>
+          <div class="actions"><button type="button" class="primary" data-wiz="nav-stay">${esc(t("wiz_T269"))}</button>
             <button type="button" data-wiz="nav-later">${esc(t("wiz_T410"))}</button>
-            <button type="button" class="primary" data-wiz="nav-stay">${esc(t("wiz_T269"))}</button></div></div></div>`;
+            <button type="button" class="wiz-leave" data-wiz="nav-discard">${esc(t("wiz_T411"))}</button></div></div></div>`;
       // Within one step the bar is the same nodes from screen to screen (A-04 → A-05, A-09 → A-10, …): the
       // frame is new, the bar is moved into it as it was.
       if (keptBar) this._frame.querySelector(".wiz-actions").replaceWith(keptBar);
@@ -912,7 +916,7 @@ export class CalibrationWizard {
   /** The dialog's Escape and the browser's Back are the ✕ (with its confirmation when a session is open). */
   requestExit() {
     const x = this._frame?.querySelector(".wiz-head .wiz-x");
-    if (!x) return;
+    if (!x || this._dropping) return;
     if (x.dataset.wiz === "close") this._finish(); else this._exit();
   }
 
@@ -1122,6 +1126,8 @@ export class CalibrationWizard {
   }
 
   _click(event) {
+    // Leaving already (`_dropSession`): nothing else is pressed meanwhile.
+    if (this._dropping) return;
     // A click on a confirmation's backdrop (outside its card) is "Continue the calibration".
     if (event.target.classList?.contains("wiz-dialog")) {
       if (event.target.classList.contains("wiz-nav-dialog")) this._navAnswer(false); else this._closeDialog();
@@ -1292,12 +1298,11 @@ export class CalibrationWizard {
     // A-34's «Perfeziona col metro» after a basic calibration: fine-tuning with the tape takes the same frame.
     if (id === "refine-tape") return this._refineTape();
     if (id === "assign-profile") {
-      // A-35: the step in this frame (never a dialog over the flow), on the profile just written: by its id when
-      // it was updated, by its name when it was created (the id comes with the overview Home Assistant publishes after
-      // the save).
+      // A-35: the step in this frame (never a dialog over the flow), on the profile just written: by the id Home
+      // Assistant's saved view names (by the profile followed when updated, by its name only without that id).
       const item = this._item(), saved = local.saved || {};
       if (!item || local.stage !== "saved" || saved.reader || saved.preview) return;
-      local.assign = { profileId: saved.target === "profile_update" ? item.profile?.id ?? null : null, name: saved.name ?? item.profile?.name ?? null,
+      local.assign = { profileId: saved.profileId ?? (saved.target === "profile_update" ? item.profile?.id ?? null : null), name: saved.name ?? item.profile?.name ?? null,
         selected: [], query: "", error: "", busy: false };
       local.moreOpen = false;
       local.stage = "assign";
@@ -1582,14 +1587,15 @@ export class CalibrationWizard {
   }
 
   /**
-   * A start Home Assistant refused because the cover is moving (`calibration_moving`) or locked (`actuator_locked`):
-   * no session, nothing to wait for. Back to «Prima di iniziare», where its notice stands above the buttons and «Ho
-   * capito, inizia» tries again.
+   * A start Home Assistant refused, whatever the reason (the cover moving or locked, the gateway busy, another
+   * revision, the cover unavailable, another tab guiding, the connection): no session, nothing to wait for. Back to
+   * «Prima di iniziare», where its notice stands above the buttons and «Ho capito, inizia» tries again. Only the answer
+   * to this tab's own start (`begun`): never a resume, a claim or a reconnection, nor a session that had a view.
    */
   _startRefused() {
-    const gateway = this._gateway, local = this._local, code = gateway?.status.error?.code;
-    if (!gateway || gateway.preview || gateway.view || local.stage !== "session" || !["calibration_moving", "actuator_locked"].includes(code)) return false;
-    this._refuseStart(code);
+    const gateway = this._gateway, local = this._local, error = gateway?.status.error;
+    if (!gateway || gateway.preview || gateway.view || gateway.lastView || local.stage !== "session" || !local.begun || !error) return false;
+    this._refuseStart(error.code);
     return true;
   }
 
@@ -1597,6 +1603,8 @@ export class CalibrationWizard {
   _refuseStart(code) {
     this._dropGateway();
     Object.assign(this._local, { stage: "before", startError: { code } });
+    // Another revision: the tab reads the gateways again, so «Ho capito, inizia» starts on the current one.
+    if (code === "revision_conflict") this._context?.onRefresh?.();
     this._render();
     this._frame?.querySelector('.wiz-notice[data-tone="error"]')?.scrollIntoView?.({ block: "nearest" });
   }
@@ -1633,7 +1641,7 @@ export class CalibrationWizard {
     const local = this._local, item = this._item();
     if (!item) return;
     this._dropGateway();
-    Object.assign(local, freshFlags(), { stage: "session" });
+    Object.assign(local, freshFlags(), { stage: "session", begun: true });
     this._arm(null, true);
     if (local.path === "B" || (local.path === "C" && local.scope === "points_only")) {
       // Path B skips the travel measurement when the cover's travel is already saved (only the check remains).
@@ -1763,8 +1771,10 @@ export class CalibrationWizard {
    * so and offers to follow it, instead of a dead end. A plain cancel (no new session) keeps its screen.
    */
   async gatewaySession(entryId) {
+    // Closed meanwhile (a timer of the tab may still call): nothing to read.
+    if (!this._root || !this._context) return;
     const local = this._local, item = this._item(), context = this._context;
-    if (!this._root || local.stage !== "cancelled" || !item || item.entry.entry_id !== entryId) return;
+    if (local.stage !== "cancelled" || !item || item.entry.entry_id !== entryId) return;
     // Only a session started soon after ours ended, while this tab stayed on that screen, is a restart; a
     // calibration started later (another device, hours after) is not this one going on.
     if (Date.now() - (local.endedAt ?? 0) > RESTART_WINDOW_MS) return;
@@ -1949,7 +1959,7 @@ export class CalibrationWizard {
   /**
    * How a full run ended by the bus is judged: ② exists only while the motor runs. A press before the stop
    * reached this tab gives the run's time (the backend takes the frame's time for a press that crossed it); a stop
-   * before any press (a wall switch, any stop) or at an actuator's timer (59-65 s) makes the result not valid at once.
+   * before any press (a wall switch, any stop) or at an actuator's timer (`TIMER_STOP_WINDOWS`: 59-65 s, 119-130 s) makes the result not valid at once.
    * Only the view decides, so a tab that opened, resumed or claimed the session after the stop judges it the same way.
    */
   _judgeFullRun(view) {
@@ -2008,6 +2018,8 @@ export class CalibrationWizard {
   _autoNext(view) {
     const local = this._local, arm = local.arm, status = this._gateway?.status || {};
     if (!arm || !view || view.preview) return;
+    // Never behind a question (or while leaving): the chain ends there, and a briefing then offers its own start.
+    if (this._held()) { local.arm = null; if (view.phase === "briefing") local.autoStart = null; return; }
     // A start has no view yet: the first one it receives names its subscription.
     if (arm.start && arm.attachment === null && view.attachment) arm.attachment = view.attachment;
     const stale = view.mode !== "geometry" || !view.owner || view.read_only || status.lost || status.error
@@ -2034,7 +2046,12 @@ export class CalibrationWizard {
     // that waits for the user (a reading, a result, an interruption) still ends the chain.
     local.arm = due ? { ...arm, sequence: view.sequence, start: false } : null;
     if (!due) return;
-    queueMicrotask(() => { if (this._gateway?.view === view) this._gateway.act("next"); });
+    queueMicrotask(() => {
+      if (this._gateway?.view !== view) return;
+      // A question opened meanwhile: nothing starts behind it; the briefing offers its own start once it closes.
+      if (this._held()) { Object.assign(local, { arm: null, autoStart: null }); return; }
+      this._gateway.act("next");
+    });
   }
 
   _saved(previewSaved) {
@@ -2049,6 +2066,8 @@ export class CalibrationWizard {
     // Path B's stepper keeps the travel typed in B-04 too.
     if (this._gateway?.preview) local.fineReadings = { ...(this._gateway.view?.readings || {}), check: this._gateway.view?.check ?? null, travel: this._gateway.view?.travel_cm ?? null };
     local.saved = { target, name: previewSaved?.name ?? local.pendingSave?.name ?? null, travel_cm: this._gateway?.view?.travel_cm ?? local.review?.travel ?? null,
+      // The profile written, by its id (Home Assistant's saved view): A-35 finds it even beside one of the same name.
+      profileId: this._gateway?.preview ? null : view?.saved_profile_id ?? null,
       preview: !!this._gateway?.preview, orphan: this._gateway?.preview ? null : local.pendingSave?.orphan ?? null, reader,
       // The check's result stays on A-34 as a tile. The saved view no longer carries it (the session
       // is over): the one the summary showed.
@@ -2073,7 +2092,17 @@ export class CalibrationWizard {
    * null when there is nothing to ask, otherwise a promise of whether the panel may leave.
    */
   beforeLeave() {
-    if (!this._root || !this._liveOpen()) return null;
+    if (!this._root) return null;
+    // With the motor on in a run of this tab's session, that Stop ends the whole measurement (`_stopEnds`): Stop, then
+    // the session cancelled, as by «Esci senza salvare», and the panel moves on, with nothing to resume later. So do
+    // the basic calibration's first close and this tab's start before its first view (nothing measured). Home
+    // Assistant's close before «Solo i tempi» is no
+    // session: once stopped, the panel moves on. Where a Stop keeps the measurement (the check), the red Stop first
+    // (`_stopFirst`), then «Calibrazione in corso».
+    if (this._dropping) return this._dropping;
+    if (!this._navResolve && this._dropsOnLeave()) return this._dropSession(this._stopFirst());
+    if (!this._navResolve) this._stopFirst();
+    if (!this._liveOpen()) return null;
     if (this._navResolve) return this._navPromise;
     const dialog = this._frame.querySelector(".wiz-nav-dialog"), { t } = this._context;
     // How long Home Assistant keeps it open for its owner (30 minutes at rest, 10 after a movement).
@@ -2131,20 +2160,116 @@ export class CalibrationWizard {
   }
 
   _exit() {
+    // ✕, Escape and Back with the motor on in a run of this tab's session whose Stop ends the whole measurement
+    // (`_stopEnds`): the red Stop and nothing else. S-01 («Calibrazione interrotta», with «Ricomincia» and «Esci»)
+    // follows as after that Stop; the session stays interrupted, not cancelled, and Back stays in the wizard. The basic
+    // calibration's first close (`rehoming`, nothing measured) and this tab's start still waiting for its first view
+    // (`_opening`) are cancelled without asking. Home Assistant's close before «Solo i tempi» is no session yet: once
+    // stopped the wizard closes, as the change of tab does there. Where a Stop keeps the measurement (the check), the
+    // red Stop first, then «Esci senza salvare?».
+    if (this._dropping) return;
+    const homing = !!this._local.homing, drop = this._opening() || this._firstPositioning(), ends = this._stopEnds();
+    const stopped = this._stopFirst();
+    if (stopped && homing) { this._finish(); return; }
+    if (drop) { this._dropSession(stopped); return; }
+    if (stopped && ends) return;
     // An interrupted session still open in Home Assistant is cancelled on the way out, not left holding the cover.
     const view = this._gateway?.view;
     // A reader's exit only stops following (it never cancels another device's session).
     if (view?.read_only && !this._gateway.preview) { this._finish(); return; }
     if (this._gateway && !this._gateway.preview && view?.phase === "interrupted" && view.recoverable) { this._abortDead(); return; }
-    if (STAGES_BEFORE_SESSION.includes(this._local.stage) || !this._sessionOpen()) { this._finish(); return; }
+    if (!stopped && (STAGES_BEFORE_SESSION.includes(this._local.stage) || !this._sessionOpen())) { this._finish(); return; }
     const dialog = this._frame.querySelector(".wiz-dialog"), { t } = this._context;
-    dialog.querySelector("#wiz-dialog-body").textContent = t(this._gateway.preview ? "wiz_T497" : "wizExitBodyLive");
+    dialog.querySelector("#wiz-dialog-body").textContent = t(this._gateway?.preview ? "wiz_T497" : "wizExitBodyLive");
     // A sheet (window under 720 × 500 px) has its ✕ in the title row.
     dialog.querySelector(".wiz-dialog-x").hidden = !layout.sheets();
     dialog.hidden = false;
     this._root.classList.add("has-dialog");
     focusOnOpen(dialog.querySelector(".wiz-dialog-card"), dialog.querySelector('[data-wiz="stay"]'));
   }
+
+  /**
+   * The motor on (the red Stop on offer: a run of this tab's live session, or Home Assistant's close before «Solo i
+   * tempi»): it is stopped the way that Stop is (`_act("stop")`). Never for a preview (nothing moves) nor a reader
+   * (its exit only stops following). Returns the Stop's promise when one was sent, otherwise false.
+   */
+  _stopFirst() {
+    const gateway = this._gateway;
+    if (!this._root || gateway?.preview || gateway?.view?.read_only) return false;
+    if (!this._stopOffered()) return false;
+    return this._act("stop").catch(() => {});
+  }
+
+  /** The red Stop on offer, enabled: the motor on (the screens' one rule, `IN_MOTION`). */
+  _stopOffered() { return this._screen().actions.some((action) => action.id === "stop" && !action.disabled); }
+
+  /**
+   * Leaving the tab (another tab, gateway, filter) cancels the session without asking: this tab's start before its
+   * first view (`_opening`), its first close (`_firstPositioning`), or a run whose Stop ends it (`_stopEnds`).
+   */
+  _dropsOnLeave() { return this._opening() || this._firstPositioning() || this._stopEnds(); }
+
+  /**
+   * This tab's own start (`begun`), its first view not back yet: Home Assistant may already hold the session, and the
+   * basic calibration's start closes the cover at once (`home`). Nothing measured yet: leaving cancels it without
+   * asking (the engine cancels a session whose start answers after its view closed).
+   */
+  _opening() {
+    const gateway = this._gateway, local = this._local;
+    return !!this._root && !!gateway && !gateway.preview && !gateway.view && !gateway.lastView && local.stage === "session"
+      && !!local.begun && !gateway.status.error;
+  }
+
+  /** A question in view, or the session being cancelled on the way out: nothing starts by itself behind it. */
+  _held() { return !!this._dropping || !!this._navResolve || !!this._frame?.querySelector(".wiz-dialog:not([hidden])"); }
+
+  /**
+   * A run of a session this tab owns, with the motor on (the red Stop on offer): Home Assistant's Stop interrupts the
+   * whole measurement there (`interrupt`: every value goes, S-01 offers «Ricomincia»), nothing left to save or to resume.
+   * So in the basic calibration, «Solo i tempi», the fine-tuning with the tape (Perfeziona too) and their repeated runs.
+   * Not the check of the measured model (`view.check`): its Stop goes back to the summary with the measurement. Not
+   * while the view is still the summary or a pause (a run asked for there, its answer not back yet): Home Assistant
+   * keeps the measurement there at rest, so the wizard does not guess and asks, as before.
+   */
+  _stopEnds() {
+    const gateway = this._gateway, view = gateway?.view;
+    if (!this._root || !gateway || gateway.preview || !view?.owner || view.read_only) return false;
+    if (view.check || ["review", "paused"].includes(view.phase)) return false;
+    return this._stopOffered();
+  }
+
+  /**
+   * The basic calibration's first close, before the first ascent (its session's `rehoming`, C-04 with «È già chiusa,
+   * avanti»), in a session this tab owns: nothing measured yet, so nothing to lose by leaving.
+   */
+  _firstPositioning() {
+    const gateway = this._gateway, view = gateway?.view;
+    if (!this._root || !gateway || gateway.preview || !view?.owner || view.read_only || view.phase !== "rehoming") return false;
+    if (Object.values(view.values || {}).some((value) => value != null)) return false;
+    return this._screen().code === "C-04";
+  }
+
+  /**
+   * Leaving without asking (`_dropsOnLeave`): once the Stop (`stopping`) is answered, the session is cancelled as by
+   * «Esci senza salvare» (`_leave`, its refused cancel included). Returns a promise of whether the wizard is closed.
+   */
+  _dropSession(stopping) {
+    const generation = this._generation;
+    this._dropping = Promise.resolve(stopping)
+      .then(() => (generation === this._generation ? this._leave() : null))
+      .then(() => {
+        // Still open (the cancel refused: its notice): the screen as it is now.
+        if (generation === this._generation) { this._dropping = null; this._render(); }
+        return !this._root;
+      });
+    return this._dropping;
+  }
+
+  /**
+   * The session being cancelled on the way out (`_dropSession`): its promise of whether the wizard closed, otherwise
+   * null. The wizard closes by itself once it is.
+   */
+  isDropping() { return this._dropping || null; }
 
   _closeDialog(focus = true) {
     const dialog = this._frame?.querySelector(".wiz-dialog:not([hidden])");
@@ -2285,9 +2410,8 @@ function freshFlags() {
     liftRun: null, legOne: null, waitStopAt: null,
     // A-35 (its choices) and to how many covers it gave the profile (A-35 is not a step).
     assign: null, assigned: 0,
-    // A start refused because the cover moved (`calibration_moving`) or is locked (`actuator_locked`), said on «Prima
-    // di iniziare».
-    startError: null };
+    // A start refused (any refusal of this tab's own start, `begun`), said on «Prima di iniziare».
+    startError: null, begun: false };
 }
 
 export { slug };

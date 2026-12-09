@@ -344,7 +344,10 @@ async def write_profile(hass: Any, msg: dict[str, Any], *, calibration: Any=None
             raise ProfileError("calibration_busy")
         if calibration is not None and not calibration.active:
             raise ProfileError("calibration_expired")
-        if msg["revision"] != store.data["revision"]:
+        # A calibration's save follows its own rule (`save_revision`), read here under the lock: a write elsewhere on
+        # the gateway while this save waited for it never turns into a conflict.
+        revision = calibration.save_revision() if calibration is not None else msg["revision"]
+        if revision != store.data["revision"]:
             raise ProfileError("revision_conflict")
         if msg["action"] in ("travel", "manual_travel", "manual_slats", "overrides", "preview", "update_shared"):
             from .cover_profile_mutations import mutate_settings

@@ -48,10 +48,13 @@ const MEASURED_RUN = (view) => view && ((view.mode === "geometry" && ["opening",
  * the run's time at that frame. Without the field the run counts as moving.
  */
 const MOTOR_STOPPED = (view) => view?.motor_stopped === true;
-/** A stop frame between these times is an actuator's timer (about 60 s), never the real end of the run. */
-export const TIMER_STOP_SECONDS = [59, 65];
+/**
+ * A stop frame within one of these windows is an actuator's timer (about 60 s or 120 s), never the real end of the
+ * run: the backend's `TIMER_STOP_WINDOWS`.
+ */
+export const TIMER_STOP_WINDOWS = [[59, 65], [119, 130]];
 /** Why a full run is not valid: stopped at the actuator's timer, or by anything else before ②. */
-export const stopVerdict = (seconds) => seconds >= TIMER_STOP_SECONDS[0] && seconds <= TIMER_STOP_SECONDS[1] ? "timer" : "late";
+export const stopVerdict = (seconds) => TIMER_STOP_WINDOWS.some(([low, high]) => seconds >= low && seconds <= high) ? "timer" : "late";
 /**
  * ② exists only while the motor runs. A full run whose motor stopped before ② was pressed in this tab (the
  * actuator's timer, a wall switch, any stop) is not valid at once, in the live view and on a resumed one: its result
@@ -342,8 +345,12 @@ export function buildScreen(ctx) {
     return finish();
   }
   if (stage === "before") {
-    // A start refused because the cover moved: its refusal, above the buttons; «Ho capito, inizia» tries again.
-    if (local.startError) screen.notices.push({ tone: "error", text: t(`profileError_${local.startError.code}`) });
+    // A start refused: its refusal, above the buttons, in the words the session's notices use (the connection's when
+    // nothing came back, the code named when there is no text for it); «Ho capito, inizia» tries again.
+    if (local.startError) {
+      const code = local.startError.code, key = `profileError_${code}`;
+      screen.notices.push({ tone: "error", text: t(key) !== key ? t(key) : !code || typeof code === "number" ? t("calConnectionError") : fill(t("wiz_T574"), { code }) });
+    }
     const pointsOnly = path === "C" && scope === "points_only", timesOnly = path === "C" && scope === "times_only";
     const bModel = path === "B";
     if (bModel) {
@@ -578,8 +585,10 @@ function geometryScreen(screen, ctx, tx, n, values, stop) {
     // The drawing of the reading with the tape at part height (what the check asks for), between title and text.
     return Object.assign(screen, { code: p("21v"), title: t("wiz_T544"), body: `${t("wiz_T545")}\n\n${tx("wiz_T564", { threshold: n(view.check_threshold_cm ?? 4, 0) })}`,
       illustration: { id: "curtain-partial-tape", position: BEFORE },
+      // The red Stop while the check's start is on its way (`status.starting`), as on every start; the screens' one
+      // rule (finalize) draws it only then.
       actions: [{ id: "check-start", label: t("wiz_T546"), kind: "primary" },
-        ...(impossible ? [{ id: "skip-check", label: t("wiz_T576"), kind: "secondary" }] : [])] });
+        ...(impossible ? [{ id: "skip-check", label: t("wiz_T576"), kind: "secondary" }] : []), stop] });
   }
   if (phase === "review" || phase === "saving") return summaryScreen(screen, ctx, tx, n, values);
   // On the saved times the lift-off is a reading as the others: the cover closes (1/2)
