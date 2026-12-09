@@ -81,6 +81,7 @@ from .repairs import (
     async_delete_unconfigured_timezone_issue,
     async_delete_unknown_model_issue,
 )
+from .sound_source import who22_zones_enabled
 from .topology import (
     DOOR_ENTRY_AV_MODELS,
     DOOR_ENTRY_MH_BRIDGE_AV_MODELS,
@@ -123,6 +124,7 @@ __all__ = [
     "OWNSession",
     "STATUS_TIMEOUT_BACKOFF",
     "WHO4_RECOVERY_QUIET_WINDOWS",
+    "WHO22_GENERAL_STATUS_REQUEST",
     "_cancel_written",
     "_resolve_written",
     "_session_is_open",
@@ -257,6 +259,10 @@ DISCOVERY_REQUESTS: tuple[tuple[int, str], ...] = (
     (18, "*#18*51*51##"),
     (18, "*#18*51*113##"),
 )
+# General speaker status query for WHO=22-only gateways (MyHomeServer1, 3488, F461; loopback F460).
+# QEMU-verified across 6 firmwares: emits $04B500808F\r (byte-identical to *#16*0*5##).
+# Kept outside DISCOVERY_REQUESTS so WHO=16/dual-stack gateways and profile tables stay unchanged.
+WHO22_GENERAL_STATUS_REQUEST = "*#22*5#3#0#0*12##"
 # Startup requests the firmware drops instead of forwarding them to the bus (own-firmware-oracle,
 # results/mcp_index.json at 53f9514; "silent" verdicts). Read from the OWNd profile first
 # (``supports_general_heating_status``, ``supports_who(16)``); these tables are the fallback
@@ -2096,6 +2102,15 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             frames.append(ALL_ACTUATORS_REQUEST)
         return frames
 
+    def _should_discover_who22_zones(self) -> bool:
+        """Return True when the startup sweep should query WHO=22 speaker amplifiers."""
+        if not who22_zones_enabled(self):
+            return False
+        return not (
+            getattr(self, "is_follower", False) is True
+            and 22 not in getattr(self, "delegated_whos", set())
+        )
+
     def _discovery_frames(self) -> list[str]:
         """The startup general requests this gateway sends, after topology and profile gates."""
         frames: list[str] = []
@@ -2120,6 +2135,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                     frames.extend(self._heating_startup_requests())
                 continue
             frames.append(frame)
+        if self._should_discover_who22_zones():
+            frames.append(WHO22_GENERAL_STATUS_REQUEST)
         return frames
 
     async def initial_discovery(self) -> None:

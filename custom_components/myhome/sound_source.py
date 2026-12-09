@@ -97,6 +97,7 @@ __all__ = [
     "FM_MAX_KHZ",
     "FM_MIN_KHZ",
     "MyHOMESoundSource",
+    "is_who_remote_blocked",
     "parse_station_slot",
     "rds_text",
     "source_address",
@@ -105,6 +106,7 @@ __all__ = [
     "uses_who22_commands",
     "who22_source_id",
     "who22_tuner_listener",
+    "who22_zones_enabled",
 ]
 
 
@@ -155,6 +157,42 @@ def uses_who22_commands(gateway: Any) -> bool:
     if isinstance(supported_who, (tuple, list, set, frozenset)):
         return 16 not in supported_who and 22 in supported_who
     return False
+
+
+def is_who_remote_blocked(gateway: Any, who: int) -> bool:
+    """Return True when ``who`` is blocked by the gateway's remote LAN ``BlockWho``."""
+    profile = effective_peer_profile(gateway)
+    remote_blocked = getattr(profile, "remote_blocked_who", ())
+    if not isinstance(remote_blocked, (tuple, list, set, frozenset)) or who not in remote_blocked:
+        return False
+    is_remote = defined_callable(gateway, "_is_remote_tcp")
+    return is_remote() is True if is_remote is not None else False
+
+
+def who22_zones_enabled(gateway: Any) -> bool:
+    """Return True when ``gateway`` should manage room audio zones via WHO=22.
+
+    True on WHO=22-only gateways whose active connection can receive and
+    transmit WHO=22 traffic (``MyHomeServer1``, ``3488``, ``F461``, and
+    loopback ``127.0.0.1`` ``F460``; excluded on remote LAN ``F460`` whose
+    stock ``cfg/openserver`` ``BlockWho`` drops WHO=22), unless sound
+    diffusion is delegated away to a shared-bus secondary
+    (``16 in delegated_away_whos`` or ``22 in delegated_away_whos``),
+    preventing duplicate ``#22`` room zones alongside the secondary's zones.
+    """
+    if not uses_who22_commands(gateway):
+        return False
+    supports_22 = defined_callable(
+        gateway, "profile_supports_who_tx", "profile_supports_who"
+    )
+    if supports_22 is None or supports_22(22) is not True:
+        return False
+    delegated_away = getattr(gateway, "delegated_away_whos", None)
+    if isinstance(delegated_away, (set, frozenset, list, tuple)) and (
+        16 in delegated_away or 22 in delegated_away
+    ):
+        return False
+    return True
 
 
 def _seek_who22(where: str, what: int) -> OWNSoundDiffusionCommand:
@@ -370,6 +408,10 @@ class MyHOMESoundSource(MyHOMEEntity, MediaPlayerEntity):
         runtime = get_runtime_data(entry) if entry is not None else None
         if runtime is not None:
             runtime.routing_recent.pop(f"*16*3*{self._where}##", None)
+            if self._where.isdigit() and 101 <= int(self._where) <= 109:
+                src_num = int(self._where) - 100
+                for env in range(1, 10):
+                    runtime.routing_recent.pop(f"*22*1#4#{env}*2#{src_num}##", None)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Switch the source device to standby.

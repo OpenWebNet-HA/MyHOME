@@ -558,6 +558,17 @@ class DecoderPool(DecoderAllocationMixin):
         async with self._books():
             return self._transfer_leadership_locked(old_leader, new_leader)
 
+    def update_zone_environment(
+        self, entity_id: str, environment: str | None
+    ) -> None:
+        """Keep tracked zone environment in sync when WHO=22 output area changes."""
+        if entity_id not in self._environments:
+            return
+        if environment is None:
+            self._environments.pop(entity_id, None)
+        else:
+            self._environments[entity_id] = environment
+
     async def rename_zone(self, old_entity_id: str, new_entity_id: str) -> bool:
         """Re-key pool assignments and group memberships after a live entity_id rename."""
         async with self._books():

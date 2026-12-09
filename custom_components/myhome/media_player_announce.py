@@ -65,7 +65,7 @@ from homeassistant.helpers.network import NoURLAvailableError, get_url, is_hass_
 from homeassistant.util import dt as dt_util
 from homeassistant.util import ssl as ssl_util
 from homeassistant.util.hass_dict import HassKey
-from OWNd.message import OWNSoundCommand
+from OWNd.message import OWNSoundCommand, OWNSoundDiffusionCommand
 
 from .command_delivery import COMMAND_DELIVERY_TIMEOUT, _consume_future_exception
 from .const import (
@@ -81,7 +81,7 @@ from .const import (
     MAX_PENDING_ANNOUNCEMENTS,
 )
 from .media_player_power import DECODER_PLAYING_STATES
-from .media_player_routing import routing_address, zone_environment
+from .media_player_routing import async_send_who22_route
 from .media_player_source import _rollback_frame_stamp
 
 if TYPE_CHECKING:
@@ -204,6 +204,7 @@ class _BusMutations:
     """Hardware and decoder mutations actually issued during announcement preparation."""
 
     touched_envs: set[str] = field(default_factory=set)
+    disconnected_envs: set[str] = field(default_factory=set)
     unmuted_decoders: list[str] = field(default_factory=list)
     silenced_zones: set[str] = field(default_factory=set)
     woken_zones: set[str] = field(default_factory=set)
@@ -1652,11 +1653,12 @@ class AnnouncementCoordinator:
     async def _async_send_frame(
         self,
         zone: MyHOMEMediaPlayer,
-        command: OWNSoundCommand,
+        command: OWNSoundCommand | OWNSoundDiffusionCommand,
         futures: list[asyncio.Future[Any]],
         *,
         stamp_wake_echo: bool = False,
-    ) -> None:
+        stamp_fallback_area_echo: bool = False,
+    ) -> Any:
         """Queue one SCS frame and record its delivery future if present."""
         wake_gen: int | None = None
         if stamp_wake_echo:
@@ -1664,17 +1666,25 @@ class AnnouncementCoordinator:
             wake_gen = zone._wake_off_gen
             zone._wake_off_sent_at = time.monotonic()
             zone._wake_off_pending = True
+        fallback_gen: int | None = None
+        if stamp_fallback_area_echo:
+            fallback_gen = zone._arm_fallback_area_echo()
         try:
             written = await zone._gateway_handler.send(command)
         except BaseException:
             if stamp_wake_echo:
                 zone._clear_wake_echo()
+            if fallback_gen is not None:
+                zone._clear_fallback_area_echo(fallback_gen)
             raise
         if stamp_wake_echo:
             zone._stamp_wake_echo_when_written(written, wake_gen)
+        if fallback_gen is not None:
+            zone._stamp_fallback_area_echo_when_written(written, fallback_gen)
         if isinstance(written, asyncio.Future):
             written.add_done_callback(_consume_future_exception)
             futures.append(written)
+        return written
 
     async def _async_send_routing_frame(
         self,
@@ -1823,7 +1833,7 @@ class AnnouncementCoordinator:
                         continue
                     await self._async_send_frame(
                         zone,
-                        OWNSoundCommand.turn_off(zone._where),
+                        zone._cmd_turn_off(),
                         futures,
                         stamp_wake_echo=True,
                     )
@@ -1836,12 +1846,15 @@ class AnnouncementCoordinator:
                     woke_or_routed = True
                     await self._async_send_frame(
                         zone,
-                        OWNSoundCommand.turn_off(zone._where),
+                        zone._cmd_turn_off(),
                         futures,
                         stamp_wake_echo=True,
                     )
                     await self._async_send_frame(
-                        zone, OWNSoundCommand.turn_on(zone._where), futures
+                        zone,
+                        zone._cmd_turn_on(),
+                        futures,
+                        stamp_fallback_area_echo=True,
                     )
                     mutations.woken_zones.add(snap_eid)
                     zone._attr_state = MediaPlayerState.ON
@@ -1855,7 +1868,7 @@ class AnnouncementCoordinator:
                 if env is None or env == "0" or env in seen_envs:
                     continue
                 seen_envs.add(env)
-                if routing_address(zone._where, decoder_source) is not None:
+                if zone._routing_frames(decoder_source) is not None:
                     env_needs_route = any(
                         s.environment == env
                         and (
@@ -1873,21 +1886,51 @@ class AnnouncementCoordinator:
 
             if envs_to_route:
                 woke_or_routed = True
-                source_frame = f"*16*3*{100 + decoder_source}##"
-                await self._async_send_routing_frame(leader, source_frame, futures)
-                for env, zone in envs_to_route:
-                    zone._evict_env_routing_recent(env, keep_source=decoder_source)
-                    route_frame = f"*16*3*1{env}{decoder_source}##"
-                    await self._async_send_routing_frame(zone, route_frame, futures)
-                    mutations.touched_envs.add(env)
-                    label = zone._source_label(decoder_source)
-                    for snap in snapshots.values():
-                        if snap.environment == env:
-                            co_zone = self._runtime.media_players.get(
-                                self._resolve_zone_id(snap.entity_id)
-                            )
-                            if co_zone is not None:
-                                co_zone._attr_source = label
+                if leader._uses_who22_commands():
+                    for env, zone in envs_to_route:
+
+                        async def _send_prepare(
+                            cmd: OWNSoundDiffusionCommand,
+                            z: MyHOMEMediaPlayer = zone,
+                            e: str = env,
+                        ) -> Any:
+                            written = await self._async_send_frame(z, cmd, futures)
+                            mutations.touched_envs.add(e)
+                            mutations.disconnected_envs.add(e)
+                            return written
+
+                        await async_send_who22_route(
+                            _send_prepare,
+                            env,
+                            decoder_source,
+                            routing_recent=self._runtime.routing_recent,
+                            who22_disconnect_echoes=self._runtime.who22_disconnect_echoes,
+                        )
+                        mutations.disconnected_envs.discard(env)
+                        label = zone._source_label(decoder_source)
+                        for snap in snapshots.values():
+                            if snap.environment == env:
+                                co_zone = self._runtime.media_players.get(
+                                    self._resolve_zone_id(snap.entity_id)
+                                )
+                                if co_zone is not None:
+                                    co_zone._attr_source = label
+                else:
+                    source_frame = f"*16*3*{100 + decoder_source}##"
+                    await self._async_send_routing_frame(leader, source_frame, futures)
+                    for env, zone in envs_to_route:
+                        zone._evict_env_routing_recent(env, keep_source=decoder_source)
+                        route_frame = f"*16*3*1{env}{decoder_source}##"
+                        await self._async_send_routing_frame(zone, route_frame, futures)
+                        mutations.touched_envs.add(env)
+                        label = zone._source_label(decoder_source)
+                        for snap in snapshots.values():
+                            if snap.environment == env:
+                                co_zone = self._runtime.media_players.get(
+                                    self._resolve_zone_id(snap.entity_id)
+                                )
+                                if co_zone is not None:
+                                    co_zone._attr_source = label
 
             # 4. Temporary announcement volume on targeted zones where needed.
             if request.volume is not None:
@@ -1901,7 +1944,7 @@ class AnnouncementCoordinator:
                     )
                     if cur_hw != hw_vol or snap.is_muted:
                         await self._async_send_frame(
-                            zone, OWNSoundCommand.set_volume(zone._where, hw_vol), futures
+                            zone, zone._cmd_set_volume(hw_vol), futures
                         )
                         mutations.volume_changed_zones.add(snap_eid)
                         zone._attr_volume_level = hw_vol / 31.0
@@ -2115,7 +2158,9 @@ class AnnouncementCoordinator:
                 default=None,
             )
             orig_src = best_snap.source_num if best_snap is not None else None
-            if orig_src is not None and orig_src != decoder_source:
+            if orig_src is not None and (
+                orig_src != decoder_source or env in mutations.disconnected_envs
+            ):
                 env_zone = next(
                     (
                         hw
@@ -2125,15 +2170,31 @@ class AnnouncementCoordinator:
                     ),
                     None,
                 )
-                if env_zone is None or routing_address(env_zone._where, orig_src) is None:
+                if env_zone is None or env_zone._routing_frames(orig_src) is None:
                     continue
-                env_zone._evict_env_routing_recent(env, keep_source=orig_src)
-                if orig_src not in restored_sources:
-                    restored_sources.add(orig_src)
-                    src_frame = f"*16*3*{100 + orig_src}##"
-                    await self._async_send_routing_frame(leader, src_frame, futures)
-                route_frame = f"*16*3*1{env}{orig_src}##"
-                await self._async_send_routing_frame(env_zone, route_frame, futures)
+                if leader._uses_who22_commands():
+
+                    async def _send_restore(
+                        cmd: OWNSoundDiffusionCommand,
+                        z: MyHOMEMediaPlayer = env_zone,
+                    ) -> Any:
+                        return await self._async_send_frame(z, cmd, futures)
+
+                    await async_send_who22_route(
+                        _send_restore,
+                        env,
+                        orig_src,
+                        routing_recent=self._runtime.routing_recent,
+                        who22_disconnect_echoes=self._runtime.who22_disconnect_echoes,
+                    )
+                else:
+                    env_zone._evict_env_routing_recent(env, keep_source=orig_src)
+                    if orig_src not in restored_sources:
+                        restored_sources.add(orig_src)
+                        src_frame = f"*16*3*{100 + orig_src}##"
+                        await self._async_send_routing_frame(leader, src_frame, futures)
+                    route_frame = f"*16*3*1{env}{orig_src}##"
+                    await self._async_send_routing_frame(env_zone, route_frame, futures)
                 label = env_zone._source_label(orig_src)
                 for s in snapshots.values():
                     if s.environment == env:
@@ -2150,7 +2211,7 @@ class AnnouncementCoordinator:
                     continue
                 if snap.is_muted:
                     await self._async_send_frame(
-                        hw_zone, OWNSoundCommand.set_volume(hw_zone._where, 0), futures
+                        hw_zone, hw_zone._cmd_set_volume(0), futures
                     )
                     if live_zone is not None:
                         live_zone._attr_volume_level = 0.0
@@ -2158,7 +2219,7 @@ class AnnouncementCoordinator:
                 elif snap.volume_level is not None:
                     orig_hw = max(0, min(31, int(round(snap.volume_level * 31.0))))
                     await self._async_send_frame(
-                        hw_zone, OWNSoundCommand.set_volume(hw_zone._where, orig_hw), futures
+                        hw_zone, hw_zone._cmd_set_volume(orig_hw), futures
                     )
                     if live_zone is not None:
                         live_zone._attr_volume_level = snap.volume_level
@@ -2173,7 +2234,7 @@ class AnnouncementCoordinator:
                 if snap.entity_id in mutations.woken_zones or snap.had_pending_off:
                     await self._async_send_frame(
                         hw_zone,
-                        OWNSoundCommand.turn_off(hw_zone._where),
+                        hw_zone._cmd_turn_off(),
                         futures,
                         stamp_wake_echo=True,
                     )
@@ -2187,12 +2248,15 @@ class AnnouncementCoordinator:
                 if snap.entity_id in mutations.silenced_zones:
                     await self._async_send_frame(
                         live_zone,
-                        OWNSoundCommand.turn_off(live_zone._where),
+                        live_zone._cmd_turn_off(),
                         futures,
                         stamp_wake_echo=True,
                     )
                     await self._async_send_frame(
-                        live_zone, OWNSoundCommand.turn_on(live_zone._where), futures
+                        live_zone,
+                        live_zone._cmd_turn_on(),
+                        futures,
+                        stamp_fallback_area_echo=True,
                     )
                 live_zone._attr_state = MediaPlayerState.ON
                 live_zone._attr_is_volume_muted = snap.is_muted
@@ -2349,12 +2413,12 @@ class AnnouncementCoordinator:
             target_envs = {
                 env
                 for z in target_zones
-                if (env := zone_environment(z._where)) not in (None, "0")
+                if (env := z._matrix_environment()) not in (None, "0")
             }
             co_env_ids = {
                 eid
                 for eid, zone in self._runtime.media_players.items()
-                if zone_environment(zone._where) in target_envs
+                if zone._matrix_environment() in target_envs
             }
             physically_touched_ids = target_ids | co_env_ids
 
@@ -2434,7 +2498,7 @@ class AnnouncementCoordinator:
                 snapshots[eid] = ZoneAnnouncementSnapshot(
                     entity_id=eid,
                     where=zone._where,
-                    environment=zone_environment(zone._where),
+                    environment=zone._matrix_environment(),
                     was_on=was_on,
                     was_parked=zone._parked,
                     temporarily_silenced=temporarily_silenced,
@@ -2674,9 +2738,7 @@ class AnnouncementCoordinator:
                                             "pending_off_turn_off",
                                             self._async_send_frame(
                                                 pzone,
-                                                OWNSoundCommand.turn_off(
-                                                    pzone._where
-                                                ),
+                                                pzone._cmd_turn_off(),
                                                 off_futures,
                                                 stamp_wake_echo=True,
                                             ),

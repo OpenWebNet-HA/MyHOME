@@ -1055,6 +1055,7 @@ def test_runtime_discovery_triggers_and_events_contract() -> None:
         ("sensor", "1"): True,
         ("sensor", "4"): True,
         ("media_player", "16"): True,
+        ("media_player", "22"): True,
         ("alarm_control_panel", "5"): True,
         ("lock", "6"): False,
     }
@@ -1521,8 +1522,30 @@ async def test_announce_blueprint_recipe8_templates_and_doc_anchors(
         )
         assert "(lovelace_recipes.md#recipe-8-house-intercom-panel)" in media_md
         assert '<a id="recipe-8-house-intercom-panel"></a>' in recipes_md
-        assert "(known_limitations.md#sound-system-who-16-who-22)" in media_md
+        assert "(#who-22-room-amplifier-zones-myhomeserver1-f461-3488)" in media_md
+        assert '<a id="who-22-room-amplifier-zones-myhomeserver1-f461-3488"></a>' in media_md
+        assert "(media_player.md#who-22-room-amplifier-zones-myhomeserver1-f461-3488)" in known_md
         assert '<a id="sound-system-who-16-who-22"></a>' in known_md
     finally:
         await hass.config_entries.async_unload(entry.entry_id)
         await hass.async_block_till_done()
+
+
+def test_media_player_who22_yaml_doc_example_validates() -> None:
+    """The WHO=22 ``media_player:`` example in docs/configuration/media_player.md matches config_schema."""
+    from custom_components.myhome.const import CONF_OUTPUT_AREA, CONF_PLATFORMS
+    from custom_components.myhome.validate import config_schema
+
+    doc_text = (REPO_ROOT / "docs" / "configuration" / "media_player.md").read_text(encoding="utf-8")
+    blocks = re.findall(r"```yaml\s*\n(.*?)```", doc_text, re.DOTALL)
+    who22_blocks = [b for b in blocks if "media_player:" in b and "output_area:" in b]
+    assert len(who22_blocks) == 1, "Expected one WHO=22 media_player output_area YAML example in media_player.md"
+
+    parsed = yaml.safe_load(who22_blocks[0])
+    validated = config_schema(parsed)
+    mac_cfg = next(iter(validated.values()))
+    mp_cfg = mac_cfg[CONF_PLATFORMS]["media_player"]["22-75"]
+    assert mp_cfg["who"] == "22"
+    assert mp_cfg["where"] == "75"
+    assert mp_cfg["name"] == "Living Room Sound"
+    assert mp_cfg[CONF_OUTPUT_AREA] == 1

@@ -304,6 +304,7 @@ ANNOUNCE_COALESCE_WINDOW = 0.05        # s window to merge concurrent tts.speak 
 # Stored as {environment_digit: source_number}; a missing entry means "leave
 # the routing alone", which is the default.
 CONF_SOURCE_DEFAULTS = "source_defaults"
+CONF_OUTPUT_AREA = "output_area"  # Optional WHO=22 matrix output area (1..9) for 2-ch F441 / 3#0#P
 CONF_SOURCE_DEFAULT_FIELD = "default_source_env_{}"  # options-flow field name
 
 # ── Light transition modes (software stepped dimming) ─────────────────────

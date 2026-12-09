@@ -66,6 +66,7 @@ from .frame_safety import (
     is_valid_ascii_own_frame as is_valid_ascii_own_frame,
 )
 from .media_player_announce import AnnouncementRequest
+from .sound_source import uses_who22_commands, who22_zones_enabled
 from .topology import defined_callable
 from .trace_recorder import (
     DEFAULT_DURATION_HOURS,
@@ -589,7 +590,19 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 "*#13**24##",    # Gateway distribution version (modern Linux gateways; NACK ignored on older)
                 "*#1013**1##",   # Gateway diagnostic OBJECT_MODEL (empty WHERE required on F455/MH201)
             ]
-            general_queries = ((1, "*#1*0##"), (2, "*#2*0##"), (4, "*#4*0##"), (5, "*#5*0##"), (16, "*#16*0*5##"))
+            general_queries: tuple[tuple[int, str], ...] = (
+                (1, "*#1*0##"),
+                (2, "*#2*0##"),
+                (4, "*#4*0##"),
+                (5, "*#5*0##"),
+                (16, "*#16*0*5##"),
+            )
+            if who22_zones_enabled(handler) or (force and uses_who22_commands(handler)):
+                general_queries = (
+                    *general_queries,
+                    (22, "*#22*5#3#0#0*12##"),
+                    (22, "*#22*5#3#0#0*1##"),
+                )
 
             def _profile_supports(who: int) -> bool:
                 if force:

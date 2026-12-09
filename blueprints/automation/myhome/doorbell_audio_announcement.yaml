@@ -2,7 +2,7 @@ blueprint:
   name: "MyHOME: Doorbell audio announcement"
   description: >-
     Broadcasts a spoken text-to-speech alert or doorbell audio clip across selected
-    MyHOME room amplifiers (`WHO=16`) via `myhome.announce` whenever someone rings
+    MyHOME room amplifiers (`WHO=16` / `WHO=22`) via `myhome.announce` whenever someone rings
     the BTicino entrance panel (`WHO=6` or `WHO=8` `myhome_doorbell_event`), then
     atomically restores prior amplifier power, matrix sources, volumes, and groups.
   domain: automation

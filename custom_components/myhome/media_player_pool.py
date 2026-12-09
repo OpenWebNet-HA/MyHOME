@@ -45,7 +45,7 @@ def sync_multiple_audio_gateways(hass: HomeAssistant) -> None:
         if entity.platform == DOMAIN
         and entity.domain == "media_player"
         and entity.config_entry_id
-        and "#16" in str(entity.unique_id)
+        and ("#16" in str(entity.unique_id) or "#22" in str(entity.unique_id))
     }
     titles = [
         cfg.title for entry_id in entry_ids if (cfg := hass.config_entries.async_get_entry(entry_id)) is not None

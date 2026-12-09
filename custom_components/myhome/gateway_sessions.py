@@ -682,7 +682,7 @@ def _normalize_target_where(who: int, raw_where: str) -> str:
     where_s = str(raw_where).strip()
     if not where_s:
         return ""
-    if "#4#" in where_s:
+    if who != 22 and "#4#" in where_s:
         base, _, iface = where_s.rpartition("#4#")
         norm_iface = (iface.lstrip("0") or "0").zfill(2) if iface.isdigit() else iface
         suffix = f"#4#{norm_iface}"
@@ -758,6 +758,11 @@ def _targets_overlap(first: tuple[int, str], second: tuple[int, str]) -> bool:
         return True
     if first[0] == 2:
         return _wheres_overlap(first[1], second[1])
+    if first[0] == 22:
+        # WHO=22 audio commands share a single F441/F441M matrix and bt_multi daemon:
+        # 2-frame routes (*22*0#4#<env>*6## -> *22*1#4#<env>*2#<S>##) and wake+route
+        # sequences must leave strictly in FIFO order across multi-worker gateways.
+        return True
     return False
 
 
