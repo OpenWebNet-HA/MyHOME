@@ -92,8 +92,7 @@ export class ProfileCatalogueEditor {
   }
 
   _selection() {
-    const fieldName = this._context.action === "unlink" ? "unlink" : "assignment";
-    return [...this.dialog.querySelectorAll(`[name="${fieldName}"]`)].filter((input) => input.checked && !input.disabled).map((input) => input.value);
+    return [...this.dialog.querySelectorAll('[name="assignment"]')].filter((input) => input.checked && !input.disabled).map((input) => input.value);
   }
 
   _candidates(profile, data) {
@@ -118,32 +117,12 @@ export class ProfileCatalogueEditor {
       }).join("") || `<p>${esc(t("catalogueNoCovers"))}</p>`}</div>`;
   }
 
-  _unlinkCandidates(profile, data) {
-    const { t, entityId } = this._context;
-    const disabledSet = new Set(profile.disabled_assigned_to || []);
-    const followers = profile.assigned_to.filter(Boolean).map((id) => {
-      const cover = data.covers.find((item) => item.entity_id === id);
-      const entity = this._context.entities?.find((item) => item.entity_id === id && item.entry_id === this._context.entryId);
-      const disabled = disabledSet.has(id) || Boolean(cover?.disabled_by || entity?.disabled_by);
-      const name = cover?.name || entity?.name || entity?.original_name || id;
-      return { id, name, disabled };
-    });
-    if (!followers.length) return `<p class="muted">${esc(t("profileUnused"))}</p>`;
-    return `<p id="catalogue-selection-count" class="muted" aria-live="polite"></p>
-      <div class="catalogue-candidates">${followers.map((item) => {
-        const checked = entityId ? item.id === entityId : item.disabled;
-        const statusLabel = item.disabled ? t("disabled") : item.id;
-        return `<label class="catalogue-candidate"><input type="checkbox" name="unlink" value="${esc(item.id)}" ${checked ? "checked" : ""}>
-          <span><strong>${esc(item.name)}</strong>${this._address(item.id)}<span class="muted">${esc(statusLabel)}</span></span></label>`;
-      }).join("")}</div>`;
-  }
-
   _renderForm(profile, data) {
     const { action, t } = this._context;
-    const edit = action === "edit", duplicate = action === "duplicate", assign = action === "assign", unlink = action === "unlink";
+    const edit = action === "edit", duplicate = action === "duplicate", assign = action === "assign";
     this._inUse = action === "delete" && profile.assigned_to.length > 0;
-    const helpKey = assign ? "catalogueAssignHelp" : unlink ? "catalogueUnlinkHelp" : edit ? "catalogueEditHelp" : duplicate ? "catalogueDuplicateHelp" : "catalogueDeleteHelp";
-    const submitKey = edit ? "cataloguePreview" : unlink ? "catalogueUnlinkConfirm" : duplicate ? "catalogueDuplicate" : "catalogueDeleteConfirm";
+    const helpKey = assign ? "catalogueAssignHelp" : edit ? "catalogueEditHelp" : duplicate ? "catalogueDuplicateHelp" : "catalogueDeleteHelp";
+    const submitKey = edit ? "cataloguePreview" : duplicate ? "catalogueDuplicate" : "catalogueDeleteConfirm";
     const body = this.dialog.querySelector("#catalogue-body");
     const heading = document.createElement("h3");
     heading.textContent = profile.name;
@@ -174,7 +153,6 @@ export class ProfileCatalogueEditor {
       parts.push(`<p class="notice muted" id="catalogue-unscaled">${esc(geometry.scalingText(profile, t))}</p>`);
       parts.push(this._candidates(profile, data));
     }
-    if (unlink) parts.push(this._unlinkCandidates(profile, data));
     if (edit || duplicate) {
       const nameValue = duplicate ? `${profile.name.slice(0, 50)} ${t("catalogueCopySuffix")}` : profile.name;
       parts.push(`<label>${esc(t("profileName"))}<input name="profile_name" required maxlength="64" value="${esc(nameValue)}"></label>`);
@@ -211,7 +189,7 @@ export class ProfileCatalogueEditor {
     form.querySelector("fieldset").disabled = this._busy;
     form.querySelector('[type="submit"]').disabled = this._busy || this._stale || this._inUse;
     if (["edit", "assign"].includes(this._context.action)) form.querySelector('[type="submit"]').textContent = this._context.t(this._preview ? "catalogueConfirm" : "cataloguePreview");
-    if (this._context.action === "assign" || this._context.action === "unlink") {
+    if (this._context.action === "assign") {
       const count = this._selection().length;
       const counter = form.querySelector("#catalogue-selection-count");
       if (counter) counter.textContent = `${count} ${this._context.t("catalogueSelected")}`;
@@ -245,7 +223,6 @@ export class ProfileCatalogueEditor {
     const form = this.dialog.querySelector("form");
     if (action === "edit" && !geometry.validGeometry(form)) return;
     if (action === "assign" && (this._selection().length === 0 || this._selection().length > 200)) return;
-    if (action === "unlink" && (this._selection().length === 0 || this._selection().length > 200)) return;
     let message = { type: "myhome/cover_profiles/manage", entry_id: entryId, profile_id: profileId, revision: this._revision };
     if (action === "edit") message = this._preview
       ? { ...this._preview.message, action: "update", confirmation: this._preview.confirmation }
@@ -255,7 +232,6 @@ export class ProfileCatalogueEditor {
     else if (action === "assign") message = this._preview
       ? { ...this._preview.message, action: "assign", confirmation: this._preview.confirmation }
       : { ...message, action: "preview_assign", entity_ids: this._selection() };
-    else if (action === "unlink") message = { ...message, action: "unlink", entity_ids: this._selection() };
     else message = { ...message, action, ...(action === "duplicate" ? { name: form.elements.profile_name.value.trim() } : {}) };
     this._busy = true; this.dialog.querySelector("#catalogue-error").hidden = true; this._controls();
     try {

@@ -734,17 +734,25 @@ test("isGatewayItem scopes shared devices via gateway_entry_ids and entityAvaila
   assert.deepEqual(entityAvailability(staleAvailable, { states: {} }), {
     restored: false, unavailable: false,
   });
-  // Deprecated translation keys removed cleanly from EN and IT.
-  for (const key of ["selectedCategory", "showSelectedCategory", "showAllCategories"]) {
+  // Deprecated and removed unlink translation keys are absent from EN and IT.
+  for (const key of [
+    "selectedCategory",
+    "showSelectedCategory",
+    "showAllCategories",
+    "catalogueTitle_unlink",
+    "catalogueUnlinkDisabled",
+    "catalogueUnlinkHelp",
+    "catalogueUnlinkConfirm",
+    "profileUnlink",
+  ]) {
     assert.equal(key in translations.en, false);
     assert.equal(key in translations.it, false);
   }
 });
 
-test("disabled covers can be unlinked end-to-end from CoverProfileEditor and from CoverProfileList / ProfileCatalogueEditor", async () => {
+test("CoverProfileList, ProfileCatalogueEditor, and CoverProfileEditor display read-only Disabled labels without rendering Unlink actions", async () => {
   const writeCalls = [];
   const manageCalls = [];
-  let assigned = true;
   const { panel, root } = await mount({
     language: "en",
     prepare: (data) => {
@@ -758,106 +766,158 @@ test("disabled covers can be unlinked end-to-end from CoverProfileEditor and fro
     callWS: async (message, data) => {
       if (message.type === "myhome/panel/inventory") return structuredClone(data);
       if (message.type === "myhome/cover_profiles/read") {
-        const isAdvanced = message.entity_id === "cover.cucina";
+        const isDisabled = message.entity_id === "cover.disabled_shutter";
         return {
           entry_id: "one", entity_id: message.entity_id, revision: 3,
-          assigned_profile_id: assigned ? "p1" : null,
+          assigned_profile_id: "p1",
           profiles: [{
             id: "p1", name: "Tall", opening_time: 20, closing_time: 22,
-            uses: assigned ? 1 : 0,
-            assigned_to: assigned ? [{ entity_id: "cover.disabled_shutter", name: "Disabled shutter", disabled: true }] : [],
-            disabled_assigned_to: assigned ? ["cover.disabled_shutter"] : [],
+            uses: 2,
+            assigned_to: [
+              { entity_id: "cover.cucina", name: "Tapparella cucina", disabled: false },
+              { entity_id: "cover.disabled_shutter", name: "Disabled shutter", disabled: true },
+            ],
           }],
-          writable: false, reason: isAdvanced ? "advanced_cover" : "cover_unavailable",
+          writable: !isDisabled, reason: isDisabled ? "cover_unavailable" : null,
           default_travel_time: 30, effective_travel_time: 20, pending: false,
         };
       }
       if (message.type === "myhome/cover_profiles/write") {
         writeCalls.push(message);
-        assigned = false;
-        return {
-          entry_id: "one", entity_id: message.entity_id, revision: 4,
-          assigned_profile_id: null, profiles: [{ id: "p1", name: "Tall", opening_time: 20, closing_time: 22, uses: 0, assigned_to: [], disabled_assigned_to: [] }],
-          writable: false, reason: "cover_unavailable", default_travel_time: 30, effective_travel_time: 30, pending: false,
-        };
+        if (message.action === "preview") {
+          return {
+            confirmation: "tok-1",
+            before: { name: "Tall", opening_time: 20, closing_time: 22 },
+            after: { name: "Tall", opening_time: 21, closing_time: 22 },
+            followers: [
+              {
+                entity_id: "cover.cucina", name: "Tapparella cucina", available: true, disabled: false,
+                changes: { opening: { before: 20, after: 21 }, closing: { before: 22, after: 22 } },
+              },
+              {
+                entity_id: "cover.disabled_shutter", name: "Disabled shutter", available: false, disabled: true,
+                changes: { opening: { before: 20, after: 21 }, closing: { before: 22, after: 22 } },
+              },
+            ],
+          };
+        }
+        throw new Error(`Unexpected write action: ${message.action}`);
       }
       if (message.type === "myhome/cover_profiles/overview") {
+        // Deliberately omits disabled_assigned_to; disabled status is derived from cover.disabled_by / entity.disabled_by.
         return {
           entry_id: "one", revision: 5,
           capabilities: { profile_management: true, profile_assignment: true },
           profiles: [{
             id: "p1", name: "Tall", opening_time: 20, closing_time: 22,
-            assigned_to: assigned ? ["cover.disabled_shutter"] : [],
-            disabled_assigned_to: assigned ? ["cover.disabled_shutter"] : [],
+            assigned_to: ["cover.cucina", "cover.disabled_shutter"],
           }],
-          covers: [{
-            entity_id: "cover.disabled_shutter", name: "Disabled shutter",
-            available: false, disabled_by: "user", profile_id: assigned ? "p1" : null,
-            assignment_reason: "cover_unavailable", overrides: {},
-            effective: { opening: { value: 20 }, closing: { value: 22 } },
-          }],
+          covers: [
+            {
+              entity_id: "cover.cucina", name: "Tapparella cucina",
+              available: true, disabled_by: null, profile_id: "p1",
+              assignment_reason: null, overrides: {},
+              effective: { opening: { value: 20 }, closing: { value: 22 } },
+            },
+            {
+              entity_id: "cover.disabled_shutter", name: "Disabled shutter",
+              available: false, disabled_by: "user", profile_id: "p1",
+              assignment_reason: "cover_unavailable", overrides: {},
+              effective: { opening: { value: 20 }, closing: { value: 22 } },
+            },
+          ],
         };
       }
       if (message.type === "myhome/cover_profiles/manage") {
         manageCalls.push(message);
-        assigned = false;
-        return { entry_id: "one", revision: 6, profile_id: message.profile_id, unlinked: 1 };
+        if (message.action === "preview") {
+          return {
+            confirmation: "tok-cat",
+            before: { name: "Tall", opening_time: 20, closing_time: 22 },
+            after: { name: "Tall", opening_time: 21, closing_time: 22 },
+            followers: [
+              {
+                entity_id: "cover.disabled_shutter", name: "Disabled shutter", available: false, disabled: true,
+                changes: { opening: { before: 20, after: 21 }, closing: { before: 22, after: 22 } },
+              },
+            ],
+          };
+        }
+        throw new Error(`Unexpected manage action: ${message.action}`);
       }
       throw new Error(`Unexpected command: ${message.type}`);
     },
   });
 
-  // 1. CoverProfileList surfaces disabled follower clearly (never "Not used") and exposes Unlink -> manage(action="unlink").
+  // 1. CoverProfileList surfaces read-only Disabled badges (without disabled_assigned_to) and renders NO Unlink actions.
   root.querySelector('[data-action="cover-view"][data-id="profiles"]').click();
   await tick();
   const card = root.querySelector('.shared-profile-card[data-profile="p1"]');
   assert.ok(card);
   assert.doesNotMatch(card.textContent, /Not used/);
-  assert.match(card.textContent, /1 cover/);
+  assert.match(card.textContent, /2 covers/);
   assert.match(card.textContent, /1 disabled/);
   assert.equal(card.querySelector('[data-operation="delete"]').disabled, true);
-  assert.ok(card.querySelector('.profile-overflow [data-operation="unlink"]'));
+  assert.equal(card.querySelector('[data-operation="unlink"]'), null, "overflow menu must not expose Unlink");
   card.querySelector('[data-profile-part="associations"]').click();
-  const followerRow = root.querySelector('.shared-profile-card[data-profile="p1"] .shared-profile-follower');
-  const followerUnlink = followerRow.querySelector('[data-operation="unlink"]');
-  assert.ok(followerUnlink);
-  assert.match(followerRow.textContent, /Disabled/);
+  const followerRows = [...root.querySelectorAll('.shared-profile-card[data-profile="p1"] .shared-profile-follower')];
+  const disabledRow = followerRows.find((row) => row.textContent.includes("Disabled shutter"));
+  assert.ok(disabledRow);
+  assert.equal(disabledRow.querySelector('[data-operation="unlink"]'), null, "follower row must not expose Unlink");
+  assert.equal(disabledRow.querySelector(".badge")?.textContent, "Disabled");
 
-  followerUnlink.click();
+  // 2. ProfileCatalogueEditor shows read-only Disabled status in assign candidates & edit preview, with no unlink controls.
+  root.querySelector('.shared-profile-card[data-profile="p1"] [data-operation="assign"]').click();
   await tick();
-  const modal = root.querySelector("dialog");
-  assert.ok(modal);
-  const checkbox = modal.querySelector('input[name="unlink"][value="cover.disabled_shutter"]');
-  assert.equal(checkbox.checked, true);
-  modal.querySelector("#catalogue-form").dispatchEvent(new Event("submit", { cancelable: true }));
-  await tick();
-  assert.deepEqual(manageCalls, [{
-    type: "myhome/cover_profiles/manage", entry_id: "one", profile_id: "p1",
-    revision: 5, action: "unlink", entity_ids: ["cover.disabled_shutter"],
-  }]);
+  const assignModal = root.querySelector("dialog");
+  assert.ok(assignModal);
+  assert.equal(assignModal.querySelector('input[name="unlink"]'), null);
+  const disabledCandidate = [...assignModal.querySelectorAll(".catalogue-candidate")]
+    .find((row) => row.textContent.includes("Disabled shutter"));
+  assert.ok(disabledCandidate);
+  assert.match(disabledCandidate.textContent, /Disabled/);
+  assert.equal(disabledCandidate.querySelector('input[name="assignment"]').disabled, true);
+  assignModal.querySelector("#catalogue-close").click();
 
-  // 2. Single-cover CoverProfileEditor allows direct unlink for disabled cover, while blocking advanced_cover.
-  assigned = true;
+  root.querySelector('.shared-profile-card[data-profile="p1"] [data-operation="edit"]').click();
+  await tick();
+  const editModal = root.querySelector("dialog");
+  assert.ok(editModal);
+  editModal.querySelector('input[name="opening_time"]').value = "21";
+  editModal.querySelector("#catalogue-form").dispatchEvent(new Event("submit", { cancelable: true }));
+  await tick();
+  assert.match(editModal.querySelector("#catalogue-impact").textContent, /Disabled shutter\s*·\s*Disabled/);
+  editModal.querySelector("#catalogue-close").click();
+
+  // 3. CoverProfileEditor renders NO #profile-unlink on disabled covers, while preserving read-only Disabled labels.
   root.querySelector('[data-action="cover-view"][data-id="devices"]').click();
   root.querySelector('.device-group[data-device="dev-cover"] [data-action="toggle-device"]').click();
-  root.querySelector('[data-action="cover-profile"][data-id="cover.cucina"]').click();
-  await tick();
-  assert.equal(root.querySelector("#profile-unlink"), null, "advanced_cover cannot unlink");
-  root.querySelector("#profile-close").click();
-
   root.querySelector('[data-action="cover-profile"][data-id="cover.disabled_shutter"]').click();
   await tick();
-  const unlinkBtn = root.querySelector("#profile-unlink");
-  assert.ok(unlinkBtn);
-  assert.equal(unlinkBtn.disabled, false);
+  assert.equal(root.querySelector("#profile-unlink"), null, "CoverProfileEditor must not render #profile-unlink");
+  assert.equal(root.querySelector('[data-profile-action="unlink"]'), null);
   assert.equal(root.querySelector('select[name="profile"]').disabled, true);
   assert.equal(root.querySelector('[data-profile-action="assign"]').disabled, true);
-  unlinkBtn.click();
+  assert.match(root.querySelector("#profile-usage").textContent, /Disabled shutter \(Disabled\)/);
+  root.querySelector("#profile-close").click();
+
+  // Writable cover shared-preview impact modal renders read-only Disabled badge on disabled followers.
+  root.querySelector('[data-action="cover-profile"][data-id="cover.cucina"]').click();
   await tick();
-  assert.deepEqual(writeCalls, [{
-    type: "myhome/cover_profiles/write", entry_id: "one", entity_id: "cover.disabled_shutter",
-    revision: 3, action: "assign", profile_id: null,
-  }]);
-  assert.equal(root.querySelector("#profile-unlink"), null, "unlink button disappears once unlinked");
+  assert.equal(root.querySelector("#profile-unlink"), null);
+  root.querySelector("#profile-edit-open").click();
+  root.querySelector('input[name="opening_time"]').value = "21";
+  root.querySelector('[data-profile-action="shared"]').click();
+  await tick();
+  const impactBox = root.querySelector("#profile-impact");
+  assert.equal(impactBox.hidden, false);
+  const disabledBadge = [...impactBox.querySelectorAll("li")]
+    .find((item) => item.textContent.includes("Disabled shutter"))
+    ?.querySelector(".badge");
+  assert.equal(disabledBadge?.textContent, "Disabled");
+  root.querySelector("#profile-close").click();
+
+  assert.equal(writeCalls.some((call) => call.action === "assign"), false);
+  assert.equal(manageCalls.some((call) => call.action === "unlink"), false);
   panel.remove();
 });

@@ -224,8 +224,6 @@ export class CoverProfileEditor {
       const button = this.dialog.querySelector(`#${id}`);
       if (button) button.disabled = !!session || !data.writable || this._stale;
     }
-    const unlinkButton = this.dialog.querySelector("#profile-unlink");
-    if (unlinkButton) unlinkButton.disabled = busy || this._stale;
   }
 
   async _selectBatch() {
@@ -344,7 +342,6 @@ export class CoverProfileEditor {
     this._preview = null;
     const assigned = data.profiles.find((profile) => profile.id === data.assigned_profile_id);
     const disabled = data.writable ? "" : "disabled";
-    const canUnlinkOnly = !data.writable && data.reason !== "advanced_cover" && Boolean(data.assigned_profile_id);
     this._sections ??= new Set();
     const open = (name) => this._sections.has(name) ? "open" : "";
     const chevron = `<ha-icon class="section-chevron" icon="mdi:chevron-down" aria-hidden="true"></ha-icon>`;
@@ -468,15 +465,6 @@ export class CoverProfileEditor {
         <p id="profile-error" class="error" role="alert" hidden></p>
         <button type="button" id="profile-reload" hidden><ha-icon icon="mdi:reload" aria-hidden="true"></ha-icon><span>${esc(t("profileReload"))}</span></button>
       </form>`;
-    if (canUnlinkOnly) {
-      const unlinkButton = document.createElement("button");
-      unlinkButton.type = "button";
-      unlinkButton.id = "profile-unlink";
-      unlinkButton.className = "ghost";
-      unlinkButton.dataset.profileAction = "unlink";
-      unlinkButton.textContent = t("profileUnlink");
-      host.querySelector(".profile-summary-actions")?.append(unlinkButton);
-    }
     for (const section of host.querySelectorAll(".profile-details")) {
       section.addEventListener("toggle", () => {
         if (section.open) this._sections.add(section.dataset.section);
@@ -660,9 +648,7 @@ export class CoverProfileEditor {
 
   async _save(action) {
     const { hass, entity, host, onSaved, generation, t } = this._context;
-    const canUnlink = !this._data.writable && this._data.reason !== "advanced_cover" && Boolean(this._data.assigned_profile_id);
-    const unlinking = action === "unlink" && canUnlink;
-    if (this._saving === generation || (!this._data.writable && !unlinking) || this._stale) return;
+    if (this._saving === generation || !this._data.writable || this._stale) return;
     const form = host.querySelector("#profile-form");
     const savingProfile = ["new", "update", "shared"].includes(action);
     if (savingProfile && !["profile_name", "opening_time", "closing_time"].every((key) => form.elements[key].reportValidity())) return;
@@ -675,8 +661,8 @@ export class CoverProfileEditor {
     }
     let message = {
       type: "myhome/cover_profiles/write", entry_id: entity.entry_id, entity_id: entity.entity_id,
-      revision: this._data.revision, action: savingProfile ? "save" : unlinking ? "assign" : action,
-      profile_id: (action === "new" || unlinking) ? null : form.elements.profile.value || null,
+      revision: this._data.revision, action: savingProfile ? "save" : action,
+      profile_id: action === "new" ? null : form.elements.profile.value || null,
     };
     if (savingProfile) message.profile = {
       ...geometry.readGeometry(form),
@@ -730,12 +716,7 @@ export class CoverProfileEditor {
     } finally {
       if (this._current(generation)) {
         this._saving = null;
-        const unlinkAllowed = !this._data.writable && this._data.reason !== "advanced_cover" && Boolean(this._data.assigned_profile_id) && !this._stale;
-        for (const [index, control] of controls.entries()) {
-          control.disabled = control.id === "profile-reload" ? false
-            : (control.dataset.profileAction === "unlink" && unlinkAllowed) ? false
-              : disabledBefore[index] || !this._data.writable;
-        }
+        for (const [index, control] of controls.entries()) control.disabled = control.id === "profile-reload" ? false : disabledBefore[index] || !this._data.writable;
         this._refresh();
       }
     }

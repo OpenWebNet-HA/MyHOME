@@ -122,17 +122,14 @@ export class CoverProfileList {
     }).join("")}</div>`;
   }
 
-  _follower({ id, cover, entity, disabled = false }, { entryId, profileId, canManage = false } = {}) {
+  _follower({ id, cover, entity, disabled = false }) {
     const { t, hass, addressDetails } = this._context;
     if (!id || !cover) return `<li class="shared-profile-follower"><p class="muted">${esc(t("profileMissingCover"))}</p></li>`;
     const name = entity ? model.entityName(entity, hass) : cover.name;
     const personal = Object.keys(cover.overrides || {});
     const isDisabled = Boolean(disabled || cover.disabled_by || entity?.disabled_by);
-    const unlinkButton = isDisabled && canManage
-      ? `<button type="button" class="ghost" data-action="manage-profile" data-operation="unlink" data-entry="${esc(entryId)}" data-id="${esc(profileId)}" data-entity="${esc(id)}">${esc(t("profileUnlink"))}</button>`
-      : "";
     return `<li class="shared-profile-follower"><div class="shared-profile-follower-head"><strong>${esc(name)}</strong>
-      <div class="actions">${unlinkButton}${entity ? `<button type="button" data-action="cover-profile" data-id="${esc(id)}">${esc(t("profileManageCover"))}</button>` : ""}</div></div>
+      ${entity ? `<button type="button" data-action="cover-profile" data-id="${esc(id)}">${esc(t("profileManageCover"))}</button>` : ""}</div>
       ${entity ? addressDetails(entity) : `<p class="muted">${esc(id)}</p>`}
       ${isDisabled ? `<span class="badge">${esc(t("disabled"))}</span>` : !cover.available ? `<span class="badge offline">${esc(t("unavailable"))}</span>` : ""}
       ${personal.length ? `<p class="muted">${esc(t("profilePersonalDirections"))}: ${personal.map((direction) => esc(t(direction === "opening" ? "calStepOpening" : "calStepClosing"))).join(", ")}</p>` : ""}
@@ -164,7 +161,6 @@ export class CoverProfileList {
           ${toggle(menuKey, `${id}-menu`, t("profileMore"), "mdi:dots-vertical")}
         </div><div class="profile-overflow" id="${esc(id)}-menu" ${this._expanded.has(menuKey) ? "" : "hidden"}>
           ${action("duplicate", t("catalogueDuplicate"))}
-          ${disabledCount ? action("unlink", t("catalogueUnlinkDisabled")) : ""}
           <button type="button" class="ghost" data-action="export-profiles" data-entry="${esc(entry.entry_id)}">${esc(t("profileExportGateway"))}</button>
           ${action("delete", t("catalogueDelete"))}
           ${count ? `<p class="muted">${esc(t("profileDeleteHelp"))}</p>` : ""}
@@ -175,7 +171,7 @@ export class CoverProfileList {
         </div>
       </div>
       ${count ? `<div id="${esc(id)}" class="entity-list shared-profile-body" ${this._expanded.has(key) ? "" : "hidden"}>
-        <ul class="shared-profile-followers">${followers.map((item) => this._follower(item, { entryId: entry.entry_id, profileId: profile.id, canManage: Boolean(capabilities?.profile_management) })).join("")}</ul></div>` : ""}
+        <ul class="shared-profile-followers">${followers.map((item) => this._follower(item)).join("")}</ul></div>` : ""}
       <div id="${esc(id)}-details" class="shared-profile-details" ${this._expanded.has(detailsKey) ? "" : "hidden"}>
         ${this._provenance(profile)}
         ${profile.geometry ? `<p class="muted">${geometry.geometrySummary(Object.fromEntries(Object.entries(profile.geometry).map(([key, value]) => [key, { value }])), t, true, hass.language)}</p>` : ""}
@@ -218,11 +214,10 @@ export class CoverProfileList {
         else if (!row.data) body = `<p class="muted" role="status">${esc(t("loading"))}</p>`;
         else {
           const cards = [...row.data.profiles].sort((a, b) => a.name.localeCompare(b.name)).map((profile) => {
-            const disabledIds = new Set(profile.disabled_assigned_to || []);
             const followers = profile.assigned_to.map((id) => {
               const cover = row.data.covers.find((item) => item.entity_id === id);
               const entity = inventory.entities.find((item) => item.entity_id === id && item.entry_id === entry.entry_id);
-              return { id, cover, entity, disabled: disabledIds.has(id) || Boolean(cover?.disabled_by || entity?.disabled_by) };
+              return { id, cover, entity, disabled: Boolean(cover?.disabled_by || entity?.disabled_by) };
             });
             return this._matches(profile, followers) ? this._card(entry, profile, followers) : "";
           }).join("");

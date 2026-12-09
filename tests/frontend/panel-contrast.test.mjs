@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { after, describe, test } from "node:test";
 import { JSDOM } from "jsdom";
 
-import { block, winner } from "./css-cascade.mjs";
+import { block, cascadeCss, topLevel, weight, winner } from "./css-cascade.mjs";
 import { panelCss } from "./panel-css.mjs";
 
 const dom = new JSDOM("<!doctype html><body></body>");
@@ -44,19 +44,20 @@ function contrastRatio(rgb1, rgb2) {
   return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
 }
 
-/** Resolve a hex literal, CSS var(...), or color-mix(in srgb, A P%, B) expression against a theme map. */
-function resolveColor(expr, vars) {
+/** Resolve a hex literal, CSS var(...), transparent (over backdrop), or color-mix(in srgb, A P%, B) expression against a theme map. */
+function resolveColor(expr, vars, backdrop = null) {
   const s = expr.trim();
   if (s.startsWith("#")) return hexToRgb(s);
   if (s === "black") return [0, 0, 0];
   if (s === "white") return [255, 255, 255];
+  if (s === "transparent" && backdrop) return backdrop;
   if (s.startsWith("var(")) {
     const inner = s.slice(4, -1).trim();
     const comma = findTopLevelComma(inner);
     const name = (comma >= 0 ? inner.slice(0, comma) : inner).trim();
     const fallback = comma >= 0 ? inner.slice(comma + 1).trim() : "";
-    if (vars[name]) return resolveColor(vars[name], vars);
-    if (fallback) return resolveColor(fallback, vars);
+    if (vars[name]) return resolveColor(vars[name], vars, backdrop);
+    if (fallback) return resolveColor(fallback, vars, backdrop);
     throw new Error(`Unresolved CSS variable: ${name}`);
   }
   const mixMatch = s.match(/^color-mix\(\s*in\s+srgb\s*,\s*(.+)\)$/);
@@ -67,9 +68,35 @@ function resolveColor(expr, vars) {
     const right = args.slice(comma + 1).trim();
     const pctMatch = left.match(/^(.*?)\s+(\d+(?:\.\d+)?)%$/);
     assert.ok(pctMatch, `Expected percentage in color-mix left arg: ${left}`);
-    return srgbMix(resolveColor(pctMatch[1], vars), parseFloat(pctMatch[2]), resolveColor(right, vars));
+    return srgbMix(resolveColor(pctMatch[1], vars, backdrop), parseFloat(pctMatch[2]), resolveColor(right, vars, backdrop));
   }
   throw new Error(`Unsupported color expression: ${s}`);
+}
+
+const pointerCascadeCss = cascadeCss.replace(block("@media (hover: none)", cascadeCss), "");
+
+/** Resolve the winning CSS property value when `element` is hovered under `@media (hover: hover)`. */
+function hoverWinner(element, property, css = pointerCascadeCss) {
+  element.setAttribute("data-sim-hover", "");
+  try {
+    let best = null;
+    let order = 0;
+    for (const [, selectors, body] of css.matchAll(/(?<=^|[{}])\s*([^{}@]+?)\s*\{([^{}]*)\}/g)) {
+      order += 1;
+      const value = body.match(new RegExp(`(?:^|;)\\s*${property.replace(/[-]/g, "\\-")}\\s*:\\s*([^;]+)`))?.[1]?.trim();
+      if (!value) continue;
+      for (const selector of topLevel(selectors)) {
+        const matchable = selector.replace(/:hover\b/g, "[data-sim-hover]");
+        let hit = false;
+        try { hit = element.matches(matchable); } catch { /* selectors jsdom does not know */ }
+        const w = weight(selector);
+        if (hit && (!best || w > best.w || (w === best.w && order >= best.order))) best = { w, order, value, selector };
+      }
+    }
+    return best?.value ?? "";
+  } finally {
+    element.removeAttribute("data-sim-hover");
+  }
 }
 
 function findTopLevelComma(text) {
@@ -154,7 +181,7 @@ const BUS_VAR_NAMES = [
 const BUS_VARS = Object.fromEntries(BUS_VAR_NAMES.map((n) => [n, extractCssVar(busViewCss, n)]));
 
 const PANEL_VAR_NAMES = [
-  "--panel-border", "--panel-accent", "--panel-surface", "--panel-surface-2",
+  "--panel-border", "--panel-accent", "--panel-accent-soft", "--panel-surface", "--panel-surface-2",
   "--panel-text", "--panel-text-2", "--panel-success", "--panel-warning", "--panel-error",
   "--panel-accent-text", "--panel-success-text", "--panel-warning-text", "--panel-error-text",
 ];
@@ -234,7 +261,7 @@ describe("Bus Monitor WCAG AA contrast in HA light and dark themes", () => {
   });
 });
 
-describe("Panel light/dark theme contrast, --panel-text, floating toast, and coarse-pointer cascade", () => {
+describe("Panel light/dark theme contrast, hover states, --panel-text, and floating toast", () => {
   test("panel semantic ink tokens, active .count pills, .cover-view-tabs, and .cal-current-chip achieve >= 4.5:1 across themes", () => {
     for (const [themeName, haVars] of Object.entries(HA_THEMES)) {
       const env = { ...haVars, ...PANEL_VARS };
@@ -312,18 +339,92 @@ describe("Panel light/dark theme contrast, --panel-text, floating toast, and coa
     }
   });
 
-  test("--panel-text is defined in myhome-panel.css and .cal-travel-confirm carries a safe fallback", () => {
-    assert.match(panelShellCss, /--panel-text:\s*var\(--primary-text-color,\s*#182b37\);/);
-    assert.match(calibrationCss, /\.cal-travel-confirm\s*\{[^}]*color:\s*var\(--panel-text,\s*var\(--primary-text-color,\s*#212121\)\);/);
+  test("calibration :hover states preserve --panel-accent-text and achieve >= 4.5:1 in HA light and dark themes", () => {
+    const host = dom.window.document.createElement("div");
+    host.innerHTML = `
+      <div class="cal-tab">
+        <button type="button" class="cal-disclosure-toggle">How it works</button>
+        <button type="button" class="cal-chip" aria-pressed="true">Calibrated</button>
+        <div class="cal-page">
+          <div class="cal-page-tabs" role="tablist">
+            <button type="button" role="tab" aria-selected="true">Overview</button>
+          </div>
+          <div class="cal-answer"><button type="button" class="cal-answer-change">Change</button></div>
+          <button type="button" class="cal-user-link">Kitchen shutter</button>
+        </div>
+        <button type="button" class="wiz-action link">Link action</button>
+        <button type="button" class="wiz-action text">Text action</button>
+        <button type="button" class="wiz-link">Wizard link</button>
+        <button type="button" class="wiz-more-toggle">More</button>
+      </div>
+      <div data-theme="dark">
+        <div class="cal-tab">
+          <button type="button" class="cal-disclosure-toggle">How it works</button>
+          <button type="button" class="cal-chip" aria-pressed="true">Calibrated</button>
+          <div class="cal-page">
+            <div class="cal-page-tabs" role="tablist">
+              <button type="button" role="tab" aria-selected="true">Overview</button>
+            </div>
+          </div>
+          <button type="button" class="wiz-action link">Link action</button>
+          <button type="button" class="wiz-action text">Text action</button>
+          <button type="button" class="wiz-link">Wizard link</button>
+          <button type="button" class="wiz-more-toggle">More</button>
+        </div>
+      </div>
+    `;
+    dom.window.document.body.append(host);
+    try {
+      const checks = [
+        [host.querySelector('.cal-tab > .cal-page .cal-page-tabs button[aria-selected="true"]'), "selected page tab :hover (light)", ["haLight", "fallbackLight"]],
+        [host.querySelector('[data-theme="dark"] .cal-page-tabs button[aria-selected="true"]'), "selected page tab :hover (dark)", ["haDark"]],
+        [host.querySelector(".cal-tab > .cal-disclosure-toggle"), "cal-disclosure-toggle :hover (light)", ["haLight", "fallbackLight"]],
+        [host.querySelector('[data-theme="dark"] .cal-disclosure-toggle'), "cal-disclosure-toggle :hover (dark)", ["haDark"]],
+        [host.querySelector('.cal-tab > .cal-chip[aria-pressed="true"]'), "active cal-chip :hover (light)", ["haLight", "fallbackLight"]],
+        [host.querySelector('[data-theme="dark"] .cal-chip[aria-pressed="true"]'), "active cal-chip :hover (dark)", ["haDark"]],
+        [host.querySelector(".cal-answer > button.cal-answer-change"), "cal-answer-change :hover", ["haLight", "fallbackLight", "haDark"]],
+        [host.querySelector("button.cal-user-link"), "cal-user-link :hover", ["haLight", "fallbackLight", "haDark"]],
+        [host.querySelector(".cal-tab > .wiz-action.link"), "wiz-action.link :hover (light)", ["haLight", "fallbackLight"]],
+        [host.querySelector('[data-theme="dark"] .wiz-action.link'), "wiz-action.link :hover (dark)", ["haDark"]],
+        [host.querySelector(".cal-tab > .wiz-action.text"), "wiz-action.text :hover (light)", ["haLight", "fallbackLight"]],
+        [host.querySelector('[data-theme="dark"] .wiz-action.text'), "wiz-action.text :hover (dark)", ["haDark"]],
+        [host.querySelector(".cal-tab > .wiz-link"), "wiz-link :hover (light)", ["haLight", "fallbackLight"]],
+        [host.querySelector('[data-theme="dark"] .wiz-link'), "wiz-link :hover (dark)", ["haDark"]],
+        [host.querySelector(".cal-tab > .wiz-more-toggle"), "wiz-more-toggle :hover (light)", ["haLight", "fallbackLight"]],
+        [host.querySelector('[data-theme="dark"] .wiz-more-toggle'), "wiz-more-toggle :hover (dark)", ["haDark"]],
+      ];
+
+      for (const [el, label, themeNames] of checks) {
+        const fgExpr = hoverWinner(el, "color");
+        const bgExpr = hoverWinner(el, "background") || "transparent";
+        assert.equal(fgExpr, "var(--panel-accent-text)", `${label} hover color must stay --panel-accent-text`);
+        for (const themeName of themeNames) {
+          const env = { ...HA_THEMES[themeName], ...PANEL_VARS, "--cal-chip": "var(--panel-accent)" };
+          const fg = resolveColor(fgExpr, env);
+          for (const [backdropName, backdropVar] of [["surface", "--panel-surface"], ["page", "--primary-background-color"]]) {
+            const backdrop = resolveColor(`var(${backdropVar})`, env);
+            const bg = resolveColor(bgExpr, env, backdrop);
+            const ratio = contrastRatio(fg, bg);
+            assert.ok(ratio >= 4.5, `${themeName} ${label} on ${backdropName} (${bgExpr}): ${ratio.toFixed(2)}:1 < 4.5:1`);
+          }
+        }
+      }
+    } finally {
+      host.remove();
+    }
   });
 
-  test("coarse-pointer 44px touch targets override .cal-chip 24px rule after panel-calibration.css loads", () => {
-    const chipRuleAt = calibrationCss.indexOf(".cal-chip, .cal-badge, .cal-profile-chip {");
-    const coarseBlock = block("@media (any-pointer: coarse), (pointer: coarse)", calibrationCss);
-    const coarseAt = calibrationCss.indexOf("@media (any-pointer: coarse), (pointer: coarse)");
-    assert.ok(chipRuleAt >= 0 && coarseAt > chipRuleAt, "coarse-pointer override must come after .cal-chip 24px rule");
-    assert.match(coarseBlock, /button\.cal-chip[^{]*\{\s*min-height:\s*var\(--cal-target\);/);
-    assert.match(coarseBlock, /\.cal-filterbar\.is-chips \.cal-filterbar-sort[^{]*\{[^}]*height:\s*auto;/);
+  test("--panel-text is defined in myhome-panel.css and .cal-travel-confirm resolves with >= 4.5:1 contrast", () => {
+    assert.match(panelShellCss, /--panel-text:\s*var\(--primary-text-color,\s*#182b37\);/);
+    const fgExpr = extractRuleProp(calibrationCss, "\\.cal-travel-confirm", "color");
+    for (const [themeName, haVars] of Object.entries(HA_THEMES)) {
+      const env = { ...haVars, ...PANEL_VARS };
+      const fg = resolveColor(fgExpr, env);
+      const bg = resolveColor("var(--panel-surface)", env);
+      const ratio = contrastRatio(fg, bg);
+      assert.ok(ratio >= 4.5, `${themeName} .cal-travel-confirm contrast ${ratio.toFixed(2)}:1 < 4.5:1`);
+    }
+    assert.equal(block("@media (any-pointer: coarse), (pointer: coarse)", calibrationCss), "", "dropped coarse-pointer chip override stays removed");
   });
 
   test("#toast is a pointer-events:none Top-Layer popover overlay, hub/pill classes resolve in cascade, and dead rules are removed", () => {

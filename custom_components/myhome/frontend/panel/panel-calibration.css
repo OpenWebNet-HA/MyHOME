@@ -1721,7 +1721,7 @@ dialog.cal-dialog.cal-sheet .cal-assign-rows small { font-size: var(--cal-fs-14)
 .cal-travel-unit { font-weight: 400; color: var(--panel-text-2); }
 .cal-inline-below { flex: 1 0 100%; display: grid; gap: var(--cal-sp-8); justify-items: end; padding-block: 0 var(--cal-sp-10); }
 .cal-travel-buttons { display: inline-flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--cal-sp-8); }
-.cal-travel-confirm { margin: 0; font-weight: 400; text-align: start; justify-self: stretch; color: var(--panel-text, var(--primary-text-color, #212121)); }
+.cal-travel-confirm { margin: 0; font-weight: 400; text-align: start; justify-self: stretch; color: var(--panel-text); }
 .cal-travel-error { margin: 0; font-weight: 400; text-align: start; justify-self: stretch; }
 
 /* An action of the flows may carry its icon (A-34's «Perfeziona» with the tape measure). */
@@ -1991,21 +1991,19 @@ details.cal-fold.is-closing[open] > summary .cal-help-chevron { transform: none;
 /* The wizard's scrollers that lacked it keep their scroll to themselves at their ends, as the others: the
    page under the overlay never moves (the scrim's wheel: `holdScrimScroll`). */
 :is(.wiz-sheet-card, .cal-flow .wiz .wiz-steps) { overscroll-behavior: contain; }
-/* WCAG AA contrast for accent/success calibration chips, tabs, and links on HA's default light and dark themes. */
+/* WCAG AA contrast for accent/success calibration chips, tabs, and links (including :hover states) on HA's default light and dark themes. */
 .cal-chip[aria-pressed="true"],
 .cal-current-chip,
 .cal-badge:is([data-status="calibrated"], [data-status="basic"], [data-status="profile"]),
 .cal-profile-chip,
 .cal-disclosure summary,
 .cal-disclosure-toggle,
+:is(.wiz-action.link, .wiz-action.text, .wiz-link, .wiz-more-toggle, .cal-disclosure-toggle):hover:not(:disabled),
+[data-theme="dark"] :is(.wiz-action.link, .wiz-action.text, .wiz-link, .wiz-more-toggle, .cal-disclosure-toggle):hover:not(:disabled),
 .cal-tab .cal-page .cal-page-tabs button[aria-selected="true"],
+.cal-tab .cal-page .cal-page-tabs button[aria-selected="true"]:hover,
 .cal-entry .cal-choice-title,
 .cal-tab .cal-page .cal-answer > button.cal-answer-change,
 .cal-tab .cal-page button.cal-user-link { color: var(--panel-accent-text); }
 .cal-chip[aria-pressed="true"] .count { background: color-mix(in srgb, var(--panel-accent) 16%, var(--panel-surface)); color: var(--panel-accent-text); }
 .cal-badge[data-status="verified"]:not([data-tone="warning"]) { color: var(--panel-success-text); }
-/* Restore 44 px minimum touch target for interactive filter chips on coarse-pointer devices after .cal-chip (24 px). */
-@media (any-pointer: coarse), (pointer: coarse) {
-  button.cal-chip, .cal-filterbar.is-chips .cal-filterbar-sort { min-height: var(--cal-target); }
-  .cal-filterbar.is-chips .cal-filterbar-sort { height: auto; }
-}
