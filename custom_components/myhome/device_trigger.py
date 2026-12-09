@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 import voluptuous as vol
@@ -30,6 +31,7 @@ from .const import (
     CONF_SHORT_PRESS,
     CONF_SHORT_RELEASE,
     DOMAIN,
+    normalize_gateway_mac,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -94,22 +96,73 @@ TRIGGER_SCHEMA = vol.Any(
 )
 
 
+_HYPHENATED_GATEWAY_MAC_RE = re.compile(
+    r"^[0-9a-fA-F]{2}(?:(?:-[0-9a-fA-F]{2}){7}|(?:-[0-9a-fA-F]{2}){5})$",
+    re.ASCII,
+)
+_NON_SCENARIO_DEVICE_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "zigbee",
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "9",
+        "13",
+        "14",
+        "16",
+        "17",
+        "18",
+        "22",
+        "1001",
+        "1004",
+        "1013",
+    }
+)
+
+
+def _is_gateway_mac_prefix(ident: str, parts: list[str]) -> bool:
+    """Return True when ``parts[:-2]`` is a gateway MAC prefix and ``ident`` is not a bare MAC/EUI-64."""
+    if _HYPHENATED_GATEWAY_MAC_RE.fullmatch(ident) is not None:
+        return False
+    return len(parts) == 3 or _HYPHENATED_GATEWAY_MAC_RE.fullmatch("-".join(parts[:-2])) is not None
+
+
+def _macs_mismatch(event_mac: object, target_gateway_mac: str) -> bool:
+    """Return True when ``event_mac`` is present and names a different gateway."""
+    if event_mac is None:
+        return False
+    raw_event = str(event_mac)
+    norm_event = normalize_gateway_mac(raw_event) or raw_event
+    norm_target = normalize_gateway_mac(target_gateway_mac) or target_gateway_mac
+    return norm_event.lower() != norm_target.lower()
+
+
 def _get_gateway_mac_from_device(device: dr.AnyDeviceEntry) -> str | None:
-    """Extract gateway MAC address from device entry."""
+    """Extract normalized gateway MAC / EUI-64 address from device entry."""
     # A child device has no network connections; reading them is deprecated.
     connections = () if isinstance(device, dr.ChildDeviceEntry) else device.connections
     for conn_type, conn_val in connections:
-        if conn_type == dr.CONNECTION_NETWORK_MAC:
-            return str(conn_val)
+        if conn_type in (dr.CONNECTION_NETWORK_MAC, dr.CONNECTION_ZIGBEE):
+            raw = str(conn_val)
+            return normalize_gateway_mac(raw) or raw
     for identifier in device.identifiers:
         if identifier[0] != DOMAIN:
             continue
         ident = str(identifier[1])
         parts = ident.split("-")
-        if len(parts) >= 3 and parts[-2] in ("15", "25", "cen", "cenplus"):
-            return parts[0]
-        if len(parts) == 1:
-            return ident
+        if len(parts) == 1 or _HYPHENATED_GATEWAY_MAC_RE.fullmatch(ident) is not None:
+            return normalize_gateway_mac(ident) or ident
+        if (
+            len(parts) >= 3
+            and parts[-2] in ("15", "25", "cen", "cenplus", "zigbee")
+            and _is_gateway_mac_prefix(ident, parts)
+        ):
+            raw_mac = "-".join(parts[:-2])
+            return normalize_gateway_mac(raw_mac) or raw_mac
     return None
 
 
@@ -121,7 +174,11 @@ def _get_cen_address_from_device(device: dr.BaseDeviceEntry) -> str | None:
             continue
         ident = str(identifier[1])
         parts = ident.split("-")
-        if len(parts) >= 3 and parts[-2] in ("15", "25", "cen", "cenplus"):
+        if (
+            len(parts) >= 3
+            and parts[-2] in ("15", "25", "cen", "cenplus")
+            and _is_gateway_mac_prefix(ident, parts)
+        ):
             candidates.append(parts[-1])
         elif ident.startswith("cen_") or ident.startswith("cenplus_"):
             candidates.append(ident.split("_", 1)[1])
@@ -148,7 +205,11 @@ def _get_cen_info_from_device(device: dr.BaseDeviceEntry) -> tuple[bool, int | N
         ident = str(identifier[1])
         parts = ident.split("-")
         # Identifiers like "{mac}-15-{where}" or "{mac}-25-{where}"
-        if len(parts) >= 3 and parts[-2] in ("15", "25", "cen", "cenplus"):
+        if (
+            len(parts) >= 3
+            and parts[-2] in ("15", "25", "cen", "cenplus")
+            and _is_gateway_mac_prefix(ident, parts)
+        ):
             try:
                 return True, int(parts[-1].split("#")[0])
             except ValueError:
@@ -159,14 +220,18 @@ def _get_cen_info_from_device(device: dr.BaseDeviceEntry) -> tuple[bool, int | N
             except ValueError:
                 pass
 
-    # Reject standard entities that are not button transmitters
-    # (e.g. lights, covers, thermostats, binary sensors with WHO in 1, 2, 4, 5, 9, 18)
+    # Reject standard entities and ZigBee end-devices that are not button transmitters
+    # (e.g. lights, covers, thermostats, binary sensors, audio, ZigBee nodes)
     for identifier in device.identifiers:
         if identifier[0] != DOMAIN:
             continue
         ident = str(identifier[1])
         parts = ident.split("-")
-        if len(parts) >= 3 and parts[-2] in ("1", "2", "4", "5", "9", "18"):
+        if (
+            len(parts) >= 3
+            and parts[-2] in _NON_SCENARIO_DEVICE_SEGMENTS
+            and _is_gateway_mac_prefix(ident, parts)
+        ):
             return False, None
 
     # Gateway or unspecified MyHOME device
@@ -180,9 +245,9 @@ def _get_cen_family_from_device(device: dr.BaseDeviceEntry) -> str | None:
             continue
         ident = str(identifier[1])
         parts = ident.split("-")
-        if len(parts) >= 3 and parts[-2] in ("15", "cen"):
+        if len(parts) >= 3 and parts[-2] in ("15", "cen") and _is_gateway_mac_prefix(ident, parts):
             return "15"
-        if len(parts) >= 3 and parts[-2] in ("25", "cenplus"):
+        if len(parts) >= 3 and parts[-2] in ("25", "cenplus") and _is_gateway_mac_prefix(ident, parts):
             return "25"
         if ident.startswith("cen_"):
             return "15"
@@ -265,10 +330,10 @@ async def async_attach_trigger(
         async def _handle_gateway_event(event: Any) -> None:
             event_data = event.data
             if event_data.get("event") == expected_event:
-                if target_gateway_mac is not None:
-                    event_mac = event_data.get("gateway_mac")
-                    if event_mac is not None and event_mac != target_gateway_mac:
-                        return
+                if target_gateway_mac is not None and _macs_mismatch(
+                    event_data.get("gateway_mac"), target_gateway_mac
+                ):
+                    return
                 await action(
                     {
                         "trigger": {
@@ -323,10 +388,10 @@ async def async_attach_trigger(
             and event_data.get("pushbutton") == button_num
         ):
             # Gateway MAC filtering for multi-gateway plant isolation (P6)
-            if target_gateway_mac is not None:
-                event_mac = event_data.get("gateway_mac")
-                if event_mac is not None and event_mac != target_gateway_mac:
-                    return
+            if target_gateway_mac is not None and _macs_mismatch(
+                event_data.get("gateway_mac"), target_gateway_mac
+            ):
+                return
 
             # Address filtering with string and numeric tolerance (P2)
             if target_address is not None:

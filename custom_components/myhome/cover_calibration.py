@@ -29,7 +29,6 @@ from homeassistant.components.websocket_api.decorators import (
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import CoreState, callback
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import device_registry as dr
 from homeassistant.util import dt as dt_util
 from OWNd.message import OWNAutomationCommand
 
@@ -57,6 +56,7 @@ from .cover_settings import ROLL_SOURCES, precision_class, profile_source, roll_
 from .cover_translation import event_age
 from .data import MyHOMERuntimeData
 from .typing_compat import as_any
+from .where_grammar import ZIGBEE_BROADCAST_WHERE_RE, effective_message_where
 
 if TYPE_CHECKING:
     from .gateway import MyHOMEGatewayHandler
@@ -233,6 +233,15 @@ class CalibrationSession:
     @property
     def active(self) -> Any:
         return self.phase not in TERMINAL
+
+    def echo_window(self) -> float:
+        """Return this cover's command-echo correlation window (4.0 s on ZigBee, 1.5 s on SCS)."""
+        window = getattr(self.cover, "_echo_window", ECHO_WINDOW)
+        return (
+            float(window)
+            if isinstance(window, (int, float)) and not isinstance(window, bool)
+            else ECHO_WINDOW
+        )
 
     def view(self) -> Any:
         return {"entry_id": self.entry_id, "entity_id": self.cover.entity_id,
@@ -619,8 +628,8 @@ class CalibrationSession:
             # At its rest, after the closing run or a close back: the close's own late statuses (or a wall switch's
             # close) move nothing further down. Only `open` starts the lift run.
             return
-        # The direction of a full run that has just ended (True: opening), None once ECHO_WINDOW has passed.
-        late = self.run_end[0] if self.run_end and monotonic() - self.run_end[1] < ECHO_WINDOW else None
+        # The direction of a full run that has just ended (True: opening), None once the echo window has passed.
+        late = self.run_end[0] if self.run_end and monotonic() - self.run_end[1] < self.echo_window() else None
         if self.phase not in {*RUNS, *RUNS.values()} and late is not None and (event.is_opening if late else event.is_closing):
             # The run just ended at the actuator's own stop; a status of that run still on its way (a reply to a
             # status sweep sent before the stop) changes nothing.
@@ -664,7 +673,7 @@ class CalibrationSession:
                 # bypass the cover's own command path, so its echo window is never open
                 # for them; the same ECHO_WINDOW is measured here from the run's anchor,
                 # which follows the write. No real travel is that short.
-                if monotonic() - cast(float, self.started_at) >= ECHO_WINDOW:
+                if monotonic() - cast(float, self.started_at) >= self.echo_window():
                     self.motor_stop()
             else:
                 self.interrupt("unexpected_stop")
@@ -682,11 +691,29 @@ class CalibrationSession:
     def status_requested(self, message: Any) -> None:
         """A status request of ours (WHO 2) is queued for the gateway: it counts from now (never after its write, which
         the gateway reports only once answered) if it reaches this cover's actuator: its own point, the general address,
-        its area, or a group (whose members are not known here)."""
-        where = str(getattr(message, "where", ""))
+        its area, a group (whose members are not known here), or a matching ZigBee broadcast."""
+        is_zigbee = getattr(self.cover, "_is_zigbee", False) is True
+        where = (
+            effective_message_where(
+                message, address_family="zigbee" if is_zigbee else None
+            )
+            or str(getattr(message, "where", "") or "")
+        )
         point = str(self.cover._where)
-        if (where in {point, "0", "00"} or where.startswith("#")
-                or (len(where) == 1 and len(point) == 2 and point[0] == where)):
+        matches = (
+            where in {point, "0", "00"}
+            or where.startswith("#")
+            or (len(where) == 1 and len(point) == 2 and point[0] == where)
+        )
+        if not matches and is_zigbee:
+            zb_bcast = ZIGBEE_BROADCAST_WHERE_RE.fullmatch(where)
+            if zb_bcast is not None:
+                unit = zb_bcast.group(1)
+                zb_parts = getattr(self.cover, "_zb_parts", None)
+                matches = unit in (None, "00") or (
+                    isinstance(zb_parts, tuple) and len(zb_parts) == 2 and zb_parts[1] == unit
+                )
+        if matches:
             # The reservation counts every one until the gateway is released, even after the session closes.
             self.reservation.asked()
             if not self.closed:
@@ -920,7 +947,7 @@ class CalibrationSession:
             return
         self.lift_stop = "written"
         cast(asyncio.TimerHandle, self.deadline).cancel()
-        self.deadline = self.hass.loop.call_later(max(0.0, future.result() + ECHO_WINDOW - monotonic()),
+        self.deadline = self.hass.loop.call_later(max(0.0, future.result() + self.echo_window() - monotonic()),
                                                   self.lift_off_stopped)
 
     def lift_off_stopped(self) -> None:
@@ -1096,7 +1123,7 @@ class CalibrationSession:
                 self.interrupt("unexpected_movement")
             elif event.state != 0:
                 return
-            elif (elapsed >= ECHO_WINDOW or self.basic_session() and elapsed < ALREADY_THERE_SECONDS) \
+            elif (elapsed >= self.echo_window() or self.basic_session() and elapsed < ALREADY_THERE_SECONDS) \
                     and not self.is_status_reply(event):
                 self.back_done()
         elif event.state == 0:
@@ -1572,10 +1599,12 @@ def _gateway_key(gateway: Any) -> str:
 
 
 def _normalize_mac(mac: Any) -> str | None:
-    """One spelling for a gateway MAC so frames and requests compare equal."""
+    """One spelling for a gateway MAC or IEEE EUI-64 so frames and requests compare equal."""
     if mac is None or str(mac).strip() == "":
         return None
-    return dr.format_mac(str(mac))
+    from .services import normalize_gateway_mac
+
+    return normalize_gateway_mac(str(mac))
 
 
 def _calibration_lock(gateway: Any) -> asyncio.Lock:
@@ -1637,7 +1666,7 @@ def _stored_calibration(config_entry: Any, device_id: str) -> dict[str, Any] | N
     entry = stored.get(str(device_id))
     if entry is None:
         base, sep, rest = str(device_id).partition("#")
-        if len(base) == 2 and base[0] == "0" and base[1] != "0":
+        if rest != "9" and len(base) == 2 and base[0] == "0" and base[1] != "0":
             entry = stored.get(f"00{base}{sep}{rest}")
     return dict(entry) if isinstance(entry, dict) else None
 

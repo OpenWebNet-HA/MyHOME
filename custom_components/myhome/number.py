@@ -51,6 +51,7 @@ from .const import (
     MAX_MIN_POSITION_DELTA,
     MIN_MIN_POSITION_DELTA,
     SIGNAL_COVER_MIN_POSITION_DELTA,
+    normalize_gateway_mac,
 )
 from .cover import (
     _canonical_from_zero_padded,
@@ -329,7 +330,7 @@ async def async_setup_entry(
             config_entry.async_on_unload(
                 async_dispatcher_connect(
                     hass,
-                    f"myhome_new_device_{dr.format_mac(mac)}",
+                    f"myhome_new_device_{normalize_gateway_mac(mac) or mac}",
                     _async_new_device_listener,
                 )
             )

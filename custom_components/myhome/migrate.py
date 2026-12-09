@@ -22,11 +22,13 @@ from homeassistant.helpers import (
 
 from .const import (
     CONF_COVER_TRAVEL_TIMES,
+    CONF_SERIAL_PORT,
     CONF_WHERE,
     CONF_WHO,
     DOMAIN,
     LOGGER,
     SUBENTRY_TYPE_EXPOSE,
+    normalize_gateway_mac,
 )
 from .where_grammar import canonical_point_address, canonical_point_spelling
 
@@ -114,14 +116,13 @@ def migrate_entry_and_registries(
 ) -> None:
     """Migrate config entry, entity registry, and device registry to modern canonical identifiers."""
     # Migrating the config entry's unique_id if it was not formatted to the recommended hass standard
-    if entry.unique_id != dr.format_mac(entry.unique_id):
-        hass.config_entries.async_update_entry(
-            entry, unique_id=dr.format_mac(entry.unique_id)
-        )
+    normalized_uid = normalize_gateway_mac(entry.unique_id)
+    if normalized_uid is not None and entry.unique_id != normalized_uid:
+        hass.config_entries.async_update_entry(entry, unique_id=normalized_uid)
         LOGGER.warning("Migrating config entry unique_id to %s", entry.unique_id)
 
     entity_registry = er.async_get(hass)
-    _mac = dr.format_mac(entry.data[CONF_MAC])
+    _mac = normalize_gateway_mac(entry.data[CONF_MAC]) or str(entry.data[CONF_MAC])
 
     _domain_to_who = {
         "light": "1",
@@ -142,7 +143,7 @@ def migrate_entry_and_registries(
             is_matching_mac = True
         elif mac_prefix:
             try:
-                is_matching_mac = dr.format_mac(mac_prefix) == _mac
+                is_matching_mac = normalize_gateway_mac(mac_prefix) == _mac
             except Exception:
                 is_matching_mac = False
 
@@ -359,6 +360,8 @@ def _canonical_point_id(after_mac: str) -> str | None:
     """``1-0004`` -> ``1-04`` (also ``2-0009#4#01``, ``1-0004-disable``); None when nothing is rewritten."""
     if (match := _POINT_ADDRESS_ID.match(after_mac)) is None:
         return None
+    if match["tail"].startswith("#9"):
+        return None
     # Silent: the registry spelling is not something the user can fix in myhome.yaml;
     # validate.py warns once about the yaml spelling itself.
     canonical = canonical_point_spelling(match["where"])
@@ -378,11 +381,13 @@ def migrate_canonical_point_addresses(hass: HomeAssistant, entry: ConfigEntry) -
     another config entry is a collision: nothing is touched and a WARNING says so. Running the
     migration again finds nothing to do.
     """
+    if CONF_SERIAL_PORT in entry.data:
+        return
     entity_registry = er.async_get(hass)
     device_registry = dr.async_get(hass)
     area_registry = ar.async_get(hass)
     label_registry = lr.async_get(hass)
-    mac = dr.format_mac(entry.data[CONF_MAC])
+    mac = normalize_gateway_mac(entry.data[CONF_MAC]) or str(entry.data[CONF_MAC])
     prefix = f"{mac}-"
 
     for reg_entry in er.async_entries_for_config_entry(entity_registry, entry.entry_id):

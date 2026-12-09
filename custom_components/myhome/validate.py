@@ -164,11 +164,14 @@ from .cover_motion import (
     validate_slat_pulse_budget,
 )
 from .where_grammar import (
+    ZIGBEE_BROADCAST_WHERE_RE,
     canonical_central_zone,
     canonical_point_spelling,
     canonical_thermo_zone,
     is_four_zone_central_where,
     parse_thermo_actuator_where,
+    parse_zigbee_group_where,
+    parse_zigbee_where,
     split_zone_routing,
     validate_thermo_trigger_command,
 )
@@ -180,14 +183,16 @@ def format_mac(address: object) -> str:
         for sep in (":", "-", "."):
             if sep in mac:
                 parts = mac.split(sep)
-                if len(parts) == 6 and all(1 <= len(p) <= 2 for p in parts):
+                if len(parts) in (6, 8) and all(1 <= len(p) <= 2 for p in parts):
                     mac = "".join(p.zfill(2) for p in parts)
                 break
         mac = re.sub("[.:-]", "", mac).upper()
     else:
         mac = ""
-    if len(mac) != 12 or not mac.isalnum() or re.search("[G-Z]", mac) is not None:
+    if len(mac) not in (12, 16) or not mac.isalnum() or re.search("[G-Z]", mac) is not None:
         return None  # type: ignore
+    if len(mac) == 16:
+        return ":".join(mac[i : i + 2].lower() for i in range(0, 16, 2))
     return ha_format_mac(mac)
 
 
@@ -206,14 +211,17 @@ class MacAddress(object):
 
 
 class General(object):
-    def __init__(self, msg=None):  # type: ignore
+    def __init__(self, msg=None, allow_zigbee=True):  # type: ignore
         self.msg = msg
+        self.allow_zigbee = allow_zigbee
 
     def __call__(self, v):  # type: ignore
-        if isinstance(v, str) and v == "0":
+        if isinstance(v, str) and (
+            v == "0"
+            or (self.allow_zigbee and ZIGBEE_BROADCAST_WHERE_RE.fullmatch(v) is not None)
+        ):
             return v
-        else:
-            raise Invalid(f"Invalid General WHERE {v}, it must be 0.")
+        raise Invalid(f"Invalid General WHERE {v}, it must be 0.")
 
     def __repr__(self):  # type: ignore
         return "Where(%s, msg=%r)" % ("String", self.msg)
@@ -238,10 +246,12 @@ class Group(object):
         self.msg = msg
 
     def __call__(self, v):  # type: ignore
-        if isinstance(v, str) and v.startswith("#") and v[1:].isascii() and v[1:].isdigit() and int(v[1:]) >= 1 and int(v[1:]) <= 255:
-            return f"#{int(v[1:])}"
-        else:
-            raise Invalid(f"Invalid Group WHERE {v}, it must be a string like '#[1-255]'.")
+        if isinstance(v, str):
+            if (zb_grp := parse_zigbee_group_where(v, address_family="zigbee")) is not None:
+                return f"#{zb_grp}#9"
+            if v.startswith("#") and v[1:].isascii() and v[1:].isdigit() and 1 <= int(v[1:]) <= 255:
+                return f"#{int(v[1:])}"
+        raise Invalid(f"Invalid Group WHERE {v}, it must be a string like '#[1-255]'.")
 
     def __repr__(self):  # type: ignore
         return "Where(%s, msg=%r)" % ("String", self.msg)
@@ -280,19 +290,19 @@ class PointToPoint:
         self.canonical = canonical
 
     def __call__(self, v: typing.Any) -> typing.Any:
-        if isinstance(v, str) and v.isascii() and v.isdigit():
-            _length = len(v)
-            if _length == 2 or _length == 4:
-                _a = v[0 : _length // 2]
-                _pl = v[_length // 2 :]
-                if int(_a) >= 0 and int(_a) <= 10 and int(_pl) >= 0 and int(_pl) <= 15:
-                    return canonical_point_where(f"{_a}{_pl}") if self.canonical else f"{_a}{_pl}"
-                else:
+        if isinstance(v, str):
+            if (zb := parse_zigbee_where(v, address_family="zigbee")) is not None:
+                return f"{zb[0]}{zb[1]}#9"
+            if v.isascii() and v.isdigit():
+                _length = len(v)
+                if _length == 2 or _length == 4:
+                    _a = v[0 : _length // 2]
+                    _pl = v[_length // 2 :]
+                    if int(_a) >= 0 and int(_a) <= 10 and int(_pl) >= 0 and int(_pl) <= 15:
+                        return canonical_point_where(f"{_a}{_pl}") if self.canonical else f"{_a}{_pl}"
                     raise Invalid(f"Invalid WHERE {v}, A must be [0-10] and PL must be [0-15].")
-            else:
                 raise Invalid(f"Invalid WHERE {v} length, it must be a string of 2 or 4 digits.")
-        else:
-            raise Invalid(f"Invalid WHERE {v}, it must be a string of 2 or 4 digits.")
+        raise Invalid(f"Invalid WHERE {v}, it must be a string of 2 or 4 digits.")
 
     def __repr__(self):  # type: ignore
         return "Where(%s, msg=%r)" % ("String", self.msg)
@@ -504,7 +514,7 @@ light_schema = MyHomeDeviceSchema(
         Required(str): {
             Optional(CONF_WHO, default="1"): All(Coerce(str), In(["1"])),
             Required(CONF_WHERE): All(
-                Coerce(str), Any(General(), Area(), Group(), PointToPoint(), msg="Invalid <WHERE>, expecting a valid General, Area, Group or Point-to-Point <WHERE>")  # type: ignore
+                Coerce(str), Any(General(allow_zigbee=False), Area(), Group(), PointToPoint(), msg="Invalid <WHERE>, expecting a valid General, Area, Group or Point-to-Point <WHERE>")  # type: ignore
             ),
             Optional(CONF_BUS_INTERFACE): All(Coerce(str), BusInterface()),  # type: ignore
             Required(CONF_NAME): str,

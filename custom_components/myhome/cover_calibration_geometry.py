@@ -19,7 +19,7 @@ from .cover_calibration_fit import (
     opening_roll_range,
 )
 from .cover_geometry import profile_motion
-from .cover_motion import ECHO_WINDOW, CoverMotionModel
+from .cover_motion import CoverMotionModel
 from .cover_profile_provenance import DIRECTIONS, EVIDENCE, evidence, unknown_provenance
 from .cover_profiles import ProfileError, snapshot, target, travel_time, write_profile
 from .cover_settings import centimetres, resolve
@@ -330,7 +330,7 @@ class GeometryCalibrationSession(guided.CalibrationSession):
             return
         if self._auto_rest() and self.phase == "closing" and event.state == 0 and not (event.is_opening or event.is_closing):
             self.reservation.observe(event)
-            if guided.monotonic() - cast(float, self.started_at) >= ECHO_WINDOW and not self.is_status_reply(event):
+            if guided.monotonic() - cast(float, self.started_at) >= self.echo_window() and not self.is_status_reply(event):
                 self._at_rest()
             return
         if self.phase == "geometry_wait_stop":
@@ -457,7 +457,7 @@ class GeometryCalibrationSession(guided.CalibrationSession):
         """
         self.stop_grace = True
         cast(asyncio.TimerHandle, self.deadline).cancel()
-        self.deadline = self.hass.loop.call_later(max(0.0, written_at + ECHO_WINDOW - guided.monotonic()),
+        self.deadline = self.hass.loop.call_later(max(0.0, written_at + self.echo_window() - guided.monotonic()),
                                                   self._stopped)
 
     def _endpoint(self) -> None:

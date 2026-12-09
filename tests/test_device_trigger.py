@@ -1282,3 +1282,276 @@ async def test_centralized_shutter_stop_ignores_dimension_10_status(hass: HomeAs
     assert action_stop.await_count == 2
     assert [c.args[0]["trigger"]["event"]["message"] for c in action_stop.await_args_list] == ["*2*0*0##", "*2*10#001#1*0##"]
     unsub()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "identifier",
+    [
+        "00:12:4b:00:01:02:03:04-zigbee-1001",
+        "00-12-4B-00-01-02-03-04-zigbee-1001",
+        "00:12:4b:00:01:02:03:04-1-#1#9",
+        "00:12:4b:00:01:02:03:04-2-0#9",
+        "00:03:50:aa:bb:cc-0-1",
+        "00:03:50:aa:bb:cc-3-1",
+        "00:03:50:aa:bb:cc-6-1",
+        "00:03:50:aa:bb:cc-13-0",
+        "00:03:50:aa:bb:cc-14-12",
+        "00:03:50:aa:bb:cc-16-1",
+        "00:03:50:aa:bb:cc-17-1",
+        "00:03:50:aa:bb:cc-22-1",
+        "00:03:50:aa:bb:cc-1001-1",
+        "00:03:50:aa:bb:cc-1004-1",
+        "00:03:50:aa:bb:cc-1013-1",
+        "00-03-50-aa-bb-cc-16-1",
+    ],
+)
+async def test_async_get_triggers_rejects_zigbee_end_devices_and_non_cen_whos(
+    hass: HomeAssistant, identifier: str
+):
+    """ZigBee end-devices and all wired non-CEN WHOs must advertise zero device triggers."""
+    mock_device = MagicMock()
+    mock_device.identifiers = {(DOMAIN, identifier)}
+    mock_registry = MagicMock()
+    mock_registry.async_get.return_value = mock_device
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("homeassistant.helpers.device_registry.async_get", lambda h: mock_registry)
+        assert await async_get_triggers(hass, "non_cen_device_id") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("identifier", "connections"),
+    [
+        ("00:12:4b:00:01:02:03:04", {(dr.CONNECTION_ZIGBEE, "00:12:4b:00:01:02:03:04")}),
+        ("00-12-4B-00-01-02-03-04", set()),
+        ("00-12-4B-00-01-02-15-04", set()),
+        ("00-12-4B-00-01-02-25-04", set()),
+        ("00-12-4B-00-01-02-18-04", set()),
+        ("00-03-50-aa-15-cc", set()),
+        ("00-03-50-aa-18-cc", set()),
+    ],
+)
+async def test_async_get_triggers_zigbee_and_hyphenated_gateways_keep_gateway_triggers(
+    hass: HomeAssistant, identifier: str, connections: set[tuple[str, str]]
+):
+    """ZigBee gateways and hyphenated gateway IDs keep GATEWAY_TRIGGER_TYPES."""
+    mock_device = MagicMock()
+    mock_device.identifiers = {(DOMAIN, identifier)}
+    mock_device.connections = connections
+    mock_registry = MagicMock()
+    mock_registry.async_get.return_value = mock_device
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("homeassistant.helpers.device_registry.async_get", lambda h: mock_registry)
+        triggers = await async_get_triggers(hass, "gw_id")
+
+    assert GATEWAY_TRIGGER_TYPES <= {t[CONF_TYPE] for t in triggers}
+
+
+def test_get_gateway_mac_from_device_zigbee_and_hyphenated():
+    """_get_gateway_mac_from_device supports CONNECTION_ZIGBEE, EUI-64, and hyphenated IDs."""
+    from custom_components.myhome.device_trigger import _get_gateway_mac_from_device
+
+    eui64 = "00:12:4b:00:01:02:03:04"
+
+    # 1. ZigBee connection normalized to lowercase colon EUI-64
+    dev_zb_conn = MagicMock()
+    dev_zb_conn.connections = {(dr.CONNECTION_ZIGBEE, "00-12-4B-00-01-02-03-04")}
+    dev_zb_conn.identifiers = set()
+    assert _get_gateway_mac_from_device(dev_zb_conn) == eui64
+
+    # 2. ZigBee end-device identifiers (colon and hyphenated EUI-64)
+    for ident in (
+        "00:12:4B:00:01:02:03:04-zigbee-1001",
+        "00-12-4B-00-01-02-03-04-zigbee-1001",
+        "00124B0001020304-zigbee-1001",
+    ):
+        dev_zb = MagicMock()
+        dev_zb.connections = set()
+        dev_zb.identifiers = {(DOMAIN, ident)}
+        assert _get_gateway_mac_from_device(dev_zb) == eui64
+
+    # 3. Hyphenated 6-octet MAC on CEN device
+    dev_cen_hyphen = MagicMock()
+    dev_cen_hyphen.connections = set()
+    dev_cen_hyphen.identifiers = {(DOMAIN, "00-03-50-44-55-66-15-1")}
+    assert _get_gateway_mac_from_device(dev_cen_hyphen) == "00:03:50:44:55:66"
+
+    # 4. Hyphenated 6-octet gateway whose 5th octet happens to be "15"
+    dev_gw_15 = MagicMock()
+    dev_gw_15.connections = set()
+    dev_gw_15.identifiers = {(DOMAIN, "00-03-50-aa-15-cc")}
+    assert _get_gateway_mac_from_device(dev_gw_15) == "00:03:50:aa:15:cc"
+
+    # 5. Hyphenated 8-octet ZigBee gateway identifiers, including WHO-matching 7th octets
+    from custom_components.myhome.device_trigger import (
+        _get_cen_address_from_device,
+        _get_cen_family_from_device,
+        _get_cen_info_from_device,
+    )
+
+    for ident, expected_eui in (
+        ("00-12-4B-00-01-02-03-04", eui64),
+        ("00-12-4B-00-01-02-15-04", "00:12:4b:00:01:02:15:04"),
+        ("00-12-4B-00-01-02-25-04", "00:12:4b:00:01:02:25:04"),
+        ("00-12-4B-00-01-02-18-04", "00:12:4b:00:01:02:18:04"),
+    ):
+        dev_gw_eui = MagicMock()
+        dev_gw_eui.connections = set()
+        dev_gw_eui.identifiers = {(DOMAIN, ident)}
+        assert _get_gateway_mac_from_device(dev_gw_eui) == expected_eui
+        assert _get_cen_info_from_device(dev_gw_eui) == (True, None)
+        assert _get_cen_address_from_device(dev_gw_eui) is None
+        assert _get_cen_family_from_device(dev_gw_eui) is None
+
+    # 6. Standard light identifier still returns None
+    dev_light = MagicMock()
+    dev_light.connections = set()
+    dev_light.identifiers = {(DOMAIN, "00:03:50:aa:bb:cc-1-12")}
+    assert _get_gateway_mac_from_device(dev_light) is None
+
+
+@pytest.mark.asyncio
+async def test_async_attach_trigger_zigbee_gateway_eui64_isolation(hass: HomeAssistant):
+    """ZigBee gateway shutter triggers match normalized EUI-64 across formats and isolate other gateways."""
+    mock_device = MagicMock()
+    mock_device.identifiers = {(DOMAIN, "00:12:4B:00:01:02:03:04")}
+    mock_device.connections = {(dr.CONNECTION_ZIGBEE, "00-12-4B-00-01-02-03-04")}
+    mock_registry = MagicMock()
+    mock_registry.async_get.return_value = mock_device
+    action = AsyncMock()
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("homeassistant.helpers.device_registry.async_get", lambda h: mock_registry)
+        unsub = await async_attach_trigger(
+            hass,
+            {CONF_DEVICE_ID: "zb_gw_id", CONF_TYPE: CONF_CENTRALIZED_SHUTTER_OPEN},
+            action,
+            {"trigger_name": "zb_open"},
+        )
+
+    # Different ZigBee gateway EUI-64 -> ignored
+    hass.bus.async_fire(
+        "myhome_general_automation_event",
+        {"event": "open", "where": "0#9", "gateway_mac": "00:12:4b:00:99:88:77:66"},
+    )
+    await hass.async_block_till_done()
+    action.assert_not_called()
+
+    # Same gateway EUI-64 in lowercase colon, hyphenated uppercase, compact, and absent -> all match
+    for gw_mac in (
+        "00:12:4b:00:01:02:03:04",
+        "00-12-4B-00-01-02-03-04",
+        "00124B0001020304",
+        None,
+    ):
+        payload = {"event": "open", "where": "0#9"}
+        if gw_mac is not None:
+            payload["gateway_mac"] = gw_mac
+        hass.bus.async_fire("myhome_general_automation_event", payload)
+    await hass.async_block_till_done()
+    assert action.await_count == 4
+    unsub()
+
+
+@pytest.mark.asyncio
+async def test_async_attach_trigger_cen_normalizes_gateway_mac_spellings(hass: HomeAssistant):
+    """CEN/CEN+ triggers match gateway_mac regardless of separator or case."""
+    mock_device = MagicMock()
+    mock_device.identifiers = {(DOMAIN, "00-03-50-AA-BB-CC-15-5")}
+    mock_device.connections = set()
+    mock_registry = MagicMock()
+    mock_registry.async_get.return_value = mock_device
+    action = AsyncMock()
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("homeassistant.helpers.device_registry.async_get", lambda h: mock_registry)
+        unsub = await async_attach_trigger(
+            hass,
+            {CONF_DEVICE_ID: "cen_hyphen", CONF_TYPE: CONF_SHORT_PRESS, CONF_SUBTYPE: "button_1"},
+            action,
+            {"name": "t"},
+        )
+
+    base = {"event": CONF_SHORT_PRESS, "pushbutton": 1, "object": 5}
+    hass.bus.async_fire("myhome_cen_event", {**base, "gateway_mac": "00:03:50:11:22:33"})
+    await hass.async_block_till_done()
+    action.assert_not_called()
+
+    hass.bus.async_fire("myhome_cen_event", {**base, "gateway_mac": "000350aabbcc"})
+    hass.bus.async_fire("myhome_cen_event", {**base, "gateway_mac": "00:03:50:AA:BB:CC"})
+    await hass.async_block_till_done()
+    assert action.await_count == 2
+    unsub()
+
+
+@pytest.mark.asyncio
+async def test_zigbee_gateway_general_shutter_frame_end_to_end(hass: HomeAssistant):
+    """*2*1*0#9## on a Legrand 3578 ZigBee gateway triggers GATEWAY_TRIGGER_TYPES for that gateway only."""
+    from custom_components.myhome.const import CONF_BROADCAST_RESYNC, CONF_SERIAL_PORT
+    from custom_components.myhome.gateway import MyHOMEGatewayHandler
+
+    eui64_a = "00:12:4b:00:01:02:03:04"
+    eui64_b = "00:12:4b:00:99:88:77:66"
+
+    entry_a = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_SERIAL_PORT: "/dev/ttyUSB0", CONF_MAC: "00-12-4B-00-01-02-03-04"},
+        options={CONF_BROADCAST_RESYNC: False},
+        unique_id=eui64_a,
+    )
+    entry_a.add_to_hass(hass)
+    entry_b = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_SERIAL_PORT: "/dev/ttyUSB1", CONF_MAC: eui64_b},
+        options={CONF_BROADCAST_RESYNC: False},
+        unique_id=eui64_b,
+    )
+    entry_b.add_to_hass(hass)
+
+    dev_reg = dr.async_get(hass)
+    dev_a = dev_reg.async_get_or_create(
+        config_entry_id=entry_a.entry_id,
+        connections={(dr.CONNECTION_ZIGBEE, eui64_a)},
+        identifiers={(DOMAIN, eui64_a)},
+        name="Legrand 3578 A",
+    )
+    dev_b = dev_reg.async_get_or_create(
+        config_entry_id=entry_b.entry_id,
+        connections={(dr.CONNECTION_ZIGBEE, eui64_b)},
+        identifiers={(DOMAIN, eui64_b)},
+        name="Legrand 3578 B",
+    )
+
+    with patch("custom_components.myhome.gateway.OWNGateway"):
+        handler_a = MyHOMEGatewayHandler(hass, entry_a, generate_events=False, broadcast_resync=False)
+    handler_a.gateway.serial = "00-12-4B-00-01-02-03-04"
+
+    action_a = AsyncMock()
+    action_b = AsyncMock()
+    unsub_a = await async_attach_trigger(
+        hass,
+        {CONF_DEVICE_ID: dev_a.id, CONF_TYPE: CONF_CENTRALIZED_SHUTTER_OPEN},
+        action_a,
+        {"trigger_name": "zb_a_open"},
+    )
+    unsub_b = await async_attach_trigger(
+        hass,
+        {CONF_DEVICE_ID: dev_b.id, CONF_TYPE: CONF_CENTRALIZED_SHUTTER_OPEN},
+        action_b,
+        {"trigger_name": "zb_b_open"},
+    )
+
+    await handler_a._process_message(OWNMessage.parse("*2*1*0#9##"))
+    await hass.async_block_till_done()
+
+    action_a.assert_called_once()
+    assert action_a.call_args[0][0]["trigger"]["event"]["gateway_mac"] == eui64_a
+    action_b.assert_not_called()
+
+    unsub_a()
+    unsub_b()
+
+

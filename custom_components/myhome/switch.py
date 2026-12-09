@@ -21,7 +21,7 @@ from homeassistant.const import (
     Platform,
 )
 from homeassistant.core import HomeAssistant, State, callback
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import (
     async_dispatcher_connect,
@@ -82,7 +82,7 @@ from .discovery import (
 from .expose import is_exposed_on_bus
 from .gateway import MyHOMEGatewayHandler
 from .ignored import IgnoredAddresses
-from .myhome_device import MyHOMEEntity
+from .myhome_device import MyHOMEEntity, extra_where_attributes, gateway_address_family
 from .services import async_register_turn_on_timed_service
 from .thermo_switch import has_thermo_switch_subentry, load_thermo_switch_subentries
 from .typing_compat import device_info_to_dict
@@ -166,7 +166,12 @@ async def async_setup_entry(
         raw_icon_on = cfg.get(CONF_ICON_ON)
         icon_on = str(raw_icon_on) if raw_icon_on is not None else None
         device_class = cfg.get(CONF_DEVICE_CLASS) or cfg.get("device_class") or SwitchDeviceClass.SWITCH
-        manufacturer = str(cfg.get(CONF_MANUFACTURER, "BTicino"))
+        default_mfg = (
+            "Legrand / BTicino"
+            if gateway_address_family(runtime.gateway) == "zigbee"
+            else "BTicino"
+        )
+        manufacturer = str(cfg.get(CONF_MANUFACTURER) or default_mfg)
         model = str(cfg.get(CONF_DEVICE_MODEL, "Switch / Relay"))
         return MyHOMESwitch(
             hass=hass,
@@ -248,7 +253,12 @@ async def async_setup_entry(
         raw_icon_on = cfg.get(CONF_ICON_ON)
         icon_on = str(raw_icon_on) if raw_icon_on is not None else None
         device_class = cfg.get(CONF_DEVICE_CLASS) or cfg.get("device_class") or SwitchDeviceClass.SWITCH
-        manufacturer = str(cfg.get(CONF_MANUFACTURER) or "BTicino")
+        default_mfg = (
+            "Legrand / BTicino"
+            if gateway_address_family(runtime.gateway) == "zigbee"
+            else "BTicino"
+        )
+        manufacturer = str(cfg.get(CONF_MANUFACTURER) or default_mfg)
         model = str(cfg.get(CONF_DEVICE_MODEL) or "Thermo Actuator")
         device_id = f"{norm_where}{BUS_ROUTING}{norm_if}" if norm_if else norm_where
         raw_sub_id = cfg.get("subentry_id")
@@ -640,12 +650,9 @@ class MyHOMESwitch(MyHOMEEntity, SwitchEntity):
         self._interface = interface
         self._full_where = f"{self._where}#4#{self._interface}" if self._interface is not None else self._where
 
-        self._attr_extra_state_attributes = {
-            "A": where[: len(where) // 2],
-            "PL": where[len(where) // 2 :],
-        }
-        if self._interface is not None:
-            self._attr_extra_state_attributes["Int"] = self._interface
+        self._attr_extra_state_attributes = extra_where_attributes(
+            where, self._interface, gateway
+        )
         if self._actuator_locked is not None:
             self._attr_extra_state_attributes["actuator_locked"] = self._actuator_locked
 
@@ -695,6 +702,8 @@ class MyHOMESwitch(MyHOMEEntity, SwitchEntity):
             if self._interface is not None:
                 return False
             target_pt = msg_where
+        if self._is_zigbee:
+            return target_pt == self._where
         own_canon = canonical_point_spelling(normalize_where(self._where) or self._where)
         msg_canon = canonical_point_spelling(normalize_where(target_pt) or target_pt)
         return bool(own_canon) and msg_canon == own_canon
@@ -728,6 +737,15 @@ class MyHOMESwitch(MyHOMEEntity, SwitchEntity):
             minutes=minutes,
             seconds=seconds,
         )
+        if self._is_zigbee and getattr(cmd, "dimension", None) == 2:
+            raise ServiceValidationError(
+                f"{self._display_name}: ZigBee timed turn-on supports only fixed presets "
+                "(0.5s, 30s, 1m, 2m, 3m, 4m, 5m, 15m; WHO=1 WHAT 11..18); "
+                "variable SCS Dimension 2 timers are not supported",
+                translation_domain=DOMAIN,
+                translation_key="zigbee_timed_dim2_unsupported",
+                translation_placeholders={"name": self._display_name},
+            )
         await self._gateway_handler.send(cmd)
 
     async def async_turn_on(self, **kwargs: Any) -> None:  # pylint: disable=unused-argument
@@ -743,7 +761,10 @@ class MyHOMESwitch(MyHOMEEntity, SwitchEntity):
         """Handle an event message."""
         if getattr(message, "is_translation", None) is True:
             return
-        if getattr(message, "what", None) in (30, 31, "30", "31"):
+        if (
+            getattr(message, "what", None) in (30, 31, 32, "30", "31", "32")
+            or getattr(message, "is_toggle", False) is True
+        ):
             return
         if self._actuator_locked is True and (
             getattr(message, "is_general", False) is True

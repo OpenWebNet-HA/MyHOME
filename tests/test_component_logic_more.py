@@ -461,10 +461,11 @@ class TestCoverEntity:
             assert restored[1]._where == "19"
             assert restored[1]._interface is None
 
-            # 2. Test message listener handling
+            # 2. Test message + entity-registry + reconfigure listener cleanup registration
             assert config_entry.async_on_unload.called
-            # The WHO 2 discovery's listener, the translation relay's listener and its close.
-            assert len(listeners) == 3
+            # WHO 2 discovery (message + registry + reconfigure), impulse (registry),
+            # and the translation relay's listener and its close.
+            assert len(listeners) == 6
 
         # Test async_unload_entry
         attach_runtime(mock_hass, config_entry)

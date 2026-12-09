@@ -7,7 +7,9 @@ for diagnostics and Lovelace dashboard streaming.
 from __future__ import annotations
 
 import collections
+import hashlib
 import logging
+import re
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
@@ -18,6 +20,59 @@ from .where_grammar import where_param
 _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_RING_BUFFER_SIZE = 500
+_WHO13_IPV4_FULL_RE = re.compile(
+    r"\*#13\*(?P<where>[^*]*)\*(?P<hash>#?)(?P<dim>10|11|13|50|51|52)(?:\*\d{1,3}){4}\**##"
+)
+_WHO13_MAC_FULL_RE = re.compile(
+    r"\*#13\*(?P<where>[^*]*)\*(?P<hash>#?)12(?P<octets>(?:\*[0-9a-fA-F]{1,3}){4,8})\**##"
+)
+_WHO13_HOSTNAME_FULL_RE = re.compile(
+    r"\*#13\*(?P<where>[^*]*)\*(?P<hash>#?)27\*(?:(?!##|\*#).)+##",
+    re.DOTALL,
+)
+_WHO13_SENSITIVE_TRUNC_RE = re.compile(
+    r"\*#13\*(?P<where>[^*]*)\*(?P<hash>#?)(?P<dim>10|11|12|13|27|50|51|52)\*"
+    r"(?!(?:0\*)*0##|REDACTED(?:##|$|\*#))"
+    r"(?:(?!##|\*#).)*(?P<term>##)?",
+    re.DOTALL,
+)
+_HEX_EUI64_RE = re.compile(
+    r"(?<![0-9a-fA-F:-])(?:[0-9a-fA-F]{2}[:-]){7}[0-9a-fA-F]{2}(?![0-9a-fA-F:-])"
+)
+
+
+def _redact_raw_bus_frame(raw: str) -> str:
+    """Redact gateway IPv4/netmask, MAC/EUI-64, hostname, and truncated/glued prefixes in BusMonitor."""
+    out = raw
+    if "*#13*" in out:
+        out = _WHO13_IPV4_FULL_RE.sub(
+            lambda m: f"*#13*{m.group('where')}*{m.group('hash')}{m.group('dim')}*0*0*0*0##",
+            out,
+        )
+        out = _WHO13_MAC_FULL_RE.sub(
+            lambda m: (
+                f"*#13*{m.group('where')}*{m.group('hash')}"
+                f"12{'*0' * m.group('octets').count('*')}##"
+            ),
+            out,
+        )
+        out = _WHO13_HOSTNAME_FULL_RE.sub(
+            lambda m: f"*#13*{m.group('where')}*{m.group('hash')}27*0##",
+            out,
+        )
+        out = _WHO13_SENSITIVE_TRUNC_RE.sub(
+            lambda m: (
+                f"*#13*{m.group('where')}*{m.group('hash')}"
+                f"{m.group('dim')}*REDACTED{m.group('term') or ''}"
+            ),
+            out,
+        )
+    if ":" in out or "-" in out:
+        out = _HEX_EUI64_RE.sub("**REDACTED**", out)
+    return out
+
+
+redact_raw_bus_frame = _redact_raw_bus_frame
 
 
 class BusFrame:
@@ -48,14 +103,21 @@ class BusFrame:
         self.timestamp = timestamp if timestamp is not None else now.timestamp()
         self.iso_time = now.isoformat()
         self.direction = direction.lower()
-        self.raw = str(raw).strip()
+        self.raw = _redact_raw_bus_frame(str(raw).strip())
         self.is_duplicate = False
 
         # Extract semantics if parsed message is available
         self.who = getattr(parsed, "who", getattr(parsed, "_who", None)) if parsed else None
         self.where: str | None = None
         raw_where = getattr(parsed, "where", getattr(parsed, "_where", None)) if parsed else None
-        if raw_where is not None:
+        zb_where = (
+            getattr(parsed, "zigbee_where", None)
+            if parsed is not None and getattr(parsed, "is_zigbee", False) is True
+            else None
+        )
+        if zb_where is not None:
+            self.where = str(zb_where)
+        elif raw_where is not None:
             params = [str(p) for p in where_param(parsed)]
             self.where = f"{raw_where}#{'#'.join(params)}" if params else str(raw_where)
         self.what = getattr(parsed, "what", getattr(parsed, "_what", None)) if parsed else None
@@ -63,11 +125,14 @@ class BusFrame:
 
         if isinstance(parsed, OWNSignaling):
             self.is_ack = parsed.is_ack()
-            self.is_nack = parsed.is_nack()
+            is_busy_nack = getattr(parsed, "is_busy_nack", None)
+            self.is_nack = parsed.is_nack() or (
+                callable(is_busy_nack) and is_busy_nack() is True
+            )
         elif self.raw in ("*#*1##", "*#*1"):
             self.is_ack = True
             self.is_nack = False
-        elif self.raw in ("*#*0##", "*#*0"):
+        elif self.raw in ("*#*0##", "*#*0", "*#*6##", "*#*6"):
             self.is_ack = False
             self.is_nack = True
         else:
@@ -98,7 +163,7 @@ class BusMonitor:
         self._maxlen = maxlen
         self._dedup_window = dedup_window
         self._frames: collections.deque[BusFrame] = collections.deque(maxlen=maxlen)
-        self._recent_signatures: collections.deque[tuple[float, str, str]] = collections.deque(maxlen=maxlen)
+        self._recent_signatures: collections.deque[tuple[float, str, bytes]] = collections.deque(maxlen=maxlen)
         self._subscribers: set[Callable[[BusFrame], Any]] = set()
         self._total_rx = 0
         self._total_tx = 0
@@ -118,7 +183,7 @@ class BusMonitor:
     def has_frame_since(self, since: float, direction: str, raw: str) -> bool:
         """Check if an identical frame was already recorded since a given timestamp."""
         dir_lower = direction.lower()
-        raw_str = str(raw).strip()
+        raw_str = _redact_raw_bus_frame(str(raw).strip())
         for frame in reversed(self._frames):
             if frame.timestamp < since - 0.1:
                 break
@@ -133,18 +198,21 @@ class BusMonitor:
         parsed: Optional[OWNMessage] = None,
     ) -> BusFrame:
         """Record a frame into the circular buffer and notify subscribers."""
+        raw_sig = hashlib.blake2s(
+            str(raw).strip().encode("utf-8", errors="replace"), digest_size=8
+        ).digest()
         frame = BusFrame(direction=direction, raw=raw, parsed=parsed)
 
         # Sliding-window duplicate suppression (e.g. concurrent command & event session echo)
         if self._dedup_window > 0:
-            for prev_ts, prev_dir, prev_raw in reversed(self._recent_signatures):
+            for prev_ts, prev_dir, prev_sig in reversed(self._recent_signatures):
                 if (frame.timestamp - prev_ts) > self._dedup_window:
                     break
-                if prev_dir == frame.direction and prev_raw == frame.raw:
+                if prev_dir == frame.direction and prev_sig == raw_sig:
                     frame.is_duplicate = True
                     return frame
 
-        self._recent_signatures.append((frame.timestamp, frame.direction, frame.raw))
+        self._recent_signatures.append((frame.timestamp, frame.direction, raw_sig))
         self._frames.append(frame)
 
         if frame.direction == "rx":

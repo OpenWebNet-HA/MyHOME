@@ -61,14 +61,16 @@ from .discovery import (
 )
 from .expose import is_exposed_on_bus
 from .ignored import IgnoredAddresses
-from .myhome_device import MyHOMEEntity
+from .myhome_device import MyHOMEEntity, gateway_address_family
 from .repairs import (
     async_create_cover_cutoff_issue,
     async_delete_cover_cutoff_issue,
     cover_calibration_notification_id,
     resolve_cover_label,
 )
+from .services import normalize_gateway_mac
 from .sound_source import source_address, tuner_source, uses_who22_commands
+from .where_grammar import is_zigbee_where, parse_zigbee_where
 
 PARALLEL_UPDATES = 0
 PLATFORM = Platform.BUTTON
@@ -105,9 +107,64 @@ def prune_who14_lock_buttons(
     return removed
 
 
-def _valid_device_address(address: str) -> bool:
-    """Accept numeric WHERE and optional bus routing, without rewriting either."""
-    return re.fullmatch(r"[0-9]+(?:#4#[0-9]+)?", address) is not None
+def _valid_device_address(address: str, address_family: str | None = "zigbee") -> bool:
+    """Accept numeric WHERE, optional bus routing, or OpenZigBee #9 addresses."""
+    return (
+        re.fullmatch(r"[0-9]+(?:#4#[0-9]+)?", address) is not None
+        or is_zigbee_where(address, address_family=address_family)
+    )
+
+
+def _is_multi_unit_zigbee_cover(
+    hass: HomeAssistant | None,
+    config_entry: MyHOMEConfigEntry | None,
+    gateway: Any,
+    zb_addr: str,
+    zb_unit: str,
+) -> bool:
+    """Return True when ZigBee node ``zb_addr`` hosts multiple shutter units."""
+    if int(zb_unit) > 1:
+        return True
+    products = getattr(getattr(gateway, "zigbee_inventory", None), "products", None)
+    units = products.get(zb_addr, {}).get("units") if isinstance(products, dict) else None
+    if isinstance(units, dict) and len([u for u in units if u != "00"]) > 1:
+        return True
+    runtime = (
+        get_runtime_data(config_entry)
+        if isinstance(config_entry, ConfigEntry)
+        else None
+    )
+    if runtime is not None:
+        cov_units = {
+            parts[1]
+            for key, cfg in runtime.platforms.get("cover", {}).items()
+            for parts in (
+                parse_zigbee_where(
+                    str(cfg.get(CONF_WHERE, key))
+                    if isinstance(cfg, Mapping)
+                    else str(key),
+                    address_family="zigbee",
+                ),
+            )
+            if parts is not None and parts[0] == zb_addr
+        }
+        if len(cov_units) > 1:
+            return True
+    if hass is not None and isinstance(config_entry, ConfigEntry):
+        reg = er.async_get(hass)
+        entry_mac = str(config_entry.data.get(CONF_MAC, getattr(gateway, "mac", "")))
+        gw_mac = str(getattr(gateway, "mac", ""))
+        reg_units = {
+            parts[1]
+            for e in er.async_entries_for_config_entry(reg, config_entry.entry_id)
+            if e.domain == "cover" and e.unique_id
+            for _who, dev in (parse_unique_id(e.unique_id, gw_mac, entry_mac),)
+            for parts in (parse_zigbee_where(dev, address_family="zigbee"),)
+            if parts is not None and parts[0] == zb_addr
+        }
+        if len(reg_units) > 1:
+            return True
+    return False
 
 
 def _is_non_calibratable_cover(
@@ -204,7 +261,31 @@ async def async_setup_entry(
 
     known_button_actuators: set[str] = set()
     known_calibration_covers: set[str] = set()
+    zb_calibration_buttons: dict[str, list[CalibrateCoverButtonEntity]] = {}
     ignored_actuators = IgnoredAddresses.from_config_entry(config_entry)
+
+    @callback
+    def _prune_deleted_button_keys() -> None:
+        """Drop tracking keys for actuators whose companion buttons were removed from the registry."""
+        reg = er.async_get(hass)
+        prefixes = {gateway.mac, mac}
+        for act_key in list(known_button_actuators):
+            act_who, _, act_addr = act_key.partition("-")
+            clean_addr = Address.from_device_id(act_addr).clean_key
+            if not any(
+                reg.async_get_entity_id("button", DOMAIN, f"{p}-{act_who}-{clean_addr}{suf}")
+                for p in prefixes
+                for suf in ("-disable", "-enable")
+            ):
+                known_button_actuators.discard(act_key)
+        for cov_dev in list(known_calibration_covers):
+            if not any(
+                reg.async_get_entity_id("button", DOMAIN, f"{p}-2-{cov_dev}-calibrate")
+                for p in prefixes
+            ):
+                known_calibration_covers.discard(cov_dev)
+                for btns in zb_calibration_buttons.values():
+                    btns[:] = [b for b in btns if b._device_id != cov_dev]
 
     def _calibration_button_for_cover(device_id: str | int, name: str | None) -> list[ButtonEntity]:
         """One 'Calibrate travel time' button per timed cover, on the cover's device."""
@@ -225,18 +306,24 @@ async def async_setup_entry(
                     reg.async_remove(old_entity_id)
             return []
         known_calibration_covers.add(dev_str)
-        return [
-            CalibrateCoverButtonEntity(
-                hass=hass,
-                platform=PLATFORM,
-                device_id=dev_str,
-                where=address.where,
-                interface=address.interface,
-                name=name or f"Cover {address.suffix}",
-                gateway=gateway,
-                config_entry=config_entry,
-            )
-        ]
+        cal_btn = CalibrateCoverButtonEntity(
+            hass=hass,
+            platform=PLATFORM,
+            device_id=dev_str,
+            where=address.where,
+            interface=address.interface,
+            name=name or f"Cover {address.suffix}",
+            gateway=gateway,
+            config_entry=config_entry,
+        )
+        if cal_btn._zb_parts is not None:
+            siblings = zb_calibration_buttons.setdefault(cal_btn._zb_parts[0], [])
+            siblings.append(cal_btn)
+            if len(siblings) > 1:
+                for btn in siblings:
+                    btn._qualify_zigbee_unit()
+        cal_btn.async_on_registry_remove(_prune_deleted_button_keys)
+        return [cal_btn]
 
     # Covers already in the entity registry (restored before the cover platform re-announces them)
     try:
@@ -291,8 +378,12 @@ async def async_setup_entry(
         if who not in ("1", "2"):
             return []
         address = Address.from_config(str(dev_id), cfg)
-        if not address.where or address.where.startswith("#"):
-            return []  # groups / general have no lock
+        if (
+            not address.where
+            or address.where.startswith("#")
+            or is_zigbee_where(address.where, address_family="zigbee")
+        ):
+            return []  # groups / general / OpenZigBee actuators have no WHO 14 lock
         if ignored_actuators.is_ignored(int(who), address.where, address.interface):
             return []
         if is_exposed_on_bus(hass, config_entry, who, address.key):
@@ -317,7 +408,14 @@ async def async_setup_entry(
             model=cfg.get(CONF_DEVICE_MODEL, "Actuator"),
             gateway=gateway,
         )
-        return [DisableCommandButtonEntity(**common), EnableCommandButtonEntity(**common)]
+        pair: list[ButtonEntity] = [
+            DisableCommandButtonEntity(**common),
+            EnableCommandButtonEntity(**common),
+        ]
+        for btn in pair:
+            if isinstance(btn, MyHOMEEntity):
+                btn.async_on_registry_remove(_prune_deleted_button_keys)
+        return pair
 
     def _pruned_in_favour_of_primary(dev_id: str | int, cfg: dict[str, Any]) -> bool:
         """A follower's ``myhome.yaml`` actuator that lives on the primary gateway only.
@@ -363,6 +461,8 @@ async def async_setup_entry(
     if prune_who14_lock_buttons(hass, config_entry, gateway):
         registered_entries = er.async_entries_for_config_entry(registry, config_entry.entry_id)
 
+    addr_family = gateway_address_family(gateway)
+
     # Platform setup order is not guaranteed. Determine sensor/switch ownership
     # before restoring any lights, rather than waiting for light.py's cleanup.
     # Include the interface in every key: equal WHEREs on different buses differ.
@@ -382,7 +482,7 @@ async def async_setup_entry(
                 continue
         else:
             continue
-        if _valid_device_address(address):
+        if _valid_device_address(address, address_family=addr_family):
             non_light_addresses.add(address)
 
     configured_platforms = runtime.platforms
@@ -394,7 +494,7 @@ async def async_setup_entry(
             interface = cfg.get(CONF_BUS_INTERFACE) if CONF_BUS_INTERFACE in cfg else cfg.get("interface")
             if interface is not None and "#4#" not in address:
                 address = f"{address}#4#{interface}"
-            if _valid_device_address(address):
+            if _valid_device_address(address, address_family=addr_family):
                 non_light_addresses.add(address)
 
     devices: dr.DeviceRegistry | None = None
@@ -407,7 +507,7 @@ async def async_setup_entry(
             continue
         device_id = registered_id[len(who) + 1:]
         # Do not turn corrupted IDs such as MAC-1-1-06 into command WHERE=1-06.
-        if not _valid_device_address(device_id):
+        if not _valid_device_address(device_id, address_family=addr_family):
             continue
         if registered.domain == "light" and device_id in non_light_addresses:
             continue
@@ -461,14 +561,26 @@ async def async_setup_entry(
         if new_btns:
             async_add_entities(new_btns)
 
+    @callback
+    def _on_button_registry_updated(event: Event[er.EventEntityRegistryUpdatedData]) -> None:
+        if event.data.get("action") == "remove" and str(event.data.get("entity_id", "")).startswith("button."):
+            _prune_deleted_button_keys()
+
     if hasattr(config_entry, "async_on_unload"):
         config_entry.async_on_unload(
             async_dispatcher_connect(
                 hass,
-                f"myhome_new_device_{dr.format_mac(mac)}",
+                f"myhome_new_device_{normalize_gateway_mac(mac) or mac}",
                 _async_new_device_listener,
             )
         )
+        if hasattr(hass, "bus"):
+            config_entry.async_on_unload(
+                hass.bus.async_listen(
+                    er.EVENT_ENTITY_REGISTRY_UPDATED,
+                    _on_button_registry_updated,
+                )
+            )
 
     return True
 
@@ -630,7 +742,14 @@ class CalibrateCoverButtonEntity(ButtonEntity, MyHOMEEntity):
         name: str,
         gateway: MyHOMEGatewayHandler,
         config_entry: MyHOMEConfigEntry | None = None,
+        *,
+        qualify_unit: bool = False,
     ) -> None:
+        default_mfg = (
+            "Legrand / BTicino"
+            if gateway_address_family(gateway) == "zigbee"
+            else "BTicino"
+        )
         super().__init__(
             hass=hass,
             name=name,
@@ -638,7 +757,7 @@ class CalibrateCoverButtonEntity(ButtonEntity, MyHOMEEntity):
             device_id=device_id,
             who="2",
             where=where,
-            manufacturer="BTicino",
+            manufacturer=default_mfg,
             model="Shutter / Cover",
             gateway=gateway,
             translation_key="calibrate_travel_time",
@@ -650,6 +769,59 @@ class CalibrateCoverButtonEntity(ButtonEntity, MyHOMEEntity):
         self._config_entry: MyHOMEConfigEntry | None = (
             config_entry if config_entry is not None else getattr(gateway, "config_entry", None)
         )
+        if self._zb_parts is not None and (
+            qualify_unit
+            or _is_multi_unit_zigbee_cover(
+                hass,
+                self._config_entry,
+                gateway,
+                self._zb_parts[0],
+                self._zb_parts[1],
+            )
+        ):
+            self._qualify_zigbee_unit()
+
+    def _qualify_zigbee_unit(self) -> None:
+        """Qualify button translation key with ``Unit N`` on multi-unit ZigBee shutters."""
+        if self._zb_parts is None:
+            return
+        unit = str(int(self._zb_parts[1]))
+        if (
+            getattr(self, "_attr_translation_key", None) == "calibrate_travel_time_unit"
+            and getattr(self, "_attr_translation_placeholders", None) == {"unit": unit}
+        ):
+            return
+        self._attr_translation_key = "calibrate_travel_time_unit"
+        self._attr_translation_placeholders = {"unit": unit}
+        self.__dict__.pop("_attr_name", None)
+        for cached_attr in (
+            "translation_key",
+            "translation_placeholders",
+            "_name_translation_key",
+            "name",
+        ):
+            self.__dict__.pop(cached_attr, None)
+        if self.hass is not None and self.entity_id:
+            reg = er.async_get(self.hass)
+            if reg.async_get(self.entity_id) is not None:
+                resolved = (
+                    self.name
+                    if getattr(self, "platform_data", None) is not None
+                    else None
+                )
+                if isinstance(resolved, str):
+                    reg.async_update_entity(
+                        self.entity_id,
+                        translation_key="calibrate_travel_time_unit",
+                        original_name=resolved,
+                    )
+                else:
+                    reg.async_update_entity(
+                        self.entity_id,
+                        translation_key="calibrate_travel_time_unit",
+                    )
+            if self.platform is not None:
+                self.async_write_ha_state()
 
     @property
     def available(self) -> bool:

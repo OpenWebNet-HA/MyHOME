@@ -42,6 +42,7 @@ from .const import (
     CONF_SSDP_LOCATION,
     CONF_UDN,
     IDENTIFICATION_MANUAL,
+    IDENTIFICATION_SERIAL,
     IDENTIFICATION_SSDP,
     IDENTIFICATION_UNKNOWN,
     IDENTIFICATION_WHO13,
@@ -54,6 +55,7 @@ from .const import (
     WHO1013_OBJECT_MODELS,
     WHO1013_OBSERVED_OBJECT_MODELS,
     gateway_model_family,
+    redact_serial_port_for_log,
 )
 
 # Labels that name no model: an entry carrying one is labelled from the in-band evidence.
@@ -347,11 +349,15 @@ class GatewayIdentityMixin:
 
     @property
     def identification_source(self) -> str:
-        """How the configured model was established (SSDP > manual > WHO=13)."""
+        """How the configured model was established (SSDP / serial > manual > WHO=13)."""
         data = getattr(self.config_entry, "data", None) or {}
         if data.get(CONF_SSDP_LOCATION) or data.get(CONF_UDN):
             return IDENTIFICATION_SSDP
         model_source = data.get("model_source")
+        if model_source == IDENTIFICATION_SERIAL or (
+            getattr(self, "is_serial_transport", False) is True and not model_source
+        ):
+            return IDENTIFICATION_SERIAL
         if model_source == IDENTIFICATION_WHO13:
             return IDENTIFICATION_WHO13
         if model_source == IDENTIFICATION_MANUAL:
@@ -398,6 +404,10 @@ class GatewayIdentityMixin:
     def _handle_gateway_diagnostics(self, message: Any) -> None:
         """Handle WHO=13 Gateway Management diagnostic telemetry."""
         from . import gateway as _gw
+        from .where_grammar import effective_message_where
+
+        if getattr(message, "is_zigbee", False) is True or effective_message_where(message):
+            return
 
         dim = getattr(message, "dimension", None)
         dim_val = getattr(message, "dimension_value", [])
@@ -420,7 +430,10 @@ class GatewayIdentityMixin:
 
         if dim == 15 and dim_val:
             self._who13["pending_code"] = False
-            self._handle_device_type(str(dim_val[0]))
+            if getattr(self, "is_serial_transport", False) is True:
+                self._who13["code"] = str(dim_val[0])
+            else:
+                self._handle_device_type(str(dim_val[0]))
         elif dim in (23, 24) and dim_val:
             self._who13["kernel" if dim == 23 else "distribution"] = ".".join(str(v) for v in dim_val)
         elif dim == 16:
@@ -485,10 +498,11 @@ class GatewayIdentityMixin:
         """Everything observed so far, each source kept apart."""
         source = self.identification_source
         configured = str(self.gateway.model_name or "") or None
+        is_tech = source in (IDENTIFICATION_SSDP, IDENTIFICATION_SERIAL)
         return GatewayIdentityEvidence(
             manual=configured if source == IDENTIFICATION_MANUAL else None,
-            technical=configured if source == IDENTIFICATION_SSDP else None,
-            technical_source=source if source == IDENTIFICATION_SSDP else None,
+            technical=configured if is_tech else None,
+            technical_source=source if is_tech else None,
             prior_label=configured if source == IDENTIFICATION_WHO13 else None,
             who13_code=self._who13["code"],
             who1013_code=self._who1013["code"],
@@ -660,7 +674,11 @@ class GatewayIdentityMixin:
 
             fw = entry_firmware(self.config_entry)
         self.gateway.profile = _gw._profile_for_model(model, fw)
-        self.gateway._log_id = f"[{model} gateway - {self.gateway.host}]"
+        serial_port = getattr(self, "serial_port", None)
+        if isinstance(serial_port, str) and serial_port and not getattr(self.gateway, "host", None):
+            self.gateway._log_id = f"[{model} - {redact_serial_port_for_log(serial_port)}]"
+        else:
+            self.gateway._log_id = f"[{model} gateway - {self.gateway.host}]"
         self._trim_sending_workers(model)
         self._recheck_door_entry_locks()
         self._recheck_who14_buttons()

@@ -13,6 +13,7 @@ from homeassistant.helpers import entity_registry as er
 
 from .const import DOMAIN
 from .cover_geometry import NONLINEAR_MODEL, model_name, public_geometry
+from .cover_motion import ECHO_WINDOW
 from .cover_profile_assignment import assignment_reason
 from .cover_profiles import WS_OVERVIEW, ProfileError, get_store, public_settings, respond
 from .cover_settings import (
@@ -52,6 +53,7 @@ async def overview(hass: Any, entry_id: str) -> dict[str, Any]:
                            "available": bool(cover and cover.available and not record.disabled_by),
                            "advanced": bool(cover and cover._advanced),
                            "pending": bool(cover and cover._pending_profile is not None),
+                           "echo_window": cover._echo_window if cover else ECHO_WINDOW,
                            "configured": configured,
                            "configured_model": model_name(configured),
                            "model": model_name(cover._effective_cover_settings) if cover else None,

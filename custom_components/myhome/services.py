@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime as dt
 import logging
 import re
@@ -22,7 +23,6 @@ from homeassistant.core import (
 )
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
-from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_platform
 from homeassistant.helpers import service as service_helper
 from homeassistant.helpers.entity import Entity
@@ -41,6 +41,9 @@ from .const import (
     SERVICE_STOP_BUS_RECORDING,
     SERVICE_STOP_COVER_CALIBRATION,
     SERVICE_TURN_ON_TIMED,
+)
+from .const import (
+    normalize_gateway_mac as normalize_gateway_mac,
 )
 from .cover_calibration import async_stop_cover_calibration
 from .data import get_runtime_data
@@ -74,6 +77,7 @@ from .trace_recorder import (
     MIN_DURATION_HOURS,
     MIN_MAX_MEGABYTES,
     ensure_trace_recorder,
+    scrub_bus_frame,
 )
 from .typing_compat import as_any
 
@@ -246,6 +250,14 @@ def async_register_turn_on_timed_service(hass: HomeAssistant) -> None:
     )
 
 
+def _redact_gateway_log_id(gateway: object) -> object:
+    """Redact full 8-octet IEEE EUI-64 identifiers in log output."""
+    norm = normalize_gateway_mac(gateway)
+    if norm is not None and norm.count(":") == 7:
+        return f"{norm[:8]}:xx:xx:xx:xx:xx"
+    return gateway
+
+
 def _loaded_gateways(hass: HomeAssistant) -> dict[str, MyHOMEGatewayHandler]:
     """Return {mac: gateway handler} for every config entry that is set up."""
     gateways: dict[str, MyHOMEGatewayHandler] = {}
@@ -271,10 +283,10 @@ def _get_gateway_handler(hass: HomeAssistant, gateway_identifier: str | None) ->
     if gateway_identifier in gateways:
         return gateways[gateway_identifier]
 
-    mac = dr.format_mac(gateway_identifier)
+    mac = normalize_gateway_mac(gateway_identifier)
     if mac is not None:
         for known_mac, handler in gateways.items():
-            if known_mac.lower() == mac.lower():
+            if (normalize_gateway_mac(known_mac) or known_mac).lower() == mac.lower():
                 return handler
 
     return None
@@ -335,6 +347,18 @@ def _handler_supports_who(handler: MyHOMEGatewayHandler, who: int) -> bool:
         except Exception:  # pragma: no cover - defensive against broken handler mocks
             return True
     return True
+
+
+def _is_zigbee_sync_unsupported(gw_handler: Any) -> bool:
+    """Return True for OpenZigBee / 3578 gateways that lack WHO 13 clock dimensions."""
+    if _handler_model_key(gw_handler) == "3578":
+        return True
+    if getattr(gw_handler, "is_zigbee_address_family", False) is True:
+        return True
+    profile = getattr(gw_handler, "profile", None) or getattr(
+        getattr(gw_handler, "gateway", None), "profile", None
+    )
+    return getattr(profile, "address_family", None) == "zigbee"
 
 
 def _build_time_sync_commands(
@@ -431,13 +455,29 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             ]
             if not primaries:
                 raise _no_gateway_error()
+            syncable = [
+                gw_handler
+                for gw_handler in primaries
+                if not _is_zigbee_sync_unsupported(gw_handler)
+            ]
+            if not syncable:
+                _LOGGER.debug(
+                    "Skipping sync_time: OpenZigBee gateways do not support WHO 13 clock writes"
+                )
+                return
             cmd_datetime, cmd_time = _build_time_sync_commands(tz, tz_name=tz_name)
             # Once per bus: a secondary/standby shares its primary's bus
-            for gw_handler in primaries:
+            for gw_handler in syncable:
                 await _send_time_sync(gw_handler, cmd_datetime, cmd_time)
             return
 
         handler = _require_gateway_handler(hass, gateway)
+        if _is_zigbee_sync_unsupported(handler):
+            _LOGGER.debug(
+                "Skipping sync_time on OpenZigBee gateway %s (WHO 13 clock writes unsupported)",
+                _redact_gateway_log_id(gateway),
+            )
+            return
         cmd_datetime, cmd_time = _build_time_sync_commands(tz, tz_name=tz_name)
         await _send_time_sync(handler, cmd_datetime, cmd_time)
 
@@ -446,7 +486,11 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         gateway = call.data.get(ATTR_GATEWAY, None)
         message: str = call.data[ATTR_MESSAGE]  # required by SEND_MESSAGE_SCHEMA
 
-        _LOGGER.debug("Handling message `%s` to be sent to `%s`", message, gateway)
+        _LOGGER.debug(
+            "Handling message `%s` to be sent to `%s`",
+            scrub_bus_frame(message),
+            _redact_gateway_log_id(gateway),
+        )
         handler = _require_gateway_handler(hass, gateway)
 
         def _invalid_frame() -> ServiceValidationError:
@@ -503,7 +547,9 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         # stripped.
         if verdict.blocked or not is_valid_ascii_own_frame(message):
             raise _invalid_frame()
-        own_message = parse_sendable_frame(message)
+        own_message = parse_sendable_frame(
+            message, gateway=getattr(handler, "profile", None)
+        )
         if own_message is None:  # pragma: no cover - validated by evaluate_frame_safety
             raise _invalid_frame()
         if verdict.severity == "warning" and verdict.reason:
@@ -518,7 +564,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         _LOGGER.debug(
             "%s Sending valid OpenWebNet Message: `%s`",
             handler.log_id,
-            own_message,
+            scrub_bus_frame(str(own_message)),
         )
         if own_message.is_status_request or own_message.is_dimension_request:
             # A status or dimension request goes out as one: a NACK then means
@@ -534,12 +580,15 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         gateways = _loaded_gateways(hass)
         target_gateways: dict[str, MyHOMEGatewayHandler] = {}
         if gateway is not None:
-            mac = dr.format_mac(gateway)
+            mac = normalize_gateway_mac(gateway)
             handler = _get_gateway_handler(hass, mac) if mac else None
-            if handler is not None:
+            if handler is not None and mac is not None:
                 target_gateways[mac] = handler
             else:
-                _LOGGER.error("Gateway `%s` not found for sweep_bus.", gateway)
+                _LOGGER.error(
+                    "Gateway `%s` not found for sweep_bus.",
+                    _redact_gateway_log_id(gateway),
+                )
                 return
         else:
             target_gateways = {mac: hw for mac, hw in gateways.items() if not hw.is_follower}
@@ -559,8 +608,59 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
         force = bool(call.data.get("force", False))
 
-        for gw_mac, handler in target_gateways.items():
-            _LOGGER.info("Executing diagnostic bus sweep on gateway %s (force=%s)", gw_mac, force)
+        for _gw_mac, handler in target_gateways.items():
+            _LOGGER.info(
+                "Executing diagnostic bus sweep on gateway %s (force=%s)",
+                getattr(handler, "log_id", None) or "MyHOME",
+                force,
+            )
+            zigbee_inv = getattr(handler, "zigbee_inventory", None)
+            if (
+                getattr(handler, "is_zigbee_address_family", False) is True
+                and zigbee_inv is not None
+            ):
+                async def _run_zigbee_sweep(
+                    gw_handler: MyHOMEGatewayHandler, inv: Any
+                ) -> None:
+                    begin_sweep = getattr(gw_handler, "_begin_sweep", None)
+                    end_sweep = getattr(gw_handler, "_end_sweep", None)
+                    epoch = begin_sweep() if callable(begin_sweep) else None
+                    try:
+                        await inv.async_run_scan(include_diagnostic_probes=True)
+                    finally:
+                        if callable(end_sweep):
+                            end_sweep(epoch)
+
+                sweep_task = hass.async_create_task(
+                    _run_zigbee_sweep(handler, zigbee_inv),
+                    name=f"myhome_{_redact_gateway_log_id(_gw_mac)}_sweep_bus",
+                    eager_start=True,
+                )
+                if not sweep_task.done():
+                    bg_tasks = getattr(zigbee_inv, "_bg_tasks", None)
+                    if isinstance(bg_tasks, set):
+                        bg_tasks.add(sweep_task)
+                        sweep_task.add_done_callback(bg_tasks.discard)
+                    cfg_entry = getattr(handler, "config_entry", None)
+                    on_unload = getattr(cfg_entry, "async_on_unload", None)
+                    if callable(on_unload):
+                        task_ref: list[asyncio.Task[None] | None] = [sweep_task]
+
+                        def _cancel_sweep_on_unload() -> None:
+                            active = task_ref[0]
+                            if active is not None and not active.done():
+                                active.cancel()
+
+                        def _cleanup_sweep_unload(_done: asyncio.Task[None]) -> None:
+                            task_ref[0] = None
+                            unload_list = getattr(cfg_entry, "_on_unload", None)
+                            if isinstance(unload_list, list):
+                                with contextlib.suppress(ValueError):
+                                    unload_list.remove(_cancel_sweep_on_unload)
+
+                        on_unload(_cancel_sweep_on_unload)
+                        sweep_task.add_done_callback(_cleanup_sweep_unload)
+                continue
             gateway_queries = [
                 "*#13**0##",     # Gateway real-time clock
                 "*#13**15##",    # Gateway device model
@@ -623,7 +723,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         """Send one single-reply query of the sweep, paced like any command burst."""
         from OWNd.message import OWNCommand, OWNMessage
 
-        msg = OWNMessage.parse(query)
+        msg = OWNMessage.parse(query, gateway=handler.profile)
         if msg is not None:
             await handler.send_status_request(cast(OWNCommand, msg))
         await asyncio.sleep(0.05)
@@ -642,7 +742,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         """Handle sending a scenario plus command."""
         gateway = call.data.get(ATTR_GATEWAY, None)
         if gateway is not None:
-            gateway = dr.format_mac(gateway)
+            gateway = normalize_gateway_mac(gateway) or str(gateway)
         handler = _get_gateway_handler(hass, gateway)
         if handler is None:
             if gateway is not None:

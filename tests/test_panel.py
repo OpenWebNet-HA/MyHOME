@@ -438,3 +438,214 @@ async def test_legacy_shared_device_snapshot_keeps_gateway_metadata_ambiguous(ha
     assert device["entry_ids"] == [first.entry_id, second.entry_id]
     assert device["address"] is None
     assert device["who"] == ("1" if second_who == "1" else None)
+
+
+async def test_inventory_zigbee_eui64_nodes_companions_and_groups(hass):
+    """8-octet EUI-64 gateways, physical ZigBee nodes, companions, and groups classify cleanly."""
+    from custom_components.myhome.panel import _zigbee_entity_metadata, _zigbee_node_address
+
+    eui64 = "00:11:22:33:44:55:66:77"
+    zb_entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="ZigBee USB",
+        data={
+            "mac": eui64,
+            "serial_port": "/dev/ttyUSB0",
+            "name": "Legrand 3578",
+        },
+        state=ConfigEntryState.LOADED,
+    )
+    zb_entry.add_to_hass(hass)
+
+    bad_mac_entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Malformed MAC",
+        data={"mac": "00:11:22:33", "host": "192.0.2.99", "port": 20000},
+        state=ConfigEntryState.SETUP_RETRY,
+    )
+    bad_mac_entry.add_to_hass(hass)
+
+    devices = dr.async_get(hass)
+    entities = er.async_get(hass)
+
+    bad_dev = devices.async_get_or_create(
+        config_entry_id=bad_mac_entry.entry_id,
+        identifiers={(DOMAIN, "00:11:22:33-1-11")},
+        name="Bad MAC device",
+    )
+
+    # 1) Single-unit ZigBee cover node + companions (calibrate, min_position_delta, disable, enable).
+    cover_dev = devices.async_get_or_create(
+        config_entry_id=zb_entry.entry_id,
+        identifiers={(DOMAIN, f"{eui64}-zigbee-328184"), ("other", "foreign-id")},
+        name="ZigBee 328184",
+    )
+    cover_ent = entities.async_get_or_create(
+        "cover", DOMAIN, f"{eui64}-2-32818401#9", config_entry=zb_entry, device_id=cover_dev.id
+    )
+    cal_btn = entities.async_get_or_create(
+        "button", DOMAIN, f"{eui64}-2-32818401#9-calibrate", config_entry=zb_entry, device_id=cover_dev.id
+    )
+    delta_num = entities.async_get_or_create(
+        "number", DOMAIN, f"{eui64}-2-32818401#9-min_position_delta", config_entry=zb_entry, device_id=cover_dev.id
+    )
+    dis_btn = entities.async_get_or_create(
+        "button", DOMAIN, f"{eui64}-2-32818401#9-disable", config_entry=zb_entry, device_id=cover_dev.id
+    )
+    en_btn = entities.async_get_or_create(
+        "button", DOMAIN, f"{eui64}-2-32818401#9-enable", config_entry=zb_entry, device_id=cover_dev.id
+    )
+
+    # 2) Single-unit ZigBee light node + invert + auto-discovered motion/illuminance (no WHO) + YAML motion.
+    light_dev = devices.async_get_or_create(
+        config_entry_id=zb_entry.entry_id,
+        identifiers={(DOMAIN, f"{eui64}-zigbee-328185")},
+        name="ZigBee 328185",
+    )
+    light_ent = entities.async_get_or_create(
+        "light", DOMAIN, f"{eui64}-1-32818501#9", config_entry=zb_entry, device_id=light_dev.id
+    )
+    invert_sw = entities.async_get_or_create(
+        "switch", DOMAIN, f"{eui64}-1-32818501#9-invert", config_entry=zb_entry, device_id=light_dev.id
+    )
+    motion_auto = entities.async_get_or_create(
+        "binary_sensor", DOMAIN, f"{eui64}-32818501#9-motion", config_entry=zb_entry, device_id=light_dev.id
+    )
+    lux_auto = entities.async_get_or_create(
+        "sensor", DOMAIN, f"{eui64}-32818501#9-illuminance", config_entry=zb_entry, device_id=light_dev.id
+    )
+    motion_yaml = entities.async_get_or_create(
+        "binary_sensor", DOMAIN, f"{eui64}-1-1-32818501#9-motion", config_entry=zb_entry, device_id=light_dev.id
+    )
+
+    # 3) Multi-unit same-WHO node (2-gang light on node 328186).
+    multi_same_dev = devices.async_get_or_create(
+        config_entry_id=zb_entry.entry_id,
+        identifiers={(DOMAIN, f"{eui64}-zigbee-328186")},
+        name="ZigBee 328186",
+    )
+    gang1 = entities.async_get_or_create(
+        "light", DOMAIN, f"{eui64}-1-32818601#9", config_entry=zb_entry, device_id=multi_same_dev.id
+    )
+    gang2 = entities.async_get_or_create(
+        "light", DOMAIN, f"{eui64}-1-32818602#9", config_entry=zb_entry, device_id=multi_same_dev.id
+    )
+
+    # 4) Multi-unit mixed-WHO node with a 4-digit node ID "1001" (must NEVER split into A=10, PL=01).
+    multi_mixed_dev = devices.async_get_or_create(
+        config_entry_id=zb_entry.entry_id,
+        identifiers={(DOMAIN, "00-11-22-33-44-55-66-77-zigbee-1001")},
+        name="ZigBee 1001",
+    )
+    mixed_light = entities.async_get_or_create(
+        "light", DOMAIN, f"{eui64}-1-100101#9", config_entry=zb_entry, device_id=multi_mixed_dev.id
+    )
+    mixed_cover = entities.async_get_or_create(
+        "cover", DOMAIN, f"{eui64}-2-100102#9", config_entry=zb_entry, device_id=multi_mixed_dev.id
+    )
+
+    # 5) ZigBee physical node with an unrecognized custom unique_id (fallback to node ID).
+    fallback_dev = devices.async_get_or_create(
+        config_entry_id=zb_entry.entry_id,
+        identifiers={(DOMAIN, f"{eui64}-zigbee-1002")},
+        name="ZigBee 1002",
+    )
+    fallback_ent = entities.async_get_or_create(
+        "sensor", DOMAIN, "custom-legacy-uid", config_entry=zb_entry, device_id=fallback_dev.id
+    )
+
+    # 6) ZigBee group and broadcast scope devices using 8-octet EUI-64 device identifiers.
+    grp_dev = devices.async_get_or_create(
+        config_entry_id=zb_entry.entry_id,
+        identifiers={(DOMAIN, f"{eui64}-1-#1#9")},
+        name="ZigBee Light Group 1",
+    )
+    grp_ent = entities.async_get_or_create(
+        "light", DOMAIN, f"{eui64}-1-#1#9", config_entry=zb_entry, device_id=grp_dev.id
+    )
+    bcast_dev = devices.async_get_or_create(
+        config_entry_id=zb_entry.entry_id,
+        identifiers={(DOMAIN, "0011223344556677-2-0#9")},
+        name="ZigBee All Covers",
+    )
+    bcast_ent = entities.async_get_or_create(
+        "cover", DOMAIN, f"{eui64}-2-0#9", config_entry=zb_entry, device_id=bcast_dev.id
+    )
+
+    payload = async_panel_inventory(hass)
+    gw = next(g for g in payload["gateways"] if g["entry_id"] == zb_entry.entry_id)
+    assert gw["serial_port"] == "/dev/ttyUSB0"
+    assert gw["mac"] == eui64
+
+    devs = {d["id"]: d for d in payload["devices"]}
+    ents = {e["entity_id"]: e for e in payload["entities"]}
+
+    # Malformed MAC stays unclassified.
+    assert devs[bad_dev.id]["who"] is None
+    assert devs[bad_dev.id]["address"] is None
+
+    # Single-unit cover + companions backfill WHO "2" and full ZigBee WHERE.
+    expected_cover_addr = {"raw": "32818401#9", "a": None, "pl": None, "interface": None}
+    assert devs[cover_dev.id]["who"] == "2"
+    assert devs[cover_dev.id]["address"] == expected_cover_addr
+    for entity_entry in (cover_ent, cal_btn, delta_num, dis_btn, en_btn):
+        assert ents[entity_entry.entity_id]["who"] == "2"
+        assert ents[entity_entry.entity_id]["address"] == expected_cover_addr
+
+    # Single-unit light + companions (including WHO-less motion/illuminance).
+    expected_light_addr = {"raw": "32818501#9", "a": None, "pl": None, "interface": None}
+    assert devs[light_dev.id]["who"] == "1"
+    assert devs[light_dev.id]["address"] == expected_light_addr
+    for entity_entry in (light_ent, invert_sw, motion_auto, lux_auto, motion_yaml):
+        assert ents[entity_entry.entity_id]["who"] == "1"
+        assert ents[entity_entry.entity_id]["address"] == expected_light_addr
+
+    # Multi-unit same-WHO node keeps WHO "1" and falls back device address to node ID.
+    assert devs[multi_same_dev.id]["who"] == "1"
+    assert devs[multi_same_dev.id]["address"] == {
+        "raw": "328186",
+        "a": None,
+        "pl": None,
+        "interface": None,
+    }
+    assert ents[gang1.entity_id]["address"] == {"raw": "32818601#9", "a": None, "pl": None, "interface": None}
+    assert ents[gang2.entity_id]["address"] == {"raw": "32818602#9", "a": None, "pl": None, "interface": None}
+
+    # Multi-unit mixed-WHO node with 4-digit node ID "1001" keeps who=None and raw="1001" (no A/PL split!).
+    assert devs[multi_mixed_dev.id]["who"] is None
+    assert devs[multi_mixed_dev.id]["address"] == {
+        "raw": "1001",
+        "a": None,
+        "pl": None,
+        "interface": None,
+    }
+    assert ents[mixed_light.entity_id]["who"] == "1"
+    assert ents[mixed_light.entity_id]["address"] == {"raw": "100101#9", "a": None, "pl": None, "interface": None}
+    assert ents[mixed_cover.entity_id]["who"] == "2"
+    assert ents[mixed_cover.entity_id]["address"] == {"raw": "100102#9", "a": None, "pl": None, "interface": None}
+
+    # Fallback entity on ZigBee node keeps who=None and bare node ID without A/PL split.
+    assert devs[fallback_dev.id]["who"] is None
+    assert devs[fallback_dev.id]["address"] == {"raw": "1002", "a": None, "pl": None, "interface": None}
+    assert ents[fallback_ent.entity_id]["who"] is None
+    assert ents[fallback_ent.entity_id]["address"] == {"raw": "1002", "a": None, "pl": None, "interface": None}
+
+    # ZigBee group & broadcast scope devices.
+    assert devs[grp_dev.id]["who"] == "1"
+    assert devs[grp_dev.id]["address"] == {"raw": "#1#9", "a": None, "pl": None, "interface": None}
+    assert ents[grp_ent.entity_id]["who"] == "1"
+    assert ents[grp_ent.entity_id]["address"] == {"raw": "#1#9", "a": None, "pl": None, "interface": None}
+    assert devs[bcast_dev.id]["who"] == "2"
+    assert devs[bcast_dev.id]["address"] == {"raw": "0#9", "a": None, "pl": None, "interface": None}
+    assert ents[bcast_ent.entity_id]["who"] == "2"
+    assert ents[bcast_ent.entity_id]["address"] == {"raw": "0#9", "a": None, "pl": None, "interface": None}
+
+    # Direct helper guards for missing MAC / empty unique_id.
+    assert _zigbee_node_address({(DOMAIN, f"{eui64}-zigbee-1001")}, None) is None
+    assert _zigbee_entity_metadata("", eui64, "1001") == (
+        None,
+        {"raw": "1001", "a": None, "pl": None, "interface": None},
+    )
+
+    zb_entry._async_set_state(hass, ConfigEntryState.NOT_LOADED, None)
+    bad_mac_entry._async_set_state(hass, ConfigEntryState.NOT_LOADED, None)

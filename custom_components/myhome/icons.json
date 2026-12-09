@@ -10,6 +10,9 @@
       "calibrate_travel_time": {
         "default": "mdi:ruler-square-compass"
       },
+      "calibrate_travel_time_unit": {
+        "default": "mdi:ruler-square-compass"
+      },
       "calibrate_all_covers": {
         "default": "mdi:window-shutter-settings"
       },
@@ -42,6 +45,19 @@
     "switch": {
       "invert_state": {
         "default": "mdi:swap-horizontal"
+      },
+      "zigbee_unit": {
+        "default": "mdi:toggle-switch"
+      }
+    },
+    "light": {
+      "zigbee_unit": {
+        "default": "mdi:lightbulb"
+      }
+    },
+    "cover": {
+      "zigbee_unit": {
+        "default": "mdi:window-shutter"
       }
     }
   },

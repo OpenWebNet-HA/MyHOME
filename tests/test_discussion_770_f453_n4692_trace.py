@@ -32,6 +32,7 @@ Pins four hardware and integration facts from the verbatim 200-frame `myhome.swe
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from datetime import timedelta
@@ -230,6 +231,8 @@ async def test_discussion_770_f453_n4692_live_replay_tracks_every_knob_detent(
         assert await hass.config_entries.async_setup(entry.entry_id)
         handler: MyHOMEGatewayHandler = hass.data[DOMAIN][mac][CONF_ENTITY]
         handler._on_event_connection_state_change(True)
+        await handler.wait_for_initial_discovery(timeout=5.0)
+        await asyncio.sleep(0.05)
         await hass.async_block_till_done()
 
     # F453 startup poll asks #0 status (*#4*#0##), general *#4*0## in the sweep, and Zone 1's

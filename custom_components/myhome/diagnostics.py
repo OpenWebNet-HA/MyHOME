@@ -1,6 +1,7 @@
 """Diagnostics support for MyHOME."""
 from __future__ import annotations
 
+import collections
 import re
 from collections.abc import Mapping
 from typing import Any
@@ -22,6 +23,7 @@ from .const import (
     CONF_FILE_PATH,
     CONF_PIN_CODE,
     CONF_PRIMARY_GATEWAY,
+    CONF_SERIAL_PORT,
     CONF_SOURCE_NAME,
     CONF_SOURCE_SLOTS,
     CONF_TUNER_PICTURES,
@@ -85,7 +87,98 @@ TO_REDACT = {
     "peer_mac",
     "configured_primary",
     "subentry_id",
+    CONF_SERIAL_PORT,
+    "device",
+    "serial_number",
+    "ieee_address",
+    "eui64",
 }
+
+_SERIAL_PATH_RE = re.compile(r"/dev/serial/by-(?:id|path)/[^\s\"']+")
+_EUI64_HEX_RE = re.compile(
+    r"(?<![0-9a-fA-F:-])(?:[0-9a-fA-F]{2}[:-]){7}[0-9a-fA-F]{2}(?![0-9a-fA-F:-])"
+)
+
+
+def _redact_serial_paths(obj: Any, *, extra_tokens: tuple[str, ...] = ()) -> Any:
+    """Replace ``/dev/serial/by-(id|path)/...`` and 8-octet EUI-64s anywhere in diagnostics."""
+    if isinstance(obj, str):
+        out = _SERIAL_PATH_RE.sub(REDACTED, obj)
+        out = _EUI64_HEX_RE.sub(REDACTED, out)
+        for token in extra_tokens:
+            if token:
+                out = re.sub(re.escape(token), REDACTED, out, flags=re.IGNORECASE)
+        return out
+    if isinstance(obj, list):
+        return [_redact_serial_paths(item, extra_tokens=extra_tokens) for item in obj]
+    if isinstance(obj, Mapping):
+        return {
+            k: _redact_serial_paths(v, extra_tokens=extra_tokens)
+            for k, v in obj.items()
+        }
+    return obj
+
+
+def _build_zigbee_inventory_diagnostics(inventory: Any) -> dict[str, Any] | None:
+    """Summarize ZigBee node inventory for diagnostics with gateway EUI-64 redacted."""
+    if inventory is None:
+        return None
+    diag_fn = getattr(inventory, "as_diagnostics", None)
+    if not callable(diag_fn):
+        diag_fn = getattr(inventory, "get_summary", None)
+    if callable(diag_fn):
+        diag_res = diag_fn()
+        if isinstance(diag_res, Mapping):
+            return async_redact_data(dict(diag_res), TO_REDACT)
+    raw_data = getattr(inventory, "data", None)
+    if not isinstance(raw_data, Mapping):
+        raw_data = getattr(inventory, "_data", None)
+    if isinstance(raw_data, Mapping):
+        products_raw = raw_data.get("products")
+        last_scan_at = raw_data.get("last_scan_at")
+        product_count_raw = raw_data.get("product_count")
+    else:
+        products_raw = getattr(inventory, "products", None)
+        last_scan_at = getattr(inventory, "last_scan_at", None)
+        product_count_raw = getattr(inventory, "product_count", None)
+    if not isinstance(products_raw, Mapping):
+        return None
+    products_summary: dict[str, dict[str, Any]] = {}
+    reachable_count = 0
+    unreachable_count = 0
+    for addr, prod in products_raw.items():
+        if not isinstance(prod, Mapping):
+            continue
+        reachable = bool(prod.get("reachable", False))
+        if reachable:
+            reachable_count += 1
+        else:
+            unreachable_count += 1
+        units_raw = prod.get("units")
+        units_map = units_raw if isinstance(units_raw, Mapping) else {}
+        first_unit = next(
+            (u for u in units_map.values() if isinstance(u, Mapping)),
+            {},
+        )
+        products_summary[str(addr)] = {
+            "reachable": reachable,
+            "unit_count": len(units_map),
+            "dev_id": prod.get("dev_id", first_unit.get("dev_id")),
+            "model": prod.get("model", first_unit.get("model")),
+        }
+    product_count = (
+        product_count_raw
+        if isinstance(product_count_raw, int) and not isinstance(product_count_raw, bool)
+        else len(products_summary)
+    )
+    return {
+        "eui64": REDACTED,
+        "product_count": product_count,
+        "reachable_count": reachable_count,
+        "unreachable_count": unreachable_count,
+        "last_scan_at": last_scan_at if isinstance(last_scan_at, str) or last_scan_at is None else None,
+        "products": products_summary,
+    }
 
 _SAFE_DEVICE_KEY_RE = re.compile(r"^(?:\d+-)?#?\d+(?:#\d+)*(?:#4#\d+)?$|^zone_\d+$")
 _WHO_PREFIX_RE = re.compile(r"^(\d+)-")
@@ -487,6 +580,8 @@ async def async_get_config_entry_diagnostics(
     queue_info: dict[str, Any] = {}
     bus_monitor_info: dict[str, Any] = {}
     trace_recorder_info: dict[str, Any] = {}
+    zigbee_inventory_info: dict[str, Any] | None = None
+    unparsed_raw_frames: list[str] | None = None
 
     if gateway_handler is not None:
         gw = getattr(gateway_handler, "gateway", None)
@@ -512,6 +607,8 @@ async def async_get_config_entry_diagnostics(
                 gw_info["identification"] = async_redact_data(identification(), TO_REDACT)
             if hasattr(gw, "profile") and gw.profile:
                 profile = gw.profile
+                t_type = getattr(profile, "transport_type", None)
+                a_fam = getattr(profile, "address_family", None)
                 # OWNd GatewayProfile fields; keepalive None means OS TCP keepalive only.
                 profile_info = {
                     "name": getattr(profile, "model_name", "Generic"),
@@ -520,6 +617,8 @@ async def async_get_config_entry_diagnostics(
                     "max_queue_size": getattr(profile, "max_queue_size", 250),
                     "keepalive_interval": getattr(profile, "event_keepalive_interval", None),
                     "keepalive_summary": getattr(profile, "keepalive_summary", None),
+                    "transport_type": t_type if isinstance(t_type, str) else "tcp",
+                    "address_family": a_fam if isinstance(a_fam, str) else "scs",
                 }
 
         send_buffer = getattr(gateway_handler, "send_buffer", None)
@@ -533,15 +632,15 @@ async def async_get_config_entry_diagnostics(
         if isinstance(health, DeviceHealth):
             gw_info["device_faults"] = health.faults
 
+        entry_secrets = tuple(
+            str(val).strip()
+            for key in (CONF_PASSWORD, CONF_PIN_CODE, "pin", CONF_CODE)
+            if (val := entry.data.get(key)) is not None
+            and not isinstance(val, bool)
+            and str(val).strip()
+        )
         bus_monitor = getattr(gateway_handler, "bus_monitor", None)
         if bus_monitor is not None:
-            entry_secrets = tuple(
-                str(val).strip()
-                for key in (CONF_PASSWORD, CONF_PIN_CODE, "pin", CONF_CODE)
-                if (val := entry.data.get(key)) is not None
-                and not isinstance(val, bool)
-                and str(val).strip()
-            )
             recent_frames: list[dict[str, Any]] = []
             for raw_frame in bus_monitor.get_recent_frames(limit=bus_monitor.maxlen):
                 frame_dict = dict(raw_frame)
@@ -569,12 +668,26 @@ async def async_get_config_entry_diagnostics(
         trace_recorder = trace_recorder_of(gateway_handler)
         if trace_recorder is not None:
             trace_recorder_info = trace_recorder.as_diagnostics()
+        zigbee_inventory_info = _build_zigbee_inventory_diagnostics(
+            getattr(gateway_handler, "zigbee_inventory", None)
+        )
+        serial_runtime = getattr(gateway_handler, "serial_runtime", None)
+        raw_unparsed = (
+            getattr(serial_runtime, "unparsed_raw_frames", None)
+            if serial_runtime is not None
+            else None
+        )
+        if isinstance(raw_unparsed, (collections.deque, list, tuple)):
+            unparsed_raw_frames = [
+                scrub_bus_frame(str(f).strip(), secrets=entry_secrets)
+                for f in raw_unparsed
+            ]
 
     platforms_info = _build_platforms_diagnostics(hass, entry, runtime)
 
     topology_inference = _build_topology_inference_diagnostics(hass, entry, profile_info)
 
-    return {
+    result: dict[str, Any] = {
         "integration_version": INTEGRATION_VERSION,
         "ownd_version": await hass.async_add_executor_job(get_ownd_version),
         "config_entry": {
@@ -600,6 +713,15 @@ async def async_get_config_entry_diagnostics(
         "trace_recorder": trace_recorder_info,
         "topology_inference": topology_inference,
     }
+    if zigbee_inventory_info is not None:
+        result["zigbee_inventory"] = zigbee_inventory_info
+    if unparsed_raw_frames is not None:
+        result["unparsed_raw_frames"] = unparsed_raw_frames
+    raw_entry_mac = str(entry.data.get("mac") or "").replace(":", "").replace("-", "").strip()
+    extra_eui_tokens: tuple[str, ...] = (
+        (raw_entry_mac,) if len(raw_entry_mac) == 16 else ()
+    )
+    return dict(_redact_serial_paths(result, extra_tokens=extra_eui_tokens))
 
 
 def _build_audio_diagnostics(
@@ -672,7 +794,9 @@ def _build_topology_inference_diagnostics(
     profile_info: dict[str, Any],
 ) -> dict[str, Any]:
     """Assemble structured topology inference audit data."""
+    from .gateway import _resolve_model_key
     from .topology import (
+        _is_serial_entry,
         entry_delegated_whos,
         entry_firmware,
         entry_mac,
@@ -685,6 +809,25 @@ def _build_topology_inference_diagnostics(
         gateway_tier,
         infer_shared_bus_topology,
     )
+
+    def _is_serial_or_zigbee_entry(
+        cand_entry: Any, cand_profile: Mapping[str, Any] | None = None
+    ) -> bool:
+        if _is_serial_entry(cand_entry):
+            return True
+        if cand_profile is not None and (
+            cand_profile.get("transport_type") == "serial"
+            or cand_profile.get("address_family") == "zigbee"
+        ):
+            return True
+        rt = get_runtime_data(cand_entry)
+        if rt is not None and (
+            getattr(rt.gateway, "is_serial_transport", False) is True
+            or getattr(rt.gateway, "is_zigbee_address_family", False) is True
+        ):
+            return True
+        cand_model = entry_model(cand_entry)
+        return bool(cand_model and _resolve_model_key(cand_model) == "3578")
 
     my_mac = entry_mac(entry) or ""
     my_model = entry_model(entry)
@@ -711,7 +854,14 @@ def _build_topology_inference_diagnostics(
     }
 
     evaluations: list[dict[str, Any]] = []
-    peer_entries = [e for e in hass.config_entries.async_entries(DOMAIN) if e.entry_id != entry.entry_id]
+    if _is_serial_or_zigbee_entry(entry, profile_info):
+        peer_entries: list[ConfigEntry] = []
+    else:
+        peer_entries = [
+            e
+            for e in hass.config_entries.async_entries(DOMAIN)
+            if e.entry_id != entry.entry_id and not _is_serial_or_zigbee_entry(e)
+        ]
 
     for peer in peer_entries:
         peer_mac = entry_mac(peer) or ""

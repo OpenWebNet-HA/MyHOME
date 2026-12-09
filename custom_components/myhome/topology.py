@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, Any
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_MAC, CONF_NAME
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import device_registry as dr
 
 from .const import (
     CONF_BUS_TOPOLOGY,
@@ -22,6 +21,7 @@ from .const import (
     CONF_FIRMWARE,
     CONF_GATEWAY_ROLE,
     CONF_PRIMARY_GATEWAY,
+    CONF_SERIAL_PORT,
     DOMAIN,
     LOGGER,
     ROLE_PRIMARY,
@@ -32,6 +32,7 @@ from .const import (
     SHARED_BUS_TX_ECHO_S,
     TOPOLOGY_SHARED,
     TOPOLOGY_STANDALONE,
+    normalize_gateway_mac,
 )
 
 if TYPE_CHECKING:
@@ -271,7 +272,9 @@ def gateway_delegatable_whos(model: str | None, firmware: str | None = None) -> 
 
         resolved_key = model_name or _resolve_model_key(model, profile=profile)
         if (
-            resolved_key not in WHO14_COMMANDS_REFUSED
+            getattr(profile, "address_family", None) != "zigbee"
+            and resolved_key != "3578"
+            and resolved_key not in WHO14_COMMANDS_REFUSED
             and not any(k in norm for k in WHO14_COMMANDS_REFUSED)
             and (({1, 2} & whos) or is_generic)
         ):
@@ -289,6 +292,8 @@ def peer_handles_who(peer: Any, who: int) -> bool:
     over LAN) cannot observe blocked subsystems on monitor sessions either.
     """
     if who == 14:
+        if getattr(peer, "is_zigbee_address_family", False) is True:
+            return False
         peer_dict = getattr(peer, "__dict__", ())
         peer_type = type(peer)
         eff_fn = (
@@ -300,8 +305,12 @@ def peer_handles_who(peer: Any, who: int) -> bool:
             profile = eff_fn()
         elif hasattr(peer_type, "gateway") or "gateway" in peer_dict:
             profile = getattr(getattr(peer, "gateway", None), "profile", None)
+        elif hasattr(peer_type, "profile") or "profile" in peer_dict:
+            profile = getattr(peer, "profile", None)
         else:
             profile = None
+        if getattr(profile, "address_family", None) == "zigbee":
+            return False
         remote_blocked = getattr(profile, "remote_blocked_who", ()) or ()
         if isinstance(remote_blocked, (tuple, list, set, frozenset)) and 14 in remote_blocked:
             remote_fn = (
@@ -472,22 +481,34 @@ def _setting(entry: Any, key: str) -> Any:
 
 
 def entry_mac(entry: Any) -> str | None:
-    """The normalised MAC of a gateway entry."""
+    """The normalised MAC or EUI-64 of a gateway entry."""
     data = getattr(entry, "data", None)
     raw = (data.get(CONF_MAC) if isinstance(data, Mapping) else None) or getattr(entry, "unique_id", None)
-    return dr.format_mac(str(raw)) if raw else None
+    return (normalize_gateway_mac(str(raw)) or str(raw)) if raw else None
+
+
+def _is_serial_entry(entry: Any) -> bool:
+    """Return True if ``entry`` represents a standalone USB/serial gateway."""
+    data = getattr(entry, "data", None)
+    return isinstance(data, Mapping) and CONF_SERIAL_PORT in data
 
 
 def entry_topology(entry: Any) -> str:
+    if _is_serial_entry(entry):
+        return TOPOLOGY_STANDALONE
     return str(_setting(entry, CONF_BUS_TOPOLOGY) or TOPOLOGY_STANDALONE)
 
 
 def entry_role(entry: Any) -> str:
+    if _is_serial_entry(entry):
+        return ROLE_PRIMARY
     return str(_setting(entry, CONF_GATEWAY_ROLE) or ROLE_PRIMARY)
 
 
 def entry_is_follower(entry: Any) -> bool:
     """Secondary or standby on a shared bus."""
+    if _is_serial_entry(entry):
+        return False
     return entry_topology(entry) == TOPOLOGY_SHARED and entry_role(entry) in (ROLE_SECONDARY, ROLE_STANDBY)
 
 
@@ -496,7 +517,7 @@ def entry_primary_mac(entry: Any) -> str | None:
     if not entry_is_follower(entry):
         return None
     raw = _setting(entry, CONF_PRIMARY_GATEWAY)
-    return dr.format_mac(str(raw)) if raw else None
+    return (normalize_gateway_mac(str(raw)) or str(raw)) if raw else None
 
 
 def entry_delegated_whos(entry: Any) -> set[int]:
@@ -514,7 +535,8 @@ def entry_delegated_whos(entry: Any) -> set[int]:
 
 def dependents(hass: HomeAssistant, mac: str) -> list[Any]:
     """The secondary/standby entries that point at ``mac`` as their primary."""
-    return [e for e in hass.config_entries.async_entries(DOMAIN) if entry_primary_mac(e) == mac]
+    norm_mac = normalize_gateway_mac(mac) or mac
+    return [e for e in hass.config_entries.async_entries(DOMAIN) if entry_primary_mac(e) == norm_mac]
 
 
 def delegated_away_whos(hass: HomeAssistant, mac: str) -> set[int]:
@@ -564,7 +586,7 @@ def validate_shared_bus_topology(
         errors[CONF_GATEWAY_ROLE] = "secondary_requires_shared_topology"
         return errors
 
-    norm_pri = dr.format_mac(str(in_pri)) if in_pri else None
+    norm_pri = (normalize_gateway_mac(str(in_pri)) or str(in_pri)) if in_pri else None
 
     if follower:
         target = entry_for_mac(hass, norm_pri) if norm_pri and norm_pri != my_mac else None
@@ -586,9 +608,14 @@ def validate_shared_bus_topology(
                 if is_target_override and target_primary_options
                 else entry_role(target)
             )
+            raw_target_pri = (
+                target_primary_options.get(CONF_PRIMARY_GATEWAY)
+                if is_target_override and target_primary_options
+                else None
+            )
             target_pri_mac = (
-                dr.format_mac(str(target_primary_options.get(CONF_PRIMARY_GATEWAY)))
-                if is_target_override and target_primary_options and target_primary_options.get(CONF_PRIMARY_GATEWAY)
+                normalize_gateway_mac(str(raw_target_pri)) or str(raw_target_pri)
+                if raw_target_pri
                 else entry_primary_mac(target)
             )
             if target_topo == TOPOLOGY_SHARED and target_role in (ROLE_SECONDARY, ROLE_STANDBY) and target_pri_mac == my_mac:
@@ -655,8 +682,9 @@ def async_check_primary_links(hass: HomeAssistant, *, removed: str | None = None
 
 def entry_for_mac(hass: HomeAssistant, mac: str, *, exclude: str | None = None) -> Any | None:
     """The config entry of the gateway with ``mac`` (ignoring entry id ``exclude``)."""
+    norm_mac = normalize_gateway_mac(mac) or mac
     for entry in hass.config_entries.async_entries(DOMAIN):
-        if entry.entry_id != exclude and entry_mac(entry) == mac:
+        if entry.entry_id != exclude and entry_mac(entry) == norm_mac:
             return entry
     return None
 
@@ -806,6 +834,8 @@ class GatewayTopologyMixin:
             if _resolve_model_key(dep_model) in WHO14_COMMANDS_REFUSED:
                 continue
             dep_profile, _ = _profile_and_model(dep_model, entry_firmware(dep))
+            if getattr(dep_profile, "address_family", None) == "zigbee":
+                continue
             supports_fn = getattr(dep_profile, "supports_who", None)
             if callable(supports_fn) and not (supports_fn(1) or supports_fn(2)):
                 continue
@@ -825,6 +855,8 @@ class GatewayTopologyMixin:
         """Return True if this gateway (or its delegated/standby peer) can currently handle the given WHO."""
         who_int = int(who)
         if who_int == 14:
+            if getattr(self, "is_zigbee_address_family", False) is True:
+                return False
             if self._who14_secondary(available_only=True) is not None:
                 return True
             if self._available and peer_handles_who(self, 14):
@@ -1071,7 +1103,11 @@ class GatewayTopologyMixin:
 
     def _record_tx(self, written_at: float, message: Any) -> None:
         """Remember a written frame for shared-bus detection."""
-        if not getattr(self, "hass", None):
+        if (
+            not getattr(self, "hass", None)
+            or getattr(self, "is_serial_transport", False) is True
+            or getattr(self, "is_zigbee_address_family", False) is True
+        ):
             return
         domain_data = self.hass.data.setdefault(DOMAIN, {})
         recent_tx = domain_data.setdefault("_recent_tx", collections.deque(maxlen=50))
@@ -1081,7 +1117,13 @@ class GatewayTopologyMixin:
         """Correlate bus traffic with other gateways to detect unconfigured shared buses."""
         from . import gateway as _gw
 
-        if not getattr(self, "hass", None) or getattr(message, "who", None) in (13, 1013):
+        if (
+            not getattr(self, "hass", None)
+            or getattr(self, "is_serial_transport", False) is True
+            or getattr(self, "is_zigbee_address_family", False) is True
+            or getattr(message, "is_zigbee", False) is True
+            or getattr(message, "who", None) in (13, 1013)
+        ):
             return
         if getattr(message, "is_general", False) or getattr(message, "is_area", False) or getattr(message, "is_group", False):
             return
@@ -1106,7 +1148,10 @@ class GatewayTopologyMixin:
 
     def _record_shared_bus_evidence(self, other_mac: str, now: float) -> None:
         """Count one correlated TX->RX echo; raise the repair issue on three echoes in the window."""
-        my_mac, other_mac = dr.format_mac(str(self.mac)), dr.format_mac(str(other_mac))
+        raw_self = str(self.mac)
+        raw_other = str(other_mac)
+        my_mac = normalize_gateway_mac(raw_self) or raw_self
+        other_mac = normalize_gateway_mac(raw_other) or raw_other
         if not other_mac or other_mac == my_mac:
             return
         domain_data = self.hass.data.setdefault(DOMAIN, {})
