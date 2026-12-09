@@ -597,7 +597,13 @@ async def test_duration_hours_auto_stop_timer_and_lazy_guard(hass: HomeAssistant
     await recorder.async_start(duration_hours=0.1, max_megabytes=10, redact=True)
     recorder.record_frame(channel="event", direction="rx", raw="*1*1*11##")
     recorder._arm_duration_timer(0.01)
-    await asyncio.sleep(0.05)
+    deadline = time.monotonic() + 2.0
+    while (
+        recorder.is_recording
+        and recorder._duration_task is None
+        and time.monotonic() < deadline
+    ):
+        await asyncio.sleep(0.01)
     if recorder._duration_task is not None:
         await recorder._duration_task
 
@@ -704,18 +710,21 @@ async def test_resume_edge_cases_hass_stop_and_entry_removal(hass: HomeAssistant
     await recorder.async_start(duration_hours=12.0, max_megabytes=10)
     recorder.record_frame(channel="event", direction="rx", raw="*1*1*15##")
     assert recorder.status()["buffered_bytes"] > 0
-    await asyncio.sleep(0.06)
-    if recorder._flush_task is not None:
-        await recorder._flush_task
+    deadline = time.monotonic() + 2.0
+    while recorder._flush_task is None and time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
+    assert recorder._flush_task is not None
+    await recorder._flush_task
     assert recorder.status()["buffered_bytes"] == 0
 
     # 2. Await in-flight _flush_task inside async_suspend and async_stop
     gate_suspend = asyncio.Event()
     recorder._flush_task = asyncio.create_task(gate_suspend.wait())
     recorder.record_frame(channel="event", direction="rx", raw="*1*0*15##")
-    gate_suspend.set()
     hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
-    await asyncio.sleep(0.05)
+    await asyncio.sleep(0)
+    gate_suspend.set()
+    await hass.async_block_till_done()
     assert recorder.is_recording is False
     assert recorder.status()["stop_reason"] == "suspended"
 
