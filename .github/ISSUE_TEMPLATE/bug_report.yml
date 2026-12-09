@@ -46,7 +46,7 @@ body:
         - "MyHomeServer1 (MHS1)"
         - "F454 (Audio/Video Web Server)"
         - "F455 (Basic Gateway)"
-        - "F460 (MyHOME Server)"
+        - "F460 (MyHOME Server — Unsupported over LAN / Home + Control only)"
         - "F461 (Third-Party Integration Server)"
         - "MH200N (Scenario Programmer)"
         - "MH202 (Scenario Programmer)"

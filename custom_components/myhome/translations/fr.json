@@ -87,6 +87,14 @@
         "data": {
           "serial_port": "Port série ou URL"
         }
+      },
+      "unsupported_gateway": {
+        "title": "Passerelle non prise en charge détectée",
+        "description": "La passerelle à l'adresse {host} a été reconnue comme **{name}**{firmware_info}.\n\n**La passerelle {name} n'est pas prise en charge pour le contrôle OpenWebNet local sur le réseau LAN.** BTicino réserve le F460 à l'application Home + Control et bloque les sous-systèmes OpenWebNet distants (`BlockWho` : WHO {blocked_whos}). Même si l'authentification réussit, les éclairages, ouvrants, chauffage, énergie et audio ne seront **pas** découverts ni pilotables.\n\nPour une intégration locale tierce OpenWebNet avec Home Assistant, BTicino propose le **F461** (ou une autre passerelle OpenWebNet prise en charge). Selon la documentation BTicino, **F460 et F461 sont incompatibles sur la même installation** et ne peuvent pas être utilisés ensemble.\n\nChoisissez d'annuler la configuration ou de continuer malgré tout (diagnostics / CEN+ non bloqué uniquement) :",
+        "menu_options": {
+          "cancel_unsupported_gateway": "Annuler la configuration (recommandé)",
+          "confirm_unsupported_gateway": "Continuer malgré tout (limité aux diagnostics / CEN+)"
+        }
       }
     },
     "error": {
@@ -130,7 +138,8 @@
       "already_configured": "Ce serveur est déjà configuré",
       "already_in_progress": "Le flux de configuration pour le pont est déjà en cours",
       "reauth_successful": "Changement de mot de passe réussi",
-      "reconfigure_successful": "Connexion de la passerelle reconfigurée avec succès."
+      "reconfigure_successful": "Connexion de la passerelle reconfigurée avec succès.",
+      "unsupported_gateway": "Configuration annulée : {name} bloque les connexions OpenWebNet LAN distantes et n'est pas prise en charge. Utilisez un BTicino F461 (incompatible avec un F460 sur la même installation) ou une autre passerelle OpenWebNet prise en charge."
     }
   },
   "config_subentries": {
@@ -751,6 +760,10 @@
     "gateway_identity_corrected": {
       "title": "Modèle de passerelle corrigé en {corrected}",
       "description": "La passerelle était configurée en {previous} mais signale le code de modèle {code} identifiant {corrected}. Le profil a été mis à jour."
+    },
+    "unsupported_gateway_remote_blocked": {
+      "title": "Passerelle non prise en charge {model} : OpenWebNet bloqué sur le LAN ({gateway})",
+      "description": "{gateway} est reconnue comme **{model}**, dont le firmware bloque le trafic OpenWebNet LAN distant (`BlockWho` : WHO {blocked_whos}). Bien que l'authentification TCP et l'identification réussissent, les éclairages, ouvrants, chauffage, énergie et audio ne peuvent pas être découverts ni pilotés sur le LAN.\n\nBTicino réserve le F460 exclusivement à l'application Home + Control. Pour l'intégration Home Assistant / OpenWebNet, remplacez-le par un **BTicino F461** (remarque : selon la documentation BTicino, F460 et F461 ne peuvent pas être utilisés ensemble sur la même installation) ou une autre passerelle OpenWebNet prise en charge."
     },
     "shared_bus_detected": {
       "title": "Bus OpenWebNet partagé détecté ({gateway_a} et {gateway_b})",

@@ -665,6 +665,7 @@ def test_roadmap_tables_empty_tx_oracle_partial_and_covered_states(tmp_path):
     sub_empty = {r.mermaid_id: r for r in urt.evaluate_subsystem_rows(empty_summary)}
     assert gw_empty["GW_F454"].status_cell == "🔴 **Needed**"
     assert gw_empty["GW_F453"].status_cell == "🔴 **Needed**"
+    assert gw_empty["GW_F460"].status_cell == "⛔ **Unsupported (LAN)**"
     assert gw_empty["GW_3578"].status_cell == "🔴 **Deferred (v2.1+)**"
     assert sub_empty["SUB_COV_255"].status_cell == "🟡 **Synthetic**"
     assert sub_empty["SUB_CU4695"].status_cell == "🔴 **Needed**"
@@ -725,10 +726,24 @@ def test_roadmap_tables_empty_tx_oracle_partial_and_covered_states(tmp_path):
         ),
         encoding="utf-8",
     )
+    # Diagnostic-only F460 trace (WHO 13/1013) must stay Unsupported (LAN), never flip to Partial.
+    (diag_dir / "f460_diag.json").write_text(
+        json.dumps(
+            {
+                "gateway": {"model": "F460"},
+                "frames": [
+                    {"direction": "rx", "raw": "*#13**15*200##"},
+                    {"direction": "rx", "raw": "*#1013**1*132*15*5*0##"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
     diag_summary = urt.scan_fixture_corpus(fixtures_dir=fix_dir)
     gw_diag = {r.mermaid_id: r for r in urt.evaluate_gateway_rows(diag_summary)}
     sub_diag = {r.mermaid_id: r for r in urt.evaluate_subsystem_rows(diag_summary)}
     assert gw_diag["GW_MH202"].status_cell == "🟡 **Partial**"
+    assert gw_diag["GW_F460"].status_cell == "⛔ **Unsupported (LAN)**"
     assert sub_diag["SUB_DIAG"].status_cell == "🟢 **Covered**"
 
     # 5. Functional physical RX frames + cover_travel_times + log/jsonl parsing yield Covered
@@ -770,12 +785,23 @@ def test_roadmap_tables_empty_tx_oracle_partial_and_covered_states(tmp_path):
         "[00:01:00.200] [RX] *22*1#4#1*3#7#5##\n",
         encoding="utf-8",
     )
+    # Even with an unblocked CEN+ (WHO 25) frame, F460 must remain Unsupported (LAN).
+    (f453_dir / "f460_cenplus.json").write_text(
+        json.dumps(
+            {
+                "gateway": {"model": "F460"},
+                "frames": [{"direction": "rx", "raw": "*25*21#1*211##"}],
+            }
+        ),
+        encoding="utf-8",
+    )
 
     cov_summary = urt.scan_fixture_corpus(fixtures_dir=fix_dir)
     gw_cov = {r.mermaid_id: r for r in urt.evaluate_gateway_rows(cov_summary)}
     sub_cov = {r.mermaid_id: r for r in urt.evaluate_subsystem_rows(cov_summary)}
 
     assert gw_cov["GW_F453"].status_cell == "🟢 **Covered**"
+    assert gw_cov["GW_F460"].status_cell == "⛔ **Unsupported (LAN)**"
     assert "optional legacy `F452 / F452V` captures welcomed" in gw_cov["GW_F453"].target_cell
     assert gw_cov["GW_F455"].status_cell == "🟢 **Covered**"
     assert gw_cov["GW_MHS1"].status_cell == "🟢 **Covered**"
