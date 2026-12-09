@@ -945,10 +945,12 @@ dialog.cal-dialog .dialog-icon { display: none; }
 dialog.cal-dialog .dialog-head { justify-content: space-between; padding-block: 18px; }
 .wiz-dialog-card .actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: end; margin-top: 16px; }
 /* "Calibration in progress": 480 px as the other dialog, its three buttons stacked as wide as the card, one label per
-   line, centred: «Continua la calibrazione» on top, «Esci e riprendi dopo», «Esci senza salvare» at the bottom (the
-   DOM order reversed, as on the phone's sheet), in the centred card and the landscape sheet too. */
+   line, centred: «Continua la calibrazione» on top, «Esci e riprendi dopo», «Esci senza salvare» at the bottom, in
+   the centred card, the landscape sheet and the phone's sheet alike. In the DOM in that order (`column`), so Tab goes
+   down the stack as it reads. */
+.wiz-nav-dialog .wiz-dialog-card .actions { flex-direction: column; }
 @media (min-width: 512px) {
-  .wiz-nav-dialog .wiz-dialog-card .actions { flex-direction: column-reverse; align-items: stretch; flex-wrap: nowrap; }
+  .wiz-nav-dialog .wiz-dialog-card .actions { align-items: stretch; flex-wrap: nowrap; }
   .wiz-nav-dialog .wiz-dialog-card .actions button { width: 100%; justify-content: center; white-space: nowrap; }
 }
 /* S-08: "Exit without saving" as red text beside the primary, both on the right, as the dialogs above. */

@@ -295,6 +295,9 @@ export class CalibrationWizard {
 
   _render() {
     if (!this._root) return;
+    // While the session is cancelled on the way out (`_dropSession`) the screen stays as it was: the Stop's answer
+    // (S-01) never flashes before the wizard closes. Drawn again if it stays open.
+    if (this._dropping) return;
     // While "Close without saving?" is open the screen behind it is not rebuilt: a tap meant for the
     // dialog never lands on a button that appeared under it. It is redrawn when the dialog closes.
     if (this._frame.querySelector(".wiz-dialog:not([hidden])")) { this._patch(this._screen()); return; }
@@ -398,9 +401,9 @@ export class CalibrationWizard {
             <button type="button" class="primary" data-wiz="stay">${esc(t("wiz_T269"))}</button></div></div></div>
         <div class="wiz-dialog wiz-nav-dialog" role="alertdialog" aria-modal="true" aria-labelledby="wiz-nav-title" aria-describedby="wiz-nav-body" hidden><div class="wiz-dialog-card" tabindex="-1">
           <div class="wiz-dialog-head"><h4 id="wiz-nav-title">${esc(t("wiz_T408"))}</h4><button type="button" class="icon-button wiz-dialog-x" data-wiz="dialog-x" hidden aria-label="${esc(t("close"))}" title="${esc(t("close"))}"><ha-icon icon="mdi:close" aria-hidden="true"></ha-icon></button></div><p id="wiz-nav-body"></p>
-          <div class="actions"><button type="button" class="wiz-leave" data-wiz="nav-discard">${esc(t("wiz_T411"))}</button>
+          <div class="actions"><button type="button" class="primary" data-wiz="nav-stay">${esc(t("wiz_T269"))}</button>
             <button type="button" data-wiz="nav-later">${esc(t("wiz_T410"))}</button>
-            <button type="button" class="primary" data-wiz="nav-stay">${esc(t("wiz_T269"))}</button></div></div></div>`;
+            <button type="button" class="wiz-leave" data-wiz="nav-discard">${esc(t("wiz_T411"))}</button></div></div></div>`;
       // Within one step the bar is the same nodes from screen to screen (A-04 → A-05, A-09 → A-10, …): the
       // frame is new, the bar is moved into it as it was.
       if (keptBar) this._frame.querySelector(".wiz-actions").replaceWith(keptBar);
@@ -913,7 +916,7 @@ export class CalibrationWizard {
   /** The dialog's Escape and the browser's Back are the ✕ (with its confirmation when a session is open). */
   requestExit() {
     const x = this._frame?.querySelector(".wiz-head .wiz-x");
-    if (!x) return;
+    if (!x || this._dropping) return;
     if (x.dataset.wiz === "close") this._finish(); else this._exit();
   }
 
@@ -1123,6 +1126,8 @@ export class CalibrationWizard {
   }
 
   _click(event) {
+    // Leaving already (`_dropSession`): nothing else is pressed meanwhile.
+    if (this._dropping) return;
     // A click on a confirmation's backdrop (outside its card) is "Continue the calibration".
     if (event.target.classList?.contains("wiz-dialog")) {
       if (event.target.classList.contains("wiz-nav-dialog")) this._navAnswer(false); else this._closeDialog();
@@ -1293,12 +1298,11 @@ export class CalibrationWizard {
     // A-34's «Perfeziona col metro» after a basic calibration: fine-tuning with the tape takes the same frame.
     if (id === "refine-tape") return this._refineTape();
     if (id === "assign-profile") {
-      // A-35: the step in this frame (never a dialog over the flow), on the profile just written: by its id when
-      // it was updated, by its name when it was created (the id comes with the overview Home Assistant publishes after
-      // the save).
+      // A-35: the step in this frame (never a dialog over the flow), on the profile just written: by the id Home
+      // Assistant's saved view names (by the profile followed when updated, by its name only without that id).
       const item = this._item(), saved = local.saved || {};
       if (!item || local.stage !== "saved" || saved.reader || saved.preview) return;
-      local.assign = { profileId: saved.target === "profile_update" ? item.profile?.id ?? null : null, name: saved.name ?? item.profile?.name ?? null,
+      local.assign = { profileId: saved.profileId ?? (saved.target === "profile_update" ? item.profile?.id ?? null : null), name: saved.name ?? item.profile?.name ?? null,
         selected: [], query: "", error: "", busy: false };
       local.moreOpen = false;
       local.stage = "assign";
@@ -1951,7 +1955,7 @@ export class CalibrationWizard {
   /**
    * How a full run ended by the bus is judged: ② exists only while the motor runs. A press before the stop
    * reached this tab gives the run's time (the backend takes the frame's time for a press that crossed it); a stop
-   * before any press (a wall switch, any stop) or at an actuator's timer (59-65 s) makes the result not valid at once.
+   * before any press (a wall switch, any stop) or at an actuator's timer (`TIMER_STOP_WINDOWS`: 59-65 s, 119-130 s) makes the result not valid at once.
    * Only the view decides, so a tab that opened, resumed or claimed the session after the stop judges it the same way.
    */
   _judgeFullRun(view) {
@@ -2058,6 +2062,8 @@ export class CalibrationWizard {
     // Path B's stepper keeps the travel typed in B-04 too.
     if (this._gateway?.preview) local.fineReadings = { ...(this._gateway.view?.readings || {}), check: this._gateway.view?.check ?? null, travel: this._gateway.view?.travel_cm ?? null };
     local.saved = { target, name: previewSaved?.name ?? local.pendingSave?.name ?? null, travel_cm: this._gateway?.view?.travel_cm ?? local.review?.travel ?? null,
+      // The profile written, by its id (Home Assistant's saved view): A-35 finds it even beside one of the same name.
+      profileId: this._gateway?.preview ? null : view?.saved_profile_id ?? null,
       preview: !!this._gateway?.preview, orphan: this._gateway?.preview ? null : local.pendingSave?.orphan ?? null, reader,
       // The check's result stays on A-34 as a tile. The saved view no longer carries it (the session
       // is over): the one the summary showed.
@@ -2247,9 +2253,19 @@ export class CalibrationWizard {
     const generation = this._generation;
     this._dropping = Promise.resolve(stopping)
       .then(() => (generation === this._generation ? this._leave() : null))
-      .then(() => { if (generation === this._generation) this._dropping = null; return !this._root; });
+      .then(() => {
+        // Still open (the cancel refused: its notice): the screen as it is now.
+        if (generation === this._generation) { this._dropping = null; this._render(); }
+        return !this._root;
+      });
     return this._dropping;
   }
+
+  /**
+   * The session being cancelled on the way out (`_dropSession`): its promise of whether the wizard closed, otherwise
+   * null. The wizard closes by itself once it is.
+   */
+  isDropping() { return this._dropping || null; }
 
   _closeDialog(focus = true) {
     const dialog = this._frame?.querySelector(".wiz-dialog:not([hidden])");

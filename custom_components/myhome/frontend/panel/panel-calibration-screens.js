@@ -52,7 +52,7 @@ const MOTOR_STOPPED = (view) => view?.motor_stopped === true;
  * A stop frame within one of these windows is an actuator's timer (about 60 s or 120 s), never the real end of the
  * run: the backend's `TIMER_STOP_WINDOWS`.
  */
-export const TIMER_STOP_WINDOWS = [[59, 65], [119, 125]];
+export const TIMER_STOP_WINDOWS = [[59, 65], [119, 130]];
 /** Why a full run is not valid: stopped at the actuator's timer, or by anything else before ②. */
 export const stopVerdict = (seconds) => TIMER_STOP_WINDOWS.some(([low, high]) => seconds >= low && seconds <= high) ? "timer" : "late";
 /**

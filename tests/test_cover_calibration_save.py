@@ -226,6 +226,27 @@ async def test_real_websocket_saves_a_new_profile_and_rejects_browser_timings(ha
         await client.close()
 
 
+@pytest.mark.parametrize("mode", ["new", "shared"])
+async def test_the_saved_view_names_the_profile_written_by_its_id(hass, quick, mode):
+    """A new profile named as another one is still told apart: the saved view carries the id the cover now follows."""
+    await measure(quick)
+    store, original = quick.session.store, quick.original_id
+    name = store.data["profiles"][original]["name"]
+    if mode == "shared":
+        preview = (await act(quick, "preview_save", save_mode="shared"))["save_preview"]
+        view = await act(quick, "save", save_mode="shared", confirmation=preview["confirmation"])
+    else:
+        view = await act(quick, "save", save_mode="new", name=name)
+    data = store.data
+    assert view["phase"] == "saved"
+    assert view["saved_profile_id"] == data["assignments"][quick.cover.unique_id]
+    if mode == "shared":
+        assert view["saved_profile_id"] == original
+    else:
+        assert view["saved_profile_id"] != original
+        assert [profile["name"] for profile in data["profiles"].values()].count(name) == 2
+
+
 async def written_elsewhere(hass, quick, change):
     """Another tab or device writes the profiles of this gateway during the session (the revision moves on)."""
     store = quick.session.store
@@ -255,6 +276,24 @@ async def test_a_write_elsewhere_on_the_gateway_does_not_block_the_save(hass, qu
     data = session.store.data
     assert data["revision"] == revision + 1
     assert data["profiles"]["other"]["name"] == "Other"
+
+
+async def test_a_write_elsewhere_while_the_new_save_waits_for_the_lock_is_no_conflict(hass, quick):
+    """`save_revision()` is read under the store's lock: another profile written while the save waited goes through."""
+    await measure(quick)
+    session, store = quick.session, quick.session.store
+    async with store.lock:
+        pending = asyncio.create_task(act(quick, "save", save_mode="new", name="Measured"))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        data = copy.deepcopy(store.data)
+        another_profile(data)
+        await profiles.commit_profiles(hass, store, quick.request["entry_id"], data, [])
+    revision = store.data["revision"]
+    await pending
+    assert session.phase == "saved"
+    assert store.data["revision"] == revision + 1
+    assert store.data["profiles"]["other"]["name"] == "Other"
 
 
 @pytest.mark.parametrize(("mode", "change"), [

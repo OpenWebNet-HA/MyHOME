@@ -4,7 +4,7 @@ import { after, afterEach, test } from "node:test";
 
 import { translations } from "../../custom_components/myhome/frontend/panel/panel-translations.js";
 import { sampleOverview } from "./fake-calibration.mjs";
-import { dom, mount, move, refineCover, reset, settle, tick, waitFor } from "./wizard-harness.mjs";
+import { dom, holdVerbs, mount, move, refineCover, reset, settle, tick, waitFor } from "./wizard-harness.mjs";
 import { panelCss } from "./panel-css.mjs";
 
 const { parseReading } = await import("../../custom_components/myhome/frontend/panel/panel-calibration-wizard.js");
@@ -2509,7 +2509,10 @@ test("full runs and the return to the top: once the motor stopped the stopwatch 
     assert.match(unpressed.notices[0].text, /stopped before you pressed ②/);
     assert.match(screen({ ...view, motor_stopped: true, stopped_elapsed: 60.1 }).notices[0].text, /actuator's timer/, "59-65 s: the timer's notice");
     // The relay of 120 s too, as the backend's `TIMER_STOP_WINDOWS`; between the two windows, a stop before ②.
-    assert.match(screen({ ...view, motor_stopped: true, stopped_elapsed: 120.4 }).notices[0].text, /actuator's timer/, "119-125 s: the timer's notice");
+    assert.match(screen({ ...view, motor_stopped: true, stopped_elapsed: 120.4 }).notices[0].text, /actuator's timer/, "119-130 s: the timer's notice");
+    // M=1 actuators were traced stopping at 125.5-127.1 s: still the timer (the backend's `_actuator_cutoff` tolerance).
+    assert.match(screen({ ...view, motor_stopped: true, stopped_elapsed: 127.1 }).notices[0].text, /actuator's timer/, "127.1 s: the timer's notice");
+    assert.match(screen({ ...view, motor_stopped: true, stopped_elapsed: 130.5 }).notices[0].text, /stopped before you pressed ②/, "past 130 s: no timer");
     assert.match(screen({ ...view, motor_stopped: true, stopped_elapsed: 90 }).notices[0].text, /stopped before you pressed ②/, "90 s: no timer");
   }
   // The return to the top (A-19 first leg): the bar is complete once the motor stopped, before the expected time.
@@ -2612,7 +2615,7 @@ test("a full run ended by the bus: valid with a press while the motor ran, other
   assert.equal(d.button("endpoint"), null, "no ② after the timer stopped the motor");
   d.backend.stopped(); await tick();
   assert.equal(d.code(), "A-12");
-  assert.equal(notice(d.wiz), "The cover stopped when the actuator's timer ran out (about 60 s): the time is not valid. Repeat the run and press ② as soon as the motor really stops.");
+  assert.equal(notice(d.wiz), "The cover stopped when the actuator's timer ran out: the time is not valid. Repeat the run and press ② as soon as the motor really stops.");
   assert.equal(d.wiz().querySelector('[data-wiz="ack:ascent"]'), null);
 });
 
@@ -2641,7 +2644,7 @@ test("the full descent follows the same rule, and the lift-off run is not affect
   assert.equal(wiz().querySelector(".wiz-title").textContent, "Descent not valid");
 });
 
-const T445 = "The cover stopped when the actuator's timer ran out (about 60 s): the time is not valid. Repeat the run and press ② as soon as the motor really stops.";
+const T445 = "The cover stopped when the actuator's timer ran out: the time is not valid. Repeat the run and press ② as soon as the motor really stops.";
 
 for (const slats of [false, true]) {
   test(`a full ascent the actuator's timer stopped while no tab was attached is not valid on resume, as a reader and after Take control (${slats ? "slats" : "no slats"})`, async () => {
@@ -3343,7 +3346,8 @@ test("leaving the tab with a live session open asks: continue, leave and resume 
       "If you leave now, the calibration will stay open for 30 minutes and you will be able to resume it from the Calibration tab. If you cancel it, the measurements taken so far will be lost.");
     assert.equal(nav().querySelector(".wiz-dialog-x").hidden, true, "centred: no ✕");
     assert.deepEqual([...nav().querySelectorAll(".actions button")].map((button) => [button.dataset.wiz, button.textContent, button.className]),
-      [["nav-discard", "Leave without saving", "wiz-leave"], ["nav-later", "Leave and resume later", ""], ["nav-stay", "Continue calibration", "primary"]]);
+      // In the order they are seen (and reached with Tab): continue, leave and resume, leave without saving.
+      [["nav-stay", "Continue calibration", "primary"], ["nav-later", "Leave and resume later", ""], ["nav-discard", "Leave without saving", "wiz-leave"]]);
     assert.equal(root.activeElement, nav().querySelector(".wiz-dialog-card"), "after a tap, the dialog's box");
     nav().querySelector('[data-wiz="nav-stay"]').click(); await tick();
     assert.equal(panel._coverView, "calibration", "Continue keeps the wizard");
@@ -3393,7 +3397,8 @@ test("the Calibration in progress dialog is 480 px wide when centred as the othe
   const css = panelCss;
   assert.doesNotMatch(css, /\.wiz-nav-dialog \.wiz-dialog-card \{ width:/, "no width of its own: the cards' 480 px");
   assert.doesNotMatch(css, /\.wiz-nav-dialog \.wiz-dialog-card \.actions \{ flex-wrap: nowrap; \} \}/, "no row of three any more");
-  assert.match(css, /@media \(min-width: 512px\) \{\s*\.wiz-nav-dialog \.wiz-dialog-card \.actions \{ flex-direction: column-reverse; align-items: stretch; flex-wrap: nowrap; \}/, "wherever it is centred (from 512 px)");
+  assert.match(css, /\.wiz-nav-dialog \.wiz-dialog-card \.actions \{ flex-direction: column; \}\s*@media \(min-width: 512px\) \{\s*\.wiz-nav-dialog \.wiz-dialog-card \.actions \{ align-items: stretch; flex-wrap: nowrap; \}/, "stacked on every width, in the DOM's order");
+  assert.doesNotMatch(css, /\.wiz-nav-dialog[^{]*\{[^}]*column-reverse/, "never reversed: Tab follows what is seen");
 });
 
 test("a click on a confirmation's backdrop is Continue the calibration", async () => {
@@ -3507,21 +3512,31 @@ for (const how of ["the ✕", "another tab"]) {
   });
 }
 
-/**
- * The session's verbs answered in the order sent, as Home Assistant answers them; those named in `held` wait for
- * `release()`, and the ones sent after them wait with them.
- */
-function holdVerbs(backend, held) {
-  let release, chain = Promise.resolve();
-  const gate = new Promise((resolve) => { release = resolve; }), callWS = backend.hass.callWS;
-  backend.hass.callWS = (message) => {
-    if (message.type !== "myhome/cover_calibration/action" || ["heartbeat", "show"].includes(message.action)) return callWS(message);
-    const answer = chain.then(() => (held.includes(message.action) ? gate : null)).then(() => callWS(message));
-    chain = answer.catch(() => {});
-    return answer;
-  };
-  return () => release();
-}
+// Leaving the tab with the motor on: the Stop, then the cancel. Between their answers the wizard stays as it was
+// (the Stop's S-01 never flashes) and takes no other press: no second Stop, no exit.
+test("while the session is cancelled on the way out, the screen stays and nothing else is pressed", async () => {
+  const { backend, wiz, code, press, startFor, panel, root, actions } = await mount();
+  await startFor("cover.living_one");
+  await press("begin"); await tick();
+  assert.equal(code(), "A-04");
+  const release = holdVerbs(backend, ["cancel"]);
+  root.querySelector('[data-action="cover-view"][data-id="devices"]').click();
+  await waitFor(() => backend.session.phase === "interrupted", "the Stop answered");
+  await settle();
+  assert.equal(code(), "A-04", "S-01 not drawn while the cancel is on its way");
+  const sent = actions().length;
+  wiz().querySelector('.wiz-actions [data-wiz="stop"]').click();
+  wiz().querySelector(".wiz-head .wiz-x").click();
+  wiz().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  panel._calibrationTab._wizard.requestExit();
+  await settle();
+  assert.equal(actions().length, sent, "nothing else sent");
+  assert.equal([...wiz().querySelectorAll(".wiz-dialog")].some((dialog) => !dialog.hidden), false, "no question");
+  release();
+  await waitFor(() => backend.session.phase === "cancelled", "the cancel");
+  await settle();
+  assert.equal(panel._coverView, "devices");
+});
 
 /** Path A on Living room shutter 1 up to the check's A-21v (or, `upTo: "A-18"`, the half run up's reading). */
 async function toCheck({ backend, press, type, startFor }, { upTo = "A-21v" } = {}) {

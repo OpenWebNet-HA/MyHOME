@@ -544,15 +544,16 @@ describe("closing the wizard", async () => {
     };
     const host = dom.window.document.createElement("div");
     host.innerHTML = `<div class="wiz"><div class="wiz-dialog"><div class="wiz-dialog-card"><div class="actions"><button class="wiz-leave"></button><button class="primary"></button></div></div></div>
-      <div class="wiz-dialog wiz-nav-dialog"><div class="wiz-dialog-card"><div class="actions"><button class="wiz-leave"></button><button></button><button class="primary"></button></div></div></div></div>`;
+      <div class="wiz-dialog wiz-nav-dialog"><div class="wiz-dialog-card"><div class="actions"><button class="primary"></button><button></button><button class="wiz-leave"></button></div></div></div></div>`;
     const [question, nav] = host.querySelectorAll(".wiz-dialog");
     const parts = (dialog) => [dialog.querySelector(".wiz-dialog-card"), dialog.querySelector(".actions"), dialog.querySelector(".actions button:not(.primary, .wiz-leave)") || dialog.querySelector(".primary")];
     assert.ok(!/592px/.test(cascadeCss), "no 592 px card any more");
-    for (const [width, height, card] of [[1280, 800, "min(100%, 480px)"], [923, 800, "min(100%, 480px)"], [600, 800, "min(100%, 480px)"], [667, 375, "min(100%, 560px)"]]) {
+    for (const [width, height, card] of [[1280, 800, "min(100%, 480px)"], [923, 800, "min(100%, 480px)"], [600, 800, "min(100%, 480px)"], [560, 800, "min(100%, 480px)"], [667, 375, "min(100%, 560px)"]]) {
       const css = windowCss(width, height), at = `${width} × ${height}`;
       for (const dialog of [question, nav]) assert.equal(winner(parts(dialog)[0], "width", css), card, `${at}: both cards ${card}`);
       const [, navRow] = parts(nav), [, questionRow, questionButton] = parts(question);
-      assert.equal(winner(navRow, "flex-direction", css), "column-reverse", `${at}: «Calibrazione in corso» stacked, the primary on top`);
+      // Stacked in the DOM's order (the primary first): what is seen is what Tab follows.
+      assert.equal(winner(navRow, "flex-direction", css), "column", `${at}: «Calibrazione in corso» stacked, the primary on top`);
       assert.equal(winner(navRow, "align-items", css), "stretch", at);
       assert.equal(winner(navRow, "flex-wrap", css), "nowrap", at);
       for (const button of nav.querySelectorAll("button")) {
@@ -564,14 +565,15 @@ describe("closing the wizard", async () => {
       assert.equal(winner(questionRow, "justify-content", css), "end", `${at}: on the right`);
       assert.notEqual(winner(questionButton, "width", css), "100%", at);
     }
-    // The phone in portrait: unchanged, both sheets full width with their buttons stacked.
-    const phone = windowCss(375, 667);
-    for (const dialog of [question, nav]) {
+    // The phone in portrait (and any window under 512 px wide): unchanged, both sheets full width with their buttons stacked.
+    for (const phone of [windowCss(375, 667), windowCss(420, 800), windowCss(480, 800)]) for (const dialog of [question, nav]) {
       const [card, row, button] = parts(dialog);
       assert.equal(winner(card, "width", phone), "100%");
-      assert.equal(winner(row, "flex-direction", phone), "column-reverse");
+      // The primary on top in both: «Calibrazione in corso» has it first in the DOM, the other last (reversed).
+      assert.equal(winner(row, "flex-direction", phone), dialog === nav ? "column" : "column-reverse");
       assert.equal(winner(button, "width", phone), "100%");
     }
+    assert.equal(nav.querySelector(".actions button").className, "primary", "the primary first in the DOM");
   });
 });
 

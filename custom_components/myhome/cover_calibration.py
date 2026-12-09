@@ -103,7 +103,10 @@ RECLOSE_MARGIN_SHARE = 0.25
 # In the basic calibration a full run ends at whichever comes first, the operator's press or the actuator's own stop:
 # on that stop the session confirms the run by itself, timed to it. Not on a stop at an actuator's relay timer (60 s,
 # or 120 s with configurator M=1, #837): there the motor ran on past the end stop, and the operator's press is the end.
-TIMER_STOP_WINDOWS = ((59.0, 65.0), (119.0, 125.0))
+# The same tolerance as `_actuator_cutoff`: up to CALIBRATION_CUTOFF_EARLY before the timer, CALIBRATION_CUTOFF_LATE_PER_MIN
+# per minute after it (59-65 s, 119-130 s; M=1 actuators were traced stopping at 125.5-127.1 s).
+TIMER_STOP_WINDOWS = tuple((limit - CALIBRATION_CUTOFF_EARLY, limit + limit / 60.0 * CALIBRATION_CUTOFF_LATE_PER_MIN)
+                           for limit in CALIBRATION_CUTOFFS[:2])
 # A stop status this soon after the run's anchor (the bus's movement status) is the actuator stopping at the end stop
 # the cover already stood at. The gateway's own interlock Stop precedes the movement status (in bus traces 0.07-0.16 s
 # after the write, the movement at 0.56-0.67 s), and no full run of a shutter lasts 2 s (the shortest measured: about
@@ -135,6 +138,8 @@ class CalibrationSession:
     travel_reason = "travel_timeout"
     geometry_provenance: dict[str, Any] | None = None
     measured_travel: float | None = None
+    # The profile the save wrote (new or the one followed), named in the saved view: the panel finds it by its id.
+    saved_profile_id: str | None = None
     safe_phases = {"confirm_closed", "confirm_open", "confirm_automatic", "review", "saving"}
 
     def __init__(self, hass: Any, store: Any, entry: Any, cover: Any, connection: Any, subscription_id: Any, *, direction: Any=None, profile: dict[str, Any] | None=None, client_id: str | None=None, slats: bool | None=None) -> None:
@@ -268,6 +273,7 @@ class CalibrationSession:
                 # seconds above, its progress.
                 "back_stage": self.back_stage if self.phase in BACK else None,
                 **({"origin": self.origin} if self.origin else {}),
+                **({"saved_profile_id": self.saved_profile_id} if self.saved_profile_id else {}),
                 **({"screen": copy.deepcopy(self.shown)} if self.shown is not None else {}),
                 **({"direction": self.direction} if self.direction else {})}
 
@@ -1254,6 +1260,8 @@ class CalibrationSession:
                     self.emit()
                 raise
             self.revision = revision
+            # The cover follows the profile just written (a new one, or the one it followed): its id for the panel.
+            self.saved_profile_id = self.store.data["assignments"].get(self.cover.unique_id)
             self.phase = "saved"
             self.emit()
             self.close()
@@ -1278,9 +1286,10 @@ class CalibrationSession:
             return revision
         travel = self.store.data["covers"].get(self.cover.unique_id, {}).get("travel_cm")
         geometry = self.base_geometry()
+        # The revision is the session's start; `write_profile` checks `save_revision()` under the store's lock.
         result = await write_profile(self.hass, {
             "entry_id": self.entry_id, "entity_id": self.cover.entity_id,
-            "revision": self.save_revision(), "action": "save", "profile_id": None,
+            "revision": self.revision, "action": "save", "profile_id": None,
             "profile": {"name": self.profile_name(msg), **self.values,
                         **({"reference_travel_cm": travel} if travel is not None else {}),
                         **({"geometry": geometry} if geometry is not None else {})},

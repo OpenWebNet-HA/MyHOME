@@ -113,8 +113,8 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
     busStop() {
       session.motor_stopped = true; session.stopped_elapsed = Math.round((clock - session._started) * 100) / 100;
       // In the basic calibration the actuator's own stop confirms the full run, timed to it (not at a relay's timer,
-      // 59-65 / 119-125 s); one within 2 s of the start means it was already there.
-      const seconds = session.stopped_elapsed, timer = (seconds >= 59 && seconds <= 65) || (seconds >= 119 && seconds <= 125);
+      // 59-65 / 119-130 s); one within 2 s of the start means it was already there.
+      const seconds = session.stopped_elapsed, timer = (seconds >= 59 && seconds <= 65) || (seconds >= 119 && seconds <= 130);
       if (session.mode === "guided" && ["opening", "closing"].includes(session.phase) && seconds < 2) {
         Object.assign(session, { phase: session.phase === "opening" ? "confirm_closed" : "confirm_open", reason: "already_at_end", _started: null });
         delete session.motor_stopped; delete session.stopped_elapsed;
@@ -428,6 +428,8 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
               assigned_to: [session.entity_id], provenance: { opening: { source: "guided", recorded_at: "2026-10-07T09:00:00+00:00", origin_entity_id: session.entity_id,
                 origin_name: session.entity_id, inherited: false }, closing: { source: "guided", recorded_at: "2026-10-07T09:00:00+00:00", origin_entity_id: null, origin_name: null, inherited: false } } });
             if (cover) cover.profile_id = id;
+            // As Home Assistant's saved view: the profile written, by its id.
+            session.saved_profile_id = id;
             setTimeout(() => backend.publishOverview(), 0);
           }
           return backend.view();

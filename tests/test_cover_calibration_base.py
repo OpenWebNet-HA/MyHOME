@@ -1109,9 +1109,10 @@ async def test_the_view_says_what_ended_each_run(base):
     assert cal.session.view()["ended_by"] == {"opening": "press", "closing": "bus_stop"}
 
 
-@pytest.mark.parametrize("seconds", [60.4, 120.8])
+@pytest.mark.parametrize("seconds", [60.4, 64.9, 120.8, 127.1, 129.9])
 async def test_a_stop_at_an_actuators_timer_still_waits_for_the_press(base, seconds):
-    """A relay timer (60 s, or 120 s with M=1) is not the end stop: the operator's press says where the cover arrived."""
+    """A relay timer (60 s, or 120 s with M=1) is not the end stop: the operator's press says where the cover arrived.
+    The 120 s timer within `_actuator_cutoff`'s tolerance (M=1 actuators traced at 125.5-127.1 s)."""
     cal = base
     await opening(cal)
     cal.clock[0] += seconds

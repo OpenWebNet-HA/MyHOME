@@ -2134,7 +2134,12 @@ export class CalibrationTab {
     this._layer = null;
     if (this._mode.kind === "wizard") {
       this._flowExit();
-      // Still open (the wizard asks «Esci senza salvare?»): it keeps an entry for the next Back (not while it fades out).
+      // Leaving already (the session cancelled on the way out, the wizard closes by itself): no new entry, so a Back
+      // goes back once; one only if the wizard stays open after all (the cancel refused).
+      const dropping = this._wizard?.isDropping?.();
+      if (dropping) { Promise.resolve(dropping).then((closed) => { if (!closed && this._mode.kind === "wizard") this._layerPush(); }); return; }
+      // Still open (the wizard asks «Esci senza salvare?», or shows S-01 after its Stop): it keeps an entry for the next
+      // Back (not while it fades out).
       if (this._mode.kind !== "list" && !this._flow?.classList.contains("is-leaving")) this._layerPush();
     } else if (this._page || this._assign) this._closePage();
   }

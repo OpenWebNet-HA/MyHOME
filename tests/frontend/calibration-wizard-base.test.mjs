@@ -6,7 +6,7 @@ import { after, afterEach, describe, test } from "node:test";
 
 import { translations } from "../../custom_components/myhome/frontend/panel/panel-translations.js";
 import { sampleOverview } from "./fake-calibration.mjs";
-import { dom, mount, move, reset, settle, tick, waitFor } from "./wizard-harness.mjs";
+import { dom, holdVerbs, mount, move, reset, settle, tick, waitFor } from "./wizard-harness.mjs";
 
 afterEach(reset);
 after(() => dom.window.close());
@@ -1150,6 +1150,32 @@ describe("Stop, the close and who ended a run", async () => {
       else assert.equal(wiz(), null, "the wizard closed");
     });
   }
+
+  // Back during the first close cancels the session on the way out: no new history entry meanwhile (a second Back
+  // would only push another one), and none left once the wizard closed.
+  test("the first close left with Back: no history entry pushed while it is cancelled", async () => {
+    const context = await mount({ language: "it", slowHome: true });
+    const { backend, wiz, press, panel } = context;
+    await toBasic(context);
+    await press("begin");
+    const tab = panel._calibrationTab, length = window.history.length;
+    assert.ok(tab._layer);
+    const release = holdVerbs(backend, ["cancel"]);
+    window.history.back();
+    await waitFor(() => backend.session.phase === "interrupted", "the Stop answered");
+    await settle();
+    assert.ok(wiz(), "still closing");
+    assert.equal(tab._layer, null, "no entry pushed back while leaving");
+    window.history.back();
+    await settle();
+    assert.equal(tab._layer, null, "a second Back pushes none either");
+    release();
+    await waitFor(() => backend.session.phase === "cancelled", "the cancel");
+    await settle();
+    assert.equal(wiz(), null, "the wizard closed");
+    assert.equal(tab._layer, null);
+    assert.equal(window.history.length, length, "no entry added");
+  });
 
   // The start's own window: Home Assistant already holds the session and closes the cover (`home`), its first view
   // not back yet. Leaving then cancels that session without asking, once its view comes, wherever the panel went.
