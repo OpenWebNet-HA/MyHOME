@@ -86,12 +86,7 @@ async def overview(hass: Any, entry_id: str) -> dict[str, Any]:
                              "provenance": public_provenance(profile, records, None),
                              **public_geometry(profile, records),
                              "model": MODEL if linear_geometry(profile) else NONLINEAR_MODEL, "scaling": "height" if profile.get("reference_travel_cm") else "unscaled",
-                             "assigned_to": [records[unique].entity_id for unique in followers],
-                             "disabled_assigned_to": [
-                                 records[unique].entity_id
-                                 for unique in followers
-                                 if records[unique].disabled_by is not None
-                             ]})
+                             "assigned_to": [records[unique].entity_id for unique in followers]})
         return {"entry_id": entry_id, "revision": store.data["revision"], "schema_version": 1,
                 "storage_version": 8, "model": "per_cover", "models": [MODEL, NONLINEAR_MODEL], "scaling": "optional_height",
                 "accuracy": {"kind": "not_measured"},

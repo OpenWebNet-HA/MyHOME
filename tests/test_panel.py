@@ -12,7 +12,11 @@ from attr import evolve
 from homeassistant.components import frontend
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import ATTR_RESTORED, STATE_UNAVAILABLE
-from homeassistant.exceptions import Unauthorized
+from homeassistant.exceptions import (
+    HomeAssistantError,
+    Unauthorized,
+    UnsupportedStorageVersionError,
+)
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -23,7 +27,7 @@ from pytest_socket import socket_enabled  # noqa: F401  (pyproject disables the 
 from custom_components.myhome import async_remove_entry
 from custom_components.myhome.const import CONF_ENTITY, DOMAIN
 from custom_components.myhome.cover_profile_provenance import unknown_provenance
-from custom_components.myhome.cover_profiles import ProfileStorage, get_store
+from custom_components.myhome.cover_profiles import _ProfileProbeStorage, get_store
 from custom_components.myhome.data import MyHOMERuntimeData
 from custom_components.myhome.panel import (
     PANEL_URL,
@@ -625,10 +629,23 @@ async def test_shared_hub_device_tracks_gateway_entry_ids_per_entry(hass, instal
 
 
 async def test_inventory_exposes_has_cover_profiles_from_cache_and_cold_storage(
-    hass, hass_ws_client, installation
+    hass, hass_storage, hass_ws_client, installation
 ):
-    """Gateways report has_cover_profiles from memory and cold on-disk storage."""
+    """Gateways report has_cover_profiles from memory and cold storage with caching and error safety."""
     first, second = installation.entries[:2]
+    # Zero-cover third gateway with no storage file on disk.
+    empty_gw = MockConfigEntry(
+        domain=DOMAIN,
+        title="Gateway Empty",
+        data={
+            "mac": "00:03:50:00:00:08",
+            "host": "192.0.2.8",
+            "port": 20000,
+            "name": "F454",
+        },
+        state=ConfigEntryState.SETUP_RETRY,
+    )
+    empty_gw.add_to_hass(hass)
     # Sync inventory defaults to False when no profiles are loaded.
     sync_payload = async_panel_inventory(hass)
     assert all(gw["has_cover_profiles"] is False for gw in sync_payload["gateways"])
@@ -646,6 +663,7 @@ async def test_inventory_exposes_has_cover_profiles_from_cache_and_cold_storage(
     flags_sync = {gw["entry_id"]: gw["has_cover_profiles"] for gw in sync_loaded["gateways"]}
     assert flags_sync[first.entry_id] is True
     assert flags_sync[second.entry_id] is False
+    assert flags_sync[empty_gw.entry_id] is False
 
     # Cold on-disk profile store for second gateway (zero covers, store never loaded).
     await Store(hass, 8, f"{DOMAIN}.cover_profiles.{second.entry_id}").async_save(
@@ -666,27 +684,50 @@ async def test_inventory_exposes_has_cover_profiles_from_cache_and_cold_storage(
     )
 
     await async_setup_panel(hass, "/myhome_static/myhome-bus-card.js?v=test")
+    orig_probe_load = _ProfileProbeStorage.async_load
     with patch("aiohttp.connector.DefaultResolver", ThreadedResolver):
         client = await hass_ws_client(hass)
         try:
-            await client.send_json({"id": 1, "type": WS_INVENTORY})
-            response = await client.receive_json()
-            assert response["success"] is True
-            ws_flags = {
-                gw["entry_id"]: gw["has_cover_profiles"] for gw in response["result"]["gateways"]
-            }
-            assert ws_flags[first.entry_id] is True
-            assert ws_flags[second.entry_id] is True
+            # First poll probes cold entries once; second poll uses cached results with zero disk reads.
+            with patch.object(
+                _ProfileProbeStorage, "async_load", autospec=True, wraps=orig_probe_load
+            ) as probe_spy:
+                await client.send_json({"id": 1, "type": WS_INVENTORY})
+                response = await client.receive_json()
+                assert response["success"] is True
+                ws_flags = {
+                    gw["entry_id"]: gw["has_cover_profiles"] for gw in response["result"]["gateways"]
+                }
+                assert ws_flags[first.entry_id] is True
+                assert ws_flags[second.entry_id] is True
+                assert ws_flags[empty_gw.entry_id] is False
+                assert f"{DOMAIN}.cover_profiles.{empty_gw.entry_id}" not in hass_storage
 
-            # Unreadable on-disk store falls back to False without failing inventory.
-            with patch.object(ProfileStorage, "async_load", side_effect=OSError("disk error")):
                 await client.send_json({"id": 2, "type": WS_INVENTORY})
-                fallback = await client.receive_json()
-            assert fallback["success"] is True
-            fb_flags = {
-                gw["entry_id"]: gw["has_cover_profiles"] for gw in fallback["result"]["gateways"]
-            }
-            assert fb_flags[first.entry_id] is True
-            assert fb_flags[second.entry_id] is False
+                second_response = await client.receive_json()
+                assert second_response["success"] is True
+                assert {
+                    gw["entry_id"]: gw["has_cover_profiles"]
+                    for gw in second_response["result"]["gateways"]
+                } == ws_flags
+            assert probe_spy.call_count == 2  # once for second, once for empty_gw
+
+            # Unloading invalidates the probe cache so HomeAssistantError / version errors are tested cleanly.
+            await second._async_process_on_unload(hass)
+            for req_id, error in (
+                (3, HomeAssistantError("permission denied")),
+                (4, UnsupportedStorageVersionError("k", 9, 8)),
+                (5, OSError("disk error")),
+            ):
+                with patch.object(_ProfileProbeStorage, "async_load", side_effect=error):
+                    await client.send_json({"id": req_id, "type": WS_INVENTORY})
+                    fallback = await client.receive_json()
+                assert fallback["success"] is True
+                fb_flags = {
+                    gw["entry_id"]: gw["has_cover_profiles"] for gw in fallback["result"]["gateways"]
+                }
+                assert fb_flags[first.entry_id] is True
+                assert fb_flags[second.entry_id] is False
+                assert fb_flags[empty_gw.entry_id] is False
         finally:
             await client.close()
