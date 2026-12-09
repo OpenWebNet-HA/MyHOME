@@ -4555,6 +4555,543 @@ def test_reg_r2_sty02_comments_only_services_empty_entity_and_audit_tree_resilie
     assert audit_tree(mac_repo) == []
 
 
+def test_reg_r3_js_scope_uid_no_memo_reuse_and_param_shadowing() -> None:
+    """Round-3 Blocking #1: monotonic _JsScope.uid prevents id() reuse poisoning and pre-taints params before defaults."""
+    # Monotonic UID never collides even when a prior _JsScope is immediately freed
+    uid1 = vfs._JsScope().uid
+    uid2 = vfs._JsScope().uid
+    assert uid2 > uid1
+
+    # 1. Safe-then-unsafe helper calls (both separate statements and same template literal)
+    wrap_2stmts = (
+        "function wrap(x) { return `<span>${x}</span>`; }\n"
+        "el.innerHTML = wrap('safe');\n"
+        "el.innerHTML = wrap(userInput);\n"
+    )
+    f_2stmts = _rules_for(audit_js_source("custom_components/myhome/frontend/a.js", wrap_2stmts), "FRENCK-STY-07")
+    assert [f.line for f in f_2stmts] == [3]
+
+    wrap_tpl = (
+        "function wrap(x) { return `<span>${x}</span>`; }\n"
+        "el.innerHTML = `${wrap('safe')}${wrap(userInput)}`;\n"
+    )
+    f_tpl = _rules_for(audit_js_source("custom_components/myhome/frontend/b.js", wrap_tpl), "FRENCK-STY-07")
+    assert len(f_tpl) == 1
+
+    # 2. `.map(cb)` in both orders: no FP on safe `["a"]` and no FN on `[raw]`
+    map_raw_first = (
+        "const cb = (x) => `<li>${x}</li>`;\n"
+        "el.innerHTML = [raw].map(cb).join('');\n"
+        "el.innerHTML = ['a'].map(cb).join('');\n"
+    )
+    f_mf = _rules_for(audit_js_source("custom_components/myhome/frontend/c.js", map_raw_first), "FRENCK-STY-07")
+    assert [f.line for f in f_mf] == [2]
+
+    map_safe_first = (
+        "const cb = (x) => `<li>${x}</li>`;\n"
+        "el.innerHTML = ['a'].map(cb).join('');\n"
+        "el.innerHTML = [raw].map(cb).join('');\n"
+    )
+    f_ms = _rules_for(audit_js_source("custom_components/myhome/frontend/d.js", map_safe_first), "FRENCK-STY-07")
+    assert [f.line for f in f_ms] == [3]
+
+    # 3. Parameter default shadowing & mutation-while-cached in `_is_func_call_result_safe`
+    default_unsafe = (
+        "const x = 'safe';\n"
+        "function f(x, y = x) { return y; }\n"
+        "el.innerHTML = f(raw);\n"
+    )
+    assert len(_rules_for(audit_js_source("custom_components/myhome/frontend/e.js", default_unsafe), "FRENCK-STY-07")) == 1
+
+    default_safe = (
+        "function f(x = 'a', y = x) { return y; }\n"
+        "el.innerHTML = f();\n"
+        "el.innerHTML = f('ok');\n"
+    )
+    assert _rules_for(audit_js_source("custom_components/myhome/frontend/f.js", default_safe), "FRENCK-STY-07") == []
+
+    default_tdz = (
+        "const y = 'safe';\n"
+        "function f(x = y, y = 'safe') { return x; }\n"
+        "el.innerHTML = f();\n"
+    )
+    assert len(_rules_for(audit_js_source("custom_components/myhome/frontend/g.js", default_tdz), "FRENCK-STY-07")) == 1
+
+    # 4. Related param shadowing in `_resolve_verified_caller_params`, sibling callbacks, and `.map` defaults
+    rvcp_default_shadow = (
+        "const a = 'safe';\n"
+        "class C {\n"
+        "  caller(raw) { this.render({ a: raw }); }\n"
+        "  render({ a, b = a }) { this.el.innerHTML = b; }\n"
+        "}\n"
+    )
+    assert len(_rules_for(audit_js_source("custom_components/myhome/frontend/h.js", rvcp_default_shadow), "FRENCK-STY-07")) == 1
+
+    rvcp_caller_param_shadow = (
+        "const raw = 'safe';\n"
+        "class C {\n"
+        "  caller(raw) { this.render({ html: raw }); }\n"
+        "  render({ html }) { this.el.innerHTML = html; }\n"
+        "}\n"
+    )
+    assert len(_rules_for(audit_js_source("custom_components/myhome/frontend/i.js", rvcp_caller_param_shadow), "FRENCK-STY-07")) == 1
+
+    sib_cb_host = "const raw = 'safe';\nexport function makeCtx(raw) { return { renderBadge: () => raw }; }\n"
+    sib_cb_panel = (
+        "class Panel {\n"
+        "  render(el) { const { renderBadge } = this._context; el.innerHTML = renderBadge(); }\n"
+        "}\n"
+    )
+    assert len(
+        _rules_for(
+            audit_js_source(
+                "custom_components/myhome/frontend/panel.js",
+                sib_cb_panel,
+                sibling_sources={"host.js": sib_cb_host, "panel.js": sib_cb_panel},
+            ),
+            "FRENCK-STY-07",
+        )
+    ) == 1
+
+    map_default_shadow = (
+        "const item = 'safe';\n"
+        "function g(el, rawArr) {\n"
+        "  el.innerHTML = rawArr.map((item, idx = item) => `<li>${idx}</li>`).join('');\n"
+        "}\n"
+    )
+    assert len(_rules_for(audit_js_source("custom_components/myhome/frontend/j.js", map_default_shadow), "FRENCK-STY-07")) == 1
+
+
+def test_reg_r3_js_caller_params_methods_only_and_class_fields() -> None:
+    """Round-3 Blocking #2: _resolve_verified_caller_params only runs on class methods (including arrow class fields)."""
+    standalone_same_file = (
+        "function render({ html }) { el.innerHTML = html; }\n"
+        "function f(raw) {\n"
+        "  other.render({ html: 'ok' });\n"
+        "  render({ html: raw });\n"
+        "}\n"
+    )
+    assert len(_rules_for(audit_js_source("custom_components/myhome/frontend/m1.js", standalone_same_file), "FRENCK-STY-07")) == 1
+
+    standalone_cross_file = "function render({ html }) { el.innerHTML = html; }\n"
+    other_sib = "export function go(o) { o.render({ html: 'ok' }); }\n"
+    assert len(
+        _rules_for(
+            audit_js_source(
+                "custom_components/myhome/frontend/m2.js",
+                standalone_cross_file,
+                sibling_sources={"other.js": other_sib, "m2.js": standalone_cross_file},
+            ),
+            "FRENCK-STY-07",
+        )
+    ) == 1
+
+    class_arrow_field_safe = (
+        "class C {\n"
+        "  render = ({ html }) => { this.el.innerHTML = html; };\n"
+        "  go() { this.render({ html: 'ok' }); }\n"
+        "}\n"
+    )
+    assert _rules_for(audit_js_source("custom_components/myhome/frontend/m3.js", class_arrow_field_safe), "FRENCK-STY-07") == []
+
+    class_arrow_field_unsafe = (
+        "class C {\n"
+        "  render = ({ html }) => { this.el.innerHTML = html; };\n"
+        "  go(raw) { this.render({ html: raw }); }\n"
+        "}\n"
+    )
+    assert len(_rules_for(audit_js_source("custom_components/myhome/frontend/m4.js", class_arrow_field_unsafe), "FRENCK-STY-07")) == 1
+
+
+def test_reg_r3_js_ternary_worklist_comma_assign_and_arrows() -> None:
+    """Round-3 Blocking #3: ternary flattening respects comma, assignment, and arrow precedence in expr & array checks."""
+    unsafe_cases = [
+        "function f(el, c1, c2, raw) { el.innerHTML = c1 ? (raw += c2 ? 'a' : 'b') : 'ok'; }",
+        "function f(el, c1, c2, raw) { el.innerHTML = c1 ? (raw ||= c2 ? 'a' : 'b') : 'ok'; }",
+        "function f(el, c1, c2, raw) { el.innerHTML = c1 ? (raw ??= c2 ? 'a' : 'b') : 'ok'; }",
+        "function f(el, c, rawArr) { el.innerHTML = (rawArr ||= c ? ['a'] : ['b']).join(''); }",
+        "function f(el, c1, c2, rawArr) { el.innerHTML = (c1 ? (rawArr ||= c2 ? ['a'] : ['b']) : ['ok']).join(''); }",
+        "function f(el, c1, c2, raw) { el.innerHTML = c1 ? (c2 ? 'a' : 'b', raw) : 'ok'; }",
+        "function f(el, c, rawArr) { el.innerHTML = (c ? ['a'] : ['b'], rawArr).join(''); }",
+        "function f(el, c1, c2, rawArr) { el.innerHTML = (c1 ? (c2 ? ['a'] : ['b'], rawArr) : ['ok']).join(''); }",
+        "function f(el, c1, c2) { el.innerHTML = c1 ? (x => c2 ? 'a' : 'b') : 'ok'; }",
+        "function f(el, c) { el.innerHTML = x => c ? 'a' : 'b'; }",
+    ]
+    for idx, src in enumerate(unsafe_cases):
+        res = _rules_for(audit_js_source(f"custom_components/myhome/frontend/tu{idx}.js", src), "FRENCK-STY-07")
+        assert len(res) >= 1, f"Expected XSS finding for unsafe ternary case #{idx}: {src}"
+
+    safe_cases = [
+        "function f(el, c1, c2, a) { el.innerHTML = c1 ? (a, c2 ? 'a' : 'b') : 'ok'; }",
+        "function f(el, c1, c2, raw) { el.innerHTML = c1 ? (c2 ? raw : 'b', 'ok') : 'ok'; }",
+        "function f(el, c1, c2, raw) { el.innerHTML = c1 ? (raw = c2 ? 'a' : 'b') : 'ok'; }",
+        "function f(el, c, rawArr) { el.innerHTML = (c ? ['a'] : ['b'], ['ok']).join(''); }",
+        "function f(el, c, rawArr) { el.innerHTML = (rawArr = c ? ['a'] : ['b']).join(''); }",
+        "function f(el, c) { el.innerHTML = " + "c ? 'a' : " * 1000 + "'z'; }",
+    ]
+    for idx, src in enumerate(safe_cases):
+        res = _rules_for(audit_js_source(f"custom_components/myhome/frontend/ts{idx}.js", src), "FRENCK-STY-07")
+        assert res == [], f"Unexpected FP on safe ternary case #{idx}: {[x.format_text() for x in res]}"
+
+
+def test_reg_r3_js_import_shadowing_nested_obj_depth_and_array_mutations() -> None:
+    """Round-3 Non-Blocking Notes #1–#3: local import shadowing, _expr_resolves_to_nested_obj depth cap, and non-literal array mutations."""
+    dom_sib = (
+        "export const escapeHtml = (s) => String(s).replace(/[&<>\"']/g, '');\n"
+        "export const safeBadge = () => '<span>ok</span>';\n"
+        "export const SVG = { ok: '<svg></svg>' };\n"
+    )
+    geom_sib = "export function summary() { return '<span>ok</span>'; }\n"
+
+    # Note 1: local parameter / arrow / var shadowing of imported or same-file escapers/helpers
+    shadow_unsafe = [
+        ("import { escapeHtml } from './dom.js';\nfunction f(el, escapeHtml, raw) { el.innerHTML = escapeHtml(raw); }\n", {"dom.js": dom_sib}),
+        ("import { escapeHtml } from './dom.js';\nfunction f(el, raw) { const escapeHtml = (s) => s; el.innerHTML = escapeHtml(raw); }\n", {"dom.js": dom_sib}),
+        ("import { escapeHtml } from './dom.js';\nfunction f(el, raw) { const escapeHtml = getEvil(); el.innerHTML = escapeHtml(raw); }\n", {"dom.js": dom_sib}),
+        ("function escapeHtml(s) { return String(s).replace(/[&<>\"']/g, ''); }\nfunction f(el, raw) { const escapeHtml = getEvil(); el.innerHTML = escapeHtml(raw); }\n", None),
+        ("import { safeBadge } from './dom.js';\nfunction f(el, safeBadge, raw) { el.innerHTML = safeBadge(raw); }\n", {"dom.js": dom_sib}),
+        ("import { safeBadge } from './dom.js';\nfunction f(el, safeBadge, raw) { el.innerHTML = [raw].map(safeBadge).join(''); }\n", {"dom.js": dom_sib}),
+        ("import { SVG } from './dom.js';\nfunction f(el, SVG, k) { el.innerHTML = SVG[k]; }\n", {"dom.js": dom_sib}),
+    ]
+    for idx, (src, sibs) in enumerate(shadow_unsafe):
+        s_map = ({**sibs, f"sh{idx}.js": src} if sibs else None)
+        res = _rules_for(
+            audit_js_source(f"custom_components/myhome/frontend/sh{idx}.js", src, sibling_sources=s_map),
+            "FRENCK-STY-07",
+        )
+        assert len(res) == 1, f"Expected shadowing finding for case #{idx}"
+
+    # Top-level dynamic imports (`const geometry = await import(...)`, `const { escapeHtml } = await import(...)`) stay safe
+    dyn_safe = (
+        "const geometry = await import('./geometry.js');\n"
+        "const { escapeHtml } = await import('./dom.js');\n"
+        "export function render(el, raw) { el.innerHTML = `${geometry.summary()}${escapeHtml(raw)}`; }\n"
+    )
+    assert (
+        _rules_for(
+            audit_js_source(
+                "custom_components/myhome/frontend/dyn.js",
+                dyn_safe,
+                sibling_sources={"geometry.js": geom_sib, "dom.js": dom_sib, "dyn.js": dyn_safe},
+            ),
+            "FRENCK-STY-07",
+        )
+        == []
+    )
+
+    # Note 2: `_expr_resolves_to_nested_obj` must never raise RecursionError on 1,500 chained ternaries or aliases
+    deep_tern_obj = "const T = { a: { x: 'ok' } };\nfunction f(el, c) {\n  el.innerHTML = (" + "c ? null : " * 1500 + "T[k]).x;\n}\n"
+    assert _rules_for(audit_js_source("custom_components/myhome/frontend/no1.js", deep_tern_obj), "FRENCK-STY-07") == []
+
+    alias_lines = ["const T = { a: { x: 'ok' } };", "const v0 = T[k];"]
+    alias_lines.extend(f"const v{i} = v{i - 1};" for i in range(1, 1501))
+    alias_lines.append("function f(el) { el.innerHTML = v1500.x; }")
+    alias_res = _rules_for(
+        audit_js_source("custom_components/myhome/frontend/no2.js", "\n".join(alias_lines)),
+        "FRENCK-STY-07",
+    )
+    assert len(alias_res) == 1
+
+    # Note 3: `.push()`/`.unshift()`/`.splice()` on non-literal local arrays and spread `.splice()`
+    arr_unsafe = [
+        "function f(el, raw) { const a = 'x,y'.split(','); a.push(raw); el.innerHTML = a.join(''); }",
+        "function f(el, raw) { const a = 'x,y'.split(','); a.unshift(raw); el.innerHTML = a.join(''); }",
+        "function f(el, raw) { const a = 'x,y'.split(','); a.splice(0, 0, raw); el.innerHTML = a.join(''); }",
+        "function f(el, raw) { const b = ['a']; const a = b.slice(); a.push(raw); el.innerHTML = a.join(''); }",
+        "function f(el, rawArgs) { const a = ['ok']; a.splice(...rawArgs); el.innerHTML = a.join(''); }",
+    ]
+    for idx, src in enumerate(arr_unsafe):
+        res = _rules_for(audit_js_source(f"custom_components/myhome/frontend/au{idx}.js", src), "FRENCK-STY-07")
+        assert len(res) == 1, f"Expected finding for mutated array case #{idx}: {src}"
+
+    # Pure deletion `.splice(0, 1)` on a safe split array stays safe
+    arr_safe_del = "function f(el) { const a = 'x,y'.split(','); a.splice(0, 1); el.innerHTML = a.join(''); }"
+    assert _rules_for(audit_js_source("custom_components/myhome/frontend/as0.js", arr_safe_del), "FRENCK-STY-07") == []
+
+
+def test_reg_r3_b4_yaml_apostrophe_multiline_scalars_and_jinja_comments() -> None:
+    """R3 Blocking #4: YAML plain-scalar quotes, multiline quoted scalars, and masked Jinja comments."""
+    fake_pat = "ghp_" + "B2c3D4e5F6g7" * 3
+
+    # 4.1: Plain-scalar apostrophes and unpaired quotes must not swallow YAML frenck-ignore comments
+    bp_plain = textwrap.dedent(
+        """\
+        blueprint:
+          name: User's Bad Title Case  # frenck-ignore: FRENCK-TRN-03
+          domain: automation
+          input:
+            quote_inp:
+              name: Bad Title With ' Quote  # frenck-ignore: FRENCK-TRN-03
+        triggers: []
+        actions: []
+        """
+    )
+    assert audit_blueprint_yaml("blueprints/automation/myhome/plain_apos.yaml", bp_plain) == []
+
+    svc_plain = textwrap.dedent(
+        """\
+        my_svc:
+          name: My service
+          description: User's custom text  # frenck-ignore: FRENCK-SVC-01
+        """
+    )
+    svc_doc = load_yaml_with_lines(svc_plain)
+    assert (
+        audit_services_yaml(
+            "custom_components/myhome/services.yaml",
+            svc_doc,
+            {"services": {"my_svc": {"name": "My service", "description": "Different"}}},
+            raw_text=svc_plain,
+        )
+        == []
+    )
+
+    # 4.1 FN: Apostrophe in unquoted key must not flip quote state before quoted value containing a secret
+    key_apos_line = f'user\'s_token: "it\'s {fake_pat} # frenck-ignore: FRENCK-CMT-03"'
+    cmt_res = vfs._check_commit_added_lines_privacy_and_secrets(
+        "blueprints/automation/myhome/key_apos.yaml",
+        [(1, key_apos_line)],
+        key_apos_line + "\n",
+        "deadbeef",
+    )
+    assert any("GitHub classic PAT" in f.message for f in _rules_for(cmt_res, "FRENCK-CMT-03"))
+
+    # Also verify single-line yaml_mode fallback directly (e.g. invalid YAML commit blobs)
+    assert (
+        vfs._extract_comment_tail(
+            "  name: User's Bad Title Case  # frenck-ignore: FRENCK-TRN-03", yaml_mode=True
+        )
+        == "# frenck-ignore: FRENCK-TRN-03"
+    )
+    assert (
+        vfs._extract_comment_tail(
+            "  name: Bad Title With ' Quote  # frenck-ignore: FRENCK-TRN-03", yaml_mode=True
+        )
+        == "# frenck-ignore: FRENCK-TRN-03"
+    )
+    assert vfs._extract_comment_tail("  x: co-'op  # frenck-ignore: FRENCK-TRN-03", yaml_mode=True) == "# frenck-ignore: FRENCK-TRN-03"
+    assert vfs._extract_comment_tail(key_apos_line, yaml_mode=True) == ""
+    assert vfs._extract_comment_tail('{"k":"v # no"} # yes', yaml_mode=True) == "# yes"
+    assert vfs._extract_comment_tail('  k: !secret "tok # no" # yes', yaml_mode=True) == "# yes"
+
+    # 4.2: Jinja comments inside Jinja string literals must NOT suppress; real {#- / multiline {# MUST suppress
+    bp_jinja = textwrap.dedent(
+        """\
+        blueprint:
+          name: Test blueprint
+          domain: automation
+        triggers: []
+        actions:
+          - variables:
+              spoof_block: >
+                {{ "{# frenck-ignore: FRENCK-TRN-05 #}" ~ (a | int) }}
+              spoof_dq: "{{ \\"{# frenck-ignore: FRENCK-TRN-05 #}\\" ~ (a | int) }}"
+              dash_ok: >
+                {{ a | int }} {#- frenck-ignore: FRENCK-TRN-05 -#}
+              plus_ok: >
+                {{ a | float }} {#+ frenck-ignore: FRENCK-TRN-05 +#}
+              multiline_ok: >
+                {# frenck-ignore: FRENCK-TRN-05
+                   intentional #} {{ a | bool }}
+              quoted_jinja_ok: "{{ a | int }} {# frenck-ignore: FRENCK-TRN-05 #}"
+              prev_line_not_suppressed: >
+                {# frenck-ignore: FRENCK-TRN-05 #}
+                {{ a | int }}
+        """
+    )
+    bp_jinja_hits = _rules_for(
+        audit_blueprint_yaml("blueprints/automation/myhome/jinja_cmt.yaml", bp_jinja),
+        "FRENCK-TRN-05",
+    )
+    assert [f.line for f in bp_jinja_hits] == [8, 9, 20]
+
+    # 4.3: Multiline quoted YAML scalars (interior lines cannot be YAML comments; closing trailing comment works)
+    bp_ml = textwrap.dedent(
+        """\
+        blueprint:
+          name: Test blueprint
+          domain: automation
+        triggers: []
+        actions:
+          - variables:
+              dq_interior: "prefix
+                {{ a | int }} # frenck-ignore: FRENCK-TRN-05
+                suffix"
+              sq_interior: 'prefix
+                {{ a | float }} # frenck-ignore: FRENCK-TRN-05
+                suffix'
+              dq_closing_ok: "prefix
+                {{ a | bool }}"  # frenck-ignore: FRENCK-TRN-05
+        """
+    )
+    bp_ml_hits = _rules_for(
+        audit_blueprint_yaml("blueprints/automation/myhome/ml_quoted.yaml", bp_ml),
+        "FRENCK-TRN-05",
+    )
+    assert [f.line for f in bp_ml_hits] == [8, 11]
+
+    # 4.3 in FRENCK-CMT-03: multiline quoted YAML interior line cannot suppress a leaked secret
+    yaml_ml_blob = f'note: "first line\n  {fake_pat} # frenck-ignore: FRENCK-CMT-03\n  last line"\n'
+    ml_cmt_res = vfs._check_commit_added_lines_privacy_and_secrets(
+        "blueprints/automation/myhome/ml_secret.yaml",
+        [(2, f"  {fake_pat} # frenck-ignore: FRENCK-CMT-03")],
+        yaml_ml_blob,
+        "deadbeef",
+    )
+    assert any("GitHub classic PAT" in f.message for f in _rules_for(ml_cmt_res, "FRENCK-CMT-03"))
+
+
+def test_reg_r3_m1_to_m4_cat_file_cache_symlink_merge_class_legb_and_entity_props(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3 M1-M4: cat-file -Z non-git cache safety, symlink merge JS re-audit, ClassDef LEGB, and ENT-09 props."""
+    # M1: Probing a non-git directory must not poison _GIT_CAT_FILE_Z_CACHE[git_exe] = False
+    non_git = tmp_path / "not_a_git_repo"
+    non_git.mkdir()
+    real_repo = _init_repo(tmp_path, "cat_file_z_real")
+    _write(real_repo, "a.txt", "hello\n")
+    _commit_all(real_repo, "Initial commit")
+    git_exe = resolve_git_executable(real_repo)
+    monkeypatch.setattr(vfs, "_GIT_CAT_FILE_Z_CACHE", {})
+    assert vfs._git_supports_cat_file_batch_z(non_git, git_exe) is False
+    assert git_exe not in vfs._GIT_CAT_FILE_Z_CACHE
+    real_supported = vfs._git_supports_cat_file_batch_z(real_repo, git_exe)
+    assert vfs._GIT_CAT_FILE_Z_CACHE[git_exe] is real_supported
+
+    # M2: Evil merge replacing frontend helper.js (100644) with symlink (120000) re-audits sibling view.js
+    m_repo = _init_repo(tmp_path, "merge_js_symlink")
+    _write(
+        m_repo,
+        "custom_components/myhome/frontend/helper.js",
+        "export function safeBadge(s) { return String(s).replace(/[<>\"']/g, ''); }\n",
+    )
+    _write(
+        m_repo,
+        "custom_components/myhome/frontend/view.js",
+        "import { safeBadge } from './helper.js';\nexport function render(el, raw) { el.innerHTML = safeBadge(raw); }\n",
+    )
+    c_base = _commit_all(m_repo, "Add safe helper and consumer")
+
+    _git(m_repo, "checkout", "-b", "side", c_base)
+    _write(m_repo, "side.txt", "side\n")
+    c_side = _commit_all(m_repo, "Touch unrelated side file")
+
+    _git(m_repo, "checkout", "master")
+    _write(m_repo, "main.txt", "main\n")
+    c_main = _commit_all(m_repo, "Touch unrelated main file")
+
+    _git(m_repo, "merge", "--no-commit", "--no-ff", c_side)
+    # Replace helper.js with a symlink entry (mode 120000) in the merge index without needing OS symlinks
+    link_proc = subprocess.run(
+        [git_exe, "hash-object", "-w", "--stdin"],
+        cwd=str(m_repo),
+        input="./missing.js",
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    sym_oid = link_proc.stdout.strip()
+    _git(
+        m_repo,
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        f"120000,{sym_oid},custom_components/myhome/frontend/helper.js",
+    )
+    _git(m_repo, "commit", "-m", "Merge side with symlink helper")
+    c_merge = _git(m_repo, "rev-parse", "HEAD").stdout.strip()
+
+    merge_res = run_audit(
+        m_repo,
+        commit_range=f"{c_main}..{c_merge}",
+        allow_merge_commits=True,
+        per_commit_ast=True,
+        run_ruff=False,
+    )
+    assert any(
+        f.rule == "FRENCK-STY-07" and f.path == "custom_components/myhome/frontend/view.js"
+        for f in merge_res.commit_violations
+    )
+
+    # M3: ClassDef method decorators & defaults see class-body shadowing, while method bodies skip class scope
+    exc_strings = {
+        "exceptions": {
+            "bad_host": {"message": "Host {host} failed"},
+        }
+    }
+    legb_res = _audit_comp(
+        "legb_exc.py",
+        '''
+        from homeassistant.exceptions import HomeAssistantError
+
+        def _fail(ph: dict[str, str]) -> None:
+            raise HomeAssistantError(
+                translation_domain="myhome",
+                translation_key="bad_host",
+                translation_placeholders=ph,
+            )
+
+        class ServiceBox:
+            _fail = staticmethod(lambda d: d)
+            _deco = staticmethod(lambda fn: fn)
+
+            @_deco(_fail({"wrong_in_decorator": "1"}))
+            def method_with_class_default(self, x=_fail({"wrong_in_default": "1"})) -> None:
+                _fail({"host": "10.0.0.1"})
+        ''',
+        strings_data=exc_strings,
+    )
+    assert _rules_for(legb_res, "FRENCK-EXC-02") == []
+    assert _rules_for(legb_res, "FRENCK-EXC-02-EXTRA") == []
+
+    # Verify method body STILL resolves module-level _fail (skipping class-body _fail in LEGB)
+    legb_bad = _audit_comp(
+        "legb_exc_bad.py",
+        '''
+        from homeassistant.exceptions import HomeAssistantError
+
+        def _fail(ph: dict[str, str]) -> None:
+            raise HomeAssistantError(
+                translation_domain="myhome",
+                translation_key="bad_host",
+                translation_placeholders=ph,
+            )
+
+        class ServiceBox:
+            _fail = staticmethod(lambda d: d)
+
+            def method_body_calls_module_fail(self) -> None:
+                _fail({"wrong_in_body": "1"})
+        ''',
+        strings_data=exc_strings,
+    )
+    assert len(_rules_for(legb_bad, "FRENCK-EXC-02")) == 1
+
+    # M4: ClimateEntity.precision and MediaPlayerEntity.media_image_hash covered in FRENCK-ENT-09
+    ent09_res = _audit_comp(
+        "ent09_props.py",
+        '''
+        from homeassistant.components.climate import ClimateEntity
+        from homeassistant.components.media_player import MediaPlayerEntity
+
+        class MyClimate(ClimateEntity):
+            @property
+            def precision(self) -> float | None:
+                return self._attr_precision
+
+        class MyPlayer(MediaPlayerEntity):
+            @property
+            def media_image_hash(self) -> str | None:
+                return self._attr_media_image_hash
+        ''',
+    )
+    ent09 = _rules_for(ent09_res, "FRENCK-ENT-09")
+    assert len(ent09) == 2
+    assert any("precision" in f.message for f in ent09)
+    assert any("media_image_hash" in f.message for f in ent09)
+
+
 # ---------------------------------------------------------------------------
 # 8. Live Repository Self-Check (Ruff-Optional for External Conformance Safety)
 # ---------------------------------------------------------------------------

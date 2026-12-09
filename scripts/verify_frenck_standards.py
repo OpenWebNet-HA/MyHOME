@@ -31,6 +31,7 @@ import bisect
 import gzip
 import importlib.util
 import io
+import itertools
 import json
 import multiprocessing
 import os
@@ -207,6 +208,7 @@ HA_ENTITY_BASE_ATTR_PROPS: Final[dict[str, frozenset[str]]] = {
             "max_temp",
             "min_humidity",
             "min_temp",
+            "precision",
             "preset_mode",
             "preset_modes",
             "swing_horizontal_mode",
@@ -277,6 +279,7 @@ HA_ENTITY_BASE_ATTR_PROPS: Final[dict[str, frozenset[str]]] = {
             "media_content_type",
             "media_duration",
             "media_episode",
+            "media_image_hash",
             "media_image_remotely_accessible",
             "media_image_url",
             "media_playlist",
@@ -793,7 +796,7 @@ _PRIVACY_MOD: Any | None = _load_privacy_module()
 # ---------------------------------------------------------------------------
 
 _FRENCK_IGNORE_RE: Final = re.compile(
-    r"(?:#|//|/\*|\{#)[ \t]*frenck-ignore(?![A-Za-z0-9_-])(?P<colon>[ \t]*:)?",
+    r"(?:#|//|/\*|\{#[-+]?)[ \t]*frenck-ignore(?![A-Za-z0-9_-])(?P<colon>[ \t]*:)?",
     re.IGNORECASE,
 )
 _FRENCK_CODE_LIST_RE: Final = re.compile(
@@ -810,6 +813,145 @@ _RUFF_CODE_LIST_RE: Final = re.compile(
 _JS_PRIVATE_IDENT_RE: Final = re.compile(r"^#[A-Za-z_$][\w$]*\s*(?:[=;(,)]|$)")
 
 
+def _extract_yaml_comments_by_line(raw_text: str) -> dict[int, str] | None:
+    """Return ``{1-based lineno: comment_text}`` using PyYAML's lexer, or ``None`` on syntax error."""
+    try:
+        tokens = list(yaml.scan(raw_text))
+    except yaml.YAMLError:
+        return None
+    line_starts: list[int] = []
+    off = 0
+    for chunk in raw_text.splitlines(keepends=True):
+        line_starts.append(off)
+        off += len(chunk)
+    if not line_starts:
+        line_starts.append(0)
+
+    comments: dict[int, list[str]] = {}
+    prev_end = 0
+
+    def _scan_gap(start: int, end: int) -> None:
+        if end <= start:
+            return
+        gap = raw_text[start:end]
+        if "#" not in gap:
+            return
+        offset = start
+        for chunk in gap.splitlines(keepends=True):
+            h = chunk.find("#")
+            if h != -1:
+                line_no = bisect.bisect_right(line_starts, offset)
+                comments.setdefault(line_no, []).append(chunk[h:].rstrip("\r\n"))
+            offset += len(chunk)
+
+    for tok in tokens:
+        s = tok.start_mark.index
+        e = tok.end_mark.index
+        _scan_gap(prev_end, s)
+        # PyYAML includes block-scalar header lines (e.g. `>- # comment\n`) inside the ScalarToken span
+        if isinstance(tok, yaml.ScalarToken) and tok.style in (">", "|"):
+            seg = raw_text[s:e]
+            nl = seg.find("\n")
+            hdr = seg if nl == -1 else seg[:nl]
+            h = hdr.find("#")
+            if h != -1 and (h == 0 or hdr[h - 1] in (" ", "\t")):
+                line_no = tok.start_mark.line + 1
+                comments.setdefault(line_no, []).append(hdr[h:].rstrip("\r\n"))
+        if e > prev_end:
+            prev_end = e
+    _scan_gap(prev_end, len(raw_text))
+    return {ln: "\n".join(parts) for ln, parts in comments.items()}
+
+
+def _extract_yaml_single_line_comment(line: str) -> str:
+    """Extract trailing YAML ``#`` comment from a single line without letting plain-scalar quotes spoof state."""
+    n = len(line)
+    i = 0
+    in_quote: str | None = None
+    at_value_start = True
+    flow_depth = 0
+    just_closed_node = False
+    while i < n:
+        ch = line[i]
+        if in_quote is not None:
+            if in_quote == "'":
+                if ch == "'":
+                    if i + 1 < n and line[i + 1] == "'":
+                        i += 2
+                        continue
+                    in_quote = None
+                    just_closed_node = True
+                i += 1
+                continue
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == in_quote:
+                in_quote = None
+                just_closed_node = True
+            i += 1
+            continue
+        if ch in (" ", "\t"):
+            i += 1
+            continue
+        if ch == "#":
+            if i == 0 or line[i - 1] in (" ", "\t"):
+                return line[i:]
+            at_value_start = False
+            just_closed_node = False
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            if at_value_start:
+                in_quote = ch
+                at_value_start = False
+            just_closed_node = False
+            i += 1
+            continue
+        if ch in ("[", "{"):
+            flow_depth += 1
+            at_value_start = True
+            just_closed_node = False
+            i += 1
+            continue
+        if ch in ("]", "}"):
+            flow_depth = max(0, flow_depth - 1)
+            at_value_start = False
+            just_closed_node = True
+            i += 1
+            continue
+        if ch == "," and flow_depth > 0:
+            at_value_start = True
+            just_closed_node = False
+            i += 1
+            continue
+        if ch == ":" and (
+            i + 1 == n
+            or line[i + 1] in (" ", "\t")
+            or (flow_depth > 0 and (just_closed_node or line[i + 1] in (",", "]", "}")))
+        ):
+            at_value_start = True
+            just_closed_node = False
+            i += 1
+            continue
+        if at_value_start and ch in ("-", "?") and (i + 1 == n or line[i + 1] in (" ", "\t")):
+            at_value_start = True
+            just_closed_node = False
+            i += 1
+            continue
+        if at_value_start and ch in ("!", "&"):
+            j = i + 1
+            while j < n and line[j] not in (" ", "\t", ",", "[", "]", "{", "}"):
+                j += 1
+            i = j
+            just_closed_node = False
+            continue
+        at_value_start = False
+        just_closed_node = False
+        i += 1
+    return ""
+
+
 def _extract_comment_tail(
     line: str,
     *,
@@ -822,8 +964,9 @@ def _extract_comment_tail(
     - JS mode (``allow_js_comment=True``): reuses ``_lex_js`` so regex literals (e.g. ``/a"b/``),
       template literals, bounded ``/* ... */`` block comments, ``//`` line comments, and JS
       private fields (``this.#field``) are all lexed accurately.
-    - YAML mode (``yaml_mode=True``): respects YAML ``''`` single-quote escapes, ``\"`` double-quote
-      escapes, and YAML 1.2 §6.8.1 (``#`` starts a comment only at column 0 or after whitespace).
+    - YAML mode (``yaml_mode=True``): quotes only start at YAML value-start boundaries (plain-scalar
+      apostrophes/quotes never flip quote state), respects YAML ``''`` single-quote escapes, ``\"``
+      double-quote escapes, and YAML 1.2 §6.8.1 (``#`` starts a comment only at col 0 or after space/tab).
     - Python/default mode: handles Python triple-quoted strings (``\"\"\"`` / ``'''``), single/double
       quoted strings with backslash escapes, and ``#`` comments.
     """
@@ -848,20 +991,15 @@ def _extract_comment_tail(
     if not allow_hash_comment:
         return ""
 
+    if yaml_mode:
+        return _extract_yaml_single_line_comment(line)
+
     n = len(line)
     i = 0
     in_quote: str | None = None
     while i < n:
         ch = line[i]
         if in_quote is not None:
-            if yaml_mode and in_quote == "'":
-                if ch == "'":
-                    if i + 1 < n and line[i + 1] == "'":
-                        i += 2
-                        continue
-                    in_quote = None
-                i += 1
-                continue
             if ch == "\\":
                 i += 2
                 continue
@@ -873,7 +1011,7 @@ def _extract_comment_tail(
             i += 1
             continue
         if ch in ('"', "'"):
-            if not yaml_mode and line[i : i + 3] == ch * 3:
+            if line[i : i + 3] == ch * 3:
                 in_quote = ch * 3
                 i += 3
                 continue
@@ -881,29 +1019,37 @@ def _extract_comment_tail(
             i += 1
             continue
         if ch == "#":
-            if yaml_mode and i > 0 and line[i - 1] not in (" ", "\t"):
-                i += 1
-                continue
             return line[i:]
         i += 1
     return ""
 
 
-def _extract_jinja_comments(line: str) -> str:
-    """Extract ``{# ... #}`` Jinja comments from a single line, joined by ``\n``."""
-    segments: list[str] = []
-    pos = 0
-    while True:
-        start = line.find("{#", pos)
-        if start == -1:
-            break
-        end = line.find("#}", start + 2)
-        if end == -1:
-            segments.append(line[start:])
-            break
-        segments.append(line[start : end + 2])
-        pos = end + 2
-    return "\n".join(segments)
+def _filter_yaml_findings(
+    findings: list[Finding],
+    raw_text: str,
+    yaml_comments: Mapping[int, str] | None = None,
+) -> list[Finding]:
+    """Drop YAML findings suppressed by genuine inline ``# frenck-ignore`` comments."""
+    if not findings or not raw_text or "frenck-ignore" not in raw_text.lower():
+        return findings
+    cmts = (
+        yaml_comments
+        if yaml_comments is not None
+        else _extract_yaml_comments_by_line(raw_text)
+    )
+    if cmts is None:
+        return _filter_noqa(
+            findings,
+            raw_text.splitlines(),
+            yaml_mode=True,
+            allow_noqa=False,
+        )
+    kept: list[Finding] = []
+    for finding in findings:
+        cmt = cmts.get(finding.line, "")
+        if not _comment_suppresses_rule(cmt, finding.rule, allow_noqa=False):
+            kept.append(finding)
+    return kept
 
 
 def _comment_suppresses_rule(
@@ -1534,7 +1680,8 @@ def _git_supports_cat_file_batch_z(repo_root: Path, git_exe: str) -> bool:
         check=False,
     )
     supported = probe.returncode == 0
-    _GIT_CAT_FILE_Z_CACHE[git_exe] = supported
+    if supported or b"not a git repository" not in probe.stderr.lower():
+        _GIT_CAT_FILE_Z_CACHE[git_exe] = supported
     return supported
 
 
@@ -2239,8 +2386,16 @@ def _check_commit_added_lines_privacy_and_secrets(
         }
         is_yaml_like = suffix in {".yaml", ".yml"}
         is_json_like = suffix in {".json", ".jsonl"}
+        yaml_comments: dict[int, str] | None = None
+        if is_yaml_like and full_blob_text and "frenck-ignore" in full_blob_text.lower():
+            yaml_comments = _extract_yaml_comments_by_line(full_blob_text)
         for lineno, line in added_lines:
-            if is_noqa_suppressed(
+            if is_yaml_like and yaml_comments is not None:
+                if _comment_suppresses_rule(
+                    yaml_comments.get(lineno, ""), "FRENCK-CMT-03", allow_noqa=False
+                ):
+                    continue
+            elif is_noqa_suppressed(
                 [line],
                 1,
                 "FRENCK-CMT-03",
@@ -2542,7 +2697,11 @@ def audit_commits(
                         per_commit_ast
                         and path.startswith(f"{FRONTEND_REL}/")
                         and path.endswith(".js")
-                        and (new_mode.startswith("100") or new_oid == ZERO_OID)
+                        and (
+                            new_mode.startswith("100")
+                            or new_oid == ZERO_OID
+                            or any(p != ZERO_OID for p in parent_oids)
+                        )
                         and not _is_in_skip_dir(path)
                     ):
                         js_dir = PurePosixPath(path).parent.as_posix()
@@ -3412,9 +3571,24 @@ def _collect_helper_param_dict_keys(tree: ast.Module) -> dict[tuple[str, str], l
                 _visit(kw.value, local_dicts, shadowed)
             cls_shadowed = shadowed | _scope_bound_names(node.body)
             for child in node.body:
-                # Methods inside a class skip class-body scope in Python LEGB lookup
+                # In Python LEGB, a method's decorators & parameter defaults execute in
+                # class scope (so they see class-body bindings), while the method body
+                # skips enclosing class scope.
                 if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    _visit(child, {}, shadowed)
+                    for dec in child.decorator_list:
+                        _visit(dec, {}, cls_shadowed)
+                    for d_expr in (
+                        *child.args.defaults,
+                        *(k for k in child.args.kw_defaults if k is not None),
+                    ):
+                        _visit(d_expr, {}, cls_shadowed)
+                    pnames = _func_param_names(child)
+                    fn_locals, _ = _collect_conservative_dict_bindings(
+                        child.body, param_names=pnames
+                    )
+                    fn_shadowed = shadowed | set(pnames) | _scope_bound_names(child.body)
+                    for body_stmt in child.body:
+                        _visit(body_stmt, fn_locals, fn_shadowed)
                 else:
                     _visit(child, {}, cls_shadowed)
             return
@@ -6233,12 +6407,7 @@ def audit_services_yaml(
                             )
 
     if raw_text:
-        return _filter_noqa(
-            findings,
-            raw_text.splitlines(),
-            yaml_mode=True,
-            allow_noqa=False,
-        )
+        return _filter_yaml_findings(findings, raw_text)
     return findings
 
 
@@ -6308,12 +6477,16 @@ def audit_blueprint_yaml(rel_path: str, raw_text: str) -> list[Finding]:
     _walk_triggers(doc)
 
     raw_lines = raw_text.splitlines() if raw_text else []
-    block_scalar_finding_indices: set[int] = set()
+    yaml_comments: dict[int, str] | None = (
+        _extract_yaml_comments_by_line(raw_text)
+        if (raw_text and "frenck-ignore" in raw_text.lower())
+        else {}
+    )
 
     # 3. Unguarded Jinja `| int` / `| float` / `| bool` filters without defaults.
     # Slice each scalar's exact raw YAML span (skipping block scalar headers like `>- # ...`),
-    # ignore `{# ... #}` comments and quoted Jinja string literals while preserving `\n`,
-    # and compute exact 1-based line numbers directly from raw byte offsets.
+    # collect genuine top-level `{# ... #}` Jinja comments and mask quoted Jinja string literals
+    # while preserving `\n`, and compute exact 1-based line numbers directly from raw byte offsets.
     def _walk_jinja(obj: Any) -> None:
         if isinstance(obj, Mapping):
             for v in obj.values():
@@ -6337,26 +6510,40 @@ def audit_blueprint_yaml(rel_path: str, raw_text: str) -> list[Finding]:
                         base_line += 1
             else:
                 raw_slice = str(obj)
-            header_suppressed = is_block_scalar and is_noqa_suppressed(
-                raw_lines,
-                header_line,
-                "FRENCK-TRN-05",
-                yaml_mode=True,
-                allow_noqa=False,
-            )
-            for blk_start, masked_blk in _scan_yaml_jinja_blocks(raw_slice, style):
+            if is_block_scalar and yaml_comments is not None:
+                header_suppressed = _comment_suppresses_rule(
+                    yaml_comments.get(header_line, ""), "FRENCK-TRN-05", allow_noqa=False
+                )
+            else:
+                header_suppressed = is_block_scalar and is_noqa_suppressed(
+                    raw_lines,
+                    header_line,
+                    "FRENCK-TRN-05",
+                    yaml_mode=True,
+                    allow_noqa=False,
+                )
+            jinja_comments: list[tuple[int, int, str]] = []
+            blocks = _scan_yaml_jinja_blocks(raw_slice, style, comments_out=jinja_comments)
+            jinja_cmts_by_line: dict[int, list[str]] = defaultdict(list)
+            for c_start, c_end, c_text in jinja_comments:
+                if "frenck-ignore" not in c_text.lower():
+                    continue
+                c_start_ln = base_line + raw_slice[:c_start].count("\n")
+                c_end_ln = base_line + raw_slice[:c_end].count("\n")
+                for ln in range(c_start_ln, c_end_ln + 1):
+                    jinja_cmts_by_line[ln].append(c_text)
+            for blk_start, masked_blk in blocks:
                 for m in UNGUARDED_JINJA_FILTER_RE.finditer(masked_blk):
                     exact_line = base_line + raw_slice[: blk_start + m.start(1)].count("\n")
                     if header_suppressed:
                         continue
-                    if is_block_scalar and 1 <= exact_line <= len(raw_lines):
-                        jinja_cmt = _extract_jinja_comments(raw_lines[exact_line - 1])
-                        if _comment_suppresses_rule(jinja_cmt, "FRENCK-TRN-05", allow_noqa=False):
-                            continue
+                    line_jcmts = jinja_cmts_by_line.get(exact_line)
+                    if line_jcmts and _comment_suppresses_rule(
+                        "\n".join(line_jcmts), "FRENCK-TRN-05", allow_noqa=False
+                    ):
+                        continue
                     filter_name = m.group(1)
                     default_example = "false" if filter_name == "bool" else "0"
-                    if is_block_scalar:
-                        block_scalar_finding_indices.add(len(findings))
                     findings.append(
                         Finding(
                             rule="FRENCK-TRN-05",
@@ -6410,23 +6597,23 @@ def audit_blueprint_yaml(rel_path: str, raw_text: str) -> list[Finding]:
                             )
                         )
 
-    if raw_lines:
-        return _filter_noqa(
-            findings,
-            raw_lines,
-            yaml_mode=True,
-            allow_noqa=False,
-            skip_indices=frozenset(block_scalar_finding_indices),
-        )
+    if raw_text:
+        return _filter_yaml_findings(findings, raw_text, yaml_comments=yaml_comments)
     return findings
 
 
-def _scan_yaml_jinja_blocks(raw_slice: str, style: str | None) -> list[tuple[int, str]]:
+def _scan_yaml_jinja_blocks(
+    raw_slice: str,
+    style: str | None,
+    *,
+    comments_out: list[tuple[int, int, str]] | None = None,
+) -> list[tuple[int, str]]:
     """Extract ``(start_offset, masked_block_text)`` for Jinja ``{{...}}`` / ``{%...%}`` blocks.
 
-    Skips ``{# ... #}`` Jinja comments and masks quoted string literals inside Jinja
-    expressions with spaces (preserving ``\n``) so filters inside strings never match
-    and offset-to-line arithmetic stays 100% exact.
+    Skips top-level ``{# ... #}`` Jinja comments (optionally appending closed comment spans
+    ``(start, end, text)`` to ``comments_out``) and masks quoted string literals inside Jinja
+    expressions with spaces (preserving ``\n``) so filters or comment tokens inside strings
+    never match and offset-to-line arithmetic stays 100% exact.
     """
     blocks: list[tuple[int, str]] = []
     n = len(raw_slice)
@@ -6435,7 +6622,13 @@ def _scan_yaml_jinja_blocks(raw_slice: str, style: str | None) -> list[tuple[int
         two = raw_slice[i : i + 2]
         if two == "{#":
             end_cmt = raw_slice.find("#}", i + 2)
-            i = n if end_cmt == -1 else end_cmt + 2
+            if end_cmt == -1:
+                i = n
+            else:
+                cmt_end = end_cmt + 2
+                if comments_out is not None:
+                    comments_out.append((i, cmt_end, raw_slice[i:cmt_end]))
+                i = cmt_end
             continue
         if two in ("{{", "{%"):
             close_tok = "}}" if two == "{{" else "%}"
@@ -7205,12 +7398,16 @@ class _JsFuncDef:
     body_end: int
     is_expr_body: bool
     is_exported: bool = False
+    is_method: bool = False
     file_name: str = ""
     owner_scope: _JsScope | None = None
     params_start: int = 0
     params_end: int = 0
     _return_spans: list[tuple[int, int]] | None = None
     _param_slots: list[_JsParamSlot] | None = None
+
+
+_JS_SCOPE_UID = itertools.count(1)
 
 
 @dataclass(slots=True)
@@ -7220,6 +7417,7 @@ class _JsScope:
     parent: _JsScope | None = None
     span_start: int = 0
     span_end: int = 0
+    uid: int = field(default_factory=lambda: next(_JS_SCOPE_UID))
     children: list[_JsScope] = field(default_factory=list)
     nested_funcs: list[_JsFuncDef] = field(default_factory=list)
     var_exprs: dict[str, list[tuple[int, int]]] = field(default_factory=dict)
@@ -8079,25 +8277,25 @@ def _build_js_scope(
                     lp = masked.find("(", j, end)
                     rp = _find_matching_delim(masked, lp, "(", ")")
                     if rp != -1 and rp < end:
+                        push_args = _split_top_level_spans(masked, lp + 1, rp)
                         arr_owner = _find_mutable_binding_scope(ident)
                         if arr_owner is not None and ident in arr_owner.array_elem_exprs:
-                            arr_owner.array_elem_exprs[ident].extend(
-                                _split_top_level_spans(masked, lp + 1, rp)
-                            )
-                        elif arr_owner is None:
-                            scope.tainted_vars.add(ident)
+                            arr_owner.array_elem_exprs[ident].extend(push_args)
+                        elif push_args:
+                            (arr_owner if arr_owner is not None else scope).tainted_vars.add(ident)
                         i = rp + 1
                         continue
                 if masked.startswith(".splice(", j):
                     lp = masked.find("(", j, end)
                     rp = _find_matching_delim(masked, lp, "(", ")")
                     if rp != -1 and rp < end:
+                        sp_args = _split_top_level_spans(masked, lp + 1, rp)
+                        has_spread = any(masked[as_:ae].startswith("...") for as_, ae in sp_args)
                         arr_owner = _find_mutable_binding_scope(ident)
-                        if arr_owner is not None and ident in arr_owner.array_elem_exprs:
-                            sp_args = _split_top_level_spans(masked, lp + 1, rp)
+                        if arr_owner is not None and ident in arr_owner.array_elem_exprs and not has_spread:
                             arr_owner.array_elem_exprs[ident].extend(sp_args[2:])
-                        elif arr_owner is None:
-                            scope.tainted_vars.add(ident)
+                        elif has_spread or len(sp_args) > 2:
+                            (arr_owner if arr_owner is not None else scope).tainted_vars.add(ident)
                         i = rp + 1
                         continue
                 if k < end and masked[k] == "[":
@@ -8422,6 +8620,7 @@ def _extract_class_methods(
                                     body_start=b_start + 1,
                                     body_end=b_end,
                                     is_expr_body=False,
+                                    is_method=True,
                                     file_name=file_name,
                                     owner_scope=top_scope,
                                     params_start=k + 1,
@@ -8445,6 +8644,7 @@ def _extract_class_methods(
                         raw, masked, k + 1, rhs_end, mname, file_name, top_scope
                     )
                     if field_fn is not None:
+                        field_fn.is_method = True
                         cls_map[mname] = field_fn
                         methods[mname] = field_fn
                     j = max(j + 1, rhs_end + 1)
@@ -8610,6 +8810,23 @@ def _split_top_level_ternary(masked: str, start: int, end: int) -> tuple[tuple[i
         elif c == "}":
             brace = max(0, brace - 1)
         elif paren == 0 and bracket == 0 and brace == 0:
+            if c == ",":
+                # Comma operator has lower precedence than ternary (`a, b ? c : d`).
+                return None
+            if q_pos == -1:
+                if c == "=" and i + 1 < end and masked[i + 1] == ">":
+                    # Arrow function `x => c ? a : b` has assignment precedence (lower than ternary).
+                    return None
+                for op in _JS_ASSIGN_OPS:
+                    if not masked.startswith(op, i):
+                        continue
+                    if op == "=":
+                        if i > start and masked[i - 1] in ("=", "!", "<", ">"):
+                            continue
+                        if i + 1 < end and masked[i + 1] in ("=", ">"):
+                            continue
+                    # Assignment before `?` (`x += c ? a : b`) parses as `x += (c ? a : b)`.
+                    return None
             if c == "?":
                 # Ignore `?.` optional chaining and `??` / `??=` nullish coalescing
                 if i + 1 < end and masked[i + 1] in (".", "?"):
@@ -9003,10 +9220,27 @@ def _lookup_scope_func(scope: _JsScope | None, name: str) -> _JsFuncDef | None:
     while cur is not None:
         if name in cur.local_funcs:
             return cur.local_funcs[name]
-        if name in cur.tainted_vars:
+        if name in cur.tainted_vars or name in cur.var_exprs:
             return None
         cur = cur.parent
     return None
+
+
+def _is_import_shadowed(scope: _JsScope | None, top_scope: _JsScope, name: str) -> bool:
+    """Return True if ``name`` is locally shadowed in a nested scope or tainted/redefined at top level."""
+    cur = scope
+    while cur is not None:
+        if name in cur.tainted_vars or name in cur.local_funcs:
+            return True
+        if cur is not top_scope and (
+            name in cur.var_exprs
+            or name in cur.array_elem_exprs
+            or name in cur.const_obj_exprs
+            or name in cur.const_nested_obj_props
+        ):
+            return True
+        cur = cur.parent
+    return False
 
 
 def _is_in_scope_set(scope: _JsScope | None, attr: str, name: str) -> bool:
@@ -9074,7 +9308,25 @@ def _is_js_escaper_expr(
     expr_raw = model.raw[s:e]
     if _is_in_scope_set(scope, "escaper_params", expr_raw):
         return True
-    # 1. Explicit import binding: verify the imported implementation rather than trusting the name!
+    # 1. Local binding in scope FIRST (so params / local vars / local functions properly shadow imports!).
+    if _JS_IDENT_RE.match(expr_raw):
+        local_fn = _lookup_scope_func(scope, expr_raw)
+        if local_fn is not None:
+            return _fn_is_html_escaper(
+                model,
+                local_fn,
+                models_by_file,
+                visiting=visiting,
+                hop=hop,
+                depth=depth + 1,
+                memo=memo,
+                cycle_flag=cycle_flag,
+            )
+        if _is_import_shadowed(scope, model.top_scope, expr_raw):
+            return False
+        if expr_raw not in model.imports_named and _lookup_scope_var(scope, expr_raw) is not None:
+            return False
+    # 2. Explicit import binding: verify the imported implementation rather than trusting the name!
     if expr_raw in model.imports_named:
         sib_name, orig = model.imports_named[expr_raw]
         sib_model = models_by_file.get(sib_name)
@@ -9094,22 +9346,6 @@ def _is_js_escaper_expr(
         if memo is not None and memo.has_sibling_context:
             return False
         return orig in _JS_BUILTIN_ESCAPERS
-    # 2. Local binding in scope: verify actual function body if defined locally (never trust a fake `const esc = s => s`).
-    if _JS_IDENT_RE.match(expr_raw):
-        local_fn = _lookup_scope_func(scope, expr_raw)
-        if local_fn is not None:
-            return _fn_is_html_escaper(
-                model,
-                local_fn,
-                models_by_file,
-                visiting=visiting,
-                hop=hop,
-                depth=depth + 1,
-                memo=memo,
-                cycle_flag=cycle_flag,
-            )
-        if _lookup_scope_var(scope, expr_raw) is not None or _is_in_scope_set(scope, "tainted_vars", expr_raw):
-            return False
     # 3. Same-file class method `this.<method>`: verify body if defined in this file!
     if expr_raw.startswith("this."):
         mname = expr_raw[5:]
@@ -9371,19 +9607,48 @@ def _is_array_of_safe_elements(
         return False
     if memo is None:
         memo = _JsEvalMemo()
-    mkey = ("arr", model.file_name, id(scope), s, e, hop)
+    mkey = ("arr", model.file_name, scope.uid if scope is not None else 0, s, e, hop)
     if mkey in memo.expr_cache:
         return memo.expr_cache[mkey]
     sub_cycle = [False]
 
     def _eval() -> bool:
+        # 0a. Comma operator `a, b, c` (lowest precedence -> evaluates to LAST operand)
+        comma_parts = _split_top_level_spans(model.masked, s, e, sep=",")
+        if len(comma_parts) > 1:
+            return _is_array_of_safe_elements(
+                model, scope, comma_parts[-1][0], comma_parts[-1][1], models_by_file, visiting, hop,
+                depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+            )
+        # 0b. Assignment expressions (`=`, `&&=`, `||=`, `??=`) before ternary!
+        assign_info = _split_top_level_assignment(model.masked, s, e)
+        if assign_info is not None:
+            a_op, (al_s, al_e), (ar_s, ar_e) = assign_info
+            if a_op in ("=", "&&="):
+                return _is_array_of_safe_elements(
+                    model, scope, ar_s, ar_e, models_by_file, visiting, hop,
+                    depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                )
+            if a_op in ("||=", "??="):
+                return _is_array_of_safe_elements(
+                    model, scope, al_s, al_e, models_by_file, visiting, hop,
+                    depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                ) and _is_array_of_safe_elements(
+                    model, scope, ar_s, ar_e, models_by_file, visiting, hop,
+                    depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
+                )
+            return False
         # Iterative ternary flattening: `c1 ? [safe] : c2 ? [safe2] : []`
         tern = _split_top_level_ternary(model.masked, s, e)
         if tern is not None:
             work: list[tuple[int, int]] = [tern[2], tern[1]]
             branches: list[tuple[int, int]] = []
             while work:
-                ws, we = _strip_outer_parens(model.masked, *work.pop())
+                ts, te = _trim_span(model.masked, *work.pop())
+                ws, we = _strip_outer_parens(model.masked, ts, te)
+                if ws > ts and len(_split_top_level_spans(model.masked, ws, we, sep=",")) > 1:
+                    branches.append((ws, we))
+                    continue
                 sub_t = _split_top_level_ternary(model.masked, ws, we)
                 if sub_t is not None:
                     work.append(sub_t[2])
@@ -9468,7 +9733,7 @@ def _is_array_of_safe_elements(
                             model, lfn, arg_spans, model, scope, models_by_file, visiting, hop,
                             expect_array=True, depth=depth + 1, memo=memo, cycle_flag=sub_cycle,
                         )
-                    if cname in model.imports_named and hop < 2:
+                    if cname in model.imports_named and hop < 2 and not _is_import_shadowed(scope, model.top_scope, cname):
                         sib_name, orig = model.imports_named[cname]
                         sib = models_by_file.get(sib_name)
                         resolved = _resolve_exported_func(sib, orig, models_by_file) if sib is not None else None
@@ -9544,7 +9809,7 @@ def _is_array_of_safe_elements(
                     for rs, re_ in rhs_spans
                 ):
                     return True
-            if ident in model.imports_named and hop < 2:
+            if ident in model.imports_named and hop < 2 and not _is_import_shadowed(scope, model.top_scope, ident):
                 sib_name, orig = model.imports_named[ident]
                 sib = models_by_file.get(sib_name)
                 if sib is not None and orig not in sib.top_scope.tainted_vars:
@@ -9619,7 +9884,7 @@ def _is_map_callback_safe(
         cb_name = model.raw[cs:ce]
         if _JS_IDENT_RE.match(cb_name):
             fn = _lookup_scope_func(scope, cb_name)
-            if fn is None and cb_name in model.imports_named and hop < 2:
+            if fn is None and cb_name in model.imports_named and hop < 2 and not _is_import_shadowed(scope, model.top_scope, cb_name):
                 sib_name, orig = model.imports_named[cb_name]
                 sib = models_by_file.get(sib_name)
                 resolved = _resolve_exported_func(sib, orig, models_by_file) if sib is not None else None
@@ -9643,31 +9908,41 @@ def _is_map_callback_safe(
 
     # - Slot 0 (element, or its destructured bindings with safe defaults) is safe ONLY if recv_safe!
     # - Slot 1 (array index in `.map((item, index, arr) => ...)`) is ALWAYS a safe integer (if default is safe)!
+    # Evaluate callback param defaults in a child scope with callback param names pre-tainted so
+    # `(item, idx = item)` never resolves `item` to an unrelated outer `const item = "safe"`.
     cb_safe_params: set[str] = set()
     slots = fn._param_slots or []
+    def_scope = _JsScope(parent=scope)
+    def_scope.tainted_vars.update(_param_slot_local_names(slots))
     if recv_safe and slots:
         slot0 = slots[0]
         if slot0.kind == "ident" and slot0.local_name:
             if slot0.default_span is None or _is_js_expr_safe(
-                model, scope, slot0.default_span[0], slot0.default_span[1], models_by_file, visiting, hop,
+                model, def_scope, slot0.default_span[0], slot0.default_span[1], models_by_file, visiting, hop,
                 depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
             ):
                 cb_safe_params.add(slot0.local_name)
+                def_scope.tainted_vars.discard(slot0.local_name)
+                def_scope.safe_params.add(slot0.local_name)
+                def_scope.uid = next(_JS_SCOPE_UID)
         elif slot0.kind in ("object", "array"):
             for _, lnm, def_span in slot0.fields:
                 if lnm and (
                     def_span is None
                     or _is_js_expr_safe(
-                        model, scope, def_span[0], def_span[1], models_by_file, visiting, hop,
+                        model, def_scope, def_span[0], def_span[1], models_by_file, visiting, hop,
                         depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
                     )
                 ):
                     cb_safe_params.add(lnm)
+                    def_scope.tainted_vars.discard(lnm)
+                    def_scope.safe_params.add(lnm)
+                    def_scope.uid = next(_JS_SCOPE_UID)
     if len(slots) >= 2:
         slot1 = slots[1]
         if slot1.kind == "ident" and slot1.local_name:
             if slot1.default_span is None or _is_js_expr_safe(
-                model, scope, slot1.default_span[0], slot1.default_span[1], models_by_file, visiting, hop,
+                model, def_scope, slot1.default_span[0], slot1.default_span[1], models_by_file, visiting, hop,
                 depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
             ):
                 cb_safe_params.add(slot1.local_name)
@@ -9747,8 +10022,30 @@ def _is_func_call_result_safe(
     if extra_safe_params:
         fn_scope.safe_params.update(extra_safe_params)
 
-    # Bind arguments strictly by positional parameter slot (preserving object prop keys & spread taint!)
+    # Bind arguments strictly by positional parameter slot (preserving object prop keys & spread taint!).
+    # Pre-taint ALL parameter names BEFORE evaluating any default expressions so an unsafe earlier
+    # param (e.g. `f(x, y = x)` with `f(raw)`) shadows any outer `const x = "safe"`, and bump
+    # `fn_scope.uid` whenever `fn_scope` is mutated so `memo` never serves stale pre-finalization entries.
     slots = fn._param_slots or []
+    for pname in _param_slot_local_names(slots):
+        if pname not in fn_scope.safe_params:
+            fn_scope.tainted_vars.add(pname)
+        if pname not in fn_scope.safe_fn_params and pname not in fn_scope.escaper_params:
+            fn_scope.local_funcs.pop(pname, None)
+
+    def _promote_safe_param(name: str) -> None:
+        fn_scope.tainted_vars.discard(name)
+        fn_scope.safe_params.add(name)
+        fn_scope.uid = next(_JS_SCOPE_UID)
+
+    def _promote_escaper_param(name: str) -> None:
+        fn_scope.escaper_params.add(name)
+        fn_scope.uid = next(_JS_SCOPE_UID)
+
+    def _promote_safe_fn_param(name: str) -> None:
+        fn_scope.safe_fn_params.add(name)
+        fn_scope.uid = next(_JS_SCOPE_UID)
+
     for slot_idx, slot in enumerate(slots):
         has_arg = slot_idx < len(arg_spans)
         if slot.kind == "object":
@@ -9769,12 +10066,12 @@ def _is_func_call_result_safe(
                                 caller_model, caller_scope, vs, ve, models_by_file, next_v, hop,
                                 depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
                             ):
-                                fn_scope.escaper_params.add(local_name)
+                                _promote_escaper_param(local_name)
                             if _is_js_expr_safe(
                                 caller_model, caller_scope, vs, ve, models_by_file, next_v, hop,
                                 depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
                             ):
-                                fn_scope.safe_params.add(local_name)
+                                _promote_safe_param(local_name)
                         elif (
                             not has_spread
                             and bind_defaults_for_missing_args
@@ -9784,7 +10081,7 @@ def _is_func_call_result_safe(
                                 depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
                             )
                         ):
-                            fn_scope.safe_params.add(local_name)
+                            _promote_safe_param(local_name)
             elif bind_defaults_for_missing_args and slot.default_span is not None:
                 # Caller omitted the entire destructured object param (e.g. `= {}`)
                 parsed_def = _parse_js_object_literal_keys(
@@ -9801,7 +10098,7 @@ def _is_func_call_result_safe(
                                 target_model, fn_scope, vs, ve, models_by_file, next_v, hop,
                                 depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
                             ):
-                                fn_scope.safe_params.add(local_name)
+                                _promote_safe_param(local_name)
                         elif (
                             not def_has_spread
                             and def_span is not None
@@ -9810,7 +10107,7 @@ def _is_func_call_result_safe(
                                 depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
                             )
                         ):
-                            fn_scope.safe_params.add(local_name)
+                            _promote_safe_param(local_name)
         elif slot.kind == "ident" and slot.local_name:
             pname = slot.local_name
             if has_arg:
@@ -9819,12 +10116,12 @@ def _is_func_call_result_safe(
                     caller_model, caller_scope, vs, ve, models_by_file, next_v, hop,
                     depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
                 ):
-                    fn_scope.escaper_params.add(pname)
+                    _promote_escaper_param(pname)
                 elif _is_js_expr_safe(
                     caller_model, caller_scope, vs, ve, models_by_file, next_v, hop,
                     depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
                 ):
-                    fn_scope.safe_params.add(pname)
+                    _promote_safe_param(pname)
                 else:
                     arg_ident = caller_model.raw[vs:ve].strip()
                     if _JS_IDENT_RE.match(arg_ident):
@@ -9843,7 +10140,7 @@ def _is_func_call_result_safe(
                             memo=memo,
                             cycle_flag=cycle_flag,
                         ):
-                            fn_scope.safe_fn_params.add(pname)
+                            _promote_safe_fn_param(pname)
             elif (
                 bind_defaults_for_missing_args
                 and slot.default_span is not None
@@ -9852,14 +10149,10 @@ def _is_func_call_result_safe(
                     depth=depth + 1, memo=memo, cycle_flag=cycle_flag,
                 )
             ):
-                fn_scope.safe_params.add(pname)
+                _promote_safe_param(pname)
 
-    # Any function parameter NOT proven safe MUST shadow outer bindings of the same name!
-    for pname in _param_slot_local_names(slots):
-        if pname not in fn_scope.safe_params:
-            fn_scope.tainted_vars.add(pname)
-        if pname not in fn_scope.safe_fn_params and pname not in fn_scope.escaper_params:
-            fn_scope.local_funcs.pop(pname, None)
+    # Finalize `fn_scope` UID before evaluating return expressions so no pre-finalization memo can match.
+    fn_scope.uid = next(_JS_SCOPE_UID)
 
     returns = _extract_func_return_spans(target_model.masked, fn)
     if not returns:
@@ -9928,34 +10221,51 @@ def _expr_resolves_to_nested_obj(
     start: int,
     end: int,
     visiting: frozenset[str],
+    *,
+    depth: int = 0,
 ) -> tuple[_JsScope, dict[str, list[tuple[int, int]]]] | None:
     """Resolve ``entry`` or ``WHO_CATALOG[k]`` or ``this._getWhoCatalogEntry(...)`` to a nested static table."""
+    if depth >= _JS_MAX_EXPR_DEPTH:
+        return None
     masked = model.masked
     raw = model.raw
     s, e = _strip_outer_parens(masked, start, end)
     if s >= e:
         return None
-    # Ternary `cond ? WHO_CATALOG[k] : null`
-    tern = _split_top_level_ternary(masked, s, e)
-    if tern is not None:
-        _, ts, es = tern
-        t_raw = raw[ts[0] : ts[1]].strip()
-        e_raw = raw[es[0] : es[1]].strip()
+    # Iteratively unwrap ternary `cond ? WHO_CATALOG[k] : null` / `cond ? null : WHO_CATALOG[k]`
+    # (rejecting top-level `,` and assignments so 1,500+ chained ternaries never overflow the stack).
+    while True:
+        ts, te = _trim_span(masked, s, e)
+        s, e = _strip_outer_parens(masked, ts, te)
+        if s >= e:
+            return None
+        if len(_split_top_level_spans(masked, s, e, sep=",")) > 1:
+            return None
+        if _split_top_level_assignment(masked, s, e) is not None:
+            return None
+        tern = _split_top_level_ternary(masked, s, e)
+        if tern is None:
+            break
+        _, t_span, e_span = tern
+        t_raw = raw[t_span[0] : t_span[1]].strip()
+        e_raw = raw[e_span[0] : e_span[1]].strip()
         if e_raw in {"null", "undefined"}:
-            return _expr_resolves_to_nested_obj(model, scope, ts[0], ts[1], visiting)
+            s, e = t_span
+            continue
         if t_raw in {"null", "undefined"}:
-            return _expr_resolves_to_nested_obj(model, scope, es[0], es[1], visiting)
+            s, e = e_span
+            continue
         return None
     # Indexing `WHO_CATALOG[key]`
     if masked[e - 1] == "]":
-        depth = 1
+        b_depth = 1
         k = e - 2
-        while k >= s and depth > 0:
+        while k >= s and b_depth > 0:
             if masked[k] == "]":
-                depth += 1
+                b_depth += 1
             elif masked[k] == "[":
-                depth -= 1
-                if depth == 0:
+                b_depth -= 1
+                if b_depth == 0:
                     os_, oe = _strip_outer_parens(masked, s, k)
                     oname = raw[os_:oe]
                     if _JS_IDENT_RE.match(oname):
@@ -9973,7 +10283,7 @@ def _expr_resolves_to_nested_obj(
             v_scope, rhs_spans = found
             if len(rhs_spans) == 1:
                 return _expr_resolves_to_nested_obj(
-                    model, v_scope, rhs_spans[0][0], rhs_spans[0][1], visiting | {key}
+                    model, v_scope, rhs_spans[0][0], rhs_spans[0][1], visiting | {key}, depth=depth + 1
                 )
         return None
     # Method call `this._getWhoCatalogEntry(...)`
@@ -9992,7 +10302,7 @@ def _expr_resolves_to_nested_obj(
                     raw, masked, fn.body_start, fn.body_end, file_name=model.file_name, parent=model.top_scope
                 )
                 return _expr_resolves_to_nested_obj(
-                    model, fn_scope, rets[0][0], rets[0][1], visiting | {key}
+                    model, fn_scope, rets[0][0], rets[0][1], visiting | {key}, depth=depth + 1
                 )
     return None
 
@@ -10015,14 +10325,14 @@ def _is_static_nested_obj_prop_safe(
         if cycle_flag is not None:
             cycle_flag[0] = True
         return False
-    found = _expr_resolves_to_nested_obj(model, scope, recv_s, recv_e, visiting)
+    found = _expr_resolves_to_nested_obj(model, scope, recv_s, recv_e, visiting, depth=depth + 1)
     if found is None:
         return False
     obj_scope, props_map = found
     val_spans = props_map.get(prop)
     if not val_spans:
         return False
-    nprop_key = f"nprop:{model.file_name}:{id(obj_scope)}:{prop}:{val_spans[0][0]}"
+    nprop_key = f"nprop:{model.file_name}:{obj_scope.uid}:{prop}:{val_spans[0][0]}"
     if nprop_key in visiting:
         if cycle_flag is not None:
             cycle_flag[0] = True
@@ -10067,7 +10377,13 @@ def _is_verified_sibling_prop_callback(
         for m in pat.finditer(sib.masked):
             vs = m.end()
             ve = _extract_js_expr_end(sib.masked, vs, stop_at_comma=True)
-            _, c_scope = _find_enclosing_method_or_func(sib, m.start())
+            c_fn, c_scope = _find_enclosing_method_or_func(sib, m.start())
+            if c_fn is not None:
+                for pname in _param_slot_local_names(c_fn._param_slots):
+                    if pname not in c_scope.safe_params:
+                        c_scope.tainted_vars.add(pname)
+                    if pname not in c_scope.safe_fn_params and pname not in c_scope.escaper_params:
+                        c_scope.local_funcs.pop(pname, None)
             c_scope = _narrow_scope_to_offset(c_scope, m.start())
             cb_fn = _parse_arrow_or_func_expr(sib.raw, sib.masked, vs, ve, prop_name, sib.file_name, c_scope)
             if cb_fn is None:
@@ -10116,7 +10432,7 @@ def _is_js_expr_safe(
         return True
     if memo is None:
         memo = _JsEvalMemo()
-    mkey = ("expr", model.file_name, id(scope), s, e, hop)
+    mkey = ("expr", model.file_name, scope.uid if scope is not None else 0, s, e, hop)
     if mkey in memo.expr_cache:
         return memo.expr_cache[mkey]
     sub_cycle = [False]
@@ -10157,7 +10473,11 @@ def _is_js_expr_safe(
             work: list[tuple[int, int]] = [tern[2], tern[1]]
             branches: list[tuple[int, int]] = []
             while work:
-                ws, we = _strip_outer_parens(masked, *work.pop())
+                ts, te = _trim_span(masked, *work.pop())
+                ws, we = _strip_outer_parens(masked, ts, te)
+                if ws > ts and len(_split_top_level_spans(masked, ws, we, sep=",")) > 1:
+                    branches.append((ws, we))
+                    continue
                 sub_t = _split_top_level_ternary(masked, ws, we)
                 if sub_t is not None:
                     work.append(sub_t[2])
@@ -10292,7 +10612,11 @@ def _is_js_expr_safe(
                                         ):
                                             return True
                                 # Imported constant object lookup (e.g. `SVG[name]` in panel-calibration-illustration.js)
-                                if obj_name in model.imports_named and hop < 2:
+                                if (
+                                    obj_name in model.imports_named
+                                    and hop < 2
+                                    and not _is_import_shadowed(scope, model.top_scope, obj_name)
+                                ):
                                     sib_name, orig = model.imports_named[obj_name]
                                     sib = models_by_file.get(sib_name)
                                     if sib is not None:
@@ -10531,7 +10855,11 @@ def _is_js_expr_safe(
                         return True
 
                 # Imported namespace helper `ns.helper(args)` (e.g. `geometry.geometrySummary(...)`, `text.units(...)`)
-                if recv_r in model.imports_ns and hop < 2:
+                if (
+                    recv_r in model.imports_ns
+                    and hop < 2
+                    and not _is_import_shadowed(scope, model.top_scope, recv_r)
+                ):
                     sib_name = model.imports_ns[recv_r]
                     sib = models_by_file.get(sib_name)
                     resolved = _resolve_exported_func(sib, mprop, models_by_file) if sib is not None else None
@@ -10553,7 +10881,12 @@ def _is_js_expr_safe(
                         return True
                 local_fn = _lookup_scope_func(scope, callee_r)
                 resolved_imp: tuple[_JsFileModel, _JsFuncDef] | None = None
-                if local_fn is None and callee_r in model.imports_named and hop < 2:
+                if (
+                    local_fn is None
+                    and callee_r in model.imports_named
+                    and hop < 2
+                    and not _is_import_shadowed(scope, model.top_scope, callee_r)
+                ):
                     sib_name, orig = model.imports_named[callee_r]
                     sib = models_by_file.get(sib_name)
                     if sib is not None:
@@ -10695,6 +11028,8 @@ def _find_enclosing_method_or_func(
         for pname in _param_slot_local_names(cur_fn._param_slots):
             if pname not in cur_scope.safe_params:
                 cur_scope.tainted_vars.add(pname)
+            if pname not in cur_scope.safe_fn_params and pname not in cur_scope.escaper_params:
+                cur_scope.local_funcs.pop(pname, None)
         parent_block = _narrow_scope_to_offset(cur_scope, inner.body_start)
         cur_fn = inner
         cur_scope = (
@@ -10721,6 +11056,8 @@ def _resolve_verified_caller_params(
     has_sibling_context: bool = False,
 ) -> None:
     """Propagate verified safe defaults / caller-supplied args (e.g. ``_openDialog({ subtitleHtml })``, ``render({ empty })``)."""
+    if not fn.is_method:
+        return
     slots = fn._param_slots or []
     if len(slots) != 1 or slots[0].kind != "object":
         return
@@ -10756,6 +11093,15 @@ def _resolve_verified_caller_params(
             all_call_sites.append((sib, lp + 1, rp))
     if not all_call_sites:
         return
+
+    # Pre-taint ALL destructured param names on `fn_scope` before evaluating any default expressions
+    # so `{ a, b = a }` cannot resolve `a` to an outer `const a = "safe"` when `a` is unsafe.
+    for _, lnm, _ in obj_slot.fields:
+        if lnm:
+            if lnm not in fn_scope.safe_params:
+                fn_scope.tainted_vars.add(lnm)
+            if lnm not in fn_scope.safe_fn_params and lnm not in fn_scope.escaper_params:
+                fn_scope.local_funcs.pop(lnm, None)
 
     # Use an isolated memo during parameter resolution so `fn_scope` mutations cannot poison sink memos.
     param_memo = _JsEvalMemo(has_sibling_context=has_sibling_context)
@@ -10794,7 +11140,13 @@ def _resolve_verified_caller_params(
                 all_safe_fn = False
                 continue
             vs, ve = passed_keys[prop_key]
-            _, c_scope = _find_enclosing_method_or_func(c_model, vs)
+            c_fn, c_scope = _find_enclosing_method_or_func(c_model, vs)
+            if c_fn is not None:
+                for pname in _param_slot_local_names(c_fn._param_slots):
+                    if pname not in c_scope.safe_params:
+                        c_scope.tainted_vars.add(pname)
+                    if pname not in c_scope.safe_fn_params and pname not in c_scope.escaper_params:
+                        c_scope.local_funcs.pop(pname, None)
             c_scope = _narrow_scope_to_offset(c_scope, vs)
             if not _is_js_expr_safe(c_model, c_scope, vs, ve, models_by_file, memo=param_memo):
                 all_safe_val = False
@@ -10817,9 +11169,13 @@ def _resolve_verified_caller_params(
 
         if matched_any_obj_call:
             if all_safe_val:
+                fn_scope.tainted_vars.discard(local_name)
                 fn_scope.safe_params.add(local_name)
+                fn_scope.uid = next(_JS_SCOPE_UID)
             if saw_fn_arg and all_safe_fn:
                 fn_scope.safe_fn_params.add(local_name)
+                fn_scope.uid = next(_JS_SCOPE_UID)
+    fn_scope.uid = next(_JS_SCOPE_UID)
 
 
 def _audit_js_sink_expr(
