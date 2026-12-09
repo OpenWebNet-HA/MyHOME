@@ -6609,6 +6609,9 @@ async def test_same_zone_play_media_serialized_with_teardown_and_drop(hass, mock
     assert pool.get_members(z21.entity_id) == []
     assert z21._wake_pending is False
     assert z31._wake_pending is False
+    assert z31._parked is False
+    assert z31.state == MediaPlayerState.OFF
+    assert z31.group_members is None
 
     # 1d. Stale _async_release_after_failure() does not release a newer claim_gen
     play1_entered = asyncio.Event()
@@ -6717,7 +6720,17 @@ async def test_turning_off_and_dropping_decoder_cross_guards(hass, mock_gateway)
         volume=None,
         who="16",
     )
-    with patch.object(z21, "_async_stop_decoder", side_effect=_slow_stop):
+    published_member_snapshots: list[tuple[MediaPlayerState | None, list[str] | None, bool]] = []
+    orig_z31_write = z31.async_write_ha_state
+
+    def _capture_z31_write() -> None:
+        published_member_snapshots.append((z31.state, z31.group_members, z31._parked))
+        orig_z31_write()
+
+    with (
+        patch.object(z21, "_async_stop_decoder", side_effect=_slow_stop),
+        patch.object(z31, "async_write_ha_state", side_effect=_capture_z31_write),
+    ):
         t_off = asyncio.create_task(z21.async_turn_off())
         await stop_started.wait()
         # Deliver bus routing frame via handle_event AND call drop directly while turning off
@@ -6734,7 +6747,11 @@ async def test_turning_off_and_dropping_decoder_cross_guards(hass, mock_gateway)
     assert pool.owned_decoder(z31.entity_id) is None
     assert pool.get_decoder_owner("media_player.dec1") is None
     assert z31._active_decoder is None
+    assert z31._parked is False
     assert z31._attr_state == MediaPlayerState.OFF
+    assert z31.state == MediaPlayerState.OFF
+    assert z31.group_members is None
+    assert published_member_snapshots == [(MediaPlayerState.OFF, None, False)]
 
     # 2b. Solo zone bus routing frame during _async_handle_turn_off() does not double-stop
     hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
@@ -6783,14 +6800,21 @@ async def test_turning_off_and_dropping_decoder_cross_guards(hass, mock_gateway)
     with (
         patch.object(z21, "_async_stop_decoder", side_effect=_slow_stop),
         patch.object(pool, "release", side_effect=_checked_release),
+        patch.object(pool, "get_decoder_owner", wraps=pool.get_decoder_owner) as owner_spy,
+        patch.object(
+            z31, "_resolve_playback_state", wraps=z31._resolve_playback_state
+        ) as resolve_spy,
     ):
         t_drop = asyncio.create_task(z21._async_drop_leader_on_source_change(pool, 1, "2"))
         await stop_started.wait()
-        # z31 must not auto-join z21 while z21 is dropping its decoder
+        # z31 (unparked, ON, on Streamer) must genuinely reach leader_ent._dropping_decoder
+        # without short-circuiting on _parked, and bail before _resolve_playback_state!
+        assert z31._parked is False
         await z31._async_auto_join_active_stream()
+        owner_spy.assert_called_once_with("media_player.dec1")
+        resolve_spy.assert_not_called()
         assert pool.get_members(z21.entity_id) == []
-        # z21 must not auto-join another stream or arm auto-off while dropping
-        await z21._async_auto_join_active_stream()
+        # z21 must not arm auto-off while dropping
         z21._arm_auto_off(3.0, "media_player.dec1")
         assert z21._auto_off_unsub is None
         # Now async_turn_off() arrives while _async_stop_decoder is still blocked
@@ -6811,6 +6835,30 @@ async def test_turning_off_and_dropping_decoder_cross_guards(hass, mock_gateway)
     sent_frames = [str(c.args[0]) for c in mock_gateway.send.call_args_list]
     assert str(OWNSoundCommand.turn_off("21")) in sent_frames
 
+    # 2c-ii. Genuinely exercise self._dropping_decoder in _async_auto_join_active_stream
+    #        (with pool.owned_decoder(z21) is None so it cannot short-circuit on owned_decoder)
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    assert await pool.claim(z31.entity_id, preferred_source=2, environment="3") is not None
+    hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING)
+    z31._attr_state = MediaPlayerState.ON
+    z31._active_decoder = "media_player.dec1"
+    z21._attr_state = MediaPlayerState.ON
+    z21._parked = False
+    z21._attr_source = "Streamer"
+    z21._dropping_decoder = True
+    with patch.object(
+        pool, "get_decoder_for_source", wraps=pool.get_decoder_for_source
+    ) as dec_src_spy:
+        await z21._async_auto_join_active_stream()
+    dec_src_spy.assert_not_called()
+    assert pool.get_members(z31.entity_id) == []
+    # Clearing _dropping_decoder allows auto-join to proceed normally
+    z21._dropping_decoder = False
+    await z21._async_auto_join_active_stream()
+    assert pool.get_members(z31.entity_id) == [z21.entity_id]
+    await pool.release(z31.entity_id)
+    z31._active_decoder = None
+
     # 2e. _async_drop_leader_on_source_change queued on _teardown_lock aborts if _turning_off
     #     becomes True while waiting
     hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
@@ -6826,7 +6874,8 @@ async def test_turning_off_and_dropping_decoder_cross_guards(hass, mock_gateway)
     assert pool.owned_decoder(z21.entity_id) == "media_player.dec1"
     await pool.release(z21.entity_id)
 
-    # 2f. External join takeover while z21 is dropping does not kick z21 out of new leader's group
+    # 2f. Cross-zone async_join_players([z21]) while z21 is dropping waits for z21's
+    #     _teardown_lock (no mid-stop unassign, no double-stop, z21 joins z31 cleanly)
     pool2 = DecoderPool(hass, {"media_player.dec1": 2, "media_player.dec2": 3})
     runtime.decoder_pool = pool2
     hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
@@ -6843,15 +6892,20 @@ async def test_turning_off_and_dropping_decoder_cross_guards(hass, mock_gateway)
 
     with (
         patch.object(z21, "_async_stop_decoder", side_effect=_slow_stop),
-        patch.object(z31, "_async_stop_decoder", new_callable=AsyncMock),
+        patch.object(z31, "_async_stop_decoder", new_callable=AsyncMock) as z31_stop_mock,
     ):
         t_drop_ext = asyncio.create_task(z21._async_drop_leader_on_source_change(pool2, 1, "2"))
         await stop_started.wait()
-        await z31.async_join_players([z21.entity_id])
-        assert pool2.get_leader(z21.entity_id) == z31.entity_id
+        t_join = asyncio.create_task(z31.async_join_players([z21.entity_id]))
+        await asyncio.sleep(0)
+        assert not t_join.done()
+        assert pool2.owned_decoder(z21.entity_id) == "media_player.dec1"
+        z31_stop_mock.assert_not_awaited()
         stop_release.set()
-        await t_drop_ext
+        await asyncio.gather(t_drop_ext, t_join)
 
+    z31_stop_mock.assert_not_awaited()
+    assert pool2.get_decoder_owner("media_player.dec1") is None
     assert pool2.get_leader(z21.entity_id) == z31.entity_id
     await pool2.release(z31.entity_id)
 
@@ -7002,6 +7056,7 @@ async def test_wake_echo_cleared_on_unjoin_handover_park_and_guarded_on_wake_rol
 
     # 4a-ii. _async_park_group() clears wake echo on leader & members so OFF echo hits
     #        PARKED_CONFIRM_OFF (marking _status_seen) instead of WAKE_ECHO_OFF
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
     await pool.add_member(z21.entity_id, z11.entity_id, "1")
     for z in (z21, z11):
         z._attr_state = MediaPlayerState.ON
@@ -7073,5 +7128,217 @@ async def test_wake_echo_cleared_on_unjoin_handover_park_and_guarded_on_wake_rol
     assert z21._parked is True
     assert z21._is_wake_echo() is False
     await pool.release(z21.entity_id)
+
+
+@pytest.mark.asyncio
+async def test_round3_audit_cross_zone_join_park_and_handover(hass, mock_gateway):
+    """PR #1078 Round-3 audit (#1-#4): cross-zone join locking, turn_off defense, park, handover."""
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    pool = DecoderPool(hass, {"media_player.dec1": 2, "media_player.dec2": 3})
+    runtime.decoder_pool = pool
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    hass.states.async_set("media_player.dec2", MediaPlayerState.IDLE)
+
+    z11 = _create_test_zone(hass, mock_gateway, runtime, "11", "media_player.audio_zone_11")
+    z21 = _create_test_zone(hass, mock_gateway, runtime, "21", "media_player.audio_zone_21")
+    z31 = _create_test_zone(hass, mock_gateway, runtime, "31", "media_player.audio_zone_31")
+    opts = {
+        CONF_SOURCE_NAME.format(2): "Streamer1",
+        CONF_SOURCE_NAME.format(3): "Streamer2",
+    }
+    for z in (z11, z21, z31):
+        z._options = lambda: opts
+        z._attr_state = MediaPlayerState.ON
+    mock_gateway.send = AsyncMock(return_value=None)
+
+    # R3-1a. Cross-zone z31.async_join_players([z21]) during z21.async_turn_off() waits for
+    #        z21's _teardown_lock -> no double-stop, no mid-stop unassign, z21 stays in z31 group
+    assert await pool.claim(z21.entity_id, preferred_source=2, environment="2") is not None
+    z21._active_decoder = "media_player.dec1"
+    hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING)
+    assert await pool.claim(z31.entity_id, preferred_source=3, environment="3") is not None
+    z31._active_decoder = "media_player.dec2"
+    hass.states.async_set("media_player.dec2", MediaPlayerState.PLAYING)
+
+    stop_started = asyncio.Event()
+    stop_release = asyncio.Event()
+
+    async def _slow_stop(_dec_id):
+        stop_started.set()
+        await stop_release.wait()
+
+    with (
+        patch.object(z21, "_async_stop_decoder", side_effect=_slow_stop),
+        patch.object(z31, "_async_stop_decoder", new_callable=AsyncMock) as z31_stop_mock,
+    ):
+        t_off = asyncio.create_task(z21.async_turn_off())
+        await stop_started.wait()
+        t_join = asyncio.create_task(z31.async_join_players([z21.entity_id]))
+        await asyncio.sleep(0)
+        assert not t_join.done()
+        assert pool.owned_decoder(z21.entity_id) == "media_player.dec1"
+        z31_stop_mock.assert_not_awaited()
+        stop_release.set()
+        await asyncio.gather(t_off, t_join)
+
+    z31_stop_mock.assert_not_awaited()
+    assert pool.get_decoder_owner("media_player.dec1") is None
+    assert pool.get_leader(z21.entity_id) == z31.entity_id
+    assert z21._attr_state == MediaPlayerState.ON
+    await pool.release(z31.entity_id)
+    z31._active_decoder = None
+
+    # R3-1b. Concurrent opposite-direction joins acquire locks in canonical sorted order (no deadlock)
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    hass.states.async_set("media_player.dec2", MediaPlayerState.IDLE)
+    assert await pool.claim(z21.entity_id, preferred_source=2, environment="2") is not None
+    z21._active_decoder = "media_player.dec1"
+    assert await pool.claim(z31.entity_id, preferred_source=3, environment="3") is not None
+    z31._active_decoder = "media_player.dec2"
+    with (
+        patch.object(z21, "_async_stop_decoder", new_callable=AsyncMock),
+        patch.object(z31, "_async_stop_decoder", new_callable=AsyncMock),
+    ):
+        async with asyncio.timeout(2.0):
+            await asyncio.gather(
+                z21.async_join_players([z31.entity_id]),
+                z31.async_join_players([z21.entity_id]),
+            )
+    await pool.release(z21.entity_id)
+    await pool.release(z31.entity_id)
+    z21._active_decoder = None
+    z31._active_decoder = None
+
+    # R3-1c. Defense-in-depth in _async_handle_turn_off() finally: if pool.set_group() bypasses
+    #        _teardown_lock and moves z21 into z31's group mid-stop, finally does NOT kick z21 out
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    hass.states.async_set("media_player.dec2", MediaPlayerState.IDLE)
+    assert await pool.claim(z21.entity_id, preferred_source=2, environment="2") is not None
+    z21._active_decoder = "media_player.dec1"
+    assert await pool.claim(z31.entity_id, preferred_source=3, environment="3") is not None
+    z31._active_decoder = "media_player.dec2"
+    stop_started.clear()
+    stop_release.clear()
+
+    with patch.object(z21, "_async_stop_decoder", side_effect=_slow_stop):
+        t_off_bypass = asyncio.create_task(z21.async_turn_off())
+        await stop_started.wait()
+        await pool.set_group(z31.entity_id, {z21.entity_id: "2"})
+        stop_release.set()
+        await t_off_bypass
+
+    assert pool.get_leader(z21.entity_id) == z31.entity_id
+    await pool.release(z31.entity_id)
+    z31._active_decoder = None
+
+    # Defense-in-depth for _async_drop_leader_on_source_change_locked when pool.set_group bypasses
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    hass.states.async_set("media_player.dec2", MediaPlayerState.IDLE)
+    assert await pool.claim(z21.entity_id, preferred_source=2, environment="2") is not None
+    z21._active_decoder = "media_player.dec1"
+    assert await pool.claim(z31.entity_id, preferred_source=3, environment="3") is not None
+    z31._active_decoder = "media_player.dec2"
+    stop_started.clear()
+    stop_release.clear()
+
+    with patch.object(z21, "_async_stop_decoder", side_effect=_slow_stop):
+        t_drop_bypass = asyncio.create_task(z21._async_drop_leader_on_source_change(pool, 1, "2"))
+        await stop_started.wait()
+        await pool.set_group(z31.entity_id, {z21.entity_id: "2"})
+        stop_release.set()
+        await t_drop_bypass
+
+    assert pool.get_leader(z21.entity_id) == z31.entity_id
+    await pool.release(z31.entity_id)
+    z31._active_decoder = None
+
+    # R3-3a. _async_park_group() acquires _teardown_lock BEFORE setting _turning_off so an
+    #        arriving async_turn_off() is NOT dropped, and re-validates _turning_off inside lock
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    assert await pool.claim(z11.entity_id, preferred_source=2, environment="1") is not None
+    z11._active_decoder = "media_player.dec1"
+    z11._attr_state = MediaPlayerState.ON
+    z21._attr_state = MediaPlayerState.ON
+    await pool.add_member(z11.entity_id, z21.entity_id, "2")
+    mock_gateway.send.reset_mock()
+
+    async with z11._teardown_lock:
+        t_park = asyncio.create_task(z11._async_park_group())
+        await asyncio.sleep(0)
+        # _turning_off MUST still be False while waiting for _teardown_lock!
+        assert z11._turning_off is False
+        t_off_real = asyncio.create_task(z11.async_turn_off())
+        await asyncio.sleep(0)
+        assert z11._turning_off is True
+    await asyncio.gather(t_park, t_off_real)
+
+    # Real turn_off handed leadership to z21 instead of being dropped; z11 was NOT parked!
+    assert z11._parked is False
+    assert z21._parked is False
+    assert pool.owned_decoder(z21.entity_id) == "media_player.dec1"
+
+    # R3-3b. _async_park_group() re-validates OFF / _wake_pending / empty members / playing state
+    z21._attr_state = MediaPlayerState.ON
+    await pool.add_member(z21.entity_id, z31.entity_id, "3")
+    mock_gateway.send.reset_mock()
+
+    # Playing decoder -> must NOT park
+    hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING)
+    await z21._async_park_group()
+    assert z21._parked is False and z31._parked is False
+
+    # _wake_pending -> must NOT park
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    z21._wake_pending = True
+    await z21._async_park_group()
+    assert z21._parked is False
+    z21._wake_pending = False
+
+    # Already OFF -> must NOT park
+    z21._attr_state = MediaPlayerState.OFF
+    await z21._async_park_group()
+    assert z21._parked is False
+    z21._attr_state = MediaPlayerState.ON
+
+    # Disbanded group (no members) -> must NOT park
+    await pool.remove_group_member(z31.entity_id)
+    await z21._async_park_group()
+    assert z21._parked is False
+    mock_gateway.send.assert_not_called()
+
+    # R3-4a. _async_hand_over_leadership_locked() re-reads live pool.get_members() inside lock
+    await pool.add_member(z21.entity_id, z11.entity_id, "1")
+    await pool.add_member(z21.entity_id, z31.entity_id, "3")
+    z21._attr_state = MediaPlayerState.ON
+    mock_gateway.send.reset_mock()
+    async with z21._teardown_lock:
+        # Snapshot outside lock has [z11, z31]; z11 leaves while z21 waits on _teardown_lock
+        t_unjoin = asyncio.create_task(z21.async_unjoin_player())
+        await asyncio.sleep(0)
+        await pool.remove_group_member(z11.entity_id)
+    await t_unjoin
+    assert pool.owned_decoder(z31.entity_id) == "media_player.dec1"
+    assert pool.owned_decoder(z11.entity_id) is None
+
+    # R3-4b. Group emptied while waiting on _teardown_lock -> handover aborts cleanly
+    await pool.add_member(z31.entity_id, z11.entity_id, "1")
+    z31._attr_state = MediaPlayerState.ON
+    mock_gateway.send.reset_mock()
+    async with z31._teardown_lock:
+        t_unjoin_empty = asyncio.create_task(z31.async_unjoin_player())
+        await asyncio.sleep(0)
+        await pool.remove_group_member(z11.entity_id)
+    await t_unjoin_empty
+    mock_gateway.send.assert_not_called()
+    assert pool.owned_decoder(z31.entity_id) == "media_player.dec1"
+
+    # R3-4c. Live members non-empty but transfer_leadership returns None -> returns cleanly
+    await pool.add_member(z31.entity_id, z11.entity_id, "1")
+    with patch.object(pool, "transfer_leadership", AsyncMock(return_value=None)):
+        await z31._async_hand_over_leadership(pool, [z11.entity_id])
+    mock_gateway.send.assert_not_called()
+    assert z31._turning_off is False
+    await pool.release(z31.entity_id)
+
 
 

@@ -922,6 +922,8 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                 self._attr_state = MediaPlayerState.OFF
                 pool = self._get_pool()
                 runtime = self._runtime_data
+                initial_leader = pool.get_leader(self.entity_id) if pool else None
+                initial_owned = pool.owned_decoder(self.entity_id) if pool else None
                 try:
                     if not from_bus:
                         await self._gateway_handler.send(OWNSoundCommand.turn_off(self._where))
@@ -931,30 +933,49 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                     if pool:
                         members = pool.get_members(self.entity_id)
                         if members:
-                            for member_id in members:
-                                member_ent = (
-                                    runtime.media_players.get(member_id) if runtime else None
-                                )
-                                if member_ent:
-                                    # The member's OFF echo runs its own turn-off later;
-                                    # all that does is leave a group released below.
-                                    member_ent._clear_wake_echo()
-                                    try:
-                                        await member_ent._gateway_handler.send(
-                                            OWNSoundCommand.turn_off(member_ent._where)
-                                        )
-                                    except Exception:
-                                        pass
-                                    member_ent._attr_state = MediaPlayerState.OFF
+                            member_ents: list[MyHOMEMediaPlayer] = []
+                            try:
+                                for member_id in members:
+                                    member_ent = (
+                                        runtime.media_players.get(member_id) if runtime else None
+                                    )
+                                    if member_ent:
+                                        # The member's OFF echo runs its own turn-off later;
+                                        # all that does is leave a group released below.
+                                        member_ent._parked = False
+                                        member_ent._wake_pending = False
+                                        member_ent._cancel_pending_off()
+                                        member_ent._cancel_auto_off()
+                                        member_ent._clear_wake_echo()
+                                        member_ent._attr_state = MediaPlayerState.OFF
+                                        try:
+                                            await member_ent._gateway_handler.send(
+                                                OWNSoundCommand.turn_off(member_ent._where)
+                                            )
+                                        except Exception:
+                                            pass
+                                        member_ents.append(member_ent)
+                            finally:
+                                await pool.release(self.entity_id)
+                                for member_ent in member_ents:
                                     member_ent.async_write_ha_state()
-                            await pool.release(self.entity_id)
                         else:
                             leader_id = pool.get_leader(self.entity_id)
-                            await pool.release(self.entity_id)
-                            if leader_id and runtime:
-                                leader_ent = runtime.media_players.get(leader_id)
-                                if leader_ent:
-                                    leader_ent.async_write_ha_state()
+                            if (
+                                (
+                                    initial_owned is not None
+                                    and pool.owned_decoder(self.entity_id) == initial_owned
+                                )
+                                or (
+                                    initial_leader is not None
+                                    and leader_id == initial_leader
+                                )
+                            ):
+                                await pool.release(self.entity_id)
+                                if leader_id and runtime:
+                                    leader_ent = runtime.media_players.get(leader_id)
+                                    if leader_ent:
+                                        leader_ent.async_write_ha_state()
                     self.async_schedule_update_ha_state()
         finally:
             self._turning_off = False

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Iterable
+from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.media_player.const import MediaPlayerState
@@ -77,6 +78,34 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                     zone._schedule_delayed_off()
                 zone.async_write_ha_state()
 
+    def _validate_join_members(
+        self, runtime: MyHOMERuntimeData, member_ids: Iterable[str]
+    ) -> None:
+        """Ensure every member in ``member_ids`` is a routable MyHOME sound zone."""
+        for member_id in member_ids:
+            if member_id not in runtime.media_players:
+                raise HomeAssistantError(
+                    f"{self.entity_id}: cannot join foreign entity {member_id}; only MyHOME sound zones can be grouped",
+                    translation_domain=DOMAIN,
+                    translation_key="foreign_entity_not_supported",
+                    translation_placeholders={
+                        "entity_id": str(self.entity_id),
+                        "member": str(member_id),
+                    },
+                )
+            member_ent = runtime.media_players[member_id]
+            member_env = zone_environment(member_ent._where)
+            if member_env in (None, "0"):
+                raise HomeAssistantError(
+                    f"{member_id}: amplifier {member_ent._where} has no matrix routing address",
+                    translation_domain=DOMAIN,
+                    translation_key="routing_unsupported",
+                    translation_placeholders={
+                        "entity_id": str(member_id),
+                        "where": str(member_ent._where),
+                    },
+                )
+
     async def async_join_players(self, group_members: list[str]) -> None:
         """Add players to this zone's group (additive; existing members stay).
 
@@ -127,35 +156,20 @@ class ZoneGroupLayer(ZoneDecoderLayer):
             )
 
         # Additive: keep every current member, add the newly requested ones.
-        # See the docstring for why — dropping to a snapshot of just
-        # group_members is exactly the bug this guards against.
-        async with self._teardown_lock:
+        # Validate requested members up front, then acquire all participating
+        # zones' _teardown_lock in canonical sorted entity_id order so cross-zone
+        # joins wait for any in-flight member teardown/drop without deadlocking.
+        requested_members = {m for m in group_members if m != self.entity_id}
+        self._validate_join_members(runtime, requested_members)
+        lock_ids = sorted({self.entity_id, *pool.get_members(self.entity_id), *requested_members})
+        async with AsyncExitStack() as stack:
+            for zone_id in lock_ids:
+                zone_ent = self if zone_id == self.entity_id else runtime.media_players.get(zone_id)
+                if zone_ent is not None:
+                    await stack.enter_async_context(zone_ent._teardown_lock)
             current_members = set(pool.get_members(self.entity_id))
-            desired_members = current_members | {m for m in group_members if m != self.entity_id}
-
-            for member_id in desired_members:
-                if member_id not in runtime.media_players:
-                    raise HomeAssistantError(
-                        f"{self.entity_id}: cannot join foreign entity {member_id}; only MyHOME sound zones can be grouped",
-                        translation_domain=DOMAIN,
-                        translation_key="foreign_entity_not_supported",
-                        translation_placeholders={
-                            "entity_id": str(self.entity_id),
-                            "member": str(member_id),
-                        },
-                    )
-                member_ent = runtime.media_players[member_id]
-                member_env = zone_environment(member_ent._where)
-                if member_env in (None, "0"):
-                    raise HomeAssistantError(
-                        f"{member_id}: amplifier {member_ent._where} has no matrix routing address",
-                        translation_domain=DOMAIN,
-                        translation_key="routing_unsupported",
-                        translation_placeholders={
-                            "entity_id": str(member_id),
-                            "where": str(member_ent._where),
-                        },
-                    )
+            desired_members = current_members | requested_members
+            self._validate_join_members(runtime, desired_members)
 
             # Book the whole group in one step. The pool checks every member's
             # environment before it changes anything, so a refused join leaves
@@ -257,6 +271,11 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         self, pool: DecoderPool, members: list[str], from_bus: bool = False
     ) -> None:
         """Hand over group leadership while holding ``_teardown_lock`` and ``_turning_off``."""
+        live_members = pool.get_members(self.entity_id)
+        if not live_members:
+            LOGGER.debug("%s: the group was already handed on; nothing to do", self.entity_id)
+            return
+        members = live_members
         runtime = self._runtime_data
         new_leader_id = members[0]
         new_leader_ent = runtime.media_players.get(new_leader_id) if runtime else None
@@ -398,12 +417,24 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         off and the books stay as they are: the leader keeps its decoder and
         its members, and the next play, resume or turn-on wakes them all.
         """
-        pool = self._get_pool()
-        if pool is None or self._turning_off or self._dropping_decoder:
-            return
-        self._turning_off = True
-        try:
-            async with self._teardown_lock:
+        async with self._teardown_lock:
+            pool = self._get_pool()
+            if (
+                pool is None
+                or self._turning_off
+                or self._dropping_decoder
+                or self._attr_state == MediaPlayerState.OFF
+                or self._wake_pending
+                or not pool.get_members(self.entity_id)
+                or self._is_decoder_pair_playing(
+                    self._active_decoder
+                    or pool.owned_decoder(self.entity_id)
+                    or self._stray_decoder()
+                )
+            ):
+                return
+            self._turning_off = True
+            try:
                 self._forget_recent_routing()
                 LOGGER.info(
                     "%s: decoder stopped — switching the group's amplifiers off and keeping the group",
@@ -422,8 +453,8 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                             "%s: could not switch off while parking: %s", ent.entity_id, err
                         )
                     ent.async_write_ha_state()
-        finally:
-            self._turning_off = False
+            finally:
+                self._turning_off = False
 
     def _begin_wake_of_parked_group(self, pool: DecoderPool) -> None:
         """Show every parked room of this group as on before the slow wake frames go out.
