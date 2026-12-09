@@ -167,6 +167,8 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                 zone_ent = self if zone_id == self.entity_id else runtime.media_players.get(zone_id)
                 if zone_ent is not None:
                     await stack.enter_async_context(zone_ent._teardown_lock)
+            if self._is_announcing():
+                return
             current_members = set(pool.get_members(self.entity_id))
             desired_members = current_members | requested_members
             self._validate_join_members(runtime, desired_members)
@@ -276,6 +278,8 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         self, pool: DecoderPool, members: list[str], from_bus: bool = False
     ) -> None:
         """Hand over group leadership while holding ``_teardown_lock`` and ``_turning_off``."""
+        if self._announcing:
+            return
         live_members = pool.get_members(self.entity_id)
         if not live_members:
             LOGGER.debug("%s: the group was already handed on; nothing to do", self.entity_id)

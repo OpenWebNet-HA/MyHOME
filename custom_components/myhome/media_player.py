@@ -945,29 +945,36 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
             await self._async_wake_zone()
             await self._apply_default_source()
 
+    async def _async_handle_announcing_turn_off(self, from_bus: bool) -> None:
+        """Silence this room locally during an announcement without touching the decoder."""
+        self._cancel_pending_off()
+        self._clear_wake_echo()
+        self._parked = False
+        self._wake_pending = False
+        self._announce_hold_state = None
+        self._attr_state = MediaPlayerState.OFF
+        runtime = self._runtime_data
+        if runtime is not None and runtime.announcement_coordinator is not None:
+            runtime.announcement_coordinator.record_external_off(self.entity_id)
+        if not from_bus:
+            await self._gateway_handler.send(OWNSoundCommand.turn_off(self._where))
+        self.async_write_ha_state()
+
     async def _async_handle_turn_off(self, from_bus: bool = False) -> None:
         """Coordinated turn-off sequence for zones, groups, and decoders."""
         self._cancel_auto_off()
         if self._turning_off:
             return
         if self._announcing:
-            self._cancel_pending_off()
-            self._clear_wake_echo()
-            self._parked = False
-            self._wake_pending = False
-            self._announce_hold_state = None
-            self._attr_state = MediaPlayerState.OFF
-            runtime = self._runtime_data
-            if runtime is not None and runtime.announcement_coordinator is not None:
-                runtime.announcement_coordinator.record_external_off(self.entity_id)
-            if not from_bus:
-                await self._gateway_handler.send(OWNSoundCommand.turn_off(self._where))
-            self.async_write_ha_state()
+            await self._async_handle_announcing_turn_off(from_bus)
             return
         self._turning_off = True
         try:
             self._clear_wake_echo()
             async with self._teardown_lock:
+                if self._is_announcing():
+                    await self._async_handle_announcing_turn_off(from_bus)
+                    return
                 # A leader that goes off while rooms are still listening hands the
                 # group on instead of stopping it (same path as unjoin). A parked
                 # group is silent already: turning its leader off is the "I want

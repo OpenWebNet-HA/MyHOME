@@ -162,6 +162,10 @@ class ZoneBase(MyHOMEEntity, MediaPlayerEntity):
         self._wake_off_pending = False
         self._wake_off_sent_at = None
 
+    def _is_announcing(self) -> bool:
+        """Return True while an announcement holds this zone (re-evaluated across awaits)."""
+        return self._announcing
+
     # ── Hooks implemented further up the chain ────────────────────────────────
     # A lower layer calls these; the layer that owns them sits above it, so they
     # are declared here where every layer can see them. mypy checks each override
