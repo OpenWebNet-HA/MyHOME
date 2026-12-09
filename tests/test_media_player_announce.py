@@ -3322,7 +3322,7 @@ async def test_audit2_finding2_fast_media_fail_cancels_prepare_futures_and_rolls
         await coord._async_prepare_bus(
             AnnouncementRequest(target_zones=("media_player.zone_11",), media_content_id="x"),
             z11,
-            [z11],
+            [("media_player.zone_11", z11)],
             {
                 "media_player.zone_11": ZoneAnnouncementSnapshot(
                     "media_player.zone_11", "11", "1", False, False, False, 1, None, False, None
@@ -4951,5 +4951,315 @@ async def test_audit3_normalize_ma_host_rejects_localhost_when_loopback_disallow
         data={"url": "http://localhost:8095"},
     ).add_to_hass(hass)
     assert "localhost" in _trusted_ma_hosts(hass)
+
+
+@pytest.mark.asyncio
+async def test_round3_announcing_rechecked_inside_teardown_lock(
+    hass: HomeAssistant,
+) -> None:
+    """PR #1079 Round-3 HIGH #1: _announcing is re-checked after acquiring _teardown_lock."""
+    gw, runtime, pool, coord = _make_announce_env(
+        hass, decoders={"media_player.dec1": 1, "media_player.dec2": 2}
+    )
+    z11 = _create_test_zone(hass, gw, runtime, "11", "media_player.zone_11")
+    z21 = _create_test_zone(hass, gw, runtime, "21", "media_player.zone_21")
+    z31 = _create_test_zone(hass, gw, runtime, "31", "media_player.zone_31")
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    hass.states.async_set("media_player.dec2", MediaPlayerState.IDLE)
+
+    await pool.claim("media_player.zone_11", preferred_source=1, environment="1")
+    await pool.add_member("media_player.zone_11", "media_player.zone_21", environment="2")
+    z11._active_decoder = "media_player.dec1"
+    z11._attr_state = MediaPlayerState.ON
+    z21._attr_state = MediaPlayerState.ON
+
+    # (a) _async_handle_turn_off suspended on _teardown_lock when announcement starts:
+    #     must run announcing external-off path, NOT stop borrowed decoder, and reset _turning_off.
+    stop_spy = AsyncMock()
+    gw.send.reset_mock()
+    with patch.object(z11, "_async_stop_decoder", stop_spy):
+        async with z11._teardown_lock:
+            off_task = asyncio.create_task(z11.async_turn_off())
+            await asyncio.sleep(0)
+            assert z11._turning_off is True
+            z11._announcing = True
+            z11._announce_hold_state = MediaPlayerState.PAUSED
+        await off_task
+    assert z11._turning_off is False
+    assert z11._attr_state == MediaPlayerState.OFF
+    assert z11._announce_hold_state is None
+    assert "media_player.zone_11" in coord._externally_turned_off
+    assert stop_spy.await_count == 0
+    assert pool.get_decoder_owner("media_player.dec1") == "media_player.zone_11"
+    assert [str(c.args[0]) for c in gw.send.call_args_list] == ["*16*13*11##"]
+    z11._announcing = False
+    z11._attr_state = MediaPlayerState.ON
+    coord._externally_turned_off.clear()
+
+    # (b) _async_park_group suspended on _teardown_lock when announcement starts:
+    #     must wait without pre-setting _turning_off and return without parking or sending turn_off.
+    gw.send.reset_mock()
+    async with z11._teardown_lock:
+        park_task = asyncio.create_task(z11._async_park_group())
+        await asyncio.sleep(0)
+        assert not park_task.done()
+        assert z11._turning_off is False
+        z11._announcing = True
+    await park_task
+    assert z11._turning_off is False
+    assert z11._parked is False
+    assert z21._parked is False
+    assert gw.send.call_count == 0
+    z11._announcing = False
+
+    # (c) _async_hand_over_leadership suspended on _teardown_lock when announcement starts:
+    #     must return inside _async_hand_over_leadership_locked without transferring or turning off.
+    gw.send.reset_mock()
+    async with z11._teardown_lock:
+        handover_task = asyncio.create_task(
+            z11._async_hand_over_leadership(pool, ["media_player.zone_21"])
+        )
+        await asyncio.sleep(0)
+        assert z11._turning_off is True
+        z11._announcing = True
+    await handover_task
+    assert z11._turning_off is False
+    assert pool.get_decoder_owner("media_player.dec1") == "media_player.zone_11"
+    assert gw.send.call_count == 0
+    z11._announcing = False
+
+    # (d) async_join_players suspended on _teardown_lock stack when announcement starts on self
+    #     or on a joining member: must return without mutating pool or waking members.
+    await pool.release("media_player.zone_11")
+    z11._active_decoder = None
+    gw.send.reset_mock()
+    async with z11._teardown_lock:
+        join_task = asyncio.create_task(z11.async_join_players(["media_player.zone_31"]))
+        await asyncio.sleep(0)
+        z11._announcing = True
+    await join_task
+    assert pool.get_members("media_player.zone_11") == []
+    assert z31._attr_state == MediaPlayerState.OFF
+    assert gw.send.call_count == 0
+    z11._announcing = False
+
+    async with z31._teardown_lock:
+        join_member_task = asyncio.create_task(z11.async_join_players(["media_player.zone_31"]))
+        await asyncio.sleep(0)
+        z31._announcing = True
+    await join_member_task
+    assert pool.get_members("media_player.zone_11") == []
+    assert z31._attr_state == MediaPlayerState.OFF
+    assert gw.send.call_count == 0
+    z31._announcing = False
+
+
+@pytest.mark.asyncio
+async def test_round3_detached_and_ext_off_parked_zones_clear_parked_state(
+    hass: HomeAssistant,
+) -> None:
+    """PR #1079 Round-3 MEDIUM #2: externally turned-off and detached parked zones clear _parked -> OFF."""
+    gw, runtime, pool, coord = _make_announce_env(
+        hass, decoders={"media_player.dec1": 1, "media_player.dec2": 2}
+    )
+    opts = {"source_1_name": "Dec1", "source_2_name": "Dec2"}
+    z11 = _create_test_zone(hass, gw, runtime, "11", "media_player.zone_11")
+    z12 = _create_test_zone(hass, gw, runtime, "12", "media_player.zone_12")
+    z21 = _create_test_zone(hass, gw, runtime, "21", "media_player.zone_21")
+    for z in (z11, z12, z21):
+        z.platform.config_entry.options = opts
+
+    # (a) restore=True + external turn-off of parked group leader z11:
+    #     z11 must NOT be left with _parked=True (ghost IDLE), while surviving parked member z21 stays parked.
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    hass.states.async_set("media_player.dec2", MediaPlayerState.IDLE)
+    await pool.claim("media_player.zone_11", preferred_source=1, environment="1")
+    await pool.add_member("media_player.zone_11", "media_player.zone_21", environment="2")
+    z11._active_decoder = "media_player.dec1"
+    z11._attr_state = MediaPlayerState.OFF
+    z21._attr_state = MediaPlayerState.OFF
+    z11._parked = True
+    z21._parked = True
+
+    async def _ext_turn_off_z11(*_args: Any, **_kwargs: Any) -> None:
+        await z11.async_turn_off()
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", side_effect=_ext_turn_off_z11),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_11",),
+                media_content_id="https://cdn.example.com/park_ext_off.mp3",
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+    assert z11._parked is False
+    assert z11._wake_pending is False
+    assert z11._attr_state == MediaPlayerState.OFF
+    assert z11.state == MediaPlayerState.OFF
+    assert pool.get_decoder_owner("media_player.dec1") == "media_player.zone_21"
+    assert z21._parked is True
+    assert z21.state == MediaPlayerState.IDLE
+    await pool.release("media_player.zone_21")
+    z21._parked = False
+
+    # (b) restore=False + parked co-env zone z12 on dec2 detached via rerouted_other_dec_resolved:
+    #     z12 must clear _parked and _wake_pending so it reports OFF instead of ghost IDLE.
+    await pool.claim("media_player.zone_12", preferred_source=2, environment="1")
+    z12._active_decoder = "media_player.dec2"
+    z12._attr_state = MediaPlayerState.OFF
+    z12._attr_source = "Dec2"
+    z12._parked = True
+    z12._wake_pending = True
+    z11._attr_state = MediaPlayerState.OFF
+    z11._attr_source = "Dec2"
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", AsyncMock()),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_11",),
+                media_content_id="https://cdn.example.com/park_norestore.mp3",
+                lead_in_ms=0,
+                restore=False,
+            )
+        )
+    assert pool.get_decoder_owner("media_player.dec2") is None
+    assert z12._active_decoder is None
+    assert z12._parked is False
+    assert z12._wake_pending is False
+    assert z12.state == MediaPlayerState.OFF
+    for z in (z11, z12, z21):
+        z._cancel_auto_off()
+
+
+@pytest.mark.asyncio
+async def test_round3_live_rename_before_prepare_bus_avoids_keyerror_and_silences_renamed_zone(
+    hass: HomeAssistant,
+) -> None:
+    """PR #1079 Round-3 MEDIUM #3: live rename between snapshot and _async_prepare_bus works cleanly."""
+    gw, runtime, pool, coord = _make_announce_env(hass, decoders={"media_player.dec1": 1})
+    opts = {"source_1_name": "Dec1", "source_3_name": "FM Radio"}
+    z11 = _create_test_zone(hass, gw, runtime, "11", "media_player.zone_11")
+    z12 = _create_test_zone(hass, gw, runtime, "12", "media_player.zone_12")
+    z21 = _create_test_zone(hass, gw, runtime, "21", "media_player.zone_21")
+    for z in (z11, z12, z21):
+        z.platform.config_entry.options = opts
+
+    # z11 (Env 1, OFF, target), z12 (Env 1, ON, co-env FM Radio), z21 (Env 2, ON, owning playing dec1 -> silenced)
+    hass.states.async_set(
+        "media_player.dec1",
+        MediaPlayerState.IDLE,
+        {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.STOP)},
+    )
+    await pool.claim("media_player.zone_21", preferred_source=1, environment="2")
+    z21._active_decoder = "media_player.dec1"
+    z21._attr_state = MediaPlayerState.ON
+    z21._attr_source = "Dec1"
+    hass.states.async_set(
+        "media_player.dec1",
+        MediaPlayerState.PLAYING,
+        {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.STOP)},
+    )
+    z11._attr_state = MediaPlayerState.OFF
+    z11._attr_source = "FM Radio"
+    z11._attr_volume_level = 0.2
+    z12._attr_state = MediaPlayerState.ON
+    z12._attr_source = "FM Radio"
+
+    renamed_before_prepare = False
+    observed_mid_prepare: dict[str, Any] = {}
+
+    async def _rename_during_pre_prepare_stop(
+        domain: str, service: str, data: Any = None, **_kw: Any
+    ) -> None:
+        nonlocal renamed_before_prepare
+        if domain == "media_player" and service == "media_stop" and not renamed_before_prepare:
+            renamed_before_prepare = True
+            # Rename target z11, co-env z12, AND temporarily_silenced z21 BEFORE _async_prepare_bus!
+            for old_id, new_id, zone in (
+                ("media_player.zone_11", "media_player.kitchen_new", z11),
+                ("media_player.zone_12", "media_player.dining_new", z12),
+                ("media_player.zone_21", "media_player.lounge_new", z21),
+            ):
+                runtime.media_players.pop(old_id, None)
+                zone.entity_id = new_id
+                runtime.media_players[new_id] = zone
+                await pool.rename_zone(old_id, new_id)
+            hass.states.async_set(
+                "media_player.dec1",
+                MediaPlayerState.IDLE,
+                {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.STOP)},
+            )
+
+    async def _observe_after_prepare(*_args: Any, **_kwargs: Any) -> None:
+        observed_mid_prepare["frames"] = [str(c.args[0]) for c in gw.send.call_args_list]
+        observed_mid_prepare["z12_source"] = z12._attr_source
+        observed_mid_prepare["z11_vol"] = z11._attr_volume_level
+
+    gw.send.reset_mock()
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch(
+            "homeassistant.core.ServiceRegistry.async_call",
+            side_effect=_rename_during_pre_prepare_stop,
+        ),
+        patch.object(coord, "_async_wait_for_playback", side_effect=_observe_after_prepare),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_11",),
+                media_content_id="https://cdn.example.com/pre_prepare_rename.mp3",
+                volume=0.8,
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+
+    assert renamed_before_prepare is True
+    # Prepare silenced renamed z21 (where 21), woke renamed z11 (where 11), routed Env 1 to Dec1,
+    # updated renamed co-env z12 source label, and applied volume 0.8 -> hw 25!
+    prep_frames = observed_mid_prepare["frames"]
+    assert "*16*13*21##" in prep_frames
+    assert "*16*3*11##" in prep_frames
+    assert "*16*3*111##" in prep_frames
+    assert "*#16*11*#1*25##" in prep_frames
+    assert observed_mid_prepare["z12_source"] == "Dec1"
+
+    # Restore turned renamed z11 back OFF, restored original volume 0.2 (hw 6) and FM Radio,
+    # woke renamed z21 back ON, and kept pool ownership on lounge_new!
+    all_frames = [str(c.args[0]) for c in gw.send.call_args_list]
+    assert "*16*3*113##" in all_frames
+    assert "*#16*11*#1*6##" in all_frames
+    assert "*16*3*21##" in all_frames
+    assert z11._attr_state == MediaPlayerState.OFF
+    assert z11._attr_source == "FM Radio"
+    assert z11._attr_volume_level == 0.2
+    assert z12._attr_source == "FM Radio"
+    assert z21._attr_state == MediaPlayerState.ON
+    assert pool.get_decoder_owner("media_player.dec1") == "media_player.lounge_new"
+    assert all(not z._announcing for z in (z11, z12, z21))
+    for z in (z11, z12, z21):
+        z._cancel_auto_off()
+
 
 
