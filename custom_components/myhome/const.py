@@ -1,10 +1,13 @@
 """Constants for the MyHome component."""
+from __future__ import annotations
+
 import logging
 import re
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.const import Platform
+from homeassistant.util.hass_dict import HassKey
 
 from .where_grammar import (
     area_of_where as area_of_where,
@@ -16,6 +19,11 @@ from .where_grammar import (
     normalize_where as normalize_where,
 )
 
+if TYPE_CHECKING:
+    import aiohttp
+
+    from .media_player_announce import MyHOMEAnnounceAudioView
+
 LOGGER = logging.getLogger(__package__)
 DOMAIN = "myhome"
 
@@ -26,6 +34,14 @@ ATTR_ACTION = "action"
 INTEGRATION_VERSION = "2.1.0b1"
 # hass.data[DOMAIN] key holding the OWNd version resolved off the event loop
 DATA_OWND_VERSION = "_ownd_version"
+# Typed HassKey holding the singleton ephemeral announcement HTTP view
+DATA_ANNOUNCE_AUDIO_VIEW: HassKey[MyHOMEAnnounceAudioView] = HassKey(
+    f"{DOMAIN}_announce_audio_view"
+)
+# Typed HassKey holding the SSRF-hardened external aiohttp ClientSession
+DATA_ANNOUNCE_HTTP_SESSION: HassKey[aiohttp.ClientSession] = HassKey(
+    f"{DOMAIN}_announce_http_session"
+)
 
 
 @lru_cache(maxsize=1)
@@ -272,6 +288,15 @@ SERVICE_TUNER_SEEK_UP = "tuner_seek_up"
 SERVICE_TUNER_SEEK_DOWN = "tuner_seek_down"
 SERVICE_TUNER_SET_FREQUENCY = "tuner_set_frequency"
 SERVICE_TUNER_STORE_STATION = "tuner_store_station"
+SERVICE_ANNOUNCE = "announce"
+
+# ── Audio announcements (MEDIA_ANNOUNCE & myhome.announce) ──────────────────
+DEFAULT_ANNOUNCE_TIMEOUT = 60.0        # max seconds to wait for announcement playback
+DEFAULT_ANNOUNCE_LEAD_IN_MS = 500      # ms of leading silence for warm DAC/Cast unmute
+COLD_ANNOUNCE_LEAD_IN_MS = 1800        # ms of leading silence when waking a cold/standby decoder
+DEFAULT_RELAY_SETTLE_DELAY = 0.5       # s after final bus ACK for F441M relay unmute
+MAX_PENDING_ANNOUNCEMENTS = 5          # bounded per-gateway announcement FIFO queue
+ANNOUNCE_COALESCE_WINDOW = 0.05        # s window to merge concurrent tts.speak targets
 
 # Default source per environment. The F441M routes per output and an output
 # serves one environment, so a default belongs to an environment, not to a

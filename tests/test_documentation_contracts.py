@@ -402,8 +402,16 @@ def _resolve_templates_for_schema(
                 "transition",
             }:
                 return 20.0
-            if field_key in {"min_motor_pulse"}:
+            if field_key in {"min_motor_pulse", "volume"}:
                 return 0.5
+            if field_key == "lead_in_ms":
+                return 500
+            if field_key == "timeout":
+                return 60.0
+            if field_key == "restore":
+                return True
+            if field_key == "tts_entity":
+                return "tts.sample_tts"
             if field_key == "frequency":
                 return 98.5
             if field_key in {"hours"}:
@@ -1367,3 +1375,154 @@ def test_gate7_packaging_metadata_drift_and_autofix(
     checker2 = verify_ha.StandardsChecker()
     verify_ha.check_packaging_metadata_rule(checker2, root_dir=tmp_path)
     assert checker2.errors == []
+
+
+async def test_announce_blueprint_recipe8_templates_and_doc_anchors(
+    hass: HomeAssistant,
+    tmp_path: Path,
+) -> None:
+    """Render doorbell blueprint + Recipe 8 Jinja templates against live myhome.announce schema & verify anchors."""
+    from homeassistant.helpers.template import Template
+
+    entry = await _setup_entry_with_services(hass, tmp_path)
+    try:
+        announce_schema = hass.services._services[DOMAIN]["announce"].schema
+        assert announce_schema is not None
+
+        # 1. Render doorbell_audio_announcement.yaml across TTS, cleared/empty box inputs, and media modes
+        bp_path = REPO_ROOT / "blueprints" / "automation" / "myhome" / "doorbell_audio_announcement.yaml"
+        bp_doc = yaml.load(bp_path.read_text(encoding="utf-8"), Loader=_DocYamlLoader)
+        variables_def = bp_doc["variables"]
+        data_tpl = bp_doc["actions"][0]["data"]
+
+        def _render_bp(**overrides: Any) -> dict[str, Any]:
+            inputs: dict[str, Any] = {
+                "entrance_where": "",
+                "announcement_mode": "tts",
+                "tts_entity": "",
+                "language": "en",
+                "tts_language": "",
+                "custom_message": "",
+                "pre_announce_url": "",
+                "media_content_id": "",
+                "volume": 0.65,
+                "lead_in_ms": 500,
+                "restore": True,
+                "timeout": 60,
+            }
+            inputs.update(overrides)
+            ctx: dict[str, Any] = {
+                "entrance_filter": inputs["entrance_where"],
+                "mode_val": inputs["announcement_mode"],
+                "tts_entity_val": inputs["tts_entity"],
+                "lang": inputs["language"],
+                "tts_language_val": inputs["tts_language"],
+                "custom_message_val": inputs["custom_message"],
+                "pre_announce_val": inputs["pre_announce_url"],
+                "media_id_val": inputs["media_content_id"],
+                "volume_val": inputs["volume"],
+                "lead_in_ms_val": inputs["lead_in_ms"],
+                "restore_val": inputs["restore"],
+                "timeout_val": inputs["timeout"],
+                "i18n": variables_def["i18n"],
+            }
+            ctx["resolved_message"] = Template(
+                variables_def["resolved_message"], hass
+            ).async_render(ctx, parse_result=False)
+            rendered = Template(data_tpl, hass).async_render(ctx, parse_result=True)
+            assert isinstance(rendered, dict)
+            validated = announce_schema(
+                {"entity_id": "media_player.living_room_sound", **rendered}
+            )
+            assert isinstance(validated, dict)
+            return rendered
+
+        # Default TTS mode (nl) + optional fields
+        tts_out = _render_bp(
+            language="nl",
+            tts_entity="tts.piper",
+            tts_language="nl-NL",
+            pre_announce_url="/local/chime.mp3",
+        )
+        assert tts_out["message"] == "Er staat iemand aan de voordeur."
+        assert tts_out["tts_entity"] == "tts.piper"
+        assert tts_out["language"] == "nl-NL"
+        assert tts_out["pre_announce_url"] == "/local/chime.mp3"
+
+        # Cleared/empty/None box inputs must NOT raise TemplateError and must fall back cleanly
+        cleared_out = _render_bp(volume="", lead_in_ms="", restore=None, timeout="")
+        assert cleared_out["volume"] == 0.65
+        assert cleared_out["lead_in_ms"] == 500
+        assert cleared_out["restore"] is True
+        assert cleared_out["timeout"] == 60
+
+        # Media-only mode must omit message, tts_entity, language, AND pre_announce_url
+        media_out = _render_bp(
+            announcement_mode="media",
+            media_content_id=" /local/doorbell.mp3 ",
+            tts_entity="tts.piper",
+            tts_language="en-US",
+            pre_announce_url="/local/chime.mp3",
+        )
+        assert media_out["media_content_id"] == "/local/doorbell.mp3"
+        assert "message" not in media_out
+        assert "tts_entity" not in media_out
+        assert "language" not in media_out
+        assert "pre_announce_url" not in media_out
+
+        # 2. Render Lovelace Recipe 8 (send_house_announcement) from docs/configuration/lovelace_recipes.md
+        recipes_md = (REPO_ROOT / "docs" / "configuration" / "lovelace_recipes.md").read_text(
+            encoding="utf-8"
+        )
+        recipe8_blocks = [
+            doc
+            for loc, _, doc in _extract_yaml_documents()
+            if "lovelace_recipes.md" in loc
+            and isinstance(doc, dict)
+            and "send_house_announcement" in doc
+        ]
+        assert len(recipe8_blocks) == 1
+        seq = recipe8_blocks[0]["send_house_announcement"]["sequence"]
+        r8_vars = seq[0]["variables"]
+        r8_action = seq[2]
+
+        hass.states.async_set("input_text.intercom_message", "Dinner is ready")
+        hass.states.async_set("input_number.intercom_volume", "unknown")
+        hass.states.async_set("input_boolean.intercom_living_room", "on")
+        hass.states.async_set("input_boolean.intercom_kitchen", "on")
+        hass.states.async_set("input_boolean.intercom_hallway", "off")
+
+        r8_ctx: dict[str, Any] = {}
+        r8_ctx["text"] = Template(r8_vars["text"], hass).async_render(r8_ctx, parse_result=False)
+        r8_ctx["targets"] = Template(r8_vars["targets"], hass).async_render(
+            r8_ctx, parse_result=True
+        )
+        r8_payload: dict[str, Any] = {
+            "entity_id": Template(r8_action["target"]["entity_id"], hass).async_render(
+                r8_ctx, parse_result=True
+            ),
+        }
+        for k, v in r8_action["data"].items():
+            r8_payload[k] = (
+                Template(v, hass).async_render(r8_ctx, parse_result=True)
+                if isinstance(v, str) and "{{" in v
+                else v
+            )
+        validated_r8 = announce_schema(r8_payload)
+        assert validated_r8["volume"] == 0.65
+        assert validated_r8["message"] == "Dinner is ready"
+
+        # 3. Verify explicit GitHub anchors referenced by media_player.md exist in target docs
+        media_md = (REPO_ROOT / "docs" / "configuration" / "media_player.md").read_text(
+            encoding="utf-8"
+        )
+        known_md = (REPO_ROOT / "docs" / "configuration" / "known_limitations.md").read_text(
+            encoding="utf-8"
+        )
+        assert "(lovelace_recipes.md#recipe-8-house-intercom-panel)" in media_md
+        assert '<a id="recipe-8-house-intercom-panel"></a>' in recipes_md
+        assert "(known_limitations.md#sound-system-who-16-who-22)" in media_md
+        assert '<a id="sound-system-who-16-who-22"></a>' in known_md
+    finally:
+        await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()

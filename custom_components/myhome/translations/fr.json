@@ -647,6 +647,56 @@
           "description": "L'adresse MAC de la passerelle (facultatif ; passerelle principale par défaut)."
         }
       }
+    },
+    "announce": {
+      "name": "Diffuser une annonce audio",
+      "description": "Diffuse un message de synthèse vocale (TTS) ou un extrait audio sur une ou plusieurs zones audio MyHOME, avec en option un carillon fusionné en un seul flux continu, puis restaure atomiquement l'alimentation des amplificateurs, les sources de la matrice, les volumes et les groupes.",
+      "fields": {
+        "message": {
+          "name": "Message",
+          "description": "Texte à synthétiser par synthèse vocale (mutuellement exclusif avec media_content_id)."
+        },
+        "tts_entity": {
+          "name": "Entité TTS",
+          "description": "Entité de synthèse vocale pour générer le message (requise lorsque message est défini et qu'aucun moteur TTS par défaut n'est configuré)."
+        },
+        "language": {
+          "name": "Langue",
+          "description": "Langue facultative transmise au moteur TTS (ex. fr-FR, en-US)."
+        },
+        "tts_options": {
+          "name": "Options TTS",
+          "description": "Options facultatives spécifiques au moteur TTS (par exemple le nom de la voix)."
+        },
+        "media_content_id": {
+          "name": "Identifiant de contenu média",
+          "description": "URL audio, chemin /local/... ou URI media-source:// à lire (mutuellement exclusif avec message)."
+        },
+        "media_content_type": {
+          "name": "Type de contenu média",
+          "description": "Type MIME ou type de contenu Home Assistant pour media_content_id."
+        },
+        "pre_announce_url": {
+          "name": "URL du carillon de pré-annonce",
+          "description": "URL de carillon facultative, chemin /local/... ou URI media-source:// fusionné avant l'annonce en un seul flux."
+        },
+        "volume": {
+          "name": "Volume de l'annonce",
+          "description": "Volume temporaire des amplificateurs (0,0–1,0) appliqué aux zones ciblées pendant l'annonce."
+        },
+        "restore": {
+          "name": "Restaurer l'état précédent",
+          "description": "Restaure l'alimentation des amplificateurs, les sources de la matrice, les volumes et les groupes d'avant l'annonce après la lecture."
+        },
+        "lead_in_ms": {
+          "name": "Silence d'amorce",
+          "description": "Silence initial facultatif (0–2000 ms ; automatique 500 ms à chaud / 1800 ms à froid si omis) inséré avant le carillon ou la voix lors de la fusion audio afin que le réveil de la sortie DAC réseau/Cast ne coupe jamais le début de l'annonce."
+        },
+        "timeout": {
+          "name": "Délai maximal de lecture",
+          "description": "Nombre maximal de secondes d'attente de la fin de l'annonce avant de restaurer l'état matériel (5–300 s)."
+        }
+      }
     }
   },
   "issues": {
@@ -1191,6 +1241,33 @@
     },
     "bus_recording_io_error": {
       "message": "Impossible de démarrer l'enregistrement de trace du bus en raison d'une erreur d'E/S disque ; vérifiez les permissions et l'espace disque disponible"
+    },
+    "announce_no_target_zones": {
+      "message": "Aucune zone audio MyHOME valide n'a été sélectionnée ; les sources tuner FM ne peuvent pas diffuser d'annonces"
+    },
+    "announce_no_decoders": {
+      "message": "Aucun décodeur de streaming n'est configuré sur {entry_title} ; associez au moins un décodeur dans les options de l'intégration pour activer les annonces"
+    },
+    "announce_invalid_source": {
+      "message": "Indiquez soit message soit media_content_id, mais pas les deux"
+    },
+    "announce_queue_full": {
+      "message": "La file d'annonces est pleine ({max_pending} annonces en attente) ; réessayez une fois l'annonce en cours terminée"
+    },
+    "announce_bus_unreachable": {
+      "message": "{entity_id} : impossible de transmettre les commandes d'annonce sur le bus SCS ; vérifiez la connexion à la passerelle"
+    },
+    "announce_tts_unavailable": {
+      "message": "Impossible de résoudre l'audio de synthèse vocale pour {entity_id} : {error}"
+    },
+    "announce_invalid_media_url": {
+      "message": "URL audio d'annonce invalide pour {entity_id} : {error}"
+    },
+    "announce_media_prepare_failed": {
+      "message": "Impossible de préparer l'audio de l'annonce pour {entity_id} : {error}"
+    },
+    "announce_no_compatible_decoders": {
+      "message": "Aucun décodeur compatible avec le streaming n'est disponible sur la passerelle {gateway} pour l'annonce."
     }
   },
   "entity": {

@@ -124,7 +124,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         validated before any of them is touched.
         """
         runtime = self._runtime_data
-        if runtime is None:
+        if runtime is None or self._announcing:
             return
 
         pool = self._get_pool()
@@ -167,9 +167,13 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                 zone_ent = self if zone_id == self.entity_id else runtime.media_players.get(zone_id)
                 if zone_ent is not None:
                     await stack.enter_async_context(zone_ent._teardown_lock)
+            if self._is_announcing():
+                return
             current_members = set(pool.get_members(self.entity_id))
             desired_members = current_members | requested_members
             self._validate_join_members(runtime, desired_members)
+            if any(runtime.media_players[m]._announcing for m in desired_members):
+                return
 
             # Book the whole group in one step. The pool checks every member's
             # environment before it changes anything, so a refused join leaves
@@ -201,7 +205,10 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         # orphaned rooms are powered off even if a blocking stop is cancelled.
         try:
             for decoder_id in change.released:
-                if pool.get_decoder_owner(decoder_id) is None:
+                if (
+                    pool.get_decoder_owner(decoder_id) is None
+                    and not pool.is_borrowed(decoder_id)
+                ):
                     await self._async_stop_decoder(decoder_id)
         finally:
             # change.left is always empty via this additive call (desired_members
@@ -258,7 +265,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         deselecting the group leader gives a short gap"); do not try to hide it
         here.
         """
-        if self._turning_off:
+        if self._turning_off or self._announcing:
             return  # a second OFF (HA plus the bus echo) while the first is handing over
         self._turning_off = True
         try:
@@ -271,6 +278,8 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         self, pool: DecoderPool, members: list[str], from_bus: bool = False
     ) -> None:
         """Hand over group leadership while holding ``_teardown_lock`` and ``_turning_off``."""
+        if self._announcing:
+            return
         live_members = pool.get_members(self.entity_id)
         if not live_members:
             LOGGER.debug("%s: the group was already handed on; nothing to do", self.entity_id)
@@ -325,7 +334,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         group right before becoming a new leader elsewhere.
         """
         pool = self._get_pool()
-        if not pool:
+        if not pool or self._announcing:
             return
         runtime = self._runtime_data
         members = pool.get_members(self.entity_id)
@@ -423,6 +432,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                 pool is None
                 or self._turning_off
                 or self._dropping_decoder
+                or self._announcing
                 or self._attr_state == MediaPlayerState.OFF
                 or self._wake_pending
                 or not pool.get_members(self.entity_id)
@@ -556,7 +566,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         self, pool: DecoderPool, source_num: int, environment: str
     ) -> None:
         """Drop this leader from its streaming session when its source changes on the bus."""
-        if self._turning_off or self._dropping_decoder:
+        if self._turning_off or self._dropping_decoder or self._announcing:
             return
         self._dropping_decoder = True
         try:
@@ -571,7 +581,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         self, pool: DecoderPool, source_num: int, environment: str
     ) -> None:
         """Execute leader source-change drop while holding ``_teardown_lock``."""
-        if self._turning_off:
+        if self._turning_off or self._announcing:
             return
         runtime = self._runtime_data
         members = pool.get_members(self.entity_id)
@@ -714,7 +724,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
 
     async def _async_auto_join_active_stream(self) -> None:
         """Auto-join an active streaming group when this room turns on or adjusts volume."""
-        if self._auto_joining:
+        if self._auto_joining or self._announcing:
             return
         self._auto_joining = True
         try:
@@ -752,7 +762,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                 return
 
             decoder_id = pool.get_decoder_for_source(source_num)
-            if decoder_id is None:
+            if decoder_id is None or pool.is_borrowed(decoder_id):
                 return
 
             leader_id = pool.get_decoder_owner(decoder_id)
@@ -764,6 +774,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                 leader_ent is None
                 or leader_ent._turning_off
                 or leader_ent._dropping_decoder
+                or leader_ent._announcing
             ):
                 return
 

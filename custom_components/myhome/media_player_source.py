@@ -155,7 +155,7 @@ class ZoneSourceLayer(ZoneBase):
         instance a decoder slot saved as ``0`` by an older options form), or
         the zone has no routing address (see :func:`routing_address`).
         """
-        if not 1 <= source_num <= CONF_SOURCE_SLOTS:
+        if isinstance(source_num, bool) or not 1 <= source_num <= CONF_SOURCE_SLOTS:
             return None
         route = routing_address(self._where, source_num)
         if route is None:
@@ -349,6 +349,8 @@ class ZoneSourceLayer(ZoneBase):
                 zone has no routing address (environment 0, or not a two-digit
                 amplifier), or another zone of the environment is streaming.
         """
+        if self._announcing:
+            return
         source_num = self._source_number(source)
         if source_num is None:
             raise HomeAssistantError(

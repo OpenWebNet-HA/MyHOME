@@ -28,6 +28,7 @@ from .const import (
     CONF_PLATFORMS,
     CONF_REAPPLY_ACTUATOR_LOCKS,
     CONF_WORKER_COUNT,
+    DATA_ANNOUNCE_AUDIO_VIEW,
     DATA_OWND_VERSION,
     DOMAIN,
     INTEGRATION_VERSION,
@@ -42,6 +43,10 @@ from .discovery import install_removed_entity_companion_pruner
 from .expose import ExposeManager
 from .gateway import MyHOMEGatewayHandler, command_session_limit
 from .legacy_yaml import load_legacy_myhome_yaml
+from .media_player_announce import (
+    async_close_announce_http_session,
+    async_register_announce_audio_view,
+)
 from .migrate import migrate_entry_and_registries, prune_stale_devices
 from .services import async_setup_services
 from .thermo_switch import load_thermo_switch_subentries
@@ -230,6 +235,7 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
 
     from .websocket import async_setup_websocket_api
     async_setup_websocket_api(hass)
+    async_register_announce_audio_view(hass)
     await _async_register_frontend(hass)
     await async_setup_services(hass)
 
@@ -532,6 +538,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> b
 
     runtime = getattr(entry, "runtime_data", None)
     if isinstance(runtime, MyHOMERuntimeData):
+        if runtime.announcement_coordinator is not None:
+            await runtime.announcement_coordinator.async_stop()
         if runtime.expose_manager is not None:
             await runtime.expose_manager.async_stop()
         if runtime.decoder_pool:
@@ -541,8 +549,17 @@ async def async_unload_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> b
     if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         return False
 
-    hass.data.get(DOMAIN, {}).pop(entry.data.get(CONF_MAC), None)
+    domain_data = hass.data.get(DOMAIN, {})
+    domain_data.pop(entry.data.get(CONF_MAC), None)
     setattr(entry, "runtime_data", None)
+    if not any(
+        e.entry_id != entry.entry_id and e.state is ConfigEntryState.LOADED
+        for e in hass.config_entries.async_entries(DOMAIN)
+    ):
+        view = hass.data.get(DATA_ANNOUNCE_AUDIO_VIEW)
+        if view is not None:
+            view.clear()
+        await async_close_announce_http_session(hass)
 
     include_primary = getattr(entry, "disabled_by", None) is not None
     if not isinstance(runtime, MyHOMERuntimeData):

@@ -12,6 +12,7 @@ from typing import Any
 
 from homeassistant.core import callback
 
+from .const import CONF_SOURCE_SLOTS
 from .discovery import Address, KnownDevices
 from .sound_source import who22_source_id
 from .where_grammar import bus_interface_from_message
@@ -49,10 +50,13 @@ def routing_address(zone: str, source: int) -> str | None:
     on source 2 gives ``122``, and on source 1 ``121`` — exactly what a wall
     panel puts on the bus when it switches that room's source.
 
-    Returns ``None`` when the zone has no routing address: not a two-digit
-    amplifier (see :func:`zone_environment`), or environment 0 (amplifiers
-    ``01``-``09``), where ``10S`` is the source device address itself.
+    Returns ``None`` when the zone has no routing address: source outside
+    ``1..CONF_SOURCE_SLOTS``, not a two-digit amplifier (see
+    :func:`zone_environment`), or environment 0 (amplifiers ``01``-``09``),
+    where ``10S`` is the source device address itself.
     """
+    if isinstance(source, bool) or not 1 <= source <= CONF_SOURCE_SLOTS:
+        return None
     environment = zone_environment(zone)
     if environment is None or environment == "0":
         return None

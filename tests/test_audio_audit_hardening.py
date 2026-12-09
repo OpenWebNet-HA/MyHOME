@@ -428,6 +428,85 @@ async def test_ma_member_volume_zero_is_not_mute_and_can_be_raised(hass, mock_ga
         assert z["b"].is_volume_muted is False
 
 
+@pytest.mark.asyncio
+async def test_ma_sync_group_announcement_expands_leader_and_preserves_group(hass, mock_gateway):
+    """MA play_announcement on a group leader expands to all members with zero syncgroup dissolution."""
+    from homeassistant.components.media_player.const import (
+        ATTR_MEDIA_ANNOUNCE,
+        ATTR_MEDIA_EXTRA,
+        MediaPlayerEntityFeature,
+        MediaType,
+    )
+
+    from custom_components.myhome.media_player_announce import AnnouncementCoordinator
+
+    pool, z = _ma_setup(hass, mock_gateway)
+    runtime = z["a"].platform.config_entry.runtime_data
+    coord = AnnouncementCoordinator(hass, runtime, entry_title="MA Gateway")
+    runtime.announcement_coordinator = coord
+
+    assert z["a"].supported_features & MediaPlayerEntityFeature.MEDIA_ANNOUNCE
+
+    with patch("asyncio.sleep", return_value=None), patch(
+        "homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock
+    ):
+        await z["a"].async_play_media("music", "http://stream")
+        await z["a"].async_join_players(["media_player.b", "media_player.c"])
+        assert set(pool.get_members("media_player.a")) == {"media_player.b", "media_player.c"}
+
+    # MA sends announce=True to the group leader (with announce_volume 0..100)
+    z["a"]._attr_state = MediaPlayerState.ON
+    z["b"]._attr_state = MediaPlayerState.ON
+    z["c"]._attr_state = MediaPlayerState.ON
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+
+    played_targets: list[tuple[str, ...]] = []
+    orig_execute = coord._async_execute
+
+    async def _spy_execute(req):
+        played_targets.append(req.target_zones)
+        await orig_execute(req)
+
+    async def _svc(domain, service, data=None, blocking=False, **kwargs):
+        if domain == "media_player" and service == "play_media":
+            hass.states.async_set(
+                "media_player.dec1",
+                MediaPlayerState.PLAYING,
+                {"media_content_id": (data or {}).get("media_content_id")},
+            )
+            hass.loop.call_soon(hass.states.async_set, "media_player.dec1", MediaPlayerState.IDLE)
+
+    with (
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_COALESCE_WINDOW", 0.01),
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_IDLE_DEBOUNCE", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_TAIL_OUT_DELAY", 0.0),
+        patch("custom_components.myhome.media_player_announce.async_merge_audio_stream", AsyncMock(return_value=None)),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_svc),
+        patch.object(coord, "_async_execute", side_effect=_spy_execute),
+    ):
+        await z["a"].async_play_media(
+            MediaType.MUSIC,
+            "http://ma:8095/announce.mp3",
+            **{
+                ATTR_MEDIA_ANNOUNCE: True,
+                ATTR_MEDIA_EXTRA: {"announce_volume": 65, "pre_announce": True},
+            },
+        )
+
+    assert played_targets == [("media_player.a", "media_player.b", "media_player.c")]
+    # Group membership & decoder ownership remain completely intact after MA announcement
+    assert set(pool.get_members("media_player.a")) == {"media_player.b", "media_player.c"}
+    assert pool.get_assignment("media_player.a") == "media_player.dec1"
+    assert all(z[k]._attr_state == MediaPlayerState.ON for k in ("a", "b", "c"))
+    for zone in z.values():
+        zone._cancel_auto_off()
+
+
 # ── Options flow: the companion field ────────────────────────────────────────
 
 

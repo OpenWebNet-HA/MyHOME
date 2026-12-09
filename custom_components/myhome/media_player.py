@@ -96,10 +96,13 @@ from typing import Any
 
 import voluptuous as vol
 from homeassistant.components.media_player.const import (
+    ATTR_MEDIA_ANNOUNCE,
+    ATTR_MEDIA_EXTRA,
     MediaPlayerEntityFeature,
     MediaPlayerState,
+    MediaType,
 )
-from homeassistant.const import CONF_MAC, Platform
+from homeassistant.const import CONF_MAC, EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
@@ -123,8 +126,9 @@ from .const import (
     SERVICE_TUNER_STORE_STATION,
 )
 from .data import MyHOMEConfigEntry, get_runtime_data
-from .decoder_pool import EnvironmentBusyError
+from .decoder_pool import DecoderPool, EnvironmentBusyError
 from .discovery import Address, DeviceContext, PlatformDiscovery, prune_entity
+from .media_player_announce import AnnouncementCoordinator, is_music_assistant_announce
 from .media_player_decoder import DEFAULT_DECODER_FEED_LEVEL, decoder_feed_volume
 from .media_player_group import ZoneGroupLayer
 from .media_player_pool import (
@@ -189,6 +193,17 @@ async def async_setup_entry(
     ent_reg = er.async_get(hass)
     await pool.drop_unregistered(lambda entity_id: ent_reg.async_get(entity_id) is not None)
     runtime.decoder_pool = pool
+    coord = AnnouncementCoordinator(
+        hass, runtime, config_entry=config_entry, entry_title=config_entry.title
+    )
+    runtime.announcement_coordinator = coord
+
+    async def _async_stop_announcements(_event: Any) -> None:
+        await coord.async_stop()
+
+    config_entry.async_on_unload(
+        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _async_stop_announcements)
+    )
     if pool.has_unconfirmed:
 
         @callback
@@ -471,7 +486,13 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
             "parked": self._parked,
             "wake_pending": self._wake_pending,
             "status_seen": self._status_seen,
+            "announcing": self._announcing,
         }
+
+    def _has_announce_compatible_decoder(self, pool: DecoderPool) -> bool:
+        """Return True if at least one configured decoder can stream announcements."""
+        exclude = self._decoders_refusing(pool, MediaType.MUSIC) if self.hass else set()
+        return pool.has_compatible_decoder(exclude)
 
     @property
     def supported_features(self) -> MediaPlayerEntityFeature:
@@ -495,6 +516,8 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                 | MediaPlayerEntityFeature.NEXT_TRACK
                 | MediaPlayerEntityFeature.PREVIOUS_TRACK
             )
+            if self._has_announce_compatible_decoder(pool):
+                features |= MediaPlayerEntityFeature.MEDIA_ANNOUNCE
         return features
 
     async def async_added_to_hass(self) -> None:
@@ -503,6 +526,9 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         runtime = self._runtime_data
         if runtime is not None:
             runtime.media_players[self.entity_id] = self
+        pool = self._get_pool()
+        if pool is not None:
+            pool.clear_renamed_zone(self.entity_id)
         sync_multiple_audio_gateways(self.hass)
 
         # ── Decoder state listener ────────────────────────────────────────
@@ -581,9 +607,37 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
     async def async_play_media(self, media_type: str, media_id: str, **kwargs: Any) -> None:
         """Play media, showing a parked group as on for as long as the wake takes.
 
-        Whatever way the play ends, no room is left reporting on while its
-        amplifier is still off; see :meth:`_async_play_media` for the steps.
+        When ``announce=True`` is passed (``MediaPlayerEntityFeature.MEDIA_ANNOUNCE``),
+        delegates to the gateway's :class:`AnnouncementCoordinator` so concurrent
+        multi-room calls coalesce and hardware state is restored afterward.
         """
+        pool = self._get_pool()
+        if kwargs.get(ATTR_MEDIA_ANNOUNCE):
+            runtime = self._runtime_data
+            if (
+                pool
+                and pool.is_configured
+                and runtime is not None
+                and runtime.announcement_coordinator is not None
+            ):
+                extra = kwargs.get(ATTR_MEDIA_EXTRA)
+                extra_map: Mapping[str, Any] = extra if isinstance(extra, Mapping) else {}
+                from_ma = is_music_assistant_announce(
+                    self.hass, (self.entity_id,), media_id, extra_map
+                )
+                members = pool.get_members(self.entity_id) if from_ma else []
+                target_ids = (self.entity_id, *members) if members else (self.entity_id,)
+                context_id = self._context.id if self._context is not None else None
+                await runtime.announcement_coordinator.async_enqueue_entity_announce(
+                    target_ids,
+                    context_id=context_id,
+                    media_type=media_type,
+                    media_id=media_id,
+                    extra=extra_map,
+                )
+                return
+        if self._announcing:
+            return
         woken_group: list[MyHOMEMediaPlayer] = []
         try:
             await self._async_play_media(
@@ -639,6 +693,8 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         #    With routing configured the claim is per environment: the zones of one
         #    environment share a matrix output, so they cannot play two streams.
         async with self._teardown_lock:
+            if self._announcing:
+                return
             if _woken_group is not None:
                 _woken_group.extend(self._group_entities(pool))
                 self._begin_wake_of_parked_group(pool)
@@ -801,6 +857,8 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
 
     async def async_media_play(self) -> None:
         """Resume playback on the active decoder."""
+        if self._announcing:
+            return
         self._cancel_auto_off()
         members_task = None
         if self._parked:
@@ -812,6 +870,8 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
 
     async def async_media_stop(self) -> None:
         """Stop playback on the active decoder, or leave group if caller is a member."""
+        if self._announcing:
+            return
         pool = self._get_pool()
         if pool:
             leader_id = pool.get_leader(self.entity_id)
@@ -876,6 +936,8 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         and a zone that is already on is never re-routed: the route is shared
         by the whole environment and may be carrying a stream.
         """
+        if self._announcing:
+            return
         self._cancel_auto_off()
         if self._parked:
             await self._async_finish_group_wake(await self._async_unpark_group())
@@ -883,15 +945,36 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
             await self._async_wake_zone()
             await self._apply_default_source()
 
+    async def _async_handle_announcing_turn_off(self, from_bus: bool) -> None:
+        """Silence this room locally during an announcement without touching the decoder."""
+        self._cancel_pending_off()
+        self._clear_wake_echo()
+        self._parked = False
+        self._wake_pending = False
+        self._announce_hold_state = None
+        self._attr_state = MediaPlayerState.OFF
+        runtime = self._runtime_data
+        if runtime is not None and runtime.announcement_coordinator is not None:
+            runtime.announcement_coordinator.record_external_off(self.entity_id)
+        if not from_bus:
+            await self._gateway_handler.send(OWNSoundCommand.turn_off(self._where))
+        self.async_write_ha_state()
+
     async def _async_handle_turn_off(self, from_bus: bool = False) -> None:
         """Coordinated turn-off sequence for zones, groups, and decoders."""
         self._cancel_auto_off()
         if self._turning_off:
             return
+        if self._announcing:
+            await self._async_handle_announcing_turn_off(from_bus)
+            return
         self._turning_off = True
         try:
             self._clear_wake_echo()
             async with self._teardown_lock:
+                if self._is_announcing():
+                    await self._async_handle_announcing_turn_off(from_bus)
+                    return
                 # A leader that goes off while rooms are still listening hands the
                 # group on instead of stopping it (same path as unjoin). A parked
                 # group is silent already: turning its leader off is the "I want
@@ -1036,7 +1119,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
 
         # Gain staging: maintain fixed high line-level feed on the backend decoder
         # when the room is audible (never pull the shared feed down to 0).
-        if volume > 0 and self._active_decoder:
+        if volume > 0 and self._active_decoder and not self._announcing:
             await self._async_apply_decoder_feed_volume(self._active_decoder)
 
     async def async_mute_volume(self, mute: bool) -> None:
@@ -1064,7 +1147,8 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         self._attr_is_volume_muted = mute
 
         # Propagate mute to decoder only when this zone is not leading a group
-        if self._active_decoder:
+        # and not currently participating in an active announcement.
+        if self._active_decoder and not self._announcing:
             pool = self._get_pool()
             members = pool.get_members(self.entity_id) if pool else []
             if not (isinstance(members, list) and members):
@@ -1152,7 +1236,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         routing = parse_routing_address(zone_str) or parse_who22_routing(message)
         if routing is not None:
             source_num, environment = routing
-            if zone_environment(self._where) != environment:
+            if zone_environment(self._where) != environment or self._announcing:
                 pass
             elif 1 <= source_num <= CONF_SOURCE_SLOTS:
                 self._evict_env_routing_recent(environment, keep_source=source_num)
@@ -1240,7 +1324,8 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                     self._mark_status_seen()
                     self._restore_claim()
                     self._check_stray_at_startup()
-                trigger_auto_join = True
+                if not self._announcing:
+                    trigger_auto_join = True
             elif transition == PowerTransition.WAKE_ECHO_OFF:
                 # Our own wake sequence's OFF: the ON follows it.
                 LOGGER.debug("%s: ignoring the OFF echo of the wake sequence", self.entity_id)
@@ -1256,7 +1341,14 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                 self._cancel_pending_off()
                 self._selected_source_while_off = None
                 self._attr_state = MediaPlayerState.OFF
-                if not self._turning_off:
+                if self._announcing:
+                    self._parked = False
+                    self._wake_pending = False
+                    self._announce_hold_state = None
+                    runtime = self._runtime_data
+                    if runtime is not None and runtime.announcement_coordinator is not None:
+                        runtime.announcement_coordinator.record_external_off(self.entity_id)
+                elif not self._turning_off:
                     self.hass.async_create_task(self._async_handle_turn_off(from_bus=True))
 
         volume = getattr(message, "volume", None)
