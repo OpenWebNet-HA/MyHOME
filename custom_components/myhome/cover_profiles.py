@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 from uuid import uuid4
 
@@ -443,12 +443,28 @@ def cover_device_id_for_unique_id(
         if raw_dev_id:
             return str(raw_dev_id)
     entry = hass.config_entries.async_get_entry(entry_id)
-    mac = str(entry.data.get("mac", "")) if entry else ""
-    if not mac:
+    if entry is None:
+        return None
+    runtime = getattr(entry, "runtime_data", None)
+    gateway = getattr(runtime, "gateway", None)
+    entry_data = getattr(entry, "data", None)
+    entry_mac = entry_data.get("mac") if isinstance(entry_data, Mapping) else None
+    macs = list(
+        dict.fromkeys(
+            str(val)
+            for val in (
+                getattr(runtime, "mac", None),
+                getattr(gateway, "mac", None),
+                entry_mac,
+            )
+            if val
+        )
+    )
+    if not macs:
         return None
     from .discovery import parse_unique_id
 
-    who, device_id = parse_unique_id(unique_id, mac)
+    who, device_id = parse_unique_id(unique_id, macs[0], *macs[1:])
     return device_id if who in (None, "2") and device_id else None
 
 
@@ -489,6 +505,9 @@ async def write_native_timing(hass: Any, entry: Any, cover: Any, result: Any) ->
         if hass.config_entries.async_get_entry(entry.entry_id) is not entry:
             raise ProfileError("target_not_found")
         cover._check_panel_timing_owner(lock_held=True)
+        release_idle = getattr(cover, "release_interrupted_panel_session", None)
+        if callable(release_idle):
+            release_idle(store=store)
         data = copy.deepcopy(store.data)
         if result is None:
             data["native_fallbacks"].pop(str(cover._device_id), None)

@@ -1390,7 +1390,10 @@ def ready_cover(hass: Any, store: Any, entry_id: str, entity_id: str) -> Any:
         # Decided on the lock state the cover already has, never on a status request: a locked actuator answers one as
         # if it were closing.
         raise ProfileError("actuator_locked")
-    if cover.native_calibration_busy() or cover._manual_timing_owner is not None:
+    if cover.native_calibration_busy() or any(
+        getattr(other, "_manual_timing_owner", None) is not None
+        for other in store.covers.values()
+    ):
         # The native calibration, or the guided measurement of the Repairs, has this cover or its gateway.
         raise ProfileError("calibration_busy")
     if (cover._attr_is_opening or cover._attr_is_closing or cover._move_start_time is not None
@@ -1707,6 +1710,7 @@ class CoverCalibrationHub:
         self._queued_covers: set[Any] = set()
         self._stop_generation: int = 0
         self._active_batch_gen: int | None = None
+        self._manual_timing_owners: dict[Any, object] = {}
         self._register()
 
     def _register(self) -> None:
@@ -1810,6 +1814,34 @@ class CoverCalibrationHub:
         """Return True if a sequential batch calibration is currently active."""
         return self._active_batch_gen is not None
 
+    @property
+    def manual_timing_owners(self) -> dict[Any, object]:
+        """Return active manual-timing cover -> owner mappings on this gateway."""
+        return self._manual_timing_owners
+
+    def begin_manual_timing(self, cover: Any, owner: object) -> None:
+        """Record ``cover`` as holding manual timing for ``owner`` on this gateway."""
+        self._manual_timing_owners[cover] = owner
+
+    def end_manual_timing(self, cover: Any, owner: object | None = None) -> None:
+        """Release manual timing tracking for ``cover`` (matching ``owner`` when given)."""
+        if owner is None or self._manual_timing_owners.get(cover) is owner:
+            self._manual_timing_owners.pop(cover, None)
+
+    def has_manual_timing(
+        self,
+        exclude_owner: object | None = None,
+        exclude_cover: Any | None = None,
+    ) -> bool:
+        """Return True if another cover or owner holds manual timing on this gateway."""
+        for cover, owner in self._manual_timing_owners.items():
+            if exclude_cover is not None and cover is exclude_cover:
+                continue
+            if exclude_owner is not None and owner is exclude_owner:
+                continue
+            return True
+        return False
+
     def begin_batch(self) -> int:
         """Start tracking a sequential batch calibration and return its stop generation."""
         gen = self._stop_generation
@@ -1873,6 +1905,7 @@ class CoverCalibrationHub:
         """Clean up all references when gateway unloads."""
         self._active_cover = None
         self._queued_covers.clear()
+        self._manual_timing_owners.clear()
         self._stop_generation = 0
         self._active_batch_gen = None
         self._lock = None

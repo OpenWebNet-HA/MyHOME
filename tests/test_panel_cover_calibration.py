@@ -789,7 +789,11 @@ async def test_panel_overrides_partial_vs_complete_and_shared_profile_cleanup(ha
     })
     assert issue_reg.async_get_issue(DOMAIN, cutoff_12) is None
 
-    # 7. Helper edge cases for 100% branch coverage.
+    # 7. Helper edge cases for 100% branch coverage (including runtime.mac / gateway.mac & legacy 000X IDs).
+    from types import SimpleNamespace
+
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
     assert not has_complete_panel_timing(None, cover_11.unique_id)
     assert not store.has_complete_panel_timing(None)
     assert not store.has_complete_panel_timing("")
@@ -797,3 +801,22 @@ async def test_panel_overrides_partial_vs_complete_and_shared_profile_cleanup(ha
     assert cover_device_id_for_unique_id(hass, entry.entry_id, "ff:ff:ff:ff:ff:ff-2-12") is None
     assert cover_device_id_for_unique_id(hass, entry.entry_id, f"{entry.data['mac']}-12") == "12"
     assert cover_device_id_for_unique_id(hass, entry.entry_id, cover_12.unique_id) == "12"
+
+    # Resolve via runtime.mac, runtime.gateway.mac, and return None when no MAC exists anywhere.
+    no_mac_entry = MockConfigEntry(domain=DOMAIN, data={})
+    no_mac_entry.add_to_hass(hass)
+    assert cover_device_id_for_unique_id(hass, no_mac_entry.entry_id, "aa:bb:cc:dd:ee:01-2-15") is None
+    no_mac_entry.runtime_data = SimpleNamespace(mac="aa:bb:cc:dd:ee:01")
+    assert cover_device_id_for_unique_id(hass, no_mac_entry.entry_id, "aa:bb:cc:dd:ee:01-2-15") == "15"
+    no_mac_entry.runtime_data = SimpleNamespace(gateway=SimpleNamespace(mac="aa:bb:cc:dd:ee:02"))
+    assert cover_device_id_for_unique_id(hass, no_mac_entry.entry_id, "aa:bb:cc:dd:ee:02-2-16") == "16"
+
+    # Legacy 000X registry unique_id (without -2-) matches canonical 0X native_fallback on reload.
+    legacy_uid = f"{entry.data['mac']}-0007"
+    er.async_get(hass).async_get_or_create("cover", DOMAIN, legacy_uid, config_entry=entry)
+    store.data["native_fallbacks"]["07"] = {"down": 61.0, "up": 61.0, "source": "measured"}
+    store.data["assignments"][legacy_uid] = profile_id
+    await store.store.async_save(store.data)
+    async_sync_cover_calibration_issues(hass, entry)
+    assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_07") is None
+    assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_0007") is None
