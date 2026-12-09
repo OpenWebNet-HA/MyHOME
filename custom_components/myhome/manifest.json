@@ -24,107 +24,82 @@
   ],
   "ssdp": [
     {
-      "st": "upnp:rootdevice",
       "manufacturer": "BTicino S.p.A.",
       "modelName": "H/L4684"
     },
     {
-      "st": "upnp:rootdevice",
       "manufacturer": "BTicino S.p.A.",
       "modelName": "HL4684"
     },
     {
-      "st": "upnp:rootdevice",
       "manufacturer": "BTicino S.p.A.",
       "modelName": "AM4890"
     },
     {
-      "st": "upnp:rootdevice",
       "manufacturer": "BTicino S.p.A.",
       "modelName": "H4890"
     },
     {
-      "st": "upnp:rootdevice",
       "manufacturer": "BTicino S.p.A.",
       "modelName": "LN4890"
     },
     {
-      "st": "upnp:rootdevice",
       "manufacturer": "BTicino S.p.A.",
       "modelName": "LN4890A"
     },
     {
-      "st": "upnp:rootdevice",
       "manufacturer": "BTicino S.p.A.",
       "modelName": "067292"
     },
     {
-      "st": "upnp:rootdevice",
       "manufacturer": "BTicino S.p.A.",
       "modelName": "573958"
     },
     {
-      "st": "upnp:rootdevice",
       "manufacturer": "BTicino S.p.A.",
       "modelName": "078479"
     },
     {
-      "st": "upnp:rootdevice",
       "manufacturer": "BTicino S.p.A.",
       "modelName": "MyHomeServer1"
     },
     {
-      "st": "upnp:rootdevice",
       "manufacturer": "BTicino S.p.A.",
       "modelName": "F455"
     },
     {
-      "st": "ssdp:all",
       "manufacturer": "Legrand S.p.A.",
       "modelName": "F455"
     },
     {
-      "nt": "upnp:rootdevice",
-      "manufacturer": "Legrand S.p.A.",
-      "modelName": "F455"
-    },
-    {
-      "st": "upnp:rootdevice",
       "manufacturer": "BTicino S.p.A.",
       "modelName": "F454"
     },
     {
-      "st": "upnp:rootdevice",
       "manufacturer": "BTicino S.p.A.",
       "modelName": "F453AV"
     },
     {
-      "st": "upnp:rootdevice",
       "manufacturer": "BTicino S.p.A.",
       "modelName": "F453"
     },
     {
-      "st": "upnp:rootdevice",
       "manufacturer": "BTicino S.p.A.",
       "modelName": "F452"
     },
     {
-      "st": "upnp:rootdevice",
       "manufacturer": "BTicino S.p.A.",
       "modelName": "MH200N"
     },
     {
-      "st": "upnp:rootdevice",
       "manufacturer": "BTicino S.p.A.",
       "modelName": "MH200"
     },
     {
-      "st": "upnp:rootdevice",
       "manufacturer": "BTicino S.p.A.",
       "modelName": "MH202"
     },
     {
-      "st": "upnp:rootdevice",
       "manufacturer": "BTicino S.p.A.",
       "modelName": "MH201"
     }

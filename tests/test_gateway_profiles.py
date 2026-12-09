@@ -66,8 +66,9 @@ def test_generate_gateway_profiles_table():
     table = generate_gateway_profiles_table()
     assert "| Gateway Model | Protocol Support | Max Command Workers | Inter-Frame Delay | UPnP Discovery | Notes |" in table
     assert "| **F454** | OpenWebNet / HMAC | 4 workers | 50 ms | ✅ Port 49153 |" in table
+    assert "| **F455** | OpenWebNet / HMAC | 4 workers | 50 ms | ✅ Port 80 |" in table
     assert "| **MH202** | OpenWebNet / HMAC | 2 workers | 100 ms | ✅ Port 49153 |" in table
-    assert "| **MH201** | OpenWebNet | 1 worker | 100 ms | ✅ Port 49153 |" in table
+    assert "| **MH201** | OpenWebNet | 1 worker | 100 ms | ✅ Port 80 |" in table
     assert "| **MH200N** | OpenWebNet | 1 worker | 150 ms | ✅ SSDP |" in table
     assert "| **MH200** *(Legacy)* | OpenWebNet | 1 worker | 150 ms | ✅ SSDP |" in table
     assert "| **H4890 / AM4890** | OpenWebNet | 1 worker | 50 ms | ✅ SSDP |" in table
@@ -150,6 +151,16 @@ def test_calibrate_metadata_with_ownd():
     assert f454["max_workers"] == "4 workers"
     assert f454["delay"] == "50 ms"
     assert f454["upnp"] == "✅ Port 49153"
+
+    f455 = next(gw for gw in calibrated if "F455" in str(gw["model"]))
+    assert f455["max_workers"] == "4 workers"
+    assert f455["delay"] == "50 ms"
+    assert f455["upnp"] == "✅ Port 80"
+
+    mh201 = next(gw for gw in calibrated if "MH201" in str(gw["model"]))
+    assert mh201["max_workers"] == "1 worker"
+    assert mh201["delay"] == "100 ms"
+    assert mh201["upnp"] == "✅ Port 80"
 
     mh202 = next(gw for gw in calibrated if "MH202" in str(gw["model"]))
     assert mh202["max_workers"] == "2 workers"

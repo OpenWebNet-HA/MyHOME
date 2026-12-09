@@ -1,0 +1,1221 @@
+"""Regression tests for GitHub Issue #1089: MH201 / F455 SSDP discovery & automatic IP update.
+
+Covers:
+1. ``manifest.json`` SSDP matchers using Home Assistant's ``PRIMARY_MATCH_KEYS`` pattern
+   (``manufacturer`` + ``modelName``, omitting ``st``/``nt``) so ``M-SEARCH`` replies
+   echoing ``ST: ssdp:all`` and ``NOTIFY`` bursts in any arrival order all match without
+   over-matching unrelated manufacturers or unmapped models.
+2. Live ``async_upnp_client`` ``SsdpDeviceTracker`` + HA ``IntegrationMatchers`` simulation
+   when ``async_upnp_client`` is installed.
+3. Exact #1089 MH201 entry update: ``source="user"``, ``ssdp_location`` set, ``UDN=None``,
+   host ``.19 -> .29`` updates ``CONF_HOST`` + ``CONF_SSDP_LOCATION``, backfills ``CONF_UDN``,
+   preserves ``CONF_FIRMWARE`` (no #947 reload loop), and reloads once.
+4. Cold-start ``ConfigEntryState.SETUP_RETRY`` concurrent multi-packet SSDP burst coalescing
+   via real ``FlowDispatcher`` / ``ConfigEntries`` reload paths, including recovery after a
+   failed reload and listener cleanup on entry removal.
+5. Defensive ``_host`` extraction fallback to ``urlparse(ssdp_location).hostname`` without
+   raising ``KeyError`` or ``ValueError``.
+6. Preservation of ``waits_for_password``, ``SOURCE_IGNORE``, and manual ``Custom (IP Gateway)``
+   invariants across both ``LOADED`` and ``SETUP_RETRY`` states.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+from homeassistant import config_entries
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
+from homeassistant.const import (
+    CONF_FRIENDLY_NAME,
+    CONF_HOST,
+    CONF_MAC,
+    CONF_NAME,
+    CONF_PORT,
+    EVENT_HOMEASSISTANT_STARTED,
+    EVENT_HOMEASSISTANT_STOP,
+)
+from homeassistant.core import CoreState, HomeAssistant
+from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.helpers import discovery_flow
+from homeassistant.helpers.discovery_flow import DiscoveryKey, FlowDispatcher
+from homeassistant.helpers.service_info.ssdp import (
+    ATTR_NT,
+    ATTR_ST,
+    ATTR_UPNP_DEVICE_TYPE,
+    ATTR_UPNP_MANUFACTURER,
+    ATTR_UPNP_MANUFACTURER_URL,
+    SsdpServiceInfo,
+)
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.myhome.config_flow_discovery import (
+    _DATA_SSDP_RETRY_RELOADS,
+    _clear_pending_ssdp_retry_reload,
+)
+from custom_components.myhome.const import CONF_FIRMWARE, CONF_SSDP_LOCATION, CONF_UDN, DOMAIN
+from custom_components.myhome.identity import IDENTIFICATION_MANUAL
+
+MANIFEST_PATH = Path(__file__).resolve().parents[1] / "custom_components" / "myhome" / "manifest.json"
+HA_PRIMARY_MATCH_KEYS = (
+    ATTR_UPNP_MANUFACTURER,
+    ATTR_ST,
+    ATTR_UPNP_DEVICE_TYPE,
+    ATTR_NT,
+    ATTR_UPNP_MANUFACTURER_URL,
+)
+
+MH201_MAC = "00:03:50:11:22:33"
+MH201_UDN = "uuid:11111111-2222-3333-4444-000350112233"
+OLD_HOST = "192.168.1.19"
+NEW_HOST = "192.168.1.29"
+THIRD_HOST = "192.168.1.35"
+
+
+def _load_ssdp_matchers() -> list[dict[str, str]]:
+    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    matchers: list[dict[str, str]] = manifest["ssdp"]
+    return matchers
+
+
+def _ha_match_domains(
+    integration_matchers: dict[str, list[dict[str, str]]],
+    info_with_desc: dict[str, str],
+) -> set[str]:
+    """Mirror ``homeassistant.components.ssdp.scanner.IntegrationMatchers`` lookup."""
+    match_by_key: dict[str, dict[str, list[tuple[str, dict[str, str]]]]] = {}
+    for key in HA_PRIMARY_MATCH_KEYS:
+        by_val = match_by_key[key] = {}
+        for domain, matchers in integration_matchers.items():
+            for matcher in matchers:
+                if match_value := matcher.get(key):
+                    by_val.setdefault(match_value, []).append((domain, matcher))
+
+    lowered = {k.lower(): v for k, v in info_with_desc.items()}
+    matched: set[str] = set()
+    for key, by_val in match_by_key.items():
+        match_value = lowered.get(key.lower())
+        if not match_value:
+            continue
+        for domain, matcher in by_val.get(match_value, ()):
+            if all(lowered.get(mk.lower()) == mv for mk, mv in matcher.items()):
+                matched.add(domain)
+    return matched
+
+
+def _mh201_service_info(
+    host: str = NEW_HOST,
+    *,
+    ssdp_st: str = "ssdp:all",
+    ssdp_nt: str | None = None,
+    ssdp_usn: str = f"{MH201_UDN}::upnp:rootdevice",
+    ssdp_location: str | None = None,
+    include_host_header: bool = True,
+    mac: str = MH201_MAC,
+    udn: str | None = MH201_UDN,
+    model_number: str = "1.0",
+) -> SsdpServiceInfo:
+    """Build a realistic HA ``SsdpServiceInfo`` for a BTicino MH201."""
+    location = ssdp_location if ssdp_location is not None else f"http://{host}/scenMod.xml"
+    headers: dict[str, str] = {"location": location, "usn": ssdp_usn}
+    if include_host_header:
+        headers["_host"] = host
+    if ssdp_nt is not None:
+        headers["nt"] = ssdp_nt
+        headers["nts"] = "ssdp:alive"
+    else:
+        headers["st"] = ssdp_st
+    upnp: dict[str, Any] = {
+        "manufacturer": "BTicino S.p.A.",
+        "modelName": "MH201",
+        "modelNumber": model_number,
+        "serialNumber": mac,
+        "friendlyName": "MH201",
+    }
+    if udn is not None:
+        upnp["UDN"] = udn
+    return SsdpServiceInfo(
+        ssdp_usn=ssdp_usn,
+        ssdp_st=ssdp_st,
+        ssdp_nt=ssdp_nt,
+        ssdp_udn=udn,
+        ssdp_location=location,
+        ssdp_headers=headers,
+        upnp=upnp,
+    )
+
+
+def _mh201_burst(host: str = NEW_HOST, *, mac: str = MH201_MAC) -> list[SsdpServiceInfo]:
+    """Four distinct SSDP packets from one MH201 burst (rootdevice, uuid, device, service)."""
+    targets = (
+        ("upnp:rootdevice", f"{MH201_UDN}::upnp:rootdevice"),
+        (MH201_UDN, MH201_UDN),
+        ("urn:schemas-upnp-org:device:Basic:1", f"{MH201_UDN}::urn:schemas-upnp-org:device:Basic:1"),
+        (
+            "urn:schemas-bticino-it:service:Reachability:1",
+            f"{MH201_UDN}::urn:schemas-bticino-it:service:Reachability:1",
+        ),
+    )
+    return [
+        _mh201_service_info(host, ssdp_st=nt, ssdp_nt=nt, ssdp_usn=usn, mac=mac)
+        for nt, usn in targets
+    ]
+
+
+def _make_mh201_entry(
+    hass: HomeAssistant,
+    *,
+    host: str = OLD_HOST,
+    source: str = config_entries.SOURCE_USER,
+    state: ConfigEntryState = ConfigEntryState.LOADED,
+    ssdp_location: str | None = f"http://{OLD_HOST}/scenMod.xml",
+    udn: str | None = None,
+    firmware: str | None = "3.5.10",
+    extra_data: dict[str, Any] | None = None,
+) -> MockConfigEntry:
+    data: dict[str, Any] = {
+        CONF_HOST: host,
+        CONF_PORT: 20000,
+        CONF_MAC: MH201_MAC,
+        CONF_NAME: "MH201",
+        CONF_SSDP_LOCATION: ssdp_location,
+        CONF_FRIENDLY_NAME: "MH201",
+        CONF_UDN: udn,
+        CONF_FIRMWARE: firmware,
+        **(extra_data or {}),
+    }
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        source=source,
+        title="MH201 Gateway",
+        data=data,
+        unique_id=MH201_MAC,
+    )
+    entry.add_to_hass(hass)
+    if state is not ConfigEntryState.NOT_LOADED:
+        entry.mock_state(hass, state)
+    return entry
+
+
+# ---------------------------------------------------------------------------
+# 1. manifest.json SSDP matcher schema & HA IntegrationMatchers semantics
+# ---------------------------------------------------------------------------
+
+
+def test_manifest_ssdp_matchers_are_primary_key_compliant_and_deduplicated() -> None:
+    """Every SSDP rule uses manufacturer + modelName (no st/nt), satisfies hassfest PRIMARY_MATCH_KEYS, and has no duplicates."""
+    matchers = _load_ssdp_matchers()
+    assert len(matchers) >= 20
+
+    seen: set[tuple[tuple[str, str], ...]] = set()
+    for matcher in matchers:
+        assert matcher, "SSDP matcher must not be empty"
+        assert any(k in matcher for k in HA_PRIMARY_MATCH_KEYS), (
+            f"Matcher missing HA PRIMARY_MATCH_KEYS: {matcher}"
+        )
+        assert "manufacturer" in matcher and "modelName" in matcher, matcher
+        assert "st" not in matcher and "nt" not in matcher, matcher
+        key = tuple(sorted(matcher.items()))
+        assert key not in seen, f"Duplicate SSDP matcher in manifest.json: {matcher}"
+        seen.add(key)
+
+    pairs = {(m["manufacturer"], m["modelName"]) for m in matchers}
+    assert ("BTicino S.p.A.", "MH201") in pairs
+    assert ("BTicino S.p.A.", "F455") in pairs
+    assert ("Legrand S.p.A.", "F455") in pairs
+    # Unmapped models without an OWNd profile must not be added.
+    assert ("BTicino S.p.A.", "LG-003566") not in pairs
+    assert ("Legrand S.p.A.", "LG-003566") not in pairs
+
+
+@pytest.mark.parametrize(
+    ("manufacturer", "model_name"),
+    [
+        ("BTicino S.p.A.", "MH201"),
+        ("BTicino S.p.A.", "F455"),
+        ("Legrand S.p.A.", "F455"),
+        ("BTicino S.p.A.", "F454"),
+        ("BTicino S.p.A.", "MH202"),
+        ("BTicino S.p.A.", "MH200N"),
+        ("BTicino S.p.A.", "MyHomeServer1"),
+    ],
+)
+def test_ha_integration_matchers_match_msearch_and_any_notify_burst_order(
+    manufacturer: str, model_name: str
+) -> None:
+    """Both M-SEARCH (ST: ssdp:all / upnp:rootdevice) and NOTIFY bursts in any NT order match."""
+    table = {DOMAIN: _load_ssdp_matchers()}
+    desc = {"manufacturer": manufacturer, "modelName": model_name}
+
+    packets = [
+        {"st": "ssdp:all", **desc},
+        {"st": "upnp:rootdevice", **desc},
+        {"nt": "upnp:rootdevice", "nts": "ssdp:alive", **desc},
+        {"nt": MH201_UDN, "nts": "ssdp:alive", **desc},
+        {"nt": "urn:schemas-upnp-org:device:RoomC:1.0", "nts": "ssdp:alive", **desc},
+        {"nt": "urn:schemas-bticino-it:service:Reachability:1", "nts": "ssdp:alive", **desc},
+    ]
+    for packet in packets:
+        assert _ha_match_domains(table, packet) == {DOMAIN}, f"Failed to match {packet}"
+
+
+@pytest.mark.parametrize(
+    "packet",
+    [
+        {"st": "upnp:rootdevice", "manufacturer": "Philips", "modelName": "Hue bridge"},
+        {"nt": "upnp:rootdevice", "manufacturer": "Sonos, Inc.", "modelName": "Sonos One"},
+        {"st": "ssdp:all", "manufacturer": "BTicino S.p.A.", "modelName": "LG-003566"},
+        {"st": "ssdp:all", "manufacturer": "BTicino S.p.A.", "modelName": "UnknownModel"},
+        {"nt": "upnp:rootdevice", "manufacturer": "Legrand S.p.A.", "modelName": "MH201"},
+        {"st": "ssdp:all", "manufacturer": "Legrand S.p.A.", "modelName": "MH200N"},
+        {"st": "upnp:rootdevice", "manufacturer": "BTicino S.p.A."},
+        {"st": "upnp:rootdevice", "modelName": "MH201"},
+    ],
+)
+def test_unrelated_or_unmapped_devices_are_not_matched(packet: dict[str, str]) -> None:
+    """Omitting st/nt never over-matches unrelated manufacturers or unmapped models."""
+    table = {DOMAIN: _load_ssdp_matchers()}
+    assert _ha_match_domains(table, packet) == set()
+
+
+@pytest.mark.parametrize(
+    ("manufacturer", "model_name", "xml_path"),
+    [
+        ("BTicino S.p.A.", "MH201", "/scenMod.xml"),
+        ("BTicino S.p.A.", "F455", "/En_Data_Lg.xml"),
+        ("Legrand S.p.A.", "F455", "/En_Data_Lg.xml"),
+    ],
+)
+def test_real_async_upnp_client_tracker_live_dhcp_ip_change_and_steady_state(
+    manufacturer: str, model_name: str, xml_path: str
+) -> None:
+    """Drive real async_upnp_client.SsdpDeviceTracker + HA IntegrationMatchers when installed."""
+    pytest.importorskip("async_upnp_client")
+    from datetime import datetime, timezone
+
+    from async_upnp_client.const import SsdpSource
+    from async_upnp_client.ssdp_listener import SsdpDeviceTracker
+    from async_upnp_client.utils import CaseInsensitiveDict
+    from homeassistant.components.ssdp.scanner import IntegrationMatchers
+
+    matchers = IntegrationMatchers()
+    matchers.async_setup({DOMAIN: _load_ssdp_matchers()})
+    tracker = SsdpDeviceTracker()
+    desc = {"manufacturer": manufacturer, "modelName": model_name}
+    udn = f"uuid:test-{manufacturer.split()[0].lower()}-{model_name.lower()}"
+
+    def _adv(ip: str, nt: str) -> CaseInsensitiveDict:
+        return CaseInsensitiveDict(
+            {
+                "location": f"http://{ip}{xml_path}",
+                "nt": nt,
+                "nts": "ssdp:alive",
+                "usn": udn if nt == udn else f"{udn}::{nt}",
+                "cache-control": "max-age=500",
+                "_udn": udn,
+                "_host": ip,
+                "_timestamp": datetime.now(timezone.utc),
+            }
+        )
+
+    def _search(ip: str, st: str = "ssdp:all") -> CaseInsensitiveDict:
+        return CaseInsensitiveDict(
+            {
+                "location": f"http://{ip}{xml_path}",
+                "st": st,
+                "usn": f"{udn}::{st}",
+                "cache-control": "max-age=500",
+                "_udn": udn,
+                "_host": ip,
+                "_timestamp": datetime.now(timezone.utc),
+            }
+        )
+
+    # Initial cold-start advertisements on OLD_HOST register the device.
+    for nt in ("upnp:rootdevice", udn, "urn:schemas-upnp-org:device:Basic:1"):
+        propagate, dev, dst = tracker.see_advertisement(_adv(OLD_HOST, nt))
+        assert propagate is True
+        assert dev is not None
+        assert dst == nt
+
+    # Steady-state NOTIFY burst on OLD_HOST: propagate is False -> 0 flows.
+    for nt in ("upnp:rootdevice", udn, "urn:schemas-upnp-org:device:Basic:1"):
+        propagate, dev, dst = tracker.see_advertisement(_adv(OLD_HOST, nt))
+        assert propagate is False
+        assert dev is not None
+        assert dst == nt
+
+    # Live DHCP IP change OLD_HOST -> NEW_HOST with UUID arriving first and
+    # upnp:rootdevice dropped on UDP multicast: must still match myhome!
+    matched_flows = 0
+    for nt in (udn, "urn:schemas-upnp-org:device:Basic:1"):
+        propagate, dev, dst = tracker.see_advertisement(_adv(NEW_HOST, nt))
+        if propagate and dev is not None and dst is not None:
+            combined = dev.combined_headers(dst)
+            assert combined is not None
+            domains = matchers.async_matching_domains(
+                CaseInsensitiveDict(combined.as_dict(), **desc)
+            )
+            assert domains == {DOMAIN}
+            matched_flows += 1
+    assert matched_flows == 1
+
+    # M-SEARCH reply echoing ST: ssdp:all (CMX/Delta4 bare-metal behavior) matches myhome
+    # via real IntegrationMatchers on discovery and returns SEARCH_ALIVE on steady-state repeat.
+    search_tracker = SsdpDeviceTracker()
+    propagate, dev, dst, source = search_tracker.see_search(_search(NEW_HOST, st="ssdp:all"))
+    assert propagate is True
+    assert dev is not None
+    assert dst == "ssdp:all"
+    assert source is SsdpSource.SEARCH_CHANGED
+    combined_search = dev.combined_headers(dst)
+    assert combined_search is not None
+    assert matchers.async_matching_domains(
+        CaseInsensitiveDict(combined_search.as_dict(), **desc)
+    ) == {DOMAIN}
+
+    propagate2, dev2, dst2, source2 = search_tracker.see_search(_search(NEW_HOST, st="ssdp:all"))
+    assert propagate2 is True
+    assert dev2 is not None
+    assert dst2 == "ssdp:all"
+    assert source2 is SsdpSource.SEARCH_ALIVE
+
+
+# ---------------------------------------------------------------------------
+# 2. Exact #1089 MH201 live IP update + CONF_SSDP_LOCATION sync + #947 guard
+# ---------------------------------------------------------------------------
+
+
+async def test_issue_1089_mh201_user_entry_updates_host_location_udn_and_preserves_firmware(
+    hass: HomeAssistant,
+) -> None:
+    """Exact #1089 scenario: source='user', ssdp_location set, UDN=None, host .19 -> .29."""
+    entry = _make_mh201_entry(
+        hass,
+        host=OLD_HOST,
+        source=config_entries.SOURCE_USER,
+        state=ConfigEntryState.LOADED,
+        ssdp_location=f"http://{OLD_HOST}/scenMod.xml",
+        udn=None,
+        firmware="3.5.10",
+    )
+    key = DiscoveryKey(domain="ssdp", key=MH201_UDN, version=1)
+
+    with patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload:
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP, "discovery_key": key},
+            data=_mh201_service_info(NEW_HOST, ssdp_st="ssdp:all"),
+        )
+        await hass.async_block_till_done()
+
+        assert result["type"] == FlowResultType.ABORT
+        assert result["reason"] == "already_configured"
+        assert entry.data[CONF_HOST] == NEW_HOST
+        assert entry.data[CONF_SSDP_LOCATION] == f"http://{NEW_HOST}/scenMod.xml"
+        assert entry.data[CONF_UDN] == MH201_UDN
+        assert entry.data[CONF_FIRMWARE] == "3.5.10"
+        schedule_reload.assert_called_once_with(entry.entry_id)
+
+        # Follow-up announcement on the same IP (even with an alternate location URL)
+        # must NOT touch CONF_SSDP_LOCATION or reload again (#947 invariant).
+        result2 = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP, "discovery_key": key},
+            data=_mh201_service_info(
+                NEW_HOST,
+                ssdp_st="upnp:rootdevice",
+                ssdp_nt="upnp:rootdevice",
+                ssdp_location=f"http://{NEW_HOST}:80/alt.xml",
+            ),
+        )
+        await hass.async_block_till_done()
+
+        assert result2["type"] == FlowResultType.ABORT
+        assert result2["reason"] == "already_configured"
+        assert entry.data[CONF_SSDP_LOCATION] == f"http://{NEW_HOST}/scenMod.xml"
+        assert entry.data[CONF_FIRMWARE] == "3.5.10"
+        schedule_reload.assert_called_once_with(entry.entry_id)
+
+
+# ---------------------------------------------------------------------------
+# 3. Cold-start SETUP_RETRY reload coalescing + real FlowDispatcher + recovery
+# ---------------------------------------------------------------------------
+
+
+async def test_setup_retry_concurrent_ssdp_burst_via_flow_dispatcher_reloads_once_and_allows_next_ip(
+    hass: HomeAssistant,
+) -> None:
+    """Real FlowDispatcher flush against SETUP_RETRY coalesces 4 packets to 1 real reload, then allows later IP change."""
+    entry = _make_mh201_entry(
+        hass,
+        host=OLD_HOST,
+        source=config_entries.SOURCE_USER,
+        state=ConfigEntryState.NOT_LOADED,
+        ssdp_location=f"http://{OLD_HOST}/scenMod.xml",
+        udn=None,
+        firmware="3.5.10",
+    )
+
+    setup_hosts: list[str] = []
+    new_host_setup_started = asyncio.Event()
+    release_new_host_setup = asyncio.Event()
+
+    async def _fake_setup_entry(hass_obj: HomeAssistant, cfg: ConfigEntry) -> bool:
+        host = str(cfg.data[CONF_HOST])
+        setup_hosts.append(host)
+        if host == OLD_HOST:
+            raise ConfigEntryNotReady(f"Old IP {host} unreachable")
+        if host == NEW_HOST:
+            # Yield on a gate so HA's eager_start=True does not finish Packet 1
+            # synchronously before Packets 2-4 run concurrently in FlowDispatcher.
+            new_host_setup_started.set()
+            await release_new_host_setup.wait()
+        return True
+
+    async def _fake_unload_entry(hass_obj: HomeAssistant, cfg: ConfigEntry) -> bool:
+        return True
+
+    with (
+        patch("custom_components.myhome.async_setup", return_value=True),
+        patch("custom_components.myhome.async_setup_entry", side_effect=_fake_setup_entry),
+        patch("custom_components.myhome.async_unload_entry", side_effect=_fake_unload_entry),
+    ):
+        # 1. Startup fails on stale OLD_HOST -> entry enters real ConfigEntryState.SETUP_RETRY.
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        assert entry.state is ConfigEntryState.SETUP_RETRY
+        assert setup_hosts == [OLD_HOST]
+
+        # 2. Queue a 4-packet SSDP burst in HA's real FlowDispatcher while starting,
+        # then flush all 4 concurrently on EVENT_HOMEASSISTANT_STARTED.
+        key = DiscoveryKey(domain="ssdp", key=MH201_UDN, version=1)
+        prev_state = hass.state
+        hass.set_state(CoreState.starting)
+        dispatcher = FlowDispatcher(hass)
+        hass.data[discovery_flow.DISCOVERY_FLOW_DISPATCHER] = dispatcher
+        dispatcher.async_setup()
+        try:
+            for pkt in _mh201_burst(NEW_HOST):
+                discovery_flow.async_create_flow(
+                    hass,
+                    DOMAIN,
+                    {"source": config_entries.SOURCE_SSDP},
+                    pkt,
+                    discovery_key=key,
+                )
+            assert len(dispatcher.pending_flows[(DOMAIN, config_entries.SOURCE_SSDP)]) == 4
+
+            hass.set_state(CoreState.running)
+            hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
+            await asyncio.wait_for(new_host_setup_started.wait(), timeout=5)
+            # Let all 4 concurrent FlowDispatcher flows execute while setup #1 is still in progress.
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert entry.state is ConfigEntryState.SETUP_IN_PROGRESS
+            assert setup_hosts == [OLD_HOST, NEW_HOST]
+
+            release_new_host_setup.set()
+            await hass.async_block_till_done()
+        finally:
+            release_new_host_setup.set()
+            hass.set_state(prev_state)
+            hass.data.pop(discovery_flow.DISCOVERY_FLOW_DISPATCHER, None)
+
+        # Exactly ONE setup against NEW_HOST (not 4), entry is LOADED, no leaked guard.
+        assert setup_hosts == [OLD_HOST, NEW_HOST]
+        assert entry.state is ConfigEntryState.LOADED
+        assert entry.data[CONF_HOST] == NEW_HOST
+        assert entry.data[CONF_SSDP_LOCATION] == f"http://{NEW_HOST}/scenMod.xml"
+        assert entry.data[CONF_UDN] == MH201_UDN
+        assert hass.data.get(DOMAIN, {}).get(_DATA_SSDP_RETRY_RELOADS, {}) == {}
+
+        # 3. A subsequent live DHCP IP change (NEW_HOST -> THIRD_HOST) still triggers a reload!
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP, "discovery_key": key},
+            data=_mh201_service_info(THIRD_HOST, ssdp_st="upnp:rootdevice", ssdp_nt="upnp:rootdevice"),
+        )
+        await hass.async_block_till_done()
+
+        assert result["type"] == FlowResultType.ABORT
+        assert result["reason"] == "already_configured"
+        assert setup_hosts == [OLD_HOST, NEW_HOST, THIRD_HOST]
+        assert entry.state is ConfigEntryState.LOADED
+        assert entry.data[CONF_HOST] == THIRD_HOST
+        assert entry.data[CONF_SSDP_LOCATION] == f"http://{THIRD_HOST}/scenMod.xml"
+
+        await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
+
+
+async def test_failed_setup_retry_reload_clears_guard_so_later_ip_change_recovers(
+    hass: HomeAssistant,
+) -> None:
+    """If the coalesced SETUP_RETRY reload fails and returns to SETUP_RETRY, a later IP change still reloads."""
+    entry = _make_mh201_entry(
+        hass,
+        host=OLD_HOST,
+        source=config_entries.SOURCE_USER,
+        state=ConfigEntryState.NOT_LOADED,
+        ssdp_location=f"http://{OLD_HOST}/scenMod.xml",
+        udn=MH201_UDN,
+        firmware="3.5.10",
+    )
+
+    setup_hosts: list[str] = []
+
+    async def _fake_setup_entry(hass_obj: HomeAssistant, cfg: ConfigEntry) -> bool:
+        host = str(cfg.data[CONF_HOST])
+        setup_hosts.append(host)
+        if host in (OLD_HOST, NEW_HOST):
+            raise ConfigEntryNotReady(f"{host} not ready yet")
+        return True
+
+    async def _fake_unload_entry(hass_obj: HomeAssistant, cfg: ConfigEntry) -> bool:
+        return True
+
+    with (
+        patch("custom_components.myhome.async_setup", return_value=True),
+        patch("custom_components.myhome.async_setup_entry", side_effect=_fake_setup_entry),
+        patch("custom_components.myhome.async_unload_entry", side_effect=_fake_unload_entry),
+    ):
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        assert entry.state is ConfigEntryState.SETUP_RETRY
+        assert setup_hosts == [OLD_HOST]
+
+        key = DiscoveryKey(domain="ssdp", key=MH201_UDN, version=1)
+        # Concurrent 4-packet burst for NEW_HOST: coalesced to 1 reload, which fails -> back to SETUP_RETRY.
+        results = await asyncio.gather(
+            *(
+                hass.config_entries.flow.async_init(
+                    DOMAIN,
+                    context={"source": config_entries.SOURCE_SSDP, "discovery_key": key},
+                    data=pkt,
+                )
+                for pkt in _mh201_burst(NEW_HOST)
+            )
+        )
+        await hass.async_block_till_done()
+
+        assert all(r["reason"] == "already_configured" for r in results)
+        assert setup_hosts == [OLD_HOST, NEW_HOST]
+        assert entry.state is ConfigEntryState.SETUP_RETRY
+        assert entry.data[CONF_HOST] == NEW_HOST
+        # Guard stayed active with started=True only to coalesce the remaining burst packets
+        # for NEW_HOST; a later IP change to THIRD_HOST must recover immediately!
+        pending = hass.data.get(DOMAIN, {}).get(_DATA_SSDP_RETRY_RELOADS, {})
+        assert entry.entry_id in pending and pending[entry.entry_id].started is True
+
+        result2 = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP, "discovery_key": key},
+            data=_mh201_service_info(THIRD_HOST, ssdp_st="ssdp:all"),
+        )
+        await hass.async_block_till_done()
+
+        assert result2["reason"] == "already_configured"
+        assert setup_hosts == [OLD_HOST, NEW_HOST, THIRD_HOST]
+        assert entry.state is ConfigEntryState.LOADED
+        assert entry.data[CONF_HOST] == THIRD_HOST
+        assert entry.data[CONF_SSDP_LOCATION] == f"http://{THIRD_HOST}/scenMod.xml"
+        # Reaching LOADED cleared the guard and unsubscribed its listener.
+        assert hass.data.get(DOMAIN, {}).get(_DATA_SSDP_RETRY_RELOADS, {}) == {}
+
+        await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
+
+
+async def test_failed_setup_retry_reload_allows_same_host_retry_after_burst_window(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a failed SETUP_RETRY reload, a later announcement on the same IP triggers a reload once the burst window expires."""
+    import custom_components.myhome.config_flow_discovery as cfd
+
+    entry = _make_mh201_entry(
+        hass,
+        host=OLD_HOST,
+        source=config_entries.SOURCE_USER,
+        state=ConfigEntryState.NOT_LOADED,
+        ssdp_location=f"http://{OLD_HOST}/scenMod.xml",
+        udn=MH201_UDN,
+        firmware="3.5.10",
+    )
+
+    attempts: list[str] = []
+
+    async def _fake_setup_entry(hass_obj: HomeAssistant, cfg: ConfigEntry) -> bool:
+        host = str(cfg.data[CONF_HOST])
+        attempts.append(host)
+        if len(attempts) <= 2:
+            raise ConfigEntryNotReady(f"Attempt {len(attempts)} at {host} not ready")
+        return True
+
+    async def _fake_unload_entry(hass_obj: HomeAssistant, cfg: ConfigEntry) -> bool:
+        return True
+
+    now = 1000.0
+    monkeypatch.setattr(cfd.time, "monotonic", lambda: now)
+
+    with (
+        patch("custom_components.myhome.async_setup", return_value=True),
+        patch("custom_components.myhome.async_setup_entry", side_effect=_fake_setup_entry),
+        patch("custom_components.myhome.async_unload_entry", side_effect=_fake_unload_entry),
+    ):
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        assert entry.state is ConfigEntryState.SETUP_RETRY
+        assert attempts == [OLD_HOST]
+
+        key = DiscoveryKey(domain="ssdp", key=MH201_UDN, version=1)
+        # First burst on NEW_HOST coalesces to 1 reload, which fails -> back to SETUP_RETRY.
+        await asyncio.gather(
+            *(
+                hass.config_entries.flow.async_init(
+                    DOMAIN,
+                    context={"source": config_entries.SOURCE_SSDP, "discovery_key": key},
+                    data=pkt,
+                )
+                for pkt in _mh201_burst(NEW_HOST)
+            )
+        )
+        await hass.async_block_till_done()
+        assert attempts == [OLD_HOST, NEW_HOST]
+        assert entry.state is ConfigEntryState.SETUP_RETRY
+
+        # Advance past burst coalescing window; gateway finishes booting and announces NEW_HOST again.
+        now += cfd._SSDP_RETRY_BURST_COALESCE_S + 0.5
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP, "discovery_key": key},
+            data=_mh201_service_info(NEW_HOST, ssdp_st="upnp:rootdevice", ssdp_nt="upnp:rootdevice"),
+        )
+        await hass.async_block_till_done()
+
+        assert result["reason"] == "already_configured"
+        assert attempts == [OLD_HOST, NEW_HOST, NEW_HOST]
+        assert entry.state is ConfigEntryState.LOADED
+        assert hass.data.get(DOMAIN, {}).get(_DATA_SSDP_RETRY_RELOADS, {}) == {}
+
+        await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
+
+
+async def test_removing_entry_with_pending_setup_retry_reload_clears_listener(
+    hass: HomeAssistant,
+) -> None:
+    """Removing a SETUP_RETRY entry while a reload is pending unsubscribes and drops its guard entry."""
+    entry = _make_mh201_entry(
+        hass,
+        host=OLD_HOST,
+        state=ConfigEntryState.SETUP_RETRY,
+    )
+    key = DiscoveryKey(domain="ssdp", key=MH201_UDN, version=1)
+
+    with patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload:
+        await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP, "discovery_key": key},
+            data=_mh201_service_info(NEW_HOST),
+        )
+        schedule_reload.assert_called_once_with(entry.entry_id)
+        assert entry.entry_id in hass.data[DOMAIN][_DATA_SSDP_RETRY_RELOADS]
+
+    with patch("custom_components.myhome.async_remove_entry", return_value=None):
+        await hass.config_entries.async_remove(entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert entry.entry_id not in hass.data.get(DOMAIN, {}).get(_DATA_SSDP_RETRY_RELOADS, {})
+
+
+async def test_cold_start_ssdp_burst_for_new_gateway_creates_single_discovery_flow(
+    hass: HomeAssistant,
+) -> None:
+    """Four concurrent SSDP packets for an unconfigured MH201 yield exactly 1 discovery card."""
+    key = DiscoveryKey(domain="ssdp", key=MH201_UDN, version=1)
+    results = await asyncio.gather(
+        *(
+            hass.config_entries.flow.async_init(
+                DOMAIN,
+                context={"source": config_entries.SOURCE_SSDP, "discovery_key": key},
+                data=pkt,
+            )
+            for pkt in _mh201_burst(NEW_HOST)
+        )
+    )
+
+    forms = [r for r in results if r["type"] == FlowResultType.FORM]
+    aborts = [r for r in results if r["type"] == FlowResultType.ABORT]
+    assert len(forms) == 1
+    assert forms[0]["step_id"] == "discovery_confirm"
+    assert len(aborts) == 3
+    assert all(r["reason"] == "already_in_progress" for r in aborts)
+    assert len(hass.config_entries.flow.async_progress_by_handler(DOMAIN)) == 1
+
+
+# ---------------------------------------------------------------------------
+# 4. Defensive _host fallback, waits_for_password, manual & SOURCE_IGNORE
+# ---------------------------------------------------------------------------
+
+
+async def test_ssdp_missing_host_header_falls_back_to_ssdp_location_hostname(
+    hass: HomeAssistant,
+) -> None:
+    """Missing ``_host`` in ``ssdp_headers`` falls back to ``urlparse(ssdp_location).hostname`` without KeyError."""
+    entry = _make_mh201_entry(
+        hass,
+        host=OLD_HOST,
+        state=ConfigEntryState.LOADED,
+        ssdp_location=f"http://{OLD_HOST}/scenMod.xml",
+        udn=MH201_UDN,
+    )
+    info = _mh201_service_info(NEW_HOST, include_host_header=False)
+    assert "_host" not in info.ssdp_headers
+
+    with patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload:
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP},
+            data=info,
+        )
+        await hass.async_block_till_done()
+
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "already_configured"
+    assert entry.data[CONF_HOST] == NEW_HOST
+    assert entry.data[CONF_SSDP_LOCATION] == f"http://{NEW_HOST}/scenMod.xml"
+    schedule_reload.assert_called_once_with(entry.entry_id)
+
+    # Malformed ssdp_location with missing _host must not raise KeyError or ValueError.
+    malformed = _mh201_service_info(
+        NEW_HOST,
+        include_host_header=False,
+        ssdp_location="http://[invalid-ipv6/scenMod.xml",
+    )
+    with patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload2:
+        result_bad = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP},
+            data=malformed,
+        )
+        await hass.async_block_till_done()
+    assert result_bad["type"] == FlowResultType.ABORT
+    assert result_bad["reason"] == "already_configured"
+    assert entry.data[CONF_HOST] == NEW_HOST
+    schedule_reload2.assert_not_called()
+
+
+async def test_waits_for_password_in_setup_retry_updates_host_without_reloading(
+    hass: HomeAssistant,
+) -> None:
+    """An entry waiting for reauth in SETUP_RETRY stores the new IP/location without reloading."""
+    entry = _make_mh201_entry(
+        hass,
+        host=OLD_HOST,
+        state=ConfigEntryState.SETUP_RETRY,
+        ssdp_location=f"http://{OLD_HOST}/scenMod.xml",
+        udn=MH201_UDN,
+    )
+
+    with (
+        patch.object(
+            entry, "async_get_active_flows", return_value=[{"context": {"source": config_entries.SOURCE_REAUTH}}]
+        ),
+        patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload,
+    ):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP},
+            data=_mh201_service_info(NEW_HOST),
+        )
+        await hass.async_block_till_done()
+
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "already_configured"
+    assert entry.data[CONF_HOST] == NEW_HOST
+    assert entry.data[CONF_SSDP_LOCATION] == f"http://{NEW_HOST}/scenMod.xml"
+    schedule_reload.assert_not_called()
+    assert hass.data.get(DOMAIN, {}).get(_DATA_SSDP_RETRY_RELOADS, {}) == {}
+
+
+async def test_manual_gateway_in_setup_retry_preserves_manual_host_and_coalesces_burst(
+    hass: HomeAssistant,
+) -> None:
+    """Custom (IP Gateway) keeps its manual host/ssdp_location/UDN untouched while coalescing SETUP_RETRY burst."""
+    entry = _make_mh201_entry(
+        hass,
+        host="10.20.30.40",
+        source=config_entries.SOURCE_USER,
+        state=ConfigEntryState.SETUP_RETRY,
+        ssdp_location=None,
+        udn=None,
+        firmware="3.5.10",
+        extra_data={"model_source": IDENTIFICATION_MANUAL},
+    )
+
+    with patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload:
+        results = await asyncio.gather(
+            *(
+                hass.config_entries.flow.async_init(
+                    DOMAIN,
+                    context={"source": config_entries.SOURCE_SSDP},
+                    data=pkt,
+                )
+                for pkt in _mh201_burst(NEW_HOST)
+            )
+        )
+        await hass.async_block_till_done()
+
+    assert all(r["reason"] == "already_configured" for r in results)
+    assert entry.data[CONF_HOST] == "10.20.30.40"
+    assert entry.data[CONF_SSDP_LOCATION] is None
+    assert entry.data[CONF_UDN] is None
+    schedule_reload.assert_called_once_with(entry.entry_id)
+
+    # Clean up via real ConfigEntries.async_unload (acquires entry.setup_lock).
+    assert await hass.config_entries.async_unload(entry.entry_id) is True
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.NOT_LOADED
+    assert entry.entry_id not in hass.data.get(DOMAIN, {}).get(_DATA_SSDP_RETRY_RELOADS, {})
+
+
+async def test_ignored_gateway_never_updates_or_reloads(hass: HomeAssistant) -> None:
+    """A SOURCE_IGNORE entry stays empty and never reloads."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        source=config_entries.SOURCE_IGNORE,
+        data={},
+        unique_id=MH201_MAC,
+    )
+    entry.add_to_hass(hass)
+
+    with patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload:
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP},
+            data=_mh201_service_info(NEW_HOST),
+        )
+        await hass.async_block_till_done()
+
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "already_configured"
+    assert entry.data == {}
+    schedule_reload.assert_not_called()
+
+
+async def test_clear_pending_ssdp_retry_reload_is_noop_when_domain_or_map_absent(
+    hass: HomeAssistant,
+) -> None:
+    """Clearing a pending reload before domain data or the tracking map exists is a safe no-op."""
+    hass.data.pop(DOMAIN, None)
+    _clear_pending_ssdp_retry_reload(hass, "missing-entry")
+
+    hass.data[DOMAIN] = {}
+    _clear_pending_ssdp_retry_reload(hass, "missing-entry")
+    assert _DATA_SSDP_RETRY_RELOADS not in hass.data[DOMAIN]
+
+
+async def test_coalesced_setup_retry_burst_applies_later_updates_and_ignores_unrelated_entries(
+    hass: HomeAssistant,
+) -> None:
+    """A coalesced SETUP_RETRY packet still persists newer data, and unrelated entry changes leave the guard intact."""
+    entry = _make_mh201_entry(
+        hass,
+        host=OLD_HOST,
+        state=ConfigEntryState.SETUP_RETRY,
+        ssdp_location=f"http://{OLD_HOST}/scenMod.xml",
+        udn=None,
+    )
+    other_entry = MockConfigEntry(
+        domain=DOMAIN,
+        source=config_entries.SOURCE_USER,
+        title="F454 Gateway",
+        data={CONF_HOST: "192.168.1.50", CONF_PORT: 20000, CONF_MAC: "00:03:50:aa:bb:cc"},
+        unique_id="00:03:50:aa:bb:cc",
+    )
+    other_entry.add_to_hass(hass)
+    other_entry.mock_state(hass, ConfigEntryState.LOADED)
+
+    with patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload:
+        # Packet 1 schedules reload #1 (without UDN) and arms the pending guard.
+        res1 = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP},
+            data=_mh201_service_info(NEW_HOST, udn=None),
+        )
+        assert res1["reason"] == "already_configured"
+        schedule_reload.assert_called_once_with(entry.entry_id)
+
+        # State change on a different entry must NOT clear entry's pending guard.
+        other_entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
+        assert entry.entry_id in hass.data[DOMAIN][_DATA_SSDP_RETRY_RELOADS]
+
+        # Packet 2 arrives while reload #1 is still queued, carrying a newer IP and UDN:
+        # coalesced (no 2nd reload), yet entry.data is updated so reload #1 picks up the latest data.
+        res2 = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP},
+            data=_mh201_service_info(THIRD_HOST, udn=MH201_UDN),
+        )
+        assert res2["reason"] == "already_configured"
+        schedule_reload.assert_called_once_with(entry.entry_id)
+        assert entry.data[CONF_HOST] == THIRD_HOST
+        assert entry.data[CONF_SSDP_LOCATION] == f"http://{THIRD_HOST}/scenMod.xml"
+        assert entry.data[CONF_UDN] == MH201_UDN
+        assert hass.data[DOMAIN][_DATA_SSDP_RETRY_RELOADS][entry.entry_id].host == THIRD_HOST
+
+    assert await hass.config_entries.async_unload(entry.entry_id) is True
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.NOT_LOADED
+    assert entry.entry_id not in hass.data.get(DOMAIN, {}).get(_DATA_SSDP_RETRY_RELOADS, {})
+
+
+async def test_schedule_reload_exception_rolls_back_pending_setup_retry_guard(
+    hass: HomeAssistant,
+) -> None:
+    """If async_schedule_reload raises, the pending guard and listener are rolled back cleanly."""
+    entry = _make_mh201_entry(
+        hass,
+        host=OLD_HOST,
+        state=ConfigEntryState.SETUP_RETRY,
+        ssdp_location=f"http://{OLD_HOST}/scenMod.xml",
+        udn=MH201_UDN,
+    )
+
+    with (
+        patch.object(
+            hass.config_entries,
+            "async_schedule_reload",
+            side_effect=RuntimeError("reload scheduling failed"),
+        ),
+        pytest.raises(RuntimeError, match="reload scheduling failed"),
+    ):
+        await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP},
+            data=_mh201_service_info(NEW_HOST),
+        )
+
+    assert entry.entry_id not in hass.data.get(DOMAIN, {}).get(_DATA_SSDP_RETRY_RELOADS, {})
+
+
+async def test_standalone_async_unload_clears_pending_setup_retry_record_and_listeners(
+    hass: HomeAssistant,
+) -> None:
+    """Real standalone ConfigEntries.async_unload() acquires setup_lock and still clears the guard & listeners."""
+    entry = _make_mh201_entry(
+        hass,
+        host=OLD_HOST,
+        state=ConfigEntryState.SETUP_RETRY,
+        ssdp_location=f"http://{OLD_HOST}/scenMod.xml",
+        udn=MH201_UDN,
+    )
+
+    with patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload:
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP},
+            data=_mh201_service_info(NEW_HOST),
+        )
+        assert result["reason"] == "already_configured"
+        schedule_reload.assert_called_once_with(entry.entry_id)
+
+    record = hass.data[DOMAIN][_DATA_SSDP_RETRY_RELOADS][entry.entry_id]
+    assert record.unsub_state is not None
+    assert record.unsub_timer is not None
+    assert record.unsub_stop is not None
+
+    # Standalone real async_unload acquires entry.setup_lock and transitions SETUP_RETRY -> NOT_LOADED.
+    assert await hass.config_entries.async_unload(entry.entry_id) is True
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.NOT_LOADED
+    assert entry.entry_id not in hass.data.get(DOMAIN, {}).get(_DATA_SSDP_RETRY_RELOADS, {})
+    assert record.unsub_state is None
+    assert record.unsub_timer is None
+    assert record.unsub_stop is None
+
+
+async def test_unstarted_reload_ttl_expiry_prevents_permanent_ssdp_wedge(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If a scheduled reload never starts (started stays False), TTL expiry prevents permanent coalescing."""
+    import custom_components.myhome.config_flow_discovery as cfd
+
+    entry = _make_mh201_entry(
+        hass,
+        host=OLD_HOST,
+        state=ConfigEntryState.SETUP_RETRY,
+        ssdp_location=f"http://{OLD_HOST}/scenMod.xml",
+        udn=MH201_UDN,
+    )
+
+    now = 5000.0
+    monkeypatch.setattr(cfd.time, "monotonic", lambda: now)
+
+    with patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload:
+        # Packet 1 queues reload #1 (mocked -> simulates async task failing/cancelling before start).
+        res1 = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP},
+            data=_mh201_service_info(NEW_HOST),
+        )
+        assert res1["reason"] == "already_configured"
+        assert schedule_reload.call_count == 1
+        assert hass.data[DOMAIN][_DATA_SSDP_RETRY_RELOADS][entry.entry_id].started is False
+
+        # Packet 2 within TTL window coalesces cleanly.
+        now += 0.5
+        res2 = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP},
+            data=_mh201_service_info(NEW_HOST),
+        )
+        assert res2["reason"] == "already_configured"
+        assert schedule_reload.call_count == 1
+
+        # Past TTL window: even though started remained False, a later announcement (new IP)
+        # MUST NOT stay wedged and triggers a fresh reload.
+        now += cfd._SSDP_RETRY_BURST_COALESCE_S + 0.5
+        res3 = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP},
+            data=_mh201_service_info(THIRD_HOST),
+        )
+        assert res3["reason"] == "already_configured"
+        assert schedule_reload.call_count == 2
+        assert entry.data[CONF_HOST] == THIRD_HOST
+        assert entry.data[CONF_SSDP_LOCATION] == f"http://{THIRD_HOST}/scenMod.xml"
+
+    assert await hass.config_entries.async_unload(entry.entry_id) is True
+    await hass.async_block_till_done()
+    assert entry.entry_id not in hass.data.get(DOMAIN, {}).get(_DATA_SSDP_RETRY_RELOADS, {})
+
+
+async def test_prolonged_setup_retry_expiry_timer_clears_listener_automatically(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a failed reload stays in SETUP_RETRY, the bounded expiry timer cleans up the record & listeners."""
+    import custom_components.myhome.config_flow_discovery as cfd
+
+    monkeypatch.setattr(cfd, "_SSDP_RETRY_BURST_COALESCE_S", 0.05)
+    entry = _make_mh201_entry(
+        hass,
+        host=OLD_HOST,
+        source=config_entries.SOURCE_USER,
+        state=ConfigEntryState.NOT_LOADED,
+        ssdp_location=f"http://{OLD_HOST}/scenMod.xml",
+        udn=MH201_UDN,
+        firmware="3.5.10",
+    )
+
+    async def _always_not_ready(hass_obj: HomeAssistant, cfg: ConfigEntry) -> bool:
+        raise ConfigEntryNotReady("Gateway still offline")
+
+    async def _fake_unload(hass_obj: HomeAssistant, cfg: ConfigEntry) -> bool:
+        return True
+
+    with (
+        patch("custom_components.myhome.async_setup", return_value=True),
+        patch("custom_components.myhome.async_setup_entry", side_effect=_always_not_ready),
+        patch("custom_components.myhome.async_unload_entry", side_effect=_fake_unload),
+    ):
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        assert entry.state is ConfigEntryState.SETUP_RETRY
+
+        await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP},
+            data=_mh201_service_info(NEW_HOST),
+        )
+        await hass.async_block_till_done()
+        assert entry.state is ConfigEntryState.SETUP_RETRY
+
+        record = hass.data[DOMAIN][_DATA_SSDP_RETRY_RELOADS][entry.entry_id]
+        assert record.started is True
+
+        # Wait for the 50 ms bounded expiry timer to fire and automatically clean up.
+        await asyncio.sleep(0.08)
+        await hass.async_block_till_done()
+
+        assert entry.entry_id not in hass.data.get(DOMAIN, {}).get(_DATA_SSDP_RETRY_RELOADS, {})
+        assert record.unsub_state is None
+        assert record.unsub_timer is None
+        assert record.unsub_stop is None
+
+
+async def test_unconfigured_gateway_without_address_aborts_unknown(
+    hass: HomeAssistant,
+) -> None:
+    """An unconfigured SSDP gateway with missing _host and missing/malformed ssdp_location aborts unknown."""
+    malformed = _mh201_service_info(
+        NEW_HOST,
+        include_host_header=False,
+        ssdp_location="http://[invalid-ipv6/scenMod.xml",
+    )
+    res_malformed = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": config_entries.SOURCE_SSDP},
+        data=malformed,
+    )
+    assert res_malformed["type"] == FlowResultType.ABORT
+    assert res_malformed["reason"] == "unknown"
+
+    missing_loc = SsdpServiceInfo(
+        ssdp_usn=f"{MH201_UDN}::upnp:rootdevice",
+        ssdp_st="ssdp:all",
+        ssdp_location=None,
+        ssdp_headers={},
+        upnp={
+            "manufacturer": "BTicino S.p.A.",
+            "modelName": "MH201",
+            "serialNumber": MH201_MAC,
+            "UDN": MH201_UDN,
+        },
+    )
+    res_missing = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": config_entries.SOURCE_SSDP},
+        data=missing_loc,
+    )
+    assert res_missing["type"] == FlowResultType.ABORT
+    assert res_missing["reason"] == "unknown"
+    assert hass.config_entries.flow.async_progress_by_handler(DOMAIN) == []
+
+
+async def test_homeassistant_stop_clears_pending_setup_retry_timer_without_lingering_handles(
+    hass: HomeAssistant,
+) -> None:
+    """EVENT_HOMEASSISTANT_STOP cancels the active expiry timer and clears listeners cleanly."""
+    entry = _make_mh201_entry(
+        hass,
+        host=OLD_HOST,
+        state=ConfigEntryState.SETUP_RETRY,
+        ssdp_location=f"http://{OLD_HOST}/scenMod.xml",
+        udn=MH201_UDN,
+    )
+
+    with patch.object(hass.config_entries, "async_schedule_reload"):
+        await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP},
+            data=_mh201_service_info(NEW_HOST),
+        )
+
+    record = hass.data[DOMAIN][_DATA_SSDP_RETRY_RELOADS][entry.entry_id]
+    assert record.unsub_timer is not None
+
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
+    await hass.async_block_till_done()
+
+    assert entry.entry_id not in hass.data.get(DOMAIN, {}).get(_DATA_SSDP_RETRY_RELOADS, {})
+    assert record.unsub_state is None
+    assert record.unsub_timer is None
+    assert record.unsub_stop is None
