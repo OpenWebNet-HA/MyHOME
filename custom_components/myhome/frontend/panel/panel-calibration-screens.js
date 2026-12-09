@@ -349,7 +349,7 @@ export function buildScreen(ctx) {
     // nothing came back, the code named when there is no text for it); «Ho capito, inizia» tries again.
     if (local.startError) {
       const code = local.startError.code, key = `profileError_${code}`;
-      screen.notices.push({ tone: "error", text: t(key) !== key ? t(key) : code == null || typeof code === "number" ? t("calConnectionError") : fill(t("wiz_T574"), { code }) });
+      screen.notices.push({ tone: "error", text: t(key) !== key ? t(key) : !code || typeof code === "number" ? t("calConnectionError") : fill(t("wiz_T574"), { code }) });
     }
     const pointsOnly = path === "C" && scope === "points_only", timesOnly = path === "C" && scope === "times_only";
     const bModel = path === "B";

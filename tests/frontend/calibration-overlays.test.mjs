@@ -23,6 +23,11 @@ describe("bands, sheets and menus", async () => {
     assert.match(sheet, /\.cal-flow-box \{ width: 100%; height: calc\(100% - var\(--cal-flow-safe-top\) - var\(--cal-sheet-strip\)\); border-radius: var\(--cal-r-14\) var\(--cal-r-14\) 0 0;/, "up to 511 px: the tendina");
     // A landscape phone (under 500 px high) gets the whole height but 8 px above and below.
     assert.match(cascadeCss, /@media \(min-width: 512px\) and \(max-height: 499px\) \{[^@]*\.cal-flow-box \{ height: calc\(100% - 16px\); \}/);
+    // The wizard's dialogs centred 8 px off a short window's edges; on a phone held sideways (511 px and less) the sheet
+    // stays on the bottom edge, flat, as its corners (no 8 px under it).
+    const block = (head) => { const from = cascadeCss.slice(cascadeCss.indexOf(head)); return from.slice(0, from.indexOf("\n}")); };
+    assert.match(block("@media (min-width: 512px) and (max-height: 499px) {"), /\.wiz-dialog \{ padding-block: 8px; \}/);
+    assert.doesNotMatch(block("@media (max-height: 499px) {"), /\.wiz-dialog \{ padding/, "never on the phone's sheet");
     // The shell fills the fixed height: the content scrolls between the header and the footer, which never move.
     assert.match(cascadeCss, /\.cal-flow \.wiz \{ flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0;/);
     assert.match(cascadeCss, /\.cal-flow \.wiz-frame, \.cal-flow \.wiz-columns \{ flex: 1 1 auto; min-height: 0; \}/);

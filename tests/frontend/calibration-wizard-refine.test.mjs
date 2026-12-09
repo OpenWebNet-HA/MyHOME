@@ -417,6 +417,7 @@ describe("any start refused goes back to «Prima di iniziare»", () => {
     ["cover_unavailable", { code: "cover_unavailable" }, it.profileError_cover_unavailable],
     ["calibration_owned", { code: "calibration_owned" }, it.profileError_calibration_owned],
     ["a connection error (no code)", new Error("Connection lost"), it.calConnectionError],
+    ["an empty code", { code: "" }, it.calConnectionError],
   ];
   for (const [label, error, line] of refusals) {
     test(`${label}: its line above the buttons, never «Caricamento impianto…»; «Ho capito, inizia» starts again`, async () => {
@@ -445,4 +446,26 @@ describe("any start refused goes back to «Prima di iniziare»", () => {
       assert.equal(wiz().querySelector(".wiz-notice[data-tone=error]"), null, "the refusal is gone");
     });
   }
+
+  test("another revision: the tab reads the gateways again, and «Ho capito, inizia» starts on the current one", async () => {
+    const context = await mount({ language: "it" });
+    const { press, backend, startFor, code } = context;
+    await startFor("cover.living_one", "base");
+    const before = code();
+    // A write elsewhere, not announced: Home Assistant refuses a start on the revision the tab read, as it does.
+    backend.overview.revision = 8;
+    const connection = backend.hass.connection, subscribe = connection.subscribeMessage, sent = [];
+    connection.subscribeMessage = async (callback, message) => {
+      if (message.type === "myhome/cover_calibration/start") {
+        sent.push(message.revision);
+        if (message.revision !== backend.overview.revision) throw { code: "revision_conflict" };
+      }
+      return subscribe(callback, message);
+    };
+    await press("begin"); await settle();
+    assert.equal(code(), before, "refused: «Prima di iniziare»");
+    await press("begin"); await tick();
+    assert.deepEqual(sent, [7, 8], "the second start on the revision read again");
+    assert.ok(backend.session, "started");
+  });
 });

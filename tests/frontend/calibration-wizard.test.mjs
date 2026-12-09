@@ -3576,6 +3576,10 @@ test("the check's start on its way: the ✕ sends the red Stop, then asks; nothi
   wiz().querySelector('[data-wiz="stay"]').click(); await tick(4);
   assert.equal(code(), "A-21v", "the check, to be done again");
   assert.deepEqual(actions().slice(sent), ["check", "stop"], "nothing started");
+  // The fake as the backend's `_leave_check`: no run timed, the check before (none) kept, the interruption said.
+  assert.deepEqual([backend.view().elapsed, backend.session.check, backend.session.check_interrupted], [null, null, "stopped"]);
+  await press("check-start");
+  assert.equal(backend.session.check_interrupted, null, "a new check clears it");
 });
 
 for (const how of ["the ✕", "another tab"]) {

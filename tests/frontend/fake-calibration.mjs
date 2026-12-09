@@ -49,8 +49,8 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
     get session() { return session; },
     tick(seconds) { clock += seconds; },
     view(extra = {}) {
-      const { _after_stop, _after_position, _after_reclose, _started, ...public_ } = session;
-      void _after_stop; void _after_position; void _after_reclose;
+      const { _after_stop, _after_position, _after_reclose, _started, _check_before, ...public_ } = session;
+      void _after_stop; void _after_position; void _after_reclose; void _check_before;
       return { ...public_, elapsed: _started == null ? null : Math.round((clock - _started) * 100) / 100,
         owner, read_only: !owner, attachment: "attachment-1", attached: true, owner_present: ownerPresent, recoverable: !["saved", "cancelled"].includes(session.phase), ...extra };
     },
@@ -251,6 +251,8 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
       session.phase = "briefing";
     } else if (action === "check" && session.phase === "review" && backend.realisticCheck) {
       // As the backend: to the end stop first, then (on `next`) the timed run, then the reading.
+      // The check before this one is kept for a Stop before anything moved; a new check clears the last interruption.
+      session._check_before = session.check ?? null; session.check_interrupted = null;
       session.check = { direction: message.direction, target_cm: message.target_cm, check_seconds: null, planned_seconds: 12.4,
         expected_cm: null, measured_cm: null, deviation_cm: null, passed: null };
       session.step = message.direction === "opening" ? "home" : "top"; session._after_position = "check"; session.phase = "briefing";
@@ -258,11 +260,14 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
       // The whole check (end stop, timed run, reading) at once: a passed check, 1 cm off.
       session.check = { direction: message.direction, target_cm: message.target_cm, predicted_cm: message.target_cm, measured_cm: message.target_cm + 1,
         expected_cm: message.target_cm, deviation_cm: 1, gap_cm: 1, passed: true, check_seconds: 10.5 };
+      session.check_interrupted = null;
     } else if (action === "repeat" && repeatable()) {
       const target = session.gap_warning ? "lift" : session.phase === "briefing" && session.step === "half_open" ? "closing" : session.step;
       session.step = ["half_close", "closing"].includes(target) ? "top" : session.slats ? "reset" : "home";
       session._after_position = target;
       if (target === "lift") { session.lift_attempts += 1; delete session.samples.lift; delete session.readings.gap; }
+      // As the backend's `repeat` of a measurement: the model changes, so no check and no interrupted check stay.
+      if (target !== "check") session.check = session.check_interrupted = null;
       session.still_resting = session.gap_warning = false;
       session.phase = "briefing";
     } else throw Object.assign(new Error("step"), { code: "calibration_step" });
@@ -385,9 +390,11 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
         // As Home Assistant: every verb but Stop (and the reading ones) belongs to the owner.
         if (!owner && !["stop", "detach"].includes(action)) throw Object.assign(new Error("owned"), { code: "calibration_owned" });
         // As the geometry session's `_leave_check`: a Stop during the check ends only the check, back to review with the
-        // measurement (the check to be done again).
+        // measurement (the check to be done again). Before anything moved (briefing, reading) the check before it stays.
         if (action === "stop" && session.check && session.phase !== "review" && (session.step === "check" || session._after_position === "check")) {
-          Object.assign(session, { phase: "review", step: "half_close", check: null, check_interrupted: "stopped", _after_position: "half_close" });
+          const keep = ["briefing", "reading"].includes(session.phase);
+          Object.assign(session, { phase: "review", step: "half_close", check: keep ? session._check_before ?? null : null, check_interrupted: "stopped",
+            _after_position: "half_close", _started: null, _check_before: null });
           delete session.motor_stopped; delete session.stopped_elapsed;
           refresh(); session.sequence += 1; return backend.view();
         }

@@ -1603,6 +1603,8 @@ export class CalibrationWizard {
   _refuseStart(code) {
     this._dropGateway();
     Object.assign(this._local, { stage: "before", startError: { code } });
+    // Another revision: the tab reads the gateways again, so «Ho capito, inizia» starts on the current one.
+    if (code === "revision_conflict") this._context?.onRefresh?.();
     this._render();
     this._frame?.querySelector('.wiz-notice[data-tone="error"]')?.scrollIntoView?.({ block: "nearest" });
   }

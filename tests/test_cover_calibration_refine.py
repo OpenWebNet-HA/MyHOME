@@ -707,3 +707,31 @@ async def test_a_shared_fine_tuning_save_goes_on_after_a_write_elsewhere(hass, p
     assert revision == store.data["revision"] == data["revision"] + 1
     assert store.data["profiles"]["base"]["reference_travel_cm"] == cal.session.measured_travel
     cal.session.close()
+
+
+async def test_the_sessions_shared_save_after_a_write_elsewhere_while_it_waits_for_the_lock(hass, plant, clocked):
+    """Through `GeometryCalibrationSession.save_profiles`: another profile written while the save waits is no conflict;
+    the preview, bound to the gateway's revision, is asked again once (the panel reads it again on its own), then saved."""
+    from custom_components.myhome.cover_calibration_save import save_geometry
+    from custom_components.myhome.cover_profiles import commit_profiles
+
+    store, _ = seed(plant)
+    cal = await started(hass, plant)
+    cal.clock = clocked
+    await to_review(cal)
+    preview = await save_geometry(cal.session, {"save_mode": "shared"}, preview=True)
+    async with store.lock:
+        pending = asyncio.create_task(cal.session.save_profiles({"save_mode": "shared", "confirmation": preview["confirmation"]}))
+        await asyncio.sleep(0)
+        data = copy.deepcopy(store.data)
+        data["profiles"]["other"] = {**copy.deepcopy(data["profiles"]["base"]), "name": "Other"}
+        await commit_profiles(hass, store, plant.entries[0].entry_id, data, [])
+    with pytest.raises(ProfileError, match="preview_required"):
+        await pending
+    assert store.data["revision"] == data["revision"], "nothing written"
+    preview = await save_geometry(cal.session, {"save_mode": "shared"}, preview=True)
+    revision = await cal.session.save_profiles({"save_mode": "shared", "confirmation": preview["confirmation"]})
+    assert revision == store.data["revision"] == data["revision"] + 1
+    assert store.data["profiles"]["base"]["reference_travel_cm"] == cal.session.measured_travel
+    assert store.data["profiles"]["other"]["name"] == "Other"
+    cal.session.close()

@@ -206,8 +206,24 @@ describe("the filter chips on a touch screen", async () => {
     assert.match(coarse, /button\.cal-chip \{ position: relative; \}/);
     // 24 px with a 1 px border: 11 px past the padding box above and below make 44 px, its width unchanged.
     assert.match(coarse, /button\.cal-chip::before \{ content: ""; position: absolute; inset: -11px -1px; \}/);
-    assert.doesNotMatch(coarse, /min-height|height:|padding|margin/, "nothing moves");
+    // The chips' own rules size nothing: only their transparent band.
+    const chipRules = [...coarse.matchAll(/button\.cal-chip[^{]*\{[^}]*\}/g)].map(([rule]) => rule).join("\n");
+    assert.doesNotMatch(chipRules, /min-height|height:|padding|margin/, "nothing moves");
     assert.doesNotMatch(coarse, /cal-badge|cal-profile-chip|cal-current-chip/, "the labels are not touched");
+  });
+
+  test("«Ordina per» beside the chips answers the finger over 44 px too: its invisible drop-down reaches past the chip, which keeps its 24 px", () => {
+    const [coarse] = coarseBlocks(css).filter((block) => /cal-chip|cal-filterbar-sort/.test(block));
+    assert.match(coarse, /\.cal-filterbar\.is-chips label\.cal-filterbar-sort select \{ inset: -11px -1px; width: auto; height: auto; \}/);
+    const host = dom.window.document.createElement("div");
+    host.innerHTML = '<div class="cal-filterbar is-chips"><label class="cal-compact-sort cal-filterbar-sort"><span></span><select></select></label></div>';
+    dom.window.document.body.append(host);
+    const select = host.querySelector("select"), chip = host.querySelector("label");
+    // (The hand-made cascade reads every @media block as applying: here, the touch screen's.)
+    assert.deepEqual(["inset", "width", "height", "opacity"].map((property) => winner(select, property, cascadeCss)), ["-11px -1px", "auto", "auto", "0"],
+      "past the chip, invisible");
+    assert.deepEqual(["height", "min-height", "padding"].map((property) => winner(chip, property, cascadeCss)), ["24px", "24px", "4px 8px 4px 10px"], "the chip as it was");
+    host.remove();
   });
 
   test("every touch-screen block is read: a second one sizing the chips is caught", () => {
