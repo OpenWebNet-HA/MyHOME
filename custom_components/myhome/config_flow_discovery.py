@@ -29,11 +29,13 @@ from homeassistant.const import (
     CONF_NAME,
     CONF_PASSWORD,
     CONF_PORT,
+    EVENT_HOMEASSISTANT_STOP,
 )
-from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, HassJob, HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import selector
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.event import async_call_later
 from OWNd.connection import OWNCommandSession
 from OWNd.message import OWNGatewayCommand, OWNGatewayDiagnosticCommand, OWNSignaling
 from voluptuous import All, Coerce, Range, Required
@@ -261,20 +263,30 @@ def _no_stored_firmware(value: typing.Any) -> bool:
 _DATA_SSDP_RETRY_RELOADS = "_ssdp_retry_reloads"
 # Coalesce multi-packet SSDP bursts arriving while an entry is in SETUP_RETRY — including
 # when a fast failure (e.g. ConnectionRefusedError during gateway reboot) returns the entry
-# to SETUP_RETRY before the remaining packets of the same burst finish processing (#1089).
+# to SETUP_RETRY before sibling packets finish, while bounding queued-but-unstarted reloads
+# so an async task failure can never wedge later SSDP IP updates (#1089).
 _SSDP_RETRY_BURST_COALESCE_S: float = 2.0
 
 
 class _PendingSsdpRetryReload:
     """State for a coalesced SSDP SETUP_RETRY reload."""
 
-    __slots__ = ("host", "scheduled_at", "started", "unsub")
+    __slots__ = (
+        "host",
+        "scheduled_at",
+        "started",
+        "unsub_state",
+        "unsub_timer",
+        "unsub_stop",
+    )
 
     def __init__(self, host: str | None, scheduled_at: float) -> None:
         self.host = host
         self.scheduled_at = scheduled_at
         self.started = False
-        self.unsub: CALLBACK_TYPE | None = None
+        self.unsub_state: CALLBACK_TYPE | None = None
+        self.unsub_timer: CALLBACK_TYPE | None = None
+        self.unsub_stop: CALLBACK_TYPE | None = None
 
 
 def _ssdp_retry_reloads(hass: HomeAssistant) -> dict[str, _PendingSsdpRetryReload]:
@@ -290,7 +302,7 @@ def _ssdp_retry_reloads(hass: HomeAssistant) -> dict[str, _PendingSsdpRetryReloa
 
 
 def _clear_pending_ssdp_retry_reload(hass: HomeAssistant, entry_id: str) -> None:
-    """Clear a queued SSDP SETUP_RETRY reload record and unsubscribe its listener."""
+    """Clear a queued SSDP SETUP_RETRY reload record and release its listeners and timer."""
     domain_data = hass.data.get(DOMAIN)
     if not isinstance(domain_data, dict):
         return
@@ -298,19 +310,33 @@ def _clear_pending_ssdp_retry_reload(hass: HomeAssistant, entry_id: str) -> None
     if not isinstance(pending, dict):
         return
     record = pending.pop(entry_id, None)
-    if isinstance(record, _PendingSsdpRetryReload) and callable(record.unsub):
-        unsub = record.unsub
-        record.unsub = None
-        unsub()
+    if not isinstance(record, _PendingSsdpRetryReload):
+        return
+    for attr in ("unsub_state", "unsub_timer", "unsub_stop"):
+        unsub: CALLBACK_TYPE | None = getattr(record, attr)
+        if unsub is not None:
+            setattr(record, attr, None)
+            unsub()
 
 
 def _mark_pending_ssdp_retry_reload(
     hass: HomeAssistant, entry_id: str, host: str | None
 ) -> _PendingSsdpRetryReload:
-    """Record a queued SETUP_RETRY reload and clear it once the entry leaves SETUP_RETRY."""
+    """Record a queued SETUP_RETRY reload with state-change and bounded-TTL cleanup."""
     _clear_pending_ssdp_retry_reload(hass, entry_id)
     pending = _ssdp_retry_reloads(hass)
     record = _PendingSsdpRetryReload(host=host, scheduled_at=time.monotonic())
+
+    @callback
+    def _clear_if_current() -> None:
+        if pending.get(entry_id) is record:
+            _clear_pending_ssdp_retry_reload(hass, entry_id)
+
+    @callback
+    def _clear_if_still_not_loaded() -> None:
+        current = hass.config_entries.async_get_entry(entry_id)
+        if current is None or current.state is ConfigEntryState.NOT_LOADED:
+            _clear_if_current()
 
     @callback
     def _on_config_entry_changed(
@@ -322,20 +348,41 @@ def _mark_pending_ssdp_retry_reload(
             change_type is ConfigEntryChange.REMOVED
             or changed_entry.disabled_by is not None
         ):
-            _clear_pending_ssdp_retry_reload(hass, entry_id)
-        elif changed_entry.state is ConfigEntryState.SETUP_IN_PROGRESS or (
-            changed_entry.state is ConfigEntryState.NOT_LOADED
-            and changed_entry.setup_lock.locked()
-        ):
-            # Reload has begun: keep the record across a fast SETUP_RETRY return only for
-            # the short burst window on the same host, while clearing on any terminal state.
+            _clear_if_current()
+        elif changed_entry.state is ConfigEntryState.SETUP_IN_PROGRESS:
+            # Reload has begun: keep the record across a fast SETUP_RETRY return only
+            # until the burst expiry timer or a terminal state clears it.
             record.started = True
+        elif changed_entry.state is ConfigEntryState.NOT_LOADED:
+            # async_reload() transitions NOT_LOADED -> SETUP_IN_PROGRESS synchronously
+            # before the next loop turn; standalone async_unload() stays NOT_LOADED.
+            hass.loop.call_soon(_clear_if_still_not_loaded)
         elif changed_entry.state is not ConfigEntryState.SETUP_RETRY:
-            _clear_pending_ssdp_retry_reload(hass, entry_id)
+            _clear_if_current()
 
-    record.unsub = async_dispatcher_connect(
+    @callback
+    def _on_expiry(_now: typing.Any) -> None:
+        record.unsub_timer = None
+        _clear_if_current()
+
+    @callback
+    def _on_stop(_event: typing.Any) -> None:
+        record.unsub_stop = None
+        _clear_if_current()
+
+    record.unsub_state = async_dispatcher_connect(
         hass, SIGNAL_CONFIG_ENTRY_CHANGED, _on_config_entry_changed
     )
+    record.unsub_timer = async_call_later(
+        hass,
+        _SSDP_RETRY_BURST_COALESCE_S,
+        HassJob(
+            _on_expiry,
+            f"myhome_ssdp_retry_coalesce_{entry_id}",
+            cancel_on_shutdown=True,
+        ),
+    )
+    record.unsub_stop = hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _on_stop)
     pending[entry_id] = record
     return record
 
@@ -421,19 +468,18 @@ class ConfigFlowDiscoveryMixin:
                 existing = pending.get(entry.entry_id)
                 should_coalesce = False
                 if existing is not None:
-                    if not existing.started:
-                        # Reload task has not entered async_unload/async_setup yet: updating
-                        # entry.data is picked up by the already-queued reload.
-                        should_coalesce = True
-                        existing.host = target_host
-                    elif (
-                        target_host == existing.host
-                        and (time.monotonic() - existing.scheduled_at)
-                        < _SSDP_RETRY_BURST_COALESCE_S
+                    within_window = (
+                        time.monotonic() - existing.scheduled_at
+                    ) < _SSDP_RETRY_BURST_COALESCE_S
+                    if within_window and (
+                        not existing.started or target_host == existing.host
                     ):
-                        # Reload for this exact host just returned to SETUP_RETRY within the
-                        # same SSDP burst window; suppress duplicate burst packets.
+                        # Within the burst window: either the reload task has not entered
+                        # async_setup yet (data updates are picked up by it), or it just
+                        # returned to SETUP_RETRY for this exact host.
                         should_coalesce = True
+                        if not existing.started:
+                            existing.host = target_host
                 if should_coalesce:
                     if updates:
                         self.hass.config_entries.async_update_entry(
@@ -461,6 +507,8 @@ class ConfigFlowDiscoveryMixin:
                         raise
                 return self.async_abort(reason="already_configured")  # type: ignore[attr-defined]
         self._abort_if_unique_id_configured(updates=updates)  # type: ignore[attr-defined]
+        if not gateway.address:
+            return self.async_abort(reason="unknown")  # type: ignore[attr-defined]
         LOGGER.info("Found gateway: %s", gateway.address)
 
         self.gateway_handler = gateway

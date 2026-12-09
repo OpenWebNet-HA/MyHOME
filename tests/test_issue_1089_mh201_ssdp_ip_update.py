@@ -37,6 +37,7 @@ from homeassistant.const import (
     CONF_NAME,
     CONF_PORT,
     EVENT_HOMEASSISTANT_STARTED,
+    EVENT_HOMEASSISTANT_STOP,
 )
 from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
@@ -462,12 +463,19 @@ async def test_setup_retry_concurrent_ssdp_burst_via_flow_dispatcher_reloads_onc
     )
 
     setup_hosts: list[str] = []
+    new_host_setup_started = asyncio.Event()
+    release_new_host_setup = asyncio.Event()
 
     async def _fake_setup_entry(hass_obj: HomeAssistant, cfg: ConfigEntry) -> bool:
         host = str(cfg.data[CONF_HOST])
         setup_hosts.append(host)
         if host == OLD_HOST:
             raise ConfigEntryNotReady(f"Old IP {host} unreachable")
+        if host == NEW_HOST:
+            # Yield on a gate so HA's eager_start=True does not finish Packet 1
+            # synchronously before Packets 2-4 run concurrently in FlowDispatcher.
+            new_host_setup_started.set()
+            await release_new_host_setup.wait()
         return True
 
     async def _fake_unload_entry(hass_obj: HomeAssistant, cfg: ConfigEntry) -> bool:
@@ -505,8 +513,17 @@ async def test_setup_retry_concurrent_ssdp_burst_via_flow_dispatcher_reloads_onc
 
             hass.set_state(CoreState.running)
             hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
+            await asyncio.wait_for(new_host_setup_started.wait(), timeout=5)
+            # Let all 4 concurrent FlowDispatcher flows execute while setup #1 is still in progress.
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert entry.state is ConfigEntryState.SETUP_IN_PROGRESS
+            assert setup_hosts == [OLD_HOST, NEW_HOST]
+
+            release_new_host_setup.set()
             await hass.async_block_till_done()
         finally:
+            release_new_host_setup.set()
             hass.set_state(prev_state)
             hass.data.pop(discovery_flow.DISCOVERY_FLOW_DISPATCHER, None)
 
@@ -861,8 +878,10 @@ async def test_manual_gateway_in_setup_retry_preserves_manual_host_and_coalesces
     assert entry.data[CONF_UDN] is None
     schedule_reload.assert_called_once_with(entry.entry_id)
 
-    # Clean up the mocked pending state via state transition.
-    entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
+    # Clean up via real ConfigEntries.async_unload (acquires entry.setup_lock).
+    assert await hass.config_entries.async_unload(entry.entry_id) is True
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.NOT_LOADED
     assert entry.entry_id not in hass.data.get(DOMAIN, {}).get(_DATA_SSDP_RETRY_RELOADS, {})
 
 
@@ -951,7 +970,9 @@ async def test_coalesced_setup_retry_burst_applies_later_updates_and_ignores_unr
         assert entry.data[CONF_UDN] == MH201_UDN
         assert hass.data[DOMAIN][_DATA_SSDP_RETRY_RELOADS][entry.entry_id].host == THIRD_HOST
 
-    entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
+    assert await hass.config_entries.async_unload(entry.entry_id) is True
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.NOT_LOADED
     assert entry.entry_id not in hass.data.get(DOMAIN, {}).get(_DATA_SSDP_RETRY_RELOADS, {})
 
 
@@ -982,3 +1003,219 @@ async def test_schedule_reload_exception_rolls_back_pending_setup_retry_guard(
         )
 
     assert entry.entry_id not in hass.data.get(DOMAIN, {}).get(_DATA_SSDP_RETRY_RELOADS, {})
+
+
+async def test_standalone_async_unload_clears_pending_setup_retry_record_and_listeners(
+    hass: HomeAssistant,
+) -> None:
+    """Real standalone ConfigEntries.async_unload() acquires setup_lock and still clears the guard & listeners."""
+    entry = _make_mh201_entry(
+        hass,
+        host=OLD_HOST,
+        state=ConfigEntryState.SETUP_RETRY,
+        ssdp_location=f"http://{OLD_HOST}/scenMod.xml",
+        udn=MH201_UDN,
+    )
+
+    with patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload:
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP},
+            data=_mh201_service_info(NEW_HOST),
+        )
+        assert result["reason"] == "already_configured"
+        schedule_reload.assert_called_once_with(entry.entry_id)
+
+    record = hass.data[DOMAIN][_DATA_SSDP_RETRY_RELOADS][entry.entry_id]
+    assert record.unsub_state is not None
+    assert record.unsub_timer is not None
+    assert record.unsub_stop is not None
+
+    # Standalone real async_unload acquires entry.setup_lock and transitions SETUP_RETRY -> NOT_LOADED.
+    assert await hass.config_entries.async_unload(entry.entry_id) is True
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.NOT_LOADED
+    assert entry.entry_id not in hass.data.get(DOMAIN, {}).get(_DATA_SSDP_RETRY_RELOADS, {})
+    assert record.unsub_state is None
+    assert record.unsub_timer is None
+    assert record.unsub_stop is None
+
+
+async def test_unstarted_reload_ttl_expiry_prevents_permanent_ssdp_wedge(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If a scheduled reload never starts (started stays False), TTL expiry prevents permanent coalescing."""
+    import custom_components.myhome.config_flow_discovery as cfd
+
+    entry = _make_mh201_entry(
+        hass,
+        host=OLD_HOST,
+        state=ConfigEntryState.SETUP_RETRY,
+        ssdp_location=f"http://{OLD_HOST}/scenMod.xml",
+        udn=MH201_UDN,
+    )
+
+    now = 5000.0
+    monkeypatch.setattr(cfd.time, "monotonic", lambda: now)
+
+    with patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload:
+        # Packet 1 queues reload #1 (mocked -> simulates async task failing/cancelling before start).
+        res1 = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP},
+            data=_mh201_service_info(NEW_HOST),
+        )
+        assert res1["reason"] == "already_configured"
+        assert schedule_reload.call_count == 1
+        assert hass.data[DOMAIN][_DATA_SSDP_RETRY_RELOADS][entry.entry_id].started is False
+
+        # Packet 2 within TTL window coalesces cleanly.
+        now += 0.5
+        res2 = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP},
+            data=_mh201_service_info(NEW_HOST),
+        )
+        assert res2["reason"] == "already_configured"
+        assert schedule_reload.call_count == 1
+
+        # Past TTL window: even though started remained False, a later announcement (new IP)
+        # MUST NOT stay wedged and triggers a fresh reload.
+        now += cfd._SSDP_RETRY_BURST_COALESCE_S + 0.5
+        res3 = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP},
+            data=_mh201_service_info(THIRD_HOST),
+        )
+        assert res3["reason"] == "already_configured"
+        assert schedule_reload.call_count == 2
+        assert entry.data[CONF_HOST] == THIRD_HOST
+        assert entry.data[CONF_SSDP_LOCATION] == f"http://{THIRD_HOST}/scenMod.xml"
+
+    assert await hass.config_entries.async_unload(entry.entry_id) is True
+    await hass.async_block_till_done()
+    assert entry.entry_id not in hass.data.get(DOMAIN, {}).get(_DATA_SSDP_RETRY_RELOADS, {})
+
+
+async def test_prolonged_setup_retry_expiry_timer_clears_listener_automatically(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a failed reload stays in SETUP_RETRY, the bounded expiry timer cleans up the record & listeners."""
+    import custom_components.myhome.config_flow_discovery as cfd
+
+    monkeypatch.setattr(cfd, "_SSDP_RETRY_BURST_COALESCE_S", 0.05)
+    entry = _make_mh201_entry(
+        hass,
+        host=OLD_HOST,
+        source=config_entries.SOURCE_USER,
+        state=ConfigEntryState.NOT_LOADED,
+        ssdp_location=f"http://{OLD_HOST}/scenMod.xml",
+        udn=MH201_UDN,
+        firmware="3.5.10",
+    )
+
+    async def _always_not_ready(hass_obj: HomeAssistant, cfg: ConfigEntry) -> bool:
+        raise ConfigEntryNotReady("Gateway still offline")
+
+    async def _fake_unload(hass_obj: HomeAssistant, cfg: ConfigEntry) -> bool:
+        return True
+
+    with (
+        patch("custom_components.myhome.async_setup", return_value=True),
+        patch("custom_components.myhome.async_setup_entry", side_effect=_always_not_ready),
+        patch("custom_components.myhome.async_unload_entry", side_effect=_fake_unload),
+    ):
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        assert entry.state is ConfigEntryState.SETUP_RETRY
+
+        await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP},
+            data=_mh201_service_info(NEW_HOST),
+        )
+        await hass.async_block_till_done()
+        assert entry.state is ConfigEntryState.SETUP_RETRY
+
+        record = hass.data[DOMAIN][_DATA_SSDP_RETRY_RELOADS][entry.entry_id]
+        assert record.started is True
+
+        # Wait for the 50 ms bounded expiry timer to fire and automatically clean up.
+        await asyncio.sleep(0.08)
+        await hass.async_block_till_done()
+
+        assert entry.entry_id not in hass.data.get(DOMAIN, {}).get(_DATA_SSDP_RETRY_RELOADS, {})
+        assert record.unsub_state is None
+        assert record.unsub_timer is None
+        assert record.unsub_stop is None
+
+
+async def test_unconfigured_gateway_without_address_aborts_unknown(
+    hass: HomeAssistant,
+) -> None:
+    """An unconfigured SSDP gateway with missing _host and missing/malformed ssdp_location aborts unknown."""
+    malformed = _mh201_service_info(
+        NEW_HOST,
+        include_host_header=False,
+        ssdp_location="http://[invalid-ipv6/scenMod.xml",
+    )
+    res_malformed = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": config_entries.SOURCE_SSDP},
+        data=malformed,
+    )
+    assert res_malformed["type"] == FlowResultType.ABORT
+    assert res_malformed["reason"] == "unknown"
+
+    missing_loc = SsdpServiceInfo(
+        ssdp_usn=f"{MH201_UDN}::upnp:rootdevice",
+        ssdp_st="ssdp:all",
+        ssdp_location=None,
+        ssdp_headers={},
+        upnp={
+            "manufacturer": "BTicino S.p.A.",
+            "modelName": "MH201",
+            "serialNumber": MH201_MAC,
+            "UDN": MH201_UDN,
+        },
+    )
+    res_missing = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": config_entries.SOURCE_SSDP},
+        data=missing_loc,
+    )
+    assert res_missing["type"] == FlowResultType.ABORT
+    assert res_missing["reason"] == "unknown"
+    assert hass.config_entries.flow.async_progress_by_handler(DOMAIN) == []
+
+
+async def test_homeassistant_stop_clears_pending_setup_retry_timer_without_lingering_handles(
+    hass: HomeAssistant,
+) -> None:
+    """EVENT_HOMEASSISTANT_STOP cancels the active expiry timer and clears listeners cleanly."""
+    entry = _make_mh201_entry(
+        hass,
+        host=OLD_HOST,
+        state=ConfigEntryState.SETUP_RETRY,
+        ssdp_location=f"http://{OLD_HOST}/scenMod.xml",
+        udn=MH201_UDN,
+    )
+
+    with patch.object(hass.config_entries, "async_schedule_reload"):
+        await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP},
+            data=_mh201_service_info(NEW_HOST),
+        )
+
+    record = hass.data[DOMAIN][_DATA_SSDP_RETRY_RELOADS][entry.entry_id]
+    assert record.unsub_timer is not None
+
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
+    await hass.async_block_till_done()
+
+    assert entry.entry_id not in hass.data.get(DOMAIN, {}).get(_DATA_SSDP_RETRY_RELOADS, {})
+    assert record.unsub_state is None
+    assert record.unsub_timer is None
+    assert record.unsub_stop is None
