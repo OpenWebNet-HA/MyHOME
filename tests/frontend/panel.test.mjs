@@ -1853,3 +1853,73 @@ test("the calibration's styles are a stylesheet of their own, linked right after
   const { root } = await mount();
   assert.deepEqual([...root.querySelectorAll('link[rel="stylesheet"]')].map((link) => new URL(link.href).pathname.split("/").pop()), PANEL_CSS_FILES);
 });
+
+test("_entityGroup passes scoped gateways to _entityRow so _scope() stays O(1) per render", async () => {
+  const { panel, root } = await mount({
+    prepare: (data) => {
+      data.gateways[0].device_id = "gw-dev";
+      data.devices.push({ id: "gw-dev", entry_ids: ["one"], name: "F454 Gateway", area_id: null, who: null, is_gateway: true });
+      for (let i = 0; i < 20; i++) {
+        data.entities.push({
+          entity_id: `light.lamp_${i}`, entry_id: "one", domain: "light", who: "1",
+          address: { raw: `${i + 20}`, a: "2", pl: String(i % 10), interface: null },
+          name: `Lamp ${i}`, original_name: `Lamp ${i}`, device_id: "device-one", area_id: null, unique_id: `u-lamp-${i}`,
+        });
+      }
+      for (let i = 0; i < 5; i++) {
+        data.entities.push({
+          entity_id: `button.cfg_${i}`, entry_id: "one", domain: "button", who: "1",
+          entity_category: "config", address: { raw: `${i + 50}`, a: "5", pl: String(i), interface: null },
+          name: `Config ${i}`, original_name: `Config ${i}`, device_id: "device-one", area_id: null, unique_id: `u-btn-${i}`,
+        });
+      }
+      data.entities.push({
+        entity_id: "sensor.gw_uptime", entry_id: "one", domain: "sensor", who: null,
+        address: null, name: "Gateway uptime", original_name: "Gateway uptime",
+        device_id: "gw-dev", is_gateway: true, area_id: null, unique_id: "u-gw-uptime",
+      });
+    },
+  });
+
+  let scopeCalls = 0;
+  const originalScope = panel._scope.bind(panel);
+  panel._scope = () => {
+    scopeCalls += 1;
+    return originalScope();
+  };
+
+  panel._renderContent();
+  assert.equal(scopeCalls, 1, "_renderContent must call _scope() once, not once per entity row");
+  assert.equal(root.querySelectorAll(".entity-row").length, 27);
+
+  scopeCalls = 0;
+  panel._renderInventory();
+  assert.equal(scopeCalls, 2, "_renderInventory must call _scope() O(1) times regardless of entity count");
+
+  // Direct _entityRow() fallback still works if a caller omits gateways.
+  scopeCalls = 0;
+  const fallbackHtml = panel._entityRow(panel._data.entities[0], panel._data.devices[0], null, false, false);
+  assert.equal(scopeCalls, 1, "omitting gateways falls back safely to _scope().gateways");
+  assert.match(fallbackHtml, /data-entity="light\.sala"/);
+
+  // Passing gateways explicitly to _entityRow() avoids _scope() and still identifies gateway entities without address.
+  scopeCalls = 0;
+  const gwEntity = panel._data.entities.find((item) => item.entity_id === "sensor.gw_uptime");
+  const gwRowHtml = panel._entityRow(gwEntity, null, null, false, false, originalScope().gateways);
+  assert.equal(scopeCalls, 0);
+  assert.doesNotMatch(gwRowHtml, /class="address/);
+});
+
+test("manage-profile does not pass unused entityId to ProfileCatalogueEditor.open()", async () => {
+  const { panel, root } = await mountSharedProfiles();
+  let openedContext = null;
+  panel._catalogueEditor.open = (context) => { openedContext = context; };
+  root.querySelector('[data-action="cover-view"][data-id="profiles"]').click();
+  await tick();
+  root.querySelector('[data-profile-part="associations"]').click();
+  const editButton = root.querySelector('[data-operation="edit"]');
+  editButton.dataset.entity = "cover.shutter";
+  editButton.click();
+  assert.ok(openedContext);
+  assert.equal("entityId" in openedContext, false);
+});

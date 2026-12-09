@@ -10,7 +10,7 @@ const { BusMonitorView } = await import("../../custom_components/myhome/frontend
 const { BusMonitorSection } = await import("../../custom_components/myhome/frontend/panel/panel-bus-monitor.js");
 customElements.define("test-native-monitor", class extends BusMonitorView {});
 const tick = () => new Promise((resolve) => setImmediate(resolve));
-const deferred = () => { let resolve; const promise = new Promise((r) => { resolve = r; }); return { promise, resolve }; };
+const deferred = () => { let resolve, reject; const promise = new Promise((r, j) => { resolve = r; reject = j; }); return { promise, resolve, reject }; };
 const frame = (n, extra = {}) => ({ timestamp: 100 + n, direction: "rx", raw: `*1*1*${n}##`, who: "1", what: "1", where: String(n), ...extra });
 const views = [];
 function mount({ history = { frames: [] }, call, subscribe } = {}) {
@@ -417,4 +417,113 @@ test("BusMonitorSection and BusMonitorView reconnect() retries disconnected back
   });
   assert.equal(host.querySelector("img"), null);
   assert.equal(host.querySelector(".empty h2").textContent, '<img src=x onerror="bad()">');
+});
+
+test("BusMonitorSection clears _loading when container disconnects mid-load and remounts for the same key", async () => {
+  const host = document.createElement("section");
+  document.body.append(host);
+  const firstLoad = deferred();
+  const secondLoad = deferred();
+  const thirdLoad = deferred();
+  const loads = [firstLoad.promise, secondLoad.promise, thirdLoad.promise];
+  let loadCalls = 0;
+  const section = new BusMonitorSection(() => {
+    const promise = loads[loadCalls++];
+    return promise;
+  });
+  const entry = { entry_id: "gw-1", mac: "00:03:50:00:00:01", title: "Main GW", monitor_available: true };
+  const args = { container: host, entry, t: (k) => k };
+
+  // Success path: container disconnects while _loadView() is in flight without clear().
+  const disconnectedSuccess = section.render(args);
+  assert.equal(section._loading, true);
+  host.remove();
+  firstLoad.resolve({ BusMonitorView });
+  await disconnectedSuccess;
+  assert.equal(section._loading, false, "_loading must not stay latched after disconnected resolve");
+  assert.equal(section.view, null);
+
+  // Reconnect container and render the exact same key: must not be blocked and must mount cleanly.
+  document.body.append(host);
+  const remount = section.render(args);
+  secondLoad.resolve({ BusMonitorView });
+  await remount;
+  assert.equal(loadCalls, 2);
+  assert.equal(section._loading, false);
+  assert.equal(section.hasView(), true);
+
+  // Error path: container disconnects mid-load and _loadView() rejects; subsequent render still works.
+  section.clear();
+  const failingLoad = deferred();
+  loads[2] = failingLoad.promise;
+  const disconnectedFailure = section.render(args);
+  host.remove();
+  failingLoad.reject(new Error("network"));
+  await disconnectedFailure;
+  assert.equal(section._loading, false);
+  assert.equal(section.view, null);
+
+  document.body.append(host);
+  loads.push(Promise.resolve({ BusMonitorView }));
+  await section.render(args);
+  assert.equal(loadCalls, 4);
+  assert.equal(section._loading, false);
+  assert.equal(section.hasView(), true);
+  section.clear();
+});
+
+test("BusMonitorSection superseded in-flight load cannot clobber a newer load's _loading flag", async () => {
+  const host = document.createElement("section");
+  document.body.append(host);
+  const entry1 = { entry_id: "gw-1", mac: "00:03:50:00:00:01", title: "First GW", monitor_available: true };
+  const entry2 = { entry_id: "gw-2", mac: "00:03:50:00:00:02", title: "Second GW", monitor_available: true };
+  const load1 = deferred();
+  const load2 = deferred();
+  const load3 = deferred();
+  const load4 = deferred();
+  const queue = [load1.promise, load2.promise, load3.promise, load4.promise];
+  let loadCalls = 0;
+  const section = new BusMonitorSection(() => queue[loadCalls++]);
+
+  // Start load #1, then clear() and start load #2 before load #1 settles.
+  const first = section.render({ container: host, entry: entry1, t: (k) => k });
+  assert.equal(section._loading, true);
+  section.clear();
+  const second = section.render({ container: host, entry: entry2, t: (k) => k });
+  assert.equal(section._loading, true);
+
+  // Load #1 resolves late: must NOT clear load #2's _loading flag or mount entry1.
+  load1.resolve({ BusMonitorView });
+  await first;
+  assert.equal(section._loading, true, "stale load must not clear active load's _loading");
+  assert.equal(section.view, null);
+
+  // A duplicate render for entry2 while load #2 is still pending must still be ignored.
+  await section.render({ container: host, entry: entry2, t: (k) => k });
+  assert.equal(loadCalls, 2);
+
+  load2.resolve({ BusMonitorView });
+  await second;
+  assert.equal(section._loading, false);
+  assert.equal(section.hasView(), true);
+  assert.match(section.view.shadowRoot.querySelector(".title").textContent, /Second GW/);
+
+  // Same race when the superseded load rejects, plus superseding across a replaced container.
+  section.clear();
+  const staleHost = document.createElement("section");
+  document.body.append(staleHost);
+  const third = section.render({ container: staleHost, entry: entry1, t: (k) => k });
+  staleHost.remove();
+  const freshHost = document.createElement("section");
+  document.body.append(freshHost);
+  const fourth = section.render({ container: freshHost, entry: entry1, t: (k) => k });
+  assert.equal(loadCalls, 4, "a new container must supersede a load on a different container");
+  load3.reject(new Error("stale failure"));
+  await third;
+  assert.equal(section._loading, true, "stale rejection must not clear active load's _loading");
+  load4.resolve({ BusMonitorView });
+  await fourth;
+  assert.equal(section._loading, false);
+  assert.equal(freshHost.contains(section.view), true);
+  section.clear();
 });

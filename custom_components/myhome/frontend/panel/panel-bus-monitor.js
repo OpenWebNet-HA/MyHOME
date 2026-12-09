@@ -52,6 +52,7 @@ export class BusMonitorSection {
   }
 
   async render({ container, entry, t }) {
+    const previousContainer = this._container;
     this._container = container;
     const key = JSON.stringify([entry?.entry_id, entry?.mac, entry?.monitor_available]);
     if (key === this._key) {
@@ -64,7 +65,7 @@ export class BusMonitorSection {
         renderEmpty(container, t(entry ? "monitorOffline" : "monitorSelect"));
         return;
       }
-      if (this._loading) return;
+      if (this._loading && previousContainer === container) return;
     }
     this.clear();
     this._container = container;
@@ -75,11 +76,10 @@ export class BusMonitorSection {
     }
     const generation = this._generation;
     this._loading = true;
-    renderEmpty(container, t("monitorLoading"));
     try {
+      renderEmpty(container, t("monitorLoading"));
       const { BusMonitorView } = await this._loadView();
       if (generation !== this._generation || !container.isConnected) return;
-      this._loading = false;
       if (!customElements.get("myhome-panel-bus-monitor")) {
         customElements.define("myhome-panel-bus-monitor", class extends BusMonitorView {});
       }
@@ -90,13 +90,15 @@ export class BusMonitorSection {
       view.hass = this._hass;
     } catch {
       if (generation === this._generation) {
+        this.view?.remove();
+        this.view = null;
+        this._key = null;
+        if (container.isConnected) renderEmpty(container, t("monitorError"));
+      }
+    } finally {
+      if (generation === this._generation) {
         this._loading = false;
-        if (container.isConnected) {
-          this.view?.remove();
-          this.view = null;
-          renderEmpty(container, t("monitorError"));
-          this._key = null;
-        }
+        if (!this.view && !container.isConnected) this._key = null;
       }
     }
   }
