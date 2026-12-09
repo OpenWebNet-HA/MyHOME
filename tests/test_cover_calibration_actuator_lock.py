@@ -312,6 +312,42 @@ async def test_the_repairs_measurement_does_not_start_during_the_panel_session(h
     flow._restore_manual_timing()
 
 
+@pytest.mark.parametrize("with_stop_echo", [False, True], ids=["without_stop_echo", "with_stop_echo"])
+async def test_interrupted_at_rest_panel_session_closes_on_repairs_without_rearming_reservation(
+    hass, base, with_stop_echo
+):
+    """Closing an interrupted-at-rest session on Repairs takeover prevents re-arming the 600 s reservation."""
+    store = base.session.store
+    base.cover._gateway_handler.config_entry = base.plant.entries[0]
+    base.session.interrupt("stopped", send_stop=False)
+    assert base.session.phase == "interrupted"
+    assert not base.session.closed
+    assert not base.session.reservation.pending
+    assert base.cover._calibration is base.session and store.calibration is base.session
+
+    since = len(base.queue)
+    flow = repairs_flow(hass)
+    assert flow._preflight_motion(base.cover) is None
+    assert sent(base, since) == [], "closing an idle interrupted session must not send Stop"
+    assert base.session.closed is True
+    assert base.session.phase == "cancelled" and base.session.reason == "cancelled"
+    assert base.cover._calibration is None and store.calibration is None
+
+    # Subsequent Repairs motion must not re-arm the 600 s reservation, with or without stop echo.
+    bus(base, LOWER)
+    if with_stop_echo:
+        bus(base, STOP)
+    assert base.session.reservation.pending is False
+    assert base.cover.is_panel_calibration_busy() is False
+    base.cover._check_panel_timing_owner()
+    assert store.calibration is None
+
+    flow._restore_manual_timing()
+    saved = await base.cover.async_set_travel_time(travel_time_down=18.5, travel_time_up=19.2)
+    assert saved["down"] == 18.5 and saved["up"] == 19.2
+    assert store.data["native_fallbacks"][str(base.cover._device_id)]["down"] == 18.5
+
+
 async def test_the_panel_session_does_not_start_while_the_repairs_hold_the_cover(hass, plant):
     cover, queue = plant.covers[0], []
     flow = repairs_flow(hass)
