@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any
 
@@ -21,9 +22,18 @@ from .media_player_routing import routing_address, zone_environment
 from .media_player_zone import ZoneBase
 
 # Music Assistant turns on and joins the rooms of a group one call at a time. A routing
-# frame is not sent again while the previous copy is younger than this (seconds); a
-# skipped repeat refreshes the stamp, so a burst with gaps shorter than this stays merged.
+# frame is not sent again while the previous copy is younger than this (seconds).
 _ROUTE_REPEAT_WINDOW = 8.0
+
+
+def _rollback_frame_stamp(
+    recent: dict[str, float],
+    frame: str,
+    stamped_at: float,
+) -> None:
+    """Drop ``recent[frame]`` only if no newer concurrent task overwrote it."""
+    if recent.get(frame) == stamped_at:
+        recent.pop(frame, None)
 
 
 class ZoneSourceLayer(ZoneBase):
@@ -152,6 +162,17 @@ class ZoneSourceLayer(ZoneBase):
             return None
         return [f"*16*3*{100 + source_num}##", f"*16*3*{route}##"]
 
+    def _evict_env_routing_recent(
+        self, environment: str, keep_source: int | None = None
+    ) -> None:
+        """Drop stale routing stamps for ``environment`` targeting other sources."""
+        if self._runtime_data is None or environment == "0":
+            return
+        recent = self._runtime_data.routing_recent
+        for slot in range(1, CONF_SOURCE_SLOTS + 1):
+            if slot != keep_source:
+                recent.pop(f"*16*3*1{environment}{slot}##", None)
+
     async def _route_to(
         self, source_num: int, sent: set[str] | None = None, *, coalesce: bool = False
     ) -> bool:
@@ -173,19 +194,53 @@ class ZoneSourceLayer(ZoneBase):
                 source_num,
             )
             return False
+        env = zone_environment(self._where)
         for frame in frames:
             if sent is not None:
                 if frame in sent:
                     continue
                 sent.add(frame)
-            if (coalesce or sent is not None) and self._runtime_data is not None:
+            if env is not None and frame == frames[-1]:
+                self._evict_env_routing_recent(env, keep_source=source_num)
+            recent: dict[str, float] | None = None
+            prev_ts: float | None = None
+            now = 0.0
+            if self._runtime_data is not None:
                 recent = self._runtime_data.routing_recent
                 now = time.monotonic()
-                last = recent.get(frame)
-                recent[frame] = now
-                if last is not None and now - last < _ROUTE_REPEAT_WINDOW:
+                prev_ts = recent.get(frame)
+                if (
+                    (coalesce or sent is not None)
+                    and prev_ts is not None
+                    and now - prev_ts < _ROUTE_REPEAT_WINDOW
+                ):
                     continue
-            await self._gateway_handler.send(OWNSoundCommand(frame))
+                recent[frame] = now
+            try:
+                written = await self._gateway_handler.send(OWNSoundCommand(frame))
+            except BaseException:
+                if recent is not None:
+                    _rollback_frame_stamp(recent, frame, now)
+                raise
+            if isinstance(written, asyncio.Future) and recent is not None:
+
+                def _on_route_written(
+                    fut: asyncio.Future[float],
+                    *,
+                    _recent: dict[str, float] = recent,
+                    _frame: str = frame,
+                    _stamped_at: float = now,
+                ) -> None:
+                    if (
+                        fut.cancelled()
+                        or fut.exception() is not None
+                        or getattr(fut, "_not_written", False)
+                        or getattr(fut, "_gateway_nack", False)
+                        or getattr(fut, "_no_answer", False)
+                    ):
+                        _rollback_frame_stamp(_recent, _frame, _stamped_at)
+
+                written.add_done_callback(_on_route_written)
         self._attr_source = self._source_label(source_num)
         return True
 
@@ -323,5 +378,5 @@ class ZoneSourceLayer(ZoneBase):
         self._selected_source_while_off = (
             source_num if self._attr_state != MediaPlayerState.ON else None
         )
-        await self._route_to(source_num)
+        await self._route_to(source_num, coalesce=True)
         self.async_schedule_update_ha_state()

@@ -14,6 +14,7 @@ from homeassistant.core import callback
 
 from .discovery import Address, KnownDevices
 from .sound_source import who22_source_id
+from .where_grammar import bus_interface_from_message
 
 # WHO=22 WHAT base codes that announce or command an active area-to-source route:
 # 1 = Turn On (baseband), 2 = Turn On (high quality),
@@ -152,5 +153,50 @@ def who22_routing_listener(router: Any, known: Iterable[str]) -> Callable[[Any],
         ]
         if zones:
             router.publish("16", zones, message)
+
+    return listener
+
+
+def parse_source_off_address(message: Any) -> str | None:
+    """Return the WHO=16 source address (``"10S"``) if ``message`` powers a source OFF.
+
+    Matches both WHO=16 (``*16*13*10S##``, ``*16*10*10S##``) and WHO=22
+    (``*22*0#4#<area>*2#S##``, ``*#22*5#2#S*12*0*...##``) source power-off
+    events so non-tuner matrix inputs (such as streamer inputs without a
+    :class:`~.sound_source.MyHOMESoundSource` entity) still evict stale
+    ``*16*3*10S##`` stamps from ``runtime.routing_recent``.
+    """
+    if getattr(message, "is_off", False) is not True:
+        return None
+    who = str(getattr(message, "who", ""))
+    if who == "16":
+        iface_ok, bus_iface = bus_interface_from_message(message)
+        if not iface_ok or bus_iface is not None:
+            return None
+        where = str(getattr(message, "where", "") or "")
+        if (
+            len(where) == 3
+            and where.startswith("10")
+            and where.isascii()
+            and where.isdigit()
+            and where[2] != "0"
+        ):
+            return where
+        return None
+    if who == "22":
+        source_id = who22_source_id(message)
+        if source_id is not None and 1 <= source_id <= 9:
+            return str(100 + source_id)
+    return None
+
+
+def source_off_cache_listener(routing_recent: dict[str, float]) -> Callable[[Any], None]:
+    """Evict ``*16*3*10S##`` from ``routing_recent`` on WHO=16/22 source-OFF bus events."""
+
+    @callback
+    def listener(message: Any) -> None:
+        source_where = parse_source_off_address(message)
+        if source_where is not None:
+            routing_recent.pop(f"*16*3*{source_where}##", None)
 
     return listener
