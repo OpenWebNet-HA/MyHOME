@@ -281,8 +281,9 @@ for (const how of ["the ✕", "Escape", "the browser's Back", "another tab"]) {
 }
 
 // «Solo i tempi» with its session running: Home Assistant's Stop ends the whole measurement (S-01), as in every run.
+// The ✕ is that Stop (S-01 follows, nothing cancelled); leaving the tab stops the cover, then cancels, without asking.
 for (const how of ["the ✕", "another tab"]) {
-  test(`times only, during the ascent: ${how} sends the red Stop, then cancels the session, without asking`, async () => {
+  test(`times only, during the ascent: ${how} sends the red Stop, then ${how === "the ✕" ? "S-01" : "cancels the session"}, without asking`, async () => {
     const context = await mount();
     const { backend, wiz, code, press, panel, root, tab } = context;
     await toTimesOnly(context);
@@ -299,6 +300,15 @@ for (const how of ["the ✕", "another tab"]) {
     };
     if (how === "the ✕") wiz().querySelector(".wiz-head .wiz-x").click();
     else root.querySelector('[data-action="cover-view"][data-id="devices"]').click();
+    if (how === "the ✕") {
+      // The ✕ is the red Stop and nothing else: S-01 follows, the session interrupted, not cancelled, the wizard open.
+      await waitFor(() => sent.length === 1, "the Stop");
+      await settle();
+      assert.deepEqual(sent, [["stop", false]], "the Stop only; no question in view");
+      assert.deepEqual([backend.session.phase, wiz()?.dataset.code], ["interrupted", "S-01"]);
+      assert.equal(asked(), false);
+      return;
+    }
     await waitFor(() => sent.length === 2, "the Stop and the cancel");
     await settle();
     assert.deepEqual(sent, [["stop", false], ["cancel", false]], "the Stop, then the cancel; no question in view");

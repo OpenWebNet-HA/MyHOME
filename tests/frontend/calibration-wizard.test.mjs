@@ -3415,9 +3415,42 @@ test("a click on a confirmation's backdrop is Continue the calibration", async (
   assert.equal(await answer, false, "Calibration in progress: the backdrop stays");
 });
 
-// With the motor on in a run, Home Assistant's Stop ends the whole measurement (S-01, nothing to save or resume):
-// leaving stops the cover, then cancels the session, without asking.
-for (const how of ["the ✕", "Escape", "the browser's Back", "another tab"]) {
+// With the motor on in a run, Home Assistant's Stop ends the whole measurement (S-01, nothing to save or resume).
+// The ✕, Escape and Back are that Stop and nothing else: S-01 follows («Ricomincia», «Esci»), the session interrupted, not
+// cancelled, and Back stays in the wizard. Leaving the tab stops the cover, then cancels the session, without asking.
+for (const how of ["the ✕", "Escape", "the browser's Back"]) {
+  test(`with the motor on, ${how} sends the red Stop, then S-01: nothing cancelled, the wizard stays`, async () => {
+    const { backend, wiz, code, press, startFor, tab, panel } = await mount();
+    const asked = () => [...(tab()?.querySelectorAll(".wiz .wiz-dialog") || [])].some((dialog) => !dialog.hidden);
+    const sent = [], callWS = backend.hass.callWS;
+    backend.hass.callWS = (message) => {
+      if (message.type === "myhome/cover_calibration/action" && ["stop", "cancel"].includes(message.action)) sent.push([message.action, asked()]);
+      return callWS(message);
+    };
+    await startFor("cover.living_one");
+    await press("begin"); await tick();
+    assert.equal(code(), "A-04");
+    assert.ok(wiz().querySelector('.wiz-actions [data-wiz="stop"]:not(:disabled)'), "the motor on: the red Stop is offered");
+    const layer = panel._calibrationTab._layer;
+    assert.ok(layer, "the wizard has its history entry");
+    if (how === "the ✕") wiz().querySelector(".wiz-head .wiz-x").click();
+    else if (how === "Escape") wiz().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    else window.history.back();
+    await waitFor(() => sent.length === 1, "the Stop");
+    await settle();
+    assert.deepEqual(sent, [["stop", false]], "the Stop only: nothing cancelled, no question");
+    assert.equal(asked(), false, "no question in view");
+    assert.deepEqual([backend.session.phase, backend.session.reason], ["interrupted", "stopped"], "interrupted, as after the red Stop");
+    assert.equal(code(), "S-01", "«Calibration interrupted»");
+    assert.ok(wiz().querySelector('[data-wiz="start-over"]'), "«Start over» offered");
+    if (how === "the browser's Back") {
+      assert.ok(panel._calibrationTab._layer, "Back stays in the wizard: its history entry is back");
+      assert.equal(window.history.state?.myhomeCalibration, panel._calibrationTab._layer);
+    }
+  });
+}
+
+for (const how of ["another tab"]) {
   test(`with the motor on, ${how} sends the red Stop, then cancels the session, without asking`, async () => {
     const { backend, wiz, code, press, startFor, panel, root, tab } = await mount();
     // Each verb sent, with whether a question was in view when it left.
@@ -3431,16 +3464,12 @@ for (const how of ["the ✕", "Escape", "the browser's Back", "another tab"]) {
     await press("begin"); await tick();
     assert.equal(code(), "A-04");
     assert.ok(wiz().querySelector('.wiz-actions [data-wiz="stop"]:not(:disabled)'), "the motor on: the red Stop is offered");
-    if (how === "the ✕") wiz().querySelector(".wiz-head .wiz-x").click();
-    else if (how === "Escape") wiz().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-    else if (how === "the browser's Back") window.history.back();
-    else root.querySelector('[data-action="cover-view"][data-id="devices"]').click();
+    root.querySelector('[data-action="cover-view"][data-id="devices"]').click();
     await waitFor(() => sent.length === 2, "the Stop and the cancel");
     await settle();
     assert.deepEqual(sent, [["stop", false], ["cancel", false]], "the Stop, then the cancel; no question in view");
     assert.equal(backend.session.phase, "cancelled", "the session cancelled");
-    if (how === "another tab") assert.equal(panel._coverView, "devices", "the panel moved on, no «Calibration in progress»");
-    else assert.equal(wiz(), null, "the wizard closed");
+    assert.equal(panel._coverView, "devices", "the panel moved on, no «Calibration in progress»");
   });
 }
 
@@ -3475,6 +3504,87 @@ for (const how of ["the ✕", "another tab"]) {
     assert.equal(panel._coverView, "calibration");
     window_().querySelector(how === "the ✕" ? '[data-wiz="stay"]' : '[data-wiz="nav-stay"]').click(); await tick(4);
     assert.equal(code(), "A-21v", "the check, to be done again");
+  });
+}
+
+/**
+ * The session's verbs answered in the order sent, as Home Assistant answers them; those named in `held` wait for
+ * `release()`, and the ones sent after them wait with them.
+ */
+function holdVerbs(backend, held) {
+  let release, chain = Promise.resolve();
+  const gate = new Promise((resolve) => { release = resolve; }), callWS = backend.hass.callWS;
+  backend.hass.callWS = (message) => {
+    if (message.type !== "myhome/cover_calibration/action" || ["heartbeat", "show"].includes(message.action)) return callWS(message);
+    const answer = chain.then(() => (held.includes(message.action) ? gate : null)).then(() => callWS(message));
+    chain = answer.catch(() => {});
+    return answer;
+  };
+  return () => release();
+}
+
+/** Path A on Living room shutter 1 up to the check's A-21v (or, `upTo: "A-18"`, the half run up's reading). */
+async function toCheck({ backend, press, type, startFor }, { upTo = "A-21v" } = {}) {
+  backend.realisticCheck = true;
+  await startFor("cover.living_one");
+  await press("begin"); await move(backend); await press("endpoint"); backend.stopped(); await tick();
+  await press("ack:lift"); await press("next"); await move(backend, { seconds: 4.4 }); await press("lift"); backend.stopped(); await tick();
+  await type("3"); await move(backend); await press("endpoint"); backend.stopped(); await tick();
+  await press("next"); await move(backend, { seconds: 22.2 }); await press("endpoint"); backend.stopped(); await tick();
+  await type("198"); await press("ack:ascent");
+  await press("next"); await move(backend, { seconds: 21.7 }); await press("endpoint"); backend.stopped(); await tick();
+  await press("ack:descent"); await press("ack:readings"); await move(backend, { auto: true, stop: true });
+  if (upTo === "A-18") return;
+  await type("97"); await move(backend, { seconds: 24 }); await press("endpoint"); backend.stopped(); await tick();
+  await move(backend, { auto: true, stop: true }); await type("101");
+}
+
+// The check's start (A-21v) moves nothing by itself: Home Assistant plans it, then the wizard starts its first run on
+// the answer. The ✕ while that answer is on its way: the red Stop (offered from the press, as on every start), then the
+// check's own question (its Stop keeps the measurement); nothing starts behind it.
+test("the check's start on its way: the ✕ sends the red Stop, then asks; nothing starts behind the question, the measurement stays", async () => {
+  const context = await mount();
+  const { backend, press, code, wiz, actions } = context;
+  await toCheck(context);
+  assert.equal(code(), "A-21v");
+  assert.equal(wiz().querySelector('.wiz-actions [data-wiz="stop"]'), null, "at rest: no Stop");
+  const release = holdVerbs(backend, ["check"]);
+  await press("check-start");
+  assert.ok(wiz().querySelector('.wiz-actions [data-wiz="stop"]:not(:disabled)'), "the check asked for: the red Stop is offered");
+  const sent = actions().length;
+  wiz().querySelector(".wiz-head .wiz-x").click(); await tick();
+  release();
+  await settle();
+  assert.deepEqual(actions().slice(sent), ["check", "stop"], "the check, then the Stop; no run started");
+  assert.equal(wiz().querySelector(".wiz-dialog:not(.wiz-nav-dialog)").hidden, false, "«Exit without saving?»");
+  assert.deepEqual([backend.session.phase, backend.session.travel_cm], ["review", 198], "back to the summary, the measurement kept");
+  wiz().querySelector('[data-wiz="stay"]').click(); await tick(4);
+  assert.equal(code(), "A-21v", "the check, to be done again");
+  assert.deepEqual(actions().slice(sent), ["check", "stop"], "nothing started");
+});
+
+for (const how of ["the ✕", "another tab"]) {
+  test(`a reading on its way when ${how} asks: the run that would follow it by itself does not start behind the question`, async () => {
+    const context = await mount();
+    const { backend, press, type, code, wiz, actions, panel } = context;
+    await toCheck(context, { upTo: "A-18" });
+    assert.equal(code(), "A-18", "the half run up's reading");
+    const release = holdVerbs(backend, ["reading"]);
+    await type("97");
+    const sent = actions().length;
+    let answer = null;
+    if (how === "the ✕") wiz().querySelector(".wiz-head .wiz-x").click();
+    else answer = panel._beforeLeave();
+    await tick();
+    release();
+    await settle();
+    assert.deepEqual(actions().slice(sent), ["reading"], "the reading only: no run started behind the question");
+    if (how === "the ✕") wiz().querySelector('[data-wiz="stay"]').click();
+    else { wiz().querySelector('[data-wiz="nav-stay"]').click(); assert.equal(await answer, false); }
+    await tick(4);
+    // The run to the top, then, from its own start once the question is gone.
+    await press("next");
+    assert.equal(actions().at(-1), "next", "started from its own button");
   });
 }
 

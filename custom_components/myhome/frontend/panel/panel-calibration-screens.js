@@ -585,8 +585,10 @@ function geometryScreen(screen, ctx, tx, n, values, stop) {
     // The drawing of the reading with the tape at part height (what the check asks for), between title and text.
     return Object.assign(screen, { code: p("21v"), title: t("wiz_T544"), body: `${t("wiz_T545")}\n\n${tx("wiz_T564", { threshold: n(view.check_threshold_cm ?? 4, 0) })}`,
       illustration: { id: "curtain-partial-tape", position: BEFORE },
+      // The red Stop while the check's start is on its way (`status.starting`), as on every start; the screens' one
+      // rule (finalize) draws it only then.
       actions: [{ id: "check-start", label: t("wiz_T546"), kind: "primary" },
-        ...(impossible ? [{ id: "skip-check", label: t("wiz_T576"), kind: "secondary" }] : [])] });
+        ...(impossible ? [{ id: "skip-check", label: t("wiz_T576"), kind: "secondary" }] : []), stop] });
   }
   if (phase === "review" || phase === "saving") return summaryScreen(screen, ctx, tx, n, values);
   // On the saved times the lift-off is a reading as the others: the cover closes (1/2)

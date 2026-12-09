@@ -291,22 +291,89 @@ test("storage failure preserves the review and the user's draft", async () => {
   assert.equal(form.hidden, false);
 });
 
-test("cancel invalidates a late subscription and queued responses", async () => {
-  const waiting = deferred();
-  // open() waits for subscribe; exercise the lifetime without awaiting that completion.
+/** A start whose answer the test holds: its subscription's callback, the `cancel`s sent and the unsubscriptions. */
+function heldStart() {
+  const waiting = deferred(), calls = [];
   const host = document.createElement("section"); document.body.append(host);
   const controller = new CoverCalibration(); instances.push(controller);
-  let stopped = 0, saved = 0;
-  const opening = controller.open({ host, entity: { entry_id: "one", entity_id: "cover.bedroom" }, revision: 0, t,
-    hass: { connection: { subscribeMessage: () => waiting.promise }, callWS: async () => ({}) },
-    onCancel: () => {}, onSaved: () => { saved++; } });
-  assert.equal(host.querySelector("#cal-cancel").disabled, true);
-  controller.close();
+  const held = { controller, host, calls, waiting, callback: null, stopped: 0, saved: 0 };
+  held.opening = controller.open({ host, entity: { entry_id: "one", entity_id: "cover.bedroom" }, revision: 0, t,
+    hass: { connection: { subscribeMessage: (callback) => { held.callback = callback; return waiting.promise; } },
+      callWS: async (message) => { calls.push(message); return {}; } },
+    onCancel: () => {}, onSaved: () => { held.saved++; } });
+  return held;
+}
+const firstView = { entry_id: "one", entity_id: "cover.bedroom", session_id: "s1", attachment: "a1", sequence: 1, phase: "rehoming",
+  owner: true, read_only: false, recoverable: true, attached: true };
+
+test("a start answered after its view closed: its session is cancelled on its first view, then unsubscribed", async () => {
+  const held = heldStart();
+  assert.equal(held.host.querySelector("#cal-cancel").disabled, true);
+  held.controller.close();
+  held.waiting.resolve(() => { held.stopped++; });
+  await held.opening;
+  assert.equal(held.stopped, 0, "held until its first view: the session it opened must be cancelled");
+  held.callback({ ...firstView });
+  await tick(); await tick();
+  assert.deepEqual(held.calls.map((call) => [call.action, call.session_id, call.attachment]), [["cancel", "s1", "a1"]]);
+  assert.equal(held.stopped, 1);
+  assert.equal(held.saved, 0);
+  assert.equal(held.controller._heartbeat, null);
+  assert.equal(held.controller._state, null, "the closed view shows nothing");
+});
+
+test("the first view already in when the late answer comes: cancelled at once; a resume is only let go", async () => {
+  const held = heldStart();
+  held.controller.close();
+  held.callback({ ...firstView });
+  held.waiting.resolve(() => { held.stopped++; });
+  await held.opening; await tick(); await tick();
+  assert.deepEqual(held.calls.map((call) => call.action), ["cancel"]);
+  assert.equal(held.stopped, 1);
+  // A resume (another tab's session, or one read again) is never cancelled from here: only unsubscribed.
+  const waiting = deferred(), calls = [], host = document.createElement("section"); document.body.append(host);
+  const controller = new CoverCalibration(); instances.push(controller);
+  let stopped = 0;
+  const opening = controller.open({ host, entity: { entry_id: "one", entity_id: "cover.bedroom" }, revision: 0, t, resume: { ...firstView, mode: "guided" },
+    hass: { connection: { subscribeMessage: () => waiting.promise }, callWS: async (message) => { calls.push(message); return {}; } }, onCancel: () => {}, onSaved: () => {} });
+  controller.close({ leave: false });
   waiting.resolve(() => { stopped++; });
-  await opening;
-  assert.equal(stopped, 1);
-  assert.equal(saved, 0);
-  assert.equal(controller._heartbeat, null);
+  await opening; await tick();
+  assert.deepEqual([stopped, calls.length], [1, 0]);
+});
+
+test("closed between Home Assistant's answer to a start and its first view: cancelled on that view", async () => {
+  const held = heldStart();
+  held.waiting.resolve(() => { held.stopped++; });
+  await held.opening;
+  held.controller.close();
+  assert.equal(held.stopped, 0);
+  held.callback({ ...firstView });
+  await tick(); await tick();
+  assert.deepEqual(held.calls.map((call) => call.action), ["cancel"]);
+  assert.equal(held.stopped, 1);
+});
+
+test("a start left before its first view, and no view within 5 s: the subscription is let go all the same", async () => {
+  mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  try {
+    const held = heldStart();
+    held.controller.close();
+    held.waiting.resolve(() => { held.stopped++; });
+    await held.opening;
+    assert.equal(held.stopped, 0);
+    mock.timers.tick(4999);
+    assert.equal(held.stopped, 0);
+    mock.timers.tick(1);
+    await Promise.resolve();
+    assert.equal(held.stopped, 1);
+    // A view after that sends nothing.
+    held.callback({ ...firstView });
+    await Promise.resolve();
+    assert.equal(held.calls.length, 0);
+  } finally {
+    mock.timers.reset();
+  }
 });
 
 test("lost heartbeat disables movement and retains Stop and Cancel", async () => {

@@ -1151,10 +1151,51 @@ describe("Stop, the close and who ended a run", async () => {
     });
   }
 
+  // The start's own window: Home Assistant already holds the session and closes the cover (`home`), its first view
+  // not back yet. Leaving then cancels that session without asking, once its view comes, wherever the panel went.
+  for (const [how, order] of [["the ✕", "the view before the answer"], ["Escape", "the answer before the view"],
+    ["the browser's Back", "the answer before the view"], ["another tab", "the answer before the view"]]) {
+    test(`the basic calibration's start, before its first view: ${how} cancels the session it opened, without asking (${order})`, async () => {
+      const context = await mount({ language: "it", slowHome: true });
+      const { backend, wiz, press, panel, root } = context;
+      await toBasic(context);
+      // Home Assistant's answer to the start held; then its first view, after the answer as Home Assistant sends them
+      // (or before it).
+      let release;
+      const gate = new Promise((resolve) => { release = resolve; });
+      const subscribe = backend.hass.connection.subscribeMessage;
+      backend.hass.connection.subscribeMessage = async (callback, message) => {
+        if (message.type !== "myhome/cover_calibration/start") return subscribe(callback, message);
+        await gate;
+        if (order === "the view before the answer") return subscribe(callback, message);
+        let deliver = null; const early = [];
+        const unsubscribe = await subscribe((view) => (deliver ? deliver(view) : early.push(view)), message);
+        setTimeout(() => { deliver = callback; for (const view of early) callback(view); }, 0);
+        return unsubscribe;
+      };
+      await press("begin");
+      assert.equal(backend.session, null, "no view yet");
+      const asked = () => [...(context.tab()?.querySelectorAll(".wiz .wiz-dialog") || [])].some((dialog) => !dialog.hidden);
+      if (how === "the ✕") wiz().querySelector(".wiz-head .wiz-x").click();
+      else if (how === "Escape") wiz().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      else if (how === "the browser's Back") window.history.back();
+      else root.querySelector('[data-action="cover-view"][data-id="devices"]').click();
+      await settle();
+      assert.equal(asked(), false, "no question");
+      if (how === "another tab") assert.equal(panel._coverView, "devices", "the panel moved on");
+      else assert.equal(wiz(), null, "the wizard closed");
+      release();
+      await waitFor(() => backend.session?.phase === "cancelled", "the session cancelled");
+      assert.deepEqual(backend.calls.filter((message) => message.type === "myhome/cover_calibration/action" && message.action !== "heartbeat")
+        .map((message) => message.action), ["cancel"], "Home Assistant's cancel (its Stop with it)");
+    });
+  }
+
   // The close before a repeated ascent (C-40) is a run of the session: its Stop ends the whole measurement (the
-  // ascent's time goes too, S-01), as every run's. Leaving it stops the cover and cancels, without asking.
+  // ascent's time goes too, S-01), as every run's. The ✕ is that Stop (S-01 follows, nothing cancelled); leaving the tab
+  // stops the cover and cancels, without asking.
   for (const how of ["the ✕", "another tab"]) {
-    test(`after the first run, the close before a repeated ascent: ${how} sends the Stop, then cancels, without asking`, async () => {
+    test(`after the first run, the close before a repeated ascent: ${how} sends the Stop, then ${how === "the ✕" ? "S-01" : "cancels"}, without asking`, async () => {
       const context = await mount({ language: "it" });
       const { backend, wiz, code, press, panel, root } = context;
       await toBasic(context);
@@ -1170,6 +1211,15 @@ describe("Stop, the close and who ended a run", async () => {
       };
       if (how === "the ✕") wiz().querySelector(".wiz-head .wiz-x").click();
       else root.querySelector('[data-action="cover-view"][data-id="devices"]').click();
+      if (how === "the ✕") {
+        // The ✕ is the red Stop and nothing else: S-01 follows, the session interrupted, not cancelled, the wizard open.
+        await waitFor(() => sent.length === 1, "the Stop");
+        await settle();
+        assert.deepEqual(sent, [["stop", false]], "the Stop only; no question in view");
+        assert.deepEqual([backend.session.phase, wiz()?.dataset.code], ["interrupted", "S-01"]);
+        assert.equal(asked(), false);
+        return;
+      }
       await waitFor(() => sent.length === 2, "the Stop and the cancel");
       await settle();
       assert.deepEqual(sent, [["stop", false], ["cancel", false]], "the Stop, then the cancel; no question in view");

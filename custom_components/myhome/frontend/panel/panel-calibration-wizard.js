@@ -2010,6 +2010,8 @@ export class CalibrationWizard {
   _autoNext(view) {
     const local = this._local, arm = local.arm, status = this._gateway?.status || {};
     if (!arm || !view || view.preview) return;
+    // Never behind a question (or while leaving): the chain ends there, and a briefing then offers its own start.
+    if (this._held()) { local.arm = null; if (view.phase === "briefing") local.autoStart = null; return; }
     // A start has no view yet: the first one it receives names its subscription.
     if (arm.start && arm.attachment === null && view.attachment) arm.attachment = view.attachment;
     const stale = view.mode !== "geometry" || !view.owner || view.read_only || status.lost || status.error
@@ -2036,7 +2038,12 @@ export class CalibrationWizard {
     // that waits for the user (a reading, a result, an interruption) still ends the chain.
     local.arm = due ? { ...arm, sequence: view.sequence, start: false } : null;
     if (!due) return;
-    queueMicrotask(() => { if (this._gateway?.view === view) this._gateway.act("next"); });
+    queueMicrotask(() => {
+      if (this._gateway?.view !== view) return;
+      // A question opened meanwhile: nothing starts behind it; the briefing offers its own start once it closes.
+      if (this._held()) { Object.assign(local, { arm: null, autoStart: null }); return; }
+      this._gateway.act("next");
+    });
   }
 
   _saved(previewSaved) {
@@ -2077,8 +2084,9 @@ export class CalibrationWizard {
   beforeLeave() {
     if (!this._root) return null;
     // With the motor on in a run of this tab's session, that Stop ends the whole measurement (`_stopEnds`): Stop, then
-    // the session cancelled, as by «Esci senza salvare», and the panel moves on, with nothing to resume later. So does
-    // the basic calibration's first close (nothing measured). Home Assistant's close before «Solo i tempi» is no
+    // the session cancelled, as by «Esci senza salvare», and the panel moves on, with nothing to resume later. So do
+    // the basic calibration's first close and this tab's start before its first view (nothing measured). Home
+    // Assistant's close before «Solo i tempi» is no
     // session: once stopped, the panel moves on. Where a Stop keeps the measurement (the check), the red Stop first
     // (`_stopFirst`), then «Calibrazione in corso».
     if (this._dropping) return this._dropping;
@@ -2142,16 +2150,19 @@ export class CalibrationWizard {
   }
 
   _exit() {
-    // ✕, Escape and Back with the motor on in a run of this tab's session: that Stop ends the whole measurement
-    // (`_stopEnds`), so the red Stop, then the session cancelled as by «Esci senza salvare», without asking. So does
-    // the basic calibration's first close (`rehoming`, nothing measured). Home Assistant's close before «Solo i tempi»
-    // is no session yet: once stopped the wizard closes, as the change of tab does there. Where a Stop keeps the
-    // measurement (the check), the red Stop first, then «Esci senza salvare?».
+    // ✕, Escape and Back with the motor on in a run of this tab's session whose Stop ends the whole measurement
+    // (`_stopEnds`): the red Stop and nothing else. S-01 («Calibrazione interrotta», with «Ricomincia» and «Esci»)
+    // follows as after that Stop; the session stays interrupted, not cancelled, and Back stays in the wizard. The basic
+    // calibration's first close (`rehoming`, nothing measured) and this tab's start still waiting for its first view
+    // (`_opening`) are cancelled without asking. Home Assistant's close before «Solo i tempi» is no session yet: once
+    // stopped the wizard closes, as the change of tab does there. Where a Stop keeps the measurement (the check), the
+    // red Stop first, then «Esci senza salvare?».
     if (this._dropping) return;
-    const homing = !!this._local.homing, drop = this._dropsOnLeave();
+    const homing = !!this._local.homing, drop = this._opening() || this._firstPositioning(), ends = this._stopEnds();
     const stopped = this._stopFirst();
     if (stopped && homing) { this._finish(); return; }
     if (drop) { this._dropSession(stopped); return; }
+    if (stopped && ends) return;
     // An interrupted session still open in Home Assistant is cancelled on the way out, not left holding the cover.
     const view = this._gateway?.view;
     // A reader's exit only stops following (it never cancels another device's session).
@@ -2182,8 +2193,25 @@ export class CalibrationWizard {
   /** The red Stop on offer, enabled: the motor on (the screens' one rule, `IN_MOTION`). */
   _stopOffered() { return this._screen().actions.some((action) => action.id === "stop" && !action.disabled); }
 
-  /** Leaving cancels the session without asking: its first close (`_firstPositioning`), or a run whose Stop ends it (`_stopEnds`). */
-  _dropsOnLeave() { return this._firstPositioning() || this._stopEnds(); }
+  /**
+   * Leaving the tab (another tab, gateway, filter) cancels the session without asking: this tab's start before its
+   * first view (`_opening`), its first close (`_firstPositioning`), or a run whose Stop ends it (`_stopEnds`).
+   */
+  _dropsOnLeave() { return this._opening() || this._firstPositioning() || this._stopEnds(); }
+
+  /**
+   * This tab's own start (`begun`), its first view not back yet: Home Assistant may already hold the session, and the
+   * basic calibration's start closes the cover at once (`home`). Nothing measured yet: leaving cancels it without
+   * asking (the engine cancels a session whose start answers after its view closed).
+   */
+  _opening() {
+    const gateway = this._gateway, local = this._local;
+    return !!this._root && !!gateway && !gateway.preview && !gateway.view && !gateway.lastView && local.stage === "session"
+      && !!local.begun && !gateway.status.error;
+  }
+
+  /** A question in view, or the session being cancelled on the way out: nothing starts by itself behind it. */
+  _held() { return !!this._dropping || !!this._navResolve || !!this._frame?.querySelector(".wiz-dialog:not([hidden])"); }
 
   /**
    * A run of a session this tab owns, with the motor on (the red Stop on offer): Home Assistant's Stop interrupts the

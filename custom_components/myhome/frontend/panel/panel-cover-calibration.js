@@ -118,6 +118,31 @@ function inUse(id) {
   });
 }
 
+/** How long a start left before its first view waits for that view, to cancel its session, before it lets go. */
+const ABANDON_MS = 5000;
+
+/**
+ * A start (never a resume) whose view closed before its first view arrived: the session it opened is shown nowhere,
+ * and the basic calibration's start already closes the cover. Once its first view is in (`first`), that session is
+ * cancelled (Home Assistant's cancel writes the Stop too), then the subscription ends (`end`). Without a view within
+ * ABANDON_MS the subscription ends all the same (Home Assistant's lease then frees the cover). Returns what the first
+ * view calls.
+ */
+function abandon(hass, end, first) {
+  let done = false;
+  const timer = setTimeout(() => { if (!done) { done = true; end(); } }, ABANDON_MS);
+  return () => {
+    const state = first();
+    if (done || !state) return;
+    done = true;
+    clearTimeout(timer);
+    const open = !state.read_only && !["saved", "cancelled"].includes(state.phase);
+    const cancel = open ? hass.callWS({ type: "myhome/cover_calibration/action", entry_id: state.entry_id, session_id: state.session_id,
+      ...(state.attachment ? { attachment: state.attachment } : {}), action: "cancel" }) : null;
+    Promise.resolve(cancel).catch(() => {}).finally(end);
+  };
+}
+
 export class CoverCalibration {
   constructor() {
     this._generation = 0;
@@ -140,8 +165,9 @@ export class CoverCalibration {
       ? this._context.hass.callWS({ type: "myhome/cover_calibration/action", entry_id: state.entry_id,
         session_id: state.session_id, ...(state.attachment ? { attachment: state.attachment } : {}),
         action }).catch(() => {}) : Promise.resolve();
-    const unsubscribe = this._unsubscribe;
-    const done = operation.then(() => unsubscribe?.()).catch(() => {});
+    const unsubscribe = this._unsubscribe, awaiting = state ? null : this._awaiting;
+    this._awaiting = null;
+    const done = awaiting ? Promise.resolve(awaiting()) : operation.then(() => unsubscribe?.()).catch(() => {});
     this._unsubscribe = null;
     this._state = null;
     return done;
@@ -286,12 +312,23 @@ export class CoverCalibration {
       hass.connection.addEventListener?.("disconnected", pin);
       this._pin = () => { pin(); hass.connection.removeEventListener?.("disconnected", pin); };
     }
+    // A start whose view closed before its first view: nobody shows that session any more (`abandon`).
+    let first = null, abandoned = null;
+    const leave = (unsubscribe) => {
+      const end = () => { Promise.resolve(unsubscribe()).catch(() => {}); };
+      if (context.resume) { end(); return; }
+      abandoned = abandon(hass, end, () => first);
+      if (first) abandoned();
+    };
     try {
       const unsubscribe = await hass.connection.subscribeMessage((state) => {
-        if (!this._current(generation)) return;
-        this._accept(state);
+        if (this._current(generation)) { this._awaiting = null; this._accept(state); return; }
+        first ??= state;
+        abandoned?.();
       }, message);
-      if (!this._current(generation)) { Promise.resolve(unsubscribe()).catch(() => {}); return; }
+      if (!this._current(generation)) { leave(unsubscribe); return; }
+      // Home Assistant answers a start before its first view: closed in between, the start is left the same way.
+      if (!context.resume && !this._state) this._awaiting = () => leave(unsubscribe);
       this._unsubscribe = unsubscribe;
       this._heartbeat = setInterval(() => this._perform("heartbeat"), HEARTBEAT_MS);
     } catch (error) {

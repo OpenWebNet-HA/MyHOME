@@ -152,9 +152,10 @@ describe("automatic runs and arrivals", async () => {
     ["the check's run up", { step: "check", check: { direction: "opening", target_cm: 80, planned_seconds: 10.4 } }, { ackReadings: true }, "wiz_T719"],
   ];
 
-  // Perfeziona's runs are the session's too: Home Assistant's Stop ends the whole measurement there (S-01).
+  // Perfeziona's runs are the session's too: Home Assistant's Stop ends the whole measurement there (S-01). The ✕ is
+  // that Stop (S-01 follows, nothing cancelled); leaving the tab stops the cover, then cancels, without asking.
   for (const how of ["the ✕", "another tab"]) {
-    test(`Perfeziona, during its run up: ${how} sends the red Stop, then cancels the session, without asking`, async () => {
+    test(`Perfeziona, during its run up: ${how} sends the red Stop, then ${how === "the ✕" ? "S-01" : "cancels the session"}, without asking`, async () => {
       const context = await mount({ language: "it" });
       const { backend, wiz, panel, root, tab } = context;
       await toFineTuning(context);
@@ -170,6 +171,15 @@ describe("automatic runs and arrivals", async () => {
       };
       if (how === "the ✕") wiz().querySelector(".wiz-head .wiz-x").click();
       else root.querySelector('[data-action="cover-view"][data-id="devices"]').click();
+      if (how === "the ✕") {
+        // The ✕ is the red Stop and nothing else: S-01 follows, the session interrupted, not cancelled, the wizard open.
+        await waitFor(() => sent.length === 1, "the Stop");
+        await settle();
+        assert.deepEqual(sent, [["stop", false]], "the Stop only; no question in view");
+        assert.deepEqual([backend.session.phase, wiz()?.dataset.code], ["interrupted", "S-01"]);
+        assert.equal(asked(), false);
+        return;
+      }
       await waitFor(() => sent.length === 2, "the Stop and the cancel");
       await settle();
       assert.deepEqual(sent, [["stop", false], ["cancel", false]], "the Stop, then the cancel; no question in view");
