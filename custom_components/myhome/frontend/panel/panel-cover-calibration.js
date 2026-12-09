@@ -1,7 +1,7 @@
 /** Backend-owned measurement: one owner per browser tab, read-only readers, explicit recovery. */
 const url = new URL("panel-dom.js", import.meta.url);
 url.search = new URL(import.meta.url).search;
-const { escapeHtml: esc, decimal } = await import(url.href);
+const { escapeHtml: esc, decimal, normalizeLocale } = await import(url.href);
 const visualUrl = new URL("panel-calibration-visual.js", import.meta.url);
 visualUrl.search = new URL(import.meta.url).search;
 const { visualMarkup, renderCalibrationVisual } = await import(visualUrl.href);
@@ -679,7 +679,7 @@ function pause(state, t, language, readOnly = false) {
     if (state.idle_expires_at) {
       const date = new Date(state.idle_expires_at);
       const today = date.toDateString() === new Date().toDateString();
-      expires = new Intl.DateTimeFormat(language || "en", today ? { timeStyle: "short" } : { dateStyle: "short", timeStyle: "short" }).format(date);
+      expires = new Intl.DateTimeFormat(normalizeLocale(language), today ? { timeStyle: "short" } : { dateStyle: "short", timeStyle: "short" }).format(date);
     }
   } catch { /* No time to show. */ }
   // D-18: a reader has no «Continua» yet, only «Prendi il controllo»: the note names that first (its own text).

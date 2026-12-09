@@ -585,20 +585,20 @@ class MyHomePanel extends HTMLElement {
           <span data-state="${escapeHtml(entity.entity_id)}" aria-label="${escapeHtml(this._t("state"))}: ${escapeHtml(this._itemName(entity))}"></span>
         </span>`).join("")}</div>` : ""}
       ${sharedAddress ? this._addressDetails({ address: sharedAddress }) : !entities.length && device && !isGatewayGroup ? this._addressDetails(device) : ""}</header>
-      <div class="entity-list" id="${listId}" ${expanded ? "" : "hidden"}>${primary.map((entity) => this._entityRow(entity, device, sharedAddress, false, isGatewayGroup)).join("")}
-        ${secondary.length ? `<section class="secondary-entities" aria-label="${escapeHtml(this._t("secondaryEntities"))}"><button class="secondary-toggle" data-action="toggle-secondary" data-group="${escapeHtml(secondaryKey)}" aria-expanded="${secondaryExpanded}" aria-controls="${secondaryId}"><ha-icon icon="mdi:chevron-right" aria-hidden="true"></ha-icon><span>${escapeHtml(this._t("secondaryEntities"))} · ${secondary.length}</span></button><div class="secondary-grid" id="${secondaryId}" ${secondaryExpanded ? "" : "hidden"}>${secondary.map((entity) => this._entityRow(entity, device, sharedAddress, true, isGatewayGroup)).join("")}</div></section>` : ""}
+      <div class="entity-list" id="${listId}" ${expanded ? "" : "hidden"}>${primary.map((entity) => this._entityRow(entity, device, sharedAddress, false, isGatewayGroup, scope.gateways)).join("")}
+        ${secondary.length ? `<section class="secondary-entities" aria-label="${escapeHtml(this._t("secondaryEntities"))}"><button class="secondary-toggle" data-action="toggle-secondary" data-group="${escapeHtml(secondaryKey)}" aria-expanded="${secondaryExpanded}" aria-controls="${secondaryId}"><ha-icon icon="mdi:chevron-right" aria-hidden="true"></ha-icon><span>${escapeHtml(this._t("secondaryEntities"))} · ${secondary.length}</span></button><div class="secondary-grid" id="${secondaryId}" ${secondaryExpanded ? "" : "hidden"}>${secondary.map((entity) => this._entityRow(entity, device, sharedAddress, true, isGatewayGroup, scope.gateways)).join("")}</div></section>` : ""}
         ${!entities.length ? `<p class="muted no-entities">${escapeHtml(this._t("noEntities"))}</p>` : ""}</div>
     </section>`;
   }
 
-  _entityRow(item, device, sharedAddress, secondary = false, isGatewayGroup = false) {
+  _entityRow(item, device, sharedAddress, secondary = false, isGatewayGroup = false, gateways = null) {
     const t = (key) => escapeHtml(this._t(key));
     const id = escapeHtml(item.entity_id);
     const areaId = model.effectiveArea(item, this._data.devices);
     const area = this._data.areas.find((area) => area.id === areaId)?.name || this._t("noArea");
     const name = escapeHtml(this._itemName(item));
     const isButton = item.domain === "button";
-    const isGatewayEntity = isGatewayGroup || model.isGatewayItem(item, this._scope().gateways);
+    const isGatewayEntity = isGatewayGroup || model.isGatewayItem(item, gateways ?? this._scope().gateways);
     const { restored, unavailable } = model.entityAvailability(item, this._hass);
     const showUnavailableBadge = unavailable && isButton;
     const icon = escapeHtml(item.icon || this._hass?.states?.[item.entity_id]?.attributes?.icon || {
@@ -843,7 +843,6 @@ class MyHomePanel extends HTMLElement {
       this._profileEditor.close();
       this._catalogueEditor.open({ host: this.shadowRoot.getElementById("dialog-host"), hass: this._hass,
         entryId: target.dataset.entry, profileId: target.dataset.id, action: target.dataset.operation,
-        entityId: target.dataset.entity || null,
         entities: this._data.entities, addressDetails: (entity) => this._addressDetails(entity),
         t: (key) => this._t(key), onSaved: () => { this._profileList.refresh();
           this.shadowRoot.getElementById("toast").textContent = this._t("saved"); this._scheduleToastDismiss(); } });

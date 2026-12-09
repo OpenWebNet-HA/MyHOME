@@ -69,14 +69,28 @@ export function groupByWho(items, gateways = []) {
   return [...groups].sort(([a], [b]) => compareWho(a, b));
 }
 
+function hasAnyState(states) {
+  if (!states || typeof states !== "object") return false;
+  for (const key in states) {
+    if (Object.hasOwn(states, key)) return true;
+  }
+  return false;
+}
+
 export function entityAvailability(entity, hass) {
   if (!entity || entity.disabled_by) return { restored: false, unavailable: false };
   const states = hass?.states;
   const state = states?.[entity.entity_id];
-  const hasStates = Boolean(states && Object.keys(states).length > 0);
-  const restored = Boolean(state ? state.attributes?.restored : entity.restored);
-  const unavailable = Boolean(state ? state.state === "unavailable" : (entity.available === false || hasStates));
-  return { restored, unavailable };
+  if (state) {
+    return {
+      restored: Boolean(state.attributes?.restored),
+      unavailable: state.state === "unavailable",
+    };
+  }
+  return {
+    restored: Boolean(entity.restored),
+    unavailable: entity.available === false || hasAnyState(states),
+  };
 }
 
 export function groupEntitiesByDevice(entities, devices) {
