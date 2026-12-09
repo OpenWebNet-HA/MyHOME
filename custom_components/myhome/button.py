@@ -44,7 +44,7 @@ from .const import (
     LOGGER,
     SERVICE_CALIBRATE_COVER,
 )
-from .cover import is_native_point_cover
+from .cover import is_explicit_simple_cover, is_native_point_cover
 from .cover_calibration import (
     CalibrationCutoff,
     CalibrationInterrupted,
@@ -120,6 +120,8 @@ def _is_non_calibratable_cover(
     """Return True when a WHO=2 cover is known not to support timed travel-time calibration."""
     address = Address.from_device_id(device_id)
     if CoverScope.of(address.where, address.interface) is not None:
+        return True
+    if is_explicit_simple_cover(config_entry, device_id):
         return True
     return is_native_point_cover(
         hass, config_entry, gateway_mac, device_id, entity_id=entity_id
@@ -869,6 +871,7 @@ class CalibrateAllCoversButtonEntity(ButtonEntity):
     def _cover_entity_ids(self) -> list[str]:
         registry = er.async_get(self.hass)
         entry_mac = str(self._config_entry.data.get(CONF_MAC, self._gateway_handler.mac))
+        ignored = IgnoredAddresses.from_config_entry(self._config_entry)
         result: list[str] = []
         for e in er.async_entries_for_config_entry(registry, self._config_entry.entry_id):
             if e.domain != "cover" or e.disabled:
@@ -878,9 +881,14 @@ class CalibrateAllCoversButtonEntity(ButtonEntity):
             )
             if who is not None and who != "2":
                 continue
-            if device_id and is_exposed_on_bus(self.hass, self._config_entry, 2, device_id):
+            if not device_id:
                 continue
-            if device_id and _is_non_calibratable_cover(
+            address = Address.from_device_id(device_id)
+            if ignored.is_ignored(2, address.where, address.interface):
+                continue
+            if is_exposed_on_bus(self.hass, self._config_entry, 2, device_id):
+                continue
+            if _is_non_calibratable_cover(
                 self.hass,
                 self._config_entry,
                 self._gateway_handler.mac,

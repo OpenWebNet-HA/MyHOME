@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 from uuid import uuid4
 
@@ -203,6 +203,15 @@ class CoverProfileStore:
         profile_id = self.data["assignments"].get(unique_id)
         profile = self.data["profiles"].get(profile_id)
         return {"id": profile_id, **profile} if profile else None
+
+    def has_complete_panel_timing(self, unique_id: str | None) -> bool:
+        """Return True when ``unique_id`` has an assigned profile or complete directional overrides."""
+        if not unique_id:
+            return False
+        if self.profile(unique_id) is not None:
+            return True
+        overrides = self.data["covers"].get(unique_id, {}).get("overrides")
+        return bool(overrides) and all(direction in overrides for direction in KEYS)
 
     def native_identity(self, device_id: str) -> str | None:
         """Use the same identity rule as MyHOMEEntity, scoped to this config entry."""
@@ -417,6 +426,48 @@ async def write_profile(hass: Any, msg: dict[str, Any], *, calibration: Any=None
         return snapshot(hass, store, entry, entity)
 
 
+def has_complete_panel_timing(store: Any, unique_id: str | None) -> bool:
+    """Return True when ``store`` governs both travel directions of ``unique_id``."""
+    return store is not None and bool(store.has_complete_panel_timing(unique_id))
+
+
+def cover_device_id_for_unique_id(
+    hass: Any,
+    entry_id: str,
+    unique_id: str,
+    cover: Any = None,
+) -> str | None:
+    """Resolve the WHO=2 cover device_id for a loaded or offline cover unique_id."""
+    if cover is not None:
+        raw_dev_id = getattr(cover, "_device_id", None)
+        if raw_dev_id:
+            return str(raw_dev_id)
+    entry = hass.config_entries.async_get_entry(entry_id)
+    if entry is None:
+        return None
+    runtime = getattr(entry, "runtime_data", None)
+    gateway = getattr(runtime, "gateway", None)
+    entry_data = getattr(entry, "data", None)
+    entry_mac = entry_data.get("mac") if isinstance(entry_data, Mapping) else None
+    macs = list(
+        dict.fromkeys(
+            str(val)
+            for val in (
+                getattr(runtime, "mac", None),
+                getattr(gateway, "mac", None),
+                entry_mac,
+            )
+            if val
+        )
+    )
+    if not macs:
+        return None
+    from .discovery import parse_unique_id
+
+    who, device_id = parse_unique_id(unique_id, macs[0], *macs[1:])
+    return device_id if who in (None, "2") and device_id else None
+
+
 async def commit_profiles(hass: Any, store: Any, entry_id: str, data: Any, affected: Any) -> None:
     """Caller holds the store lock and has validated the entire mutation."""
     validate_scaling(data)
@@ -426,12 +477,24 @@ async def commit_profiles(hass: Any, store: Any, entry_id: str, data: Any, affec
     async_dispatcher_send(hass, f"{WS_SUBSCRIBE}:{entry_id}", {
         "entry_id": entry_id, "revision": data["revision"], "kind": "changed",
     })
+    from .repairs import async_delete_cover_cutoff_issue
+
     # Unloaded covers restore on bind; moving covers retain pending semantics.
     for unique_id in affected:
         cover = store.covers.get(unique_id)
         if cover is not None:
             cover.async_apply_cover_profile(store.profile(unique_id))
             cover.async_write_ha_state()
+        if store.has_complete_panel_timing(unique_id):
+            device_id = cover_device_id_for_unique_id(hass, entry_id, unique_id, cover)
+            if device_id:
+                async_delete_cover_cutoff_issue(hass, entry_id, device_id)
+    if affected:
+        entry = hass.config_entries.async_get_entry(entry_id)
+        if entry is not None:
+            from .cover import async_sync_cover_calibration_issues
+
+            async_sync_cover_calibration_issues(hass, entry)
 
 
 async def write_native_timing(hass: Any, entry: Any, cover: Any, result: Any) -> None:
@@ -442,6 +505,9 @@ async def write_native_timing(hass: Any, entry: Any, cover: Any, result: Any) ->
         if hass.config_entries.async_get_entry(entry.entry_id) is not entry:
             raise ProfileError("target_not_found")
         cover._check_panel_timing_owner(lock_held=True)
+        release_idle = getattr(cover, "release_interrupted_panel_session", None)
+        if callable(release_idle):
+            release_idle(store=store)
         data = copy.deepcopy(store.data)
         if result is None:
             data["native_fallbacks"].pop(str(cover._device_id), None)

@@ -185,7 +185,7 @@ from .cover_motion import (
     SEGMENT_TRAVEL_DRIFT_FACTOR as SEGMENT_TRAVEL_DRIFT_FACTOR,
 )
 from .cover_motion_runtime import CoverMotionTracker
-from .cover_profiles import bind_cover, get_store, write_native_timing
+from .cover_profiles import ProfileError, bind_cover, get_store, write_native_timing
 from .cover_settings import resolve
 from .cover_strategies import (
     CoverKinematicsStrategy,
@@ -201,6 +201,7 @@ from .discovery import (
     Address,
     DeviceContext,
     PlatformDiscovery,
+    _routed_symbolic_config,
     config_for,
     default_known_keys,
     parse_unique_id,
@@ -214,8 +215,10 @@ from .gateway import (
 from .ignored import IgnoredAddresses
 from .myhome_device import MyHOMEEntity
 from .repairs import (
+    async_create_cover_cutoff_issue,
     async_delete_cover_cutoff_issue,
     async_sync_legacy_cover_cutoff_issues,
+    resolve_cover_label,
 )
 from .typing_compat import as_any
 from .where_grammar import (
@@ -404,6 +407,30 @@ def _can_auto_promote_advanced(
     return True
 
 
+def _panel_session_holds_bus(session: Any) -> bool:
+    """Return True while a panel calibration session is active or awaiting stop confirmation."""
+    if session is None:
+        return False
+    reservation = getattr(session, "reservation", None)
+    return bool(
+        getattr(session, "active", True)
+        or getattr(reservation, "pending", False)
+    )
+
+
+def _release_idle_panel_session(session: Any) -> None:
+    """Close an interrupted-at-rest panel session so it releases its cover and store."""
+    if (
+        session is None
+        or _panel_session_holds_bus(session)
+        or getattr(session, "closed", False)
+    ):
+        return
+    close = getattr(session, "close", None)
+    if callable(close):
+        close("cancelled", send_stop=False)
+
+
 def _has_panel_cover_settings(store: Any, unique_id: str | None) -> bool:
     """An assigned profile or local positioning settings keep the timed model authoritative."""
     record = store.data["covers"].get(unique_id, {})
@@ -490,6 +517,30 @@ def is_native_point_cover(
     return False
 
 
+def is_explicit_simple_cover(
+    config_entry: MyHOMEConfigEntry | None,
+    device_id: str,
+) -> bool:
+    """Return True when ``device_id`` is configured with explicit ``strategy: simple``."""
+    runtime = get_runtime_data(config_entry) if config_entry is not None else None
+    if runtime is None:
+        return False
+    raw_covers = runtime.entities.get(PLATFORM)
+    if isinstance(raw_covers, Mapping):
+        for key in _ordered_cover_option_keys(device_id):
+            live = raw_covers.get(key)
+            if live is not None:
+                return getattr(live, "_strategy_name", None) == "simple"
+    cover_platforms = runtime.platforms.get(PLATFORM, {})
+    address = Address.from_device_id(device_id)
+    cfg = config_for(
+        cover_platforms, address, *_ordered_cover_option_keys(device_id)
+    )
+    if not cfg:
+        cfg = _routed_symbolic_config(cover_platforms, address, "2")
+    return cfg.get(CONF_STRATEGY) == "simple"
+
+
 def _legacy_zero_padded_key(device_id: str) -> str | None:
     """Return the legacy 4-digit ``00XX`` key for canonical ``01``..``09`` covers, if any."""
     base, sep, rest = str(device_id).partition("#")
@@ -557,6 +608,37 @@ def cleanup_removed_cover_state(
     async_sync_cover_calibration_issues(hass, entry)
 
 
+def _add_active_unique_id(
+    active_unique_ids: dict[str, set[str]],
+    dev_id: str,
+    unique_id: str,
+) -> None:
+    """Index ``unique_id`` under ``dev_id`` and its canonical ``0X`` alias if zero-padded."""
+    active_unique_ids.setdefault(dev_id, set()).add(unique_id)
+    if (canonical := _canonical_from_zero_padded(dev_id)) is not None:
+        active_unique_ids.setdefault(canonical, set()).add(unique_id)
+
+
+def _cover_candidate_unique_ids(
+    store: Any,
+    dev_key: str,
+    raw_dev_id: str,
+    live_cov: Any,
+    active_unique_ids: Mapping[str, set[str]],
+) -> set[str]:
+    """Return all panel-store unique_id keys that can identify ``dev_key``."""
+    candidates: set[str] = set(active_unique_ids.get(dev_key, ()))
+    live_uid = getattr(live_cov, "unique_id", None) if live_cov is not None else None
+    if isinstance(live_uid, str) and live_uid:
+        candidates.add(live_uid)
+    for key in (dev_key, raw_dev_id, _legacy_zero_padded_key(dev_key)):
+        if key:
+            native_uid = store.native_identity(key)
+            if native_uid:
+                candidates.add(native_uid)
+    return candidates
+
+
 def async_sync_cover_calibration_issues(
     hass: HomeAssistant | None, config_entry: ConfigEntry | None
 ) -> None:
@@ -571,7 +653,11 @@ def async_sync_cover_calibration_issues(
         return
     options = getattr(config_entry, "options", None)
     stored = options.get(CONF_COVER_TRAVEL_TIMES) if isinstance(options, Mapping) else None
-    from .cover_profiles import DATA_KEY
+    from .cover_profiles import (
+        DATA_KEY,
+        cover_device_id_for_unique_id,
+        has_complete_panel_timing,
+    )
 
     store = hass.data.get(DATA_KEY, {}).get(config_entry.entry_id)
     if store is not None and store.loaded:
@@ -595,6 +681,7 @@ def async_sync_cover_calibration_issues(
 
     # Build map of active (non-deleted, non-disabled) WHO=2 covers -> (entity_id, live_name)
     active_covers: dict[str, tuple[str | None, str]] = {}
+    active_unique_ids: dict[str, set[str]] = {}
     disabled_cover_ids: set[str] = set()
     ent_reg: er.EntityRegistry | None = None
     registered_any = False
@@ -624,6 +711,7 @@ def async_sync_cover_calibration_issues(
                 or f"Cover {Address.from_device_id(dev_id).suffix}"
             )
             active_covers[dev_id] = (reg_entry.entity_id, str(cover_name))
+            _add_active_unique_id(active_unique_ids, dev_id, reg_entry.unique_id)
     except Exception as err:  # pragma: no cover - defensive for minimal test harnesses
         LOGGER.debug("Could not enumerate cover registry for cutoff issue sync: %s", err)
 
@@ -641,6 +729,9 @@ def async_sync_cover_calibration_issues(
             or f"Cover {Address.from_device_id(dev_id).suffix}"
         )
         active_covers[dev_id] = (cov_eid, str(cover_name))
+        cov_uid = getattr(live_cov, "unique_id", None)
+        if isinstance(cov_uid, str) and cov_uid:
+            _add_active_unique_id(active_unique_ids, dev_id, cov_uid)
 
     flagged: list[dict[str, Any]] = []
     seen_dev_keys: set[str] = set()
@@ -687,9 +778,21 @@ def async_sync_cover_calibration_issues(
         live_cov = live_covers.get(dev_key)
         if (
             getattr(live_cov, "_advanced", False)
+            or (live_cov is not None and getattr(live_cov, "_strategy_name", None) == "simple")
             or _is_stored_advanced_cover(config_entry, dev_key)
+            or is_explicit_simple_cover(config_entry, dev_key)
             or is_native_point_cover(
                 hass, config_entry, gw_mac, dev_key, entity_id=entity_id
+            )
+            or (
+                store is not None
+                and store.loaded
+                and any(
+                    has_complete_panel_timing(store, uid)
+                    for uid in _cover_candidate_unique_ids(
+                        store, dev_key, str(raw_dev_id), live_cov, active_unique_ids
+                    )
+                )
             )
         ):
             continue
@@ -706,6 +809,17 @@ def async_sync_cover_calibration_issues(
         )
 
     async_sync_legacy_cover_cutoff_issues(hass, config_entry.entry_id, flagged)
+    if store is not None and store.loaded:
+        for uid in set(store.data["assignments"]) | set(store.data["covers"]):
+            if not has_complete_panel_timing(store, uid):
+                continue
+            panel_dev_id = cover_device_id_for_unique_id(
+                hass, config_entry.entry_id, uid, store.covers.get(uid)
+            )
+            if panel_dev_id:
+                async_delete_cover_cutoff_issue(
+                    hass, config_entry.entry_id, panel_dev_id
+                )
 
 
 class _AdminPlatformEntityServiceRegistrar:
@@ -1515,23 +1629,61 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             self.async_apply_cover_profile(self._pending_profile[0])
 
     def native_calibration_busy(self) -> bool:
-        """Whether a native calibration owns or is queued on this gateway."""
-        hub = self.calibration_hub
-        return hub.active_cover is not None or bool(hub.queued_covers)
+        """Whether a native or Repairs calibration owns, is queued, or is batch-running on this gateway."""
+        hub = getattr(self, "calibration_hub", None)
+        if hub is not None and (
+            hub.active_cover is not None
+            or bool(hub.queued_covers)
+            or hub.is_batch_running
+            or hub.has_manual_timing()
+        ):
+            return True
+        return self._manual_timing_owner is not None
 
-    def _check_panel_timing_owner(self, *, lock_held: bool = False) -> None:
-        """Native timing writes must not replace an assigned profile or its session."""
+    def _panel_profile_store(self) -> Any:
+        """Return the active gateway cover profile store, if any."""
         from .cover_profiles import DATA_KEY
 
         entry = getattr(self._gateway_handler, "config_entry", None)
+        entry_id = getattr(entry, "entry_id", None)
         hass = self.hass or self._hass
-        store = hass.data.get(DATA_KEY, {}).get(getattr(entry, "entry_id", None)) if hass else None
-        if (self._active_cover_profile is not None or self._pending_profile is not None
-                or self._calibration is not None
-                or (store and (store.calibration is not None
-                            or (store.lock.locked() and not lock_held)
-                            or store.profile(self.unique_id) is not None
-                            or store.data["covers"].get(self.unique_id, {}).get("overrides")))):
+        store = hass.data.get(DATA_KEY, {}).get(entry_id) if hass and entry_id else None
+        return store if store is not None else self._profile_store
+
+    def is_panel_calibration_busy(self) -> bool:
+        """Return True if a MyHOME panel calibration session holds this cover or its gateway."""
+        if _panel_session_holds_bus(self._calibration):
+            return True
+        store = self._panel_profile_store()
+        return store is not None and _panel_session_holds_bus(store.calibration)
+
+    def release_interrupted_panel_session(self, *, store: Any = None) -> None:
+        """Close any interrupted-at-rest panel session attached to this cover or its gateway."""
+        _release_idle_panel_session(self._calibration)
+        profile_store = store if store is not None else self._panel_profile_store()
+        if profile_store is not None:
+            _release_idle_panel_session(getattr(profile_store, "calibration", None))
+
+    def is_panel_timing_managed(self, *, lock_held: bool = False) -> bool:
+        """Return True if the MyHOME panel currently owns this cover's travel timing."""
+        store = self._panel_profile_store()
+        return bool(
+            self._active_cover_profile is not None
+            or self._pending_profile is not None
+            or self.is_panel_calibration_busy()
+            or (
+                store is not None
+                and (
+                    (store.lock.locked() and not lock_held)
+                    or store.profile(self.unique_id) is not None
+                    or store.data["covers"].get(self.unique_id, {}).get("overrides")
+                )
+            )
+        )
+
+    def _check_panel_timing_owner(self, *, lock_held: bool = False) -> None:
+        """Native timing writes must not replace an assigned profile or its session."""
+        if self.is_panel_timing_managed(lock_held=lock_held):
             raise ServiceValidationError(
                 "Travel times are managed by the MyHOME panel. Finish its measurement "
                 "and remove the assigned travel profile before using native timing services.",
@@ -1658,14 +1810,27 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         if self._manual_timing_owner is not None and self._manual_timing_owner is not token:
             return False
         hub = getattr(self, "calibration_hub", None)
-        if self._calibrating or self._panel_calibrating() or (
-            hub is not None
-            and (hub.is_calibrating or bool(hub.queued_covers) or hub.is_batch_running)
+        if (
+            self._calibrating
+            or self.is_panel_calibration_busy()
+            or (
+                hub is not None
+                and (
+                    hub.is_calibrating
+                    or hub.active_cover is not None
+                    or bool(hub.queued_covers)
+                    or hub.is_batch_running
+                    or hub.has_manual_timing(exclude_cover=self)
+                )
+            )
         ):
             return False
+        self.release_interrupted_panel_session()
         self._cancel_manual_timing_failsafe()
         self._cancel_tilt_followup(invalidate=True)
         self._manual_timing_owner = token
+        if hub is not None:
+            hub.begin_manual_timing(self, token)
         self._settles_on_timer = False
         target_hass = self.hass or self._hass
         if target_hass is not None and hasattr(target_hass, "loop"):
@@ -1676,6 +1841,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     return
                 self._manual_timing_failsafe_unsub = None
                 self._manual_timing_owner = None
+                if hub is not None:
+                    hub.end_manual_timing(self, token)
                 self._settles_on_timer = True
                 self._recompute_active_settle()
                 if bool(self._attr_is_opening or self._attr_is_closing):
@@ -1699,7 +1866,11 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 return
         self._cancel_manual_timing_failsafe()
         self._manual_timing_owner = None
+        hub = getattr(self, "calibration_hub", None)
+        if hub is not None:
+            hub.end_manual_timing(self, owner)
         self._settles_on_timer = True
+        self._recompute_active_settle()
 
     @property
     def strategy(self) -> CoverKinematicsStrategy:
@@ -3195,6 +3366,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._clear_stop_pair()
         self._cancel_manual_timing_failsafe()
         self._manual_timing_owner = None
+        hub = getattr(self, "calibration_hub", None)
+        if hub is not None:
+            hub.end_manual_timing(self)
         self._settles_on_timer = True
         self._stop_live_refresh()
         self._cancel_stop_task()
@@ -3366,6 +3540,15 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         """Return True when this cover uses native Dimension 10/11 positioning."""
         return self._advanced
 
+    def _cover_not_calibratable_error(self) -> HomeAssistantError:
+        """Build the error raised when calibration is called on a scope or explicit simple cover."""
+        return HomeAssistantError(
+            f"{self._display_name}: travel-time calibration does not apply to group, area, general, or explicit simple covers.",
+            translation_domain=DOMAIN,
+            translation_key="cover_not_calibratable",
+            translation_placeholders={"name": self._display_name},
+        )
+
     def _cover_reports_position_error(self) -> HomeAssistantError:
         """Build the error raised when travel-time calibration is called on a native cover."""
         return HomeAssistantError(
@@ -3386,11 +3569,14 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._check_panel_timing_owner()
         if self._advanced:
             raise self._cover_reports_position_error()
+        if self.scope is not None or self._strategy_name == "simple":
+            raise self._cover_not_calibratable_error()
         if self.actuator_locked is True:
             raise HomeAssistantError(
                 f"{self._display_name}: cannot calibrate while actuator is locked (WHO=14)"
             )
-        if self.is_calibrating:
+        hub = self.calibration_hub
+        if self.is_calibrating or hub.has_manual_timing():
             raise HomeAssistantError(
                 f"{self._display_name} is already being calibrated",
                 translation_domain=DOMAIN,
@@ -3398,7 +3584,6 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 translation_placeholders={"name": self._display_name},
             )
 
-        hub = self.calibration_hub
         lock = hub.lock
         self._calibration_interrupted = None
 
@@ -3419,7 +3604,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 if self._calibration_interrupted:
                     self._fire_calibration_event("failed", error=self._calibration_interrupted)  # type: ignore
                     raise CalibrationInterrupted(self._display_name, self._calibration_interrupted)
-                if bool(getattr(self, "is_calibrating", False)):
+                if bool(getattr(self, "is_calibrating", False)) or hub.has_manual_timing():
                     err = HomeAssistantError(
                         f"{self._display_name} is already being calibrated",
                         translation_domain=DOMAIN,
@@ -3428,6 +3613,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     )
                     self._fire_calibration_event("failed", error=str(err))
                     raise err
+                self.release_interrupted_panel_session()
                 hub.active_cover = self
                 self._calibrating = True
                 self._position_drift_bound = None
@@ -3443,6 +3629,23 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     up = await self._calibration_run("open")
                 except HomeAssistantError as err:
                     extra = {"actuator_limit": err.limit} if isinstance(err, CalibrationCutoff) else {}
+                    if isinstance(err, CalibrationCutoff):
+                        entry = getattr(self._gateway_handler, "config_entry", None)
+                        entry_id = getattr(entry, "entry_id", None)
+                        target_hass = self.hass or self._hass
+                        if isinstance(entry_id, str) and entry_id and target_hass is not None:
+                            cover_name = resolve_cover_label(
+                                target_hass, self.entity_id, self._display_name, cover=self
+                            )
+                            async_create_cover_cutoff_issue(
+                                target_hass,
+                                entry_id,
+                                str(self._device_id),
+                                self.entity_id,
+                                cover_name,
+                                err.limit,
+                                err.seconds,
+                            )
                     self._fire_calibration_event("failed", error=str(err), **extra)
                     raise
                 finally:
@@ -3503,6 +3706,8 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
     @callback
     def confirm_open_end_stop(self) -> None:
         """Confirm the cover reached its 100% open end stop after guided calibration."""
+        if self._strategy.assumed_state:
+            return
         self._attr_is_closed = False
         self._attr_current_cover_position = 100
         self._start_position = 100
@@ -3978,6 +4183,11 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             self._gateway_handler.log_id, self._full_where, source, base_travel, self._min_motor_pulse,
         )
 
+    def stored_record(self) -> dict[str, Any] | None:
+        """Return the persisted calibration record of this cover, if any."""
+        record: dict[str, Any] | None = self._stored_record()
+        return record
+
     def _stored_record(self) -> dict | None:  # type: ignore
         """The persisted calibration record of this cover, if any."""
         return self.native_cover_fallback()
@@ -3987,8 +4197,14 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         entry = getattr(self._gateway_handler, "config_entry", None)
         hass = self.hass or self._hass
         if entry is None or hass is None:
+            self.release_interrupted_panel_session()
             return
-        await write_native_timing(hass, entry, self, result)
+        try:
+            await write_native_timing(hass, entry, self, result)
+        except (OSError, ProfileError) as err:
+            raise HomeAssistantError(
+                f"{self._display_name}: could not save cover travel times: {err}"
+            ) from err
         if result is None or {"up", "down"} <= result.keys():
             async_delete_cover_cutoff_issue(hass, entry.entry_id, str(self._device_id))
         async_sync_cover_calibration_issues(hass, entry)
@@ -4813,6 +5029,20 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             written.add_done_callback(_settle)
         else:
             _settle(written if isinstance(written, asyncio.Future) else None)
+
+    async def async_stop_and_wait_written(
+        self, timeout: float = WRITE_TIMEOUT
+    ) -> bool:
+        """Queue a stop command and wait up to ``timeout`` seconds for socket delivery."""
+        written = await self._async_stop()
+        if isinstance(written, asyncio.Future):
+            done, _ = await asyncio.wait({written}, timeout=timeout)
+            return (
+                bool(done)
+                and not written.cancelled()
+                and written.exception() is None
+            )
+        return True
 
     def _interpolated_tilt(self, at: float) -> int | None:
         """The tilt angle ``at`` a moment of the running pulse (the last known angle if none runs).

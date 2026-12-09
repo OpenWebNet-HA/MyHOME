@@ -796,7 +796,7 @@
         "step": {
           "init": {
             "title": "Looptijd raambedekking instellen",
-            "description": "De automatische kalibratie stopte na {seconds} s op de looptijdgrens van {limit} s van de actuator in plaats van op de fysieke eindstop.\n\nKies hoe u **{name}** wilt kalibreren:",
+            "description": "De automatische kalibratie stopte na {seconds} s op de looptijdgrens van {limit} s van de actuator in plaats van op de fysieke eindstop.\n\n[Open het MyHOME-paneel]({panel_url}) (**Covers · WHO 2 → Calibration**) voor begeleide basiskalibratie, verfijning met een meetlint en gedeelde profielen voor raambedekking. U kunt **{name}** ook rechtstreeks hier kalibreren als alternatief:",
             "menu_options": {
               "timed_close_ready": "Begeleide Start → Stop-meting",
               "manual_entry": "Looptijden handmatig invoeren",
@@ -805,15 +805,17 @@
           },
           "timed_close_ready": {
             "title": "Stap 1 van 2: Klaar om sluiten te meten",
-            "description": "Zorg dat **{name}** helemaal open staat en klik op **Verzenden** om het sluiten te starten. Klik direct opnieuw op **Verzenden** zodra de raambedekking de onderste eindstop bereikt."
+            "description": "Zorg dat **{name}** helemaal open staat en klik op **Sluiten starten**. Klik direct op **Stop** zodra de raambedekking de onderste eindstop bereikt.",
+            "submit": "Sluiten starten"
           },
           "timed_close_stop": {
-            "title": "Stap 1 van 2: Bezig met sluiten — klik op Verzenden bij de eindstop",
-            "description": "**{name}** is aan het sluiten. Klik op **Verzenden** zodra de onderste eindstop is bereikt (als u dit venster sluit, stopt de motor direct)."
+            "title": "Stap 1 van 2: Bezig met sluiten — klik op Stop bij de onderste eindstop",
+            "description": "**{name}** is aan het sluiten. Klik op **Stop** zodra de onderste eindstop is bereikt (als u dit venster sluit, stopt de motor direct).",
+            "submit": "Stop"
           },
           "timed_close_retry": {
             "title": "Stap 1 van 2: Sluitmeting verworpen",
-            "description": "**{name}** stopte voordat u op **Verzenden** klikte (bijvoorbeeld op de looptijdgrens van de actuator of door een extern commando), of de gemeten duur viel buiten het geldige bereik van 1–300 s. Deze meting is daarom verworpen.\n\nZorg dat **{name}** helemaal open is en stilstaat en kies vervolgens om het sluiten opnieuw te meten of de looptijden handmatig in te voeren:",
+            "description": "**{name}** stopte voordat u op **Stop** klikte (bijvoorbeeld op de looptijdgrens van de actuator of door een extern commando), of de gemeten duur viel buiten het geldige bereik van 1–300 s. Deze meting is daarom verworpen.\n\nZorg dat **{name}** helemaal open is en stilstaat en kies vervolgens om het sluiten opnieuw te meten of de looptijden handmatig in te voeren:",
             "menu_options": {
               "timed_close_ready": "Sluitmeting herhalen",
               "manual_entry": "Looptijden handmatig invoeren"
@@ -821,7 +823,7 @@
           },
           "timed_close_check": {
             "title": "Stap 1 van 2: Onderste eindstop bevestigen",
-            "description": "Gemeten sluittijd voor **{name}**: **{down} s**.\n\nHeeft **{name}** fysiek de **volledig gesloten** onderste eindstop bereikt op het moment dat u op **Verzenden** klikte?",
+            "description": "Gemeten sluittijd voor **{name}**: **{down} s**.\n\nHeeft **{name}** fysiek de **volledig gesloten** onderste eindstop bereikt op het moment dat u op **Stop** klikte?",
             "menu_options": {
               "timed_open_ready": "Ja — doorgaan naar openingsmeting",
               "timed_close_ready": "Nee — sluitmeting herhalen",
@@ -830,15 +832,17 @@
           },
           "timed_open_ready": {
             "title": "Stap 2 van 2: Klaar om openen te meten",
-            "description": "Bevestigde sluittijd voor **{name}**: **{down} s**. Het openen wordt apart gemeten omdat het optillen van het gewicht van de raambedekking meestal langzamer gaat.\n\nZorg dat **{name}** helemaal gesloten is en klik op **Verzenden** om het openen te starten. Klik direct opnieuw op **Verzenden** zodra de bovenste eindstop wordt bereikt."
+            "description": "Bevestigde sluittijd voor **{name}**: **{down} s**. Het openen wordt apart gemeten omdat het optillen van het gewicht van de raambedekking meestal langzamer gaat.\n\nZorg dat **{name}** helemaal gesloten is en klik op **Openen starten**. Klik direct op **Stop** zodra de bovenste eindstop wordt bereikt.",
+            "submit": "Openen starten"
           },
           "timed_open_stop": {
-            "title": "Stap 2 van 2: Bezig met openen — klik op Verzenden bij de eindstop",
-            "description": "**{name}** is aan het openen. Klik op **Verzenden** zodra de bovenste eindstop is bereikt (als u dit venster sluit, stopt de motor direct)."
+            "title": "Stap 2 van 2: Bezig met openen — klik op Stop bij de bovenste eindstop",
+            "description": "**{name}** is aan het openen. Klik op **Stop** zodra de bovenste eindstop is bereikt (als u dit venster sluit, stopt de motor direct).",
+            "submit": "Stop"
           },
           "timed_open_retry": {
             "title": "Stap 2 van 2: Openingsmeting verworpen",
-            "description": "**{name}** stopte voordat u op **Verzenden** klikte (bijvoorbeeld op de looptijdgrens van de actuator of door een extern commando), of de gemeten duur viel buiten het geldige bereik van 1–300 s. Deze meting is daarom verworpen.\n\nZorg dat **{name}** helemaal gesloten is en stilstaat en kies vervolgens om het openen opnieuw te meten of de looptijden handmatig in te voeren:",
+            "description": "**{name}** stopte voordat u op **Stop** klikte (bijvoorbeeld op de looptijdgrens van de actuator of door een extern commando), of de gemeten duur viel buiten het geldige bereik van 1–300 s. Deze meting is daarom verworpen.\n\nZorg dat **{name}** helemaal gesloten is en stilstaat en kies vervolgens om het openen opnieuw te meten of de looptijden handmatig in te voeren:",
             "menu_options": {
               "timed_open_ready": "Openingsmeting herhalen",
               "manual_entry": "Looptijden handmatig invoeren"
@@ -846,7 +850,7 @@
           },
           "timed_open_check": {
             "title": "Stap 2 van 2: Bovenste eindstop bevestigen",
-            "description": "Gemeten openingstijd voor **{name}**: **{up} s**.\n\nHeeft **{name}** fysiek de **volledig geopende** bovenste eindstop bereikt op het moment dat u op **Verzenden** klikte?",
+            "description": "Gemeten openingstijd voor **{name}**: **{up} s**.\n\nHeeft **{name}** fysiek de **volledig geopende** bovenste eindstop bereikt op het moment dat u op **Stop** klikte?",
             "menu_options": {
               "confirm_save": "Ja — looptijden controleren en opslaan",
               "timed_open_ready": "Nee — openingsmeting herhalen",
@@ -859,19 +863,22 @@
             "data": {
               "travel_time_down": "Looptijd omlaag (seconden)",
               "travel_time_up": "Looptijd omhoog (seconden)"
-            }
+            },
+            "submit": "Opslaan"
           },
           "confirm_save": {
             "title": "Looptijden controleren en opslaan",
-            "description": "Gemeten looptijden voor **{name}**: sluiten **{down} s**, openen **{up} s**.\n\nPas zo nodig aan en klik op **Verzenden** om op te slaan.",
+            "description": "Gemeten looptijden voor **{name}**: sluiten **{down} s**, openen **{up} s**.\n\nPas zo nodig aan en klik op **Opslaan**.",
             "data": {
               "travel_time_down": "Looptijd omlaag (seconden)",
               "travel_time_up": "Looptijd omhoog (seconden)"
-            }
+            },
+            "submit": "Opslaan"
           },
           "reset_default": {
             "title": "Looptijd raambedekking terugzetten",
-            "description": "Klik op **Verzenden** om de opgeslagen looptijden voor **{name}** te wissen en terug te keren naar `myhome.yaml` of de standaardwaarde van 25 s."
+            "description": "Klik op **Terugzetten** om de opgeslagen looptijden voor **{name}** te wissen en terug te keren naar `myhome.yaml` of de standaardwaarde van 25 s.",
+            "submit": "Terugzetten"
           }
         },
         "abort": {
@@ -880,6 +887,8 @@
           "cover_locked": "De actuator van deze raambedekking is vergrendeld (WHO=14). Ontgrendel de raambedekking voordat u een begeleide meting start.",
           "calibration_in_progress": "Er is al een andere kalibratie of begeleide meting actief voor deze raambedekking of gateway.",
           "cover_reports_position": "Deze raambedekking meldt zelf haar positie; looptijdkalibratie is niet van toepassing en de verouderde instelling is gewist.",
+          "cover_not_calibratable": "Looptijdkalibratie is niet van toepassing op groeps-, zone-, algemene of expliciet als eenvoudig ingestelde raambedekkingen.",
+          "panel_timing_managed": "Het MyHOME-paneel beheert de looptijden. Rond de meting af en verwijder het toegewezen profiel voordat je de ingebouwde timingdiensten gebruikt.",
           "save_failed": "Opslaan van de looptijden van de raambedekking is mislukt."
         },
         "error": {
@@ -895,7 +904,7 @@
         "step": {
           "init": {
             "title": "Looptijd raambedekking instellen",
-            "description": "De opgeslagen looptijden zijn {down} s (sluiten) en {up} s (openen), wat overeenkomt met een looptijdgrens van de actuator.\n\nKies hoe u **{name}** wilt kalibreren:",
+            "description": "De opgeslagen looptijden zijn {down} s (sluiten) en {up} s (openen), wat overeenkomt met een looptijdgrens van de actuator.\n\n[Open het MyHOME-paneel]({panel_url}) (**Covers · WHO 2 → Calibration**) voor begeleide basiskalibratie, verfijning met een meetlint en gedeelde profielen voor raambedekking. U kunt **{name}** ook rechtstreeks hier kalibreren als alternatief:",
             "menu_options": {
               "timed_close_ready": "Begeleide Start → Stop-meting",
               "manual_entry": "Looptijden handmatig invoeren",
@@ -904,15 +913,17 @@
           },
           "timed_close_ready": {
             "title": "Stap 1 van 2: Klaar om sluiten te meten",
-            "description": "Zorg dat **{name}** helemaal open staat en klik op **Verzenden** om het sluiten te starten. Klik direct opnieuw op **Verzenden** zodra de raambedekking de onderste eindstop bereikt."
+            "description": "Zorg dat **{name}** helemaal open staat en klik op **Sluiten starten**. Klik direct op **Stop** zodra de raambedekking de onderste eindstop bereikt.",
+            "submit": "Sluiten starten"
           },
           "timed_close_stop": {
-            "title": "Stap 1 van 2: Bezig met sluiten — klik op Verzenden bij de eindstop",
-            "description": "**{name}** is aan het sluiten. Klik op **Verzenden** zodra de onderste eindstop is bereikt (als u dit venster sluit, stopt de motor direct)."
+            "title": "Stap 1 van 2: Bezig met sluiten — klik op Stop bij de onderste eindstop",
+            "description": "**{name}** is aan het sluiten. Klik op **Stop** zodra de onderste eindstop is bereikt (als u dit venster sluit, stopt de motor direct).",
+            "submit": "Stop"
           },
           "timed_close_retry": {
             "title": "Stap 1 van 2: Sluitmeting verworpen",
-            "description": "**{name}** stopte voordat u op **Verzenden** klikte (bijvoorbeeld op de looptijdgrens van de actuator of door een extern commando), of de gemeten duur viel buiten het geldige bereik van 1–300 s. Deze meting is daarom verworpen.\n\nZorg dat **{name}** helemaal open is en stilstaat en kies vervolgens om het sluiten opnieuw te meten of de looptijden handmatig in te voeren:",
+            "description": "**{name}** stopte voordat u op **Stop** klikte (bijvoorbeeld op de looptijdgrens van de actuator of door een extern commando), of de gemeten duur viel buiten het geldige bereik van 1–300 s. Deze meting is daarom verworpen.\n\nZorg dat **{name}** helemaal open is en stilstaat en kies vervolgens om het sluiten opnieuw te meten of de looptijden handmatig in te voeren:",
             "menu_options": {
               "timed_close_ready": "Sluitmeting herhalen",
               "manual_entry": "Looptijden handmatig invoeren"
@@ -920,7 +931,7 @@
           },
           "timed_close_check": {
             "title": "Stap 1 van 2: Onderste eindstop bevestigen",
-            "description": "Gemeten sluittijd voor **{name}**: **{down} s**.\n\nHeeft **{name}** fysiek de **volledig gesloten** onderste eindstop bereikt op het moment dat u op **Verzenden** klikte?",
+            "description": "Gemeten sluittijd voor **{name}**: **{down} s**.\n\nHeeft **{name}** fysiek de **volledig gesloten** onderste eindstop bereikt op het moment dat u op **Stop** klikte?",
             "menu_options": {
               "timed_open_ready": "Ja — doorgaan naar openingsmeting",
               "timed_close_ready": "Nee — sluitmeting herhalen",
@@ -929,15 +940,17 @@
           },
           "timed_open_ready": {
             "title": "Stap 2 van 2: Klaar om openen te meten",
-            "description": "Bevestigde sluittijd voor **{name}**: **{down} s**. Het openen wordt apart gemeten omdat het optillen van het gewicht van de raambedekking meestal langzamer gaat.\n\nZorg dat **{name}** helemaal gesloten is en klik op **Verzenden** om het openen te starten. Klik direct opnieuw op **Verzenden** zodra de bovenste eindstop wordt bereikt."
+            "description": "Bevestigde sluittijd voor **{name}**: **{down} s**. Het openen wordt apart gemeten omdat het optillen van het gewicht van de raambedekking meestal langzamer gaat.\n\nZorg dat **{name}** helemaal gesloten is en klik op **Openen starten**. Klik direct op **Stop** zodra de bovenste eindstop wordt bereikt.",
+            "submit": "Openen starten"
           },
           "timed_open_stop": {
-            "title": "Stap 2 van 2: Bezig met openen — klik op Verzenden bij de eindstop",
-            "description": "**{name}** is aan het openen. Klik op **Verzenden** zodra de bovenste eindstop is bereikt (als u dit venster sluit, stopt de motor direct)."
+            "title": "Stap 2 van 2: Bezig met openen — klik op Stop bij de bovenste eindstop",
+            "description": "**{name}** is aan het openen. Klik op **Stop** zodra de bovenste eindstop is bereikt (als u dit venster sluit, stopt de motor direct).",
+            "submit": "Stop"
           },
           "timed_open_retry": {
             "title": "Stap 2 van 2: Openingsmeting verworpen",
-            "description": "**{name}** stopte voordat u op **Verzenden** klikte (bijvoorbeeld op de looptijdgrens van de actuator of door een extern commando), of de gemeten duur viel buiten het geldige bereik van 1–300 s. Deze meting is daarom verworpen.\n\nZorg dat **{name}** helemaal gesloten is en stilstaat en kies vervolgens om het openen opnieuw te meten of de looptijden handmatig in te voeren:",
+            "description": "**{name}** stopte voordat u op **Stop** klikte (bijvoorbeeld op de looptijdgrens van de actuator of door een extern commando), of de gemeten duur viel buiten het geldige bereik van 1–300 s. Deze meting is daarom verworpen.\n\nZorg dat **{name}** helemaal gesloten is en stilstaat en kies vervolgens om het openen opnieuw te meten of de looptijden handmatig in te voeren:",
             "menu_options": {
               "timed_open_ready": "Openingsmeting herhalen",
               "manual_entry": "Looptijden handmatig invoeren"
@@ -945,7 +958,7 @@
           },
           "timed_open_check": {
             "title": "Stap 2 van 2: Bovenste eindstop bevestigen",
-            "description": "Gemeten openingstijd voor **{name}**: **{up} s**.\n\nHeeft **{name}** fysiek de **volledig geopende** bovenste eindstop bereikt op het moment dat u op **Verzenden** klikte?",
+            "description": "Gemeten openingstijd voor **{name}**: **{up} s**.\n\nHeeft **{name}** fysiek de **volledig geopende** bovenste eindstop bereikt op het moment dat u op **Stop** klikte?",
             "menu_options": {
               "confirm_save": "Ja — looptijden controleren en opslaan",
               "timed_open_ready": "Nee — openingsmeting herhalen",
@@ -958,19 +971,22 @@
             "data": {
               "travel_time_down": "Looptijd omlaag (seconden)",
               "travel_time_up": "Looptijd omhoog (seconden)"
-            }
+            },
+            "submit": "Opslaan"
           },
           "confirm_save": {
             "title": "Looptijden controleren en opslaan",
-            "description": "Gemeten looptijden voor **{name}**: sluiten **{down} s**, openen **{up} s**.\n\nPas zo nodig aan en klik op **Verzenden** om op te slaan.",
+            "description": "Gemeten looptijden voor **{name}**: sluiten **{down} s**, openen **{up} s**.\n\nPas zo nodig aan en klik op **Opslaan**.",
             "data": {
               "travel_time_down": "Looptijd omlaag (seconden)",
               "travel_time_up": "Looptijd omhoog (seconden)"
-            }
+            },
+            "submit": "Opslaan"
           },
           "reset_default": {
             "title": "Looptijd raambedekking terugzetten",
-            "description": "Klik op **Verzenden** om de opgeslagen looptijden voor **{name}** te wissen en terug te keren naar `myhome.yaml` of de standaardwaarde van 25 s."
+            "description": "Klik op **Terugzetten** om de opgeslagen looptijden voor **{name}** te wissen en terug te keren naar `myhome.yaml` of de standaardwaarde van 25 s.",
+            "submit": "Terugzetten"
           }
         },
         "abort": {
@@ -979,6 +995,8 @@
           "cover_locked": "De actuator van deze raambedekking is vergrendeld (WHO=14). Ontgrendel de raambedekking voordat u een begeleide meting start.",
           "calibration_in_progress": "Er is al een andere kalibratie of begeleide meting actief voor deze raambedekking of gateway.",
           "cover_reports_position": "Deze raambedekking meldt zelf haar positie; looptijdkalibratie is niet van toepassing en de verouderde instelling is gewist.",
+          "cover_not_calibratable": "Looptijdkalibratie is niet van toepassing op groeps-, zone-, algemene of expliciet als eenvoudig ingestelde raambedekkingen.",
+          "panel_timing_managed": "Het MyHOME-paneel beheert de looptijden. Rond de meting af en verwijder het toegewezen profiel voordat je de ingebouwde timingdiensten gebruikt.",
           "save_failed": "Opslaan van de looptijden van de raambedekking is mislukt."
         },
         "error": {
@@ -1061,6 +1079,9 @@
     },
     "cover_reports_position": {
       "message": "{name} meldt zijn positie (Dimension 10 / advanced: true); looptijdkalibratie is daarop niet van toepassing. Als dit een standaard tijdgestuurde actuator is (bijv. F411) die dimensie 10 niet ondersteunt, stel dan advanced: false in of verwijder advanced: true uit myhome.yaml."
+    },
+    "cover_not_calibratable": {
+      "message": "{name}: looptijdkalibratie is niet van toepassing op groeps-, zone-, algemene of expliciet als eenvoudig ingestelde raambedekkingen."
     },
     "calibration_in_progress": {
       "message": "{name} wordt al gekalibreerd"

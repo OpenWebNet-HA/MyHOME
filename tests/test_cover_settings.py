@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 import voluptuous as vol
 from aiohttp.resolver import ThreadedResolver
-from homeassistant.exceptions import Unauthorized
+from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.helpers.storage import Store
 from homeassistant.util.file import WriteError
 from OWNd.message import OWNMessage
@@ -114,8 +114,9 @@ async def test_native_write_is_atomic_revisioned_and_recomputes_during_motion(ha
     store = get_store(hass, entry.entry_id)
     before = copy.deepcopy(store.data)
     with patch.object(Store, "_async_write_data", side_effect=WriteError("full")):
-        with pytest.raises(OSError):
+        with pytest.raises(HomeAssistantError) as err_info:
             await cover.async_set_travel_time(travel_time=40)
+        assert isinstance(err_info.value.__cause__, OSError)
     assert store.data == before
     assert cover._travel_time_up == 30
     cover.handle_event(OWNMessage.parse("*2*1*11##"))
@@ -309,8 +310,9 @@ async def test_native_calibration_failure_does_not_publish_new_timings(hass, pla
         patch("custom_components.myhome.cover.asyncio.sleep", AsyncMock()),
         patch.object(Store, "_async_write_data", side_effect=WriteError("full")),
     ):
-        with pytest.raises(OSError):
+        with pytest.raises(HomeAssistantError) as err_info:
             await cover.async_calibrate()
+        assert isinstance(err_info.value.__cause__, OSError)
     assert get_store(hass, entry.entry_id).data == before
     assert cover._travel_time_down == cover._travel_time_up == 30
     assert cover._calibration_source == "default"

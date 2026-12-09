@@ -547,15 +547,16 @@ async def test_cover_manual_calibration_repair_flow_guided_start_stop(hass: Home
     flow = await async_create_fix_flow(hass, issue_id, issue.data)
     assert isinstance(flow, CoverManualCalibrationRepairFlow)
 
-    # 1. Menu step uses localized placeholders {name, seconds, limit}
+    # 1. Menu step uses localized placeholders {name, seconds, limit}; reset_default hidden when uncalibrated
     step = await flow.async_step_init()
     assert step["type"] == "menu"
     assert step["step_id"] == "init"
-    assert step["menu_options"] == ["timed_close_ready", "manual_entry", "reset_default"]
+    assert step["menu_options"] == ["timed_close_ready", "manual_entry"]
     assert step["description_placeholders"] == {
         "name": "Gordijn woonkamer",
         "seconds": "60.9",
         "limit": "60",
+        "panel_url": f"/myhome?entry_id={entry.entry_id}",
     }
 
     # 2. Close ready -> real async_close_cover queues *2*2*22#4#02## with _settles_on_timer=False
@@ -950,6 +951,7 @@ async def test_cover_manual_calibration_repair_flow_manual_and_reset(hass: HomeA
         "name": "Gordijn badkamer",
         "down": "60.9",
         "up": "61.0",
+        "panel_url": f"/myhome?entry_id={entry.entry_id}",
     }
 
     # Minor #2: cutoff values (60.9 / 61.0) are NOT pre-filled; falls back to 25.0 s default
@@ -1449,7 +1451,7 @@ async def test_cover_repair_helpers_fallbacks_and_error_aborts(hass: HomeAssista
             cover.handle_event(OWNEvent.parse("*2*0*22##"))
 
     with (
-        patch.object(cover, "async_stop_cover", AsyncMock()),
+        patch.object(cover, "async_stop_and_wait_written", AsyncMock(return_value=True)),
         patch("custom_components.myhome.repairs.asyncio.sleep", side_effect=_deliver_delayed_echo),
     ):
         step_after_stop = await flow_meas.async_step_timed_close_stop(user_input={})
@@ -1474,10 +1476,13 @@ async def test_cover_repair_helpers_fallbacks_and_error_aborts(hass: HomeAssista
         {"entry_id": entry.entry_id, "device_id": "22", "entity_id": cover.entity_id},
     )
     await f_stop_err.async_step_timed_close_ready(user_input={})
-    with patch.object(cover, "async_stop_cover", AsyncMock(side_effect=HomeAssistantError("Stop NACK"))):
+    with patch.object(
+        cover, "async_stop_and_wait_written", AsyncMock(side_effect=HomeAssistantError("Stop NACK"))
+    ):
         res_err = await f_stop_err.async_step_timed_close_stop(user_input={})
         assert res_err["type"] == "abort" and res_err["reason"] == "save_failed"
     cover._attr_is_closing = False
+    cover._pending_cmd = None
 
     f_open_unavail = await async_create_fix_flow(
         hass,
@@ -1504,10 +1509,13 @@ async def test_cover_repair_helpers_fallbacks_and_error_aborts(hass: HomeAssista
         {"entry_id": entry.entry_id, "device_id": "22", "entity_id": cover.entity_id},
     )
     await f_open_stop_err.async_step_timed_open_ready(user_input={})
-    with patch.object(cover, "async_stop_cover", AsyncMock(side_effect=HomeAssistantError("Stop NACK"))):
+    with patch.object(
+        cover, "async_stop_and_wait_written", AsyncMock(side_effect=HomeAssistantError("Stop NACK"))
+    ):
         res_err = await f_open_stop_err.async_step_timed_open_stop(user_input={})
         assert res_err["type"] == "abort" and res_err["reason"] == "save_failed"
     cover._attr_is_opening = False
+    cover._pending_cmd = None
 
     f_val = await async_create_fix_flow(
         hass,
@@ -2256,6 +2264,8 @@ async def test_cover_manual_calibration_repair_flow_canonical_ids_disabled_shado
             live_45._run_generation += 1
         else:
             live_45._attr_is_closing = False
+            live_45._pending_cmd = None
+            live_45._probing_p2p_direction = None
 
         await deferred_coros[0]
         assert gw.deliveries == []
@@ -2591,7 +2601,7 @@ async def test_cover_manual_calibration_repair_flow_mid_run_reload_stops_reloade
     await cover_new.async_will_remove_from_hass()
     cover_new_2 = _spawn_reloaded_cover(entry, gw_new, reg_entry, orig_platform)
     with patch.object(
-        cover_new_2, "async_stop_cover", AsyncMock(side_effect=HomeAssistantError("Bus down"))
+        cover_new_2, "async_stop_and_wait_written", AsyncMock(side_effect=HomeAssistantError("Bus down"))
     ):
         res_err = await flow_submit_err.async_step_timed_close_stop(user_input={})
     assert res_err["type"] == "abort"
@@ -2964,3 +2974,1255 @@ async def test_cover_manual_calibration_repair_flow_mid_run_reload_discovered_mo
     assert res_native_err["errors"] == {"base": "cover_reports_position"}
 
     await cover_new.async_will_remove_from_hass()
+
+
+@pytest.mark.asyncio
+async def test_cover_cutoff_repair_simple_abort_reset_visibility_and_alias_cleanup(
+    hass: HomeAssistant,
+) -> None:
+    """Cutoff repair hides reset_default when uncalibrated, aborts explicit simple, and cleans 000X aliases."""
+    from homeassistant.components import persistent_notification
+
+    from custom_components.myhome.const import CONF_COVER_TRAVEL_TIMES
+    from custom_components.myhome.repairs import (
+        ISSUE_COVER_CALIBRATION_CUTOFF,
+        ISSUE_COVER_LEGACY_CUTOFF,
+        async_create_cover_cutoff_issue,
+        async_create_fix_flow,
+        async_delete_cover_cutoff_issue,
+        cover_calibration_notification_id,
+    )
+
+    entry, _gw, cover = _make_real_cover_repair_env(
+        hass,
+        mac="00:03:50:00:00:22",
+        device_id="21",
+        where="21",
+        interface=None,
+        name="Office Blind",
+        object_id="office_blind",
+    )
+    issue_reg = ir.async_get(hass)
+
+    async_create_cover_cutoff_issue(
+        hass, entry.entry_id, "21", cover.entity_id, "Office Blind", 60.0, 61.0
+    )
+    cutoff_id = f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_21"
+    issue = issue_reg.async_get_issue(DOMAIN, cutoff_id)
+    assert issue is not None
+
+    # 1. No stored record -> reset_default hidden; with stored record -> reset_default visible
+    assert cover.stored_record() is None
+    flow = await async_create_fix_flow(hass, cutoff_id, issue.data)
+    step = await flow.async_step_init()
+    assert step["type"] == "menu" and step["step_id"] == "init"
+    assert step["menu_options"] == ["timed_close_ready", "manual_entry"]
+
+    hass.config_entries.async_update_entry(
+        entry,
+        options={CONF_COVER_TRAVEL_TIMES: {"21": {"down": 22.0, "up": 23.0, "source": "manual"}}},
+    )
+    assert cover.stored_record() == {"down": 22.0, "up": 23.0, "source": "manual"}
+    step_stored = await flow.async_step_init()
+    assert step_stored["menu_options"] == ["timed_close_ready", "manual_entry", "reset_default"]
+
+    # 2. Explicit strategy: simple cover aborts cover_not_calibratable and deletes cutoff issue
+    cover._strategy_name = "simple"
+    res_simple = await flow.async_step_init()
+    assert res_simple["type"] == "abort" and res_simple["reason"] == "cover_not_calibratable"
+    assert issue_reg.async_get_issue(DOMAIN, cutoff_id) is None
+
+    # 3. async_delete_cover_cutoff_issue deletes canonical + 000X alias issues and dismisses both notifications
+    async_create_cover_cutoff_issue(hass, entry.entry_id, "0004", None, "Hall 04", 60.0, 61.0)
+    assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_0004") is not None
+    with patch.object(persistent_notification, "async_dismiss") as mock_dismiss:
+        async_delete_cover_cutoff_issue(hass, entry.entry_id, "04")
+        dismissed_ids = [call.args[1] for call in mock_dismiss.call_args_list]
+        assert cover_calibration_notification_id(entry.entry_id, "04") in dismissed_ids
+        assert cover_calibration_notification_id(entry.entry_id, "0004") in dismissed_ids
+    assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_0004") is None
+    assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_0004") is None
+
+    await cover.async_will_remove_from_hass()
+
+
+@pytest.mark.asyncio
+async def test_cover_cutoff_repair_mh201_settle_timing_stop_delivery_dim10_and_concurrency_guards(
+    hass: HomeAssistant,
+) -> None:
+    """Verify MH201 settle timing fix, stop-delivery/offline races, mid-run Dim10/disable stops, busy guards, and cross-reload identity guard."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from homeassistant.exceptions import HomeAssistantError
+    from homeassistant.helpers import entity_registry as er
+    from OWNd.message import OWNEvent
+
+    from custom_components.myhome.cover import MyHOMECover
+    from custom_components.myhome.repairs import (
+        ISSUE_COVER_CALIBRATION_CUTOFF,
+        _async_stop_cover_and_wait,
+        async_create_fix_flow,
+    )
+
+    entry, gw, cover = _make_real_cover_repair_env(
+        hass,
+        mac="00:03:50:00:00:24",
+        device_id="32",
+        where="32",
+        interface=None,
+        name="Patio Screen",
+        object_id="patio_screen",
+    )
+    issue_id = f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_32"
+    issue_data = {
+        "entry_id": entry.entry_id,
+        "device_id": "32",
+        "entity_id": cover.entity_id,
+        "cover_name": "Patio Screen",
+        "reason": "cutoff",
+        "limit": "60",
+        "seconds": "61.0",
+    }
+
+    # 1. _async_stop_cover_and_wait fallback for cover stubs without async_stop_and_wait_written
+    stub = SimpleNamespace(async_stop_cover=AsyncMock())
+    assert await _async_stop_cover_and_wait(stub) is True
+    stub.async_stop_cover.assert_awaited_once()
+
+    # 2. MH201/MH202 PRE_MOVE_STOP_SETTLE_DELAY (0.6 s) fallback timing fix + synchronous motor-start echo branch
+    fake_now = [100.0]
+
+    async def _advance_sleep(delay: float) -> None:
+        fake_now[0] += delay
+
+    cover._stop_before_move = True
+    flow_mh201 = await async_create_fix_flow(hass, issue_id, issue_data)
+    with (
+        patch.object(cover, "_omits_bus_pre_move_stop", return_value=True),
+        patch("custom_components.myhome.cover.asyncio.sleep", side_effect=_advance_sleep),
+        patch("custom_components.myhome.cover.time.monotonic", side_effect=lambda: fake_now[0]),
+        patch("custom_components.myhome.repairs.time.monotonic", side_effect=lambda: fake_now[0]),
+    ):
+        await flow_mh201.async_step_timed_close_ready(user_input={})
+        assert flow_mh201._run_started_at == pytest.approx(100.6, abs=0.01)
+        fake_now[0] += 20.0
+        res_mh = await flow_mh201.async_step_timed_close_stop(user_input={})
+    assert res_mh["step_id"] == "timed_close_check"
+    assert res_mh["description_placeholders"]["down"] == "20.0"
+    cover.handle_event(OWNEvent.parse("*2*0*32##"))
+
+    cover._stop_before_move = None
+    orig_close = cover.async_close_cover
+
+    async def _close_with_sync_echo() -> None:
+        await orig_close()
+        with patch("custom_components.myhome.cover.time.monotonic", return_value=500.25):
+            cover.handle_event(OWNEvent.parse("*2*2*32##"))
+
+    with patch.object(cover, "async_close_cover", side_effect=_close_with_sync_echo):
+        await flow_mh201.async_step_timed_close_ready(user_input={})
+    assert flow_mh201._run_started_at == pytest.approx(500.25)
+    flow_mh201.async_remove()
+    await hass.async_block_till_done()
+    cover.handle_event(OWNEvent.parse("*2*0*32##"))
+
+    # 3. _actuation_unconfirmed (_pending_cmd without is_closing) triggers STOP cleanup on failed _start_motion
+    flow_unc = await async_create_fix_flow(hass, issue_id, issue_data)
+
+    async def _fake_unconfirmed_close() -> None:
+        cover._pending_cmd = "close"
+
+    with (
+        patch.object(cover, "async_close_cover", side_effect=_fake_unconfirmed_close),
+        patch.object(cover, "async_stop_and_wait_written", AsyncMock(return_value=True)) as mock_stop,
+    ):
+        res_unc = await flow_unc.async_step_timed_close_ready(user_input={})
+    assert res_unc["step_id"] == "timed_close_retry"
+    mock_stop.assert_awaited_once()
+    cover._pending_cmd = None
+
+    # 4. Stop-delivery failure (stop_ok=False) & offline vs online handling, plus live _run_started_at refresh
+    flow_stop = await async_create_fix_flow(hass, issue_id, issue_data)
+
+    # 4a. Delayed motor-start echo sets cover._run_started_at AFTER _start_motion; _stop_motion_and_measure refreshes started_at
+    with patch("custom_components.myhome.repairs.time.monotonic", return_value=100.0):
+        await flow_stop.async_step_timed_close_ready(user_input={})
+    assert flow_stop._run_started_at == pytest.approx(100.0)
+    with patch("custom_components.myhome.cover.time.monotonic", return_value=101.2):
+        cover.handle_event(OWNEvent.parse("*2*2*32##"))
+    assert cover._run_started_at == pytest.approx(101.2)
+
+    orig_send = gw.send.side_effect
+
+    async def _send_stop_echo_at_121_2(message):
+        fut = asyncio.get_running_loop().create_future()
+        fut.set_result(121.2)
+        gw.deliveries.append((str(message), fut))
+        if str(message) == "*2*0*32##":
+            with patch("custom_components.myhome.cover.time.monotonic", return_value=121.2):
+                cover.handle_event(OWNEvent.parse("*2*0*32##"))
+        return fut
+
+    gw.send.side_effect = _send_stop_echo_at_121_2
+    with patch("custom_components.myhome.repairs.time.monotonic", return_value=121.2):
+        res_exact = await flow_stop.async_step_timed_close_stop(user_input={})
+    gw.send.side_effect = orig_send
+    assert res_exact["step_id"] == "timed_close_check"
+    assert res_exact["description_placeholders"]["down"] == "20.0"
+
+    # 4b. Failed stop write while online -> rejects measurement and routes to *_retry
+    await flow_stop.async_step_timed_close_ready(user_input={})
+    with patch.object(cover, "async_stop_and_wait_written", AsyncMock(return_value=False)):
+        res_fail_close = await flow_stop.async_step_timed_close_stop(user_input={})
+    assert res_fail_close["step_id"] == "timed_close_retry"
+    assert flow_stop._measured_down is None
+    cover._attr_is_closing = False
+
+    await flow_stop.async_step_timed_open_ready(user_input={})
+    with patch.object(cover, "async_stop_and_wait_written", AsyncMock(return_value=False)):
+        res_fail_open = await flow_stop.async_step_timed_open_stop(user_input={})
+    assert res_fail_open["step_id"] == "timed_open_retry"
+    cover._attr_is_opening = False
+
+    # 4c. Failed stop write when gateway drops offline mid-stop -> aborts cover_unavailable
+    for start_fn, stop_fn, flag_attr in (
+        (flow_stop.async_step_timed_close_ready, flow_stop.async_step_timed_close_stop, "_attr_is_closing"),
+        (flow_stop.async_step_timed_open_ready, flow_stop.async_step_timed_open_stop, "_attr_is_opening"),
+    ):
+        gw.available = True
+        await start_fn(user_input={})
+
+        async def _drop_gw_and_fail() -> bool:
+            gw.available = False
+            return False
+
+        with patch.object(cover, "async_stop_and_wait_written", side_effect=_drop_gw_and_fail):
+            res_off = await stop_fn(user_input={})
+        assert res_off["type"] == "abort" and res_off["reason"] == "cover_unavailable"
+        setattr(cover, flag_attr, False)
+    gw.available = True
+
+    # 4d. Stop write returns True, echo loop finishes, yet _cover_is_moving_or_settling remains True -> retry
+    await flow_stop.async_step_timed_close_ready(user_input={})
+    with (
+        patch.object(cover, "async_stop_and_wait_written", AsyncMock(return_value=True)),
+        patch("custom_components.myhome.repairs.asyncio.sleep", AsyncMock()),
+    ):
+        res_still_moving = await flow_stop.async_step_timed_close_stop(user_input={})
+    assert res_still_moving["step_id"] == "timed_close_retry"
+    cover._attr_is_closing = False
+
+    # 5. _motion_error_abort returns cover_unavailable when gateway drops inside HomeAssistantError
+    async def _drop_and_raise(*_a, **_kw):
+        gw.available = False
+        raise HomeAssistantError("Socket closed")
+
+    gw.available = True
+    await flow_stop.async_step_timed_close_ready(user_input={})
+    with patch.object(cover, "async_stop_and_wait_written", side_effect=_drop_and_raise):
+        res_err_off = await flow_stop.async_step_timed_close_stop(user_input={})
+    assert res_err_off["type"] == "abort" and res_err_off["reason"] == "cover_unavailable"
+    cover._attr_is_closing = False
+    gw.available = True
+
+    # 6. Mid-run Dim 10 auto-promotion & mid-run entity disablement stop the moving motor
+    flow_dim10_stop = await async_create_fix_flow(hass, issue_id, issue_data)
+    await flow_dim10_stop.async_step_timed_close_ready(user_input={})
+    assert cover.is_closing is True
+    gw.deliveries.clear()
+    cover._promote_to_native_strategy(50)
+    assert cover._advanced is True and cover.is_closing is True
+    res_dim10 = await flow_dim10_stop.async_step_timed_close_stop(user_input={})
+    await hass.async_block_till_done()
+    assert res_dim10["type"] == "abort" and res_dim10["reason"] == "cover_reports_position"
+    assert any(frame == "*2*0*32##" for frame, _ in gw.deliveries)
+    cover.handle_event(OWNEvent.parse("*2*0*32##"))
+    cover._advanced = False
+    hass.config_entries.async_update_entry(entry, options={})
+
+    flow_dim10_rm = await async_create_fix_flow(hass, issue_id, issue_data)
+    await flow_dim10_rm.async_step_timed_open_ready(user_input={})
+    assert cover.is_opening is True
+    gw.deliveries.clear()
+    cover._promote_to_native_strategy(50)
+    flow_dim10_rm.async_remove()
+    await hass.async_block_till_done()
+    assert any(frame == "*2*0*32##" for frame, _ in gw.deliveries)
+    cover.handle_event(OWNEvent.parse("*2*0*32##"))
+    cover._advanced = False
+    hass.config_entries.async_update_entry(entry, options={})
+
+    flow_dis = await async_create_fix_flow(hass, issue_id, issue_data)
+    await flow_dis.async_step_timed_close_ready(user_input={})
+    assert cover.is_closing is True
+    gw.deliveries.clear()
+    ent_reg = er.async_get(hass)
+    ent_reg.async_update_entity(cover.entity_id, disabled_by=er.RegistryEntryDisabler.USER)
+    res_dis = await flow_dis.async_step_timed_close_stop(user_input={})
+    await hass.async_block_till_done()
+    assert res_dis["type"] == "abort" and res_dis["reason"] == "cover_missing"
+    assert any(frame == "*2*0*32##" for frame, _ in gw.deliveries)
+    cover.handle_event(OWNEvent.parse("*2*0*32##"))
+    cover.registry_entry = ent_reg.async_update_entity(cover.entity_id, disabled_by=None)
+
+    # 7. Concurrent calibration busy guards on begin_manual_timing, _async_validate_and_save, and async_step_reset_default
+    flow_busy = await async_create_fix_flow(hass, issue_id, issue_data)
+    with patch.object(cover, "begin_manual_timing", return_value=False):
+        res_bmt = await flow_busy.async_step_timed_close_ready(user_input={})
+    assert res_bmt["type"] == "abort" and res_bmt["reason"] == "calibration_in_progress"
+    cover._manual_timing_owner = object()
+    res_busy_save = await flow_busy.async_step_manual_entry(
+        user_input={"travel_time_down": 20.0, "travel_time_up": 20.0}
+    )
+    assert res_busy_save["type"] == "abort" and res_busy_save["reason"] == "calibration_in_progress"
+    res_busy_rst = await flow_busy.async_step_reset_default(user_input={})
+    assert res_busy_rst["type"] == "abort" and res_busy_rst["reason"] == "calibration_in_progress"
+    cover._manual_timing_owner = None
+
+    # 8. Cross-reload _open_stopped_cover identity guard prevents stamping reloaded cover with matching _run_generation
+    flow_rel_id = await async_create_fix_flow(hass, issue_id, issue_data)
+    with patch("custom_components.myhome.repairs.time.monotonic", return_value=200.0):
+        await flow_rel_id.async_step_timed_open_ready(user_input={})
+    with patch("custom_components.myhome.repairs.time.monotonic", return_value=220.0):
+        await flow_rel_id.async_step_timed_open_stop(user_input={})
+        cover.handle_event(OWNEvent.parse("*2*0*32##"))
+    confirmed_gen = flow_rel_id._open_stopped_gen
+
+    reg_32 = ent_reg.async_get(cover.entity_id)
+    assert reg_32 is not None
+    await cover.async_will_remove_from_hass()
+    reloaded_32 = MyHOMECover(
+        hass=hass,
+        name="Patio Screen",
+        entity_name=None,
+        device_id="32",
+        who="2",
+        where="32",
+        interface=None,
+        advanced=False,
+        manufacturer="BTicino",
+        model="Shutter / Cover",
+        gateway=gw,
+        travel_time=25,
+    )
+    reloaded_32.hass = hass
+    reloaded_32.entity_id = reg_32.entity_id
+    reloaded_32.registry_entry = reg_32
+    reloaded_32.async_write_ha_state = cover.async_write_ha_state
+    reloaded_32.async_schedule_update_ha_state = cover.async_schedule_update_ha_state
+    reloaded_32._run_generation = confirmed_gen  # exact generation collision across reload!
+    reloaded_32._attr_current_cover_position = None
+    entry.runtime_data.entities["cover"] = {"32": reloaded_32}
+
+    done_rel = await flow_rel_id.async_step_confirm_save(
+        user_input={"travel_time_down": 20.0, "travel_time_up": 20.0}
+    )
+    assert done_rel["type"] == "create_entry"
+    assert reloaded_32.current_cover_position is None  # NOT stamped across reload!
+
+    await reloaded_32.async_will_remove_from_hass()
+
+
+@pytest.mark.asyncio
+async def test_cover_repair_panel_calibration_bus_contention_and_same_cover_guards(
+    hass: HomeAssistant,
+) -> None:
+    """Gateway-wide and same-cover panel calibration block Repairs motion, save, and reset with zero bus frames."""
+    from types import SimpleNamespace
+
+    from homeassistant.helpers import entity_registry as er
+
+    from custom_components.myhome.const import CONF_COVER_TRAVEL_TIMES
+    from custom_components.myhome.cover import MyHOMECover
+    from custom_components.myhome.cover_profiles import DATA_KEY, get_store
+    from custom_components.myhome.repairs import (
+        ISSUE_COVER_LEGACY_CUTOFF,
+        _can_stop_reloaded_cover,
+        async_create_fix_flow,
+        async_sync_legacy_cover_cutoff_issues,
+    )
+
+    entry, gw, cover_a = _make_real_cover_repair_env(
+        hass,
+        mac="00:03:50:00:00:31",
+        device_id="21",
+        where="21",
+        interface=None,
+        name="Living Shutter A",
+        object_id="living_shutter_a",
+        options={CONF_COVER_TRAVEL_TIMES: {"21": {"down": 61.0, "up": 61.0}}},
+        calibration={"down": 61.0, "up": 61.0},
+    )
+    # Add Cover B on the SAME gateway and Cover C on a DIFFERENT gateway.
+    ent_reg = er.async_get(hass)
+    reg_b = ent_reg.async_get_or_create(
+        "cover",
+        DOMAIN,
+        f"{gw.mac}-2-22",
+        suggested_object_id="living_shutter_b",
+        config_entry=entry,
+    )
+    cover_b = MyHOMECover(
+        hass=hass,
+        name="Living Shutter B",
+        entity_name=None,
+        device_id="22",
+        who="2",
+        where="22",
+        interface=None,
+        advanced=False,
+        manufacturer="BTicino",
+        model="Shutter / Cover",
+        gateway=gw,
+        travel_time=25,
+    )
+    cover_b.hass = hass
+    cover_b.entity_id = reg_b.entity_id
+    cover_b.registry_entry = reg_b
+    entry.runtime_data.entities["cover"]["22"] = cover_b
+
+    entry2, _gw2, cover_c = _make_real_cover_repair_env(
+        hass,
+        mac="00:03:50:00:00:32",
+        device_id="21",
+        where="21",
+        interface=None,
+        name="Other Gateway Shutter C",
+        object_id="other_gw_shutter_c",
+    )
+
+    async_sync_legacy_cover_cutoff_issues(
+        hass,
+        entry.entry_id,
+        [
+            {
+                "device_id": "21",
+                "entity_id": cover_a.entity_id,
+                "name": "Living Shutter A",
+                "down": 61.0,
+                "up": 61.0,
+            }
+        ],
+    )
+    issue_id = f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_21"
+    issue = ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
+    assert issue is not None
+
+    store = get_store(hass, entry.entry_id)
+
+    # 1. Cover B calibrating in the MyHOME panel (active=True AND waiting_for_stop reservation pending)
+    #    must block Cover A across guided close, guided open, manual save, confirm save, and reset
+    #    with calibration_in_progress and ZERO SCS bus frames on Cover A.
+    for session_b in (
+        SimpleNamespace(active=True, reservation=SimpleNamespace(pending=False)),
+        SimpleNamespace(active=False, reservation=SimpleNamespace(pending=True)),
+        object(),
+    ):
+        store.calibration = cover_b._calibration = session_b
+        assert cover_a._calibration is None
+        gw.deliveries.clear()
+
+        flow_a = await async_create_fix_flow(hass, issue_id, issue.data)
+        assert flow_a._is_busy_with_other_calibration(cover_a) is True
+
+        res_close = await flow_a.async_step_timed_close_ready(user_input={})
+        assert res_close["type"] == "abort" and res_close["reason"] == "calibration_in_progress"
+        assert gw.deliveries == []
+        assert cover_a._manual_timing_owner is None
+        assert cover_a._settles_on_timer is True
+
+        res_open = await flow_a.async_step_timed_open_ready(user_input={})
+        assert res_open["type"] == "abort" and res_open["reason"] == "calibration_in_progress"
+        assert gw.deliveries == []
+
+        res_manual = await flow_a.async_step_manual_entry(
+            user_input={"travel_time_down": 25.0, "travel_time_up": 26.0}
+        )
+        assert res_manual["type"] == "abort" and res_manual["reason"] == "calibration_in_progress"
+
+        res_confirm = await flow_a.async_step_confirm_save(
+            user_input={"travel_time_down": 25.0, "travel_time_up": 26.0}
+        )
+        assert res_confirm["type"] == "abort" and res_confirm["reason"] == "calibration_in_progress"
+
+        res_reset = await flow_a.async_step_reset_default(user_input={})
+        assert res_reset["type"] == "abort" and res_reset["reason"] == "calibration_in_progress"
+        assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is not None
+
+        # Unrelated gateway (entry2 / cover_c) is NOT blocked by entry1's panel calibration.
+        flow_c = await async_create_fix_flow(
+            hass,
+            f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry2.entry_id}_21",
+            {"entry_id": entry2.entry_id, "device_id": "21", "entity_id": cover_c.entity_id},
+        )
+        assert flow_c._is_busy_with_other_calibration(cover_c) is False
+
+    # Ended/interrupted panel session (active=False, reservation.pending=False) no longer holds the gateway.
+    ended_session = SimpleNamespace(active=False, reservation=SimpleNamespace(pending=False))
+    store.calibration = cover_b._calibration = ended_session
+    assert flow_a._is_busy_with_other_calibration(cover_a) is False
+    store.calibration = cover_b._calibration = None
+
+    # 2. Same-cover panel calibration blocks reset_default (calibration_in_progress, NOT save_failed),
+    #    guided motion (zero frames), and manual save — even when only cover._calibration is set.
+    session_a = SimpleNamespace(active=True, reservation=SimpleNamespace(pending=False))
+    cover_a._calibration = session_a
+    gw.deliveries.clear()
+    flow_same = await async_create_fix_flow(hass, issue_id, issue.data)
+    assert flow_same._is_busy_with_other_calibration(cover_a) is True
+
+    res_same_reset = await flow_same.async_step_reset_default(user_input={})
+    assert res_same_reset["type"] == "abort" and res_same_reset["reason"] == "calibration_in_progress"
+
+    res_same_close = await flow_same.async_step_timed_close_ready(user_input={})
+    assert res_same_close["type"] == "abort" and res_same_close["reason"] == "calibration_in_progress"
+    assert gw.deliveries == []
+
+    res_same_save = await flow_same.async_step_manual_entry(
+        user_input={"travel_time_down": 25.0, "travel_time_up": 26.0}
+    )
+    assert res_same_save["type"] == "abort" and res_same_save["reason"] == "calibration_in_progress"
+
+    # Also verify _can_stop_reloaded_cover guards a closed panel session waiting for stop reservation,
+    # while allowing cleanup once active=False and reservation.pending=False.
+    cover_a._calibration = SimpleNamespace(active=False, reservation=SimpleNamespace(pending=True))
+    assert _can_stop_reloaded_cover(cover_a, "close") is False
+    cover_a._calibration = ended_session
+    assert flow_same._is_busy_with_other_calibration(cover_a) is False
+    assert _can_stop_reloaded_cover(cover_a, "close") is True
+    cover_a._calibration = None
+
+    # 3. Delegating to cover.is_panel_calibration_busy() and falling back to cover._profile_store.
+    busy_stub = SimpleNamespace(is_panel_calibration_busy=lambda: True)
+    assert flow_same._is_busy_with_other_calibration(busy_stub) is True
+    saved_stores = hass.data.pop(DATA_KEY, None)
+    try:
+        cover_a._profile_store = SimpleNamespace(calibration=object())
+        assert flow_same._is_busy_with_other_calibration(cover_a) is True
+        cover_a._profile_store = None
+        assert flow_same._is_busy_with_other_calibration(cover_a) is False
+    finally:
+        if saved_stores is not None:
+            hass.data[DATA_KEY] = saved_stores
+
+    await cover_a.async_will_remove_from_hass()
+    await cover_b.async_will_remove_from_hass()
+    await cover_c.async_will_remove_from_hass()
+
+
+@pytest.mark.asyncio
+async def test_cover_repair_reset_default_validation_errors_and_preflight_panel_ownership(
+    hass: HomeAssistant,
+) -> None:
+    """reset_default surfaces ServiceValidationError keys cleanly and _preflight_motion rejects panel-managed covers before moving."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+    from OWNd.message import OWNEvent
+
+    from custom_components.myhome.const import CONF_COVER_TRAVEL_TIMES
+    from custom_components.myhome.cover_profiles import get_store
+    from custom_components.myhome.repairs import (
+        ISSUE_COVER_LEGACY_CUTOFF,
+        async_create_fix_flow,
+        async_sync_legacy_cover_cutoff_issues,
+    )
+
+    entry, gw, cover = _make_real_cover_repair_env(
+        hass,
+        mac="00:03:50:00:00:33",
+        device_id="25",
+        where="25",
+        interface=None,
+        name="Dining Blind",
+        object_id="dining_blind",
+        options={CONF_COVER_TRAVEL_TIMES: {"25": {"down": 61.0, "up": 61.0}}},
+        calibration={"down": 61.0, "up": 61.0},
+    )
+    async_sync_legacy_cover_cutoff_issues(
+        hass,
+        entry.entry_id,
+        [
+            {
+                "device_id": "25",
+                "entity_id": cover.entity_id,
+                "name": "Dining Blind",
+                "down": 61.0,
+                "up": 61.0,
+            }
+        ],
+    )
+    issue_id = f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_25"
+    issue = ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
+    assert issue is not None
+
+    store = get_store(hass, entry.entry_id)
+    store.loaded = True
+
+    # 1. Assigned panel profile: reset_default re-renders with panel_timing_managed (NOT save_failed!),
+    #    and _preflight_motion aborts panel_timing_managed BEFORE emitting any UP/DOWN frames.
+    store.data["profiles"]["p1"] = {"name": "Living", "opening_time": 24.0, "closing_time": 22.0}
+    store.data["assignments"][cover.unique_id] = "p1"
+    gw.deliveries.clear()
+
+    flow = await async_create_fix_flow(hass, issue_id, issue.data)
+    res_reset_panel = await flow.async_step_reset_default(user_input={})
+    assert res_reset_panel["type"] == "form"
+    assert res_reset_panel["step_id"] == "reset_default"
+    assert res_reset_panel["errors"] == {"base": "panel_timing_managed"}
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is not None
+    assert cover.native_cover_fallback() == {"down": 61.0, "up": 61.0}
+
+    res_close_panel = await flow.async_step_timed_close_ready(user_input={})
+    assert res_close_panel["type"] == "abort" and res_close_panel["reason"] == "panel_timing_managed"
+    assert gw.deliveries == []
+    assert cover.is_closing is False
+    assert cover._manual_timing_owner is None
+    assert cover._settles_on_timer is True
+
+    res_open_panel = await flow.async_step_timed_open_ready(user_input={})
+    assert res_open_panel["type"] == "abort" and res_open_panel["reason"] == "panel_timing_managed"
+    assert gw.deliveries == []
+    assert cover.is_opening is False
+
+    # If a panel calibration is ALSO active on the gateway, calibration_in_progress takes priority.
+    store.calibration = SimpleNamespace(active=True, reservation=SimpleNamespace(pending=False))
+    res_prio = await flow.async_step_timed_close_ready(user_input={})
+    assert res_prio["type"] == "abort" and res_prio["reason"] == "calibration_in_progress"
+    assert gw.deliveries == []
+    store.calibration = None
+
+    store.data["assignments"].pop(cover.unique_id, None)
+
+    # 2. Partial directional panel override: blocks guided start (panel_timing_managed, zero frames),
+    #    manual_entry (form error panel_timing_managed), and reset_default (form error panel_timing_managed).
+    store.data["covers"][cover.unique_id] = {"overrides": {"closing": 22.5}}
+    gw.deliveries.clear()
+
+    res_ov_close = await flow.async_step_timed_close_ready(user_input={})
+    assert res_ov_close["type"] == "abort" and res_ov_close["reason"] == "panel_timing_managed"
+    assert gw.deliveries == []
+
+    res_ov_manual = await flow.async_step_manual_entry(
+        user_input={"travel_time_down": 22.5, "travel_time_up": 25.0}
+    )
+    assert res_ov_manual["type"] == "form" and res_ov_manual["step_id"] == "manual_entry"
+    assert res_ov_manual["errors"] == {"base": "panel_timing_managed"}
+
+    res_ov_reset = await flow.async_step_reset_default(user_input={})
+    assert res_ov_reset["type"] == "form" and res_ov_reset["step_id"] == "reset_default"
+    assert res_ov_reset["errors"] == {"base": "panel_timing_managed"}
+
+    store.data["covers"].pop(cover.unique_id, None)
+
+    # 3. Cover becomes panel-managed mid-flow (between closing and opening runs):
+    #    Step 1 succeeds normally, then Step 2 aborts panel_timing_managed with ZERO open frames.
+    flow_mid = await async_create_fix_flow(hass, issue_id, issue.data)
+    with patch("custom_components.myhome.repairs.time.monotonic", return_value=100.0):
+        step_stop = await flow_mid.async_step_timed_close_ready(user_input={})
+    assert step_stop["step_id"] == "timed_close_stop"
+    with patch("custom_components.myhome.repairs.time.monotonic", return_value=122.0):
+        step_chk = await flow_mid.async_step_timed_close_stop(user_input={})
+        cover.handle_event(OWNEvent.parse("*2*0*25##"))
+    assert step_chk["step_id"] == "timed_close_check"
+
+    gw.deliveries.clear()
+    store.data["assignments"][cover.unique_id] = "p1"
+    res_mid_open = await flow_mid.async_step_timed_open_ready(user_input={})
+    assert res_mid_open["type"] == "abort" and res_mid_open["reason"] == "panel_timing_managed"
+    assert gw.deliveries == []
+    store.data["assignments"].pop(cover.unique_id, None)
+
+    # 4. Concurrent panel store lock also aborts _preflight_motion with panel_timing_managed and zero frames.
+    gw.deliveries.clear()
+    async with store.lock:
+        res_locked_store = await flow.async_step_timed_close_ready(user_input={})
+    assert res_locked_store["type"] == "abort" and res_locked_store["reason"] == "panel_timing_managed"
+    assert gw.deliveries == []
+
+    # 5. reset_default ServiceValidationError edge cases: custom translation_key, missing translation_key,
+    #    and non-validation HomeAssistantError.
+    with patch.object(
+        cover,
+        "async_reset_travel_time",
+        AsyncMock(
+            side_effect=ServiceValidationError(
+                "Native cover",
+                translation_domain=DOMAIN,
+                translation_key="cover_reports_position",
+            )
+        ),
+    ):
+        res_custom_sve = await flow.async_step_reset_default(user_input={})
+    assert res_custom_sve["type"] == "form" and res_custom_sve["step_id"] == "reset_default"
+    assert res_custom_sve["errors"] == {"base": "cover_reports_position"}
+
+    with patch.object(
+        cover,
+        "async_reset_travel_time",
+        AsyncMock(side_effect=ServiceValidationError("No translation key")),
+    ):
+        res_empty_sve = await flow.async_step_reset_default(user_input={})
+    assert res_empty_sve["type"] == "abort" and res_empty_sve["reason"] == "save_failed"
+
+    with patch.object(
+        cover,
+        "async_reset_travel_time",
+        AsyncMock(side_effect=HomeAssistantError("Storage I/O error")),
+    ):
+        res_hae = await flow.async_step_reset_default(user_input={})
+    assert res_hae["type"] == "abort" and res_hae["reason"] == "save_failed"
+
+    await cover.async_will_remove_from_hass()
+
+
+@pytest.mark.asyncio
+async def test_cover_repair_interrupted_at_rest_panel_session_completes_without_rearming(
+    hass: HomeAssistant,
+) -> None:
+    """An interrupted-at-rest, still-open panel session is closed when Repairs claims motion and never re-arms Step 2."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from homeassistant.helpers import entity_registry as er
+    from OWNd.message import OWNEvent
+
+    from custom_components.myhome.const import CONF_COVER_TRAVEL_TIMES
+    from custom_components.myhome.cover import MyHOMECover
+    from custom_components.myhome.cover_calibration import CalibrationSession
+    from custom_components.myhome.cover_profiles import get_store
+    from custom_components.myhome.repairs import (
+        ISSUE_COVER_LEGACY_CUTOFF,
+        async_create_fix_flow,
+        async_sync_legacy_cover_cutoff_issues,
+    )
+
+    entry, gw, cover_a = _make_real_cover_repair_env(
+        hass,
+        mac="00:03:50:00:00:41",
+        device_id="21",
+        where="21",
+        interface=None,
+        name="Living Blind A",
+        object_id="living_blind_a",
+        options={CONF_COVER_TRAVEL_TIMES: {"21": {"down": 61.0, "up": 61.0}}},
+        calibration={"down": 61.0, "up": 61.0},
+    )
+    gw.automation_status_listeners = set()
+
+    ent_reg = er.async_get(hass)
+    reg_b = ent_reg.async_get_or_create(
+        "cover",
+        DOMAIN,
+        f"{gw.mac}-2-22",
+        suggested_object_id="living_blind_b",
+        config_entry=entry,
+    )
+    cover_b = MyHOMECover(
+        hass=hass,
+        name="Living Blind B",
+        entity_name=None,
+        device_id="22",
+        who="2",
+        where="22",
+        interface=None,
+        advanced=False,
+        manufacturer="BTicino",
+        model="Shutter / Cover",
+        gateway=gw,
+        travel_time=25,
+    )
+    cover_b.hass = hass
+    cover_b.entity_id = reg_b.entity_id
+    cover_b.registry_entry = reg_b
+    cover_b.async_write_ha_state = MagicMock()
+    cover_b.async_schedule_update_ha_state = MagicMock()
+    entry.runtime_data.entities["cover"]["22"] = cover_b
+
+    store = get_store(hass, entry.entry_id)
+    store.loaded = True
+
+    def _open_interrupted_session(target_cover: MyHOMECover) -> CalibrationSession:
+        conn = MagicMock()
+        session = CalibrationSession(hass, store, entry, target_cover, conn, 1)
+        store.calibration = target_cover._calibration = session
+        session.interrupt("unexpected_movement", send_stop=False)
+        assert session.phase == "interrupted"
+        assert session.active is False
+        assert session.closed is False
+        assert session.reservation.pending is False
+        return session
+
+    issue_id = f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_21"
+
+    # 1. Same-cover interrupted-at-rest session: full Step 1 -> Step 2 -> confirm_save succeeds
+    #    BOTH without monitor stop echo AND with monitor stop echo, and never re-arms reservation.
+    for with_stop_echo in (False, True):
+        async_sync_legacy_cover_cutoff_issues(
+            hass,
+            entry.entry_id,
+            [
+                {
+                    "device_id": "21",
+                    "entity_id": cover_a.entity_id,
+                    "name": "Living Blind A",
+                    "down": 61.0,
+                    "up": 61.0,
+                }
+            ],
+        )
+        issue = ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
+        assert issue is not None
+
+        session = _open_interrupted_session(cover_a)
+        clock = [100.0]
+
+        async def _send(message, *, _echo: bool = with_stop_echo, _clk: list[float] = clock):
+            fut = asyncio.get_running_loop().create_future()
+            fut.set_result(_clk[0])
+            gw.deliveries.append((str(message), fut))
+            if _echo and str(message) == "*2*0*21##":
+                cover_a.handle_event(OWNEvent.parse("*2*0*21##"))
+            return fut
+
+        gw.send.side_effect = _send
+        gw.deliveries.clear()
+
+        flow = await async_create_fix_flow(hass, issue_id, issue.data)
+        with (
+            patch("custom_components.myhome.repairs.time.monotonic", side_effect=lambda: clock[0]),
+            patch("custom_components.myhome.cover.time.monotonic", side_effect=lambda: clock[0]),
+        ):
+            step1 = await flow.async_step_timed_close_ready(user_input={})
+            assert step1["type"] == "form" and step1["step_id"] == "timed_close_stop"
+            assert session.closed is True
+            assert session.phase == "cancelled"
+            assert session.reservation.pending is False
+            assert cover_a._calibration is None
+            assert store.calibration is None
+
+            cover_a.handle_event(OWNEvent.parse("*2*2*21##"))
+            assert session.reservation.pending is False
+
+            clock[0] = 123.5
+            step1_done = await flow.async_step_timed_close_stop(user_input={})
+            assert step1_done["type"] == "menu" and step1_done["step_id"] == "timed_close_check"
+            assert session.reservation.pending is False
+            assert cover_a.is_panel_calibration_busy() is False
+
+            # Step 2 MUST NOT abort with calibration_in_progress
+            clock[0] = 130.0
+            step2 = await flow.async_step_timed_open_ready(user_input={})
+            assert step2["type"] == "form" and step2["step_id"] == "timed_open_stop"
+            cover_a.handle_event(OWNEvent.parse("*2*1*21##"))
+            assert session.reservation.pending is False
+
+            clock[0] = 154.0
+            step2_done = await flow.async_step_timed_open_stop(user_input={})
+            assert step2_done["type"] == "menu" and step2_done["step_id"] == "timed_open_check"
+
+            saved = await flow.async_step_confirm_save(
+                user_input={"travel_time_down": 23.5, "travel_time_up": 24.0}
+            )
+            assert saved["type"] == "create_entry"
+            assert store.calibration is None
+            assert cover_a._calibration is None
+
+    # 2. Sibling-cover interrupted-at-rest session is also closed cleanly when Cover A starts Repairs.
+    session_b = _open_interrupted_session(cover_b)
+    clock_sib = [200.0]
+
+    async def _send_sib(message):
+        fut = asyncio.get_running_loop().create_future()
+        fut.set_result(clock_sib[0])
+        gw.deliveries.append((str(message), fut))
+        return fut
+
+    gw.send.side_effect = _send_sib
+    flow_sib = await async_create_fix_flow(
+        hass,
+        issue_id,
+        {"entry_id": entry.entry_id, "device_id": "21", "entity_id": cover_a.entity_id},
+    )
+    with (
+        patch("custom_components.myhome.repairs.time.monotonic", side_effect=lambda: clock_sib[0]),
+        patch("custom_components.myhome.cover.time.monotonic", side_effect=lambda: clock_sib[0]),
+    ):
+        step_sib = await flow_sib.async_step_timed_close_ready(user_input={})
+        assert step_sib["type"] == "form" and step_sib["step_id"] == "timed_close_stop"
+        assert session_b.closed is True
+        assert session_b.phase == "cancelled"
+        assert store.calibration is None
+        assert cover_b._calibration is None
+        clock_sib[0] = 220.0
+        assert (await flow_sib.async_step_timed_close_stop(user_input={}))["step_id"] == "timed_close_check"
+
+    # 3. Active OR pending-reservation panel sessions are NEVER closed and keep blocking with calibration_in_progress.
+    active_session = CalibrationSession(hass, store, entry, cover_a, MagicMock(), 2)
+    store.calibration = cover_a._calibration = active_session
+    try:
+        gw.deliveries.clear()
+        res_active = await flow_sib.async_step_timed_close_ready(user_input={})
+        assert res_active["type"] == "abort" and res_active["reason"] == "calibration_in_progress"
+        assert active_session.closed is False
+        assert active_session.active is True
+        assert gw.deliveries == []
+
+        # Interrupted while reservation is still pending -> MUST NOT be closed and MUST still block.
+        active_session.reservation.dispatched()
+        active_session.interrupt("unexpected_movement", send_stop=False)
+        assert active_session.active is False and active_session.reservation.pending is True
+        res_pending = await flow_sib.async_step_timed_close_ready(user_input={})
+        assert res_pending["type"] == "abort" and res_pending["reason"] == "calibration_in_progress"
+        assert active_session.closed is False
+        assert gw.deliveries == []
+    finally:
+        active_session.close("cancelled", send_stop=False)
+        active_session.reservation.completed()
+
+    # 4. Defense-in-depth: lightweight stub cover without begin_manual_timing still closes an
+    #    interrupted-at-rest session in _preflight_motion.
+    closed_calls: list[tuple[str, bool]] = []
+    stub_session = SimpleNamespace(
+        active=False,
+        closed=False,
+        reservation=SimpleNamespace(pending=False),
+        close=lambda reason="cancelled", *, send_stop=True: closed_calls.append((reason, send_stop)),
+    )
+    stub_cover = SimpleNamespace(
+        available=True,
+        actuator_locked=False,
+        _calibration=stub_session,
+        _profile_store=None,
+    )
+    assert flow_sib._preflight_motion(stub_cover) is None
+    assert closed_calls == [("cancelled", False)]
+    flow_sib._restore_manual_timing()
+
+    await cover_a.async_will_remove_from_hass()
+    await cover_b.async_will_remove_from_hass()
+
+
+@pytest.mark.asyncio
+async def test_cover_repair_gateway_wide_manual_timing_and_batch_contention(
+    hass: HomeAssistant,
+) -> None:
+    """Gateway-wide manual timing, active_cover, and batch runs block sibling Repairs flows without self-blocking."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from homeassistant.helpers import entity_registry as er
+
+    from custom_components.myhome.const import CONF_COVER_TRAVEL_TIMES
+    from custom_components.myhome.cover import MyHOMECover
+    from custom_components.myhome.repairs import (
+        ISSUE_COVER_LEGACY_CUTOFF,
+        _can_stop_reloaded_cover,
+        async_create_fix_flow,
+        async_sync_legacy_cover_cutoff_issues,
+    )
+
+    entry, gw, cover_a = _make_real_cover_repair_env(
+        hass,
+        mac="00:03:50:00:00:42",
+        device_id="21",
+        where="21",
+        interface=None,
+        name="Gateway Cover A",
+        object_id="gateway_cover_a",
+        options={CONF_COVER_TRAVEL_TIMES: {"21": {"down": 61.0, "up": 61.0}, "22": {"down": 61.0, "up": 61.0}}},
+        calibration={"down": 61.0, "up": 61.0},
+    )
+    ent_reg = er.async_get(hass)
+    reg_b = ent_reg.async_get_or_create(
+        "cover",
+        DOMAIN,
+        f"{gw.mac}-2-22",
+        suggested_object_id="gateway_cover_b",
+        config_entry=entry,
+    )
+    cover_b = MyHOMECover(
+        hass=hass,
+        name="Gateway Cover B",
+        entity_name=None,
+        device_id="22",
+        who="2",
+        where="22",
+        interface=None,
+        advanced=False,
+        manufacturer="BTicino",
+        model="Shutter / Cover",
+        gateway=gw,
+        travel_time=25,
+        calibration={"down": 61.0, "up": 61.0},
+    )
+    cover_b.hass = hass
+    cover_b.entity_id = reg_b.entity_id
+    cover_b.registry_entry = reg_b
+    cover_b.async_write_ha_state = MagicMock()
+    cover_b.async_schedule_update_ha_state = MagicMock()
+    entry.runtime_data.entities["cover"]["22"] = cover_b
+
+    entry2, _gw2, cover_c = _make_real_cover_repair_env(
+        hass,
+        mac="00:03:50:00:00:43",
+        device_id="21",
+        where="21",
+        interface=None,
+        name="Other Gateway Cover C",
+        object_id="other_gateway_cover_c",
+    )
+
+    async_sync_legacy_cover_cutoff_issues(
+        hass,
+        entry.entry_id,
+        [
+            {"device_id": "21", "entity_id": cover_a.entity_id, "name": "Gateway Cover A", "down": 61.0, "up": 61.0},
+            {"device_id": "22", "entity_id": cover_b.entity_id, "name": "Gateway Cover B", "down": 61.0, "up": 61.0},
+        ],
+    )
+    issue_a = ir.async_get(hass).async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_21")
+    issue_b = ir.async_get(hass).async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_22")
+    assert issue_a is not None and issue_b is not None
+
+    flow_a = await async_create_fix_flow(hass, issue_a.issue_id, issue_a.data)
+    flow_b = await async_create_fix_flow(hass, issue_b.issue_id, issue_b.data)
+    flow_c = await async_create_fix_flow(
+        hass,
+        f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry2.entry_id}_21",
+        {"entry_id": entry2.entry_id, "device_id": "21", "entity_id": cover_c.entity_id},
+    )
+
+    hub = cover_a.calibration_hub
+    assert hub is cover_b.calibration_hub
+
+    # 1. hub.is_batch_running blocks guided, manual, confirm_save, reset_default (0 bus frames)
+    #    and _can_stop_reloaded_cover.
+    b_gen = hub.begin_batch()
+    gw.deliveries.clear()
+    try:
+        assert flow_b._is_busy_with_other_calibration(cover_b) is True
+        assert _can_stop_reloaded_cover(cover_b, "close") is False
+        for coro in (
+            flow_b.async_step_timed_close_ready(user_input={}),
+            flow_b.async_step_timed_open_ready(user_input={}),
+            flow_b.async_step_manual_entry(user_input={"travel_time_down": 25.0, "travel_time_up": 25.0}),
+            flow_b.async_step_confirm_save(user_input={"travel_time_down": 25.0, "travel_time_up": 25.0}),
+            flow_b.async_step_reset_default(user_input={}),
+        ):
+            res = await coro
+            assert res["type"] == "abort" and res["reason"] == "calibration_in_progress"
+        assert gw.deliveries == []
+        assert flow_c._is_busy_with_other_calibration(cover_c) is False
+    finally:
+        hub.end_batch(b_gen)
+    assert flow_b._is_busy_with_other_calibration(cover_b) is False
+    assert _can_stop_reloaded_cover(cover_b, "close") is True
+
+    # 2. hub.active_cover set (even without _calibrating=True) blocks sibling Cover B & _can_stop_reloaded_cover.
+    hub.active_cover = cover_a
+    gw.deliveries.clear()
+    try:
+        assert flow_b._is_busy_with_other_calibration(cover_b) is True
+        assert _can_stop_reloaded_cover(cover_b, "close") is False
+        res_act = await flow_b.async_step_timed_close_ready(user_input={})
+        assert res_act["type"] == "abort" and res_act["reason"] == "calibration_in_progress"
+        assert gw.deliveries == []
+    finally:
+        hub.active_cover = None
+
+    # 3. Gateway-wide manual timing via hub.has_manual_timing(exclude_owner=...):
+    #    Cover A's own flow is NOT self-blocked; sibling Cover B aborts calibration_in_progress with 0 bus frames.
+    owners: dict[object, object] = {cover_a: flow_a}
+
+    def _has_manual(exclude_owner: object | None = None, exclude_cover: object | None = None) -> bool:
+        return any(
+            (exclude_owner is None or owner is not exclude_owner)
+            and (exclude_cover is None or cov is not exclude_cover)
+            for cov, owner in owners.items()
+        )
+
+    hub_with_manual = SimpleNamespace(
+        active_cover=None,
+        is_calibrating=False,
+        queued_covers=set(),
+        is_batch_running=False,
+        has_manual_timing=_has_manual,
+    )
+    hub_c = cover_c.calibration_hub
+    gw.deliveries.clear()
+    with patch.object(
+        type(cover_a),
+        "calibration_hub",
+        property(lambda s: hub_with_manual if s._gateway_handler is gw else hub_c),
+    ):
+        assert flow_a._is_busy_with_other_calibration(cover_a) is False
+        assert flow_b._is_busy_with_other_calibration(cover_b) is True
+        assert flow_c._is_busy_with_other_calibration(cover_c) is False
+        assert _can_stop_reloaded_cover(cover_b, "close") is False
+        assert _can_stop_reloaded_cover(cover_b, "close", exclude_owner=flow_b) is False
+        assert _can_stop_reloaded_cover(cover_b, "close", exclude_owner=flow_a) is True
+
+        for coro in (
+            flow_b.async_step_timed_close_ready(user_input={}),
+            flow_b.async_step_timed_open_ready(user_input={}),
+            flow_b.async_step_manual_entry(user_input={"travel_time_down": 25.0, "travel_time_up": 25.0}),
+            flow_b.async_step_confirm_save(user_input={"travel_time_down": 25.0, "travel_time_up": 25.0}),
+            flow_b.async_step_reset_default(user_input={}),
+        ):
+            res = await coro
+            assert res["type"] == "abort" and res["reason"] == "calibration_in_progress"
+        assert gw.deliveries == []
+
+        # Releasing Cover A's manual timing immediately unblocks Cover B.
+        owners.clear()
+        assert flow_b._is_busy_with_other_calibration(cover_b) is False
+        assert _can_stop_reloaded_cover(cover_b, "close") is True
+
+    # 4. Lightweight stub hub without has_manual_timing degrades gracefully.
+    lightweight_hub = SimpleNamespace(is_calibrating=False, queued_covers=set(), is_batch_running=False)
+    stub_cover = SimpleNamespace(
+        async_stop_cover=lambda: None,
+        calibration_hub=lightweight_hub,
+        _profile_store=None,
+    )
+    assert flow_b._is_busy_with_other_calibration(stub_cover) is False
+    assert _can_stop_reloaded_cover(stub_cover, "close") is True
+
+    await cover_a.async_will_remove_from_hass()
+    await cover_b.async_will_remove_from_hass()
+    await cover_c.async_will_remove_from_hass()
+
+
+@pytest.mark.asyncio
+async def test_cover_repair_storage_errors_validation_allowlist_and_motor_only_fallback(
+    hass: HomeAssistant,
+) -> None:
+    """Save/reset catch OSError & ProfileError cleanly, allowlist ServiceValidationError keys, and hide reset_default for motor-only records."""
+    from unittest.mock import AsyncMock
+
+    from homeassistant.exceptions import ServiceValidationError
+
+    from custom_components.myhome.const import CONF_COVER_TRAVEL_TIMES
+    from custom_components.myhome.cover_profiles import ProfileError, get_store
+    from custom_components.myhome.repairs import (
+        ISSUE_COVER_CALIBRATION_CUTOFF,
+        async_create_cover_cutoff_issue,
+        async_create_fix_flow,
+    )
+
+    entry, _gw, cover = _make_real_cover_repair_env(
+        hass,
+        mac="00:03:50:00:00:44",
+        device_id="26",
+        where="26",
+        interface=None,
+        name="Kitchen Blind",
+        object_id="kitchen_blind",
+    )
+    store = get_store(hass, entry.entry_id)
+    store.loaded = True
+    cover._profile_store = store
+
+    async_create_cover_cutoff_issue(
+        hass, entry.entry_id, "26", cover.entity_id, "Kitchen Blind", 60.0, 61.0
+    )
+    issue_id = f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_26"
+    issue = ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
+    assert issue is not None
+    flow = await async_create_fix_flow(hass, issue_id, issue.data)
+
+    # 1. _has_stored_calibration: native_fallbacks with ONLY min_motor_pulse / slat_time (no down/up)
+    #    must hide reset_default; once down or up is present, reset_default is shown.
+    store.data["native_fallbacks"]["26"] = {"min_motor_pulse": 0.4, "slat_time": 1.8}
+    init_motor_only = await flow.async_step_init()
+    assert init_motor_only["type"] == "menu"
+    assert init_motor_only["menu_options"] == ["timed_close_ready", "manual_entry"]
+
+    store.data["native_fallbacks"]["26"] = {"down": 61.0, "up": 61.0, "min_motor_pulse": 0.4}
+    init_with_travel = await flow.async_step_init()
+    assert init_with_travel["menu_options"] == ["timed_close_ready", "manual_entry", "reset_default"]
+
+    # 2. OSError and ProfileError abort cleanly with save_failed in manual_entry, confirm_save, and reset_default.
+    for exc in (OSError("Read-only filesystem"), ProfileError("target_not_found")):
+        with patch.object(cover, "async_set_travel_time", AsyncMock(side_effect=exc)):
+            res_manual = await flow.async_step_manual_entry(
+                user_input={"travel_time_down": 25.0, "travel_time_up": 26.0}
+            )
+            assert res_manual["type"] == "abort" and res_manual["reason"] == "save_failed"
+
+            res_confirm = await flow.async_step_confirm_save(
+                user_input={"travel_time_down": 25.0, "travel_time_up": 26.0}
+            )
+            assert res_confirm["type"] == "abort" and res_confirm["reason"] == "save_failed"
+
+        with patch.object(cover, "async_reset_travel_time", AsyncMock(side_effect=exc)):
+            res_reset = await flow.async_step_reset_default(user_input={})
+            assert res_reset["type"] == "abort" and res_reset["reason"] == "save_failed"
+
+        assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is not None
+
+    # 3. ServiceValidationError allowlist: travel_time_out_of_range maps to invalid_travel_time on save,
+    #    while unlisted translation keys abort with save_failed on both save and reset (never leaking raw keys).
+    with patch.object(
+        cover,
+        "async_set_travel_time",
+        AsyncMock(
+            side_effect=ServiceValidationError(
+                "Out of range",
+                translation_domain=DOMAIN,
+                translation_key="travel_time_out_of_range",
+            )
+        ),
+    ):
+        res_oor = await flow.async_step_manual_entry(
+            user_input={"travel_time_down": 25.0, "travel_time_up": 26.0}
+        )
+    assert res_oor["type"] == "form" and res_oor["step_id"] == "manual_entry"
+    assert res_oor["errors"] == {"base": "invalid_travel_time"}
+
+    for unlisted_exc in (
+        ServiceValidationError(
+            "Slat tilt disabled",
+            translation_domain=DOMAIN,
+            translation_key="slat_tilt_not_enabled",
+        ),
+        ServiceValidationError("Untranslated validation error"),
+    ):
+        with patch.object(cover, "async_set_travel_time", AsyncMock(side_effect=unlisted_exc)):
+            res_save_unlisted = await flow.async_step_manual_entry(
+                user_input={"travel_time_down": 25.0, "travel_time_up": 26.0}
+            )
+        assert res_save_unlisted["type"] == "abort" and res_save_unlisted["reason"] == "save_failed"
+
+        with patch.object(cover, "async_reset_travel_time", AsyncMock(side_effect=unlisted_exc)):
+            res_reset_unlisted = await flow.async_step_reset_default(user_input={})
+        assert res_reset_unlisted["type"] == "abort" and res_reset_unlisted["reason"] == "save_failed"
+
+    # travel_time_out_of_range is not allowlisted on reset_default -> aborts save_failed.
+    with patch.object(
+        cover,
+        "async_reset_travel_time",
+        AsyncMock(
+            side_effect=ServiceValidationError(
+                "Out of range",
+                translation_domain=DOMAIN,
+                translation_key="travel_time_out_of_range",
+            )
+        ),
+    ):
+        res_reset_oor = await flow.async_step_reset_default(user_input={})
+    assert res_reset_oor["type"] == "abort" and res_reset_oor["reason"] == "save_failed"
+
+    # Also verify options-backed fallback before profile store binding hides motor-only records.
+    cover._profile_store = None
+    hass.config_entries.async_update_entry(
+        entry, options={CONF_COVER_TRAVEL_TIMES: {"26": {"min_motor_pulse": 0.5}}}
+    )
+    assert flow._has_stored_calibration(cover) is False
+
+    await cover.async_will_remove_from_hass()
