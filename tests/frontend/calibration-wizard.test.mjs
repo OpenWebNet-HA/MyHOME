@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { after, afterEach, test } from "node:test";
+import { after, afterEach, describe, test } from "node:test";
 
 import { translations } from "../../custom_components/myhome/frontend/panel/panel-translations.js";
 import { sampleOverview } from "./fake-calibration.mjs";
@@ -5334,4 +5334,126 @@ test("A-01's first step is «Scelta della tapparella»; once the cover is chosen
   await pickCover("cover.kitchen_two"); await press("choose");
   assert.notEqual(code(), "A-01");
   assert.equal(first(), "Choosing the path");
+});
+
+// Chrome may close the wizard's modal dialog by itself (a second close request with no real gesture in between: its
+// cancel cannot be prevented, or none at all), firing only `close`. The tab hears it: the frame never stays shut with
+// the wizard alive behind it, the tab never stays in the wizard's mode without it, and the next opening works.
+describe("the wizard's dialog closed by the browser", () => {
+  /** The browser's own close: an optional cancel it does not let us prevent, the dialog shut, then `close`. */
+  const closedByBrowser = (dialog, { cancel = false } = {}) => {
+    if (cancel) dialog.dispatchEvent(new Event("cancel", { cancelable: false }));
+    dialog.close();
+    dialog.dispatchEvent(new Event("close"));
+  };
+  const tracked = (backend) => {
+    const sent = [], callWS = backend.hass.callWS;
+    backend.hass.callWS = (message) => {
+      if (message.type === "myhome/cover_calibration/action" && ["stop", "cancel"].includes(message.action)) sent.push(message.action);
+      return callWS(message);
+    };
+    return sent;
+  };
+  /** A new opening works: «Ricalibra»'s way in reaches A-03 in an open frame. */
+  const opensAgain = async ({ startFor, code, wiz }) => {
+    await startFor("cover.living_one");
+    assert.equal(code(), "A-03", "the wizard opens again");
+    assert.equal(wiz().closest("dialog").open, true);
+  };
+
+  for (const cancel of [false, true]) {
+    test(`with the motor on (${cancel ? "an unpreventable cancel first" : "close only"}): the Stop, the frame open again on S-01, nothing cancelled`, async () => {
+      const context = await mount();
+      const { backend, wiz, code, press, startFor, panel } = context;
+      const sent = tracked(backend);
+      await startFor("cover.living_one");
+      await press("begin"); await tick();
+      assert.equal(code(), "A-04");
+      assert.ok(wiz().querySelector('.wiz-actions [data-wiz="stop"]:not(:disabled)'), "the motor on");
+      const dialog = wiz().closest("dialog");
+      closedByBrowser(dialog, { cancel });
+      await waitFor(() => sent.length === 1, "the Stop");
+      await settle();
+      assert.deepEqual(sent, ["stop"], "one Stop, nothing cancelled");
+      assert.deepEqual([backend.session.phase, backend.session.reason], ["interrupted", "stopped"]);
+      assert.equal(code(), "S-01");
+      assert.equal(wiz().closest("dialog"), dialog, "the same frame");
+      assert.equal(dialog.open, true, "open again");
+      assert.equal(panel._calibrationTab._mode.kind, "wizard");
+      // The wizard still works in it: «Start over» goes back to «Before you begin».
+      await press("start-over"); await settle();
+      assert.equal(code(), "A-03");
+      assert.equal(dialog.open, true);
+    });
+  }
+
+  test("with the motor off, before any session: back to the list, and the wizard opens again", async () => {
+    const context = await mount();
+    const { wiz, code, startFor, panel, tab } = context;
+    await startFor("cover.living_one");
+    assert.equal(code(), "A-03");
+    closedByBrowser(wiz().closest("dialog"));
+    await settle();
+    assert.equal(wiz(), null, "the wizard closed");
+    assert.equal(tab().querySelector("dialog.cal-flow"), null, "no frame left behind");
+    assert.equal(panel._calibrationTab._mode.kind, "list");
+    await opensAgain(context);
+  });
+
+  test("with the motor off, a session open: the frame open again on «Exit without saving?», nothing sent", async () => {
+    const { backend, wiz, press, startFor } = await mount();
+    const sent = tracked(backend);
+    await startFor("cover.living_one");
+    await press("begin"); await move(backend); await press("endpoint"); backend.stopped(); await tick();
+    assert.equal(wiz().querySelector('.wiz-actions [data-wiz="stop"]:not(:disabled)'), null, "the motor off");
+    const dialog = wiz().closest("dialog");
+    closedByBrowser(dialog);
+    await settle();
+    assert.equal(dialog.open, true, "open again");
+    assert.equal(wiz().querySelector(".wiz-dialog:not(.wiz-nav-dialog)").hidden, false, "«Exit without saving?»");
+    assert.deepEqual(sent, [], "nothing stopped or cancelled");
+  });
+
+  test("on S-01: closed as by its ✕ (Close), back to the list, and the session opens again from its row", async () => {
+    const { backend, tab, wiz, code, panel } = await mount({ session: interrupted() });
+    const sent = tracked(backend);
+    tab().querySelector('[data-action="cal-tab-session"]').click(); await tick(6);
+    assert.equal(code(), "S-01");
+    assert.equal(wiz().querySelector(".wiz-head .wiz-x").dataset.wiz, "close", "S-01's ✕ is «Close»");
+    closedByBrowser(wiz().closest("dialog"));
+    await settle();
+    assert.deepEqual(sent, [], "as its ✕: nothing stopped or cancelled here");
+    assert.equal(wiz(), null);
+    assert.equal(tab().querySelector("dialog.cal-flow"), null, "no frame left behind");
+    assert.equal(panel._calibrationTab._mode.kind, "list");
+    tab().querySelector('[data-action="cal-tab-session"]').click(); await tick(6);
+    assert.equal(code(), "S-01", "the wizard opens again");
+    assert.equal(wiz().closest("dialog").open, true);
+  });
+
+  test("a cover's details closed by the browser: back to the list, the page no longer held", async () => {
+    const { tab, panel } = await mount();
+    tab().querySelector('.cal-row [data-action="cal-tab-toggle"]').click(); await tick();
+    const dialog = tab().querySelector("dialog.cal-page-dialog");
+    assert.ok(dialog?.open);
+    closedByBrowser(dialog);
+    await settle();
+    assert.equal(tab().querySelector("dialog.cal-flow"), null);
+    assert.equal(panel._calibrationTab._page, null);
+  });
+});
+
+// A session's news reaches the wizard on a timer of the tab: once the wizard has closed it is never read (it once threw
+// «Cannot destructure property 'covers' of 'this._context' as it is null»).
+test("a session's news after the wizard closed: no timer left, and a late call does not throw", async () => {
+  const { backend, wiz, startFor, panel, code } = await mount();
+  await startFor("cover.living_one");
+  assert.equal(code(), "A-03");
+  const tab = panel._calibrationTab, wizard = tab._wizard, row = tab._rows.get("one");
+  row.sessionTimer = setTimeout(() => wizard.gatewaySession("one"), 10_000);
+  wiz().querySelector(".wiz-head .wiz-x").click(); await settle();
+  assert.equal(wiz(), null);
+  assert.equal(row.sessionTimer, null, "the wizard's timer went with it");
+  await assert.doesNotReject(wizard.gatewaySession("one"));
+  void backend;
 });

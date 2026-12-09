@@ -1771,8 +1771,10 @@ export class CalibrationWizard {
    * so and offers to follow it, instead of a dead end. A plain cancel (no new session) keeps its screen.
    */
   async gatewaySession(entryId) {
+    // Closed meanwhile (a timer of the tab may still call): nothing to read.
+    if (!this._root || !this._context) return;
     const local = this._local, item = this._item(), context = this._context;
-    if (!this._root || local.stage !== "cancelled" || !item || item.entry.entry_id !== entryId) return;
+    if (local.stage !== "cancelled" || !item || item.entry.entry_id !== entryId) return;
     // Only a session started soon after ours ended, while this tab stayed on that screen, is a restart; a
     // calibration started later (another device, hours after) is not this one going on.
     if (Date.now() - (local.endedAt ?? 0) > RESTART_WINDOW_MS) return;

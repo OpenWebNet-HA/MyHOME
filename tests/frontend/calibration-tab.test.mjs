@@ -507,7 +507,7 @@ test("a session in progress marks its cover, blocks new measurements and opens a
     reason: "owner_absent", sequence: 4, values: {}, recoverable: true, attached: false, owner_present: false, cover_index: 0, results: [],
     targets: [{ entity_id: "cover.bedroom", name: "Bedroom" }, { entity_id: "cover.living_one", name: "Living room shutter 1" }],
     next_step: { step: "next_cover", cover_index: 1, entity_id: "cover.living_one" } };
-  const { root, tab, subscriptions, calls } = await mount({ session });
+  const { root, tab, subscriptions, calls, panel } = await mount({ session });
   // Another tab's session (this tab does not own it): it is followed.
   // The row's action is one word, «Follow» (its whole label in its title); the notice names it as shown.
   assert.match(tab.querySelector(".cal-tab-busy").textContent, /follow it with «Follow», or cancel it from the ⋮ menu of its row/);
@@ -540,6 +540,15 @@ test("a session in progress marks its cover, blocks new measurements and opens a
   assert.ok(dialog.querySelector(".cal-resume-entity"), "the view's entity id line is marked, and hidden by the stylesheet");
   dialog.querySelector(".cal-dialog-x").click(); await tick();
   assert.equal(root.querySelector("#dialog-host dialog"), null);
+  // Closed by the browser (a cancel it would not let us prevent, then only `close`): the same way out, nothing left
+  // shut in the host and the page under it no longer held.
+  row(tab, "cover.bedroom").querySelector('[data-action="cal-tab-session"]').click(); await tick();
+  subscriptions.filter((item) => item.request.type === "myhome/cover_calibration/resume").at(-1).callback({ ...session, attachment: "reader", owner: false, read_only: true });
+  const again = root.querySelector("#dialog-host dialog.cal-dialog");
+  assert.equal(again.open, true);
+  again.close(); again.dispatchEvent(new Event("close")); await tick();
+  assert.equal(root.querySelector("#dialog-host dialog"), null, "no shut dialog left behind");
+  assert.equal(panel._calibrationTab._dialog, null);
 });
 
 test("an empty gateway explains which covers need calibration", async () => {
