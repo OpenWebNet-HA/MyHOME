@@ -17,6 +17,7 @@ architectural standards across custom_components/myhome/ and tests/:
    (HA 2026.12+, removed in HA 2027.10) across custom_components/myhome/ and tests/.
 """
 
+import argparse
 import ast
 import json
 import os
@@ -27,7 +28,6 @@ import sys
 import tomllib
 from collections.abc import Iterator, Sequence
 from pathlib import Path
-from typing import List
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 CUSTOM_COMPONENTS_DIR = ROOT_DIR / "custom_components" / "myhome"
@@ -91,8 +91,8 @@ DEPRECATED_HA_CONSTANTS = {
 
 class StandardsChecker:
     def __init__(self):
-        self.errors: List[str] = []
-        self.warnings: List[str] = []
+        self.errors: list[str] = []
+        self.warnings: list[str] = []
 
     def log_error(self, rule: str, file_path: Path, line: int, message: str):
         try:
@@ -1506,29 +1506,82 @@ def check_no_blocking_calls(checker: StandardsChecker):
     checker.log_ok("No blocking calls (time.sleep, requests.*) detected in async coroutines.")
 
 
-def check_ruff_standards(checker: StandardsChecker):
+RUFF_TARGET_PATHS: tuple[str, ...] = (
+    "custom_components",
+    "tests",
+    "scripts",
+    "tools",
+    "sitecustomize.py",
+)
+
+
+def check_ruff_standards(checker: StandardsChecker, *, require_ruff: bool = False) -> None:
     """Rule 6: Verify codebase satisfies Ruff static analysis standards."""
     import shutil
     import subprocess
 
-    ruff_bin = shutil.which("ruff")
-    cmd = [ruff_bin, "check", "."] if ruff_bin else [sys.executable, "-m", "ruff", "check", "."]
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, cwd=str(ROOT_DIR))
-    except FileNotFoundError:
-        checker.log_ok("Ruff not found in PATH; skipping static analysis check.")
-        return
-
-    if res.returncode != 0 and "No module named ruff" in res.stderr:
-        checker.log_ok("Ruff module not installed; skipping static analysis check.")
-        return
-
-    if res.returncode != 0:
+    targets = [path for path in RUFF_TARGET_PATHS if (ROOT_DIR / path).exists()]
+    if not targets:
         checker.log_error(
             "RULE_RUFF_STATIC_ANALYSIS",
             ROOT_DIR,
             1,
-            f"Ruff static analysis checks failed:\n{res.stdout.strip()}",
+            "No tracked Python targets found for Ruff static analysis.",
+        )
+        return
+
+    res: subprocess.CompletedProcess[str] | None = None
+    python_cmd = [sys.executable, "-m", "ruff", "check", *targets]
+    try:
+        candidate = subprocess.run(
+            python_cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=str(ROOT_DIR),
+        )
+        if candidate.returncode == 0 or "No module named ruff" not in candidate.stderr:
+            res = candidate
+    except FileNotFoundError:
+        res = None
+
+    if res is None:
+        ruff_bin = shutil.which("ruff")
+        if ruff_bin:
+            try:
+                res = subprocess.run(
+                    [ruff_bin, "check", *targets],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    cwd=str(ROOT_DIR),
+                )
+            except FileNotFoundError:
+                res = None
+
+    if res is None:
+        if require_ruff:
+            checker.log_error(
+                "RULE_RUFF_STATIC_ANALYSIS",
+                ROOT_DIR,
+                1,
+                "Ruff is required (--require-ruff) but neither 'python -m ruff' nor 'ruff' on PATH is available.",
+            )
+        else:
+            checker.log_ok("Ruff not installed; skipping static analysis check.")
+        return
+
+    if res.returncode != 0:
+        details = "\n".join(
+            part.strip() for part in (res.stdout, res.stderr) if part and part.strip()
+        )
+        checker.log_error(
+            "RULE_RUFF_STATIC_ANALYSIS",
+            ROOT_DIR,
+            1,
+            f"Ruff static analysis checks failed:\n{details}",
         )
     else:
         checker.log_ok("Ruff static analysis checks passed with 0 violations.")
@@ -3130,7 +3183,17 @@ def check_packaging_metadata_rule(
         )
 
 
-def main():
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(
+        description="Automated Home Assistant Architectural Standards Validator."
+    )
+    parser.add_argument(
+        "--require-ruff",
+        action="store_true",
+        help="Fail if Ruff is not installed instead of skipping static analysis.",
+    )
+    args = parser.parse_args(argv)
+
     print("=" * 70)
     print("Running Home Assistant Architectural Standards Validator")
     print("=" * 70)
@@ -3143,7 +3206,7 @@ def main():
     check_no_update_listener_reload_conflict(checker)
     check_no_deprecated_device_info_mapping(checker)
     check_no_deprecated_cover_is_closed(checker)
-    check_ruff_standards(checker)
+    check_ruff_standards(checker, require_ruff=args.require_ruff)
     check_manifest_requirements_rule(checker)
     check_packaging_metadata_rule(checker)
     check_marketplace_manifest_rule(checker)

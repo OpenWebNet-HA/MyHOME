@@ -343,6 +343,7 @@ async def test_p1_12_send_paced_drains_late_replies_past_8_reply_cap(
     handler = _handler(hass, "F461")
     sent_times: list[tuple[str, float]] = []
     late_reply_times: list[float] = []
+    background_tasks: set[asyncio.Task[None]] = set()
 
     async def _send_status(cmd):
         frame = str(cmd)
@@ -359,7 +360,9 @@ async def test_p1_12_send_paced_drains_late_replies_past_8_reply_cap(
                     handler._last_event_frame_at = ts
                     late_reply_times.append(ts)
 
-            asyncio.create_task(_late_replies())
+            task = asyncio.create_task(_late_replies())
+            background_tasks.add(task)
+            task.add_done_callback(background_tasks.discard)
         return fut
 
     handler.send_status_request = AsyncMock(side_effect=_send_status)

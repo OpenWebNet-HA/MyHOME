@@ -9,7 +9,7 @@ import inspect
 import logging
 import sys
 from collections.abc import Callable, Mapping
-from typing import Any, Optional
+from typing import Any
 
 import voluptuous as vol
 from homeassistant.components import websocket_api
@@ -103,7 +103,7 @@ SCHEMA_WS_CLEAR: dict[Any, Any] = {
 }
 
 
-def _extract_gateway_info(gw: Optional[Any], ownd_version: str = "unknown") -> dict[str, Any]:
+def _extract_gateway_info(gw: Any | None, ownd_version: str = "unknown") -> dict[str, Any]:
     """Safely extract JSON-serializable gateway runtime and hardware configuration."""
     if gw is None:
         return {}
@@ -113,7 +113,7 @@ def _extract_gateway_info(gw: Optional[Any], ownd_version: str = "unknown") -> d
     manufacturer = "BTicino"
     firmware = ""
     host = ""
-    port: Optional[int] = 20000
+    port: int | None = 20000
     profile = None
 
     if raw_gw is not None:
@@ -222,8 +222,8 @@ def _extract_gateway_info(gw: Optional[Any], ownd_version: str = "unknown") -> d
 
 
 def _get_gateway_and_monitor(
-    hass: HomeAssistant, mac: Optional[str] = None
-) -> tuple[Optional[Any], Optional[BusMonitor]]:
+    hass: HomeAssistant, mac: str | None = None
+) -> tuple[Any | None, BusMonitor | None]:
     """Retrieve the gateway handler and bus monitor for a given MAC or the primary gateway.
 
     Only entries that are set up (``entry.runtime_data`` present) qualify. When
@@ -256,9 +256,9 @@ def _cached_ownd_version(hass: HomeAssistant) -> str:
 
 def _matches_filter(
     frame: dict[str, Any] | BusFrame,
-    who: Optional[Any] = None,
-    where: Optional[str] = None,
-    direction: Optional[str] = None,
+    who: Any | None = None,
+    where: str | None = None,
+    direction: str | None = None,
 ) -> bool:
     """Check if a frame matches filter criteria."""
     raw_who = getattr(frame, "who", None) if isinstance(frame, BusFrame) else frame.get("who")

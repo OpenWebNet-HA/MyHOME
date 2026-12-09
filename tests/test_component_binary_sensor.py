@@ -1,5 +1,5 @@
 """Test the MyHOME binary sensor component."""
-from datetime import timedelta
+from datetime import UTC, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -319,7 +319,7 @@ async def test_binary_sensor_lifecycle_edge_cases(hass):
 
 async def test_motion_sensor_restore_state_and_timeout_expiration(hass):
     """Test motion sensor state restore from last state and timeout expiration in async_update."""
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from homeassistant.const import STATE_ON
 
@@ -350,7 +350,7 @@ async def test_motion_sensor_restore_state_and_timeout_expiration(hass):
     mock_state = MagicMock()
     mock_state.state = STATE_ON
     # Past timestamp older than timeout (e.g. 500 seconds ago)
-    past_time = datetime.now(timezone.utc) - timedelta(seconds=500)
+    past_time = datetime.now(UTC) - timedelta(seconds=500)
     mock_state.last_updated = past_time
     motion.async_get_last_state = AsyncMock(return_value=mock_state)
 

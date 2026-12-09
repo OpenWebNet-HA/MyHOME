@@ -163,7 +163,7 @@ stop_cover_calibration:
     gateway:
       name: Gateway
       description: The gateway's MAC address (optional; defaults to all gateways).
-      example: "00:03:50:20:00:01"
+      example: "00:03:50:00:00:01"
       selector:
         text:
 

@@ -36,14 +36,17 @@ jobs:
           cache: "pip"
 
       - name: Install dependencies
+        shell: bash
         run: |
+          set -euo pipefail
+          RUFF_PIN="$(python -c 'import pathlib, tomllib; deps = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["optional-dependencies"]["test"]; print(next(d for d in deps if d.startswith("ruff==")))')"
           python -m pip install --upgrade pip
-          pip install pytest-homeassistant-custom-component pytest-cov pytest-socket time-machine python-dateutil pytz freezegun requests-mock respx paho-mqtt tqdm jsonschema pyyaml
+          pip install pytest-homeassistant-custom-component pytest-cov pytest-socket time-machine python-dateutil pytz freezegun requests-mock respx paho-mqtt tqdm jsonschema pyyaml "${RUFF_PIN}"
           python -c "import homeassistant.const as c; print('Home Assistant', c.__version__)"
 
       - name: Verify Home Assistant Architectural Standards
         run: |
-          python scripts/verify_ha_standards.py
+          python scripts/verify_ha_standards.py --require-ruff
 
       - name: Test coverage tracking
         run: |
