@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, cast
 
+import homeassistant.components.cover as _ha_cover
 import homeassistant.helpers.typing as _ha_typing
 from voluptuous import Schema
 
@@ -32,6 +33,36 @@ def _resolve_undefined(typing_module: Any) -> Any:
 
 
 UNDEFINED: Any = _resolve_undefined(_ha_typing)
+
+
+def _resolve_cover_service_argument(
+    cover_module: Any,
+    enum_member: str,
+    legacy_attr: str,
+) -> str:
+    """Resolve a cover service argument key across Home Assistant core versions.
+
+    Home Assistant 2026.11 (``home-assistant/core#187472``) introduced
+    ``CoverServiceArgument`` and Home Assistant 2027.1
+    (``home-assistant/core#197346``) deprecated ``ATTR_POSITION``,
+    ``ATTR_SPEED``, and ``ATTR_TILT_POSITION`` (removal in 2028.2.0).
+    Reading ``vars(cover_module)`` resolves ``CoverServiceArgument`` on
+    2026.11+ without invoking module ``__getattr__`` deprecation checks,
+    while falling back cleanly to the legacy ``ATTR_*`` constant on
+    2026.8..2026.10.
+    """
+    enum_cls = vars(cover_module).get("CoverServiceArgument")
+    if enum_cls is not None:
+        return cast("str", getattr(enum_cls, enum_member))
+    return cast("str", getattr(cover_module, legacy_attr))
+
+
+COVER_SERVICE_ARG_POSITION: str = _resolve_cover_service_argument(
+    _ha_cover, "POSITION", "ATTR_POSITION"
+)
+COVER_SERVICE_ARG_TILT_POSITION: str = _resolve_cover_service_argument(
+    _ha_cover, "TILT_POSITION", "ATTR_TILT_POSITION"
+)
 
 
 def device_info_to_dict(info: Any) -> dict[str, Any]:
