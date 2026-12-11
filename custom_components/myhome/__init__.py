@@ -59,8 +59,19 @@ def _get_card_info(
     try:
         exists = os.path.isfile(card_path)
         if exists:
-            with open(card_path, "rb") as f:
-                content_hash = hashlib.sha256(f.read()).hexdigest()[:8]
+            digest = hashlib.sha256()
+            card_dir = os.path.dirname(card_path)
+            bundle_paths = (
+                card_path,
+                os.path.join(card_dir, "panel", "panel-bus-monitor-view.js"),
+                os.path.join(card_dir, "panel", "panel-bus-translations.js"),
+            )
+            for asset_path in bundle_paths:
+                if os.path.isfile(asset_path):
+                    digest.update(os.path.basename(asset_path).encode())
+                    with open(asset_path, "rb") as f:
+                        digest.update(f.read())
+            content_hash = digest.hexdigest()[:8]
             return f"{base_url}?v={content_hash}", True
     except Exception as err:
         LOGGER.debug("Could not compute card content hash: %s", err)

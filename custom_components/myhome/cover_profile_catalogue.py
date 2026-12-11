@@ -15,9 +15,18 @@ from homeassistant.core import CoreState
 
 from .const import DOMAIN
 from .cover_geometry import stamp_geometry
+from .cover_profile_assignment import assign_profiles
 from .cover_profile_mutations import shared_preview
 from .cover_profile_provenance import DIRECTIONS, evidence
-from .cover_profiles import MAX_PROFILES, PROFILE, ProfileError, commit_profiles, get_store, respond
+from .cover_profiles import (
+    MAX_PROFILES,
+    PROFILE,
+    ProfileError,
+    commit_profiles,
+    detach_orphans_for_delete,
+    get_store,
+    respond,
+)
 from .cover_settings import clear_check, profile_times_changed, reference_profile
 from .typing_compat import as_any
 
@@ -54,7 +63,6 @@ async def manage_profile(hass: Any, msg: dict[str, Any]) -> dict[str, Any]:
         if action not in allowed or set(msg) - {"id", "type", "entry_id", "profile_id", "revision", "action"} - allowed[action]:
             raise ProfileError("invalid_profile")
         if action in ("preview_assign", "assign"):
-            from .cover_profile_assignment import assign_profiles
             return await assign_profiles(hass, store, entry, msg)
         data = copy.deepcopy(store.data)
         previous = data["profiles"][profile_id]
@@ -88,9 +96,7 @@ async def manage_profile(hass: Any, msg: dict[str, Any]) -> dict[str, Any]:
             profile_id = uuid4().hex
             data["profiles"][profile_id] = {**copy.deepcopy(previous), "name": name}
         else:
-            if followers:
-                raise ProfileError("profile_in_use")
-            del data["profiles"][profile_id]
+            affected = detach_orphans_for_delete(hass, store, entry.entry_id, data, profile_id)
         await commit_profiles(hass, store, entry.entry_id, data, affected)
         return {"entry_id": entry.entry_id, "revision": data["revision"], "profile_id": profile_id}
 

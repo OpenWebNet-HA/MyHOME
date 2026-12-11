@@ -1,6 +1,6 @@
 /** WHO 2 "Calibration" view: what each timed cover uses, its measurement state and the ways to measure it. */
 const asset = (name) => { const url = new URL(name, import.meta.url); url.search = new URL(import.meta.url).search; return url.href; };
-const [{ escapeHtml: esc }, model, text, { CoverCalibration, checkedCalibrationClient }, { CalibrationWizard }, { morph }, { layout, SHEETS, NARROW, PHONE, SHORT, dragOverlay, listBand, contentWidth, fitBars, fitRows, keepScrollOnPick, focusOnOpen, watchEdges, slideBlock, slideDetails, slideHeight, untickOnSecondTap, hiddenByStyle, closeOnOutsidePress, releaseFocus, closeOnScrim, holdScrimScroll, lockScroll, returnFocus, revealOpened, followKeyboard, markCutChips, followCutChips, fitStatus }, { cancelSession, CHECK_THRESHOLD_CM }, { travelText }, { sublineMarkup, errorText: assignError }] = await Promise.all([
+const [{ escapeHtml: esc, normalizeLocale }, model, text, { CoverCalibration, checkedCalibrationClient }, { CalibrationWizard }, { morph }, { layout, SHEETS, NARROW, PHONE, SHORT, dragOverlay, listBand, contentWidth, fitBars, fitRows, keepScrollOnPick, focusOnOpen, watchEdges, slideBlock, slideDetails, slideHeight, untickOnSecondTap, hiddenByStyle, closeOnOutsidePress, releaseFocus, closeOnScrim, holdScrimScroll, lockScroll, returnFocus, revealOpened, followKeyboard, markCutChips, followCutChips, fitStatus }, { cancelSession, CHECK_THRESHOLD_CM }, { travelText }, { sublineMarkup, errorText: assignError }] = await Promise.all([
   import(asset("panel-dom.js")), import(asset("panel-model.js")), import(asset("panel-calibration-text.js")),
   import(asset("panel-cover-calibration.js")), import(asset("panel-calibration-wizard.js")),
   import(asset("panel-calibration-morph.js")), import(asset("panel-calibration-layout.js")), import(asset("panel-calibration-gateway.js")),
@@ -589,7 +589,9 @@ export class CalibrationTab {
 
   /** The rows in the chosen order: running covers first, then by the column; ties by name, then room. */
   _sorted(items, language) {
-    const collator = new Intl.Collator(language, { sensitivity: "base", numeric: true });
+    let collator;
+    try { collator = new Intl.Collator(normalizeLocale(language), { sensitivity: "base", numeric: true }); }
+    catch { collator = new Intl.Collator("en", { sensitivity: "base", numeric: true }); }
     const { key, dir } = this._sort, sign = dir === "desc" ? -1 : 1;
     const byName = (a, b) => collator.compare(a.name, b.name) || collator.compare(a.area, b.area);
     const compare = (a, b) => {
@@ -687,7 +689,7 @@ export class CalibrationTab {
    * The chosen row opens and shows `notes` (the "already calibrated" note, the profile it follows).
    */
   _pickerMarkup({ selected = "", filter = "all", notes = [] } = {}) {
-    const { t, hass, gateways } = this._context, language = hass.language || "en";
+    const { t, hass, gateways } = this._context, language = normalizeLocale(hass.language);
     const all = this._covers();
     const counts = { all: all.length, to_measure: all.filter((item) => item.status === "to_measure").length,
       calibrated: all.filter((item) => item.status !== "to_measure").length, profile: all.filter((item) => item.profile).length };
@@ -758,7 +760,7 @@ export class CalibrationTab {
   /** The list (and, over it, the details of the cover asked for). */
   _drawList() {
     const { host, t, hass, gateways } = this._context;
-    const language = hass.language || "en";
+    const language = normalizeLocale(hass.language);
     const loading = gateways.some((entry) => !this._rows.get(entry.entry_id)?.data && !this._rows.get(entry.entry_id)?.error && !this._rows.get(entry.entry_id)?.removed);
     const failed = gateways.filter((entry) => this._rows.get(entry.entry_id)?.error);
     const all = this._covers().filter((item) => this._matches(item));
@@ -1358,9 +1360,9 @@ export class CalibrationTab {
    * il profilo»), then those that follow it (the chain, «segue il profilo»), by name; each name a link to its own details.
    */
   _usersMarkup(item, ctx, language) {
-    const { t } = this._context, origin = item.profile?.provenance?.opening?.origin_entity_id;
+    const { t } = this._context, origin = item.profile?.provenance?.opening?.origin_entity_id, locale = normalizeLocale(language);
     const users = ctx.users.map((user) => ({ ...user, source: user.id === origin }))
-      .sort((a, b) => Number(b.source) - Number(a.source) || a.name.localeCompare(b.name, language));
+      .sort((a, b) => Number(b.source) - Number(a.source) || a.name.localeCompare(b.name, locale));
     // «Nessun'altra tapparella lo segue» in italics (by its rule in the CSS, not in the text).
     if (!users.length) return `<div class="cal-card"><p class="cal-page-users-none">${esc(t("calTabUsersNone"))}</p></div>`;
     const row = (user) => {
@@ -1454,9 +1456,9 @@ export class CalibrationTab {
     const error = edit?.error ? below(`<p class="notice error cal-travel-error" role="alert">${esc(edit.error)}</p>`) : "";
     if (!edit || edit.unlink) {
       const icons = `<span class="cal-inline-icons">${icon("cal-tab-travel-edit", "mdi:pencil-outline", t("calTabTravelEdit"))}${unlinkable ? icon("cal-tab-travel-unlink", "mdi:link-variant", t("calTabTravelUseProfile")) : ""}</span>`;
-      return { html: `${value}${icons}`, below: edit?.unlink ? question(fill(t("calTabTravelUseProfileConfirm"), { cm: number(reference, hass.language || "en") }), "cal-tab-travel-unlink-confirm") + error : error };
+      return { html: `${value}${icons}`, below: edit?.unlink ? question(fill(t("calTabTravelUseProfileConfirm"), { cm: number(reference, normalizeLocale(hass.language)) }), "cal-tab-travel-unlink-confirm") + error : error };
     }
-    const current = edit.value ?? String(item.cover.travel_cm ?? reference ?? "").replace(".", (hass.language || "en").startsWith("it") ? "," : ".");
+    const current = edit.value ?? String(item.cover.travel_cm ?? reference ?? "").replace(".", normalizeLocale(hass.language).toLowerCase().startsWith("it") ? "," : ".");
     const field = `<span class="cal-inline-field"><input type="text" name="travel_cm" inputmode="decimal" autocomplete="off" enterkeyhint="done" value="${esc(String(current))}" aria-label="${esc(t("wiz_T041"))}"${edit.error ? ' aria-invalid="true"' : ""}${edit.busy || edit.confirm ? " disabled" : ""}><span class="cal-travel-unit">cm</span></span>`;
     const icons = `<span class="cal-inline-icons">${icon("cal-tab-travel-save", "mdi:check", t("calTabTravelSave"), edit.busy || edit.confirm ? " disabled" : "")}${icon("cal-tab-travel-cancel", "mdi:close", t("wiz_T025"), edit.busy ? " disabled" : "")}</span>`;
     const asked = edit.clear ? (edit.confirm === 1 ? "calTabTravelClearConfirmOne" : "calTabTravelClearConfirm") : edit.confirm === 1 ? "calTabTravelConfirmOne" : "calTabTravelConfirm";
@@ -2409,7 +2411,7 @@ export class CalibrationTab {
    * and the refusal (`message`) above the choices (after a `revision_conflict`, as A-35).
    */
   _assignProfile(item, { again = null } = {}) {
-    const { hass, t, gateways } = this._context, language = hass.language || "en";
+    const { hass, t, gateways } = this._context, language = normalizeLocale(hass.language);
     const data = this._rows.get(item.entry.entry_id)?.data;
     if (!data) return;
     // Closed, it leads back to the card's tab, not to the procedure that led here.

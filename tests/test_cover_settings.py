@@ -7,6 +7,7 @@ import pytest
 import voluptuous as vol
 from aiohttp.resolver import ThreadedResolver
 from homeassistant.exceptions import Unauthorized
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.storage import Store
 from homeassistant.util.file import WriteError
 from OWNd.message import OWNMessage
@@ -297,6 +298,29 @@ async def test_native_slat_only_settings_survive_shared_store_restart(hass, plan
     assert restored.extra_state_attributes["slat_time"] == 3.5
     assert restored._calibration_source == "default"
     assert restored._travel_time_up == 30
+
+
+async def test_overview_excludes_removed_orphans_and_surfaces_disabled_covers(hass, plant):
+    first = await write_profile(hass, message(plant))
+    profile_id = first["assigned_profile_id"]
+    await write_profile(hass, message(plant, 1, index=1, action="assign", profile_id=profile_id))
+    entry_id = plant.entries[0].entry_id
+    store = get_store(hass, entry_id)
+    store.data["assignments"]["removed-orphan-id"] = profile_id
+    er.async_get(hass).async_update_entity(
+        plant.records[1].entity_id, disabled_by=er.RegistryEntryDisabler.USER
+    )
+    # Offline enabled and registered disabled covers stay in assigned_to; removed orphans are excluded.
+    store.covers.pop(plant.records[0].unique_id)
+    data = await overview(hass, entry_id)
+    profile = next(item for item in data["profiles"] if item["id"] == profile_id)
+    assert profile["assigned_to"] == [plant.records[0].entity_id, plant.records[1].entity_id]
+    assert "disabled_assigned_to" not in profile
+    enabled_row = next(item for item in data["covers"] if item["entity_id"] == plant.records[0].entity_id)
+    disabled_row = next(item for item in data["covers"] if item["entity_id"] == plant.records[1].entity_id)
+    assert enabled_row["disabled_by"] is None
+    assert disabled_row["disabled_by"] == "user"
+    assert disabled_row["profile_id"] == profile_id
 
 
 async def test_native_calibration_failure_does_not_publish_new_timings(hass, plant):

@@ -29,7 +29,7 @@ for (const layer of MODULE_LAYERS) {
   const modules = await Promise.all(layer.map((name) => import(assetUrl(name))));
   layer.forEach((name, index) => { loaded[name] = modules[index]; });
 }
-const [{ translations }, model, { escapeHtml, replacePreservingFocus }, { BusMonitorSection }, { CoverProfileEditor }, { CoverProfileList }, { ProfileCatalogueEditor }, { CalibrationTab }] = [
+const [{ translations }, model, { escapeHtml, normalizeLocale, replacePreservingFocus }, { BusMonitorSection }, { CoverProfileEditor }, { CoverProfileList }, { ProfileCatalogueEditor }, { CalibrationTab }] = [
   "panel-translations.js", "panel-model.js", "panel-dom.js", "panel-bus-monitor.js", "panel-cover-profiles.js",
   "panel-cover-profile-list.js", "panel-profile-catalogue-editor.js", "panel-calibration-tab.js",
 ].map((name) => loaded[name]);
@@ -48,12 +48,15 @@ class MyHomePanel extends HTMLElement {
     this._expandedDevices = new Set();
     this._expandedSecondary = new Set();
     this._expandedGateways = new Set();
+    this._searchCollapsedDevices = new Set();
+    this._searchCollapsedSecondary = new Set();
+    this._toastTimer = null;
     this._categoryMode = "all";
     this._selectedWho = "";
     try {
       const saved = JSON.parse(window.localStorage.getItem(CATEGORY_VIEW_STORAGE_KEY));
       if (["all", "single"].includes(saved?.mode)) this._categoryMode = saved.mode;
-      if (typeof saved?.who === "string" && (/^\d+$/.test(saved.who) || saved.who === model.WHO_UNKNOWN)) this._selectedWho = saved.who;
+      if (typeof saved?.who === "string" && (/^\d+$/.test(saved.who) || [model.WHO_UNKNOWN, model.WHO_GATEWAY].includes(saved.who))) this._selectedWho = saved.who;
     } catch { /* Navigation remains available when browser storage is blocked. */ }
     this._session = 0;
     this._unsubs = [];
@@ -109,7 +112,7 @@ class MyHomePanel extends HTMLElement {
   disconnectedCallback() { this._stop(); }
 
   _t(key) {
-    const language = (this._hass?.language || "en").split("-")[0];
+    const language = String(this._hass?.language || "en").toLowerCase().split(/[-_]/)[0];
     return translations[language]?.[key] || translations.en[key] || key;
   }
 
@@ -158,6 +161,7 @@ class MyHomePanel extends HTMLElement {
     clearInterval(this._timer);
     clearTimeout(this._refreshTimer);
     this._timer = null;
+    this._hideToast();
     this._loading = false;
     this._refreshAgain = false;
     for (const unsub of this._unsubs.splice(0)) unsub();
@@ -198,19 +202,26 @@ class MyHomePanel extends HTMLElement {
     }
   }
 
+  _isPanelUrl(url = new URL(window.location.href)) {
+    const prefix = `/${String(this._panel?.url_path || "myhome").replace(/^\/+|\/+$/g, "")}`;
+    return url.pathname === prefix || url.pathname.startsWith(`${prefix}/`);
+  }
+
   /**
    * Back/Forward to another gateway: the tab's guard first. While it asks, the address goes back to the gateway shown
    * (one entry, the one the browser just left, written again); leaving then goes back to the gateway asked for with
    * the browser's own Back, so the history does not grow. A second Back while the question is open returns to the
-   * gateway shown without asking twice.
+   * gateway shown without asking twice. Non-panel Home Assistant URLs are never rewritten with `?entry_id=`.
    */
   _guardedLocation() {
     const skip = this._popSkip;
     this._popSkip = null;
-    if (skip === "sync") { this._syncGatewayFromUrl(); return; }
     if (skip === "stay") return;
+    const url = new URL(window.location.href);
+    if (!this._isPanelUrl(url)) return;
+    if (skip === "sync") { this._syncGatewayFromUrl(); return; }
     if (this._popAsking) { this._popSkip = "stay"; history.forward(); return; }
-    const url = new URL(window.location.href), entryId = url.searchParams.get("entry_id");
+    const entryId = url.searchParams.get("entry_id");
     const pending = entryId !== this._entryQuery && this._beforeLeave ? this._beforeLeave() : null;
     if (!pending) { this._syncGatewayFromUrl(); return; }
     const back = new URL(url.href);
@@ -218,7 +229,7 @@ class MyHomePanel extends HTMLElement {
     history.pushState(null, "", back.href);
     this._popAsking = Promise.resolve(pending).then((leave) => {
       this._popAsking = null;
-      if (!leave) return;
+      if (!leave || !this.isConnected || !this._isPanelUrl()) return;
       this._popSkip = "sync";
       history.back();
     });
@@ -226,7 +237,9 @@ class MyHomePanel extends HTMLElement {
 
   _syncGatewayFromUrl() {
     if (!this.isConnected) return;
-    const entryId = new URL(window.location.href).searchParams.get("entry_id");
+    const url = new URL(window.location.href);
+    if (!this._isPanelUrl(url)) return;
+    const entryId = url.searchParams.get("entry_id");
     if (this._entryQuery === entryId) return;
     this._entryQuery = entryId;
     this._profileEditor.close(); this._catalogueEditor.close();
@@ -268,7 +281,7 @@ class MyHomePanel extends HTMLElement {
   _buildShell(preserveMonitor = false) {
     this._profileEditor.close(); this._catalogueEditor.close();
     const monitor = preserveMonitor ? this._busMonitor.view : null;
-    const focused = monitor?.shadowRoot.activeElement;
+    const focused = monitor?.shadowRoot?.activeElement;
     if (!monitor) this._removeMonitor();
     const t = (key) => escapeHtml(this._t(key));
     this.shadowRoot.innerHTML = `
@@ -290,10 +303,8 @@ class MyHomePanel extends HTMLElement {
           <p class="muted" id="totals"></p>
         </nav>
         <section id="who-navigation" class="who-navigation" hidden>
+          <p id="category-view-label" class="visually-hidden" aria-live="polite"></p>
           <nav id="who-buttons" class="who-buttons" aria-label="${t("whoCategory")}"></nav>
-          <div class="who-toolbar"><p id="category-view-label" class="visually-hidden" aria-live="polite"></p>
-            <button type="button" data-action="toggle-category-view" aria-controls="items"></button>
-          </div>
         </section>
         <div class="filters" id="filters">
           <label>${t("searchShort")}<input id="search" type="search" aria-label="${t("search")}" placeholder="${t("searchPlaceholder")}" value="${escapeHtml(this._filters.query)}"></label>
@@ -303,7 +314,7 @@ class MyHomePanel extends HTMLElement {
         <section id="items" class="who-groups"></section>
         <p class="muted" id="discovery-help">${t("discoveryHelp")}</p>
         <section id="monitor" hidden></section>
-        <p id="toast" class="muted" role="status"></p>
+        <p id="toast" class="muted" role="status" popover="manual"></p>
       </main><div id="dialog-host"></div>`;
     if (monitor) {
       this.shadowRoot.getElementById("monitor").append(monitor);
@@ -315,6 +326,10 @@ class MyHomePanel extends HTMLElement {
         const field = event.target, pending = key !== "query" && this._beforeLeave ? this._beforeLeave() : null;
         if (pending && !(await pending)) { field.value = this._filters[key]; return; }
         this._filters[key] = field.value;
+        if (key === "query") {
+          this._searchCollapsedDevices.clear();
+          this._searchCollapsedSecondary.clear();
+        }
         this._renderContent();
       });
     }
@@ -325,6 +340,7 @@ class MyHomePanel extends HTMLElement {
   _selectGateway(entryId) {
     if (entryId === this._entryId || !this._data?.gateways.some((item) => item.entry_id === entryId)) return;
     this._profileEditor.close(); this._catalogueEditor.close();
+    this._removeMonitor();
     this._entryId = entryId;
     this._selectedInitially = true;
     const url = new URL(window.location.href);
@@ -382,6 +398,7 @@ class MyHomePanel extends HTMLElement {
   }
 
   _whoLabel(who) {
+    if (who === model.WHO_GATEWAY) return this._t("whoGateway");
     if (who === model.WHO_UNKNOWN) return this._t("whoUnknown");
     const key = `who_${who}`;
     const label = this._t(key);
@@ -409,17 +426,21 @@ class MyHomePanel extends HTMLElement {
     root.getElementById("who-navigation").hidden = !groups.length;
     const all = this._categoryMode === "all";
     root.getElementById("category-view-label").textContent = all ? this._t("allWhoCategories") : this._whoLabel(this._selectedWho);
-    const toggle = root.querySelector('[data-action="toggle-category-view"]');
-    toggle.setAttribute("aria-pressed", String(all));
-    toggle.setAttribute("title", this._t(all ? "showSelectedCategory" : "showAllCategories"));
-    toggle.innerHTML = `<ha-icon icon="mdi:layers-outline" aria-hidden="true"></ha-icon><span>${escapeHtml(this._t(all ? "allWhoCategories" : "selectedCategory"))}</span>`;
     const nav = root.getElementById("who-buttons");
-    const buttons = groups.map(([who, members]) => {
+    const allMembers = groups.flatMap(([, members]) => members);
+    const allCount = this._inventoryCount(allMembers);
+    const allButton = `<button type="button" class="who-pill-all" data-action="select-who" data-who="all" aria-pressed="${all}" aria-controls="items" title="${escapeHtml(allCount ? `${this._t("allWhoCategories")} · ${allCount}` : this._t("allWhoCategories"))}"><ha-icon icon="mdi:layers-outline" aria-hidden="true"></ha-icon><span class="who-label">${escapeHtml(this._t("whoAll"))}</span><span class="count" aria-label="${escapeHtml(allCount)}">${allMembers.length}</span></button>`;
+    const buttons = allButton + groups.map(([who, members]) => {
       const shortKey = { "1": "light", "2": "cover", "4": "climate" }[who];
       const known = this._t(`who_${who}`) !== `who_${who}`;
-      const label = shortKey ? this._t(shortKey) : who === model.WHO_UNKNOWN ? this._t("whoUnknown") : known ? this._t(`who_${who}`) : `WHO ${who}`;
-      const icon = { "0": "mdi:movie-open-outline", "1": "mdi:lightbulb-outline", "2": "mdi:window-shutter", "3": "mdi:power-plug-outline", "4": "mdi:thermometer", "5": "mdi:shield-home-outline", "13": "mdi:router-network", "16": "mdi:speaker", "18": "mdi:lightning-bolt", "25": "mdi:gesture-tap-button" }[who] || "mdi:shape-outline";
-      return `<button type="button" data-action="select-who" data-who="${escapeHtml(who)}" aria-pressed="${!all && who === this._selectedWho}" aria-controls="items" title="${escapeHtml(this._inventoryCount(members))}"><ha-icon icon="${icon}" aria-hidden="true"></ha-icon><span class="who-label">${escapeHtml(label)}${who !== model.WHO_UNKNOWN && (known || shortKey) ? `<span class="who-code"> · WHO ${escapeHtml(who)}</span>` : ""}</span><span class="count" aria-label="${escapeHtml(this._inventoryCount(members))}">${members.length}</span></button>`;
+      const isSpecial = who === model.WHO_UNKNOWN || who === model.WHO_GATEWAY;
+      const label = shortKey ? this._t(shortKey)
+        : who === model.WHO_GATEWAY ? this._t("whoGateway")
+          : who === model.WHO_UNKNOWN ? this._t("whoUnknown")
+            : known ? this._t(`who_${who}`) : `WHO ${who}`;
+      const icon = who === model.WHO_GATEWAY ? "mdi:router-network"
+        : { "0": "mdi:movie-open-outline", "1": "mdi:lightbulb-outline", "2": "mdi:window-shutter", "3": "mdi:power-plug-outline", "4": "mdi:thermometer", "5": "mdi:shield-home-outline", "13": "mdi:router-network", "16": "mdi:speaker", "18": "mdi:lightning-bolt", "25": "mdi:gesture-tap-button" }[who] || "mdi:shape-outline";
+      return `<button type="button" data-action="select-who" data-who="${escapeHtml(who)}" aria-pressed="${!all && who === this._selectedWho}" aria-controls="items" title="${escapeHtml(this._inventoryCount(members))}"><ha-icon icon="${icon}" aria-hidden="true"></ha-icon><span class="who-label">${escapeHtml(label)}${!isSpecial && (known || shortKey) ? `<span class="who-code"> · WHO ${escapeHtml(who)}</span>` : ""}</span><span class="count" aria-label="${escapeHtml(this._inventoryCount(members))}">${members.length}</span></button>`;
     }).join("");
     // Keep keyboard focus and horizontal position when registry updates rebuild buttons.
     if (nav.innerHTML !== buttons) {
@@ -431,6 +452,8 @@ class MyHomePanel extends HTMLElement {
     }
   }
 
+  _hasActiveSearch() { return Boolean(this._filters.query.trim()); }
+
   _renderContent() {
     if (!this._data) return;
     const root = this.shadowRoot;
@@ -440,9 +463,12 @@ class MyHomePanel extends HTMLElement {
     root.getElementById("filters").hidden = isBus || !this._data.gateways.length;
     root.getElementById("discovery-help").hidden = isBus || !this._data.gateways.length;
     root.getElementById("items").hidden = isBus;
-    root.getElementById("monitor").hidden = !isBus;
+    const monitor = root.getElementById("monitor");
+    if (this._busMonitor.setVisible) this._busMonitor.setVisible(monitor, isBus);
+    else monitor.hidden = !isBus;
     if (isBus) { this._profileEditor.close(); this._catalogueEditor.close(); this._profileList.clear(); this._calibrationTab.clear(); this._renderMonitor(); return; }
-    this._removeMonitor();
+    const selectedGateway = this._data.gateways.find((item) => item.entry_id === this._entryId);
+    if (!this._data.gateways.length || !selectedGateway?.monitor_available) this._removeMonitor();
     if (!this._data.gateways.length) {
       this._profileList.clear(); this._calibrationTab.clear();
       root.getElementById("items").innerHTML = this._empty(this._t("noGateways"), this._t("noGatewaysHelp"));
@@ -453,11 +479,12 @@ class MyHomePanel extends HTMLElement {
       scope.gateways.some((gateway) => gateway.entry_id === entryId)
       && !scope.entities.some((entity) => entity.device_id === device.id && entity.entry_id === entryId)),
     })).filter((device) => device.entry_ids.length);
-    const groups = model.groupByWho([...scope.entities, ...emptyDevices]);
-    // A selected profile or calibration view must also work on gateways without registered covers.
-    if (this._coverView !== "devices" && !groups.some(([who]) => who === "2")) {
+    const groups = model.groupByWho([...scope.entities, ...emptyDevices], scope.gateways);
+    const hasStoredProfiles = scope.gateways.some((gateway) => Boolean(gateway.has_cover_profiles));
+    // Keep WHO 2 reachable when profiles/calibration is active or stored cover profiles exist on a zero-cover gateway.
+    if ((this._coverView !== "devices" || hasStoredProfiles) && !groups.some(([who]) => who === "2")) {
       groups.push(["2", []]);
-      groups.sort(([a], [b]) => a === model.WHO_UNKNOWN ? 1 : b === model.WHO_UNKNOWN ? -1 : Number(a) - Number(b));
+      groups.sort(([a], [b]) => model.compareWho(a, b));
     }
     this._renderCategoryNavigation(groups);
     const filters = { ...this._filters, who: this._categoryMode === "single" ? this._selectedWho : "" };
@@ -466,12 +493,16 @@ class MyHomePanel extends HTMLElement {
       ...model.filterItems(this._data, { ...scope, devices: emptyDevices, entities: [] }, "devices", filters, this._hass),
     ];
     items.sort((a, b) => this._itemName(a).localeCompare(this._itemName(b)));
-    const visibleGroups = model.groupByWho(items);
-    // Keep WHO 2 navigation available when a profile-name filter matches no device.
+    const visibleGroups = model.groupByWho(items, scope.gateways);
+    // Keep WHO 2 navigation available for profiles/calibration (or cold-start zero-cover stored profiles) when cover-compatible.
     const hasCovers = groups.some(([who]) => who === "2");
-    if (hasCovers && (!filters.who || filters.who === "2") && !visibleGroups.some(([who]) => who === "2")) {
+    const keepWho2 = (this._coverView !== "devices" || (hasStoredProfiles && !this._hasActiveSearch() && !filters.area))
+      && hasCovers
+      && (!filters.who || filters.who === "2")
+      && (!filters.category || filters.category === "cover");
+    if (keepWho2 && !visibleGroups.some(([who]) => who === "2")) {
       visibleGroups.push(["2", []]);
-      visibleGroups.sort(([a], [b]) => a === model.WHO_UNKNOWN ? 1 : b === model.WHO_UNKNOWN ? -1 : Number(a) - Number(b));
+      visibleGroups.sort(([a], [b]) => model.compareWho(a, b));
     }
     const previousProfileHost = root.getElementById("cover-profile-list");
     const profileFocus = previousProfileHost?.contains(root.activeElement) ? root.activeElement : null;
@@ -482,7 +513,7 @@ class MyHomePanel extends HTMLElement {
     // then clamps the scroll to the top: where the page and its scrolling boxes stood is put back after the swap.
     const scrolled = previousCalibrationHost ? scrollPositions(previousCalibrationHost) : null;
     replacePreservingFocus(root.getElementById("items"), visibleGroups.map(([who, members]) => `
-      <section class="who-group" data-who="${escapeHtml(who)}" aria-labelledby="who-title-${escapeHtml(who)}">
+      <section class="who-group${who === model.WHO_GATEWAY ? " gateway-hub-group" : ""}" data-who="${escapeHtml(who)}" aria-labelledby="who-title-${escapeHtml(who)}">
         <div class="who-heading"><h2 id="who-title-${escapeHtml(who)}">${escapeHtml(this._whoLabel(who))}</h2>
           <span class="count">${escapeHtml(this._inventoryCount(members))}</span>
           ${who === "2" ? `<nav class="cover-view-tabs" aria-label="${escapeHtml(this._t("profileViewLabel"))}">
@@ -526,6 +557,7 @@ class MyHomePanel extends HTMLElement {
   }
 
   _entityGroup({ device, entryId, entities }, scope, who) {
+    const isGatewayGroup = who === model.WHO_GATEWAY || model.isGatewayItem(device, scope.gateways);
     const firstAddress = entities[0]?.address || (!entities.length && device?.address);
     const sharedAddress = device && firstAddress && entities.every((entity) =>
       ["raw", "a", "pl", "interface"].every((key) => entity.address?.[key] === firstAddress[key])) ? firstAddress : null;
@@ -533,49 +565,56 @@ class MyHomePanel extends HTMLElement {
     const gateway = scope.gateways.length > 1 && scope.gateways.find((gateway) => gateway.entry_id === entryId)?.title;
     const key = JSON.stringify([entryId, device?.id || null]);
     const listId = escapeHtml(`device-entities-${encodeURIComponent(JSON.stringify([key, who]))}`);
-    const expanded = this._expandedDevices.has(key);
+    const searching = this._hasActiveSearch();
+    const expanded = searching ? !this._searchCollapsedDevices.has(key) : this._expandedDevices.has(key);
     const secondaryKey = JSON.stringify([key, who]);
     const secondaryId = `${listId}-secondary`;
-    const secondaryExpanded = this._expandedSecondary.has(secondaryKey);
+    const secondaryExpanded = searching ? !this._searchCollapsedSecondary.has(secondaryKey) : this._expandedSecondary.has(secondaryKey);
     const isSecondary = (entity) => entity.domain === "button" || ["config", "diagnostic"].includes(entity.entity_category);
-    const primary = entities.filter((entity) => !isSecondary(entity));
-    const secondary = entities.filter(isSecondary);
-    return `<section class="device-group" data-device="${escapeHtml(device?.id || "")}" data-entry="${escapeHtml(entryId)}">
+    const primary = isGatewayGroup ? entities : entities.filter((entity) => !isSecondary(entity));
+    const secondary = isGatewayGroup ? [] : entities.filter(isSecondary);
+    const headerStates = primary.filter((entity) => entity.domain !== "button");
+    return `<section class="device-group${isGatewayGroup ? " is-gateway-hub" : ""}" data-device="${escapeHtml(device?.id || "")}" data-entry="${escapeHtml(entryId)}">
       <header class="device-group-header"><button class="device-group-title" data-action="toggle-device" data-group="${escapeHtml(key)}" aria-expanded="${expanded}" aria-controls="${listId}"><ha-icon class="device-chevron" icon="mdi:chevron-down" aria-hidden="true"></ha-icon><span class="device-label">
         <span class="device-name">${escapeHtml(device ? this._itemName(device) : this._t("unassignedEntities"))}</span>
         ${area || gateway ? `<span class="muted">${escapeHtml([area, gateway].filter(Boolean).join(" · "))}</span>` : ""}
       </span><span class="count">${entities.length} ${escapeHtml(this._t("entities"))}</span></button>
       ${device ? `<div class="device-actions"><button class="icon-button" data-action="edit-device" data-id="${escapeHtml(device.id)}" title="${escapeHtml(this._t("edit"))}" aria-label="${escapeHtml(this._t("edit"))}: ${escapeHtml(this._itemName(device))}"><ha-icon icon="mdi:pencil-outline" aria-hidden="true"></ha-icon></button><a class="button icon-button" href="${escapeHtml(deviceUrl(device.id))}" title="${escapeHtml(this._t("openDevice"))}" aria-label="${escapeHtml(this._t("openDevice"))}: ${escapeHtml(this._itemName(device))}"><ha-icon icon="mdi:open-in-new" aria-hidden="true"></ha-icon></a></div>` : ""}
-      ${device && primary.length ? `<div class="device-states">${primary.map((entity) => `<span class="device-state" title="${escapeHtml(this._itemName(entity))}">
-          ${primary.length > 1 ? `<span class="device-state-name">${escapeHtml(this._itemName(entity))}:</span>` : ""}
+      ${device && headerStates.length ? `<div class="device-states">${headerStates.map((entity) => `<span class="device-state" title="${escapeHtml(this._itemName(entity))}">
+          ${headerStates.length > 1 ? `<span class="device-state-name">${escapeHtml(this._itemName(entity))}:</span>` : ""}
           <span data-state="${escapeHtml(entity.entity_id)}" aria-label="${escapeHtml(this._t("state"))}: ${escapeHtml(this._itemName(entity))}"></span>
         </span>`).join("")}</div>` : ""}
-      ${sharedAddress ? this._addressDetails({ address: sharedAddress }) : !entities.length && device ? this._addressDetails(device) : ""}</header>
-      <div class="entity-list" id="${listId}" ${expanded ? "" : "hidden"}>${primary.map((entity) => this._entityRow(entity, device, sharedAddress)).join("")}
-        ${secondary.length ? `<section class="secondary-entities" aria-label="${escapeHtml(this._t("secondaryEntities"))}"><button class="secondary-toggle" data-action="toggle-secondary" data-group="${escapeHtml(secondaryKey)}" aria-expanded="${secondaryExpanded}" aria-controls="${secondaryId}"><ha-icon icon="mdi:chevron-right" aria-hidden="true"></ha-icon><span>${escapeHtml(this._t("secondaryEntities"))} · ${secondary.length}</span></button><div class="secondary-grid" id="${secondaryId}" ${secondaryExpanded ? "" : "hidden"}>${secondary.map((entity) => this._entityRow(entity, device, sharedAddress, true)).join("")}</div></section>` : ""}
+      ${sharedAddress ? this._addressDetails({ address: sharedAddress }) : !entities.length && device && !isGatewayGroup ? this._addressDetails(device) : ""}</header>
+      <div class="entity-list" id="${listId}" ${expanded ? "" : "hidden"}>${primary.map((entity) => this._entityRow(entity, device, sharedAddress, false, isGatewayGroup, scope.gateways)).join("")}
+        ${secondary.length ? `<section class="secondary-entities" aria-label="${escapeHtml(this._t("secondaryEntities"))}"><button class="secondary-toggle" data-action="toggle-secondary" data-group="${escapeHtml(secondaryKey)}" aria-expanded="${secondaryExpanded}" aria-controls="${secondaryId}"><ha-icon icon="mdi:chevron-right" aria-hidden="true"></ha-icon><span>${escapeHtml(this._t("secondaryEntities"))} · ${secondary.length}</span></button><div class="secondary-grid" id="${secondaryId}" ${secondaryExpanded ? "" : "hidden"}>${secondary.map((entity) => this._entityRow(entity, device, sharedAddress, true, isGatewayGroup, scope.gateways)).join("")}</div></section>` : ""}
         ${!entities.length ? `<p class="muted no-entities">${escapeHtml(this._t("noEntities"))}</p>` : ""}</div>
     </section>`;
   }
 
-  _entityRow(item, device, sharedAddress, secondary = false) {
+  _entityRow(item, device, sharedAddress, secondary = false, isGatewayGroup = false, gateways = null) {
     const t = (key) => escapeHtml(this._t(key));
     const id = escapeHtml(item.entity_id);
     const areaId = model.effectiveArea(item, this._data.devices);
     const area = this._data.areas.find((area) => area.id === areaId)?.name || this._t("noArea");
     const name = escapeHtml(this._itemName(item));
     const isButton = item.domain === "button";
+    const isGatewayEntity = isGatewayGroup || model.isGatewayItem(item, gateways ?? this._scope().gateways);
+    const { restored, unavailable } = model.entityAvailability(item, this._hass);
+    const showUnavailableBadge = unavailable && isButton;
     const icon = escapeHtml(item.icon || this._hass?.states?.[item.entity_id]?.attributes?.icon || {
       light: "mdi:lightbulb-outline", cover: "mdi:window-shutter", climate: "mdi:thermometer",
       sensor: "mdi:gauge", binary_sensor: "mdi:checkbox-marked-circle-outline", switch: "mdi:toggle-switch-outline",
       button: "mdi:gesture-tap-button", number: "mdi:numeric", select: "mdi:format-list-bulleted",
     }[item.domain] || "mdi:circle-outline");
-    return `<article class="item-card entity-row${secondary ? " entity-secondary" : ""}${isButton ? " is-button" : ""}"><div class="entity-info">
+    return `<article class="item-card entity-row${secondary ? " entity-secondary" : ""}${isButton ? " is-button" : ""}${restored ? " is-restored" : ""}${unavailable ? " is-unavailable" : ""}" data-entity="${id}"><div class="entity-info">
       <h4>${secondary ? `<button class="secondary-name" data-action="details" data-id="${id}" title="${name} · ${id}" aria-label="${t("details")}: ${name}">${name}</button>` : `<ha-icon icon="${icon}" aria-hidden="true"></ha-icon><span>${name}</span>`}</h4>
       <div class="chips">
         ${!device || areaId !== (device.area_id || "") ? `<span class="chip">${escapeHtml(area)}</span>` : ""}
         ${item.disabled_by ? `<span class="badge">${t("disabled")}</span>` : ""}
-        ${item.hidden_by ? `<span class="chip">${t("hidden")}</span>` : ""}</div>
-      ${sharedAddress ? "" : this._addressDetails(item)}</div>
+        ${item.hidden_by ? `<span class="chip">${t("hidden")}</span>` : ""}
+        ${restored ? `<span class="badge restored">${t("restored")}</span>` : ""}
+        ${showUnavailableBadge ? `<span class="badge unavailable">${t("unavailable")}</span>` : ""}</div>
+      ${sharedAddress || (isGatewayEntity && !item.address) ? "" : this._addressDetails(item)}</div>
       ${isButton ? "" : `<p class="state" data-state="${id}" aria-label="${t("state")}"></p>`}
       ${item.domain === "climate" ? `<dl class="climate-temperatures" data-climate="${id}" hidden><div data-temperature="current" hidden><dt>${t("climateCurrentTemperature")}</dt><dd></dd></div><div data-temperature="target" hidden><dt>${t("climateSetpoint")}</dt><dd></dd></div></dl>` : ""}
       <div class="actions"><button data-action="edit-entity" data-id="${id}" aria-label="${t("edit")}: ${name}" title="${t("edit")}: ${name}">${secondary ? '<ha-icon icon="mdi:pencil-outline" aria-hidden="true"></ha-icon>' : t("edit")}</button>
@@ -587,7 +626,9 @@ class MyHomePanel extends HTMLElement {
     if (entity?.domain !== "climate" || entity.disabled_by || !state || ["unavailable", "unknown"].includes(state.state)) return {};
     const attrs = state.attributes || {};
     const unit = attrs.unit_of_measurement || this._hass.config?.unit_system?.temperature || "";
-    const numbers = new Intl.NumberFormat(this._hass.locale?.language || this._hass.language || "en", { maximumFractionDigits: 20, useGrouping: false });
+    let numbers;
+    try { numbers = new Intl.NumberFormat(normalizeLocale(this._hass.locale?.language || this._hass.language), { maximumFractionDigits: 20, useGrouping: false }); }
+    catch { numbers = new Intl.NumberFormat("en", { maximumFractionDigits: 20, useGrouping: false }); }
     const temperature = (value) => `${numbers.format(value)}${unit ? ` ${unit}` : ""}`;
     return {
       current: Number.isFinite(attrs.current_temperature) ? temperature(attrs.current_temperature) : "",
@@ -645,6 +686,53 @@ class MyHomePanel extends HTMLElement {
       element.textContent = attrs?.cover_profile_pending ? this._t("profilePending")
         : attrs?.cover_profile || (attrs?.travel_time != null ? this._t("profileDefault") : "");
     }
+    for (const row of this.shadowRoot.querySelectorAll(".entity-row[data-entity]")) {
+      const entity = this._data.entities.find((item) => item.entity_id === row.dataset.entity);
+      if (!entity) continue;
+      const { restored, unavailable } = model.entityAvailability(entity, this._hass);
+      row.classList.toggle("is-restored", restored);
+      row.classList.toggle("is-unavailable", unavailable);
+      const chips = row.querySelector(".chips");
+      if (!chips) continue;
+      this._syncStatusBadge(chips, "restored", restored, this._t("restored"));
+      this._syncStatusBadge(chips, "unavailable", unavailable && entity.domain === "button", this._t("unavailable"));
+    }
+  }
+
+  _syncStatusBadge(chips, kind, present, label) {
+    const existing = chips.querySelector(`.badge.${kind}`);
+    if (present) {
+      if (existing) {
+        if (existing.textContent !== label) existing.textContent = label;
+      } else {
+        const badge = document.createElement("span");
+        badge.className = `badge ${kind}`;
+        badge.textContent = label;
+        chips.append(badge);
+      }
+    } else if (existing) {
+      existing.remove();
+    }
+  }
+
+  _hideToast() {
+    clearTimeout(this._toastTimer);
+    this._toastTimer = null;
+    const toast = this.shadowRoot.getElementById("toast");
+    if (!toast) return;
+    try { toast.hidePopover?.(); } catch { /* Popover may already be closed or unsupported. */ }
+    toast.replaceChildren();
+  }
+
+  _scheduleToastDismiss() {
+    const toast = this.shadowRoot.getElementById("toast");
+    if (toast?.textContent) {
+      // Promote above Top-Layer modal dialogs (e.g., CoverProfileEditor stays open on save).
+      try { toast.hidePopover?.(); } catch { /* Not open yet. */ }
+      try { toast.showPopover?.(); } catch { /* Popover API unsupported in older browsers or JSDOM. */ }
+    }
+    clearTimeout(this._toastTimer);
+    this._toastTimer = setTimeout(() => this._hideToast(), 4000);
   }
 
   _stateTone(entity, state) {
@@ -670,7 +758,7 @@ class MyHomePanel extends HTMLElement {
     this._profileEditor.open({
       host: this.shadowRoot.getElementById("dialog-host"), hass: this._hass, entity,
       t: (key) => this._t(key),
-      onSaved: (message) => { this.shadowRoot.getElementById("toast").textContent = message; this._refresh(); },
+      onSaved: (message) => { this.shadowRoot.getElementById("toast").textContent = message; this._scheduleToastDismiss(); this._refresh(); },
       onWizard: (target) => this._openCalibrationWizard(target),
     });
   }
@@ -716,7 +804,11 @@ class MyHomePanel extends HTMLElement {
     if (target.dataset.view) return target.dataset.view !== this._view;
     if (action === "select-gateway") return target.dataset.id !== this._entryId;
     if (action === "cover-view") return target.dataset.id !== this._coverView;
-    return action === "select-who" || action === "toggle-category-view";
+    if (action === "select-who") {
+      const who = target.dataset.who;
+      return who === "all" ? this._categoryMode !== "all" : (this._categoryMode !== "single" || this._selectedWho !== who);
+    }
+    return false;
   }
 
   _onClick(event) {
@@ -753,7 +845,7 @@ class MyHomePanel extends HTMLElement {
         entryId: target.dataset.entry, profileId: target.dataset.id, action: target.dataset.operation,
         entities: this._data.entities, addressDetails: (entity) => this._addressDetails(entity),
         t: (key) => this._t(key), onSaved: () => { this._profileList.refresh();
-          this.shadowRoot.getElementById("toast").textContent = this._t("saved"); } });
+          this.shadowRoot.getElementById("toast").textContent = this._t("saved"); this._scheduleToastDismiss(); } });
     } else if (target.dataset.action === "cover-view") {
       this._coverView = target.dataset.id;
       this._renderContent();
@@ -766,8 +858,13 @@ class MyHomePanel extends HTMLElement {
     } else if (target.dataset.action === "toggle-device") {
       const expanded = target.getAttribute("aria-expanded") !== "true";
       const key = target.dataset.group;
-      if (expanded) this._expandedDevices.add(key);
-      else this._expandedDevices.delete(key);
+      if (this._hasActiveSearch()) {
+        if (expanded) this._searchCollapsedDevices.delete(key);
+        else this._searchCollapsedDevices.add(key);
+      } else {
+        if (expanded) this._expandedDevices.add(key);
+        else this._expandedDevices.delete(key);
+      }
       for (const button of this.shadowRoot.querySelectorAll('[data-action="toggle-device"]')) {
         if (button.dataset.group !== key) continue;
         button.setAttribute("aria-expanded", String(expanded));
@@ -776,17 +873,27 @@ class MyHomePanel extends HTMLElement {
     } else if (target.dataset.action === "toggle-secondary") {
       const expanded = target.getAttribute("aria-expanded") !== "true";
       const key = target.dataset.group;
-      if (expanded) this._expandedSecondary.add(key);
-      else this._expandedSecondary.delete(key);
+      if (this._hasActiveSearch()) {
+        if (expanded) this._searchCollapsedSecondary.delete(key);
+        else this._searchCollapsedSecondary.add(key);
+      } else {
+        if (expanded) this._expandedSecondary.add(key);
+        else this._expandedSecondary.delete(key);
+      }
       target.setAttribute("aria-expanded", String(expanded));
       this.shadowRoot.getElementById(target.getAttribute("aria-controls")).hidden = !expanded;
     } else if (target.dataset.action === "select-who") {
-      this._setCategoryView("single", target.dataset.who);
-    } else if (target.dataset.action === "toggle-category-view") {
-      this._setCategoryView(this._categoryMode === "all" ? "single" : "all");
+      if (target.dataset.who === "all") this._setCategoryView("all", "");
+      else this._setCategoryView("single", target.dataset.who);
     } else if (target.dataset.action === "refresh") {
       this._refresh();
-      if (this._view === "bus" && !this._busMonitor.card) { this._removeMonitor(); this._renderMonitor(); }
+      const hasMonitorView = this._busMonitor.hasView
+        ? this._busMonitor.hasView()
+        : Boolean(this._busMonitor.view?.isConnected);
+      if (this._view === "bus") {
+        if (hasMonitorView) this._busMonitor.reconnect?.();
+        else { this._removeMonitor(); this._renderMonitor(); }
+      }
     } else if (target.dataset.action === "cover-profile") {
       this._openCoverProfile(target.dataset.id);
     } else if (target.dataset.action?.startsWith("edit-")) {
@@ -841,6 +948,7 @@ class MyHomePanel extends HTMLElement {
         });
         dialog.close();
         this.shadowRoot.getElementById("toast").textContent = this._t("saved");
+        this._scheduleToastDismiss();
         await this._refresh();
       } catch (error) {
         const message = host.querySelector("#save-error");

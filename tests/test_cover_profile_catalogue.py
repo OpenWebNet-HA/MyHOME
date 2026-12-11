@@ -8,6 +8,7 @@ import voluptuous as vol
 from aiohttp.resolver import ThreadedResolver
 from homeassistant.core import CoreState
 from homeassistant.exceptions import Unauthorized
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.storage import Store
 from pytest_socket import socket_enabled  # noqa: F401
 
@@ -101,13 +102,37 @@ async def test_rename_retains_evidence_and_unused_profile_can_be_edited(hass, ca
     assert cat.store.data['profiles'][new_id]['provenance'] == previous['provenance']
 
 
-@pytest.mark.parametrize('orphan', [False, True])
-async def test_delete_rejects_live_and_orphan_associations(hass, catalogue, orphan):
+@pytest.mark.parametrize('mode', ['active', 'offline_enabled', 'disabled', 'orphan'])
+async def test_delete_protects_registered_covers_and_prunes_removed_orphans(hass, catalogue, mode):
     cat = catalogue
-    if orphan:
-        cat.store.data['assignments'] = {'removed-cover': cat.profile_id}
-    with pytest.raises(ProfileError, match='profile_in_use'):
-        await manage_profile(hass, request(cat, 'delete'))
+    if mode == 'offline_enabled':
+        cat.store.covers.clear()
+        with pytest.raises(ProfileError, match='profile_in_use'):
+            await manage_profile(hass, request(cat, 'delete'))
+        return
+    if mode == 'active':
+        with pytest.raises(ProfileError, match='profile_in_use'):
+            await manage_profile(hass, request(cat, 'delete'))
+        return
+    if mode == 'disabled':
+        registry = er.async_get(hass)
+        for record in cat.plant.records[:2]:
+            registry.async_update_entity(record.entity_id, disabled_by=er.RegistryEntryDisabler.USER)
+        with pytest.raises(ProfileError, match='profile_in_use'):
+            await manage_profile(hass, request(cat, 'delete'))
+        return
+    cat.store.data['assignments'] = {'removed-cover': cat.profile_id}
+    cat.store.data['covers']['removed-cover'] = {'overrides': {}, 'check_cm': 0.5}
+    before = copy.deepcopy(cat.store.data)
+    with patch.object(cat.store.store, 'async_save', side_effect=OSError('full')):
+        with pytest.raises(OSError, match='full'):
+            await manage_profile(hass, request(cat, 'delete'))
+    assert cat.store.data == before
+    result = await manage_profile(hass, request(cat, 'delete'))
+    assert result['revision'] == before['revision'] + 1
+    assert cat.profile_id not in cat.store.data['profiles']
+    assert cat.store.data['assignments'] == {}
+    assert 'removed-cover' not in cat.store.data['covers']
 
 
 @pytest.mark.parametrize('action', ['duplicate', 'update', 'delete'])
@@ -130,7 +155,7 @@ async def test_disk_failure_does_not_publish_revision_or_runtime_changes(hass, c
 @pytest.mark.parametrize('extra,code', [
     ({'entry_id': 'missing'}, 'target_not_found'), ({'revision': -1}, 'revision_conflict'),
     ({'profile_id': 'missing'}, 'profile_not_found'), ({'action': 'unsafe'}, 'invalid_profile'),
-    ({'profile': {}}, 'invalid_profile'),
+    ({'action': 'unlink'}, 'invalid_profile'), ({'profile': {}}, 'invalid_profile'),
 ])
 async def test_invalid_scope_revision_profile_and_payload(hass, catalogue, extra, code):
     with pytest.raises(ProfileError, match=code):
@@ -211,6 +236,8 @@ async def test_real_websocket_validation_and_persistence(hass, catalogue, hass_w
     assert (await client.receive_json())['error']['code'] == 'invalid_format'
     await client.send_json({'id': 3, 'type': WS_MANAGE, **request(catalogue, 'delete', profile_id=copy_id)})
     assert (await client.receive_json())['success']
+    await client.send_json({'id': 4, 'type': WS_MANAGE, **request(catalogue, 'unlink')})
+    assert (await client.receive_json())['error']['code'] == 'invalid_format'
     await client.close()
 
 

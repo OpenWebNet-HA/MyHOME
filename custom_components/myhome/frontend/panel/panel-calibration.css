@@ -1991,3 +1991,19 @@ details.cal-fold.is-closing[open] > summary .cal-help-chevron { transform: none;
 /* The wizard's scrollers that lacked it keep their scroll to themselves at their ends, as the others: the
    page under the overlay never moves (the scrim's wheel: `holdScrimScroll`). */
 :is(.wiz-sheet-card, .cal-flow .wiz .wiz-steps) { overscroll-behavior: contain; }
+/* WCAG AA contrast for accent/success calibration chips, tabs, and links (including :hover states) on HA's default light and dark themes. */
+.cal-chip[aria-pressed="true"],
+.cal-current-chip,
+.cal-badge:is([data-status="calibrated"], [data-status="basic"], [data-status="profile"]),
+.cal-profile-chip,
+.cal-disclosure summary,
+.cal-disclosure-toggle,
+:is(.wiz-action.link, .wiz-action.text, .wiz-link, .wiz-more-toggle, .cal-disclosure-toggle):hover:not(:disabled),
+[data-theme="dark"] :is(.wiz-action.link, .wiz-action.text, .wiz-link, .wiz-more-toggle, .cal-disclosure-toggle):hover:not(:disabled),
+.cal-tab .cal-page .cal-page-tabs button[aria-selected="true"],
+.cal-tab .cal-page .cal-page-tabs button[aria-selected="true"]:hover,
+.cal-entry .cal-choice-title,
+.cal-tab .cal-page .cal-answer > button.cal-answer-change,
+.cal-tab .cal-page button.cal-user-link { color: var(--panel-accent-text); }
+.cal-chip[aria-pressed="true"] .count { background: color-mix(in srgb, var(--panel-accent) 16%, var(--panel-surface)); color: var(--panel-accent-text); }
+.cal-badge[data-status="verified"]:not([data-tone="warning"]) { color: var(--panel-success-text); }

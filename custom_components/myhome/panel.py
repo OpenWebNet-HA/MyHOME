@@ -16,9 +16,20 @@ import voluptuous as vol
 from homeassistant.components import frontend, panel_custom, websocket_api
 from homeassistant.components.http.server import StaticPathConfig
 from homeassistant.components.websocket_api.connection import ActiveConnection
-from homeassistant.components.websocket_api.decorators import require_admin, websocket_command
+from homeassistant.components.websocket_api.decorators import (
+    async_response,
+    require_admin,
+    websocket_command,
+)
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
-from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME, CONF_PORT
+from homeassistant.const import (
+    ATTR_RESTORED,
+    CONF_HOST,
+    CONF_MAC,
+    CONF_NAME,
+    CONF_PORT,
+    STATE_UNAVAILABLE,
+)
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
@@ -26,7 +37,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.storage import Store
 
 from .const import CONF_FIRMWARE, DOMAIN, INTEGRATION_VERSION, is_apl_address
-from .cover_profiles import register_api
+from .cover_profiles import async_has_cover_profiles, cached_has_profiles, register_api
 from .data import get_runtime_data
 from .typing_compat import as_any
 
@@ -99,6 +110,32 @@ async def async_set_panel_sidebar(hass: HomeAssistant, visible: bool) -> None:
             )
 
 
+def _normalize_mac(value: str) -> str:
+    """Normalize MAC-like identifiers by stripping separators and lowercasing."""
+    return re.sub(r"[:.\-]", "", value).lower()
+
+
+def _is_gateway_device(
+    device: dr.DeviceEntry, mac: str | None, runtime_device_id: str | None
+) -> bool:
+    """Identify a gateway hub device even when its config entry is offline."""
+    if runtime_device_id is not None and device.id == runtime_device_id:
+        return True
+    normalized_mac = _normalize_mac(str(mac)) if mac else ""
+    if not normalized_mac:
+        return False
+    if any(
+        domain == DOMAIN and _normalize_mac(str(identifier)) == normalized_mac
+        for domain, identifier in device.identifiers
+    ):
+        return True
+    return any(
+        kind in {dr.CONNECTION_NETWORK_MAC, dr.CONNECTION_ZIGBEE}
+        and _normalize_mac(str(value)) == normalized_mac
+        for kind, value in device.connections
+    )
+
+
 def _device_metadata(
     identifiers: set[tuple[str, str]], mac: str | None
 ) -> tuple[str | None, dict[str, str | None] | None]:
@@ -110,7 +147,7 @@ def _device_metadata(
     """
     if not mac:
         return None, None
-    normalized_mac = re.sub(r"[:.\-]", "", mac).lower()
+    normalized_mac = _normalize_mac(mac)
     identities = set()
     for domain, identifier in identifiers:
         if domain != DOMAIN:
@@ -121,7 +158,7 @@ def _device_metadata(
             str(identifier),
             re.IGNORECASE,
         )
-        if match and re.sub(r"[:.\-]", "", match[1]).lower() == normalized_mac:
+        if match and _normalize_mac(match[1]) == normalized_mac:
             identities.add((str(int(match[2])), match[3]))
     whos = {who for who, _ in identities}
     if len(whos) != 1:
@@ -167,7 +204,11 @@ def _asset_version() -> str:
 
 
 @callback
-def async_panel_inventory(hass: HomeAssistant) -> dict[str, Any]:
+def async_panel_inventory(
+    hass: HomeAssistant,
+    *,
+    cover_profile_flags: dict[str, bool] | None = None,
+) -> dict[str, Any]:
     """Return an allowlisted inventory, including offline and disabled entries."""
     entities = er.async_get(hass)
     devices = dr.async_get(hass)
@@ -178,35 +219,35 @@ def async_panel_inventory(hass: HomeAssistant) -> dict[str, Any]:
         runtime = get_runtime_data(entry)
         gateway = runtime.gateway if runtime else None
         loaded = entry.state is ConfigEntryState.LOADED and entry.disabled_by is None
-        # Never serialize ConfigEntry.data/options or runtime objects wholesale:
-        # they contain gateway credentials and configuration unrelated to the UI.
-        gateways.append(
-            {
-                "entry_id": entry.entry_id,
-                "title": entry.title,
-                "mac": entry.data.get(CONF_MAC),
-                "host": entry.data.get(CONF_HOST),
-                "port": entry.data.get(CONF_PORT),
-                "serial_port": entry.data.get("serial_port"),
-                "model": entry.data.get(CONF_NAME),
-                "firmware": entry.data.get(CONF_FIRMWARE),
-                "state": entry.state.value,
-                "disabled_by": entry.disabled_by,
-                "connected": loaded and bool(getattr(gateway, "is_connected", False)),
-                "monitor_available": loaded and runtime is not None and runtime.bus_monitor is not None,
-                "device_id": getattr(gateway, "device_registry_id", None) if loaded else None,
-            }
+        mac = entry.data.get(CONF_MAC)
+        gateway_mac = mac or entry.unique_id
+        runtime_device_id: str | None = (
+            getattr(gateway, "device_registry_id", None) if loaded else None
         )
-        entry_device_metadata = {}
+        matched_gateway_device_id: str | None = None
+        entry_device_metadata: dict[
+            str, tuple[str | None, dict[str, str | None] | None, bool]
+        ] = {}
         for device in dr.async_entries_for_config_entry(devices, entry.entry_id):
-            who, address = _device_metadata(device.identifiers, entry.data.get(CONF_MAC))
-            entry_device_metadata[device.id] = (who, address)
+            who, address = _device_metadata(device.identifiers, mac)
+            is_gateway = who is None and _is_gateway_device(device, gateway_mac, runtime_device_id)
+            if is_gateway and matched_gateway_device_id is None:
+                matched_gateway_device_id = device.id
+            entry_device_metadata[device.id] = (who, address, is_gateway)
             if device.id in device_payloads:
                 device_payloads[device.id]["entry_ids"].append(entry.entry_id)
                 if device_payloads[device.id]["who"] != who:
                     device_payloads[device.id]["who"] = None
                 if device_payloads[device.id]["address"] != address:
                     device_payloads[device.id]["address"] = None
+                if (
+                    is_gateway
+                    and entry.entry_id not in device_payloads[device.id]["gateway_entry_ids"]
+                ):
+                    device_payloads[device.id]["gateway_entry_ids"].append(entry.entry_id)
+                device_payloads[device.id]["is_gateway"] = bool(
+                    device_payloads[device.id]["gateway_entry_ids"]
+                )
                 continue
             device_payloads[device.id] = {
                 "id": device.id,
@@ -219,14 +260,55 @@ def async_panel_inventory(hass: HomeAssistant) -> dict[str, Any]:
                 "disabled_by": device.disabled_by,
                 "who": who,
                 "address": address,
+                "is_gateway": is_gateway,
+                "gateway_entry_ids": [entry.entry_id] if is_gateway else [],
                 "identifiers": sorted(
                     str(identifier) for domain, identifier in device.identifiers if domain == DOMAIN
                 ),
             }
+        has_cover_profiles = (
+            cover_profile_flags[entry.entry_id]
+            if cover_profile_flags is not None and entry.entry_id in cover_profile_flags
+            else bool(cached_has_profiles(hass, entry.entry_id))
+        )
+        # Never serialize ConfigEntry.data/options or runtime objects wholesale:
+        # they contain gateway credentials and configuration unrelated to the UI.
+        gateways.append(
+            {
+                "entry_id": entry.entry_id,
+                "title": entry.title,
+                "mac": mac,
+                "host": entry.data.get(CONF_HOST),
+                "port": entry.data.get(CONF_PORT),
+                "serial_port": entry.data.get("serial_port"),
+                "model": entry.data.get(CONF_NAME),
+                "firmware": entry.data.get(CONF_FIRMWARE),
+                "state": entry.state.value,
+                "disabled_by": entry.disabled_by,
+                "connected": loaded and bool(getattr(gateway, "is_connected", False)),
+                "monitor_available": loaded and runtime is not None and runtime.bus_monitor is not None,
+                "device_id": runtime_device_id or matched_gateway_device_id,
+                "has_cover_profiles": has_cover_profiles,
+            }
+        )
         for entity in er.async_entries_for_config_entry(entities, entry.entry_id):
             if entity.platform != DOMAIN:
                 continue
-            who, address = entry_device_metadata.get(entity.device_id or "", (None, None))
+            who, address, is_gateway = entry_device_metadata.get(
+                entity.device_id or "", (None, None, False)
+            )
+            state = hass.states.get(entity.entity_id)
+            restored = (
+                entity.disabled_by is None
+                and state is not None
+                and bool(state.attributes.get(ATTR_RESTORED))
+            )
+            available = (
+                entity.disabled_by is None
+                and state is not None
+                and state.state != STATE_UNAVAILABLE
+                and not restored
+            )
             entity_payloads[entity.entity_id] = {
                 "entity_id": entity.entity_id,
                 "entry_id": entry.entry_id,
@@ -241,6 +323,9 @@ def async_panel_inventory(hass: HomeAssistant) -> dict[str, Any]:
                 "unique_id": entity.unique_id,
                 "who": who,
                 "address": address,
+                "is_gateway": is_gateway,
+                "restored": restored,
+                "available": available,
             }
     return {
         "version": INTEGRATION_VERSION,
@@ -256,12 +341,19 @@ def async_panel_inventory(hass: HomeAssistant) -> dict[str, Any]:
 
 @websocket_command(as_any({vol.Required("type"): WS_INVENTORY}))
 @require_admin
-@callback
-def ws_panel_inventory(
+@async_response
+async def ws_panel_inventory(
     hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
 ) -> None:
     """Read the native configuration without requiring a connected gateway."""
-    connection.send_result(msg["id"], async_panel_inventory(hass))
+    cover_profile_flags = {
+        entry.entry_id: await async_has_cover_profiles(hass, entry.entry_id)
+        for entry in hass.config_entries.async_entries(DOMAIN)
+    }
+    connection.send_result(
+        msg["id"],
+        async_panel_inventory(hass, cover_profile_flags=cover_profile_flags),
+    )
 
 
 async def async_setup_panel(hass: HomeAssistant, bus_card_url: str) -> None:
