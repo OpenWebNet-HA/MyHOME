@@ -12,16 +12,13 @@ from typing import TYPE_CHECKING, Any
 
 import voluptuous as vol
 from homeassistant.components.cover import (
-    ATTR_CURRENT_POSITION,
-    ATTR_CURRENT_TILT_POSITION,
-    ATTR_POSITION,
-    ATTR_TILT_POSITION,
+    DOMAIN as PLATFORM,
+)
+from homeassistant.components.cover import (
     CoverDeviceClass,
     CoverEntity,
     CoverEntityFeature,
-)
-from homeassistant.components.cover import (
-    DOMAIN as PLATFORM,
+    CoverEntityStateAttribute,
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
@@ -217,7 +214,11 @@ from .repairs import (
     async_delete_cover_cutoff_issue,
     async_sync_legacy_cover_cutoff_issues,
 )
-from .typing_compat import as_any
+from .typing_compat import (
+    COVER_SERVICE_ARG_POSITION,
+    COVER_SERVICE_ARG_TILT_POSITION,
+    as_any,
+)
 from .where_grammar import (
     automation_dim10_info,
     canonical_point_spelling,
@@ -2892,7 +2893,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             and (self._attr_current_cover_tilt_position is None or self._tilt_assumed_from_end)
         ):
             return
-        last_tilt = last_state.attributes.get(ATTR_CURRENT_TILT_POSITION)
+        last_tilt = last_state.attributes.get(
+            CoverEntityStateAttribute.CURRENT_TILT_POSITION
+        )
         if last_tilt is None and saved_unavailable:
             last_tilt = record.get("tilt")
         if last_tilt is None:
@@ -2907,7 +2910,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             raw_level = (
                 None
                 if saved_unavailable
-                else last_state.attributes.get(ATTR_CURRENT_POSITION)
+                else last_state.attributes.get(
+                    CoverEntityStateAttribute.CURRENT_POSITION
+                )
             )
             if raw_level is None:
                 if self._advanced:
@@ -2998,7 +3003,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         elif not self._advanced and not ran_since_start:
             if not self._live_position_seen and (not moving_on_add or self._start_position is None):
                 restored = False
-                last_pos = last_state.attributes.get(ATTR_CURRENT_POSITION)
+                last_pos = last_state.attributes.get(
+                    CoverEntityStateAttribute.CURRENT_POSITION
+                )
                 # The record fills what is unknown, never what a run since startup set.
                 if last_pos is None and saved_unavailable and self._attr_current_cover_position is None:
                     last_pos = record.get("position")
@@ -4467,9 +4474,9 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         """Move the cover to a specific position."""
         if self._calibration:
             self._calibration.interrupt("external_command")
-        if ATTR_POSITION not in kwargs:
+        if COVER_SERVICE_ARG_POSITION not in kwargs:
             return
-        target_position = kwargs[ATTR_POSITION]
+        target_position = kwargs[COVER_SERVICE_ARG_POSITION]
 
         if self._strategy.assumed_state:
             if target_position >= 100:
@@ -5098,9 +5105,11 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         """Move the cover tilt to a specific position."""
         if self._calibration:
             self._calibration.interrupt("external_command")
-        if ATTR_TILT_POSITION not in kwargs:
+        if COVER_SERVICE_ARG_TILT_POSITION not in kwargs:
             return
-        target_tilt = max(0, min(100, int(round(float(kwargs[ATTR_TILT_POSITION])))))
+        target_tilt = max(
+            0, min(100, int(round(float(kwargs[COVER_SERVICE_ARG_TILT_POSITION]))))
+        )
         home_if_unknown = bool(kwargs.get("_home_if_unknown", False))
         resolve_close_target = bool(kwargs.get("_resolve_close_target", False))
         if self.is_calibrating:
@@ -5449,22 +5458,24 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         open_pos = self._resolved_tilt_geometry().open_position
         if 0 < open_pos < 100:
             await self.async_set_cover_tilt_position(
-                **{ATTR_TILT_POSITION: open_pos, "_home_if_unknown": True}
+                **{COVER_SERVICE_ARG_TILT_POSITION: open_pos, "_home_if_unknown": True}
             )
             return
-        await self.async_set_cover_tilt_position(**{ATTR_TILT_POSITION: open_pos})
+        await self.async_set_cover_tilt_position(
+            **{COVER_SERVICE_ARG_TILT_POSITION: open_pos}
+        )
 
     async def async_close_cover_tilt(self, **kwargs: Any) -> None:  # pylint: disable=unused-argument
         """Close cover tilt."""
         geom = self._resolved_tilt_geometry()
         if len(geom.closed_positions) == 1:
             await self.async_set_cover_tilt_position(
-                **{ATTR_TILT_POSITION: geom.closed_positions[0]}
+                **{COVER_SERVICE_ARG_TILT_POSITION: geom.closed_positions[0]}
             )
             return
         target = close_tilt_target(self._live_tilt(time.monotonic()), geom)
         await self.async_set_cover_tilt_position(
-            **{ATTR_TILT_POSITION: target, "_resolve_close_target": True}
+            **{COVER_SERVICE_ARG_TILT_POSITION: target, "_resolve_close_target": True}
         )
 
     async def async_toggle_tilt(self, **kwargs: Any) -> None:
