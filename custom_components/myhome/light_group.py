@@ -13,11 +13,9 @@ from collections.abc import Mapping
 from typing import Any, cast
 
 from homeassistant.components.light import (  # type: ignore[attr-defined, unused-ignore]
-    ATTR_BRIGHTNESS,
-    ATTR_COLOR_TEMP_KELVIN,
-    ATTR_HS_COLOR,
     ColorMode,
     LightEntity,
+    LightEntityStateAttribute,
 )
 from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, State, callback
@@ -28,6 +26,11 @@ from OWNd.message import OWNLightingCommand, OWNLightingEvent
 
 from .const import BUS_ROUTING, DOMAIN, eight_bits_to_min_percent, percent_to_eight_bits
 from .myhome_device import MyHOMEEntity
+from .typing_compat import (
+    LIGHT_SERVICE_ARG_BRIGHTNESS,
+    LIGHT_SERVICE_ARG_COLOR_TEMP_KELVIN,
+    LIGHT_SERVICE_ARG_HS_COLOR,
+)
 from .where_grammar import is_valid_hs_tuple
 
 LOGGER = logging.getLogger(__name__)
@@ -349,19 +352,34 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
         self._attr_is_on = any(s.state == "on" for s in states_list)
 
         if self._attr_is_on:
-            brightnesses: list[float] = [float(s.attributes.get(ATTR_BRIGHTNESS, 0) or 0) for s in states_list if s.state == "on" and s.attributes.get(ATTR_BRIGHTNESS) is not None]
+            brightnesses: list[float] = [
+                float(s.attributes.get(LightEntityStateAttribute.BRIGHTNESS, 0) or 0)
+                for s in states_list
+                if s.state == "on"
+                and s.attributes.get(LightEntityStateAttribute.BRIGHTNESS) is not None
+            ]
             if brightnesses:
                 self._attr_brightness = round(sum(brightnesses) / len(brightnesses))
             else:
                 self._attr_brightness = None
 
-            color_temps: list[float] = [float(s.attributes.get(ATTR_COLOR_TEMP_KELVIN, 0) or 0) for s in states_list if s.state == "on" and s.attributes.get(ATTR_COLOR_TEMP_KELVIN) is not None]
+            color_temps: list[float] = [
+                float(s.attributes.get(LightEntityStateAttribute.COLOR_TEMP_KELVIN, 0) or 0)
+                for s in states_list
+                if s.state == "on"
+                and s.attributes.get(LightEntityStateAttribute.COLOR_TEMP_KELVIN) is not None
+            ]
             if color_temps:
                 self._attr_color_temp_kelvin = round(sum(color_temps) / len(color_temps))
             else:
                 self._attr_color_temp_kelvin = None
 
-            hs_colors: list[tuple[float, float]] = [cast(tuple[float, float], s.attributes.get(ATTR_HS_COLOR)) for s in states_list if s.state == "on" and s.attributes.get(ATTR_HS_COLOR) is not None]
+            hs_colors: list[tuple[float, float]] = [
+                cast(tuple[float, float], s.attributes.get(LightEntityStateAttribute.HS_COLOR))
+                for s in states_list
+                if s.state == "on"
+                and s.attributes.get(LightEntityStateAttribute.HS_COLOR) is not None
+            ]
             if hs_colors:
                 # Naive average for hs colors
                 h = sum(c[0] for c in hs_colors) / len(hs_colors)
@@ -383,27 +401,30 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
                 kwargs["transition"],
             )
 
-        if ATTR_BRIGHTNESS in kwargs and int(kwargs[ATTR_BRIGHTNESS]) <= 0:
+        if (
+            LIGHT_SERVICE_ARG_BRIGHTNESS in kwargs
+            and int(kwargs[LIGHT_SERVICE_ARG_BRIGHTNESS]) <= 0
+        ):
             # Dimension 1 level 100 (0 %) is NACKed by the gateway; an explicit 0 means off.
             await self.async_turn_off()
             return
 
         # Dispatch color temperature if specified (takes precedence over HS color
         # if both are provided in a single service call, matching core behavior).
-        if ATTR_COLOR_TEMP_KELVIN in kwargs:
-            mired = int(1000000 / kwargs[ATTR_COLOR_TEMP_KELVIN])
+        if LIGHT_SERVICE_ARG_COLOR_TEMP_KELVIN in kwargs:
+            mired = int(1000000 / kwargs[LIGHT_SERVICE_ARG_COLOR_TEMP_KELVIN])
             await self._gateway_handler.send(
                 OWNLightingCommand.set_color_temperature(self._full_where, mired)
             )
             if not self._member_entity_ids:
-                self._attr_color_temp_kelvin = kwargs[ATTR_COLOR_TEMP_KELVIN]
+                self._attr_color_temp_kelvin = kwargs[LIGHT_SERVICE_ARG_COLOR_TEMP_KELVIN]
                 self._attr_is_on = True
 
         # Dispatch HS color if specified
-        elif ATTR_HS_COLOR in kwargs:
-            h, s = kwargs[ATTR_HS_COLOR]
-            if ATTR_BRIGHTNESS in kwargs:
-                v_level = eight_bits_to_min_percent(kwargs[ATTR_BRIGHTNESS])
+        elif LIGHT_SERVICE_ARG_HS_COLOR in kwargs:
+            h, s = kwargs[LIGHT_SERVICE_ARG_HS_COLOR]
+            if LIGHT_SERVICE_ARG_BRIGHTNESS in kwargs:
+                v_level = eight_bits_to_min_percent(kwargs[LIGHT_SERVICE_ARG_BRIGHTNESS])
             else:
                 v_level = self._last_brightness_pct
             await self._gateway_handler.send(
@@ -413,24 +434,30 @@ class MyHOMELightGroup(MyHOMEEntity, LightEntity):
             )
             if not self._member_entity_ids:
                 self._attr_hs_color = (h, s)
-                if ATTR_BRIGHTNESS in kwargs:
-                    self._attr_brightness = kwargs[ATTR_BRIGHTNESS]
+                if LIGHT_SERVICE_ARG_BRIGHTNESS in kwargs:
+                    self._attr_brightness = kwargs[LIGHT_SERVICE_ARG_BRIGHTNESS]
                 self._attr_is_on = True
             if v_level > 0:
                 self._last_brightness_pct = v_level
 
         # Dispatch brightness if specified (and not already included in HSV frame)
-        if ATTR_BRIGHTNESS in kwargs and ATTR_HS_COLOR not in kwargs:
-            level = eight_bits_to_min_percent(kwargs[ATTR_BRIGHTNESS])
+        if (
+            LIGHT_SERVICE_ARG_BRIGHTNESS in kwargs
+            and LIGHT_SERVICE_ARG_HS_COLOR not in kwargs
+        ):
+            level = eight_bits_to_min_percent(kwargs[LIGHT_SERVICE_ARG_BRIGHTNESS])
             await self._gateway_handler.send(
                 OWNLightingCommand.set_brightness(self._full_where, level)
             )
             if not self._member_entity_ids:
-                self._attr_brightness = kwargs[ATTR_BRIGHTNESS]
+                self._attr_brightness = kwargs[LIGHT_SERVICE_ARG_BRIGHTNESS]
                 self._attr_is_on = True
             if level > 0:
                 self._last_brightness_pct = level
-        elif ATTR_COLOR_TEMP_KELVIN not in kwargs and ATTR_HS_COLOR not in kwargs:
+        elif (
+            LIGHT_SERVICE_ARG_COLOR_TEMP_KELVIN not in kwargs
+            and LIGHT_SERVICE_ARG_HS_COLOR not in kwargs
+        ):
             # Plain switch on only if no color or brightness command was sent
             await self._gateway_handler.send(OWNLightingCommand.switch_on(self._full_where))
             if not self._member_entity_ids:

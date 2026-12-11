@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from typing import Any, cast
 
 import homeassistant.components.cover as _ha_cover
+import homeassistant.components.light as _ha_light
 import homeassistant.helpers.typing as _ha_typing
 from voluptuous import Schema
 
@@ -62,6 +63,50 @@ COVER_SERVICE_ARG_POSITION: str = _resolve_cover_service_argument(
 )
 COVER_SERVICE_ARG_TILT_POSITION: str = _resolve_cover_service_argument(
     _ha_cover, "TILT_POSITION", "ATTR_TILT_POSITION"
+)
+
+
+def _resolve_light_service_argument(
+    light_module: Any,
+    enum_member: str,
+    legacy_attr: str,
+) -> str:
+    """Resolve a light service argument key across Home Assistant core versions.
+
+    Home Assistant 2026.11 (``home-assistant/core#187458``) introduced
+    ``LightServiceArgument`` and Home Assistant 2027.1
+    (``home-assistant/core#197668``) deprecated the legacy ``ATTR_*`` light
+    constants (removal in 2028.2.0). Reading ``vars(light_module)`` resolves
+    ``LightServiceArgument`` on 2026.11+ without invoking module
+    ``__getattr__`` deprecation checks, while falling back cleanly to the
+    legacy ``ATTR_*`` constant on 2026.8..2026.10.
+    """
+    enum_cls = vars(light_module).get("LightServiceArgument")
+    if enum_cls is not None:
+        return cast("str", getattr(enum_cls, enum_member))
+    return cast("str", getattr(light_module, legacy_attr))
+
+
+LIGHT_SERVICE_ARG_BRIGHTNESS: str = _resolve_light_service_argument(
+    _ha_light, "BRIGHTNESS", "ATTR_BRIGHTNESS"
+)
+LIGHT_SERVICE_ARG_BRIGHTNESS_PCT: str = _resolve_light_service_argument(
+    _ha_light, "BRIGHTNESS_PCT", "ATTR_BRIGHTNESS_PCT"
+)
+LIGHT_SERVICE_ARG_COLOR_TEMP_KELVIN: str = _resolve_light_service_argument(
+    _ha_light, "COLOR_TEMP_KELVIN", "ATTR_COLOR_TEMP_KELVIN"
+)
+LIGHT_SERVICE_ARG_FLASH: str = _resolve_light_service_argument(
+    _ha_light, "FLASH", "ATTR_FLASH"
+)
+LIGHT_SERVICE_ARG_HS_COLOR: str = _resolve_light_service_argument(
+    _ha_light, "HS_COLOR", "ATTR_HS_COLOR"
+)
+LIGHT_SERVICE_ARG_RGB_COLOR: str = _resolve_light_service_argument(
+    _ha_light, "RGB_COLOR", "ATTR_RGB_COLOR"
+)
+LIGHT_SERVICE_ARG_TRANSITION: str = _resolve_light_service_argument(
+    _ha_light, "TRANSITION", "ATTR_TRANSITION"
 )
 
 
