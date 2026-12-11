@@ -810,6 +810,102 @@ async def test_delete_profile_protects_disabled_and_prunes_removed_orphans(hass,
     assert deleted["revision"] == 4
 
 
+async def test_write_profile_clears_absent_follower_check_on_timing_change(hass, plant):
+    """Removal -> timing change via remaining cover -> rediscovery keeps assignment and clears stale check_cm."""
+    from custom_components.myhome.cover_settings_api import overview
+
+    entry = plant.entries[0]
+    unique_a = plant.records[0].unique_id
+    unique_b = plant.records[1].unique_id
+    first = await write_profile(
+        hass,
+        message(plant, 0, index=0, profile={"name": "Shared", "opening_time": 15, "closing_time": 15}),
+    )
+    profile_id = first["assigned_profile_id"]
+    store = get_store(hass, entry.entry_id)
+    for direction in ("opening", "closing"):
+        store.data["profiles"][profile_id]["provenance"][direction]["source"] = "guided"
+    await write_profile(hass, message(plant, 1, index=1, action="assign", profile_id=profile_id))
+
+    store.data["covers"][unique_b] = {
+        "overrides": {},
+        "travel_cm": 200.0,
+        "check_cm": 0.4,
+        "check_measured_cm": 100.4,
+        "check_expected_cm": 100.0,
+        "check_at": "2026-12-10T10:00:00+00:00",
+    }
+    before_remove = await read_profile(hass, entry.entry_id, plant.records[1].entity_id)
+    assert before_remove["precision"] == "verified"
+
+    # Remove cover B from the entity registry and unbind its runtime instance; its storage assignment remains.
+    registry = er.async_get(hass)
+    registry.async_remove(plant.records[1].entity_id)
+    store.covers.pop(unique_b, None)
+    assert store.data["assignments"][unique_b] == profile_id
+
+    # A rename-only save through A does not change timing, so B keeps its saved precision check.
+    renamed = await write_profile(
+        hass,
+        message(
+            plant,
+            2,
+            index=0,
+            profile_id=profile_id,
+            profile={"name": "Shared renamed", "opening_time": 15, "closing_time": 15},
+        ),
+    )
+    assert renamed["revision"] == 3
+    assert store.data["covers"][unique_b]["check_cm"] == 0.4
+
+    # Changing opening_time to 25 s through A succeeds (A is the only registered follower) and clears B's stale check.
+    updated = await write_profile(
+        hass,
+        message(
+            plant,
+            3,
+            index=0,
+            profile_id=profile_id,
+            profile={"name": "Shared renamed", "opening_time": 25, "closing_time": 15},
+        ),
+    )
+    assert updated["revision"] == 4
+    assert store.data["assignments"][unique_a] == profile_id
+    assert store.data["assignments"][unique_b] == profile_id
+    assert "check_cm" not in store.data["covers"].get(unique_b, {})
+    assert "check_measured_cm" not in store.data["covers"].get(unique_b, {})
+    assert "check_expected_cm" not in store.data["covers"].get(unique_b, {})
+    assert "check_at" not in store.data["covers"].get(unique_b, {})
+    assert store.data["covers"][unique_b]["travel_cm"] == 200.0
+
+    # Rediscover B with the same unique_id: it inherits the 25 s profile without the stale 15 s precision check.
+    rediscovered = MyHOMECover(
+        hass, "Test cover", "Test cover", "12", "2", "12", None, False, "BTicino", "Standard", plant.gateways[0],
+        travel_time=30,
+    )
+    assert rediscovered.unique_id == unique_b
+    new_record = registry.async_get_or_create("cover", DOMAIN, unique_b, config_entry=entry)
+    rediscovered.entity_id = new_record.entity_id
+    rediscovered.hass = hass
+    rediscovered.async_write_ha_state = MagicMock()
+    rediscovered.async_schedule_update_ha_state = MagicMock()
+    rediscovered.async_on_remove = MagicMock()
+    plant.covers.append(rediscovered)
+    await bind_cover(hass, rediscovered)
+
+    after_rediscovery = await read_profile(hass, entry.entry_id, new_record.entity_id)
+    assert after_rediscovery["assigned_profile_id"] == profile_id
+    assert after_rediscovery["effective_opening_time"] == 25.0
+    assert after_rediscovery["effective_closing_time"] == 15.0
+    assert after_rediscovery["precision"] == "basic"
+
+    summary = await overview(hass, entry.entry_id)
+    cover_b_row = next(row for row in summary["covers"] if row["entity_id"] == new_record.entity_id)
+    assert cover_b_row["profile_id"] == profile_id
+    assert cover_b_row["check_cm"] is None
+    assert cover_b_row["precision"] == "basic"
+
+
 async def test_profile_subscriptions_publish_only_commits_and_isolate_gateways(hass, plant, hass_ws_client):
     """Two real sockets reconcile changes, and unsubscribe/disconnect remove listeners."""
     from homeassistant.helpers.dispatcher import async_dispatcher_send

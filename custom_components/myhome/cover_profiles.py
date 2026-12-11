@@ -529,6 +529,10 @@ async def write_profile(hass: Any, msg: dict[str, Any], *, calibration: Any=None
         if calibration is None and msg["action"] != "delete" and (
                 times_changed or store.data["assignments"].get(entity.unique_id) != data["assignments"].get(entity.unique_id)):
             clear_check(data, entity.unique_id)
+        if msg["action"] == "save" and times_changed:
+            for unique, assigned in data["assignments"].items():
+                if assigned == profile_id and unique != entity.unique_id:
+                    clear_check(data, unique)
         await commit_profiles(hass, store, entry_id, data, affected)
         return snapshot(hass, store, entry, entity)
 
