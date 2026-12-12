@@ -101,3 +101,89 @@ test("fake: a verb on a session that ended is refused as expired, the session le
   await assert.rejects(act(backend, "stop"), { code: "calibration_expired" });
   assert.equal(backend.session.phase, "cancelled");
 });
+
+// `queue_move` sets `moved` only once the close to the rest is queued, after its Stop and the pause: «È già chiusa,
+// avanti» pressed before that (`back_stage` «stopping») leaves nothing moved, and the owner's `detach` ends it («left»).
+test("fake: «already closed» while the close to the rest is still at its Stop leaves nothing moved: the owner's detach ends the session", async () => {
+  const backend = createFakeBackend({ slowHome: true });
+  await started(backend, { entity_id: "cover.living_one", slats: true, home: true });
+  assert.deepEqual([backend.session.phase, backend.session.back_stage, backend.session._moved], ["rehoming", "stopping", false]);
+  await act(backend, "endpoint");
+  assert.deepEqual([backend.session.phase, backend.session._moved], ["confirm_closed", false]);
+  const view = await act(backend, "detach");
+  assert.deepEqual([view.phase, view.reason], ["cancelled", "left"]);
+});
+
+// Once the close is queued (it runs, or it ended by itself) the session has moved, and the owner's detach keeps it.
+for (const how of ["running", "ended by itself"]) {
+  test(`fake: the close to the rest ${how}: moved, the owner's detach keeps the session`, async () => {
+    const backend = createFakeBackend({ slowHome: true });
+    await started(backend, { entity_id: "cover.living_one", slats: true, home: true });
+    backend.backRunning();
+    if (how === "running") await act(backend, "endpoint"); else backend.rehomed();
+    assert.deepEqual([backend.session.phase, backend.session._moved], ["confirm_closed", true]);
+    const view = await act(backend, "detach");
+    assert.deepEqual([view.phase, view.owner_present], ["confirm_closed", false]);
+  });
+}
+
+// `action`: every verb but cancel, Stop, heartbeat and detach is checked against the sequence, Save and its preview
+// included; a stale one is `calibration_step`, the session unchanged.
+for (const [action, extra] of [["save", { save_mode: "new", name: "X" }], ["preview_save", { save_mode: "shared" }], ["open", {}]]) {
+  test(`fake: \`${action}\` against an older view is refused as \`calibration_step\``, async () => {
+    const overview = sampleOverview();
+    overview.profiles[0].provenance.opening.origin_entity_id = "cover.living_one";
+    const backend = createFakeBackend({ overview });
+    await started(backend, { entity_id: "cover.living_one", slats: false });
+    if (action !== "open") backend.session.phase = "review";
+    const phase = backend.session.phase;
+    await assert.rejects(act(backend, action, { ...extra, sequence: backend.session.sequence - 1 }), { code: "calibration_step" });
+    assert.equal(backend.session.phase, phase);
+  });
+}
+
+// `save_profiles`: every new profile of a single session is named by its id in the saved view, without a name too
+// (Home Assistant names it after the cover), with or without the store written here (`persist`).
+for (const persist of [false, true]) {
+  test(`fake: a new save names the profile it wrote by its id, without a name too (persist ${persist})`, async () => {
+    const backend = createFakeBackend({ persist });
+    await started(backend, { entity_id: "cover.living_one", slats: false });
+    backend.session.phase = "review";
+    const view = await act(backend, "save", { save_mode: "new" });
+    assert.equal(view.saved_profile_id, `profile_${sampleOverview().profiles.length + 1}`);
+    if (persist) assert.equal(backend.overview.profiles.find((profile) => profile.id === view.saved_profile_id)?.name, "Living room shutter 1", "named after the cover");
+  });
+}
+
+// `action("stop")` on a session already interrupted: `interrupt` does nothing there (not active), the Stop is queued.
+test("fake: Stop on an interrupted session keeps its reason and says the Stop was sent", async () => {
+  const backend = createFakeBackend();
+  await started(backend, { entity_id: "cover.living_one", slats: true });
+  backend.interrupt("unexpected_movement");
+  const view = await act(backend, "stop");
+  assert.deepEqual([view.phase, view.reason, view.stop_requested], ["interrupted", "unexpected_movement", true]);
+});
+
+// `ws_action`: the owner's own detach drops its attachment (`subscribers`); every later verb finds none.
+test("fake: a verb after this client's own detach (the session kept) is refused as expired", async () => {
+  const backend = createFakeBackend();
+  await started(backend, { entity_id: "cover.living_one", slats: true });
+  await act(backend, "open"); backend.started();
+  await act(backend, "detach");
+  assert.equal(backend.session.phase, "opening", "kept");
+  for (const action of ["cancel", "stop", "heartbeat"]) await assert.rejects(act(backend, action), { code: "calibration_expired" });
+});
+
+// The geometry session's `interrupt` during a check (`CHECK_RETURNS`): only the check ends, back to review.
+for (const reason of ["unexpected_stop", "unexpected_movement"]) {
+  test(`fake: \`${reason}\` during a check ends only the check: review, \`check_interrupted\``, async () => {
+    const backend = createFakeBackend();
+    backend.realisticCheck = true;
+    await started(backend, { entity_id: "cover.living_one", mode: "geometry" });
+    Object.assign(backend.session, { phase: "review", values: { opening_time: 20, closing_time: 19 } });
+    await act(backend, "check", { direction: "closing", target_cm: 100 });
+    await act(backend, "next"); backend.started();
+    backend.interrupt(reason);
+    assert.deepEqual([backend.session.phase, backend.session.check_interrupted, backend.session.check], ["review", reason, null]);
+  });
+}

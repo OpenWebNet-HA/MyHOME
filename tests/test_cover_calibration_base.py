@@ -1259,6 +1259,49 @@ async def test_the_owner_leaving_the_first_screen_after_the_close_to_the_rest_ke
     assert session.view()["owner_present"] is False
 
 
+@pytest.mark.parametrize("base", [{"slats": True, "home": True, "client_id": "tab-1"}], indirect=True)
+async def test_already_closed_before_the_close_to_the_rest_is_queued_leaves_nothing_moved(base):
+    """«È già chiusa, avanti» while the close to the rest is still at its Stop (`back_stage` «stopping»): the close is
+    never queued (`moved` stays False), so the owner's `detach` on the ascent's first screen ends the session («left»).
+    The panel's fake backend follows this."""
+    session = base.session
+    assert (session.phase, session.back_stage, session.moved) == ("rehoming", "stopping", False)
+    await act(base, "endpoint")
+    assert (session.phase, session.moved) == ("confirm_closed", False)
+    session.leave(session.subscribers[session.attachment])
+    assert (session.phase, session.reason, session.closed) == ("cancelled", "left", True)
+
+
+@pytest.mark.parametrize("base", [{"slats": True}], indirect=True)
+async def test_stop_on_an_interrupted_session_keeps_its_reason(base):
+    """Stop on a session already interrupted: its reason stays (`interrupt` does nothing there), the Stop is queued."""
+    session = base.session
+    session.interrupt("unexpected_movement")
+    view = await act(base, "stop")
+    assert (view["phase"], view["reason"], view["stop_requested"]) == ("interrupted", "unexpected_movement", True)
+
+
+@pytest.mark.parametrize("base", [{"slats": False, "client_id": "tab-1"}], indirect=True)
+async def test_the_owners_detach_of_a_moved_session_drops_its_attachment(base):
+    """After its own `detach` the owner's attachment is gone from `subscribers`: `ws_action` refuses every later verb
+    of that attachment as `calibration_expired`, while the session itself stays."""
+    session = base.session
+    await opening(base)
+    session.leave(session.subscribers[session.attachment])
+    assert session.active and not session.closed
+    assert session.attachment not in session.subscribers
+
+
+async def test_save_and_its_preview_against_an_older_view_are_refused(base):
+    """Save and `preview_save` are checked against the sequence as every step: an older one is `calibration_step`."""
+    session = base.session
+    session.phase = "review"
+    for action, extra in (("save", {"save_mode": "new", "name": "X"}), ("preview_save", {"save_mode": "shared"})):
+        with pytest.raises(ProfileError, match="calibration_step"):
+            await session.action({"action": action, **extra, "sequence": session.sequence - 1})
+    assert session.phase == "review"
+
+
 @pytest.mark.parametrize("base", [{"slats": True, "home": True}], indirect=True)
 async def test_the_close_to_the_rest_on_a_cover_already_closed_ends_at_the_actuators_stop(base):
     """Already at the bottom, the end-stop actuator stops 0.3 s after the start, inside the echo window: as in the
