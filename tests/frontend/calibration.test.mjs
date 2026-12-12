@@ -296,11 +296,13 @@ function heldStart() {
   const waiting = deferred(), calls = [];
   const host = document.createElement("section"); document.body.append(host);
   const controller = new CoverCalibration(); instances.push(controller);
-  const held = { controller, host, calls, waiting, callback: null, stopped: 0, saved: 0 };
+  const held = { controller, host, calls, waiting, callback: null, stopped: 0, saved: 0, abandoned: [] };
   held.opening = controller.open({ host, entity: { entry_id: "one", entity_id: "cover.bedroom" }, revision: 0, t,
     hass: { connection: { subscribeMessage: (callback) => { held.callback = callback; return waiting.promise; } },
       callWS: async (message) => { calls.push(message); return {}; } },
-    onCancel: () => {}, onSaved: () => { held.saved++; } });
+    onCancel: () => {}, onSaved: () => { held.saved++; },
+    // When it runs: the cancels sent and the unsubscriptions made by then.
+    onAbandoned: () => { held.abandoned.push([calls.map((call) => call.action), held.stopped]); } });
   return held;
 }
 const firstView = { entry_id: "one", entity_id: "cover.bedroom", session_id: "s1", attachment: "a1", sequence: 1, phase: "rehoming",
@@ -320,6 +322,7 @@ test("a start answered after its view closed: its session is cancelled on its fi
   assert.equal(held.saved, 0);
   assert.equal(held.controller._heartbeat, null);
   assert.equal(held.controller._state, null, "the closed view shows nothing");
+  assert.deepEqual(held.abandoned, [[["cancel"], 1]], "whoever opened it hears it once, after the cancel and the unsubscription");
 });
 
 test("the first view already in when the late answer comes: cancelled at once; a resume is only let go", async () => {
@@ -330,16 +333,18 @@ test("the first view already in when the late answer comes: cancelled at once; a
   await held.opening; await tick(); await tick();
   assert.deepEqual(held.calls.map((call) => call.action), ["cancel"]);
   assert.equal(held.stopped, 1);
+  assert.deepEqual(held.abandoned, [[["cancel"], 1]]);
   // A resume (another tab's session, or one read again) is never cancelled from here: only unsubscribed.
   const waiting = deferred(), calls = [], host = document.createElement("section"); document.body.append(host);
   const controller = new CoverCalibration(); instances.push(controller);
-  let stopped = 0;
+  let stopped = 0, abandoned = 0;
   const opening = controller.open({ host, entity: { entry_id: "one", entity_id: "cover.bedroom" }, revision: 0, t, resume: { ...firstView, mode: "guided" },
-    hass: { connection: { subscribeMessage: () => waiting.promise }, callWS: async (message) => { calls.push(message); return {}; } }, onCancel: () => {}, onSaved: () => {} });
+    hass: { connection: { subscribeMessage: () => waiting.promise }, callWS: async (message) => { calls.push(message); return {}; } }, onCancel: () => {}, onSaved: () => {},
+    onAbandoned: () => { abandoned++; } });
   controller.close({ leave: false });
   waiting.resolve(() => { stopped++; });
   await opening; await tick();
-  assert.deepEqual([stopped, calls.length], [1, 0]);
+  assert.deepEqual([stopped, calls.length, abandoned], [1, 0, 0], "a resume is no start left behind");
 });
 
 test("closed between Home Assistant's answer to a start and its first view: cancelled on that view", async () => {
@@ -348,10 +353,29 @@ test("closed between Home Assistant's answer to a start and its first view: canc
   await held.opening;
   held.controller.close();
   assert.equal(held.stopped, 0);
+  assert.deepEqual(held.abandoned, [], "the close does not wait for it");
   held.callback({ ...firstView });
   await tick(); await tick();
   assert.deepEqual(held.calls.map((call) => call.action), ["cancel"]);
   assert.equal(held.stopped, 1);
+  assert.deepEqual(held.abandoned, [[["cancel"], 1]]);
+});
+
+test("a start left before its first view whose cancel is refused: let go all the same, and heard once after the refusal", async () => {
+  const held = heldStart();
+  let refuse;
+  const refused = new Promise((resolve, reject) => { refuse = reject; });
+  held.controller.close();
+  held.waiting.resolve(() => { held.stopped++; });
+  await held.opening;
+  const callWS = held.controller._context.hass.callWS;
+  held.controller._context.hass.callWS = (message) => { callWS(message); return refused; };
+  held.callback({ ...firstView });
+  await tick(); await tick();
+  assert.deepEqual([held.calls.map((call) => call.action), held.stopped, held.abandoned], [["cancel"], 0, []], "nothing heard while the cancel is out");
+  refuse(new Error("refused"));
+  await tick(); await tick();
+  assert.deepEqual(held.abandoned, [[["cancel"], 1]]);
 });
 
 test("a start left before its first view, and no view within 5 s: the subscription is let go all the same", async () => {
@@ -364,13 +388,16 @@ test("a start left before its first view, and no view within 5 s: the subscripti
     assert.equal(held.stopped, 0);
     mock.timers.tick(4999);
     assert.equal(held.stopped, 0);
+    assert.deepEqual(held.abandoned, [], "nothing heard before");
     mock.timers.tick(1);
     await Promise.resolve();
     assert.equal(held.stopped, 1);
+    assert.deepEqual(held.abandoned, [[[], 1]], "let go: heard all the same, once");
     // A view after that sends nothing.
     held.callback({ ...firstView });
     await Promise.resolve();
     assert.equal(held.calls.length, 0);
+    assert.equal(held.abandoned.length, 1);
   } finally {
     mock.timers.reset();
   }

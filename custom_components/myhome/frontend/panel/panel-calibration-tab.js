@@ -2318,9 +2318,11 @@ export class CalibrationTab {
     this._unwheelDialog?.();
     this._unwheelDialog = null;
     this._calibration.close();
-    this._dialog?.close();
-    this._dialog?.remove();
+    // Let go first (as `_dropOverlay`): its own `close` event, whenever it comes, is not a close by the browser.
+    const dialog = this._dialog;
     this._dialog = null;
+    try { dialog?.close(); } catch { /* not open */ }
+    dialog?.remove();
     this._releasePage();
   }
 

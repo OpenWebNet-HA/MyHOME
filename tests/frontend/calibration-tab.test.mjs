@@ -551,6 +551,32 @@ test("a session in progress marks its cover, blocks new measurements and opens a
   assert.equal(panel._calibrationTab._dialog, null);
 });
 
+// A dialog of the host whose `close()` fires its `close` event at once (as a browser may): the tab lets it go before
+// closing it, so that event is never read as a close by the browser (a second way out, the close again, without end).
+test("the tab's own dialog closed by its ✕: let go first, its own close event never a second way out", async () => {
+  const session = { entry_id: "one", entity_id: "cover.bedroom", session_id: "group", mode: "automatic", batch: true, phase: "paused",
+    reason: "owner_absent", sequence: 4, values: {}, recoverable: true, attached: false, owner_present: false, cover_index: 0, results: [],
+    targets: [{ entity_id: "cover.bedroom", name: "Bedroom" }, { entity_id: "cover.living_one", name: "Living room shutter 1" }],
+    next_step: { step: "next_cover", cover_index: 1, entity_id: "cover.living_one" } };
+  const { root, tab, subscriptions, panel } = await mount({ session });
+  const calibration = panel._calibrationTab, dialogDone = calibration._dialogDone.bind(calibration), done = { n: 0 };
+  calibration._dialogDone = () => { done.n++; if (done.n < 5) dialogDone(); };
+  for (const way of ["✕", "Close"]) {
+    row(tab, "cover.bedroom").querySelector('[data-action="cal-tab-session"]').click(); await tick();
+    subscriptions.filter((item) => item.request.type === "myhome/cover_calibration/resume").at(-1).callback({ ...session, attachment: "reader", owner: false, read_only: true });
+    const dialog = root.querySelector("#dialog-host dialog.cal-dialog");
+    assert.equal(dialog.open, true);
+    let closes = 0;
+    dialog.close = function () { closes++; this.open = false; this.dispatchEvent(new Event("close")); };
+    done.n = 0;
+    dialog.querySelector(way === "✕" ? ".cal-dialog-x" : ".cal-dialog-close").click(); await tick();
+    assert.equal(done.n, 1, `${way}: one way out`);
+    assert.equal(closes, 1, `${way}: closed once`);
+    assert.equal(root.querySelector("#dialog-host dialog"), null);
+    assert.equal(calibration._dialog, null);
+  }
+});
+
 test("an empty gateway explains which covers need calibration", async () => {
   const data = overview();
   data.covers = data.covers.filter((cover) => cover.advanced);
@@ -1208,6 +1234,32 @@ test("one filter and order bar for the list and A-01: chips and «Ordina per» f
   assert.match(css, /\.cal-filterbar\.is-chips \.cal-filterbar-sort::after \{ content: ""; flex: none; width: 16px; height: 16px;/, "a 16 px chevron");
   assert.ok(list.querySelector(":scope > .cal-tab-summary + .cal-filterbar-row"), "the counts above the drop-downs");
   void panel;
+});
+
+// The bars kept for a late web font are only those in the page: a bar gone (a tab switch, a redraw) is let go at the next
+// measure, not only when a font arrives (once the fonts are in, none may arrive again).
+test("a filter bar out of the page is let go at the next measure; one put back is measured again", async () => {
+  const { fitBars, measuredBars } = await import("../../custom_components/myhome/frontend/panel/panel-calibration-layout.js");
+  const bar = () => {
+    const root = document.createElement("div");
+    root.innerHTML = '<div class="cal-filterbar"><div class="cal-tab-chips"></div><div class="cal-tab-compact"></div></div>';
+    document.body.append(root);
+    return root;
+  };
+  fitBars(document.body);
+  const before = measuredBars(), roots = [bar(), bar(), bar()];
+  for (const root of roots) fitBars(root);
+  assert.equal(measuredBars(), before + 3, "three bars kept");
+  for (const root of roots) root.remove();
+  const next = bar();
+  fitBars(next);
+  assert.equal(measuredBars(), before + 1, "the three gone are let go: only the new one");
+  document.body.append(roots[0]);
+  fitBars(roots[0]);
+  assert.equal(measuredBars(), before + 2, "one put back is kept again");
+  roots[0].remove(); next.remove();
+  fitBars(document.body);
+  assert.equal(measuredBars(), before);
 });
 
 test("the phone's details page holds the page under it like the wizard, and lets it go when it closes", async () => {

@@ -227,10 +227,10 @@ export class LiveCalibrationGateway {
    * `mode` is "geometry" (fine-tuning with the tape, path A) or "guided" (the basic calibration). The guided start
    * says `mode: "guided"` and `slats` (true: the ascent takes the tap at the lift-off).
    */
-  start({ host, hass, t, entity, revision, mode, slats, keepTimes = false, home = false, onSaved, onCancel }) {
+  start({ host, hass, t, entity, revision, mode, slats, keepTimes = false, home = false, onSaved, onCancel, onAbandoned }) {
     // The fine-tuning with the tape on the times already saved (`keep_times`). The basic calibration's session closes
     // the cover itself first (`home`).
-    this._base = { host, hass: wizardHass(hass, mode === "guided" ? { mode: "guided", slats: !!slats, ...(home ? { home: true } : {}) } : keepTimes ? { keep_times: true } : {}), t, entity, revision, onSaved, onCancel };
+    this._base = { host, hass: wizardHass(hass, mode === "guided" ? { mode: "guided", slats: !!slats, ...(home ? { home: true } : {}) } : keepTimes ? { keep_times: true } : {}), t, entity, revision, onSaved, onCancel, onAbandoned };
     return this._engine.open({ ...this._base, mode, ...(mode === "geometry" ? { slats } : {}) });
   }
 

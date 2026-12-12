@@ -72,8 +72,9 @@ export const layout = {
 export const BAR_GAP = 16;
 const watched = new WeakSet();
 let observer = null;
-// The bars measured so far (dropped once out of the page), measured again when a web font arrives late: its labels
-// change width with it, and chips measured on the fallback font could wrap (their touch bands then overlap).
+// The bars measured so far, measured again when a web font arrives late: its labels change width with it, and chips
+// measured on the fallback font could wrap (their touch bands then overlap). A bar out of the page is dropped at the
+// next measure or font (`forget`), never kept.
 const measured = new Set();
 let fontsWatched = false;
 function watchFonts() {
@@ -81,9 +82,21 @@ function watchFonts() {
   if (fontsWatched || typeof fonts?.addEventListener !== "function") return;
   fontsWatched = true;
   fonts.addEventListener("loadingdone", () => {
-    for (const bar of measured) if (bar.isConnected) fitBar(bar); else measured.delete(bar);
+    forget();
+    for (const bar of measured) fitBar(bar);
   });
 }
+/** The bars no longer in the page let go (measured and watched): one put back is measured and watched again. */
+function forget() {
+  for (const bar of measured) {
+    if (bar.isConnected) continue;
+    measured.delete(bar);
+    observer?.unobserve(bar);
+    watched.delete(bar);
+  }
+}
+/** How many bars are kept for a late font (for the tests). */
+export const measuredBars = () => measured.size;
 
 function fitBar(bar) {
   // The wizard's list (A-01) always has the two
@@ -103,6 +116,7 @@ function fitBar(bar) {
 
 export function fitBars(root) {
   watchFonts();
+  forget();
   for (const bar of root?.querySelectorAll?.(".cal-filterbar") || []) {
     fitBar(bar);
     measured.add(bar);

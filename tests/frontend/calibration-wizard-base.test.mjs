@@ -1217,6 +1217,52 @@ describe("Stop, the close and who ended a run", async () => {
     });
   }
 
+  // Leaving that window, the list is back at once and read while Home Assistant still holds the session (its view not
+  // back yet): once the session left behind is cancelled, the list reads the gateway again, so the cover's row never
+  // stays «In corso» (and «Ricalibra» is not refused as busy). Nothing waits for it.
+  for (const how of ["the ✕", "Escape"]) {
+    test(`the start left before its first view (${how}): once its session is cancelled, the list reads it again, the row no longer «In corso»`, async () => {
+      const context = await mount({ language: "it", slowHome: true });
+      const { backend, wiz, press, panel } = context;
+      await toBasic(context);
+      let release;
+      const gate = new Promise((resolve) => { release = resolve; });
+      const subscribe = backend.hass.connection.subscribeMessage;
+      backend.hass.connection.subscribeMessage = async (callback, message) => {
+        if (message.type !== "myhome/cover_calibration/start") return subscribe(callback, message);
+        await gate;
+        return subscribe(callback, message);
+      };
+      // The cancel of the session left behind held, to see the list before and after it.
+      let cancelled, asked = false;
+      const answer = new Promise((resolve) => { cancelled = resolve; }), callWS = backend.hass.callWS;
+      backend.hass.callWS = (message) => {
+        if (message.type !== "myhome/cover_calibration/action" || message.action !== "cancel") return callWS(message);
+        asked = true;
+        return answer.then(() => callWS(message));
+      };
+      await press("begin");
+      if (how === "the ✕") wiz().querySelector(".wiz-head .wiz-x").click();
+      else wiz().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      await settle();
+      assert.equal(wiz(), null, "the wizard closed at once");
+      assert.equal(panel._calibrationTab._mode.kind, "list");
+      release();
+      await waitFor(() => asked, "the cancel sent");
+      // The list reads the gateway while Home Assistant still holds that session (as on the way back to it).
+      const row = () => panel._calibrationTab._rows.get("one");
+      backend.sessionEvent();
+      await waitFor(() => row().session && !row().loading, "the list read with the session open");
+      assert.equal(row().session.phase !== "cancelled", true, "«In corso»");
+      const reads = () => backend.calls.filter((message) => message.type === "myhome/cover_profiles/overview").length, before = reads();
+      cancelled();
+      await waitFor(() => backend.session?.phase === "cancelled", "the session cancelled");
+      await waitFor(() => reads() > before && !row().loading, "the list read again");
+      await settle();
+      assert.equal(row().session, null, "the row no longer «In corso»");
+    });
+  }
+
   // The close before a repeated ascent (C-40) is a run of the session: its Stop ends the whole measurement (the
   // ascent's time goes too, S-01), as every run's. The ✕ is that Stop (S-01 follows, nothing cancelled); leaving the tab
   // stops the cover and cancels, without asking.

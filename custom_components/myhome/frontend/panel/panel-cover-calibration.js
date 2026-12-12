@@ -125,8 +125,9 @@ const ABANDON_MS = 5000;
  * A start (never a resume) whose view closed before its first view arrived: the session it opened is shown nowhere,
  * and the basic calibration's start already closes the cover. Once its first view is in (`first`), that session is
  * cancelled (Home Assistant's cancel writes the Stop too), then the subscription ends (`end`). Without a view within
- * ABANDON_MS the subscription ends all the same (Home Assistant's lease then frees the cover). Returns what the first
- * view calls.
+ * ABANDON_MS the subscription ends all the same (Home Assistant's lease then frees the cover). `end` runs once either
+ * way, after the cancel has settled: the view's `onAbandoned` then reads the list again. Returns what the first view
+ * calls.
  */
 function abandon(hass, end, first) {
   let done = false;
@@ -317,7 +318,8 @@ export class CoverCalibration {
     const leave = (unsubscribe) => {
       const end = () => { Promise.resolve(unsubscribe()).catch(() => {}); };
       if (context.resume) { end(); return; }
-      abandoned = abandon(hass, end, () => first);
+      // Nobody waits for it (the view has closed): whoever opened it hears when it is over.
+      abandoned = abandon(hass, () => { end(); context.onAbandoned?.(); }, () => first);
       if (first) abandoned();
     };
     try {

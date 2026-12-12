@@ -103,8 +103,10 @@ export class CalibrationWizard {
     this._staying = null;
     this._dropping = null;
     clearTimeout(this._guardTimer);
-    this._gateway?.close();
+    // Let go first: nothing its close may set off reads it as still this wizard's.
+    const gateway = this._gateway;
     this._gateway = null;
+    gateway?.close();
     this._closeMenu();
     this._undrag?.();
     this._undrag = null;
@@ -1609,7 +1611,7 @@ export class CalibrationWizard {
     this._frame?.querySelector('.wiz-notice[data-tone="error"]')?.scrollIntoView?.({ block: "nearest" });
   }
 
-  _dropGateway() { clearInterval(this._leaseTimer); this._leaseTimer = null; clearInterval(this._tickTimer); this._tickTimer = null; this._gateway?.close(); this._gateway = null; this._staying = null; }
+  _dropGateway() { clearInterval(this._leaseTimer); this._leaseTimer = null; clearInterval(this._tickTimer); this._tickTimer = null; const gateway = this._gateway; this._gateway = null; gateway?.close(); this._staying = null; }
 
   /** The idle expiry warning counts down without any message from Home Assistant: redraw it every 15 s. */
   _watchLease() {
@@ -1625,7 +1627,7 @@ export class CalibrationWizard {
 
   _liveContext() {
     // Called once the gateway it serves is in place (`this._newGateway("live").start({ ...this._liveContext() })`).
-    const item = this._item(), { hass, t } = this._context, generation = this._generation, gateway = this._gateway;
+    const item = this._item(), { hass, t, onRefresh } = this._context, generation = this._generation, gateway = this._gateway;
     return { host: this._engineHost(), hass, t, entity: { entry_id: item.entry.entry_id, entity_id: item.cover.entity_id }, revision: item.revision,
       onSaved: () => { if (generation === this._generation) this._saved(); },
       // A cancel asked to start over closes the session, not the wizard (one-shot, set by `_abortDead`). The
@@ -1634,7 +1636,10 @@ export class CalibrationWizard {
         if (generation !== this._generation) return;
         if (this._staying === gateway) { this._staying = null; return; }
         this._finish();
-      } };
+      },
+      // A start left before its first view, once its session is cancelled (or let go): the tab reads the gateways again,
+      // so the cover's row never stays «In corso» (the wizard has closed by then).
+      onAbandoned: () => onRefresh?.() };
   }
 
   _begin() {
