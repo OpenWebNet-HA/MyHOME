@@ -1122,3 +1122,94 @@ describe("round 4: the session kept 10 minutes at most, the last waits and doors
     assert.equal(window.history.state?.myhomeCalibration, undefined, "no entry of the tab left");
   });
 });
+
+// Fetta 61j (round 5 of the audit): what a way out still sends once the wizard has gone, and S-01 as the ✕'s end.
+describe("round 5: nothing after leaving, the kept session's detach first, S-01 late", () => {
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  /** The engine's own end of its subscription, counted (it runs once the session is let go). */
+  const unsubscribed = (c) => {
+    const engine = wizard(c)._gateway._engine, unsubscribe = engine._unsubscribe, count = { ended: 0 };
+    engine._unsubscribe = () => { count.ended += 1; return unsubscribe(); };
+    return count;
+  };
+
+  // Point 8: another page of Home Assistant, its Stop and cancel slow: the wizard has gone, so have its heartbeats.
+  test("run × another page of Home Assistant, Stop and cancel slow: no heartbeat timer once the wizard has gone", async () => {
+    const c = await mount(); await STATES.run(c);
+    const gateway = wizard(c)._gateway, release = holdVerbs(c.backend, ["stop", "cancel"]);
+    try {
+      assert.ok(gateway._engine._heartbeat, "its heartbeats run while the wizard reads");
+      DOORS["another page of Home Assistant"](c); await settle();
+      assert.equal(gateway._engine._heartbeat, null, "none once it has gone, the Stop and the cancel still awaited");
+    } finally { release(); await settle(); await settle(); }
+    assert.equal(c.backend.session.phase, "cancelled");
+  });
+
+  // Point 9: the wait limit of the ✕'s Stop goes with the wizard.
+  test("run × the ✕ (its Stop on its way), then another page: the Stop's wait limit is let go with the wizard", async () => {
+    const c = await mount(); await STATES.run(c);
+    const w = wizard(c), release = holdVerbs(c.backend, ["stop"]), cleared = new Set(), clear = globalThis.clearTimeout;
+    globalThis.clearTimeout = (handle) => { cleared.add(handle); return clear(handle); };
+    try {
+      DOORS["the ✕"](c); await settle();
+      const timer = w._stopLimitTimer;
+      assert.ok(timer, "the Stop's wait limit armed");
+      DOORS["another page of Home Assistant"](c); await settle();
+      assert.ok(cleared.has(timer), "let go when the wizard closed");
+    } finally { globalThis.clearTimeout = clear; release(); await settle(); await settle(); }
+  });
+
+  // Point 10: the kept session's `detach` reaches Home Assistant before the subscription ends (an unsubscribe first
+  // would take its attachment away and the `keep` would be refused); a `detach` never answered blocks nothing.
+  test("rest × another tab → «Esci e riprendi dopo», its detach slow: the subscription ends only after its answer, the session kept", async () => {
+    const c = await mount(); await toRest(c);
+    DOORS["another tab"](c); await settle();
+    const count = unsubscribed(c), release = holdVerbs(c.backend, ["detach"]), sent = record(c.backend);
+    c.wiz().querySelector('.wiz-nav-dialog [data-wiz="nav-later"]').click(); await settle(); await settle();
+    assert.deepEqual([sent, count.ended, where(c)], [["detach:keep"], 0, "devices"], "still subscribed while the detach travels");
+    release(); await settle(); await settle();
+    assert.equal(count.ended, 1);
+    assert.deepEqual([c.backend.session.phase, c.backend.view().owner_present], ["briefing", false], "kept, its owner away");
+  });
+  test("rest × another tab → «Esci e riprendi dopo», its detach never answered: the subscription ends past the limit", async () => {
+    const c = await mount(); await toRest(c);
+    wizard(c)._exitLimitMs = 200;
+    DOORS["another tab"](c); await settle();
+    const count = unsubscribed(c), release = holdVerbs(c.backend, ["detach"]);
+    try {
+      c.wiz().querySelector('.wiz-nav-dialog [data-wiz="nav-later"]').click(); await settle();
+      assert.equal(count.ended, 0);
+      await waitFor(() => count.ended === 1, "ended past the limit");
+    } finally { release(); await settle(); }
+  });
+
+  // Point 11: the ✕ with the motor on, its Stop answered only past the limit: S-01 was its way out, the question gives way.
+  test("run × the ✕, its Stop answered past the limit: «Esci senza salvare?» closes and S-01 shows, its title focused, its readers told", async () => {
+    const c = await mount(); await STATES.run(c);
+    wizard(c)._exitLimitMs = 200;
+    const release = holdVerbs(c.backend, ["stop"]), sent = record(c.backend);
+    DOORS["the ✕"](c); await settle();
+    await waitFor(() => question(c) === "exit", "the question past the limit");
+    release(); await settle(); await settle();
+    assert.deepEqual([sent, c.backend.session.phase, question(c), c.code()], [["stop", "stop"], "interrupted", null, "S-01"]);
+    assert.equal(c.root.activeElement, c.wiz().querySelector(".wiz-title"), "the focus on S-01's title");
+    assert.equal(c.backend.session.screen?.code, "S-01", "its readers shown S-01");
+  });
+  test("rest × the ✕ («Esci senza salvare?»), then a Stop from elsewhere: the question stays over S-01, as before", async () => {
+    const c = await mount(); await toRest(c);
+    DOORS["the ✕"](c); await settle();
+    c.backend.stopFromElsewhere(); await settle();
+    assert.deepEqual([question(c), c.backend.session.phase], ["exit", "interrupted"]);
+  });
+
+  // Point 12: S-01 under «Calibrazione in corso», then «Esci e riprendi dopo»: the user's explicit choice keeps it.
+  test("rest × another tab, the session interrupted under «Calibrazione in corso», then «Esci e riprendi dopo»: kept (detach with keep)", async () => {
+    const c = await mount(); await toRest(c);
+    DOORS["another tab"](c); await settle();
+    assert.equal(question(c), "nav");
+    c.backend.stopFromElsewhere(); await settle();
+    const sent = record(c.backend);
+    c.wiz().querySelector('.wiz-nav-dialog [data-wiz="nav-later"]').click(); await settle(); await settle();
+    assert.deepEqual([sent, c.backend.session.phase, c.backend.view().owner_present, where(c)], [["detach:keep"], "interrupted", false, "devices"]);
+  });
+});

@@ -104,6 +104,8 @@ export class CalibrationWizard {
     const own = (sent) => (sent && sent.gateway === this._gateway ? sent.promise : null);
     const stopping = own(this._stopping), cancelling = own(this._exitCancel), hass = this._context?.hass;
     clearTimeout(this._stopNoteTimer); this._stopNoteTimer = null;
+    clearTimeout(this._stopLimitTimer); this._stopLimitTimer = null;
+    this._lateS01 = null;
     clearTimeout(this._settleTimer); this._settleTimer = null;
     clearInterval(this._leaseTimer); this._leaseTimer = null;
     clearInterval(this._homeTimer); this._homeTimer = null;
@@ -141,7 +143,7 @@ export class CalibrationWizard {
       const left = state === "exiting" ? () => true : away;
       closeAway(gateway, { ...row, homing, away: left, stopping, cancelling, hass, resumable, view: view ?? null, limit: this._exitLimitMs ?? EXIT_LIMIT_MS });
     }
-    else gateway?.close(resumable ? { keep: true } : undefined);
+    else gateway?.close(resumable ? { keep: true, limit: this._exitLimitMs ?? EXIT_LIMIT_MS } : undefined);
     this._closeMenu();
     this._undrag?.();
     this._undrag = null;
@@ -1987,6 +1989,11 @@ export class CalibrationWizard {
     if ((view?.step ?? null) !== local.barStep || view?.read_only) Object.assign(local, { barStep: view?.step ?? null, autoStart: null });
     this._autoNext(view);
     this._unloadGuard(this._liveOpen());
+    // The ✕ with the motor on, its Stop answered only past the wait limit: S-01 was where that ✕ was going, so the
+    // question it fell back to («Esci senza salvare?») gives way to it (its title focused, its readers told).
+    if (this._lateS01 === this._gateway && this._ownInterrupted() && this._frame?.querySelector(".wiz-dialog:not(.wiz-nav-dialog):not([hidden])")) {
+      this._closeDialog(false);
+    }
     this._render();
   }
 
@@ -2209,11 +2216,14 @@ export class CalibrationWizard {
         // (once per Stop, whatever ✕ came meanwhile).
         if (stopping?.gateway === gateway && this._stopLimit !== stopping) {
           this._stopLimit = stopping;
-          const timer = setTimeout(() => {
+          clearTimeout(this._stopLimitTimer);
+          const timer = this._stopLimitTimer = setTimeout(() => {
             if (this._stopping !== stopping || !still() || !this._stopEnds()) return;
             this._stopping = null;
             this._stopFirst();
             this._askExit();
+            // S-01 is where this ✕ was going: the first Stop answered late still takes it there (`_viewChanged`).
+            this._lateS01 = gateway;
           }, this._exitLimitMs ?? EXIT_LIMIT_MS);
           Promise.resolve(stopping.promise).finally(() => clearTimeout(timer));
         }
@@ -2472,6 +2482,7 @@ export class CalibrationWizard {
 
   /** «Esci senza salvare?» closed. Never «Calibrazione in corso»: that one closes only with its answer (`_navAnswer`). */
   _closeDialog(focus = true) {
+    this._lateS01 = null;
     const dialog = this._frame?.querySelector(".wiz-dialog:not(.wiz-nav-dialog):not([hidden])");
     if (!dialog || dialog.classList.contains("is-leaving")) return;
     this._root.classList.remove("has-dialog");
@@ -2573,13 +2584,15 @@ export class CalibrationWizard {
  * Home Assistant's other page (that row's `page`) from the panel drawn again on its own page (its `redraw`).
  */
 function closeAway(gateway, { page, redraw, homing, away, stopping, cancelling, hass, resumable, view, limit }) {
+  // The wizard no longer reads: no heartbeat from here on, whatever it still waits for.
+  gateway?.quiet?.();
   // A tick later: the panel's removal and the address are read once Home Assistant has done both. The `detach` of a
   // redraw waits for that tick too, so a redraw and a way out are told apart before anything is sent.
   setTimeout(() => {
     // A page closed meanwhile (no address to read): as a redraw.
     let left = false;
     try { left = away(); } catch { left = false; }
-    if (!left) { gateway?.close(redraw === "keep" || resumable ? { keep: true } : undefined); return; }
+    if (!left) { gateway?.close(redraw === "keep" || resumable ? { keep: true, limit } : undefined); return; }
     // An answer waited for within the limit: its value, false past it.
     const within = (work) => {
       let timer;
@@ -2590,7 +2603,7 @@ function closeAway(gateway, { page, redraw, homing, away, stopping, cancelling, 
     const stop = stopping ?? (page === "drop" ? null : homing
       ? Promise.resolve(homing.hass?.callService?.("cover", "stop_cover", { entity_id: homing.entity })) : gateway?.stop());
     within(Promise.resolve(stop).then(() => true, () => true)).then(async () => {
-      if (page === "stop") { gateway?.close(resumable ? { keep: true } : undefined); return; }
+      if (page === "stop") { gateway?.close(resumable ? { keep: true, limit } : undefined); return; }
       if (!gateway) return;
       // The cancel of the exit under way (its answer no longer reaches the wizard: kept for the connection's return
       // all the same), or one now. Refused, lost or unanswered, it waits for the connection (`cancelWhenBack`, which

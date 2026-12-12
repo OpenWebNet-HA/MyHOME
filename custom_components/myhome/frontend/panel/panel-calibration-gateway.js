@@ -19,6 +19,8 @@ const { CoverCalibration, calibrationClient, checkedCalibrationClient } = await 
 const RESUME = "myhome/cover_calibration/resume", ACTION = "myhome/cover_calibration/action";
 /** How long «Conferma presa di controllo» waits before it goes back to «Prendi il controllo». */
 export const CONFIRM_TAKE_MS = 10000;
+/** How long a `detach` with `keep` is waited for before the subscription ends all the same (`close`). */
+const KEEP_ANSWER_MS = 10000;
 /** The verbs that start a movement (Stop is shown from the moment one is sent). */
 const STARTS = ["next", "lift", "run", "open", "close", "repeat", "check", "restart"];
 /** The step a reader is looking at: what the owner shows (its screen) and Home Assistant's step and phase. */
@@ -374,20 +376,39 @@ export class LiveCalibrationGateway {
   }
 
   /**
+   * The wizard has gone and no longer reads (another page of Home Assistant): its heartbeats stop at once. The
+   * connection stays only for the answers still awaited (its Stop, its cancel), until `close`.
+   */
+  quiet() {
+    this._greet = false;
+    clearInterval(this._engine._heartbeat);
+    this._engine._heartbeat = null;
+  }
+
+  /**
    * `leave: false`: only stops reading (no `detach`). `keep`: this tab's own session left to resume it later: the
    * `detach` with `keep`, which Home Assistant never takes as an end (moved or not): the owner absent at once, the
    * session held at most `ABSENT_LEASE_SECONDS` (600 s) unless resumed; a session this tab only reads, or one over,
    * stops being read with nothing sent. `cancel`: the session ended instead (an owner's; a reader only stops reading).
+   * With `keep` the subscription ends only once Home Assistant has answered that `detach` (or `limit` ms have passed):
+   * ended first, it would take this tab's attachment away and the `detach` would no longer find it.
    */
-  close({ leave = true, cancel = false, keep = false } = {}) {
+  close({ leave = true, cancel = false, keep = false, limit = KEEP_ANSWER_MS } = {}) {
     this._disarm(false);
     this._greet = false;
-    const state = this._engine._state, hass = this._engine._context?.hass;
-    const kept = keep && !cancel && state?.recoverable && state.owner && !state.read_only && !["saved", "cancelled"].includes(state.phase)
-      ? Promise.resolve(hass?.callWS({ type: ACTION, entry_id: state.entry_id, session_id: state.session_id,
-        ...(state.attachment ? { attachment: state.attachment } : {}), action: "detach", keep: true })).catch(() => {}) : null;
-    const done = this._engine.dispose({ leave: keep ? false : leave, cancel });
-    return kept ? Promise.all([kept, done]).then(() => {}) : done;
+    const engine = this._engine, state = engine._state, hass = engine._context?.hass;
+    const keeping = keep && !cancel && state?.recoverable && state.owner && !state.read_only && !["saved", "cancelled"].includes(state.phase);
+    if (!keeping) return engine.dispose({ leave: keep ? false : leave, cancel });
+    const kept = Promise.resolve(hass?.callWS({ type: ACTION, entry_id: state.entry_id, session_id: state.session_id,
+      ...(state.attachment ? { attachment: state.attachment } : {}), action: "detach", keep: true })).catch(() => {});
+    // The engine lets everything else go now; its subscription waits for that answer.
+    const unsubscribe = engine._unsubscribe;
+    engine._unsubscribe = null;
+    const done = engine.dispose({ leave: false });
+    let timer;
+    const limited = new Promise((resolve) => { timer = setTimeout(resolve, limit); });
+    return Promise.race([kept, limited]).finally(() => clearTimeout(timer))
+      .then(() => Promise.resolve(unsubscribe?.()).catch(() => {})).then(() => done).then(() => {});
   }
 }
 
