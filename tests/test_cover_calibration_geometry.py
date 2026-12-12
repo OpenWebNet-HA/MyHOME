@@ -188,6 +188,25 @@ async def test_a_new_profile_without_a_name_is_named_after_its_cover_and_a_write
     assert store.data["covers"][other] == {"travel_cm": 150}
 
 
+async def test_a_new_tape_profile_is_named_by_the_id_its_write_returned(hass, geometry):
+    """The new profile's id from the write itself (`assigned_profile_id`), not read again from the store afterwards."""
+    cal = geometry
+    await review(cal)
+    store, unique = cal.session.store, cal.cover.unique_id
+    written = []
+    apply = cal.cover._apply_pending_cover_profile
+
+    def then_changed_elsewhere():
+        apply()
+        written.append(store.data["assignments"][unique])
+        store.data["assignments"][unique] = "changed-elsewhere"
+
+    with patch.object(cal.cover, "_apply_pending_cover_profile", then_changed_elsewhere):
+        result = await act(cal, "save", name="Measured roll")
+    assert result["phase"] == "saved"
+    assert written and result["saved_profile_id"] == written[0] != "changed-elsewhere"
+
+
 async def test_lift_waits_for_both_write_and_stop_even_when_echo_arrives_first(geometry):
     await lift(geometry, echo_first=True)
     assert geometry.session.samples["lift"] == pytest.approx(LIFT)

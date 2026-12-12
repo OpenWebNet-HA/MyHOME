@@ -192,7 +192,8 @@ dialog.cal-dialog :is(button, select, input):focus:not(:focus-visible) { outline
 .cal-sort-long { display: none; }
 .cal-filterbar.is-chips .cal-tab-summary { display: none; }
 .cal-filterbar.is-chips .cal-filterbar-row { display: flex; align-items: center; justify-content: space-between; gap: 8px 16px; }
-.cal-filterbar.is-chips .cal-tab-chips { display: flex; flex: 1 1 auto; min-width: 0; }
+/* One line with the chips: never wrapped, so their 44 px touch bands (11 px past each chip) never overlap a second row. */
+.cal-filterbar.is-chips .cal-tab-chips { display: flex; flex: 1 1 auto; flex-wrap: nowrap; min-width: 0; }
 .cal-filterbar.is-chips .cal-tab-compact { display: flex; flex: none; margin-inline-start: auto; }
 .cal-filterbar.is-chips .cal-tab-compact .cal-compact-filter { display: none; }
 /* With the chips, «Ordina per ▾» is drawn as a chip: 24 px, 4 × 8/10 px inside, round, the neutral chip

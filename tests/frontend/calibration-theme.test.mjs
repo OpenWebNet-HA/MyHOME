@@ -232,6 +232,14 @@ describe("the filter chips on a touch screen", async () => {
     host.remove();
   });
 
+  test("beside «Ordina per» the chips stay on one line: their 44 px bands never overlap a row under them", () => {
+    const host = dom.window.document.createElement("div");
+    host.innerHTML = '<div class="cal-filterbar is-chips"><div class="cal-filterbar-row"><div class="cal-tab-chips"><button class="cal-chip"></button></div></div></div>';
+    dom.window.document.body.append(host);
+    assert.equal(winner(host.querySelector(".cal-tab-chips"), "flex-wrap", cascadeCss), "nowrap");
+    host.remove();
+  });
+
   test("on a touch screen no drop-down, field or picture is stretched by its insets with `auto`: a replaced element keeps its own size there", () => {
     let checked = 0;
     const replaced = /(?:^|[\s>+~])(?:select|input|textarea|img|video|iframe|object|embed)(?:[.:#[][^\s,{]*)?\s*$/;

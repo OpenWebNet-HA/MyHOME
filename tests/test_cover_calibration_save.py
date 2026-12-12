@@ -227,6 +227,31 @@ async def test_real_websocket_saves_a_new_profile_and_rejects_browser_timings(ha
 
 
 @pytest.mark.parametrize("mode", ["new", "shared"])
+async def test_the_saved_view_names_the_profile_its_own_save_wrote_not_what_the_store_holds_after(hass, quick, mode):
+    """The id comes from the write (`assigned_profile_id` for a new one, the profile followed for `shared`), never read
+    again from the store once the save is over: a change there afterwards does not rename what was saved."""
+    await measure(quick)
+    session, store, unique = quick.session, quick.session.store, quick.cover.unique_id
+    written = []
+    apply = session._apply_saved_times
+
+    def then_changed_elsewhere():
+        apply()
+        written.append(store.data["assignments"][unique])
+        store.data["assignments"][unique] = "changed-elsewhere"
+
+    with patch.object(session, "_apply_saved_times", then_changed_elsewhere):
+        if mode == "shared":
+            preview = (await act(quick, "preview_save", save_mode="shared"))["save_preview"]
+            view = await act(quick, "save", save_mode="shared", confirmation=preview["confirmation"])
+        else:
+            view = await act(quick, "save", save_mode="new", name="Fresh")
+    assert view["phase"] == "saved"
+    assert written and view["saved_profile_id"] == written[0] != "changed-elsewhere"
+    assert (view["saved_profile_id"] == quick.original_id) is (mode == "shared")
+
+
+@pytest.mark.parametrize("mode", ["new", "shared"])
 async def test_the_saved_view_names_the_profile_written_by_its_id(hass, quick, mode):
     """A new profile named as another one is still told apart: the saved view carries the id the cover now follows."""
     await measure(quick)

@@ -681,6 +681,8 @@ class GeometryCalibrationSession(guided.CalibrationSession):
                             "reference_travel_cm": self.measured_travel, "geometry": self.geometry},
             }, calibration=self)
             revision = result["revision"]
+            # The profile just written, from the write itself: the panel names it by its id (A-35).
+            self.saved_profile_id = result["assigned_profile_id"]
         # The last tape reading or confirmed end stop is an actual physical observation, not
         # an old-model estimate. Seed the newly applied model only after the atomic save; after
         # a check that moved the cover unread there is nothing to seed.

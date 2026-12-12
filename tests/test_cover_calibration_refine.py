@@ -330,6 +330,24 @@ async def test_fine_tuning_saved_into_the_profile_followed(hass, plant, clocked)
     cal.session.close()
 
 
+async def test_a_fine_tuning_saved_into_the_profile_followed_names_that_profile_from_its_write(hass, plant, clocked):
+    """`shared`: the id of the profile written, from the save itself, not read again from the store afterwards."""
+    store, _ = seed(plant)
+    cal = await started(hass, plant)
+    cal.clock = clocked
+    await to_review(cal)
+    unique, apply = cal.cover.unique_id, cal.cover._apply_pending_cover_profile
+
+    def then_changed_elsewhere():
+        apply()
+        store.data["assignments"][unique] = "changed-elsewhere"
+
+    preview = (await act(cal, "preview_save", save_mode="shared"))["save_preview"]
+    with patch.object(cal.cover, "_apply_pending_cover_profile", then_changed_elsewhere):
+        view = await act(cal, "save", save_mode="shared", confirmation=preview["confirmation"])
+    assert (view["phase"], view["saved_profile_id"]) == ("saved", "base")
+
+
 async def test_without_a_profile_followed_the_fine_tuning_saves_only_a_new_profile(hass, plant):
     plant.gateways[0].async_queue_calibration = MagicMock()
     message = {"id": 12, "entry_id": plant.entries[0].entry_id, "entity_id": plant.records[0].entity_id,

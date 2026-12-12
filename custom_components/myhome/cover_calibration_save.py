@@ -91,6 +91,8 @@ async def save_measurement(session: Any, msg: dict[str, Any], *, preview: bool =
         # Times saved without a check of their own: the measured cover's stored check no longer applies.
         record_check(data, entity.unique_id, getattr(session, "check", None))
         await commit_profiles(hass, store, entry.entry_id, data, affected)
+        # The profile written (the one the cover follows): the panel names it by its id (A-35).
+        session.saved_profile_id = profile_id
         return data["revision"]
 
 
@@ -148,5 +150,7 @@ async def save_geometry(session: Any, msg: dict[str, Any], *, preview: bool = Fa
         # The check made in this session, or none: the stored one described other times.
         record_check(data, entity.unique_id, getattr(session, "check", None))
         await commit_profiles(hass, store, entry.entry_id, data, affected)
+        # The profile written (the one the cover follows): the panel names it by its id (A-35).
+        session.saved_profile_id = profile_id
         return data["revision"]
 

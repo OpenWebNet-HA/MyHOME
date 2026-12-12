@@ -1260,8 +1260,7 @@ class CalibrationSession:
                     self.emit()
                 raise
             self.revision = revision
-            # The cover follows the profile just written (a new one, or the one it followed): its id for the panel.
-            self.saved_profile_id = self.store.data["assignments"].get(self.cover.unique_id)
+            # `saved_profile_id`: set by `save_profiles` from its own write (none for a series: one profile per cover).
             self.phase = "saved"
             self.emit()
             self.close()
@@ -1294,6 +1293,8 @@ class CalibrationSession:
                         **({"reference_travel_cm": travel} if travel is not None else {}),
                         **({"geometry": geometry} if geometry is not None else {})},
         }, calibration=self)
+        # The profile just written, from the write itself: the panel names it by its id (A-35).
+        self.saved_profile_id = result["assigned_profile_id"]
         self._apply_saved_times()
         return result["revision"]
 
