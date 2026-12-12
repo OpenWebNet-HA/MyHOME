@@ -76,8 +76,9 @@ LEASE_SECONDS = 20
 PRESENCE_SECONDS = 45
 IDLE_LEASE_SECONDS = 1800
 MOVED_LEASE_SECONDS = 600
-# A session without its owner (left to resume, `detach` with `keep`, or its presence lapsed) holds the gateway at most
-# this long after its last activity, moved or not: the idle lease above holds only while its owner is there.
+# A session that has not moved, without its owner (left to resume, `detach` with `keep`, or its presence lapsed), holds
+# the gateway at most this long from the moment it was left in suspension, and never past its idle lease above. A moved
+# session keeps its own lease (10 minutes from its last step), its owner present or not.
 ABSENT_LEASE_SECONDS = 600
 START_SECONDS = 10
 MAX_TRAVEL_SECONDS = 600
@@ -220,8 +221,10 @@ class CalibrationSession:
         self.lease_seconds = IDLE_LEASE_SECONDS
         self.lease_expires_at: datetime | None = None
         self.lease: asyncio.TimerHandle | None = None
-        # The last activity (`touch`), and the lease that holds without the owner (`watch_absence`).
+        # The last activity (`touch`), when its owner last left it (`keep`, `leave`), and the lease that holds without
+        # the owner (`watch_absence`).
         self.touched_at = monotonic()
+        self.left_at = float("-inf")
         self.absence: asyncio.TimerHandle | None = None
         self.deadline: asyncio.TimerHandle | None = None
         self.settle: asyncio.TimerHandle | None = None
@@ -265,11 +268,13 @@ class CalibrationSession:
                     "owner_present": self.present() and not self.closed,
                     "next_step": dict(self.next_step) if self.next_step else None,
                     "paused_at": self.paused_at.isoformat() if self.paused_at else None,
-                    "recovery_seconds": ABSENT_LEASE_SECONDS if self.absent() else self.lease_seconds,
+                    # The lease that ends the session and its true end: without its owner, the 10 minutes when they
+                    # end first (`absence_first`), otherwise the lease as always.
+                    "recovery_seconds": ABSENT_LEASE_SECONDS if self.absence_first() else self.lease_seconds,
                     "owner": False, "read_only": True,
                     "idle_expires_at": None if self.closed or self.lease_expires_at is None
-                    else (dt_util.utcnow() + timedelta(seconds=max(self.absence_due() - monotonic(), 0)) if self.absent()
-                          else self.lease_expires_at).isoformat()}
+                    else (dt_util.utcnow() + timedelta(seconds=max(self.absence_due() - monotonic(), 0))
+                          if self.absence_first() else self.lease_expires_at).isoformat()}
                    if self.client_id else {}),
                 # A calibration always saves into a profile: a new one, or the one the cover follows. The cover's
                 # own values (`cover`) stay for the manual overrides only.
@@ -298,8 +303,12 @@ class CalibrationSession:
         return self.owner is not None and monotonic() - self.owner_seen < PRESENCE_SECONDS
 
     def absent(self) -> bool:
-        """A session that has not moved, without its owner: its lease is the shorter one (`watch_absence`)."""
+        """A session that has not moved, without its owner: held at most `ABSENT_LEASE_SECONDS` (`watch_absence`)."""
         return bool(self.client_id) and not self.moved and not self.closed and not self.present()
+
+    def absence_first(self) -> bool:
+        """Without its owner, the 10 minutes end it before its idle lease does (otherwise the lease, as always)."""
+        return self.absent() and self.absence_due() < self.touched_at + self.lease_seconds
 
     def unattended(self, step: dict[str, Any], check: Callable[[], None], start: Callable[[], None]) -> bool:
         """An automatic step starts a new movement only while an identified owner is present.
@@ -394,11 +403,12 @@ class CalibrationSession:
     def absence_due(self) -> float:
         """When a session without its owner expires: `ABSENT_LEASE_SECONDS` after it was left in suspension.
 
-        That is the later of its last activity (`touch`: leaving with `keep` is one) and the moment its owner's
-        presence lapsed (its last heartbeat, verb or claim, plus `PRESENCE_SECONDS`): never at once. So the owner's
-        return (present again) starts the count anew from its next absence.
+        That is the latest of its last activity (`touch`), the moment its owner left it (`left_at`: a `detach`, with
+        `keep` or not) and the moment its owner's presence lapsed (its last heartbeat, verb or claim, plus
+        `PRESENCE_SECONDS`): never at once. So the owner's return (present again) starts the count anew from its next
+        absence. Its idle lease still ends it first when that comes sooner (`absence_first`): leaving never renews it.
         """
-        return max(self.touched_at, self.owner_seen + PRESENCE_SECONDS) + ABSENT_LEASE_SECONDS
+        return max(self.touched_at, self.left_at, self.owner_seen + PRESENCE_SECONDS) + ABSENT_LEASE_SECONDS
 
     def watch_absence(self) -> None:
         """A session left in suspension holds the gateway at most `ABSENT_LEASE_SECONDS` from that moment.
@@ -486,20 +496,22 @@ class CalibrationSession:
         if not self.active or (not self.moved and self.phase in self.safe_phases):
             self.close("left", send_stop=False)
         else:
-            self.owner_seen = float("-inf")
+            self.owner_seen, self.left_at = float("-inf"), monotonic()
+            self.watch_absence()
 
     def keep(self, subscriber: Subscriber) -> None:
         """The owner leaves the session to resume it later (`detach` with `keep`), whatever its state: never ended here.
 
-        It stops reading and is absent at once (an automatic step pauses, the lists say «waiting»). Leaving is its
-        last activity: the session expires `ABSENT_LEASE_SECONDS` later unless resumed (`watch_absence`). A reader
-        only stops reading, as with `leave`.
+        It stops reading and is absent at once (an automatic step pauses, the lists say «waiting»). Before a movement
+        the session expires `ABSENT_LEASE_SECONDS` after leaving unless resumed (`watch_absence`), or with its idle
+        lease if that comes first: leaving is not a step and renews no lease. A moved session keeps its lease (10
+        minutes from its last step). A reader only stops reading, as with `leave`.
         """
         self.drop(subscriber.token)
         if subscriber.client_id != self.owner or self.closed:
             return
-        self.owner_seen = float("-inf")
-        self.touch()
+        self.owner_seen, self.left_at = float("-inf"), monotonic()
+        self.watch_absence()
         self.notify_list()
 
     async def perform(self, subscriber: Subscriber, msg: dict[str, Any]) -> Any:

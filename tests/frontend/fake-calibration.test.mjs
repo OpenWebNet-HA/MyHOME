@@ -259,7 +259,73 @@ test("fake: a kept session resumed after 9 minutes, then left again, holds 10 mo
   assert.deepEqual([backend.session.phase, backend.session.reason], ["cancelled", "expired"]);
 });
 
-// `preview_mutation`: a shared save's confirmation is bound to the revision it was previewed on.
+// `touch` and `watch_absence` (agreed 12 Dec 2026): a moved session ends 600 s after its last step, its owner present or
+// not; the owner's presence lapses 45 s after its last heartbeat, not when its socket goes.
+test("fake: a moved session whose owner beats 300 s, then its socket drops, expires 600 s after its last step", async () => {
+  const backend = createFakeBackend();
+  const unsubscribe = await backend.hass.connection.subscribeMessage(() => {}, { type: "myhome/cover_calibration/start", entry_id: "one",
+    entity_id: "cover.living_one", revision: 7, client_id: "tab-1", slats: false });
+  await act(backend, "open"); backend.started(); backend.tick(22); await act(backend, "endpoint");
+  const phase = backend.session.phase;
+  for (let t = 0; t < 300; t += 15) { backend.tick(15); await act(backend, "heartbeat"); }
+  unsubscribe();
+  backend.tick(299);
+  assert.equal(backend.session.phase, phase, "599 s after its last step: still held");
+  backend.tick(1);
+  assert.deepEqual([backend.session.phase, backend.session.reason], ["cancelled", "expired"]);
+});
+
+test("fake: an unmoved session whose last heartbeat came 14 s before its socket dropped expires 645 s after that heartbeat", async () => {
+  const backend = createFakeBackend();
+  const unsubscribe = await backend.hass.connection.subscribeMessage(() => {}, { type: "myhome/cover_calibration/start", entry_id: "one",
+    entity_id: "cover.living_one", revision: 7, client_id: "tab-1", slats: false });
+  backend.tick(15); await act(backend, "heartbeat");
+  backend.tick(14); unsubscribe();
+  backend.tick(645 - 14 - 1);
+  assert.equal(backend.session.phase, "confirm_closed", "644 s after its last heartbeat: still held");
+  backend.tick(1);
+  assert.deepEqual([backend.session.phase, backend.session.reason], ["cancelled", "expired"]);
+});
+
+test("fake: with its owner there, the lease is half an hour without a step before a movement and 10 minutes after one", async () => {
+  for (const moved of [false, true]) {
+    const backend = createFakeBackend();
+    await started(backend, { entity_id: "cover.living_one", slats: false });
+    if (moved) { await act(backend, "open"); backend.started(); backend.tick(22); await act(backend, "endpoint"); }
+    const lease = moved ? 600 : 1800, phase = backend.session.phase;
+    for (let t = 15; t < lease; t += 15) { backend.tick(15); await act(backend, "heartbeat"); }
+    backend.tick(14);
+    assert.equal(backend.session.phase, phase, `moved: ${moved}, a second before its lease: still held (heartbeats renew nothing)`);
+    backend.tick(1);
+    assert.deepEqual([backend.session.phase, backend.session.reason], ["cancelled", "expired"], `moved: ${moved}`);
+  }
+});
+
+test("fake: a session kept 25 minutes into its half hour expires with it, not 10 minutes after leaving", async () => {
+  const backend = createFakeBackend();
+  await started(backend, { entity_id: "cover.living_one", slats: false });
+  backend.tick(1500);
+  await act(backend, "detach", { keep: true });
+  backend.tick(299);
+  assert.equal(backend.session.phase, "confirm_closed");
+  backend.tick(1);
+  assert.deepEqual([backend.session.phase, backend.session.reason], ["cancelled", "expired"]);
+});
+
+test("fake: the owner's detach with keep tells the lists at once, before its answer (`notify_list`)", async () => {
+  const backend = createFakeBackend();
+  const events = [];
+  await backend.hass.connection.subscribeMessage((event) => events.push(event.kind), { type: "myhome/cover_profiles/subscribe", entry_id: "one" });
+  await started(backend, { entity_id: "cover.living_one", slats: false });
+  const request = act(backend, "detach", { keep: true });
+  assert.deepEqual(events, ["session"], "told before the answer arrives");
+  await request;
+  assert.deepEqual(events, ["session"]);
+});
+
+// `preview_mutation`: a shared save's confirmation is bound to the revision it was previewed on. In production this is not
+// reached: every other write on the gateway is refused while a calibration runs (`calibration_busy`). Kept for the fake's
+// fidelity to `cover_profile_mutations.py`.
 test("fake: a shared save after another write on the gateway asks for its preview again", async () => {
   const overview = sampleOverview();
   overview.profiles[0].provenance.opening.origin_entity_id = "cover.kitchen_two";

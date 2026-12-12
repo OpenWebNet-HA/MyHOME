@@ -39,9 +39,12 @@ export function sampleOverview() {
   };
 }
 
-// As cover_calibration.py: presence lapses this long after the owner's last heartbeat or verb; a session without its
-// owner expires this long after its last activity.
+// As cover_calibration.py: presence lapses this long after the owner's last heartbeat, verb or claim; the lease ends a
+// session this long after its last step (half an hour before a movement, 10 minutes after one); a session that has not
+// moved, without its owner, expires 10 minutes after it was left in suspension, never past its half hour.
 const PRESENCE_SECONDS = 45;
+const IDLE_LEASE_SECONDS = 1800;
+const MOVED_LEASE_SECONDS = 600;
 const ABSENT_LEASE_SECONDS = 600;
 
 export function createFakeBackend({ language = "en", inventory = coverInventory([["cover.living_one", "Living room shutter 1", "living"],
@@ -52,27 +55,33 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
   // `detach`, or its subscription ended without one, drops it: every later verb finds no subscriber (`ws_action`:
   // `calibration_expired`) until it subscribes again.
   let session = initial, listener = null, clock = 0, profilesListener = null, attached = true;
-  // Presence as Home Assistant keeps it (`present`): the owner's heartbeat, verb or claim renews it; its `detach` of a
-  // session that moved, or with `keep`, ends it at once; its subscription ended without a `detach` (a closed tab, a
-  // lost socket) lets it lapse `PRESENCE_SECONDS` later (`lapsesAt`). `touchedAt`: the last activity (`touch`).
-  let lapsesAt = null, touchedAt = 0;
+  // Presence as Home Assistant keeps it (`present`): the owner's heartbeat, verb or claim renews it (`seenAt`, its
+  // `owner_seen`); its `detach` that keeps the session ends it at once (`leftAt`, its `left_at`); its subscription ended
+  // without a `detach` (a closed tab, a lost socket) lets it lapse `PRESENCE_SECONDS` after its last heartbeat, verb or
+  // claim (`lapsesAt`). While it reads, the panel's own heartbeats are taken as sent. `touchedAt`: the last step (`touch`).
+  let lapsesAt = null, touchedAt = 0, seenAt = 0, leftAt = -Infinity;
   const present = () => ownerPresent && !(lapsesAt != null && clock >= lapsesAt);
-  const seen = () => { ownerPresent = true; lapsesAt = null; };
+  const seen = () => { ownerPresent = true; lapsesAt = null; seenAt = clock; };
   /**
-   * As Home Assistant's `watch_absence` (and the moved lease, the same length): a session without its owner expires
-   * `ABSENT_LEASE_SECONDS` after it was left in suspension (`absence_due`): its last activity, or the moment its
-   * owner's presence lapsed if later; never at once. Looked at as the clock moves (`tick`).
+   * As Home Assistant's lease (`touch`) and `watch_absence`: a moved session ends `MOVED_LEASE_SECONDS` after its last
+   * step, its owner present or not; one that has not moved `IDLE_LEASE_SECONDS` after it, or, without its owner,
+   * `ABSENT_LEASE_SECONDS` after it was left in suspension if that comes first (`absence_due`: its last step, its owner's
+   * leaving or the moment its presence lapsed, whichever is latest; never at once). Looked at as the clock moves (`tick`).
    */
-  // (The leases with the owner present, 1800 s unmoved and 600 s moved, are not modelled: no test reaches them here.)
-  const expireIfAbsent = () => {
-    if (!session || ["cancelled", "saved"].includes(session.phase) || present() || clock - Math.max(touchedAt, lapsesAt ?? -Infinity) < ABSENT_LEASE_SECONDS) return;
+  const dueAt = () => {
+    if (session._moved) return touchedAt + MOVED_LEASE_SECONDS;
+    if (present()) return touchedAt + IDLE_LEASE_SECONDS;
+    return Math.min(touchedAt + IDLE_LEASE_SECONDS, Math.max(touchedAt, leftAt, lapsesAt ?? -Infinity) + ABSENT_LEASE_SECONDS);
+  };
+  const expireIfDue = () => {
+    if (!session || ["cancelled", "saved"].includes(session.phase) || clock < dueAt()) return;
     Object.assign(session, { phase: "cancelled", reason: "expired" }); session.sequence += 1;
     listener?.(backend.view());
   };
   const backend = {
     calls, subscriptions, overview,
     get session() { return session; },
-    tick(seconds) { clock += seconds; expireIfAbsent(); },
+    tick(seconds) { clock += seconds; expireIfDue(); },
     view(extra = {}) {
       const { _after_stop, _after_position, _after_reclose, _started, _check_before, _stop_sequence, _arrival_sequence, _back_sequence, ...public_ } = session;
       void _after_stop; void _after_position; void _after_reclose; void _check_before; void _stop_sequence; void _arrival_sequence; void _back_sequence;
@@ -441,7 +450,7 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
         return () => {
           if (listener !== callback) return;
           listener = null; attached = false;
-          if (owner && present()) lapsesAt = clock + PRESENCE_SECONDS;
+          if (owner && present()) lapsesAt = seenAt + PRESENCE_SECONDS;
         };
       },
     },
@@ -484,10 +493,14 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
         if (action === "cancel") { session.phase = "cancelled"; session.reason = "cancelled"; session.sequence += 1; return backend.view(); }
         if (action === "detach" && message.keep) {
           // As Home Assistant's `keep` («Esci e riprendi dopo» and every way out that keeps the session to resume): it
-          // stops reading, the owner absent at once, and the session never ends here: it expires `ABSENT_LEASE_SECONDS`
-          // after this, unless resumed. A reader only stops reading.
+          // stops reading, the owner absent at once, and the session never ends here: before a movement it expires
+          // `ABSENT_LEASE_SECONDS` after this unless resumed (never past its half hour: leaving renews no lease). The lists
+          // learn of it at once (`notify_list`), before the answer. A reader only stops reading.
           listener = null; attached = false;
-          if (owner && !["cancelled", "saved"].includes(session.phase)) { ownerPresent = false; lapsesAt = null; touchedAt = clock; }
+          if (owner && !["cancelled", "saved"].includes(session.phase)) {
+            ownerPresent = false; lapsesAt = null; leftAt = clock;
+            backend.sessionEvent();
+          }
           return backend.view({ attached: false });
         }
         if (action === "detach") {
@@ -500,7 +513,7 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
           if (owner && (["interrupted", "cancelled", "saved"].includes(session.phase) || (!session._moved && safe.includes(session.phase)))
             && !["cancelled", "saved"].includes(session.phase)) {
             Object.assign(session, { phase: "cancelled", reason: "left" }); session.sequence += 1;
-          } else if (owner && !["cancelled", "saved"].includes(session.phase)) ownerPresent = false;
+          } else if (owner && !["cancelled", "saved"].includes(session.phase)) { ownerPresent = false; lapsesAt = null; leftAt = clock; }
           return backend.view({ attached: false });
         }
         // The owner's screen, published to readers without a transition.

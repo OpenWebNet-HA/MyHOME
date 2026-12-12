@@ -1,6 +1,7 @@
 """Sessions read from several tabs: one owner, a lost socket changes nothing, no replayed motion."""
+import asyncio
 import copy
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -12,6 +13,7 @@ from homeassistant.exceptions import Unauthorized
 from homeassistant.util import dt as dt_util
 from pytest_socket import socket_enabled  # noqa: F401
 
+from custom_components.myhome import cover_calibration
 from custom_components.myhome.cover_calibration import (
     ABSENT_LEASE_SECONDS,
     IDLE_LEASE_SECONDS,
@@ -825,6 +827,50 @@ async def test_open_wizard_idle_12_minutes_then_silent_holds_45_s_plus_10_minute
     assert session.closed and session.reason == "expired"
 
 
+async def test_open_wizard_idle_25_minutes_then_silent_ends_with_its_half_hour_and_its_countdown_says_so(hass, recovering):
+    """Never past the idle lease it already had: 5 minutes of it left, so it ends then and the countdown says so
+    (a reader's «scade tra…» shows, as at ceaacdf4), not 10 minutes from its absence."""
+    cal, session = recovering, recovering.session
+    lease = session.lease
+    heartbeats(cal, session, 25 * 60)
+    cal.clock[0] += PRESENCE_SECONDS + 1
+    view = session.view()
+    assert view["owner_present"] is False and not session.closed and session.lease is lease
+    assert view["recovery_seconds"] == IDLE_LEASE_SECONDS
+    assert view["idle_expires_at"] == session.lease_expires_at.isoformat(), "the countdown shows the half hour's end"
+    fire(session.absence)
+    assert not session.closed
+    fire(lease)
+    assert session.closed and session.reason == "expired"
+
+
+@pytest.mark.parametrize("moved", [False, True])
+async def test_leaving_with_keep_renews_no_lease_and_resuming_neither(hass, recovering, moved):
+    """`keep` is not a step: before a movement the half hour runs on (the 10 minutes only shorten it), after one the
+    10 minutes from the last step; the owner's return renews nothing either."""
+    cal, session = recovering, recovering.session
+    if moved:
+        await running(cal)
+        cal.clock[0] += 22
+        await act(cal, "endpoint")
+        bus(cal, "*2*0*11##")
+    lease, expires = session.lease, session.lease_expires_at
+    for _ in range((5 if moved else 29) * 60 // 15):
+        cal.clock[0] += 15
+        heartbeat(session)
+    await call(hass, cal, cal.connection, session.attachment, "detach", keep=True)
+    assert not session.closed and not session.present()
+    assert session.lease is lease and session.lease_expires_at == expires
+    view = session.view()
+    assert view["recovery_seconds"] == (MOVED_LEASE_SECONDS if moved else IDLE_LEASE_SECONDS)
+    assert view["idle_expires_at"] == expires.isoformat(), "the countdown shows the lease it already had"
+    again = reader(cal, "first-controller", 96)
+    beat = await call(hass, cal, again.connection, again.token, "heartbeat")
+    assert beat["owner_present"] is True and session.lease is lease and session.lease_expires_at == expires
+    fire(lease)
+    assert session.closed and session.reason == "expired"
+
+
 @pytest.mark.parametrize("how", ["kept", "silent"])
 async def test_owner_back_after_9_minutes_gets_10_minutes_again_from_its_next_absence(hass, recovering, how):
     cal, session = recovering, recovering.session
@@ -892,6 +938,55 @@ async def test_kept_session_never_holds_the_gateway_for_good(hass, recovering):
     assert session.lease.when() - hass.loop.time() == pytest.approx(MOVED_LEASE_SECONDS, abs=1)
     fire(session.lease)
     assert session.closed and session.reason == "expired" and session.store.calibration is None
+
+
+@pytest.fixture
+def looping(hass, recovering, monkeypatch):
+    """The event loop's own time, `monotonic` and `utcnow` follow `cal.clock`: the session's timers fire by themselves."""
+    cal = recovering
+    loop_base, clock_base, utc_base = hass.loop.time(), cal.clock[0], dt_util.utcnow()
+    monkeypatch.setattr(hass.loop, "time", lambda: loop_base + cal.clock[0] - clock_base)
+    monkeypatch.setattr(cover_calibration.dt_util, "utcnow", lambda: utc_base + timedelta(seconds=cal.clock[0] - clock_base))
+    looks = []
+    watch = cover_calibration.CalibrationSession.watch_absence
+    monkeypatch.setattr(cover_calibration.CalibrationSession, "watch_absence", lambda self: (looks.append(cal.clock[0]), watch(self))[1])
+    cal.session.touch()  # Its timers armed again on that clock, as a verb would.
+
+    async def advance(seconds, step=1.0):
+        while seconds > 0:
+            cal.clock[0] += min(step, seconds)
+            seconds -= step
+            for _ in range(3):
+                await asyncio.sleep(0)
+    return SimpleNamespace(cal=cal, advance=advance, looks=looks)
+
+
+async def test_by_the_loop_alone_a_kept_session_ends_600_s_after_it_was_left_and_not_before(hass, looping):
+    session = looping.cal.session
+    await looping.advance(120)
+    await call(hass, looping.cal, looping.cal.connection, session.attachment, "detach", keep=True)
+    await looping.advance(ABSENT_LEASE_SECONDS - 1)
+    assert not session.closed
+    await looping.advance(2)
+    assert session.closed and session.reason == "expired"
+    assert len(looping.looks) < 6, "a handful of looks, no busy loop"
+
+
+async def test_by_the_loop_alone_a_silent_owner_25_minutes_in_ends_with_its_half_hour_as_its_countdown_says(hass, looping):
+    cal, session = looping.cal, looping.cal.session
+    start = cal.clock[0]
+    while cal.clock[0] - start < 25 * 60:
+        await looping.advance(15, step=15)
+        heartbeat(session)
+    await looping.advance(PRESENCE_SECONDS + 1)
+    view = session.view()
+    end = datetime.fromisoformat(view["idle_expires_at"])
+    assert view["owner_present"] is False and (end - dt_util.utcnow()).total_seconds() == pytest.approx(
+        start + IDLE_LEASE_SECONDS - cal.clock[0], abs=1)
+    await looping.advance(start + IDLE_LEASE_SECONDS - cal.clock[0] - 1)
+    assert not session.closed
+    await looping.advance(2)
+    assert session.closed and session.reason == "expired"
 
 
 async def test_clients_without_client_id_keep_the_original_contract(hass, calibration):

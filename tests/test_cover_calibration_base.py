@@ -10,9 +10,10 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from homeassistant.util import dt as dt_util
 from OWNd.message import OWNMessage
 
-from custom_components.myhome.cover_calibration import begin
+from custom_components.myhome.cover_calibration import ABSENT_LEASE_SECONDS, begin
 from custom_components.myhome.cover_motion import CoverMotionModel, MotionPosition
 from custom_components.myhome.cover_profiles import ProfileError, get_store, read_profile
 from tests.test_cover_profiles import plant as plant_fixture
@@ -1270,6 +1271,26 @@ async def test_already_closed_before_the_close_to_the_rest_is_queued_leaves_noth
     assert (session.phase, session.moved) == ("confirm_closed", False)
     session.leave(session.subscribers[session.attachment])
     assert (session.phase, session.reason, session.closed) == ("cancelled", "left", True)
+
+
+@pytest.mark.parametrize("base", [{"slats": True, "home": True, "client_id": "tab-1"}], indirect=True)
+async def test_owner_leaving_before_anything_moved_but_not_at_rest_holds_10_minutes_from_leaving(base):
+    """A plain `detach` the session outlives (the close to the rest still at its Stop: nothing moved, not at rest): its
+    owner away from then, so 10 minutes from leaving, never counted from an earlier moment."""
+    session = base.session
+    assert (session.phase, session.back_stage, session.moved) == ("rehoming", "stopping", False)
+    base.clock[0] += 300
+    session.leave(session.subscribers[session.attachment])
+    view = session.view()
+    assert not session.closed and view["owner_present"] is False and view["recovery_seconds"] == ABSENT_LEASE_SECONDS
+    left = (datetime.fromisoformat(view["idle_expires_at"]) - dt_util.utcnow()).total_seconds()
+    assert left == pytest.approx(ABSENT_LEASE_SECONDS, abs=2), "the countdown shows the 10 minutes from leaving"
+    base.clock[0] += ABSENT_LEASE_SECONDS - 1
+    fire(session.absence)
+    assert not session.closed
+    base.clock[0] += 1
+    fire(session.absence)
+    assert session.closed and session.reason == "expired"
 
 
 @pytest.mark.parametrize("base", [{"slats": True}], indirect=True)
