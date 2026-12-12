@@ -1,6 +1,6 @@
 /** WHO 2 "Calibration" view: what each timed cover uses, its measurement state and the ways to measure it. */
 const asset = (name) => { const url = new URL(name, import.meta.url); url.search = new URL(import.meta.url).search; return url.href; };
-const [{ escapeHtml: esc }, model, text, { CoverCalibration, checkedCalibrationClient }, { CalibrationWizard }, { morph }, { layout, SHEETS, NARROW, PHONE, SHORT, dragOverlay, listBand, contentWidth, fitBars, fitRows, keepScrollOnPick, focusOnOpen, watchEdges, slideBlock, slideDetails, slideHeight, untickOnSecondTap, hiddenByStyle, closeOnOutsidePress, releaseFocus, closeOnScrim, holdScrimScroll, lockScroll, returnFocus, revealOpened, followKeyboard, markCutChips, followCutChips, fitStatus }, { cancelSession, CHECK_THRESHOLD_CM }, { travelText }, { sublineMarkup, errorText: assignError }] = await Promise.all([
+const [{ escapeHtml: esc }, model, text, { CoverCalibration, checkedCalibrationClient }, { CalibrationWizard }, { morph }, { layout, SHEETS, NARROW, PHONE, SHORT, dragOverlay, listBand, contentWidth, fitBars, releaseBars, fitRows, keepScrollOnPick, focusOnOpen, watchEdges, slideBlock, slideDetails, slideHeight, untickOnSecondTap, hiddenByStyle, closeOnOutsidePress, releaseFocus, closeOnScrim, holdScrimScroll, lockScroll, returnFocus, revealOpened, followKeyboard, markCutChips, followCutChips, fitStatus }, { cancelSession, CHECK_THRESHOLD_CM }, { travelText }, { sublineMarkup, errorText: assignError }] = await Promise.all([
   import(asset("panel-dom.js")), import(asset("panel-model.js")), import(asset("panel-calibration-text.js")),
   import(asset("panel-cover-calibration.js")), import(asset("panel-calibration-wizard.js")),
   import(asset("panel-calibration-morph.js")), import(asset("panel-calibration-layout.js")), import(asset("panel-calibration-gateway.js")),
@@ -399,6 +399,8 @@ export class CalibrationTab {
     this._closePageDialog();
     this._mode = { kind: "list" };
     this._dropMenu();
+    // Its filter bars let go now (kept for a late web font while shown), not at the next measure.
+    releaseBars(this._context?.host);
     this._context = null;
     this._key = null;
   }

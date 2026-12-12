@@ -239,3 +239,54 @@ test("fake: an unsubscribe without detach drops the attachment; the owner presen
   backend.tick(1);
   assert.equal(await read(), null, "expired: the gateway free");
 });
+
+// `preview_mutation`: a shared save's confirmation is bound to the revision it was previewed on.
+test("fake: a shared save after another write on the gateway asks for its preview again", async () => {
+  const overview = sampleOverview();
+  overview.profiles[0].provenance.opening.origin_entity_id = "cover.kitchen_two";
+  const backend = createFakeBackend({ overview });
+  await started(backend, { entity_id: "cover.kitchen_two", slats: false });
+  Object.assign(backend.session, { phase: "review", values: { opening_time: 20, closing_time: 19 } });
+  const preview = (await act(backend, "preview_save", { save_mode: "shared" })).save_preview;
+  backend.publishOverview();
+  await assert.rejects(act(backend, "save", { save_mode: "shared", confirmation: preview.confirmation }), { code: "preview_required" });
+  const again = (await act(backend, "preview_save", { save_mode: "shared" })).save_preview;
+  assert.equal((await act(backend, "save", { save_mode: "shared", confirmation: again.confirmation })).phase, "saved");
+});
+
+// `press_across_stop`, `press_after_arrival`, `press_in_rehoming`: an `endpoint` sent against the view just before a stop
+// (or the close back's earlier view) is not refused.
+test("fake: an endpoint against the view before the stop the operator confirms still confirms the run", async () => {
+  const backend = createFakeBackend();
+  await started(backend, { entity_id: "cover.living_one", slats: true });
+  await act(backend, "open"); backend.started(); backend.tick(61);
+  const before = backend.session.sequence;
+  backend.busStop();
+  assert.equal(backend.session.motor_stopped, true, "at a relay timer: the operator confirms");
+  const view = await act(backend, "endpoint", { sequence: before });
+  assert.deepEqual([view.phase, view.values.opening_time], ["confirm_open", 61]);
+  await assert.rejects(act(backend, "close", { sequence: view.sequence - 1 }), { code: "calibration_step" }, "only that press");
+});
+
+test("fake: an endpoint against the view before the actuator's own stop ended the run is answered with the view", async () => {
+  const backend = createFakeBackend();
+  await started(backend, { entity_id: "cover.living_one", slats: true });
+  await act(backend, "open"); backend.started(); backend.tick(22);
+  const before = backend.session.sequence;
+  backend.busStop();
+  assert.equal(backend.session.phase, "confirm_open");
+  const sequence = backend.session.sequence;
+  const view = await act(backend, "endpoint", { sequence: before });
+  assert.deepEqual([view.phase, view.sequence, view.values.opening_time], ["confirm_open", sequence, 22], "nothing changed");
+  await assert.rejects(act(backend, "endpoint", { sequence: before - 1 }), { code: "calibration_step" });
+});
+
+test("fake: an endpoint against an earlier view of the close back still ends it", async () => {
+  const backend = createFakeBackend({ slowHome: true });
+  await started(backend, { entity_id: "cover.living_one", slats: true, home: true });
+  const first = backend.session.sequence;
+  backend.backRunning();
+  assert.equal(backend.session.phase, "rehoming");
+  const view = await act(backend, "endpoint", { sequence: first });
+  assert.equal(view.phase, "confirm_closed");
+});

@@ -93,10 +93,13 @@ function watchFonts() {
     for (const bar of measured) fitBar(bar);
   });
 }
-/** The bars no longer in the page let go (measured and watched): one put back is measured and watched again. */
-function forget() {
+/**
+ * The bars no longer in the page let go (measured and watched), and those inside `within` (a tab cleared: its bars are
+ * let go at once, not at the next measure): one put back is measured and watched again.
+ */
+function forget(within = null) {
   for (const bar of measured) {
-    if (bar.isConnected) continue;
+    if (bar.isConnected && !within?.contains?.(bar)) continue;
     measured.delete(bar);
     observer?.unobserve?.(bar);
     for (const part of parts.get(bar) || []) observer?.unobserve?.(part);
@@ -111,6 +114,8 @@ function watchParts(bar) {
   for (const part of now) if (!before.has(part)) observer.observe(part);
   parts.set(bar, now);
 }
+/** A tab cleared: the bars inside `root` let go at once (with any already out of the page). */
+export function releaseBars(root) { forget(root); }
 /** How many bars are kept for a late font (for the tests). */
 export const measuredBars = () => measured.size;
 

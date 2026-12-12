@@ -73,8 +73,8 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
     get session() { return session; },
     tick(seconds) { clock += seconds; expireIfAbsent(); },
     view(extra = {}) {
-      const { _after_stop, _after_position, _after_reclose, _started, _check_before, ...public_ } = session;
-      void _after_stop; void _after_position; void _after_reclose; void _check_before;
+      const { _after_stop, _after_position, _after_reclose, _started, _check_before, _stop_sequence, _arrival_sequence, _back_sequence, ...public_ } = session;
+      void _after_stop; void _after_position; void _after_reclose; void _check_before; void _stop_sequence; void _arrival_sequence; void _back_sequence;
       return { ...public_, elapsed: _started == null ? null : Math.round((clock - _started) * 100) / 100,
         owner, read_only: !owner, attachment: "attachment-1", attached: true, owner_present: present(), recoverable: !["saved", "cancelled"].includes(session.phase), ...extra };
     },
@@ -144,6 +144,8 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
     },
     /** The bus reports the motor stopped by itself during a run (`motor_stopped`, `stopped_elapsed`). */
     busStop() {
+      // What the stop was, for an `endpoint` pressed before its view arrived (`press_across_stop`, `press_after_arrival`).
+      let kind = "stop";
       session.motor_stopped = true; session.stopped_elapsed = Math.round((clock - session._started) * 100) / 100;
       // In the basic calibration the actuator's own stop confirms the full run, timed to it (not at a relay's timer,
       // 59-65 / 119-130 s); one within 2 s of the start means it was already there.
@@ -151,7 +153,9 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
       if (session.mode === "guided" && ["opening", "closing"].includes(session.phase) && seconds < 2) {
         Object.assign(session, { phase: session.phase === "opening" ? "confirm_closed" : "confirm_open", reason: "already_at_end", _started: null });
         delete session.motor_stopped; delete session.stopped_elapsed;
+        kind = null;
       } else if (session.mode === "guided" && ["opening", "closing"].includes(session.phase) && !timer) {
+        kind = "arrival";
         session.values[`${session.phase}_time`] = seconds;
         session.ended_by = { ...session.ended_by, [session.phase]: "bus_stop" };
         delete session.motor_stopped; delete session.stopped_elapsed;
@@ -162,6 +166,7 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
         && (!timer || session.keep_times || !["opening", "closing"].includes(session.step))) {
         // The same rule in the runs to an end stop of the tape's session: the stop is
         // the arrival (a run that times nothing at any stop; a timed run of path A unless at a relay timer).
+        kind = "arrival";
         if (["opening", "closing"].includes(session.step) && !session.keep_times) session.values[`${session.step}_time`] = seconds;
         delete session.motor_stopped; delete session.stopped_elapsed;
         session._started = null;
@@ -169,6 +174,8 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
         if (session.phase === "briefing") session.step = ["home", "reset", "top"].includes(session.step) ? session._after_position : "half_open";
       }
       backend.emit();
+      if (kind === "arrival") session._arrival_sequence = session.sequence;
+      else if (kind === "stop") session._stop_sequence = session.sequence;
     },
   };
 
@@ -206,6 +213,8 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
       // Always a profile: a new one, or the one the cover follows (`shared`); never `cover`.
       phase: message.home && slowHome ? "rehoming" : "confirm_closed", back_stage: message.home && slowHome ? "stopping" : null,
       rehome_seconds: message.home && slowHome ? 27.5 : null, home: !!message.home, reason: null, values: {}, ended_by: {}, stop_requested: false, slats: message.slats === true,
+      // The view that published the start of the close back (`press_in_rehoming`).
+      _back_sequence: message.home && slowHome ? 1 : null,
       save_modes: saveModes(message),
       samples: {}, lift_taken: false, reclose_seconds: null, reopen_seconds: null, _started: null,
       // As Home Assistant: the close to the rest goes through `queue_move` only after its Stop and the pause
@@ -497,7 +506,15 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
         if (action === "show") { session.screen = message.screen; return backend.view(); }
         // As Home Assistant's `action`: every other verb, Save and its preview included, is refused against an older
         // view (`calibration_step`, the code of every refused step).
-        if (message.sequence !== session.sequence) throw Object.assign(new Error("sequence"), { code: "calibration_step" });
+        // Except an `endpoint` pressed before the view of a stop reached the panel: after the actuator's own stop that
+        // ended the run it is answered with the view (`press_after_arrival`); after one the operator confirms it still
+        // confirms the run (`press_across_stop`); during a close back it still ends it, at every stage (`press_in_rehoming`).
+        const previous = message.sequence === session.sequence - 1;
+        if (action === "endpoint" && previous && session._arrival_sequence === session.sequence && !["interrupted", "cancelled", "saved"].includes(session.phase)) return backend.view();
+        const across = action === "endpoint" && previous && !!session.motor_stopped && session._stop_sequence === session.sequence;
+        const rehoming = action === "endpoint" && session.phase === "rehoming" && session._back_sequence != null && Number.isInteger(message.sequence)
+          && session._back_sequence <= message.sequence && message.sequence <= session.sequence;
+        if (message.sequence !== session.sequence && !across && !rehoming) throw Object.assign(new Error("sequence"), { code: "calibration_step" });
         // `shared` is previewed first (the covers that follow the profile), then saved with its confirmation.
         if (action === "preview_save") {
           if (session.phase !== "review" || message.save_mode !== "shared") throw Object.assign(new Error("step"), { code: "calibration_step" });
@@ -508,6 +525,8 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
           const followers = (profile?.assigned_to || []).map((id) => ({ entity_id: id, name: inventory.entities.find((entity) => entity.entity_id === id)?.original_name ?? id, available: true,
             loses_check: id !== session.entity_id && overview.covers.find((item) => item.entity_id === id)?.precision === "verified",
             changes: { opening: { before: 1, after: 2, scaled: false, overridden: false }, closing: { before: 1, after: 2, scaled: false, overridden: false } } }));
+          // Its confirmation is bound to the revision it was made on (`preview_mutation`): another write meanwhile asks again.
+          // (One token per session here, the tests read it; Home Assistant's own also names the revision.)
           backend.savePreview = { revision: overview.revision, profile_id: profile?.id, followers, confirmation: `shared:${session.session_id}` };
           return backend.view({ save_preview: backend.savePreview });
         }
@@ -515,7 +534,9 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
           if (session.phase !== "review") throw Object.assign(new Error("step"), { code: "calibration_step" });
           if (message.save_mode === "shared" && !session.save_modes.includes("shared")) throw Object.assign(new Error("source"), { code: "profile_not_source" });
           if (!session.save_modes.includes(message.save_mode || "new")) throw Object.assign(new Error("mode"), { code: "invalid_profile" });
-          if (message.save_mode === "shared" && message.confirmation !== `shared:${session.session_id}`) throw Object.assign(new Error("preview"), { code: "preview_required" });
+          if (message.save_mode === "shared" && (message.confirmation !== `shared:${session.session_id}` || backend.savePreview?.revision !== overview.revision)) {
+            throw Object.assign(new Error("preview"), { code: "preview_required" });
+          }
           // A new profile from a basic calibration with slats needs the tap, shorter than both runs.
           if (session.mode === "guided" && session.slats && (message.save_mode || "new") === "new") {
             if (!session.lift_taken) throw Object.assign(new Error("lift"), { code: "lift_missing" });
@@ -555,10 +576,12 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
           session.sequence += 1;
           return backend.view();
         }
+        const before = session.phase;
         if (session.mode === "guided") guidedAction(message); else geometryAction(message);
         refresh();
         noteMoved(); noteQueued();
         session.sequence += 1;
+        if (session.phase === "rehoming" && before !== "rehoming") session._back_sequence = session.sequence;
         const result = backend.view();
         // The answer reaches the caller first; other subscribers get the same view.
         return result;

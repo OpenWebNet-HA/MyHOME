@@ -1345,6 +1345,19 @@ test("a filter bar out of the page is let go at the next measure; one put back i
   assert.equal(measuredBars(), before);
 });
 
+// A tab cleared (another tab of the panel, another page, a new connection) lets its bars go at once, while its markup
+// may still be in the page: never kept for a late font until some other bar is measured.
+test("the tab cleared lets its filter bars go at once, its markup still in the page", async () => {
+  const { measuredBars } = await import("../../custom_components/myhome/frontend/panel/panel-calibration-layout.js");
+  const { panel, tab } = await mount();
+  assert.ok(tab.querySelector(".cal-filterbar"), "a filter bar drawn");
+  const kept = measuredBars(), bars = tab.querySelectorAll(".cal-filterbar").length;
+  assert.ok(kept >= bars, "measured, kept for a late font");
+  panel._calibrationTab.clear();
+  assert.ok(tab.querySelector(".cal-filterbar")?.isConnected, "its markup still in the page");
+  assert.equal(measuredBars(), kept - bars, "its bars let go at once");
+});
+
 test("the phone's details page holds the page under it like the wizard, and lets it go when it closes", async () => {
   const original = globalThis.matchMedia;
   globalThis.matchMedia = viewport(390, 844);
