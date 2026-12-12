@@ -5431,6 +5431,182 @@ describe("the wizard's dialog closed by the browser", () => {
     assert.equal(wiz().closest("dialog").open, true);
   });
 
+  // An Escape already answered in the frame (an inner question, sheet or ⋮ menu of the wizard, the ✕'s own question, a
+  // field's edit) is never a second ✕ when the browser then shuts the dialog for that same key: in the key's own task,
+  // with an unpreventable cancel or none, its `close` a task later (before or after the key's timers). The frame opens
+  // again with the focus where it was, never on its box.
+  const VARIANTS = [{ cancel: false, late: false }, { cancel: true, late: false }, { cancel: false, late: true }, { cancel: true, cancelable: true }];
+  const variant = ({ cancel, cancelable, late }) => (cancelable ? "a cancel only, prevented"
+    : `${cancel ? "an unpreventable cancel, then close" : "close only"}${late ? ", late" : ""}`);
+  /** Chrome's dialog steps around it: `showModal` focuses the [autofocus] box, a close takes the focus out of the dialog. */
+  const chromeDialogs = () => {
+    const proto = dom.window.HTMLDialogElement.prototype, { showModal, close } = proto;
+    proto.showModal = function () { this.open = true; this.querySelector("[autofocus]")?.focus(); };
+    proto.close = function () { const active = this.getRootNode().activeElement; if (active && this.contains(active)) active.blur(); this.open = false; };
+    return () => Object.assign(proto, { showModal, close });
+  };
+  /** An Escape on `target`, then the browser's own close request on `dialog` for that key (a cancel we prevent closes nothing). */
+  const escapeClosed = async (target, dialog, { cancel = false, cancelable = false, late = false } = {}) => {
+    target.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true, composed: true }));
+    if (cancel) {
+      const request = new Event("cancel", { cancelable });
+      dialog.dispatchEvent(request);
+      if (request.defaultPrevented) return;
+    }
+    dialog.close();
+    if (late) await new Promise((resolve) => setTimeout(resolve, 2));
+    dialog.dispatchEvent(new Event("close"));
+  };
+  /** The wizard's ✕ asked (Escape, cancel, close, Back), counted. */
+  const exits = (panel) => {
+    const wizard = panel._calibrationTab._wizard, requestExit = wizard.requestExit.bind(wizard), count = { n: 0 };
+    wizard.requestExit = () => { count.n++; requestExit(); };
+    return count;
+  };
+  /** A session open with the motor off (A-05's reading): the ✕ asks «Exit without saving?». */
+  const atRest = async (context) => {
+    const { backend, press, startFor, wiz } = context;
+    await startFor("cover.living_one");
+    await press("begin"); await move(backend); await press("endpoint"); backend.stopped(); await tick();
+    assert.equal(wiz().querySelector('.wiz-actions [data-wiz="stop"]:not(:disabled)'), null, "the motor off");
+  };
+
+  for (const options of VARIANTS) {
+    test(`an Escape that asked «Exit without saving?» (${variant(options)}): asked once, the question stays, the focus in it`, async () => {
+      const restore = chromeDialogs();
+      try {
+        const context = await mount();
+        const { backend, wiz, panel, root } = context;
+        const sent = tracked(backend);
+        await atRest(context);
+        const dialog = wiz().closest("dialog"), asked = exits(panel);
+        await escapeClosed(wiz().querySelector(".wiz-main"), dialog, options);
+        await settle();
+        assert.equal(asked.n, 1, "the ✕ asked once");
+        const question = wiz().querySelector(".wiz-dialog:not(.wiz-nav-dialog)");
+        assert.equal(question.hidden, false, "«Exit without saving?»");
+        assert.equal(dialog.open, true, "the frame open again");
+        assert.ok(question.contains(root.activeElement), "the focus in the question, not on the frame's box");
+        assert.deepEqual(sent, [], "nothing stopped or cancelled");
+      } finally { restore(); }
+    });
+
+    test(`an Escape that closed «Exit without saving?» (${variant(options)}): the question stays closed, nothing asked again`, async () => {
+      const restore = chromeDialogs();
+      try {
+        const context = await mount();
+        const { backend, wiz, panel, root, tab } = context;
+        const sent = tracked(backend);
+        await atRest(context);
+        wiz().querySelector(".wiz-head .wiz-x").click(); await tick();
+        const question = wiz().querySelector(".wiz-dialog:not(.wiz-nav-dialog)"), dialog = wiz().closest("dialog");
+        assert.equal(question.hidden, false);
+        const asked = exits(panel);
+        await escapeClosed(question.querySelector('[data-wiz="stay"]'), dialog, options);
+        await settle();
+        assert.equal(question.hidden, true, "Escape closed the question, and only it");
+        assert.equal(asked.n, 0, "no ✕ asked again");
+        assert.equal(dialog.open, true, "the frame open again");
+        assert.ok(dialog.contains(root.activeElement) && root.activeElement !== dialog.querySelector(".cal-flow-box"), "the focus where the question left it");
+        assert.equal(panel._calibrationTab._mode.kind, "wizard");
+        assert.deepEqual(sent, [], "nothing stopped or cancelled");
+        void tab;
+      } finally { restore(); }
+    });
+
+    test(`with the motor on, an Escape that closed «Steps» (${variant(options)}): no Stop, the run goes on`, async () => {
+      const restore = chromeDialogs();
+      try {
+        const { backend, wiz, code, press, startFor, panel, root } = await mount();
+        const sent = tracked(backend);
+        await startFor("cover.living_one");
+        await press("begin"); await tick();
+        assert.equal(code(), "A-04");
+        wiz().querySelector('.wiz-head [data-wiz="steps"]').click(); await tick();
+        const sheet = wiz().querySelector(".wiz-sheet"), dialog = wiz().closest("dialog");
+        assert.equal(sheet.hidden, false, "«Steps» open");
+        const asked = exits(panel);
+        await escapeClosed(sheet.querySelector(".wiz-sheet-card"), dialog, options);
+        await settle();
+        assert.equal(sheet.hidden, true, "Escape closed «Steps»");
+        assert.equal(asked.n, 0, "no ✕");
+        assert.deepEqual(sent, [], "no Stop");
+        assert.equal(code(), "A-04", "the run goes on");
+        assert.ok(wiz().querySelector('.wiz-actions [data-wiz="stop"]:not(:disabled)'), "the motor still on");
+        assert.equal(dialog.open, true);
+        assert.notEqual(root.activeElement, dialog.querySelector(".cal-flow-box"), "the focus not on the frame's box");
+      } finally { restore(); }
+    });
+
+    test(`an Escape that closed the ⋮ menu (${variant(options)}): the wizard stays, the focus back on ⋮`, async () => {
+      const restore = chromeDialogs();
+      try {
+        const { panel, wiz, root, code, startFor } = await mount({ previews: false });
+        await startFor("cover.living_one");
+        const wizard = panel._calibrationTab._wizard;
+        Object.assign(wizard._local, { stage: "saved", saved: { target: "profile_new", name: "living_room_shutter_1" } });
+        wizard._render(); await tick();
+        assert.equal(code(), "A-34");
+        const toggle = () => wiz().querySelector(".wiz-overflow-toggle"), menu = () => wiz().querySelector(".wiz-overflow-menu");
+        toggle().click(); await tick();
+        assert.equal(menu().hidden, false);
+        const dialog = wiz().closest("dialog"), asked = exits(panel);
+        await escapeClosed(menu().querySelector(".wiz-menu-item"), dialog, options);
+        await settle();
+        assert.ok(wiz(), "the wizard stays");
+        assert.equal(code(), "A-34");
+        assert.equal(menu().hidden, true, "the menu closed");
+        assert.equal(asked.n, 0, "no ✕");
+        assert.equal(dialog.open, true);
+        assert.equal(root.activeElement, toggle(), "the focus back on ⋮");
+      } finally { restore(); }
+    });
+
+    test(`a cover's details: an Escape that left the travel's field (${variant(options)}): the details stay open`, async () => {
+      const restore = chromeDialogs();
+      try {
+        const { tab, panel } = await mount();
+        let dialog = null;
+        for (const button of tab().querySelectorAll('.cal-row [data-action="cal-tab-toggle"]')) {
+          button.click(); await tick(6);
+          dialog = tab().querySelector("dialog.cal-page-dialog");
+          if (dialog?.querySelector('[data-action="cal-tab-travel-edit"]')) break;
+          panel._calibrationTab._closePage(); await tick(6);
+          dialog = null;
+        }
+        assert.ok(dialog, "a cover whose travel has its pencil");
+        dialog.querySelector('[data-action="cal-tab-travel-edit"]').click(); await tick();
+        const field = dialog.querySelector('input[name="travel_cm"]');
+        assert.ok(field, "the travel's field");
+        field.focus();
+        await escapeClosed(field, dialog, options);
+        await settle();
+        assert.equal(dialog.querySelector('input[name="travel_cm"]'), null, "the field left");
+        assert.ok(panel._calibrationTab._page, "the details stay");
+        assert.equal(tab().querySelector("dialog.cal-page-dialog"), dialog, "the same frame");
+        assert.equal(dialog.open, true, "open again");
+      } finally { restore(); }
+    });
+  }
+
+  test("a close request of its own after an Escape answered in the frame (Android's back, later): the ✕ as always", async () => {
+    const context = await mount();
+    const { wiz, panel } = context;
+    await atRest(context);
+    wiz().querySelector(".wiz-head .wiz-x").click(); await tick();
+    const question = wiz().querySelector(".wiz-dialog:not(.wiz-nav-dialog)"), dialog = wiz().closest("dialog");
+    // The question's Escape, answered there: the browser sends nothing for it.
+    question.querySelector('[data-wiz="stay"]').dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true, composed: true }));
+    await settle();
+    assert.equal(question.hidden, true);
+    const asked = exits(panel);
+    closedByBrowser(dialog);
+    await settle();
+    assert.equal(asked.n, 1, "the ✕");
+    assert.equal(question.hidden, false, "«Exit without saving?» again");
+    assert.equal(dialog.open, true);
+  });
+
   test("a cover's details closed by the browser: back to the list, the page no longer held", async () => {
     const { tab, panel } = await mount();
     tab().querySelector('.cal-row [data-action="cal-tab-toggle"]').click(); await tick();

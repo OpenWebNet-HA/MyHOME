@@ -93,11 +93,13 @@
 /* On a touch screen a filter chip (the buttons, never the labels) answers the finger over 44 px: a transparent band
    10 px above and below its 24 px (11 px past the padding box, inside the 1 px border). Nothing moves, and the bar's
    own room (14 px and more above and below) keeps the band off the other controls. «Ordina per» beside them the same:
-   its invisible drop-down, over the whole chip, reaches 10 px above and below it. */
+   its invisible drop-down, over the whole chip, reaches 10 px above and below it. A drop-down is a replaced element:
+   `auto` gives it its own size whatever its insets, so its size is written (the padding box and 2 × 11 px tall, and
+   the two 1 px borders wide: 44 px, centred on the 24 px chip). */
 @media (any-pointer: coarse) {
   button.cal-chip { position: relative; }
   button.cal-chip::before { content: ""; position: absolute; inset: -11px -1px; }
-  .cal-filterbar.is-chips label.cal-filterbar-sort select { inset: -11px -1px; width: auto; height: auto; }
+  .cal-filterbar.is-chips label.cal-filterbar-sort select { inset: -11px -1px; width: calc(100% + 2px); height: calc(100% + 22px); }
 }
 /* On a selected or tinted row (A-01's chosen rows, a row of choices, a cover in progress)
    a chip keeps its coloured text and border on the card's own surface (white in light), never its tint over the row's

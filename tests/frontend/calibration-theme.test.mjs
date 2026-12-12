@@ -214,16 +214,38 @@ describe("the filter chips on a touch screen", async () => {
 
   test("«Ordina per» beside the chips answers the finger over 44 px too: its invisible drop-down reaches past the chip, which keeps its 24 px", () => {
     const [coarse] = coarseBlocks(css).filter((block) => /cal-chip|cal-filterbar-sort/.test(block));
-    assert.match(coarse, /\.cal-filterbar\.is-chips label\.cal-filterbar-sort select \{ inset: -11px -1px; width: auto; height: auto; \}/);
+    // A drop-down is a replaced element: with `auto` it keeps its own size whatever its insets (Chrome, Safari), so its
+    // size is written: the padding box and 2 × 11 px tall, and the two 1 px borders wide.
+    assert.match(coarse, /\.cal-filterbar\.is-chips label\.cal-filterbar-sort select \{ inset: -11px -1px; width: calc\(100% \+ 2px\); height: calc\(100% \+ 22px\); \}/);
     const host = dom.window.document.createElement("div");
     host.innerHTML = '<div class="cal-filterbar is-chips"><label class="cal-compact-sort cal-filterbar-sort"><span></span><select></select></label></div>';
     dom.window.document.body.append(host);
     const select = host.querySelector("select"), chip = host.querySelector("label");
     // (The hand-made cascade reads every @media block as applying: here, the touch screen's.)
-    assert.deepEqual(["inset", "width", "height", "opacity"].map((property) => winner(select, property, cascadeCss)), ["-11px -1px", "auto", "auto", "0"],
+    assert.deepEqual(["inset", "width", "height", "opacity"].map((property) => winner(select, property, cascadeCss)), ["-11px -1px", "calc(100% + 2px)", "calc(100% + 22px)", "0"],
       "past the chip, invisible");
-    assert.deepEqual(["height", "min-height", "padding"].map((property) => winner(chip, property, cascadeCss)), ["24px", "24px", "4px 8px 4px 10px"], "the chip as it was");
+    assert.deepEqual(["height", "min-height", "padding", "box-sizing"].map((property) => winner(chip, property, cascadeCss)), ["24px", "24px", "4px 8px 4px 10px", "border-box"], "the chip as it was");
+    // The band in numbers, on the chip's padding box (24 px less its two 1 px borders), its containing block: 44 px
+    // tall, centred on the chip (10 px past its border above and below), as wide as the chip's border box.
+    const border = 1, box = 24 - 2 * border, top = -11, tall = box + 22, left = -1, wide = 2;
+    assert.deepEqual([tall, top + border, tall + top - box - border, left + border, wide - 2 * border], [44, -10, 10, 0, 0]);
     host.remove();
+  });
+
+  test("on a touch screen no drop-down, field or picture is stretched by its insets with `auto`: a replaced element keeps its own size there", () => {
+    let checked = 0;
+    const replaced = /(?:^|[\s>+~])(?:select|input|textarea|img|video|iframe|object|embed)(?:[.:#[][^\s,{]*)?\s*$/;
+    for (const block of coarseBlocks(css)) {
+      for (const [, selectors, body] of block.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+        if (!/\binset\s*:|\b(?:top|right|bottom|left)\s*:/.test(body)) continue;
+        if (!selectors.split(",").some((selector) => replaced.test(selector.trim()))) continue;
+        assert.doesNotMatch(body, /\b(?:width|height)\s*:\s*auto\b/, `${selectors.trim()}: \`auto\``);
+        assert.match(body, /\bwidth\s*:/, `${selectors.trim()}: its width written`);
+        assert.match(body, /\bheight\s*:/, `${selectors.trim()}: its height written`);
+        checked++;
+      }
+    }
+    assert.ok(checked >= 1, "«Ordina per»'s drop-down is among them");
   });
 
   test("every touch-screen block is read: a second one sizing the chips is caught", () => {
