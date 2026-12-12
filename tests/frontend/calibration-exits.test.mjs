@@ -14,6 +14,7 @@ import assert from "node:assert/strict";
 import { after, afterEach, describe, test } from "node:test";
 
 import { dom, holdVerbs, mount, move, reset, settle, tick, waitFor } from "./wizard-harness.mjs";
+import { coverInventory } from "./fake-calibration.mjs";
 
 afterEach(reset);
 after(() => dom.window.close());
@@ -714,3 +715,131 @@ describe("the connection lost", () => {
     assert.equal(c.backend.session.phase, "cancelled");
   });
 });
+
+// The reviewers' probes of 61g (fetta 61h): the panel's own moves, an exit already under way, a cancel that waits.
+describe("another page, another gateway and the exits under way", () => {
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  /** Two gateways: `first` the one Home Assistant falls back to when the address names none. */
+  const gatewaysWith = (first) => {
+    const inventory = coverInventory([["cover.living_one", "Living room shutter 1", "living"], ["cover.kitchen_two", "Kitchen shutter 2", "kitchen"]]);
+    const other = { entry_id: "zero", title: "Other", mac: "00:03:50:00:00:02", model: "F454", host: "192.0.2.2", state: "loaded", connected: true, monitor_available: true };
+    if (first) inventory.gateways.unshift(other); else inventory.gateways.push(other);
+    return inventory;
+  };
+
+  // Point 5: Home Assistant writes the new address first; the panel, told so, draws itself on its first gateway.
+  test("run × another page of Home Assistant, the address naming a gateway that is not the first: Stop and cancel", async () => {
+    window.history.replaceState(null, "", "/myhome?entry_id=one");
+    const c = await mount({ inventory: gatewaysWith(true) });
+    await STATES.run(c);
+    const sent = record(c.backend);
+    DOORS["another page of Home Assistant"](c); await settle(); await settle();
+    assert.deepEqual([sent, c.backend.session.phase], [["stop", "cancel"], "cancelled"]);
+  });
+
+  // Points 6 and 7: the Stop already on its way is waited for, never sent again; the exit under way decides.
+  for (const [first, how] of [["the red Stop", (c) => c.wiz().querySelector('.wiz-actions [data-wiz="stop"]').click()],
+    ["the ✕", (c) => DOORS["the ✕"](c)], ["another tab", (c) => DOORS["another tab"](c)]]) {
+    test(`run × ${first} (its Stop on its way), then another page of Home Assistant: one Stop, then the cancel`, async () => {
+      const c = await mount(); await STATES.run(c);
+      const release = holdVerbs(c.backend, ["stop"]), sent = record(c.backend);
+      how(c); await tick();
+      DOORS["another page of Home Assistant"](c); await tick();
+      release(); await settle(); await settle();
+      assert.deepEqual([sent, c.backend.session.phase], [["stop", "cancel"], "cancelled"]);
+    });
+  }
+
+  test("rest × «Esci senza salvare» (its cancel on its way), then another page of Home Assistant: one cancel, cancelled", async () => {
+    const c = await mount(); await toRest(c);
+    DOORS["the ✕"](c); await settle();
+    const release = holdVerbs(c.backend, ["cancel"]), sent = record(c.backend);
+    c.wiz().querySelector('.wiz-dialog:not(.wiz-nav-dialog) [data-wiz="leave"]').click(); await tick();
+    DOORS["another page of Home Assistant"](c); await tick();
+    release(); await settle(); await settle();
+    assert.deepEqual([sent, c.backend.session.phase], [["cancel"], "cancelled"]);
+  });
+
+  // Point 8: the cancel waits for the connection from another page too (rule 3, as another tab).
+  test("run, the connection lost × another page of Home Assistant: the Stop and the cancel tried, cancelled once back", async () => {
+    const c = await mount(); await STATES.run(c);
+    const connection = lose(c.backend), sent = record(c.backend);
+    wizard(c)._gateway.ping(); await settle();
+    DOORS["another page of Home Assistant"](c); await settle(); await settle();
+    assert.deepEqual([sent.filter((verb) => ["stop", "cancel"].includes(verb)), connection.waiting()], [["stop", "cancel"], true]);
+    await connection.online();
+    assert.equal(c.backend.session.phase, "cancelled");
+  });
+
+  // Point 9: the wizard's history entry never undoes the panel's own move to another gateway.
+  test("run × another gateway: cancelled, the panel stays on the gateway chosen", async () => {
+    const c = await mount({ inventory: gatewaysWith(false) });
+    c.root.querySelector('[data-action="select-gateway"][data-id="one"]')?.click(); await settle();
+    await STATES.run(c);
+    c.root.querySelector('[data-action="select-gateway"][data-id="zero"]').click();
+    await settle(); await wait(50); await settle();
+    assert.deepEqual([c.backend.session.phase, c.panel._entryId, new URL(window.location.href).searchParams.get("entry_id")], ["cancelled", "zero", "zero"]);
+    assert.equal(window.history.state?.myhomeCalibration, undefined, "no entry of the wizard left");
+  });
+
+  test("rest × another gateway → «Esci e riprendi dopo»: the panel stays on the gateway chosen, the session kept", async () => {
+    const c = await mount({ inventory: gatewaysWith(false) });
+    c.root.querySelector('[data-action="select-gateway"][data-id="one"]')?.click(); await settle();
+    await toRest(c);
+    c.root.querySelector('[data-action="select-gateway"][data-id="zero"]').click(); await settle();
+    c.wiz().querySelector('.wiz-nav-dialog [data-wiz="nav-later"]').click();
+    await settle(); await wait(50); await settle();
+    assert.deepEqual([c.panel._entryId, new URL(window.location.href).searchParams.get("entry_id"), c.backend.session.phase], ["zero", "zero", "briefing"]);
+  });
+
+  // Point 10: past the limit the wizard closes even when the panel keeps the Calibration tab (a filter).
+  test("rest × a filter → «Esci senza salvare», its cancel never answered: past the limit the wizard closed, the filter applied", async () => {
+    const c = await mount(); await toRest(c);
+    wizard(c)._exitLimitMs = 300;
+    const release = holdVerbs(c.backend, ["cancel"]);
+    try {
+      DOORS["a filter"](c); await settle();
+      c.wiz().querySelector('.wiz-nav-dialog [data-wiz="nav-discard"]').click(); await settle();
+      assert.ok(c.wiz(), "still waiting within the limit");
+      await waitFor(() => !c.wiz(), "closed past the limit");
+      assert.deepEqual([c.panel._filters.category, where(c)], ["cover", "list"]);
+    } finally { release(); await settle(); }
+  });
+
+  // Point 11: S-01's own exits are exits under way: a tab asked meanwhile waits for the cancel, never a second one.
+  for (const button of ["abort", "start-over"]) {
+    test(`s01 × «${button === "abort" ? "Annulla la misurazione" : "Ricomincia"}» (its cancel on its way), then another tab: one cancel, the tab once cancelled`, async () => {
+      const c = await mount(); await STATES.s01(c);
+      const release = holdVerbs(c.backend, ["cancel"]), sent = record(c.backend);
+      try {
+        c.wiz().querySelector(`.wiz-actions [data-wiz="${button}"]`).click(); await settle();
+        DOORS["another tab"](c); await settle();
+        DOORS["the ✕"](c); await settle();
+        assert.deepEqual([sent, question(c), where(c)], [["cancel"], null, "S-01"], "waiting for the cancel");
+      } finally { release(); await settle(); }
+      await waitFor(() => where(c) === "devices", "the tab asked, once cancelled");
+      assert.deepEqual([sent, c.backend.session.phase], [["cancel"], "cancelled"]);
+    });
+  }
+
+  // Point 12: «Esci e riprendi dopo» from a filter that keeps the tab: the wizard closes, the session kept to resume.
+  test("rest × a filter → «Esci e riprendi dopo»: the filter applied, the wizard closed, the session kept", async () => {
+    const c = await mount(); await toRest(c);
+    DOORS["a filter"](c); await settle();
+    c.wiz().querySelector('.wiz-nav-dialog [data-wiz="nav-later"]').click(); await settle(); await settle();
+    assert.deepEqual([c.panel._filters.category, where(c), c.backend.session.phase, c.backend.view().owner_present], ["cover", "list", "briefing", false]);
+  });
+
+  // Point 13: a slow connection, still alive (no `ready` to come): past the limit the cancel is sent all the same.
+  test("run × another tab, its Stop answered only past the limit: out, then cancelled with the connection still up", async () => {
+    const c = await mount(); await STATES.run(c);
+    wizard(c)._exitLimitMs = 300;
+    const release = holdVerbs(c.backend, ["stop"]), sent = record(c.backend);
+    try {
+      DOORS["another tab"](c); await settle();
+      await waitFor(() => where(c) === "devices", "out past the limit");
+    } finally { release(); await settle(); await settle(); }
+    assert.deepEqual([sent, c.backend.session.phase], [["stop", "cancel"], "cancelled"]);
+  });
+});
+

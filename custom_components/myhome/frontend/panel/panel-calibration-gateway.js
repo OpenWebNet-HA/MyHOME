@@ -282,6 +282,18 @@ export class LiveCalibrationGateway {
   cancel() { return this._engine._cancel(this._engine._generation); }
 
   /**
+   * The cancel of a wizard already gone (the panel left for another page of Home Assistant): sent as the engine sends
+   * it, straight to Home Assistant (the engine answers only a view still on the page). A promise of whether Home
+   * Assistant confirmed it (or nothing was left to cancel); false when refused or lost.
+   */
+  cancelAway() {
+    const state = this._engine._state;
+    if (!state || state.read_only || ["saved", "cancelled"].includes(state.phase)) return Promise.resolve(true);
+    return Promise.resolve(this._base.hass.callWS({ type: ACTION, entry_id: state.entry_id, session_id: state.session_id,
+      ...(state.attachment ? { attachment: state.attachment } : {}), action: "cancel" })).then(() => true, () => false);
+  }
+
+  /**
    * Cancel the session for good, also from a tab that only reads it (a Stop sent from another tab or device
    * leaves the session interrupted, owned by a tab that may be gone): control is taken first, without the question of
    * Take control, then Cancel is sent. A claim that does not take leaves the error `calibration_owned`.

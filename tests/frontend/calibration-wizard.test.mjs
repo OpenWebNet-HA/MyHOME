@@ -2773,17 +2773,19 @@ test("a refused cancel on «Start over» leaves the wizard alive: the next views
   void panel;
 });
 
-test("«Start over» while «Cancel the measurement» is still on its way: the next session's exit still closes the wizard", async () => {
+// One exit at a time (ACCORDI-USCITE): while «Ricomincia»'s cancel is on its way «Annulla la misurazione» does nothing.
+test("«Cancel the measurement» while «Start over»'s cancel is still on its way: nothing; the next session's exit still closes the wizard", async () => {
   const { backend, tab, wiz, code, press } = await mount({ session: interrupted() });
   tab().querySelector('[data-action="cal-tab-session"]').click(); await tick(6);
   assert.equal(code(), "S-01");
   const original = backend.hass.callWS;
-  let release;
-  backend.hass.callWS = (message) => message.action === "cancel" && !release
-    ? new Promise((resolve) => { release = () => resolve(original(message)); }) : original(message);
-  wiz().querySelector('[data-wiz="abort"]').click(); await tick(6);
-  assert.ok(release, "the first cancel is on its way");
+  let release, cancels = 0;
+  backend.hass.callWS = (message) => { if (message.action === "cancel") cancels += 1; return message.action === "cancel" && !release
+    ? new Promise((resolve) => { release = () => resolve(original(message)); }) : original(message); };
   wiz().querySelector('[data-wiz="start-over"]').click(); await tick(6);
+  assert.ok(release, "the first cancel is on its way");
+  wiz().querySelector('[data-wiz="abort"]').click(); await tick(6);
+  assert.equal(cancels, 1, "no second cancel");
   release(); await tick(12);
   backend.hass.callWS = original;
   assert.equal(backend.session.phase, "cancelled");

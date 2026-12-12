@@ -371,6 +371,9 @@ export class CalibrationTab {
 
   clear() {
     this._context?.setBeforeLeave?.(null);
+    // The tab cleared: the panel's navigation is done (another tab keeps the address; another page has its own entry),
+    // so the flow's entry goes now, as always (`_layerPop`).
+    this._panelMoving = false;
     // One teardown for what the tab hung on the window and on a docked view.
     this._windowOff?.(); this._windowOff = null;
     // A wizard asked for before the tab was cleared never opens later by surprise.
@@ -395,20 +398,33 @@ export class CalibrationTab {
   }
 
   /**
-   * Cleared with the panel's element already gone from the page (`clear` from its removal): a check, for a tick later,
-   * of whether that was Home Assistant's way to another of its pages, not the panel drawn again on its own page: the
-   * element still gone, the address on another page than the one shown (`_shownAt`), and no tab shown since. Otherwise
-   * null (the tab left inside the panel, or a new connection: the element still on the page).
+   * Cleared on the way to another page of Home Assistant, or not: decided by the address, never by the element being on
+   * the page. Home Assistant writes the new page's address first (and says so, `location-changed`: the panel may draw
+   * itself once more, another gateway included) and removes the panel's element after. So: the element gone, or the
+   * address already on another page than the one shown (`_shownAt`). Then a check for a tick later: the address on
+   * another page and no tab shown since. Otherwise null (the tab left inside the panel, a new connection).
    */
   _away() {
     const host = this._context?.host, at = this._shownAt, shows = shownCount;
-    if (!host || host.isConnected || at == null) return null;
-    return () => !host.isConnected && shownCount === shows && pageOf(host) !== at;
+    if (!host || at == null) return null;
+    let page;
+    try { page = pageOf(host); } catch { return null; }
+    if (host.isConnected && page === at) return null;
+    return () => shownCount === shows && pageOf(host) !== at;
   }
 
   show(context) {
+    // The page shown last, read before it moves on: a showing on another page is Home Assistant's way out of the
+    // panel (the address written first, `location-changed`, the element removed after). The wizard leaves as for
+    // that page (`_away`), whether or not the gateways shown change.
+    const at = this._shownAt;
     shownCount++;
     this._shownAt = pageOf(context.host);
+    if (at != null && this._shownAt !== at && this._mode.kind === "wizard" && this._context) {
+      const host = context.host, shows = shownCount;
+      this._leaveFlow();
+      this._wizard?.close({ away: () => shownCount === shows && pageOf(host) !== at });
+    }
     const key = JSON.stringify(context.gateways.map((entry) => entry.entry_id).sort());
     const changed = key !== this._key || context.hass.connection !== this._context?.hass.connection;
     // A wizard asked for just before this showing (the profile dialog's «New guided measurement») survives the
@@ -428,7 +444,18 @@ export class CalibrationTab {
     this._key = key;
     this._theme();
     // Leaving the tab with a live calibration open asks first (the wizard's "Calibration in progress").
-    context.setBeforeLeave?.(() => (this._mode.kind === "wizard" ? this._wizard?.beforeLeave?.() : null) || null);
+    context.setBeforeLeave?.(() => {
+      if (this._mode.kind !== "wizard") return null;
+      const asked = this._wizard?.beforeLeave?.() || null;
+      // The panel moves away (now, or once the wizard lets it): the flow's history entry goes after the panel's own
+      // navigation, never undoing it (`_layerPop`). Only for that navigation: a tick after it (or at once when the
+      // wizard keeps the panel here) the flag is down again.
+      this._panelMoving = true;
+      const settled = () => setTimeout(() => { this._panelMoving = false; }, 0);
+      if (asked) Promise.resolve(asked).then((leave) => { if (leave) settled(); else this._panelMoving = false; }, () => { this._panelMoving = false; });
+      else settled();
+      return asked;
+    });
     if (!this._hosts.has(context.host)) {
       this._hosts.add(context.host);
       context.host.addEventListener("click", (event) => this._click(event));
@@ -2201,14 +2228,29 @@ export class CalibrationTab {
     const view = this._context?.host?.ownerDocument?.defaultView;
     if (this._layer || !view?.history) return;
     this._layer = ++layerCount;
-    try { view.history.pushState({ ...(view.history.state || {}), myhomeCalibration: this._layer }, "", view.location.href); } catch { this._layer = null; }
+    try { view.history.pushState({ ...(view.history.state || {}), myhomeCalibration: this._layer }, "", view.location.href); this._layerAt = view.location.href; } catch { this._layer = null; }
   }
 
+  /**
+   * The entry goes: Back to the one before it. Unless the panel itself moved the address meanwhile (another gateway):
+   * going back would undo that, so the entry is only unmarked in place (`replaceState`). While the panel is moving
+   * away (its guard asked, `_panelMoving`) this waits a tick, for the panel's own navigation to be done.
+   */
   _layerPop() {
-    const id = this._layer, view = this._context?.host?.ownerDocument?.defaultView;
+    const id = this._layer, at = this._layerAt, view = this._context?.host?.ownerDocument?.defaultView;
     this._layer = null;
     if (!id || !view?.history) return;
-    try { if (view.history.state?.myhomeCalibration === id) view.history.back(); } catch { /* no history */ }
+    const pop = () => {
+      try {
+        const state = view.history.state;
+        if (state?.myhomeCalibration !== id) return;
+        if (view.location.href === at) { view.history.back(); return; }
+        const { myhomeCalibration, ...rest } = state;
+        void myhomeCalibration;
+        view.history.replaceState(Object.keys(rest).length ? rest : null, "", view.location.href);
+      } catch { /* no history */ }
+    };
+    if (this._panelMoving) setTimeout(pop, 0); else pop();
   }
 
   _popped(event) {
