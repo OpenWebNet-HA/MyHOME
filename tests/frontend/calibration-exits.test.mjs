@@ -177,10 +177,13 @@ const STATES = {
     devices(c).click(); await settle();
     assert.equal(c.wiz().querySelector(".wiz-nav-dialog").hidden, false);
   },
-  /** «Calibrazione in corso» waiting on S-06 (its ✕ is «Chiudi»). */
+  /**
+   * «Calibrazione in corso» waiting on S-06 (its ✕ is «Chiudi»). Another tab no longer asks there (rule 9: S-06 moves
+   * on): the question is opened as the panel's guard would, to keep every ✕ its «Resta» wherever it shows.
+   */
   async navS06(c) {
     await STATES.s06(c);
-    devices(c).click(); await settle();
+    wizard(c)._askNav(); await settle();
     assert.equal(c.wiz().querySelector(".wiz-nav-dialog").hidden, false);
   },
 };
@@ -296,17 +299,18 @@ describe("the start before its first view", () => {
 describe("the first close (C-04)", () => {
   for (const door of X_LIKE) cell("firstClose", door, { sent: ["stop", "cancel"], where: "list", phase: "cancelled", layer: false });
   cell("firstClose", "another tab", { sent: ["stop", "cancel"], where: "devices", phase: "cancelled" });
-  // Not in the agreements (rule 2 does not name it): today's behaviour, unchanged.
-  cell("firstClose", "another page of Home Assistant", { sent: ["detach"], where: "away", phase: "rehoming" },
-    { name: "firstClose × another page of Home Assistant (not in the agreements: today's behaviour)" });
+  // Rule 2 for another page of Home Assistant too: Stop and cancel, as another tab (agreed 12 Dec).
+  cell("firstClose", "another page of Home Assistant", { sent: ["stop", "cancel"], where: "away", phase: "cancelled" });
+  cell("firstClose", "the panel drawn again", { sent: ["detach"], where: "away", phase: "rehoming" });
 });
 
 // Rule 2: Home Assistant's close before «Solo i tempi» (no session): its Stop, then out.
 describe("the close before «Solo i tempi»", () => {
   for (const door of X_LIKE) cell("homing", door, { sent: ["cover.stop_cover"], where: "list", layer: false });
   cell("homing", "another tab", { sent: ["cover.stop_cover"], where: "devices" });
-  cell("homing", "another page of Home Assistant", { sent: [], where: "away" },
-    { name: "homing × another page of Home Assistant (not in the agreements: today's behaviour)" });
+  // Rule 2 for another page of Home Assistant too: its Stop (agreed 12 Dec); a redraw sends nothing.
+  cell("homing", "another page of Home Assistant", { sent: ["cover.stop_cover"], where: "away" });
+  cell("homing", "the panel drawn again", { sent: [], where: "away" });
 });
 
 // Rule 3: the motor on in a measurement.
@@ -335,8 +339,10 @@ describe("the check run (A-30)", () => {
     cell("check", door, { sent: ["stop"], where: "A-30", question: "exit", phase: "review", layer: true });
   }
   cell("check", "another tab", { sent: ["stop"], where: "A-30", question: "nav", phase: "review" });
-  cell("check", "another page of Home Assistant", { sent: ["detach"], where: "away" },
-    { name: "check × another page of Home Assistant (not in the agreements: today's behaviour)" });
+  // Another page of Home Assistant: the Stop, the measurement kept, the session resumable (no question can be asked
+  // there, so nothing is cancelled; agreed 12 Dec). A redraw stops nothing.
+  cell("check", "another page of Home Assistant", { sent: ["stop", "detach"], where: "away", phase: "review" });
+  cell("check", "the panel drawn again", { sent: ["detach"], where: "away" });
 });
 
 // Rule 5: at rest between two steps, and the summary.
@@ -358,9 +364,8 @@ describe("S-01 of this tab's own session", () => {
   cell("s01", "a filter", { sent: ["cancel"], where: "list", phase: "cancelled" });
   // Leaving for another page of Home Assistant cancels S-01 (as «Annulla la misurazione»).
   cell("s01", "another page of Home Assistant", { sent: ["cancel"], where: "away", phase: "cancelled" });
-  // Not in the agreements (a panel drawn again is named only with the motor on): today's behaviour, unchanged.
-  cell("s01", "the panel drawn again", { sent: ["detach"], where: "away" },
-    { name: "s01 × the panel drawn again (not in the agreements: today's behaviour)" });
+  // The panel drawn again on its own page: nothing sent, S-01 kept to resume (agreed 12 Dec; a detach would end it).
+  cell("s01", "the panel drawn again", { sent: [], where: "away", phase: "interrupted" });
 });
 
 // Rule 7: a session this tab only follows: never a Stop, never a cancel, only «Smetti di seguire».
@@ -383,6 +388,9 @@ describe("«Calibrazione in corso» waiting", () => {
 // Rule 9: S-06: every door but its buttons back to the list.
 describe("S-06", () => {
   for (const door of X_LIKE) cell("s06", door, { sent: ["detach"], where: "list", layer: false });
+  // Rule 9 (agreed 12 Dec): another tab asks nothing on S-06; the panel moves on, the wizard back to the list.
+  cell("s06", "another tab", { sent: ["detach"], where: "devices", question: null },
+    { after: async (c) => { c.root.querySelector('[data-action="cover-view"][data-id="calibration"]').click(); await settle(); assert.equal(where(c), "list"); } });
 });
 
 // Rule 10: the page closed or reloaded: the run goes on, the browser's warning only, nothing sent.
@@ -624,6 +632,48 @@ describe("an exit Home Assistant never answers", () => {
   hung("cancel", "s01", "the ✕", "list");
   hung("cancel", "rest", "«Esci senza salvare»", "list");
   hung("cancel", "rest", "«Calibrazione in corso» → «Esci senza salvare»", "devices");
+
+  // «Annulla la misurazione» on S-01 waits as long, no longer (agreed 12 Dec).
+  test("s01 × «Annulla la misurazione», its cancel never answered: past the limit out, the cancel queued", async () => {
+    const c = await mount(); await STATES.s01(c);
+    wizard(c)._exitLimitMs = 300;
+    const connection = readyEvents(c.backend), release = holdVerbs(c.backend, ["cancel"]);
+    try {
+      c.wiz().querySelector('.wiz-actions [data-wiz="abort"]').click(); await settle();
+      assert.equal(where(c), "S-01", "still waiting within the limit");
+      await waitFor(() => where(c) === "list", "out past the limit");
+      assert.ok(connection.waiting(), "the cancel waits for the connection");
+    } finally { release(); await settle(); }
+  });
+
+  // One exit at a time: a cancel on its way is never undone by the ✕ or Escape (agreed 12 Dec).
+  test("rest × «Esci senza salvare», its cancel on its way: the ✕ and Escape do nothing, another tab waits for it", async () => {
+    const c = await mount(); await toRest(c);
+    DOORS["the ✕"](c); await settle();
+    const release = holdVerbs(c.backend, ["cancel"]), sent = record(c.backend);
+    try {
+      c.wiz().querySelector('.wiz-dialog:not(.wiz-nav-dialog) [data-wiz="leave"]').click(); await settle();
+      DOORS["the ✕"](c); escape(c); await settle();
+      assert.deepEqual([sent, question(c), where(c)], [["cancel"], null, "A-06"]);
+      devices(c).click(); await settle();
+      assert.deepEqual([sent, question(c), where(c)], [["cancel"], null, "A-06"], "no «Calibrazione in corso» over it");
+    } finally { release(); await settle(); }
+    await waitFor(() => where(c) === "devices", "the tab asked, once cancelled");
+    assert.equal(c.backend.session.phase, "cancelled");
+  });
+
+  test("«Calibrazione in corso» → «Esci senza salvare», its cancel on its way: the ✕ and Escape do nothing, then the tab asked", async () => {
+    const c = await mount(); await toRest(c);
+    const release = holdVerbs(c.backend, ["cancel"]), sent = record(c.backend);
+    try {
+      devices(c).click(); await settle();
+      c.wiz().querySelector('.wiz-nav-dialog [data-wiz="nav-discard"]').click(); await settle();
+      DOORS["the ✕"](c); escape(c); await settle();
+      assert.deepEqual([sent, question(c), where(c)], [["cancel"], "nav", "A-06"]);
+    } finally { release(); await settle(); }
+    await waitFor(() => where(c) === "devices", "the tab asked, once cancelled");
+    assert.equal(c.backend.session.phase, "cancelled");
+  });
 });
 
 // Rule 3 with the connection lost: the Stop tried, then the question; «Esci senza salvare» closes, the cancel goes once back.
