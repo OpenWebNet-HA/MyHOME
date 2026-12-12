@@ -1,0 +1,656 @@
+/**
+ * The ways out of the calibration wizard, state by state: a photograph of the agreed behaviour (ACCORDI-USCITE,
+ * 12 Dec 2026). Every cell is one state × one door, driven with the browser's own sequence of events for that door,
+ * and checks what reaches Home Assistant (in order, how many), what stays in view (the screen or a question), where the
+ * panel goes, the history entry and, where it matters, the focus.
+ *
+ * Doors: the header's ✕; Escape (keydown, then a cancel and a close only when nothing answered the key); the browser's
+ * Back; Android's back (a cancel with no key); the frame closed by the browser (close only, or an unpreventable cancel
+ * then close); another tab of the panel and a filter (the panel's guard, as a gateway or a link); leaving the panel for
+ * another page of Home Assistant (the address first, then the element removed); the panel drawn again by Home Assistant on
+ * the same page; the page closed or reloaded; the screens' own buttons.
+ */
+import assert from "node:assert/strict";
+import { after, afterEach, describe, test } from "node:test";
+
+import { dom, holdVerbs, mount, move, reset, settle, tick, waitFor } from "./wizard-harness.mjs";
+
+afterEach(reset);
+after(() => dom.window.close());
+
+const ACTION = "myhome/cover_calibration/action";
+
+/** Everything the panel sends from now on: the session's verbs (no heartbeat, no `show`) and Home Assistant's services. */
+function record(backend) {
+  const sent = [], callWS = backend.hass.callWS, callService = backend.hass.callService;
+  backend.hass.callWS = (message) => {
+    if (message.type === ACTION && !["heartbeat", "show"].includes(message.action)) sent.push(message.action);
+    return callWS(message);
+  };
+  backend.hass.callService = (domain, service, data) => { sent.push(`${domain}.${service}`); return callService(domain, service, data); };
+  return sent;
+}
+
+/** The connection lost: every command refused until `online()`; the connection's `ready` as `cancelWhenBack` hears it. */
+function lose(backend) {
+  let up = false;
+  const callWS = backend.hass.callWS, listeners = new Map();
+  backend.hass.callWS = async (message) => {
+    if (!up && message.type !== "myhome/cover_profiles/overview") throw Object.assign(new Error("socket"), { code: 3 });
+    return callWS(message);
+  };
+  Object.assign(backend.hass.connection, { addEventListener: (type, listener) => listeners.set(type, listener),
+    removeEventListener: (type, listener) => { if (listeners.get(type) === listener) listeners.delete(type); } });
+  return { online: async () => { up = true; listeners.get("ready")?.(); await settle(); }, waiting: () => listeners.has("ready") };
+}
+
+/** The connection's `ready` only (the connection up): whether a cancel waits for it. */
+function readyEvents(backend) {
+  const listeners = new Map();
+  Object.assign(backend.hass.connection, { addEventListener: (type, listener) => listeners.set(type, listener),
+    removeEventListener: (type, listener) => { if (listeners.get(type) === listener) listeners.delete(type); } });
+  return { ready: () => listeners.get("ready")?.(), waiting: () => listeners.has("ready") };
+}
+
+const wizard = (c) => c.panel._calibrationTab._wizard;
+const frame = (c) => c.wiz().closest("dialog");
+const devices = (c) => c.root.querySelector('[data-action="cover-view"][data-id="devices"]');
+
+// ---------- states ----------
+
+/** The basic calibration's «Prima di iniziare» (C-35), the cover reported closed at a known 0. */
+async function toBasic(c, { slats = "no" } = {}) {
+  c.backend.hass.states["cover.living_one"] = { state: "closed", attributes: { current_position: 0 } };
+  await c.startFor("cover.living_one", "base");
+  const radio = c.wiz().querySelector(`input[name="slats"][value="${slats}"]`);
+  radio.checked = true; radio.dispatchEvent(new Event("change", { bubbles: true })); await tick();
+}
+
+/** At rest with a session open (A-06, after the first positioning). */
+async function toRest(c) {
+  await c.startFor("cover.living_one");
+  await c.press("begin"); await move(c.backend); await c.press("endpoint"); c.backend.stopped(); await tick();
+  assert.equal(c.code(), "A-06");
+}
+
+/** The summary of the measured model (A-21v), the check offered. */
+async function toReview(c) {
+  const { backend, press, type, startFor } = c;
+  backend.realisticCheck = true;
+  await startFor("cover.living_one");
+  await press("begin"); await move(backend); await press("endpoint"); backend.stopped(); await tick();
+  await press("ack:lift"); await press("next"); await move(backend, { seconds: 4.4 }); await press("lift"); backend.stopped(); await tick();
+  await type("3"); await move(backend); await press("endpoint"); backend.stopped(); await tick();
+  await press("next"); await move(backend, { seconds: 22.2 }); await press("endpoint"); backend.stopped(); await tick();
+  await type("198"); await press("ack:ascent");
+  await press("next"); await move(backend, { seconds: 21.7 }); await press("endpoint"); backend.stopped(); await tick();
+  await press("ack:descent"); await press("ack:readings"); await move(backend, { auto: true, stop: true });
+  await type("97"); await move(backend, { seconds: 24 }); await press("endpoint"); backend.stopped(); await tick();
+  await move(backend, { auto: true, stop: true }); await type("101");
+  assert.equal(c.code(), "A-21v");
+}
+
+const STATES = {
+  /** «Prima di iniziare» (A-03): no session yet. */
+  async before(c) { await c.startFor("cover.living_one"); assert.equal(c.code(), "A-03"); },
+  /** The basic calibration's start, its first view not back (Home Assistant's answer held until `c.release()`). */
+  opening: {
+    mount: { slowHome: true },
+    async reach(c) {
+      await toBasic(c);
+      let release;
+      const gate = new Promise((resolve) => { release = resolve; }), subscribe = c.backend.hass.connection.subscribeMessage;
+      c.backend.hass.connection.subscribeMessage = async (callback, message) => {
+        if (message.type !== "myhome/cover_calibration/start") return subscribe(callback, message);
+        await gate;
+        return subscribe(callback, message);
+      };
+      c.release = async () => { release(); await waitFor(() => c.backend.session?.phase === "cancelled", "the session cancelled"); await settle(); };
+      await c.press("begin");
+      assert.equal(c.backend.session, null, "no view yet");
+    },
+  },
+  /** The basic calibration's first close (C-04, `rehoming`): nothing measured. */
+  firstClose: {
+    mount: { slowHome: true },
+    async reach(c) { await toBasic(c); await c.press("begin"); assert.deepEqual([c.backend.session.phase, c.code()], ["rehoming", "C-04"]); },
+  },
+  /** Home Assistant's close before «Solo i tempi» (C-04, no session yet). */
+  async homing(c) {
+    c.backend.hass.states["cover.kitchen_two"] = { state: "closed", attributes: { current_position: 0 } };
+    await c.startFor("cover.kitchen_two", "base");
+    const radio = c.wiz().querySelector('input[name="slats"][value="no"]');
+    radio.checked = true; radio.dispatchEvent(new Event("change", { bubbles: true })); await tick();
+    Object.assign(wizard(c)._local, { path: "C", scope: "times_only" });
+    c.backend.hass.states["cover.kitchen_two"] = { state: "open", attributes: { current_position: 100 } };
+    await c.press("begin");
+    assert.equal(c.code(), "C-04");
+    assert.ok(wizard(c)._local.homing, "Home Assistant's close");
+  },
+  /** The motor on in a run of this tab's session (A-04, path A's first positioning): its Stop ends the measurement. */
+  async run(c) {
+    await c.startFor("cover.living_one");
+    await c.press("begin"); await tick();
+    assert.equal(c.code(), "A-04");
+    assert.ok(c.wiz().querySelector('.wiz-actions [data-wiz="stop"]:not(:disabled)'), "the red Stop on offer");
+  },
+  /** The return before a repeated ascent (C-40), the motor on. */
+  async rehome(c) {
+    await toBasic(c, { slats: "yes" });
+    await c.press("begin");
+    await c.press("run:open"); c.backend.started(); c.backend.tick(14.2); await c.press("endpoint");
+    await c.press("repeat:opening");
+    c.backend.backRunning(); c.backend.tick(5.5); c.backend.emit(); await tick();
+    assert.deepEqual([c.backend.session.phase, c.code()], ["rehoming", "C-40"]);
+    assert.ok(c.wiz().querySelector('.wiz-actions [data-wiz="stop"]:not(:disabled)'));
+  },
+  /** The check run of the measured model (A-30): its Stop keeps the measurement. */
+  async check(c) {
+    await toReview(c);
+    await c.press("check-start"); await tick(6);
+    c.backend.started(); c.backend.tick(5); c.backend.emit(); await tick();
+    assert.equal(c.code(), "A-30");
+  },
+  rest: toRest,
+  review: toReview,
+  /** S-01 of this tab's own session (the ✕ with the motor on). */
+  async s01(c) {
+    await STATES.run(c);
+    c.wiz().querySelector(".wiz-head .wiz-x").click(); await settle();
+    assert.deepEqual([c.code(), c.backend.session.phase, c.wiz().querySelector(".wiz-head .wiz-x").dataset.wiz], ["S-01", "interrupted", "close"]);
+  },
+  /** A run another device took over: this tab only follows it (the motor on). */
+  async reader(c) {
+    await STATES.run(c);
+    c.backend.takenElsewhere(); await tick();
+    assert.equal(wizard(c)._gateway.view.read_only, true);
+  },
+  /** S-06: Home Assistant reported the session's lease over, its last view still in the wizard. */
+  async s06(c) {
+    await toRest(c);
+    wizard(c)._gateway._engine._expired = true; wizard(c)._render();
+    assert.deepEqual([c.code(), c.wiz().querySelector(".wiz-head .wiz-x").dataset.wiz], ["S-06", "close"]);
+  },
+  /** «Calibrazione in corso» waiting (another tab asked to leave a session at rest). */
+  async nav(c) {
+    await toRest(c);
+    devices(c).click(); await settle();
+    assert.equal(c.wiz().querySelector(".wiz-nav-dialog").hidden, false);
+  },
+  /** «Calibrazione in corso» waiting on S-06 (its ✕ is «Chiudi»). */
+  async navS06(c) {
+    await STATES.s06(c);
+    devices(c).click(); await settle();
+    assert.equal(c.wiz().querySelector(".wiz-nav-dialog").hidden, false);
+  },
+};
+
+// ---------- doors ----------
+
+/** An Escape on what has the focus in the frame (else the wizard); a close request follows only if nothing answered it. */
+function escape(c, init = {}) {
+  const active = c.root.activeElement, target = active && c.wiz()?.contains(active) ? active : c.wiz();
+  const key = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true, composed: true, ...init });
+  target.dispatchEvent(key);
+  if (key.defaultPrevented) return;
+  const dialog = frame(c), request = new Event("cancel", { cancelable: true });
+  dialog.dispatchEvent(request);
+  if (request.defaultPrevented) return;
+  dialog.close(); dialog.dispatchEvent(new Event("close"));
+}
+
+const DOORS = {
+  "the ✕": (c) => c.wiz().querySelector(".wiz-head .wiz-x").click(),
+  Escape: (c) => escape(c),
+  "the browser's Back": async () => { window.history.back(); await new Promise((resolve) => setTimeout(resolve, 20)); },
+  /** Android's back: a cancel with no key before it; the browser closes the frame only if it is not prevented. */
+  "Android's back": (c) => {
+    const dialog = frame(c), request = new Event("cancel", { cancelable: true });
+    dialog.dispatchEvent(request);
+    if (!request.defaultPrevented) { dialog.close(); dialog.dispatchEvent(new Event("close")); }
+  },
+  "a close by the browser": (c) => { const dialog = frame(c); dialog.close(); dialog.dispatchEvent(new Event("close")); },
+  "an unpreventable cancel, then a close": (c) => {
+    const dialog = frame(c);
+    dialog.dispatchEvent(new Event("cancel", { cancelable: false }));
+    dialog.close(); dialog.dispatchEvent(new Event("close"));
+  },
+  "another tab": (c) => devices(c).click(),
+  "a filter": (c) => { const field = c.root.getElementById("category"); field.value = "cover"; field.dispatchEvent(new Event("change", { bubbles: true })); },
+  /** Another page of Home Assistant: its router writes the address, then the panel's element goes. */
+  "another page of Home Assistant": (c) => {
+    window.history.pushState(null, "", "/lovelace/0");
+    window.dispatchEvent(new Event("location-changed"));
+    c.panel.remove();
+  },
+  /** Home Assistant draws the panel again on the same page (a new element, the old one removed). */
+  "the panel drawn again": (c) => {
+    c.panel.remove();
+    const again = document.createElement("myhome-panel");
+    again.hass = c.backend.hass;
+    document.body.append(again);
+  },
+  /** Home Assistant hands the panel another connection object (the panel starts again on the same page). */
+  "a new connection": (c) => { c.panel.hass = { ...c.backend.hass, connection: { ...c.backend.hass.connection } }; },
+};
+const X_LIKE = ["the ✕", "Escape", "the browser's Back", "Android's back", "a close by the browser", "an unpreventable cancel, then a close"];
+
+// ---------- what a cell sees ----------
+
+const where = (c) => !c.panel.isConnected ? "away" : c.panel._coverView !== "calibration" ? c.panel._coverView
+  : c.tab()?.querySelector(".wiz") ? c.code() : c.panel._calibrationTab._mode.kind;
+const question = (c) => {
+  const wiz = c.panel.isConnected ? c.tab()?.querySelector(".wiz") : null;
+  if (!wiz) return null;
+  if (wiz.querySelector(".wiz-nav-dialog:not([hidden])")) return "nav";
+  return wiz.querySelector(".wiz-dialog:not(.wiz-nav-dialog):not([hidden])") ? "exit" : null;
+};
+
+/**
+ * One cell: the state, the door, then what reached Home Assistant, where the panel is and the question in view.
+ * `expect.layer`: whether the wizard keeps its history entry (Back stays in it). `after`: more checks.
+ */
+function cell(state, door, expect, { todo, setup, after: more, name } = {}) {
+  const entry = typeof STATES[state] === "function" ? { reach: STATES[state] } : STATES[state];
+  test(name || `${state} × ${door}`, todo ? { todo } : {}, async () => {
+    const c = await mount(entry.mount || {});
+    await entry.reach(c);
+    const extra = setup ? await setup(c) : null;
+    c.sent = record(c.backend);
+    await DOORS[door](c);
+    await settle(); await settle();
+    if (c.release) await c.release();
+    assert.deepEqual(c.sent, expect.sent, "what reached Home Assistant");
+    assert.equal(where(c), expect.where, "where the panel is");
+    assert.equal(question(c), expect.question ?? null, "the question in view");
+    if (expect.layer != null) assert.equal(!!c.panel._calibrationTab._layer, expect.layer, "the wizard's history entry");
+    if (expect.phase) assert.equal(c.backend.session?.phase, expect.phase, "the session in Home Assistant");
+    await more?.(c, extra);
+  });
+}
+
+// ---------- the matrix ----------
+
+describe("before the session (A-03): closing costs nothing", () => {
+  for (const door of X_LIKE) cell("before", door, { sent: [], where: "list", layer: false });
+  // Back on the list, the focus on what opened the wizard.
+  test("before × Escape: the focus back on what opened the wizard", async () => {
+    const c = await mount();
+    const opener = c.tab().querySelector('[data-action="cal-tab-measure"]');
+    opener.focus(); opener.click(); await tick();
+    escape(c); await settle();
+    assert.deepEqual([where(c), c.root.activeElement], ["list", c.tab().querySelector('[data-action="cal-tab-measure"]')]);
+  });
+  cell("before", "another tab", { sent: [], where: "devices" });
+});
+
+// Rule 1: the start before its first view. Leaving asks nothing; the start is cancelled once its view comes.
+describe("the start before its first view", () => {
+  for (const door of X_LIKE) cell("opening", door, { sent: ["cancel"], where: "list", phase: "cancelled", layer: false });
+  cell("opening", "another tab", { sent: ["cancel"], where: "devices", phase: "cancelled" });
+  cell("opening", "another page of Home Assistant", { sent: ["cancel"], where: "away", phase: "cancelled" });
+  cell("opening", "the panel drawn again", { sent: ["cancel"], where: "away", phase: "cancelled" });
+});
+
+// Rule 2: the basic calibration's first close (C-04): Stop and cancel, no question.
+describe("the first close (C-04)", () => {
+  for (const door of X_LIKE) cell("firstClose", door, { sent: ["stop", "cancel"], where: "list", phase: "cancelled", layer: false });
+  cell("firstClose", "another tab", { sent: ["stop", "cancel"], where: "devices", phase: "cancelled" });
+  // Not in the agreements (rule 2 does not name it): today's behaviour, unchanged.
+  cell("firstClose", "another page of Home Assistant", { sent: ["detach"], where: "away", phase: "rehoming" },
+    { name: "firstClose × another page of Home Assistant (not in the agreements: today's behaviour)" });
+});
+
+// Rule 2: Home Assistant's close before «Solo i tempi» (no session): its Stop, then out.
+describe("the close before «Solo i tempi»", () => {
+  for (const door of X_LIKE) cell("homing", door, { sent: ["cover.stop_cover"], where: "list", layer: false });
+  cell("homing", "another tab", { sent: ["cover.stop_cover"], where: "devices" });
+  cell("homing", "another page of Home Assistant", { sent: [], where: "away" },
+    { name: "homing × another page of Home Assistant (not in the agreements: today's behaviour)" });
+});
+
+// Rule 3: the motor on in a measurement.
+describe("the motor on in a run (A-04)", () => {
+  for (const door of X_LIKE) {
+    cell("run", door, { sent: ["stop"], where: "S-01", question: null, phase: "interrupted", layer: true });
+  }
+  cell("run", "another tab", { sent: ["stop", "cancel"], where: "devices", phase: "cancelled" });
+  cell("run", "a filter", { sent: ["stop", "cancel"], where: "list", phase: "cancelled" });
+  cell("run", "another page of Home Assistant", { sent: ["stop", "cancel"], where: "away", phase: "cancelled" },
+    { todo: "rule 3: leaving for another page of Home Assistant is Stop and cancel, as another tab (agreed 12 Dec)" });
+  // A panel drawn again on the same page never stops anything (as today: the session let go, resumable).
+  cell("run", "the panel drawn again", { sent: ["detach"], where: "away", phase: "starting_close" });
+  cell("run", "a new connection", { sent: ["detach"], where: "list", phase: "starting_close" });
+});
+
+describe("the motor on before a repeated ascent (C-40)", () => {
+  cell("rehome", "the ✕", { sent: ["stop"], where: "S-01", phase: "interrupted" });
+  cell("rehome", "Escape", { sent: ["stop"], where: "S-01", phase: "interrupted" });
+  cell("rehome", "another tab", { sent: ["stop", "cancel"], where: "devices", phase: "cancelled" });
+});
+
+// Rule 4: the check of the model: the Stop keeps the measurement, then the question.
+describe("the check run (A-30)", () => {
+  for (const door of ["the ✕", "Escape", "the browser's Back", "Android's back", "a close by the browser"]) {
+    cell("check", door, { sent: ["stop"], where: "A-30", question: "exit", phase: "review", layer: true });
+  }
+  cell("check", "another tab", { sent: ["stop"], where: "A-30", question: "nav", phase: "review" });
+  cell("check", "another page of Home Assistant", { sent: ["detach"], where: "away" },
+    { name: "check × another page of Home Assistant (not in the agreements: today's behaviour)" });
+});
+
+// Rule 5: at rest between two steps, and the summary.
+describe("at rest (A-06) and the summary (A-21v)", () => {
+  for (const door of X_LIKE) cell("rest", door, { sent: [], where: "A-06", question: "exit", layer: true });
+  cell("rest", "another tab", { sent: [], where: "A-06", question: "nav" });
+  cell("rest", "a filter", { sent: [], where: "A-06", question: "nav" });
+  cell("review", "the ✕", { sent: [], where: "A-21v", question: "exit" });
+  cell("review", "another tab", { sent: [], where: "A-21v", question: "nav" });
+  // «Invariato»: leaving the panel lets the session go as before (resumable, its owner away).
+  cell("rest", "another page of Home Assistant", { sent: ["detach"], where: "away", phase: "briefing" });
+  cell("rest", "the panel drawn again", { sent: ["detach"], where: "away", phase: "briefing" });
+});
+
+// Rule 6: S-01 of this tab's own session.
+describe("S-01 of this tab's own session", () => {
+  for (const door of X_LIKE) cell("s01", door, { sent: ["cancel"], where: "list", phase: "cancelled", layer: false });
+  cell("s01", "another tab", { sent: ["cancel"], where: "devices", phase: "cancelled" });
+  cell("s01", "a filter", { sent: ["cancel"], where: "list", phase: "cancelled" });
+  cell("s01", "another page of Home Assistant", { sent: ["cancel"], where: "away", phase: "cancelled" },
+    { todo: "rule 6: leaving for another page of Home Assistant cancels S-01 (as «Annulla la misurazione»)" });
+  // Not in the agreements (a panel drawn again is named only with the motor on): today's behaviour, unchanged.
+  cell("s01", "the panel drawn again", { sent: ["detach"], where: "away" },
+    { name: "s01 × the panel drawn again (not in the agreements: today's behaviour)" });
+});
+
+// Rule 7: a session this tab only follows: never a Stop, never a cancel, only «Smetti di seguire».
+describe("a session this tab only follows", () => {
+  for (const door of X_LIKE) cell("reader", door, { sent: ["detach"], where: "list", phase: "starting_close", layer: false });
+  cell("reader", "another tab", { sent: ["detach"], where: "devices", phase: "starting_close" });
+  cell("reader", "another page of Home Assistant", { sent: ["detach"], where: "away", phase: "starting_close" });
+});
+
+// Rule 8: «Calibrazione in corso» waiting: every way out is its «Resta», nothing stacked over it.
+describe("«Calibrazione in corso» waiting", () => {
+  for (const door of X_LIKE) cell("nav", door, { sent: [], where: "A-06", question: null, layer: true });
+  cell("navS06", "Escape", { sent: [], where: "S-06", question: null });
+  for (const door of ["the ✕", "the browser's Back", "Android's back", "a close by the browser"]) {
+    cell("navS06", door, { sent: [], where: "S-06", question: null },
+      { todo: "rule 8 (known: probe-nav-back-closex): on a «Chiudi» screen the ✕ answers the question «leave» instead of «Resta»" });
+  }
+});
+
+// Rule 9: S-06: every door but its buttons back to the list.
+describe("S-06", () => {
+  for (const door of X_LIKE) cell("s06", door, { sent: ["detach"], where: "list", layer: false });
+});
+
+// Rule 10: the page closed or reloaded: the run goes on, the browser's warning only, nothing sent.
+describe("the page closed or reloaded", () => {
+  for (const state of ["run", "rest", "s01"]) {
+    test(`${state} × the page closed or reloaded`, async () => {
+      const c = await mount();
+      await STATES[state](c);
+      const sent = record(c.backend), event = new window.Event("beforeunload", { cancelable: true });
+      window.dispatchEvent(event);
+      await settle();
+      assert.equal(event.defaultPrevented, state !== "s01", "the browser's own warning while a session is open");
+      assert.deepEqual(sent, [], "no Stop, nothing cancelled");
+    });
+  }
+});
+
+describe("the screens' own buttons", () => {
+  test("at rest, «Esci senza salvare?» → «Esci senza salvare»: cancelled, the list", async () => {
+    const c = await mount(); await toRest(c);
+    c.wiz().querySelector(".wiz-head .wiz-x").click(); await settle();
+    const sent = record(c.backend);
+    c.wiz().querySelector('.wiz-dialog:not(.wiz-nav-dialog) [data-wiz="leave"]').click(); await settle();
+    assert.deepEqual([sent, where(c), c.backend.session.phase], [["cancel"], "list", "cancelled"]);
+  });
+
+  test("at rest, «Esci senza salvare?» → «Continua la calibrazione» (and a press on its backdrop): the screen again, its primary focused after a key", async () => {
+    const c = await mount(); await toRest(c);
+    const sent = record(c.backend);
+    escape(c); await settle();
+    const dialog = c.wiz().querySelector(".wiz-dialog:not(.wiz-nav-dialog)");
+    assert.equal(c.root.activeElement, dialog.querySelector('[data-wiz="stay"]'), "the question takes the focus on «Continua»");
+    dialog.querySelector('[data-wiz="stay"]').click(); await settle(); await settle();
+    assert.deepEqual([question(c), where(c)], [null, "A-06"]);
+    assert.equal(c.root.activeElement, c.wiz().querySelector(".wiz-actions .wiz-action.primary"), "back on the screen's primary");
+    c.wiz().querySelector(".wiz-head .wiz-x").click(); await settle();
+    c.wiz().querySelector(".wiz-dialog:not(.wiz-nav-dialog)").click(); await settle(); await settle();
+    assert.deepEqual([question(c), where(c), sent], [null, "A-06", []], "a press outside its card is «Continua»");
+  });
+
+  for (const [answer, sent, to] of [["nav-stay", [], "A-06"], ["nav-later", ["detach"], "devices"], ["nav-discard", ["cancel"], "devices"]]) {
+    test(`at rest, «Calibrazione in corso» → ${answer}`, async () => {
+      const c = await mount(); await STATES.nav(c);
+      assert.ok(c.wiz().querySelector(".wiz-nav-dialog .wiz-dialog-card").contains(c.root.activeElement), "the question takes the focus");
+      const recorded = record(c.backend);
+      c.wiz().querySelector(`.wiz-nav-dialog [data-wiz="${answer}"]`).click(); await settle(); await settle();
+      assert.deepEqual([recorded, where(c), question(c)], [sent, to, null]);
+      if (answer === "nav-later") assert.deepEqual([c.backend.session.phase, c.backend.view().owner_present], ["briefing", false], "kept, its owner away");
+    });
+  }
+
+  test("S-01: «Torna all'elenco» keeps it to resume (nothing sent); its row opens S-01 again", async () => {
+    const c = await mount(); await STATES.s01(c);
+    const sent = record(c.backend);
+    c.wiz().querySelector('.wiz-actions [data-wiz="close"]').click(); await settle();
+    assert.deepEqual([sent, where(c), c.backend.session.phase], [[], "list", "interrupted"]);
+    c.tab().querySelector('[data-action="cal-tab-session"]').click(); await tick(6);
+    assert.equal(c.code(), "S-01");
+  });
+
+  test("S-01: «Annulla la misurazione» cancels, then the list", async () => {
+    const c = await mount(); await STATES.s01(c);
+    const sent = record(c.backend);
+    c.wiz().querySelector('.wiz-actions [data-wiz="abort"]').click(); await settle();
+    assert.deepEqual([sent, where(c), c.backend.session.phase], [["cancel"], "list", "cancelled"]);
+  });
+
+  test("S-01: «Ricomincia» cancels, then «Prima di iniziare»", async () => {
+    const c = await mount(); await STATES.s01(c);
+    const sent = record(c.backend);
+    c.wiz().querySelector('.wiz-actions [data-wiz="start-over"]').click(); await settle();
+    assert.deepEqual([sent, where(c), c.backend.session.phase], [["cancel"], "A-03", "cancelled"]);
+  });
+
+  test("the red Stop with the motor on: one Stop, S-01, nothing cancelled", async () => {
+    const c = await mount(); await STATES.run(c);
+    const sent = record(c.backend);
+    c.wiz().querySelector('.wiz-actions [data-wiz="stop"]').click(); await settle();
+    assert.deepEqual([sent, where(c), question(c)], [["stop"], "S-01", null]);
+  });
+});
+
+// The keyboard inside the wizard: an Escape answered by an inner sheet is never also the ✕.
+describe("an Escape answered inside the wizard", () => {
+  test("the motor on, «Passi» open: Escape closes the sheet only, no Stop", async () => {
+    const c = await mount(); await STATES.run(c);
+    c.wiz().querySelector('[data-wiz="steps"]').click(); await tick();
+    const sheet = c.wiz().querySelector(".wiz-sheet");
+    assert.equal(sheet.hidden, false);
+    const sent = record(c.backend);
+    escape(c); await settle();
+    assert.deepEqual([sent, where(c)], [[], "A-04"]);
+    assert.ok(sheet.hidden || sheet.classList.contains("is-leaving"), "the sheet closed");
+  });
+
+  test("at rest, «Esci senza salvare?» open: Escape is «Continua», no second exit", async () => {
+    const c = await mount(); await toRest(c);
+    c.wiz().querySelector(".wiz-head .wiz-x").click(); await settle();
+    const sent = record(c.backend);
+    escape(c); await settle(); await settle();
+    assert.deepEqual([sent, where(c), question(c)], [[], "A-06", null]);
+  });
+});
+
+// Rule: one Stop and one exit at a time.
+describe("one Stop and one exit at a time", () => {
+  test("two Escapes with the motor on before the Stop's answer: one Stop, then S-01", async () => {
+    const c = await mount(); await STATES.run(c);
+    const release = holdVerbs(c.backend, ["stop"]), sent = record(c.backend);
+    escape(c); await tick(); escape(c); await tick();
+    release(); await settle();
+    assert.deepEqual([sent, where(c)], [["stop"], "S-01"]);
+  });
+
+  test("the ✕ with the motor on, then another tab before the Stop's answer: that Stop, then the cancel; the panel moves on", async () => {
+    const c = await mount(); await STATES.run(c);
+    const release = holdVerbs(c.backend, ["stop"]), sent = record(c.backend);
+    DOORS["the ✕"](c); await tick();
+    devices(c).click(); await tick();
+    release(); await settle();
+    assert.deepEqual([sent, where(c), c.backend.session.phase], [["stop", "cancel"], "devices", "cancelled"]);
+  });
+
+  test("another tab with the motor on, the cancel on its way: the screen stays, no question, a second door changes nothing", async () => {
+    const c = await mount(); await STATES.run(c);
+    const release = holdVerbs(c.backend, ["cancel"]), sent = record(c.backend);
+    devices(c).click();
+    await waitFor(() => c.backend.session.phase === "interrupted", "the Stop answered");
+    await settle();
+    assert.deepEqual([c.code(), question(c)], ["A-04", null], "S-01 never drawn while the cancel is on its way");
+    DOORS["the ✕"](c); escape(c); await settle();
+    assert.deepEqual([sent, question(c)], [["stop", "cancel"], null]);
+    release();
+    await waitFor(() => c.backend.session.phase === "cancelled", "the cancel");
+    await settle();
+    assert.equal(where(c), "devices");
+  });
+
+  // The red Stop is the user's: never dropped, even while a way out is under way (agreed 12 Dec).
+  test("another tab with the motor on, its Stop on its way: the red Stop pressed meanwhile is sent", { todo: "rule: the user's red Stop always goes out, even during an exit (known: probe-stop-suppressed)" }, async () => {
+    const c = await mount(); await STATES.run(c);
+    const release = holdVerbs(c.backend, ["stop"]), sent = record(c.backend);
+    try {
+      devices(c).click(); await settle();
+      const stop = c.wiz().querySelector('.wiz-actions [data-wiz="stop"]');
+      assert.ok(stop && !stop.disabled, "the red Stop in view, on");
+      stop.click(); await settle();
+      assert.deepEqual(sent, ["stop", "stop"], "the user's own Stop sent");
+    } finally { release(); await settle(); }
+    await waitFor(() => c.backend.session.phase === "cancelled", "the cancel");
+    assert.equal(where(c), "devices");
+  });
+});
+
+// Double tap: after a change of screen the header's ✕ and Escape wait as the bar does; an Escape held down repeats.
+describe("one gesture, one exit", () => {
+  const TODO = "rule «doppio tocco» (agreed 12 Dec; known: probe-double-x)";
+  test("a double tap on the ✕ with the motor on: the Stop only, S-01 kept", { todo: TODO }, async () => {
+    const c = await mount(); await STATES.run(c);
+    wizard(c)._guardMs = 700;
+    const sent = record(c.backend);
+    DOORS["the ✕"](c); await tick();
+    assert.equal(c.code(), "S-01");
+    DOORS["the ✕"](c); await settle();
+    assert.deepEqual([sent, c.backend.session.phase, where(c)], [["stop"], "interrupted", "S-01"]);
+  });
+
+  for (const [how, init] of [["held down (a repeat)", { repeat: true }], ["pressed twice quickly", {}]]) {
+    test(`Escape ${how} with the motor on: the Stop only, S-01 kept`, { todo: TODO }, async () => {
+      const c = await mount(); await STATES.run(c);
+      wizard(c)._guardMs = 700;
+      const sent = record(c.backend);
+      escape(c); await tick();
+      assert.equal(c.code(), "S-01");
+      escape(c, init); await settle();
+      assert.deepEqual([sent, c.backend.session.phase, where(c)], [["stop"], "interrupted", "S-01"]);
+    });
+  }
+
+  test("the ✕ on S-01 once the window has passed: cancelled, as always", async () => {
+    const c = await mount(); await STATES.run(c);
+    wizard(c)._guardMs = 30;
+    DOORS["the ✕"](c); await tick();
+    assert.equal(c.code(), "S-01");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const sent = record(c.backend);
+    DOORS["the ✕"](c); await settle();
+    assert.deepEqual([sent, where(c)], [["cancel"], "list"]);
+  });
+
+  for (const door of ["the ✕", "Escape"]) {
+    test(`${door} right after the run started (the bar just changed): the Stop, never held`, async () => {
+      const c = await mount();
+      await c.startFor("cover.living_one");
+      wizard(c)._guardMs = 700;
+      const begin = c.wiz().querySelector('.wiz-actions [data-wiz="begin"]');
+      begin.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true, composed: true })); begin.click(); await tick();
+      assert.equal(c.code(), "A-04");
+      assert.ok(wizard(c)._guarded(), "within the hold");
+      const sent = record(c.backend);
+      await DOORS[door](c); await settle();
+      assert.deepEqual([sent, where(c)], [["stop"], "S-01"]);
+    });
+  }
+});
+
+// The wait limit: an exit waiting for a Stop or a cancel Home Assistant never answers ends as with the connection lost.
+describe("an exit Home Assistant never answers", () => {
+  const TODO = "rule «limite di attesa» (agreed 12 Dec): past 10 s the exit closes, the cancel waits for the connection";
+  const hung = (verb, reach, door, to) => test(`${reach} × ${door}, its ${verb} never answered: past the limit out, the cancel queued`, { todo: TODO }, async () => {
+    const c = await mount(STATES[reach]?.mount || {});
+    await (STATES[reach].reach || STATES[reach])(c);
+    wizard(c)._exitLimitMs = 300;
+    const connection = readyEvents(c.backend), release = holdVerbs(c.backend, [verb]);
+    try {
+      if (door === "«Esci senza salvare»") { DOORS["the ✕"](c); await settle(); c.wiz().querySelector('.wiz-dialog:not(.wiz-nav-dialog) [data-wiz="leave"]').click(); }
+      else if (door === "«Calibrazione in corso» → «Esci senza salvare»") { devices(c).click(); await settle(); c.wiz().querySelector('.wiz-nav-dialog [data-wiz="nav-discard"]').click(); }
+      else await DOORS[door](c);
+      await settle();
+      assert.ok(c.wiz(), "still waiting within the limit");
+      await waitFor(() => where(c) === to, "out past the limit");
+      await settle();
+      assert.equal(where(c), to);
+      assert.ok(connection.waiting(), "the cancel waits for the connection");
+    } finally { release(); await settle(); }
+  });
+  hung("stop", "run", "another tab", "devices");
+  hung("stop", "firstClose", "the ✕", "list");
+  hung("cancel", "s01", "the ✕", "list");
+  hung("cancel", "rest", "«Esci senza salvare»", "list");
+  hung("cancel", "rest", "«Calibrazione in corso» → «Esci senza salvare»", "devices");
+});
+
+// Rule 3 with the connection lost: the Stop tried, then the question; «Esci senza salvare» closes, the cancel goes once back.
+describe("the connection lost", () => {
+  for (const door of ["the ✕", "Escape", "the browser's Back"]) {
+    test(`the motor on × ${door}: the Stop tried, then «Esci senza salvare?»; leaving closes, cancelled once back`, async () => {
+      const c = await mount(); await STATES.run(c);
+      const connection = lose(c.backend), sent = record(c.backend);
+      wizard(c)._gateway.ping(); await settle();
+      assert.equal(wizard(c)._gateway.status.lost, true);
+      await DOORS[door](c); await settle();
+      assert.deepEqual([sent.filter((verb) => verb === "stop").length, question(c)], [1, "exit"]);
+      c.wiz().querySelector('.wiz-dialog:not(.wiz-nav-dialog) [data-wiz="leave"]').click(); await settle();
+      assert.equal(where(c), "list");
+      assert.notEqual(c.backend.session.phase, "cancelled");
+      await connection.online();
+      assert.equal(c.backend.session.phase, "cancelled");
+    });
+  }
+
+  test("the motor on × another tab: the Stop and the cancel tried, the panel moves on, cancelled once back", async () => {
+    const c = await mount(); await STATES.run(c);
+    const connection = lose(c.backend), sent = record(c.backend);
+    wizard(c)._gateway.ping(); await settle();
+    devices(c).click(); await settle(); await settle();
+    assert.deepEqual([sent.filter((verb) => ["stop", "cancel"].includes(verb)), where(c)], [["stop", "cancel"], "devices"]);
+    await connection.online();
+    assert.equal(c.backend.session.phase, "cancelled");
+  });
+
+  test("S-01 × the ✕: the wizard closes, cancelled once back", async () => {
+    const c = await mount(); await STATES.s01(c);
+    const connection = lose(c.backend);
+    DOORS["the ✕"](c); await settle();
+    assert.equal(where(c), "list");
+    assert.equal(c.backend.session.phase, "interrupted");
+    await connection.online();
+    assert.equal(c.backend.session.phase, "cancelled");
+  });
+});
