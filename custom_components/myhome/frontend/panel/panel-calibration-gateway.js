@@ -238,8 +238,9 @@ export class LiveCalibrationGateway {
   start({ host, hass, t, entity, revision, mode, slats, keepTimes = false, home = false, onSaved, onCancel, onAbandoned }) {
     // The fine-tuning with the tape on the times already saved (`keep_times`). The basic calibration's session closes
     // the cover itself first (`home`).
-    this._base = { host, hass: wizardHass(hass, mode === "guided" ? { mode: "guided", slats: !!slats, ...(home ? { home: true } : {}) } : keepTimes ? { keep_times: true } : {}), t, entity, revision, onSaved, onCancel, onAbandoned };
+    this._base = { host, hass: this._watched(wizardHass(hass, mode === "guided" ? { mode: "guided", slats: !!slats, ...(home ? { home: true } : {}) } : keepTimes ? { keep_times: true } : {})), t, entity, revision, onSaved, onCancel, onAbandoned };
     this._greet = false;
+    this._cancelAnswer = null;
     return this._engine.open({ ...this._base, mode, ...(mode === "geometry" ? { slats } : {}) });
   }
 
@@ -248,10 +249,29 @@ export class LiveCalibrationGateway {
    * present again at once: a heartbeat as soon as its first view as owner arrives, not 15 s later.
    */
   resume({ host, hass, t, entity, revision, session, onSaved, onCancel }) {
-    this._base = { host, hass, t, entity, revision, onSaved, onCancel };
+    this._base = { host, hass: this._watched(hass), t, entity, revision, onSaved, onCancel };
     this._greet = true;
+    this._cancelAnswer = null;
     return this._engine.open({ ...this._base, resume: session });
   }
+
+  /**
+   * The Home Assistant the engine talks through, telling the gateway whether each cancel it sends was confirmed
+   * (`cancelConfirmed`): an exit's cancel still answers after the wizard has gone (another page of Home Assistant).
+   */
+  _watched(hass) {
+    return new Proxy(hass, { get: (target, key) => {
+      if (key !== "callWS") { const value = Reflect.get(target, key); return typeof value === "function" ? value.bind(target) : value; }
+      return (message, ...rest) => {
+        const sent = target.callWS(message, ...rest);
+        if (message?.type === ACTION && message.action === "cancel") this._cancelAnswer = Promise.resolve(sent).then(() => true, () => false);
+        return sent;
+      };
+    } });
+  }
+
+  /** Whether Home Assistant confirmed the last cancel sent for this session (false when none was, refused or lost). */
+  cancelConfirmed() { return this._cancelAnswer ?? Promise.resolve(false); }
 
   reconnect() { return this._engine.open({ ...this._base, claim: false, resume: this._engine._state }); }
 
