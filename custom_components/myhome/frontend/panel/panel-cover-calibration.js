@@ -175,9 +175,9 @@ export class CoverCalibration {
   }
 
   /** Close, and stop answering for this view when the tab's identity changes: it will not be opened again. */
-  dispose() {
+  dispose(options) {
     views.delete(this);
-    return this.close();
+    return this.close(options);
   }
 
   async open(context) {

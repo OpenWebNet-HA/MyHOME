@@ -1856,9 +1856,8 @@ test("a reader's header says «Stop following» (secondary) and leaves without a
   wiz().querySelector('[data-wiz="take"]').click(); await tick();
   wiz().querySelector('[data-wiz="take"]').click(); await tick(8);
   assert.deepEqual(head(), [0, "Discard calibration"], "owner: the ✕ discards");
-  const owned = backend.view;
-  backend.view = (extra = {}) => owned({ owner: false, read_only: true, ...extra });
-  backend.emit(); await tick(6);
+  // (The fake's own owner too: Home Assistant ends the session on its owner's detach, never on a reader's.)
+  backend.takenElsewhere(); await tick(6);
   assert.deepEqual(head(), [0, "Stop following"], "control taken back elsewhere");
   // Stop following: straight back to the list, no dialog, nothing cancelled; the row can follow again.
   const sent = backend.calls.length;
@@ -2843,9 +2842,7 @@ test("«Esci senza salvare?» open, another device takes control, the confirm on
   wiz().querySelector('[data-wiz="exit"]').click(); await tick();
   assert.equal(dialog().hidden, false);
   // 2. Another device takes control: this tab reads; the owner's question closes at once.
-  const view = backend.view;
-  backend.view = (extra = {}) => view({ owner: false, read_only: true, ...extra });
-  backend.emit(); await tick(6);
+  backend.takenElsewhere(); await tick(6);
   assert.equal(dialog().hidden, true, "the question asked as owner is gone");
   assert.ok(wiz().querySelector(".wiz-readonly"));
   // 3. A confirm that still lands (a tap already on its way): it only stops following.
@@ -5414,7 +5411,9 @@ describe("the wizard's dialog closed by the browser", () => {
     assert.deepEqual(sent, [], "nothing stopped or cancelled");
   });
 
-  test("on S-01: closed as by its ✕ (Close), back to the list, and the session opens again from its row", async () => {
+  // S-01 left without choosing: this tab's own session is cancelled, as «Cancel the measurement»; one
+  // it only follows is only let go.
+  test("on S-01: closed by the browser as by its ✕: this tab's own session cancelled, back to the list, the row free", async () => {
     const { backend, tab, wiz, code, panel } = await mount({ session: interrupted() });
     const sent = tracked(backend);
     tab().querySelector('[data-action="cal-tab-session"]').click(); await tick(6);
@@ -5422,13 +5421,25 @@ describe("the wizard's dialog closed by the browser", () => {
     assert.equal(wiz().querySelector(".wiz-head .wiz-x").dataset.wiz, "close", "S-01's ✕ is «Close»");
     closedByBrowser(wiz().closest("dialog"));
     await settle();
-    assert.deepEqual(sent, [], "as its ✕: nothing stopped or cancelled here");
+    assert.deepEqual(sent, ["cancel"], "cancelled, nothing stopped");
+    assert.equal(backend.session.phase, "cancelled");
     assert.equal(wiz(), null);
     assert.equal(tab().querySelector("dialog.cal-flow"), null, "no frame left behind");
     assert.equal(panel._calibrationTab._mode.kind, "list");
+    assert.equal(tab().querySelector('[data-action="cal-tab-session"]'), null, "nothing left to resume");
+  });
+
+  test("on S-01 of a session this tab only follows: closed by the browser, it only stops following", async () => {
+    const { backend, tab, wiz, code, panel } = await mount({ session: interrupted(), owner: false });
+    const sent = tracked(backend);
     tab().querySelector('[data-action="cal-tab-session"]').click(); await tick(6);
-    assert.equal(code(), "S-01", "the wizard opens again");
-    assert.equal(wiz().closest("dialog").open, true);
+    assert.equal(code(), "S-01");
+    closedByBrowser(wiz().closest("dialog"));
+    await settle();
+    assert.deepEqual(sent, [], "nothing stopped or cancelled");
+    assert.equal(backend.session.phase, "interrupted");
+    assert.equal(panel._calibrationTab._mode.kind, "list");
+    assert.ok(tab().querySelector('[data-action="cal-tab-session"]'), "still followable from its row");
   });
 
   // Defensive: an Escape already answered in the frame (an inner question, sheet or ⋮ menu of the wizard, the ✕'s own
@@ -5870,4 +5881,93 @@ test("a late close of a frame already let go never turns the next frame's close 
   assert.equal(frame.open, true, "its frame open again");
   assert.equal(tab().querySelector("dialog.cal-flow"), frame);
   assert.equal(backend.session.phase, "interrupted", "nothing cancelled or left");
+});
+
+// S-01 («The measurement was interrupted») left without choosing cancels this tab's own session, as «Cancel the
+// measurement»: the ✕, Escape, Back, Android's back, a close by the browser and a change of tab.
+// «Back to the list» is the one way that keeps it to resume (a choice). A session only followed is never cancelled.
+// (Home Assistant takes the owner's `detach` of an ended session as leaving it: the session goes, «left».)
+describe("S-01 left without choosing", () => {
+  const verbs = (backend) => {
+    const sent = [], callWS = backend.hass.callWS;
+    backend.hass.callWS = (message) => {
+      if (message.type === "myhome/cover_calibration/action" && !["heartbeat", "show"].includes(message.action)) sent.push(message.action);
+      return callWS(message);
+    };
+    return sent;
+  };
+  /** S-01 after the ✕ with the motor on, in this tab's own session. */
+  const toS01 = async ({ backend, wiz, code, press, startFor }) => {
+    await startFor("cover.living_one");
+    await press("begin"); await tick();
+    wiz().querySelector(".wiz-head .wiz-x").click(); await settle();
+    assert.equal(code(), "S-01");
+    assert.deepEqual([backend.session.phase, wiz().querySelector(".wiz-head .wiz-x").dataset.wiz], ["interrupted", "close"]);
+  };
+
+  for (const how of ["the ✕", "Escape", "Back", "Android's back"]) {
+    test(`${how} on this tab's own S-01: the session cancelled, then the list, nothing to resume`, async () => {
+      const context = await mount();
+      const { backend, wiz, tab, panel } = context;
+      await toS01(context);
+      const sent = verbs(backend);
+      if (how === "the ✕") wiz().querySelector(".wiz-head .wiz-x").click();
+      else if (how === "Escape") wiz().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      else if (how === "Back") window.history.back();
+      else wiz().closest("dialog").dispatchEvent(new Event("cancel", { cancelable: true }));
+      await waitFor(() => !wiz(), "the wizard closed");
+      await settle();
+      assert.equal(sent[0], "cancel", "cancelled first");
+      assert.equal(sent.includes("stop"), false, "no Stop");
+      assert.equal(backend.session.phase, "cancelled");
+      assert.equal(panel._calibrationTab._mode.kind, "list");
+      assert.equal(tab().querySelector('[data-action="cal-tab-session"]'), null, "nothing left to resume");
+    });
+  }
+
+  test("«Back to the list» on this tab's own S-01 keeps the session to resume: no detach, no cancel; its row opens S-01 again", async () => {
+    const context = await mount();
+    const { backend, wiz, tab, code, panel } = context;
+    await toS01(context);
+    const sent = verbs(backend);
+    wiz().querySelector('.wiz-actions [data-wiz="close"]').click(); await settle();
+    assert.equal(wiz(), null);
+    assert.deepEqual(sent, [], "neither detach (Home Assistant would end it) nor cancel");
+    assert.equal(backend.session.phase, "interrupted", "kept");
+    assert.equal(panel._calibrationTab._mode.kind, "list");
+    tab().querySelector('[data-action="cal-tab-session"]').click(); await tick(6);
+    assert.equal(code(), "S-01", "resumed from its row");
+  });
+
+  test("the ✕ on S-01 of a session this tab only follows: it only stops following", async () => {
+    const { backend, wiz, tab, code } = await mount({ session: interrupted(), owner: false });
+    tab().querySelector('[data-action="cal-tab-session"]').click(); await tick(6);
+    assert.equal(code(), "S-01");
+    const sent = verbs(backend);
+    wiz().querySelector(".wiz-head .wiz-x").click(); await settle();
+    assert.equal(wiz(), null);
+    assert.deepEqual(sent, ["detach"]);
+    assert.equal(backend.session.phase, "interrupted", "another tab's session stays");
+  });
+
+  test("the ✕ on this tab's own S-01 with the connection lost: the wizard closes, the cancel goes once it is back", async () => {
+    const context = await mount();
+    const { backend, wiz, panel } = context;
+    await toS01(context);
+    let online = false;
+    const callWS = backend.hass.callWS, listeners = new Map();
+    backend.hass.callWS = async (message) => {
+      if (!online && message.type !== "myhome/cover_profiles/overview") throw Object.assign(new Error("socket"), { code: 3 });
+      return callWS(message);
+    };
+    Object.assign(backend.hass.connection, { addEventListener: (type, listener) => listeners.set(type, listener),
+      removeEventListener: (type, listener) => { if (listeners.get(type) === listener) listeners.delete(type); } });
+    wiz().querySelector(".wiz-head .wiz-x").click(); await settle();
+    assert.equal(wiz(), null, "closed all the same");
+    assert.equal(panel._calibrationTab._mode.kind, "list");
+    assert.equal(backend.session.phase, "interrupted", "not yet");
+    online = true;
+    listeners.get("ready")?.(); await settle();
+    assert.equal(backend.session.phase, "cancelled", "cancelled once the connection is back");
+  });
 });

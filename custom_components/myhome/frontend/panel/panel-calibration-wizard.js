@@ -104,10 +104,12 @@ export class CalibrationWizard {
     this._staying = null;
     this._dropping = null;
     clearTimeout(this._guardTimer);
-    // Let go first: nothing its close may set off reads it as still this wizard's.
-    const gateway = this._gateway;
+    // Let go first: nothing its close may set off reads it as still this wizard's. Kept to resume (S-01's «Torna
+    // all'elenco»): no `detach`, which Home Assistant takes from the owner as leaving an ended session (`leave`).
+    const gateway = this._gateway, keep = this._keepToResume === gateway;
     this._gateway = null;
-    gateway?.close();
+    this._keepToResume = null;
+    gateway?.close(keep ? { leave: false } : undefined);
     this._closeMenu();
     this._undrag?.();
     this._undrag = null;
@@ -920,7 +922,18 @@ export class CalibrationWizard {
   requestExit() {
     const x = this._frame?.querySelector(".wiz-head .wiz-x");
     if (!x || this._dropping) return;
-    if (x.dataset.wiz === "close") this._finish(); else this._exit();
+    if (x.dataset.wiz === "close") this._closeX(); else this._exit();
+  }
+
+  /**
+   * The ✕ where closing asks nothing, and its Escape, Back, Android's back and a close by the browser. On S-01 of this
+   * tab's own session still open in Home Assistant, leaving without choosing cancels it, as «Annulla la misurazione»
+   * does, then the list (`_dropSession`: a cancel refused for the connection waits for it). «Torna all'elenco» alone
+   * keeps it to resume; «Ricomincia» starts over. A session this tab only follows: it only stops following.
+   */
+  _closeX() {
+    if (this._ownInterrupted()) { this._dropSession(false); return; }
+    this._finish();
   }
 
   /**
@@ -1147,6 +1160,8 @@ export class CalibrationWizard {
     // The footer's ⋮ menu; a choice in it closes it first.
     if (button.dataset.wiz === "overflow") { this._toggleMenu(); return; }
     if (button.closest(".wiz-overflow-menu")) this._closeMenu();
+    // The header's ✕: the same exit as its Escape (`requestExit`), never the footer's «Torna all'elenco».
+    if (button.matches(".wiz-head .wiz-x")) { this.requestExit(); return; }
     this._act(button.dataset.wiz);
   }
 
@@ -1186,7 +1201,8 @@ export class CalibrationWizard {
     if (id === "nav-later") { this._navAnswer(true); return; }
     if (id === "nav-discard") { this._navDiscard(); return; }
     if (id === "leave") { this._leave(); return; }
-    if (id === "close") { this._finish(); return; }
+    // «Torna all'elenco»: on S-01 of this tab's own session, the one way that keeps it to resume (from its row).
+    if (id === "close") { if (this._ownInterrupted()) this._keepToResume = this._gateway; this._finish(); return; }
     // «Annulla» on a flow's first screen, before anything moved: back where it was opened (the details or the list).
     if (id === "cancel-flow") { this._context.onCancelFirst?.(); this._finish(); return; }
     if (id === "choose") {

@@ -54,7 +54,7 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
       return { ...public_, elapsed: _started == null ? null : Math.round((clock - _started) * 100) / 100,
         owner, read_only: !owner, attachment: "attachment-1", attached: true, owner_present: ownerPresent, recoverable: !["saved", "cancelled"].includes(session.phase), ...extra };
     },
-    emit() { if (session.mode === "geometry") refresh(); session.sequence += 1; listener?.(backend.view()); },
+    emit() { if (session.mode === "geometry") refresh(); noteMoved(); session.sequence += 1; listener?.(backend.view()); },
     /** The bus confirms the movement asked by `next`, `open` or `close` (`open` in `confirm_lift`: the lift-off run). */
     started() {
       session.phase = { starting_open: "opening", starting_lift: "lifting" }[session.phase] ?? "closing";
@@ -180,6 +180,9 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
   const forgetTap = () => { if (session?.mode === "guided") { session.samples = {}; session.lift_taken = false; } };
 
   const repeatable = () => session.phase === "reading" || session.phase === "review" || (session.phase === "briefing" && session.step === "half_open" && !session.keep_times) || session.gap_warning;
+  // As Home Assistant's `moved`: set once a movement was queued (or is running) in this session.
+  const MOVING = /^(starting_\w+|opening|closing|lifting|rehoming|reclosing|reopening|positioning|geometry_wait_stop|settling)$/;
+  const noteMoved = () => { if (session && MOVING.test(session.phase ?? "")) session._moved = true; };
   const refresh = () => {
     session.lift_pair = session.auto_lift ? (session.step === "home" && session._after_position === "lift" ? 1 : session.step === "lift" ? 2 : null) : null;
     session.planned_seconds = !["starting_open", "starting_close", "opening", "closing", "settling"].includes(session.phase) ? null
@@ -357,6 +360,7 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
           session = message.mode === "geometry" ? startGeometry(message) : startGuided(message);
           if (message.origin) session.origin = message.origin;
           refresh();
+          noteMoved();
         } else if (message.type === "myhome/cover_calibration/batch_start") {
           // A sequence: the automatic cycle of each cover in turn (`cover_index`), confirmed with `run`.
           session = { entry_id: message.entry_id, entity_id: message.entity_ids[0], session_id: "session-1", sequence: 1, revision: message.revision,
@@ -400,7 +404,16 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
         }
         if (action === "stop") { if (session.phase !== "review") { session.phase = "interrupted"; session.reason = "stopped"; forgetTap(); } session.sequence += 1; return backend.view(); }
         if (action === "cancel") { session.phase = "cancelled"; session.reason = "cancelled"; session.sequence += 1; return backend.view(); }
-        if (action === "detach") return backend.view();
+        if (action === "detach") {
+          // As Home Assistant's `leave`: the owner's detach ends a session already over (S-01's `interrupted`) or one
+          // at rest where nothing has moved yet («left», no Stop); a reader's detach only stops reading.
+          const safe = ["confirm_closed", "confirm_open", "confirm_automatic", "review", "saving", ...(session.mode === "geometry" ? ["briefing", "reading"] : [])];
+          if (owner && (["interrupted", "cancelled", "saved"].includes(session.phase) || (!session._moved && safe.includes(session.phase)))
+            && !["cancelled", "saved"].includes(session.phase)) {
+            Object.assign(session, { phase: "cancelled", reason: "left" }); session.sequence += 1;
+          }
+          return backend.view();
+        }
         // The owner's screen, published to readers without a transition.
         if (action === "show") { session.screen = message.screen; return backend.view(); }
         // `shared` is previewed first (the covers that follow the profile), then saved with its confirmation.
@@ -452,6 +465,7 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
         }
         if (session.mode === "guided") guidedAction(message); else geometryAction(message);
         refresh();
+        noteMoved();
         session.sequence += 1;
         const result = backend.view();
         // The answer reaches the caller first; other subscribers get the same view.
