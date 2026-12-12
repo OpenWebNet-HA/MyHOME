@@ -1,5 +1,6 @@
 """Sessions read from several tabs: one owner, a lost socket changes nothing, no replayed motion."""
 import copy
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -8,6 +9,7 @@ import voluptuous as vol
 from aiohttp.resolver import ThreadedResolver
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.exceptions import Unauthorized
+from homeassistant.util import dt as dt_util
 from pytest_socket import socket_enabled  # noqa: F401
 
 from custom_components.myhome.cover_calibration import (
@@ -774,8 +776,8 @@ def test_the_action_schema_takes_keep_on_detach():
         ws_action._ws_schema({**message, "keep": "later"})
 
 
-async def test_unmoved_session_whose_owner_vanished_expires_600_s_after_its_last_activity(hass, recovering):
-    """No `detach` (a closed tab, a lost socket): the owner absent once its presence lapses, then the shorter lease."""
+async def test_unmoved_session_whose_owner_vanished_expires_600_s_after_its_presence_lapsed(hass, recovering):
+    """No `detach` (a closed tab, a lost socket): in suspension once its presence lapses, then 10 minutes from then."""
     cal, session = recovering, recovering.session
     assert session.lease.when() - hass.loop.time() == pytest.approx(IDLE_LEASE_SECONDS, abs=1)
     disconnect(cal)
@@ -784,32 +786,69 @@ async def test_unmoved_session_whose_owner_vanished_expires_600_s_after_its_last
     cal.clock[0] += 2
     view = session.view()
     assert view["owner_present"] is False and view["recovery_seconds"] == ABSENT_LEASE_SECONDS
-    cal.clock[0] += ABSENT_LEASE_SECONDS - PRESENCE_SECONDS - 2
+    cal.clock[0] += ABSENT_LEASE_SECONDS - 2
     fire(session.absence)
-    assert not session.closed
+    assert not session.closed, "599 s after its presence lapsed: still resumable"
     cal.clock[0] += 1
     fire(session.absence)
     assert session.closed and session.reason == "expired" and session.store.calibration is None
 
 
-async def test_unmoved_session_with_its_owner_present_keeps_the_idle_lease(hass, recovering):
-    """With the owner there nothing changes: past 600 s still open; once its presence lapses, expired at once."""
+def heartbeats(cal, session, seconds):
+    """The open wizard's heartbeats, every 15 s for `seconds`; the absence timer looked at each time (early is safe)."""
+    for _ in range(seconds // 15):
+        cal.clock[0] += 15
+        heartbeat(session)
+        fire(session.absence)
+
+
+async def test_open_wizard_idle_12_minutes_then_silent_holds_45_s_plus_10_minutes_never_less(hass, recovering):
+    """A phone locked after 12 minutes on a screen at rest: 10 minutes from the moment its presence lapses."""
     cal, session = recovering, recovering.session
     lease = session.lease
-    cal.clock[0] += ABSENT_LEASE_SECONDS - 10
-    heartbeat(session)
-    cal.clock[0] += 10
+    heartbeats(cal, session, 12 * 60)
+    assert not session.closed and session.present() and session.lease is lease
+    assert session.view()["recovery_seconds"] == IDLE_LEASE_SECONDS
+    # Looked at next only once nothing could have run out before: its presence lapsed and 10 minutes more.
+    assert session.absence.when() - hass.loop.time() == pytest.approx(PRESENCE_SECONDS + ABSENT_LEASE_SECONDS, abs=1)
+    # The heartbeats stop (the phone locked).
+    cal.clock[0] += PRESENCE_SECONDS + 1
+    view = session.view()
+    assert view["owner_present"] is False and view["recovery_seconds"] == ABSENT_LEASE_SECONDS and not session.closed
+    expires = datetime.fromisoformat(view["idle_expires_at"]) - dt_util.utcnow()
+    assert expires.total_seconds() == pytest.approx(ABSENT_LEASE_SECONDS - 1, abs=2), "the countdown shows the 10 minutes"
+    cal.clock[0] += ABSENT_LEASE_SECONDS - 2
     fire(session.absence)
-    assert not session.closed and session.lease is lease and session.view()["recovery_seconds"] == IDLE_LEASE_SECONDS
-    # Looked at again when its presence may lapse: still present (a heartbeat meanwhile), still open.
-    assert session.absence.when() - hass.loop.time() == pytest.approx(PRESENCE_SECONDS - 10, abs=1)
-    cal.clock[0] += 30
-    heartbeat(session)
-    cal.clock[0] += PRESENCE_SECONDS - 30
+    assert not session.closed, "45 s + 10 minutes less a second after its last heartbeat: still resumable"
+    cal.clock[0] += 1
+    fire(session.absence)
+    assert session.closed and session.reason == "expired"
+
+
+@pytest.mark.parametrize("how", ["kept", "silent"])
+async def test_owner_back_after_9_minutes_gets_10_minutes_again_from_its_next_absence(hass, recovering, how):
+    cal, session = recovering, recovering.session
+    if how == "kept":
+        await call(hass, cal, cal.connection, session.attachment, "detach", keep=True)
+        again = reader(cal, "first-controller", 96)
+        connection, token = again.connection, again.token
+    else:
+        connection, token = cal.connection, session.attachment
+        cal.clock[0] += PRESENCE_SECONDS
+    assert not session.present()
+    cal.clock[0] += 9 * 60
     fire(session.absence)
     assert not session.closed
-    # No heartbeat any more: past its last activity by more than 600 s, expired as its presence lapses.
-    cal.clock[0] += PRESENCE_SECONDS
+    beat = await call(hass, cal, connection, token, "heartbeat")
+    assert beat["owner_present"] is True and beat["recovery_seconds"] == IDLE_LEASE_SECONDS
+    # Back for two minutes, then a new absence: 45 s for its presence to lapse, then 10 minutes again.
+    for _ in range(8):
+        cal.clock[0] += 15
+        await call(hass, cal, connection, token, "heartbeat")
+    cal.clock[0] += PRESENCE_SECONDS + ABSENT_LEASE_SECONDS - 1
+    fire(session.absence)
+    assert not session.closed, "nine minutes away first, then nearly 11 more: still resumable"
+    cal.clock[0] += 1
     fire(session.absence)
     assert session.closed and session.reason == "expired"
 

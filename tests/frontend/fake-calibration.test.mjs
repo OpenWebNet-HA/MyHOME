@@ -222,8 +222,9 @@ test("fake: a session kept, resumed within 600 s by its owner, is present again 
 });
 
 // `drop`: a subscription ended without `detach` (a closed tab, a lost socket) takes its attachment away; the owner's
-// presence lapses `PRESENCE_SECONDS` after its last heartbeat, then the session expires 600 s after its last activity.
-test("fake: an unsubscribe without detach drops the attachment; the owner present 45 s more, then absent; expired at 600 s", async () => {
+// presence lapses `PRESENCE_SECONDS` after its last heartbeat, then the session expires 600 s after that lapse (never at
+// once: 10 minutes from the moment it is left in suspension).
+test("fake: an unsubscribe without detach drops the attachment; the owner present 45 s more, then absent; expired 600 s after", async () => {
   const backend = createFakeBackend();
   const unsubscribe = await backend.hass.connection.subscribeMessage(() => {}, { type: "myhome/cover_calibration/start", entry_id: "one",
     entity_id: "cover.living_one", revision: 7, client_id: "tab-1", slats: false });
@@ -234,10 +235,28 @@ test("fake: an unsubscribe without detach drops the attachment; the owner presen
   assert.equal((await read()).owner_present, true);
   backend.tick(2);
   assert.equal((await read()).owner_present, false);
-  backend.tick(553);
-  assert.equal((await read())?.phase, "confirm_closed");
+  backend.tick(598);
+  assert.equal((await read())?.phase, "confirm_closed", "599 s after the lapse: still there");
   backend.tick(1);
   assert.equal(await read(), null, "expired: the gateway free");
+});
+
+// The owner back (present again) after a while away: 10 minutes again from its next absence.
+test("fake: a kept session resumed after 9 minutes, then left again, holds 10 more minutes from then", async () => {
+  const backend = createFakeBackend();
+  const unsubscribe = await backend.hass.connection.subscribeMessage(() => {}, { type: "myhome/cover_calibration/start", entry_id: "one",
+    entity_id: "cover.living_one", revision: 7, client_id: "tab-1", slats: false });
+  await act(backend, "detach", { keep: true });
+  unsubscribe();
+  backend.tick(540);
+  const again = await backend.hass.connection.subscribeMessage(() => {}, { type: "myhome/cover_calibration/resume", entry_id: "one",
+    session_id: backend.session.session_id, client_id: "tab-1" });
+  assert.equal((await act(backend, "heartbeat")).owner_present, true);
+  again();
+  backend.tick(45 + 599);
+  assert.equal(backend.session.phase, "confirm_closed", "9 minutes away, back, then away again less than 45 s + 10 minutes");
+  backend.tick(1);
+  assert.deepEqual([backend.session.phase, backend.session.reason], ["cancelled", "expired"]);
 });
 
 // `preview_mutation`: a shared save's confirmation is bound to the revision it was previewed on.

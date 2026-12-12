@@ -60,11 +60,12 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
   const seen = () => { ownerPresent = true; lapsesAt = null; };
   /**
    * As Home Assistant's `watch_absence` (and the moved lease, the same length): a session without its owner expires
-   * `ABSENT_LEASE_SECONDS` after its last activity. Looked at as the clock moves (`tick`).
+   * `ABSENT_LEASE_SECONDS` after it was left in suspension (`absence_due`): its last activity, or the moment its
+   * owner's presence lapsed if later; never at once. Looked at as the clock moves (`tick`).
    */
   // (The leases with the owner present, 1800 s unmoved and 600 s moved, are not modelled: no test reaches them here.)
   const expireIfAbsent = () => {
-    if (!session || ["cancelled", "saved"].includes(session.phase) || present() || clock - touchedAt < ABSENT_LEASE_SECONDS) return;
+    if (!session || ["cancelled", "saved"].includes(session.phase) || present() || clock - Math.max(touchedAt, lapsesAt ?? -Infinity) < ABSENT_LEASE_SECONDS) return;
     Object.assign(session, { phase: "cancelled", reason: "expired" }); session.sequence += 1;
     listener?.(backend.view());
   };

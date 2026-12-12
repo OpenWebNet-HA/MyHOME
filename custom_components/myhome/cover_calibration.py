@@ -222,7 +222,6 @@ class CalibrationSession:
         self.lease: asyncio.TimerHandle | None = None
         # The last activity (`touch`), and the lease that holds without the owner (`watch_absence`).
         self.touched_at = monotonic()
-        self.absent_expires_at: datetime | None = None
         self.absence: asyncio.TimerHandle | None = None
         self.deadline: asyncio.TimerHandle | None = None
         self.settle: asyncio.TimerHandle | None = None
@@ -269,7 +268,8 @@ class CalibrationSession:
                     "recovery_seconds": ABSENT_LEASE_SECONDS if self.absent() else self.lease_seconds,
                     "owner": False, "read_only": True,
                     "idle_expires_at": None if self.closed or self.lease_expires_at is None
-                    else (self.absent_expires_at if self.absent() and self.absent_expires_at else self.lease_expires_at).isoformat()}
+                    else (dt_util.utcnow() + timedelta(seconds=max(self.absence_due() - monotonic(), 0)) if self.absent()
+                          else self.lease_expires_at).isoformat()}
                    if self.client_id else {}),
                 # A calibration always saves into a profile: a new one, or the one the cover follows. The cover's
                 # own values (`cover`) stay for the manual overrides only.
@@ -387,19 +387,26 @@ class CalibrationSession:
             return
         self.lease_seconds = MOVED_LEASE_SECONDS if self.moved else IDLE_LEASE_SECONDS
         self.touched_at = monotonic()
-        now = dt_util.utcnow()
-        self.lease_expires_at = now + timedelta(seconds=self.lease_seconds)
-        self.absent_expires_at = now + timedelta(seconds=ABSENT_LEASE_SECONDS)
+        self.lease_expires_at = dt_util.utcnow() + timedelta(seconds=self.lease_seconds)
         self.lease = self.hass.loop.call_later(self.lease_seconds, self.expire)
         self.watch_absence()
 
+    def absence_due(self) -> float:
+        """When a session without its owner expires: `ABSENT_LEASE_SECONDS` after it was left in suspension.
+
+        That is the later of its last activity (`touch`: leaving with `keep` is one) and the moment its owner's
+        presence lapsed (its last heartbeat, verb or claim, plus `PRESENCE_SECONDS`): never at once. So the owner's
+        return (present again) starts the count anew from its next absence.
+        """
+        return max(self.touched_at, self.owner_seen + PRESENCE_SECONDS) + ABSENT_LEASE_SECONDS
+
     def watch_absence(self) -> None:
-        """A session left in suspension holds the gateway at most `ABSENT_LEASE_SECONDS` after its last activity.
+        """A session left in suspension holds the gateway at most `ABSENT_LEASE_SECONDS` from that moment.
 
         After a movement the lease is that long already. Before one, the idle lease holds only while the owner is
         present: once the owner has gone (its `detach` with `keep`, or its presence lapsed) the session expires
-        `ABSENT_LEASE_SECONDS` after its last activity. Looked at then, and while the owner is still present past it,
-        each time its presence may lapse. Nothing is sent and nothing changes while the owner stays.
+        `ABSENT_LEASE_SECONDS` after it was left (`absence_due`). While the owner is present nothing can expire
+        before its presence lapses and that time runs out: looked at again then. Nothing is sent meanwhile.
         """
         if self.absence:
             self.absence.cancel()
@@ -407,12 +414,13 @@ class CalibrationSession:
         if self.closed or not self.client_id or self.moved:
             return
         now = monotonic()
-        due = self.touched_at + ABSENT_LEASE_SECONDS
-        if now >= due:
-            if not self.present():
+        if self.present():
+            due = self.owner_seen + PRESENCE_SECONDS + ABSENT_LEASE_SECONDS
+        else:
+            due = self.absence_due()
+            if now >= due:
                 self.expire()
                 return
-            due = self.owner_seen + PRESENCE_SECONDS
         self.absence = self.hass.loop.call_later(max(due - now, 0), self.watch_absence)
 
     def expire(self) -> None:
@@ -505,6 +513,7 @@ class CalibrationSession:
         owner = subscriber.client_id == self.owner
         if action == "heartbeat":
             if owner:
+                # Its return after an absence counts for the time held without it (`absence_due`), never for the lease.
                 self.owner_seen = monotonic()
             return {**self.view(), **self.overlay(subscriber)}
         if action == "detach":
