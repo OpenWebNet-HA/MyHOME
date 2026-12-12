@@ -1254,7 +1254,7 @@ describe("Stop, the close and who ended a run", async () => {
     });
   }
 
-  test("the first screen after the close to the rest (C-11): «Esci e riprendi dopo» keeps the session, its owner away, to resume", async () => {
+  test("the first screen after the close to the rest (C-11): «Esci e riprendi dopo» keeps the session to resume, nothing sent", async () => {
     const context = await mount({ language: "it" });
     const { backend, wiz, code, press, panel, root, tab, actions } = context;
     await toBasic(context);
@@ -1265,8 +1265,9 @@ describe("Stop, the close and who ended a run", async () => {
     wiz().querySelector('.wiz-nav-dialog [data-wiz="nav-later"]').click();
     await settle();
     assert.equal(panel._coverView, "devices");
-    assert.deepEqual(actions(), ["detach"], "let go, nothing cancelled");
-    assert.deepEqual([backend.session.phase, backend.view().owner_present], ["confirm_closed", false], "kept in Home Assistant, the owner away");
+    // Only stops reading: no `detach`, which would end a session that has not moved (decided 12 Dec: the promise to resume is kept).
+    assert.deepEqual(actions(), [], "nothing sent, nothing cancelled");
+    assert.deepEqual([backend.session.phase, backend.view().owner_present], ["confirm_closed", true], "kept in Home Assistant, its owner still there");
     root.querySelector('[data-action="cover-view"][data-id="calibration"]').click();
     await tick(8);
     tab().querySelector('.cal-row[data-entity="cover.living_one"] [data-action="cal-tab-session"]').click();

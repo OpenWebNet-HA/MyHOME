@@ -88,8 +88,9 @@ export class CalibrationWizard {
   /**
    * `away`: the panel's element removed from the page, with a check for a tick later of whether that was the way to
    * another page of Home Assistant (the tab's `_away`): what then follows is `EXITS`' `page` and `redraw` (`closeAway`).
+   * `keep`: the panel drawn again or given a new connection, never a way out: the session stays as it is.
    */
-  close({ away = null } = {}) {
+  close({ away = null, keep = false } = {}) {
     // Read before anything is let go; a state that cannot be read lets go as before.
     let state = null;
     try { state = away && this._root ? this._exitState("tab") : null; } catch { state = null; }
@@ -124,13 +125,18 @@ export class CalibrationWizard {
     clearTimeout(this._guardTimer);
     // Let go first: nothing its close may set off reads it as still this wizard's. Kept to resume (S-01's «Torna
     // all'elenco»): no `detach`, which Home Assistant takes from the owner as leaving an ended session (`leave`).
-    const gateway = this._gateway, keep = !!gateway && this._keepToResume === gateway;
+    // Every way out that keeps the session to resume («Esci e riprendi dopo», another page at rest, a redraw, a new
+    // connection) only stops reading too: Home Assistant ends a session that has not moved yet on its owner's `detach`.
+    // A reader's `detach` stays (it only stops following); a session already over is let go as before.
+    const gateway = this._gateway, view = gateway?.view, owned = !!gateway && !gateway.preview && !!view && !view.read_only
+      && !["saved", "cancelled", "expired"].includes(view.phase) && !gateway.status?.expired;
+    const held = !!gateway && this._keepToResume === gateway, resumable = owned && (held || keep || !!away);
     this._gateway = null;
     this._keepToResume = null;
-    if (row?.page && (gateway || homing) && !keep) {
-      closeAway(gateway, { ...row, homing, away, stopping, cancelling, hass, view: gateway?.view ?? null, limit: this._exitLimitMs ?? EXIT_LIMIT_MS });
+    if (row?.page && (gateway || homing) && !held) {
+      closeAway(gateway, { ...row, homing, away, stopping, cancelling, hass, resumable, view: view ?? null, limit: this._exitLimitMs ?? EXIT_LIMIT_MS });
     }
-    else gateway?.close(keep ? { leave: false } : undefined);
+    else gateway?.close(resumable ? { leave: false } : undefined);
     this._closeMenu();
     this._undrag?.();
     this._undrag = null;
@@ -1239,6 +1245,8 @@ export class CalibrationWizard {
       // The panel moves on, the session left open to resume. A change that keeps the tab in view (a filter) does not
       // close the wizard: it closes here, a tick later, as the panel's own clear would (`detach`).
       const generation = this._generation;
+      // Kept to resume: the wizard stops reading without `detach`, whatever closes it (`close`).
+      this._keepToResume = this._gateway;
       this._navAnswer(true);
       setTimeout(() => { if (generation === this._generation && this._root) this._finish(); }, 0);
       return;
@@ -2539,14 +2547,14 @@ export class CalibrationWizard {
  * The wizard closed with the panel's element removed, in a state with a `page` in `EXITS`: a tick later, `away()` tells
  * Home Assistant's other page (that row's `page`) from the panel drawn again on its own page (its `redraw`).
  */
-function closeAway(gateway, { page, redraw, homing, away, stopping, cancelling, hass, view, limit }) {
+function closeAway(gateway, { page, redraw, homing, away, stopping, cancelling, hass, resumable, view, limit }) {
   // A tick later: the panel's removal and the address are read once Home Assistant has done both. The `detach` of a
   // redraw waits for that tick too, so a redraw and a way out are told apart before anything is sent.
   setTimeout(() => {
     // A page closed meanwhile (no address to read): as a redraw.
     let left = false;
     try { left = away(); } catch { left = false; }
-    if (!left) { gateway?.close(redraw === "keep" ? { leave: false } : undefined); return; }
+    if (!left) { gateway?.close(redraw === "keep" || resumable ? { leave: false } : undefined); return; }
     // An answer waited for within the limit: its value, false past it.
     const within = (work) => {
       let timer;
@@ -2557,7 +2565,7 @@ function closeAway(gateway, { page, redraw, homing, away, stopping, cancelling, 
     const stop = stopping ?? (page === "drop" ? null : homing
       ? Promise.resolve(homing.hass?.callService?.("cover", "stop_cover", { entity_id: homing.entity })) : gateway?.stop());
     within(Promise.resolve(stop).then(() => true, () => true)).then(async () => {
-      if (page === "stop") { gateway?.close(); return; }
+      if (page === "stop") { gateway?.close(resumable ? { leave: false } : undefined); return; }
       if (!gateway) return;
       // The cancel of the exit under way (its answer no longer reaches the wizard: kept for the connection's return
       // all the same), or one now. Refused, lost or unanswered, it waits for the connection (`cancelWhenBack`, which
@@ -2589,7 +2597,8 @@ function scrollParents(element) {
  * what stands for it (Escape, Back, Android's back, a close by the browser); `tab`, the panel moving away (another tab,
  * gateway, filter or link); `page`, the panel left for another page of Home Assistant (`closeAway`: "stop-drop" the
  * Stop then the cancel, "drop" the cancel, "stop" the Stop then let go, resumable; none: let go at once, resumable);
- * `redraw`, the panel drawn again on its own page ("keep": nothing sent; none: let go). Actions:
+ * `redraw`, the panel drawn again on its own page ("keep": nothing sent; none: let go). «Let go» is never a `detach` for
+ * this tab's own session: it only stops reading, so the session stays to resume (`close`); a reader still detaches. Actions:
  * - "none": nothing (an exit already under way); "same": the panel waits for that exit;
  * - "stay": «Calibrazione in corso» answered «Resta»; "nav": that question (with a live session this tab owns still
  *   open; otherwise the panel moves on); "stop-nav": the Stop first where the motor runs, then the same;

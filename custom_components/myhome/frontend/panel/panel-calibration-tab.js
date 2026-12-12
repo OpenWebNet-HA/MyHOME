@@ -369,7 +369,13 @@ export class CalibrationTab {
   /** Replace the wizard (tests use a faster preview); `null` leaves only sessions and groups. */
   useWizard(wizard) { this._wizard?.close(); this._wizard = wizard; }
 
-  clear() {
+  /**
+   * `keep`: the panel shown again (a new connection, other gateways), not left: an open session stays as it is. So is
+   * a clear the user never asked for: every way out of the panel asks its guard first (`_panelMoving`), while a new
+   * connection clears the tab with no question (the panel's own restart).
+   */
+  clear({ keep = false } = {}) {
+    const asked = this._panelMoving;
     this._context?.setBeforeLeave?.(null);
     // The tab cleared: the panel's navigation is done (another tab keeps the address; another page has its own entry),
     // so the flow's entry goes now, as always (`_layerPop`).
@@ -386,7 +392,7 @@ export class CalibrationTab {
     this._closeDialog();
     for (const unsubscribe of this._unsubs.splice(0)) Promise.resolve(unsubscribe()).catch(() => {});
     this._calibration.close();
-    this._wizard?.close({ away: this._away() });
+    this._wizard?.close({ away: this._away(), keep: keep || !asked });
     this._rows.clear();
     this._page = null;
     this._assign = null;
@@ -430,14 +436,14 @@ export class CalibrationTab {
     // A wizard asked for just before this showing (the profile dialog's «New guided measurement») survives the
     // showing's own reset when its gateway is among the ones shown; any other clear forgets it.
     const pending = this._pendingWizard, cover = this._pendingCover;
-    if (changed) this.clear();
+    if (changed) this.clear({ keep: true });
     if (pending && context.gateways.some((entry) => entry.entry_id === pending.entryId)) this._pendingWizard = pending;
     // So does a cover's card asked for by another tab (`requestCover`).
     if (cover && context.gateways.some((entry) => entry.entry_id === cover.entryId)) this._pendingCover = cover;
     if (!changed && this._context && this._context.host !== context.host) {
       // A rebuilt shell gives a new element: whatever the old one showed is closed, as on any exit (its dialog too).
       this._calibration.close();
-      this._wizard?.close();
+      this._wizard?.close({ keep: true });
       this._leaveFlow();
     }
     this._context = context;
