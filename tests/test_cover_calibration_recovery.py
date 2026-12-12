@@ -4,12 +4,14 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import voluptuous as vol
 from aiohttp.resolver import ThreadedResolver
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.exceptions import Unauthorized
 from pytest_socket import socket_enabled  # noqa: F401
 
 from custom_components.myhome.cover_calibration import (
+    ABSENT_LEASE_SECONDS,
     IDLE_LEASE_SECONDS,
     LEASE_SECONDS,
     MOVED_LEASE_SECONDS,
@@ -718,6 +720,139 @@ async def test_owner_leaving_an_interrupted_session_releases_it_without_stop(has
     count = len(cal.queue)
     await call(hass, cal, cal.connection, session.attachment, "detach")
     assert session.closed and session.reason == "left" and len(cal.queue) == count
+
+
+# A session left in suspension stays resumable and holds the gateway at most 10 minutes, always (agreed 12 Dec 2026).
+@pytest.mark.parametrize("state", ["untouched", "interrupted"])
+async def test_owner_keeping_a_session_never_ends_it_and_frees_the_gateway_600_s_later_not_before(hass, recovering, state):
+    cal, session = recovering, recovering.session
+    if state == "interrupted":
+        await running(cal)
+        bus(cal, "*2*2*11##")
+        assert session.phase == "interrupted"
+    count, sequence = len(cal.queue), session.sequence
+    result = await call(hass, cal, cal.connection, session.attachment, "detach", keep=True)
+    # Kept: nothing sent, no transition; its owner absent at once, the shorter lease from now.
+    assert result["attached"] is False and result["owner_present"] is False and result["recovery_seconds"] == ABSENT_LEASE_SECONDS == 600
+    assert not session.closed and session.store.calibration is session and session.owner == "first-controller"
+    assert len(cal.queue) == count and session.sequence == sequence and session.subscribers == {}
+    holder = session.absence if state == "untouched" else session.lease
+    assert holder.when() - hass.loop.time() == pytest.approx(ABSENT_LEASE_SECONDS, abs=1)
+    cal.clock[0] += ABSENT_LEASE_SECONDS - 1
+    if state == "untouched":
+        fire(session.absence)
+    assert not session.closed and session.store.calibration is session
+    cal.clock[0] += 1
+    fire(session.absence if state == "untouched" else session.lease)
+    assert session.closed and session.reason == "expired" and len(cal.queue) == count
+    # Free at once (after a run, once the Stop that interrupted it is confirmed).
+    assert (session.store.calibration is None) is (state == "untouched")
+
+
+async def test_a_kept_session_expires_600_s_after_it_was_left_and_the_lists_learn_at_once(hass, recovering, monkeypatch):
+    """Counted from leaving, not from an earlier step; the lists show «in attesa» at once."""
+    cal, session = recovering, recovering.session
+    notified = []
+    monkeypatch.setattr(session, "notify_list", lambda: notified.append(session.present()))
+    cal.clock[0] += 300
+    heartbeat(session)
+    await call(hass, cal, cal.connection, session.attachment, "detach", keep=True)
+    assert notified == [False], "the lists told once, the owner already away"
+    cal.clock[0] += ABSENT_LEASE_SECONDS - 1
+    fire(session.absence)
+    assert not session.closed, "599 s after leaving: still resumable"
+    cal.clock[0] += 1
+    fire(session.absence)
+    assert session.closed and session.reason == "expired"
+
+
+def test_the_action_schema_takes_keep_on_detach():
+    message = {"id": 1, "type": WS_ACTION, "entry_id": "e", "session_id": "s", "attachment": "a", "action": "detach"}
+    assert ws_action._ws_schema({**message, "keep": True})["keep"] is True
+    assert "keep" not in ws_action._ws_schema(message)
+    with pytest.raises(vol.Invalid):
+        ws_action._ws_schema({**message, "keep": "later"})
+
+
+async def test_unmoved_session_whose_owner_vanished_expires_600_s_after_its_last_activity(hass, recovering):
+    """No `detach` (a closed tab, a lost socket): the owner absent once its presence lapses, then the shorter lease."""
+    cal, session = recovering, recovering.session
+    assert session.lease.when() - hass.loop.time() == pytest.approx(IDLE_LEASE_SECONDS, abs=1)
+    disconnect(cal)
+    cal.clock[0] += PRESENCE_SECONDS - 1
+    assert session.view()["recovery_seconds"] == IDLE_LEASE_SECONDS
+    cal.clock[0] += 2
+    view = session.view()
+    assert view["owner_present"] is False and view["recovery_seconds"] == ABSENT_LEASE_SECONDS
+    cal.clock[0] += ABSENT_LEASE_SECONDS - PRESENCE_SECONDS - 2
+    fire(session.absence)
+    assert not session.closed
+    cal.clock[0] += 1
+    fire(session.absence)
+    assert session.closed and session.reason == "expired" and session.store.calibration is None
+
+
+async def test_unmoved_session_with_its_owner_present_keeps_the_idle_lease(hass, recovering):
+    """With the owner there nothing changes: past 600 s still open; once its presence lapses, expired at once."""
+    cal, session = recovering, recovering.session
+    lease = session.lease
+    cal.clock[0] += ABSENT_LEASE_SECONDS - 10
+    heartbeat(session)
+    cal.clock[0] += 10
+    fire(session.absence)
+    assert not session.closed and session.lease is lease and session.view()["recovery_seconds"] == IDLE_LEASE_SECONDS
+    # Looked at again when its presence may lapse: still present (a heartbeat meanwhile), still open.
+    assert session.absence.when() - hass.loop.time() == pytest.approx(PRESENCE_SECONDS - 10, abs=1)
+    cal.clock[0] += 30
+    heartbeat(session)
+    cal.clock[0] += PRESENCE_SECONDS - 30
+    fire(session.absence)
+    assert not session.closed
+    # No heartbeat any more: past its last activity by more than 600 s, expired as its presence lapses.
+    cal.clock[0] += PRESENCE_SECONDS
+    fire(session.absence)
+    assert session.closed and session.reason == "expired"
+
+
+@pytest.mark.parametrize("who", ["the same tab", "another tab"])
+async def test_kept_session_resumed_within_600_s_carries_on(hass, recovering, who):
+    cal, session = recovering, recovering.session
+    await call(hass, cal, cal.connection, session.attachment, "detach", keep=True)
+    cal.clock[0] += ABSENT_LEASE_SECONDS - 60
+    if who == "the same tab":
+        again = reader(cal, "first-controller", 96)
+        beat = await call(hass, cal, again.connection, again.token, "heartbeat")
+        assert beat["owner"] is True and beat["owner_present"] is True
+    else:
+        again = reader(cal, "second-tab", 97, claim=True, sequence=session.sequence)
+        assert again.claimed and session.owner == "second-tab" and session.present()
+    # Its heartbeats, every 15 s.
+    for _ in range(4):
+        cal.clock[0] += 15
+        await call(hass, cal, again.connection, again.token, "heartbeat")
+    fire(session.absence)
+    assert not session.closed and session.view()["recovery_seconds"] == IDLE_LEASE_SECONDS
+    result = await call(hass, cal, again.connection, again.token, "open")
+    assert result["phase"] == "starting_open"
+
+
+async def test_kept_session_never_holds_the_gateway_for_good(hass, recovering):
+    """Moved or not, kept or vanished, a session without its owner always ends with its lease; a reader's keep changes nothing."""
+    cal, session = recovering, recovering.session
+    other = reader(cal, "second-tab")
+    await call(hass, cal, other.connection, other.token, "detach", keep=True)
+    assert session.present() and session.owner == "first-controller"
+    await running(cal)
+    cal.clock[0] += 22
+    await act(cal, "endpoint")
+    bus(cal, "*2*0*11##")
+    cal.clock[0] += 100
+    await call(hass, cal, cal.connection, session.attachment, "detach", keep=True)
+    assert not session.closed and not session.present() and session.values == {"opening_time": 22}
+    assert session.absence is None
+    assert session.lease.when() - hass.loop.time() == pytest.approx(MOVED_LEASE_SECONDS, abs=1)
+    fire(session.lease)
+    assert session.closed and session.reason == "expired" and session.store.calibration is None
 
 
 async def test_clients_without_client_id_keep_the_original_contract(hass, calibration):

@@ -155,6 +155,12 @@ export class LiveCalibrationGateway {
     // An armed «Conferma presa di controllo» goes back when the owner shows another step.
     this._engine.onAccept = (state) => {
       if (this._armed && armKey(state) !== this._armed.key) this._disarm();
+      // Back to a session it kept (`resume`): its owner present at once, as its next heartbeat would make it.
+      // Only on its first view: a reader that takes control later gets the engine's own heartbeat.
+      if (this._greet && state) {
+        this._greet = false;
+        if (state.owner && !state.read_only && state.recoverable) Promise.resolve().then(() => this._engine._perform("heartbeat"));
+      }
       // A change of owner (this tab taking control, or losing it): what this tab published before is no longer the
       // session's screen, so the next `show` is sent even if it is the same.
       const owns = !!state?.owner && !state.read_only;
@@ -233,12 +239,17 @@ export class LiveCalibrationGateway {
     // The fine-tuning with the tape on the times already saved (`keep_times`). The basic calibration's session closes
     // the cover itself first (`home`).
     this._base = { host, hass: wizardHass(hass, mode === "guided" ? { mode: "guided", slats: !!slats, ...(home ? { home: true } : {}) } : keepTimes ? { keep_times: true } : {}), t, entity, revision, onSaved, onCancel, onAbandoned };
+    this._greet = false;
     return this._engine.open({ ...this._base, mode, ...(mode === "geometry" ? { slats } : {}) });
   }
 
-  /** Reads the session: never a claim, never a command to the bus. */
+  /**
+   * Reads the session: never a claim, never a command to the bus. Its owner (this tab, back to a session it kept) is
+   * present again at once: a heartbeat as soon as its first view as owner arrives, not 15 s later.
+   */
   resume({ host, hass, t, entity, revision, session, onSaved, onCancel }) {
     this._base = { host, hass, t, entity, revision, onSaved, onCancel };
+    this._greet = true;
     return this._engine.open({ ...this._base, resume: session });
   }
 
@@ -343,10 +354,21 @@ export class LiveCalibrationGateway {
   }
 
   /**
-   * `leave: false`: only stops reading (no `detach`): Home Assistant keeps the session for its owner to resume.
-   * `cancel`: the session ended instead (an owner's; a reader only stops reading).
+   * `leave: false`: only stops reading (no `detach`). `keep`: this tab's own session left to resume it later: the
+   * `detach` with `keep`, which Home Assistant never takes as an end (moved or not): the owner absent at once, the
+   * session held at most `ABSENT_LEASE_SECONDS` (600 s) unless resumed; a session this tab only reads, or one over,
+   * stops being read with nothing sent. `cancel`: the session ended instead (an owner's; a reader only stops reading).
    */
-  close({ leave = true, cancel = false } = {}) { this._disarm(false); return this._engine.dispose({ leave, cancel }); }
+  close({ leave = true, cancel = false, keep = false } = {}) {
+    this._disarm(false);
+    this._greet = false;
+    const state = this._engine._state, hass = this._engine._context?.hass;
+    const kept = keep && !cancel && state?.recoverable && state.owner && !state.read_only && !["saved", "cancelled"].includes(state.phase)
+      ? Promise.resolve(hass?.callWS({ type: ACTION, entry_id: state.entry_id, session_id: state.session_id,
+        ...(state.attachment ? { attachment: state.attachment } : {}), action: "detach", keep: true })).catch(() => {}) : null;
+    const done = this._engine.dispose({ leave: keep ? false : leave, cancel });
+    return kept ? Promise.all([kept, done]).then(() => {}) : done;
+  }
 }
 
 /** Half-up to the whole centimetre: 4.5 cm is 5 cm (the threshold of the check is on the integer). */

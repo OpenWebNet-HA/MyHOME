@@ -21,11 +21,14 @@ after(() => dom.window.close());
 
 const ACTION = "myhome/cover_calibration/action";
 
-/** Everything the panel sends from now on: the session's verbs (no heartbeat, no `show`) and Home Assistant's services. */
+/**
+ * Everything the panel sends from now on: the session's verbs (no heartbeat, no `show`) and Home Assistant's services.
+ * The owner's `detach` that keeps the session to resume is `detach:keep`.
+ */
 function record(backend) {
   const sent = [], callWS = backend.hass.callWS, callService = backend.hass.callService;
   backend.hass.callWS = (message) => {
-    if (message.type === ACTION && !["heartbeat", "show"].includes(message.action)) sent.push(message.action);
+    if (message.type === ACTION && !["heartbeat", "show"].includes(message.action)) sent.push(message.action === "detach" && message.keep ? "detach:keep" : message.action);
     return callWS(message);
   };
   backend.hass.callService = (domain, service, data) => { sent.push(`${domain}.${service}`); return callService(domain, service, data); };
@@ -302,8 +305,9 @@ describe("the first close (C-04)", () => {
   cell("firstClose", "another tab", { sent: ["stop", "cancel"], where: "devices", phase: "cancelled" });
   // Rule 2 for another page of Home Assistant too: Stop and cancel, as another tab (agreed 12 Dec).
   cell("firstClose", "another page of Home Assistant", { sent: ["stop", "cancel"], where: "away", phase: "cancelled" });
-  // A redraw never changes the session: it only stops reading (decided 12 Dec: the promise to resume is kept).
-  cell("firstClose", "the panel drawn again", { sent: [], where: "away", phase: "rehoming" });
+  // A redraw never changes the session: it keeps it to resume (decided 12 Dec: the promise to resume is kept; its owner
+  // absent at once, the session held 10 minutes at most).
+  cell("firstClose", "the panel drawn again", { sent: ["detach:keep"], where: "away", phase: "rehoming" });
 });
 
 // Rule 2: Home Assistant's close before «Solo i tempi» (no session): its Stop, then out.
@@ -324,10 +328,10 @@ describe("the motor on in a run (A-04)", () => {
   cell("run", "a filter", { sent: ["stop", "cancel"], where: "list", phase: "cancelled" });
   // Rule 3: leaving for another page of Home Assistant is Stop and cancel, as another tab (agreed 12 Dec).
   cell("run", "another page of Home Assistant", { sent: ["stop", "cancel"], where: "away", phase: "cancelled" });
-  // A panel drawn again on the same page, or a new connection, never stops anything nor changes the session: it only
-  // stops reading, resumable (decided 12 Dec: the promise to resume is kept).
-  cell("run", "the panel drawn again", { sent: [], where: "away", phase: "starting_close" });
-  cell("run", "a new connection", { sent: [], where: "list", phase: "starting_close" });
+  // A panel drawn again on the same page, or a new connection, never stops anything nor changes the session: it keeps
+  // it to resume (decided 12 Dec: the promise to resume is kept).
+  cell("run", "the panel drawn again", { sent: ["detach:keep"], where: "away", phase: "starting_close" });
+  cell("run", "a new connection", { sent: ["detach:keep"], where: "list", phase: "starting_close" });
 });
 
 describe("the motor on before a repeated ascent (C-40)", () => {
@@ -343,9 +347,9 @@ describe("the check run (A-30)", () => {
   }
   cell("check", "another tab", { sent: ["stop"], where: "A-30", question: "nav", phase: "review" });
   // Another page of Home Assistant: the Stop, the measurement kept, the session resumable (no question can be asked
-  // there, so nothing is cancelled; agreed 12 Dec), then only stops reading. A redraw stops nothing, sends nothing.
-  cell("check", "another page of Home Assistant", { sent: ["stop"], where: "away", phase: "review" });
-  cell("check", "the panel drawn again", { sent: [], where: "away" });
+  // there, so nothing is cancelled; agreed 12 Dec), then kept to resume. A redraw stops nothing, keeps it.
+  cell("check", "another page of Home Assistant", { sent: ["stop", "detach:keep"], where: "away", phase: "review" });
+  cell("check", "the panel drawn again", { sent: ["detach:keep"], where: "away" });
 });
 
 // Rule 5: at rest between two steps, and the summary.
@@ -355,10 +359,10 @@ describe("at rest (A-06) and the summary (A-21v)", () => {
   cell("rest", "a filter", { sent: [], where: "A-06", question: "nav" });
   cell("review", "the ✕", { sent: [], where: "A-21v", question: "exit" });
   cell("review", "another tab", { sent: [], where: "A-21v", question: "nav" });
-  // Leaving the panel keeps the session to resume: it only stops reading, no `detach` (decided 12 Dec: the promise to resume
-  // is kept); a redraw the same.
-  cell("rest", "another page of Home Assistant", { sent: [], where: "away", phase: "briefing" });
-  cell("rest", "the panel drawn again", { sent: [], where: "away", phase: "briefing" });
+  // Leaving the panel keeps the session to resume: the `detach` with keep, never one that ends it (decided 12 Dec: the
+  // promise to resume is kept); a redraw the same.
+  cell("rest", "another page of Home Assistant", { sent: ["detach:keep"], where: "away", phase: "briefing" });
+  cell("rest", "the panel drawn again", { sent: ["detach:keep"], where: "away", phase: "briefing" });
 });
 
 // Rule 6: S-01 of this tab's own session.
@@ -368,8 +372,8 @@ describe("S-01 of this tab's own session", () => {
   cell("s01", "a filter", { sent: ["cancel"], where: "list", phase: "cancelled" });
   // Leaving for another page of Home Assistant cancels S-01 (as «Annulla la misurazione»).
   cell("s01", "another page of Home Assistant", { sent: ["cancel"], where: "away", phase: "cancelled" });
-  // The panel drawn again on its own page: nothing sent, S-01 kept to resume (agreed 12 Dec; a detach would end it).
-  cell("s01", "the panel drawn again", { sent: [], where: "away", phase: "interrupted" });
+  // The panel drawn again on its own page: S-01 kept to resume (agreed 12 Dec; a plain detach would end it).
+  cell("s01", "the panel drawn again", { sent: ["detach:keep"], where: "away", phase: "interrupted" });
 });
 
 // Rule 7: a session this tab only follows: never a Stop, never a cancel, only «Smetti di seguire».
@@ -435,22 +439,22 @@ describe("the screens' own buttons", () => {
     assert.deepEqual([question(c), where(c), sent], [null, "A-06", []], "a press outside its card is «Continua»");
   });
 
-  for (const [answer, sent, to] of [["nav-stay", [], "A-06"], ["nav-later", [], "devices"], ["nav-discard", ["cancel"], "devices"]]) {
+  for (const [answer, sent, to] of [["nav-stay", [], "A-06"], ["nav-later", ["detach:keep"], "devices"], ["nav-discard", ["cancel"], "devices"]]) {
     test(`at rest, «Calibrazione in corso» → ${answer}`, async () => {
       const c = await mount(); await STATES.nav(c);
       assert.ok(c.wiz().querySelector(".wiz-nav-dialog .wiz-dialog-card").contains(c.root.activeElement), "the question takes the focus");
       const recorded = record(c.backend);
       c.wiz().querySelector(`.wiz-nav-dialog [data-wiz="${answer}"]`).click(); await settle(); await settle();
       assert.deepEqual([recorded, where(c), question(c)], [sent, to, null]);
-      if (answer === "nav-later") assert.deepEqual([c.backend.session.phase, c.backend.view().owner_present], ["briefing", true], "kept, its owner still there to resume");
+      if (answer === "nav-later") assert.deepEqual([c.backend.session.phase, c.backend.view().owner_present], ["briefing", false], "kept to resume, its owner away");
     });
   }
 
-  test("S-01: «Torna all'elenco» keeps it to resume (nothing sent); its row opens S-01 again", async () => {
+  test("S-01: «Torna all'elenco» keeps it to resume (its detach with keep); its row opens S-01 again", async () => {
     const c = await mount(); await STATES.s01(c);
     const sent = record(c.backend);
     c.wiz().querySelector('.wiz-actions [data-wiz="close"]').click(); await settle();
-    assert.deepEqual([sent, where(c), c.backend.session.phase], [[], "list", "interrupted"]);
+    assert.deepEqual([sent, where(c), c.backend.session.phase], [["detach:keep"], "list", "interrupted"]);
     c.tab().querySelector('[data-action="cal-tab-session"]').click(); await tick(6);
     assert.equal(c.code(), "S-01");
   });
@@ -830,7 +834,7 @@ describe("another page, another gateway and the exits under way", () => {
     const c = await mount(); await toRest(c);
     DOORS["a filter"](c); await settle();
     c.wiz().querySelector('.wiz-nav-dialog [data-wiz="nav-later"]').click(); await settle(); await settle();
-    assert.deepEqual([c.panel._filters.category, where(c), c.backend.session.phase, c.backend.view().owner_present], ["cover", "list", "briefing", true]);
+    assert.deepEqual([c.panel._filters.category, where(c), c.backend.session.phase, c.backend.view().owner_present], ["cover", "list", "briefing", false]);
   });
 
   // Point 13: a slow connection, still alive (no `ready` to come): past the limit the cancel is sent all the same.
@@ -864,7 +868,7 @@ describe("as before the consolidation", () => {
       await wait(150);
       document.dispatchEvent(new window.Event("pointerdown", { bubbles: true }));
       c.wiz().querySelector('.wiz-actions [data-wiz="close"]').click(); await settle();
-      assert.deepEqual([sent, where(c)], [["stop"], "list"]);
+      assert.deepEqual([sent, where(c)], [["stop", "detach:keep"], "list"]);
     });
   }
 
@@ -889,10 +893,11 @@ describe("as before the consolidation", () => {
   });
 });
 
-// The promise to resume kept (decided 12 Dec): every way out that keeps the session to resume
-// only stops reading, never a `detach` (which Home Assistant takes from the owner of a session that has not moved yet as
-// leaving it: closed). Back on the tab, the row offers «Riprendi sessione» and resuming finds the owner present.
-describe("the session kept to resume: no detach, the row resumes it", () => {
+// The promise to resume kept (decided 12 Dec): every way out that keeps the session to resume sends the `detach` with
+// keep, never a plain one (which Home Assistant takes from the owner of a session that has not moved yet as leaving it:
+// closed): the owner away at once, the session held 10 minutes at most. Back on the tab, the row offers «Riprendi
+// sessione» and resuming finds the owner present again at once.
+describe("the session kept to resume: the detach with keep, the row resumes it", () => {
   const twoGateways = () => {
     const inventory = coverInventory([["cover.living_one", "Living room shutter 1", "living"], ["cover.kitchen_two", "Kitchen shutter 2", "kitchen"]]);
     inventory.gateways.push({ entry_id: "zero", title: "Other", mac: "00:03:50:00:00:02", model: "F454", host: "192.0.2.2", state: "loaded", connected: true, monitor_available: true });
@@ -943,13 +948,13 @@ describe("the session kept to resume: no detach, the row resumes it", () => {
   const REST = { mount: { inventory: twoGateways() }, async reach(c) { await toRest(c); assert.equal(c.backend.session._moved, true); } };
   for (const [name, state, code, phase] of [["c11", C11, "C-11", "confirm_closed"], ["rest", REST, "A-06", "briefing"]]) {
     for (const [door, way] of Object.entries(WAYS)) {
-      test(`${name} × ${door}: nothing sent, the session kept; back, «Riprendi sessione» resumes it, its owner present`, async () => {
+      test(`${name} × ${door}: the detach with keep, the session kept; back, «Riprendi sessione» resumes it, its owner present`, async () => {
         const c = await mount(state.mount);
         select(c.root, "one"); await settle();
         await state.reach(c);
         const sent = record(c.backend);
         await way.leave(c); await settle(); await settle();
-        assert.deepEqual([sent, c.backend.session.phase], [[], phase], "only stopped reading");
+        assert.deepEqual([sent, c.backend.session.phase, c.backend.view().owner_present], [["detach:keep"], phase, false], "kept, its owner away");
         const panel = await way.back(c);
         const root = panel.shadowRoot;
         root.querySelector('[data-action="cover-view"][data-id="calibration"]').click(); await settle();
@@ -962,4 +967,32 @@ describe("the session kept to resume: no detach, the row resumes it", () => {
       });
     }
   }
+});
+
+// Fetta 61i (round 4 of the audit): a session kept is held 10 minutes at most, and the last waits and doors.
+describe("round 4: the session kept 10 minutes at most, the last waits and doors", () => {
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const twoGateways = () => {
+    const inventory = coverInventory([["cover.living_one", "Living room shutter 1", "living"], ["cover.kitchen_two", "Kitchen shutter 2", "kitchen"]]);
+    inventory.gateways.push({ entry_id: "zero", title: "Other", mac: "00:03:50:00:00:02", model: "F454", host: "192.0.2.2", state: "loaded", connected: true, monitor_available: true });
+    return inventory;
+  };
+
+  // A3: kept to resume, the owner is away at once: the row says so at once, not a minute later.
+  test("rest × another tab → «Esci e riprendi dopo»: back on Calibration, the row says «waiting» at once", async () => {
+    const c = await mount(); await toRest(c);
+    DOORS["another tab"](c); await settle();
+    c.wiz().querySelector('.wiz-nav-dialog [data-wiz="nav-later"]').click(); await settle(); await settle();
+    c.root.querySelector('[data-action="cover-view"][data-id="calibration"]').click(); await settle();
+    assert.equal(c.tab().querySelector('.cal-row[data-entity="cover.living_one"] .cal-badge')?.textContent, "In progress · waiting");
+  });
+
+  // «Calibrazione in corso» says how long the session stays open once left: 10 minutes, moved or not (the half hour
+  // Home Assistant gives a session that has not moved holds only while its owner is there).
+  test("«Calibrazione in corso» on a session that has not moved: «10 minutes», whatever its lease with the owner there", async () => {
+    const c = await mount(); await toRest(c);
+    Object.assign(c.backend.session, { recovery_seconds: 1800 }); c.backend.emit(); await tick();
+    DOORS["another tab"](c); await settle();
+    assert.match(c.wiz().querySelector("#wiz-nav-body").textContent, /will stay open for 10 minutes/);
+  });
 });

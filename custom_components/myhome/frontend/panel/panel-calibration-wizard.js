@@ -54,8 +54,8 @@ const SHARED_FLAGS = ["ackLift", "ackAscent", "ackDescent", "ackReadings", "inva
   "refineEntry", "sessionSlats", "keepTimes", "noChoice", "refineEntry"];
 /** How long a sheet takes to slide in or out (the CSS animations use the same). */
 const SHEET_MS = 220;
-/** Home Assistant keeps a session open this long for its owner at rest (IDLE_LEASE_SECONDS) when the view does not say. */
-const IDLE_LEASE_SECONDS = 1800;
+/** Home Assistant keeps a session left by its owner open this long at most (ABSENT_LEASE_SECONDS in cover_calibration.py). */
+const ABSENT_LEASE_SECONDS = 600;
 /** The positioning of a cover with no known closing time waits this long at most (seconds). */
 const HOME_FALLBACK_S = 120;
 /** After «È già chiusa, avanti» on that positioning, the session starts on a still cover this long after the press at
@@ -124,10 +124,11 @@ export class CalibrationWizard {
     this._exitDraws = false;
     clearTimeout(this._guardTimer);
     // Let go first: nothing its close may set off reads it as still this wizard's. Kept to resume (S-01's «Torna
-    // all'elenco»): no `detach`, which Home Assistant takes from the owner as leaving an ended session (`leave`).
-    // Every way out that keeps the session to resume («Esci e riprendi dopo», another page at rest, a redraw, a new
-    // connection) only stops reading too: Home Assistant ends a session that has not moved yet on its owner's `detach`.
-    // A reader's `detach` stays (it only stops following); a session already over is let go as before.
+    // all'elenco»): the `detach` with `keep`, which Home Assistant never takes as an end (a plain `detach` from the owner
+    // ends a session that has not moved yet, or an interrupted one: `leave`). So does every way out that keeps the
+    // session to resume («Esci e riprendi dopo», another page at rest, a redraw, a new connection): the owner absent at
+    // once, the session held at most 10 minutes unless resumed. A reader's `detach` stays (it only stops following); a
+    // session already over is let go as before.
     const gateway = this._gateway, view = gateway?.view, owned = !!gateway && !gateway.preview && !!view && !view.read_only
       && !["saved", "cancelled", "expired"].includes(view.phase) && !gateway.status?.expired;
     const held = !!gateway && this._keepToResume === gateway, resumable = owned && (held || keep || !!away);
@@ -136,7 +137,7 @@ export class CalibrationWizard {
     if (row?.page && (gateway || homing) && !held) {
       closeAway(gateway, { ...row, homing, away, stopping, cancelling, hass, resumable, view: view ?? null, limit: this._exitLimitMs ?? EXIT_LIMIT_MS });
     }
-    else gateway?.close(resumable ? { leave: false } : undefined);
+    else gateway?.close(resumable ? { keep: true } : undefined);
     this._closeMenu();
     this._undrag?.();
     this._undrag = null;
@@ -1243,9 +1244,9 @@ export class CalibrationWizard {
     if (id === "nav-stay") { this._navAnswer(false); return; }
     if (id === "nav-later") {
       // The panel moves on, the session left open to resume. A change that keeps the tab in view (a filter) does not
-      // close the wizard: it closes here, a tick later, as the panel's own clear would (`detach`).
+      // close the wizard: it closes here, a tick later, as the panel's own clear would.
       const generation = this._generation;
-      // Kept to resume: the wizard stops reading without `detach`, whatever closes it (`close`).
+      // Kept to resume: the wizard sends the `detach` with `keep`, whatever closes it (`close`).
       this._keepToResume = this._gateway;
       this._navAnswer(true);
       setTimeout(() => { if (generation === this._generation && this._root) this._finish(); }, 0);
@@ -2237,9 +2238,10 @@ export class CalibrationWizard {
     if (!this._liveOpen()) return null;
     if (this._navResolve) return this._navPromise;
     const dialog = this._frame.querySelector(".wiz-nav-dialog"), { t } = this._context;
-    // How long Home Assistant keeps it open for its owner (30 minutes at rest, 10 after a movement).
+    // How long Home Assistant keeps it open once its owner has left it (ABSENT_LEASE_SECONDS: 10 minutes, moved or not;
+    // the half hour at rest holds only while the owner is there).
     const seconds = this._gateway.view?.recovery_seconds;
-    const minutes = Math.max(1, Math.round((Number.isFinite(seconds) ? seconds : IDLE_LEASE_SECONDS) / 60));
+    const minutes = Math.max(1, Math.round(Math.min(Number.isFinite(seconds) ? seconds : ABSENT_LEASE_SECONDS, ABSENT_LEASE_SECONDS) / 60));
     dialog.querySelector("#wiz-nav-body").textContent = text.fill(t("wiz_T409"), { minutes, tab: t("calTabTab") });
     this._closeDialog(false);
     dialog.querySelector(".wiz-dialog-x").hidden = !layout.sheets();
@@ -2554,7 +2556,7 @@ function closeAway(gateway, { page, redraw, homing, away, stopping, cancelling, 
     // A page closed meanwhile (no address to read): as a redraw.
     let left = false;
     try { left = away(); } catch { left = false; }
-    if (!left) { gateway?.close(redraw === "keep" || resumable ? { leave: false } : undefined); return; }
+    if (!left) { gateway?.close(redraw === "keep" || resumable ? { keep: true } : undefined); return; }
     // An answer waited for within the limit: its value, false past it.
     const within = (work) => {
       let timer;
@@ -2565,7 +2567,7 @@ function closeAway(gateway, { page, redraw, homing, away, stopping, cancelling, 
     const stop = stopping ?? (page === "drop" ? null : homing
       ? Promise.resolve(homing.hass?.callService?.("cover", "stop_cover", { entity_id: homing.entity })) : gateway?.stop());
     within(Promise.resolve(stop).then(() => true, () => true)).then(async () => {
-      if (page === "stop") { gateway?.close(resumable ? { leave: false } : undefined); return; }
+      if (page === "stop") { gateway?.close(resumable ? { keep: true } : undefined); return; }
       if (!gateway) return;
       // The cancel of the exit under way (its answer no longer reaches the wizard: kept for the connection's return
       // all the same), or one now. Refused, lost or unanswered, it waits for the connection (`cancelWhenBack`, which
@@ -2597,8 +2599,9 @@ function scrollParents(element) {
  * what stands for it (Escape, Back, Android's back, a close by the browser); `tab`, the panel moving away (another tab,
  * gateway, filter or link); `page`, the panel left for another page of Home Assistant (`closeAway`: "stop-drop" the
  * Stop then the cancel, "drop" the cancel, "stop" the Stop then let go, resumable; none: let go at once, resumable);
- * `redraw`, the panel drawn again on its own page ("keep": nothing sent; none: let go). «Let go» is never a `detach` for
- * this tab's own session: it only stops reading, so the session stays to resume (`close`); a reader still detaches. Actions:
+ * `redraw`, the panel drawn again on its own page ("keep": kept to resume; none: let go). «Let go» is never a plain
+ * `detach` for this tab's own session: the `detach` with `keep`, so the session stays to resume, 10 minutes at most
+ * (`close`); a reader still detaches. Actions:
  * - "none": nothing (an exit already under way); "same": the panel waits for that exit;
  * - "stay": «Calibrazione in corso» answered «Resta»; "nav": that question (with a live session this tab owns still
  *   open; otherwise the panel moves on); "stop-nav": the Stop first where the motor runs, then the same;

@@ -187,3 +187,55 @@ for (const reason of ["unexpected_stop", "unexpected_movement"]) {
     assert.deepEqual([backend.session.phase, backend.session.check_interrupted, backend.session.check], ["review", reason, null]);
   });
 }
+
+// `keep` (`detach` with `keep: true`): the owner leaves the session to resume it later. Never ended, moved or not; the
+// owner absent at once; `watch_absence` expires it 600 s later, unless resumed (agreed 12 Dec 2026).
+for (const moved of [false, true]) {
+  test(`fake: the owner's detach with keep never ends the session (moved: ${moved}), its owner absent, expired 600 s later and not before`, async () => {
+    const backend = createFakeBackend();
+    const views = await started(backend, { entity_id: "cover.living_one", slats: true });
+    if (moved) { await act(backend, "open"); backend.started(); backend.tick(20); await act(backend, "endpoint"); }
+    const phase = backend.session.phase;
+    const view = await act(backend, "detach", { keep: true });
+    assert.deepEqual([view.phase, view.owner_present, view.attached, backend.session.phase], [phase, false, false, phase]);
+    await assert.rejects(act(backend, "heartbeat"), { code: "calibration_expired" }, "stopped reading");
+    backend.tick(599);
+    assert.equal(backend.session.phase, phase, "still held, resumable");
+    const seen = views.length;
+    backend.tick(1);
+    assert.deepEqual([backend.session.phase, backend.session.reason, views.length], ["cancelled", "expired", seen]);
+  });
+}
+
+test("fake: a session kept, resumed within 600 s by its owner, is present again on its first heartbeat and does not expire", async () => {
+  const backend = createFakeBackend();
+  await started(backend, { entity_id: "cover.living_one", slats: true });
+  await act(backend, "detach", { keep: true });
+  backend.tick(500);
+  const resumed = [];
+  await backend.hass.connection.subscribeMessage((view) => resumed.push(view), { type: "myhome/cover_calibration/resume", entry_id: "one",
+    session_id: "session-1", client_id: "tab-1" });
+  assert.equal(resumed.at(-1).owner_present, false, "a plain resume does not make it present");
+  assert.equal((await act(backend, "heartbeat")).owner_present, true);
+  backend.tick(200);
+  assert.equal(backend.session.phase, "confirm_closed");
+});
+
+// `drop`: a subscription ended without `detach` (a closed tab, a lost socket) takes its attachment away; the owner's
+// presence lapses `PRESENCE_SECONDS` after its last heartbeat, then the session expires 600 s after its last activity.
+test("fake: an unsubscribe without detach drops the attachment; the owner present 45 s more, then absent; expired at 600 s", async () => {
+  const backend = createFakeBackend();
+  const unsubscribe = await backend.hass.connection.subscribeMessage(() => {}, { type: "myhome/cover_calibration/start", entry_id: "one",
+    entity_id: "cover.living_one", revision: 7, client_id: "tab-1", slats: false });
+  unsubscribe();
+  await assert.rejects(act(backend, "heartbeat"), { code: "calibration_expired" });
+  const read = async () => (await backend.hass.callWS({ type: "myhome/cover_profiles/read", entry_id: "one", entity_id: "cover.living_one", client_id: "tab-1" })).calibration;
+  backend.tick(44);
+  assert.equal((await read()).owner_present, true);
+  backend.tick(2);
+  assert.equal((await read()).owner_present, false);
+  backend.tick(553);
+  assert.equal((await read())?.phase, "confirm_closed");
+  backend.tick(1);
+  assert.equal(await read(), null, "expired: the gateway free");
+});

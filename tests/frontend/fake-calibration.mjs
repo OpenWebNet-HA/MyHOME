@@ -39,24 +39,46 @@ export function sampleOverview() {
   };
 }
 
+// As cover_calibration.py: presence lapses this long after the owner's last heartbeat or verb; a session without its
+// owner expires this long after its last activity.
+const PRESENCE_SECONDS = 45;
+const ABSENT_LEASE_SECONDS = 600;
+
 export function createFakeBackend({ language = "en", inventory = coverInventory([["cover.living_one", "Living room shutter 1", "living"],
   ["cover.kitchen_two", "Kitchen shutter 2", "kitchen"], ["cover.living_three", "Living room shutter 3", "living"]]), overview = sampleOverview(),
   session: initial = null, owner = true, ownerPresent = true, targets = [], maxBatch = 4, persist = false, slowHome = false } = {}) {
   const calls = [], subscriptions = [];
   // `attached`: this client still reads the session (Home Assistant's `subscribers` holds its attachment). Its own
-  // `detach` drops it: every later verb finds no subscriber (`ws_action`: `calibration_expired`) until it subscribes again.
+  // `detach`, or its subscription ended without one, drops it: every later verb finds no subscriber (`ws_action`:
+  // `calibration_expired`) until it subscribes again.
   let session = initial, listener = null, clock = 0, profilesListener = null, attached = true;
+  // Presence as Home Assistant keeps it (`present`): the owner's heartbeat, verb or claim renews it; its `detach` of a
+  // session that moved, or with `keep`, ends it at once; its subscription ended without a `detach` (a closed tab, a
+  // lost socket) lets it lapse `PRESENCE_SECONDS` later (`lapsesAt`). `touchedAt`: the last activity (`touch`).
+  let lapsesAt = null, touchedAt = 0;
+  const present = () => ownerPresent && !(lapsesAt != null && clock >= lapsesAt);
+  const seen = () => { ownerPresent = true; lapsesAt = null; };
+  /**
+   * As Home Assistant's `watch_absence` (and the moved lease, the same length): a session without its owner expires
+   * `ABSENT_LEASE_SECONDS` after its last activity. Looked at as the clock moves (`tick`).
+   */
+  // (The leases with the owner present, 1800 s unmoved and 600 s moved, are not modelled: no test reaches them here.)
+  const expireIfAbsent = () => {
+    if (!session || ["cancelled", "saved"].includes(session.phase) || present() || clock - touchedAt < ABSENT_LEASE_SECONDS) return;
+    Object.assign(session, { phase: "cancelled", reason: "expired" }); session.sequence += 1;
+    listener?.(backend.view());
+  };
   const backend = {
     calls, subscriptions, overview,
     get session() { return session; },
-    tick(seconds) { clock += seconds; },
+    tick(seconds) { clock += seconds; expireIfAbsent(); },
     view(extra = {}) {
       const { _after_stop, _after_position, _after_reclose, _started, _check_before, ...public_ } = session;
       void _after_stop; void _after_position; void _after_reclose; void _check_before;
       return { ...public_, elapsed: _started == null ? null : Math.round((clock - _started) * 100) / 100,
-        owner, read_only: !owner, attachment: "attachment-1", attached: true, owner_present: ownerPresent, recoverable: !["saved", "cancelled"].includes(session.phase), ...extra };
+        owner, read_only: !owner, attachment: "attachment-1", attached: true, owner_present: present(), recoverable: !["saved", "cancelled"].includes(session.phase), ...extra };
     },
-    emit() { if (session.mode === "geometry") refresh(); noteMoved(); session.sequence += 1; listener?.(backend.view()); },
+    emit() { if (session.mode === "geometry") refresh(); noteMoved(); session.sequence += 1; touchedAt = clock; listener?.(backend.view()); },
     /** The bus confirms the movement asked by `next`, `open` or `close` (`open` in `confirm_lift`: the lift-off run). */
     started() {
       session.phase = { starting_open: "opening", starting_lift: "lifting" }[session.phase] ?? "closing";
@@ -399,10 +421,18 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
           // As Home Assistant: a claim drops the previous owner's screen (readers wait for the new
           // owner's first `show`), so the new owner never finds it in its own first view.
           if (message.claim && !owner) { owner = true; delete session.screen; }
+          // A claim makes its owner present (`attach`); a plain resume does not (only a heartbeat or a verb).
+          if (message.claim) seen();
         } else throw new Error(`Unexpected subscription ${message.type}`);
+        if (message.type !== "myhome/cover_calibration/resume") { seen(); touchedAt = clock; }
         listener = callback; attached = true;
         callback(backend.view());
-        return () => { if (listener === callback) listener = null; };
+        // Its subscription ended without a `detach` (`drop`): the attachment goes, the owner's presence lapses later.
+        return () => {
+          if (listener !== callback) return;
+          listener = null; attached = false;
+          if (owner && present()) lapsesAt = clock + PRESENCE_SECONDS;
+        };
       },
     },
     callWS: async (message) => {
@@ -422,9 +452,12 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
         if (!session || session.session_id !== message.session_id || ["cancelled", "saved"].includes(session.phase) || !attached) {
           throw Object.assign(new Error("expired"), { code: "calibration_expired" });
         }
-        if (action === "heartbeat") return backend.view();
+        // The owner's heartbeat renews its presence, never the lease.
+        if (action === "heartbeat") { if (owner) seen(); return backend.view(); }
         // As Home Assistant: every verb but Stop (and the reading ones) belongs to the owner.
         if (!owner && !["stop", "detach"].includes(action)) throw Object.assign(new Error("owned"), { code: "calibration_owned" });
+        // The owner's verb renews its presence, refused or not (`perform`); only an accepted one renews the lease (below).
+        if (owner && !["detach", "show"].includes(action)) seen();
         // As the geometry session's `_leave_check`: a Stop during the check ends only the check, back to review with the
         // measurement (the check to be done again). Before anything moved (briefing, reading) the check before it stays.
         if (action === "stop" && checking()) {
@@ -439,6 +472,14 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
           session.stop_requested = true; session.sequence += 1; return backend.view();
         }
         if (action === "cancel") { session.phase = "cancelled"; session.reason = "cancelled"; session.sequence += 1; return backend.view(); }
+        if (action === "detach" && message.keep) {
+          // As Home Assistant's `keep` («Esci e riprendi dopo» and every way out that keeps the session to resume): it
+          // stops reading, the owner absent at once, and the session never ends here: it expires `ABSENT_LEASE_SECONDS`
+          // after this, unless resumed. A reader only stops reading.
+          listener = null; attached = false;
+          if (owner && !["cancelled", "saved"].includes(session.phase)) { ownerPresent = false; lapsesAt = null; touchedAt = clock; }
+          return backend.view({ attached: false });
+        }
         if (action === "detach") {
           // As Home Assistant's `leave`: the owner's detach ends a session already over (S-01's `interrupted`) or one
           // at rest where nothing has moved yet («left», no Stop); a reader's detach only stops reading.
@@ -580,6 +621,14 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
       if (message.type === "myhome/cover_calibration/targets") return { revision: overview.revision, max_batch: maxBatch, targets: structuredClone(targets) };
       throw new Error(`Unexpected command ${message.type}`);
     },
+  };
+  // As Home Assistant's `perform`: every verb it accepts (not a heartbeat, a `detach` or a `show`) renews the lease
+  // (`touch`); a refused one does not.
+  const respond = hass.callWS;
+  hass.callWS = async (message) => {
+    const answer = await respond(message);
+    if (message.type === "myhome/cover_calibration/action" && !["heartbeat", "detach", "show"].includes(message.action)) touchedAt = clock;
+    return answer;
   };
   backend.hass = hass;
   /** Home Assistant wrote the profiles store: a new revision is announced and the panel reads the overview again. */

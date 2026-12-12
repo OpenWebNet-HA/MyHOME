@@ -3342,7 +3342,7 @@ test("leaving the tab with a live session open asks: continue, leave and resume 
     assert.equal(nav().hidden, false);
     assert.equal(nav().querySelector("h4").textContent, "Calibration in progress");
     assert.equal(nav().querySelector("#wiz-nav-body").textContent,
-      "If you leave now, the calibration will stay open for 30 minutes and you will be able to resume it from the Calibration tab. If you cancel it, the measurements taken so far will be lost.");
+      "If you leave now, the calibration will stay open for 10 minutes and you will be able to resume it from the Calibration tab. If you cancel it, the measurements taken so far will be lost.");
     assert.equal(nav().querySelector(".wiz-dialog-x").hidden, true, "centred: no ✕");
     assert.deepEqual([...nav().querySelectorAll(".actions button")].map((button) => [button.dataset.wiz, button.textContent, button.className]),
       // In the order they are seen (and reached with Tab): continue, leave and resume, leave without saving.
@@ -5927,14 +5927,15 @@ describe("S-01 left without choosing", () => {
     });
   }
 
-  test("«Back to the list» on this tab's own S-01 keeps the session to resume: no detach, no cancel; its row opens S-01 again", async () => {
+  test("«Back to the list» on this tab's own S-01 keeps the session to resume: its detach with keep, no cancel; its row opens S-01 again", async () => {
     const context = await mount();
     const { backend, wiz, tab, code, panel } = context;
     await toS01(context);
     const sent = verbs(backend);
     wiz().querySelector('.wiz-actions [data-wiz="close"]').click(); await settle();
     assert.equal(wiz(), null);
-    assert.deepEqual(sent, [], "neither detach (Home Assistant would end it) nor cancel");
+    assert.deepEqual([sent, backend.calls.findLast((message) => message.action === "detach")?.keep], [["detach"], true],
+      "the detach with keep (a plain one: Home Assistant would end it), no cancel");
     assert.equal(backend.session.phase, "interrupted", "kept");
     assert.equal(panel._calibrationTab._mode.kind, "list");
     tab().querySelector('[data-action="cal-tab-session"]').click(); await tick(6);
