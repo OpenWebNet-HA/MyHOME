@@ -67,7 +67,8 @@ export const layout = {
  * The filter and order bar shows its chips (and «Ordina per» on the right) only when the chips on one line, the
  * order control and at least `BAR_GAP` px between them fit the bar's width; otherwise its two drop-downs. Measured, not
  * a container query: the chips' width depends on their labels and counts. Each bar is measured again when its width
- * changes (a ResizeObserver per bar).
+ * changes (a ResizeObserver per bar), and when its content's does at the same width (each chip and the order control:
+ * the text alone zoomed makes them wider, and chips on one line would then run under «Ordina per», which takes the taps).
  */
 export const BAR_GAP = 16;
 const watched = new WeakSet();
@@ -76,6 +77,9 @@ let observer = null;
 // measured on the fallback font could wrap (their touch bands then overlap). A bar out of the page is dropped at the
 // next measure or font (`forget`), never kept.
 const measured = new Set();
+// The content watched in each bar (its chips and its order control), by bar: redrawn chips are watched in their place.
+const parts = new WeakMap();
+const PARTS = ".cal-tab-chips > *, .cal-tab-compact";
 let fontsWatched = false;
 function watchFonts() {
   const fonts = globalThis.document?.fonts;
@@ -91,9 +95,18 @@ function forget() {
   for (const bar of measured) {
     if (bar.isConnected) continue;
     measured.delete(bar);
-    observer?.unobserve(bar);
+    observer?.unobserve?.(bar);
+    for (const part of parts.get(bar) || []) observer?.unobserve?.(part);
+    parts.delete(bar);
     watched.delete(bar);
   }
+}
+/** The bar's chips and order control watched for their own size; those gone from it let go. */
+function watchParts(bar) {
+  const now = new Set(bar.querySelectorAll(PARTS)), before = parts.get(bar) || new Set();
+  for (const part of before) if (!now.has(part)) observer.unobserve?.(part);
+  for (const part of now) if (!before.has(part)) observer.observe(part);
+  parts.set(bar, now);
 }
 /** How many bars are kept for a late font (for the tests). */
 export const measuredBars = () => measured.size;
@@ -120,15 +133,24 @@ export function fitBars(root) {
   for (const bar of root?.querySelectorAll?.(".cal-filterbar") || []) {
     fitBar(bar);
     measured.add(bar);
-    if (typeof ResizeObserver !== "function" || watched.has(bar)) continue;
+    if (typeof ResizeObserver !== "function") continue;
     // Measured in the next frame, so a bar changing its own state never re-enters the observer's delivery
-    // («ResizeObserver loop completed with undelivered notifications»).
+    // («ResizeObserver loop completed with undelivered notifications»). A bar: when its width changed. Its content
+    // (a chip, the order control): always, the bar's width being the same. A measure that changes nothing changes no
+    // size, so it ends there.
     observer ||= new ResizeObserver((entries) => {
-      const targets = entries.map((entry) => entry.target);
+      const resized = new Set(), grown = new Set();
+      for (const { target } of entries) {
+        if (target.matches(".cal-filterbar")) resized.add(target);
+        else { const bar = target.closest(".cal-filterbar"); if (bar) grown.add(bar); }
+      }
       (globalThis.requestAnimationFrame || ((callback) => setTimeout(callback, 16)))(() => {
-        for (const target of targets) if (target.isConnected && String(target.clientWidth) !== target.dataset.width) fitBar(target);
+        for (const bar of resized) if (!grown.has(bar) && bar.isConnected && String(bar.clientWidth) !== bar.dataset.width) fitBar(bar);
+        for (const bar of grown) if (bar.isConnected) fitBar(bar);
       });
     });
+    if (!bar.matches(".wiz-pick-bar")) watchParts(bar);
+    if (watched.has(bar)) continue;
     observer.observe(bar);
     watched.add(bar);
   }

@@ -1236,6 +1236,55 @@ test("one filter and order bar for the list and A-01: chips and «Ordina per» f
   void panel;
 });
 
+// The text alone zoomed (the browser's text size, the bar's width unchanged): the chips on one line grow and would run
+// under «Ordina per», which lies over them and takes the taps. The bar is measured again when its chips or its order
+// control change size, not only its width; redrawn chips are watched in their place.
+test("a filter bar is measured again when its chips grow at the same width (text zoom), and its redrawn chips are watched", async () => {
+  const original = globalThis.ResizeObserver, frame = globalThis.requestAnimationFrame;
+  let deliver = null; const observed = new Set(), frames = [];
+  globalThis.ResizeObserver = class { constructor(callback) { deliver = callback; } observe(target) { observed.add(target); } unobserve(target) { observed.delete(target); } disconnect() {} };
+  globalThis.requestAnimationFrame = (callback) => { frames.push(callback); return frames.length; };
+  try {
+    const { fitBars } = await import("../../custom_components/myhome/frontend/panel/panel-calibration-layout.js?f61e");
+    const root = document.createElement("div");
+    root.innerHTML = '<div class="cal-filterbar"><div class="cal-tab-chips"><button class="cal-chip">All</button><button class="cal-chip">To measure</button></div><div class="cal-tab-compact"></div></div>';
+    document.body.append(root);
+    const bar = root.firstElementChild, chips = bar.querySelector(".cal-tab-chips"), compact = bar.querySelector(".cal-tab-compact");
+    Object.defineProperty(bar, "clientWidth", { configurable: true, get: () => 640 });
+    let width = 430;
+    chips.getBoundingClientRect = () => ({ width });
+    compact.getBoundingClientRect = () => ({ width: 194 });
+    fitBars(root);
+    assert.equal(bar.classList.contains("is-chips"), true, "430 + 16 + 194 = 640: the chips");
+    assert.ok([bar, compact, ...chips.children].every((element) => observed.has(element)), "the bar, each chip and the order control watched");
+    const run = () => { for (const callback of frames.splice(0)) callback(); };
+    // The text grows: a chip wider, the bar as wide as before.
+    width = 470;
+    deliver([{ target: chips.children[1] }]);
+    run();
+    assert.equal(bar.classList.contains("is-chips"), false, "measured again: the drop-downs, nothing under «Ordina per»");
+    // The bar's own notification at the same width still measures nothing.
+    width = 430;
+    deliver([{ target: bar }]);
+    run();
+    assert.equal(bar.classList.contains("is-chips"), false, "the bar's width unchanged: not measured");
+    // The text shrinks back: the order control narrower, measured again.
+    deliver([{ target: compact }]);
+    run();
+    assert.equal(bar.classList.contains("is-chips"), true, "the chips again");
+    // Chips redrawn: the new ones watched, the old ones let go.
+    const old = [...chips.children];
+    chips.innerHTML = '<button class="cal-chip">All</button>';
+    fitBars(root);
+    assert.ok(observed.has(chips.firstElementChild), "the new chip watched");
+    assert.equal(old.some((element) => observed.has(element)), false, "the old ones let go");
+    // The bar gone: it and its parts let go at the next measure.
+    root.remove();
+    fitBars(document.body);
+    assert.equal([bar, compact, chips.firstElementChild].some((element) => observed.has(element)), false, "nothing of it watched");
+  } finally { globalThis.ResizeObserver = original; globalThis.requestAnimationFrame = frame; }
+});
+
 // The bars kept for a late web font are only those in the page: a bar gone (a tab switch, a redraw) is let go at the next
 // measure, not only when a font arrives (once the fonts are in, none may arrive again).
 test("a filter bar out of the page is let go at the next measure; one put back is measured again", async () => {

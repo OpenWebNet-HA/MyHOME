@@ -269,7 +269,16 @@ describe("the text colour", async () => {
     // The calibration's own stylesheet: the shell may define --panel-text and use it.
     assert.doesNotMatch(calibrationCss, /var\(--panel-text\)/);
     assert.match(css, /--panel-text-2: var\(--secondary-text-color/);
-    assert.match(css, /\.cal-travel-confirm \{[^}]*color: var\(--primary-text-color\); \}/);
+    // With the file's fallback (#182b37), as the rest of the calibration's own texts: the confirmation under the
+    // travel, and the two bold names (the profile's role in the details, what was measured in «Cambia profilo»).
+    const host = dom.window.document.createElement("div");
+    host.innerHTML = `<p class="cal-travel-confirm">x</p><div class="cal-page-profile-head"><span class="cal-profile-text"><span class="cal-page-role"><strong>a</strong></span></span></div>
+      <div class="cal-assign-page"><p class="cal-assign-measured"><strong>b</strong></p></div>`;
+    dom.window.document.body.append(host);
+    for (const element of host.querySelectorAll(".cal-travel-confirm, strong")) {
+      assert.equal(winner(element, "color"), "var(--primary-text-color, #182b37)", element.className || element.parentElement.className);
+    }
+    host.remove();
   });
 });
 

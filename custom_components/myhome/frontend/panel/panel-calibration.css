@@ -952,11 +952,13 @@ dialog.cal-dialog .dialog-head { justify-content: space-between; padding-block: 
 /* "Calibration in progress": 480 px as the other dialog, its three buttons stacked as wide as the card, one label per
    line, centred: «Continua la calibrazione» on top, «Esci e riprendi dopo», «Esci senza salvare» at the bottom, in
    the centred card, the landscape sheet and the phone's sheet alike. In the DOM in that order (`column`), so Tab goes
-   down the stack as it reads. */
+   down the stack as it reads. A label longer than the button (the text alone zoomed) goes on a second line inside it,
+   centred both ways, never out of it. */
 .wiz-nav-dialog .wiz-dialog-card .actions { flex-direction: column; }
 @media (min-width: 512px) {
   .wiz-nav-dialog .wiz-dialog-card .actions { align-items: stretch; flex-wrap: nowrap; }
-  .wiz-nav-dialog .wiz-dialog-card .actions button { width: 100%; justify-content: center; white-space: nowrap; }
+  .wiz-nav-dialog .wiz-dialog-card .actions button { width: 100%; min-width: 0; justify-content: center; align-items: center; text-align: center;
+    white-space: normal; overflow-wrap: anywhere; }
 }
 /* S-08: "Exit without saving" as red text beside the primary, both on the right, as the dialogs above. */
 .wiz-leave { color: var(--cal-red-ink); border: 1px solid var(--cal-red-ink); background: transparent; box-shadow: none; }
@@ -1741,7 +1743,7 @@ dialog.cal-dialog.cal-sheet .cal-assign-rows small { font-size: var(--cal-fs-14)
 .cal-travel-unit { font-weight: 400; color: var(--panel-text-2); }
 .cal-inline-below { flex: 1 0 100%; display: grid; gap: var(--cal-sp-8); justify-items: end; padding-block: 0 var(--cal-sp-10); }
 .cal-travel-buttons { display: inline-flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--cal-sp-8); }
-.cal-travel-confirm { margin: 0; font-weight: 400; text-align: start; justify-self: stretch; color: var(--primary-text-color); }
+.cal-travel-confirm { margin: 0; font-weight: 400; text-align: start; justify-self: stretch; color: var(--primary-text-color, #182b37); }
 .cal-travel-error { margin: 0; font-weight: 400; text-align: start; justify-self: stretch; }
 
 /* An action of the flows may carry its icon (A-34's «Perfeziona» with the tape measure). */
@@ -1751,7 +1753,7 @@ dialog.cal-dialog.cal-sheet .cal-assign-rows small { font-size: var(--cal-fs-14)
    it was measured on in evidence (the text's colour, 500), the rest of the line as it was. */
 .cal-page-profile-head:has(.cal-page-role) { gap: 7px; }
 .cal-page-profile-head .cal-page-role { margin: 0; font-size: var(--cal-fs-12); line-height: var(--cal-lh-12); font-weight: 400; color: var(--panel-text-2); }
-.cal-page-profile-head .cal-page-role strong, .cal-assign-page .cal-assign-measured strong { font-weight: 500; color: var(--primary-text-color); }
+.cal-page-profile-head .cal-page-role strong, .cal-assign-page .cal-assign-measured strong { font-weight: 500; color: var(--primary-text-color, #182b37); }
 /* «Seguito da»: the label at the top on the left, the covers one under another at the right, on every window. */
 .cal-pairs > .cal-pairs-followers { align-items: flex-start; padding-block: var(--cal-sp-10); }
 .cal-followers { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; text-align: end; }
@@ -1937,7 +1939,7 @@ details.cal-fold.is-closing[open] > summary .cal-help-chevron { transform: none;
 .cal-profile-text { display: grid; gap: 2px; min-width: 0; }
 .cal-profile-name { font-size: var(--cal-fs-16); line-height: var(--cal-lh-16); font-weight: 600; overflow-wrap: anywhere; }
 .cal-page-profile-head .cal-profile-text .cal-page-role { font-size: var(--cal-fs-14); line-height: var(--cal-lh-14); color: var(--panel-text-2); }
-.cal-page-profile-head .cal-page-role strong { font-weight: 500; color: var(--primary-text-color); }
+.cal-page-profile-head .cal-page-role strong { font-weight: 500; color: var(--primary-text-color, #182b37); }
 .cal-page-profile-head + .cal-page-link { border-top: 1px solid var(--panel-border); }
 /* «Dettagli»: the table's box as a card of its own; «Ultima verifica» without one says so in grey. */
 .cal-page .cal-page-compare > .cal-compare { padding-top: var(--cal-sp-8); }

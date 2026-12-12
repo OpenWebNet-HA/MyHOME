@@ -564,7 +564,13 @@ describe("closing the wizard", async () => {
       for (const button of nav.querySelectorAll("button")) {
         assert.equal(winner(button, "width", css), "100%", `${at}: as wide as the card`);
         assert.equal(winner(button, "justify-content", css), "center", at);
-        assert.equal(winner(button, "white-space", css), "nowrap", `${at}: one line each`);
+        // A label longer than the button (the text alone zoomed) wraps inside it, centred both ways, never out of it.
+        assert.equal(winner(button, "white-space", css), "normal", `${at}: a long label wraps inside its button`);
+        assert.equal(winner(button, "overflow-wrap", css), "anywhere", at);
+        assert.equal(winner(button, "min-width", css), "0", at);
+        assert.match(winner(button, "display", css) ?? "", /flex/, `${at}: a flex box, so that its lines centre`);
+        assert.equal(winner(button, "align-items", css), "center", `${at}: centred vertically`);
+        assert.equal(winner(button, "text-align", css), "center", `${at}: each line centred`);
       }
       assert.notEqual(winner(questionRow, "flex-direction", css), "column-reverse", `${at}: «Vuoi chiudere senza salvare?» in one row`);
       assert.equal(winner(questionRow, "justify-content", css), "end", `${at}: on the right`);
