@@ -316,8 +316,8 @@ describe("the motor on in a run (A-04)", () => {
   }
   cell("run", "another tab", { sent: ["stop", "cancel"], where: "devices", phase: "cancelled" });
   cell("run", "a filter", { sent: ["stop", "cancel"], where: "list", phase: "cancelled" });
-  cell("run", "another page of Home Assistant", { sent: ["stop", "cancel"], where: "away", phase: "cancelled" },
-    { todo: "rule 3: leaving for another page of Home Assistant is Stop and cancel, as another tab (agreed 12 Dec)" });
+  // Rule 3: leaving for another page of Home Assistant is Stop and cancel, as another tab (agreed 12 Dec).
+  cell("run", "another page of Home Assistant", { sent: ["stop", "cancel"], where: "away", phase: "cancelled" });
   // A panel drawn again on the same page never stops anything (as today: the session let go, resumable).
   cell("run", "the panel drawn again", { sent: ["detach"], where: "away", phase: "starting_close" });
   cell("run", "a new connection", { sent: ["detach"], where: "list", phase: "starting_close" });
@@ -356,8 +356,8 @@ describe("S-01 of this tab's own session", () => {
   for (const door of X_LIKE) cell("s01", door, { sent: ["cancel"], where: "list", phase: "cancelled", layer: false });
   cell("s01", "another tab", { sent: ["cancel"], where: "devices", phase: "cancelled" });
   cell("s01", "a filter", { sent: ["cancel"], where: "list", phase: "cancelled" });
-  cell("s01", "another page of Home Assistant", { sent: ["cancel"], where: "away", phase: "cancelled" },
-    { todo: "rule 6: leaving for another page of Home Assistant cancels S-01 (as «Annulla la misurazione»)" });
+  // Leaving for another page of Home Assistant cancels S-01 (as «Annulla la misurazione»).
+  cell("s01", "another page of Home Assistant", { sent: ["cancel"], where: "away", phase: "cancelled" });
   // Not in the agreements (a panel drawn again is named only with the motor on): today's behaviour, unchanged.
   cell("s01", "the panel drawn again", { sent: ["detach"], where: "away" },
     { name: "s01 × the panel drawn again (not in the agreements: today's behaviour)" });
@@ -375,8 +375,8 @@ describe("«Calibrazione in corso» waiting", () => {
   for (const door of X_LIKE) cell("nav", door, { sent: [], where: "A-06", question: null, layer: true });
   cell("navS06", "Escape", { sent: [], where: "S-06", question: null });
   for (const door of ["the ✕", "the browser's Back", "Android's back", "a close by the browser"]) {
-    cell("navS06", door, { sent: [], where: "S-06", question: null },
-      { todo: "rule 8 (known: probe-nav-back-closex): on a «Chiudi» screen the ✕ answers the question «leave» instead of «Resta»" });
+    // On a «Chiudi» screen too the ✕ is the question's «Resta» (was: probe-nav-back-closex).
+    cell("navS06", door, { sent: [], where: "S-06", question: null });
   }
 });
 
@@ -522,7 +522,7 @@ describe("one Stop and one exit at a time", () => {
   });
 
   // The red Stop is the user's: never dropped, even while a way out is under way (agreed 12 Dec).
-  test("another tab with the motor on, its Stop on its way: the red Stop pressed meanwhile is sent", { todo: "rule: the user's red Stop always goes out, even during an exit (known: probe-stop-suppressed)" }, async () => {
+  test("another tab with the motor on, its Stop on its way: the red Stop pressed meanwhile is sent", async () => {
     const c = await mount(); await STATES.run(c);
     const release = holdVerbs(c.backend, ["stop"]), sent = record(c.backend);
     try {
@@ -539,8 +539,7 @@ describe("one Stop and one exit at a time", () => {
 
 // Double tap: after a change of screen the header's ✕ and Escape wait as the bar does; an Escape held down repeats.
 describe("one gesture, one exit", () => {
-  const TODO = "rule «doppio tocco» (agreed 12 Dec; known: probe-double-x)";
-  test("a double tap on the ✕ with the motor on: the Stop only, S-01 kept", { todo: TODO }, async () => {
+  test("a double tap on the ✕ with the motor on: the Stop only, S-01 kept", async () => {
     const c = await mount(); await STATES.run(c);
     wizard(c)._guardMs = 700;
     const sent = record(c.backend);
@@ -551,7 +550,7 @@ describe("one gesture, one exit", () => {
   });
 
   for (const [how, init] of [["held down (a repeat)", { repeat: true }], ["pressed twice quickly", {}]]) {
-    test(`Escape ${how} with the motor on: the Stop only, S-01 kept`, { todo: TODO }, async () => {
+    test(`Escape ${how} with the motor on: the Stop only, S-01 kept`, async () => {
       const c = await mount(); await STATES.run(c);
       wizard(c)._guardMs = 700;
       const sent = record(c.backend);
@@ -561,6 +560,18 @@ describe("one gesture, one exit", () => {
       assert.deepEqual([sent, c.backend.session.phase, where(c)], [["stop"], "interrupted", "S-01"]);
     });
   }
+
+  // An Escape held down keeps repeating after the hold: the repeats are never an exit (only a new press is).
+  test("Escape held down past the hold with the motor on: the Stop only, S-01 kept", async () => {
+    const c = await mount(); await STATES.run(c);
+    wizard(c)._guardMs = 30;
+    const sent = record(c.backend);
+    escape(c); await tick();
+    assert.equal(c.code(), "S-01");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    escape(c, { repeat: true }); await settle();
+    assert.deepEqual([sent, c.backend.session.phase, where(c)], [["stop"], "interrupted", "S-01"]);
+  });
 
   test("the ✕ on S-01 once the window has passed: cancelled, as always", async () => {
     const c = await mount(); await STATES.run(c);
@@ -591,8 +602,7 @@ describe("one gesture, one exit", () => {
 
 // The wait limit: an exit waiting for a Stop or a cancel Home Assistant never answers ends as with the connection lost.
 describe("an exit Home Assistant never answers", () => {
-  const TODO = "rule «limite di attesa» (agreed 12 Dec): past 10 s the exit closes, the cancel waits for the connection";
-  const hung = (verb, reach, door, to) => test(`${reach} × ${door}, its ${verb} never answered: past the limit out, the cancel queued`, { todo: TODO }, async () => {
+  const hung = (verb, reach, door, to) => test(`${reach} × ${door}, its ${verb} never answered: past the limit out, the cancel queued`, async () => {
     const c = await mount(STATES[reach]?.mount || {});
     await (STATES[reach].reach || STATES[reach])(c);
     wizard(c)._exitLimitMs = 300;

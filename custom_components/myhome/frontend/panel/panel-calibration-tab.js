@@ -18,6 +18,10 @@ const FLOW_OUT_MS = 160;
 const SHEET_OUT_MS = 220;
 /** The ids of the history entries of what opens over the list (one at a time). */
 let layerCount = 0;
+// Every showing of a Calibration tab on this page (a panel drawn again shows a new one): `_away` reads it.
+let shownCount = 0;
+/** The page of Home Assistant an element's document is on: the address's first segment (the panel's own, or another). */
+const pageOf = (element) => element?.ownerDocument?.defaultView?.location?.pathname.split("/")[1] ?? "";
 /**
  * The action of an open session says what it will do. Home Assistant gives it back to the tab that owns it
  * (after a reload, or once the wizard was closed with the session left running): «Riprendi sessione»; any other tab
@@ -379,7 +383,7 @@ export class CalibrationTab {
     this._closeDialog();
     for (const unsubscribe of this._unsubs.splice(0)) Promise.resolve(unsubscribe()).catch(() => {});
     this._calibration.close();
-    this._wizard?.close();
+    this._wizard?.close({ away: this._away() });
     this._rows.clear();
     this._page = null;
     this._assign = null;
@@ -390,7 +394,21 @@ export class CalibrationTab {
     this._key = null;
   }
 
+  /**
+   * Cleared with the panel's element already gone from the page (`clear` from its removal): a check, for a tick later,
+   * of whether that was Home Assistant's way to another of its pages, not the panel drawn again on its own page: the
+   * element still gone, the address on another page than the one shown (`_shownAt`), and no tab shown since. Otherwise
+   * null (the tab left inside the panel, or a new connection: the element still on the page).
+   */
+  _away() {
+    const host = this._context?.host, at = this._shownAt, shows = shownCount;
+    if (!host || host.isConnected || at == null) return null;
+    return () => !host.isConnected && shownCount === shows && pageOf(host) !== at;
+  }
+
   show(context) {
+    shownCount++;
+    this._shownAt = pageOf(context.host);
     const key = JSON.stringify(context.gateways.map((entry) => entry.entry_id).sort());
     const changed = key !== this._key || context.hass.connection !== this._context?.hass.connection;
     // A wizard asked for just before this showing (the profile dialog's «New guided measurement») survives the
@@ -2161,7 +2179,8 @@ export class CalibrationTab {
     if (event.defaultPrevented) return;
     if (event.key === "Escape") {
       event.preventDefault();
-      this._flowExit();
+      // A key held down repeats: one Escape, one exit (the next one closes what the first one brought).
+      if (!event.repeat) this._wizard?.requestExit?.({ key: true });
       return;
     }
     if (event.key !== "Tab" || !this._flow) return;

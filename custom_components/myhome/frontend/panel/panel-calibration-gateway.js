@@ -330,8 +330,11 @@ export class LiveCalibrationGateway {
     return this._engine._perform("save", target === "profile_new" ? { save_mode: "new", name } : { save_mode: "cover" });
   }
 
-  /** `leave: false`: only stops reading (no `detach`): Home Assistant keeps the session for its owner to resume. */
-  close({ leave = true } = {}) { this._disarm(false); return this._engine.dispose({ leave }); }
+  /**
+   * `leave: false`: only stops reading (no `detach`): Home Assistant keeps the session for its owner to resume.
+   * `cancel`: the session ended instead (an owner's; a reader only stops reading).
+   */
+  close({ leave = true, cancel = false } = {}) { this._disarm(false); return this._engine.dispose({ leave, cancel }); }
 }
 
 /** Half-up to the whole centimetre: 4.5 cm is 5 cm (the threshold of the check is on the integer). */
