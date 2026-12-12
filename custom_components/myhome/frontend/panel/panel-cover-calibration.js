@@ -297,7 +297,8 @@ export class CoverCalibration {
     let client_id = calibrationClient();
     if (!client_id) {
       client_id = await checkedCalibrationClient();
-      if (!this._current(generation)) return;
+      // Closed meanwhile: a start never sent is left at once (`onAbandoned`).
+      if (!this._current(generation)) { if (!context.resume) context.onAbandoned?.(); return; }
     }
     const message = context.resume
       ? { type: "myhome/cover_calibration/resume", entry_id: entity.entry_id, session_id: context.resume.session_id, client_id,
@@ -326,6 +327,8 @@ export class CoverCalibration {
       const unsubscribe = await hass.connection.subscribeMessage((state) => {
         if (this._current(generation)) { this._awaiting = null; this._accept(state); return; }
         first ??= state;
+        // A replay after a reconnection while it is being left reads this session, never starts another one.
+        if (!context.resume && first?.session_id) message.session_id ??= first.session_id;
         abandoned?.();
       }, message);
       if (!this._current(generation)) { leave(unsubscribe); return; }
@@ -337,7 +340,7 @@ export class CoverCalibration {
       if (this._current(generation)) {
         this._error(error);
         host.querySelector("#cal-cancel").disabled = false;
-      }
+      } else if (!context.resume) context.onAbandoned?.(); // A start left and refused: nothing to cancel.
     }
   }
 

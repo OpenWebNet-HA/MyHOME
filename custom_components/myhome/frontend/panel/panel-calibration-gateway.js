@@ -130,12 +130,14 @@ class WizardSession extends CoverCalibration {
  * A session the wizard starts says so (`origin: "wizard"` in its view), so a second tab opens it in the wizard's
  * reader view, guided «solo tempi» included; sessions started from Devices keep the maintainer's dialog. Only the
  * start message is marked: the maintainer's engine builds it, so the wizard hands it a Home Assistant that adds the field.
+ * Marked in place, never copied: Home Assistant replays that same object after a reconnection, and the engine names
+ * its session in it (`session_id`) so that the replay reads that session instead of starting another one.
  */
 const START = "myhome/cover_calibration/start";
 export function wizardHass(hass, extra = {}) {
   const bound = (target, key) => { const value = Reflect.get(target, key); return typeof value === "function" ? value.bind(target) : value; };
   const connection = new Proxy(hass.connection, { get: (target, key) => key === "subscribeMessage"
-    ? (callback, message, ...rest) => target.subscribeMessage(callback, message?.type === START ? { ...message, ...extra, origin: "wizard" } : message, ...rest)
+    ? (callback, message, ...rest) => target.subscribeMessage(callback, message?.type === START ? Object.assign(message, extra, { origin: "wizard" }) : message, ...rest)
     : bound(target, key) });
   return new Proxy(hass, { get: (target, key) => key === "connection" ? connection : bound(target, key) });
 }

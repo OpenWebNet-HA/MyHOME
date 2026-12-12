@@ -5431,21 +5431,22 @@ describe("the wizard's dialog closed by the browser", () => {
     assert.equal(wiz().closest("dialog").open, true);
   });
 
-  // An Escape already answered in the frame (an inner question, sheet or ⋮ menu of the wizard, the ✕'s own question, a
-  // field's edit) is never a second ✕ when the browser then shuts the dialog for that same key: in the key's own task,
-  // with an unpreventable cancel or none, its `close` a task later (before or after the key's timers). The frame opens
-  // again with the focus where it was, never on its box.
+  // Defensive: an Escape already answered in the frame (an inner question, sheet or ⋮ menu of the wizard, the ✕'s own
+  // question, a field's edit) has its default prevented, so Chromium most likely sends no cancel or close for it; we
+  // have not observed either. Should a browser still shut the dialog for that key (an unpreventable cancel or none,
+  // its `close` in the key's task or later, before or after the key's timers: each variant below), it is never a
+  // second ✕, and the frame opens again with the focus where it was, never on its box.
   const VARIANTS = [{ cancel: false, late: false }, { cancel: true, late: false }, { cancel: false, late: true }, { cancel: true, cancelable: true }];
   const variant = ({ cancel, cancelable, late }) => (cancelable ? "a cancel only, prevented"
     : `${cancel ? "an unpreventable cancel, then close" : "close only"}${late ? ", late" : ""}`);
-  /** Chrome's dialog steps around it: `showModal` focuses the [autofocus] box, a close takes the focus out of the dialog. */
+  /** A dialog as the HTML dialog steps describe it: `showModal` focuses the [autofocus] box, a close takes the focus out of it. */
   const chromeDialogs = () => {
     const proto = dom.window.HTMLDialogElement.prototype, { showModal, close } = proto;
     proto.showModal = function () { this.open = true; this.querySelector("[autofocus]")?.focus(); };
     proto.close = function () { const active = this.getRootNode().activeElement; if (active && this.contains(active)) active.blur(); this.open = false; };
     return () => Object.assign(proto, { showModal, close });
   };
-  /** An Escape on `target`, then the browser's own close request on `dialog` for that key (a cancel we prevent closes nothing). */
+  /** An Escape on `target`, then a close request a browser might send on `dialog` for that key (a cancel we prevent closes nothing). */
   const escapeClosed = async (target, dialog, { cancel = false, cancelable = false, late = false } = {}) => {
     target.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true, composed: true }));
     if (cancel) {
@@ -5632,4 +5633,241 @@ test("a session's news after the wizard closed: no timer left, and a late call d
   assert.equal(row.sessionTimer, null, "the wizard's timer went with it");
   await assert.doesNotReject(wizard.gatewaySession("one"));
   void backend;
+});
+
+// Leaving the wizard with a Stop or a question on its way (the review of #1091): every way out ends in one place,
+// one Stop at most, and a question in view is always answered.
+describe("leaving with a Stop or a question on its way", () => {
+  /** The verbs sent (no heartbeat, no `show`). */
+  const verbs = (backend) => {
+    const sent = [], callWS = backend.hass.callWS;
+    backend.hass.callWS = (message) => {
+      if (message.type === "myhome/cover_calibration/action" && !["heartbeat", "show"].includes(message.action)) sent.push(message.action);
+      return callWS(message);
+    };
+    return sent;
+  };
+  const devices = (root) => root.querySelector('[data-action="cover-view"][data-id="devices"]');
+  const exitQuestion = (wiz) => wiz().querySelector(".wiz-dialog:not(.wiz-nav-dialog)");
+  const navQuestion = (wiz) => wiz().querySelector(".wiz-nav-dialog");
+  /** Back (the history's popstate), Android's back (a cancel with no key) or the ✕. */
+  const away = async (how, { wiz }) => {
+    if (how === "Back") { window.history.back(); await new Promise((resolve) => setTimeout(resolve, 20)); }
+    else if (how === "Android's back") wiz().closest("dialog").dispatchEvent(new Event("cancel", { cancelable: true }));
+    else wiz().querySelector(".wiz-head .wiz-x").click();
+    await tick(8);
+  };
+
+  // «Calibrazione in corso» (the tab asked to leave) answered by Back, Android's back or the ✕ as by its Escape: «Resta».
+  // Never hidden unanswered (the tab's next change would then do nothing, and the wizard's exit would jump to the
+  // tab clicked minutes before), never «Esci senza salvare?» stacked over it.
+  for (const how of ["Back", "Android's back"]) {
+    test(`«Calibration in progress» during the check run, its Stop on its way, then ${how}: «Stay»; the next change of tab asks again`, async () => {
+      const context = await mount();
+      const { backend, wiz, root, panel, code } = context;
+      await toCheck(context);
+      await context.press("check-start"); await tick(6);
+      backend.started(); backend.tick(5); backend.emit(); await tick();
+      assert.equal(code(), "A-30");
+      const release = holdVerbs(backend, ["stop"]);
+      devices(root).click(); await tick(4);
+      assert.equal(navQuestion(wiz).hidden, false, "«Calibration in progress»");
+      await away(how, context);
+      assert.equal(navQuestion(wiz).hidden, true, "answered");
+      assert.equal(exitQuestion(wiz).hidden, true, "no «Exit without saving?» over it");
+      assert.equal(panel._calibrationTab._wizard._navResolve, null, "nothing left waiting");
+      release(); await settle();
+      assert.equal(panel._coverView, "calibration", "«Stay»: the panel stayed");
+      assert.equal(code(), "A-21v", "the check, to be done again");
+      devices(root).click(); await tick(4);
+      assert.equal(navQuestion(wiz).hidden, false, "the next change of tab asks again");
+      navQuestion(wiz).querySelector('[data-wiz="nav-later"]').click(); await settle();
+      assert.equal(panel._coverView, "devices", "and moves on when told to");
+    });
+  }
+
+  for (const how of ["Back", "the ✕"]) {
+    test(`«Calibration in progress» at rest, then ${how}: «Stay», no «Exit without saving?» stacked over it, nothing sent`, async () => {
+      const context = await mount();
+      const { backend, wiz, root, panel, press, startFor } = context;
+      await startFor("cover.living_one");
+      await press("begin"); await move(backend); await press("endpoint"); backend.stopped(); await tick();
+      assert.equal(wiz().querySelector('.wiz-actions [data-wiz="stop"]:not(:disabled)'), null, "at rest");
+      const sent = verbs(backend);
+      devices(root).click(); await tick(4);
+      assert.equal(navQuestion(wiz).hidden, false);
+      await away(how, context);
+      await settle();
+      assert.deepEqual([navQuestion(wiz).hidden, exitQuestion(wiz).hidden], [true, true], "both closed");
+      assert.equal(panel._calibrationTab._wizard._navResolve, null);
+      assert.equal(panel._coverView, "calibration");
+      assert.deepEqual(sent, [], "no Stop, no cancel");
+    });
+  }
+
+  // The connection lost with the motor on: the Stop goes all the same but S-01 cannot come. The ✕, Escape and Back then
+  // ask as at rest: «Exit» closes the wizard and the cancel waits for the connection (`cancelWhenBack`).
+  for (const how of ["the ✕", "Escape", "Back"]) {
+    test(`the connection lost with the motor on: ${how} sends the Stop, then asks; «Exit» closes, the cancel goes once it is back`, async () => {
+      const context = await mount();
+      const { backend, wiz, code, press, startFor, panel } = context;
+      await startFor("cover.living_one");
+      await press("begin"); await tick();
+      assert.equal(code(), "A-04");
+      // The socket drops: every command refused; the heartbeat finds it out.
+      let online = false;
+      const callWS = backend.hass.callWS, sent = [], listeners = new Map();
+      backend.hass.callWS = async (message) => {
+        if (message.type === "myhome/cover_calibration/action" && message.action !== "show") sent.push(message.action);
+        if (!online && message.type !== "myhome/cover_profiles/overview") throw Object.assign(new Error("socket"), { code: 3 });
+        return callWS(message);
+      };
+      Object.assign(backend.hass.connection, { addEventListener: (type, listener) => listeners.set(type, listener),
+        removeEventListener: (type, listener) => { if (listeners.get(type) === listener) listeners.delete(type); } });
+      panel._calibrationTab._wizard._gateway.ping(); await settle();
+      assert.equal(panel._calibrationTab._wizard._gateway.status.lost, true, "the connection lost");
+      assert.ok(wiz().querySelector('.wiz-actions [data-wiz="stop"]:not(:disabled)'), "Stop still offered");
+      if (how === "the ✕") wiz().querySelector(".wiz-head .wiz-x").click();
+      else if (how === "Escape") wiz().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      else { window.history.back(); await new Promise((resolve) => setTimeout(resolve, 20)); }
+      await settle();
+      assert.equal(sent.filter((action) => action === "stop").length, 1, "the Stop sent once");
+      assert.equal(exitQuestion(wiz).hidden, false, "«Exit without saving?»");
+      exitQuestion(wiz).querySelector('[data-wiz="leave"]').click(); await settle();
+      assert.equal(wiz(), null, "the wizard closed");
+      assert.equal(panel._calibrationTab._mode.kind, "list");
+      assert.notEqual(backend.session.phase, "cancelled", "not yet: no connection");
+      online = true;
+      listeners.get("ready")?.(); await settle();
+      assert.equal(backend.session.phase, "cancelled", "cancelled once the connection is back");
+    });
+  }
+
+  test("a Stop Home Assistant refuses with the connection up: the ✕ then asks, as at rest", async () => {
+    const { backend, wiz, code, press, startFor } = await mount();
+    await startFor("cover.living_one");
+    await press("begin"); await tick();
+    assert.equal(code(), "A-04");
+    const callWS = backend.hass.callWS;
+    backend.hass.callWS = async (message) => {
+      if (message.type === "myhome/cover_calibration/action" && message.action === "stop") throw Object.assign(new Error("refused"), { code: "unknown_error" });
+      return callWS(message);
+    };
+    wiz().querySelector(".wiz-head .wiz-x").click(); await settle();
+    assert.equal(exitQuestion(wiz).hidden, false, "«Exit without saving?»: no S-01 is coming");
+    assert.equal(code(), "A-04");
+  });
+
+  // The red Stop pressed while the check's start is on its way: the check's answer arrives after it and starts nothing
+  // (its run would follow a Stop: Home Assistant refuses it, `calibration_sequence`).
+  test("the red Stop while the check's start is on its way: the answer that follows starts nothing, no refusal", async () => {
+    const context = await mount();
+    const { backend, press, code, wiz, actions } = context;
+    await toCheck(context);
+    assert.equal(code(), "A-21v");
+    const release = holdVerbs(backend, ["check"]);
+    await press("check-start");
+    const sent = actions().length;
+    wiz().querySelector('.wiz-actions [data-wiz="stop"]').click(); await tick();
+    release(); await settle();
+    assert.deepEqual(actions().slice(sent), ["check", "stop"], "no run after the Stop");
+    assert.deepEqual([...wiz().querySelectorAll('.wiz-notice[data-tone="error"]')].map((notice) => notice.textContent), [], "no refusal");
+    assert.deepEqual([code(), backend.session.phase, backend.session.check_interrupted], ["A-21v", "review", "stopped"]);
+    const before = actions().length;
+    await press("check-start"); await settle();
+    assert.deepEqual(actions().slice(before), ["check", "next"], "the check again from its own button, its run after its answer as always");
+  });
+
+  // A Stop still on its way is the one Stop: a second Escape, or a change of tab after the ✕, sends no other.
+  test("two Escapes with the motor on before the Stop's answer: one Stop, then S-01", async () => {
+    const { backend, wiz, code, press, startFor } = await mount();
+    await startFor("cover.living_one");
+    await press("begin"); await tick();
+    const sent = verbs(backend), release = holdVerbs(backend, ["stop"]);
+    for (let i = 0; i < 2; i++) { wiz().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); await tick(); }
+    release(); await settle();
+    assert.deepEqual(sent, ["stop"]);
+    assert.equal(code(), "S-01");
+  });
+
+  test("the ✕ with the motor on, then another tab before the Stop's answer: that Stop, then the cancel; the panel moves on", async () => {
+    const { backend, wiz, press, startFor, panel, root } = await mount();
+    await startFor("cover.living_one");
+    await press("begin"); await tick();
+    const sent = verbs(backend), release = holdVerbs(backend, ["stop"]);
+    wiz().querySelector(".wiz-head .wiz-x").click(); await tick();
+    devices(root).click(); await tick();
+    release(); await settle();
+    assert.deepEqual(sent, ["stop", "cancel"]);
+    assert.equal(backend.session.phase, "cancelled");
+    assert.equal(panel._coverView, "devices");
+  });
+
+  // Leaving the tab cancels: S-01 of this tab's own session too (it holds the gateway), as S-01's «Cancel the
+  // measurement»; a session this tab only follows is never cancelled from here.
+  test("S-01 after the ✕ with the motor on, then another tab: the session cancelled, not left holding the gateway", async () => {
+    const { backend, wiz, code, press, startFor, panel, root } = await mount();
+    await startFor("cover.living_one");
+    await press("begin"); await tick();
+    wiz().querySelector(".wiz-head .wiz-x").click(); await settle();
+    assert.equal(code(), "S-01");
+    const sent = verbs(backend);
+    devices(root).click(); await settle();
+    assert.deepEqual(sent, ["cancel"], "cancelled, not detached");
+    assert.equal(backend.session.phase, "cancelled");
+    assert.equal(panel._coverView, "devices");
+  });
+
+  test("S-01 opened from its row: this tab's own session is cancelled by another tab; one it only follows is not", async () => {
+    const own = await mount({ session: interrupted() });
+    own.tab().querySelector('[data-action="cal-tab-session"]').click(); await tick(6);
+    assert.equal(own.code(), "S-01");
+    devices(own.root).click(); await settle();
+    assert.deepEqual([cancels(own.backend), own.backend.session.phase, own.panel._coverView], [1, "cancelled", "devices"]);
+    reset();
+    const reader = await mount({ session: interrupted(), owner: false });
+    reader.tab().querySelector('[data-action="cal-tab-session"]').click(); await tick(6);
+    assert.equal(reader.code(), "S-01");
+    devices(reader.root).click(); await settle();
+    assert.deepEqual([cancels(reader.backend), reader.backend.session.phase, reader.panel._coverView], [0, "interrupted", "devices"]);
+  });
+
+  // The start message Home Assistant replays after a reconnection is the engine's own object: the session it names
+  // there (`session_id`) reaches the replay, which then reads that session instead of starting another one.
+  test("the wizard's start is marked in place: the session named in it reaches the message Home Assistant replays", async () => {
+    const { backend, press, startFor, panel } = await mount();
+    await startFor("cover.living_one");
+    await press("begin"); await tick();
+    const start = backend.subscriptions.find((message) => message.type === "myhome/cover_calibration/start");
+    assert.equal(start.origin, "wizard");
+    assert.equal("session_id" in start, false, "a deliberate start names no session");
+    panel._calibrationTab._wizard.close(); await settle();
+    assert.equal(start.session_id, backend.session.session_id, "closing the view names its session in the replayed message");
+  });
+});
+
+// A frame whose close comes late, after it was let go: it never clears what another frame's cancel asked.
+test("a late close of a frame already let go never turns the next frame's close into a second exit", async () => {
+  const { backend, wiz, code, press, startFor, tab } = await mount();
+  await startFor("cover.living_one");
+  const first = wiz().closest("dialog");
+  wiz().querySelector(".wiz-head .wiz-x").click(); await settle();
+  assert.equal(first.isConnected, false, "the first frame let go");
+  await startFor("cover.living_one");
+  await press("begin"); await tick();
+  const frame = wiz().closest("dialog");
+  assert.notEqual(frame, first);
+  // Android's back: a cancel we cannot prevent (it asks the ✕: the Stop, then S-01), then the browser closes the frame.
+  frame.dispatchEvent(new Event("cancel", { cancelable: false }));
+  await settle();
+  assert.equal(code(), "S-01");
+  first.dispatchEvent(new Event("close"));
+  frame.close();
+  frame.dispatchEvent(new Event("close"));
+  await settle();
+  assert.ok(wiz(), "the wizard stays on S-01");
+  assert.equal(code(), "S-01");
+  assert.equal(frame.open, true, "its frame open again");
+  assert.equal(tab().querySelector("dialog.cal-flow"), frame);
+  assert.equal(backend.session.phase, "interrupted", "nothing cancelled or left");
 });

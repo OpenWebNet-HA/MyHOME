@@ -10,7 +10,7 @@ const dom = new JSDOM("<!doctype html><body></body>", { pretendToBeVisual: true 
 const { document } = dom.window;
 const instances = [];
 const tick = () => new Promise((resolve) => setImmediate(resolve));
-const deferred = () => { let resolve; const promise = new Promise((r) => { resolve = r; }); return { promise, resolve }; };
+const deferred = () => { let resolve, reject; const promise = new Promise((r, j) => { resolve = r; reject = j; }); return { promise, resolve, reject }; };
 const t = (key) => translations.it[key] || translations.en[key] || key;
 
 test("visual guide covers the geometry steps and measures only after confirmed Stop", () => {
@@ -298,7 +298,7 @@ function heldStart() {
   const controller = new CoverCalibration(); instances.push(controller);
   const held = { controller, host, calls, waiting, callback: null, stopped: 0, saved: 0, abandoned: [] };
   held.opening = controller.open({ host, entity: { entry_id: "one", entity_id: "cover.bedroom" }, revision: 0, t,
-    hass: { connection: { subscribeMessage: (callback) => { held.callback = callback; return waiting.promise; } },
+    hass: { connection: { subscribeMessage: (callback, request) => { held.callback = callback; held.request = request; return waiting.promise; } },
       callWS: async (message) => { calls.push(message); return {}; } },
     onCancel: () => {}, onSaved: () => { held.saved++; },
     // When it runs: the cancels sent and the unsubscriptions made by then.
@@ -345,6 +345,29 @@ test("the first view already in when the late answer comes: cancelled at once; a
   waiting.resolve(() => { stopped++; });
   await opening; await tick();
   assert.deepEqual([stopped, calls.length, abandoned], [1, 0, 0], "a resume is no start left behind");
+});
+
+test("a start left before its first view: once that view is in, the start Home Assistant would replay names its session", async () => {
+  const held = heldStart();
+  held.controller.close();
+  held.waiting.resolve(() => { held.stopped++; });
+  await held.opening;
+  assert.equal("session_id" in held.request, false);
+  held.callback({ ...firstView });
+  // A reconnection now replays this same object: it reads that session (being cancelled), never starts another one.
+  assert.equal(held.request.session_id, "s1");
+  await tick(); await tick();
+  assert.deepEqual(held.calls.map((call) => call.action), ["cancel"]);
+});
+
+test("a start left before its answer and refused: nothing to cancel, heard once all the same", async () => {
+  const held = heldStart();
+  held.controller.close();
+  held.waiting.reject(Object.assign(new Error("busy"), { code: "calibration_busy" }));
+  await held.opening;
+  await tick();
+  assert.deepEqual(held.calls, []);
+  assert.deepEqual(held.abandoned, [[[], 0]], "whoever opened it hears it (the list holds the gateway until then)");
 });
 
 test("closed between Home Assistant's answer to a start and its first view: cancelled on that view", async () => {

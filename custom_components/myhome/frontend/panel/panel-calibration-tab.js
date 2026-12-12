@@ -542,6 +542,8 @@ export class CalibrationTab {
           break;
         } catch { /* Try the next cover; the session is read again at the next refresh. */ }
       }
+      // A start left behind, its session not yet cancelled (`_abandon`): held, never offered to resume.
+      if (this._abandons?.has(entryId)) { session = null; known = false; row.reserved = true; }
       row.session = session;
       row.sessionKnown = known;
     } catch {
@@ -568,6 +570,21 @@ export class CalibrationTab {
     row.sessionKnown = true;
     this._render();
     this._read(entryId, this._generation);
+  }
+
+  /**
+   * A start the wizard left before its first view (`pending`): until its session is cancelled (`abandon`, then
+   * `onAbandoned`) the gateway is held, neither free nor resumable (a read meanwhile still finds that session). Then
+   * everything is read again.
+   */
+  _abandon(entryId, pending) {
+    this._abandons ??= new Set();
+    if (!pending) { this._abandons.delete(entryId); this.refresh(); return; }
+    this._abandons.add(entryId);
+    const row = this._rows.get(entryId);
+    if (!row || !this._context) return;
+    Object.assign(row, { session: null, sessionKnown: false, reserved: true });
+    this._render();
   }
 
   /** Every timed cover of the scope, with its gateway and inventory entity. */
@@ -1732,10 +1749,10 @@ export class CalibrationTab {
     const show = () => { try { dialog.showModal(); } catch { dialog.setAttribute("open", ""); } };
     // Every Escape pressed in the frame is answered by its keydown, always: an inner sheet, question or ⋮ menu of the
     // wizard (which stop it there), a field's edit, the row's menu, or else the ✕ of what the frame holds (the tab's
-    // keydown). Noted on its way down, before anyone stops it: the cancel and the close the browser may send for that
-    // same key are never a second ✕ (`_escapeEcho`). The browser sends its cancel in the key's own task and shuts the
-    // dialog there; its close comes in a task of its own: the frame found shut once that task is over is still waiting
-    // for that close, which then ends the Escape.
+    // keydown). Noted on its way down, before anyone stops it: a cancel or a close a browser might still send for that
+    // same key is never a second ✕ (`_escapeEcho`). A defence, not an observation: with the key's default prevented
+    // Chromium most likely sends neither. Should one come, it may shut the dialog within the key's task and send its
+    // close later: the frame found shut once that task is over keeps the mark until that close, which ends the Escape.
     dialog.addEventListener("keydown", (event) => {
       if (event.key !== "Escape") return;
       const escape = this._escape = { dialog };
@@ -1758,7 +1775,8 @@ export class CalibrationTab {
     // otherwise that screen's own exit (its question in view, or the list).
     dialog.addEventListener("close", () => {
       const asked = this._overlayAsked === dialog, escaped = this._escapeEcho(dialog), frame = () => dialog.isConnected && [this._flow, this._pageDialog].includes(dialog);
-      this._overlayAsked = null;
+      // Only this frame's own: a late close of a frame already let go never clears another's.
+      if (asked) this._overlayAsked = null;
       if (escaped) this._escape = null;
       if (!frame()) return;
       if (!dialog.open && !dialog.classList.contains("is-leaving")) {
@@ -2234,6 +2252,9 @@ export class CalibrationTab {
       // The A-35 step reads the gateways again (the profile just written, after an assignment).
       onRefresh: () => this.refresh(),
       onDiscarded: (entryId) => this._discarded(entryId),
+      // A start left before its first view: held until its session is cancelled (`_abandon`).
+      onAbandoning: (entryId) => this._abandon(entryId, true),
+      onAbandoned: (entryId) => this._abandon(entryId, false),
       onCancelFirst: () => { if (fromPage) this._showAfter = fromPage; },
       onClose: () => this._backToList() });
   }
