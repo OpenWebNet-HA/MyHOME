@@ -1177,6 +1177,54 @@ describe("Stop, the close and who ended a run", async () => {
     assert.equal(window.history.length, length, "no entry added");
   });
 
+  // After the close to the rest (C-11, nothing measured) the session has moved in Home Assistant (`queue_move`): the
+  // owner's `detach` no longer ends it, the gateway stays held. So no way out of C-11 lets the session go unasked:
+  // every one asks, «Esci senza salvare» cancels, and only «Esci e riprendi dopo» keeps it, to resume.
+  for (const how of ["the ✕", "Escape", "the browser's Back", "a close by the browser", "another tab"]) {
+    test(`the first screen after the close to the rest (C-11): ${how} asks; leaving without saving cancels the session`, async () => {
+      const context = await mount({ language: "it" });
+      const { backend, wiz, code, press, panel, root, actions } = context;
+      await toBasic(context);
+      await press("begin");
+      assert.deepEqual([backend.session.phase, backend.session._moved, code()], ["confirm_closed", true, "C-11"]);
+      if (how === "the ✕") wiz().querySelector(".wiz-head .wiz-x").click();
+      else if (how === "Escape") wiz().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      else if (how === "the browser's Back") window.history.back();
+      else if (how === "a close by the browser") { const frame = wiz().closest("dialog"); frame.close(); frame.dispatchEvent(new Event("close")); }
+      else root.querySelector('[data-action="cover-view"][data-id="devices"]').click();
+      await settle();
+      const question = wiz().querySelector(how === "another tab" ? ".wiz-nav-dialog" : ".wiz-dialog:not(.wiz-nav-dialog)");
+      assert.equal(question.hidden, false, "the question in view");
+      assert.deepEqual(actions(), [], "nothing sent yet");
+      question.querySelector(`[data-wiz="${how === "another tab" ? "nav-discard" : "leave"}"]`).click();
+      await waitFor(() => backend.session.phase === "cancelled", "the cancel");
+      await settle();
+      assert.deepEqual([actions(), backend.session.reason], [["cancel"], "cancelled"]);
+      if (how === "another tab") assert.equal(panel._coverView, "devices");
+      else assert.equal(wiz(), null, "the wizard closed");
+    });
+  }
+
+  test("the first screen after the close to the rest (C-11): «Esci e riprendi dopo» keeps the session, its owner away, to resume", async () => {
+    const context = await mount({ language: "it" });
+    const { backend, wiz, code, press, panel, root, tab, actions } = context;
+    await toBasic(context);
+    await press("begin");
+    assert.equal(code(), "C-11");
+    root.querySelector('[data-action="cover-view"][data-id="devices"]').click();
+    await settle();
+    wiz().querySelector('.wiz-nav-dialog [data-wiz="nav-later"]').click();
+    await settle();
+    assert.equal(panel._coverView, "devices");
+    assert.deepEqual(actions(), ["detach"], "let go, nothing cancelled");
+    assert.deepEqual([backend.session.phase, backend.view().owner_present], ["confirm_closed", false], "kept in Home Assistant, the owner away");
+    root.querySelector('[data-action="cover-view"][data-id="calibration"]').click();
+    await tick(8);
+    tab().querySelector('.cal-row[data-entity="cover.living_one"] [data-action="cal-tab-session"]').click();
+    await tick(6);
+    assert.equal(code(), "C-11", "resumed where it was");
+  });
+
   // The start's own window: Home Assistant already holds the session and closes the cover (`home`), its first view
   // not back yet. Leaving then cancels that session without asking, once its view comes, wherever the panel went.
   for (const [how, order] of [["the ✕", "the view before the answer"], ["Escape", "the answer before the view"],

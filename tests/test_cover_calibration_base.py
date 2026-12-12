@@ -1242,6 +1242,23 @@ async def homing(cal):
     assert cal.session.back_stage == "running"
 
 
+@pytest.mark.parametrize("base", [{"slats": True, "home": True, "client_id": "tab-1"}], indirect=True)
+async def test_the_owner_leaving_the_first_screen_after_the_close_to_the_rest_keeps_the_session(base):
+    """The close to the rest is a movement (`queue_move`, `moved`): the owner's `detach` on the ascent's first screen
+    (`confirm_closed`, nothing measured) does not end the session. The owner becomes absent and the gateway stays
+    held until the lease ends; only a cancel ends it (the panel's fake backend follows this)."""
+    cal = base
+    await homing(cal)
+    cal.clock[0] += 15
+    bus(cal, STOP)
+    session = cal.session
+    assert (session.phase, session.moved) == ("confirm_closed", True)
+    owner = session.subscribers[session.attachment]
+    session.leave(owner)
+    assert (session.phase, session.closed, session.present()) == ("confirm_closed", False, False)
+    assert session.view()["owner_present"] is False
+
+
 @pytest.mark.parametrize("base", [{"slats": True, "home": True}], indirect=True)
 async def test_the_close_to_the_rest_on_a_cover_already_closed_ends_at_the_actuators_stop(base):
     """Already at the bottom, the end-stop actuator stops 0.3 s after the start, inside the echo window: as in the

@@ -174,7 +174,10 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
       phase: message.home && slowHome ? "rehoming" : "confirm_closed", back_stage: message.home && slowHome ? "stopping" : null,
       rehome_seconds: message.home && slowHome ? 27.5 : null, home: !!message.home, reason: null, values: {}, ended_by: {}, stop_requested: false, slats: message.slats === true,
       save_modes: saveModes(message),
-      samples: {}, lift_taken: false, reclose_seconds: null, reopen_seconds: null, _started: null };
+      samples: {}, lift_taken: false, reclose_seconds: null, reopen_seconds: null, _started: null,
+      // As Home Assistant: the close to the rest goes through `queue_move`, so the session has moved (`moved`) even
+      // when the test does not hold it in `rehoming`.
+      _moved: !!message.home };
   };
   /** An interruption of a guided session drops its values and its tap. */
   const forgetTap = () => { if (session?.mode === "guided") { session.samples = {}; session.lift_taken = false; } };
@@ -390,6 +393,10 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
       }
       if (message.type === "myhome/cover_calibration/action") {
         const { action } = message;
+        // As Home Assistant (`ws_action`): a session that ended (cancelled, saved) is no longer there for any verb.
+        if (!session || session.session_id !== message.session_id || ["cancelled", "saved"].includes(session.phase)) {
+          throw Object.assign(new Error("expired"), { code: "calibration_expired" });
+        }
         if (action === "heartbeat") return backend.view();
         // As Home Assistant: every verb but Stop (and the reading ones) belongs to the owner.
         if (!owner && !["stop", "detach"].includes(action)) throw Object.assign(new Error("owned"), { code: "calibration_owned" });
@@ -402,17 +409,21 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
           delete session.motor_stopped; delete session.stopped_elapsed;
           refresh(); session.sequence += 1; return backend.view();
         }
-        if (action === "stop") { if (session.phase !== "review") { session.phase = "interrupted"; session.reason = "stopped"; forgetTap(); } session.sequence += 1; return backend.view(); }
+        // As Home Assistant (`action`): in review and in a pause the measurements stay, and so does the phase.
+        if (action === "stop") { if (!["review", "paused"].includes(session.phase)) { session.phase = "interrupted"; session.reason = "stopped"; forgetTap(); } session.sequence += 1; return backend.view(); }
         if (action === "cancel") { session.phase = "cancelled"; session.reason = "cancelled"; session.sequence += 1; return backend.view(); }
         if (action === "detach") {
           // As Home Assistant's `leave`: the owner's detach ends a session already over (S-01's `interrupted`) or one
           // at rest where nothing has moved yet («left», no Stop); a reader's detach only stops reading.
           const safe = ["confirm_closed", "confirm_open", "confirm_automatic", "review", "saving", ...(session.mode === "geometry" ? ["briefing", "reading"] : [])];
+          // Otherwise the owner of a session that moved and is still active becomes absent, as `leave` sets
+          // `owner_seen` to -inf: the gateway stays held until the lease ends. Every detach stops reading (`drop`).
+          listener = null;
           if (owner && (["interrupted", "cancelled", "saved"].includes(session.phase) || (!session._moved && safe.includes(session.phase)))
             && !["cancelled", "saved"].includes(session.phase)) {
             Object.assign(session, { phase: "cancelled", reason: "left" }); session.sequence += 1;
-          }
-          return backend.view();
+          } else if (owner && !["cancelled", "saved"].includes(session.phase)) ownerPresent = false;
+          return backend.view({ attached: false });
         }
         // The owner's screen, published to readers without a transition.
         if (action === "show") { session.screen = message.screen; return backend.view(); }
@@ -440,6 +451,11 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
             if (session.samples.lift >= Math.min(session.values.opening_time, session.values.closing_time)) throw Object.assign(new Error("lift"), { code: "lift_not_shorter" });
           }
           session.phase = "saved"; session.saved = { save_mode: message.save_mode, name: message.name }; session.sequence += 1;
+          // As Home Assistant's `save_measurement` / `save_geometry`: a shared save names the profile the cover follows.
+          if (message.save_mode === "shared") {
+            const followed = overview.covers.find((item) => item.entity_id === session.entity_id)?.profile_id;
+            if (followed) session.saved_profile_id = followed;
+          }
           // `persist`: the store is written as Home Assistant would (a new profile followed by this cover), then announced.
           if (persist && message.name) {
             const id = `profile_${overview.profiles.length + 1}`, cover = overview.covers.find((item) => item.entity_id === session.entity_id);
@@ -460,6 +476,8 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
           if (action === "continue" ? session.phase !== "paused" : session.phase !== "confirm_automatic") throw Object.assign(new Error("step"), { code: "calibration_step" });
           const step = session.next_step?.step;
           Object.assign(session, { phase: step === "opening" ? "starting_open" : "starting_close", reason: null, next_step: null, paused_at: null });
+          // As Home Assistant's `queue_move`: the session has moved from here on.
+          noteMoved();
           session.sequence += 1;
           return backend.view();
         }
