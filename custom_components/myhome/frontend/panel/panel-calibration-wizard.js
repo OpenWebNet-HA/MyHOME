@@ -321,9 +321,9 @@ export class CalibrationWizard {
 
   _render() {
     if (!this._root) return;
-    // While the session is cancelled on the way out (`_dropSession`) the screen stays as it was: the Stop's answer
-    // (S-01) never flashes before the wizard closes. Drawn again if it stays open. S-01's own exits («Annulla la
-    // misurazione», «Ricomincia») keep drawing (`_exitDraws`).
+    // While the session is cancelled on the way out without a question (`_dropSession`) the screen stays as it was:
+    // the Stop's answer (S-01) never flashes before the wizard closes. Drawn again if it stays open. An exit the user
+    // chose on screen («Esci senza salvare», «Annulla la misurazione», «Ricomincia») keeps drawing (`_exitDraws`).
     if (this._exiting && !this._exitDraws) return;
     // While "Close without saving?" is open the screen behind it is not rebuilt: a tap meant for the
     // dialog never lands on a button that appeared under it. It is redrawn when the dialog closes.
@@ -951,7 +951,7 @@ export class CalibrationWizard {
     if (!x) return;
     if (key) {
       if (this._doubleExit()) return;
-      this._lastTap = this._ownPress = performance.now(); this._ownAnswered = false;
+      this._exitTap = this._ownPress = performance.now(); this._ownAnswered = false;
     }
     this.leave(x.dataset.wiz === "close" ? "x-close" : "x");
   }
@@ -961,7 +961,7 @@ export class CalibrationWizard {
    * one exit (the second would leave the S-01 the first one brought). Never while the ✕ is the Stop.
    */
   _doubleExit() {
-    return this._guarded() && performance.now() - (this._lastTap ?? -Infinity) < this._guardMs && !this._stopOffered();
+    return this._guarded() && performance.now() - (this._exitTap ?? -Infinity) < this._guardMs && !this._stopOffered();
   }
 
   /**
@@ -1189,7 +1189,10 @@ export class CalibrationWizard {
     if (!button || button.disabled) return;
     event.preventDefault();
     if (this._heldTap(button)) return;
-    if (button.closest(".wiz-actions") || button.matches(".wiz-head .wiz-x")) this._lastTap = performance.now();
+    // The bar's last tap (its hold and its double tap: `_patch`, `_heldTap`); the ✕ keeps its own (`_doubleExit`), so
+    // the ✕ or Escape never holds the bar that follows them.
+    if (button.closest(".wiz-actions")) this._lastTap = performance.now();
+    if (button.matches(".wiz-head .wiz-x")) this._exitTap = performance.now();
     this._ownPress = performance.now(); this._ownAnswered = false;
     // The footer's ⋮ menu; a choice in it closes it first.
     if (button.dataset.wiz === "overflow") { this._toggleMenu(); return; }
@@ -1242,7 +1245,7 @@ export class CalibrationWizard {
     }
     if (id === "nav-discard") { this._navDiscard(); return; }
     // «Esci senza salvare»: the exit under way (`_dropSession`) until Home Assistant answers its cancel.
-    if (id === "leave") { this._dropSession(false); return; }
+    if (id === "leave") { this._dropSession(false, { draws: true }); return; }
     // «Torna all'elenco»: on S-01 of this tab's own session, the one way that keeps it to resume (from its row).
     if (id === "close") { if (this._ownInterrupted()) this._keepToResume = this._gateway; this._finish(); return; }
     // «Annulla» on a flow's first screen, before anything moved: back where it was opened (the details or the list).
@@ -2256,9 +2259,10 @@ export class CalibrationWizard {
     const gateway = this._gateway, generation = this._generation;
     if (!gateway) { this._navAnswer(true); return; }
     const discarded = this._discarded(gateway);
-    // The exit under way until the cancel is answered: the ✕ and Escape do nothing meanwhile, the red Stop still goes.
-    // Past the limit the wizard closes too (a filter may keep the tab).
+    // The exit under way until the cancel is answered: the ✕ and Escape do nothing meanwhile, the red Stop still goes;
+    // the screen under the question is drawn as before. Past the limit the wizard closes too (a filter may keep the tab).
     const cancelling = this._exitCancel = { gateway, promise: gateway.cancel() };
+    this._exitDraws = true;
     this._exiting = this._inTime(cancelling.promise, () => { this._navAnswer(true); this._finish(); }).then((answered) => {
       if (generation === this._generation) { this._exiting = null; this._exitDraws = false; this._exitCancel = null; }
       if (!answered) return !this._root;
@@ -2417,6 +2421,7 @@ export class CalibrationWizard {
    */
   _dropSession(stopping, { draws = false } = {}) {
     const generation = this._generation;
+    // «Esci senza salvare» chosen on screen: the screen keeps drawing meanwhile (`_render`), as before.
     this._exitDraws = draws;
     // The Stop's answer awaited within the limit (`_inTime`), then the cancel within its own (`_leave`).
     this._exiting = this._inTime(stopping, () => this._finish())
@@ -2535,6 +2540,8 @@ export class CalibrationWizard {
  * Home Assistant's other page (that row's `page`) from the panel drawn again on its own page (its `redraw`).
  */
 function closeAway(gateway, { page, redraw, homing, away, stopping, cancelling, hass, view, limit }) {
+  // A tick later: the panel's removal and the address are read once Home Assistant has done both. The `detach` of a
+  // redraw waits for that tick too, so a redraw and a way out are told apart before anything is sent.
   setTimeout(() => {
     // A page closed meanwhile (no address to read): as a redraw.
     let left = false;

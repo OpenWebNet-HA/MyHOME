@@ -843,3 +843,45 @@ describe("another page, another gateway and the exits under way", () => {
   });
 });
 
+// The behaviour of `ceaacdf4` kept where the consolidation of the exits had changed it (fetta 61h, points 14–15).
+describe("as before the consolidation", () => {
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  // Point 14: the ✕ and Escape keep their own double-tap window: S-01's buttons are free at once.
+  for (const door of ["the ✕", "Escape"]) {
+    test(`run × ${door}: S-01's buttons free at once, a tap on «Torna all'elenco» 150 ms later taken`, async () => {
+      const c = await mount(); await STATES.run(c);
+      await wait(800);
+      wizard(c)._guardMs = 700;
+      const sent = record(c.backend);
+      if (door === "Escape") c.wiz().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true, composed: true }));
+      else DOORS[door](c);
+      await settle();
+      assert.equal(c.code(), "S-01");
+      assert.deepEqual([...c.wiz().querySelectorAll(".wiz-actions button[data-wiz]")].filter((button) => button.disabled).map((button) => button.dataset.wiz), [], "none drawn off");
+      await wait(150);
+      document.dispatchEvent(new window.Event("pointerdown", { bubbles: true }));
+      c.wiz().querySelector('.wiz-actions [data-wiz="close"]').click(); await settle();
+      assert.deepEqual([sent, where(c)], [["stop"], "list"]);
+    });
+  }
+
+  // Point 15: while «Esci senza salvare»'s cancel travels the screen is drawn and published as before (the Stop's
+  // answer, the summary, the question closed); still one exit, the tab asked honoured once cancelled. (From
+  // «Calibrazione in corso» the question stays open over the screen until the cancel is answered, as before.)
+  test("check × the ✕ → «Esci senza salvare», its cancel on its way: the summary drawn and published, the focus on its title", async () => {
+    const c = await mount(); await STATES.check(c);
+    const release = holdVerbs(c.backend, ["cancel"]), sent = [], callWS = c.backend.hass.callWS;
+    c.backend.hass.callWS = (message) => { if (message.type === ACTION && message.action !== "heartbeat") sent.push(message.action === "show" ? `show:${message.screen?.code}` : message.action); return callWS(message); };
+    try {
+      DOORS["the ✕"](c); await settle();
+      c.wiz().querySelector('.wiz-dialog:not(.wiz-nav-dialog) [data-wiz="leave"]').click(); await settle(); await settle();
+      const focus = c.root.activeElement;
+      assert.deepEqual([c.code(), sent, focus?.matches?.("h4.wiz-title"), !!focus?.closest?.("[hidden]")], ["A-21v", ["stop", "show:A-21v", "cancel"], true, false]);
+      DOORS["the ✕"](c); escape(c); await settle();
+      devices(c).click(); await settle();
+      assert.deepEqual([sent, question(c), c.code()], [["stop", "show:A-21v", "cancel"], null, "A-21v"], "one exit");
+    } finally { release(); await settle(); await settle(); }
+    await waitFor(() => where(c) === "devices", "the tab asked, once cancelled");
+    assert.equal(c.backend.session.phase, "cancelled");
+  });
+});
