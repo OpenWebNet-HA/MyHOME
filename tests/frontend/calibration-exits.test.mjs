@@ -1213,3 +1213,35 @@ describe("round 5: nothing after leaving, the kept session's detach first, S-01 
     assert.deepEqual([sent, c.backend.session.phase, c.backend.view().owner_present, where(c)], [["detach:keep"], "interrupted", false, "devices"]);
   });
 });
+
+// Fetta 61j, follow-up: «Calibrazione in corso» says the time the session really has if its owner leaves now: 10 minutes,
+// never past the lease it already has (half an hour without steps; 10 minutes from the last step once it has moved), as
+// Home Assistant gives it in the view (`idle_expires_at`), rounded up to the minute.
+describe("follow-up: «Calibrazione in corso» says the minutes the session really has if left now", () => {
+  const asked = async (c, lease, recovery) => {
+    Object.assign(c.backend.session, { recovery_seconds: recovery, idle_expires_at: new Date(Date.now() + lease * 1000).toISOString() });
+    c.backend.emit(); await tick();
+    DOORS["another tab"](c); await settle();
+    return c.wiz().querySelector("#wiz-nav-body").textContent.match(/will stay open for (\d+) minutes?/)?.[1];
+  };
+
+  test("its owner still for 25 minutes, not moved: «5 minutes», what is left of its half hour", async () => {
+    const c = await mount(); await toRest(c);
+    assert.equal(await asked(c, 5 * 60, 1800), "5");
+  });
+
+  test("its owner still for 25 minutes and 40 seconds: «5 minutes», rounded up", async () => {
+    const c = await mount(); await toRest(c);
+    assert.equal(await asked(c, 4 * 60 + 20, 1800), "5");
+  });
+
+  test("just opened, not moved: «10 minutes», the half hour farther away", async () => {
+    const c = await mount(); await toRest(c);
+    assert.equal(await asked(c, 30 * 60, 1800), "10");
+  });
+
+  test("moved 4 minutes ago: «6 minutes», 10 from its last step", async () => {
+    const c = await mount(); await toRest(c);
+    assert.equal(await asked(c, 6 * 60, 600), "6");
+  });
+});

@@ -2268,10 +2268,12 @@ export class CalibrationWizard {
     if (!this._liveOpen()) return null;
     if (this._navResolve) return this._navPromise;
     const dialog = this._frame.querySelector(".wiz-nav-dialog"), { t } = this._context;
-    // How long Home Assistant keeps it open once its owner has left it (ABSENT_LEASE_SECONDS: 10 minutes, moved or not;
-    // the half hour at rest holds only while the owner is there).
-    const seconds = this._gateway.view?.recovery_seconds;
-    const minutes = Math.max(1, Math.round(Math.min(Number.isFinite(seconds) ? seconds : ABSENT_LEASE_SECONDS, ABSENT_LEASE_SECONDS) / 60));
+    // How long Home Assistant keeps it open if its owner leaves it now: 10 minutes (ABSENT_LEASE_SECONDS), never past the
+    // end of the lease it already has (`idle_expires_at`: half an hour without steps, 10 minutes from the last step once
+    // it has moved), rounded up to the minute, never under one.
+    const view = this._gateway.view, seconds = view?.recovery_seconds, ends = Date.parse(view?.idle_expires_at ?? "");
+    const held = Math.min(Number.isFinite(seconds) ? seconds : ABSENT_LEASE_SECONDS, ABSENT_LEASE_SECONDS, Number.isFinite(ends) ? (ends - Date.now()) / 1000 : Infinity);
+    const minutes = Math.max(1, Math.ceil(held / 60));
     dialog.querySelector("#wiz-nav-body").textContent = text.fill(t("wiz_T409"), { minutes, tab: t("calTabTab") });
     this._closeDialog(false);
     dialog.querySelector(".wiz-dialog-x").hidden = !layout.sheets();
