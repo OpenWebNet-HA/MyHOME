@@ -129,6 +129,14 @@ class ZoneBase(MyHOMEEntity, MediaPlayerEntity):
         """Build the power-off command for this zone."""
         return OWNSoundCommand.turn_off(self._where)
 
+    def _cmd_turn_on(self) -> OWNSoundCommand:
+        """Build the power-on command for this zone."""
+        return OWNSoundCommand.turn_on(self._where)
+
+    def _cmd_set_volume(self, hw_volume: int) -> OWNSoundCommand:
+        """Build the Dimension 1 set-volume command (0..31) for this zone."""
+        return OWNSoundCommand.set_volume(self._where, hw_volume)
+
     def _cmd_request_volume(self) -> OWNSoundCommand:
         """Build the Dimension 1 volume status request command for this zone."""
         return OWNSoundCommand(f"*#16*{self._where}*1##")
