@@ -1798,3 +1798,20 @@ def test_the_action_command_accepts_control_and_only_as_a_count():
     with pytest.raises(vol.Invalid):
         ws_action._ws_schema({**message, "control": -1})
 
+
+@pytest.mark.parametrize("verb", ["open", "endpoint"])
+async def test_the_first_verb_after_an_absence_tells_the_lists_once(hass, recovering, monkeypatch, verb):
+    """Back after its `detach`, the owner's first verb tells the lists once: by its own transition («open»), or, refused
+    and moving nothing («endpoint» before anything moved), by its return alone (fetta 61o NIT; before, twice)."""
+    cal, session = recovering, recovering.session
+    await call(hass, cal, cal.connection, session.attachment, "detach", keep=True)
+    again = reader(cal, session.owner, 99)
+    notified = []
+    monkeypatch.setattr(session, "notify_list", lambda: notified.append(session.sequence))
+    sequence = session.sequence
+    answer = await call(hass, cal, again.connection, again.token, verb)
+    assert answer != "calibration_owned" and session.present()
+    assert len(notified) == 1, notified
+    assert (session.sequence > sequence) == (verb == "open")
+    await call(hass, cal, again.connection, again.token, "heartbeat")
+    assert len(notified) == 1, "told once"

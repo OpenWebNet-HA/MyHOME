@@ -493,15 +493,17 @@ class CalibrationSession:
         self.absence_told = True
         self.notify_list()
 
-    def seen(self) -> None:
+    def seen(self, *, tell: bool = True) -> bool:
         """The owner's heartbeat, verb or claim: present from now. Back after the lists were told it had gone (its
-        presence lapsed, or its `detach`), they are told it is back."""
+        presence lapsed, or its `detach`), they are told it is back; `tell=False`: by the caller (a verb's own `emit`
+        tells them once). Returns whether it is back."""
         back = self.absence_told and not self.present()
         self.owner_seen = monotonic()
         self.absence_told = False
         self.watch_presence()
-        if back:
+        if back and tell:
             self.notify_list()
+        return back
 
     def expire(self) -> None:
         """Hand the cover back after inactivity; write Stop only while a movement may run."""
@@ -632,10 +634,17 @@ class CalibrationSession:
             # Decided before the session was resumed or taken (from this page or another): that cancel is not the
             # user's latest choice. Refused as a session guided elsewhere: the panel stops trying.
             raise ProfileError("calibration_owned")
+        back, sequence = False, self.sequence
         if owner:
             self.acts(subscriber)
-            self.seen()
-        result = await self.action(msg)
+            back = self.seen(tell=False)
+        try:
+            result = await self.action(msg)
+        finally:
+            # Back after an absence: the lists are told once, by the verb's own transition (`emit`) or else here (a
+            # verb refused, or one that moves nothing).
+            if back and self.sequence == sequence and not self.closed:
+                self.notify_list()
         self.touch()
         return {**result, **self.overlay(subscriber)}
 
