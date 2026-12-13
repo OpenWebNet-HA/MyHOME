@@ -2582,11 +2582,12 @@ export class CalibrationWizard {
 
   /**
    * An interrupted session still open in Home Assistant (it holds the cover) is cancelled, taking control when
-   * this tab only reads it. `stay`: the wizard stays open (Start over); otherwise it closes once cancelled. Returns
-   * whether the session is gone.
+   * this tab only reads it. `stay`: the wizard stays open (Start over); otherwise it closes once cancelled, and for this
+   * tab's own session (S-01) also when the cancel is refused or lost with the connection: as every door of S-01 (rule 6),
+   * the cancel then waits for the connection. Returns whether the session is gone.
    */
   async _abortDead({ stay = false } = {}) {
-    const gateway = this._gateway, view = gateway?.view, generation = this._generation;
+    const gateway = this._gateway, view = gateway?.view, generation = this._generation, own = this._ownInterrupted();
     if (!gateway || gateway.preview || view?.phase !== "interrupted" || !view.recoverable) return true;
     // One exit at a time: a second «Annulla la misurazione» or «Ricomincia» while one is on its way does nothing.
     if (this._exiting) return false;
@@ -2603,6 +2604,11 @@ export class CalibrationWizard {
     this._exiting = answer.then((answered) => {
       if (generation === this._generation) { this._exiting = null; this._exitDraws = false; this._exitCancel = null; }
       if (!answered) return !this._root;
+      if (!stay && own && exit.refused(this._gateway)) {
+        exit.queue(this._context.hass);
+        this._finish();
+        return true;
+      }
       if (exit.failed()) { if (this._staying === gateway) this._staying = null; if (this._gateway === gateway) this._render(); return false; }
       // Only now, the cancel confirmed: the row shows the gateway free (the wizard gone meanwhile: only once Home
       // Assistant confirmed it).

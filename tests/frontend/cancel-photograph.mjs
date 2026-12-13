@@ -27,8 +27,6 @@
  *
  * `CHANGED`: the cells fetta 61m corrected (marked todo when the photograph was taken), with the point that did.
  *
- * `TODO`: a cell that is wrong today, with what corrects it.
- *
  * The cells run from `calibration-cancel-question.test.mjs` (the question's exits), `calibration-cancel-exit.test.mjs`
  * (the ✕, the Stop, «Annulla la misurazione»), `calibration-cancel-s01.test.mjs` and `calibration-cancel-s01-panel.test.mjs`
  * (S-01's other doors).
@@ -179,8 +177,8 @@ const phase = (c) => c.backend.session?.phase ?? null;
 /** Past the list's read after a session's news (`SESSION_READ_MS`, 250 ms). */
 const later = async () => { await new Promise((resolve) => setTimeout(resolve, 300)); await settle(); };
 
-function cell(exit, mode, event, expect, changed = null, todo = null) {
-  test(`${exit} × ${mode} × ${event}${changed ? ` (61m ${changed})` : ""}${todo ? ` (todo ${todo})` : ""}`, async () => {
+function cell(exit, mode, event, expect, changed = null) {
+  test(`${exit} × ${mode} × ${event}${changed ? ` (61m ${changed})` : ""}`, async () => {
     const c = await mount({ inventory: inventory() });
     const old = readyable(c.backend.hass.connection);
     let fresh = null, seen;
@@ -285,24 +283,24 @@ const EXPECT = {
   "s01 × late × hidden": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
   "s01 × late × page": { during: "away · null", after: "away · one · /lovelace/0 · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
   "s01 × late × gw": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
-  "s01 × refused × none": { during: "S-01 · null", after: "S-01 · one · / · null · interrupted", queued: "0", back: "interrupted · null", sent: "cancel" },
+  "s01 × refused × none": { during: "S-01 · null", after: "list · one · / · To calibrate · cancelled", queued: "1", back: "cancelled · To calibrate", sent: "cancel,detach" },
   "s01 × refused × conn": { during: "list · To calibrate | busy", after: "list · one · / · In progress · a tab is guiding it | Resume | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
   "s01 × refused × shell": { during: "list · Da calibrare | busy", after: "list · one · / · In corso · guidata da una scheda | Riprendi | busy · interrupted", queued: "1", back: "cancelled · Da calibrare", sent: "cancel,cancel" },
   "s01 × refused × hidden": { during: "list · To calibrate | busy", after: "list · one · / · In progress · a tab is guiding it | Resume | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
   "s01 × refused × page": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
-  "s01 × refused × gw": { during: "S-01 · null", after: "S-01 · one · / · null · interrupted", queued: "0", back: "interrupted · null", sent: "cancel" },
-  "s01 × dropped × none": { during: "S-01 · null", after: "S-01 · one · / · null · interrupted", queued: "0", back: "interrupted · null", sent: "cancel" },
+  "s01 × refused × gw": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "1", back: "cancelled · null", sent: "cancel,detach" },
+  "s01 × dropped × none": { during: "S-01 · null", after: "list · one · / · To calibrate · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,detach,cancel" },
   "s01 × dropped × conn": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
   "s01 × dropped × shell": { during: "list · Da calibrare | busy", after: "list · one · / · Da calibrare | busy · interrupted", queued: "1", back: "cancelled · Da calibrare", sent: "cancel,cancel" },
   "s01 × dropped × hidden": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
   "s01 × dropped × page": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
-  "s01 × dropped × gw": { during: "S-01 · null", after: "S-01 · one · / · null · interrupted", queued: "0", back: "interrupted · null", sent: "cancel" },
-  "s01 × newConn × none": { during: "S-01 · null", after: "list · one · / · null · interrupted", queued: "0+0", back: "interrupted · null", sent: "cancel,detach" },
+  "s01 × dropped × gw": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,detach,cancel" },
+  "s01 × newConn × none": { during: "S-01 · null", after: "list · one · / · null · interrupted", queued: "0+1", back: "cancelled · To calibrate", sent: "cancel,detach,cancel" },
   "s01 × newConn × conn": { during: "list · To calibrate | busy", after: "list · one · / · null · interrupted", queued: "0+1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
   "s01 × newConn × shell": { during: "list · Da calibrare | busy", after: "list · one · / · null · interrupted", queued: "0+1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
   "s01 × newConn × hidden": { during: "list · To calibrate | busy", after: "list · one · / · null · interrupted", queued: "0+1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
   "s01 × newConn × page": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1+0", back: "interrupted · null", sent: "cancel" },
-  "s01 × newConn × gw": { during: "S-01 · null", after: "list · one · / · null · interrupted", queued: "0+0", back: "interrupted · null", sent: "cancel,detach" },
+  "s01 × newConn × gw": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · interrupted", queued: "0+1", back: "cancelled · null", sent: "cancel,detach,cancel" },
   "qSame × ok × none": { during: "list · To calibrate", after: "list · one · / · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
   "qSame × ok × conn": { during: "list · To calibrate", after: "list · one · / · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
   "qSame × ok × shell": { during: "list · Da calibrare", after: "list · one · / · Da calibrare · cancelled", queued: "0", back: "cancelled · Da calibrare", sent: "cancel" },
@@ -608,9 +606,12 @@ const EXPECT = {
  * The cells fetta 61m corrected (todo in the photograph, `a5d43a16`), with the point that did: P1 «Esci senza salvare»
  * under the question closes on a refused cancel too; P2 the row free only once Home Assistant confirmed the cancel; P4
  * no «Riprendi» while an exit cancels, the row read again once it is over; P5 the gateway asked kept; P6 the queued
- * cancel follows the panel's new connection.
+ * cancel follows the panel's new connection; S-01 (the follow-up, marked todo in `e2a3afa5`): «Annulla la misurazione»,
+ * its cancel refused or lost, closes as S-01's other doors do, the cancel waiting for the connection (rule 6).
  */
 const CHANGED = {
+  "s01 × refused × none": "S-01", "s01 × refused × gw": "S-01", "s01 × dropped × none": "S-01",
+  "s01 × dropped × gw": "S-01", "s01 × newConn × none": "S-01", "s01 × newConn × gw": "S-01",
   "qSame × late × conn": "P4",
   "qSame × late × shell": "P4",
   "qSame × late × hidden": "P4",
@@ -723,21 +724,12 @@ export function queuedOnTheNewConnection() {
   });
 }
 
-/**
- * Wrong today (61m, follow-up): S-01's «Annulla la misurazione» whose cancel Home Assistant refused or never got (the
- * connection dropped) stays on S-01; rule 6 of ACCORDI-USCITE closes the wizard, the cancel waiting for the connection.
- */
-const TODO = {
-  "s01 × refused × none": "S-01", "s01 × refused × gw": "S-01", "s01 × dropped × none": "S-01",
-  "s01 × dropped × gw": "S-01", "s01 × newConn × none": "S-01", "s01 × newConn × gw": "S-01",
-};
-
 /** The photograph's cells for these exits (two test files, so the two halves run side by side). */
 export function photograph(exits) {
   describe("an exit's cancel not confirmed: photograph", () => {
     for (const exit of exits) for (const mode of MODES) for (const event of Object.keys(EVENTS)) {
       const name = `${exit} × ${mode} × ${event}`;
-      cell(exit, mode, event, EXPECT[name], CHANGED[name] ?? null, TODO[name] ?? null);
+      cell(exit, mode, event, EXPECT[name], CHANGED[name] ?? null);
     }
   });
 }
