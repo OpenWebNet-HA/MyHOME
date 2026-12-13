@@ -893,6 +893,17 @@ async def test_the_view_gives_its_times_in_seconds_from_now_never_a_date_alone(h
     assert session.closed and seconds_left(session) == (None, None)
 
 
+async def test_the_view_gives_its_seconds_always_as_a_float_to_the_tenth(hass, recovering):
+    """`expires_in_seconds` and `held_if_left_seconds` keep one type, a float to the tenth, also where `min` or `max`
+    hands back an integer: the 10 minutes held (600) or nothing left (0, the lease over before its timer has run)."""
+    cal, session = recovering, recovering.session
+    assert seconds_left(session)[1] == ABSENT_LEASE_SECONDS
+    assert [type(value) for value in seconds_left(session)] == [float, float]
+    cal.clock[0] += IDLE_LEASE_SECONDS + 1
+    assert seconds_left(session) == (0, 0)
+    assert [type(value) for value in seconds_left(session)] == [float, float]
+
+
 async def test_a_view_from_while_its_owner_was_away_says_the_10_minutes_its_return_gives(hass, recovering):
     """Left with `keep` 3 minutes ago and back (its subscription replayed, before its first heartbeat's answer): the
     view still says its owner absent, the session ending 7 minutes from now; left again now, it would be held 10."""

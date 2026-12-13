@@ -302,8 +302,9 @@ class CalibrationSession:
             return {"expires_in_seconds": None, "held_if_left_seconds": None}
         now, lease_end = monotonic(), self.touched_at + self.lease_seconds
         ends = self.absence_due() if self.absence_first() else lease_end
-        return {"expires_in_seconds": round(max(ends - now, 0), 1),
-                "held_if_left_seconds": round(max(min(ABSENT_LEASE_SECONDS, lease_end - now), 0), 1)}
+        # Always a float to the tenth of a second (never the integer 600 or 0 that `min` and `max` may hand back).
+        return {"expires_in_seconds": round(float(max(ends - now, 0)), 1),
+                "held_if_left_seconds": round(float(max(min(ABSENT_LEASE_SECONDS, lease_end - now), 0)), 1)}
 
     def save_modes(self) -> list[str]:
         """Where a review may be saved: always a new profile; the profile the cover follows (`shared`) only from its
