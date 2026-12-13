@@ -43,6 +43,8 @@ export function sampleOverview() {
 // session this long after its last step (half an hour before a movement, 10 minutes after one); a session that has not
 // moved, without its owner, expires 10 minutes after it was left in suspension, never past its half hour.
 const PRESENCE_SECONDS = 45;
+// The panel's heartbeat (`HEARTBEAT_MS` in panel-cover-calibration.js).
+const HEARTBEAT_SECONDS = 15;
 const IDLE_LEASE_SECONDS = 1800;
 const MOVED_LEASE_SECONDS = 600;
 const ABSENT_LEASE_SECONDS = 600;
@@ -57,11 +59,13 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
   let session = initial, listener = null, clock = 0, profilesListener = null, attached = true;
   // Presence as Home Assistant keeps it (`present`): the owner's heartbeat, verb or claim renews it (`seenAt`, its
   // `owner_seen`); its `detach` that keeps the session ends it at once (`leftAt`, its `left_at`); its subscription ended
-  // without a `detach` (a closed tab, a lost socket) lets it lapse `PRESENCE_SECONDS` after its last heartbeat, verb or
-  // claim (`lapsesAt`). While it reads, the panel's own heartbeats are taken as sent. `touchedAt`: the last step (`touch`).
+  // without a `detach` (a closed tab, a lost socket) lets it lapse `PRESENCE_SECONDS` after its last heartbeat
+  // (`lapsesAt`). While it reads, the panel's own heartbeats are taken as sent, every `HEARTBEAT_SECONDS` from the last
+  // one seen: its last heartbeat is the last of those before it stops reading. `touchedAt`: the last step (`touch`).
   let lapsesAt = null, touchedAt = 0, seenAt = 0, leftAt = -Infinity;
   const present = () => ownerPresent && !(lapsesAt != null && clock >= lapsesAt);
   const seen = () => { ownerPresent = true; lapsesAt = null; seenAt = clock; };
+  const lastBeat = () => seenAt + Math.floor((clock - seenAt) / HEARTBEAT_SECONDS) * HEARTBEAT_SECONDS;
   /**
    * As Home Assistant's lease (`touch`) and `watch_absence`: a moved session ends `MOVED_LEASE_SECONDS` after its last
    * step, its owner present or not; one that has not moved `IDLE_LEASE_SECONDS` after it, or, without its owner,
@@ -92,6 +96,8 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
     if (!session || ["cancelled", "saved"].includes(session.phase) || clock < dueAt()) return;
     Object.assign(session, { phase: "cancelled", reason: "expired" }); session.sequence += 1;
     listener?.(backend.view());
+    // As Home Assistant (`close` and `release`): the lists learn of it at once.
+    backend.sessionEvent();
   };
   const backend = {
     calls, subscriptions, overview,
@@ -462,16 +468,17 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
           // A claim that changes the owner makes it present (`attach`) and is a transition (`emit`: the sequence moves,
           // the lease runs from it); a claim by the owner itself, or a plain resume, changes neither (only a heartbeat
           // or a verb makes it present).
-          if (message.claim && !owner) { owner = true; delete session.screen; seen(); session.sequence += 1; touchedAt = clock; }
+          if (message.claim && !owner && message.sequence === session.sequence) { owner = true; delete session.screen; seen(); session.sequence += 1; touchedAt = clock; }
         } else throw new Error(`Unexpected subscription ${message.type}`);
         if (message.type !== "myhome/cover_calibration/resume") { seen(); touchedAt = clock; }
         listener = callback; attached = true;
         callback(backend.view());
-        // Its subscription ended without a `detach` (`drop`): the attachment goes, the owner's presence lapses later.
+        // Its subscription ended without a `detach` (`drop`): the attachment goes, the owner's presence lapses later,
+        // counted from its last heartbeat (the panel's own taken as sent while it read).
         return () => {
           if (listener !== callback) return;
           listener = null; attached = false;
-          if (owner && present()) lapsesAt = seenAt + PRESENCE_SECONDS;
+          if (owner && present()) lapsesAt = lastBeat() + PRESENCE_SECONDS;
         };
       },
     },

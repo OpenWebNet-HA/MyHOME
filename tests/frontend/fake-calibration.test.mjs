@@ -426,3 +426,45 @@ test("fake: a claim that changes the owner moves the sequence and renews the lea
   assert.notEqual(backend.session.phase, "cancelled", "its half hour from the claim, not from the start");
   assert.equal(backend.view().expires_in_seconds, 100);
 });
+
+// `drop` and `watch_absence` (round 7): the open wizard beats every 15 s, so a tab closed without a `detach` after a while
+// lapses 45 s after its last heartbeat, just before it closed (the fake takes the panel's own as sent), then 10 minutes.
+test("fake: a tab closed after 10 minutes at rest, its heartbeats taken as sent, is held 45 s + 10 minutes from closing", async () => {
+  const backend = createFakeBackend();
+  const unsubscribe = await backend.hass.connection.subscribeMessage(() => {}, { type: "myhome/cover_calibration/start", entry_id: "one",
+    entity_id: "cover.living_one", revision: 7, client_id: "tab-1", slats: false });
+  backend.tick(600); unsubscribe();
+  backend.tick(44);
+  assert.equal(backend.view().owner_present, true, "44 s after closing: still present");
+  backend.tick(1);
+  assert.deepEqual([backend.view().owner_present, backend.view().expires_in_seconds], [false, 600]);
+  backend.tick(599);
+  assert.equal(backend.session.phase, "confirm_closed", "45 s + 599 s after closing: still held");
+  backend.tick(1);
+  assert.deepEqual([backend.session.phase, backend.session.reason], ["cancelled", "expired"]);
+});
+
+// `expire` → `close` and `release` (`notify_list`): the lists learn of an expiry at once.
+test("fake: a session that expires tells the lists (a session event)", async () => {
+  const backend = createFakeBackend(), events = [];
+  await backend.hass.connection.subscribeMessage((event) => events.push(event), { type: "myhome/cover_profiles/subscribe", entry_id: "one" });
+  await started(backend, { entity_id: "cover.living_one", slats: false });
+  await act(backend, "detach", { keep: true });
+  events.length = 0;
+  backend.tick(600);
+  assert.deepEqual([backend.session.reason, events.map((event) => event.kind)], ["expired", ["session"]]);
+});
+
+// `attach`: ownership moves only on a claim made against the current sequence (a replayed one never takes it).
+test("fake: a claim against a sequence that moved on only reads; against the current one it takes the session", async () => {
+  const backend = createFakeBackend();
+  await started(backend, { entity_id: "cover.living_one", slats: false });
+  const old = backend.session.sequence;
+  backend.takenElsewhere();
+  const resume = (sequence) => backend.hass.connection.subscribeMessage(() => {}, { type: "myhome/cover_calibration/resume", entry_id: "one",
+    session_id: "session-1", client_id: "tab-1", claim: true, sequence });
+  await resume(old);
+  assert.deepEqual([backend.view().owner, backend.session.sequence], [false, old + 1], "an old sequence: still a reader");
+  await resume(backend.session.sequence);
+  assert.deepEqual([backend.view().owner, backend.session.sequence], [true, old + 2], "the current one: taken back");
+});
