@@ -770,6 +770,19 @@ async def test_a_kept_session_expires_600_s_after_it_was_left_and_the_lists_lear
     assert session.closed and session.reason == "expired"
 
 
+async def test_a_plain_detach_that_keeps_a_moved_session_tells_the_lists_at_once(hass, recovering, monkeypatch):
+    """The owner away at once, the session not ended: the lists show «in attesa» now, not at their next refresh."""
+    cal, session = recovering, recovering.session
+    await running(cal)
+    cal.clock[0] += 22
+    await act(cal, "endpoint")
+    notified = []
+    monkeypatch.setattr(session, "notify_list", lambda: notified.append(session.present()))
+    await call(hass, cal, cal.connection, session.attachment, "detach")
+    assert not session.closed and session.owner == "first-controller"
+    assert notified == [False], "the lists told once, the owner already away"
+
+
 def test_the_action_schema_takes_keep_on_detach():
     message = {"id": 1, "type": WS_ACTION, "entry_id": "e", "session_id": "s", "attachment": "a", "action": "detach"}
     assert ws_action._ws_schema({**message, "keep": True})["keep"] is True

@@ -513,6 +513,7 @@ class CalibrationSession:
         else:
             self.owner_seen, self.left_at = float("-inf"), monotonic()
             self.watch_absence()
+            self.notify_list()
 
     def keep(self, subscriber: Subscriber) -> None:
         """The owner leaves the session to resume it later (`detach` with `keep`), whatever its state: never ended here.
