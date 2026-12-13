@@ -205,6 +205,11 @@ class CalibrationSession:
         # Which client started it ("wizard": the Calibration tab's wizard): a second tab opens it in the same view.
         self.origin: str | None = None
         self.attachment = uuid4().hex
+        # Who guides it (identified clients): `control` moves on each time the session is taken (a claim that changes its
+        # owner) or resumed (its owner acting from another subscription than the one that acted last, `acting`). A cancel
+        # may carry the `control` its panel knew when it decided to leave: one from before such a change is refused.
+        self.control = 0
+        self.acting: str | None = None
         # Used only when the client identifies itself (client_id).
         self.owner = client_id
         self.owner_seen = monotonic()
@@ -275,7 +280,7 @@ class CalibrationSession:
                     # The lease that ends the session and its true end: without its owner, the 10 minutes when they
                     # end first (`absence_first`), otherwise the lease as always.
                     "recovery_seconds": ABSENT_LEASE_SECONDS if self.absence_first() else self.lease_seconds,
-                    "owner": False, "read_only": True,
+                    "owner": False, "read_only": True, "control": self.control,
                     "idle_expires_at": None if self.closed or self.lease_expires_at is None
                     else (dt_util.utcnow() + timedelta(seconds=max(self.absence_due() - monotonic(), 0))
                           if self.absence_first() else self.lease_expires_at).isoformat(),
@@ -497,6 +502,7 @@ class CalibrationSession:
             self.connection.subscriptions[self.subscription_id] = self.close
             return
         self.add_subscriber(self.connection, self.subscription_id, self.client_id, self.attachment)
+        self.acting = self.attachment
 
     def add_subscriber(self, connection: Any, subscription_id: Any, client_id: str, token: str | None = None) -> Subscriber:
         subscriber = Subscriber(connection, subscription_id, client_id, token or uuid4().hex)
@@ -532,6 +538,9 @@ class CalibrationSession:
         changed = claim and sequence == self.sequence and client_id != self.owner
         if changed:
             self.owner, self.owner_seen = client_id, monotonic()
+            # Taken: a new epoch of control, this subscription's.
+            self.control += 1
+            self.acting = subscriber.token
             # A new owner, present: its claim's view tells the lists (`emit`).
             self.absence_told = False
             self.watch_presence()
@@ -587,6 +596,7 @@ class CalibrationSession:
         owner = subscriber.client_id == self.owner
         if action == "heartbeat":
             if owner:
+                self.acts(subscriber)
                 # Its return after an absence counts for the time held without it (`absence_due`), never for the lease.
                 self.seen()
             return {**self.view(), **self.overlay(subscriber)}
@@ -607,11 +617,28 @@ class CalibrationSession:
             return {**self.view(), **self.overlay(subscriber)}
         if not owner and action != "stop":
             raise ProfileError("calibration_owned")
+        if action == "cancel" and self.stale(subscriber, msg.get("control")):
+            # Decided before the session was resumed or taken (from this page or another): that cancel is not the
+            # user's latest choice. Refused as a session guided elsewhere: the panel stops trying.
+            raise ProfileError("calibration_owned")
         if owner:
+            self.acts(subscriber)
             self.seen()
         result = await self.action(msg)
         self.touch()
         return {**result, **self.overlay(subscriber)}
+
+    def acts(self, subscriber: Subscriber) -> None:
+        """The owner acts (a heartbeat or a verb) from this subscription. From another one than the one that acted last
+        (a resume: the panel drawn again, another view of the same tab), the session is guided anew: `control` moves."""
+        if subscriber.token != self.acting:
+            self.acting = subscriber.token
+            self.control += 1
+
+    def stale(self, subscriber: Subscriber, known: int | None) -> bool:
+        """A cancel that carries the `control` its panel knew is stale once the session was resumed or taken since by
+        another subscription than the one sending it. Without it (older panels, the Devices tab), never."""
+        return known is not None and known != self.control and subscriber.token != self.acting
 
     def arm_deadline(self, seconds: Any, reason: str) -> None:
         if self.deadline:
@@ -1709,6 +1736,8 @@ def shown_screen(value: dict[str, Any]) -> dict[str, Any]:
     vol.Optional("names"): vol.All([str], vol.Length(min=1, max=20)),
     # `detach` only: the owner leaves the session to resume it later (`keep`), never ending it.
     vol.Optional("keep"): bool,
+    # `cancel` only: the session's `control` the panel knew when it decided to leave (refused if resumed or taken since).
+    vol.Optional("control"): vol.All(int, vol.Range(min=0)),
 }))
 @require_admin
 @async_response

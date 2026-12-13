@@ -26,7 +26,7 @@ afterEach(reset);
 after(() => dom.window.close());
 
 const ACTION = "myhome/cover_calibration/action";
-const SKIP = ["id", "type", "action", "session_id", "sequence", "screen", "entry_id", "attachment", "client_id", "revision"];
+const SKIP = ["id", "type", "action", "session_id", "sequence", "screen", "entry_id", "attachment", "client_id", "revision", "control"];
 const args = (message) => Object.entries(message).filter(([key]) => !SKIP.includes(key)).map(([key, value]) => `${key}=${JSON.stringify(value)}`).sort().join(",");
 
 /**

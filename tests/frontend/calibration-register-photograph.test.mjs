@@ -175,14 +175,16 @@ async function r2() {
   const { backend } = c;
   await toRest(c);
   c.wiz().querySelector(".wiz-head .wiz-x").click(); await settle();
-  const callWS = backend.hass.callWS;
-  let answer = null;
-  backend.hass.callWS = (message) => (message.type === ACTION && message.action === "cancel" && !answer
-    ? new Promise((resolve) => { answer = () => resolve(callWS(message)); }) : callWS(message));
-  // The exit gives up on the answer at once (as past its limit): the wizard closes, its cancel still on its way.
+  const callWS = backend.hass.callWS, held = [];
+  let holding = true;
+  // Every cancel unanswered until `answer` (Home Assistant silent past every limit), then handled in the order sent.
+  backend.hass.callWS = (message) => (message.type === ACTION && message.action === "cancel" && holding
+    ? new Promise((resolve) => { held.push(() => resolve(callWS(message).catch((error) => { throw error; }))); }) : callWS(message));
+  const answer = () => { holding = false; for (const go of held.splice(0)) go(); };
+  // The exit gives up on the answer at once (as past its limit): the wizard closes, its cancels still on their way.
   c.panel._calibrationTab._wizard._exitLimitMs = 50;
   await c.press("leave"); await later(200);
-  assert.ok(answer, "the exit's cancel on its way");
+  assert.ok(held.length, "the exit's cancel on its way");
   // The same page resumes the session meanwhile (the wizard's own resume: its owner present again at once).
   const session = backend.view(), host = document.createElement("div"); document.body.append(host);
   const gateway = new LiveCalibrationGateway({ onChange: () => {} });
@@ -284,7 +286,7 @@ const EXPECT = {
   "r1 × view × ok": { during: "- · calCancelFailed", after: "saved · calCancelFailed · saved · 0" },
   "r1 × x × fails": { during: "list · -", after: "list · In progress · waiting | Resume | busy · review · 0" },
   "r1 × x × ok": { during: "list · -", after: "list · To calibrate · saved · 0" },
-  "r2 × late × resume": { phase: "cancelled" },
+  "r2 × late × resume": { phase: "briefing" },
 };
 
 /** The cells still wrong (todo), with the point of fetta 61o that corrects them. */
@@ -297,7 +299,6 @@ const TODO = {
   "r1 × view × ok": "R1",
   "r1 × x × fails": "S1",
   "r1 × x × ok": "2",
-  "r2 × late × resume": "R2",
 };
 
 /** The cells fetta 61o corrected (todo in the photograph), with the point that did. */
@@ -312,6 +313,7 @@ const CHANGED = {
   "n2 × redraw × resume": "N2",
   "n2 × xRedraw × no": "N2",
   "n2 × xRedraw × resume": "N2",
+  "r2 × late × resume": "R2",
 };
 
 describe("the register's edges and the save being written: photograph", () => {

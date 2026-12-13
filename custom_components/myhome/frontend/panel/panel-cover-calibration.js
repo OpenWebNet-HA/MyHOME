@@ -133,12 +133,20 @@ const ABANDON_MS = 5000;
 export const calibrationExits = { resuming() {}, abandoning() { return null; } };
 
 /**
+ * The session's `control` a cancel carries when its caller knew it (an exit of the Calibration tab: the register's
+ * cancels): Home Assistant refuses that cancel if the session was resumed or taken since. Without it (the Devices tab's
+ * own Cancel), the cancel is sent as always.
+ */
+const known = (control) => (Number.isInteger(control) ? { control } : {});
+
+/**
  * A start (never a resume) whose view closed before its first view arrived: the session it opened is shown nowhere,
  * and the basic calibration's start already closes the cover. Once its first view is in (`first`), that session is
  * cancelled (Home Assistant's cancel writes the Stop too), then the subscription ends (`end`). Without a view within
  * ABANDON_MS the subscription ends all the same (Home Assistant's lease then frees the cover). `end` runs once either
- * way, after the cancel has settled: the view's `onAbandoned` then reads the list again. `hold`: the register's hold of
- * its gateway (`calibrationExits.abandoning`), told the session once known. Returns what the first view calls.
+ * way, after the cancel has settled: the view's `onAbandoned` then reads the list again. Its cancel carries that first
+ * view's `control`: a session resumed meanwhile is never cancelled. `hold`: the register's hold of its gateway
+ * (`calibrationExits.abandoning`), told the session once known. Returns what the first view calls.
  */
 function abandon(hass, end, first, hold) {
   let done = false;
@@ -151,7 +159,7 @@ function abandon(hass, end, first, hold) {
     hold?.known(state);
     const open = !state.read_only && !["saved", "cancelled"].includes(state.phase);
     const cancel = open ? hass.callWS({ type: "myhome/cover_calibration/action", entry_id: state.entry_id, session_id: state.session_id,
-      ...(state.attachment ? { attachment: state.attachment } : {}), action: "cancel" }) : null;
+      ...(state.attachment ? { attachment: state.attachment } : {}), action: "cancel", ...known(state.control) }) : null;
     Promise.resolve(cancel).catch(() => {}).finally(end);
   };
 }
@@ -164,7 +172,8 @@ export class CoverCalibration {
     checkedCalibrationClient().catch(() => {});
   }
 
-  close({ cancel = false, leave = true } = {}) {
+  /** `control`: with `cancel`, the session's `control` the caller knew when it decided to leave (`known`). */
+  close({ cancel = false, leave = true, control = null } = {}) {
     this._generation++;
     this._pin?.();
     this._pin = null;
@@ -180,7 +189,7 @@ export class CoverCalibration {
     const operation = state && !["saved", "cancelled"].includes(state.phase) && (leave || action === "cancel")
       ? this._context.hass.callWS({ type: "myhome/cover_calibration/action", entry_id: state.entry_id,
         session_id: state.session_id, ...(state.attachment ? { attachment: state.attachment } : {}),
-        action }).catch(() => {}) : Promise.resolve();
+        action, ...(action === "cancel" ? known(control) : {}) }).catch(() => {}) : Promise.resolve();
     const unsubscribe = this._unsubscribe, awaiting = state ? null : this._awaiting;
     this._awaiting = null;
     const done = awaiting ? Promise.resolve(awaiting()) : operation.then(() => unsubscribe?.()).catch(() => {});
@@ -411,7 +420,7 @@ export class CoverCalibration {
     // The owner's subscription replayed after a reconnection: a Cancel that did not arrive goes
     // first; otherwise presence is renewed at once rather than at the next heartbeat.
     if (previous?.attachment && state.owner && state.session_id === previous.session_id && state.attachment !== previous.attachment) {
-      if (this._cancelPending) this._cancel(this._generation);
+      if (this._cancelPending) this._cancel(this._generation, this._cancelControl);
       else if (!this._cancelling) this._perform("heartbeat");
     }
     if (state.phase === "saved") {
@@ -646,15 +655,19 @@ export class CoverCalibration {
       ...(reading == null ? {} : { reading_cm: decimal(reading, 3, language) }) };
   }
 
-  /** The owner's Cancel must reach Home Assistant: until it does, the view stays and says so. */
-  async _cancel(generation) {
+  /**
+   * The owner's Cancel must reach Home Assistant: until it does, the view stays and says so. `control`: what the caller
+   * knew of the session when it decided to leave (`known`), kept for the same cancel sent again after a reconnection.
+   */
+  async _cancel(generation, control = null) {
     const { host, hass, t, onCancel } = this._context, state = this._state;
     if (!this._current(generation) || this._cancelling) return;
+    this._cancelControl = control;
     if (state?.recoverable && !state.read_only && !["saved", "cancelled"].includes(state.phase)) {
       this._cancelling = true;
       try {
         const result = await hass.callWS({ type: "myhome/cover_calibration/action", entry_id: state.entry_id,
-          session_id: state.session_id, attachment: state.attachment, action: "cancel" });
+          session_id: state.session_id, attachment: state.attachment, action: "cancel", ...known(control) });
         if (this._current(generation)) this._accept(result);
       } catch (error) {
         if (!this._current(generation)) return;
@@ -668,7 +681,7 @@ export class CoverCalibration {
           box.textContent = t("calCancelFailed");
           box.hidden = false;
           // A subscription replayed meanwhile can deliver it now.
-          if (this._state.attachment !== state.attachment) queueMicrotask(() => this._cancel(generation));
+          if (this._state.attachment !== state.attachment) queueMicrotask(() => this._cancel(generation, control));
           return;
         }
       } finally {
@@ -676,7 +689,7 @@ export class CoverCalibration {
       }
     }
     if (!this._current(generation)) return;
-    await this.close({ cancel: true });
+    await this.close({ cancel: true, control });
     if (this._generation === generation + 1 && host.isConnected) onCancel();
   }
 

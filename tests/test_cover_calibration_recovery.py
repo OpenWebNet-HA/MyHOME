@@ -1522,3 +1522,79 @@ async def test_the_presence_watch_ends_with_the_session(hass, recovering, monkey
     session.presence_lapsed()
     session.watch_presence()
     assert len(notified) == told and session.presence is None, "nothing after the close"
+
+
+def _act_from(session, token, action="heartbeat"):
+    """The owner's heartbeat (or verb) from this one of its subscriptions, through `perform`."""
+    beat = session.perform(session.subscribers[token], {"action": action})
+    with pytest.raises(StopIteration):
+        beat.send(None)
+
+
+async def test_a_cancel_decided_before_the_session_was_resumed_is_refused(hass, recovering):
+    """The owner's panel decided to leave knowing `control`; the same tab resumed the session meanwhile from another
+    view (its new subscription heartbeats): that cancel arrives late and is refused as a session guided elsewhere; the
+    resumed view's own cancel goes (fetta 61o R2)."""
+    cal, session = recovering, recovering.session
+    known = session.view()["control"]
+    again = reader(cal, session.owner, 99)
+    assert session.control == known, "a resume only reads until its owner acts from it"
+    _act_from(session, again.token)
+    assert session.control == known + 1 and session.acting == again.token
+    assert await call(hass, cal, cal.connection, session.attachment, "cancel", control=known) == "calibration_owned"
+    assert not session.closed and session.store.calibration is session
+    assert (await call(hass, cal, again.connection, again.token, "cancel", control=session.control))["phase"] == "cancelled"
+
+
+async def test_a_cancel_without_control_is_sent_as_always(hass, recovering):
+    """Without the field (the Devices tab, older panels) nothing changes: the owner's cancel ends the session, resumed
+    elsewhere or not (fetta 61o R2)."""
+    cal, session = recovering, recovering.session
+    again = reader(cal, session.owner, 99)
+    _act_from(session, again.token)
+    assert (await call(hass, cal, cal.connection, session.attachment, "cancel"))["phase"] == "cancelled"
+
+
+async def test_the_cancel_queued_for_the_connection_s_return_still_goes(hass, recovering):
+    """The cancel queued for the connection's return claims the session with its own new subscription (the owner's
+    claim changes nothing) and carries the `control` known when it was queued: nothing resumed since, it goes. Its own
+    subscription acting first changes nothing either (fetta 61o R2)."""
+    cal, session = recovering, recovering.session
+    known = session.view()["control"]
+    disconnect(cal)
+    queued = reader(cal, session.owner, 99, claim=True, sequence=session.sequence)
+    assert not queued.claimed and session.control == known
+    assert (await call(hass, cal, queued.connection, queued.token, "cancel", control=known))["phase"] == "cancelled"
+
+
+async def test_the_engine_s_own_replayed_subscription_still_cancels_with_what_it_knew(hass, recovering):
+    """The wizard's own subscription replayed after a reconnection acts (its heartbeat) before its view says so: its
+    cancel with the `control` it knew still goes, being the one that acted last (fetta 61o R2)."""
+    cal, session = recovering, recovering.session
+    known = session.view()["control"]
+    disconnect(cal)
+    replayed = reader(cal, session.owner, 99)
+    _act_from(session, replayed.token)
+    assert session.control == known + 1
+    assert (await call(hass, cal, replayed.connection, replayed.token, "cancel", control=known))["phase"] == "cancelled"
+
+
+async def test_a_claim_that_takes_the_session_moves_control_and_its_view_says_so(hass, recovering):
+    """Taken by another device: a new epoch of control, its subscription's; the view carries it to every reader. A
+    reader's verbs (its Stop) move nothing (fetta 61o R2)."""
+    cal, session = recovering, recovering.session
+    follower = reader(cal, "other-device", 98)
+    await call(hass, cal, follower.connection, follower.token, "stop")
+    known = session.control
+    taker = reader(cal, "other-device", 99, claim=True, sequence=session.sequence)
+    assert taker.claimed and session.control == known + 1 and session.acting == taker.token
+    session.emit()
+    assert taker.connection.send_event.call_args.args[1]["control"] == known + 1
+
+
+def test_the_action_command_accepts_control_and_only_as_a_count():
+    message = {"id": 1, "type": WS_ACTION, "entry_id": "e", "session_id": "s", "action": "cancel"}
+    assert ws_action._ws_schema({**message, "control": 3})["control"] == 3
+    assert "control" not in ws_action._ws_schema(message)
+    with pytest.raises(vol.Invalid):
+        ws_action._ws_schema({**message, "control": -1})

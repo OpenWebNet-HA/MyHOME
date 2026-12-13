@@ -31,9 +31,11 @@ const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * Cancel the gateway's session from the list (the row's ⋮ menu), whoever guides it: this tab takes control
  * (a claim against the sequence it read) and cancels; Home Assistant then frees the cover once nothing moves. Rejects
  * with Home Assistant's error, or `calibration_owned` when the claim did not take (the session moved on meanwhile).
- * `still`: asked once control is taken, the cancel is sent only if it still holds.
+ * `still`: asked once control is taken, the cancel is sent only if it still holds. `known`: the session's `control` the
+ * caller knew when it decided to cancel (a queued cancel: when it was queued); Home Assistant refuses the cancel if the
+ * session was resumed or taken since. Without it (the row's own «Annulla la calibrazione»), sent as always.
  */
-export async function cancelSession(hass, session, still = () => true) {
+export async function cancelSession(hass, session, still = () => true, known = null) {
   const client_id = calibrationClient() || await checkedCalibrationClient();
   let view = null;
   const unsubscribe = await hass.connection.subscribeMessage((state) => { view = state; },
@@ -44,7 +46,7 @@ export async function cancelSession(hass, session, still = () => true) {
     // A queued cancel the user overtook meanwhile (`forgetCancel`): nothing sent.
     if (!still()) return null;
     return await hass.callWS({ type: ACTION, entry_id: session.entry_id, session_id: session.session_id,
-      ...(view.attachment ? { attachment: view.attachment } : {}), action: "cancel" });
+      ...(view.attachment ? { attachment: view.attachment } : {}), action: "cancel", ...(Number.isInteger(known) ? { control: known } : {}) });
   } finally {
     Promise.resolve(unsubscribe?.()).catch(() => {});
   }
@@ -198,7 +200,9 @@ export function cancelWhenBack(hass, session, follow = null) {
       const open = live?.session_id === id && !["saving", "saved", "cancelled", "expired"].includes(live.phase) && (live.phase !== "interrupted" || live.recoverable);
       // Only a session this device still owns: the claim in `cancelSession` would otherwise take it from its new owner.
       // Never once the user has resumed it meanwhile (`forgetCancel`).
-      if (open && live.client_owner === true && !queued.dropped) await cancelSession(hass, live, () => !queued.dropped);
+      // With the session's `control` as it was when queued: resumed or taken since (from any page), Home Assistant
+      // refuses it (`calibration_owned`) and it is dropped.
+      if (open && live.client_owner === true && !queued.dropped) await cancelSession(hass, live, () => !queued.dropped, session.control);
       drop();
     } catch (error) {
       // Refused for good (the session gone, or now guided by another device): nothing left to cancel from here.
@@ -480,7 +484,8 @@ export class LiveCalibrationGateway {
   /** Forget a refusal once the session has moved to another phase: its values belonged to that phase. */
   clearError() { this._engine.error = null; }
   stop() { return this._engine._perform("stop"); }
-  cancel() { return this._engine._cancel(this._engine._generation); }
+  /** An exit's cancel, carrying the session's `control` as this tab knows it now (Home Assistant: `stale`). */
+  cancel() { return this._engine._cancel(this._engine._generation, this._engine._state?.control ?? null); }
 
   /**
    * The cancel of a wizard already gone (the panel left for another page of Home Assistant): sent as the engine sends
@@ -491,7 +496,8 @@ export class LiveCalibrationGateway {
     const state = this._engine._state;
     if (!state || state.read_only || ["saved", "cancelled"].includes(state.phase)) return Promise.resolve(true);
     return Promise.resolve(this._base.hass.callWS({ type: ACTION, entry_id: state.entry_id, session_id: state.session_id,
-      ...(state.attachment ? { attachment: state.attachment } : {}), action: "cancel" })).then(() => true, () => false);
+      ...(state.attachment ? { attachment: state.attachment } : {}), action: "cancel",
+      ...(Number.isInteger(state.control) ? { control: state.control } : {}) })).then(() => true, () => false);
   }
 
   /**
@@ -568,7 +574,8 @@ export class LiveCalibrationGateway {
     this._greet = false;
     const engine = this._engine, state = engine._state, hass = engine._context?.hass;
     const keeping = keep && !cancel && state?.recoverable && state.owner && !state.read_only && !["saved", "cancelled"].includes(state.phase);
-    if (!keeping) return engine.dispose({ leave: keep ? false : leave, cancel });
+    // A cancel carries the session's `control` as this tab knows it (`cancel`).
+    if (!keeping) return engine.dispose({ leave: keep ? false : leave, cancel, control: cancel ? state?.control ?? null : null });
     const kept = Promise.resolve(hass?.callWS({ type: ACTION, entry_id: state.entry_id, session_id: state.session_id,
       ...(state.attachment ? { attachment: state.attachment } : {}), action: "detach", keep: true })).catch(() => {});
     // The engine lets everything else go now; its subscription waits for that answer.

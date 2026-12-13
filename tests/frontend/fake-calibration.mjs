@@ -65,6 +65,10 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
   // (`seenAt`) but moves no beat. Its last heartbeat is the last of those before it stops reading. `touchedAt`: the last
   // step (`touch`).
   let lapsesAt = null, touchedAt = 0, seenAt = 0, leftAt = -Infinity, beatFrom = 0;
+  // As Home Assistant's `control`: it moves when the session is taken (a claim that changes its owner) or
+  // resumed (the owner acting from a new plain resume: `resumed`, until its first heartbeat or verb). A cancel carrying
+  // an older one is refused (`calibration_owned`). The fake has one subscription at a time: an older `control` is stale.
+  let control = 0, resumed = false;
   const present = () => ownerPresent && !(lapsesAt != null && clock >= lapsesAt);
   const seen = () => { ownerPresent = true; lapsesAt = null; seenAt = clock; };
   const beat = () => { seen(); beatFrom = clock; };
@@ -117,7 +121,7 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
       const { _after_stop, _after_position, _after_reclose, _started, _check_before, _stop_sequence, _arrival_sequence, _back_sequence, ...public_ } = session;
       void _after_stop; void _after_position; void _after_reclose; void _check_before; void _stop_sequence; void _arrival_sequence; void _back_sequence;
       return { ...times(), ...public_, elapsed: _started == null ? null : Math.round((clock - _started) * 100) / 100,
-        owner, read_only: !owner, attachment: "attachment-1", attached: true, owner_present: present(), recoverable: !["saved", "cancelled"].includes(session.phase), ...extra };
+        owner, read_only: !owner, attachment: "attachment-1", attached: true, owner_present: present(), recoverable: !["saved", "cancelled"].includes(session.phase), control, ...extra };
     },
     // As Home Assistant's `emit`: the sequence and the lease move, every reader gets the view, the lists learn of it.
     emit() { if (session.mode === "geometry") refresh(); noteMoved(); session.sequence += 1; touchedAt = clock; listener?.(backend.view()); backend.sessionEvent(); },
@@ -473,6 +477,7 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
         else if (message.type === "myhome/cover_calibration/start") {
           // As in Home Assistant, a start without `mode` is the guided measurement.
           session = message.mode === "geometry" ? startGeometry(message) : startGuided(message);
+          control = 0; resumed = false;
           if (message.origin) session.origin = message.origin;
           refresh();
           noteMoved();
@@ -491,7 +496,9 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
           // A claim that changes the owner makes it present (`attach`) and is a transition (`emit`: the sequence moves,
           // the lease runs from it); a claim by the owner itself, or a plain resume, changes neither (only a heartbeat
           // or a verb makes it present).
-          if (message.claim && !owner && message.sequence === session.sequence) { owner = true; delete session.screen; seen(); session.sequence += 1; touchedAt = clock; }
+          if (message.claim && !owner && message.sequence === session.sequence) { owner = true; delete session.screen; seen(); session.sequence += 1; touchedAt = clock; control += 1; resumed = false; }
+          // The owner's plain resume: guided anew once it acts from it.
+          else if (!message.claim && owner) resumed = true;
         } else throw new Error(`Unexpected subscription ${message.type}`);
         // A new session's first view is a transition (`announce`: `emit`); a resume or a replay only reads, unless its
         // claim took the session (`emit` too).
@@ -529,6 +536,9 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
         if (!session || session.session_id !== message.session_id || ["cancelled", "saved"].includes(session.phase) || !attached) {
           throw Object.assign(new Error("expired"), { code: "calibration_expired" });
         }
+        // A cancel decided before the session was resumed or taken (its `control` older): refused.
+        if (action === "cancel" && owner && Number.isInteger(message.control) && message.control < control) throw Object.assign(new Error("owned"), { code: "calibration_owned" });
+        if (owner && resumed && !["detach", "show"].includes(action)) { resumed = false; control += 1; }
         // The owner's heartbeat renews its presence, never the lease.
         if (action === "heartbeat") { if (owner) beat(); return backend.view(); }
         // As Home Assistant: every verb but Stop (and the reading ones) belongs to the owner.
