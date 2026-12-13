@@ -2274,7 +2274,7 @@ export class CalibrationWizard {
     const view = this._gateway.view, seconds = view?.recovery_seconds, ends = Date.parse(view?.idle_expires_at ?? "");
     const held = Math.min(Number.isFinite(seconds) ? seconds : ABSENT_LEASE_SECONDS, ABSENT_LEASE_SECONDS, Number.isFinite(ends) ? (ends - Date.now()) / 1000 : Infinity);
     const minutes = Math.max(1, Math.ceil(held / 60));
-    dialog.querySelector("#wiz-nav-body").textContent = text.fill(t("wiz_T409"), { minutes, tab: t("calTabTab") });
+    dialog.querySelector("#wiz-nav-body").textContent = text.fill(t(minutes === 1 ? "wiz_T409_one" : "wiz_T409"), { minutes, tab: t("calTabTab") });
     this._closeDialog(false);
     dialog.querySelector(".wiz-dialog-x").hidden = !layout.sheets();
     dialog.hidden = false;

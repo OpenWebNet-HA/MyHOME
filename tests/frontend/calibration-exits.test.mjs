@@ -1244,4 +1244,20 @@ describe("follow-up: «Calibrazione in corso» says the minutes the session real
     const c = await mount(); await toRest(c);
     assert.equal(await asked(c, 6 * 60, 600), "6");
   });
+
+  // One minute (agreed 13 Dec): the same sentence in the singular; two minutes, the plural.
+  for (const [language, one, two] of [
+    ["en", "stay open for 1 minute and you will be able to", "stay open for 2 minutes and you will be able to"],
+    ["it", "resterà aperta per 1 minuto e potrai", "resterà aperta per 2 minuti e potrai"],
+  ]) {
+    for (const [left, said] of [[59, one], [120, two]]) {
+      test(`${language}: ${left} s left → «${said.match(/\d+ \S+/)[0]}»`, async () => {
+        const c = await mount({ language }); await toRest(c);
+        Object.assign(c.backend.session, { recovery_seconds: 600, idle_expires_at: new Date(Date.now() + left * 1000).toISOString() });
+        c.backend.emit(); await tick();
+        DOORS["another tab"](c); await settle();
+        assert.ok(c.wiz().querySelector("#wiz-nav-body").textContent.includes(said), c.wiz().querySelector("#wiz-nav-body").textContent);
+      });
+    }
+  }
 });
