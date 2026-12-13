@@ -866,7 +866,9 @@ async def test_who22_routing_listener_and_source_off_cache_listener(hass: HomeAs
     assert consume_who22_disconnect_echo(echoes, "1", now) is True
     assert list(echoes["1"]) == [second_pending]
 
-    cache_listener = source_off_cache_listener(recent, echoes)
+    cache_listener = source_off_cache_listener(
+        recent, who22_disconnect_echoes=echoes
+    )
 
     # Area-1 source-2 OFF evicts area 1 only (area 2 stays cached)
     cache_listener(OWNMessage.parse("*22*0#4#1*2#2##"))
@@ -909,7 +911,9 @@ async def test_who22_routing_self_echo_race_never_emits_orphan_disconnect_or_bre
     runtime = MyHOMERuntimeData(gateway=gw)
     entry.runtime_data = runtime
     cache_listener = source_off_cache_listener(
-        runtime.routing_recent, runtime.who22_disconnect_echoes
+        runtime.routing_recent,
+        runtime.media_players,
+        who22_disconnect_echoes=runtime.who22_disconnect_echoes,
     )
 
     z75 = _make_who22_zone(hass, gw, where="75", output_area=1, entry=entry, runtime=runtime)
@@ -984,7 +988,9 @@ async def test_who22_announce_back_to_back_prepare_and_restore_self_echoes(
     coordinator = AnnouncementCoordinator(hass, runtime)
     runtime.announcement_coordinator = coordinator
     cache_listener = source_off_cache_listener(
-        runtime.routing_recent, runtime.who22_disconnect_echoes
+        runtime.routing_recent,
+        runtime.media_players,
+        who22_disconnect_echoes=runtime.who22_disconnect_echoes,
     )
 
     # Echo every *22*0#4#1*6## back into source_off_cache_listener as soon as it is sent
@@ -2837,6 +2843,625 @@ async def test_who22_announce_partial_route_failure_restores_matrix_source(
         )
     assert sent_case3 == ["*22*0#4#1*6##"]
     for z in (z75, z76):
+        z._cancel_auto_off()
+        z._cancel_pending_off()
+
+
+@pytest.mark.asyncio
+async def test_who22_exclusive_playback_silences_stray_on_same_source_and_preserves_radio(
+    hass: HomeAssistant,
+) -> None:
+    """PR #1078 WHO=22 parity: play_media and async_media_play silence stray/co-env ON rooms via WHO=22."""
+    gw = _make_gateway(model="MyHomeServer1")
+    entry = MagicMock()
+    entry.entry_id = "who22_exclusive_entry"
+    entry.data = {CONF_MAC: gw.mac}
+    entry.options = {
+        CONF_SOURCE_NAME.format(1): "Radio",
+        CONF_SOURCE_NAME.format(2): "Streamer",
+    }
+    pool = DecoderPool(hass, {"media_player.cast_2": 2})
+    runtime = MyHOMERuntimeData(gateway=gw, decoder_pool=pool)
+    entry.runtime_data = runtime
+
+    # F441 2-channel layout: living (3#7#5) & dining (3#4#1) share output_area=1;
+    # kitchen (3#2#2) is on output_area=2 (stray ON on Streamer S2);
+    # study (3#3#1) is on output_area=3 (ON on FM Radio S1 — MUST stay ON!).
+    living = _make_who22_zone(
+        hass, gw, where="75", output_area=1, entity_id="media_player.living_75", entry=entry, runtime=runtime
+    )
+    dining = _make_who22_zone(
+        hass, gw, where="41", output_area=1, entity_id="media_player.dining_41", entry=entry, runtime=runtime
+    )
+    kitchen = _make_who22_zone(
+        hass, gw, where="22", output_area=2, entity_id="media_player.kitchen_22", entry=entry, runtime=runtime
+    )
+    study = _make_who22_zone(
+        hass, gw, where="31", output_area=3, entity_id="media_player.study_31", entry=entry, runtime=runtime
+    )
+
+    living._attr_state = MediaPlayerState.OFF
+    dining._attr_state = MediaPlayerState.ON
+    dining._attr_source = "Radio"
+    kitchen._attr_state = MediaPlayerState.ON
+    kitchen._attr_source = "Streamer"
+    study._attr_state = MediaPlayerState.ON
+    study._attr_source = "Radio"
+
+    hass.states.async_set(
+        "media_player.cast_2",
+        MediaPlayerState.IDLE,
+        {ATTR_SUPPORTED_FEATURES: MediaPlayerEntityFeature.PLAY_MEDIA | MediaPlayerEntityFeature.PLAY},
+    )
+
+    events: list[str] = []
+
+    async def _track_send(cmd: Any) -> asyncio.Future[float]:
+        events.append(f"tx:{cmd}")
+        return _done_future()
+
+    gw.send = AsyncMock(side_effect=_track_send)
+
+    async def _track_play(call: Any) -> None:
+        events.append(f"svc:{call.service}:{call.data['entity_id']}")
+
+    hass.services.async_register("media_player", "play_media", _track_play)
+    hass.services.async_register("media_player", "media_play", _track_play)
+
+    await living.async_play_media(MediaType.MUSIC, "http://192.0.2.50/track.mp3")
+
+    # Both kitchen (stray on S2) and dining (co-env F441 output_area=1) silenced BEFORE play_media
+    assert kitchen._attr_state == MediaPlayerState.OFF
+    assert dining._attr_state == MediaPlayerState.OFF
+    assert study._attr_state == MediaPlayerState.ON  # FM Radio in env 3 untouched!
+    assert living._attr_state == MediaPlayerState.ON
+
+    play_idx = events.index("svc:play_media:media_player.cast_2")
+    assert events.index("tx:*22*0#4#0*3#2#2##") < play_idx
+    assert events.index("tx:*22*0#4#0*3#4#1##") < play_idx
+    assert "tx:*22*0#4#0*3#3#1##" not in events
+    assert not any(ev.startswith(("tx:*16*", "tx:*#16*")) for ev in events)
+
+    # Resuming via async_media_play also silences a newly stray ON WHO=22 zone on S2
+    events.clear()
+    kitchen._attr_state = MediaPlayerState.ON
+    kitchen._attr_source = "Streamer"
+    await living.async_media_play()
+    assert kitchen._attr_state == MediaPlayerState.OFF
+    resume_idx = events.index("svc:media_play:media_player.cast_2")
+    assert events.index("tx:*22*0#4#0*3#2#2##") < resume_idx
+    assert not any(ev.startswith(("tx:*16*", "tx:*#16*")) for ev in events)
+
+    for z in (living, dining, kitchen, study):
+        z._cancel_auto_off()
+        z._cancel_pending_off()
+
+
+@pytest.mark.asyncio
+async def test_who22_auto_join_epoch_guard_dim12_status_and_fallback_echo(
+    hass: HomeAssistant,
+) -> None:
+    """PR #1078 WHO=22 parity: pre-existing ON, Dim-12 poll, and Area-0 fallback echo never auto-join; wall buttons do."""
+    gw = _make_gateway(model="MyHomeServer1")
+    entry = MagicMock()
+    entry.entry_id = "who22_autojoin_entry"
+    entry.data = {CONF_MAC: gw.mac}
+    entry.options = {CONF_SOURCE_NAME.format(2): "Streamer"}
+    pool = DecoderPool(hass, {"media_player.cast_2": 2})
+    runtime = MyHOMERuntimeData(gateway=gw, decoder_pool=pool)
+    entry.runtime_data = runtime
+
+    living = _make_who22_zone(
+        hass, gw, where="75", output_area=1, entity_id="media_player.living_75", entry=entry, runtime=runtime
+    )
+    kitchen = _make_who22_zone(
+        hass, gw, where="22", output_area=2, entity_id="media_player.kitchen_22", entry=entry, runtime=runtime
+    )
+    hall = _make_who22_zone(
+        hass, gw, where="06", output_area=None, entity_id="media_player.hall_06", entry=entry, runtime=runtime
+    )
+
+    living._attr_state = MediaPlayerState.ON
+    living._attr_source = "Streamer"
+    kitchen._attr_state = MediaPlayerState.ON
+    kitchen._attr_source = "Streamer"
+    kitchen._status_seen = True
+
+    hass.states.async_set("media_player.cast_2", MediaPlayerState.IDLE, {})
+    assert await pool.claim(living.entity_id, environment="1") is not None
+    living._active_decoder = "media_player.cast_2"
+
+    # 1. Pre-existing ON kitchen (_bus_wake_seq == 0 <= claim_seq) MUST NOT auto-join when decoder enters PLAYING
+    kitchen._track_decoders()
+    try:
+        hass.states.async_set("media_player.cast_2", MediaPlayerState.PLAYING, {})
+        await hass.async_block_till_done()
+        assert pool.get_leader(kitchen.entity_id) is None
+
+        # 2. WHO=22 Dimension 12 status poll reply (*#22*3#2#2*12*1*4##) MUST NOT bump _bus_wake_seq or auto-join
+        hass.states.async_set("media_player.cast_2", MediaPlayerState.IDLE, {})
+        await hass.async_block_till_done()
+        kitchen._attr_state = MediaPlayerState.OFF
+        kitchen._bus_wake_seq = 0
+        kitchen.handle_event(OWNMessage.parse("*#22*3#2#2*12*1*4##"))
+        await hass.async_block_till_done()
+        assert kitchen._attr_state == MediaPlayerState.ON
+        assert kitchen._bus_wake_seq == 0
+        hass.states.async_set("media_player.cast_2", MediaPlayerState.PLAYING, {})
+        await hass.async_block_till_done()
+        assert pool.get_leader(kitchen.entity_id) is None
+
+        # 3. Area-0 fallback turn-on echo (*22*1#4#1*3#0#6##) MUST NOT bump _bus_wake_seq or auto-join
+        hall._attr_state = MediaPlayerState.OFF
+        hall._status_seen = True
+        hall._arm_fallback_area_echo()
+        hall.handle_event(OWNMessage.parse("*22*1#4#1*3#0#6##"))
+        await hass.async_block_till_done()
+        assert hall._bus_wake_seq == 0
+        assert hall._who22_output_area is None
+        assert pool.get_leader(hall.entity_id) is None
+
+        # 4. Physical wall-button WHO=22 ON (*22*1#4#2*3#2#2##) AFTER claim (while decoder IDLE) DOES auto-join on PLAYING!
+        hass.states.async_set("media_player.cast_2", MediaPlayerState.IDLE, {})
+        await hass.async_block_till_done()
+        kitchen._attr_state = MediaPlayerState.OFF
+        kitchen.handle_event(OWNMessage.parse("*22*1#4#2*3#2#2##"))
+        await hass.async_block_till_done()
+        assert kitchen._bus_wake_seq > pool.claim_seq("media_player.cast_2")
+        hass.states.async_set("media_player.cast_2", MediaPlayerState.PLAYING, {})
+        await hass.async_block_till_done()
+        assert pool.get_leader(kitchen.entity_id) == living.entity_id
+
+        # 5. Physical WHO=22 volume-up rocker (*22*3#1*3#2#2##) on already-ON room bumps _bus_wake_seq and auto-joins!
+        await pool.remove_member(kitchen.entity_id)
+        kitchen._bus_wake_seq = 0
+        kitchen.handle_event(OWNMessage.parse("*22*3#1*3#2#2##"))
+        await hass.async_block_till_done()
+        assert kitchen._bus_wake_seq > pool.claim_seq("media_player.cast_2")
+        assert pool.get_leader(kitchen.entity_id) == living.entity_id
+    finally:
+        kitchen._untrack_decoders()
+        for z in (living, kitchen, hall):
+            z._cancel_auto_off()
+            z._cancel_pending_off()
+
+
+@pytest.mark.asyncio
+async def test_who22_confirmed_hw_source_lifecycle_rollback_and_source_off(
+    hass: HomeAssistant,
+) -> None:
+    """PR #1078/#1079 WHO=22 parity: _confirmed_hw_source confirmation, co-env rollback, output_area change & source-OFF."""
+    gw = _make_gateway(model="MyHomeServer1")
+    entry = MagicMock()
+    entry.entry_id = "who22_confirmed_entry"
+    entry.data = {CONF_MAC: gw.mac}
+    entry.options = {
+        CONF_SOURCE_NAME.format(1): "Radio",
+        CONF_SOURCE_NAME.format(2): "Streamer",
+    }
+    pool = DecoderPool(hass, {"media_player.cast_2": 2})
+    runtime = MyHOMERuntimeData(gateway=gw, decoder_pool=pool)
+    entry.runtime_data = runtime
+
+    z75 = _make_who22_zone(
+        hass, gw, where="75", output_area=1, entity_id="media_player.living_75", entry=entry, runtime=runtime
+    )
+    z76 = _make_who22_zone(
+        hass, gw, where="76", output_area=1, entity_id="media_player.dining_76", entry=entry, runtime=runtime
+    )
+    z77 = _make_who22_zone(
+        hass, gw, where="77", output_area=1, entity_id="media_player.off_77", entry=entry, runtime=runtime
+    )
+    z21 = _make_who22_zone(
+        hass, gw, where="21", output_area=2, entity_id="media_player.bed_21", entry=entry, runtime=runtime
+    )
+
+    z75._attr_state = MediaPlayerState.ON
+    z76._attr_state = MediaPlayerState.ON
+    z77._attr_state = MediaPlayerState.OFF
+    z77._confirmed_hw_source = 1
+    z21._attr_state = MediaPlayerState.ON
+    z21._confirmed_hw_source = 2
+
+    # 1. WHO=22 _route_to(2) confirms z75 & co-env ON sibling z76, invalidates mismatched OFF sibling z77
+    batch_sent: set[str] = set()
+    assert await z75._route_to(2, sent=batch_sent) is True
+    assert z75._confirmed_hw_source == 2
+    assert z76._confirmed_hw_source == 2
+    assert z77._confirmed_hw_source is None
+    # Batch `sent` hit on z76 also confirms z76
+    z76._confirmed_hw_source = None
+    assert await z76._route_to(2, sent=batch_sent) is True
+    assert z76._confirmed_hw_source == 2
+
+    # 2. Failed WHO=22 route future (NACK) rolls back BOTH z75 and co-env sibling z76
+    runtime.routing_recent.clear()
+    pending_route: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+
+    async def _nack_route(cmd: Any) -> asyncio.Future[float]:
+        if str(cmd) == "*22*1#4#1*2#1##":
+            return pending_route
+        return _done_future()
+
+    gw.send = AsyncMock(side_effect=_nack_route)
+    assert await z75._route_to(1) is True
+    assert z75._confirmed_hw_source == 1
+    assert z76._confirmed_hw_source == 1
+    pending_route._gateway_nack = True  # type: ignore[attr-defined]
+    pending_route.set_result(time.monotonic())
+    await hass.async_block_till_done()
+    assert z75._confirmed_hw_source is None
+    assert z76._confirmed_hw_source is None
+
+    # 3. Frame-2 exception after Frame-1 disconnect clears _confirmed_hw_source on z75 & co-env z76
+    z75._confirmed_hw_source = 1
+    z76._confirmed_hw_source = 1
+    runtime.routing_recent.clear()
+
+    async def _fail_frame2(cmd: Any) -> asyncio.Future[float]:
+        if str(cmd) == "*22*1#4#1*2#2##":
+            raise RuntimeError("connect failed")
+        return _done_future()
+
+    gw.send = AsyncMock(side_effect=_fail_frame2)
+    with pytest.raises(RuntimeError, match="connect failed"):
+        await z75._route_to(2)
+    assert z75._confirmed_hw_source is None
+    assert z76._confirmed_hw_source is None
+
+    # Also test async_send_who22_route on_route_failed when routing_recent is None
+    failed_cb = MagicMock()
+    nack_fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    nack_fut._gateway_nack = True  # type: ignore[attr-defined]
+    nack_fut.set_result(time.monotonic())
+    await async_send_who22_route(
+        AsyncMock(return_value=nack_fut),
+        "1",
+        2,
+        routing_recent=None,
+        on_route_failed=failed_cb,
+    )
+    await hass.async_block_till_done()
+    failed_cb.assert_called_once()
+
+    # 4. Dynamic WHO=22 output_area change clears _confirmed_hw_source
+    z75._confirmed_hw_source = 2
+    z75.handle_event(OWNMessage.parse("*22*1#4#2*3#7#5##"))
+    assert z75._who22_output_area == 2
+    assert z75._confirmed_hw_source is None
+    z75._who22_output_area = 1
+
+    # 5. source_off_cache_listener clears _confirmed_hw_source on WHO=22 source-OFF & external disconnect
+    runtime.who22_disconnect_echoes.clear()
+    z75._confirmed_hw_source = 2
+    z76._confirmed_hw_source = 1
+    z21._confirmed_hw_source = 2
+    cache_listener = source_off_cache_listener(
+        runtime.routing_recent,
+        runtime.media_players,
+        who22_disconnect_echoes=runtime.who22_disconnect_echoes,
+    )
+    # Single-area WHO=22 source-2 OFF clears env 1 source 2 only (leaves env 1 source 1 & env 2 source 2)
+    cache_listener(OWNMessage.parse("*22*0#4#1*2#2##"))
+    assert z75._confirmed_hw_source is None
+    assert z76._confirmed_hw_source == 1
+    assert z21._confirmed_hw_source == 2
+
+    # Broadcast WHO=22 source-2 OFF clears remaining source-2 across all envs (z21)
+    cache_listener(OWNMessage.parse("*22*0#4#0*2#2##"))
+    assert z21._confirmed_hw_source is None
+    assert z76._confirmed_hw_source == 1
+
+    # Self-echoed *22*0#4#1*6## (with pending echo) preserves z76._confirmed_hw_source
+    record_who22_disconnect_echo(runtime.who22_disconnect_echoes, "1", time.monotonic())
+    cache_listener(OWNMessage.parse("*22*0#4#1*6##"))
+    assert z76._confirmed_hw_source == 1
+
+    # External single-area *22*0#4#1*6## clears env 1 (z76) only, leaving env 2 (z21) intact
+    z21._confirmed_hw_source = 1
+    cache_listener(OWNMessage.parse("*22*0#4#1*6##"))
+    assert z76._confirmed_hw_source is None
+    assert z21._confirmed_hw_source == 1
+
+    # Broadcast *22*0#4#0*6## clears ALL envs (z21)
+    cache_listener(OWNMessage.parse("*22*0#4#0*6##"))
+    assert z21._confirmed_hw_source is None
+
+    for z in (z75, z76, z77, z21):
+        z._cancel_auto_off()
+        z._cancel_pending_off()
+
+
+@pytest.mark.asyncio
+async def test_who22_announce_stray_silent_unknown_vol_restore_order_and_route_skip(
+    hass: HomeAssistant,
+) -> None:
+    """PR #1079 WHO=22 parity: stray silent non-resurrection, WHO=22 vol query, silent-first restore order, route skip & cancel."""
+    gw = _make_gateway(model="MyHomeServer1")
+    entry = MagicMock()
+    entry.entry_id = "who22_announce_parity"
+    entry.data = {CONF_MAC: gw.mac}
+    entry.options = {
+        CONF_SOURCE_NAME.format(1): "Radio",
+        CONF_SOURCE_NAME.format(2): "Streamer",
+    }
+    pool = DecoderPool(hass, {"media_player.cast_2": 2})
+    runtime = MyHOMERuntimeData(gateway=gw, decoder_pool=pool)
+    entry.runtime_data = runtime
+    coordinator = AnnouncementCoordinator(hass, runtime, entry_title="MyHomeServer1")
+    runtime.announcement_coordinator = coordinator
+
+    living = _make_who22_zone(
+        hass, gw, where="75", output_area=1, entity_id="media_player.living_75", entry=entry, runtime=runtime
+    )
+    kitchen = _make_who22_zone(
+        hass, gw, where="22", output_area=2, entity_id="media_player.kitchen_22", entry=entry, runtime=runtime
+    )
+    bedroom = _make_who22_zone(
+        hass, gw, where="31", output_area=3, entity_id="media_player.bedroom_31", entry=entry, runtime=runtime
+    )
+
+    # Case A: living OFF with UNKNOWN volume on Radio (S1), bedroom ON on Radio (S1, vol 10/31),
+    # kitchen is a STRAY SILENT ON room on Streamer (S2) while cast_2 is IDLE!
+    living._attr_state = MediaPlayerState.OFF
+    living._attr_source = "Radio"
+    living._attr_volume_level = None
+
+    kitchen._attr_state = MediaPlayerState.ON
+    kitchen._attr_source = "Streamer"
+    kitchen._attr_volume_level = 20 / 31.0
+
+    bedroom._attr_state = MediaPlayerState.ON
+    bedroom._attr_source = "Radio"
+    bedroom._attr_volume_level = 10 / 31.0
+
+    hass.states.async_set(
+        "media_player.cast_2",
+        MediaPlayerState.IDLE,
+        {ATTR_SUPPORTED_FEATURES: MediaPlayerEntityFeature.PLAY_MEDIA | MediaPlayerEntityFeature.STOP},
+    )
+
+    queried_frames: list[str] = []
+
+    async def _answer_vol_query(cmd: Any) -> asyncio.Future[float]:
+        raw = str(cmd)
+        queried_frames.append(raw)
+        if raw == "*#22*3#7#5*1##":
+            living.handle_event(OWNMessage.parse("*#22*3#7#5*1*7##"))
+        return _done_future()
+
+    gw.send_status_request = AsyncMock(side_effect=_answer_vol_query)
+
+    async def _fake_play_media(call: Any) -> None:
+        url = call.data.get("media_content_id", "")
+
+        def _finish() -> None:
+            hass.states.async_set("media_player.cast_2", MediaPlayerState.IDLE, {})
+
+        def _start() -> None:
+            hass.states.async_set(
+                "media_player.cast_2", MediaPlayerState.PLAYING, {"media_content_id": url}
+            )
+            hass.loop.call_later(0.01, _finish)
+
+        hass.loop.call_later(0.01, _start)
+
+    hass.services.async_register("media_player", "play_media", _fake_play_media)
+    hass.services.async_register("media_player", "volume_set", AsyncMock())
+    hass.services.async_register("media_player", "media_stop", AsyncMock())
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_IDLE_DEBOUNCE", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_TAIL_OUT_DELAY", 0.0),
+    ):
+        await coordinator.async_announce(
+            AnnouncementRequest(
+                target_zones=(living.entity_id, bedroom.entity_id),
+                media_content_id="http://192.0.2.50/bell.mp3",
+                media_content_type=MediaType.MUSIC,
+                volume=0.75,
+                restore=True,
+                lead_in_ms=0,
+            )
+        )
+
+    frames = _sent_frames(gw)
+    # 1. WHO=22 volume query sent for living's unknown volume
+    assert queried_frames == ["*#22*3#7#5*1##"]
+    # 2. Stray silent kitchen silenced via WHO=22 atomic OFF and NEVER woken back ON!
+    assert "*22*0#4#0*3#2#2##" in frames
+    assert "*22*1#4#2*3#2#2##" not in frames
+    assert kitchen._attr_state == MediaPlayerState.OFF
+    # 3. Silent-first restore order: Volume (7/31, 10/31) -> OFF (living) -> 2-frame WHO=22 Routing (Radio S1)
+    vol_living_restore_idx = frames.index("*#22*3#7#5*#1*7##")
+    vol_bedroom_restore_idx = frames.index("*#22*3#3#1*#1*10##")
+    off_living_restore_idx = len(frames) - 1 - frames[::-1].index("*22*0#4#0*3#7#5##")
+    route_env1_restore_idx = frames.index("*22*1#4#1*2#1##")
+    route_env3_restore_idx = frames.index("*22*1#4#3*2#1##")
+    assert max(vol_living_restore_idx, vol_bedroom_restore_idx) < off_living_restore_idx
+    assert off_living_restore_idx < min(route_env1_restore_idx, route_env3_restore_idx)
+    assert living._attr_state == MediaPlayerState.OFF
+    assert bedroom._attr_state == MediaPlayerState.ON
+    assert living._confirmed_hw_source is None  # powered OFF before Phase 3 routing (A1)
+    assert bedroom._confirmed_hw_source == 1
+    assert not any(f.startswith(("*16*", "*#16*")) for f in frames)
+
+    # Case B: Bus-confirmed WHO=22 env skips redundant 2-frame routing + tolerates NACK on *#22*...*1##
+    gw.send.reset_mock()
+    queried_frames.clear()
+    living._attr_state = MediaPlayerState.OFF
+    living._attr_source = "Streamer"
+    living._confirmed_hw_source = 2
+    living._attr_volume_level = None
+
+    async def _nack_vol_query(cmd: Any) -> asyncio.Future[float]:
+        queried_frames.append(str(cmd))
+        fut = _done_future()
+        fut._gateway_nack = True  # type: ignore[attr-defined]
+        return fut
+
+    gw.send_status_request = AsyncMock(side_effect=_nack_vol_query)
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_IDLE_DEBOUNCE", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_TAIL_OUT_DELAY", 0.0),
+    ):
+        await coordinator.async_announce(
+            AnnouncementRequest(
+                target_zones=(living.entity_id,),
+                media_content_id="http://192.0.2.50/bell.mp3",
+                media_content_type=MediaType.MUSIC,
+                volume=0.5,
+                restore=True,
+                lead_in_ms=0,
+            )
+        )
+    frames_b = _sent_frames(gw)
+    assert queried_frames == ["*#22*3#7#5*1##"]
+    # Zero 2-frame WHO=22 routing frames sent because env 1 was already confirmed on S2!
+    assert "*22*0#4#1*6##" not in frames_b
+    assert "*22*1#4#1*2#2##" not in frames_b
+    assert "*22*0#4#0*3#7#5##" in frames_b
+    assert "*22*1#4#1*3#7#5##" in frames_b
+    assert "*#22*3#7#5*#1*16##" in frames_b
+
+    # Case C: Mid-prepare CancelledError on WHO=22 frame 1 still restores env 1, and failed restore NACK leaves _confirmed_hw_source None
+    living._attr_state = MediaPlayerState.ON
+    living._attr_source = "Radio"
+    living._confirmed_hw_source = 1
+    living._attr_volume_level = 10 / 31.0
+    sent_c: list[str] = []
+    cancelled_once = False
+
+    async def _cancel_then_nack_restore(cmd: Any) -> asyncio.Future[float]:
+        nonlocal cancelled_once
+        raw = str(cmd)
+        sent_c.append(raw)
+        if raw == "*22*0#4#1*6##" and not cancelled_once:
+            cancelled_once = True
+            raise asyncio.CancelledError
+        fut = _done_future()
+        if raw == "*22*1#4#1*2#1##":
+            fut._gateway_nack = True  # type: ignore[attr-defined]
+        return fut
+
+    gw.send = AsyncMock(side_effect=_cancel_then_nack_restore)
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await coordinator.async_announce(
+            AnnouncementRequest(
+                target_zones=(living.entity_id,),
+                media_content_id="http://192.0.2.50/bell.mp3",
+                media_content_type=MediaType.MUSIC,
+                restore=True,
+                lead_in_ms=0,
+            )
+        )
+    # Restore ran 2-frame WHO=22 reconnect to Radio S1 despite frame-1 cancellation,
+    # and because the restore route future was NACKed, _confirmed_hw_source stays None.
+    assert sent_c == ["*22*0#4#1*6##", "*22*0#4#1*6##", "*22*1#4#1*2#1##"]
+    assert living._confirmed_hw_source is None
+
+    # Case D: Frame 1 (*22*0#4#1*6##) ACKs while Frame 2 (*22*1#4#1*2#2##) NACKs during
+    # strict future wait on an env whose orig_src == decoder_source (2, unconfirmed) ->
+    # env MUST stay in disconnected_envs so restore reconnects Source 2!
+    living._attr_state = MediaPlayerState.OFF
+    living._attr_source = "Streamer"
+    living._confirmed_hw_source = None
+    living._attr_volume_level = 10 / 31.0
+    sent_d: list[str] = []
+    nacked_frame2_once = False
+
+    async def _ack_frame1_nack_frame2(cmd: Any) -> asyncio.Future[float]:
+        nonlocal nacked_frame2_once
+        raw = str(cmd)
+        sent_d.append(raw)
+        fut = _done_future()
+        if raw == "*22*1#4#1*2#2##" and not nacked_frame2_once:
+            nacked_frame2_once = True
+            fut._gateway_nack = True  # type: ignore[attr-defined]
+        return fut
+
+    gw.send = AsyncMock(side_effect=_ack_frame1_nack_frame2)
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        pytest.raises(HomeAssistantError),
+    ):
+        await coordinator.async_announce(
+            AnnouncementRequest(
+                target_zones=(living.entity_id,),
+                media_content_id="http://192.0.2.50/bell.mp3",
+                media_content_type=MediaType.MUSIC,
+                restore=True,
+                lead_in_ms=0,
+            )
+        )
+    # Prepare sent wake (OFF+ON) + disconnect + NACKed connect; restore powered OFF living
+    # AND re-sent 2-frame WHO=22 reconnect to Source 2 because disconnected_envs was still armed!
+    assert sent_d.count("*22*0#4#1*6##") == 2
+    assert sent_d.count("*22*1#4#1*2#2##") == 2
+    assert living._attr_state == MediaPlayerState.OFF
+    assert living._confirmed_hw_source is None  # powered OFF before Phase 3 reconnect (A1)
+
+    # Case E (Finding A1 WHO=22 parity): co-env OFF WHO=22 sibling is NEVER stamped
+    # with _confirmed_hw_source on WHO=22 prepare (restore=False) or restore (restore=True).
+    co_off = _make_who22_zone(
+        hass,
+        gw,
+        where="76",
+        output_area=1,
+        entity_id="media_player.co_off_76",
+        entry=entry,
+        runtime=runtime,
+    )
+    co_off._attr_state = MediaPlayerState.OFF
+    co_off._attr_source = "Radio"
+    co_off._confirmed_hw_source = None
+    living._attr_state = MediaPlayerState.ON
+    living._attr_source = "Radio"
+    living._confirmed_hw_source = 1
+    gw.send = AsyncMock(side_effect=lambda _cmd: _done_future())
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_IDLE_DEBOUNCE", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_TAIL_OUT_DELAY", 0.0),
+    ):
+        await coordinator.async_announce(
+            AnnouncementRequest(
+                target_zones=(living.entity_id,),
+                media_content_id="http://192.0.2.50/bell.mp3",
+                media_content_type=MediaType.MUSIC,
+                restore=False,
+                lead_in_ms=0,
+            )
+        )
+    assert living._confirmed_hw_source == 2
+    assert co_off._confirmed_hw_source is None
+
+    living._attr_source = "Radio"
+    living._confirmed_hw_source = 1
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_IDLE_DEBOUNCE", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_TAIL_OUT_DELAY", 0.0),
+    ):
+        await coordinator.async_announce(
+            AnnouncementRequest(
+                target_zones=(living.entity_id,),
+                media_content_id="http://192.0.2.50/bell.mp3",
+                media_content_type=MediaType.MUSIC,
+                restore=True,
+                lead_in_ms=0,
+            )
+        )
+    assert living._confirmed_hw_source == 1
+    assert co_off._confirmed_hw_source is None
+
+    await coordinator.async_stop()
+    for z in (living, kitchen, bedroom, co_off):
         z._cancel_auto_off()
         z._cancel_pending_off()
 

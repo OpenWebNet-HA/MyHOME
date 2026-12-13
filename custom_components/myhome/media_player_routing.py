@@ -382,6 +382,7 @@ async def async_send_who22_route(
     routing_recent: dict[str, float] | None = None,
     who22_disconnect_echoes: dict[str, deque[PendingWho22Echo]] | None = None,
     coalesce_window: float | None = None,
+    on_route_failed: Callable[[], None] | None = None,
 ) -> bool:
     """Send a 2-frame WHO=22 matrix route (disconnect + connect) with echo tracking.
 
@@ -390,6 +391,8 @@ async def async_send_who22_route(
     :class:`PendingWho22Echo` for ``*22*0#4#<env>*6##``, stamps it when
     ``written`` resolves, and rolls back both the pending echo and
     ``routing_recent`` stamp if sending raises, is cancelled, or fails delivery.
+    When ``on_route_failed`` is supplied, it is invoked if the connect frame's
+    delivery future fails while this route's stamp is still current.
 
     Returns ``True`` if frames were sent, or ``False`` if skipped by coalescing.
     """
@@ -427,14 +430,17 @@ async def async_send_who22_route(
         if routing_recent is not None:
             _rollback_route_stamp(routing_recent, route_frame, now)
         raise
-    if isinstance(route_written, asyncio.Future) and routing_recent is not None:
+    if isinstance(route_written, asyncio.Future) and (
+        routing_recent is not None or on_route_failed is not None
+    ):
 
         def _on_route_written(
             fut: asyncio.Future[Any],
             *,
-            _recent: dict[str, float] = routing_recent,
+            _recent: dict[str, float] | None = routing_recent,
             _frame: str = route_frame,
             _stamped_at: float = now,
+            _on_failed: Callable[[], None] | None = on_route_failed,
         ) -> None:
             if (
                 fut.cancelled()
@@ -443,10 +449,36 @@ async def async_send_who22_route(
                 or getattr(fut, "_gateway_nack", False)
                 or getattr(fut, "_no_answer", False)
             ):
-                _rollback_route_stamp(_recent, _frame, _stamped_at)
+                stamp_current = _recent is None or _recent.get(_frame) == _stamped_at
+                if stamp_current and _on_failed is not None:
+                    _on_failed()
+                if _recent is not None:
+                    _rollback_route_stamp(_recent, _frame, _stamped_at)
 
         route_written.add_done_callback(_on_route_written)
     return True
+
+
+def _clear_confirmed_source_for_zones(
+    media_players: Mapping[str, Any] | None,
+    *,
+    source_num: int | None = None,
+    env: str | None = None,
+) -> None:
+    """Clear ``_confirmed_hw_source`` on matching zones (optionally scoped by source/env)."""
+    if media_players is None:
+        return
+    for zone in list(media_players.values()):
+        if (
+            source_num is not None
+            and getattr(zone, "_confirmed_hw_source", None) != source_num
+        ):
+            continue
+        if env is not None:
+            env_fn = getattr(zone, "_matrix_environment", None)
+            if (env_fn() if callable(env_fn) else None) != env:
+                continue
+        zone._confirmed_hw_source = None
 
 
 def source_off_cache_listener(
@@ -455,14 +487,15 @@ def source_off_cache_listener(
     *,
     who22_disconnect_echoes: dict[str, deque[PendingWho22Echo]] | None = None,
 ) -> Callable[[Any], None]:
-    """Evict stale routing stamps from ``routing_recent`` on WHO=16/22 source-OFF bus events.
+    """Evict stale routing stamps and confirmed sources on WHO=16/22 source-OFF bus events.
 
     Echoed ``*22*0#4#<area>*6##`` (all-sources disconnect, which precedes
     ``*22*1#4#<area>*2#<S>##`` in our own 2-frame WHO=22 route) consumes one
     recorded self-echo entry from ``who22_disconnect_echoes`` without evicting
-    the environment's route stamp, while any external ``*22*0#4#<area>*6##``
-    (or broadcast ``*22*0#4#0*6##``) evicts the environment's recent routing
-    cache immediately without touching zone state.
+    the environment's route stamp or confirmed source, while any external
+    ``*22*0#4#<area>*6##`` (or broadcast ``*22*0#4#0*6##``) evicts the
+    environment's recent routing cache and clears ``_confirmed_hw_source``
+    immediately without touching zone power state.
     """
 
     @callback
@@ -472,31 +505,23 @@ def source_off_cache_listener(
             routing_recent.pop(f"*16*3*{source_where}##", None)
             if str(getattr(message, "who", "")) == "22":
                 source_num = int(source_where) - 100
-                affected_areas = _who22_areas_for_eviction(message)
-                for env in affected_areas:
+                raw_area = getattr(message, "output_area", None)
+                single_env = (
+                    str(raw_area)
+                    if isinstance(raw_area, int)
+                    and not isinstance(raw_area, bool)
+                    and 1 <= raw_area <= 9
+                    else None
+                )
+                for env in _who22_areas_for_eviction(message):
                     routing_recent.pop(f"*22*1#4#{env}*2#{source_num}##", None)
-                if media_players is not None:
-                    raw_area = getattr(message, "output_area", None)
-                    is_single_env = (
-                        isinstance(raw_area, int)
-                        and not isinstance(raw_area, bool)
-                        and 1 <= raw_area <= 9
-                    )
-                    for zone in list(media_players.values()):
-                        if getattr(zone, "_confirmed_hw_source", None) != source_num:
-                            continue
-                        if not is_single_env:
-                            zone._confirmed_hw_source = None
-                        else:
-                            env_fn = getattr(zone, "_matrix_environment", None)
-                            z_env = env_fn() if callable(env_fn) else None
-                            if z_env == str(raw_area):
-                                zone._confirmed_hw_source = None
-            elif media_players is not None:
-                source_num = int(source_where[2])
-                for zone in list(media_players.values()):
-                    if getattr(zone, "_confirmed_hw_source", None) == source_num:
-                        zone._confirmed_hw_source = None
+                _clear_confirmed_source_for_zones(
+                    media_players, source_num=source_num, env=single_env
+                )
+            else:
+                _clear_confirmed_source_for_zones(
+                    media_players, source_num=int(source_where[2])
+                )
             return
         if (
             str(getattr(message, "who", "")) == "22"
@@ -510,6 +535,7 @@ def source_off_cache_listener(
                 and 1 <= raw_area <= 9
             )
             now = time.monotonic()
+            evicted_any = False
             for env in _who22_areas_for_eviction(message):
                 if (
                     is_single_env
@@ -517,16 +543,12 @@ def source_off_cache_listener(
                     and consume_who22_disconnect_echo(who22_disconnect_echoes, env, now)
                 ):
                     continue
+                evicted_any = True
                 for slot in range(1, CONF_SOURCE_SLOTS + 1):
                     routing_recent.pop(f"*22*1#4#{env}*2#{slot}##", None)
-                if media_players is not None:
-                    for zone in list(media_players.values()):
-                        if not is_single_env:
-                            zone._confirmed_hw_source = None
-                        else:
-                            env_fn = getattr(zone, "_matrix_environment", None)
-                            z_env = env_fn() if callable(env_fn) else None
-                            if z_env == env:
-                                zone._confirmed_hw_source = None
+                if is_single_env:
+                    _clear_confirmed_source_for_zones(media_players, env=env)
+            if not is_single_env and evicted_any:
+                _clear_confirmed_source_for_zones(media_players)
 
     return listener

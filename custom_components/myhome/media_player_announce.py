@@ -2097,7 +2097,6 @@ class AnnouncementCoordinator:
                             routing_recent=self._runtime.routing_recent,
                             who22_disconnect_echoes=self._runtime.who22_disconnect_echoes,
                         )
-                        mutations.disconnected_envs.discard(env)
                         label = zone._source_label(decoder_source)
                         for snap in snapshots.values():
                             if snap.environment == env:
@@ -2179,6 +2178,7 @@ class AnnouncementCoordinator:
                     fut.cancel()
             raise
 
+        mutations.disconnected_envs.clear()
         for env in mutations.touched_envs:
             for snap in snapshots.values():
                 if snap.environment == env:
@@ -2497,6 +2497,11 @@ class AnnouncementCoordinator:
                 if env_zone is None or env_zone._routing_frames(orig_src) is None:
                     continue
                 if leader._uses_who22_commands():
+                    for s in snapshots.values():
+                        if s.environment == env:
+                            co_zone = _lookup_zone(s.entity_id)[0]
+                            if co_zone is not None:
+                                co_zone._confirmed_hw_source = None
                     sent_restore: list[Any] = []
 
                     async def _send_restore(
@@ -2515,8 +2520,7 @@ class AnnouncementCoordinator:
                         routing_recent=self._runtime.routing_recent,
                         who22_disconnect_echoes=self._runtime.who22_disconnect_echoes,
                     )
-                    route_written = sent_restore[-1] if sent_restore else None
-                    restored_env_futures.append((env, orig_src, route_written))
+                    restored_env_futures.append((env, orig_src, sent_restore[-1]))
                 else:
                     env_zone._evict_env_routing_recent(env, keep_source=orig_src)
                     if orig_src not in restored_sources:
