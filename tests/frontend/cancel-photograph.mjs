@@ -4,7 +4,9 @@
  *
  * Exits: «Esci senza salvare» under «Calibrazione in corso» asked by a filter that keeps the tab (`qSame`), by another
  * gateway (`qGw`) or by the Devices tab (`qDevices`); the ✕'s «Esci senza salvare» (`x`); the Devices tab with the motor
- * on (`stop`: the Stop, then the cancel); S-01's «Annulla la misurazione» (`s01`).
+ * on (`stop`: the Stop, then the cancel); S-01's «Annulla la misurazione» (`s01`), and S-01's other doors, each of
+ * which cancels as that button (rule 6): its ✕ (`s01X`), Escape (`s01Esc`), the browser's Back (`s01Back`), the Devices
+ * tab (`s01Devices`), another gateway (`s01Gw`), a filter that keeps the tab (`s01Filter`), another page (`s01Page`).
  * Answers: `ok` at once; `late` (answered after the event); `refused` (calibration_step); `dropped` (the socket gone:
  * every command fails until the connection is back); `newConn` (dropped, and the panel handed a new connection
  * object before the connection is back: Home Assistant's own `ready` fires on that one).
@@ -25,8 +27,11 @@
  *
  * `CHANGED`: the cells fetta 61m corrected (marked todo when the photograph was taken), with the point that did.
  *
- * The cells run from `calibration-cancel-question.test.mjs` (the question's exits) and `calibration-cancel-exit.test.mjs`
- * (the others).
+ * `TODO`: a cell that is wrong today, with what corrects it.
+ *
+ * The cells run from `calibration-cancel-question.test.mjs` (the question's exits), `calibration-cancel-exit.test.mjs`
+ * (the ✕, the Stop, «Annulla la misurazione»), `calibration-cancel-s01.test.mjs` and `calibration-cancel-s01-panel.test.mjs`
+ * (S-01's other doors).
  */
 import assert from "node:assert/strict";
 import { after, afterEach, describe, test } from "node:test";
@@ -118,7 +123,27 @@ const EXITS = {
   x: async (c) => { await toRest(c); c.wiz().querySelector(".wiz-head .wiz-x").click(); await settle(); return () => c.wiz().querySelector('.wiz-dialog:not([hidden]) [data-wiz="leave"]').click(); },
   stop: async (c) => { await toRun(c); return () => devices(c).click(); },
   s01: async (c) => { await toS01(c); return () => c.wiz().querySelector('.wiz-actions [data-wiz="abort"]').click(); },
+  // S-01's other doors (rule 6: each cancels as «Annulla la misurazione», then the list or where the panel was asked).
+  s01X: async (c) => { await toS01(c); return () => c.wiz().querySelector(".wiz-head .wiz-x").click(); },
+  s01Esc: async (c) => { await toS01(c); return () => escape(c); },
+  s01Back: async (c) => { await toS01(c); return async () => { window.history.back(); await new Promise((resolve) => setTimeout(resolve, 20)); }; },
+  s01Devices: async (c) => { await toS01(c); return () => devices(c).click(); },
+  s01Gw: async (c) => { await toS01(c); return () => c.root.querySelector('[data-action="select-gateway"][data-id="zero"]').click(); },
+  s01Filter: async (c) => { await toS01(c); return () => { const field = c.root.getElementById("category"); field.value = "cover"; field.dispatchEvent(new Event("change", { bubbles: true })); }; },
+  s01Page: async (c) => { await toS01(c); return () => { window.history.pushState(null, "", "/lovelace/0"); window.dispatchEvent(new Event("location-changed")); c.panel.remove(); }; },
 };
+
+/** An Escape on what has the focus in the frame (else the wizard); a close request follows only if nothing answered it. */
+function escape(c) {
+  const active = c.root.activeElement, target = active && c.wiz()?.contains(active) ? active : c.wiz();
+  const key = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true, composed: true });
+  target.dispatchEvent(key);
+  if (key.defaultPrevented) return;
+  const dialog = c.wiz().closest("dialog"), request = new Event("cancel", { cancelable: true });
+  dialog.dispatchEvent(request);
+  if (request.defaultPrevented) return;
+  dialog.close(); dialog.dispatchEvent(new Event("close"));
+}
 
 // ---------- the events ----------
 
@@ -154,15 +179,15 @@ const phase = (c) => c.backend.session?.phase ?? null;
 /** Past the list's read after a session's news (`SESSION_READ_MS`, 250 ms). */
 const later = async () => { await new Promise((resolve) => setTimeout(resolve, 300)); await settle(); };
 
-function cell(exit, mode, event, expect, changed = null) {
-  test(`${exit} × ${mode} × ${event}${changed ? ` (61m ${changed})` : ""}`, async () => {
+function cell(exit, mode, event, expect, changed = null, todo = null) {
+  test(`${exit} × ${mode} × ${event}${changed ? ` (61m ${changed})` : ""}${todo ? ` (todo ${todo})` : ""}`, async () => {
     const c = await mount({ inventory: inventory() });
     const old = readyable(c.backend.hass.connection);
     let fresh = null, seen;
     try {
       const press = await EXITS[exit](c);
       const held = gate(c.backend, mode);
-      press(); await settle();
+      await press(); await settle();
       await EVENTS[event](c); await settle(); await settle();
       seen = { during: `${where(c.panel)} · ${row(c.panel)}` };
       held.answer(); await settle(); await settle();
@@ -368,6 +393,216 @@ const EXPECT = {
   "qDevices × newConn × hidden": { during: "devices · null", after: "devices · one · / · null · briefing", queued: "0+1", back: "cancelled · null", sent: "cancel,cancel" },
   "qDevices × newConn × page": { during: "away · null", after: "away · one · /lovelace/0 · null · briefing", queued: "1+0", back: "briefing · null", sent: "cancel" },
   "qDevices × newConn × gw": { during: "A-06 · null", after: "devices · zero · /?entry_id=zero · null · briefing", queued: "0+1", back: "cancelled · null", sent: "cancel,detach,cancel" },
+  "s01X × ok × none": { during: "list · To calibrate", after: "list · one · / · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
+  "s01X × ok × conn": { during: "list · To calibrate", after: "list · one · / · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
+  "s01X × ok × shell": { during: "list · Da calibrare", after: "list · one · / · Da calibrare · cancelled", queued: "0", back: "cancelled · Da calibrare", sent: "cancel" },
+  "s01X × ok × hidden": { during: "list · To calibrate", after: "list · one · / · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
+  "s01X × ok × page": { during: "away · null", after: "away · one · /lovelace/0 · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01X × ok × gw": { during: "list · null", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01X × late × none": { during: "S-01 · null", after: "list · one · / · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
+  "s01X × late × conn": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
+  "s01X × late × shell": { during: "list · Da calibrare | busy", after: "list · one · / · Da calibrare · cancelled", queued: "0", back: "cancelled · Da calibrare", sent: "cancel" },
+  "s01X × late × hidden": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
+  "s01X × late × page": { during: "away · null", after: "away · one · /lovelace/0 · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01X × late × gw": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01X × refused × none": { during: "S-01 · null", after: "list · one · / · To calibrate · cancelled", queued: "1", back: "cancelled · To calibrate", sent: "cancel,detach" },
+  "s01X × refused × conn": { during: "list · To calibrate | busy", after: "list · one · / · In progress · a tab is guiding it | Resume | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01X × refused × shell": { during: "list · Da calibrare | busy", after: "list · one · / · In corso · guidata da una scheda | Riprendi | busy · interrupted", queued: "1", back: "cancelled · Da calibrare", sent: "cancel,cancel" },
+  "s01X × refused × hidden": { during: "list · To calibrate | busy", after: "list · one · / · In progress · a tab is guiding it | Resume | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01X × refused × page": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01X × refused × gw": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "1", back: "cancelled · null", sent: "cancel,detach" },
+  "s01X × dropped × none": { during: "S-01 · null", after: "list · one · / · To calibrate · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,detach,cancel" },
+  "s01X × dropped × conn": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01X × dropped × shell": { during: "list · Da calibrare | busy", after: "list · one · / · Da calibrare | busy · interrupted", queued: "1", back: "cancelled · Da calibrare", sent: "cancel,cancel" },
+  "s01X × dropped × hidden": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01X × dropped × page": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01X × dropped × gw": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,detach,cancel" },
+  "s01X × newConn × none": { during: "S-01 · null", after: "list · one · / · null · interrupted", queued: "0+1", back: "cancelled · To calibrate", sent: "cancel,detach,cancel" },
+  "s01X × newConn × conn": { during: "list · To calibrate | busy", after: "list · one · / · null · interrupted", queued: "0+1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01X × newConn × shell": { during: "list · Da calibrare | busy", after: "list · one · / · null · interrupted", queued: "0+1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01X × newConn × hidden": { during: "list · To calibrate | busy", after: "list · one · / · null · interrupted", queued: "0+1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01X × newConn × page": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1+0", back: "interrupted · null", sent: "cancel" },
+  "s01X × newConn × gw": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · interrupted", queued: "0+1", back: "cancelled · null", sent: "cancel,detach,cancel" },
+  "s01Esc × ok × none": { during: "list · To calibrate", after: "list · one · / · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
+  "s01Esc × ok × conn": { during: "list · To calibrate", after: "list · one · / · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
+  "s01Esc × ok × shell": { during: "list · Da calibrare", after: "list · one · / · Da calibrare · cancelled", queued: "0", back: "cancelled · Da calibrare", sent: "cancel" },
+  "s01Esc × ok × hidden": { during: "list · To calibrate", after: "list · one · / · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
+  "s01Esc × ok × page": { during: "away · null", after: "away · one · /lovelace/0 · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Esc × ok × gw": { during: "list · null", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Esc × late × none": { during: "S-01 · null", after: "list · one · / · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
+  "s01Esc × late × conn": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
+  "s01Esc × late × shell": { during: "list · Da calibrare | busy", after: "list · one · / · Da calibrare · cancelled", queued: "0", back: "cancelled · Da calibrare", sent: "cancel" },
+  "s01Esc × late × hidden": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
+  "s01Esc × late × page": { during: "away · null", after: "away · one · /lovelace/0 · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Esc × late × gw": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Esc × refused × none": { during: "S-01 · null", after: "list · one · / · To calibrate · cancelled", queued: "1", back: "cancelled · To calibrate", sent: "cancel,detach" },
+  "s01Esc × refused × conn": { during: "list · To calibrate | busy", after: "list · one · / · In progress · a tab is guiding it | Resume | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01Esc × refused × shell": { during: "list · Da calibrare | busy", after: "list · one · / · In corso · guidata da una scheda | Riprendi | busy · interrupted", queued: "1", back: "cancelled · Da calibrare", sent: "cancel,cancel" },
+  "s01Esc × refused × hidden": { during: "list · To calibrate | busy", after: "list · one · / · In progress · a tab is guiding it | Resume | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01Esc × refused × page": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Esc × refused × gw": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "1", back: "cancelled · null", sent: "cancel,detach" },
+  "s01Esc × dropped × none": { during: "S-01 · null", after: "list · one · / · To calibrate · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,detach,cancel" },
+  "s01Esc × dropped × conn": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01Esc × dropped × shell": { during: "list · Da calibrare | busy", after: "list · one · / · Da calibrare | busy · interrupted", queued: "1", back: "cancelled · Da calibrare", sent: "cancel,cancel" },
+  "s01Esc × dropped × hidden": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01Esc × dropped × page": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Esc × dropped × gw": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,detach,cancel" },
+  "s01Esc × newConn × none": { during: "S-01 · null", after: "list · one · / · null · interrupted", queued: "0+1", back: "cancelled · To calibrate", sent: "cancel,detach,cancel" },
+  "s01Esc × newConn × conn": { during: "list · To calibrate | busy", after: "list · one · / · null · interrupted", queued: "0+1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01Esc × newConn × shell": { during: "list · Da calibrare | busy", after: "list · one · / · null · interrupted", queued: "0+1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01Esc × newConn × hidden": { during: "list · To calibrate | busy", after: "list · one · / · null · interrupted", queued: "0+1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01Esc × newConn × page": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1+0", back: "interrupted · null", sent: "cancel" },
+  "s01Esc × newConn × gw": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · interrupted", queued: "0+1", back: "cancelled · null", sent: "cancel,detach,cancel" },
+  "s01Back × ok × none": { during: "list · To calibrate", after: "list · one · / · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
+  "s01Back × ok × conn": { during: "list · To calibrate", after: "list · one · / · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
+  "s01Back × ok × shell": { during: "list · Da calibrare", after: "list · one · / · Da calibrare · cancelled", queued: "0", back: "cancelled · Da calibrare", sent: "cancel" },
+  "s01Back × ok × hidden": { during: "list · To calibrate", after: "list · one · / · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
+  "s01Back × ok × page": { during: "away · null", after: "away · one · /lovelace/0 · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Back × ok × gw": { during: "list · null", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Back × late × none": { during: "S-01 · null", after: "list · one · / · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
+  "s01Back × late × conn": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
+  "s01Back × late × shell": { during: "list · Da calibrare | busy", after: "list · one · / · Da calibrare · cancelled", queued: "0", back: "cancelled · Da calibrare", sent: "cancel" },
+  "s01Back × late × hidden": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
+  "s01Back × late × page": { during: "away · null", after: "away · one · /lovelace/0 · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Back × late × gw": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Back × refused × none": { during: "S-01 · null", after: "list · one · / · To calibrate · cancelled", queued: "1", back: "cancelled · To calibrate", sent: "cancel,detach" },
+  "s01Back × refused × conn": { during: "list · To calibrate | busy", after: "list · one · / · In progress · a tab is guiding it | Resume | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01Back × refused × shell": { during: "list · Da calibrare | busy", after: "list · one · / · In corso · guidata da una scheda | Riprendi | busy · interrupted", queued: "1", back: "cancelled · Da calibrare", sent: "cancel,cancel" },
+  "s01Back × refused × hidden": { during: "list · To calibrate | busy", after: "list · one · / · In progress · a tab is guiding it | Resume | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01Back × refused × page": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Back × refused × gw": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "1", back: "cancelled · null", sent: "cancel,detach" },
+  "s01Back × dropped × none": { during: "S-01 · null", after: "list · one · / · To calibrate · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,detach,cancel" },
+  "s01Back × dropped × conn": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01Back × dropped × shell": { during: "list · Da calibrare | busy", after: "list · one · / · Da calibrare | busy · interrupted", queued: "1", back: "cancelled · Da calibrare", sent: "cancel,cancel" },
+  "s01Back × dropped × hidden": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01Back × dropped × page": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Back × dropped × gw": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,detach,cancel" },
+  "s01Back × newConn × none": { during: "S-01 · null", after: "list · one · / · null · interrupted", queued: "0+1", back: "cancelled · To calibrate", sent: "cancel,detach,cancel" },
+  "s01Back × newConn × conn": { during: "list · To calibrate | busy", after: "list · one · / · null · interrupted", queued: "0+1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01Back × newConn × shell": { during: "list · Da calibrare | busy", after: "list · one · / · null · interrupted", queued: "0+1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01Back × newConn × hidden": { during: "list · To calibrate | busy", after: "list · one · / · null · interrupted", queued: "0+1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01Back × newConn × page": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1+0", back: "interrupted · null", sent: "cancel" },
+  "s01Back × newConn × gw": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · interrupted", queued: "0+1", back: "cancelled · null", sent: "cancel,detach,cancel" },
+  "s01Page × ok × none": { during: "away · null", after: "away · one · /lovelace/0 · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Page × ok × conn": { during: "away · null", after: "away · one · /lovelace/0 · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Page × ok × shell": { during: "away · null", after: "away · one · /lovelace/0 · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Page × ok × hidden": { during: "list · To calibrate", after: "list · one · /lovelace/0 · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
+  "s01Page × ok × page": { during: "away · null", after: "away · one · /lovelace/0 · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Page × ok × gw": { during: "away · null", after: "away · zero · /lovelace/0?entry_id=zero · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Page × late × none": { during: "away · null", after: "away · one · /lovelace/0 · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Page × late × conn": { during: "away · null", after: "away · one · /lovelace/0 · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Page × late × shell": { during: "away · null", after: "away · one · /lovelace/0 · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Page × late × hidden": { during: "list · In progress · a tab is guiding it | Resume | busy", after: "list · one · /lovelace/0 · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
+  "s01Page × late × page": { during: "away · null", after: "away · one · /lovelace/0 · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Page × late × gw": { during: "away · null", after: "away · zero · /lovelace/0?entry_id=zero · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Page × refused × none": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Page × refused × conn": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Page × refused × shell": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Page × refused × hidden": { during: "list · In progress · a tab is guiding it | Resume | busy", after: "list · one · /lovelace/0 · In progress · a tab is guiding it | Resume | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01Page × refused × page": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Page × refused × gw": { during: "away · null", after: "away · zero · /lovelace/0?entry_id=zero · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Page × dropped × none": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Page × dropped × conn": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Page × dropped × shell": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Page × dropped × hidden": { during: "list · In progress · a tab is guiding it | Resume | busy", after: "list · one · /lovelace/0 · In progress · a tab is guiding it | Resume | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01Page × dropped × page": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Page × dropped × gw": { during: "away · null", after: "away · zero · /lovelace/0?entry_id=zero · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Page × newConn × none": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1+0", back: "interrupted · null", sent: "cancel" },
+  "s01Page × newConn × conn": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1+0", back: "interrupted · null", sent: "cancel" },
+  "s01Page × newConn × shell": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1+0", back: "interrupted · null", sent: "cancel" },
+  "s01Page × newConn × hidden": { during: "list · In progress · a tab is guiding it | Resume | busy", after: "list · one · /lovelace/0 · null · interrupted", queued: "0+1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01Page × newConn × page": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1+0", back: "interrupted · null", sent: "cancel" },
+  "s01Page × newConn × gw": { during: "away · null", after: "away · zero · /lovelace/0?entry_id=zero · null · interrupted", queued: "1+0", back: "interrupted · null", sent: "cancel" },
+  "s01Devices × ok × none": { during: "devices · null", after: "devices · one · / · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Devices × ok × conn": { during: "devices · null", after: "devices · one · / · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Devices × ok × shell": { during: "devices · null", after: "devices · one · / · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Devices × ok × hidden": { during: "devices · null", after: "devices · one · / · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Devices × ok × page": { during: "away · null", after: "away · one · /lovelace/0 · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Devices × ok × gw": { during: "devices · null", after: "devices · zero · /?entry_id=zero · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Devices × late × none": { during: "S-01 · null", after: "devices · one · / · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Devices × late × conn": { during: "list · To calibrate | busy", after: "devices · one · / · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Devices × late × shell": { during: "list · Da calibrare | busy", after: "devices · one · / · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Devices × late × hidden": { during: "list · To calibrate | busy", after: "devices · one · / · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Devices × late × page": { during: "away · null", after: "away · one · /lovelace/0 · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Devices × late × gw": { during: "S-01 · null", after: "devices · zero · /?entry_id=zero · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Devices × refused × none": { during: "S-01 · null", after: "devices · one · / · null · cancelled", queued: "1", back: "cancelled · null", sent: "cancel,detach" },
+  "s01Devices × refused × conn": { during: "list · To calibrate | busy", after: "devices · one · / · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Devices × refused × shell": { during: "list · Da calibrare | busy", after: "devices · one · / · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Devices × refused × hidden": { during: "list · To calibrate | busy", after: "devices · one · / · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Devices × refused × page": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Devices × refused × gw": { during: "S-01 · null", after: "devices · zero · /?entry_id=zero · null · cancelled", queued: "1", back: "cancelled · null", sent: "cancel,detach" },
+  "s01Devices × dropped × none": { during: "S-01 · null", after: "devices · one · / · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,detach,cancel" },
+  "s01Devices × dropped × conn": { during: "list · To calibrate | busy", after: "devices · one · / · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Devices × dropped × shell": { during: "list · Da calibrare | busy", after: "devices · one · / · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Devices × dropped × hidden": { during: "list · To calibrate | busy", after: "devices · one · / · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Devices × dropped × page": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Devices × dropped × gw": { during: "S-01 · null", after: "devices · zero · /?entry_id=zero · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,detach,cancel" },
+  "s01Devices × newConn × none": { during: "S-01 · null", after: "devices · one · / · null · interrupted", queued: "0+1", back: "cancelled · null", sent: "cancel,detach,cancel" },
+  "s01Devices × newConn × conn": { during: "list · To calibrate | busy", after: "devices · one · / · null · interrupted", queued: "0+1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Devices × newConn × shell": { during: "list · Da calibrare | busy", after: "devices · one · / · null · interrupted", queued: "0+1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Devices × newConn × hidden": { during: "list · To calibrate | busy", after: "devices · one · / · null · interrupted", queued: "0+1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Devices × newConn × page": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1+0", back: "interrupted · null", sent: "cancel" },
+  "s01Devices × newConn × gw": { during: "S-01 · null", after: "devices · zero · /?entry_id=zero · null · interrupted", queued: "0+1", back: "cancelled · null", sent: "cancel,detach,cancel" },
+  "s01Gw × ok × none": { during: "list · null", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Gw × ok × conn": { during: "list · null", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Gw × ok × shell": { during: "list · null", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Gw × ok × hidden": { during: "list · null", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Gw × ok × page": { during: "away · null", after: "away · one · /lovelace/0 · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Gw × ok × gw": { during: "list · null", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Gw × late × none": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Gw × late × conn": { during: "list · To calibrate | busy", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Gw × late × shell": { during: "list · Da calibrare | busy", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Gw × late × hidden": { during: "list · To calibrate | busy", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Gw × late × page": { during: "away · null", after: "away · zero · /lovelace/0?entry_id=zero · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Gw × late × gw": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Gw × refused × none": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "1", back: "cancelled · null", sent: "cancel,detach" },
+  "s01Gw × refused × conn": { during: "list · To calibrate | busy", after: "list · zero · /?entry_id=zero · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Gw × refused × shell": { during: "list · Da calibrare | busy", after: "list · zero · /?entry_id=zero · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Gw × refused × hidden": { during: "list · To calibrate | busy", after: "list · zero · /?entry_id=zero · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Gw × refused × page": { during: "away · null", after: "away · zero · /lovelace/0?entry_id=zero · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Gw × refused × gw": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "1", back: "cancelled · null", sent: "cancel,detach" },
+  "s01Gw × dropped × none": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,detach,cancel" },
+  "s01Gw × dropped × conn": { during: "list · To calibrate | busy", after: "list · zero · /?entry_id=zero · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Gw × dropped × shell": { during: "list · Da calibrare | busy", after: "list · zero · /?entry_id=zero · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Gw × dropped × hidden": { during: "list · To calibrate | busy", after: "list · zero · /?entry_id=zero · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Gw × dropped × page": { during: "away · null", after: "away · zero · /lovelace/0?entry_id=zero · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Gw × dropped × gw": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,detach,cancel" },
+  "s01Gw × newConn × none": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · interrupted", queued: "0+1", back: "cancelled · null", sent: "cancel,detach,cancel" },
+  "s01Gw × newConn × conn": { during: "list · To calibrate | busy", after: "list · zero · /?entry_id=zero · null · interrupted", queued: "0+1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Gw × newConn × shell": { during: "list · Da calibrare | busy", after: "list · zero · /?entry_id=zero · null · interrupted", queued: "0+1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Gw × newConn × hidden": { during: "list · To calibrate | busy", after: "list · zero · /?entry_id=zero · null · interrupted", queued: "0+1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Gw × newConn × page": { during: "away · null", after: "away · zero · /lovelace/0?entry_id=zero · null · interrupted", queued: "1+0", back: "interrupted · null", sent: "cancel" },
+  "s01Gw × newConn × gw": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · interrupted", queued: "0+1", back: "cancelled · null", sent: "cancel,detach,cancel" },
+  "s01Filter × ok × none": { during: "list · To calibrate", after: "list · one · / · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
+  "s01Filter × ok × conn": { during: "list · To calibrate", after: "list · one · / · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
+  "s01Filter × ok × shell": { during: "list · Da calibrare", after: "list · one · / · Da calibrare · cancelled", queued: "0", back: "cancelled · Da calibrare", sent: "cancel" },
+  "s01Filter × ok × hidden": { during: "list · To calibrate", after: "list · one · / · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
+  "s01Filter × ok × page": { during: "away · null", after: "away · one · /lovelace/0 · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Filter × ok × gw": { during: "list · null", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Filter × late × none": { during: "S-01 · null", after: "list · one · / · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
+  "s01Filter × late × conn": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
+  "s01Filter × late × shell": { during: "list · Da calibrare | busy", after: "list · one · / · Da calibrare · cancelled", queued: "0", back: "cancelled · Da calibrare", sent: "cancel" },
+  "s01Filter × late × hidden": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
+  "s01Filter × late × page": { during: "away · null", after: "away · one · /lovelace/0 · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Filter × late × gw": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "0", back: "cancelled · null", sent: "cancel" },
+  "s01Filter × refused × none": { during: "S-01 · null", after: "list · one · / · To calibrate · cancelled", queued: "1", back: "cancelled · To calibrate", sent: "cancel,detach" },
+  "s01Filter × refused × conn": { during: "list · To calibrate | busy", after: "list · one · / · In progress · a tab is guiding it | Resume | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01Filter × refused × shell": { during: "list · Da calibrare | busy", after: "list · one · / · In corso · guidata da una scheda | Riprendi | busy · interrupted", queued: "1", back: "cancelled · Da calibrare", sent: "cancel,cancel" },
+  "s01Filter × refused × hidden": { during: "list · To calibrate | busy", after: "list · one · / · In progress · a tab is guiding it | Resume | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01Filter × refused × page": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Filter × refused × gw": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "1", back: "cancelled · null", sent: "cancel,detach" },
+  "s01Filter × dropped × none": { during: "S-01 · null", after: "list · one · / · To calibrate · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,detach,cancel" },
+  "s01Filter × dropped × conn": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01Filter × dropped × shell": { during: "list · Da calibrare | busy", after: "list · one · / · Da calibrare | busy · interrupted", queued: "1", back: "cancelled · Da calibrare", sent: "cancel,cancel" },
+  "s01Filter × dropped × hidden": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01Filter × dropped × page": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
+  "s01Filter × dropped × gw": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,detach,cancel" },
+  "s01Filter × newConn × none": { during: "S-01 · null", after: "list · one · / · null · interrupted", queued: "0+1", back: "cancelled · To calibrate", sent: "cancel,detach,cancel" },
+  "s01Filter × newConn × conn": { during: "list · To calibrate | busy", after: "list · one · / · null · interrupted", queued: "0+1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01Filter × newConn × shell": { during: "list · Da calibrare | busy", after: "list · one · / · null · interrupted", queued: "0+1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01Filter × newConn × hidden": { during: "list · To calibrate | busy", after: "list · one · / · null · interrupted", queued: "0+1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
+  "s01Filter × newConn × page": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1+0", back: "interrupted · null", sent: "cancel" },
+  "s01Filter × newConn × gw": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · interrupted", queued: "0+1", back: "cancelled · null", sent: "cancel,detach,cancel" },
 };
 /**
  * The cells fetta 61m corrected (todo in the photograph, `a5d43a16`), with the point that did: P1 «Esci senza salvare»
@@ -472,7 +707,7 @@ export function queuedOnTheNewConnection() {
     try {
       const press = await EXITS.qSame(c);
       const held = gate(c.backend, "dropped");
-      press(); await settle();
+      await press(); await settle();
       const fresh = readyable({ ...c.backend.hass.connection });
       c.panel.hass = { ...c.backend.hass, connection: fresh }; await settle(); await settle();
       held.answer(); await settle(); await settle(); await later();
@@ -488,12 +723,21 @@ export function queuedOnTheNewConnection() {
   });
 }
 
+/**
+ * Wrong today (61m, follow-up): S-01's «Annulla la misurazione» whose cancel Home Assistant refused or never got (the
+ * connection dropped) stays on S-01; rule 6 of ACCORDI-USCITE closes the wizard, the cancel waiting for the connection.
+ */
+const TODO = {
+  "s01 × refused × none": "S-01", "s01 × refused × gw": "S-01", "s01 × dropped × none": "S-01",
+  "s01 × dropped × gw": "S-01", "s01 × newConn × none": "S-01", "s01 × newConn × gw": "S-01",
+};
+
 /** The photograph's cells for these exits (two test files, so the two halves run side by side). */
 export function photograph(exits) {
   describe("an exit's cancel not confirmed: photograph", () => {
     for (const exit of exits) for (const mode of MODES) for (const event of Object.keys(EVENTS)) {
       const name = `${exit} × ${mode} × ${event}`;
-      cell(exit, mode, event, EXPECT[name], CHANGED[name] ?? null);
+      cell(exit, mode, event, EXPECT[name], CHANGED[name] ?? null, TODO[name] ?? null);
     }
   });
 }
