@@ -587,13 +587,12 @@ async def async_setup_entry(
         reg_id = _registered_id(reg_entry)
         if not reg_id:
             continue
-        if reg_id.endswith(("-disable", "-enable")):
+        if reg_id.startswith(("1-", "2-")) and reg_id.endswith(("-disable", "-enable")):
             act_key = reg_id.rsplit("-", 1)[0]
-            if act_key.startswith(("1-", "2-")):
-                who_str, _, dev_str = act_key.partition("-")
-                where, _, iface = dev_str.partition("#4#")
-                if ignored_actuators.is_ignored(int(who_str), where, iface or None):
-                    prune_entity(hass, registry, reg_entry, config_entry.entry_id)
+            who_str, _, dev_str = act_key.partition("-")
+            where, _, iface = dev_str.partition("#4#")
+            if ignored_actuators.is_ignored(int(who_str), where, iface or None):
+                prune_entity(hass, registry, reg_entry, config_entry.entry_id)
         elif reg_id.endswith("-calibrate") and reg_id.startswith("2-"):
             dev_str = reg_id[2 : -len("-calibrate")]
             where, _, iface = dev_str.partition("#4#")

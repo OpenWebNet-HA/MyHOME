@@ -12,24 +12,28 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 import voluptuous as vol
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass
 from homeassistant.const import CONF_HOST, CONF_MAC, CONF_PASSWORD, CONF_PORT, STATE_OFF, STATE_ON
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, State
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
-from OWNd.message import OWNEnergyCommand, OWNMessage
+from OWNd.message import OWNCommand, OWNEnergyCommand, OWNMessage
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.myhome.binary_sensor import (
     MyHOMELoadControlBinarySensor,
     classify_binary_sensor_registry_entry,
+)
+from custom_components.myhome.binary_sensor import (
+    async_setup_entry as binary_sensor_async_setup_entry,
 )
 from custom_components.myhome.button import (
     LoadControlEnableButtonEntity,
@@ -38,10 +42,13 @@ from custom_components.myhome.button import (
     prune_who18_actuator_buttons,
 )
 from custom_components.myhome.const import CONF_IGNORED_ADDRESSES, DOMAIN
+from custom_components.myhome.discovery import prune_entity
 from custom_components.myhome.gateway import (
     WHO18_ACTUATOR_COMMANDS_REFUSED,
 )
 from custom_components.myhome.load_control import (
+    SIGNAL_NEW_LOAD_CONTROL_ACTUATOR,
+    _parse_ascii_uint,
     build_enable_actuator,
     build_end_force_actuator,
     build_force_actuator,
@@ -836,4 +843,361 @@ async def test_f450_setup_prunes_both_who14_and_who18_buttons(hass: HomeAssistan
 
     assert reg.async_get(stale_who14.entity_id) is None
     assert reg.async_get(stale_who18.entity_id) is None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 4. Compatibility, defensive edge cases, and registry / pruning branch coverage
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_parse_ascii_uint_and_extract_where_edge_cases() -> None:
+    """Cover bool/int/invalid uint inputs and general/fallback WHERE extraction."""
+    assert _parse_ascii_uint(True) is None
+    assert _parse_ascii_uint(False) is None
+    assert _parse_ascii_uint(0) == 0
+    assert _parse_ascii_uint(2) == 2
+    assert _parse_ascii_uint(-1) is None
+    assert _parse_ascii_uint("abc") is None
+    assert _parse_ascii_uint(None) is None
+
+    # Non-WHO=18 message is rejected
+    assert extract_load_control_where(SimpleNamespace(who=1, where="72")) is None
+    # General address (is_general=True) is rejected
+    assert extract_load_control_where(SimpleNamespace(who=18, is_general=True, where="0")) is None
+    # Fallback to `where` when `target_address` is absent/empty
+    assert (
+        extract_load_control_where(
+            SimpleNamespace(who=18, is_general=False, target_address=None, where="72#0")
+        )
+        == "72"
+    )
+
+
+def test_parse_actuator_status_typed_ownd204_and_malformed_inputs() -> None:
+    """Cover OWNd>=2.0.4 typed properties, dimension-writing rejection, and invalid raw payloads."""
+    # Dimension-writing frames are rejected
+    assert (
+        parse_actuator_status(SimpleNamespace(who=18, is_dimension_writing=True, dimension=71))
+        is None
+    )
+    # Non-digit raw dimension_value items are rejected
+    assert (
+        parse_actuator_status(
+            SimpleNamespace(
+                who=18,
+                dimension=71,
+                dimension_value=["x", "0", "0", "0", "0", "0"],
+            )
+        )
+        is None
+    )
+    # Dimension 71 with missing/empty dimension_value is rejected
+    assert parse_actuator_status(SimpleNamespace(who=18, dimension=71, dimension_value=None)) is None
+    assert parse_actuator_status(SimpleNamespace(who=18, dimension=71, dimension_value=[])) is None
+
+    # Synthetic OWNd >= 2.0.4 typed event with full typed properties
+    typed_full = SimpleNamespace(
+        who=18,
+        message_type="actuator_status",
+        is_disabled=True,
+        is_forced=False,
+        is_below_threshold=True,
+        is_in_protection=False,
+        is_local_phase_disabled=True,
+        advanced_mode=1,
+        is_advanced=True,
+        advanced_mode_name="advanced",
+        dimension=71,
+        dimension_value=["1", "0", "1", "0", "1", "1"],
+    )
+    status_full = parse_actuator_status(typed_full)
+    assert status_full is not None
+    assert status_full.disabled is True
+    assert status_full.forced is False
+    assert status_full.below_threshold is True
+    assert status_full.protection is False
+    assert status_full.local_phase is True
+    assert status_full.advanced is True
+    assert status_full.advanced_mode == "advanced"
+    assert status_full.advanced_raw == 1
+
+    # Synthetic OWNd >= 2.0.4 typed event without optional is_advanced / advanced_mode_name
+    typed_min = SimpleNamespace(
+        who=18,
+        message_type="actuator_status",
+        is_disabled=False,
+        is_forced=True,
+        is_below_threshold=False,
+        is_in_protection=False,
+        is_local_phase_disabled=False,
+        advanced_mode=2,
+    )
+    status_min = parse_actuator_status(typed_min)
+    assert status_min is not None
+    assert status_min.disabled is False
+    assert status_min.forced is True
+    assert status_min.advanced is False
+    assert status_min.advanced_mode == "basic"
+    assert status_min.advanced_raw == 2
+
+
+def test_command_builders_delegate_to_ownd204_classmethods() -> None:
+    """When OWNEnergyCommand exposes OWNd>=2.0.4 actuator builders, delegation uses them."""
+    req_cmd = OWNCommand.parse("*#18*72#0*71##")
+    en_cmd = OWNCommand.parse("*18*71*72#0##")
+    force_cmd = OWNCommand.parse("*18*73*72#0##")
+    force_timed_cmd = OWNCommand.parse("*18*73#15*72#0##")
+    end_cmd = OWNCommand.parse("*18*74*72#0##")
+
+    def _fake_force(where: str, duration_tens: int | None = None) -> OWNCommand | None:
+        return force_timed_cmd if duration_tens is not None else force_cmd
+
+    with (
+        patch.object(
+            OWNEnergyCommand, "request_actuator_status", MagicMock(return_value=req_cmd), create=True
+        ) as mock_req,
+        patch.object(
+            OWNEnergyCommand, "enable_actuator", MagicMock(return_value=en_cmd), create=True
+        ) as mock_en,
+        patch.object(
+            OWNEnergyCommand, "force_actuator", MagicMock(side_effect=_fake_force), create=True
+        ) as mock_force,
+        patch.object(
+            OWNEnergyCommand, "end_force_actuator", MagicMock(return_value=end_cmd), create=True
+        ) as mock_end,
+    ):
+        assert build_request_actuator_status("72") is req_cmd
+        assert build_enable_actuator("72") is en_cmd
+        assert build_force_actuator("72") is force_cmd
+        assert build_force_actuator("72", 15) is force_timed_cmd
+        assert build_end_force_actuator("72") is end_cmd
+
+    mock_req.assert_called_once_with("72#0")
+    mock_en.assert_called_once_with("72#0")
+    assert mock_force.call_args_list[0].args == ("72#0",)
+    assert mock_force.call_args_list[1].args == ("72#0", 15)
+    mock_end.assert_called_once_with("72#0")
+
+
+async def test_binary_sensor_symbolic_config_invalid_where_entity_name_and_restore(
+    hass: HomeAssistant,
+) -> None:
+    """Cover symbolic WHO=18 config lookup, invalid where skip, entity_name, legacy dr, and restore fallback."""
+    entry = await _setup_entry(hass, model="MyHomeServer1")
+    gateway = entry.runtime_data.gateway
+    reg = er.async_get(hass)
+
+    # Restore fallback when `advanced_mode` attribute is missing/empty
+    sensor = MyHOMELoadControlBinarySensor(
+        hass=hass,
+        name="Oven Load",
+        entity_name="Oven Shed",
+        device_id="72",
+        where="72",
+        manufacturer="BTicino",
+        model="F523",
+        gateway=gateway,
+    )
+    assert sensor._attr_name == "Oven Shed"
+    await sensor.async_restore_last_state(
+        State(
+            "binary_sensor.oven_shed",
+            STATE_ON,
+            {
+                "forced": False,
+                "below_threshold": False,
+                "protection": False,
+                "local_phase": False,
+                "advanced": True,
+                "advanced_mode": "",
+            },
+        )
+    )
+    assert sensor._status is not None
+    assert sensor._status.advanced is True
+    assert sensor._status.advanced_mode == "advanced"
+
+    # Legacy DeviceRegistry fallback (no async_get_device_by_identifier) during bus discovery
+    real_dr = dr.async_get(hass)
+
+    class _LegacyDeviceRegistry:
+        def __init__(self, real: Any, device: Any) -> None:
+            self._real = real
+            self.async_get_device = MagicMock(return_value=device)
+
+        def __getattr__(self, name: str) -> Any:
+            if name == "async_get_device_by_identifier":
+                raise AttributeError(name)
+            return getattr(self._real, name)
+
+    legacy_dev = SimpleNamespace(name_by_user=None, name="Legacy F523 73")
+    legacy_dr = _LegacyDeviceRegistry(real_dr, legacy_dev)
+    with patch("custom_components.myhome.binary_sensor.dr.async_get", return_value=legacy_dr):
+        await _dispatch_raw(hass, "*#18*73#0*71*1*0*0*0*0*0##")
+    legacy_dr.async_get_device.assert_called_once_with(identifiers={(DOMAIN, f"{MAC}-18-73")})
+    bs73_eid = reg.async_get_entity_id("binary_sensor", DOMAIN, f"{MAC}-18-73-load-control")
+    assert bs73_eid is not None
+
+    # Symbolic-keyed WHO=18 config ("oven_load" -> where "72#0") and invalid WHO=18 config ("51")
+    reg.async_get_or_create(
+        "binary_sensor",
+        DOMAIN,
+        f"{MAC}-18-72-load-control",
+        config_entry=entry,
+    )
+    entry.runtime_data.platforms["binary_sensor"] = {
+        "oven_load": {
+            "who": "18",
+            "where": "72#0",
+            "name": "Oven Load",
+            "entity_name": "Oven Shed",
+        },
+        "bad_lc": {
+            "who": "18",
+            "where": "51",
+            "name": "Meter Not Actuator",
+        },
+    }
+    added: list[Any] = []
+    await binary_sensor_async_setup_entry(hass, entry, added.extend)
+    lc_by_id = {
+        e._device_id: e for e in added if isinstance(e, MyHOMELoadControlBinarySensor)
+    }
+    assert set(lc_by_id) == {"72", "73"}
+    assert lc_by_id["72"]._attr_name == "Oven Shed"
+
+
+async def test_button_load_control_guards_nameless_fallback_and_ignored_pruning(
+    hass: HomeAssistant,
+) -> None:
+    """Cover ignored/exposed/follower button guards, nameless device lookup, invalid BS restore, and ignored pruning."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_HOST: "192.168.1.50",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: "12345",
+            CONF_MAC: MAC,
+            "name": "MyHomeServer1",
+            "model": "MyHomeServer1",
+        },
+        options={CONF_IGNORED_ADDRESSES: ["18/72#0"]},
+        unique_id=MAC,
+    )
+    entry.add_to_hass(hass)
+    reg = er.async_get(hass)
+    dev_reg = dr.async_get(hass)
+
+    # Seed an invalid WHO=18 binary_sensor (meter 51) and stale ignored WHO=18 buttons (all 3 suffixes)
+    reg.async_get_or_create(
+        "binary_sensor", DOMAIN, f"{MAC}-18-51-load-control", config_entry=entry
+    )
+    stale_btns = [
+        reg.async_get_or_create(
+            "button", DOMAIN, f"{MAC}-18-72-{suffix}", config_entry=entry
+        )
+        for suffix in ("enable", "force", "end-force")
+    ]
+
+    patches = _gateway_patches()
+    for p in patches:
+        p.start()
+    try:
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    finally:
+        for p in patches:
+            p.stop()
+
+    # All 3 stale ignored WHO=18 buttons were pruned; invalid meter 51 created no buttons
+    for btn in stale_btns:
+        assert reg.async_get(btn.entity_id) is None
+    assert reg.async_get_entity_id("button", DOMAIN, f"{MAC}-18-51-enable") is None
+
+    signal = SIGNAL_NEW_LOAD_CONTROL_ACTUATOR.format(MAC)
+
+    # 1. Ignored actuator address suppressed via signal
+    async_dispatcher_send(hass, signal, {"where": "72", "name": "Ignored Actuator"})
+    await hass.async_block_till_done()
+    assert reg.async_get_entity_id("button", DOMAIN, f"{MAC}-18-72-enable") is None
+
+    # 2. Exposed-on-bus actuator suppressed via signal
+    with patch("custom_components.myhome.button.is_exposed_on_bus", return_value=True):
+        async_dispatcher_send(hass, signal, {"where": "75", "name": "Exposed Actuator"})
+        await hass.async_block_till_done()
+    assert reg.async_get_entity_id("button", DOMAIN, f"{MAC}-18-75-enable") is None
+
+    # 3. Follower gateway without WHO=18 delegated suppressed via signal
+    with (
+        patch.object(type(entry.runtime_data), "is_follower", new_callable=PropertyMock, return_value=True),
+        patch.object(type(entry.runtime_data), "delegated_whos", new_callable=PropertyMock, return_value=frozenset()),
+    ):
+        async_dispatcher_send(hass, signal, {"where": "76", "name": "Follower Actuator"})
+        await hass.async_block_till_done()
+    assert reg.async_get_entity_id("button", DOMAIN, f"{MAC}-18-76-enable") is None
+
+    # 4. Nameless signal adopts existing device name via async_get_device_by_identifier
+    dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, f"{MAC}-18-73")},
+        name="Kitchen Load Control",
+    )
+    async_dispatcher_send(hass, signal, {"where": "73"})
+    await hass.async_block_till_done()
+    btn73_eid = reg.async_get_entity_id("button", DOMAIN, f"{MAC}-18-73-enable")
+    assert btn73_eid is not None
+    btn73_ent = reg.async_get(btn73_eid)
+    assert btn73_ent is not None and btn73_ent.device_id is not None
+    dev73 = dev_reg.async_get(btn73_ent.device_id)
+    assert dev73 is not None and dev73.name == "Kitchen Load Control"
+
+    # 5. Nameless signal with legacy DeviceRegistry (no async_get_device_by_identifier)
+    class _LegacyDeviceRegistry:
+        def __init__(self, real: Any) -> None:
+            self._real = real
+            self.async_get_device = MagicMock(return_value=None)
+
+        def __getattr__(self, name: str) -> Any:
+            if name == "async_get_device_by_identifier":
+                raise AttributeError(name)
+            return getattr(self._real, name)
+
+    legacy_dr = _LegacyDeviceRegistry(dev_reg)
+    with patch("custom_components.myhome.button.dr.async_get", return_value=legacy_dr):
+        async_dispatcher_send(hass, signal, {"where": "74"})
+        await hass.async_block_till_done()
+    legacy_dr.async_get_device.assert_called_once_with(identifiers={(DOMAIN, f"{MAC}-18-74")})
+    assert reg.async_get_entity_id("button", DOMAIN, f"{MAC}-18-74-enable") is not None
+
+
+async def test_prune_deviceless_who18_binary_sensor_removes_companion_buttons(
+    hass: HomeAssistant,
+) -> None:
+    """Pruning a deviceless WHO=18 binary_sensor removes its 3 companion buttons by unique_id."""
+    entry = await _setup_entry(hass, model="MyHomeServer1")
+    reg = er.async_get(hass)
+
+    bs_entry = reg.async_get_or_create(
+        "binary_sensor",
+        DOMAIN,
+        f"{MAC}-18-72-load-control",
+        config_entry=entry,
+    )
+    assert bs_entry.device_id is None
+    btn_entries = [
+        reg.async_get_or_create(
+            "button",
+            DOMAIN,
+            f"{MAC}-18-72-{suffix}",
+            config_entry=entry,
+        )
+        for suffix in ("enable", "force", "end-force")
+    ]
+
+    prune_entity(hass, reg, bs_entry, entry.entry_id)
+
+    assert reg.async_get(bs_entry.entity_id) is None
+    for btn in btn_entries:
+        assert reg.async_get(btn.entity_id) is None
+
 

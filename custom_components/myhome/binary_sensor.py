@@ -512,9 +512,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
         return Address(norm) if norm is not None else None
 
     def duplicate_load_control(entry: Any, ctx: DeviceContext) -> bool:
-        norm = normalize_load_control_where(ctx.address.clean_where)
-        if norm is None:
-            return True
+        norm = ctx.address.clean_where
         return norm in ctx_discovery["18"].known or f"load_control:{norm}" in ctx_discovery["18"].known
 
     def accept_load_control(ctx: DeviceContext) -> bool:

@@ -45,7 +45,8 @@ WHO18_ACTUATOR_WHAT_END_FORCE = 74
 WHO18_ACTUATOR_FORCE_MIN_TENS = 1
 WHO18_ACTUATOR_FORCE_MAX_TENS = 254
 
-LOAD_CONTROL_BUTTON_SUFFIXES: tuple[str, ...] = ("-enable", "-force", "-end-force")
+# Ordered longest-suffix-first so "-end-force" matches before "-force" when stripping suffixes.
+LOAD_CONTROL_BUTTON_SUFFIXES: tuple[str, ...] = ("-enable", "-end-force", "-force")
 SIGNAL_NEW_LOAD_CONTROL_ACTUATOR = "myhome_new_load_control_{}"
 
 _ADVANCED_MODE_NAMES: dict[int, str] = {
@@ -160,6 +161,7 @@ def parse_actuator_status(message: Any) -> LoadControlStatus | None:
         return None
 
     raw_vals = getattr(message, "dimension_value", None)
+    parsed_raw: tuple[int, int, int, int, int, int] | None = None
     if isinstance(raw_vals, (list, tuple)) and raw_vals:
         if len(raw_vals) < 6:
             return None
@@ -170,6 +172,7 @@ def parse_actuator_status(message: Any) -> LoadControlStatus | None:
         raw_adv = raw_parsed[5]
         if any(flag not in (0, 1) for flag in flags_i) or raw_adv not in (0, 1, 2):
             return None
+        parsed_raw = (flags_i[0], flags_i[1], flags_i[2], flags_i[3], flags_i[4], raw_adv)
 
     mtype = getattr(message, "message_type", None)
     is_disabled = getattr(message, "is_disabled", None)
@@ -206,20 +209,9 @@ def parse_actuator_status(message: Any) -> LoadControlStatus | None:
             )
 
     # Released OWNd==2.0.3 fallback: Dimension 71 with 6 positional integer fields.
-    if getattr(message, "dimension", None) != WHO18_ACTUATOR_DIM_STATUS:
+    if getattr(message, "dimension", None) != WHO18_ACTUATOR_DIM_STATUS or parsed_raw is None:
         return None
-    if not isinstance(raw_vals, (list, tuple)) or len(raw_vals) < 6:
-        return None
-    parsed = [_parse_ascii_uint(item) for item in raw_vals[:6]]
-    if any(val is None for val in parsed):
-        return None
-    disabled_i, forced_i, threshold_i, protection_i, phase_i, adv_raw = (
-        int(v) for v in parsed if v is not None
-    )
-    if any(flag not in (0, 1) for flag in (disabled_i, forced_i, threshold_i, protection_i, phase_i)):
-        return None
-    if adv_raw not in (0, 1, 2):
-        return None
+    disabled_i, forced_i, threshold_i, protection_i, phase_i, adv_raw = parsed_raw
     return LoadControlStatus(
         disabled=disabled_i == 1,
         forced=forced_i == 1,
