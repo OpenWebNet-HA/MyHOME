@@ -226,6 +226,9 @@ class CalibrationSession:
         self.touched_at = monotonic()
         self.left_at = float("-inf")
         self.absence: asyncio.TimerHandle | None = None
+        # The moment the owner's presence lapses, for the lists (`watch_presence`), and whether they were told it has gone.
+        self.presence: asyncio.TimerHandle | None = None
+        self.absence_told = False
         self.deadline: asyncio.TimerHandle | None = None
         self.settle: asyncio.TimerHandle | None = None
         self.reservation = CalibrationReservation(self, lambda: monotonic(), STATUS_REPLY_SECONDS)
@@ -238,6 +241,7 @@ class CalibrationSession:
             listeners.add(self.status_requested)
         self.shutdown = hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, self._on_shutdown)
         self.touch()
+        self.watch_presence()
 
     @callback
     def _on_shutdown(self, _event: Any) -> None:
@@ -448,6 +452,41 @@ class CalibrationSession:
                 return
         self.absence = self.hass.loop.call_later(max(due - now, 0), self.watch_absence)
 
+    def watch_presence(self) -> None:
+        """The lists learn when the owner's presence lapses (its last heartbeat, verb or claim + `PRESENCE_SECONDS`).
+
+        Without it their rows would say «guided by a tab» until something else made them read the session again. Set
+        again whenever the owner is seen (`seen`), moved session or not; gone with the session (`close`) or the owner
+        (a `detach`, which tells the lists itself).
+        """
+        if self.presence:
+            self.presence.cancel()
+            self.presence = None
+        if self.closed or not self.client_id or not self.present():
+            return
+        self.presence = self.hass.loop.call_later(max(self.owner_seen + PRESENCE_SECONDS - monotonic(), 0), self.presence_lapsed)
+
+    def presence_lapsed(self) -> None:
+        self.presence = None
+        if self.closed:
+            return
+        if self.present():
+            # Seen again meanwhile (the timer fired a moment early): looked at again then.
+            self.watch_presence()
+            return
+        self.absence_told = True
+        self.notify_list()
+
+    def seen(self) -> None:
+        """The owner's heartbeat, verb or claim: present from now. Back after the lists were told it had gone (its
+        presence lapsed, or its `detach`), they are told it is back."""
+        back = self.absence_told and not self.present()
+        self.owner_seen = monotonic()
+        self.absence_told = False
+        self.watch_presence()
+        if back:
+            self.notify_list()
+
     def expire(self) -> None:
         """Hand the cover back after inactivity; write Stop only while a movement may run."""
         self.close("expired", send_stop=self.reservation.pending)
@@ -493,6 +532,9 @@ class CalibrationSession:
         changed = claim and sequence == self.sequence and client_id != self.owner
         if changed:
             self.owner, self.owner_seen = client_id, monotonic()
+            # A new owner, present: its claim's view tells the lists (`emit`).
+            self.absence_told = False
+            self.watch_presence()
             # The previous owner's screen is not the new owner's: readers wait for the new owner's first `show`.
             self.shown = None
         return subscriber, changed
@@ -513,6 +555,8 @@ class CalibrationSession:
         else:
             self.owner_seen, self.left_at = float("-inf"), monotonic()
             self.watch_absence()
+            self.watch_presence()
+            self.absence_told = True
             self.notify_list()
 
     def keep(self, subscriber: Subscriber) -> None:
@@ -528,6 +572,8 @@ class CalibrationSession:
             return
         self.owner_seen, self.left_at = float("-inf"), monotonic()
         self.watch_absence()
+        self.watch_presence()
+        self.absence_told = True
         self.notify_list()
 
     async def perform(self, subscriber: Subscriber, msg: dict[str, Any]) -> Any:
@@ -542,7 +588,7 @@ class CalibrationSession:
         if action == "heartbeat":
             if owner:
                 # Its return after an absence counts for the time held without it (`absence_due`), never for the lease.
-                self.owner_seen = monotonic()
+                self.seen()
             return {**self.view(), **self.overlay(subscriber)}
         if action == "detach":
             if msg.get("keep"):
@@ -562,7 +608,7 @@ class CalibrationSession:
         if not owner and action != "stop":
             raise ProfileError("calibration_owned")
         if owner:
-            self.owner_seen = monotonic()
+            self.seen()
         result = await self.action(msg)
         self.touch()
         return {**result, **self.overlay(subscriber)}
@@ -629,6 +675,9 @@ class CalibrationSession:
                 self.lease.cancel()
             if self.absence:
                 self.absence.cancel()
+            if self.presence:
+                self.presence.cancel()
+                self.presence = None
             if self.deadline:
                 self.deadline.cancel()
             if not self.reservation.pending:

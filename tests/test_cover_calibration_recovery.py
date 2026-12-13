@@ -1453,3 +1453,72 @@ async def test_a_cancel_while_the_save_writes_is_refused_and_the_session_ends_sa
     assert session.phase == "saved" and session.reason != "cancelled"
     assert len(session.store.data["profiles"]) == before + 1
 
+
+@pytest.mark.parametrize("moved", [False, True])
+async def test_the_lists_learn_when_the_owner_s_presence_lapses(hass, recovering, monkeypatch, moved):
+    """The guiding tab closed (no `detach`): its presence lapses 45 s after its last heartbeat and the lists are told
+    then, moved session or not, so their rows stop saying «guidata da una scheda» (fetta 61n B2)."""
+    cal, session = recovering, recovering.session
+    if moved:
+        await measured(cal)
+    notified = []
+    monkeypatch.setattr(session, "notify_list", lambda: notified.append(session.present()))
+    cal.clock[0] += 10
+    heartbeat(session)
+    seen = cal.clock[0]
+    assert session.presence.when() - hass.loop.time() == pytest.approx(PRESENCE_SECONDS, abs=0.5)
+    disconnect(cal)
+    # Fired a moment early: nothing said, looked at again at the lapse.
+    cal.clock[0] = seen + PRESENCE_SECONDS - 1
+    fire(session.presence)
+    assert notified == [] and session.presence is not None
+    cal.clock[0] = seen + PRESENCE_SECONDS
+    fire(session.presence)
+    assert notified == [False] and session.presence is None
+
+
+async def test_every_heartbeat_moves_the_moment_the_lists_learn_of_the_lapse(hass, recovering, monkeypatch):
+    cal, session = recovering, recovering.session
+    notified = []
+    monkeypatch.setattr(session, "notify_list", lambda: notified.append(session.present()))
+    first = session.presence
+    cal.clock[0] += 30
+    heartbeat(session)
+    assert first.cancelled() and session.presence is not first
+    assert session.presence.when() - hass.loop.time() == pytest.approx(PRESENCE_SECONDS, abs=0.5)
+    assert notified == []
+
+
+@pytest.mark.parametrize("how", ["lapse", "keep"])
+async def test_the_lists_learn_when_the_owner_comes_back(hass, recovering, monkeypatch, how):
+    """Told the owner had gone (its presence lapsed, or its `detach` with `keep`), the lists are told it is back at its
+    next heartbeat, not at their next refresh (fetta 61n B2)."""
+    cal, session = recovering, recovering.session
+    notified = []
+    monkeypatch.setattr(session, "notify_list", lambda: notified.append(session.present()))
+    if how == "lapse":
+        cal.clock[0] += PRESENCE_SECONDS
+        fire(session.presence)
+    else:
+        await call(hass, cal, cal.connection, session.attachment, "detach", keep=True)
+        assert session.presence is None
+        reader(cal, session.owner, 99)
+    assert notified == [False]
+    cal.clock[0] += 60
+    heartbeat(session)
+    assert notified == [False, True]
+    heartbeat(session)
+    assert notified == [False, True], "told once"
+
+
+async def test_the_presence_watch_ends_with_the_session(hass, recovering, monkeypatch):
+    session = recovering.session
+    notified = []
+    monkeypatch.setattr(session, "notify_list", lambda: notified.append(session.closed))
+    handle = session.presence
+    session.close()
+    assert handle.cancelled() and session.presence is None
+    told = len(notified)
+    session.presence_lapsed()
+    session.watch_presence()
+    assert len(notified) == told and session.presence is None, "nothing after the close"
