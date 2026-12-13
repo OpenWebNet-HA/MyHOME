@@ -1,6 +1,6 @@
 /** WHO 2 "Calibration" view: what each timed cover uses, its measurement state and the ways to measure it. */
 const asset = (name) => { const url = new URL(name, import.meta.url); url.search = new URL(import.meta.url).search; return url.href; };
-const [{ escapeHtml: esc }, model, text, { CoverCalibration, checkedCalibrationClient }, { CalibrationWizard }, { morph }, { layout, SHEETS, NARROW, PHONE, SHORT, dragOverlay, listBand, contentWidth, fitBars, releaseBars, fitRows, keepScrollOnPick, focusOnOpen, watchEdges, slideBlock, slideDetails, slideHeight, untickOnSecondTap, hiddenByStyle, closeOnOutsidePress, releaseFocus, closeOnScrim, holdScrimScroll, lockScroll, returnFocus, revealOpened, followKeyboard, markCutChips, followCutChips, fitStatus }, { cancelSession, CHECK_THRESHOLD_CM }, { travelText }, { sublineMarkup, errorText: assignError }] = await Promise.all([
+const [{ escapeHtml: esc }, model, text, { CoverCalibration, checkedCalibrationClient }, { CalibrationWizard }, { morph }, { layout, SHEETS, NARROW, PHONE, SHORT, dragOverlay, listBand, contentWidth, fitBars, releaseBars, fitRows, keepScrollOnPick, focusOnOpen, watchEdges, slideBlock, slideDetails, slideHeight, untickOnSecondTap, hiddenByStyle, closeOnOutsidePress, releaseFocus, closeOnScrim, holdScrimScroll, lockScroll, returnFocus, revealOpened, followKeyboard, markCutChips, followCutChips, fitStatus }, { cancelSession, followConnection, CHECK_THRESHOLD_CM }, { travelText }, { sublineMarkup, errorText: assignError }] = await Promise.all([
   import(asset("panel-dom.js")), import(asset("panel-model.js")), import(asset("panel-calibration-text.js")),
   import(asset("panel-cover-calibration.js")), import(asset("panel-calibration-wizard.js")),
   import(asset("panel-calibration-morph.js")), import(asset("panel-calibration-layout.js")), import(asset("panel-calibration-gateway.js")),
@@ -429,7 +429,10 @@ export class CalibrationTab {
   clear({ cause = this._cause() } = {}) {
     this._context?.setBeforeLeave?.(null);
     // The tab cleared: the panel's navigation is done (another tab keeps the address; another page has its own entry),
-    // so the flow's entry goes now, as always (`_layerPop`).
+    // so the flow's entry goes now, as always (`_layerPop`). Unless the user already left under the question («Esci senza
+    // salvare», its cancel still on its way): that exit answers it as this clear closes the wizard, and the entry goes
+    // only after the panel's navigation it lets go (another gateway is never undone by going back).
+    const answering = this._guard === "asked" && this._wizard?.exiting?.() ? this._asked : null;
     this._guard = null;
     // One teardown for what the tab hung on the window and on a docked view.
     this._windowOff?.(); this._windowOff = null;
@@ -438,7 +441,7 @@ export class CalibrationTab {
     // Nor a card asked for by another tab; its way back is dropped, never called.
     this._pendingCover = null;
     this._coverReturn = null;
-    this._leaveFlow();
+    this._leaveFlow({ after: answering });
     this._generation++;
     this._closeDialog();
     for (const unsubscribe of this._unsubs.splice(0)) Promise.resolve(unsubscribe()).catch(() => {});
@@ -480,6 +483,7 @@ export class CalibrationTab {
     const key = JSON.stringify(context.gateways.map((entry) => entry.entry_id).sort());
     const changed = key !== this._key || context.hass.connection !== this._context?.hass.connection;
     const cause = this._cause({ context, at, changed });
+    followConnection();
     // On its way to another page the wizard leaves first, whether or not the gateways shown change.
     if (cause?.name === "leaving" && this._mode.kind === "wizard" && this._context) {
       this._leaveFlow();
@@ -504,7 +508,8 @@ export class CalibrationTab {
     this._context = context;
     this._key = key;
     this._theme();
-    if (reread) this.refresh();
+    // Not while an exit that cancels holds a gateway (`_holdExit`): read again once it is over.
+    if (reread && !context.gateways.some((entry) => this._exitHolds?.has(entry.entry_id))) this.refresh();
     // Leaving the tab with a live calibration open asks first (the wizard's "Calibration in progress").
     context.setBeforeLeave?.(() => {
       if (this._mode.kind !== "wizard") return null;
@@ -514,6 +519,7 @@ export class CalibrationTab {
       // never undoing it (`_layerPop`). Only for that navigation: a tick after it (or at once when the wizard keeps the
       // panel here) it is down again.
       this._guard = asked ? "asked" : "yes";
+      this._asked = asked;
       const settled = () => setTimeout(() => { this._guard = null; }, 0);
       if (asked) Promise.resolve(asked).then((leave) => { if (leave) { this._guard = "yes"; settled(); } else this._guard = null; }, () => { this._guard = null; });
       else settled();
@@ -563,6 +569,8 @@ export class CalibrationTab {
   }
 
   updateHass(hass) {
+    // A cancel queued for the connection's return follows the panel's connection (`followConnection`).
+    followConnection();
     if (!this._context) return;
     this._context.hass = hass;
     this._theme();
@@ -638,7 +646,8 @@ export class CalibrationTab {
       row.reserved = row.data.covers.some((cover) => cover.assignment_reason === "calibration_busy");
       // The row keeps what it showed until the reads are over: a redraw meanwhile shows no transient «busy».
       let session = null, known = !timedCovers(row.data).length;
-      for (const probe of timedCovers(row.data).slice(0, SESSION_PROBES)) {
+      // Held by an exit still cancelling (`_holdExit`): its session is read once that exit is over, not now.
+      for (const probe of this._exitHolds?.has(entryId) ? [] : timedCovers(row.data).slice(0, SESSION_PROBES)) {
         try {
           // With this tab's identity the session says whether this tab owns it (its action then resumes it).
           const client = await checkedCalibrationClient().catch(() => null);
@@ -651,7 +660,7 @@ export class CalibrationTab {
         } catch { /* Try the next cover; the session is read again at the next refresh. */ }
       }
       // A start left behind, its session not yet cancelled (`_abandon`): held, never offered to resume.
-      if (this._abandons?.has(entryId)) { session = null; known = false; row.reserved = true; }
+      if (this._abandons?.has(entryId) || this._exitHolds?.has(entryId)) { session = null; known = false; row.reserved = true; }
       row.session = session;
       row.sessionKnown = known;
     } catch {
@@ -679,7 +688,8 @@ export class CalibrationTab {
     row.session = null;
     row.sessionKnown = true;
     this._render();
-    this._read(entryId, this._generation);
+    // Held by its exit (`_holdExit`): read once that exit is over.
+    if (!this._exitHolds?.has(entryId)) this._read(entryId, this._generation);
   }
 
   /**
@@ -695,6 +705,24 @@ export class CalibrationTab {
     if (!row || !this._context) return;
     Object.assign(row, { session: null, sessionKnown: false, reserved: true });
     this._render();
+  }
+
+  /**
+   * An exit that cancels still under way when the wizard was closed from outside (a new connection, the shell rebuilt,
+   * the panel hidden and shown): until it is over (`done`) the gateway is held, neither free nor resumable (a read
+   * meanwhile still finds the session it cancels). Then everything is read again: free once the cancel went, otherwise
+   * what Home Assistant says (the cancel queued for the connection's return).
+   */
+  _holdExit(entryId, done) {
+    this._exitHolds ??= new Map();
+    this._exitHolds.set(entryId, (this._exitHolds.get(entryId) || 0) + 1);
+    const row = this._rows.get(entryId);
+    if (row && this._context) { Object.assign(row, { session: null, sessionKnown: false, reserved: true }); this._render(); }
+    Promise.resolve(done).catch(() => {}).then(() => {
+      const left = (this._exitHolds.get(entryId) || 1) - 1;
+      if (left) this._exitHolds.set(entryId, left); else this._exitHolds.delete(entryId);
+      this.refresh();
+    });
   }
 
   /** Every timed cover of the scope, with its gateway and inventory entity. */
@@ -2242,11 +2270,11 @@ export class CalibrationTab {
   _closeFlowDialog() { if (this._flow) this._dropOverlay(); }
 
   /** The flow is over: its dialog and its history entry go (unless what opens next keeps it), the list is the tab's view again. */
-  _leaveFlow({ keepLayer = false, keepFrame = false } = {}) {
+  _leaveFlow({ keepLayer = false, keepFrame = false, after = null } = {}) {
     // A session's news queued for the wizard goes with it (the way back to the list reads everything again).
     if (this._mode.kind === "wizard") for (const row of this._rows.values()) { clearTimeout(row.sessionTimer); row.sessionTimer = null; }
     this._mode = { kind: "list" };
-    if (!keepLayer) this._layerPop();
+    if (!keepLayer) this._layerPop(after);
     if (keepFrame) this._flow = null; else this._closeFlowDialog();
   }
 
@@ -2300,9 +2328,9 @@ export class CalibrationTab {
    * The entry goes: Back to the one before it. Unless the panel itself moved the address meanwhile (another gateway):
    * going back would undo that, so the entry is only unmarked in place (`replaceState`). While the panel is moving
    * away (its guard asked, `_guard`: the cause `answered` on its way) this waits a tick, for the panel's own navigation to
-   * be done.
+   * be done; with the panel's question still to be answered (`after`), a tick after its answer.
    */
-  _layerPop() {
+  _layerPop(after = null) {
     const id = this._layer, at = this._layerAt, view = this._context?.host?.ownerDocument?.defaultView;
     this._layer = null;
     if (!id || !view?.history) return;
@@ -2316,7 +2344,9 @@ export class CalibrationTab {
         view.history.replaceState(Object.keys(rest).length ? rest : null, "", view.location.href);
       } catch { /* no history */ }
     };
-    if (this._guard) setTimeout(pop, 0); else pop();
+    const later = () => setTimeout(pop, 0);
+    if (after) Promise.resolve(after).then(later, later);
+    else if (this._guard) later(); else pop();
   }
 
   _popped(event) {
@@ -2373,6 +2403,7 @@ export class CalibrationTab {
     if (this._pageView) this._pageView.check = null;
     this._mode = { kind: "wizard" };
     const { hass, t } = this._context;
+    const panel = this._context.host.getRootNode?.()?.host;
     const host = this._flowHost("wiz-cover");
     this._layerPush();
     // The covers as they are at each step: after a save, fine-tuning (C-01) shows the values just written.
@@ -2387,6 +2418,10 @@ export class CalibrationTab {
       // A start left before its first view: held until its session is cancelled (`_abandon`).
       onAbandoning: (entryId) => this._abandon(entryId, true),
       onAbandoned: (entryId) => this._abandon(entryId, false),
+      // An exit still cancelling when the wizard was closed from outside: held until it is over (`_holdExit`).
+      onExitHeld: (entryId, done) => this._holdExit(entryId, done),
+      // The panel's connection as it is now (a cancel queued for its return follows it: `followConnection`).
+      currentHass: () => panel?.hass ?? null,
       onCancelFirst: () => { if (fromPage) this._showAfter = fromPage; },
       onClose: () => this._backToList() });
   }

@@ -55,17 +55,24 @@ export async function cancelSession(hass, session) {
  * claimed back from here, and nothing said, the wizard being closed). Meanwhile Home Assistant hands the cover back by
  * itself (the session's inactivity lease).
  */
-const queuedCancels = new WeakMap();
-export function cancelWhenBack(hass, session) {
-  const connection = hass?.connection, id = session?.session_id;
-  if (!id || !session.entry_id || !session.entity_id || typeof connection?.addEventListener !== "function") return false;
-  const queued = queuedCancels.get(connection) ?? queuedCancels.set(connection, new Set()).get(connection);
-  if (queued.has(id)) return false;
+const queuedCancels = new WeakMap(), queuedAll = new Set();
+const queueOf = (connection) => queuedCancels.get(connection) ?? queuedCancels.set(connection, new Map()).get(connection);
+const listens = (hass) => typeof hass?.connection?.addEventListener === "function";
+export function cancelWhenBack(hass, session, follow = null) {
+  const id = session?.session_id;
+  // The connection it waits on: the one given, or the panel's own when that is another one (`follow`, read now and at
+  // `followConnection`).
+  const current = follow?.();
+  if (listens(current) && current.connection !== hass?.connection) hass = current;
+  if (!id || !session.entry_id || !session.entity_id || !listens(hass)) return false;
+  if (queueOf(hass.connection).has(id)) return false;
+  const queued = { id, hass, follow, send };
   let sending = false;
-  const drop = () => { connection.removeEventListener?.("ready", send); queued.delete(id); };
+  const drop = () => { queued.hass.connection.removeEventListener?.("ready", send); queueOf(queued.hass.connection).delete(id); queuedAll.delete(queued); };
   async function send() {
     if (sending) return;
     sending = true;
+    const { hass } = queued;
     try {
       const client_id = calibrationClient() || await checkedCalibrationClient();
       const live = (await hass.callWS({ type: "myhome/cover_profiles/read", entry_id: session.entry_id, entity_id: session.entity_id, client_id }))?.calibration;
@@ -80,9 +87,27 @@ export function cancelWhenBack(hass, session) {
       sending = false;
     }
   }
-  connection.addEventListener("ready", send);
-  queued.add(id);
+  hass.connection.addEventListener("ready", send);
+  queueOf(hass.connection).set(id, queued);
+  queuedAll.add(queued);
   return true;
+}
+
+/**
+ * Home Assistant's frontend keeps one connection for the page (it reconnects it, the same object), but should the panel
+ * be given another one, the cancels still queued wait on that one from now on (`follow`), never on a connection gone.
+ */
+export function followConnection() {
+  for (const queued of queuedAll) {
+    const hass = queued.follow?.(), from = queued.hass.connection;
+    if (!listens(hass) || hass.connection === from) continue;
+    from.removeEventListener?.("ready", queued.send);
+    queueOf(from).delete(queued.id);
+    if (queueOf(hass.connection).has(queued.id)) { queuedAll.delete(queued); continue; }
+    queued.hass = hass;
+    hass.connection.addEventListener("ready", queued.send);
+    queueOf(hass.connection).set(queued.id, queued);
+  }
 }
 
 /** The existing engine, with its DOM replaced by notifications to the wizard. */
@@ -274,7 +299,10 @@ export class LiveCalibrationGateway {
       if (key !== "callWS") { const value = Reflect.get(target, key); return typeof value === "function" ? value.bind(target) : value; }
       return (message, ...rest) => {
         const sent = target.callWS(message, ...rest);
-        if (message?.type === ACTION && message.action === "cancel") this._cancelAnswer = Promise.resolve(sent).then(() => true, () => false);
+        if (message?.type === ACTION && message.action === "cancel") {
+          this._cancelSettled = null;
+          this._cancelAnswer = Promise.resolve(sent).then(() => (this._cancelSettled = true), () => (this._cancelSettled = false));
+        }
         return sent;
       };
     } });
@@ -282,6 +310,9 @@ export class LiveCalibrationGateway {
 
   /** Whether Home Assistant confirmed the last cancel sent for this session (false when none was, refused or lost). */
   cancelConfirmed() { return this._cancelAnswer ?? Promise.resolve(false); }
+
+  /** The same, known now: true once confirmed, false once refused or lost, null while none was answered. */
+  cancelAnswered() { return this._cancelAnswer ? this._cancelSettled ?? null : null; }
 
   reconnect() { return this._engine.open({ ...this._base, claim: false, resume: this._engine._state }); }
 

@@ -357,7 +357,7 @@ const EXPECT = {
   "conn × c11": { sent: ["detach(keep=true)", "cover_profiles/read", "unsub:start", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In progress · waiting | Resume", phase: "confirm_closed", present: false, back: null },
   "conn × check": { sent: ["detach(keep=true)", "cover_profiles/read", "unsub:start", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In progress · waiting | Resume", phase: "opening", present: false, back: null },
   "conn × details": { sent: ["cover_profiles/read", "cover_profiles/read"], hb: 0, beat: null, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "To calibrate", phase: null, present: null, back: null },
-  "conn × exiting": { sent: ["cover_profiles/read", "cover_profiles/read", "cancel", "cover_profiles/read", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "To calibrate", phase: "cancelled", present: true, back: null },
+  "conn × exiting": { sent: ["cancel", "unsub:start", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "To calibrate", phase: "cancelled", present: true, back: null },
   "conn × firstClose": { sent: ["detach(keep=true)", "cover_profiles/read", "unsub:start", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In progress · waiting | Resume", phase: "rehoming", present: false, back: null },
   "conn × nav": { sent: ["detach(keep=true)", "cover_profiles/read", "unsub:start", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In progress · waiting | Resume", phase: "briefing", present: false, back: null },
   "conn × navC11": { sent: ["detach(keep=true)", "cover_profiles/read", "unsub:start", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In progress · waiting | Resume", phase: "confirm_closed", present: false, back: null },
@@ -423,7 +423,7 @@ const EXPECT = {
   "hidden × c11": { sent: ["detach(keep=true)", "unsub:start", "cover_profiles/read", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In progress · waiting | Resume", phase: "confirm_closed", present: false, back: null },
   "hidden × check": { sent: ["detach(keep=true)", "unsub:start", "cover_profiles/read", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In progress · waiting | Resume", phase: "opening", present: false, back: null },
   "hidden × details": { sent: ["cover_profiles/read", "cover_profiles/read"], hb: 0, beat: null, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "To calibrate", phase: null, present: null, back: null },
-  "hidden × exiting": { sent: ["cover_profiles/read", "cover_profiles/read", "cancel", "cover_profiles/read", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "To calibrate", phase: "cancelled", present: true, back: null },
+  "hidden × exiting": { sent: ["cancel", "unsub:start", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "To calibrate", phase: "cancelled", present: true, back: null },
   "hidden × firstClose": { sent: ["detach(keep=true)", "unsub:start", "cover_profiles/read", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In progress · waiting | Resume", phase: "rehoming", present: false, back: null },
   "hidden × nav": { sent: ["detach(keep=true)", "unsub:start", "cover_profiles/read", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In progress · waiting | Resume", phase: "briefing", present: false, back: null },
   "hidden × navC11": { sent: ["detach(keep=true)", "unsub:start", "cover_profiles/read", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In progress · waiting | Resume", phase: "confirm_closed", present: false, back: null },
@@ -521,7 +521,7 @@ const EXPECT = {
   "shell × c11": { sent: ["detach(keep=true)", "cover_profiles/read", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In corso · in attesa | Riprendi", phase: "confirm_closed", present: false, back: null },
   "shell × check": { sent: ["detach(keep=true)", "cover_profiles/read", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In corso · in attesa | Riprendi", phase: "opening", present: false, back: null },
   "shell × details": { sent: [], hb: 0, beat: null, where: "page", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: null, present: null, back: null },
-  "shell × exiting": { sent: ["cover_profiles/read", "cancel", "cover_profiles/read", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: "cancelled", present: true, back: null },
+  "shell × exiting": { sent: ["cancel", "unsub:start", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: "cancelled", present: true, back: null },
   "shell × firstClose": { sent: ["detach(keep=true)", "cover_profiles/read", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In corso · in attesa | Riprendi", phase: "rehoming", present: false, back: null },
   "shell × nav": { sent: ["detach(keep=true)", "cover_profiles/read", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In corso · in attesa | Riprendi", phase: "briefing", present: false, back: null },
   "shell × navC11": { sent: ["detach(keep=true)", "cover_profiles/read", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In corso · in attesa | Riprendi", phase: "confirm_closed", present: false, back: null },
@@ -569,6 +569,12 @@ const EXPECT = {
 // (a reader's «guidata da una scheda | Segui»), not «Da calibrare» until the panel's next read: `shell × c11|rest|run|
 // firstClose|check|s01|s01q|s06|reader|nav|navC11` (a `cover_profiles/read` more, the row); `shell × before|s01back|
 // exiting` (the read only: the row already right).
+//
+// The cells round 8 changed (fetta 61m). An exit that cancels still under way when a new connection, the shell rebuilt
+// or the panel hidden and shown closes the wizard: the list holds the gateway until that exit is over and only then
+// reads its session (never «Riprendi» for a session being cancelled): `conn × exiting` and `hidden × exiting` were
+// `read, read, cancel, read, unsub:start`, `shell × exiting` was `read, cancel, read, unsub:start`; now each is
+// `cancel, unsub:start, read`, the row the same.
 for (const [cause, states] of Object.entries(APPLY)) {
   describe(`cause: ${cause}`, () => { for (const state of states) cell(cause, state, EXPECT[`${cause} × ${state}`]); });
 }
