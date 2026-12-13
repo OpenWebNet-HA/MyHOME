@@ -1670,4 +1670,3 @@ def who22_speaker_address(zone: str) -> str | None:
     if len(zone) == 2 and _is_ascii_uint(zone) and zone != "00":
         return f"3#{zone[0]}#{zone[1]}"
     return None
-

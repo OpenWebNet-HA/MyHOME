@@ -1559,8 +1559,10 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                 old_env = self._matrix_environment()
                 self._who22_output_area = learned_area
                 new_env = self._matrix_environment()
-                if new_env != old_env and (pool := self._get_pool()) is not None:
-                    pool.update_zone_environment(self.entity_id, new_env)
+                if new_env != old_env:
+                    self._confirmed_hw_source = None
+                    if (pool := self._get_pool()) is not None:
+                        pool.update_zone_environment(self.entity_id, new_env)
         # Parse matrix routing events (e.g. 121 -> route the amplifiers of
         # environment 2 to source 1). These come from wall panels or
         # scenarios.
@@ -1674,9 +1676,16 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                 self._parked = False
                 self._selected_source_while_off = None
                 self._attr_state = MediaPlayerState.ON
+                is_who22_status_reply = (
+                    str(getattr(message, "who", "")) == "22"
+                    and getattr(message, "dimension", None) == 12
+                )
+                is_fallback_echo = self._is_fallback_area_echo(message)
                 physical_activation = (
                     not self._turning_off
                     and not self._announcing
+                    and not is_who22_status_reply
+                    and not is_fallback_echo
                     and (
                         is_volume_rocker_up(message)
                         or (was_status_seen and was_off_or_parked and not self._is_wake_echo())
