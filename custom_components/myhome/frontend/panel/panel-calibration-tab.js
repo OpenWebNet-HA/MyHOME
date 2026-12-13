@@ -20,6 +20,29 @@ const SHEET_OUT_MS = 220;
 let layerCount = 0;
 // Every showing of a Calibration tab on this page (a panel drawn again shows a new one): `_away` reads it.
 let shownCount = 0;
+/**
+ * Why the tab closes, when the panel or Home Assistant closes it (never the user's own ways out of the wizard: those
+ * are the wizard's `EXITS`). One cause per clear or showing, told by `_cause` from the only signals the tab has, and
+ * what the wizard then does with this tab's own open session: `keep`, the `detach` with `keep` (kept to resume, 10
+ * minutes at most); otherwise let go (a plain `detach`), unless the user chose to keep it («Esci e riprendi dopo»,
+ * «Torna all'elenco»). Whatever the cause, an exit already under way decides (the wizard's `EXITS.exiting`), and a
+ * reader only stops following.
+ * - `answered`: the panel moves on inside itself after asking the tab (`setBeforeLeave`): another tab, a category,
+ *   the bus monitor, a link.
+ * - `gateways`: the tab shown with other gateways (one chosen in the panel, by its menu or by Back/Forward).
+ * - `restart`: cleared without asking, still on the page: the panel's own restart (a new connection), or nothing left
+ *   to show.
+ * - `shell`: the same gateways in a new element (the shell rebuilt: another language).
+ * - `leaving`: the element removed, or the address on another page: a tick later (`away`), Home Assistant's other page
+ *   or the panel drawn again on its own (the `page` and `redraw` columns of `EXITS`).
+ */
+const CAUSES = {
+  answered: { keep: false },
+  gateways: { keep: true },
+  restart: { keep: true },
+  shell: { keep: true },
+  leaving: { keep: true },
+};
 /** The page of Home Assistant an element's document is on: the address's first segment (the panel's own, or another). */
 const pageOf = (element) => element?.ownerDocument?.defaultView?.location?.pathname.split("/")[1] ?? "";
 /**
@@ -370,16 +393,42 @@ export class CalibrationTab {
   useWizard(wizard) { this._wizard?.close(); this._wizard = wizard; }
 
   /**
-   * `keep`: the panel shown again (a new connection, other gateways), not left: an open session stays as it is. So is
-   * a clear the user never asked for: every way out of the panel asks its guard first (`_panelMoving`), while a new
-   * connection clears the tab with no question (the panel's own restart).
+   * Why the tab is cleared or shown again: one cause (`CAUSES`), from what the tab can see. Its guard asked
+   * (`_guard`); the element and the address (`_away`); for a showing (`showing`), the page it is on, the gateways and
+   * the connection, and the element. Null: a showing that closes nothing.
    */
-  clear({ keep = false } = {}) {
-    const asked = this._panelMoving;
+  _cause(showing = null) {
+    const cause = (name, away = null) => ({ name, ...CAUSES[name], away });
+    if (showing) {
+      // A showing on another page is Home Assistant's way out of the panel (the address written first,
+      // `location-changed`, the element removed after): decided a tick later, as for that page.
+      const { context, at, changed } = showing;
+      if (at != null && pageOf(context.host) !== at) {
+        const host = context.host, shows = shownCount;
+        return cause("leaving", () => shownCount === shows && pageOf(host) !== at);
+      }
+      if (changed) return this._context ? cause("gateways") : null;
+      return this._context && this._context.host !== context.host ? cause("shell") : null;
+    }
+    const away = this._away();
+    if (away) return cause("leaving", away);
+    // Every way out of the panel asks the tab first; a clear it never asked for is the panel's own restart.
+    return cause(this._guard ? "answered" : "restart");
+  }
+
+  /** The wizard closed for `cause`, once whatever closes it (a showing, then its own clear). */
+  _closeWizard(cause) {
+    if (!cause || cause.closed) return;
+    cause.closed = true;
+    this._wizard?.close({ cause });
+  }
+
+  /** The tab emptied (the panel moved away, or shows it again from scratch: `cause`, otherwise told here). */
+  clear({ cause = this._cause() } = {}) {
     this._context?.setBeforeLeave?.(null);
     // The tab cleared: the panel's navigation is done (another tab keeps the address; another page has its own entry),
     // so the flow's entry goes now, as always (`_layerPop`).
-    this._panelMoving = false;
+    this._guard = null;
     // One teardown for what the tab hung on the window and on a docked view.
     this._windowOff?.(); this._windowOff = null;
     // A wizard asked for before the tab was cleared never opens later by surprise.
@@ -392,7 +441,7 @@ export class CalibrationTab {
     this._closeDialog();
     for (const unsubscribe of this._unsubs.splice(0)) Promise.resolve(unsubscribe()).catch(() => {});
     this._calibration.close();
-    this._wizard?.close({ away: this._away(), keep: keep || !asked });
+    this._closeWizard(cause);
     this._rows.clear();
     this._page = null;
     this._assign = null;
@@ -422,30 +471,29 @@ export class CalibrationTab {
   }
 
   show(context) {
-    // The page shown last, read before it moves on: a showing on another page is Home Assistant's way out of the
-    // panel (the address written first, `location-changed`, the element removed after). The wizard leaves as for
-    // that page (`_away`), whether or not the gateways shown change.
+    // The page shown last, read before it moves on (`_cause`).
     const at = this._shownAt;
     shownCount++;
     this._shownAt = pageOf(context.host);
-    if (at != null && this._shownAt !== at && this._mode.kind === "wizard" && this._context) {
-      const host = context.host, shows = shownCount;
-      this._leaveFlow();
-      this._wizard?.close({ away: () => shownCount === shows && pageOf(host) !== at });
-    }
     const key = JSON.stringify(context.gateways.map((entry) => entry.entry_id).sort());
     const changed = key !== this._key || context.hass.connection !== this._context?.hass.connection;
+    const cause = this._cause({ context, at, changed });
+    // On its way to another page the wizard leaves first, whether or not the gateways shown change.
+    if (cause?.name === "leaving" && this._mode.kind === "wizard" && this._context) {
+      this._leaveFlow();
+      this._closeWizard(cause);
+    }
     // A wizard asked for just before this showing (the profile dialog's «New guided measurement») survives the
     // showing's own reset when its gateway is among the ones shown; any other clear forgets it.
     const pending = this._pendingWizard, cover = this._pendingCover;
-    if (changed) this.clear({ keep: true });
+    if (changed) this.clear({ cause });
     if (pending && context.gateways.some((entry) => entry.entry_id === pending.entryId)) this._pendingWizard = pending;
     // So does a cover's card asked for by another tab (`requestCover`).
     if (cover && context.gateways.some((entry) => entry.entry_id === cover.entryId)) this._pendingCover = cover;
     if (!changed && this._context && this._context.host !== context.host) {
       // A rebuilt shell gives a new element: whatever the old one showed is closed, as on any exit (its dialog too).
       this._calibration.close();
-      this._wizard?.close({ keep: true });
+      this._closeWizard(cause);
       this._leaveFlow();
     }
     this._context = context;
@@ -455,12 +503,13 @@ export class CalibrationTab {
     context.setBeforeLeave?.(() => {
       if (this._mode.kind !== "wizard") return null;
       const asked = this._wizard?.beforeLeave?.() || null;
-      // The panel moves away (now, or once the wizard lets it): the flow's history entry goes after the panel's own
-      // navigation, never undoing it (`_layerPop`). Only for that navigation: a tick after it (or at once when the
-      // wizard keeps the panel here) the flag is down again.
-      this._panelMoving = true;
-      const settled = () => setTimeout(() => { this._panelMoving = false; }, 0);
-      if (asked) Promise.resolve(asked).then((leave) => { if (leave) settled(); else this._panelMoving = false; }, () => { this._panelMoving = false; });
+      // The panel moves away (now, or once the wizard lets it): `_guard` says it was asked ("asked", its answer pending)
+      // and let go ("yes"), for `_cause` and for the flow's history entry, which goes after the panel's own navigation,
+      // never undoing it (`_layerPop`). Only for that navigation: a tick after it (or at once when the wizard keeps the
+      // panel here) it is down again.
+      this._guard = asked ? "asked" : "yes";
+      const settled = () => setTimeout(() => { this._guard = null; }, 0);
+      if (asked) Promise.resolve(asked).then((leave) => { if (leave) { this._guard = "yes"; settled(); } else this._guard = null; }, () => { this._guard = null; });
       else settled();
       return asked;
     });
@@ -2242,7 +2291,8 @@ export class CalibrationTab {
   /**
    * The entry goes: Back to the one before it. Unless the panel itself moved the address meanwhile (another gateway):
    * going back would undo that, so the entry is only unmarked in place (`replaceState`). While the panel is moving
-   * away (its guard asked, `_panelMoving`) this waits a tick, for the panel's own navigation to be done.
+   * away (its guard asked, `_guard`: the cause `answered` on its way) this waits a tick, for the panel's own navigation to
+   * be done.
    */
   _layerPop() {
     const id = this._layer, at = this._layerAt, view = this._context?.host?.ownerDocument?.defaultView;
@@ -2258,7 +2308,7 @@ export class CalibrationTab {
         view.history.replaceState(Object.keys(rest).length ? rest : null, "", view.location.href);
       } catch { /* no history */ }
     };
-    if (this._panelMoving) setTimeout(pop, 0); else pop();
+    if (this._guard) setTimeout(pop, 0); else pop();
   }
 
   _popped(event) {

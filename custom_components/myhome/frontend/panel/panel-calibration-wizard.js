@@ -86,13 +86,14 @@ export class CalibrationWizard {
   }
 
   /**
-   * `away`: the panel's element removed from the page, with a check for a tick later of whether that was the way to
-   * another page of Home Assistant (the tab's `_away`): what then follows is `EXITS`' `page` and `redraw` (`closeAway`).
-   * `keep`: the panel drawn again or given a new connection, never a way out: the session stays as it is. Whatever
-   * closes the wizard from outside (not its own end, `ended`) while an exit is under way, that exit decides: it
-   * cancels (its Stop and its cancel waited for, a cancel sent if none was yet).
+   * `ended`: the wizard's own end. Otherwise `cause`, why the tab closes it from outside (the tab's `CAUSES`, told
+   * once by `_cause`): `keep`, its own open session kept to resume; `away`, the element removed or the address on
+   * another page, with a check for a tick later of whether that was the way to another page of Home Assistant: what
+   * then follows is `EXITS`' `page` and `redraw` (`closeAway`). Whatever closes the wizard from outside while an exit is
+   * under way, that exit decides: it cancels (its Stop and its cancel waited for, a cancel sent if none was yet).
    */
-  close({ away = null, keep = false, ended = false } = {}) {
+  close({ cause = null, ended = false } = {}) {
+    const away = cause?.away ?? null;
     // Read before anything is let go; a state that cannot be read lets go as before.
     let state = null;
     try { state = (away || (!ended && this._exiting)) && this._root ? this._exitState("tab") : null; } catch { state = null; }
@@ -135,7 +136,7 @@ export class CalibrationWizard {
     // session already over is let go as before.
     const gateway = this._gateway, view = gateway?.view, owned = !!gateway && !gateway.preview && !!view && !view.read_only
       && !["saved", "cancelled", "expired"].includes(view.phase) && !gateway.status?.expired;
-    const held = !!gateway && this._keepToResume === gateway, resumable = owned && (held || keep || !!away);
+    const held = !!gateway && this._keepToResume === gateway, resumable = owned && (held || !!cause?.keep);
     this._gateway = null;
     this._keepToResume = null;
     if (row?.page && (gateway || homing) && !held) {
