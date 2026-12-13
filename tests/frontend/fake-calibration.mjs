@@ -60,12 +60,19 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
   // Presence as Home Assistant keeps it (`present`): the owner's heartbeat, verb or claim renews it (`seenAt`, its
   // `owner_seen`); its `detach` that keeps the session ends it at once (`leftAt`, its `left_at`); its subscription ended
   // without a `detach` (a closed tab, a lost socket) lets it lapse `PRESENCE_SECONDS` after its last heartbeat
-  // (`lapsesAt`). While it reads, the panel's own heartbeats are taken as sent, every `HEARTBEAT_SECONDS` from the last
-  // one seen: its last heartbeat is the last of those before it stops reading. `touchedAt`: the last step (`touch`).
-  let lapsesAt = null, touchedAt = 0, seenAt = 0, leftAt = -Infinity;
+  // (`lapsesAt`). While it reads, the panel's own heartbeats are taken as sent, every `HEARTBEAT_SECONDS` from its
+  // subscription (its `setInterval`) or from the last heartbeat that arrived (`beatFrom`): a verb renews the presence
+  // (`seenAt`) but moves no beat. Its last heartbeat is the last of those before it stops reading. `touchedAt`: the last
+  // step (`touch`).
+  let lapsesAt = null, touchedAt = 0, seenAt = 0, leftAt = -Infinity, beatFrom = 0;
   const present = () => ownerPresent && !(lapsesAt != null && clock >= lapsesAt);
   const seen = () => { ownerPresent = true; lapsesAt = null; seenAt = clock; };
-  const lastBeat = () => seenAt + Math.floor((clock - seenAt) / HEARTBEAT_SECONDS) * HEARTBEAT_SECONDS;
+  const beat = () => { seen(); beatFrom = clock; };
+  const lastBeat = () => (clock - beatFrom >= HEARTBEAT_SECONDS ? beatFrom + Math.floor((clock - beatFrom) / HEARTBEAT_SECONDS) * HEARTBEAT_SECONDS : -Infinity);
+  // Home Assistant's `owner_seen` when the panel stops reading: its last heartbeat (taken as sent) or its last verb.
+  const lastSeen = () => Math.max(seenAt, lastBeat());
+  // As `seconds_left`: always to the tenth of a second.
+  const tenth = (seconds) => Math.round(seconds * 10) / 10;
   /**
    * As Home Assistant's lease (`touch`) and `watch_absence`: a moved session ends `MOVED_LEASE_SECONDS` after its last
    * step, its owner present or not; one that has not moved `IDLE_LEASE_SECONDS` after it, or, without its owner,
@@ -85,16 +92,19 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
    */
   const times = () => {
     const lease = session._moved ? MOVED_LEASE_SECONDS : IDLE_LEASE_SECONDS, leaseEnd = touchedAt + lease;
+    // A session that ended is never absent (`absent`): its lease, as Home Assistant's view.
+    if (["cancelled", "saved"].includes(session.phase)) return { recovery_seconds: lease, idle_expires_at: null, expires_in_seconds: null, held_if_left_seconds: null };
     const absenceFirst = !session._moved && !present() && Math.max(touchedAt, leftAt, lapsesAt ?? -Infinity) + ABSENT_LEASE_SECONDS < leaseEnd;
     const recovery_seconds = absenceFirst ? ABSENT_LEASE_SECONDS : lease;
-    if (["cancelled", "saved"].includes(session.phase)) return { recovery_seconds, idle_expires_at: null, expires_in_seconds: null, held_if_left_seconds: null };
     const left = Math.max(dueAt() - clock, 0);
-    return { recovery_seconds, idle_expires_at: new Date(Date.now() + left * 1000).toISOString(), expires_in_seconds: left,
-      held_if_left_seconds: Math.max(Math.min(ABSENT_LEASE_SECONDS, leaseEnd - clock), 0) };
+    return { recovery_seconds, idle_expires_at: new Date(Date.now() + left * 1000).toISOString(), expires_in_seconds: tenth(left),
+      held_if_left_seconds: tenth(Math.max(Math.min(ABSENT_LEASE_SECONDS, leaseEnd - clock), 0)) };
   };
   const expireIfDue = () => {
     if (!session || ["cancelled", "saved"].includes(session.phase) || clock < dueAt()) return;
-    Object.assign(session, { phase: "cancelled", reason: "expired" }); session.sequence += 1;
+    // `close`: its `interrupt` emits (not for a session no longer active: interrupted), then `close` emits.
+    session.sequence += session.phase === "interrupted" ? 1 : 2;
+    Object.assign(session, { phase: "cancelled", reason: "expired" });
     listener?.(backend.view());
     // As Home Assistant (`close` and `release`): the lists learn of it at once.
     backend.sessionEvent();
@@ -109,7 +119,8 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
       return { ...times(), ...public_, elapsed: _started == null ? null : Math.round((clock - _started) * 100) / 100,
         owner, read_only: !owner, attachment: "attachment-1", attached: true, owner_present: present(), recoverable: !["saved", "cancelled"].includes(session.phase), ...extra };
     },
-    emit() { if (session.mode === "geometry") refresh(); noteMoved(); session.sequence += 1; touchedAt = clock; listener?.(backend.view()); },
+    // As Home Assistant's `emit`: the sequence and the lease move, every reader gets the view, the lists learn of it.
+    emit() { if (session.mode === "geometry") refresh(); noteMoved(); session.sequence += 1; touchedAt = clock; listener?.(backend.view()); backend.sessionEvent(); },
     /** The bus confirms the movement asked by `next`, `open` or `close` (`open` in `confirm_lift`: the lift-off run). */
     started() {
       session.phase = { starting_open: "opening", starting_lift: "lifting" }[session.phase] ?? "closing";
@@ -142,7 +153,7 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
     },
     /** Another device claims the session: this client only reads it from now on. A claim is a transition (Home
      * Assistant's `emit`: the sequence moves, the lease runs from it), its new owner present. */
-    takenElsewhere() { owner = false; seen(); session.sequence += 1; touchedAt = clock; listener?.(backend.view()); },
+    takenElsewhere() { owner = false; seen(); session.sequence += 1; touchedAt = clock; listener?.(backend.view()); backend.sessionEvent(); },
     /** Another tab presses Stop: the session ends and every subscriber gets the view. */
     stopFromElsewhere() { session.phase = "interrupted"; session.reason = "stopped"; session._started = null; forgetTap(); backend.emit(); },
     interrupt(reason) {
@@ -393,8 +404,10 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
       const closing = session.values.closing_time;
       if (!(lift < session.values.opening_time && lift < closing)) {
         Object.assign(session, { phase: "reclosing", back_stage: "stopping", _started: null, reclose_seconds: back(lift), reason: "lift_not_shorter", _after_reclose: "confirm_lift" });
-        session.sequence += 1;
+        // Home Assistant's `emit` before the refusal: a transition (the lease runs from it, the lists learn of it).
+        session.sequence += 1; touchedAt = clock;
         listener?.(backend.view());
+        backend.sessionEvent();
         throw Object.assign(new Error("lift"), { code: "lift_not_shorter" });
       }
       Object.assign(session, { phase: "review", _started: null, samples: { lift }, lift_taken: true, reclose_seconds: null });
@@ -449,8 +462,15 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
       subscribeEvents: async () => () => {},
       subscribeMessage: async (callback, message) => {
         subscriptions.push(message);
+        const before = session?.sequence;
         if (message.type === "myhome/cover_profiles/subscribe") { profilesListener = callback; return () => {}; }
-        if (message.type === "myhome/cover_calibration/start") {
+        // As Home Assistant's `replay`: a start that names its session (pinned once the connection drops) reads it while
+        // it is open, the same cover; an ended session, or another one, is `calibration_expired`, never a new session.
+        const replayed = message.type === "myhome/cover_calibration/start" && "session_id" in message;
+        if (replayed && (!session || session.session_id !== message.session_id || ["cancelled", "saved"].includes(session.phase)
+          || session.entity_id !== message.entity_id)) throw Object.assign(new Error("expired"), { code: "calibration_expired" });
+        if (replayed) { /* read only: nothing starts, nothing moves */ }
+        else if (message.type === "myhome/cover_calibration/start") {
           // As in Home Assistant, a start without `mode` is the guided measurement.
           session = message.mode === "geometry" ? startGeometry(message) : startGuided(message);
           if (message.origin) session.origin = message.origin;
@@ -462,7 +482,10 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
             mode: "automatic", phase: "confirm_automatic", reason: null, values: {}, stop_requested: false, save_modes: ["new"], run_index: 0,
             cover_index: 0, results: [], targets: message.entity_ids.map((entity_id) => ({ entity_id })), _started: null };
         } else if (message.type === "myhome/cover_calibration/resume") {
-          if (!session || session.session_id !== message.session_id) throw Object.assign(new Error("expired"), { code: "calibration_expired" });
+          // As Home Assistant (`ws_resume`): a session that ended (expired, cancelled, «left», saved) is no longer there.
+          if (!session || session.session_id !== message.session_id || ["cancelled", "saved"].includes(session.phase)) {
+            throw Object.assign(new Error("expired"), { code: "calibration_expired" });
+          }
           // As Home Assistant: a claim drops the previous owner's screen (readers wait for the new
           // owner's first `show`), so the new owner never finds it in its own first view.
           // A claim that changes the owner makes it present (`attach`) and is a transition (`emit`: the sequence moves,
@@ -470,15 +493,22 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
           // or a verb makes it present).
           if (message.claim && !owner && message.sequence === session.sequence) { owner = true; delete session.screen; seen(); session.sequence += 1; touchedAt = clock; }
         } else throw new Error(`Unexpected subscription ${message.type}`);
-        if (message.type !== "myhome/cover_calibration/resume") { seen(); touchedAt = clock; }
+        // A new session's first view is a transition (`announce`: `emit`); a resume or a replay only reads, unless its
+        // claim took the session (`emit` too).
+        const claimed = message.type === "myhome/cover_calibration/resume" && message.claim && session.sequence !== before;
+        const fresh = !replayed && message.type !== "myhome/cover_calibration/resume";
+        if (fresh) { seen(); touchedAt = clock; }
+        // The panel's heartbeats count from its subscription (`setInterval` in `open`).
+        beatFrom = clock;
         listener = callback; attached = true;
         callback(backend.view());
+        if (fresh || claimed) backend.sessionEvent();
         // Its subscription ended without a `detach` (`drop`): the attachment goes, the owner's presence lapses later,
         // counted from its last heartbeat (the panel's own taken as sent while it read).
         return () => {
           if (listener !== callback) return;
           listener = null; attached = false;
-          if (owner && present()) lapsesAt = lastBeat() + PRESENCE_SECONDS;
+          if (owner && present()) lapsesAt = lastSeen() + PRESENCE_SECONDS;
         };
       },
     },
@@ -489,7 +519,7 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
       if (message.type === "myhome/cover_profiles/read") {
         // As Home Assistant, the reader learns only whether it owns the session itself (with its client_id).
         const live = session && !["saved", "cancelled"].includes(session.phase)
-          ? { ...backend.view(), owner: false, read_only: true, ...(message.client_id ? { client_owner: owner } : {}) } : null;
+          ? { ...backend.view(), owner: false, read_only: true, attached: present(), ...(message.client_id ? { client_owner: owner } : {}) } : null;
         if (live) delete live.attachment;
         return { revision: overview.revision, calibration: live };
       }
@@ -500,7 +530,7 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
           throw Object.assign(new Error("expired"), { code: "calibration_expired" });
         }
         // The owner's heartbeat renews its presence, never the lease.
-        if (action === "heartbeat") { if (owner) seen(); return backend.view(); }
+        if (action === "heartbeat") { if (owner) beat(); return backend.view(); }
         // As Home Assistant: every verb but Stop (and the reading ones) belongs to the owner.
         if (!owner && !["stop", "detach"].includes(action)) throw Object.assign(new Error("owned"), { code: "calibration_owned" });
         // The owner's verb renews its presence, refused or not (`perform`); only an accepted one renews the lease (below).
@@ -509,16 +539,17 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
         // measurement (the check to be done again). Before anything moved (briefing, reading) the check before it stays.
         if (action === "stop" && checking()) {
           leaveCheck("stopped", ["briefing", "reading"].includes(session.phase));
-          session.stop_requested = true; session.sequence += 1; return backend.view();
+          session.stop_requested = true; session.sequence += 1; backend.sessionEvent(); return backend.view();
         }
         // As Home Assistant (`action`): in review and in a pause the measurements stay, and so does the phase.
         // An interrupted session is no longer active: its reason stays (`interrupt` does nothing there). Every Stop is
         // queued (`queue_stop`): `stop_requested`.
         if (action === "stop") {
           if (!["review", "paused", "interrupted"].includes(session.phase)) { session.phase = "interrupted"; session.reason = "stopped"; forgetTap(); }
-          session.stop_requested = true; session.sequence += 1; return backend.view();
+          session.stop_requested = true; session.sequence += 1; backend.sessionEvent(); return backend.view();
         }
-        if (action === "cancel") { session.phase = "cancelled"; session.reason = "cancelled"; session.sequence += 1; return backend.view(); }
+        // `close` and `release`: the lists learn of it (`notify_list`).
+        if (action === "cancel") { session.phase = "cancelled"; session.reason = "cancelled"; session.sequence += 1; backend.sessionEvent(); return backend.view(); }
         if (action === "detach" && message.keep) {
           // As Home Assistant's `keep` («Esci e riprendi dopo» and every way out that keeps the session to resume): it
           // stops reading, the owner absent at once, and the session never ends here: before a movement it expires
@@ -541,7 +572,12 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
           if (owner && (["interrupted", "cancelled", "saved"].includes(session.phase) || (!session._moved && safe.includes(session.phase)))
             && !["cancelled", "saved"].includes(session.phase)) {
             Object.assign(session, { phase: "cancelled", reason: "left" }); session.sequence += 1;
-          } else if (owner && !["cancelled", "saved"].includes(session.phase)) { ownerPresent = false; lapsesAt = null; leftAt = clock; }
+            backend.sessionEvent();
+          } else if (owner && !["cancelled", "saved"].includes(session.phase)) {
+            // Kept, the owner away at once: the lists learn of it (`notify_list`).
+            ownerPresent = false; lapsesAt = null; leftAt = clock;
+            backend.sessionEvent();
+          }
           return backend.view({ attached: false });
         }
         // The owner's screen, published to readers without a transition.
@@ -585,6 +621,7 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
             if (session.samples.lift >= Math.min(session.values.opening_time, session.values.closing_time)) throw Object.assign(new Error("lift"), { code: "lift_not_shorter" });
           }
           session.phase = "saved"; session.saved = { save_mode: message.save_mode, name: message.name }; session.sequence += 1;
+          backend.sessionEvent();
           // As Home Assistant's `save_measurement` / `save_geometry`: a shared save names the profile the cover follows.
           if (message.save_mode === "shared") {
             const followed = overview.covers.find((item) => item.entity_id === session.entity_id)?.profile_id;
@@ -616,6 +653,7 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
           // As Home Assistant's `queue_move`: the session has moved from here on.
           noteMoved(); noteQueued();
           session.sequence += 1;
+          backend.sessionEvent();
           return backend.view();
         }
         const before = session.phase;
@@ -623,6 +661,7 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
         refresh();
         noteMoved(); noteQueued();
         session.sequence += 1;
+        backend.sessionEvent();
         if (session.phase === "rehoming" && before !== "rehoming") session._back_sequence = session.sequence;
         const result = backend.view();
         // The answer reaches the caller first; other subscribers get the same view.

@@ -317,6 +317,7 @@ test("fake: the owner's detach with keep tells the lists at once, before its ans
   const events = [];
   await backend.hass.connection.subscribeMessage((event) => events.push(event.kind), { type: "myhome/cover_profiles/subscribe", entry_id: "one" });
   await started(backend, { entity_id: "cover.living_one", slats: false });
+  events.length = 0;
   const request = act(backend, "detach", { keep: true });
   assert.deepEqual(events, ["session"], "told before the answer arrives");
   await request;
@@ -467,4 +468,153 @@ test("fake: a claim against a sequence that moved on only reads; against the cur
   assert.deepEqual([backend.view().owner, backend.session.sequence], [false, old + 1], "an old sequence: still a reader");
   await resume(backend.session.sequence);
   assert.deepEqual([backend.view().owner, backend.session.sequence], [true, old + 2], "the current one: taken back");
+});
+
+// `ws_resume`: a session that ended (expired, cancelled, «left», saved) is no longer the store's: `calibration_expired`.
+const resumeOf = (backend, extra = {}) => backend.hass.connection.subscribeMessage(() => {}, { type: "myhome/cover_calibration/resume",
+  entry_id: "one", session_id: "session-1", client_id: "tab-1", ...extra });
+for (const [name, end] of [
+  ["expired", async (backend) => { await act(backend, "detach", { keep: true }); backend.tick(600); }],
+  ["cancelled", (backend) => act(backend, "cancel")],
+  ["left", (backend) => act(backend, "detach")],
+  ["saved", async (backend) => { await act(backend, "open"); backend.started(); backend.tick(22); await act(backend, "endpoint");
+    await act(backend, "close"); backend.started(); backend.tick(21); await act(backend, "endpoint"); await act(backend, "save", { save_mode: "new", name: "x" }); }],
+]) {
+  test(`fake: a resume of a session ${name} is refused as expired, as Home Assistant's \`ws_resume\``, async () => {
+    const backend = createFakeBackend();
+    await started(backend, { entity_id: "cover.living_one", slats: false });
+    await end(backend);
+    assert.equal(backend.session.phase, name === "saved" ? "saved" : "cancelled");
+    await assert.rejects(resumeOf(backend), { code: "calibration_expired" });
+    await assert.rejects(resumeOf(backend, { claim: true, sequence: backend.session.sequence }), { code: "calibration_expired" });
+  });
+}
+
+// `replay`: a start that names its session (`session_id`, pinned once the connection drops) reads that session while it
+// is open and never starts another one; an ended session, or another one, is `calibration_expired`.
+test("fake: a start that names its session reads it while open, and is refused as expired once it ended or for another one", async () => {
+  const backend = createFakeBackend();
+  await started(backend, { entity_id: "cover.living_one", slats: false });
+  await act(backend, "open"); backend.started(); backend.tick(22); await act(backend, "endpoint");
+  const sequence = backend.session.sequence, phase = backend.session.phase;
+  const views = await started(backend, { entity_id: "cover.living_one", slats: false, session_id: "session-1" });
+  assert.deepEqual([views.at(-1).phase, backend.session.sequence, backend.session.values.opening_time], [phase, sequence, 22], "the same session, read");
+  await assert.rejects(started(backend, { entity_id: "cover.living_one", slats: false, session_id: "session-2" }), { code: "calibration_expired" });
+  await act(backend, "cancel");
+  await assert.rejects(started(backend, { entity_id: "cover.living_one", slats: false, session_id: "session-1" }), { code: "calibration_expired" });
+  assert.equal(backend.session.phase, "cancelled", "never another session");
+});
+
+// `emit`, `close` and `release` (`notify_list`): the lists hear of every transition: the start, a step (a verb, the bus),
+// a claim, the owner's cancel and «left», and a plain `detach` that keeps a moved session (its owner away at once).
+test("fake: the lists hear of every transition, as Home Assistant's `notify_list`", async () => {
+  const backend = createFakeBackend();
+  const events = [];
+  await backend.hass.connection.subscribeMessage((event) => events.push(event.kind), { type: "myhome/cover_profiles/subscribe", entry_id: "one" });
+  const told = async (what, run) => { events.length = 0; await run(); assert.deepEqual(events, ["session"], what); };
+  await told("start", () => started(backend, { entity_id: "cover.living_one", slats: false }));
+  await told("a verb", () => act(backend, "open"));
+  await told("the bus", () => backend.started());
+  backend.tick(22);
+  await told("an endpoint", () => act(backend, "endpoint"));
+  events.length = 0;
+  await act(backend, "heartbeat");
+  assert.deepEqual(events, [], "a heartbeat is no transition");
+  backend.takenElsewhere();
+  await told("a claim", () => resumeOf(backend, { claim: true, sequence: backend.session.sequence }));
+  await told("a plain detach keeping a moved session", () => act(backend, "detach"));
+  for (const [name, end] of [["cancel", (b) => act(b, "cancel")], ["left", (b) => act(b, "detach")]]) {
+    const other = createFakeBackend(), heard = [];
+    await other.hass.connection.subscribeMessage((event) => heard.push(event.kind), { type: "myhome/cover_profiles/subscribe", entry_id: "one" });
+    await started(other, { entity_id: "cover.living_one", slats: false });
+    heard.length = 0;
+    await end(other);
+    assert.deepEqual([other.session.phase, heard], ["cancelled", ["session"]], name);
+  }
+});
+
+// The panel's heartbeat interval starts at its subscription (`open`'s `setInterval`): a verb renews the owner's presence
+// but moves no beat. Subscribed at 0, a verb at 10, the tab closed at 24: its last beat at 15, lapsed at 60, ended at 660.
+test("fake: the lapse counts from the panel's own beat cadence, anchored to its subscription, not to a verb", async () => {
+  const backend = createFakeBackend();
+  const unsubscribe = await backend.hass.connection.subscribeMessage(() => {}, { type: "myhome/cover_calibration/start", entry_id: "one",
+    entity_id: "cover.living_one", revision: 7, client_id: "tab-1", slats: false });
+  backend.tick(10); await act(backend, "repeat").catch(() => {});
+  backend.tick(14); unsubscribe();
+  backend.tick(60 - 24 - 1);
+  assert.equal(backend.view().owner_present, true, "59: still present (the beat at 15)");
+  backend.tick(1);
+  assert.equal(backend.view().owner_present, false);
+  backend.tick(599);
+  assert.equal(backend.session.phase, "confirm_closed", "659: still held");
+  backend.tick(1);
+  assert.deepEqual([backend.session.phase, backend.session.reason], ["cancelled", "expired"]);
+});
+
+test("fake: a verb after the last beat still counts for the owner's presence", async () => {
+  const backend = createFakeBackend();
+  const unsubscribe = await backend.hass.connection.subscribeMessage(() => {}, { type: "myhome/cover_calibration/start", entry_id: "one",
+    entity_id: "cover.living_one", revision: 7, client_id: "tab-1", slats: false });
+  backend.tick(20); await act(backend, "repeat").catch(() => {});
+  backend.tick(5); unsubscribe();
+  backend.tick(64 - 25);
+  assert.equal(backend.view().owner_present, true, "64: present (the verb at 20)");
+  backend.tick(1);
+  assert.equal(backend.view().owner_present, false, "65: lapsed");
+});
+
+// `seconds_left`: always a float to the tenth.
+test("fake: the view's seconds are rounded to the tenth, as Home Assistant's", async () => {
+  const backend = createFakeBackend();
+  await started(backend, { entity_id: "cover.living_one", slats: false });
+  backend.tick(0.123456);
+  const view = backend.view();
+  assert.deepEqual([view.expires_in_seconds, view.held_if_left_seconds], [1799.9, 600]);
+  backend.tick(1500.05);
+  assert.deepEqual([backend.view().expires_in_seconds, backend.view().held_if_left_seconds], [299.8, 299.8]);
+});
+
+// A closed session is never absent (`absent`): its `recovery_seconds` is its lease, as Home Assistant's view.
+test("fake: the view of a session that ended gives its lease as `recovery_seconds`, never the 10 minutes of an absence", async () => {
+  const backend = createFakeBackend();
+  await started(backend, { entity_id: "cover.living_one", slats: false });
+  await act(backend, "detach", { keep: true });
+  assert.equal(backend.view().recovery_seconds, 600, "held without its owner");
+  backend.tick(600);
+  assert.deepEqual([backend.view().phase, backend.view().recovery_seconds], ["cancelled", 1800]);
+});
+
+// The lift-off refused (`lift_not_shorter`): Home Assistant's `emit` before the refusal touches the lease.
+test("fake: a lift-off refused as not shorter is a transition: the lease runs from it", async () => {
+  const backend = createFakeBackend();
+  await started(backend, { entity_id: "cover.living_one", slats: true });
+  await act(backend, "open"); backend.started(); backend.tick(10); await act(backend, "endpoint");
+  await act(backend, "close"); backend.started(); backend.tick(10); await act(backend, "endpoint");
+  await act(backend, "open"); backend.started();
+  backend.tick(30);
+  await assert.rejects(act(backend, "lift"), { code: "lift_not_shorter" });
+  assert.equal(backend.view().expires_in_seconds, 600, "10 minutes from the refusal");
+});
+
+// `expire` → `close`: `interrupt` emits, then `close` emits: the sequence moves by two (one for an interrupted session).
+test("fake: an expiry moves the sequence by two, one for a session already interrupted", async () => {
+  for (const [interrupted, by] of [[false, 2], [true, 1]]) {
+    const backend = createFakeBackend();
+    await started(backend, { entity_id: "cover.living_one", slats: false });
+    if (interrupted) { await act(backend, "open"); backend.started(); await act(backend, "stop"); }
+    await act(backend, "detach", { keep: true });
+    const sequence = backend.session.sequence;
+    backend.tick(1800);
+    assert.deepEqual([backend.session.reason, backend.session.sequence - sequence], ["expired", by], `interrupted: ${interrupted}`);
+  }
+});
+
+// `read_profile`: the view without a subscriber's overlay: `attached` is whether its owner is present.
+test("fake: a read says `attached` as Home Assistant's (its owner present), not always true", async () => {
+  const backend = createFakeBackend();
+  await started(backend, { entity_id: "cover.living_one", slats: false });
+  const read = async () => (await backend.hass.callWS({ type: "myhome/cover_profiles/read", entry_id: "one", entity_id: "cover.living_one", client_id: "tab-1" })).calibration;
+  assert.equal((await read()).attached, true);
+  await act(backend, "detach", { keep: true });
+  assert.equal((await read()).attached, false);
 });
