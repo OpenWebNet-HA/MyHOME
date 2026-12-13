@@ -154,7 +154,7 @@ export class CalibrationWizard {
       const done = closeAway(gateway, { ...row, homing, away: left, stopping, cancelling, hass, follow: currentHass, resumable, view: view ?? null, limit: this._exitLimitMs ?? EXIT_LIMIT_MS });
       // That exit still cancelling: the list holds its gateway (neither free nor resumable) until it is over, then reads
       // it again (Home Assistant says whether the cancel went).
-      if (state === "exiting" && view?.entry_id) onExitHeld?.(view.entry_id, done);
+      if (state === "exiting" && view?.entry_id) onExitHeld?.(view, done);
     }
     else gateway?.close(resumable ? { keep: true, limit: this._exitLimitMs ?? EXIT_LIMIT_MS } : undefined);
     this._closeMenu();

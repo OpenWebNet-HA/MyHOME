@@ -48,16 +48,58 @@ export async function cancelSession(hass, session) {
 }
 
 /**
+ * The exits that cancel, by session (`session_id`): one register for the page, which every Calibration tab reads (a
+ * tab drawn again included), so that what an exit still owes belongs to its session, never to the tab or the wizard
+ * that started it. A session's entry holds its gateway (`entryId`) and:
+ * - `holds`: the exits whose cancel is still on its way (`holdExit`): while any, the list holds the gateway (no
+ *   «Riprendi», no «Calibra»: `exitHeld`), and reads it again once they are over (`exitOver`);
+ * - `queued`: its cancel waiting for the connection's return (`cancelWhenBack`), one per connection.
+ * An entry goes once it holds nothing.
+ */
+const exits = new Map(), overs = new Set();
+const exitOf = (session) => {
+  const id = session.session_id;
+  if (!exits.has(id)) exits.set(id, { id, entryId: session.entry_id, holds: new Set(), queued: new Map() });
+  return exits.get(id);
+};
+const tidy = (entry) => { if (!entry.holds.size && !entry.queued.size && exits.get(entry.id) === entry) exits.delete(entry.id); };
+const listens = (hass) => typeof hass?.connection?.addEventListener === "function";
+
+/**
+ * An exit's cancel (or the closing that sends it) on its way for this session (`done`, its end): the gateway is held
+ * until it is over. `by`: the Calibration tab that holds it (the only one that reads the hold for now).
+ */
+export function holdExit(session, done, by = null) {
+  if (!session?.session_id || !session.entry_id) return;
+  const entry = exitOf(session), hold = { by };
+  entry.holds.add(hold);
+  Promise.resolve(done).catch(() => {}).then(() => {
+    entry.holds.delete(hold);
+    tidy(entry);
+    for (const over of overs) if (!exitHeld(over.entryId, over.by)) { overs.delete(over); over.resolve(); }
+  });
+}
+
+/** Whether an exit that cancels still holds this gateway (for the tab `by`). */
+export function exitHeld(entryId, by = null) {
+  for (const entry of exits.values()) if (entry.entryId === entryId && [...entry.holds].some((hold) => hold.by === by)) return true;
+  return false;
+}
+
+/** A promise of the end of every exit that cancels on this gateway (for the tab `by`); at once when none does. */
+export function exitOver(entryId, by = null) {
+  if (!exitHeld(entryId, by)) return Promise.resolve();
+  return new Promise((resolve) => { overs.add({ entryId, by, resolve }); });
+}
+
+/**
  * «Esci senza salvare» refused by Home Assistant (every command refused, the cancel too). The wizard
  * closes all the same and the cancel waits here, as `calCancelFailed` says: each time the connection returns (`ready`)
  * the session is read again and, still open and still this device's (`client_owner`), cancelled (`cancelSession`);
  * dropped once it went through, the session is over, or another device took it meanwhile (its session now: never
  * claimed back from here, and nothing said, the wizard being closed). Meanwhile Home Assistant hands the cover back by
- * itself (the session's inactivity lease).
+ * itself (the session's inactivity lease). Kept in the session's entry of `exits`, once per connection.
  */
-const queuedCancels = new WeakMap(), queuedAll = new Set();
-const queueOf = (connection) => queuedCancels.get(connection) ?? queuedCancels.set(connection, new Map()).get(connection);
-const listens = (hass) => typeof hass?.connection?.addEventListener === "function";
 export function cancelWhenBack(hass, session, follow = null) {
   const id = session?.session_id;
   // The connection it waits on: the one given, or the panel's own when that is another one (`follow`, read now and at
@@ -65,10 +107,15 @@ export function cancelWhenBack(hass, session, follow = null) {
   const current = follow?.();
   if (listens(current) && current.connection !== hass?.connection) hass = current;
   if (!id || !session.entry_id || !session.entity_id || !listens(hass)) return false;
-  if (queueOf(hass.connection).has(id)) return false;
-  const queued = { id, hass, follow, send };
+  const entry = exitOf(session);
+  if (entry.queued.has(hass.connection)) return false;
+  const queued = { hass, follow, send };
   let sending = false;
-  const drop = () => { queued.hass.connection.removeEventListener?.("ready", send); queueOf(queued.hass.connection).delete(id); queuedAll.delete(queued); };
+  const drop = () => {
+    queued.hass.connection.removeEventListener?.("ready", send);
+    if (entry.queued.get(queued.hass.connection) === queued) entry.queued.delete(queued.hass.connection);
+    tidy(entry);
+  };
   async function send() {
     if (sending) return;
     sending = true;
@@ -88,8 +135,7 @@ export function cancelWhenBack(hass, session, follow = null) {
     }
   }
   hass.connection.addEventListener("ready", send);
-  queueOf(hass.connection).set(id, queued);
-  queuedAll.add(queued);
+  entry.queued.set(hass.connection, queued);
   return true;
 }
 
@@ -98,15 +144,15 @@ export function cancelWhenBack(hass, session, follow = null) {
  * be given another one, the cancels still queued wait on that one from now on (`follow`), never on a connection gone.
  */
 export function followConnection() {
-  for (const queued of queuedAll) {
+  for (const entry of exits.values()) for (const queued of [...entry.queued.values()]) {
     const hass = queued.follow?.(), from = queued.hass.connection;
     if (!listens(hass) || hass.connection === from) continue;
     from.removeEventListener?.("ready", queued.send);
-    queueOf(from).delete(queued.id);
-    if (queueOf(hass.connection).has(queued.id)) { queuedAll.delete(queued); continue; }
+    entry.queued.delete(from);
+    if (entry.queued.has(hass.connection)) { tidy(entry); continue; }
     queued.hass = hass;
     hass.connection.addEventListener("ready", queued.send);
-    queueOf(hass.connection).set(queued.id, queued);
+    entry.queued.set(hass.connection, queued);
   }
 }
 
