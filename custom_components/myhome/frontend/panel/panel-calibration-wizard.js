@@ -704,7 +704,7 @@ export class CalibrationWizard {
     // The time is an element of its own (bold, a step larger, on the text's baseline, tabular figures).
     const countdown = (notice) => {
       const [before, after = ""] = notice.countdown.template.split("{time}");
-      return `${esc(before)}<strong class="wiz-countdown-time">${esc(screens.clock(notice.countdown.expires - Date.now()))}</strong>${esc(after)}`;
+      return `${esc(before)}<strong class="wiz-countdown-time" role="timer" aria-live="off">${esc(screens.clock(notice.countdown.expires - Date.now()))}</strong>${esc(after)}`;
     };
     const markup = (list) => list.map((notice) => notice.countdown
       ? `<p class="notice wiz-notice" data-tone="${notice.tone}" data-expires="${notice.countdown.expires}" data-template="${esc(notice.countdown.template)}">${countdown(notice)}</p>`

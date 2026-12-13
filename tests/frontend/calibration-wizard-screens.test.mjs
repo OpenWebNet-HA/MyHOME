@@ -404,4 +404,27 @@ describe("the expiry notice", async () => {
     assert.equal(notice.querySelector(".wiz-countdown-time"), time, "the same element, its text counted down");
     assert.equal(notice.firstChild, before);
   });
+  // A screen reader hears the warning once, when it comes into the polite region; the time running out every second is
+  // a timer it is not handed (its own region off), and nothing on screen changes.
+  test("the expiry notice is announced when it comes, its time running out every second is not", async () => {
+    const { backend, wiz, startFor, press, panel } = await mount({ language: "it" });
+    await startFor("cover.living_one");
+    await press("begin"); await move(backend); await press("endpoint"); backend.stopped(); await tick();
+    const region = wiz().querySelector(".wiz-result-notices");
+    assert.equal(region.getAttribute("aria-live"), "polite");
+    const added = [];
+    const observer = new window.MutationObserver((records) => { for (const record of records) added.push(...record.addedNodes); });
+    observer.observe(region, { childList: true, subtree: true });
+    backend.tick(500); await panel._calibrationTab._wizard._gateway._engine._perform("heartbeat"); await tick();
+    const notice = region.querySelector(".wiz-notice[data-expires]"), time = notice?.querySelector(".wiz-countdown-time");
+    assert.ok(notice && added.includes(notice), "the warning comes into the polite region: announced");
+    assert.equal(time.getAttribute("role"), "timer");
+    assert.equal(time.getAttribute("aria-live"), "off", "its time is a region of its own, off");
+    const first = time.textContent;
+    await new Promise((resolve) => setTimeout(resolve, 2100));
+    observer.disconnect();
+    assert.notEqual(time.textContent, first, "the time on screen still runs");
+    assert.equal(time.closest('[aria-live]:not([aria-live="off"])'), region);
+    assert.equal(time.closest("[aria-live]"), time, "each second's change inside the region that is off");
+  });
 });
