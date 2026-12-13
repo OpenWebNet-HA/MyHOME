@@ -7,7 +7,7 @@ pure functions of an address, kept apart from the entities that use them.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from homeassistant.core import callback
@@ -190,7 +190,10 @@ def parse_source_off_address(message: Any) -> str | None:
     return None
 
 
-def source_off_cache_listener(routing_recent: dict[str, float]) -> Callable[[Any], None]:
+def source_off_cache_listener(
+    routing_recent: dict[str, float],
+    media_players: Mapping[str, Any] | None = None,
+) -> Callable[[Any], None]:
     """Evict ``*16*3*10S##`` from ``routing_recent`` on WHO=16/22 source-OFF bus events."""
 
     @callback
@@ -198,5 +201,10 @@ def source_off_cache_listener(routing_recent: dict[str, float]) -> Callable[[Any
         source_where = parse_source_off_address(message)
         if source_where is not None:
             routing_recent.pop(f"*16*3*{source_where}##", None)
+            if media_players is not None:
+                source_num = int(source_where[2])
+                for zone in list(media_players.values()):
+                    if getattr(zone, "_confirmed_hw_source", None) == source_num:
+                        zone._confirmed_hw_source = None
 
     return listener

@@ -24,9 +24,11 @@ from homeassistant.components.media_player.const import MediaPlayerEntityFeature
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
+from OWNd.message import OWNSoundCommand
 
 from .data import MyHOMERuntimeData, get_runtime_data
 from .decoder_pool import DecoderPool
+from .media_player_routing import zone_environment
 from .myhome_device import MyHOMEEntity
 
 if TYPE_CHECKING:
@@ -93,6 +95,8 @@ class ZoneBase(MyHOMEEntity, MediaPlayerEntity):
         self._pending_off_task: asyncio.Task[None] | None = None  # grace-period group-leave OFF
         self._status_seen: bool = False  # first bus status report received since being added
         self._auto_joining: bool = False  # guard flag — prevents overlapping auto-join runs
+        self._bus_wake_seq: int = 0  # pool event seq of last physical bus wake/route while ON
+        self._confirmed_hw_source: int | None = None  # last bus/route-confirmed matrix source while ON
 
         # ── Base hardware features (always available) ──────────────────────
         self._attr_supported_features = (
@@ -114,6 +118,18 @@ class ZoneBase(MyHOMEEntity, MediaPlayerEntity):
     def where(self) -> str:
         """Return the zone OpenWebNet address."""
         return self._where
+
+    def _matrix_environment(self) -> str | None:
+        """Return the matrix output environment (``"1"``..``"9"``, or ``"0"``/``None``)."""
+        return zone_environment(self._where)
+
+    def _cmd_turn_off(self) -> OWNSoundCommand:
+        """Build the power-off command for this zone."""
+        return OWNSoundCommand.turn_off(self._where)
+
+    def _cmd_request_volume(self) -> OWNSoundCommand:
+        """Build the Dimension 1 volume status request command for this zone."""
+        return OWNSoundCommand(f"*#16*{self._where}*1##")
 
     @property
     def _runtime_data(self) -> MyHOMERuntimeData | None:

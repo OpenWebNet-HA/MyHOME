@@ -622,8 +622,9 @@ async def test_live_2026_10_16_parked_group_yields_decoder_to_bathroom_two_room_
 @pytest.mark.asyncio
 async def test_unparked_paused_group_yields_decoder_within_60s_and_powers_off_amplifiers(hass, mock_gateway):
     """Music Assistant has no Stop button: pausing Room A (17+18) and starting Room B (36) within <60s
-    claims the paused decoder immediately, cancels Room A's 60s timer, prevents Room A from mirroring
-    or auto-joining Room B's stream, and powers off 17 & 18 after the 5s delayed-off grace window.
+    claims the paused decoder immediately, cancels Room A's 60s timer, silences 17 & 18 immediately
+    BEFORE play_media forwards audio to the backend decoder (no 5s audio blast), and prevents Room A
+    from mirroring or auto-joining Room B's stream.
     """
     zones, pool = await _plant_from_takeover_diagnostics(hass, mock_gateway)
 
@@ -646,71 +647,53 @@ async def test_unparked_paused_group_yields_decoder_within_60s_and_powers_off_am
         assert hass.states.get(_entity_id(where)).state == MediaPlayerState.PAUSED
 
     mock_gateway.send.reset_mock()
+    sent_before_play: list[str] = []
 
     async def _play_media_side_effect(call):
+        sent_before_play.extend(_sent(mock_gateway))
         hass.states.async_set(call.data["entity_id"], MediaPlayerState.PLAYING)
 
     hass.services.async_register("media_player", "play_media", _play_media_side_effect)
     async_mock_service(hass, "media_player", "turn_on")
     async_mock_service(hass, "media_player", "volume_set")
 
-    # Block the 5s delayed-off sleep initially so we can inspect the in-grace state
-    grace_gate = asyncio.Event()
-    real_sleep = asyncio.sleep
-
-    async def _controlled_sleep(delay):
-        if delay == 5.0:
-            await grace_gate.wait()
-        else:
-            await real_sleep(0)
-
-    with patch("custom_components.myhome.media_player_group.asyncio.sleep", side_effect=_controlled_sleep):
-        await zones["36"].async_play_media("music", "http://example.invalid/new_room_stream.mp3")
-        # Trigger decoder state change event to PLAYING while 17 & 18 are in their 5s delayed-off window
-        for where in ("17", "18"):
-            zones[where]._async_decoder_state_changed(
-                MagicMock(
-                    data={
-                        "entity_id": DECODER,
-                        "old_state": State(DECODER, MediaPlayerState.PAUSED),
-                        "new_state": State(DECODER, MediaPlayerState.PLAYING),
-                    }
-                )
-            )
-        await real_sleep(0)
-
-        # 1. Decoder 1 is immediately reassigned to zone 36
-        assert pool.owned_decoder(_entity_id("36")) == DECODER
-        assert pool.owned_decoder(_entity_id("17")) is None
-        assert pool.get_members(_entity_id("17")) == []
-
-        # 2. Displaced zones 17 & 18 cleared _active_decoder, cancelled the 60s timer,
-        # scheduled the 5s delayed-off task, and did NOT auto-join or mirror PLAYING
-        unsub_mock.assert_called_once()
-        for where in ("17", "18"):
-            assert zones[where]._active_decoder is None
-            assert zones[where]._pending_off_task is not None
-            assert pool.get_leader(_entity_id(where)) is None
-            assert zones[where].state == MediaPlayerState.ON  # not mirroring PLAYING
-
-        # 3. Release the 5s grace window: physical amplifiers 17 & 18 send *16*13*<WHERE>## and turn OFF
-        grace_gate.set()
-        await hass.async_block_till_done()
-
-    sent = _sent(mock_gateway)
-    assert "*16*13*17##" in sent
-    assert "*16*13*18##" in sent
+    await zones["36"].async_play_media("music", "http://example.invalid/new_room_stream.mp3")
+    # Trigger decoder state change event to PLAYING after takeover
     for where in ("17", "18"):
+        zones[where]._async_decoder_state_changed(
+            MagicMock(
+                data={
+                    "entity_id": DECODER,
+                    "old_state": State(DECODER, MediaPlayerState.PAUSED),
+                    "new_state": State(DECODER, MediaPlayerState.PLAYING),
+                }
+            )
+        )
+    await hass.async_block_till_done()
+
+    # 1. Decoder 1 is immediately reassigned to zone 36
+    assert pool.owned_decoder(_entity_id("36")) == DECODER
+    assert pool.owned_decoder(_entity_id("17")) is None
+    assert pool.get_members(_entity_id("17")) == []
+
+    # 2. Displaced zones 17 & 18 cleared _active_decoder, cancelled the 60s timer,
+    # were silenced IMMEDIATELY before play_media reached the decoder, and did NOT auto-join
+    unsub_mock.assert_called_once()
+    assert "*16*13*17##" in sent_before_play
+    assert "*16*13*18##" in sent_before_play
+    for where in ("17", "18"):
+        assert zones[where]._active_decoder is None
         assert zones[where]._pending_off_task is None
+        assert pool.get_leader(_entity_id(where)) is None
         assert zones[where].state == MediaPlayerState.OFF
         assert hass.states.get(_entity_id(where)).state == MediaPlayerState.OFF
 
 
 @pytest.mark.asyncio
-async def test_displaced_zone_rejoined_within_5s_grace_cancels_delayed_off_without_power_cycle(hass, mock_gateway):
-    """If Music Assistant joins a displaced zone (18) into the new group (36) within the 5s delayed-off
-    grace window, _async_wake_zone() cancels _pending_off_task so 18 stays ON without an OFF->ON cycle,
-    while the unjoined displaced zone (17) powers off after the 5s window expires.
+async def test_join_before_play_keeps_reused_displaced_zone_on_and_silences_unkept_room(hass, mock_gateway):
+    """In Music Assistant's real sync-group switch order (set_members/join BEFORE play_media),
+    a previously paused room kept in the new group (18) stays ON without power-cycling,
+    while the unkept displaced room (17) is silenced immediately before audio starts.
     """
     zones, pool = await _plant_from_takeover_diagnostics(hass, mock_gateway)
 
@@ -720,15 +703,51 @@ async def test_displaced_zone_rejoined_within_5s_grace_cancels_delayed_off_witho
         zones[where]._attr_source = "Cambridge"
     zones["17"]._active_decoder = DECODER
     hass.states.async_set(DECODER, MediaPlayerState.PAUSED)
-
     for where in ("17", "18"):
         zones[where].async_write_ha_state()
 
     mock_gateway.send.reset_mock()
-    async_mock_service(hass, "media_player", "play_media")
+    sent_before_play: list[str] = []
+
+    async def _play_media_side_effect(call):
+        sent_before_play.extend(_sent(mock_gateway))
+        hass.states.async_set(call.data["entity_id"], MediaPlayerState.PLAYING)
+
+    hass.services.async_register("media_player", "play_media", _play_media_side_effect)
     async_mock_service(hass, "media_player", "turn_on")
     async_mock_service(hass, "media_player", "volume_set")
 
+    # Step 1 (real MA order): join zone 18 into zone 36's group first
+    await zones["36"].async_join_players([_entity_id("18")])
+    # Step 2: start playback on zone 36 -> zone 17 is displaced & silenced before play_media;
+    # zone 18 is already in zone 36's group and stays ON without an OFF->ON power cycle.
+    await zones["36"].async_play_media("music", "http://example.invalid/new_room_stream.mp3")
+    await hass.async_block_till_done()
+
+    assert "*16*13*17##" in sent_before_play
+    assert "*16*13*18##" not in _sent(mock_gateway)
+    assert zones["17"].state == MediaPlayerState.OFF
+    assert zones["18"]._attr_state == MediaPlayerState.ON
+    assert pool.get_members(_entity_id("36")) == [_entity_id("18")]
+
+
+@pytest.mark.asyncio
+async def test_unjoined_member_rejoined_within_5s_grace_cancels_delayed_off_without_power_cycle(hass, mock_gateway):
+    """Departing a group via async_unjoin_player() keeps the 5s _GROUP_LEAVE_GRACE window so
+    rejoining the room within 5s cancels _pending_off_task without an OFF->ON cycle.
+    """
+    zones, pool = await _plant_from_takeover_diagnostics(hass, mock_gateway)
+
+    for where in ("17", "18"):
+        zones[where]._parked = False
+        zones[where]._attr_state = MediaPlayerState.ON
+        zones[where]._attr_source = "Cambridge"
+    zones["17"]._active_decoder = DECODER
+    hass.states.async_set(DECODER, MediaPlayerState.PLAYING)
+    for where in ("17", "18"):
+        zones[where].async_write_ha_state()
+
+    mock_gateway.send.reset_mock()
     grace_gate = asyncio.Event()
     real_sleep = asyncio.sleep
 
@@ -739,27 +758,106 @@ async def test_displaced_zone_rejoined_within_5s_grace_cancels_delayed_off_witho
             await real_sleep(0)
 
     with patch("custom_components.myhome.media_player_group.asyncio.sleep", side_effect=_controlled_sleep):
-        await zones["36"].async_play_media("music", "http://example.invalid/new_room_stream.mp3")
-        assert zones["17"]._pending_off_task is not None
+        await zones["18"].async_unjoin_player()
         assert zones["18"]._pending_off_task is not None
-
-        # Music Assistant joins zone 18 into zone 36's group within the 5s grace window
-        mock_gateway.send.reset_mock()
-        await zones["36"].async_join_players([_entity_id("18")])
-        assert zones["18"]._pending_off_task is None
-        assert zones["17"]._pending_off_task is not None
         assert "*16*13*18##" not in _sent(mock_gateway)
 
-        # Let the 5s grace window expire: only 17 turns off; 18 stays ON in 36's group
+        # Rejoin zone 18 within the 5s grace window -> cancels pending OFF with no power cycle
+        await zones["17"].async_join_players([_entity_id("18")])
+        assert zones["18"]._pending_off_task is None
         grace_gate.set()
         await hass.async_block_till_done()
 
-    sent = _sent(mock_gateway)
-    assert "*16*13*17##" in sent
-    assert "*16*13*18##" not in sent
-    assert zones["17"].state == MediaPlayerState.OFF
+    assert "*16*13*18##" not in _sent(mock_gateway)
     assert zones["18"]._attr_state == MediaPlayerState.ON
-    assert pool.get_leader(_entity_id("18")) == _entity_id("36")
+    assert pool.get_members(_entity_id("17")) == [_entity_id("18")]
 
 
+@pytest.mark.asyncio
+async def test_live_exclusive_playback_silences_stray_on_keuken_eetkamer_and_preserves_radio(hass, mock_gateway):
+    """Replay reported MH200 + F441M plant bug: Keuken (22) & Eetkamer (23) left physically ON
+    on Source 2 after an earlier intercom announcement while Living Room (17) plays FM Radio on
+    Source 1. Starting Slaapkamer (35) + Badkamer (36) on Source 2 must silence 22 & 23 BEFORE
+    audio starts, prevent them from auto-joining when the decoder goes PLAYING, and leave
+    Living Room (17, Source 1) completely untouched.
+    """
+    zones, pool = await _plant_from_takeover_diagnostics(hass, mock_gateway)
+    # Clear parked group on 17+18 so decoder is idle and 17 can listen to FM Radio (Source 1)
+    await pool.release(_entity_id("17"))
+    for where in ("17", "18"):
+        zones[where]._parked = False
+        zones[where]._active_decoder = None
+        zones[where]._attr_state = MediaPlayerState.OFF
+
+    # Living room (17, Env 1) actively listening to FM Radio (Source 1)
+    zones["17"]._attr_state = MediaPlayerState.ON
+    zones["17"]._attr_source = "Radio"
+    zones["17"].async_write_ha_state()
+
+    # Keuken (22) & Eetkamer (23) in Env 2 left physically ON on Source 2 from earlier intercom
+    for where in ("22", "23"):
+        zones[where]._attr_state = MediaPlayerState.ON
+        zones[where]._attr_source = "Cambridge"
+        zones[where]._bus_wake_seq = pool.next_seq()
+        zones[where].async_write_ha_state()
+
+    hass.states.async_set(DECODER, MediaPlayerState.IDLE)
+    mock_gateway.send.reset_mock()
+
+    # Track exact wire ordering: OFF futures must resolve BEFORE play_media is called
+    off_futures: dict[str, asyncio.Future[float]] = {}
+    sent_before_play: list[str] = []
+
+    async def _send_side_effect(cmd):
+        frame = str(cmd)
+        fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+        if frame in ("*16*13*22##", "*16*13*23##"):
+            off_futures[frame] = fut
+            asyncio.get_running_loop().call_soon(fut.set_result, 1.0)
+        else:
+            fut.set_result(1.0)
+        return fut
+
+    mock_gateway.send = AsyncMock(side_effect=_send_side_effect)
+
+    async def _play_media_side_effect(call):
+        sent_before_play.extend(_sent(mock_gateway))
+        # Both stray OFF ACK futures MUST already be done before audio starts!
+        assert off_futures["*16*13*22##"].done()
+        assert off_futures["*16*13*23##"].done()
+        hass.states.async_set(call.data["entity_id"], MediaPlayerState.PLAYING)
+
+    hass.services.async_register("media_player", "play_media", _play_media_side_effect)
+    async_mock_service(hass, "media_player", "turn_on")
+    async_mock_service(hass, "media_player", "volume_set")
+
+    # Music Assistant starts Slaapkamer (35) + Badkamer (36) sync group on Source 2
+    await zones["36"].async_join_players([_entity_id("35")])
+    await zones["36"].async_play_media("music", "http://example.invalid/ma_stream.mp3")
+    await hass.async_block_till_done()
+
+    # 1. Keuken (22) and Eetkamer (23) were turned OFF before play_media reached the decoder
+    assert "*16*13*22##" in sent_before_play
+    assert "*16*13*23##" in sent_before_play
+    assert zones["22"].state == MediaPlayerState.OFF
+    assert zones["23"].state == MediaPlayerState.OFF
+    assert pool.get_members(_entity_id("36")) == [_entity_id("35")]
+
+    # 2. Living Room (17) on FM Radio (Source 1) was NOT touched
+    assert "*16*13*17##" not in _sent(mock_gateway)
+    assert zones["17"]._attr_state == MediaPlayerState.ON
+    assert zones["17"]._attr_source == "Radio"
+
+    # 3. Bus echo of our own stray OFF frames must NOT wipe routing_recent
+    assert zones["36"]._runtime_data.routing_recent
+    zones["22"].handle_event(OWNSoundEvent.parse("*16*13*22##"))
+    zones["23"].handle_event(OWNSoundEvent.parse("*16*13*23##"))
+    await hass.async_block_till_done()
+    assert zones["36"]._runtime_data.routing_recent
+
+    # 4. Pressing the physical wall button in Keuken (22) WHILE music is playing still auto-joins (#579)
+    zones["22"].handle_event(OWNSoundEvent.parse("*16*3*22##"))
+    await hass.async_block_till_done()
+    assert set(pool.get_members(_entity_id("36"))) == {_entity_id("35"), _entity_id("22")}
+    assert zones["22"].state == MediaPlayerState.PLAYING
 

@@ -7341,4 +7341,619 @@ async def test_round3_audit_cross_zone_join_park_and_handover(hass, mock_gateway
     await pool.release(z31.entity_id)
 
 
+@pytest.mark.asyncio
+async def test_exclusive_playback_silences_stray_on_same_source_co_env_and_preserves_others(
+    hass, mock_gateway
+):
+    """Starting playback silences stray ON rooms on the same source or target env before audio starts."""
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    pool = DecoderPool(hass, {"media_player.dec_s2": 2, "media_player.dec_s3": 3})
+    runtime.decoder_pool = pool
+    hass.states.async_set("media_player.dec_s2", MediaPlayerState.IDLE)
+    hass.states.async_set("media_player.dec_s3", MediaPlayerState.IDLE)
+
+    opts = {
+        CONF_SOURCE_NAME.format(1): "Radio",
+        CONF_SOURCE_NAME.format(2): "Cambridge",
+        CONF_SOURCE_NAME.format(3): "WiiM",
+        CONF_SOURCE_DEFAULTS: {"4": 2},
+    }
+    mock_gateway.config_entry = MagicMock(options=dict(opts))
+
+    def _mk(where: str, eid: str) -> MyHOMEMediaPlayer:
+        z = _create_test_zone(hass, mock_gateway, runtime, where, eid)
+        z._options = lambda: dict(opts)
+        z._gateway_handler.config_entry.options = dict(opts)
+        return z
+
+    # Leader (35) + group member (36) in Env 3
+    z35 = _mk("35", "media_player.slaapkamer")
+    z36 = _mk("36", "media_player.badkamer")
+    # Co-env stray ON room (37) in Env 3 listening to Radio -> Env 3 will switch to S2 so must silence
+    z37 = _mk("37", "media_player.dressing")
+    z37._attr_state = MediaPlayerState.ON
+    z37._attr_source = "Radio"
+    # Stray ON room (22, Env 2) explicitly on Source 2 with pending_off_task
+    z22 = _mk("22", "media_player.keuken")
+    z22._attr_state = MediaPlayerState.ON
+    z22._attr_source = "Cambridge"
+    pending_task = MagicMock()
+    z22._pending_off_task = pending_task
+    # Stray ON room (41, Env 4) with unknown _attr_source and default source 2
+    z41 = _mk("41", "media_player.bureau")
+    z41._attr_state = MediaPlayerState.ON
+    z41._attr_source = None
+    # Stray ON room (51, Env 5) with unconfigured label but _confirmed_hw_source == 2
+    z51 = _mk("51", "media_player.hall")
+    z51._attr_state = MediaPlayerState.ON
+    z51._attr_source = "Source 2 (not configured)"
+    z51._confirmed_hw_source = 2
+    # Unrelated Radio room (17, Env 1) -> MUST stay ON!
+    z17 = _mk("17", "media_player.living")
+    z17._attr_state = MediaPlayerState.ON
+    z17._attr_source = "Radio"
+    # Active stream on another decoder (61, Env 6 on S3) -> MUST stay ON!
+    z61 = _mk("61", "media_player.terras")
+    z61._attr_state = MediaPlayerState.ON
+    z61._attr_source = "WiiM"
+    await pool.claim(z61.entity_id, preferred_source=3, environment="6")
+    z61._active_decoder = "media_player.dec_s3"
+    hass.states.async_set("media_player.dec_s3", MediaPlayerState.PLAYING)
+    # Parked room (18, Env 1) -> amp already OFF, MUST NOT send redundant OFF
+    z18 = _mk("18", "media_player.salon")
+    z18._attr_state = MediaPlayerState.OFF
+    z18._parked = True
+    z18._attr_source = "Cambridge"
+
+    await z35.async_join_players([z36.entity_id])
+    mock_gateway.send.reset_mock()
+
+    sent_before_play: list[str] = []
+
+    async def _fake_service(domain, service, data=None, blocking=False, **kwargs):
+        if domain == "media_player" and service == "play_media":
+            sent_before_play.extend(str(c.args[0]) for c in mock_gateway.send.call_args_list)
+
+    with patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_fake_service):
+        await z35.async_play_media("music", "http://example.invalid/stream.mp3")
+
+    # Stray ON zones on S2 (22, 41, 51) + co-env ON room (37) silenced BEFORE play_media
+    for where in ("22", "37", "41", "51"):
+        assert f"*16*13*{where}##" in sent_before_play
+    pending_task.cancel.assert_called_once()
+    for z in (z22, z37, z41, z51):
+        assert z._attr_state == MediaPlayerState.OFF
+        assert z._bus_wake_seq == 0
+
+    # Radio room (17), other-decoder room (61), and parked room (18) were untouched
+    all_sent = [str(c.args[0]) for c in mock_gateway.send.call_args_list]
+    assert "*16*13*17##" not in all_sent
+    assert "*16*13*61##" not in all_sent
+    assert "*16*13*18##" not in all_sent
+    assert z17._attr_state == MediaPlayerState.ON
+    assert z61._attr_state == MediaPlayerState.ON
+    assert z18._parked is False
+    assert z18._attr_state == MediaPlayerState.OFF
+
+
+@pytest.mark.asyncio
+async def test_exclusive_playback_async_media_play_resumes_silencing_stray_and_skips_member(
+    hass, mock_gateway
+):
+    """Resuming a leader via async_media_play() bumps claim_seq and silences stray ON rooms; members skip."""
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    pool = DecoderPool(hass, {"media_player.dec": 2})
+    runtime.decoder_pool = pool
+    hass.states.async_set("media_player.dec", MediaPlayerState.IDLE)
+
+    opts = {
+        CONF_SOURCE_NAME.format(1): "Radio",
+        CONF_SOURCE_NAME.format(2): "Cambridge",
+    }
+    mock_gateway.config_entry = MagicMock(options=dict(opts))
+
+    def _mk(where: str, eid: str) -> MyHOMEMediaPlayer:
+        z = _create_test_zone(hass, mock_gateway, runtime, where, eid)
+        z._options = lambda: dict(opts)
+        z._gateway_handler.config_entry.options = dict(opts)
+        return z
+
+    leader = _mk("35", "media_player.leader")
+    member = _mk("36", "media_player.member")
+    stray = _mk("22", "media_player.stray")
+    radio = _mk("17", "media_player.radio_room")
+
+    await pool.claim(leader.entity_id, preferred_source=2, environment="3")
+    await pool.add_member(leader.entity_id, member.entity_id, "3")
+    leader._active_decoder = "media_player.dec"
+    hass.states.async_set("media_player.dec", MediaPlayerState.PAUSED)
+    leader._attr_state = MediaPlayerState.OFF
+    leader._parked = True
+    member._attr_state = MediaPlayerState.OFF
+    member._parked = True
+
+    stray._attr_state = MediaPlayerState.ON
+    stray._attr_source = "Cambridge"
+    stray._bus_wake_seq = pool.next_seq()
+    radio._attr_state = MediaPlayerState.ON
+    radio._attr_source = "Radio"
+
+    # Calling async_media_play on a member must NOT silence stray rooms or bump claim_seq
+    epoch_before = pool.claim_seq("media_player.dec")
+    mock_gateway.send.reset_mock()
+    with patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock):
+        await member.async_media_play()
+    assert pool.claim_seq("media_player.dec") == epoch_before
+    assert stray._attr_state == MediaPlayerState.ON
+
+    # Calling async_media_play on the leader bumps claim_seq and silences stray before resume
+    mock_gateway.send.reset_mock()
+    with patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock):
+        await leader.async_media_play()
+    assert pool.claim_seq("media_player.dec") > stray._bus_wake_seq
+    assert stray._attr_state == MediaPlayerState.OFF
+    assert radio._attr_state == MediaPlayerState.ON
+    sent = [str(c.args[0]) for c in mock_gateway.send.call_args_list]
+    assert "*16*13*22##" in sent
+    assert "*16*13*17##" not in sent
+
+
+@pytest.mark.asyncio
+async def test_exclusive_playback_passive_group_stray_zones_and_concurrency_guards(
+    hass, mock_gateway
+):
+    """Cover passive-group cleanup, teardown-lock races, send failures, timeout futures, and fallback off."""
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    pool = DecoderPool(hass, {"media_player.dec": 2})
+    runtime.decoder_pool = pool
+    hass.states.async_set("media_player.dec", MediaPlayerState.IDLE)
+
+    opts = {CONF_SOURCE_NAME.format(1): "Radio", CONF_SOURCE_NAME.format(2): "Cambridge"}
+    mock_gateway.config_entry = MagicMock(options=dict(opts))
+
+    def _mk(where: str, eid: str) -> MyHOMEMediaPlayer:
+        z = _create_test_zone(hass, mock_gateway, runtime, where, eid)
+        z._options = lambda: dict(opts)
+        z._gateway_handler.config_entry.options = dict(opts)
+        return z
+
+    leader = _mk("35", "media_player.leader")
+    p_lead = _mk("21", "media_player.p_lead")
+    p_mem = _mk("22", "media_player.p_mem")
+    p_mem2 = _mk("23", "media_player.p_mem2")
+    p_radio_lead = _mk("17", "media_player.p_radio_lead")
+    p_stray_mem = _mk("41", "media_player.p_stray_mem")
+
+    # 1. runtime is None / unowned decoder / claim_gen mismatch -> early returns
+    no_rt = MyHOMEMediaPlayer(
+        hass=hass,
+        name="NoRT",
+        entity_name=None,
+        device_id="99#16",
+        who="16",
+        where="99",
+        manufacturer="BTicino",
+        model="Audio System",
+        gateway=mock_gateway,
+    )
+    no_rt.entity_id = "media_player.no_rt"
+    await no_rt._async_silence_stray_zones_on_source(pool, "media_player.dec", 2, route=True)
+    no_rt._schedule_displaced_fallback_off(pool, ["media_player.p_lead"])
+
+    await leader._async_silence_stray_zones_on_source(pool, "media_player.dec", 2, route=True)
+    await pool.claim(leader.entity_id, preferred_source=2, environment="3")
+    leader._active_decoder = "media_player.dec"
+    leader._claim_gen = 5
+    await leader._async_silence_stray_zones_on_source(
+        pool, "media_player.dec", 2, route=True, claim_gen=4
+    )
+
+    # 2. Passive leader (p_lead -> p_mem) + passive member (p_radio_lead on Radio -> p_stray_mem on S2)
+    await pool.add_member(p_lead.entity_id, p_mem.entity_id, "2")
+    await pool.add_member(p_radio_lead.entity_id, p_stray_mem.entity_id, "4")
+    p_lead._attr_state = MediaPlayerState.ON
+    p_lead._attr_source = "Cambridge"
+    p_mem._attr_state = MediaPlayerState.ON
+    p_mem._attr_source = "Cambridge"
+    p_radio_lead._attr_state = MediaPlayerState.ON
+    p_radio_lead._attr_source = "Radio"
+    p_stray_mem._attr_state = MediaPlayerState.ON
+    p_stray_mem._attr_source = "Cambridge"
+
+    await leader._async_silence_stray_zones_on_source(
+        pool, "media_player.dec", 2, route=True, claim_gen=5
+    )
+    assert p_lead._attr_state == MediaPlayerState.OFF
+    assert p_mem._attr_state == MediaPlayerState.OFF
+    assert p_stray_mem._attr_state == MediaPlayerState.OFF
+    assert p_radio_lead._attr_state == MediaPlayerState.ON
+    assert pool.is_leader(p_lead.entity_id) is False
+    assert pool.get_leader(p_stray_mem.entity_id) is None
+
+    # 3. Race while waiting on zone._teardown_lock: zone turns off before lock acquired -> skipped
+    p_mem2._attr_state = MediaPlayerState.ON
+    p_mem2._attr_source = "Cambridge"
+    mock_gateway.send.reset_mock()
+    async with p_mem2._teardown_lock:
+        task = asyncio.create_task(
+            leader._async_silence_stray_zones_on_source(
+                pool, "media_player.dec", 2, route=True, claim_gen=5
+            )
+        )
+        await asyncio.sleep(0)
+        p_mem2._attr_state = MediaPlayerState.OFF
+    await task
+    mock_gateway.send.assert_not_called()
+
+    # 4. Race while waiting on zone._teardown_lock: leader loses claim_gen -> breaks inside lock
+    p_mem2._attr_state = MediaPlayerState.ON
+    p_mem2._attr_source = "Cambridge"
+    async with p_mem2._teardown_lock:
+        task2 = asyncio.create_task(
+            leader._async_silence_stray_zones_on_source(
+                pool, "media_player.dec", 2, route=True, claim_gen=5
+            )
+        )
+        await asyncio.sleep(0)
+        leader._claim_gen = 6
+    await task2
+    mock_gateway.send.assert_not_called()
+    assert p_mem2._attr_state == MediaPlayerState.ON
+
+    # 5. Lost claim_gen between candidates in outer loop -> breaks before next zone
+    p_lead._attr_state = MediaPlayerState.ON
+    p_lead._attr_source = "Cambridge"
+    p_mem._attr_state = MediaPlayerState.ON
+    p_mem._attr_source = "Cambridge"
+
+    async def _send_and_bump(cmd):
+        leader._claim_gen = 7
+        return None
+
+    mock_gateway.send = AsyncMock(side_effect=_send_and_bump)
+    await leader._async_silence_stray_zones_on_source(
+        pool, "media_player.dec", 2, route=True, claim_gen=6
+    )
+    assert p_lead._attr_state == MediaPlayerState.OFF
+    assert p_mem._attr_state == MediaPlayerState.ON
+
+    # 6. send() failure leaves zone ON, resets _turning_off, and does not raise
+    mock_gateway.send = AsyncMock(side_effect=RuntimeError("bus error"))
+    await leader._async_silence_stray_zones_on_source(
+        pool, "media_player.dec", 2, route=True, claim_gen=7
+    )
+    assert p_mem._attr_state == MediaPlayerState.ON
+    assert p_mem._turning_off is False
+
+    # 7. Unresolved off_future times out non-fatally and logs debug
+    never_fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    mock_gateway.send = AsyncMock(return_value=never_fut)
+
+    async def _fast_wait(futs, timeout=None):
+        return set(), set(futs)
+
+    with patch("custom_components.myhome.media_player_group.asyncio.wait", side_effect=_fast_wait):
+        await leader._async_silence_stray_zones_on_source(
+            pool, "media_player.dec", 2, route=True, claim_gen=7
+        )
+    assert p_mem._attr_state == MediaPlayerState.OFF
+    never_fut.set_exception(RuntimeError("late nack"))
+    await asyncio.sleep(0)
+
+    # 8. Displaced zone with route=False and unknown source is still silenced via displaced_ids
+    p_unrouted = _mk("45", "media_player.p_unrouted")
+    p_unrouted._options = lambda: {}
+    p_unrouted._attr_state = MediaPlayerState.ON
+    p_unrouted._attr_source = None
+    p_unrouted._confirmed_hw_source = None
+    mock_gateway.send = AsyncMock(return_value=None)
+    await leader._async_silence_stray_zones_on_source(
+        pool,
+        "media_player.dec",
+        2,
+        route=False,
+        displaced_ids=[p_unrouted.entity_id],
+        claim_gen=7,
+    )
+    assert p_unrouted._attr_state == MediaPlayerState.OFF
+
+    # 9. Step-2 decoder wake timeout triggers _schedule_displaced_fallback_off so displaced zone isn't stranded
+    await pool.release(leader.entity_id)
+    p_old = _mk("18", "media_player.p_old")
+    p_old._attr_state = MediaPlayerState.ON
+    p_old._attr_source = "Cambridge"
+    await pool.claim(p_old.entity_id, preferred_source=2, environment="1")
+    p_old._active_decoder = "media_player.dec"
+    p_old.async_write_ha_state()
+    hass.states.async_set(p_old.entity_id, MediaPlayerState.PAUSED)
+    hass.states.async_set("media_player.dec", MediaPlayerState.OFF)
+
+    with (
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch("custom_components.myhome.media_player.asyncio.sleep", new=AsyncMock()),
+    ):
+        with pytest.raises(HomeAssistantError):
+            await leader.async_play_media("music", "http://example.invalid/stream.mp3")
+    assert p_old._pending_off_task is not None
+    # Re-calling fallback skips already-pending / already-off / non-existent zones cleanly
+    leader._schedule_displaced_fallback_off(
+        pool, [p_old.entity_id, p_mem.entity_id, "media_player.missing"]
+    )
+    p_old._cancel_pending_off()
+
+    # 10. _reconcile_pool_loss(schedule_off=True) (used by async_join_players) schedules delayed-off
+    p_old._attr_state = MediaPlayerState.ON
+    p_old._parked = False
+    p_old._active_decoder = "media_player.dec"
+    reconciled = leader._reconcile_pool_loss(pool, schedule_off=True)
+    assert reconciled == {p_old.entity_id}
+    assert p_old._pending_off_task is not None
+    p_old._cancel_pending_off()
+
+
+@pytest.mark.asyncio
+async def test_auto_join_epoch_guard_blocks_preexisting_on_and_preserves_wall_button_579(
+    hass, mock_gateway
+):
+    """Pre-existing ON rooms never auto-join when decoder goes PLAYING; post-claim wall activations do."""
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    pool = DecoderPool(hass, {"media_player.streamer": 2})
+    runtime.decoder_pool = pool
+    hass.states.async_set("media_player.streamer", MediaPlayerState.IDLE)
+
+    opts = {
+        CONF_SOURCE_NAME.format(1): "Radio",
+        CONF_SOURCE_NAME.format(2): "Cambridge",
+        CONF_SOURCE_DEFAULTS: {"2": 2, "3": 2},
+    }
+    mock_gateway.config_entry = MagicMock(options=dict(opts))
+
+    leader = _create_test_zone(hass, mock_gateway, runtime, "35", "media_player.slaapkamer")
+    keuken = _create_test_zone(hass, mock_gateway, runtime, "22", "media_player.keuken")
+    badkamer = _create_test_zone(hass, mock_gateway, runtime, "36", "media_player.badkamer")
+    for z in (leader, keuken, badkamer):
+        z._options = lambda: dict(opts)
+        z._gateway_handler.config_entry.options = dict(opts)
+        z._track_decoders()
+
+    # 1. Keuken was turned ON BEFORE leader claimed the decoder (e.g. earlier intercom / wall press)
+    keuken.handle_event(OWNSoundEvent.parse("*16*3*22##"))
+    await hass.async_block_till_done()
+    assert keuken._bus_wake_seq > 0
+
+    # Leader claims decoder -> claim_seq advances strictly past keuken._bus_wake_seq
+    await pool.claim(leader.entity_id, preferred_source=2, environment="3")
+    leader._active_decoder = "media_player.streamer"
+    leader._attr_state = MediaPlayerState.ON
+    assert pool.claim_seq("media_player.streamer") > keuken._bus_wake_seq
+
+    # Redundant F441M re-broadcast of the SAME source (*16*3*122##) must NOT advance keuken._bus_wake_seq
+    keuken._attr_source = "Cambridge"
+    prev_seq = keuken._bus_wake_seq
+    keuken.handle_event(OWNSoundEvent.parse("*16*3*122##"))
+    assert keuken._bus_wake_seq == prev_seq
+
+    # Decoder transitions IDLE -> PLAYING: pre-existing ON keuken must NOT auto-join!
+    old_st = hass.states.get("media_player.streamer")
+    hass.states.async_set("media_player.streamer", MediaPlayerState.PLAYING)
+    new_st = hass.states.get("media_player.streamer")
+    keuken._async_decoder_state_changed(
+        Event(
+            "state_changed",
+            EventStateChangedData(
+                entity_id="media_player.streamer", old_state=old_st, new_state=new_st
+            ),
+        )
+    )
+    await hass.async_block_till_done()
+    assert pool.get_leader(keuken.entity_id) is None
+    assert leader.group_members is None
+
+    # 2. Post-claim wall switch source change (Radio -> Cambridge) DOES bump _bus_wake_seq & auto-join
+    badkamer._attr_state = MediaPlayerState.ON
+    badkamer._attr_source = "Radio"
+    badkamer.handle_event(OWNSoundEvent.parse("*16*3*132##"))
+    await hass.async_block_till_done()
+    assert badkamer._bus_wake_seq > pool.claim_seq("media_player.streamer")
+    assert pool.get_leader(badkamer.entity_id) == leader.entity_id
+
+    # 3. WAKE_ON while _turning_off does NOT bump _bus_wake_seq; PARKED_CONFIRM_OFF clears it
+    keuken._turning_off = True
+    keuken._bus_wake_seq = 0
+    keuken.handle_event(OWNSoundEvent.parse("*16*3*22##"))
+    assert keuken._bus_wake_seq == 0
+    keuken._turning_off = False
+
+    badkamer._parked = True
+    badkamer.handle_event(OWNSoundEvent.parse("*16*13*36##"))
+    assert badkamer._bus_wake_seq == 0
+
+
+@pytest.mark.asyncio
+async def test_confirmed_hw_source_tracking_shared_hooks_and_source_off_listener(
+    hass, mock_gateway
+):
+    """Verify _confirmed_hw_source lifecycle, ZoneBase shared hooks, and source_off_cache_listener."""
+    from custom_components.myhome.media_player_routing import source_off_cache_listener
+
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    opts = {CONF_SOURCE_NAME.format(1): "Radio", CONF_SOURCE_NAME.format(2): "Cambridge"}
+    mock_gateway.config_entry = MagicMock(options=dict(opts))
+
+    z22 = _create_test_zone(hass, mock_gateway, runtime, "22", "media_player.z22")
+    z23 = _create_test_zone(hass, mock_gateway, runtime, "23", "media_player.z23")
+    z24 = _create_test_zone(hass, mock_gateway, runtime, "24", "media_player.z24")
+    z35 = _create_test_zone(hass, mock_gateway, runtime, "35", "media_player.z35")
+    for z in (z22, z23, z24, z35):
+        z._options = lambda: dict(opts)
+        z._gateway_handler.config_entry.options = dict(opts)
+
+    # 1. Shared hooks on ZoneBase (reused by #1079 and #1081)
+    assert z22._matrix_environment() == "2"
+    assert str(z22._cmd_turn_off()) == "*16*13*22##"
+    assert str(z22._cmd_request_volume()) == "*#16*22*1##"
+
+    # 2. _route_to while ON sets _confirmed_hw_source on self & co-env ON sibling, clears co-env OFF sibling
+    z22._attr_state = MediaPlayerState.ON
+    z23._attr_state = MediaPlayerState.ON
+    z23._confirmed_hw_source = 1
+    z24._attr_state = MediaPlayerState.OFF
+    z24._confirmed_hw_source = 1
+    z35._attr_state = MediaPlayerState.ON
+    z35._confirmed_hw_source = 1
+
+    await z22._route_to(2)
+    assert z22._confirmed_hw_source == 2
+    assert z23._confirmed_hw_source == 2
+    assert z24._confirmed_hw_source is None
+    assert z35._confirmed_hw_source == 1
+
+    # 3. Failed async write future rolls back _confirmed_hw_source on self AND co-env ON siblings
+    f1: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    f2: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    mock_gateway.send = AsyncMock(side_effect=[f1, f2])
+    runtime.routing_recent.clear()
+    await z22._route_to(2, coalesce=False)
+    assert z22._confirmed_hw_source == 2
+    assert z23._confirmed_hw_source == 2
+    f2.cancel()
+    await asyncio.sleep(0)
+    assert z22._confirmed_hw_source is None
+    assert z23._confirmed_hw_source is None
+
+    # 4. Bus routing while ON sets _confirmed_hw_source; while OFF clears mismatched confirmed source; S5 clears
+    z22.handle_event(OWNSoundEvent.parse("*16*3*122##"))
+    assert z22._confirmed_hw_source == 2
+    z24._confirmed_hw_source = 1
+    z24.handle_event(OWNSoundEvent.parse("*16*3*122##"))
+    assert z24._confirmed_hw_source is None
+    z22.handle_event(OWNSoundEvent.parse("*16*3*125##"))
+    assert z22._confirmed_hw_source is None
+
+    # 5. async_select_source while OFF clears _confirmed_hw_source on self AND mismatched co-env siblings
+    mock_gateway.send = AsyncMock(return_value=None)
+    z22._attr_state = MediaPlayerState.ON
+    z22._confirmed_hw_source = 2
+    z24._attr_state = MediaPlayerState.OFF
+    z24._confirmed_hw_source = 2
+    await z24.async_select_source("Radio")
+    assert z24._confirmed_hw_source is None
+    assert z22._confirmed_hw_source is None
+    assert z35._confirmed_hw_source == 1
+
+    # 6. source_off_cache_listener clears _confirmed_hw_source only on matching source
+    z22._confirmed_hw_source = 2
+    z35._confirmed_hw_source = 1
+    runtime.routing_recent["*16*3*102##"] = 100.0
+    listener = source_off_cache_listener(runtime.routing_recent, runtime.media_players)
+    listener(OWNSoundEvent.parse("*16*13*102##"))
+    assert "*16*3*102##" not in runtime.routing_recent
+    assert z22._confirmed_hw_source is None
+    assert z35._confirmed_hw_source == 1
+
+
+@pytest.mark.asyncio
+async def test_verifier_regressions_displaced_default_source_step2b_fallback_and_wake_seq_guards(
+    hass, mock_gateway
+):
+    """Cover verifier findings #1-#3: displaced default-source mismatch, Step 2b fallback, and WAKE_ON guards."""
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    pool = DecoderPool(hass, {"media_player.dec": 2})
+    runtime.decoder_pool = pool
+    hass.states.async_set("media_player.dec", MediaPlayerState.IDLE)
+
+    # Env 1 defaults to Source 1 (Radio), while decoder is on Source 2 (Cambridge)
+    opts = {
+        CONF_SOURCE_NAME.format(1): "Radio",
+        CONF_SOURCE_NAME.format(2): "Cambridge",
+        CONF_SOURCE_DEFAULTS: {"1": 1, "2": 2},
+    }
+    mock_gateway.config_entry = MagicMock(options=dict(opts))
+
+    def _mk(where: str, eid: str) -> MyHOMEMediaPlayer:
+        z = _create_test_zone(hass, mock_gateway, runtime, where, eid)
+        z._options = lambda: dict(opts)
+        z._gateway_handler.config_entry.options = dict(opts)
+        z._track_decoders()
+        return z
+
+    z17 = _mk("17", "media_player.displaced_unknown_src")
+    z18 = _mk("18", "media_player.displaced_radio")
+    z22 = _mk("22", "media_player.status_poll_zone")
+    z35 = _mk("35", "media_player.new_leader")
+
+    # Finding #1: Displaced ON zone with unknown bus source & _default_source() == 1 (Radio != 2)
+    # MUST still be silenced on takeover; displaced zone bus-confirmed on Radio (1) is skipped.
+    await pool.claim(z17.entity_id, preferred_source=2, environment="1")
+    await pool.add_member(z17.entity_id, z18.entity_id, "1")
+    z17._active_decoder = "media_player.dec"
+    z17._attr_state = MediaPlayerState.ON
+    z17._attr_source = None
+    z17._confirmed_hw_source = None
+    z18._attr_state = MediaPlayerState.ON
+    z18._attr_source = "Radio"
+    hass.states.async_set(z17.entity_id, MediaPlayerState.PAUSED)
+    hass.states.async_set("media_player.dec", MediaPlayerState.PAUSED)
+
+    mock_gateway.send.reset_mock()
+    with patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock):
+        await z35.async_play_media("music", "http://example.invalid/stream.mp3")
+
+    sent = [str(c.args[0]) for c in mock_gateway.send.call_args_list]
+    assert "*16*13*17##" in sent
+    assert z17._attr_state == MediaPlayerState.OFF
+    assert "*16*13*18##" not in sent
+    assert z18._attr_state == MediaPlayerState.ON
+    assert z18._pending_off_task is None
+
+    # Finding #2: Step 2b send() failure on a displaced zone falls back to delayed-off via finally
+    await pool.release(z35.entity_id)
+    z35._active_decoder = None
+    hass.states.async_set("media_player.dec", MediaPlayerState.IDLE)
+    await pool.claim(z17.entity_id, preferred_source=2, environment="1")
+    z17._active_decoder = "media_player.dec"
+    z17._attr_state = MediaPlayerState.ON
+    z17._attr_source = "Cambridge"
+    hass.states.async_set(z17.entity_id, MediaPlayerState.PAUSED)
+    hass.states.async_set("media_player.dec", MediaPlayerState.PAUSED)
+
+    async def _fail_z17_off(cmd):
+        if str(cmd) == "*16*13*17##":
+            raise RuntimeError("transient tx error")
+        return None
+
+    mock_gateway.send = AsyncMock(side_effect=_fail_z17_off)
+    with patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock):
+        await z35.async_play_media("music", "http://example.invalid/stream2.mp3")
+
+    assert z17._attr_state == MediaPlayerState.ON
+    assert z17._pending_off_task is not None
+    z17._cancel_pending_off()
+
+    # Finding #3: Already-ON zone receiving status-poll *16*3*22## or OFF-zone inside wake echo
+    # must NOT bump _bus_wake_seq, whereas volume-up rocker *16*1001*22## DOES bump it.
+    z22._mark_status_seen()
+    z22._attr_state = MediaPlayerState.ON
+    z22._parked = False
+    z22._bus_wake_seq = 1
+    assert pool.claim_seq("media_player.dec") > z22._bus_wake_seq
+
+    # Status poll / reconnect / HA wake ON echo on already-ON zone -> _bus_wake_seq unchanged
+    z22.handle_event(OWNSoundEvent.parse("*16*3*22##"))
+    assert z22._bus_wake_seq == 1
+
+    # OFF zone inside active wake echo window -> _bus_wake_seq unchanged
+    z22._attr_state = MediaPlayerState.OFF
+    z22._wake_off_sent_at = 1e18  # far future monotonic -> _is_wake_echo() is True
+    z22._wake_off_pending = True
+    z22.handle_event(OWNSoundEvent.parse("*16*3*22##"))
+    assert z22._bus_wake_seq == 1
+    z22._clear_wake_echo()
+
+    # Physical volume-up rocker (*16*1001*22##) on already-ON zone -> bumps _bus_wake_seq!
+    z22.handle_event(OWNSoundEvent.parse("*16*1001*22##"))
+    assert z22._bus_wake_seq > pool.claim_seq("media_player.dec")
+    for z in (z17, z18, z22, z35):
+        z._cancel_auto_off()
+        z._cancel_pending_off()
 

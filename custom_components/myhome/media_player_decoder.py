@@ -505,9 +505,17 @@ class ZoneDecoderLayer(ZoneSourceLayer):
             and new_state.state in _DECODER_PLAYING_STATES
             and self._attr_state == MediaPlayerState.ON
             and not self._active_decoder
+            and not self._parked
+            and not self._turning_off
+            and not self._dropping_decoder
+            and self._pending_off_task is None
         ):
             pool = self._get_pool()
-            if not (pool and pool.get_leader(self.entity_id)):
+            if (
+                pool is not None
+                and not pool.get_leader(self.entity_id)
+                and self._bus_wake_seq > pool.claim_seq(eff_dec)
+            ):
                 self.hass.async_create_task(self._async_auto_join_active_stream())
 
         self.async_schedule_update_ha_state()

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Coroutine, Iterable
+from collections.abc import Collection, Coroutine, Iterable
 from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING, Any
 
@@ -12,6 +12,7 @@ from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 from OWNd.message import OWNSoundCommand
 
+from .command_delivery import _consume_future_exception
 from .const import (
     CONF_AUTO_JOIN_STREAMING,
     DEFAULT_AUTO_JOIN_STREAMING,
@@ -55,9 +56,12 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         """Return a list of entity ids belonging to this entity's group, leader first."""
         return _get_group_members(self._runtime_data, self.entity_id)
 
-    def _reconcile_pool_loss(self, pool: DecoderPool) -> None:
-        """Clear parked/decoder state and schedule power-off on displaced zones."""
+    def _reconcile_pool_loss(
+        self, pool: DecoderPool, *, schedule_off: bool = True
+    ) -> set[str]:
+        """Clear parked/decoder state and optionally schedule power-off on displaced zones."""
         displaced = pool.pop_displaced_zones() if isinstance(pool, DecoderPool) else set()
+        reconciled_on: set[str] = set()
         runtime = self._runtime_data
         for zone in list(runtime.media_players.values()) if runtime is not None else ():
             if zone is self or not isinstance(zone, ZoneGroupLayer):
@@ -75,8 +79,218 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                 zone._active_decoder = None
                 zone._cancel_auto_off()
                 if not was_parked and zone._attr_state == MediaPlayerState.ON:
-                    zone._schedule_delayed_off()
+                    reconciled_on.add(zone.entity_id)
+                    if schedule_off:
+                        zone._schedule_delayed_off()
                 zone.async_write_ha_state()
+        return reconciled_on
+
+    @callback
+    def _schedule_displaced_fallback_off(
+        self,
+        pool: DecoderPool,
+        displaced_ids: Collection[str],
+        *,
+        source_num: int | None = None,
+    ) -> None:
+        """Fall back to delayed-off if playback aborts before silencing displaced zones."""
+        runtime = self._runtime_data
+        if runtime is None or not displaced_ids:
+            return
+        for zone_id in sorted(displaced_ids):
+            zone = runtime.media_players.get(zone_id)
+            if (
+                zone is None
+                or zone is self
+                or not isinstance(zone, ZoneGroupLayer)
+                or zone._attr_state != MediaPlayerState.ON
+                or zone._parked
+                or zone._turning_off
+                or zone._pending_off_task is not None
+                or pool.is_leader(zone_id)
+                or pool.get_leader(zone_id) is not None
+                or pool.owned_decoder(zone_id) is not None
+            ):
+                continue
+            if source_num is not None:
+                known_src = zone._known_source_number()
+                if known_src is not None and known_src != source_num:
+                    continue
+            zone._schedule_delayed_off()
+
+    def _known_source_number(self) -> int | None:
+        """Return the bus/route-confirmed matrix source for this zone, or None if unknown."""
+        if self._attr_source:
+            parsed = self._source_number(self._attr_source)
+            if parsed is not None:
+                return parsed
+        return self._confirmed_hw_source
+
+    def _should_silence_stray_zone(
+        self,
+        zone: ZoneGroupLayer,
+        pool: DecoderPool,
+        decoder_id: str,
+        source_num: int,
+        *,
+        group_ids: set[str],
+        target_envs: set[str],
+        displaced_ids: set[str],
+    ) -> bool:
+        """Return True if ``zone`` is a stray/displaced ON amplifier that must be silenced."""
+        if (
+            zone is self
+            or zone.entity_id in group_ids
+            or zone._attr_state != MediaPlayerState.ON
+            or zone._parked
+            or zone._turning_off
+        ):
+            return False
+        if pool.get_assignment(zone.entity_id) not in (None, decoder_id):
+            return False
+        known_src = zone._known_source_number()
+        if zone.entity_id in displaced_ids and known_src in (None, source_num):
+            return True
+        effective_src = known_src if known_src is not None else zone._default_source()
+        if effective_src == source_num:
+            return True
+        zone_env = zone._matrix_environment()
+        return bool(target_envs and zone_env is not None and zone_env in target_envs)
+
+    async def _async_silence_stray_zones_on_source(
+        self,
+        pool: DecoderPool,
+        decoder_id: str,
+        source_num: int,
+        *,
+        route: bool,
+        displaced_ids: Collection[str] = (),
+        claim_gen: int | None = None,
+    ) -> None:
+        """Turn off any ungrouped/displaced ON rooms listening to ``source_num`` before playback.
+
+        On an analog F441M matrix every powered amplifier routed to ``source_num``
+        immediately plays whatever the decoder outputs. Silencing stray rooms and
+        awaiting their command ACK futures before starting the stream prevents
+        unrequested rooms from blasting audio.
+        """
+        runtime = self._runtime_data
+        if runtime is None:
+            return
+        if pool.owned_decoder(self.entity_id) != decoder_id or (
+            claim_gen is not None and self._claim_gen != claim_gen
+        ):
+            return
+
+        displaced_set = set(displaced_ids)
+
+        def _active_scope() -> tuple[set[str], set[str]]:
+            group_entities = self._group_entities(pool)
+            group_ids = {ent.entity_id for ent in group_entities}
+            target_envs: set[str] = set()
+            if route:
+                for ent in group_entities:
+                    env = ent._matrix_environment()
+                    if env is not None and env != "0":
+                        target_envs.add(env)
+            return group_ids, target_envs
+
+        group_ids, target_envs = _active_scope()
+        candidates = sorted(
+            (
+                zone
+                for zone in runtime.media_players.values()
+                if isinstance(zone, ZoneGroupLayer)
+                and self._should_silence_stray_zone(
+                    zone,
+                    pool,
+                    decoder_id,
+                    source_num,
+                    group_ids=group_ids,
+                    target_envs=target_envs,
+                    displaced_ids=displaced_set,
+                )
+            ),
+            key=lambda z: z.entity_id,
+        )
+        if not candidates:
+            return
+
+        off_futures: list[asyncio.Future[Any]] = []
+        for zone in candidates:
+            if pool.owned_decoder(self.entity_id) != decoder_id or (
+                claim_gen is not None and self._claim_gen != claim_gen
+            ):
+                break
+            async with zone._teardown_lock:
+                if pool.owned_decoder(self.entity_id) != decoder_id or (
+                    claim_gen is not None and self._claim_gen != claim_gen
+                ):
+                    break
+                live_group_ids, live_target_envs = _active_scope()
+                if not self._should_silence_stray_zone(
+                    zone,
+                    pool,
+                    decoder_id,
+                    source_num,
+                    group_ids=live_group_ids,
+                    target_envs=live_target_envs,
+                    displaced_ids=displaced_set,
+                ):
+                    continue
+                zone._turning_off = True
+                try:
+                    zone._cancel_pending_off()
+                    zone._cancel_auto_off()
+                    zone._clear_wake_echo()
+                    zone._parked = False
+                    zone._wake_pending = False
+                    zone._active_decoder = None
+                    zone._bus_wake_seq = 0
+                    zone_env = zone._matrix_environment()
+                    if zone_env is not None:
+                        zone._evict_env_routing_recent(zone_env)
+                    written = await zone._gateway_handler.send(zone._cmd_turn_off())
+                    if isinstance(written, asyncio.Future):
+                        written.add_done_callback(_consume_future_exception)
+                        off_futures.append(written)
+                    zone._attr_state = MediaPlayerState.OFF
+                    passive_peers: list[str] = []
+                    if pool.is_leader(zone.entity_id):
+                        passive_peers = pool.get_members(zone.entity_id)
+                        await pool.release(zone.entity_id)
+                    elif (passive_leader := pool.get_leader(zone.entity_id)) is not None:
+                        passive_peers = [passive_leader]
+                        await pool.release(zone.entity_id)
+                    zone.async_write_ha_state()
+                    for peer_id in passive_peers:
+                        zone._write_zone_state(peer_id)
+                    LOGGER.info(
+                        "%s: silenced stray zone %s on source %d before starting playback",
+                        self.entity_id,
+                        zone.entity_id,
+                        source_num,
+                    )
+                except Exception as err:
+                    LOGGER.debug(
+                        "%s: could not silence stray zone %s before playback: %s",
+                        self.entity_id,
+                        zone.entity_id,
+                        err,
+                    )
+                finally:
+                    zone._turning_off = False
+
+        if off_futures:
+            timeout = max(5.0, len(off_futures) * 2.5)
+            _done, pending = await asyncio.wait(off_futures, timeout=timeout)
+            if pending:
+                LOGGER.debug(
+                    "%s: timed out waiting %.1fs for %d stray zone OFF confirmation(s)",
+                    self.entity_id,
+                    timeout,
+                    len(pending),
+                )
 
     def _validate_join_members(
         self, runtime: MyHOMERuntimeData, member_ids: Iterable[str]
@@ -305,6 +519,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         self._parked = False
         self._wake_pending = False
         self._active_decoder = None
+        self._bus_wake_seq = 0
         if not from_bus:
             await self._gateway_handler.send(OWNSoundCommand.turn_off(self._where))
         self._attr_state = MediaPlayerState.OFF
@@ -445,6 +660,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                     ent._wake_pending = False
                     ent._cancel_auto_off()
                     ent._clear_wake_echo()
+                    ent._bus_wake_seq = 0
                     ent._attr_state = MediaPlayerState.OFF
                     try:
                         await ent._gateway_handler.send(OWNSoundCommand.turn_off(ent._where))

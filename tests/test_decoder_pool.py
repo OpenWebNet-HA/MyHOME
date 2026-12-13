@@ -1267,3 +1267,44 @@ async def test_get_decoder_owner(hass):
 
     await pool.release("media_player.zone_22")
     assert pool.get_decoder_owner("media_player.dec") is None
+
+
+@pytest.mark.asyncio
+async def test_event_seq_and_claim_epoch_monotonic_across_claim_reclaim_and_restore(hass):
+    """Pool event sequence and per-decoder claim epochs advance monotonically."""
+    pool = DecoderPool(hass, {"media_player.dec1": 1, "media_player.dec2": 2})
+    hass.states.async_set("media_player.dec1", "idle")
+    hass.states.async_set("media_player.dec2", "idle")
+
+    assert pool.claim_seq("media_player.dec1") == 0
+    s1 = pool.next_seq()
+    assert s1 == 1
+
+    # Fresh claim advances epoch past s1
+    assert await pool.claim("media_player.zone_22", preferred_source=1) == ("media_player.dec1", 1)
+    c1 = pool.claim_seq("media_player.dec1")
+    assert c1 > s1
+    assert pool.claim_seq("media_player.dec2") == 0
+
+    # Re-claiming own decoder advances epoch again
+    assert await pool.claim("media_player.zone_22", preferred_source=1) == ("media_player.dec1", 1)
+    c2 = pool.claim_seq("media_player.dec1")
+    assert c2 > c1
+
+    # Manual mark_claim_epoch (used on resume) advances epoch
+    c3 = pool.mark_claim_epoch("media_player.dec1")
+    assert c3 > c2
+    assert pool.claim_seq("media_player.dec1") == c3
+
+    # Restored assignments receive non-zero claim epochs while unassigned stay 0
+    restored = DecoderPool(hass, {"media_player.dec1": 1, "media_player.dec2": 2})
+    restored.restore(
+        {
+            "assignments": {"media_player.dec1": "media_player.zone_22"},
+            "sources": {"media_player.dec1": 1},
+            "groups": {},
+            "environments": {"media_player.zone_22": "2"},
+        }
+    )
+    assert restored.claim_seq("media_player.dec1") > 0
+    assert restored.claim_seq("media_player.dec2") == 0

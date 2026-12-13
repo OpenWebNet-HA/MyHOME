@@ -230,6 +230,8 @@ class ZoneSourceLayer(ZoneBase):
                     _recent: dict[str, float] = recent,
                     _frame: str = frame,
                     _stamped_at: float = now,
+                    _source_num: int = source_num,
+                    _env: str | None = env,
                 ) -> None:
                     if (
                         fut.cancelled()
@@ -238,10 +240,38 @@ class ZoneSourceLayer(ZoneBase):
                         or getattr(fut, "_gateway_nack", False)
                         or getattr(fut, "_no_answer", False)
                     ):
+                        if _recent.get(_frame) == _stamped_at:
+                            if self._confirmed_hw_source == _source_num:
+                                self._confirmed_hw_source = None
+                            if self._runtime_data is not None and _env is not None:
+                                for other in list(self._runtime_data.media_players.values()):
+                                    if (
+                                        other is not self
+                                        and isinstance(other, ZoneSourceLayer)
+                                        and other._matrix_environment() == _env
+                                        and other._confirmed_hw_source == _source_num
+                                    ):
+                                        other._confirmed_hw_source = None
                         _rollback_frame_stamp(_recent, _frame, _stamped_at)
 
                 written.add_done_callback(_on_route_written)
         self._attr_source = self._source_label(source_num)
+        is_on = self._attr_state == MediaPlayerState.ON
+        if is_on:
+            self._confirmed_hw_source = source_num
+        if self._runtime_data is not None and env is not None:
+            for other in list(self._runtime_data.media_players.values()):
+                if (
+                    other is not self
+                    and isinstance(other, ZoneSourceLayer)
+                    and other._matrix_environment() == env
+                    and other._confirmed_hw_source != source_num
+                ):
+                    other._confirmed_hw_source = (
+                        source_num
+                        if is_on and other._attr_state == MediaPlayerState.ON
+                        else None
+                    )
         return True
 
     def _environment_streamer(self) -> str | None:
@@ -378,5 +408,7 @@ class ZoneSourceLayer(ZoneBase):
         self._selected_source_while_off = (
             source_num if self._attr_state != MediaPlayerState.ON else None
         )
+        if self._selected_source_while_off is not None:
+            self._confirmed_hw_source = None
         await self._route_to(source_num, coalesce=True)
         self.async_schedule_update_ha_state()
