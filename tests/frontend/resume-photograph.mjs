@@ -228,8 +228,8 @@ const EXPECT = {
   "restartLate × refused × same × resume": { during: "list · To calibrate | busy", resumed: "after → S-01", after: "list · In progress · a tab is guiding it | Resume | busy · interrupted", queued: "0", back: "interrupted · S-01 · null", sent: "cancel,cancel" },
   "s01 × dropped × redraw × no": { during: "list · To calibrate | busy", resumed: "-", after: "list · To calibrate | busy · interrupted", queued: "1", back: "cancelled · list · To calibrate", sent: "cancel,cancel" },
   "s01 × dropped × redraw × resume": { during: "list · To calibrate | busy", resumed: "-", after: "list · To calibrate | busy · interrupted", queued: "1", back: "cancelled · list · To calibrate", sent: "cancel,cancel" },
-  "s01 × dropped × same × no": { during: "S-01 · null", resumed: "-", after: "list · To calibrate · interrupted", queued: "1", back: "cancelled · list · To calibrate", sent: "cancel,detach,cancel" },
-  "s01 × dropped × same × resume": { during: "S-01 · null", resumed: "-", after: "list · To calibrate · interrupted", queued: "1", back: "cancelled · list · To calibrate", sent: "cancel,detach,cancel" },
+  "s01 × dropped × same × no": { during: "S-01 · null", resumed: "-", after: "list · To calibrate | busy · interrupted", queued: "1", back: "cancelled · list · To calibrate", sent: "cancel,detach,cancel" },
+  "s01 × dropped × same × resume": { during: "S-01 · null", resumed: "-", after: "list · To calibrate | busy · interrupted", queued: "1", back: "cancelled · list · To calibrate", sent: "cancel,detach,cancel" },
   "s01 × late × redraw × no": { during: "list · To calibrate | busy", resumed: "-", after: "list · To calibrate · cancelled", queued: "0", back: "cancelled · list · To calibrate", sent: "cancel" },
   "s01 × late × redraw × resume": { during: "list · To calibrate | busy", resumed: "-", after: "list · To calibrate · cancelled", queued: "0", back: "cancelled · list · To calibrate", sent: "cancel" },
   "s01 × late × same × no": { during: "S-01 · null", resumed: "-", after: "list · To calibrate · cancelled", queued: "0", back: "cancelled · list · To calibrate", sent: "cancel" },
@@ -272,8 +272,8 @@ const EXPECT = {
   "stop × refused × same × resume": { during: "A-04 · null", resumed: "-", after: "list · To calibrate · cancelled", queued: "1", back: "cancelled · list · To calibrate", sent: "stop,cancel,detach" },
   "x × dropped × redraw × no": { during: "list · To calibrate | busy", resumed: "-", after: "list · To calibrate | busy · briefing", queued: "1", back: "cancelled · list · To calibrate", sent: "cancel,cancel" },
   "x × dropped × redraw × resume": { during: "list · To calibrate | busy", resumed: "-", after: "list · To calibrate | busy · briefing", queued: "1", back: "cancelled · list · To calibrate", sent: "cancel,cancel" },
-  "x × dropped × same × no": { during: "A-06 · null", resumed: "-", after: "list · To calibrate · briefing", queued: "1", back: "cancelled · list · To calibrate", sent: "cancel,detach,cancel" },
-  "x × dropped × same × resume": { during: "A-06 · null", resumed: "-", after: "list · To calibrate · briefing", queued: "1", back: "cancelled · list · To calibrate", sent: "cancel,detach,cancel" },
+  "x × dropped × same × no": { during: "A-06 · null", resumed: "-", after: "list · To calibrate | busy · briefing", queued: "1", back: "cancelled · list · To calibrate", sent: "cancel,detach,cancel" },
+  "x × dropped × same × resume": { during: "A-06 · null", resumed: "-", after: "list · To calibrate | busy · briefing", queued: "1", back: "cancelled · list · To calibrate", sent: "cancel,detach,cancel" },
   "x × late × redraw × no": { during: "list · To calibrate | busy", resumed: "-", after: "list · To calibrate · cancelled", queued: "0", back: "cancelled · list · To calibrate", sent: "cancel" },
   "x × late × redraw × resume": { during: "list · To calibrate | busy", resumed: "-", after: "list · To calibrate · cancelled", queued: "0", back: "cancelled · list · To calibrate", sent: "cancel" },
   "x × late × same × no": { during: "A-06 · null", resumed: "-", after: "list · To calibrate · cancelled", queued: "0", back: "cancelled · list · To calibrate", sent: "cancel" },
@@ -290,10 +290,6 @@ const EXPECT = {
 
 /** The cells still wrong (todo), with the point of fetta 61n that corrects them. */
 const TODO = {
-  "s01 × dropped × same × no": "P1",
-  "s01 × dropped × same × resume": "P1",
-  "x × dropped × same × no": "P1",
-  "x × dropped × same × resume": "P1",
 };
 
 /** The cells fetta 61n corrected (todo in the photograph), with the point that did. */
@@ -319,6 +315,8 @@ const CHANGED = {
   "restartLate × refused × same × resume": "A-bis, A",
   "s01 × dropped × redraw × no": "B",
   "s01 × dropped × redraw × resume": "B",
+  "s01 × dropped × same × no": "P1",
+  "s01 × dropped × same × resume": "P1",
   "s01 × late × redraw × no": "B",
   "s01 × late × redraw × resume": "B",
   "s01 × refused × redraw × no": "B",
@@ -343,6 +341,8 @@ const CHANGED = {
   "stop × refused × redraw × resume": "B, A",
   "x × dropped × redraw × no": "B",
   "x × dropped × redraw × resume": "B",
+  "x × dropped × same × no": "P1",
+  "x × dropped × same × resume": "P1",
   "x × late × redraw × no": "B",
   "x × late × redraw × resume": "B",
   "x × refused × redraw × no": "B",

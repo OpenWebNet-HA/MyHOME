@@ -211,7 +211,9 @@ const MODES = ["ok", "late", "refused", "dropped", "newConn"];
 
 /**
  * What each cell sees (fetta 61m). Fetta 61n B: `s01Page × late, refused, dropped, newConn × hidden` (the panel shown
- * again while the cancel of its closing travels) hold the gateway (no «Riprendi»), then read it again.
+ * again while the cancel of its closing travels) hold the gateway (no «Riprendi»), then read it again. Fetta 61n P1:
+ * `x, s01, qSame, s01Filter, s01X, s01Esc, s01Back × dropped × none` (the list read with the connection lost): no new
+ * measurement until the gateway is read again.
  */
 const EXPECT = {
   "x × ok × none": { during: "list · To calibrate", after: "list · one · / · To calibrate · cancelled", queued: "0", back: "cancelled · To calibrate", sent: "cancel" },
@@ -232,7 +234,7 @@ const EXPECT = {
   "x × refused × hidden": { during: "list · To calibrate | busy", after: "list · one · / · In progress · a tab is guiding it | Resume | busy · briefing", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
   "x × refused × page": { during: "away · null", after: "away · one · /lovelace/0 · null · briefing", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
   "x × refused × gw": { during: "A-06 · null", after: "list · zero · /?entry_id=zero · null · briefing", queued: "1", back: "cancelled · null", sent: "cancel,detach,cancel" },
-  "x × dropped × none": { during: "A-06 · null", after: "list · one · / · To calibrate · briefing", queued: "1", back: "cancelled · To calibrate", sent: "cancel,detach,cancel" },
+  "x × dropped × none": { during: "A-06 · null", after: "list · one · / · To calibrate | busy · briefing", queued: "1", back: "cancelled · To calibrate", sent: "cancel,detach,cancel" },
   "x × dropped × conn": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate | busy · briefing", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
   "x × dropped × shell": { during: "list · Da calibrare | busy", after: "list · one · / · Da calibrare | busy · briefing", queued: "1", back: "cancelled · Da calibrare", sent: "cancel,cancel" },
   "x × dropped × hidden": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate | busy · briefing", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
@@ -292,7 +294,7 @@ const EXPECT = {
   "s01 × refused × hidden": { during: "list · To calibrate | busy", after: "list · one · / · In progress · a tab is guiding it | Resume | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
   "s01 × refused × page": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
   "s01 × refused × gw": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "1", back: "cancelled · null", sent: "cancel,detach" },
-  "s01 × dropped × none": { during: "S-01 · null", after: "list · one · / · To calibrate · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,detach,cancel" },
+  "s01 × dropped × none": { during: "S-01 · null", after: "list · one · / · To calibrate | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,detach,cancel" },
   "s01 × dropped × conn": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
   "s01 × dropped × shell": { during: "list · Da calibrare | busy", after: "list · one · / · Da calibrare | busy · interrupted", queued: "1", back: "cancelled · Da calibrare", sent: "cancel,cancel" },
   "s01 × dropped × hidden": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
@@ -322,7 +324,7 @@ const EXPECT = {
   "qSame × refused × hidden": { during: "list · To calibrate | busy", after: "list · one · / · In progress · a tab is guiding it | Resume | busy · briefing", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
   "qSame × refused × page": { during: "away · null", after: "away · one · /lovelace/0 · null · briefing", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
   "qSame × refused × gw": { during: "A-06 · null", after: "list · zero · /?entry_id=zero · null · briefing", queued: "1", back: "cancelled · null", sent: "cancel,detach,cancel" },
-  "qSame × dropped × none": { during: "A-06 · null", after: "list · one · / · To calibrate · briefing", queued: "1", back: "cancelled · To calibrate", sent: "cancel,detach,cancel" },
+  "qSame × dropped × none": { during: "A-06 · null", after: "list · one · / · To calibrate | busy · briefing", queued: "1", back: "cancelled · To calibrate", sent: "cancel,detach,cancel" },
   "qSame × dropped × conn": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate | busy · briefing", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
   "qSame × dropped × shell": { during: "list · Da calibrare | busy", after: "list · one · / · Da calibrare | busy · briefing", queued: "1", back: "cancelled · Da calibrare", sent: "cancel,cancel" },
   "qSame × dropped × hidden": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate | busy · briefing", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
@@ -412,7 +414,7 @@ const EXPECT = {
   "s01X × refused × hidden": { during: "list · To calibrate | busy", after: "list · one · / · In progress · a tab is guiding it | Resume | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
   "s01X × refused × page": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
   "s01X × refused × gw": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "1", back: "cancelled · null", sent: "cancel,detach" },
-  "s01X × dropped × none": { during: "S-01 · null", after: "list · one · / · To calibrate · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,detach,cancel" },
+  "s01X × dropped × none": { during: "S-01 · null", after: "list · one · / · To calibrate | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,detach,cancel" },
   "s01X × dropped × conn": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
   "s01X × dropped × shell": { during: "list · Da calibrare | busy", after: "list · one · / · Da calibrare | busy · interrupted", queued: "1", back: "cancelled · Da calibrare", sent: "cancel,cancel" },
   "s01X × dropped × hidden": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
@@ -442,7 +444,7 @@ const EXPECT = {
   "s01Esc × refused × hidden": { during: "list · To calibrate | busy", after: "list · one · / · In progress · a tab is guiding it | Resume | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
   "s01Esc × refused × page": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
   "s01Esc × refused × gw": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "1", back: "cancelled · null", sent: "cancel,detach" },
-  "s01Esc × dropped × none": { during: "S-01 · null", after: "list · one · / · To calibrate · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,detach,cancel" },
+  "s01Esc × dropped × none": { during: "S-01 · null", after: "list · one · / · To calibrate | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,detach,cancel" },
   "s01Esc × dropped × conn": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
   "s01Esc × dropped × shell": { during: "list · Da calibrare | busy", after: "list · one · / · Da calibrare | busy · interrupted", queued: "1", back: "cancelled · Da calibrare", sent: "cancel,cancel" },
   "s01Esc × dropped × hidden": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
@@ -472,7 +474,7 @@ const EXPECT = {
   "s01Back × refused × hidden": { during: "list · To calibrate | busy", after: "list · one · / · In progress · a tab is guiding it | Resume | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
   "s01Back × refused × page": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
   "s01Back × refused × gw": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "1", back: "cancelled · null", sent: "cancel,detach" },
-  "s01Back × dropped × none": { during: "S-01 · null", after: "list · one · / · To calibrate · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,detach,cancel" },
+  "s01Back × dropped × none": { during: "S-01 · null", after: "list · one · / · To calibrate | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,detach,cancel" },
   "s01Back × dropped × conn": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
   "s01Back × dropped × shell": { during: "list · Da calibrare | busy", after: "list · one · / · Da calibrare | busy · interrupted", queued: "1", back: "cancelled · Da calibrare", sent: "cancel,cancel" },
   "s01Back × dropped × hidden": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
@@ -592,7 +594,7 @@ const EXPECT = {
   "s01Filter × refused × hidden": { during: "list · To calibrate | busy", after: "list · one · / · In progress · a tab is guiding it | Resume | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
   "s01Filter × refused × page": { during: "away · null", after: "away · one · /lovelace/0 · null · interrupted", queued: "1", back: "cancelled · null", sent: "cancel,cancel" },
   "s01Filter × refused × gw": { during: "S-01 · null", after: "list · zero · /?entry_id=zero · null · cancelled", queued: "1", back: "cancelled · null", sent: "cancel,detach" },
-  "s01Filter × dropped × none": { during: "S-01 · null", after: "list · one · / · To calibrate · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,detach,cancel" },
+  "s01Filter × dropped × none": { during: "S-01 · null", after: "list · one · / · To calibrate | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,detach,cancel" },
   "s01Filter × dropped × conn": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },
   "s01Filter × dropped × shell": { during: "list · Da calibrare | busy", after: "list · one · / · Da calibrare | busy · interrupted", queued: "1", back: "cancelled · Da calibrare", sent: "cancel,cancel" },
   "s01Filter × dropped × hidden": { during: "list · To calibrate | busy", after: "list · one · / · To calibrate | busy · interrupted", queued: "1", back: "cancelled · To calibrate", sent: "cancel,cancel" },

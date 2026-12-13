@@ -303,6 +303,16 @@ export function checkAtHalf(cover, profile) {
   return Math.abs(expected / travel - 0.5) <= HALF_BAND;
 }
 
+/**
+ * The panel's Home Assistant as it is now, read through a weak reference and from a scope of its own: a cancel queued
+ * for the connection's return (which may wait long, `cancelWhenBack`) follows the panel's connection without keeping a
+ * panel removed from the page, or this tab, alive.
+ */
+export function panelHass(panel) {
+  const ref = panel ? new WeakRef(panel) : null;
+  return () => ref?.deref()?.hass ?? null;
+}
+
 export class CalibrationTab {
   constructor() {
     this._generation = 0; this._rows = new Map(); this._unsubs = []; this._page = null;
@@ -572,7 +582,10 @@ export class CalibrationTab {
     // A cancel queued for the connection's return follows the panel's connection (`followConnection`).
     followConnection();
     if (!this._context) return;
+    // Back from a lost connection (Home Assistant's `connected`): a gateway that could not be read is read again now.
+    const back = this._context.hass?.connected === false && hass?.connected === true;
     this._context.hass = hass;
+    if (back && [...this._rows.values()].some((row) => row.error)) this.refresh();
     this._theme();
     this._wizard?.updateHass?.(hass);
   }
@@ -941,8 +954,11 @@ export class CalibrationTab {
     const visible = this._sorted(all, language).filter((item) => this._filter === "all" || (this._filter === "to_measure" ? item.status === "to_measure"
       : this._filter === "calibrated" ? item.status !== "to_measure" : !!item.profile));
     // A live session, or a gateway the overview reports reserved while its session could not be read: no new measurement.
+    // Nor while a gateway could not be read again (`unread`: what it showed may be old, a session may hold it): its
+    // error says so, the busy notice does not.
     const rows = gateways.map((entry) => this._rows.get(entry.entry_id)).filter(Boolean);
-    const busy = rows.map((row) => row.session).find(Boolean) || (rows.some((row) => row.data && row.reserved && !row.sessionKnown) ? { unknown: true } : null);
+    const busy = rows.map((row) => row.session).find(Boolean) || (rows.some((row) => row.data && row.reserved && !row.sessionKnown) ? { unknown: true }
+      : rows.some((row) => row.data && row.error) ? { unknown: true, unread: true } : null);
     // No overview could be read: no filter bar with zero counts, no «nothing matches the filter»; the error says it.
     const unread = !!failed.length && !this._covers().length;
     // The two head actions go off only when there is no cover at all, never because of a filter or the search.
@@ -972,7 +988,7 @@ export class CalibrationTab {
           count: this._countLine(counts),
           chips: FILTERS.map((filter) => `<button type="button" class="cal-chip" data-action="cal-tab-filter" data-id="${filter}" aria-pressed="${this._filter === filter}">${esc(t(`calTabFilter_${filter}`))} <span class="count">${counts[filter]}</span></button>`).join("") })}
         ${this._done ? `<p class="notice cal-tab-done" role="status"><span>${esc(this._done)}</span></p>` : ""}
-        ${busy ? `<p class="notice cal-tab-busy" role="status"><span>${esc(t(this._busyText(busy)))}</span></p>` : ""}
+        ${busy && !busy.unread ? `<p class="notice cal-tab-busy" role="status"><span>${esc(t(this._busyText(busy)))}</span></p>` : ""}
         ${this._filter === "to_measure" ? `<p class="cal-note cal-tab-help">${esc(t("calTabToMeasureHelp"))}</p>` : ""}
         ${failed.map((entry) => `<p class="notice error" role="alert">${esc(gateways.length > 1 ? `${entry.title}: ` : "")}${esc(t("calTabError"))}</p>`).join("")}
         ${failed.length ? `<button type="button" data-action="cal-tab-refresh">${esc(t("refresh"))}</button>` : ""}
@@ -2440,7 +2456,7 @@ export class CalibrationTab {
       // An exit still cancelling when the wizard was closed from outside: held until it is over (`_holdExit`).
       onExitHeld: (session, done) => this._holdExit(session, done),
       // The panel's connection as it is now (a cancel queued for its return follows it: `followConnection`).
-      currentHass: () => panel?.hass ?? null,
+      currentHass: panelHass(panel),
       onCancelFirst: () => { if (fromPage) this._showAfter = fromPage; },
       onClose: () => this._backToList() });
   }
