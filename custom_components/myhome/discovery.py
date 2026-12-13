@@ -2063,20 +2063,34 @@ class PlatformDiscovery:
                 return
             if self.pre_message and self.pre_message(message, address, self.known):
                 return
-            if not is_translation and address.key not in self.known and self._discovers():
-                ctx = DeviceContext(
-                    address=address, who=str(getattr(message, "who", self.who)), source="bus", message=message,
-                    cfg=config_for(self.configured, address),
-                )
-                if not self.accept or self.accept(ctx):
-                    created = self._create(ctx)
-                    if created:
-                        # Already subscribed: the frame below is their first state
-                        self.async_add_entities(created)
-                        if self.announce:
-                            announce_new_device(
-                                self.hass, self.mac, self.who, address, self._name_of(created[0], address)
-                            )
+            self.discover_and_route(message, address, is_translation=is_translation)
+            return
+        self.route(message, address)
+
+    @callback
+    def discover_and_route(
+        self, message: Any, address: Address, *, is_translation: bool = False
+    ) -> None:
+        """Discover ``address`` when unknown and allowed, then route ``message`` to it."""
+        if self._is_ignored(address):
+            return
+        if not is_translation and address.key not in self.known and self._discovers():
+            ctx = DeviceContext(
+                address=address,
+                who=str(getattr(message, "who", self.who)),
+                source="bus",
+                message=message,
+                cfg=config_for(self.configured, address),
+            )
+            if not self.accept or self.accept(ctx):
+                created = self._create(ctx)
+                if created:
+                    # Already subscribed: the frame below is their first state
+                    self.async_add_entities(created)
+                    if self.announce:
+                        announce_new_device(
+                            self.hass, self.mac, self.who, address, self._name_of(created[0], address)
+                        )
         self.route(message, address)
 
     @callback

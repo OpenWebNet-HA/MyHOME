@@ -259,7 +259,7 @@ graph TD
         GW_F459["🟢 F459<br/>(2 captures · 2,052 rx)"]
         GW_F450["🔴 F450<br/>(Physical capture needed)"]
         GW_F460["⛔ F460<br/>(Unsupported over LAN · #1080)"]
-        GW_F461["🟢 F461<br/>(27 captures · 3,394 rx)"]
+        GW_F461["🟢 F461<br/>(28 captures · 3,474 rx)"]
         GW_MH202["🟢 MH202<br/>(9 captures · 672 rx)"]
         GW_MH201["🟢 MH201<br/>(10 captures · 976 rx)"]
         GW_MH200N["🟢 MH200N<br/>(20 captures · 1,901 rx)"]
@@ -292,7 +292,7 @@ graph TD
         SUB_WHO22["🟢 Sound Diffusion & RDS (WHO 22)<br/>(412 rx · 19 captures)"]
         SUB_ENERGY["🟢 Energy Metering (WHO 18)<br/>(1,429 rx · 28 captures)"]
         SUB_DIAG["🟢 Gateway Identity (WHO 13/1013)<br/>(1,272 rx · 88 captures)"]
-        SUB_ROUTER["🟢 F422 Cross-Bus (#4#bus)<br/>(676 rx · 16 captures)"]
+        SUB_ROUTER["🟢 F422 Cross-Bus (#4#bus)<br/>(749 rx · 17 captures)"]
     end
 
     subgraph Engine["🧪 CI Replay & Regression Suite"]
@@ -355,7 +355,7 @@ graph TD
 | **F459** | 🟢 **Covered** | 2 physical captures (2,052 `rx` frames; `WHO = 1, 2, 4, 13, 25, 1001, 1013`) — e.g. `tests/fixtures/traces/f459_full_debug_log_2026-11-26/`, `tests/fixtures/traces/issue_466/` | *None needed — WHO 1013 code 65 & WHO 4 capture active in CI.* |
 | **F450** | 🔴 **Needed** | Unit / profile tests only (0 physical captures in `tests/fixtures/`) | **Production plant trace**: Physical WHO 4 & WHO 1013 capture from an F450 gateway (oracle-verified on `020010`). |
 | **F460 Web Server** *(Unsupported over LAN)* | ⛔ **Unsupported (LAN)** | Home + Control only — stock `cfg/openserver` sets `BlockWho` on all non-localhost LAN clients (emulated `020012` & live fw `2.0.18`, [#1080](https://github.com/OpenWebNet-HA/MyHOME/issues/1080)) | *Not applicable — use BTicino **F461** (mutually exclusive with F460 per `ST-00002702`) or another supported OpenWebNet gateway.* |
-| **F461 Web Server** | 🟢 **Covered** | 27 physical captures (3,394 `rx` frames; `WHO = 1, 2, 4, 13, 14, 25, 1001, 1013`) — e.g. `tests/fixtures/traces/f461_live_2026-10-24/`, `tests/fixtures/traces/f461_live_2026-10-15/` | *None needed — DIN Ethernet Web Server (DALI DT8 & fancoils) active in CI.* |
+| **F461 Web Server** | 🟢 **Covered** | 28 physical captures (3,474 `rx` frames; `WHO = 1, 2, 4, 13, 14, 25, 1001, 1013`) — e.g. `tests/fixtures/traces/f461_live_2026-10-24/`, `tests/fixtures/traces/f461_live_2026-10-15/` | *None needed — DIN Ethernet Web Server (DALI DT8 & fancoils) active in CI.* |
 | **MH202** | 🟢 **Covered** | 9 physical captures (672 `rx` frames; `WHO = 1, 2, 4, 5, 6, 8, 9, 13, 14, 16, 18, 22, 25, 1013`) — e.g. `tests/fixtures/traces/issue_466/`, `tests/fixtures/traces/mh202_sound_intercom_ducking/` | *None needed — modern scenario programmer plant active in CI.* |
 | **MH201** | 🟢 **Covered** | 10 physical captures (976 `rx` frames; `WHO = 0, 1, 2, 4, 13, 15, 18, 25`) — e.g. `tests/fixtures/traces/issue_466/`, `tests/fixtures/traces/mh201-fresh-discovery-20260930.log` | *None needed — single-worker scenario programmer plant active in CI.* |
 | **MH200N** | 🟢 **Covered** | 20 physical captures (1,901 `rx` frames; `WHO = 0, 1, 2, 4, 5, 9, 13, 14, 15, 16, 17, 18, 22, 25, 1001, 1013, 1022`) — e.g. `tests/fixtures/traces/issue_466/`, `tests/fixtures/traces/f500_tuner/` | *None needed — second-generation scenario programmer active in CI.* |
@@ -396,7 +396,7 @@ graph TD
 | **Sound Diffusion (WHO = 22) — FM RDS Tuners & Active-Source Sync** | 🟢 **Covered** | 412 physical `rx` frames across 19 captures on 5 gateway models — e.g. `tests/fixtures/traces/issue_466/`, `tests/fixtures/traces/f500_tuner/` | *Baseline covered (`F500` / `F500N` FM RDS tuners on `WHO = 22`-only & dual-stack gateways, `4#<area>` active-source tracking, and `H4562` `WHO = 22` zone captures).* |
 | **Energy Management & Metering (WHO = 18)** | 🟢 **Covered** | 1,429 physical `rx` frames across 28 captures on 6 gateway models — e.g. `tests/fixtures/traces/issue_466/`, `tests/fixtures/traces/issue_907/` | *Baseline covered (`F520` / `F521` / `3522` active power `W` and total/daily/monthly `Wh` energy counters).* |
 | **Gateway Clock, Identity & Diagnostics (WHO = 13 / 1001–1022)** | 🟢 **Covered** | 1,272 physical `rx` frames across 88 captures on 13 gateway models — e.g. `tests/fixtures/traces/issue_466/`, `tests/fixtures/traces/mh200_sound_f441m/` | *Baseline covered (`WHO = 13` device type/firmware/clock & `WHO = 1013` `OBJECT_MODEL`).* |
-| **F422 Cross-Bus Router (`#4#<bus>`)** | 🟢 **Covered** | 676 physical `rx` frames across 16 captures on 4 gateway models — e.g. `tests/fixtures/traces/issue_466/`, `tests/fixtures/traces/f459_full_debug_log_2026-11-26/` | *None needed — physical F422 local-bus routing (`#4#01`, `#4#02`, ...) active in CI.* |
+| **F422 Cross-Bus Router (`#4#<bus>`)** | 🟢 **Covered** | 749 physical `rx` frames across 17 captures on 4 gateway models — e.g. `tests/fixtures/traces/issue_466/`, `tests/fixtures/traces/f459_full_debug_log_2026-11-26/` | *None needed — physical F422 local-bus routing (`#4#01`, `#4#02`, ...) active in CI.* |
 
 *Table 2 is automatically generated and verified from inbound (`rx`) OpenWebNet frames and calibration bundles in `tests/fixtures/` by `scripts/sync_documentation.py`.*
 <!-- ROADMAP_SUBSYSTEM_TABLE_END -->

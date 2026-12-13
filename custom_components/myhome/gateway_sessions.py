@@ -43,6 +43,12 @@ if TYPE_CHECKING:
 EVENT_READY_TIMEOUT: float = 120.0
 COMMAND_SESSION_IDLE_TIMEOUT: float = 15.0
 EVENT_STALL_TIMEOUT: float = 600.0
+_UNSET_INTERFACE: object = object()
+# Window during which an immediately ACKed empty dimension request (``*#*1##`` with zero
+# command-session frames, as emitted by MH202 010024, MH201 030644, and L4686SDK 012001 on
+# WHO 1 DIMENSION 5/6/7) remains eligible to claim the detector's ~140-170 ms anonymous
+# ``WHERE=0 / 00 / 00#4#IF`` event-session reply (#777, #1096).
+RECENT_ACKED_DIMENSION_WINDOW_S: float = 0.75
 EVENT_RESTART_BACKOFF_MIN: float = 5.0
 EVENT_RESTART_BACKOFF_MAX: float = 60.0
 # Cool-down applied exclusively to _TIER_STATUS after a gateway command_timeout or
@@ -1592,6 +1598,9 @@ class CommandWorkerPool:
         self.sending_workers: list[asyncio.Task[None]] = []
         self._active_worker_loops: int = 0
         self._in_flight_messages: list[Any] = []
+        self._recent_acked_dimension_requests: collections.deque[tuple[float, Any]] = (
+            collections.deque(maxlen=32)
+        )
         self._recent_who1_polls: collections.deque[tuple[float, Any]] = collections.deque(maxlen=32)
         self._recent_who2_polls: collections.deque[tuple[float, Any]] = collections.deque(maxlen=16)
         # Set once the gateway refused the password: nothing is queued any more.
@@ -1621,18 +1630,57 @@ class CommandWorkerPool:
             return [where for who, where in self.send_buffer.in_flight_targets if who == 2]
         return []
 
-    def claim_in_flight_dimension_where(self, who: int, dimension: int) -> str | None:
-        """Claim the sole point-to-point WHERE with an in-flight dimension request (#777).
+    def claim_in_flight_dimension_where(
+        self,
+        who: int,
+        dimension: int,
+        *,
+        interface: Any = _UNSET_INTERFACE,
+    ) -> str | None:
+        """Claim the sole point-to-point WHERE with an active or just-ACKed dimension request (#777, #1096).
 
-        Some devices (such as the Legrand 067226 motion detector on F454) answer
-        point-to-point dimension queries (``*#1*<WHERE>*5##``, ``*#1*<WHERE>*7##``)
-        with an anonymous ``WHERE=0`` frame on the event session ~140 ms after the
-        request is sent, while the command session waits ~2 s before returning NACK.
-        When exactly one target ``WHERE`` has an in-flight request for ``(who, dimension)``,
-        consume it so the reply can be routed once and any second/ambiguous frame is dropped.
+        Some standalone detectors (such as Legrand 067226 on F454 and BTicino K4659 in
+        Stand-alone mode on F461) answer point-to-point dimension queries
+        (``*#1*<WHERE>*5|6|7##``) with an anonymous ``WHERE=0`` / ``WHERE=00`` (local bus) or
+        ``WHERE=00#4#<IF>`` (behind an F422 interface) frame on the event session ~140-170 ms
+        after the request is sent. Most gateways hold the command session ~2 s before returning
+        NACK (leaving the request in ``_in_flight_messages``), whereas MH202 (010024), MH201
+        (030644), and L4686SDK (012001) return an immediate ``*#*1##`` ACK on the command
+        session before the detector's anonymous event-session reply arrives (tracked for
+        ``RECENT_ACKED_DIMENSION_WINDOW_S`` in ``_recent_acked_dimension_requests``).
+
+        When ``interface`` is supplied as a non-empty F422 interface string (e.g. ``"02"``
+        from ``*#1*00#4#02*6*253##``), only requests targeting that same bus interface are
+        matched; when ``interface`` is ``None`` (a bare ``*#1*0*...##`` / ``*#1*00*...##``
+        reply, which some gateways emit even for F422-routed sensors), any sole point-to-point
+        target in flight is matched.
+        When exactly one target ``WHERE`` matches ``(who, dimension)``, consume it so the reply
+        can be routed once and any second/ambiguous frame is dropped.
         """
-        matched: list[tuple[Any, str]] = []
-        for msg in list(self._in_flight_messages):
+        now = time.monotonic()
+        while (
+            self._recent_acked_dimension_requests
+            and (now - self._recent_acked_dimension_requests[0][0]) > RECENT_ACKED_DIMENSION_WINDOW_S
+        ):
+            self._recent_acked_dimension_requests.popleft()
+
+        filter_iface = isinstance(interface, str) and bool(interface)
+        expected_iface: str | None = (
+            (interface.lstrip("0") or "0") if interface.isdigit() else interface
+        ) if filter_iface else None
+
+        candidates: list[tuple[str, Any, Any]] = [
+            ("in_flight", msg, msg) for msg in list(self._in_flight_messages)
+        ]
+        for entry in list(self._recent_acked_dimension_requests):
+            ts, msg = entry
+            if (now - ts) <= RECENT_ACKED_DIMENSION_WINDOW_S:
+                candidates.append(("recent", entry, msg))
+
+        matched_in_flight: list[Any] = []
+        matched_recent: list[tuple[float, Any]] = []
+        wheres: set[str] = set()
+        for source, token, msg in candidates:
             parsed = msg if isinstance(msg, OWNMessage) else OWNMessage.parse(str(msg))
             if (
                 parsed is None
@@ -1646,16 +1694,24 @@ class CommandWorkerPool:
             wp = where_param(parsed)
             raw_where = f"{where}#{'#'.join(str(p) for p in wp)}" if wp else str(where)
             norm = _normalize_target_where(who, raw_where)
-            base, _ = _split_where(norm)
+            base, req_iface = _split_where(norm)
+            if filter_iface and req_iface != expected_iface:
+                continue
             if not norm or base in ("0", "00") or base.startswith("#") or (who in (1, 2) and not is_apl_address(base)):
                 return None
-            matched.append((msg, norm))
-        wheres = {w for _, w in matched}
+            wheres.add(norm)
+            if source == "in_flight":
+                matched_in_flight.append(token)
+            else:
+                matched_recent.append(token)
         if len(wheres) != 1:
             return None
-        for msg, _ in matched:
+        for msg in matched_in_flight:
             with contextlib.suppress(ValueError):
                 self._in_flight_messages.remove(msg)
+        for entry in matched_recent:
+            with contextlib.suppress(ValueError):
+                self._recent_acked_dimension_requests.remove(entry)
         return next(iter(wheres))
 
     @property
@@ -2089,6 +2145,7 @@ class CommandWorkerPool:
                                 )
                             raise
                         finally:
+                            still_unclaimed = sent_msg in self._in_flight_messages
                             with contextlib.suppress(ValueError):
                                 self._in_flight_messages.remove(sent_msg)
                             if (collected is True or isinstance(collected, list)) and (
@@ -2096,6 +2153,12 @@ class CommandWorkerPool:
                                 or getattr(sent_msg, "is_dimension_request", False) is True
                             ):
                                 done_at = time.monotonic()
+                                if (
+                                    still_unclaimed
+                                    and collected is True
+                                    and getattr(sent_msg, "is_dimension_request", False) is True
+                                ):
+                                    self._recent_acked_dimension_requests.append((done_at, sent_msg))
                                 poll_who = getattr(sent_msg, "who", None)
                                 if poll_who == 2:
                                     self._recent_who2_polls.append((done_at, sent_msg))
@@ -2414,6 +2477,7 @@ class CommandWorkerPool:
             self.send_buffer._in_flight_status = 0
             self.send_buffer.clear_status_pause()
         self._in_flight_messages.clear()
+        self._recent_acked_dimension_requests.clear()
         self._recent_who1_polls.clear()
         self._recent_who2_polls.clear()
 

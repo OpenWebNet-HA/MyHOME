@@ -1607,3 +1607,12 @@ def validate_thermo_trigger_command(raw: str | None) -> str:
         raise ValueError(f"Invalid OpenWebNet command frame: {frame}")
     return frame
 
+
+def message_is_broadcast_where(message: Any) -> bool:
+    """Return True when ``message`` carries an anonymous/broadcast WHERE (``0`` or ``00``, optionally ``#4#IF``)."""
+    raw = getattr(message, "where", None)
+    if not raw:
+        return getattr(message, "is_general", False) is True
+    clean = str(raw).split("-")[-1]
+    return not clean.startswith("#") and clean.split("#")[0] in ("0", "00")
+

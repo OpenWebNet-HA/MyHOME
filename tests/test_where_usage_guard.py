@@ -37,7 +37,6 @@ REVIEWED: dict[str, str] = {
     "load_control.py::extract_load_control_where": "WHO 18 load-control actuator: validates 71..763 / 71#0..763#0, rejects non-#0 suffixes and F422 routing",
     "sensor.py::async_setup_entry.energy_bus_address": "WHO 18: WHERE is the meter address",
     "sensor.py::async_setup_entry.illuminance_bus_address": "WHO 1 light sensor: WHERE is the address",
-    "sensor.py::async_setup_entry.illuminance_route_keys": "WHO 1 light sensor: routes only validated illuminance_bus_address frames onto light_lux:",
     "media_player.py::_zone_address": "WHO 16: WHERE is the sound zone",
     "media_player_routing.py::parse_source_off_address": "WHO 16: WHERE 101-109 identifies matrix source power-off frames for routing_recent eviction",
     "sound_source.py::who22_source_id": "WHO 22: WHERE (5#2#S or 2#S) names the tuner source a frame is about",

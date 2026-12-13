@@ -63,6 +63,7 @@ from .const import (
     LOGGER,
     SIGNAL_BINARY_SENSOR_INVERTED,
     SIGNAL_NEW_BINARY_SENSOR,
+    SIGNAL_NEW_MOTION_SENSOR,
     normalize_where,
 )
 from .discovery import (
@@ -373,14 +374,27 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
 
     @callback
     def anonymous_sensor_reply(message: typing.Any) -> None:
-        """Route a WHERE=0 PIR dimension reply to the sensor whose request is in flight (#777)."""
+        """Route a WHERE=0 / 00#4#IF PIR dimension reply to the sensor whose request is in flight (#777, #1096)."""
         dimension = getattr(message, "dimension", None)
         if dimension not in (5, 7):
             return
+        valid_iface, reply_iface = _bus_interface_from_message(message)
+        if not valid_iface:
+            return
         claim = getattr(gateway, "claim_in_flight_dimension_where", None)
-        where = claim(1, dimension) if callable(claim) else None
-        if isinstance(where, str) and where and any(k in ctx_discovery["1"].known for k in _motion_spellings(where)):
-            ctx_discovery["1"].route(message, Address.from_device_id(where))
+        if not callable(claim):
+            return
+        try:
+            where = claim(1, dimension, interface=reply_iface)
+        except TypeError:
+            where = claim(1, dimension)
+        if not isinstance(where, str) or not where:
+            return
+        target = Address.from_device_id(where)
+        if reply_iface is not None and target.interface != reply_iface:
+            return
+        if any(k in ctx_discovery["1"].known for k in _motion_spellings(where)):
+            ctx_discovery["1"].route(message, target)
 
     # ── WHO 4: zone-0 circulation pump binary sensors (``0#1``..``0#9``) ──
     def who4_pump_registry_address(entry: Any) -> Address | None:
@@ -1447,6 +1461,13 @@ class MyHOMEMotionSensor(MyHOMEEntity, BinarySensorEntity):
         await self._gateway_handler.send_status_request(OWNLightingCommand.get_pir_sensitivity(self._where))
         await self._gateway_handler.send_status_request(OWNLightingCommand.get_motion_timeout(self._where))
         self._last_timeout_query_at = dt_util.utcnow()
+        target_hass = self.hass or self._hass
+        if target_hass is not None:
+            async_dispatcher_send(
+                target_hass,
+                SIGNAL_NEW_MOTION_SENSOR.format(str(self._gateway_handler.mac)),
+                self._where,
+            )
 
     async def async_will_remove_from_hass(self) -> None:
         """When entity is removed from hass."""
