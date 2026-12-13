@@ -660,7 +660,9 @@ export class CalibrationTab {
         if (this._mode.kind === "wizard") this._wizard?.dataChanged?.();
         // And «Cambia profilo» refused for another change saved meanwhile.
         this._assignAgain(entryId);
-        if (row.again) { row.again = false; this._read(entryId, generation); }
+        // Read again (a discard meanwhile) a tick later: a tab the panel clears meanwhile (the exit that discarded went
+        // to another tab or page) reads nothing more.
+        if (row.again) { row.again = false; setTimeout(() => this._read(entryId, generation), 0); }
       }
     }
   }
