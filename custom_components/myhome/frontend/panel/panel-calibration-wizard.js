@@ -103,7 +103,8 @@ export class CalibrationWizard {
     // What is already on its way, for `closeAway` to wait for, never to send twice: this gateway's Stop (the ✕'s,
     // the red one, an exit's) and the cancel of the exit under way.
     const own = (sent) => (sent && sent.gateway === this._gateway ? sent.promise : null);
-    const stopping = own(this._stopping), cancelling = own(this._exitCancel), hass = this._context?.hass;
+    const stopping = own(this._stopping), hass = this._context?.hass;
+    const cancelling = this._exitCancel?.gateway === this._gateway ? this._exitCancel : null;
     clearTimeout(this._stopNoteTimer); this._stopNoteTimer = null;
     clearTimeout(this._stopLimitTimer); this._stopLimitTimer = null;
     this._lateS01 = null;
@@ -2344,16 +2345,15 @@ export class CalibrationWizard {
   _navDiscard() {
     const gateway = this._gateway, generation = this._generation;
     if (!gateway) { this._navAnswer(true); return; }
-    const discarded = this._discarded(gateway);
     // The exit under way until the cancel is answered: the ✕ and Escape do nothing meanwhile, the red Stop still goes;
     // the screen under the question is drawn as before. Past the limit the wizard closes too (a filter may keep the tab).
-    const cancelling = this._exitCancel = { gateway, promise: gateway.cancel() };
+    const exit = this._sendCancel(gateway);
     this._exitDraws = true;
-    this._exiting = this._inTime(cancelling.promise, () => { this._navAnswer(true); this._finish(); }).then((answered) => {
+    this._exiting = this._inTime(exit.promise, () => { this._navAnswer(true); this._finish(); }).then((answered) => {
       if (generation === this._generation) { this._exiting = null; this._exitDraws = false; this._exitCancel = null; }
       if (!answered) return !this._root;
-      if (this._gateway === gateway && gateway.status.cancelPending) { this._navAnswer(false); this._render(); return false; }
-      discarded();
+      if (exit.refused(this._gateway)) { this._navAnswer(false); this._render(); return false; }
+      exit.discarded();
       this._navAnswer(true);
       return !this._root;
     });
@@ -2374,7 +2374,7 @@ export class CalibrationWizard {
       // Every exit waiting here cancels: a cancel now too (a slow connection still alive gets it: the gateway is not
       // held until the lease ends), and once more when the connection comes back, if the session is still open.
       if (gateway && !gateway.preview && !gateway.view?.read_only) {
-        gateways.cancelWhenBack(this._context.hass, gateway.view);
+        queueCancel(this._context.hass, gateway.view);
         gateway.close({ cancel: true });
       }
       late();
@@ -2554,20 +2554,18 @@ export class CalibrationWizard {
     // free, nor resumable, while that session still lives.
     const opening = !gateway.view && !gateway.lastView && !!this._local.begun;
     if (opening) this._abandoning();
-    const discarded = opening ? () => {} : this._discarded(gateway);
-    // An owner's interrupted session too (`abort` takes control first only where it must). Remembered while on its
-    // way (another page waits for it: `closeAway`).
-    const cancelling = this._exitCancel = { gateway, promise: gateway.abort() };
-    if (!await this._inTime(cancelling.promise, () => this._finish())) return;
+    // An owner's interrupted session too (`abort` takes control first only where it must).
+    const exit = this._sendCancel(gateway, { abort: true, quiet: opening });
+    if (!await this._inTime(exit.promise, () => this._finish())) return;
     // Home Assistant refused the cancel too: the wizard closes all the same, as a normal exit; the cancel
-    // stays queued and goes again when the connection returns (`cancelWhenBack`); the session expires by itself anyway.
-    if (gateway.status.cancelPending && this._gateway === gateway) {
-      gateways.cancelWhenBack(this._context.hass, gateway.view);
+    // stays queued and goes again when the connection returns; the session expires by itself anyway.
+    if (exit.refused(this._gateway)) {
+      exit.queue(this._context.hass);
       this._finish();
       return;
     }
-    if (gateway.status.cancelPending || gateway.status.error) { if (this._gateway === gateway) this._render(); return; }
-    discarded();
+    if (exit.failed()) { if (this._gateway === gateway) this._render(); return; }
+    exit.discarded();
   }
 
   /**
@@ -2580,23 +2578,22 @@ export class CalibrationWizard {
     if (!gateway || gateway.preview || view?.phase !== "interrupted" || !view.recoverable) return true;
     // One exit at a time: a second «Annulla la misurazione» or «Ricomincia» while one is on its way does nothing.
     if (this._exiting) return false;
-    const discarded = this._discarded(gateway);
     // Staying: the view's own close after Cancel must not close the wizard. A one-shot flag, not a new generation,
     // so a refused cancel leaves every callback of this gateway alive.
     if (stay) this._staying = gateway;
     // The exit under way until Home Assistant answers the cancel (S-01's «Annulla la misurazione», «Ricomincia»): the ✕
     // and the other ways out do nothing meanwhile, a tab asked waits for it (`same`), the screen keeps drawing.
-    const cancelling = this._exitCancel = { gateway, promise: gateway.abort() };
+    const exit = this._sendCancel(gateway, { abort: true });
     // Past the wait limit out all the same, «Ricomincia» too (the wizard closes): the cancel waiting for the connection.
-    const answer = this._inTime(cancelling.promise, () => this._finish());
+    const answer = this._inTime(exit.promise, () => this._finish());
     let gone = false;
     this._exitDraws = true;
     this._exiting = answer.then((answered) => {
       if (generation === this._generation) { this._exiting = null; this._exitDraws = false; this._exitCancel = null; }
       if (!answered) return !this._root;
-      if (gateway.status.cancelPending || gateway.status.error) { if (this._staying === gateway) this._staying = null; if (this._gateway === gateway) this._render(); return false; }
+      if (exit.failed()) { if (this._staying === gateway) this._staying = null; if (this._gateway === gateway) this._render(); return false; }
       // Only now, the cancel confirmed: the row shows the gateway free.
-      discarded();
+      exit.discarded();
       gone = true;
       // A tab asked meanwhile: the panel may move on (the wizard closed, or on «Prima di iniziare» after «Ricomincia»).
       return stay ? true : !this._root;
@@ -2612,10 +2609,14 @@ export class CalibrationWizard {
     if (entryId) this._context?.onAbandoning?.(entryId);
   }
 
-  /** Once the cancel is confirmed the list shows the gateway free at once (taken before the view closes). */
-  _discarded(gateway) {
-    const entryId = this._item()?.entry.entry_id, { onDiscarded } = this._context || {};
-    return () => { if (entryId && !gateway.preview) onDiscarded?.(entryId); };
+  /**
+   * An exit's cancel sent (`ExitCancel`): remembered while on its way (`_exitCancel`: a closing from outside waits for
+   * it, `closeAway`). Its cover and the list's `onDiscarded` taken now, before the view closes. `quiet`: the list is
+   * never told (a start left before its first view: `_abandoning` holds the gateway instead).
+   */
+  _sendCancel(gateway, { abort = false, quiet = false } = {}) {
+    const entryId = quiet ? null : this._item()?.entry.entry_id, { onDiscarded } = this._context || {};
+    return (this._exitCancel = new ExitCancel(gateway, { abort, entryId, onDiscarded }));
   }
 
   _finish() {
@@ -2623,6 +2624,42 @@ export class CalibrationWizard {
     this.close({ ended: true });
     onClose?.();
   }
+}
+
+/**
+ * A cancel Home Assistant has not confirmed, waiting for the connection's return (`cancelWhenBack`): the one place an
+ * exit queues it (an exit's refused cancel, an exit past its wait limit, a closing on the way to another page).
+ */
+function queueCancel(hass, view) { gateways.cancelWhenBack(hass, view); }
+
+/**
+ * One exit's cancel (`_sendCancel`: «Esci senza salvare» under «Calibrazione in corso» or on screen, a drop, S-01's
+ * «Annulla la misurazione»), the one owner of a cancel Home Assistant has not confirmed yet. Sent once (`abort` takes
+ * control first where it must); every way out, a closing from outside (`closeAway`) and the list go by it:
+ * - `promise`: the command's end (answered, refused or lost), for whatever waits for it;
+ * - `refused(shown)`: refused, or lost with the connection, while the wizard still shows its session (`shown`);
+ *   `failed()`: refused, lost or otherwise not done, the engine says;
+ * - `answered()`: whether Home Assistant confirmed it, also once the wizard has gone;
+ * - `queue(hass)`: it waits for the connection's return (`queueCancel`);
+ * - `discarded()`: the list told at once that the gateway is free.
+ */
+class ExitCancel {
+  constructor(gateway, { abort = false, entryId = null, onDiscarded = null } = {}) {
+    this.gateway = gateway;
+    this._entryId = entryId;
+    this._onDiscarded = onDiscarded;
+    this.promise = abort ? gateway.abort() : gateway.cancel();
+  }
+
+  refused(shown) { return shown === this.gateway && !!this.gateway.status.cancelPending; }
+
+  failed() { return !!this.gateway.status.cancelPending || !!this.gateway.status.error; }
+
+  answered() { return Promise.resolve(this.promise).then(() => this.gateway.cancelConfirmed?.() ?? false, () => false); }
+
+  queue(hass) { queueCancel(hass, this.gateway.view); }
+
+  discarded() { if (this._entryId && !this.gateway.preview) this._onDiscarded?.(this._entryId); }
 }
 
 /**
@@ -2652,12 +2689,12 @@ function closeAway(gateway, { page, redraw, homing, away, stopping, cancelling, 
       if (page === "stop") { gateway?.close(resumable ? { keep: true, limit } : undefined); return; }
       if (!gateway) return;
       // The cancel of the exit under way (its answer no longer reaches the wizard: kept for the connection's return
-      // all the same), or one now. Refused, lost or unanswered, it waits for the connection (`cancelWhenBack`, which
+      // all the same), or one now. Refused, lost or unanswered, it waits for the connection (`queueCancel`, which
       // needs only Home Assistant's connection, not this panel). Then the session is let go without a `detach`.
-      // The exit's own cancel: whether Home Assistant confirmed it (`cancelConfirmed`), queued only if not.
-      const confirmed = await within(cancelling ? Promise.resolve(cancelling).then(() => gateway.cancelConfirmed?.() ?? false, () => false)
+      // The exit's own cancel: whether Home Assistant confirmed it (`ExitCancel.answered`), queued only if not.
+      const confirmed = await within(cancelling ? cancelling.answered()
         : gateway.cancelAway ? gateway.cancelAway() : Promise.resolve(gateway.cancel()).then(() => true, () => true));
-      if (!confirmed) gateways.cancelWhenBack(hass, view);
+      if (!confirmed) queueCancel(hass, view);
       gateway.close({ leave: false });
     });
   }, 0);
