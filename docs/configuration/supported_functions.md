@@ -23,7 +23,7 @@ Legend: ✅ supported · 👁️ read-only · ⚙️ via a service, not an entit
 | 15 | CEN scenario pushbuttons | device triggers | ✅ | Short / long press and short / long release (buttons `00..31`), `myhome_cen_event`. |
 | 16 | Sound system | `media_player`, `number`, `button` | ✅ | F441 / F441M matrices, F500 / F500N FM radio tuners, streaming proxy for network decoders. |
 | 17 | Scenario programmer (scenes) | — | 👁️ | Fires `myhome_scene_event` on scene start/stop/enable/disable; no entity is created. |
-| 18 | Energy management | `sensor` | ✅ | Instantaneous active power (W) and total / daily / monthly energy counters (Wh). |
+| 18 | Energy management | `sensor`, `binary_sensor`, `button` | ✅ | Instantaneous active power (W), total / daily / monthly energy counters (Wh), and F522 / F523 load-control actuator Dimension 71 status (`binary_sensor`) + Enable / Force / End-force buttons (`71#0`..`763#0`). |
 | 22 | Sound diffusion (audio matrix & FM tuner) | `media_player`, `number`, `button` | ✅ | F500 / F500N FM tuner control and telemetry (`5#2#S` / `2#S`) on dual-stack gateways (including `H/L4684` FW ≥ `6.0.0`) and `WHO 22`-only gateways (`MyHomeServer1`, `F461`), plus active-source area routing (`4#<area>`) on dual-stack plants (room amplifier discovery and zone commands require `WHO 16`). |
 | 24 | Lighting management (commercial) | — | ❌ | BMNE500 / BMview controllers; not implemented. |
 | 25 | CEN+ pushbuttons and dry contacts | device triggers, `binary_sensor`, `switch` | ✅ | Short / long press, hold repeat, release, rotary dials (`myhome_cenplus_event`), Scenario Plus actions `WHAT = 11..15` (`myhome_scenario_plus_event` + `CEN+ Scenario Plus Control` devices), F482 / 3477 dry contacts, and per-device **Invert state** configuration switches. |
@@ -94,7 +94,7 @@ Legend: ✅ supported · 👁️ read-only · ⚙️ via a service, not an entit
 | Trigger (panic) | ❌ | Not sent; no capture shows the central unit accepting it. |
 | Zone status | 👁️ | The panel follows the central unit and the zone-0 broadcast; individual zones are not entities (limitations). |
 
-### `binary_sensor` (WHO 1 / 4 / 9 / 25)
+### `binary_sensor` (WHO 1 / 4 / 9 / 18 / 25)
 
 | Function | Status | Notes |
 | :--- | :---: | :--- |
@@ -102,6 +102,7 @@ Legend: ✅ supported · 👁️ read-only · ⚙️ via a service, not an entit
 | Auxiliary channels (WHO 9) | ✅ | AUX 0–9 (declared under `binary_sensor:` in `myhome.yaml`; not auto-discovered from bus traffic). |
 | Motion / presence (WHO 1) | ✅ | Motion frames of lighting sensors (auto-discovered); a timeout restores `off`. |
 | Zone-0 circulation pump actuators (WHO 4) | 👁️ | `F430/2` / `F430/4` zone-0 circulation pump relays (`0#1`..`0#9`, configured via UI subentry flow with blank commands or `myhome.yaml`; `device_class: running`, live Dimension 20 state, and `requesting_zones` from `WHAT 4001`/`4002`). |
+| Load-control actuator disconnected status (WHO 18) | ✅ | BTicino `F522` / `F523` load-control actuators (`71#0`..`763#0`, auto-discovered from `Dimension 71` frames or declared under `binary_sensor:` in `myhome.yaml`; `device_class: problem`, `on` = load disconnected/shed by load control, with `forced`, `below_threshold`, `protection`, `local_phase`, `advanced`, `advanced_mode`, and `where` attributes). Independent from WHO 1 `light` entities. |
 | Inverted contacts | ✅ | Per-device **Invert state** configuration switch (`EntityCategory.CONFIG`) on WHO 25 and WHO 9 devices, or `inverted: true` in `myhome.yaml`. |
 
 ### `sensor` (WHO 1 / 4 / 18)
@@ -115,11 +116,12 @@ Legend: ✅ supported · 👁️ read-only · ⚙️ via a service, not an entit
 | Illuminance (lux) | ✅ | WHO 1 light sensors. |
 | Humidity | ✅ | Dynamically created passive companion `sensor` (`%`, `state_class: measurement`) attached to the zone's `climate` device only when the zone reports `Dimension 60` humidity, restores prior humidity state, or configures `humidity: true`; never polls `*#4*Z*60##`. |
 
-### `button` (WHO 14 / 2 / 16 / 22)
+### `button` (WHO 14 / 2 / 16 / 18 / 22)
 
 | Function | Status | Notes |
 | :--- | :---: | :--- |
 | Lock / unlock actuator | ✅ | On every light, switch and cover device (`EntityCategory.CONFIG`) on gateways that accept outbound `WHO = 14` commands. Omitted and pruned on `F450` and `F455` (whose firmware rejects outbound `*14*0/1*<WHERE>##` before the bus with `*#*0##` NACK, unless backed by a `WHO = 14`-capable shared-bus secondary), while passive `*14*0/1*<WHERE>##` event tracking stays active on `F455`. A press waits for the gateway's answer and raises an error when the gateway rejects the frame with NACK (`command_rejected`, e.g. an unpopulated address `*14*0*99##` on `F461` / `MyHomeServer1`, `tests/fixtures/traces/f461_who14_live_2026-10-18/README.md`), when the frame could not be delivered (`command_not_delivered`), or when it was not confirmed within 15 s (`command_not_confirmed`). |
+| Load-control actuator Enable / Force / End force | ✅ | On every discovered or configured `WHO = 18` `F522` / `F523` load-control actuator (`71#0`..`763#0`): **Enable** (`*18*71*7N#0##`), **Force** (`*18*73*7N#0##`, device default forcing duration), and **End force** (`*18*74*7N#0##`). Omitted and pruned on gateways without WHO 18 actuator support (`F450`, `F453`, `H4684`, `MH200`). Each press waits for gateway confirmation and raises `HomeAssistantError` on NACK or delivery failure. |
 | Calibrate travel time | ✅ | On every timed cover device, plus *Calibrate all covers* on the gateway device. |
 | FM tuner seek up / down | ✅ | Companion *Seek up* and *Seek down* buttons on every declared F500 / F500N `Audio Source` device (`WHO 16` `*16*5000/5100*10S##` or `WHO 22` `*22*5/6*2#S##`). |
 

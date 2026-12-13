@@ -706,13 +706,19 @@ class GatewayIdentityMixin:
         entry = getattr(self, "config_entry", None)
         if hass is None or entry is None:
             return
-        from .button import prune_who14_lock_buttons
+        from .button import prune_who14_lock_buttons, prune_who18_actuator_buttons
 
-        removed = prune_who14_lock_buttons(hass, entry, self)
+        removed = prune_who14_lock_buttons(hass, entry, self) + prune_who18_actuator_buttons(
+            hass, entry, self
+        )
         if getattr(self, "supports_who14_commands", True) is False:
             setattr(self, "_who14_buttons_enabled", False)
         notify = getattr(self, "_notify_availability", None)
-        if (removed or getattr(self, "_own_supports_who14_commands", True) is False) and callable(
+        if (
+            removed
+            or getattr(self, "_own_supports_who14_commands", True) is False
+            or getattr(self, "_own_supports_who18_actuator_commands", True) is False
+        ) and callable(
             notify
         ):
             notify()
@@ -721,13 +727,16 @@ class GatewayIdentityMixin:
             primary = primary_fn() if callable(primary_fn) else None
             pri_entry = getattr(primary, "config_entry", None) if primary is not None else None
             if primary is not None and pri_entry is not None:
-                pri_removed = prune_who14_lock_buttons(hass, pri_entry, primary)
+                pri_removed = prune_who14_lock_buttons(
+                    hass, pri_entry, primary
+                ) + prune_who18_actuator_buttons(hass, pri_entry, primary)
                 if getattr(primary, "supports_who14_commands", True) is False:
                     setattr(primary, "_who14_buttons_enabled", False)
                 pri_notify = getattr(primary, "_notify_availability", None)
                 if (
                     pri_removed
                     or getattr(self, "_own_supports_who14_commands", True) is False
+                    or getattr(self, "_own_supports_who18_actuator_commands", True) is False
                 ) and callable(pri_notify):
                     pri_notify()
 

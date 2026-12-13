@@ -1238,6 +1238,11 @@
     }
   },
   "entity": {
+    "binary_sensor": {
+      "load_disconnected": {
+        "name": "Load disconnected"
+      }
+    },
     "button": {
       "lock": {
         "name": "Lock"
@@ -1256,6 +1261,15 @@
       },
       "tuner_seek_down": {
         "name": "Seek down"
+      },
+      "load_control_enable": {
+        "name": "Enable"
+      },
+      "load_control_force": {
+        "name": "Force"
+      },
+      "load_control_end_force": {
+        "name": "End force"
       }
     },
     "number": {

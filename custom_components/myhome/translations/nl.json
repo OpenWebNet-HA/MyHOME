@@ -1238,6 +1238,11 @@
     }
   },
   "entity": {
+    "binary_sensor": {
+      "load_disconnected": {
+        "name": "Belasting ontkoppeld"
+      }
+    },
     "button": {
       "lock": {
         "name": "Vergrendelen"
@@ -1256,6 +1261,15 @@
       },
       "tuner_seek_down": {
         "name": "Achteruit zoeken"
+      },
+      "load_control_enable": {
+        "name": "Inschakelen"
+      },
+      "load_control_force": {
+        "name": "Forceren"
+      },
+      "load_control_end_force": {
+        "name": "Forceren beëindigen"
       }
     },
     "number": {

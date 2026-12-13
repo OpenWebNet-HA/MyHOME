@@ -11,14 +11,15 @@ In v2, setup and management are **100% UI-first**: sensors are automatically dis
 The integration natively interfaces with Legrand / BTicino DIN power management actuators:
 
 * **BTicino F520**: Single-phase power and energy meter (`WHERE = 51` through `5255`).
-* **BTicino F522 / F523**: Multi-circuit energy and power management modules (`WHERE = 71` through `7255`).
+* **BTicino F522 / F523**: Energy and load-control actuators (`WHERE = 71#0` through `763#0` on real gateway firmware; normalized to `71`..`763` as device IDs).
 
 ### Auto-Discovered Entities
-When an energy meter is detected on the SCS bus, the integration creates entities only for the measurements the meter actually reports:
+When an energy meter or load-control actuator is detected on the SCS bus, the integration creates entities only for the measurements and statuses the device actually reports:
 
 1. **Instantaneous Power Sensor** (`device_class: power`): Real-time active power consumption in Watts (**W**).
 2. **Total Energy Counter** (`device_class: energy`, `state_class: total_increasing`): Cumulative electrical energy consumption in Watt-hours (**Wh**).
 3. **Periodic Energy Counters**: Daily and monthly energy sub-counters (created disabled by default in the entity registry; enable them in Home Assistant if needed).
+4. **Load-Control Status & Commands (`F522` / `F523`, `Dimension 71`)**: When an actuator reports `Dimension 71` (`*#18*7N#0*71*...##`), the integration creates a `binary_sensor` (`Load disconnected`, `device_class: problem`, exposing `forced`, `below_threshold`, `protection`, `local_phase`, `advanced`, `advanced_mode`, and `where` attributes) alongside **Enable** (`*18*71*7N#0##`), **Force** (`*18*73*7N#0##`), and **End force** (`*18*74*7N#0##`) `button` entities on the WHO 18 device (grouping automatically with any `F522` power/energy sensors on the same `7N#0` address, while leaving independent WHO 1 `light` entities untouched). See [Binary Sensors & Contacts](binary-sensors.md#5-load-control-actuators-who--18).
 
 ### Home Assistant Energy Dashboard Integration
 Because energy entities implement standard `state_class: total_increasing` and `device_class: energy`:

@@ -1043,6 +1043,7 @@ def test_runtime_discovery_triggers_and_events_contract() -> None:
         ("binary_sensor", "9"): False,
         ("binary_sensor", "1"): True,
         ("binary_sensor", "4"): False,
+        ("binary_sensor", "18"): True,
         ("sensor", "18"): True,
         ("sensor", "1"): True,
         ("sensor", "4"): True,

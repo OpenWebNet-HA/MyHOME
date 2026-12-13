@@ -165,7 +165,7 @@ async def test_sweep_bus_queries_sent(hass: HomeAssistant, attach_gateway) -> No
     names = [call[0] for call in order.mock_calls]
     paced_at = names.index("send_paced")
     assert names[:paced_at] == ["send_status_request"] * 6
-    assert names[paced_at + 1:] == ["send_status_request"] * 36
+    assert names[paced_at + 1:] == ["send_status_request"] * 45
 
     sent_raw = [str(call.args[0]) for call in mock_handler.send_status_request.await_args_list]
     assert sent_raw[:6] == [
@@ -182,8 +182,10 @@ async def test_sweep_bus_queries_sent(hass: HomeAssistant, attach_gateway) -> No
     assert "*#18*59*113##" in sent_raw
     assert "*#18*71#0*51##" in sent_raw
     assert "*#18*71#0*113##" in sent_raw
+    assert "*#18*71#0*71##" in sent_raw
     assert "*#18*79#0*51##" in sent_raw
     assert "*#18*79#0*113##" in sent_raw
+    assert "*#18*79#0*71##" in sent_raw
 
 
 async def test_sweep_bus_profile_gating_and_force(hass: HomeAssistant, attach_gateway) -> None:

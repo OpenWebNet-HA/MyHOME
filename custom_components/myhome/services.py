@@ -550,12 +550,14 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
         # DIM 51 = total active energy; DIM 113 = instantaneous active power (WHO 18 PDF &
         # bt_supervisione / F455 / MH201 backtrace; *#18*W*1200## is a read-NACKed write-only
-        # subscription form, #1200).
+        # subscription form, #1200). DIM 71 = F522/F523 load-control actuator status on 7N#0
+        # (NACKed by Gen 1A F453, skipped unless force=True).
         energy_queries = [
             query
             for addr in (*(f"5{i}" for i in range(1, 10)), *(f"7{i}#0" for i in range(1, 10)))
             for query in (f"*#18*{addr}*51##", f"*#18*{addr}*113##")
         ]
+        actuator_status_queries = [f"*#18*7{i}#0*71##" for i in range(1, 10)]
 
         force = bool(call.data.get("force", False))
 
@@ -584,6 +586,15 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                     return True
                 return _profile_supports(who) and not _handler_refuses_frame(handler, query)
 
+            include_actuator_dim71 = force or (
+                getattr(handler, "supports_who18_actuator_commands", True) is not False
+            )
+            who18_queries = (
+                [*energy_queries, *actuator_status_queries]
+                if include_actuator_dim71
+                else energy_queries
+            )
+
             if getattr(handler, "is_follower", False) is True:
                 delegated: set[int] = getattr(handler, "delegated_whos", set())
                 general = [
@@ -591,7 +602,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                     if who in delegated and _general_sent(who, q)
                 ]
                 point_queries = (
-                    energy_queries
+                    who18_queries
                     if 18 in delegated and _profile_supports(18)
                     else []
                 )
@@ -604,7 +615,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                     if who not in delegated_away and _general_sent(who, q)
                 ]
                 point_queries = (
-                    energy_queries
+                    who18_queries
                     if 18 not in delegated_away and _profile_supports(18)
                     else []
                 )

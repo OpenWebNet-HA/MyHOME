@@ -19,6 +19,7 @@ from custom_components.myhome.alarm_control_panel import MyHOMEAlarmControlPanel
 from custom_components.myhome.binary_sensor import (
     MyHOMEAuxiliary,
     MyHOMEDryContact,
+    MyHOMELoadControlBinarySensor,
     MyHOMEMotionSensor,
 )
 from custom_components.myhome.button import (
@@ -26,6 +27,9 @@ from custom_components.myhome.button import (
     CalibrateCoverButtonEntity,
     DisableCommandButtonEntity,
     EnableCommandButtonEntity,
+    LoadControlEnableButtonEntity,
+    LoadControlEndForceButtonEntity,
+    LoadControlForceButtonEntity,
 )
 from custom_components.myhome.climate import MyHOMEClimate
 from custom_components.myhome.cover import MyHOMECover
@@ -161,6 +165,9 @@ AUDIT = [
      BinarySensorDeviceClass.DOOR, None, True),
     ("motion", lambda h, g: _binary(MyHOMEMotionSensor, h, g, BinarySensorDeviceClass.MOTION, "1"),
      BinarySensorDeviceClass.MOTION, None, True),
+    ("load control disconnected",
+     lambda h, g: MyHOMELoadControlBinarySensor(hass=h, name="LC", entity_name=None, device_id="72", where="72", gateway=g, **COMMON),
+     BinarySensorDeviceClass.PROBLEM, None, True),
     ("power", lambda h, g: _sensor(MyHOMEPowerSensor, h, g, SensorDeviceClass.POWER), SensorDeviceClass.POWER, None, True),
     ("energy total", lambda h, g: _sensor(MyHOMEEnergySensor, h, g, SensorDeviceClass.ENERGY, entity_specific_id="total_energy"),
      SensorDeviceClass.ENERGY, None, True),
@@ -178,6 +185,15 @@ AUDIT = [
     ("media player", _media, MediaPlayerDeviceClass.SPEAKER, None, True),
     ("lock button", lambda h, g: _button(DisableCommandButtonEntity, h, g), None, EntityCategory.CONFIG, True),
     ("unlock button", lambda h, g: _button(EnableCommandButtonEntity, h, g), None, EntityCategory.CONFIG, True),
+    ("load control enable button",
+     lambda h, g: LoadControlEnableButtonEntity(hass=h, name="LC", device_id="72", where="72", gateway=g, **COMMON),
+     None, None, True),
+    ("load control force button",
+     lambda h, g: LoadControlForceButtonEntity(hass=h, name="LC", device_id="72", where="72", gateway=g, **COMMON),
+     None, None, True),
+    ("load control end force button",
+     lambda h, g: LoadControlEndForceButtonEntity(hass=h, name="LC", device_id="72", where="72", gateway=g, **COMMON),
+     None, None, True),
     ("calibrate cover button",
      lambda h, g: CalibrateCoverButtonEntity(h, platform="button", device_id="21", where="21", interface=None, name="C", gateway=g),
      None, EntityCategory.CONFIG, True),

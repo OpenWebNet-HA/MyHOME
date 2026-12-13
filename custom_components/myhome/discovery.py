@@ -62,6 +62,7 @@ from .const import (
 from .data import MyHOMEConfigEntry, MyHOMERuntimeData, get_runtime_data
 from .expose import is_exposed_on_bus
 from .ignored import IgnoredAddresses
+from .load_control import LOAD_CONTROL_BUTTON_SUFFIXES, normalize_load_control_where
 from .migrate import can_remove_entry_device
 from .myhome_device import MyHOMEEntity, bind_entity_lifecycle
 from .thermo_switch import has_thermo_switch_subentry
@@ -953,6 +954,29 @@ def _resolve_binary_sensor_where(
             {},
         )
         return str(bs_cfg.get(CONF_WHERE, clean_cand or candidate))
+    if bs_who == "18":
+        clean_cand = normalize_load_control_where(candidate) or candidate.removeprefix("18-")
+        bs_cfg = next(
+            (
+                dict(configured_bs[k])
+                for k in (f"18-{clean_cand}", f"18-{clean_cand}#0", clean_cand, f"{clean_cand}#0", candidate)
+                if isinstance(configured_bs.get(k), Mapping)
+                and str(configured_bs[k].get(CONF_WHO) or "") == "18"
+            ),
+            {},
+        )
+        if not bs_cfg:
+            bs_cfg = next(
+                (
+                    dict(raw_cfg)
+                    for cfg_key, raw_cfg in configured_bs.items()
+                    if isinstance(raw_cfg, Mapping)
+                    and str(raw_cfg.get(CONF_WHO) or "") == "18"
+                    and normalize_load_control_where(raw_cfg.get(CONF_WHERE, cfg_key)) == clean_cand
+                ),
+                {},
+            )
+        return normalize_load_control_where(bs_cfg.get(CONF_WHERE, clean_cand)) or clean_cand
     bs_addr = Address.from_device_id(candidate)
     bs_cfg = config_for(dict(configured_bs), bs_addr, f"1-{bs_addr.key}")
     if not bs_cfg:
@@ -1134,6 +1158,14 @@ def prune_companions_for_removed_entry(
                         and (e.unique_id or "").endswith("-invert")
                     ):
                         _remove_companion(e.entity_id)
+                    elif (
+                        e.domain == "button"
+                        and e.platform == DOMAIN
+                        and e.config_entry_id == config_entry_id
+                        and "-18-" in (e.unique_id or "")
+                        and (e.unique_id or "").endswith(LOAD_CONTROL_BUTTON_SUFFIXES)
+                    ):
+                        _remove_companion(e.entity_id)
         elif entry.unique_id:
             cfg_entry = hass.config_entries.async_get_entry(config_entry_id)
             runtime = get_runtime_data(cfg_entry) if cfg_entry is not None else None
@@ -1178,6 +1210,16 @@ def prune_companions_for_removed_entry(
                             for d in cand_devs:
                                 if d:
                                     invert_uids.add(f"{m}-{bs_who}-{d}-invert")
+                elif not has_sibling_bs and bs_who == "18":
+                    clean_18 = normalize_load_control_where(canon_where) or canon_where
+                    for m in {gw_mac, entry_mac, runtime_mac}:
+                        if m and clean_18:
+                            for suffix in LOAD_CONTROL_BUTTON_SUFFIXES:
+                                btn_eid = registry.async_get_entity_id(
+                                    "button", DOMAIN, f"{m}-18-{clean_18}{suffix}"
+                                )
+                                if btn_eid is not None:
+                                    _remove_companion(btn_eid)
             if not has_sibling_bs:
                 for inv_uid in invert_uids:
                     inv_eid = registry.async_get_entity_id("switch", DOMAIN, inv_uid)

@@ -1,4 +1,4 @@
-"""Support for MyHome binary sensors (dry contacts, auxiliary channels, motion sensors, and WHO=4 circulation pumps)."""
+"""Support for MyHome binary sensors (dry contacts, auxiliary channels, motion sensors, WHO=4 circulation pumps, and WHO=18 load-control actuators)."""
 from __future__ import annotations
 
 import inspect
@@ -41,6 +41,7 @@ from OWNd.message import (
     OWNCommand,
     OWNDryContactCommand,
     OWNDryContactEvent,
+    OWNEnergyEvent,
     OWNHeatingCommand,
     OWNHeatingEvent,
     OWNLightingCommand,
@@ -72,6 +73,15 @@ from .discovery import (
     prune_companions_for_removed_entity,
 )
 from .gateway import MyHOMEGatewayHandler
+from .load_control import (
+    SIGNAL_NEW_LOAD_CONTROL_ACTUATOR,
+    LoadControlStatus,
+    build_request_actuator_status,
+    extract_load_control_where,
+    normalize_load_control_where,
+    parse_actuator_status,
+    wire_load_control_where,
+)
 from .myhome_device import MyHOMEEntity
 from .thermo_switch import has_thermo_switch_subentry, load_thermo_switch_subentries
 from .where_grammar import (
@@ -480,6 +490,116 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             return [f"thermo_pump_bs_bus:{call_iface or 'local'}"]
         return []
 
+    # ── WHO 18: load-control actuators (F522 / F523, Dimension 71, 71#0..763#0) ──
+    def _who18_load_control_config(norm: str) -> tuple[str | None, dict[str, Any]]:
+        """Return ``(cfg_key, cfg)`` for a WHO=18 YAML entry matching ``norm``, or ``(None, {})``."""
+        for cand_key in (f"18-{norm}", f"18-{norm}#0", norm, f"{norm}#0"):
+            raw_cfg = configured.get(cand_key)
+            if isinstance(raw_cfg, Mapping) and str(raw_cfg.get(CONF_WHO) or "") == "18":
+                return cand_key, dict(raw_cfg)
+        for cfg_key, raw_cfg in configured.items():
+            if not isinstance(raw_cfg, Mapping) or str(raw_cfg.get(CONF_WHO) or "") != "18":
+                continue
+            if normalize_load_control_where(raw_cfg.get(CONF_WHERE, cfg_key)) == norm:
+                return str(cfg_key), dict(raw_cfg)
+        return None, {}
+
+    def who18_load_control_registry_address(entry: Any) -> Address | None:
+        classified = _classify_registry_entry(entry, gateway.mac, mac, configured=configured)
+        if classified is None or classified[0] != "18":
+            return None
+        norm = normalize_load_control_where(classified[1])
+        return Address(norm) if norm is not None else None
+
+    def duplicate_load_control(entry: Any, ctx: DeviceContext) -> bool:
+        norm = normalize_load_control_where(ctx.address.clean_where)
+        if norm is None:
+            return True
+        return norm in ctx_discovery["18"].known or f"load_control:{norm}" in ctx_discovery["18"].known
+
+    def accept_load_control(ctx: DeviceContext) -> bool:
+        if ctx.source == "yaml":
+            return str(ctx.cfg.get(CONF_WHO) or "") == "18"
+        return True
+
+    def build_load_control(ctx: DeviceContext) -> MyHOMELoadControlBinarySensor | None:
+        norm = normalize_load_control_where(ctx.address.clean_where)
+        if norm is None:
+            return None
+        if isinstance(ctx.cfg, Mapping) and str(ctx.cfg.get(CONF_WHO) or "") == "18":
+            cfg: dict[str, Any] = dict(ctx.cfg)
+        else:
+            _, cfg = _who18_load_control_config(norm)
+        name_val = cfg.get(CONF_NAME)
+        if name_val:
+            name = str(name_val)
+        else:
+            existing_name: str | None = None
+            try:
+                dev_reg = dr.async_get(hass)
+                ident = (DOMAIN, f"{gateway.mac}-18-{norm}")
+                if hasattr(dev_reg, "async_get_device_by_identifier"):
+                    existing_dev = dev_reg.async_get_device_by_identifier(
+                        ident, config_entry_id=config_entry.entry_id
+                    )
+                else:
+                    existing_dev = dev_reg.async_get_device(identifiers={ident})
+                if existing_dev is not None:
+                    existing_name = existing_dev.name_by_user or existing_dev.name
+            except Exception:  # pragma: no cover - registry unavailable in minimal mocks
+                existing_name = None
+            name = existing_name or f"Load Control Actuator {norm}"
+        raw_entity_name = cfg.get(CONF_ENTITY_NAME)
+        entity_name = str(raw_entity_name) if raw_entity_name is not None else None
+        manufacturer = str(cfg.get(CONF_MANUFACTURER) or "BTicino S.p.A.")
+        model = str(cfg.get(CONF_DEVICE_MODEL) or "Load Control Actuator")
+        sensor = MyHOMELoadControlBinarySensor(
+            hass=hass,
+            name=name,
+            entity_name=entity_name,
+            device_id=norm,
+            where=norm,
+            manufacturer=manufacturer,
+            model=model,
+            gateway=gateway,
+        )
+        if ctx.registry_entry is not None:
+            sensor._attr_unique_id = ctx.registry_entry.unique_id
+        return sensor
+
+    def load_control_known_keys(ctx: DeviceContext) -> list[str]:
+        norm = normalize_load_control_where(ctx.address.clean_where) or ctx.address.clean_where
+        cfg_key, _ = _who18_load_control_config(norm)
+        return [
+            k
+            for k in dict.fromkeys(
+                (
+                    ctx.key,
+                    norm,
+                    f"{norm}#0",
+                    f"18-{norm}",
+                    ctx.config_id or "",
+                    cfg_key or "",
+                    f"load_control:{norm}",
+                )
+            )
+            if k
+        ]
+
+    def load_control_subscribe_keys(ctx: DeviceContext) -> list[str]:
+        norm = normalize_load_control_where(ctx.address.clean_where) or ctx.address.clean_where
+        return [f"load_control:{norm}"]
+
+    def load_control_bus_address(message: Any) -> Address | None:
+        if parse_actuator_status(message) is None:
+            return None
+        norm = extract_load_control_where(message)
+        return Address(norm) if norm is not None else None
+
+    def load_control_route_keys(message: Any, address: Address | None) -> list[str]:
+        norm = extract_load_control_where(message)
+        return [f"load_control:{norm}"] if norm is not None else []
+
     common = dict(hass=hass, config_entry=config_entry, async_add_entities=async_add_entities, platform=PLATFORM)
     ctx_discovery["25"] = PlatformDiscovery(
         who="25", event_type=OWNDryContactEvent, build=build_dry_contact,
@@ -509,6 +629,18 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
         known_keys=thermo_pump_known_keys, route_keys=thermo_pump_route_keys,
         address=thermo_pump_bus_address,
         yaml_device_id=lambda address: f"4-{address.clean_key}", **common,  # type: ignore
+    )
+    ctx_discovery["18"] = PlatformDiscovery(
+        who="18", event_type=OWNEnergyEvent, build=build_load_control,
+        announce=False,
+        registry_address=who18_load_control_registry_address,
+        reject_registry_entry=duplicate_load_control,
+        accept=accept_load_control,
+        known_keys=load_control_known_keys,
+        subscribe_keys=load_control_subscribe_keys,
+        route_keys=load_control_route_keys,
+        address=load_control_bus_address,
+        **common,  # type: ignore
     )
 
     entities: list[Entity] = []
@@ -716,6 +848,8 @@ def binary_sensor_canonical_where(who: str, where: str) -> str:
     raw = str(where).removeprefix(f"{who}-")
     if str(who) == "9":
         return raw
+    if str(who) == "18":
+        return normalize_load_control_where(raw) or raw.removesuffix("#0")
     base, sep, iface = raw.partition(BUS_ROUTING)
     if str(who) == "25" and base.isascii() and base.isdigit():
         norm_base = base.lstrip("0") or "0"
@@ -833,6 +967,13 @@ def classify_binary_sensor_registry_entry(
         if _is_configured_symbolic_who_key("9", full_cand, configured):
             return "9", full_cand
         return "9", clean_rem
+    if after_mac.startswith("18-"):
+        clean_rem = after_mac[3:]
+        if clean_rem.endswith("-load-control"):
+            clean_rem = clean_rem[: -len("-load-control")]
+        else:
+            clean_rem = _strip_class_suffix(clean_rem)
+        return "18", clean_rem
     if (
         after_mac.startswith("25-")
         or entry.original_device_class in (
@@ -1590,3 +1731,149 @@ class MyHOMEThermoPumpBinarySensor(MyHOMEEntity, BinarySensorEntity):
                 message.human_readable_log,
             )
             self._publish_state()
+
+
+class MyHOMELoadControlBinarySensor(MyHOMEEntity, BinarySensorEntity):
+    """WHO=18 Dimension 71 load-control actuator status (F522 / F523, ``71#0``..``763#0``).
+
+    Reports ``is_on = True`` (Problem) when the actuator is disabled/shed by the
+    load control unit (e.g. F521), and ``is_on = False`` (OK) when enabled.
+    Exposes ``forced``, ``below_threshold``, ``protection``, ``local_phase``,
+    ``advanced``, and ``advanced_mode`` as state attributes.
+    """
+
+    _attr_device_class = BinarySensorDeviceClass.PROBLEM
+
+    def __init__(
+        self,
+        hass: HomeAssistant | None,
+        name: str,
+        entity_name: str | None,
+        device_id: str,
+        where: str,
+        manufacturer: str | None,
+        model: str | None,
+        gateway: MyHOMEGatewayHandler,
+    ) -> None:
+        norm_where = normalize_load_control_where(where) or str(where).removesuffix("#0")
+        norm_dev = normalize_load_control_where(device_id) or str(device_id).removesuffix("#0")
+        super().__init__(
+            hass=hass,
+            name=name,
+            platform=PLATFORM,
+            device_id=norm_dev,
+            who="18",
+            where=norm_where,
+            manufacturer=manufacturer or "BTicino S.p.A.",
+            model=model or "Load Control Actuator",
+            gateway=gateway,
+            entity_name=entity_name,
+            translation_key=None if entity_name else "load_disconnected",
+        )
+        if entity_name:
+            self._attr_name = entity_name
+        self._wire_where: str = wire_load_control_where(norm_where) or f"{norm_where}#0"
+        self._attr_unique_id = f"{gateway.mac}-18-{norm_dev}-load-control"
+        self._attr_is_on: bool | None = None
+        self._status: LoadControlStatus | None = None
+        self._poll_on_add = getattr(gateway, "supports_who18_actuator_commands", True) is not False
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return Dimension 71 diagnostic flags and wire address."""
+        attrs: dict[str, Any] = {"where": self._wire_where}
+        if self._status is not None:
+            attrs.update(
+                {
+                    "forced": self._status.forced,
+                    "below_threshold": self._status.below_threshold,
+                    "protection": self._status.protection,
+                    "local_phase": self._status.local_phase,
+                    "advanced": self._status.advanced,
+                    "advanced_mode": self._status.advanced_mode,
+                }
+            )
+        return attrs
+
+    async def async_restore_last_state(self, last_state: State) -> None:
+        """Restore last known disconnected state and Dimension 71 flags across restarts."""
+        if (
+            self._status is None
+            and self._attr_is_on is None
+            and last_state is not None
+            and last_state.state not in ("unknown", "unavailable")
+        ):
+            disabled = last_state.state == STATE_ON
+            self._attr_is_on = disabled
+            attrs = last_state.attributes
+            if all(
+                isinstance(attrs.get(k), bool)
+                for k in ("forced", "below_threshold", "protection", "local_phase")
+            ):
+                adv_flag = bool(attrs.get("advanced", False))
+                adv_mode = attrs.get("advanced_mode")
+                if not isinstance(adv_mode, str) or not adv_mode:
+                    adv_mode = "advanced" if adv_flag else "basic"
+                self._status = LoadControlStatus(
+                    disabled=disabled,
+                    forced=bool(attrs["forced"]),
+                    below_threshold=bool(attrs["below_threshold"]),
+                    protection=bool(attrs["protection"]),
+                    local_phase=bool(attrs["local_phase"]),
+                    advanced=adv_flag,
+                    advanced_mode=adv_mode,
+                    advanced_raw=1 if adv_flag else 0,
+                )
+
+    async def async_added_to_hass(self) -> None:
+        """Announce this actuator to the button platform and start lifecycle."""
+        self._register_entity_ref("load-control")
+        target_hass = self.hass or self._hass
+        if target_hass is not None:
+            gw_mac = str(self._gateway_handler.mac)
+            async_dispatcher_send(
+                target_hass,
+                SIGNAL_NEW_LOAD_CONTROL_ACTUATOR.format(gw_mac),
+                {
+                    "who": "18",
+                    "where": self._where,
+                    "device_id": self._device_id,
+                    "name": self._live_device_name,
+                    "manufacturer": self._manufacturer,
+                    "model": self._model,
+                },
+            )
+        await super().async_added_to_hass()
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Clean up runtime entity reference on removal."""
+        self._unregister_entity_ref("load-control")
+
+    async def async_removed_from_registry(self) -> None:
+        """Prune companion Enable / Force / End force buttons when deleted."""
+        await super().async_removed_from_registry()
+        prune_companions_for_removed_entity(self)
+
+    async def async_update(self) -> None:
+        """Request Dimension 71 status (``*#18*7N#0*71##``) when supported by the gateway."""
+        if getattr(self._gateway_handler, "supports_who18_actuator_commands", True) is False:
+            return
+        cmd = build_request_actuator_status(self._where)
+        if cmd is not None:
+            await self._gateway_handler.send_status_request(cmd)
+
+    @callback
+    def handle_event(self, message: OWNEnergyEvent) -> None:
+        """Update disconnected state and flags from a Dimension 71 status event."""
+        status = parse_actuator_status(message)
+        if status is None:
+            return
+        LOGGER.debug(
+            "%s %s",
+            self._gateway_handler.log_id,
+            getattr(message, "human_readable_log", str(message)),
+        )
+        self._status = status
+        self._attr_is_on = status.disabled
+        self._bus_state_complete = True
+        self._publish_state()
