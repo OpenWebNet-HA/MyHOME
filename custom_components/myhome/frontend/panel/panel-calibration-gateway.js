@@ -159,7 +159,8 @@ export function cancelWhenBack(hass, session, follow = null) {
     try {
       const client_id = calibrationClient() || await checkedCalibrationClient();
       const live = (await hass.callWS({ type: "myhome/cover_profiles/read", entry_id: session.entry_id, entity_id: session.entity_id, client_id }))?.calibration;
-      const open = live?.session_id === id && !["saved", "cancelled", "expired"].includes(live.phase) && (live.phase !== "interrupted" || live.recoverable);
+      // A session being saved ends saved: nothing to cancel (Home Assistant refuses it).
+      const open = live?.session_id === id && !["saving", "saved", "cancelled", "expired"].includes(live.phase) && (live.phase !== "interrupted" || live.recoverable);
       // Only a session this device still owns: the claim in `cancelSession` would otherwise take it from its new owner.
       // Never once the user has resumed it meanwhile (`forgetCancel`).
       if (open && live.client_owner === true && !queued.dropped) await cancelSession(hass, live, () => !queued.dropped);
@@ -386,7 +387,9 @@ export class LiveCalibrationGateway {
         const sent = target.callWS(message, ...rest);
         if (message?.type === ACTION && message.action === "cancel") {
           this._cancelSettled = null;
-          this._cancelAnswer = Promise.resolve(sent).then(() => (this._cancelSettled = true), () => (this._cancelSettled = false));
+          this._cancelRefusal = null;
+          this._cancelAnswer = Promise.resolve(sent).then(() => (this._cancelSettled = true),
+            (error) => { this._cancelRefusal = error?.code ?? null; return (this._cancelSettled = false); });
         }
         return sent;
       };
@@ -398,6 +401,12 @@ export class LiveCalibrationGateway {
 
   /** The same, known now: true once confirmed, false once refused or lost, null while none was answered. */
   cancelAnswered() { return this._cancelAnswer ? this._cancelSettled ?? null : null; }
+
+  /**
+   * The last cancel refused because the session was already being saved (Home Assistant's `calibration_step` while
+   * its phase is «saving»): it ends saved, there is nothing left to cancel (never queued for the connection's return).
+   */
+  cancelSaving() { return this._cancelRefusal === "calibration_step" && ["saving", "saved"].includes(this._engine?.lastView?.phase); }
 
   reconnect() { return this._engine.open({ ...this._base, claim: false, resume: this._engine._state }); }
 

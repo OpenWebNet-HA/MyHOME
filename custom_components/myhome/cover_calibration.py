@@ -1272,6 +1272,9 @@ class CalibrationSession:
     async def action(self, msg: dict[str, Any]) -> Any:
         action = msg["action"]
         if action == "cancel":
+            # The save under way writes the profile and ends the session «saved»: too late to cancel it.
+            if self.phase == "saving":
+                raise ProfileError("calibration_step")
             self.close()
             return self.view()
         if action == "stop":

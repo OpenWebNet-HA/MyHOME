@@ -549,6 +549,8 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
           session.stop_requested = true; session.sequence += 1; backend.sessionEvent(); return backend.view();
         }
         // `close` and `release`: the lists learn of it (`notify_list`).
+        // As Home Assistant: too late to cancel once the save is under way (it ends «saved»).
+        if (action === "cancel" && session.phase === "saving") throw Object.assign(new Error("step"), { code: "calibration_step" });
         if (action === "cancel") { session.phase = "cancelled"; session.reason = "cancelled"; session.sequence += 1; backend.sessionEvent(); return backend.view(); }
         if (action === "detach" && message.keep) {
           // As Home Assistant's `keep` («Esci e riprendi dopo» and every way out that keeps the session to resume): it

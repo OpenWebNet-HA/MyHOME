@@ -1411,3 +1411,45 @@ async def test_with_its_owner_present_a_batch_moves_to_the_next_cover(hass, batc
         fire(session.settle)
     assert session.cover_index == 1 and session.phase == "starting_open" and len(session.results) == 1
     assert str(batch.queue[-1][0]) == "*2*1*12##"
+
+
+async def _save_held(cal):
+    """The owner's Save, held inside the store's write until the returned gate is set: the session stays `saving`."""
+    session = cal.session
+    gate, entered = asyncio.Event(), asyncio.Event()
+    real = session.store.store.async_save
+
+    async def slow(data):
+        entered.set()
+        await gate.wait()
+        return await real(data)
+
+    session.store.store.async_save = slow
+    owner = session.subscribers[session.attachment]
+    task = asyncio.ensure_future(session.perform(owner, {"action": "save", "name": "Mine", "sequence": session.sequence}))
+    await entered.wait()
+    return task, gate
+
+
+@pytest.mark.parametrize("who", ["owner", "claimer"])
+async def test_a_cancel_while_the_save_writes_is_refused_and_the_session_ends_saved(hass, recovering, who):
+    """Too late to cancel once the save is under way: refused (`calibration_step`), the gateway still held by the
+    session, which then ends «saved» with its profile written (fetta 61n B1; before, «cancelled», then «saved»)."""
+    cal, session = recovering, recovering.session
+    await measured(cal)
+    before = len(session.store.data["profiles"])
+    task, gate = await _save_held(cal)
+    assert session.phase == "saving"
+    if who == "owner":
+        connection, token = cal.connection, session.attachment
+    else:
+        other = reader(cal, "other-device", claim=True, sequence=session.sequence)
+        assert other.claimed
+        connection, token = other.connection, other.token
+    assert await call(hass, cal, connection, token, "cancel") == "calibration_step"
+    assert session.phase == "saving" and not session.closed and session.store.calibration is session
+    gate.set()
+    await task
+    assert session.phase == "saved" and session.reason != "cancelled"
+    assert len(session.store.data["profiles"]) == before + 1
+
