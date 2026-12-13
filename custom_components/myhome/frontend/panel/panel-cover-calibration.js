@@ -122,14 +122,25 @@ function inUse(id) {
 const ABANDON_MS = 5000;
 
 /**
+ * The page's register of the exits that cancel (the Calibration tab's, `panel-calibration-gateway.js`, which sets these
+ * once it loads; without it nothing is held or dropped). Every view of this engine goes through it, the Devices tab's
+ * included:
+ * - `resuming(sessionId)`: this page resumes or takes a session (`open` with `resume`): the cancel it still had queued
+ *   for that session is dropped first;
+ * - `abandoning(entryId)`: a start left before its first view (`abandon`) holds its gateway in every list of the page
+ *   until it is over; returns `{ known(session), done() }` (`known`: its session once its first view names it).
+ */
+export const calibrationExits = { resuming() {}, abandoning() { return null; } };
+
+/**
  * A start (never a resume) whose view closed before its first view arrived: the session it opened is shown nowhere,
  * and the basic calibration's start already closes the cover. Once its first view is in (`first`), that session is
  * cancelled (Home Assistant's cancel writes the Stop too), then the subscription ends (`end`). Without a view within
  * ABANDON_MS the subscription ends all the same (Home Assistant's lease then frees the cover). `end` runs once either
- * way, after the cancel has settled: the view's `onAbandoned` then reads the list again. Returns what the first view
- * calls.
+ * way, after the cancel has settled: the view's `onAbandoned` then reads the list again. `hold`: the register's hold of
+ * its gateway (`calibrationExits.abandoning`), told the session once known. Returns what the first view calls.
  */
-function abandon(hass, end, first) {
+function abandon(hass, end, first, hold) {
   let done = false;
   const timer = setTimeout(() => { if (!done) { done = true; end(); } }, ABANDON_MS);
   return () => {
@@ -137,6 +148,7 @@ function abandon(hass, end, first) {
     if (done || !state) return;
     done = true;
     clearTimeout(timer);
+    hold?.known(state);
     const open = !state.read_only && !["saved", "cancelled"].includes(state.phase);
     const cancel = open ? hass.callWS({ type: "myhome/cover_calibration/action", entry_id: state.entry_id, session_id: state.session_id,
       ...(state.attachment ? { attachment: state.attachment } : {}), action: "cancel" }) : null;
@@ -160,6 +172,9 @@ export class CoverCalibration {
     this._heartbeat = null;
     this._clock(null);
     const state = this._state;
+    // A start left before its first view: the page's register holds its gateway until it is over (`abandon`).
+    if (!state) this._holding?.();
+    this._holding = null;
     // A read-only tab never cancels the owner's session: it only stops reading it.
     const action = !state?.recoverable || (cancel && !state.read_only) ? "cancel" : "detach";
     const operation = state && !["saved", "cancelled"].includes(state.phase) && (leave || action === "cancel")
@@ -181,6 +196,9 @@ export class CoverCalibration {
   }
 
   async open(context) {
+    // Resumed or taken from this page (whichever view: the wizard, the Devices tab, the Calibration tab's own): the user's
+    // latest choice, so a cancel this page still had queued for that session is dropped first (`calibrationExits`).
+    if (context.resume) calibrationExits.resuming(context.resume.session_id);
     // Reopening the same session swaps the subscription without leaving it.
     this.close({ leave: !context.resume || context.resume.session_id !== this._state?.session_id });
     if (context.resume) context = { ...context, mode: context.resume.mode, direction: context.resume.direction,
@@ -293,12 +311,17 @@ export class CoverCalibration {
         ...(save_mode === "new" ? { name: form.elements.profile_name.value.trim() } : {}),
         ...(save_mode === "shared" ? { confirmation: this._savePreview.confirmation } : {}) });
     };
+    // A start closed before its first view is held in the page's register until it is let go (`close`, then `abandon`);
+    // `over` lets go of that hold, then tells whoever opened it (`onAbandoned`).
+    let hold = null;
+    const over = () => { hold?.done(); hold = null; context.onAbandoned?.(); };
+    if (!context.resume) this._holding = () => { hold ??= calibrationExits.abandoning(entity.entry_id); };
     // Known at once except in a tab that still checks whether it is a copy of another one.
     let client_id = calibrationClient();
     if (!client_id) {
       client_id = await checkedCalibrationClient();
       // Closed meanwhile: a start never sent is left at once (`onAbandoned`).
-      if (!this._current(generation)) { if (!context.resume) context.onAbandoned?.(); return; }
+      if (!this._current(generation)) { if (!context.resume) over(); return; }
     }
     const message = context.resume
       ? { type: "myhome/cover_calibration/resume", entry_id: entity.entry_id, session_id: context.resume.session_id, client_id,
@@ -320,12 +343,13 @@ export class CoverCalibration {
       const end = () => { Promise.resolve(unsubscribe()).catch(() => {}); };
       if (context.resume) { end(); return; }
       // Nobody waits for it (the view has closed): whoever opened it hears when it is over.
-      abandoned = abandon(hass, () => { end(); context.onAbandoned?.(); }, () => first);
+      abandoned = abandon(hass, () => { end(); over(); }, () => first, hold);
       if (first) abandoned();
     };
     try {
       const unsubscribe = await hass.connection.subscribeMessage((state) => {
-        if (this._current(generation)) { this._awaiting = null; this._accept(state); return; }
+        // Its first view while open: the start is no longer one to abandon.
+        if (this._current(generation)) { this._awaiting = null; this._holding = null; this._accept(state); return; }
         first ??= state;
         // A replay after a reconnection while it is being left reads this session, never starts another one.
         if (!context.resume && first?.session_id) message.session_id ??= first.session_id;
@@ -338,9 +362,11 @@ export class CoverCalibration {
       this._heartbeat = setInterval(() => this._perform("heartbeat"), HEARTBEAT_MS);
     } catch (error) {
       if (this._current(generation)) {
+        // Refused: no session to abandon.
+        this._holding = null;
         this._error(error);
         host.querySelector("#cal-cancel").disabled = false;
-      } else if (!context.resume) context.onAbandoned?.(); // A start left and refused: nothing to cancel.
+      } else if (!context.resume) over(); // A start left and refused: nothing to cancel.
     }
   }
 

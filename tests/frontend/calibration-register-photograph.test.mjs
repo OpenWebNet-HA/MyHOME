@@ -264,18 +264,18 @@ async function r1(route, ok) {
 
 /** What each cell sees today. */
 const EXPECT = {
-  "n1 × claim × dropped": { queued: "1", phase: "cancelled", cancels: 1 },
-  "n1 × claim × refused": { queued: "1", phase: "cancelled", cancels: 1 },
-  "n1 × devices × dropped": { queued: "1", phase: "cancelled", cancels: 1 },
-  "n1 × devices × refused": { queued: "1", phase: "cancelled", cancels: 1 },
-  "n1 × openSession × dropped": { queued: "1", phase: "cancelled", cancels: 1 },
-  "n1 × openSession × refused": { queued: "1", phase: "cancelled", cancels: 1 },
-  "n2 × redraw × no": { during: "list · In progress · a tab is guiding it | Resume | busy", resumed: "-", after: "cancelled · list" },
-  "n2 × redraw × resume": { during: "list · In progress · a tab is guiding it | Resume | busy", resumed: "C-04", after: "cancelled · C-04" },
+  "n1 × claim × dropped": { queued: "0", phase: "briefing", cancels: 0 },
+  "n1 × claim × refused": { queued: "0", phase: "briefing", cancels: 0 },
+  "n1 × devices × dropped": { queued: "0", phase: "briefing", cancels: 0 },
+  "n1 × devices × refused": { queued: "0", phase: "briefing", cancels: 0 },
+  "n1 × openSession × dropped": { queued: "0", phase: "briefing", cancels: 0 },
+  "n1 × openSession × refused": { queued: "0", phase: "briefing", cancels: 0 },
+  "n2 × redraw × no": { during: "list · To calibrate | busy", resumed: "-", after: "cancelled · list" },
+  "n2 × redraw × resume": { during: "list · To calibrate | busy", resumed: "-", after: "cancelled · list" },
   "n2 × x × no": { during: "list · To calibrate | busy", resumed: "-", after: "cancelled · list" },
   "n2 × x × resume": { during: "list · To calibrate | busy", resumed: "-", after: "cancelled · list" },
-  "n2 × xRedraw × no": { during: "list · In progress · a tab is guiding it | Resume | busy", resumed: "-", after: "cancelled · list" },
-  "n2 × xRedraw × resume": { during: "list · In progress · a tab is guiding it | Resume | busy", resumed: "C-04", after: "cancelled · C-04" },
+  "n2 × xRedraw × no": { during: "list · To calibrate | busy", resumed: "-", after: "cancelled · list" },
+  "n2 × xRedraw × resume": { during: "list · To calibrate | busy", resumed: "-", after: "cancelled · list" },
   "r1 × q × fails": { during: "devices · -", after: "list · In progress · waiting | Resume | busy · review · 0" },
   "r1 × q × ok": { during: "devices · -", after: "list · To calibrate · saved · 0" },
   "r1 × row × fails": { during: "open · The measurement state changed. Check the current step before continuing.", after: "open · The measurement state changed. Check the current step before continuing. · review · 0" },
@@ -289,16 +289,6 @@ const EXPECT = {
 
 /** The cells still wrong (todo), with the point of fetta 61o that corrects them. */
 const TODO = {
-  "n1 × claim × dropped": "N1",
-  "n1 × claim × refused": "N1",
-  "n1 × devices × dropped": "N1",
-  "n1 × devices × refused": "N1",
-  "n1 × openSession × dropped": "N1",
-  "n1 × openSession × refused": "N1",
-  "n2 × redraw × no": "N2",
-  "n2 × redraw × resume": "N2",
-  "n2 × xRedraw × no": "N2",
-  "n2 × xRedraw × resume": "N2",
   "r1 × q × fails": "S1",
   "r1 × q × ok": "2",
   "r1 × row × fails": "R1",
@@ -312,6 +302,16 @@ const TODO = {
 
 /** The cells fetta 61o corrected (todo in the photograph), with the point that did. */
 const CHANGED = {
+  "n1 × claim × dropped": "N1",
+  "n1 × claim × refused": "N1",
+  "n1 × devices × dropped": "N1",
+  "n1 × devices × refused": "N1",
+  "n1 × openSession × dropped": "N1",
+  "n1 × openSession × refused": "N1",
+  "n2 × redraw × no": "N2",
+  "n2 × redraw × resume": "N2",
+  "n2 × xRedraw × no": "N2",
+  "n2 × xRedraw × resume": "N2",
 };
 
 describe("the register's edges and the save being written: photograph", () => {

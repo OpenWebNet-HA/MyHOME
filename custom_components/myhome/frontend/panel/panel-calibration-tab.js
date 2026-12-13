@@ -672,8 +672,9 @@ export class CalibrationTab {
           break;
         } catch { /* Try the next cover; the session is read again at the next refresh. */ }
       }
-      // A start left behind, its session not yet cancelled (`_abandon`): held, never offered to resume.
-      if (this._abandons?.has(entryId) || this._exitHeld(entryId)) { session = null; known = false; row.reserved = true; }
+      // Held by an exit that cancels, or a start left behind whose session is not yet cancelled (`holdAbandon`): never
+      // offered to resume.
+      if (this._exitHeld(entryId)) { session = null; known = false; row.reserved = true; }
       // Held by an exit this tab did not start (a tab drawn again while it cancels): read again once it is over too.
       if (this._exitHeld(entryId)) this._afterExit(entryId);
       row.session = session;
@@ -709,13 +710,12 @@ export class CalibrationTab {
 
   /**
    * A start the wizard left before its first view (`pending`): until its session is cancelled (`abandon`, then
-   * `onAbandoned`) the gateway is held, neither free nor resumable (a read meanwhile still finds that session). Then
-   * everything is read again.
+   * `onAbandoned`) the gateway is held, neither free nor resumable (a read meanwhile still finds that session), in every
+   * list of the page: the page's register holds it (`holdAbandon`, from the engine). Then everything is read again, once
+   * (the read after the register's hold, `_afterExit`, when one waits).
    */
   _abandon(entryId, pending) {
-    this._abandons ??= new Set();
-    if (!pending) { this._abandons.delete(entryId); this.refresh(); return; }
-    this._abandons.add(entryId);
+    if (!pending) { if (!this._afterExits?.has(entryId)) this.refresh(); return; }
     const row = this._rows.get(entryId);
     if (!row || !this._context) return;
     Object.assign(row, { session: null, sessionKnown: false, reserved: true });

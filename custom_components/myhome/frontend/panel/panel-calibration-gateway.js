@@ -14,7 +14,7 @@
  * `supports(target)` and `close()`. `onChange(kind)` is called with "view", "tick" or "error".
  */
 const asset = (name) => { const url = new URL(name, import.meta.url); url.search = new URL(import.meta.url).search; return url.href; };
-const { CoverCalibration, calibrationClient, checkedCalibrationClient } = await import(asset("panel-cover-calibration.js"));
+const { CoverCalibration, calibrationClient, checkedCalibrationClient, calibrationExits } = await import(asset("panel-cover-calibration.js"));
 
 const RESUME = "myhome/cover_calibration/resume", ACTION = "myhome/cover_calibration/action";
 /** How long «Conferma presa di controllo» waits before it goes back to «Prendi il controllo». */
@@ -54,9 +54,11 @@ export async function cancelSession(hass, session, still = () => true) {
  * The exits that cancel, by session (`session_id`): one register for the page, which every Calibration tab reads (a
  * tab drawn again included), so that what an exit still owes belongs to its session, never to the tab or the wizard
  * that started it. A session's entry holds its gateway (`entryId`) and:
- * - `holds`: the exits whose cancel is still on its way (`holdExit`): while any, the list holds the gateway (no
- *   «Riprendi», no «Calibra»: `exitHeld`), and reads it again once they are over (`exitOver`);
+ * - `holds`: the exits whose cancel is still on its way (`holdExit`), and the starts being left before their first
+ *   view (`holdAbandon`): while any, the list holds the gateway (no «Riprendi», no «Calibra»: `exitHeld`), and reads it
+ *   again once they are over (`exitOver`);
  * - `queued`: its cancel waiting for the connection's return (`cancelWhenBack`), one per connection.
+ * A start whose session is not known yet has an entry of its own (by gateway), moved to its session's once known.
  * An entry goes once it holds nothing.
  */
 const exits = new Map(), overs = new Set();
@@ -65,6 +67,7 @@ const exitOf = (session) => {
   if (!exits.has(id)) exits.set(id, { id, entryId: session.entry_id, holds: new Set(), queued: new Map() });
   return exits.get(id);
 };
+let unknown = 0;
 const tidy = (entry) => { if (!entry.holds.size && !entry.queued.size && exits.get(entry.id) === entry) exits.delete(entry.id); };
 const listens = (hass) => typeof hass?.connection?.addEventListener === "function";
 
@@ -81,16 +84,44 @@ const HOLD_LIMIT_MS = 30000;
  */
 export function holdExit(session, done) {
   if (!session?.session_id || !session.entry_id) return;
-  const entry = exitOf(session), hold = {};
+  const hold = held(exitOf(session));
+  Promise.resolve(done).catch(() => {}).then(hold.done);
+}
+
+/** One hold of a gateway in an entry of the register: let go by `done` (once), or past HOLD_LIMIT_MS. */
+function held(entry) {
+  const hold = { entry };
   entry.holds.add(hold);
-  let timer;
-  const limit = new Promise((resolve) => { timer = setTimeout(resolve, HOLD_LIMIT_MS); timer?.unref?.(); });
-  Promise.race([Promise.resolve(done).catch(() => {}), limit]).then(() => {
+  const timer = setTimeout(() => hold.done(), HOLD_LIMIT_MS);
+  timer?.unref?.();
+  hold.done = () => {
     clearTimeout(timer);
-    entry.holds.delete(hold);
-    tidy(entry);
+    if (!hold.entry.holds.delete(hold)) return;
+    tidy(hold.entry);
     for (const over of overs) if (!exitHeld(over.entryId)) { overs.delete(over); over.resolve(); }
-  });
+  };
+  return hold;
+}
+
+/**
+ * A start left before its first view (`abandon`, in the engine): its gateway held as an exit's (`holdExit`), by gateway
+ * until its session is known (`known`), then by session; let go by `done` (its cancel settled, or nothing to cancel),
+ * or past HOLD_LIMIT_MS. Every view of the engine on this page goes through it (`calibrationExits.abandoning`).
+ */
+export function holdAbandon(entryId) {
+  if (!entryId) return null;
+  const hold = held(exitOf({ session_id: `start:${entryId}:${++unknown}`, entry_id: entryId }));
+  return {
+    known(session) {
+      if (!session?.session_id || hold.entry.id === session.session_id || !hold.entry.holds.has(hold)) return;
+      const from = hold.entry;
+      from.holds.delete(hold);
+      tidy(from);
+      hold.entry = exitOf(session);
+      hold.entry.holds.add(hold);
+    },
+    done() { hold.done(); },
+  };
 }
 
 /** Whether an exit that cancels still holds this gateway. */
@@ -116,6 +147,10 @@ export function forgetCancel(sessionId) {
     queued.drop();
   }
 }
+
+// Every view of the engine on this page (the Devices tab's included) resumes and abandons through the register.
+calibrationExits.resuming = forgetCancel;
+calibrationExits.abandoning = holdAbandon;
 
 /**
  * The register as a new page starts it, empty: the queued cancels dropped, the holds and their waiters let go (the
@@ -368,8 +403,7 @@ export class LiveCalibrationGateway {
    * present again at once: a heartbeat as soon as its first view as owner arrives, not 15 s later.
    */
   resume({ host, hass, t, entity, revision, session, onSaved, onCancel }) {
-    // Resumed from here: a cancel still queued for this session is dropped first.
-    forgetCancel(session?.session_id);
+    // Resumed from here: a cancel still queued for this session is dropped first (the engine's `open`).
     this._base = { host, hass: this._watched(hass), t, entity, revision, onSaved, onCancel };
     this._greet = true;
     this._cancelAnswer = null;
@@ -419,8 +453,7 @@ export class LiveCalibrationGateway {
       return Promise.resolve();
     }
     this._disarm(false);
-    // Taken again from here: a cancel still queued for this session is dropped first.
-    forgetCancel(engine._state?.session_id);
+    // Taken again from here: a cancel still queued for this session is dropped first (the engine's `open`).
     return engine.open({ ...this._base, claim: true, resume: engine._state });
   }
 
