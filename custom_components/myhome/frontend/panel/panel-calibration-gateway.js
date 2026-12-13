@@ -112,6 +112,8 @@ class WizardSession extends CoverCalibration {
     // The last view stays readable after the engine closes on «saved».
     this.lastView = state;
     super._accept(state);
+    // When the view in use arrived, in this browser's clock: the seconds it gives count from then (`viewAt`).
+    if (this._state === state) this.viewAt = Date.now();
     this.onAccept?.(state);
     // Attached again (Home Assistant reconnected, or the page came back): the interruption is over.
     if (state.attached && !this._lost) this.connection = null;
@@ -195,8 +197,9 @@ export class LiveCalibrationGateway {
    * failure (no connection yet): it stays "interrupted" until the next heartbeat or the page's return.
    */
   async _verify() {
+    // The wizard gone (`quiet`): the session read stays as its exit found it, never read again.
     const engine = this._engine, state = engine._state;
-    if (!state || this._verifying || !this._base) return;
+    if (!state || this._verifying || !this._base || this._quiet) return;
     this._verifying = true;
     let alive = null;
     try {
@@ -209,7 +212,7 @@ export class LiveCalibrationGateway {
     } finally {
       this._verifying = false;
     }
-    if (engine._state !== state) return;
+    if (engine._state !== state || this._quiet) return;
     if (alive === false) { engine._expired = true; this._onChange?.("view"); }
     else if (alive) this.reconnect();
   }
@@ -220,6 +223,8 @@ export class LiveCalibrationGateway {
   get view() { return this._engine._state || null; }
   /** The last view received, kept after the session ended (the engine closes on «saved»). */
   get lastView() { return this._engine.lastView || null; }
+  /** When the view in use arrived (`Date.now()`), for the seconds it gives (`expires_in_seconds`, `held_if_left_seconds`). */
+  get viewAt() { return this._engine.viewAt ?? null; }
   get status() {
     const engine = this._engine;
     return { busy: !!engine._busy, lost: !!engine._lost, expired: !!engine._expired, error: engine.error, notice: engine.notice, connection: engine.connection,
@@ -376,10 +381,12 @@ export class LiveCalibrationGateway {
   }
 
   /**
-   * The wizard has gone and no longer reads (another page of Home Assistant): its heartbeats stop at once. The
-   * connection stays only for the answers still awaited (its Stop, its cancel), until `close`.
+   * The wizard has gone and no longer reads (another page of Home Assistant): its heartbeats stop at once, and the
+   * session read is never read again (`_verify`). The connection stays only for the answers still awaited (its Stop,
+   * its cancel), until `close`.
    */
   quiet() {
+    this._quiet = true;
     this._greet = false;
     clearInterval(this._engine._heartbeat);
     this._engine._heartbeat = null;
@@ -408,7 +415,7 @@ export class LiveCalibrationGateway {
     let timer;
     const limited = new Promise((resolve) => { timer = setTimeout(resolve, limit); });
     return Promise.race([kept, limited]).finally(() => clearTimeout(timer))
-      .then(() => Promise.resolve(unsubscribe?.()).catch(() => {})).then(() => done).then(() => {});
+      .then(() => unsubscribe?.()).catch(() => {}).then(() => done).then(() => {});
   }
 }
 

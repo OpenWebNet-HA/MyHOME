@@ -391,10 +391,11 @@ describe("the expiry notice", async () => {
     assert.equal(i18n.en.wiz_T541, "The session expires in {time}. If you do not continue, the cover will be released and the measurements lost.");
     const css = read("panel-calibration.css");
     assert.match(css, /\.wiz-countdown-time \{ font-size: var\(--cal-fs-16\); font-weight: 700; line-height: 0; vertical-align: baseline; font-variant-numeric: tabular-nums; \}/);
-    const { backend, wiz, startFor, press } = await mount({ language: "it" });
+    const { backend, wiz, startFor, press, panel } = await mount({ language: "it" });
     await startFor("cover.living_one");
     await press("begin"); await move(backend); await press("endpoint"); backend.stopped(); await tick();
-    backend.session.idle_expires_at = new Date(Date.now() + 42000).toISOString(); backend.emit(); await tick();
+    // 558 s after its last step, without a step: the view a heartbeat reads says 42 s left.
+    backend.tick(558); await panel._calibrationTab._wizard._gateway._engine._perform("heartbeat"); await tick();
     const notice = wiz().querySelector(".wiz-notice[data-expires]"), time = notice.querySelector("strong.wiz-countdown-time");
     assert.match(time.textContent, /^0:4[12]$/);
     assert.equal(notice.textContent, `La sessione scade fra ${time.textContent}. Se non prosegui, la tapparella verrà liberata e le misure andranno perse.`);

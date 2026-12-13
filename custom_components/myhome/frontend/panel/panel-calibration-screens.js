@@ -1936,10 +1936,13 @@ function finalize(screen, ctx) {
   // The backend hands the cover back after a stretch without any step (600 s after a movement; heartbeats do not
   // extend it). Two minutes before, a screen that waits for the user says so, counting the minutes down.
   if (view && !view.preview && view.idle_expires_at && !status.expired && !ENDED.includes(view.phase) && !MOVING(view)) {
-    const left = Date.parse(view.idle_expires_at) - (ctx.now ?? Date.now());
+    // Its end in this browser's clock: the seconds Home Assistant gives (`expires_in_seconds`) from when its view arrived
+    // (`viewAt`), never its date read against another clock; the date only for a view without them.
+    const expires = Number.isFinite(view.expires_in_seconds) && Number.isFinite(ctx.viewAt) ? ctx.viewAt + view.expires_in_seconds * 1000 : Date.parse(view.idle_expires_at);
+    const left = expires - (ctx.now ?? Date.now());
     // Under two minutes the time left counts down in minutes and seconds (the wizard updates only that text).
     if (left > 0 && left <= LEASE_WARNING_MS) screen.notices.unshift({ tone: "warning", result: true, text: fill(t("wiz_T541"), { time: clock(left) }),
-      countdown: { expires: Date.parse(view.idle_expires_at), template: t("wiz_T541") } });
+      countdown: { expires, template: t("wiz_T541") } });
   }
   if (status.lost && !status.expired && view && !ENDED.includes(view.phase)) {
     // A missed heartbeat (the phone put the page aside, the connection dropped for a moment) is a calm status while the

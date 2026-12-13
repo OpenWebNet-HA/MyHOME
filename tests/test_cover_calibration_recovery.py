@@ -871,6 +871,43 @@ async def test_leaving_with_keep_renews_no_lease_and_resuming_neither(hass, reco
     assert session.closed and session.reason == "expired"
 
 
+def seconds_left(session):
+    view = session.view()
+    return view["expires_in_seconds"], view["held_if_left_seconds"]
+
+
+async def test_the_view_gives_its_times_in_seconds_from_now_never_a_date_alone(hass, recovering):
+    """A panel whose clock is not Home Assistant's reads seconds from now. `expires_in_seconds`: until the
+    session ends as it stands (as `idle_expires_at`); `held_if_left_seconds`: how long it is held if its owner leaves it
+    now, 10 minutes never past the lease it already has."""
+    cal, session = recovering, recovering.session
+    assert seconds_left(session) == (pytest.approx(IDLE_LEASE_SECONDS, abs=1), pytest.approx(ABSENT_LEASE_SECONDS, abs=1))
+    # 25 minutes without a step, its owner there: 5 minutes of its half hour, whatever it does.
+    heartbeats(cal, session, 25 * 60)
+    assert seconds_left(session) == (pytest.approx(5 * 60, abs=1), pytest.approx(5 * 60, abs=1))
+    # Moved, 200 s after its last step: 10 minutes from that step, left now or not.
+    await running(cal)
+    cal.clock[0] += 200
+    assert seconds_left(session) == (pytest.approx(MOVED_LEASE_SECONDS - 200, abs=1), pytest.approx(MOVED_LEASE_SECONDS - 200, abs=1))
+    fire(session.lease)
+    assert session.closed and seconds_left(session) == (None, None)
+
+
+async def test_a_view_from_while_its_owner_was_away_says_the_10_minutes_its_return_gives(hass, recovering):
+    """Left with `keep` 3 minutes ago and back (its subscription replayed, before its first heartbeat's answer): the
+    view still says its owner absent, the session ending 7 minutes from now; left again now, it would be held 10."""
+    cal, session = recovering, recovering.session
+    await call(hass, cal, cal.connection, session.attachment, "detach", keep=True)
+    cal.clock[0] += 3 * 60
+    again = reader(cal, "first-controller", 96)
+    view = session.view()
+    assert view["owner_present"] is False
+    assert view["expires_in_seconds"] == pytest.approx(ABSENT_LEASE_SECONDS - 3 * 60, abs=1)
+    assert view["held_if_left_seconds"] == pytest.approx(ABSENT_LEASE_SECONDS, abs=1)
+    beat = await call(hass, cal, again.connection, again.token, "heartbeat")
+    assert beat["owner_present"] is True and beat["held_if_left_seconds"] == pytest.approx(ABSENT_LEASE_SECONDS, abs=1)
+
+
 @pytest.mark.parametrize("how", ["kept", "silent"])
 async def test_owner_back_after_9_minutes_gets_10_minutes_again_from_its_next_absence(hass, recovering, how):
     cal, session = recovering, recovering.session

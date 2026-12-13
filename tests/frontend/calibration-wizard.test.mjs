@@ -3634,7 +3634,7 @@ test("the time it stays open comes from Home Assistant's lease: 10 minutes after
   // At rest: with the motor on, leaving stops the run and cancels the session without asking (its own test).
   backend.started(); backend.tick(30); backend.emit(); await tick();
   await press("endpoint"); backend.stopped(); await tick();
-  Object.assign(backend.session, { recovery_seconds: 600 }); backend.emit(); await tick();
+  assert.equal(backend.view().recovery_seconds, 600);
   const answer = panel._beforeLeave();
   assert.match(wiz().querySelector("#wiz-nav-body").textContent, /will stay open for 10 minutes/);
   wiz().querySelector('[data-wiz="nav-stay"]').click();
@@ -4299,10 +4299,11 @@ test("two minutes before the idle expiry a waiting screen warns, counting minute
   assert.equal(warning(at(-5)), undefined, "past the deadline the backend's own end decides");
   assert.equal(warning(at(60, { phase: "opening" })), undefined, "not while the cover moves");
   // On screen: only the notice's text changes, every second.
-  const { backend, wiz, startFor, press } = await mount({ language: "it" });
+  const { backend, wiz, startFor, press, panel } = await mount({ language: "it" });
   await startFor("cover.living_one");
   await press("begin"); await move(backend); await press("endpoint"); backend.stopped(); await tick();
-  backend.session.idle_expires_at = new Date(Date.now() + 65000).toISOString(); backend.emit(); await tick();
+  // 535 s after its last step, without a step: the view a heartbeat reads says 65 s left.
+  backend.tick(535); await panel._calibrationTab._wizard._gateway._engine._perform("heartbeat"); await tick();
   const notice = () => wiz().querySelector(".wiz-notice[data-expires]");
   assert.match(notice().textContent, /fra 1:0[45]\. /);
   const node = notice(), frame = wiz().querySelector(".wiz-title"), before = node.textContent;
@@ -4310,6 +4311,20 @@ test("two minutes before the idle expiry a waiting screen warns, counting minute
   assert.notEqual(notice().textContent, before, "seconds later it has counted down");
   assert.match(notice().textContent, /fra 1:0\d\. /);
   assert.deepEqual([notice(), wiz().querySelector(".wiz-title")], [node, frame], "the same nodes: nothing redrawn");
+});
+
+// The browser's clock is not Home Assistant's (round 6 of the audit, the clock skew). The warning counts from the seconds
+// its view gives (`expires_in_seconds`) since that view arrived (`viewAt`), never from its date read on this clock.
+test("the expiry warning counts from the seconds Home Assistant gives since its view arrived, not from its date", () => {
+  const t = (key) => translations.it[key] || key;
+  const now = Date.parse("2026-10-05T13:00:00Z");
+  // Home Assistant's clock 3 minutes behind: its date says 4:43 from here; its seconds say 1:43, 3 s ago.
+  const screen = buildScreen({ t, language: "it", stage: "session", path: "A", local: { ackLift: true, ackAscent: true }, now, viewAt: now - 3000, cover: { name: "Kitchen 2" },
+    view: { mode: "geometry", step: "opening", phase: "briefing", values: {}, samples: {}, readings: {}, slats: true, owner: true, sequence: 9, recoverable: true, attached: true,
+      idle_expires_at: new Date(now + 283000).toISOString(), expires_in_seconds: 106 } });
+  const shown = screen.notices.find((notice) => /scade fra/.test(notice.text));
+  assert.match(shown?.text ?? "", /fra 1:43\. /);
+  assert.equal(shown.countdown.expires, now + 103000);
 });
 
 test("an ended session keeps the step it reached, greyed, in the stepper and the phone's strip", async () => {

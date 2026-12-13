@@ -13,8 +13,8 @@
  * - `row`: the cover's row in the list (its badge and its session's button), where the list shows; `back`: the same
  *   row once back on the Calibration tab, where the panel moved elsewhere and is still on the page;
  * - `phase` and `present`: the session in Home Assistant, its owner present or not.
- * Cells that are wrong today because of the findings of round 6 are photographed as they are, marked `todo` with the
- * finding: they change, and only they, when it is fixed.
+ * The cells the findings of round 6 changed (fetta 61k) are listed before the matrix runs: a new connection or Home
+ * Assistant's own close with «Calibrazione in corso» open decides nothing (kept, the question answered «Resta»).
  */
 import assert from "node:assert/strict";
 import { after, afterEach, describe, test } from "node:test";
@@ -296,10 +296,10 @@ async function back(panel) {
   return row(panel);
 }
 
-/** One cell. `expect`: what it sees (see the file's head); `todo`: the round-6 finding it waits for. */
-function cell(cause, state, expect, { todo } = {}) {
+/** One cell. `expect`: what it sees (see the file's head). */
+function cell(cause, state, expect) {
   const entry = typeof STATES[state] === "function" ? { reach: STATES[state] } : STATES[state];
-  test(`${cause} × ${state}`, todo ? { todo } : {}, async () => {
+  test(`${cause} × ${state}`, async () => {
     // The covers' gateway not the first one: in the address from the start (the panel opens on it).
     if (cause === "page-second") window.history.replaceState(null, "", "/?entry_id=one");
     const c = await mount({ ...(entry.mount || {}), inventory: inventory({ second: cause === "page-second" }) });
@@ -359,8 +359,8 @@ const EXPECT = {
   "conn × details": { sent: ["cover_profiles/read", "cover_profiles/read"], hb: 0, beat: null, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "To calibrate", phase: null, present: null, back: null },
   "conn × exiting": { sent: ["cover_profiles/read", "cover_profiles/read", "cancel", "cover_profiles/read", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "To calibrate", phase: "cancelled", present: true, back: null },
   "conn × firstClose": { sent: ["detach(keep=true)", "cover_profiles/read", "unsub:start", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In progress · waiting | Resume", phase: "rehoming", present: false, back: null },
-  "conn × nav": { sent: ["detach", "unsub:start"], hb: 0, beat: false, where: "devices", q: null, hist: "back", layer: false, url: "/", focus: null, row: null, phase: "briefing", present: false, back: "In progress · waiting | Resume" },
-  "conn × navC11": { sent: ["detach", "unsub:start"], hb: 0, beat: false, where: "devices", q: null, hist: "back", layer: false, url: "/", focus: null, row: null, phase: "cancelled", present: true, back: "To calibrate" },
+  "conn × nav": { sent: ["detach(keep=true)", "cover_profiles/read", "unsub:start", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In progress · waiting | Resume", phase: "briefing", present: false, back: null },
+  "conn × navC11": { sent: ["detach(keep=true)", "cover_profiles/read", "unsub:start", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In progress · waiting | Resume", phase: "confirm_closed", present: false, back: null },
   "conn × none": { sent: ["cover_profiles/read", "cover_profiles/read"], hb: 0, beat: null, where: "list", q: null, hist: "", layer: false, url: "/", focus: null, row: "To calibrate", phase: null, present: null, back: null },
   "conn × reader": { sent: ["detach", "unsub:start", "cover_profiles/read", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In progress · a tab is guiding it | Follow", phase: "starting_close", present: true, back: null },
   "conn × rest": { sent: ["detach(keep=true)", "cover_profiles/read", "unsub:start", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In progress · waiting | Resume", phase: "briefing", present: false, back: null },
@@ -368,7 +368,7 @@ const EXPECT = {
   "conn × s01": { sent: ["detach(keep=true)", "cover_profiles/read", "unsub:start", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In progress · waiting | Resume", phase: "interrupted", present: false, back: null },
   "conn × s01back": { sent: ["detach(keep=true)", "cover_profiles/read", "unsub:resume", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In progress · waiting | Resume", phase: "interrupted", present: false, back: null },
   "conn × s01kept": { sent: ["cover_profiles/read", "cover_profiles/read"], hb: 0, beat: null, where: "list", q: null, hist: "", layer: false, url: "/", focus: null, row: "In progress · waiting | Resume", phase: "interrupted", present: false, back: null },
-  "conn × s01q": { sent: ["detach", "unsub:start"], hb: 0, beat: false, where: "devices", q: null, hist: "back", layer: false, url: "/", focus: null, row: null, phase: "cancelled", present: true, back: "To calibrate" },
+  "conn × s01q": { sent: ["detach(keep=true)", "cover_profiles/read", "unsub:start", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In progress · waiting | Resume", phase: "interrupted", present: false, back: null },
   "conn × s06": { sent: ["detach", "unsub:start", "cover_profiles/read", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In progress · waiting | Resume", phase: "briefing", present: false, back: null },
   "filter-in × c11": { sent: [], hb: 0, beat: true, where: "C-11", q: "nav", hist: "", layer: true, url: "/", focus: "div", row: null, phase: "confirm_closed", present: true, back: null },
   "filter-in × details": { sent: [], hb: 0, beat: null, where: "page", q: null, hist: "", layer: true, url: "/", focus: "div", row: "To calibrate", phase: null, present: null, back: null },
@@ -425,8 +425,8 @@ const EXPECT = {
   "hidden × details": { sent: ["cover_profiles/read", "cover_profiles/read"], hb: 0, beat: null, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "To calibrate", phase: null, present: null, back: null },
   "hidden × exiting": { sent: ["cover_profiles/read", "cover_profiles/read", "cancel", "cover_profiles/read", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "To calibrate", phase: "cancelled", present: true, back: null },
   "hidden × firstClose": { sent: ["detach(keep=true)", "unsub:start", "cover_profiles/read", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In progress · waiting | Resume", phase: "rehoming", present: false, back: null },
-  "hidden × nav": { sent: ["detach(keep=true)", "unsub:start"], hb: 0, beat: false, where: "devices", q: null, hist: "back", layer: false, url: "/", focus: null, row: null, phase: "briefing", present: false, back: "In progress · waiting | Resume" },
-  "hidden × navC11": { sent: ["detach(keep=true)", "unsub:start"], hb: 0, beat: false, where: "devices", q: null, hist: "back", layer: false, url: "/", focus: null, row: null, phase: "confirm_closed", present: false, back: "In progress · waiting | Resume" },
+  "hidden × nav": { sent: ["detach(keep=true)", "unsub:start", "cover_profiles/read", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In progress · waiting | Resume", phase: "briefing", present: false, back: null },
+  "hidden × navC11": { sent: ["detach(keep=true)", "unsub:start", "cover_profiles/read", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In progress · waiting | Resume", phase: "confirm_closed", present: false, back: null },
   "hidden × none": { sent: ["cover_profiles/read", "cover_profiles/read"], hb: 0, beat: null, where: "list", q: null, hist: "", layer: false, url: "/", focus: null, row: "To calibrate", phase: null, present: null, back: null },
   "hidden × reader": { sent: ["detach", "unsub:start", "cover_profiles/read", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In progress · a tab is guiding it | Follow", phase: "starting_close", present: true, back: null },
   "hidden × rest": { sent: ["detach(keep=true)", "unsub:start", "cover_profiles/read", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In progress · waiting | Resume", phase: "briefing", present: false, back: null },
@@ -434,7 +434,7 @@ const EXPECT = {
   "hidden × s01": { sent: ["detach(keep=true)", "unsub:start", "cover_profiles/read", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In progress · waiting | Resume", phase: "interrupted", present: false, back: null },
   "hidden × s01back": { sent: ["detach(keep=true)", "unsub:resume", "cover_profiles/read", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In progress · waiting | Resume", phase: "interrupted", present: false, back: null },
   "hidden × s01kept": { sent: ["cover_profiles/read", "cover_profiles/read"], hb: 0, beat: null, where: "list", q: null, hist: "", layer: false, url: "/", focus: null, row: "In progress · waiting | Resume", phase: "interrupted", present: false, back: null },
-  "hidden × s01q": { sent: ["detach(keep=true)", "unsub:start"], hb: 0, beat: false, where: "devices", q: null, hist: "back", layer: false, url: "/", focus: null, row: null, phase: "interrupted", present: false, back: "In progress · waiting | Resume" },
+  "hidden × s01q": { sent: ["detach(keep=true)", "unsub:start", "cover_profiles/read", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In progress · waiting | Resume", phase: "interrupted", present: false, back: null },
   "hidden × s06": { sent: ["detach", "unsub:start", "cover_profiles/read", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In progress · waiting | Resume", phase: "briefing", present: false, back: null },
   "nav-discard × c11": { sent: ["cancel", "unsub:start"], hb: 0, beat: false, where: "devices", q: null, hist: "back", layer: false, url: "/", focus: null, row: null, phase: "cancelled", present: true, back: "To calibrate" },
   "nav-discard × check": { sent: ["stop", "cancel", "unsub:start"], hb: 0, beat: false, where: "devices", q: null, hist: "back", layer: false, url: "/", focus: null, row: null, phase: "cancelled", present: true, back: "To calibrate" },
@@ -515,16 +515,16 @@ const EXPECT = {
   "settings × rest": { sent: [], hb: 0, beat: true, where: "A-06", q: "nav", hist: "", layer: true, url: "/", focus: "div", row: null, phase: "briefing", present: true, back: null },
   "settings × run": { sent: ["stop", "cancel", "unsub:start", "cover_profiles/read", "cover_profiles/read"], hb: 0, beat: false, where: "away", q: null, hist: "push", layer: false, url: "/config/integrations/integration/myhome", focus: null, row: null, phase: "cancelled", present: true, back: null },
   "settings × s01": { sent: ["cancel", "unsub:start", "cover_profiles/read", "cover_profiles/read"], hb: 0, beat: false, where: "away", q: null, hist: "push", layer: false, url: "/config/integrations/integration/myhome", focus: null, row: null, phase: "cancelled", present: true, back: null },
-  "settings-page × c11": { sent: ["detach(keep=true)", "unsub:start"], hb: 0, beat: false, where: "away", q: null, hist: "push,push", layer: false, url: "/config/integrations/integration/myhome", focus: null, row: null, phase: "confirm_closed", present: false, back: null },
-  "settings-page × rest": { sent: ["detach(keep=true)", "unsub:start"], hb: 0, beat: false, where: "away", q: null, hist: "push,push", layer: false, url: "/config/integrations/integration/myhome", focus: null, row: null, phase: "briefing", present: false, back: null },
+  "settings-page × c11": { sent: ["detach(keep=true)", "unsub:start"], hb: 0, beat: false, where: "away", q: null, hist: "push", layer: false, url: "/lovelace/0", focus: null, row: null, phase: "confirm_closed", present: false, back: null },
+  "settings-page × rest": { sent: ["detach(keep=true)", "unsub:start"], hb: 0, beat: false, where: "away", q: null, hist: "push", layer: false, url: "/lovelace/0", focus: null, row: null, phase: "briefing", present: false, back: null },
   "shell × before": { sent: [], hb: 0, beat: null, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: null, present: null, back: null },
   "shell × c11": { sent: ["detach(keep=true)", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: "confirm_closed", present: false, back: null },
   "shell × check": { sent: ["detach(keep=true)", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: "opening", present: false, back: null },
   "shell × details": { sent: [], hb: 0, beat: null, where: "page", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: null, present: null, back: null },
   "shell × exiting": { sent: ["cancel", "cover_profiles/read", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: "cancelled", present: true, back: null },
   "shell × firstClose": { sent: ["detach(keep=true)", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: "rehoming", present: false, back: null },
-  "shell × nav": { sent: ["detach(keep=true)", "unsub:start"], hb: 0, beat: false, where: "devices", q: null, hist: "back", layer: false, url: "/", focus: null, row: null, phase: "briefing", present: false, back: "In corso · in attesa | Riprendi" },
-  "shell × navC11": { sent: ["detach(keep=true)", "unsub:start"], hb: 0, beat: false, where: "devices", q: null, hist: "back", layer: false, url: "/", focus: null, row: null, phase: "confirm_closed", present: false, back: "In corso · in attesa | Riprendi" },
+  "shell × nav": { sent: ["detach(keep=true)", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: "briefing", present: false, back: null },
+  "shell × navC11": { sent: ["detach(keep=true)", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: "confirm_closed", present: false, back: null },
   "shell × none": { sent: [], hb: 0, beat: null, where: "list", q: null, hist: "", layer: false, url: "/", focus: null, row: "Da calibrare", phase: null, present: null, back: null },
   "shell × reader": { sent: ["detach", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: "starting_close", present: true, back: null },
   "shell × rest": { sent: ["detach(keep=true)", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: "briefing", present: false, back: null },
@@ -532,7 +532,7 @@ const EXPECT = {
   "shell × s01": { sent: ["detach(keep=true)", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: "interrupted", present: false, back: null },
   "shell × s01back": { sent: ["detach(keep=true)", "unsub:resume"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In corso · in attesa | Riprendi", phase: "interrupted", present: false, back: null },
   "shell × s01kept": { sent: [], hb: 0, beat: null, where: "list", q: null, hist: "", layer: false, url: "/", focus: null, row: "In corso · in attesa | Riprendi", phase: "interrupted", present: false, back: null },
-  "shell × s01q": { sent: ["detach(keep=true)", "unsub:start"], hb: 0, beat: false, where: "devices", q: null, hist: "back", layer: false, url: "/", focus: null, row: null, phase: "interrupted", present: false, back: "In corso · in attesa | Riprendi" },
+  "shell × s01q": { sent: ["detach(keep=true)", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: "interrupted", present: false, back: null },
   "shell × s06": { sent: ["detach", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: "briefing", present: false, back: null },
   "tab × before": { sent: [], hb: 0, beat: null, where: "devices", q: null, hist: "back", layer: false, url: "/", focus: null, row: null, phase: null, present: null, back: "To calibrate" },
   "tab × c11": { sent: [], hb: 0, beat: true, where: "C-11", q: "nav", hist: "", layer: true, url: "/", focus: "div", row: null, phase: "confirm_closed", present: true, back: null },
@@ -552,26 +552,25 @@ const EXPECT = {
   "tab × s01q": { sent: ["cancel", "unsub:start"], hb: 0, beat: false, where: "devices", q: null, hist: "back", layer: false, url: "/", focus: null, row: null, phase: "cancelled", present: true, back: "To calibrate" },
   "tab × s06": { sent: ["detach", "unsub:start"], hb: 0, beat: false, where: "devices", q: null, hist: "back", layer: false, url: "/", focus: null, row: null, phase: "briefing", present: false, back: "In progress · waiting | Resume" },
 };
-/** Cells wrong today because of a finding of round 6: photographed as they are, until it is fixed. */
-const MEDIUM_NEW_CONNECTION = "round 6, MEDIUM (probe-r6-nav-newconn): a new connection with «Calibrazione in corso» open decides nothing: kept (detach with keep), the question closed as «Resta», the panel stays";
-const MEDIUM_HIJACK = "round 6, MEDIUM (probe-r6-nav-hijack): a close from outside answers the pending question «Resta»; only the wizard's own end lets the panel's navigation go";
-const TODO = {
-  "conn × nav": MEDIUM_NEW_CONNECTION, "conn × navC11": MEDIUM_NEW_CONNECTION, "conn × s01q": MEDIUM_NEW_CONNECTION,
-  "settings-page × c11": MEDIUM_HIJACK, "settings-page × rest": MEDIUM_HIJACK,
-  "shell × nav": MEDIUM_HIJACK, "shell × navC11": MEDIUM_HIJACK, "shell × s01q": MEDIUM_HIJACK,
-  "hidden × nav": MEDIUM_HIJACK, "hidden × navC11": MEDIUM_HIJACK, "hidden × s01q": MEDIUM_HIJACK,
-};
+// The cells round 6 changed (fetta 61k), and what they said before. With «Calibrazione in corso» open:
+// - a new connection let the session go (a plain `detach`) and the panel went to Devices (probe-r6-nav-newconn):
+//   `conn × nav`, `conn × navC11`, `conn × s01q`; now kept (`detach` with `keep`), the panel on the Calibration tab;
+// - a close by Home Assistant answered the question «yes», so the panel went where it had asked to go
+//   (probe-r6-nav-hijack): `shell × nav|navC11|s01q`, `hidden × nav|navC11|s01q` went to Devices, `settings-page ×
+//   c11|rest` on to the settings (`push,push`); now the question is answered «Resta» and the panel stays.
 for (const [cause, states] of Object.entries(APPLY)) {
-  describe(`cause: ${cause}`, () => { for (const state of states) cell(cause, state, EXPECT[`${cause} × ${state}`], { todo: TODO[`${cause} × ${state}`] }); });
+  describe(`cause: ${cause}`, () => { for (const state of states) cell(cause, state, EXPECT[`${cause} × ${state}`]); });
 }
 
-// Round 6, outside the matrix: what the closing still lets happen, and the minutes «Calibrazione in corso» says.
-describe("round 6, as found", () => {
+// Round 6, outside the matrix (fetta 61k): what the closing let happen, and the minutes «Calibrazione in corso» says.
+describe("round 6", () => {
   const minutes = (c) => wiz(c).querySelector("#wiz-nav-body").textContent.match(/for (\d+) minutes?/)?.[1];
+  /** Home Assistant's view as a heartbeat reads it. */
+  const beat = async (c) => { await wizard(c.panel)._gateway._engine._perform("heartbeat"); await tick(); };
 
-  // A heartbeat refused as expired (`_verify`) resolving while another page's exit waits for its Stop: its reconnect
-  // empties the session read and the exit's cancel is never sent.
-  test("another page × run, a verify's reconnect meanwhile: what is sent", { todo: "round 6, LOW (probe-r6-verify-race): the exit freezes the state, the Stop and the cancel go all the same; `_verify` reopens nothing after `quiet()`" }, async () => {
+  // LOW probe-r6-verify-race. A heartbeat refused as expired (`_verify`) resolving while another page's exit waits for
+  // its Stop: its reconnect emptied the session read and the exit's cancel was never sent (it sent only the Stop).
+  test("another page × run, a verify's reconnect meanwhile: the Stop and the cancel are sent all the same", async () => {
     const c = await mount({ inventory: inventory() }); await toRun(c);
     const gateway = wizard(c.panel)._gateway, release = holdVerbs(c.backend, ["stop"]), sent = record(c.backend);
     const subscribe = c.backend.hass.connection.subscribeMessage;
@@ -585,33 +584,57 @@ describe("round 6, as found", () => {
       quiet = true;
       await gateway._verify(); await tick();
       release(); await settle(); await settle();
-      assert.deepEqual(sent.filter((verb) => !verb.startsWith("sub:") && !verb.startsWith("unsub:")), ["stop"]);
+      assert.deepEqual(sent.filter((verb) => !verb.startsWith("sub:") && !verb.startsWith("unsub:")), ["stop", "cancel"]);
     } finally { unrecord(); }
   });
 
-  // Home Assistant's clock 3 minutes behind the browser's: a moved session, its last step just now, is held 10 minutes
-  // if left now.
-  test("«Calibrazione in corso» with the browser's clock 3 minutes ahead of Home Assistant's: the minutes it says", { todo: "round 6, LOW (probe-r6-skew): the minutes from the seconds Home Assistant gives, less the time since its view arrived" }, async () => {
+  // LOW probe-r6-skew. Home Assistant's clock 3 minutes behind the browser's: a moved session, its last step just now, is
+  // held 10 minutes if left now. Its date read on this clock said 7.
+  test("«Calibrazione in corso» with the browser's clock 3 minutes ahead of Home Assistant's: «10 minutes»", async () => {
     const c = await mount({ inventory: inventory() }); await toRest(c);
-    Object.assign(c.backend.session, { recovery_seconds: 600, idle_expires_at: new Date(Date.now() - 3 * 60 * 1000 + 600 * 1000).toISOString() });
+    Object.assign(c.backend.session, { idle_expires_at: new Date(Date.now() - 3 * 60 * 1000 + 600 * 1000).toISOString() });
     c.backend.emit(); await tick();
     devices(c).click(); await settle();
-    assert.equal(minutes(c), "7");
+    assert.equal(minutes(c), "10");
   });
 
-  // The question's minutes are read once: still open 5 minutes later, it says what it said.
-  test("«Calibrazione in corso» still open 5 minutes later: the minutes it says", { todo: "round 6, NIT (probe-r6-stale): the question's body follows the time left" }, async () => {
+  // NIT probe-r6-stale. The question's minutes were read once: still open 5 minutes later, it said what it said (6).
+  test("«Calibrazione in corso» still open 5 minutes later: the minutes left now", async () => {
     const c = await mount({ inventory: inventory() }); await toRest(c);
-    Object.assign(c.backend.session, { recovery_seconds: 600, idle_expires_at: new Date(Date.now() + 360 * 1000).toISOString() });
-    c.backend.emit(); await tick();
+    c.backend.tick(240); await beat(c);
     devices(c).click(); await settle();
     assert.equal(minutes(c), "6");
     const now = Date.now;
     Date.now = () => now() + 5 * 60 * 1000;
     try {
-      await new Promise((resolve) => setTimeout(resolve, 50)); await settle();
-      wizard(c.panel)._render(); await settle();
-      assert.equal(minutes(c), "6");
+      await waitFor(() => minutes(c) === "1", "its minutes counted down");
     } finally { Date.now = now; }
+  });
+
+  // NIT (the regressions reviewer, round 6). Just back on a session it left 3 minutes ago, before its first heartbeat's
+  // answer: the view still says its owner absent, ending 7 minutes from now. Left again now, it would be held 10: the
+  // question says what Home Assistant gives (`held_if_left_seconds`), not what that view's end would make of it.
+  test("«Calibrazione in corso» on a view from while its owner was away: «10 minutes», what leaving now gives", async () => {
+    const c = await mount({ inventory: inventory() }); await toRest(c);
+    c.backend.session._moved = false; c.backend.emit(); await tick();
+    c.backend.setPresence(false); c.backend.tick(180);
+    const view = c.backend.view();
+    assert.deepEqual([view.owner_present, view.recovery_seconds, view.expires_in_seconds], [false, 600, 420]);
+    wizard(c.panel)._gateway._engine._accept(view); await tick();
+    devices(c).click(); await settle();
+    assert.equal(minutes(c), "10");
+  });
+
+  // NIT 7. The kept session's subscription, ended once Home Assistant answered its `detach`: an end that throws at once
+  // stops nothing (the close still finishes).
+  test("rest × «Esci e riprendi dopo», its subscription's end throwing at once: the close still finishes", async () => {
+    const c = await mount({ inventory: inventory() }); await toRest(c);
+    const gateway = wizard(c.panel)._gateway, engine = gateway._engine, done = engine.dispose.bind(engine);
+    let disposed = 0;
+    engine.dispose = (options) => { disposed += 1; return done(options); };
+    engine._unsubscribe = () => { throw new Error("gone"); };
+    await gateway.close({ keep: true, limit: 50 });
+    assert.equal(disposed, 1);
+    assert.equal(c.backend.view().owner_present, false, "its detach with keep answered");
   });
 });

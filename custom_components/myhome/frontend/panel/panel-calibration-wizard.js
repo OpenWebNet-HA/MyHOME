@@ -118,7 +118,9 @@ export class CalibrationWizard {
     this._moreObserver?.disconnect();
     this._moreObserver = null;
     this._moreUpdate = null;
-    this._navResolve?.(true);
+    // A question still waiting: only the wizard's own end lets the panel's navigation go; closed from outside (another
+    // page, a new connection, the shell rebuilt) it is answered «Resta».
+    this._navResolve?.(ended);
     this._navResolve = null;
     this._stopping = null;
     this._exitCancel = null;
@@ -295,7 +297,7 @@ export class CalibrationWizard {
       profiles: this._profiles(), followed, followerNames: cover ? names(cover.followers, language) : "",
       // A cover named as the list shows it (never its entity id), null when Home Assistant has none.
       coverName: (id) => this._covers().find((entry) => entry.cover.entity_id === id)?.name || hass.states?.[id]?.attributes?.friendly_name || null,
-      view: gateway?.view || null, status: gateway?.status || {}, elapsed: gateway?.elapsed() ?? null, runPosition: local.run?.position ?? null, now: Date.now(),
+      view: gateway?.view || null, viewAt: gateway?.viewAt ?? null, status: gateway?.status || {}, elapsed: gateway?.elapsed() ?? null, runPosition: local.run?.position ?? null, now: Date.now(),
       preview: !!gateway?.preview, previews: this._previews, supports: (target) => gateway ? gateway.supports(target) : false,
       // A-35: the covers that can be given the profile just written, and whether Home Assistant assigns several.
       assign: local.stage === "assign" ? this._assignInfo() : null, assignable: this._gatewayData()?.capabilities?.profile_assignment !== false });
@@ -335,6 +337,8 @@ export class CalibrationWizard {
 
   _render() {
     if (!this._root) return;
+    // «Calibrazione in corso» open: its minutes from the view just arrived.
+    if (this._navResolve) this._navBody();
     // While the session is cancelled on the way out without a question (`_dropSession`) the screen stays as it was:
     // the Stop's answer (S-01) never flashes before the wizard closes. Drawn again if it stays open. An exit the user
     // chose on screen («Esci senza salvare», «Annulla la misurazione», «Ricomincia») keeps drawing (`_exitDraws`).
@@ -525,6 +529,7 @@ export class CalibrationWizard {
 
   /** The countdowns on screen, each its time only (an element of its own). */
   _tick() {
+    if (this._navResolve) this._navBody();
     for (const notice of this._frame?.querySelectorAll(".wiz-notice[data-expires]") || []) {
       const time = notice.querySelector(".wiz-countdown-time"), value = screens.clock(Number(notice.dataset.expires) - Date.now());
       if (time && time.textContent !== value) time.textContent = value;
@@ -2268,14 +2273,8 @@ export class CalibrationWizard {
   _askNav() {
     if (!this._liveOpen()) return null;
     if (this._navResolve) return this._navPromise;
-    const dialog = this._frame.querySelector(".wiz-nav-dialog"), { t } = this._context;
-    // How long Home Assistant keeps it open if its owner leaves it now: 10 minutes (ABSENT_LEASE_SECONDS), never past the
-    // end of the lease it already has (`idle_expires_at`: half an hour without steps, 10 minutes from the last step once
-    // it has moved), rounded up to the minute, never under one.
-    const view = this._gateway.view, seconds = view?.recovery_seconds, ends = Date.parse(view?.idle_expires_at ?? "");
-    const held = Math.min(Number.isFinite(seconds) ? seconds : ABSENT_LEASE_SECONDS, ABSENT_LEASE_SECONDS, Number.isFinite(ends) ? (ends - Date.now()) / 1000 : Infinity);
-    const minutes = Math.max(1, Math.ceil(held / 60));
-    dialog.querySelector("#wiz-nav-body").textContent = text.fill(t(minutes === 1 ? "wiz_T409_one" : "wiz_T409"), { minutes, tab: t("calTabTab") });
+    const dialog = this._frame.querySelector(".wiz-nav-dialog");
+    this._navBody(dialog);
     this._closeDialog(false);
     dialog.querySelector(".wiz-dialog-x").hidden = !layout.sheets();
     dialog.hidden = false;
@@ -2283,6 +2282,22 @@ export class CalibrationWizard {
     focusOnOpen(dialog.querySelector(".wiz-dialog-card"), dialog.querySelector('[data-wiz="nav-stay"]'));
     this._navPromise = new Promise((resolve) => { this._navResolve = resolve; });
     return this._navPromise;
+  }
+
+  /**
+   * The question's body: how long Home Assistant keeps the session open if its owner leaves it now, as its view gives it
+   * (`held_if_left_seconds`: 10 minutes, never past the lease it already has) less the time since that view arrived
+   * (`viewAt`, this browser's clock only), rounded up to the minute, never under one. Kept up to date while it is open
+   * (`_tick`, a new view).
+   */
+  _navBody(dialog = this._frame?.querySelector(".wiz-nav-dialog")) {
+    const body = dialog?.querySelector("#wiz-nav-body"), gateway = this._gateway, { t } = this._context || {};
+    if (!body || !gateway || !t) return;
+    const seconds = gateway.view?.held_if_left_seconds;
+    const held = Number.isFinite(seconds) ? seconds - (Date.now() - (gateway.viewAt ?? Date.now())) / 1000 : ABSENT_LEASE_SECONDS;
+    const minutes = Math.max(1, Math.ceil(held / 60));
+    const said = text.fill(t(minutes === 1 ? "wiz_T409_one" : "wiz_T409"), { minutes, tab: t("calTabTab") });
+    if (body.textContent !== said) body.textContent = said;
   }
 
   _navAnswer(leave) {

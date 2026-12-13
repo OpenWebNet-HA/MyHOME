@@ -73,6 +73,21 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
     if (present()) return touchedAt + IDLE_LEASE_SECONDS;
     return Math.min(touchedAt + IDLE_LEASE_SECONDS, Math.max(touchedAt, leftAt, lapsesAt ?? -Infinity) + ABSENT_LEASE_SECONDS);
   };
+  /**
+   * The view's times, from these deadlines (`view` in cover_calibration.py; a test's own values in `session` win):
+   * `recovery_seconds`, `idle_expires_at` (this browser's clock standing in for Home Assistant's), and the same in
+   * seconds from now: `expires_in_seconds` (until it ends as it stands), `held_if_left_seconds` (held if its owner left
+   * now: 10 minutes, never past its lease).
+   */
+  const times = () => {
+    const lease = session._moved ? MOVED_LEASE_SECONDS : IDLE_LEASE_SECONDS, leaseEnd = touchedAt + lease;
+    const absenceFirst = !session._moved && !present() && Math.max(touchedAt, leftAt, lapsesAt ?? -Infinity) + ABSENT_LEASE_SECONDS < leaseEnd;
+    const recovery_seconds = absenceFirst ? ABSENT_LEASE_SECONDS : lease;
+    if (["cancelled", "saved"].includes(session.phase)) return { recovery_seconds, idle_expires_at: null, expires_in_seconds: null, held_if_left_seconds: null };
+    const left = Math.max(dueAt() - clock, 0);
+    return { recovery_seconds, idle_expires_at: new Date(Date.now() + left * 1000).toISOString(), expires_in_seconds: left,
+      held_if_left_seconds: Math.max(Math.min(ABSENT_LEASE_SECONDS, leaseEnd - clock), 0) };
+  };
   const expireIfDue = () => {
     if (!session || ["cancelled", "saved"].includes(session.phase) || clock < dueAt()) return;
     Object.assign(session, { phase: "cancelled", reason: "expired" }); session.sequence += 1;
@@ -85,7 +100,7 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
     view(extra = {}) {
       const { _after_stop, _after_position, _after_reclose, _started, _check_before, _stop_sequence, _arrival_sequence, _back_sequence, ...public_ } = session;
       void _after_stop; void _after_position; void _after_reclose; void _check_before; void _stop_sequence; void _arrival_sequence; void _back_sequence;
-      return { ...public_, elapsed: _started == null ? null : Math.round((clock - _started) * 100) / 100,
+      return { ...times(), ...public_, elapsed: _started == null ? null : Math.round((clock - _started) * 100) / 100,
         owner, read_only: !owner, attachment: "attachment-1", attached: true, owner_present: present(), recoverable: !["saved", "cancelled"].includes(session.phase), ...extra };
     },
     emit() { if (session.mode === "geometry") refresh(); noteMoved(); session.sequence += 1; touchedAt = clock; listener?.(backend.view()); },
@@ -113,10 +128,15 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
       session.phase = "geometry_wait_stop"; session._after_stop = "reading";
       backend.emit();
     },
-    /** Presence of the owning tab as Home Assistant reports it (`owner_present`). */
-    setPresence(present) { ownerPresent = present; },
-    /** Another device claims the session: this client only reads it from now on (a claim is a transition). */
-    takenElsewhere() { owner = false; session.sequence += 1; listener?.(backend.view()); },
+    /** Presence of the owning tab as Home Assistant reports it (`owner_present`): gone now, its absence counts from now. */
+    setPresence(on) {
+      if (on) { seen(); return; }
+      if (present()) leftAt = clock;
+      ownerPresent = false; lapsesAt = null;
+    },
+    /** Another device claims the session: this client only reads it from now on. A claim is a transition (Home
+     * Assistant's `emit`: the sequence moves, the lease runs from it), its new owner present. */
+    takenElsewhere() { owner = false; seen(); session.sequence += 1; touchedAt = clock; listener?.(backend.view()); },
     /** Another tab presses Stop: the session ends and every subscriber gets the view. */
     stopFromElsewhere() { session.phase = "interrupted"; session.reason = "stopped"; session._started = null; forgetTap(); backend.emit(); },
     interrupt(reason) {
@@ -439,9 +459,10 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
           if (!session || session.session_id !== message.session_id) throw Object.assign(new Error("expired"), { code: "calibration_expired" });
           // As Home Assistant: a claim drops the previous owner's screen (readers wait for the new
           // owner's first `show`), so the new owner never finds it in its own first view.
-          if (message.claim && !owner) { owner = true; delete session.screen; }
-          // A claim makes its owner present (`attach`); a plain resume does not (only a heartbeat or a verb).
-          if (message.claim) seen();
+          // A claim that changes the owner makes it present (`attach`) and is a transition (`emit`: the sequence moves,
+          // the lease runs from it); a claim by the owner itself, or a plain resume, changes neither (only a heartbeat
+          // or a verb makes it present).
+          if (message.claim && !owner) { owner = true; delete session.screen; seen(); session.sequence += 1; touchedAt = clock; }
         } else throw new Error(`Unexpected subscription ${message.type}`);
         if (message.type !== "myhome/cover_calibration/resume") { seen(); touchedAt = clock; }
         listener = callback; attached = true;

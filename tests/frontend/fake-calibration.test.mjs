@@ -375,3 +375,54 @@ test("fake: an endpoint against an earlier view of the close back still ends it"
   const view = await act(backend, "endpoint", { sequence: first });
   assert.equal(view.phase, "confirm_closed");
 });
+
+// Fetta 61k (round 6): the times of the view as `view` gives them (`recovery_seconds`, `idle_expires_at`, and in seconds
+// from now `expires_in_seconds` and `held_if_left_seconds`), from the fake's own deadlines.
+test("fake: the view gives its times from its deadlines, in seconds from now too", async () => {
+  const backend = createFakeBackend();
+  await started(backend, { entity_id: "cover.living_one", slats: false });
+  const times = () => { const view = backend.view(); return [view.recovery_seconds, view.expires_in_seconds, view.held_if_left_seconds]; };
+  assert.deepEqual(times(), [1800, 1800, 600], "just opened: its half hour; left now, 10 minutes");
+  const end = Date.parse(backend.view().idle_expires_at) - Date.now();
+  assert.ok(Math.abs(end - 1800 * 1000) < 1000, "its date the same end");
+  backend.tick(25 * 60); await act(backend, "heartbeat");
+  assert.deepEqual(times(), [1800, 300, 300], "25 minutes later: 5 left, left now or not");
+  await act(backend, "detach", { keep: true });
+  assert.deepEqual(times(), [1800, 300, 300], "left: its half hour still ends it first");
+  backend.tick(300);
+  assert.deepEqual([backend.session.phase, backend.view().idle_expires_at, backend.view().expires_in_seconds], ["cancelled", null, null]);
+});
+
+// `setPresence(false)`: the owner gone now (`left_at`): 10 minutes from then, not from its last step.
+test("fake: an owner gone (setPresence(false)) 5 minutes after the last step holds the session 10 minutes from then", async () => {
+  const backend = createFakeBackend();
+  await started(backend, { entity_id: "cover.living_one", slats: false });
+  backend.tick(300); backend.setPresence(false);
+  assert.deepEqual([backend.view().owner_present, backend.view().recovery_seconds, backend.view().expires_in_seconds], [false, 600, 600]);
+  backend.tick(599);
+  assert.notEqual(backend.session.phase, "cancelled");
+  backend.tick(1);
+  assert.equal(backend.session.phase, "cancelled");
+});
+
+// `ws_resume` with `claim`: a claim that changes the owner is a transition (`emit`: the sequence moves, `touch`: the lease
+// from then), its new owner present (`attach`); a claim by the owner itself changes nothing, present included.
+test("fake: a claim that changes the owner moves the sequence and renews the lease; the owner's own claim neither", async () => {
+  const backend = createFakeBackend();
+  await started(backend, { entity_id: "cover.living_one", slats: false });
+  const resume = (claim) => backend.hass.connection.subscribeMessage(() => {}, { type: "myhome/cover_calibration/resume", entry_id: "one",
+    session_id: "session-1", client_id: "tab-1", claim, sequence: backend.session.sequence });
+  backend.tick(60); backend.setPresence(false);
+  let sequence = backend.session.sequence;
+  await resume(true);
+  assert.deepEqual([backend.session.sequence, backend.view().owner_present], [sequence, false], "its own claim: nothing moves, still absent");
+  backend.takenElsewhere();
+  assert.deepEqual([backend.session.sequence, backend.view().owner, backend.view().owner_present], [sequence + 1, false, true], "taken: a transition");
+  backend.tick(1700);
+  sequence = backend.session.sequence;
+  await resume(true);
+  assert.deepEqual([backend.session.sequence, backend.view().owner, backend.view().owner_present], [sequence + 1, true, true], "taken back: a transition");
+  backend.tick(1700); await act(backend, "heartbeat");
+  assert.notEqual(backend.session.phase, "cancelled", "its half hour from the claim, not from the start");
+  assert.equal(backend.view().expires_in_seconds, 100);
+});

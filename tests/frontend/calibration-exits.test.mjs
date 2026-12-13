@@ -991,7 +991,8 @@ describe("round 4: the session kept 10 minutes at most, the last waits and doors
   // Home Assistant gives a session that has not moved holds only while its owner is there).
   test("«Calibrazione in corso» on a session that has not moved: «10 minutes», whatever its lease with the owner there", async () => {
     const c = await mount(); await toRest(c);
-    Object.assign(c.backend.session, { recovery_seconds: 1800 }); c.backend.emit(); await tick();
+    c.backend.session._moved = false; c.backend.emit(); await tick();
+    assert.equal(c.backend.view().recovery_seconds, 1800, "its half hour, its owner there");
     DOORS["another tab"](c); await settle();
     assert.match(c.wiz().querySelector("#wiz-nav-body").textContent, /will stay open for 10 minutes/);
   });
@@ -1216,33 +1217,42 @@ describe("round 5: nothing after leaving, the kept session's detach first, S-01 
 
 // Fetta 61j, follow-up: «Calibrazione in corso» says the time the session really has if its owner leaves now: 10 minutes,
 // never past the lease it already has (half an hour without steps; 10 minutes from the last step once it has moved), as
-// Home Assistant gives it in the view (`idle_expires_at`), rounded up to the minute.
+// Home Assistant gives it in the view (`held_if_left_seconds`, fetta 61k), rounded up to the minute. The times are the
+// fake's own (its lease and its clock), its view read by a heartbeat.
 describe("follow-up: «Calibrazione in corso» says the minutes the session really has if left now", () => {
-  const asked = async (c, lease, recovery) => {
-    Object.assign(c.backend.session, { recovery_seconds: recovery, idle_expires_at: new Date(Date.now() + lease * 1000).toISOString() });
-    c.backend.emit(); await tick();
+  /** `seconds` later on Home Assistant's clock, without a step, its owner there (`moved`: or not). */
+  const later = async (c, seconds, { moved = true } = {}) => {
+    if (!moved) { c.backend.session._moved = false; c.backend.emit(); await tick(); }
+    c.backend.tick(seconds);
+    await wizard(c)._gateway._engine._perform("heartbeat"); await tick();
+  };
+  const asked = async (c) => {
     DOORS["another tab"](c); await settle();
     return c.wiz().querySelector("#wiz-nav-body").textContent.match(/will stay open for (\d+) minutes?/)?.[1];
   };
 
   test("its owner still for 25 minutes, not moved: «5 minutes», what is left of its half hour", async () => {
     const c = await mount(); await toRest(c);
-    assert.equal(await asked(c, 5 * 60, 1800), "5");
+    await later(c, 25 * 60, { moved: false });
+    assert.equal(await asked(c), "5");
   });
 
   test("its owner still for 25 minutes and 40 seconds: «5 minutes», rounded up", async () => {
     const c = await mount(); await toRest(c);
-    assert.equal(await asked(c, 4 * 60 + 20, 1800), "5");
+    await later(c, 25 * 60 + 40, { moved: false });
+    assert.equal(await asked(c), "5");
   });
 
   test("just opened, not moved: «10 minutes», the half hour farther away", async () => {
     const c = await mount(); await toRest(c);
-    assert.equal(await asked(c, 30 * 60, 1800), "10");
+    await later(c, 0, { moved: false });
+    assert.equal(await asked(c), "10");
   });
 
   test("moved 4 minutes ago: «6 minutes», 10 from its last step", async () => {
     const c = await mount(); await toRest(c);
-    assert.equal(await asked(c, 6 * 60, 600), "6");
+    await later(c, 4 * 60);
+    assert.equal(await asked(c), "6");
   });
 
   // One minute (agreed 13 Dec): the same sentence in the singular; two minutes, the plural.
@@ -1253,8 +1263,7 @@ describe("follow-up: «Calibrazione in corso» says the minutes the session real
     for (const [left, said] of [[59, one], [120, two]]) {
       test(`${language}: ${left} s left → «${said.match(/\d+ \S+/)[0]}»`, async () => {
         const c = await mount({ language }); await toRest(c);
-        Object.assign(c.backend.session, { recovery_seconds: 600, idle_expires_at: new Date(Date.now() + left * 1000).toISOString() });
-        c.backend.emit(); await tick();
+        await later(c, 600 - left);
         DOORS["another tab"](c); await settle();
         assert.ok(c.wiz().querySelector("#wiz-nav-body").textContent.includes(said), c.wiz().querySelector("#wiz-nav-body").textContent);
       });

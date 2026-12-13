@@ -30,8 +30,8 @@ let shownCount = 0;
  * - `answered`: the panel moves on inside itself after asking the tab (`setBeforeLeave`): another tab, a category,
  *   the bus monitor, a link.
  * - `gateways`: the tab shown with other gateways (one chosen in the panel, by its menu or by Back/Forward).
- * - `restart`: cleared without asking, still on the page: the panel's own restart (a new connection), or nothing left
- *   to show.
+ * - `restart`: cleared without asking, or with the question still waiting, still on the page: the panel's own restart
+ *   (a new connection), or nothing left to show.
  * - `shell`: the same gateways in a new element (the shell rebuilt: another language).
  * - `leaving`: the element removed, or the address on another page: a tick later (`away`), Home Assistant's other page
  *   or the panel drawn again on its own (the `page` and `redraw` columns of `EXITS`).
@@ -412,8 +412,10 @@ export class CalibrationTab {
     }
     const away = this._away();
     if (away) return cause("leaving", away);
-    // Every way out of the panel asks the tab first; a clear it never asked for is the panel's own restart.
-    return cause(this._guard ? "answered" : "restart");
+    // Every way out of the panel asks the tab first and goes once let go ("yes"). A clear it never asked for, or with
+    // its question still waiting for the user (a new connection meanwhile), is the panel's own restart: that decides
+    // nothing, the question is answered «Resta» (the wizard's `close`) and the panel stays.
+    return cause(this._guard === "yes" ? "answered" : "restart");
   }
 
   /** The wizard closed for `cause`, once whatever closes it (a showing, then its own clear). */

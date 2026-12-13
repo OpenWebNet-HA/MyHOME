@@ -274,7 +274,10 @@ class CalibrationSession:
                     "owner": False, "read_only": True,
                     "idle_expires_at": None if self.closed or self.lease_expires_at is None
                     else (dt_util.utcnow() + timedelta(seconds=max(self.absence_due() - monotonic(), 0))
-                          if self.absence_first() else self.lease_expires_at).isoformat()}
+                          if self.absence_first() else self.lease_expires_at).isoformat(),
+                    # The same two times in seconds from now, for a panel whose clock is not Home Assistant's: when
+                    # the session ends as it stands, and how long it is held if its owner leaves it now.
+                    **self.seconds_left()}
                    if self.client_id else {}),
                 # A calibration always saves into a profile: a new one, or the one the cover follows. The cover's
                 # own values (`cover`) stay for the manual overrides only.
@@ -290,6 +293,17 @@ class CalibrationSession:
                 **({"saved_profile_id": self.saved_profile_id} if self.saved_profile_id else {}),
                 **({"screen": copy.deepcopy(self.shown)} if self.shown is not None else {}),
                 **({"direction": self.direction} if self.direction else {})}
+
+    def seconds_left(self) -> dict[str, float | None]:
+        """Relative times for the view, never a clock's date: `expires_in_seconds`, until the session ends as it stands
+        (its `idle_expires_at`); `held_if_left_seconds`, how long it is held if its owner leaves it now: 10 minutes
+        (`ABSENT_LEASE_SECONDS`), never past the lease it already has, whether its owner is there now or not."""
+        if self.closed or self.lease_expires_at is None:
+            return {"expires_in_seconds": None, "held_if_left_seconds": None}
+        now, lease_end = monotonic(), self.touched_at + self.lease_seconds
+        ends = self.absence_due() if self.absence_first() else lease_end
+        return {"expires_in_seconds": round(max(ends - now, 0), 1),
+                "held_if_left_seconds": round(max(min(ABSENT_LEASE_SECONDS, lease_end - now), 0), 1)}
 
     def save_modes(self) -> list[str]:
         """Where a review may be saved: always a new profile; the profile the cover follows (`shared`) only from its
