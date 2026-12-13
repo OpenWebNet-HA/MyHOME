@@ -517,23 +517,23 @@ const EXPECT = {
   "settings × s01": { sent: ["cancel", "unsub:start", "cover_profiles/read", "cover_profiles/read"], hb: 0, beat: false, where: "away", q: null, hist: "push", layer: false, url: "/config/integrations/integration/myhome", focus: null, row: null, phase: "cancelled", present: true, back: null },
   "settings-page × c11": { sent: ["detach(keep=true)", "unsub:start"], hb: 0, beat: false, where: "away", q: null, hist: "push", layer: false, url: "/lovelace/0", focus: null, row: null, phase: "confirm_closed", present: false, back: null },
   "settings-page × rest": { sent: ["detach(keep=true)", "unsub:start"], hb: 0, beat: false, where: "away", q: null, hist: "push", layer: false, url: "/lovelace/0", focus: null, row: null, phase: "briefing", present: false, back: null },
-  "shell × before": { sent: [], hb: 0, beat: null, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: null, present: null, back: null },
-  "shell × c11": { sent: ["detach(keep=true)", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: "confirm_closed", present: false, back: null },
-  "shell × check": { sent: ["detach(keep=true)", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: "opening", present: false, back: null },
+  "shell × before": { sent: ["cover_profiles/read"], hb: 0, beat: null, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: null, present: null, back: null },
+  "shell × c11": { sent: ["detach(keep=true)", "cover_profiles/read", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In corso · in attesa | Riprendi", phase: "confirm_closed", present: false, back: null },
+  "shell × check": { sent: ["detach(keep=true)", "cover_profiles/read", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In corso · in attesa | Riprendi", phase: "opening", present: false, back: null },
   "shell × details": { sent: [], hb: 0, beat: null, where: "page", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: null, present: null, back: null },
-  "shell × exiting": { sent: ["cancel", "cover_profiles/read", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: "cancelled", present: true, back: null },
-  "shell × firstClose": { sent: ["detach(keep=true)", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: "rehoming", present: false, back: null },
-  "shell × nav": { sent: ["detach(keep=true)", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: "briefing", present: false, back: null },
-  "shell × navC11": { sent: ["detach(keep=true)", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: "confirm_closed", present: false, back: null },
+  "shell × exiting": { sent: ["cover_profiles/read", "cancel", "cover_profiles/read", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: "cancelled", present: true, back: null },
+  "shell × firstClose": { sent: ["detach(keep=true)", "cover_profiles/read", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In corso · in attesa | Riprendi", phase: "rehoming", present: false, back: null },
+  "shell × nav": { sent: ["detach(keep=true)", "cover_profiles/read", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In corso · in attesa | Riprendi", phase: "briefing", present: false, back: null },
+  "shell × navC11": { sent: ["detach(keep=true)", "cover_profiles/read", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In corso · in attesa | Riprendi", phase: "confirm_closed", present: false, back: null },
   "shell × none": { sent: [], hb: 0, beat: null, where: "list", q: null, hist: "", layer: false, url: "/", focus: null, row: "Da calibrare", phase: null, present: null, back: null },
-  "shell × reader": { sent: ["detach", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: "starting_close", present: true, back: null },
-  "shell × rest": { sent: ["detach(keep=true)", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: "briefing", present: false, back: null },
-  "shell × run": { sent: ["detach(keep=true)", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: "starting_close", present: false, back: null },
-  "shell × s01": { sent: ["detach(keep=true)", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: "interrupted", present: false, back: null },
-  "shell × s01back": { sent: ["detach(keep=true)", "unsub:resume"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In corso · in attesa | Riprendi", phase: "interrupted", present: false, back: null },
+  "shell × reader": { sent: ["detach", "unsub:start", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In corso · guidata da una scheda | Segui", phase: "starting_close", present: true, back: null },
+  "shell × rest": { sent: ["detach(keep=true)", "cover_profiles/read", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In corso · in attesa | Riprendi", phase: "briefing", present: false, back: null },
+  "shell × run": { sent: ["detach(keep=true)", "cover_profiles/read", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In corso · in attesa | Riprendi", phase: "starting_close", present: false, back: null },
+  "shell × s01": { sent: ["detach(keep=true)", "cover_profiles/read", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In corso · in attesa | Riprendi", phase: "interrupted", present: false, back: null },
+  "shell × s01back": { sent: ["detach(keep=true)", "cover_profiles/read", "unsub:resume"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In corso · in attesa | Riprendi", phase: "interrupted", present: false, back: null },
   "shell × s01kept": { sent: [], hb: 0, beat: null, where: "list", q: null, hist: "", layer: false, url: "/", focus: null, row: "In corso · in attesa | Riprendi", phase: "interrupted", present: false, back: null },
-  "shell × s01q": { sent: ["detach(keep=true)", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: "interrupted", present: false, back: null },
-  "shell × s06": { sent: ["detach", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "Da calibrare", phase: "briefing", present: false, back: null },
+  "shell × s01q": { sent: ["detach(keep=true)", "cover_profiles/read", "unsub:start"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In corso · in attesa | Riprendi", phase: "interrupted", present: false, back: null },
+  "shell × s06": { sent: ["detach", "unsub:start", "cover_profiles/read"], hb: 0, beat: false, where: "list", q: null, hist: "back", layer: false, url: "/", focus: null, row: "In corso · in attesa | Riprendi", phase: "briefing", present: false, back: null },
   "tab × before": { sent: [], hb: 0, beat: null, where: "devices", q: null, hist: "back", layer: false, url: "/", focus: null, row: null, phase: null, present: null, back: "To calibrate" },
   "tab × c11": { sent: [], hb: 0, beat: true, where: "C-11", q: "nav", hist: "", layer: true, url: "/", focus: "div", row: null, phase: "confirm_closed", present: true, back: null },
   "tab × check": { sent: ["stop"], hb: 0, beat: true, where: "A-30", q: "nav", hist: "", layer: true, url: "/", focus: "div", row: null, phase: "review", present: true, back: null },
@@ -563,6 +563,12 @@ const EXPECT = {
 // - a close by Home Assistant answered the question «yes», so the panel went where it had asked to go
 //   (probe-r6-nav-hijack): `shell × nav|navC11|s01q`, `hidden × nav|navC11|s01q` went to Devices, `settings-page ×
 //   c11|rest` on to the settings (`push,push`); now the question is answered «Resta» and the panel stays.
+//
+// The cells round 7 changed (fetta 61l). The shell rebuilt (another language) with the wizard open: the rows are read
+// again once it is closed (probe-r7-shell-row), so a session kept to resume says «In corso · in attesa | Riprendi» at once
+// (a reader's «guidata da una scheda | Segui»), not «Da calibrare» until the panel's next read: `shell × c11|rest|run|
+// firstClose|check|s01|s01q|s06|reader|nav|navC11` (a `cover_profiles/read` more, the row); `shell × before|s01back|
+// exiting` (the read only: the row already right).
 for (const [cause, states] of Object.entries(APPLY)) {
   describe(`cause: ${cause}`, () => { for (const state of states) cell(cause, state, EXPECT[`${cause} × ${state}`]); });
 }
@@ -641,5 +647,129 @@ describe("round 6", () => {
     await gateway.close({ keep: true, limit: 50 });
     assert.equal(disposed, 1);
     assert.equal(c.backend.view().owner_present, false, "its detach with keep answered");
+  });
+});
+
+// Round 7, outside the matrix (fetta 61l): the reviewers of the whole PR after round 6.
+describe("round 7", () => {
+  /** A-06, then Devices: «Calibrazione in corso» answered «Esci senza salvare», its cancel held by Home Assistant. */
+  async function discarding(c, ask = () => devices(c).click()) {
+    await toRest(c);
+    ask(); await settle();
+    assert.ok(asking(c), "«Calibrazione in corso» open");
+    const release = holdVerbs(c.backend, ["cancel"]);
+    navButton(c, "nav-discard").click(); await settle();
+    return release;
+  }
+
+  // MEDIUM probe-r7-navdiscard, probe-r7-exit-then-restart. The user's exit already chosen under the question decides,
+  // whatever closes the tab meanwhile: the panel goes where the user asked (Devices), as the exit with the motor on does.
+  for (const name of ["conn", "shell", "hidden"]) {
+    test(`«Esci senza salvare» from «Calibrazione in corso», its cancel on its way × ${name}: the panel goes to Devices`, async () => {
+      const c = await mount({ inventory: inventory() });
+      const release = await discarding(c);
+      await CAUSES[name](c); await settle(); await settle();
+      release(); await settle(); await settle();
+      assert.deepEqual([where(c.panel), c.backend.session.phase], ["devices", "cancelled"]);
+    });
+  }
+
+  // The same exit, and the user goes to another page of Home Assistant meanwhile: the panel never navigates again to
+  // where it had asked to go (the Settings), the other page stays (round 6's probe-r6-nav-hijack, with the exit chosen).
+  test("«Esci senza salvare» toward the Settings, its cancel on its way × another page: that page stays", async () => {
+    const c = await mount({ inventory: inventory() });
+    const release = await discarding(c, () => c.root.querySelector("a.button.ghost").click());
+    otherPage(c); await settle(); await settle();
+    release(); await settle(); await settle();
+    assert.deepEqual([window.location.pathname, c.backend.session.phase], ["/lovelace/0", "cancelled"]);
+  });
+
+  // NIT. S-01 under «Calibrazione in corso», then the panel asked again (Devices) and a new connection at once: the tab is
+  // left before the new connection's read goes out (no `cover_profiles/read` for a tab already gone).
+  test("s01q × Devices and a new connection at once: Devices, the session cancelled, no read for the tab left", async () => {
+    const c = await mount({ inventory: inventory() });
+    await toRest(c); devices(c).click(); await settle(); c.backend.stopFromElsewhere(); await settle();
+    assert.ok(asking(c));
+    const sent = record(c.backend);
+    try {
+      devices(c).click(); CAUSES.conn(c); await settle(); await settle();
+      assert.deepEqual([where(c.panel), c.backend.session.phase, sent.filter((verb) => verb === "cover_profiles/read")], ["devices", "cancelled", []]);
+    } finally { unrecord(); }
+  });
+
+  /** The views pushed by the session's subscription (Home Assistant's own, not a heartbeat's answer). */
+  const pushing = (c) => {
+    const subscribe = c.backend.hass.connection.subscribeMessage, pushed = {};
+    c.backend.hass.connection.subscribeMessage = async (callback, message) => {
+      if (message.type.startsWith("myhome/cover_calibration/")) pushed.view = callback;
+      return subscribe.call(c.backend.hass.connection, callback, message);
+    };
+    return pushed;
+  };
+
+  // NIT probe-r7-t541-viewat. A pushed view is drawn as it is accepted: its seconds count from its own arrival, never
+  // from the view before it (the 2-minute warning ending early, «Calibrazione in corso» saying a minute less).
+  test("a pushed view near the lease's end: the 2-minute warning ends when the session does", async () => {
+    const c = await mount({ language: "it" }), pushed = pushing(c);
+    await toRest(c);
+    const engine = wizard(c.panel)._gateway._engine;
+    c.backend.tick(500);
+    engine.viewAt = Date.now() - 14000;
+    pushed.view(c.backend.view()); await tick();
+    const notice = c.wiz().querySelector(".wiz-notice[data-expires]");
+    assert.ok(notice, "the warning is shown");
+    assert.ok(Math.abs(Number(notice.dataset.expires) - Date.now() - 100000) < 1500, "100 s left");
+  });
+
+  test("«Calibrazione in corso» opened right after a pushed view says the minutes of that view", async () => {
+    const c = await mount({ language: "it" }), pushed = pushing(c);
+    await toRest(c);
+    const engine = wizard(c.panel)._gateway._engine;
+    // Moved: 10 minutes from the last step; 299 s passed: held if left 301 s, «6 minuti».
+    c.backend.tick(299);
+    devices(c).click(); await settle();
+    engine.viewAt = Date.now() - 14000;
+    pushed.view(c.backend.view());
+    assert.match(c.wiz().querySelector(".wiz-nav-dialog:not([hidden]) #wiz-nav-body").textContent, /6 minuti/);
+  });
+
+  // A view refused (a sequence older than the one shown) leaves the arrival of the view in use as it was.
+  test("a view refused as older leaves the time its seconds count from as it was", async () => {
+    const c = await mount({ language: "it" });
+    await toRest(c);
+    const engine = wizard(c.panel)._gateway._engine;
+    engine.viewAt = 1234;
+    engine._accept({ ...c.backend.view(), sequence: engine._state.sequence - 1 });
+    assert.equal(engine.viewAt, 1234);
+  });
+
+  // NIT (accessibility) probe-r7-t541-live. Every heartbeat's view moves the warning's end by a few milliseconds: its end
+  // and its time change in place, the live region is not written again (a screen reader would read it all anew).
+  test("a heartbeat moving the 2-minute warning's end by 40 ms leaves its live region as it is", async () => {
+    const c = await mount({ language: "it" });
+    await toRest(c);
+    const engine = wizard(c.panel)._gateway._engine;
+    c.backend.tick(500);
+    await engine._perform("heartbeat"); await tick();
+    const region = c.wiz().querySelector(".wiz-result-notices"), first = region.querySelector(".wiz-notice[data-expires]");
+    assert.ok(first, "the warning is shown");
+    const end = Number(first.dataset.expires), now = Date.now;
+    c.backend.tick(15);
+    Date.now = () => now() + 15000 + 40;
+    try { await engine._perform("heartbeat"); await tick(); } finally { Date.now = now; }
+    const second = region.querySelector(".wiz-notice[data-expires]");
+    assert.equal(second, first, "the same warning, not written again");
+    const moved = Number(second.dataset.expires) - end;
+    assert.ok(moved >= 40 && moved < 1000, `its end moved in place (${moved} ms)`);
+  });
+
+  // LOW probe-r7-shell-row (see the cells above): the row says at once what the panel's next read would.
+  test("the language changed at rest: the list's row offers «Riprendi» at once", async () => {
+    const c = await mount({ inventory: inventory() });
+    await toRest(c);
+    CAUSES.shell(c); await settle(); await settle();
+    const atOnce = row(c.panel);
+    c.panel._calibrationTab.refresh(); await settle();
+    assert.deepEqual([atOnce, row(c.panel)], ["In corso · in attesa | Riprendi", "In corso · in attesa | Riprendi"]);
   });
 });

@@ -492,8 +492,11 @@ export class CalibrationTab {
     if (pending && context.gateways.some((entry) => entry.entry_id === pending.entryId)) this._pendingWizard = pending;
     // So does a cover's card asked for by another tab (`requestCover`).
     if (cover && context.gateways.some((entry) => entry.entry_id === cover.entryId)) this._pendingCover = cover;
+    let reread = false;
     if (!changed && this._context && this._context.host !== context.host) {
       // A rebuilt shell gives a new element: whatever the old one showed is closed, as on any exit (its dialog too).
+      // A wizard closed so: the rows read again, its session kept to resume shown at once («Riprendi»).
+      reread = this._mode.kind === "wizard";
       this._calibration.close();
       this._closeWizard(cause);
       this._leaveFlow();
@@ -501,6 +504,7 @@ export class CalibrationTab {
     this._context = context;
     this._key = key;
     this._theme();
+    if (reread) this.refresh();
     // Leaving the tab with a live calibration open asks first (the wizard's "Calibration in progress").
     context.setBeforeLeave?.(() => {
       if (this._mode.kind !== "wizard") return null;

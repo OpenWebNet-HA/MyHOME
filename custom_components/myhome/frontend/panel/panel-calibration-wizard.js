@@ -119,9 +119,14 @@ export class CalibrationWizard {
     this._moreObserver = null;
     this._moreUpdate = null;
     // A question still waiting: only the wizard's own end lets the panel's navigation go; closed from outside (another
-    // page, a new connection, the shell rebuilt) it is answered «Resta».
-    this._navResolve?.(ended);
+    // page, a new connection, the shell rebuilt) it is answered «Resta». Unless the user already left under it («Esci
+    // senza salvare»): that exit decides, and the panel goes where it asked (`EXITS.exiting`), at once; on the way out
+    // (`away`) a tick later, as `closeAway` tells it, only if that was not another page of Home Assistant.
+    const answer = this._navResolve;
     this._navResolve = null;
+    if (ended || state !== "exiting") answer?.(ended);
+    else if (!away) answer?.(true);
+    else if (answer) setTimeout(() => { let left = false; try { left = away(); } catch { left = false; } answer(!left); }, 0);
     this._stopping = null;
     this._exitCancel = null;
     this._unloadGuard(false);
@@ -708,7 +713,30 @@ export class CalibrationWizard {
     const notices = markup(screen.notices.filter((notice) => !(top && notice.result))) + actionNotes;
     const box = root.querySelector(".wiz-notices");
     if (box.innerHTML !== notices) box.innerHTML = notices;
-    if (top) { const first = markup(screen.notices.filter((notice) => notice.result)); if (top.innerHTML !== first) top.innerHTML = first; }
+    if (top) {
+      const first = markup(screen.notices.filter((notice) => notice.result));
+      if (top.innerHTML !== first) {
+        // The same notices, only a countdown's end moved (every view's seconds count from its own arrival): its end and
+        // its time change in place, the live region is not written again (a screen reader would read it all anew).
+        const next = document.createElement("div");
+        next.innerHTML = first;
+        const ends = (region) => [...region.querySelectorAll(".wiz-notice[data-expires]")];
+        const bare = (region) => {
+          const copy = region.cloneNode(true);
+          for (const notice of ends(copy)) { notice.removeAttribute("data-expires"); notice.querySelector(".wiz-countdown-time")?.replaceChildren(); }
+          return copy.innerHTML;
+        };
+        if (bare(top) !== bare(next)) top.innerHTML = first;
+        else {
+          const fresh = ends(next);
+          ends(top).forEach((notice, index) => {
+            notice.dataset.expires = fresh[index].dataset.expires;
+            const time = notice.querySelector(".wiz-countdown-time"), value = fresh[index].querySelector(".wiz-countdown-time")?.textContent ?? "";
+            if (time && time.textContent !== value) time.textContent = value;
+          });
+        }
+      }
+    }
     const field = root.querySelector(".wiz-field input");
     if (field) field.disabled = !!screen.field?.disabled;
     // Following another device, the content's fields and choices are read only in every way: off, out of the

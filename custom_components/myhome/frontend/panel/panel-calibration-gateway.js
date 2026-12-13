@@ -111,9 +111,12 @@ class WizardSession extends CoverCalibration {
     if (this.error?.code === "calibration_step" && this.error.sequence != null && state?.sequence !== this.error.sequence) this.error = null;
     // The last view stays readable after the engine closes on «saved».
     this.lastView = state;
+    // When the view in use arrived, in this browser's clock: the seconds it gives count from then (`viewAt`). Set
+    // before the view is drawn (`_accept` draws it), and back as it was if the view is refused (an older sequence).
+    const viewAt = this.viewAt;
+    this.viewAt = Date.now();
     super._accept(state);
-    // When the view in use arrived, in this browser's clock: the seconds it gives count from then (`viewAt`).
-    if (this._state === state) this.viewAt = Date.now();
+    if (this._state !== state) this.viewAt = viewAt;
     this.onAccept?.(state);
     // Attached again (Home Assistant reconnected, or the page came back): the interruption is over.
     if (state.attached && !this._lost) this.connection = null;
