@@ -1431,12 +1431,72 @@ async def _save_held(cal):
     return task, gate
 
 
+def asking(hass, connection, cal, token, action, **extra):
+    """One `action` over the websocket handler that may wait (a cancel while the save is written): returns a coroutine
+    function giving its result or error code once it has answered."""
+    connection.send_result.reset_mock()
+    connection.send_error.reset_mock()
+    ws_action(hass, connection, {"id": 9, "entry_id": cal.session.entry_id, "session_id": cal.session.id,
+                                 "attachment": token, "action": action, "sequence": cal.session.sequence, **extra})
+
+    async def answer():
+        await hass.async_block_till_done(wait_background_tasks=True)
+        if connection.send_error.called:
+            return connection.send_error.call_args.args[1]
+        return connection.send_result.call_args.args[1] if connection.send_result.called else None
+    return answer
+
+
+def _failing(session, error):
+    """The save's write held until the returned gate is set, then failing with `error` (nothing written)."""
+    gate, entered = asyncio.Event(), asyncio.Event()
+
+    async def fail(_msg):
+        entered.set()
+        await gate.wait()
+        raise error
+    session.save_profiles = fail
+    return gate, entered
+
+
+FAILURES = {"disk": lambda: OSError("disk"), "revision_conflict": lambda: ProfileError("revision_conflict"),
+            "profile_limit": lambda: ProfileError("profile_limit"), "preview_required": lambda: ProfileError("preview_required"),
+            "invalid": lambda: vol.Invalid("name")}
+
+
+async def _saving(cal, failure=None):
+    """The owner's Save, held while it writes; `failure`: it then fails so (else it writes the profile)."""
+    session = cal.session
+    if failure is None:
+        # Held inside the store's write: past the session's check under the store's lock.
+        gate, entered = asyncio.Event(), asyncio.Event()
+        real = session.store.store.async_save
+
+        async def slow(data):
+            entered.set()
+            await gate.wait()
+            return await real(data)
+        session.store.store.async_save = slow
+    else:
+        gate, entered = _failing(session, FAILURES[failure]())
+    message = {"action": "save", "name": "Mine", "sequence": session.sequence}
+    task = asyncio.ensure_future(session.perform(session.subscribers[session.attachment], message) if session.client_id
+                                 else session.action(message))
+    await entered.wait()
+    return task, gate
+
+
+def told(follower):
+    return [item.args[1]["phase"] for item in follower.connection.send_event.call_args_list]
+
+
 @pytest.mark.parametrize("who", ["owner", "claimer"])
-async def test_a_cancel_while_the_save_writes_is_refused_and_the_session_ends_saved(hass, recovering, who):
-    """Too late to cancel once the save is under way: refused (`calibration_step`), the gateway still held by the
-    session, which then ends «saved» with its profile written (fetta 61n B1; before, «cancelled», then «saved»)."""
+async def test_a_cancel_while_the_save_writes_waits_and_the_session_ends_saved(hass, recovering, who):
+    """Too late to cancel once the profile is written: the cancel waits for the write's end and answers with it,
+    «saved»; nobody is told «cancelled» (fetta 61o point 2; before, refused at once with `calibration_step`)."""
     cal, session = recovering, recovering.session
     await measured(cal)
+    follower = reader(cal, "follower-device", 70)
     before = len(session.store.data["profiles"])
     task, gate = await _save_held(cal)
     assert session.phase == "saving"
@@ -1446,12 +1506,151 @@ async def test_a_cancel_while_the_save_writes_is_refused_and_the_session_ends_sa
         other = reader(cal, "other-device", claim=True, sequence=session.sequence)
         assert other.claimed
         connection, token = other.connection, other.token
-    assert await call(hass, cal, connection, token, "cancel") == "calibration_step"
+    answer = asking(hass, connection, cal, token, "cancel")
+    await asyncio.sleep(0)
     assert session.phase == "saving" and not session.closed and session.store.calibration is session
+    assert not connection.send_result.called and not connection.send_error.called, "it waits for the write"
     gate.set()
     await task
-    assert session.phase == "saved" and session.reason != "cancelled"
-    assert len(session.store.data["profiles"]) == before + 1
+    assert (await answer())["phase"] == "saved"
+    assert session.phase == "saved" and session.reason != "cancelled" and session.closed
+    assert len(session.store.data["profiles"]) == before + 1 and session.store.calibration is None
+    assert "cancelled" not in told(follower) and told(follower)[-1] == "saved"
+
+
+@pytest.mark.parametrize("failure", list(FAILURES))
+@pytest.mark.parametrize("who", ["owner", "claimer"])
+async def test_a_cancel_while_the_save_writes_applies_if_the_write_fails(hass, recovering, who, failure):
+    """The write fails (disk, conflict, limit, preview, invalid): the cancel asked meanwhile applies. «cancelled», the
+    gateway free, never back to «review», one «cancelled» told (fetta 61o S1; before, refused, then back to «review»
+    with the gateway held)."""
+    cal, session = recovering, recovering.session
+    await measured(cal)
+    follower = reader(cal, "follower-device", 70)
+    before = len(session.store.data["profiles"])
+    task, gate = await _saving(cal, failure)
+    if who == "owner":
+        connection, token = cal.connection, session.attachment
+    else:
+        other = reader(cal, "other-device", claim=True, sequence=session.sequence)
+        connection, token = other.connection, other.token
+    answer = asking(hass, connection, cal, token, "cancel")
+    await asyncio.sleep(0)
+    seen = len(told(follower))
+    gate.set()
+    with pytest.raises((OSError, ProfileError, vol.Invalid)):
+        await task
+    assert (await answer())["phase"] == "cancelled"
+    assert session.closed and session.phase == "cancelled" and session.reason == "cancelled"
+    assert session.store.calibration is None and cal.cover._calibration is None
+    assert told(follower)[seen:] == ["cancelled"], "told once, never «review»"
+    assert len(session.store.data["profiles"]) == before
+
+
+def _close_from(hass, cal, closer):
+    """Every way the session is closed from outside its owner's verbs."""
+    session = cal.session
+    if closer == "cover_removed":
+        # What `MyHOMECover.async_will_remove_from_hass` does (config entry reloaded or unloaded, entity removed), and
+        # the profiles' removal of a cover.
+        session.cover._calibration.close("cover_unavailable")
+    elif closer == "shutdown":
+        hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
+    elif closer == "expired":
+        session.expire()
+    elif closer == "legacy":
+        disconnect(cal)
+
+
+CLOSERS = {"cover_removed": "cover_unavailable", "shutdown": "shutdown", "expired": "expired", "legacy": "cancelled"}
+
+
+@pytest.mark.parametrize("outcome", ["written", "failed"])
+@pytest.mark.parametrize("closer", list(CLOSERS))
+async def test_a_close_from_outside_while_the_save_writes_waits_for_the_write(hass, recovering, closer, outcome):
+    """Home Assistant's shutdown, a cover removed (an entry reloaded), the lease, a legacy client's end: while the save is written each waits for the write's end. Written, the session ends «saved», nobody told
+    «cancelled»; failed, the close applies with its reason, the gateway free, never back to «review». Nothing is told
+    after the end. Nothing waits on it: the close returns at once (fetta 61o S2)."""
+    cal = recovering
+    if closer == "legacy":
+        # A client that does not identify itself: its session ends with its subscription, and it is its only reader.
+        cal.session.close()
+        cal.session = await begin(hass, cal.connection, {key: value for key, value in cal.request.items() if key != "client_id"})
+        assert not cal.session.client_id
+    session = cal.session
+    await measured(cal)
+    events = (cal.connection if closer == "legacy" else reader(cal, "follower-device", 70).connection).send_event
+    before = len(session.store.data["profiles"])
+    task, gate = await _saving(cal, None if outcome == "written" else "disk")
+    seen = events.call_count
+    _close_from(hass, cal, closer)
+    await hass.async_block_till_done()
+    assert session.phase == "saving" and not session.closed and session.store.calibration is session
+    assert events.call_count == seen, "nothing told while it writes"
+    gate.set()
+    if outcome == "written":
+        await task
+        assert session.phase == "saved" and session.closed and len(session.store.data["profiles"]) == before + 1
+        assert [item.args[1]["phase"] for item in events.call_args_list[seen:]][-1:] == ["saved"]
+        assert "cancelled" not in [item.args[1]["phase"] for item in events.call_args_list[seen:]]
+    else:
+        with pytest.raises(OSError):
+            await task
+        assert session.closed and session.phase == "cancelled" and session.reason == CLOSERS[closer]
+        assert len(session.store.data["profiles"]) == before
+        assert [item.args[1]["phase"] for item in events.call_args_list[seen:]] == ["cancelled"], "told once"
+    assert session.store.calibration is None and cal.cover._calibration is None
+
+
+async def test_a_cancel_while_the_save_waits_for_the_store_still_cancels_and_writes_nothing(hass, recovering):
+    """The save not yet writing (it waits for the store's lock, held by another write): the cancel is not too late. The
+    save, once it gets the lock, finds the session no longer active and writes nothing; the cancel applies (fetta 61o
+    point 2, as a close from outside there always did)."""
+    cal, session = recovering, recovering.session
+    await measured(cal)
+    store, revision = session.store, session.store.data["revision"]
+    async with store.lock:
+        task = asyncio.ensure_future(session.perform(session.subscribers[session.attachment],
+                                                     {"action": "save", "name": "Late", "sequence": session.sequence}))
+        await asyncio.sleep(0)
+        assert session.phase == "saving"
+        answer = asking(hass, cal.connection, cal, session.attachment, "cancel")
+        await asyncio.sleep(0)
+        assert not session.closed
+    with pytest.raises(ProfileError, match="calibration_expired"):
+        await task
+    assert (await answer())["phase"] == "cancelled"
+    assert session.closed and session.reason == "cancelled" and store.data["revision"] == revision
+    assert store.calibration is None
+
+
+@pytest.mark.parametrize("asker", ["cancel", "shutdown"])
+async def test_a_write_that_does_not_end_is_waited_for_ten_seconds_at_most(hass, recovering, asker):
+    """A close asked while the write hangs applies `SAVE_CLOSE_SECONDS` later all the same (the cancel answers then),
+    and the write ending later changes nothing more: no «saved», nothing told (fetta 61o point 2)."""
+    cal, session = recovering, recovering.session
+    await measured(cal)
+    follower = reader(cal, "follower-device", 70)
+    task, gate = await _save_held(cal)
+    answer = None
+    if asker == "cancel":
+        answer = asking(hass, cal.connection, cal, session.attachment, "cancel")
+        await asyncio.sleep(0)
+    else:
+        hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
+        await hass.async_block_till_done()
+    limit = session.close_limit
+    assert limit is not None and not session.closed
+    assert limit.when() - hass.loop.time() == pytest.approx(cover_calibration.SAVE_CLOSE_SECONDS, abs=0.5)
+    fire(limit)
+    assert session.closed and session.phase == "cancelled" and session.store.calibration is None
+    assert told(follower)[-1] == "cancelled"
+    if answer:
+        assert (await answer())["phase"] == "cancelled"
+    count = len(told(follower))
+    gate.set()
+    view = await task
+    assert view["phase"] == "cancelled" and session.phase == "cancelled" and len(told(follower)) == count
 
 
 @pytest.mark.parametrize("moved", [False, True])
@@ -1598,3 +1797,4 @@ def test_the_action_command_accepts_control_and_only_as_a_count():
     assert "control" not in ws_action._ws_schema(message)
     with pytest.raises(vol.Invalid):
         ws_action._ws_schema({**message, "control": -1})
+

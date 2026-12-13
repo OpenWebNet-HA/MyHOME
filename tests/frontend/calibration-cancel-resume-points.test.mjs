@@ -3,8 +3,8 @@
  * - P1: a gateway that could not be read offers no new measurement, its error says why; once the connection is back
  *   (Home Assistant's `connected`), the list reads it again;
  * - P2: a cancel queued for the connection's return never keeps a panel removed from the page alive;
- * - B1: «Esci senza salvare» while Home Assistant writes the save: refused (`calibration_step`), the session ends saved;
- *   the wizard closes as asked, nothing is queued, the list reads the gateway again.
+ * - B1: «Esci senza salvare» while Home Assistant writes the save: the cancel waits for the write's end, the session
+ *   ends saved; the wizard then closes as asked, nothing is queued, the list reads the gateway again.
  */
 import assert from "node:assert/strict";
 import { setFlagsFromString } from "node:v8";
@@ -96,7 +96,7 @@ test("the panel's connection, as a queued cancel follows it, keeps no panel remo
   assert.equal(panelHass(null)(), null);
 });
 
-test("«Esci senza salvare» while Home Assistant writes the save: refused, the wizard closes as asked, nothing queued, the list reads the cover saved (61n B1)", async () => {
+test("«Esci senza salvare» while Home Assistant writes the save: it waits for the write, then the wizard closes as asked, nothing queued, the list reads the cover saved (61n B1, 61o)", async () => {
   const c = await mount({ inventory: inventory() });
   const connection = readyable(c.backend.hass.connection);
   const { backend } = c;
@@ -120,12 +120,13 @@ test("«Esci senza salvare» while Home Assistant writes the save: refused, the 
     assert.equal(backend.session.phase, "saving");
     c.wiz().querySelector(".wiz-head .wiz-x").click(); await settle();
     await c.press("leave"); await settle(); await settle();
-    assert.deepEqual([c.wiz(), connection.listeners.size], [null, 0], "the wizard closed, no cancel queued");
+    assert.deepEqual([!!c.wiz(), connection.listeners.size], [true, 0], "the exit waits for the write's end, no cancel queued");
     release(); await save; await settle(); await later();
     assert.equal(backend.session.phase, "saved");
+    assert.deepEqual([c.wiz(), connection.listeners.size], [null, 0], "the wizard closed, no cancel queued");
     for (const listener of [...connection.listeners]) listener();
     await settle(); await later();
-    assert.deepEqual([backend.session.phase, sent.filter((action) => action === "cancel").length], ["saved", 1], "one cancel, refused; the session saved");
+    assert.deepEqual([backend.session.phase, sent.filter((action) => action === "cancel").length], ["saved", 1], "one cancel, answered saved; the session saved");
   } finally {
     backend.hass.callWS = callWS;
   }

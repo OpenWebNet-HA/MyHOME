@@ -69,6 +69,8 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
   // resumed (the owner acting from a new plain resume: `resumed`, until its first heartbeat or verb). A cancel carrying
   // an older one is refused (`calibration_owned`). The fake has one subscription at a time: an older `control` is stale.
   let control = 0, resumed = false;
+  // Cancels waiting for the save's write to end (as Home Assistant's `close` while `saving`).
+  let closeAsked = 0;
   const present = () => ownerPresent && !(lapsesAt != null && clock >= lapsesAt);
   const seen = () => { ownerPresent = true; lapsesAt = null; seenAt = clock; };
   const beat = () => { seen(); beatFrom = clock; };
@@ -559,8 +561,16 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
           session.stop_requested = true; session.sequence += 1; backend.sessionEvent(); return backend.view();
         }
         // `close` and `release`: the lists learn of it (`notify_list`).
-        // As Home Assistant: too late to cancel once the save is under way (it ends «saved»).
-        if (action === "cancel" && session.phase === "saving") throw Object.assign(new Error("step"), { code: "calibration_step" });
+        // As Home Assistant: a cancel while the save is written waits for the write's end. Written, the session ends
+        // «saved» and that is its answer; failed, the cancel applies (never back to the summary). Ten seconds at most
+        // (`SAVE_CLOSE_SECONDS`), then it applies all the same.
+        if (action === "cancel" && session.phase === "saving") {
+          const writing = session, until = Date.now() + 10000;
+          closeAsked += 1;
+          while (session === writing && session.phase === "saving" && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 5));
+          closeAsked -= 1;
+          if (session !== writing || session.phase === "saved") return backend.view();
+        }
         if (action === "cancel") { session.phase = "cancelled"; session.reason = "cancelled"; session.sequence += 1; backend.sessionEvent(); return backend.view(); }
         if (action === "detach" && message.keep) {
           // As Home Assistant's `keep` («Esci e riprendi dopo» and every way out that keeps the session to resume): it
@@ -751,6 +761,8 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
   // A session of the gateway changed (Home Assistant's empty `session` event); a new session in its place.
   backend.sessionEvent = () => profilesListener?.({ entry_id: overview.entry_id, revision: overview.revision, kind: "session" });
   backend.replaceSession = (next) => { session = next; };
+  /** Whether a cancel waits for the save's write (a failed write then ends «cancelled», not back to the summary). */
+  backend.closeAsked = () => closeAsked > 0;
   backend.publishOverview = () => { overview.revision += 1; profilesListener?.({ entry_id: overview.entry_id, revision: overview.revision }); };
   return backend;
 }

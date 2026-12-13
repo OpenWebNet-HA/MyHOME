@@ -1746,7 +1746,13 @@ export class CalibrationWizard {
     // Called once the gateway it serves is in place (`this._newGateway("live").start({ ...this._liveContext() })`).
     const item = this._item(), { hass, t, onRefresh, onAbandoned } = this._context, generation = this._generation, gateway = this._gateway;
     return { host: this._engineHost(), hass, t, entity: { entry_id: item.entry.entry_id, entity_id: item.cover.entity_id }, revision: item.revision,
-      onSaved: () => { if (generation === this._generation) this._saved(); },
+      onSaved: () => {
+        if (generation !== this._generation) return;
+        // An exit's cancel sent while the save was written: too late, the session ended saved. The wizard closes as the
+        // exit asked (the list reads the gateway again: `ExitCancel.discarded`), never showing the saved screen.
+        if (this._exitCancel?.gateway === gateway && gateway?.cancelling?.()) { this._finish(); return; }
+        this._saved();
+      },
       // A cancel asked to start over closes the session, not the wizard (one-shot, set by `_abortDead`). The
       // flag names the gateway it was set for, so it never swallows the cancel of a later session.
       onCancel: () => {
@@ -2662,8 +2668,7 @@ function queueCancel(hass, view, follow = null) { gateways.cancelWhenBack(hass, 
  * - `refused(shown)`: refused, or lost with the connection, while the wizard still shows its session (`shown`);
  *   `failed()`: refused, lost or otherwise not done, the engine says;
  * - `answered()`: whether Home Assistant confirmed it, also once the wizard has gone;
- * - `queue(hass)`: it waits for the connection's return (`queueCancel`), on the panel's connection as it is then
- *   (never for a session being saved: Home Assistant refused it because the session ends saved);
+ * - `queue(hass)`: it waits for the connection's return (`queueCancel`), on the panel's connection as it is then;
  * - `discarded(shown)`: the list told at once that the gateway is free; with the wizard gone meanwhile (`shown` no
  *   longer its gateway), only once Home Assistant confirmed it (otherwise false: the session still holds the gateway).
  */
@@ -2685,8 +2690,7 @@ class ExitCancel {
 
   answered() { return Promise.resolve(this.promise).then(() => this.gateway.cancelConfirmed?.() ?? false, () => false); }
 
-  // A cancel refused because the session is being saved: it ends saved, nothing is queued (the list reads it again).
-  queue(hass) { if (!this.gateway.cancelSaving?.()) queueCancel(hass, this.gateway.view, this._follow); }
+  queue(hass) { queueCancel(hass, this.gateway.view, this._follow); }
 
   discarded(shown) {
     if (shown !== this.gateway && this.gateway.cancelAnswered?.() !== true) return false;
@@ -2731,8 +2735,7 @@ function closeAway(gateway, { page, redraw, homing, away, stopping, cancelling, 
       // The exit's own cancel: whether Home Assistant confirmed it (`ExitCancel.answered`), queued only if not.
       const confirmed = await within(cancelling ? cancelling.answered()
         : gateway.cancelAway ? gateway.cancelAway() : Promise.resolve(gateway.cancel()).then(() => true, () => true));
-      // Refused because the session is being saved: it ends saved, nothing to queue.
-      if (!confirmed && !gateway.cancelSaving?.()) queueCancel(hass, view, follow);
+      if (!confirmed) queueCancel(hass, view, follow);
       gateway.close({ leave: false });
     }).catch(() => {}).finally(ended);
     // A closing that cancels holds the session's gateway until it is over (`holdExit`): a list shown meanwhile (the

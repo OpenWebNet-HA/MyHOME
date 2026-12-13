@@ -84,6 +84,9 @@ START_SECONDS = 10
 MAX_TRAVEL_SECONDS = 600
 STOP_QUEUE_SECONDS = 30
 TERMINAL = {"interrupted", "cancelled", "saved"}
+# A close asked while the save is being written waits for the write's end at most this long (seconds), then applies as it
+# always did: Home Assistant's shutdown, a config entry reloaded or an entity removed never wait on a write that hangs.
+SAVE_CLOSE_SECONDS = 10.0
 # The runs the bus starts after an armed command, and the phase each one times once it has.
 RUNS = {"starting_open": "opening", "starting_close": "closing", "starting_lift": "lifting"}
 RISING = {"starting_open", "opening", "starting_lift", "lifting"}
@@ -236,6 +239,12 @@ class CalibrationSession:
         self.absence_told = False
         self.deadline: asyncio.TimerHandle | None = None
         self.settle: asyncio.TimerHandle | None = None
+        # While Home Assistant writes the save (`saving`): the write's end (`writing`, set once it is over), and a close
+        # asked meanwhile (`close_asked`: its reason and Stop), applied only if nothing is written (`SAVE_CLOSE_SECONDS`
+        # at most: `close_limit`).
+        self.writing: asyncio.Event | None = None
+        self.close_asked: tuple[str, bool] | None = None
+        self.close_limit: asyncio.TimerHandle | None = None
         self.reservation = CalibrationReservation(self, lambda: monotonic(), STATUS_REPLY_SECONDS)
         # When our status requests reaching this cover were sent, and when the session learnt of the run's movement
         # (see `answers_status_request`).
@@ -257,7 +266,9 @@ class CalibrationSession:
 
     @property
     def active(self) -> Any:
-        return self.phase not in TERMINAL
+        # A close asked while the save waits to write (`close_asked`): no longer active, so a write that has not yet
+        # checked the session under the store's lock writes nothing; one already past that check goes to its end.
+        return self.phase not in TERMINAL and self.close_asked is None
 
     def view(self) -> Any:
         return {"entry_id": self.entry_id, "entity_id": self.cover.entity_id,
@@ -686,7 +697,15 @@ class CalibrationSession:
         self.emit()
 
     def close(self, reason: str="cancelled", *, send_stop: bool=True) -> None:
+        """End the session. While the save is under way every close waits for its end (`write_over`): written, the session
+        ends «saved» whoever asked; failed, or not yet written (`active`), the first close asked applies. Never past
+        `SAVE_CLOSE_SECONDS`."""
         if self.closed:
+            return
+        if self.writing is not None:
+            if self.close_asked is None:
+                self.close_asked = (reason, send_stop)
+                self.close_limit = self.hass.loop.call_later(SAVE_CLOSE_SECONDS, self.write_overdue)
             return
         self.closed = True
         try:
@@ -709,6 +728,26 @@ class CalibrationSession:
                 self.deadline.cancel()
             if not self.reservation.pending:
                 self.release()
+
+    def write_over(self) -> tuple[str, bool] | None:
+        """The save's write is over (written, failed, or given up on): whoever waits for it goes on. Returns the close
+        asked meanwhile, if any, for the caller to apply (or to forget, the session saved)."""
+        if self.close_limit:
+            self.close_limit.cancel()
+            self.close_limit = None
+        asked, self.close_asked = self.close_asked, None
+        if self.writing is not None:
+            self.writing.set()
+            self.writing = None
+        return asked
+
+    def write_overdue(self) -> None:
+        """The write still not over `SAVE_CLOSE_SECONDS` after a close was asked: that close applies now («cancelled»,
+        or its reason). A write that ends later changes nothing more (`action`)."""
+        self.close_limit = None
+        asked = self.write_over()
+        if asked is not None:
+            self.close(asked[0], send_stop=asked[1])
 
     def release(self) -> None:
         """Release a closed client only after its outstanding movement is bounded."""
@@ -1348,10 +1387,12 @@ class CalibrationSession:
     async def action(self, msg: dict[str, Any]) -> Any:
         action = msg["action"]
         if action == "cancel":
-            # The save under way writes the profile and ends the session «saved»: too late to cancel it.
-            if self.phase == "saving":
-                raise ProfileError("calibration_step")
+            writing = self.writing
             self.close()
+            if writing is not None:
+                # The save under way: the cancel waits for the write's end. Written, the session ends «saved» (too late
+                # to cancel); failed, the cancel applies. The answer is that end.
+                await writing.wait()
             return self.view()
         if action == "stop":
             # In review the endpoints are fixed by the user's taps: Stop is still written, the
@@ -1426,13 +1467,29 @@ class CalibrationSession:
                 raise ProfileError("invalid_profile")
             self.phase = "saving"
             self.emit()
+            self.writing = asyncio.Event()
             try:
                 revision = await self.save_profiles(msg)
             except (ProfileError, vol.Invalid, OSError):
-                if self.store.calibration is self and not self.closed:
+                asked = self.write_over()
+                if asked is not None:
+                    # A close asked while it wrote applies now («cancelled», or its reason): never back to review.
+                    self.close(asked[0], send_stop=asked[1])
+                elif self.store.calibration is self and not self.closed:
                     self.phase = "review"
                     self.emit()
                 raise
+            except asyncio.CancelledError:
+                # The request gone while it wrote: a close asked meanwhile still applies.
+                asked = self.write_over()
+                if asked is not None:
+                    self.close(asked[0], send_stop=asked[1])
+                raise
+            # Written: a close asked meanwhile is too late, the session ends «saved».
+            self.write_over()
+            if self.closed:
+                # Closed past `SAVE_CLOSE_SECONDS` while the write went on: everyone was told how it ended; nothing more.
+                return self.view()
             self.revision = revision
             # `saved_profile_id`: set by `save_profiles` from its own write (none for a series: one profile per cover).
             self.phase = "saved"

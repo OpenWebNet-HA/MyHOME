@@ -278,27 +278,19 @@ const EXPECT = {
   "n2 × x × resume": { during: "list · To calibrate | busy", resumed: "-", after: "cancelled · list" },
   "n2 × xRedraw × no": { during: "list · To calibrate | busy", resumed: "-", after: "cancelled · list" },
   "n2 × xRedraw × resume": { during: "list · To calibrate | busy", resumed: "-", after: "cancelled · list" },
-  "r1 × q × fails": { during: "devices · -", after: "list · In progress · waiting | Resume | busy · review · 0" },
-  "r1 × q × ok": { during: "devices · -", after: "list · To calibrate · saved · 0" },
-  "r1 × row × fails": { during: "open · The measurement state changed. Check the current step before continuing.", after: "open · The measurement state changed. Check the current step before continuing. · review · 0" },
-  "r1 × row × ok": { during: "open · The measurement state changed. Check the current step before continuing.", after: "open · The measurement state changed. Check the current step before continuing. · saved · 0" },
-  "r1 × view × fails": { during: "- · calCancelFailed", after: "- · calCancelFailed · review · 0" },
-  "r1 × view × ok": { during: "- · calCancelFailed", after: "saved · calCancelFailed · saved · 0" },
-  "r1 × x × fails": { during: "list · -", after: "list · In progress · waiting | Resume | busy · review · 0" },
-  "r1 × x × ok": { during: "list · -", after: "list · To calibrate · saved · 0" },
+  "r1 × q × fails": { during: "A-21 · -", after: "list · To calibrate · cancelled · 0" },
+  "r1 × q × ok": { during: "A-21 · -", after: "list · To calibrate · saved · 0" },
+  "r1 × row × fails": { during: "open · -", after: "closed · cancelled · 0" },
+  "r1 × row × ok": { during: "open · -", after: "closed · saved · 0" },
+  "r1 × view × fails": { during: "- · -", after: "cancelled · calReason_cancelled · cancelled · 0" },
+  "r1 × view × ok": { during: "- · -", after: "saved · - · saved · 0" },
+  "r1 × x × fails": { during: "A-21 · -", after: "list · To calibrate · cancelled · 0" },
+  "r1 × x × ok": { during: "A-21 · -", after: "list · To calibrate · saved · 0" },
   "r2 × late × resume": { phase: "briefing" },
 };
 
 /** The cells still wrong (todo), with the point of fetta 61o that corrects them. */
 const TODO = {
-  "r1 × q × fails": "S1",
-  "r1 × q × ok": "2",
-  "r1 × row × fails": "R1",
-  "r1 × row × ok": "R1",
-  "r1 × view × fails": "R1",
-  "r1 × view × ok": "R1",
-  "r1 × x × fails": "S1",
-  "r1 × x × ok": "2",
 };
 
 /** The cells fetta 61o corrected (todo in the photograph), with the point that did. */
@@ -313,6 +305,14 @@ const CHANGED = {
   "n2 × redraw × resume": "N2",
   "n2 × xRedraw × no": "N2",
   "n2 × xRedraw × resume": "N2",
+  "r1 × q × fails": "S1",
+  "r1 × q × ok": "2",
+  "r1 × row × fails": "R1",
+  "r1 × row × ok": "R1",
+  "r1 × view × fails": "R1",
+  "r1 × view × ok": "R1",
+  "r1 × x × fails": "S1",
+  "r1 × x × ok": "2",
   "r2 × late × resume": "R2",
 };
 
@@ -331,3 +331,25 @@ describe("the register's edges and the save being written: photograph", () => {
     cell(name, () => r1(route, ok), EXPECT[name], TODO[name] ?? null, CHANGED[name] ?? null);
   }
 });
+
+for (const ok of [true, false]) {
+  test(`a cancel queued for the connection's return that finds the save being written waits for it: ${ok ? "written, the session ends saved" : "failed, it is cancelled"}`, async () => {
+    const c = await mount();
+    const connection = readyable(c.backend.hass.connection), { backend } = c;
+    await toRest(c);
+    const callWS = backend.hass.callWS;
+    backend.hass.callWS = (message) => (message.type === ACTION && message.action === "cancel"
+      ? Promise.reject(Object.assign(new Error("x"), { code: "home_assistant_error" })) : callWS(message));
+    c.wiz().querySelector(".wiz-head .wiz-x").click(); await settle();
+    c.wiz().querySelector('.wiz-dialog:not([hidden]) [data-wiz="leave"]').click(); await settle(); await settle();
+    backend.hass.callWS = callWS;
+    assert.equal(connection.listeners.size, 1, "queued");
+    // The save another view of the session started meanwhile, still being written when the connection returns.
+    saving(backend);
+    for (const listener of [...connection.listeners]) listener();
+    await later(100);
+    assert.equal(backend.closeAsked(), true, "the queued cancel waits for the write");
+    written(backend, ok); await later();
+    assert.deepEqual([backend.session.phase, connection.listeners.size], [ok ? "saved" : "cancelled", 0]);
+  });
+}
