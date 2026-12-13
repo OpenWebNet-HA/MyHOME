@@ -661,6 +661,8 @@ export class CalibrationTab {
       }
       // A start left behind, its session not yet cancelled (`_abandon`): held, never offered to resume.
       if (this._abandons?.has(entryId) || this._exitHeld(entryId)) { session = null; known = false; row.reserved = true; }
+      // Held by an exit this tab did not start (a tab drawn again while it cancels): read again once it is over too.
+      if (this._exitHeld(entryId)) this._afterExit(entryId);
       row.session = session;
       row.sessionKnown = known;
     } catch {
@@ -710,26 +712,35 @@ export class CalibrationTab {
   /**
    * An exit that cancels still under way when the wizard was closed from outside (a new connection, the shell rebuilt,
    * the panel hidden and shown): until it is over (`done`) the gateway is held, neither free nor resumable (a read
-   * meanwhile still finds the session it cancels). Held in the page's register of exits (`holdExit`), by this tab. Then
-   * everything is read again: free once the cancel went, otherwise what Home Assistant says (the cancel queued for the
-   * connection's return).
+   * meanwhile still finds the session it cancels). Held in the page's register of exits (`holdExit`), which every tab
+   * reads (`_applyHolds`). Then everything is read again: free once the cancel went, otherwise what Home Assistant says
+   * (the cancel queued for the connection's return).
    */
   _holdExit(session, done) {
-    holdExit(session, done, this);
+    holdExit(session, done);
     const entryId = session.entry_id, row = this._rows.get(entryId);
     if (row && this._context) { Object.assign(row, { session: null, sessionKnown: false, reserved: true }); this._render(); }
     this._afterExit(entryId);
   }
 
-  /** Whether an exit that cancels still holds this gateway (`holdExit`). */
-  _exitHeld(entryId) { return exitHeld(entryId, this); }
+  /** Whether an exit that cancels still holds this gateway (`holdExit`, from any tab of the page). */
+  _exitHeld(entryId) { return exitHeld(entryId); }
+
+  /** The gateways an exit still holds, held in the list too (whichever tab held them), and read again once it is over. */
+  _applyHolds() {
+    for (const [entryId, row] of this._rows) {
+      if (!this._exitHeld(entryId)) continue;
+      Object.assign(row, { session: null, sessionKnown: false, reserved: true });
+      this._afterExit(entryId);
+    }
+  }
 
   /** Everything read again once the exits that hold this gateway are over (once per gateway). */
   _afterExit(entryId) {
     this._afterExits ??= new Set();
     if (this._afterExits.has(entryId)) return;
     this._afterExits.add(entryId);
-    exitOver(entryId, this).then(() => { this._afterExits.delete(entryId); this.refresh(); });
+    exitOver(entryId).then(() => { this._afterExits.delete(entryId); this.refresh(); });
   }
 
   /** Every timed cover of the scope, with its gateway and inventory entity. */
@@ -893,6 +904,7 @@ export class CalibrationTab {
 
   _render() {
     if (!this._context?.host.isConnected || this._mode.kind !== "list") return;
+    this._applyHolds();
     if (this._openPendingWizard()) return;
     if (this._openPendingCover()) return;
     this._drawList();
@@ -2436,7 +2448,8 @@ export class CalibrationTab {
   /** The gateway's open session: the wizard for its own modes, the existing view, in its own dialog, for the others. */
   _openSession(entryId) {
     const row = this._rows.get(entryId), session = row?.session;
-    if (!session || !this._context) return;
+    // Never while an exit still cancels it (`holdExit`).
+    if (!session || !this._context || this._exitHeld(entryId)) return;
     const item = this._covers().find((entry) => entry.entry.entry_id === entryId && entry.cover.entity_id === session.entity_id);
     // The wizard needs the cover in the list (name, gateway); otherwise the existing view opens it.
     if (item && this._wizard?.handles?.(session)) { this._openWizard({ start: "resume", session, item }); return; }

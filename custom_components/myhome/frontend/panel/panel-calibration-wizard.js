@@ -2386,8 +2386,10 @@ export class CalibrationWizard {
       // Every exit waiting here cancels: a cancel now too (a slow connection still alive gets it: the gateway is not
       // held until the lease ends), and once more when the connection comes back, if the session is still open.
       if (gateway && !gateway.preview && !gateway.view?.read_only) {
-        queueCancel(this._context.hass, gateway.view, this._context.currentHass);
-        gateway.close({ cancel: true });
+        const view = gateway.view;
+        queueCancel(this._context.hass, view, this._context.currentHass);
+        // That cancel on its way holds the gateway too (`holdExit`), as the exit's own does: no «Riprendi» meanwhile.
+        gateways.holdExit(view, gateway.close({ cancel: true }));
       }
       late();
       return false;
@@ -2670,7 +2672,10 @@ class ExitCancel {
     this._entryId = entryId;
     this._onDiscarded = onDiscarded;
     this._follow = follow;
+    const view = gateway.view;
     this.promise = abort ? gateway.abort() : gateway.cancel();
+    // On its way, it holds the session's gateway in every list of the page (`holdExit`): no «Riprendi», no «Calibra».
+    if (!gateway.preview) gateways.holdExit(view, this.promise);
   }
 
   refused(shown) { return shown === this.gateway && !!this.gateway.status.cancelPending; }
@@ -2715,7 +2720,7 @@ function closeAway(gateway, { page, redraw, homing, away, stopping, cancelling, 
     // The Stop already on its way, never a second one; otherwise one now (none for a row that only cancels).
     const stop = stopping ?? (page === "drop" ? null : homing
       ? Promise.resolve(homing.hass?.callService?.("cover", "stop_cover", { entity_id: homing.entity })) : gateway?.stop());
-    within(Promise.resolve(stop).then(() => true, () => true)).then(async () => {
+    const going = within(Promise.resolve(stop).then(() => true, () => true)).then(async () => {
       if (page === "stop") { gateway?.close(resumable ? { keep: true, limit } : undefined); return; }
       if (!gateway) return;
       // The cancel of the exit under way (its answer no longer reaches the wizard: kept for the connection's return
@@ -2727,6 +2732,9 @@ function closeAway(gateway, { page, redraw, homing, away, stopping, cancelling, 
       if (!confirmed) queueCancel(hass, view, follow);
       gateway.close({ leave: false });
     }).catch(() => {}).finally(ended);
+    // A closing that cancels holds the session's gateway until it is over (`holdExit`): a list shown meanwhile (the
+    // panel shown again) offers neither «Riprendi» nor «Calibra».
+    if (page !== "stop" && gateway) gateways.holdExit(view, going);
   }, 0);
   return end;
 }

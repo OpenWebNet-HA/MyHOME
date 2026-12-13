@@ -31,8 +31,9 @@ const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * Cancel the gateway's session from the list (the row's ⋮ menu), whoever guides it: this tab takes control
  * (a claim against the sequence it read) and cancels; Home Assistant then frees the cover once nothing moves. Rejects
  * with Home Assistant's error, or `calibration_owned` when the claim did not take (the session moved on meanwhile).
+ * `still`: asked once control is taken, the cancel is sent only if it still holds.
  */
-export async function cancelSession(hass, session) {
+export async function cancelSession(hass, session, still = () => true) {
   const client_id = calibrationClient() || await checkedCalibrationClient();
   let view = null;
   const unsubscribe = await hass.connection.subscribeMessage((state) => { view = state; },
@@ -40,6 +41,8 @@ export async function cancelSession(hass, session) {
   try {
     for (let i = 0; i < 40 && !(view?.owner && !view.read_only); i++) await pause(50);
     if (!view?.owner || view.read_only) throw { code: "calibration_owned" };
+    // A queued cancel the user overtook meanwhile (`forgetCancel`): nothing sent.
+    if (!still()) return null;
     return await hass.callWS({ type: ACTION, entry_id: session.entry_id, session_id: session.session_id,
       ...(view.attachment ? { attachment: view.attachment } : {}), action: "cancel" });
   } finally {
@@ -66,30 +69,63 @@ const tidy = (entry) => { if (!entry.holds.size && !entry.queued.size && exits.g
 const listens = (hass) => typeof hass?.connection?.addEventListener === "function";
 
 /**
- * An exit's cancel (or the closing that sends it) on its way for this session (`done`, its end): the gateway is held
- * until it is over. `by`: the Calibration tab that holds it (the only one that reads the hold for now).
+ * How long an exit holds its gateway at most: what it waits for always ends (an exit gives up on Home Assistant's
+ * answer after its own limit, 10 s for its Stop and 10 s for its cancel), but a command never answered must not hold the
+ * list for ever.
  */
-export function holdExit(session, done, by = null) {
+const HOLD_LIMIT_MS = 30000;
+
+/**
+ * An exit's cancel (or the closing that sends it) on its way for this session (`done`, its end): the gateway is held
+ * until it is over, in every Calibration tab of the page (a tab drawn again included).
+ */
+export function holdExit(session, done) {
   if (!session?.session_id || !session.entry_id) return;
-  const entry = exitOf(session), hold = { by };
+  const entry = exitOf(session), hold = {};
   entry.holds.add(hold);
-  Promise.resolve(done).catch(() => {}).then(() => {
+  let timer;
+  const limit = new Promise((resolve) => { timer = setTimeout(resolve, HOLD_LIMIT_MS); timer?.unref?.(); });
+  Promise.race([Promise.resolve(done).catch(() => {}), limit]).then(() => {
+    clearTimeout(timer);
     entry.holds.delete(hold);
     tidy(entry);
-    for (const over of overs) if (!exitHeld(over.entryId, over.by)) { overs.delete(over); over.resolve(); }
+    for (const over of overs) if (!exitHeld(over.entryId)) { overs.delete(over); over.resolve(); }
   });
 }
 
-/** Whether an exit that cancels still holds this gateway (for the tab `by`). */
-export function exitHeld(entryId, by = null) {
-  for (const entry of exits.values()) if (entry.entryId === entryId && [...entry.holds].some((hold) => hold.by === by)) return true;
+/** Whether an exit that cancels still holds this gateway. */
+export function exitHeld(entryId) {
+  for (const entry of exits.values()) if (entry.entryId === entryId && entry.holds.size) return true;
   return false;
 }
 
-/** A promise of the end of every exit that cancels on this gateway (for the tab `by`); at once when none does. */
-export function exitOver(entryId, by = null) {
-  if (!exitHeld(entryId, by)) return Promise.resolve();
-  return new Promise((resolve) => { overs.add({ entryId, by, resolve }); });
+/** A promise of the end of every exit that cancels on this gateway; at once when none does. */
+export function exitOver(entryId) {
+  if (!exitHeld(entryId)) return Promise.resolve();
+  return new Promise((resolve) => { overs.add({ entryId, resolve }); });
+}
+
+/**
+ * The user's latest choice wins: this tab resumes or takes the session again, so the cancel it still had queued for
+ * the connection's return is dropped before that (none is sent for it any more, one already being read included).
+ */
+export function forgetCancel(sessionId) {
+  const entry = sessionId ? exits.get(sessionId) : null;
+  for (const queued of [...(entry?.queued.values() ?? [])]) {
+    queued.dropped = true;
+    queued.drop();
+  }
+}
+
+/**
+ * The register as a new page starts it, empty: the queued cancels dropped, the holds and their waiters let go (the
+ * tests' page, which the panel's modules outlive). The panel never calls it.
+ */
+export function clearExits() {
+  for (const entry of [...exits.values()]) for (const queued of [...entry.queued.values()]) { queued.dropped = true; queued.drop(); }
+  exits.clear();
+  for (const over of [...overs]) over.resolve();
+  overs.clear();
 }
 
 /**
@@ -109,15 +145,15 @@ export function cancelWhenBack(hass, session, follow = null) {
   if (!id || !session.entry_id || !session.entity_id || !listens(hass)) return false;
   const entry = exitOf(session);
   if (entry.queued.has(hass.connection)) return false;
-  const queued = { hass, follow, send };
+  const queued = { hass, follow, send, drop, dropped: false };
   let sending = false;
-  const drop = () => {
+  function drop() {
     queued.hass.connection.removeEventListener?.("ready", send);
     if (entry.queued.get(queued.hass.connection) === queued) entry.queued.delete(queued.hass.connection);
     tidy(entry);
-  };
+  }
   async function send() {
-    if (sending) return;
+    if (sending || queued.dropped) return;
     sending = true;
     const { hass } = queued;
     try {
@@ -125,7 +161,8 @@ export function cancelWhenBack(hass, session, follow = null) {
       const live = (await hass.callWS({ type: "myhome/cover_profiles/read", entry_id: session.entry_id, entity_id: session.entity_id, client_id }))?.calibration;
       const open = live?.session_id === id && !["saved", "cancelled", "expired"].includes(live.phase) && (live.phase !== "interrupted" || live.recoverable);
       // Only a session this device still owns: the claim in `cancelSession` would otherwise take it from its new owner.
-      if (open && live.client_owner === true) await cancelSession(hass, live);
+      // Never once the user has resumed it meanwhile (`forgetCancel`).
+      if (open && live.client_owner === true && !queued.dropped) await cancelSession(hass, live, () => !queued.dropped);
       drop();
     } catch (error) {
       // Refused for good (the session gone, or now guided by another device): nothing left to cancel from here.
@@ -330,6 +367,8 @@ export class LiveCalibrationGateway {
    * present again at once: a heartbeat as soon as its first view as owner arrives, not 15 s later.
    */
   resume({ host, hass, t, entity, revision, session, onSaved, onCancel }) {
+    // Resumed from here: a cancel still queued for this session is dropped first.
+    forgetCancel(session?.session_id);
     this._base = { host, hass: this._watched(hass), t, entity, revision, onSaved, onCancel };
     this._greet = true;
     this._cancelAnswer = null;
@@ -371,6 +410,8 @@ export class LiveCalibrationGateway {
       return Promise.resolve();
     }
     this._disarm(false);
+    // Taken again from here: a cancel still queued for this session is dropped first.
+    forgetCancel(engine._state?.session_id);
     return engine.open({ ...this._base, claim: true, resume: engine._state });
   }
 
