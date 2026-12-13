@@ -107,6 +107,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                 or zone._attr_state != MediaPlayerState.ON
                 or zone._parked
                 or zone._turning_off
+                or zone._is_announcing()
                 or zone._pending_off_task is not None
                 or pool.is_leader(zone_id)
                 or pool.get_leader(zone_id) is not None
@@ -146,6 +147,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
             or zone._attr_state != MediaPlayerState.ON
             or zone._parked
             or zone._turning_off
+            or zone._is_announcing()
         ):
             return False
         if pool.get_assignment(zone.entity_id) not in (None, decoder_id):
@@ -183,11 +185,13 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         runtime = self._runtime_data
         if runtime is None:
             return
-
         def _still_authorized() -> bool:
-            if self._turning_off or self._dropping_decoder:
+            if self._is_announcing() or self._turning_off or self._dropping_decoder:
                 return False
-            if decoder_id is not None and pool.owned_decoder(self.entity_id) != decoder_id:
+            if decoder_id is not None and (
+                pool.is_borrowed(decoder_id)
+                or pool.owned_decoder(self.entity_id) != decoder_id
+            ):
                 return False
             return claim_gen is None or self._claim_gen == claim_gen
 

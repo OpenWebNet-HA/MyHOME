@@ -673,7 +673,10 @@ cards:
 <a id="recipe-8-house-intercom-panel"></a>
 ## 📢 Recipe 8: House Intercom Panel
 
-Turn any Home Assistant dashboard into a whole-home intercom for your BTicino `WHO = 16` speakers using [`myhome.announce`](services.md#21-myhomeannounce) and built-in stock Lovelace cards (zero custom cards required). When you broadcast a message, MyHOME wakes sleeping rooms, routes the matrix, merges an optional chime with `lead_in_ms` silence, plays your TTS announcement, and atomically restores every room's prior power state, source (FM Radio or Music Assistant), volume, and speaker group.
+Turn any Home Assistant dashboard into a whole-home intercom for your BTicino `WHO = 16` speakers using [`myhome.announce`](services.md#21-myhomeannounce) and built-in stock Lovelace cards (zero custom cards required). When you broadcast a message, MyHOME silences stray rooms on the streamer source, wakes sleeping rooms and the backend decoder in parallel, routes only environments that need switching, merges an optional chime with `lead_in_ms` silence, plays your TTS announcement, and atomically restores every room's original volume (before powering OFF), power state, source (FM Radio or Music Assistant), and speaker group — without ever turning paused, parked, or stray silent rooms back ON.
+
+> [!TIP]
+> **No 400-line YAML snapshot/restore script required**: Everything complex — Music Assistant `sync_group` pause/resume, true `_parked` state handling, pre-off hardware volume restoration, stray-room silencing, and parallel bus/decoder waking — runs natively inside `myhome.announce` (and `media_player.play_media` with `announce: true`). The small ~20-line script below only reads your dashboard room toggles and forwards the target list to `myhome.announce`. If you have fixed room presets, you can call `myhome.announce` directly from a dashboard button with zero helper scripts.
 
 ### 1. Helpers (`configuration.yaml` or **Settings → Devices & Services → Helpers**)
 

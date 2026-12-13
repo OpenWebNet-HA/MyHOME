@@ -1089,12 +1089,13 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         self._parked = False
         self._wake_pending = False
         self._announce_hold_state = None
+        self._bus_wake_seq = 0
         self._attr_state = MediaPlayerState.OFF
         runtime = self._runtime_data
         if runtime is not None and runtime.announcement_coordinator is not None:
             runtime.announcement_coordinator.record_external_off(self.entity_id)
         if not from_bus:
-            await self._gateway_handler.send(OWNSoundCommand.turn_off(self._where))
+            await self._gateway_handler.send(self._cmd_turn_off())
         self.async_write_ha_state()
 
     async def _async_handle_turn_off(self, from_bus: bool = False) -> None:
@@ -1443,6 +1444,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                     not dropping
                     and not self._turning_off
                     and not self._dropping_decoder
+                    and not self._announcing
                     and self._attr_state == MediaPlayerState.ON
                     and previous_source != source_num
                 ):
@@ -1476,9 +1478,13 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                 self._parked = False
                 self._selected_source_while_off = None
                 self._attr_state = MediaPlayerState.ON
-                physical_activation = not self._turning_off and (
-                    is_volume_rocker_up(message)
-                    or (was_status_seen and was_off_or_parked and not self._is_wake_echo())
+                physical_activation = (
+                    not self._turning_off
+                    and not self._announcing
+                    and (
+                        is_volume_rocker_up(message)
+                        or (was_status_seen and was_off_or_parked and not self._is_wake_echo())
+                    )
                 )
                 if physical_activation:
                     pool = self._get_pool()
@@ -1488,7 +1494,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                     self._mark_status_seen()
                     self._restore_claim()
                     self._check_stray_at_startup()
-                if physical_activation and not self._announcing:
+                if physical_activation:
                     trigger_auto_join = True
             elif transition == PowerTransition.WAKE_ECHO_OFF:
                 # Our own wake sequence's OFF: the ON follows it.

@@ -493,6 +493,9 @@ To stream seamlessly to Cambridge Audio network players:
 
 Once at least one streaming decoder is mapped in the integration Options (**Configure → Decoders**), every MyHOME room amplifier entity advertises `MediaPlayerEntityFeature.MEDIA_ANNOUNCE`, and the integration provides the [`myhome.announce`](services.md#21-myhomeannounce) action for multi-zone intercom and alert announcements.
 
+> [!TIP]
+> **Replaces 400+ line manual YAML snapshot/restore intercom scripts**: Because MyHOME runs inside the integration with direct access to each room's true hardware power state (`_attr_state`), `_parked` flag, bus-confirmed matrix routing, and gateway ACK futures, you no longer need huge custom scripts to snapshot/restore rooms, pause Music Assistant, or avoid leaving announcement volume stuck on OFF amplifiers. Call `myhome.announce` directly (or `media_player.play_media` with `announce: true`) — or pair it with the ~20-line room-picker [House Intercom Panel recipe](lovelace_recipes.md#recipe-8-house-intercom-panel).
+
 This works across all three standard Home Assistant announcement entry points:
 
 - **Home Assistant `tts.speak` / Assist pipelines / `media_player.play_media(..., announce=True)`**: standard entity-level announcements.
@@ -504,7 +507,7 @@ This works across all three standard Home Assistant announcement entry points:
 
 ### Announcement State Machine
 
-Every gateway runs a dedicated `AnnouncementCoordinator` (`asyncio.Lock` + bounded FIFO queue of up to `5` pending announcements). Before touching the SCS bus or backend decoder, the coordinator snapshots every targeted zone, every active member of an interrupted streaming group, and every co-environment zone sharing an F441/F441M output, then suspends anti-hiss auto-off, auto-join, and bus-routing group teardowns (`_announcing = True`) until hardware restore frames have been written and acknowledged on the bus:
+Every gateway runs a dedicated `AnnouncementCoordinator` (`asyncio.Lock` + bounded FIFO queue of up to `5` pending announcements). Before touching the SCS bus or backend decoder, the coordinator snapshots every targeted zone, every active member of an interrupted streaming group, every co-environment zone sharing an F441/F441M output, and every stray ON zone currently listening to the borrowed decoder's source, then suspends anti-hiss auto-off, auto-join, and bus-routing group teardowns (`_announcing = True`) until hardware restore frames have been written and acknowledged on the bus:
 
 ```mermaid
 stateDiagram-v2
@@ -514,10 +517,10 @@ stateDiagram-v2
     IDLE --> QUEUED : myhome.announce
     QUEUED --> SNAPSHOTTING : Acquire per-gateway lock
     SNAPSHOTTING --> PREPARING : Snapshot zones, scoped pool books & upstream
-    PREPARING --> PLAYING : Parallel ffmpeg merge + bus ACK + 0.5s settle
+    PREPARING --> PLAYING : 3-way parallel media + decoder wake + bus ACK + smart settle
     PLAYING --> RESTORING : Playback floor + idle debounce (or timeout)
     PREPARING --> RESTORING : Error or cancellation
-    RESTORING --> IDLE : Revoke token, stop decoder, restore bus & books, resume upstream
+    RESTORING --> IDLE : Revoke token, stop decoder, Volume -> OFF -> Route -> Wake, resume upstream
 ```
 
 ### Multi-Target `tts.speak` Coalescing & Group Expansion
@@ -525,19 +528,32 @@ stateDiagram-v2
 - **50 ms same-context coalescing**: When Home Assistant's `tts.speak` or `media_player.play_media(..., announce=True)` targets several MyHOME rooms in one call, Home Assistant invokes each entity concurrently with the same context. `AnnouncementCoordinator` coalesces matching requests arriving within a `50 ms` window into **one** synchronized multi-zone broadcast (deduplicating matrix routing frames and playing the clip once instead of repeating it room by room).
 - **Active group-leader expansion (Music Assistant)**: When a Music Assistant announcement (`play_announcement`) targets a MyHOME zone that currently leads an active streaming group, the coordinator expands the broadcast to `[leader, *members]` automatically. Standard Home Assistant `tts.speak` / `play_media(..., announce=True)` calls and explicit `myhome.announce` calls honor the exact caller-supplied target room(s).
 
+### Startup Latency Pipeline
+
+To minimize startup delay on single-session gateways (such as `MH200`, where `OFF` takes ~`0.22 s`, `ON` / routing ~`0.78 s`, and `set_volume` ~`0.22 s`), `AnnouncementCoordinator` overlaps independent hardware paths instead of running them serially:
+
+- **3-way parallelism at `t = 0`**: Media preparation (concurrent TTS/chime URL resolution, parallel downloads, and `ffmpeg` merging), IP decoder preparation (parallel `turn_on` across hardware decoder and Cast/DLNA companion, feed-volume sync, and unmuting), and SCS bus frame transmission all start concurrently via `asyncio.gather()`. Cold Cast/StreamMagic wake time is hidden inside the SCS bus wake sequence.
+- **Bus-confirmed routing skip**: Target environments already bus-confirmed on the decoder's source skip redundant `*16*3*10S##` and `*16*3*1ES##` frames on both prepare and restore; when routing is needed, `*16*3*10S##` is also skipped if the source is already playing or fresh in `routing_recent`.
+- **Smart relay settle (no double-padding)**: `DEFAULT_RELAY_SETTLE_DELAY` (`0.5 s`) is measured against the actual gateway `written` ACK timestamp of the last wake/route frame and overlapped with trailing volume writes and merged-clip `lead_in_ms` silence, eliminating blind `0.5 s` sleeps whenever `lead_in_ms >= 500 ms` or volume writes already absorbed the settle interval.
+
 ### Single-Stream `ffmpeg` Chime Merging & `lead_in_ms`
 
 Many Cast and network DAC streamers stutter between back-to-back short audio clips or clip the first `300–500 ms` of audio while unmuting their analog output stage when woken from warm `idle`.
 
 - When `pre_announce_url` is supplied (or audio merging is active), MyHOME uses the host `ffmpeg` binary asynchronously (no shell invocation, temp files offloaded from the event loop) to normalize and concatenate `[lead_in_ms silence] + [chime] + [200 ms gap] + [announcement] + [400 ms trail]` into a **single gapless 192 kbps 44.1 kHz stereo MP3**.
 - The merged stream is served ephemerally from `/api/myhome/announce/<token>.mp3` using a unique cryptographic token per run (`HEAD`, `GET`, and `Range` supported) and revoked immediately in `finally:`.
-- Combined with the post-ACK F441M relay-settle delay (`0.5 s`), automatic `lead_in_ms` (`500 ms` warm / `1800 ms` cold when omitted, or an explicit `0–2000 ms` override) prevents opening chime/speech clipping on both cold and warm back-to-back runs.
+- Combined with smart post-ACK relay-settle tracking (`0.5 s` floor), automatic `lead_in_ms` (`500 ms` warm / `1800 ms` cold when omitted, or an explicit `0–2000 ms` override) prevents opening chime/speech clipping on both cold and warm back-to-back runs without double-sleeping.
 - If `ffmpeg` is not installed on the host, MyHOME logs a warning and gracefully falls back to sequential playback without failing the announcement.
 
-### Music Assistant `sync_group` Zero-Dissolution & Co-Environment Behavior
+### Music Assistant `sync_group` Zero-Dissolution, Stray Silencing & Restore Order
 
-- **Zero `sync_group` dissolution**: When `myhome.announce` interrupts an active Music Assistant queue (`hass_players` or `sync_group`), the coordinator resolves the owning MA queue entity in O(1) via the Home Assistant Entity Registry, pauses it once, and keeps all originally-ON MyHOME zones at a non-`off` state during the announcement. Any non-targeted active group room (including an excluded `sync_group` leader) is physically silenced on the SCS bus (`*16*13*<WHERE>##`) while its HA entity stays non-`off`, then woken back ON before `DecoderPool` books are restored and `media_player.media_play` resumes the MA queue at its exact track position.
-- **Non-volatile OFF-room volume preservation**: Because BTicino room amplifiers persist their `0–31` volume register in non-volatile memory and `Dimension 1` volume writes do not wake OFF amplifiers, MyHOME restores prior volumes on **every** targeted room — including rooms that were OFF before the announcement — so turning a room on later from a wall panel never surprises you at announcement volume.
+- **Zero `sync_group` dissolution**: When `myhome.announce` interrupts an active Music Assistant queue (`hass_players` or `sync_group`), the coordinator resolves the owning MA queue entity in O(1) via the Home Assistant Entity Registry, pauses it once, and keeps all originally-ON active group zones at a non-`off` state during the announcement. Any non-targeted active group room (including an excluded `sync_group` leader) is physically silenced on the SCS bus (`*16*13*<WHERE>##`) while its HA entity stays non-`off`, then woken back ON before `DecoderPool` books are restored and `media_player.media_play` resumes the MA queue at its exact track position.
+- **Stray ON-room silencing & no resurrection of silent/paused/parked rooms**: Non-targeted ON zones listening to the borrowed decoder's source (including stray ON rooms in other environments and zones with pending group-leave OFF timers) are silenced BEFORE announcement audio starts and blocked from auto-joining. After playback, parked rooms, paused-unparked groups, and stray silent ON rooms on the streamer source are **never** woken back ON into silence (paused multi-room groups transition cleanly to `PARKED`, preserving their Music Assistant `sync_group` while keeping amplifiers physically OFF).
+- **Silent-first hardware restore order (`Volume → Power OFF → Matrix Routing → Wake Silenced`)**: After stopping the backend decoder, MyHOME executes restore in strict silent order:
+  1. **Restore original hardware volumes** on every targeted zone whose volume changed — including previously-OFF, parked, and stray-silent rooms — while amplifiers are still awake and silent on the stopped decoder source (if a target's pre-announcement volume was unknown, MyHOME issues a best-effort `*#16*<WHERE>*1##` status query before overwriting it). Announcement volume never stays stuck in BTicino's non-volatile volume registers.
+  2. **Power OFF** every room that belongs OFF or `PARKED` before touching matrix routing.
+  3. **Restore matrix environment routing** (e.g. back to FM Radio on Source 1) only after OFF rooms are powered down and ON rooms have returned to their original listening volume — preventing FM Radio blasts at announcement volume or leaks into OFF rooms.
+  4. **Wake back ON** remaining legitimately active silenced listeners (never stray silent or paused rooms).
 - **Physical F441 / F441M matrix scope**: Matrix routing (`*16*3*1ES##`) switches an entire environment `E` (`1`–`8`). If a targeted room shares environment `E` with a non-targeted ON room playing Radio (Source 1), the co-environment room is snapshotted, protected from stray auto-off during the announcement, and returned to Source 1 afterward, though it will audibly hear the announcement input while environment `E` is routed to the decoder. Environment `0` (`01`–`09`) zones still receive wake and volume frames while skipping matrix routing.
 
 > [!TIP]

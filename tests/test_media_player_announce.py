@@ -1947,7 +1947,9 @@ async def test_bus_barrier_failure_tts_errors_and_wake_poll_exhaustion(hass: Hom
                 lead_in_ms=0,
             )
         )
-        settle_sleep.assert_any_await(0.25)
+        assert settle_sleep.await_count >= 1
+        slept = settle_sleep.await_args_list[0].args[0]
+        assert 0.0 < slept <= 0.25
 
 
 @pytest.mark.asyncio
@@ -5262,4 +5264,1373 @@ async def test_round3_live_rename_before_prepare_bus_avoids_keyerror_and_silence
         z._cancel_auto_off()
 
 
+@pytest.mark.asyncio
+async def test_stray_silent_on_and_pending_off_rooms_silenced_and_never_resurrected(
+    hass: HomeAssistant,
+) -> None:
+    """Stray ON and pending-off rooms on decoder_source are silenced before audio and stay OFF."""
+    gw, runtime, pool, coord = _make_announce_env(
+        hass, decoders={"media_player.dec1": 2, "media_player.dec2": 3}
+    )
+    opts = {
+        CONF_SOURCE_NAME.format(1): "Radio",
+        CONF_SOURCE_NAME.format(2): "Cambridge",
+        CONF_SOURCE_NAME.format(3): "OtherStreamer",
+    }
+    z11 = _create_test_zone(hass, gw, runtime, "11", "media_player.zone_11")  # OFF target
+    z22 = _create_test_zone(hass, gw, runtime, "22", "media_player.zone_22")  # Stray ON on S2 (non-target)
+    z23 = _create_test_zone(hass, gw, runtime, "23", "media_player.zone_23")  # Pending-off ON on S2 (non-target)
+    z35 = _create_test_zone(hass, gw, runtime, "35", "media_player.zone_35")  # Stray ON on S2 (TARGET!)
+    z41 = _create_test_zone(hass, gw, runtime, "41", "media_player.zone_41")  # ON on Radio S1 (untouched)
+    z51 = _create_test_zone(hass, gw, runtime, "51", "media_player.zone_51")  # Active dec2 S3 (untouched)
+    for z in (z11, z22, z23, z35, z41, z51):
+        z.platform.config_entry.options = opts
+
+    z11._attr_state = MediaPlayerState.OFF
+    z11._attr_volume_level = 6 / 31.0
+
+    z22._attr_state = MediaPlayerState.ON
+    z22._attr_source = "Cambridge"
+    z22._attr_volume_level = 10 / 31.0
+
+    z23._attr_state = MediaPlayerState.ON
+    z23._attr_source = "Cambridge"
+    pending_task = asyncio.create_task(asyncio.sleep(60))
+    z23._pending_off_task = pending_task
+
+    z35._attr_state = MediaPlayerState.ON
+    z35._attr_source = "Cambridge"
+    z35._attr_volume_level = 8 / 31.0
+
+    z41._attr_state = MediaPlayerState.ON
+    z41._attr_source = "Radio"
+
+    z51._attr_state = MediaPlayerState.ON
+    z51._attr_source = "OtherStreamer"
+
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    hass.states.async_set("media_player.dec2", MediaPlayerState.IDLE)
+    await pool.claim("media_player.zone_51", preferred_source=3, environment="5")
+    z51._active_decoder = "media_player.dec2"
+    hass.states.async_set("media_player.dec2", MediaPlayerState.PLAYING)
+
+    mid_snapshot: dict[str, Any] = {}
+
+    async def _observe_play(*_args: Any, **_kwargs: Any) -> None:
+        mid_snapshot["frames_before_play"] = [str(c.args[0]) for c in gw.send.call_args_list]
+        mid_snapshot["z22_announcing"] = z22._announcing
+        mid_snapshot["z22_hold"] = z22._announce_hold_state
+        mid_snapshot["z23_announcing"] = z23._announcing
+        mid_snapshot["z41_announcing"] = z41._announcing
+        mid_snapshot["z51_announcing"] = z51._announcing
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", side_effect=_observe_play),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_11", "media_player.zone_35"),
+                media_content_id="https://cdn.example.com/stray.mp3",
+                volume=0.75,
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+
+    assert pending_task.cancelled()
+    # Both stray z22 and pending-off z23 were silenced BEFORE playback started!
+    assert "*16*13*22##" in mid_snapshot["frames_before_play"]
+    assert "*16*13*23##" in mid_snapshot["frames_before_play"]
+    assert mid_snapshot["z22_announcing"] is True
+    assert mid_snapshot["z22_hold"] is None  # stray silent does NOT pretend PAUSED
+    assert mid_snapshot["z23_announcing"] is True
+    assert mid_snapshot["z41_announcing"] is False
+    assert mid_snapshot["z51_announcing"] is False
+
+    all_frames = [str(c.args[0]) for c in gw.send.call_args_list]
+    # Neither z22 nor z23 was ever woken back ON, and z23 got only ONE turn_off!
+    assert "*16*3*22##" not in all_frames
+    assert "*16*3*23##" not in all_frames
+    assert all_frames.count("*16*13*23##") == 1
+    assert z22._attr_state == MediaPlayerState.OFF
+    assert z23._attr_state == MediaPlayerState.OFF
+
+    # Targeted stray silent z35 skipped wake, restored original volume 8 BEFORE turn_off, and ended OFF!
+    assert "*16*3*35##" not in all_frames
+    assert all_frames.index("*#16*35*#1*8##") < all_frames.index("*16*13*35##")
+    assert z35._attr_state == MediaPlayerState.OFF
+    assert z35._attr_volume_level == pytest.approx(8 / 31.0)
+
+    # Radio z41 and other-decoder z51 were completely untouched!
+    assert "*16*13*41##" not in all_frames
+    assert "*16*13*51##" not in all_frames
+    assert z41._attr_state == MediaPlayerState.ON
+    assert z51._attr_state == MediaPlayerState.ON
+    for z in (z11, z22, z23, z35, z41, z51):
+        z._cancel_auto_off()
+
+
+@pytest.mark.asyncio
+async def test_paused_unparked_group_silenced_and_parked_without_waking_back_on(
+    hass: HomeAssistant,
+) -> None:
+    """A paused-unparked (<60s) group is never woken back ON into silence; it parks cleanly."""
+    gw, runtime, pool, coord = _make_announce_env(hass)
+    opts = {CONF_SOURCE_NAME.format(2): "Cambridge"}
+    z22 = _create_test_zone(hass, gw, runtime, "22", "media_player.zone_22")  # OFF target
+    z35 = _create_test_zone(hass, gw, runtime, "35", "media_player.zone_35")  # Paused leader
+    z36 = _create_test_zone(hass, gw, runtime, "36", "media_player.zone_36")  # Paused member
+    for z in (z22, z35, z36):
+        z.platform.config_entry.options = opts
+
+    z22._attr_state = MediaPlayerState.OFF
+    z35._attr_state = MediaPlayerState.ON
+    z35._attr_source = "Cambridge"
+    z35._attr_volume_level = 9 / 31.0
+    z36._attr_state = MediaPlayerState.ON
+    z36._attr_source = "Cambridge"
+    z36._attr_volume_level = 11 / 31.0
+
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    await pool.claim("media_player.zone_35", preferred_source=2, environment="3")
+    await pool.add_member("media_player.zone_35", "media_player.zone_36", environment="3")
+    z35._active_decoder = "media_player.dec1"
+    hass.states.async_set("media_player.dec1", MediaPlayerState.PAUSED)
+
+    # Announce to z22 (non-member) + z35 (targeted member of paused group), z36 non-targeted
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", AsyncMock()),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_22", "media_player.zone_35"),
+                media_content_id="https://cdn.example.com/paused_grp.mp3",
+                volume=0.75,
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+
+    sent = [str(c.args[0]) for c in gw.send.call_args_list]
+    # Non-targeted z36 silenced before audio and NEVER woken back ON!
+    assert "*16*13*36##" in sent
+    assert "*16*3*36##" not in sent
+    # Targeted paused z35 restored original vol 9 BEFORE turn_off, and ended parked OFF!
+    assert sent.index("*#16*35*#1*9##") < sent.index("*16*13*35##")
+    assert z35._attr_state == MediaPlayerState.OFF
+    assert z35._parked is True
+    assert z36._attr_state == MediaPlayerState.OFF
+    assert z36._parked is True
+    # Group membership intact so MA sync_group never dissolves!
+    assert pool.get_members("media_player.zone_35") == ["media_player.zone_36"]
+    assert z35.state == MediaPlayerState.PAUSED
+    assert z36.state == MediaPlayerState.PAUSED
+    for z in (z22, z35, z36):
+        z._cancel_auto_off()
+
+
+@pytest.mark.asyncio
+async def test_restore_strict_ordering_volume_off_routing_wake_and_route_failure_clears_confirmed(
+    hass: HomeAssistant,
+) -> None:
+    """Restore executes strictly Volume -> OFF -> Matrix Routing -> Wake Silenced."""
+    gw, runtime, pool, coord = _make_announce_env(hass)
+    opts = {
+        CONF_SOURCE_NAME.format(1): "Radio",
+        CONF_SOURCE_NAME.format(2): "Cambridge",
+    }
+    z11 = _create_test_zone(hass, gw, runtime, "11", "media_player.zone_11")  # ON Radio S1 target
+    z12 = _create_test_zone(hass, gw, runtime, "12", "media_player.zone_12")  # OFF Radio S1 target
+    z21 = _create_test_zone(hass, gw, runtime, "21", "media_player.zone_21")  # Active stream silenced
+    for z in (z11, z12, z21):
+        z.platform.config_entry.options = opts
+
+    z11._attr_state = MediaPlayerState.ON
+    z11._attr_source = "Radio"
+    z11._confirmed_hw_source = 1
+    z11._attr_volume_level = 6 / 31.0
+
+    z12._attr_state = MediaPlayerState.OFF
+    z12._attr_source = "Radio"
+    z12._confirmed_hw_source = 1
+    z12._attr_volume_level = 8 / 31.0
+
+    z21._attr_state = MediaPlayerState.ON
+    z21._attr_source = "Cambridge"
+    z21._confirmed_hw_source = 2
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    await pool.claim("media_player.zone_21", preferred_source=2, environment="2")
+    z21._active_decoder = "media_player.dec1"
+    hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING)
+
+    prep_len = [0]
+
+    async def _mark_prep_end(*_args: Any, **_kwargs: Any) -> None:
+        prep_len[0] = len(gw.send.call_args_list)
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", side_effect=_mark_prep_end),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_11", "media_player.zone_12"),
+                media_content_id="https://cdn.example.com/order.mp3",
+                volume=0.75,
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+
+    restore_frames = [str(c.args[0]) for c in gw.send.call_args_list[prep_len[0] :]]
+    idx_vol_11 = restore_frames.index("*#16*11*#1*6##")
+    idx_vol_12 = restore_frames.index("*#16*12*#1*8##")
+    idx_off_12 = restore_frames.index("*16*13*12##")
+    idx_route_11 = restore_frames.index("*16*3*111##")
+    idx_wake_21 = restore_frames.index("*16*3*21##")
+    # Strict silent-first order: Volumes -> Power OFF -> Matrix Routing -> Wake Silenced!
+    assert idx_vol_11 < idx_off_12
+    assert idx_vol_12 < idx_off_12
+    assert idx_off_12 < idx_route_11
+    assert idx_route_11 < idx_wake_21
+    assert z11._confirmed_hw_source == 1
+    assert z12._confirmed_hw_source is None  # turned OFF in Phase 2 before Phase 3 routing!
+
+    # Also verify a failed restore route clears _confirmed_hw_source to None
+    nack_gw, nack_rt, _nack_pool, nack_coord = _make_announce_env(
+        hass,
+        future_factory=lambda cmd: _done_future(nack=(str(cmd) == "*16*3*111##")),
+    )
+    zn = _create_test_zone(hass, nack_gw, nack_rt, "11", "media_player.zone_nack")
+    zn.platform.config_entry.options = opts
+    zn._attr_state = MediaPlayerState.ON
+    zn._attr_source = "Radio"
+    zn._confirmed_hw_source = 1
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(nack_coord, "_async_wait_for_playback", AsyncMock()),
+    ):
+        await nack_coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_nack",),
+                media_content_id="https://cdn.example.com/nack_restore.mp3",
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+    assert zn._confirmed_hw_source is None
+    for z in (z11, z12, z21, zn):
+        z._cancel_auto_off()
+
+
+@pytest.mark.asyncio
+async def test_unknown_original_volume_best_effort_query_and_restore(
+    hass: HomeAssistant,
+) -> None:
+    """Targets with unknown volume_level query *#16*WHERE*1## best-effort and restore before turn_off."""
+    # Subcase A: real Future query -> delayed Dimension 1 report lands via _async_wait_volume_reports
+    gw, runtime, _pool, coord = _make_announce_env(hass)
+    z21 = _create_test_zone(hass, gw, runtime, "21", "media_player.zone_21")
+    z22 = _create_test_zone(hass, gw, runtime, "22", "media_player.zone_22")
+    z21._attr_state = MediaPlayerState.OFF
+    z21._attr_volume_level = None
+    z22._attr_state = MediaPlayerState.OFF
+    z22._attr_volume_level = None
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+
+    def _wake_sets_z22(cmd: Any) -> asyncio.Future[float]:
+        # Simulate z22 reporting its volume during wake BEFORE status query even runs!
+        if str(cmd) == "*16*3*22##":
+            z22._attr_volume_level = 12 / 31.0
+        return _done_future()
+
+    gw.send = AsyncMock(side_effect=_wake_sets_z22)
+
+    prep_len = [0]
+
+    async def _mark_prep(*_args: Any, **_kwargs: Any) -> None:
+        prep_len[0] = len(gw.send.call_args_list)
+
+    async def _status_req(cmd: Any) -> asyncio.Future[float]:
+        assert str(cmd) == "*#16*21*1##"
+        # Fire Dimension 1 volume report AFTER query future resolves so _async_wait_volume_reports catches it
+        def _deliver_vol() -> None:
+            z21.handle_event(OWNSoundEvent.parse("*#16*21*1*9##"))
+            hass.states.async_set(
+                "media_player.zone_21",
+                MediaPlayerState.ON,
+                {"volume_level": 9 / 31.0},
+            )
+
+        hass.loop.call_later(0.05, _deliver_vol)
+        return _done_future()
+
+    gw.send_status_request = AsyncMock(side_effect=_status_req)
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", side_effect=_mark_prep),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_21", "media_player.zone_22"),
+                media_content_id="https://cdn.example.com/vol_q.mp3",
+                volume=0.75,
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+
+    # z22 was NOT queried (already reported during wake); z21 WAS queried once!
+    gw.send_status_request.assert_awaited_once()
+    restore_frames = [str(c.args[0]) for c in gw.send.call_args_list[prep_len[0] :]]
+    assert restore_frames.index("*#16*21*#1*9##") < restore_frames.index("*16*13*21##")
+    assert restore_frames.index("*#16*22*#1*12##") < restore_frames.index("*16*13*22##")
+    assert z21._attr_volume_level == pytest.approx(9 / 31.0)
+    assert z22._attr_volume_level == pytest.approx(12 / 31.0)
+    assert z21._attr_state == MediaPlayerState.OFF
+    assert z22._attr_state == MediaPlayerState.OFF
+
+    # Subcase B: WHO=22 offline NACK + timeout + send_status_request error are non-fatal
+    gw2, rt2, _p2, coord2 = _make_announce_env(hass)
+    z31 = _create_test_zone(hass, gw2, rt2, "31", "media_player.zone_31")
+    z31._attr_state = MediaPlayerState.OFF
+    z31._attr_volume_level = None
+    never_q: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    gw2.send_status_request = AsyncMock(return_value=never_q)
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_VOLUME_QUERY_TIMEOUT", 0.01),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord2, "_async_wait_for_playback", AsyncMock()),
+    ):
+        await coord2.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_31",),
+                media_content_id="https://cdn.example.com/vol_to.mp3",
+                volume=0.6,
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+    assert never_q.cancelled()
+
+    # Subcase C: preceding bus future failure cancels pending query_futures
+    gw3, rt3, _p3, coord3 = _make_announce_env(
+        hass, future_factory=lambda _cmd: _done_future(nack=True)
+    )
+    z41 = _create_test_zone(hass, gw3, rt3, "41", "media_player.zone_41")
+    z41._attr_state = MediaPlayerState.OFF
+    z41._attr_volume_level = None
+    pending_q: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    gw3.send_status_request = AsyncMock(return_value=pending_q)
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+    ):
+        with pytest.raises(HomeAssistantError) as exc_q:
+            await coord3.async_announce(
+                AnnouncementRequest(
+                    target_zones=("media_player.zone_41",),
+                    media_content_id="https://cdn.example.com/vol_fail.mp3",
+                    volume=0.6,
+                    lead_in_ms=0,
+                    restore=True,
+                )
+            )
+        assert exc_q.value.translation_key == "announce_bus_unreachable"
+    assert pending_q.cancelled()
+
+    # Subcase D: _async_wait_volume_reports immediate-return & timeout branches
+    z41._attr_volume_level = 0.5
+    await coord3._async_wait_volume_reports([("media_player.zone_41", z41)], timeout=0.05)
+    z41._attr_volume_level = None
+    await coord3._async_wait_volume_reports([("media_player.zone_41", z41)], timeout=0.01)
+
+    # Subcase E: restore=False with early media error before prepare_bus still turns off
+    #            co-env pending_off zone whose _pending_off_task was cancelled at snapshot time
+    gw4, rt4, _p4, coord4 = _make_announce_env(hass)
+    z51 = _create_test_zone(hass, gw4, rt4, "51", "media_player.zone_51")
+    z52 = _create_test_zone(hass, gw4, rt4, "52", "media_player.zone_52")
+    z51._attr_state = MediaPlayerState.OFF
+    z52._attr_state = MediaPlayerState.ON
+    p52 = asyncio.create_task(asyncio.sleep(60))
+    z52._pending_off_task = p52
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+
+    async def _slow_bus(*_args: Any, **_kwargs: Any) -> None:
+        await asyncio.sleep(5.0)
+
+    with (
+        patch.object(coord4, "_async_prepare_bus", side_effect=_slow_bus),
+        patch.object(
+            coord4,
+            "_async_prepare_media",
+            AsyncMock(side_effect=ServiceValidationError("bad url")),
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+    ):
+        with pytest.raises(ServiceValidationError, match="bad url"):
+            await coord4.async_announce(
+                AnnouncementRequest(
+                    target_zones=("media_player.zone_51",),
+                    media_content_id="ftp://bad/x.mp3",
+                    lead_in_ms=0,
+                    restore=False,
+                )
+            )
+    assert p52.cancelled()
+    assert "*16*13*52##" in [str(c.args[0]) for c in gw4.send.call_args_list]
+    assert z52._attr_state == MediaPlayerState.OFF
+
+
+@pytest.mark.asyncio
+async def test_three_way_parallel_prepare_and_concurrent_dual_download(
+    hass: HomeAssistant,
+) -> None:
+    """media_task, decoder_task (parallel dual wake), and bus_task overlap concurrently at t=0."""
+    gw, runtime, _pool, coord = _make_announce_env(
+        hass,
+        decoders={"media_player.hw_dec": 2},
+        companion_map={"media_player.hw_dec": "media_player.cast_dec"},
+    )
+    z11 = _create_test_zone(hass, gw, runtime, "11", "media_player.zone_11")
+    z11._attr_state = MediaPlayerState.OFF
+
+    turn_on_feat = {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.TURN_ON)}
+    hass.states.async_set("media_player.hw_dec", "standby", turn_on_feat)
+    hass.states.async_set("media_player.cast_dec", MediaPlayerState.OFF, turn_on_feat)
+
+    # Barrier events proving true concurrency:
+    # 1. Both hw_dec AND cast_dec start turn_on concurrently (neither blocks on the other)
+    # 2. bus_task queues SCS frames BEFORE decoder wake finishes
+    hw_wake_started = asyncio.Event()
+    cast_wake_started = asyncio.Event()
+    bus_send_started = asyncio.Event()
+    media_dl_started: set[str] = set()
+    both_dl_started = asyncio.Event()
+
+    async def _parallel_service(
+        domain: str, service: str, data: dict[str, Any] | None = None, **_kw: Any
+    ) -> None:
+        if domain == "media_player" and service == "turn_on" and data:
+            eid = str(data["entity_id"])
+            if eid == "media_player.hw_dec":
+                hw_wake_started.set()
+                await asyncio.wait_for(cast_wake_started.wait(), timeout=2.0)
+                await asyncio.wait_for(bus_send_started.wait(), timeout=2.0)
+                hass.states.async_set(eid, MediaPlayerState.IDLE, turn_on_feat)
+            elif eid == "media_player.cast_dec":
+                cast_wake_started.set()
+                await asyncio.wait_for(hw_wake_started.wait(), timeout=2.0)
+                await asyncio.wait_for(bus_send_started.wait(), timeout=2.0)
+                hass.states.async_set(
+                    eid,
+                    MediaPlayerState.IDLE,
+                    {**turn_on_feat, "app_id": CAST_DEFAULT_RECEIVER_APP_ID},
+                )
+
+    async def _bus_send(_cmd: Any) -> asyncio.Future[float]:
+        bus_send_started.set()
+        return _done_future()
+
+    gw.send = AsyncMock(side_effect=_bus_send)
+
+    async def _parallel_download(_hass: HomeAssistant, url: str, **_kw: Any) -> bytes:
+        media_dl_started.add(url)
+        if len(media_dl_started) == 2:
+            both_dl_started.set()
+        await asyncio.wait_for(both_dl_started.wait(), timeout=2.0)
+        return b"chime" if "chime" in url else b"main"
+
+    async def _fake_exec(*args: Any, **_kw: Any) -> MagicMock:
+        with open(args[-1], "wb") as fh:
+            fh.write(b"\xff" * 24000)
+        proc = MagicMock()
+        proc.returncode = 0
+        proc.communicate = AsyncMock(return_value=(b"", b""))
+        return proc
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce._resolve_ffmpeg_binary",
+            AsyncMock(return_value="/usr/bin/ffmpeg"),
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce._async_download_audio",
+            side_effect=_parallel_download,
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce.asyncio.create_subprocess_exec",
+            side_effect=_fake_exec,
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_parallel_service),
+        patch.object(coord, "_async_wait_for_playback", AsyncMock()),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_11",),
+                media_content_id="https://cdn.example.com/main.mp3",
+                pre_announce_url="https://cdn.example.com/chime.mp3",
+                lead_in_ms=500,
+                restore=True,
+            )
+        )
+
+    assert hw_wake_started.is_set()
+    assert cast_wake_started.is_set()
+    assert bus_send_started.is_set()
+    assert both_dl_started.is_set()
+
+
+@pytest.mark.asyncio
+async def test_confirmed_routing_skip_source_frame_skip_and_smart_relay_settle(
+    hass: HomeAssistant,
+) -> None:
+    """Bus-confirmed environments skip routing, active/fresh 10S skips source frame, and smart settle avoids double-sleep."""
+    gw, runtime, _pool, coord = _make_announce_env(hass)
+    opts = {
+        CONF_SOURCE_NAME.format(1): "Radio",
+        CONF_SOURCE_NAME.format(2): "Cambridge",
+    }
+    z21 = _create_test_zone(hass, gw, runtime, "21", "media_player.zone_21")
+    z21.platform.config_entry.options = opts
+    z21._attr_state = MediaPlayerState.OFF
+    z21._attr_source = "Cambridge"
+    z21._confirmed_hw_source = 2
+    z21._selected_source_while_off = None
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+
+    # 1. Bus-confirmed OFF room skips BOTH *16*3*102## and *16*3*122##, AND merged 500ms lead_in absorbs 0.5s settle!
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.5),
+        patch("custom_components.myhome.media_player_announce.asyncio.sleep", AsyncMock()) as sleep_mock,
+        patch(
+            "custom_components.myhome.media_player_announce.async_merge_audio_stream",
+            AsyncMock(return_value=(b"\xff" * 24000, 1.0)),
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", AsyncMock()),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_21",),
+                media_content_id="https://cdn.example.com/fast.mp3",
+                lead_in_ms=500,
+                restore=True,
+            )
+        )
+    sent1 = [str(c.args[0]) for c in gw.send.call_args_list]
+    assert "*16*3*102##" not in sent1
+    assert "*16*3*122##" not in sent1
+    # lead_in_ms=500 fully covered DEFAULT_RELAY_SETTLE_DELAY=0.5 -> ZERO blind settle sleep!
+    sleep_mock.assert_not_awaited()
+
+    # 2. _selected_source_while_off forces routing, while fresh routing_recent["*16*3*102##"] skips *16*3*102##!
+    gw.send.reset_mock()
+    z21._attr_state = MediaPlayerState.OFF
+    z21._attr_source = "Cambridge"
+    z21._confirmed_hw_source = 2
+    z21._selected_source_while_off = 1
+    runtime.routing_recent["*16*3*102##"] = time.monotonic()
+
+    # Make wake/route futures resolve with a timestamp 0.6s in the past (simulating trailing volume writes)
+    def _old_ts_future(_cmd: Any) -> asyncio.Future[float]:
+        fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+        fut.set_result(time.monotonic() - 0.6)
+        return fut
+
+    gw.send = AsyncMock(side_effect=_old_ts_future)
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.5),
+        patch("custom_components.myhome.media_player_announce.asyncio.sleep", AsyncMock()) as sleep_mock2,
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", AsyncMock()),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_21",),
+                media_content_id="https://cdn.example.com/fast2.mp3",
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+    sent2 = [str(c.args[0]) for c in gw.send.call_args_list]
+    assert "*16*3*102##" not in sent2  # skipped because fresh in routing_recent!
+    assert "*16*3*122##" in sent2  # routed because selected_source_while_off was set!
+    # 0.6s already elapsed since wake/route ACK -> remaining_settle == 0 -> ZERO blind sleep!
+    sleep_mock2.assert_not_awaited()
+
+    # 3. Non-Future gateway mock still returns monotonic timestamp when woke_or_routed=True,
+    #    and already-ON confirmed room returns None (zero sleep!)
+    gw.send = AsyncMock(return_value=None)
+    z21._attr_state = MediaPlayerState.OFF
+    z21._confirmed_hw_source = None
+    z21._selected_source_while_off = None
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.2),
+        patch("custom_components.myhome.media_player_announce.asyncio.sleep", AsyncMock()) as sleep_mock3,
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", AsyncMock()),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_21",),
+                media_content_id="https://cdn.example.com/non_fut.mp3",
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+    assert sleep_mock3.await_count >= 1
+    assert 0.0 < sleep_mock3.await_args_list[0].args[0] <= 0.2
+
+    z21._cancel_auto_off()
+
+
+@pytest.mark.asyncio
+async def test_announcing_guards_on_stray_silencing_bus_wake_seq_and_confirmed_source_lifecycle(
+    hass: HomeAssistant,
+) -> None:
+    """#1078+#1079 integration: _announcing guards stray silencing/fallback/wake_seq & bus-confirmed route skip."""
+    gw, runtime, pool, coord = _make_announce_env(hass)
+    opts = {
+        CONF_SOURCE_NAME.format(1): "Radio",
+        CONF_SOURCE_NAME.format(2): "Cambridge",
+    }
+    z11 = _create_test_zone(hass, gw, runtime, "11", "media_player.zone_11")
+    z21 = _create_test_zone(hass, gw, runtime, "21", "media_player.zone_21")
+    z22 = _create_test_zone(hass, gw, runtime, "22", "media_player.zone_22")
+    for z in (z11, z21, z22):
+        z.platform.config_entry.options = opts
+
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    await pool.claim("media_player.zone_11", preferred_source=2, environment="1")
+    z11._active_decoder = "media_player.dec1"
+    z11._attr_state = MediaPlayerState.ON
+    z21._attr_state = MediaPlayerState.ON
+    z21._attr_source = "Cambridge"
+    z22._attr_state = MediaPlayerState.ON
+    z22._attr_source = "Cambridge"
+
+    # 1. _should_silence_stray_zone & _schedule_displaced_fallback_off skip announcing zones
+    z21._announcing = True
+    assert (
+        z11._should_silence_stray_zone(
+            z21,
+            pool,
+            "media_player.dec1",
+            2,
+            group_ids={"media_player.zone_11"},
+            target_envs={"1"},
+            displaced_ids={"media_player.zone_21"},
+        )
+        is False
+    )
+    z11._schedule_displaced_fallback_off(pool, {"media_player.zone_21"}, source_num=2)
+    assert z21._pending_off_task is None
+    z21._announcing = False
+
+    # 2. _async_silence_stray_zones_on_source aborts when leader is announcing or decoder is borrowed
+    z11._announcing = True
+    await z11._async_silence_stray_zones_on_source(
+        pool, "media_player.dec1", 2, route=True
+    )
+    assert gw.send.call_count == 0
+    z11._announcing = False
+
+    pool.reserve_borrowed_decoder("media_player.dec1")
+    await z11._async_silence_stray_zones_on_source(
+        pool, "media_player.dec1", 2, route=True
+    )
+    assert gw.send.call_count == 0
+    pool.release_borrowed_decoder("media_player.dec1")
+
+    # Also abort cleanly mid-loop when an announcement starts while waiting on z21._teardown_lock
+    async with z21._teardown_lock:
+        silence_task = asyncio.create_task(
+            z11._async_silence_stray_zones_on_source(
+                pool, "media_player.dec1", 2, route=True
+            )
+        )
+        await asyncio.sleep(0)
+        pool.reserve_borrowed_decoder("media_player.dec1")
+    await silence_task
+    assert gw.send.call_count == 0
+    pool.release_borrowed_decoder("media_player.dec1")
+
+    # 3. WAKE_ON and routing echoes while _announcing=True MUST NOT bump _bus_wake_seq or auto-join
+    z22._attr_state = MediaPlayerState.OFF
+    z22._bus_wake_seq = 0
+    z22._announcing = True
+    z22.handle_event(OWNSoundEvent.parse("*16*3*22##"))
+    assert z22._bus_wake_seq == 0
+    z22._announcing = False
+
+    hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING)
+    z21._attr_state = MediaPlayerState.ON
+    z21._attr_source = "Radio"
+    z21._bus_wake_seq = 0
+    z21._announcing = True
+    z21.handle_event(OWNSoundEvent.parse("*16*3*122##"))
+    assert z21._bus_wake_seq == 0
+    assert pool.get_leader("media_player.zone_21") is None
+    z21._announcing = False
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+
+    # 4. Real bus routing event while ON confirms _confirmed_hw_source -> subsequent announce skips routing!
+    await pool.release("media_player.zone_11")
+    z11._active_decoder = None
+    z11._attr_state = MediaPlayerState.OFF
+    z21._attr_state = MediaPlayerState.ON
+    z21.handle_event(OWNSoundEvent.parse("*16*3*122##"))
+    assert z21._confirmed_hw_source == 2
+    z21._attr_state = MediaPlayerState.OFF
+    z22._attr_state = MediaPlayerState.OFF
+    z22._attr_source = "Cambridge"
+    z22._confirmed_hw_source = 2
+    gw.send.reset_mock()
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", AsyncMock()),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_21",),
+                media_content_id="https://cdn.example.com/bus_confirmed.mp3",
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+    sent = [str(c.args[0]) for c in gw.send.call_args_list]
+    assert "*16*3*102##" not in sent
+    assert "*16*3*122##" not in sent
+    assert z21._bus_wake_seq == 0
+
+    for z in (z11, z21, z22):
+        z._cancel_auto_off()
+
+
+@pytest.mark.asyncio
+async def test_solo_paused_unparked_detaches_pool_and_clears_active_decoder(
+    hass: HomeAssistant,
+) -> None:
+    """Solo paused_unparked room turned OFF releases decoder_id from pool and clears _active_decoder."""
+    gw, runtime, pool, coord = _make_announce_env(hass)
+    opts = {CONF_SOURCE_NAME.format(2): "Cambridge"}
+    z22 = _create_test_zone(hass, gw, runtime, "22", "media_player.zone_22")
+    z35 = _create_test_zone(hass, gw, runtime, "35", "media_player.zone_35")
+    for z in (z22, z35):
+        z.platform.config_entry.options = opts
+
+    # Subcase A: non-targeted solo paused_unparked owner (silenced in Step 1)
+    z22._attr_state = MediaPlayerState.OFF
+    z35._attr_state = MediaPlayerState.ON
+    z35._attr_source = "Cambridge"
+    z35._attr_volume_level = 9 / 31.0
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    await pool.claim("media_player.zone_35", preferred_source=2, environment="3")
+    z35._active_decoder = "media_player.dec1"
+    hass.states.async_set("media_player.dec1", MediaPlayerState.PAUSED)
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", AsyncMock()),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_22",),
+                media_content_id="https://cdn.example.com/solo_paused_other.mp3",
+                volume=0.75,
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+
+    sent_a = [str(c.args[0]) for c in gw.send.call_args_list]
+    assert "*16*13*35##" in sent_a
+    assert "*16*3*35##" not in sent_a
+    assert z35._attr_state == MediaPlayerState.OFF
+    assert z35._parked is False
+    assert z35._active_decoder is None
+    assert pool.get_decoder_owner("media_player.dec1") is None
+    assert pool.get_assignment("media_player.zone_35") is None
+
+    # Subcase B: targeted solo paused_unparked owner (restores vol before OFF & releases decoder)
+    gw.send.reset_mock()
+    z35._attr_state = MediaPlayerState.ON
+    z35._attr_source = "Cambridge"
+    z35._attr_volume_level = 10 / 31.0
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    await pool.claim("media_player.zone_35", preferred_source=2, environment="3")
+    z35._active_decoder = "media_player.dec1"
+    hass.states.async_set("media_player.dec1", MediaPlayerState.PAUSED)
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", AsyncMock()),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_35",),
+                media_content_id="https://cdn.example.com/solo_paused_target.mp3",
+                volume=0.75,
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+
+    sent_b = [str(c.args[0]) for c in gw.send.call_args_list]
+    assert sent_b.index("*#16*35*#1*10##") < sent_b.index("*16*13*35##")
+    assert z35._attr_state == MediaPlayerState.OFF
+    assert z35._parked is False
+    assert z35._active_decoder is None
+    assert pool.get_decoder_owner("media_player.dec1") is None
+    assert pool.get_assignment("media_player.zone_35") is None
+
+    for z in (z22, z35):
+        z._cancel_auto_off()
+
+
+@pytest.mark.asyncio
+async def test_multi_decoder_co_env_other_group_not_misclassified_as_stray_silent(
+    hass: HomeAssistant,
+) -> None:
+    """Co-env room owned by another playing decoder with unknown source is woken back ON."""
+    gw, runtime, pool, coord = _make_announce_env(
+        hass,
+        decoders={"media_player.dec1": 1, "media_player.dec2": 2},
+    )
+    opts = {
+        CONF_SOURCE_NAME.format(1): "Dec1",
+        CONF_SOURCE_NAME.format(2): "Dec2",
+    }
+    z11 = _create_test_zone(hass, gw, runtime, "11", "media_player.zone_11")  # OFF target, env 1
+    z12 = _create_test_zone(hass, gw, runtime, "12", "media_player.zone_12")  # Co-env owner of dec2
+    for z in (z11, z12):
+        z.platform.config_entry.options = opts
+
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    hass.states.async_set("media_player.dec2", MediaPlayerState.IDLE)
+    await pool.claim("media_player.zone_12", preferred_source=2, environment="1")
+    z12._active_decoder = "media_player.dec2"
+    z12._attr_state = MediaPlayerState.ON
+    # Simulate unknown bus source so _default_source() (1) matches dec1's decoder_source (1)!
+    z12._attr_source = None
+    hass.states.async_set("media_player.dec2", MediaPlayerState.PLAYING)
+
+    z11._attr_state = MediaPlayerState.OFF
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", AsyncMock()),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_11",),
+                media_content_id="https://cdn.example.com/other_dec_coenv.mp3",
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+
+    sent = [str(c.args[0]) for c in gw.send.call_args_list]
+    assert "*16*13*12##" in sent
+    assert "*16*3*12##" in sent
+    assert sent.index("*16*13*12##") < sent.index("*16*3*12##")
+    assert z12._attr_state == MediaPlayerState.ON
+    assert z12._active_decoder == "media_player.dec2"
+    assert pool.get_decoder_owner("media_player.dec2") == "media_player.zone_12"
+
+    for z in (z11, z12):
+        z._cancel_auto_off()
+
+
+@pytest.mark.asyncio
+async def test_parallel_prepare_bus_cancellation_still_restores_all_mutations(
+    hass: HomeAssistant,
+) -> None:
+    """Cancelling bus_task mid-await inside _async_send_frame still triggers full hardware restore."""
+    # Subcase A: cancel mid-await during set_volume(hw_vol) after silence, wake, and route
+    gw, runtime, pool, coord = _make_announce_env(hass)
+    opts = {
+        CONF_SOURCE_NAME.format(1): "Radio",
+        CONF_SOURCE_NAME.format(2): "Cambridge",
+    }
+    z11 = _create_test_zone(hass, gw, runtime, "11", "media_player.zone_11")  # OFF target
+    z21 = _create_test_zone(hass, gw, runtime, "21", "media_player.zone_21")  # Active listener
+    for z in (z11, z21):
+        z.platform.config_entry.options = opts
+
+    z11._attr_state = MediaPlayerState.OFF
+    z11._attr_source = "Radio"
+    z11._confirmed_hw_source = 1
+    z11._attr_volume_level = 10 / 31.0
+
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    await pool.claim("media_player.zone_21", preferred_source=2, environment="2")
+    z21._active_decoder = "media_player.dec1"
+    z21._attr_state = MediaPlayerState.ON
+    z21._attr_source = "Cambridge"
+    hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING)
+
+    vol_sent = asyncio.Event()
+    sent_frames: list[str] = []
+
+    async def _send_pause_on_vol(cmd: Any) -> asyncio.Future[Any]:
+        frame = str(cmd)
+        sent_frames.append(frame)
+        if frame == "*#16*11*#1*23##":
+            vol_sent.set()
+            await asyncio.sleep(60)
+        return _done_future()
+
+    gw.send = AsyncMock(side_effect=_send_pause_on_vol)
+
+    async def _fail_media_after_vol(*_a: Any, **_kw: Any) -> Any:
+        await vol_sent.wait()
+        raise HomeAssistantError("media resolution failed mid-prepare")
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch.object(coord, "_async_prepare_media", side_effect=_fail_media_after_vol),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        pytest.raises(HomeAssistantError, match="media resolution failed"),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_11",),
+                media_content_id="https://cdn.example.com/cancel_vol.mp3",
+                volume=0.75,
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+
+    vol_idx = sent_frames.index("*#16*11*#1*23##")
+    restore_frames = sent_frames[vol_idx + 1 :]
+    # Original volume 10 restored BEFORE turn_off, route restored to Radio, active z21 woken back ON!
+    assert "*#16*11*#1*10##" in restore_frames
+    assert "*16*13*11##" in restore_frames
+    assert restore_frames.index("*#16*11*#1*10##") < restore_frames.index("*16*13*11##")
+    assert "*16*3*111##" in restore_frames
+    assert "*16*3*21##" in restore_frames
+    assert z11._attr_state == MediaPlayerState.OFF
+    assert z11._attr_volume_level == pytest.approx(10 / 31.0)
+    assert z21._attr_state == MediaPlayerState.ON
+
+    # Subcase B: cancel mid-await during wake turn_on (*16*3*11##) -> z11 still powered back OFF!
+    sent_frames_b: list[str] = []
+    wake_sent = asyncio.Event()
+
+    async def _send_pause_on_wake(cmd: Any) -> asyncio.Future[Any]:
+        frame = str(cmd)
+        sent_frames_b.append(frame)
+        if frame == "*16*3*11##":
+            wake_sent.set()
+            await asyncio.sleep(60)
+        return _done_future()
+
+    gw.send = AsyncMock(side_effect=_send_pause_on_wake)
+
+    async def _fail_media_after_wake(*_a: Any, **_kw: Any) -> Any:
+        await wake_sent.wait()
+        raise HomeAssistantError("media resolution failed mid-wake")
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch.object(coord, "_async_prepare_media", side_effect=_fail_media_after_wake),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        pytest.raises(HomeAssistantError, match="media resolution failed mid-wake"),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_11",),
+                media_content_id="https://cdn.example.com/cancel_wake.mp3",
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+
+    wake_idx = sent_frames_b.index("*16*3*11##")
+    assert "*16*13*11##" in sent_frames_b[wake_idx + 1 :]
+    assert z11._attr_state == MediaPlayerState.OFF
+
+    for z in (z11, z21):
+        z._cancel_auto_off()
+
+
+@pytest.mark.asyncio
+async def test_on_target_unconfirmed_hw_source_still_routes_and_norestore_clears_wake_seq(
+    hass: HomeAssistant,
+) -> None:
+    """ON target with _confirmed_hw_source=None still emits routing; restore=False clears _bus_wake_seq."""
+    gw, runtime, pool, coord = _make_announce_env(hass)
+    opts = {
+        CONF_SOURCE_NAME.format(1): "Radio",
+        CONF_SOURCE_NAME.format(2): "Cambridge",
+    }
+    z21 = _create_test_zone(hass, gw, runtime, "21", "media_player.zone_21")
+    z22 = _create_test_zone(hass, gw, runtime, "22", "media_player.zone_22")
+    z31 = _create_test_zone(hass, gw, runtime, "31", "media_player.zone_31")
+    for z in (z21, z22, z31):
+        z.platform.config_entry.options = opts
+
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+
+    # 1. ON target z21 says source="Cambridge" but _confirmed_hw_source is None -> MUST route!
+    z21._attr_state = MediaPlayerState.ON
+    z21._attr_source = "Cambridge"
+    z21._confirmed_hw_source = None
+    z22._attr_state = MediaPlayerState.OFF
+    z22._attr_source = "Cambridge"
+    z22._confirmed_hw_source = 2
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", AsyncMock()),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_21",),
+                media_content_id="https://cdn.example.com/on_unconfirmed.mp3",
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+
+    sent1 = [str(c.args[0]) for c in gw.send.call_args_list]
+    assert "*16*3*102##" in sent1
+    assert "*16*3*122##" in sent1
+    assert z21._confirmed_hw_source == 2
+
+    # 2. Now that z21 IS bus-confirmed on source 2, announcing again while ON skips routing!
+    gw.send.reset_mock()
+    z21._attr_state = MediaPlayerState.ON
+    z21._attr_source = "Cambridge"
+    z21._confirmed_hw_source = 2
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", AsyncMock()),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_21",),
+                media_content_id="https://cdn.example.com/on_confirmed.mp3",
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+    sent2 = [str(c.args[0]) for c in gw.send.call_args_list]
+    assert "*16*3*102##" not in sent2
+    assert "*16*3*122##" not in sent2
+
+    # 3. restore=False clears _bus_wake_seq on silenced zones and non-target pending-off zones
+    gw.send.reset_mock()
+    await pool.claim("media_player.zone_31", preferred_source=2, environment="3")
+    z31._active_decoder = "media_player.dec1"
+    z31._attr_state = MediaPlayerState.ON
+    z31._attr_source = "Cambridge"
+    z31._bus_wake_seq = 7
+
+    z22._attr_state = MediaPlayerState.ON
+    z22._attr_source = "Radio"
+    z22._bus_wake_seq = 9
+    pending_z22 = asyncio.create_task(asyncio.sleep(60))
+    z22._pending_off_task = pending_z22
+
+    # Also test a pending-off non-target zone NOT in silenced_zones (e.g. pending-off in co-env
+    # where silenced_zones didn't turn it off — here z22 IS in co-env so silenced_zones handles z22;
+    # make z31 silenced via borrowed_group and add z22 pending-off via early failure? Better: put z31
+    # in borrowed_group with pending_off_task so it's in pending_off_bus if not silenced, or test both!)
+    z31_pending = asyncio.create_task(asyncio.sleep(60))
+    z31._pending_off_task = z31_pending
+    hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING)
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", AsyncMock()),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_21",),
+                media_content_id="https://cdn.example.com/norestore_seq.mp3",
+                lead_in_ms=0,
+                restore=False,
+            )
+        )
+
+    assert pending_z22.cancelled()
+    assert z31_pending.cancelled()
+    assert z22._attr_state == MediaPlayerState.OFF
+    assert z22._bus_wake_seq == 0
+    assert z31._attr_state == MediaPlayerState.OFF
+    assert z31._bus_wake_seq == 0
+
+    for z in (z21, z22, z31):
+        z._cancel_auto_off()
+
+
+@pytest.mark.asyncio
+async def test_off_co_env_sibling_not_stamped_confirmed_hw_source_on_prepare_or_restore(
+    hass: HomeAssistant,
+) -> None:
+    """OFF and silenced co-env zones never get _confirmed_hw_source stamped on prepare or restore."""
+    gw, runtime, pool, coord = _make_announce_env(hass)
+    opts = {
+        CONF_SOURCE_NAME.format(1): "Radio",
+        CONF_SOURCE_NAME.format(2): "Cambridge",
+    }
+    z21 = _create_test_zone(hass, gw, runtime, "21", "media_player.zone_21")  # ON Radio S1 target
+    z22 = _create_test_zone(hass, gw, runtime, "22", "media_player.zone_22")  # OFF co-env sibling
+    for z in (z21, z22):
+        z.platform.config_entry.options = opts
+
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    z21._attr_state = MediaPlayerState.ON
+    z21._attr_source = "Radio"
+    z21._confirmed_hw_source = 1
+    z22._attr_state = MediaPlayerState.OFF
+    z22._attr_source = "Radio"
+    z22._confirmed_hw_source = 1
+
+    # 1. Announce to z21 (ON) with restore=False: z21 gets _confirmed_hw_source=2,
+    #    while OFF co-env sibling z22 MUST clear _confirmed_hw_source to None!
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", AsyncMock()),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_21",),
+                media_content_id="https://cdn.example.com/off_sibling_1.mp3",
+                lead_in_ms=0,
+                restore=False,
+            )
+        )
+    assert z21._confirmed_hw_source == 2
+    assert z22._confirmed_hw_source is None
+
+    # 2. Next announcement targeting z22 (OFF) MUST still emit *16*3*122## so z22 does not
+    #    wake onto its stored FM Radio S1!
+    gw.send.reset_mock()
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", AsyncMock()),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_22",),
+                media_content_id="https://cdn.example.com/off_sibling_2.mp3",
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+    sent2 = [str(c.args[0]) for c in gw.send.call_args_list]
+    assert "*16*3*122##" in sent2
+    # z22 was woken ON when prepare committed _confirmed_hw_source=2, and orig_src == 2 (no Phase 3),
+    # so z22 legitimately retains _confirmed_hw_source == 2 for fast routing skip on follow-up runs!
+    assert z22._confirmed_hw_source == 2
+
+    # 3. Also verify restore=True with orig_src != decoder_source leaves OFF sibling z22 at None
+    #    while confirming ON sibling z21 back on Radio S1!
+    z21._attr_state = MediaPlayerState.ON
+    z21._attr_source = "Radio"
+    z21._confirmed_hw_source = 1
+    z22._attr_state = MediaPlayerState.OFF
+    z22._attr_source = "Radio"
+    z22._confirmed_hw_source = 1
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", AsyncMock()),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_21",),
+                media_content_id="https://cdn.example.com/off_sibling_3.mp3",
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+    assert z21._confirmed_hw_source == 1
+    assert z22._confirmed_hw_source is None
+
+    for z in (z21, z22):
+        z._cancel_auto_off()
+
+
+@pytest.mark.asyncio
+async def test_mid_step1_cancel_uniformly_parks_multi_room_paused_unparked_group(
+    hass: HomeAssistant,
+) -> None:
+    """Cancelling bus_task mid-Step-1 after silencing Room A uniformly parks both rooms in the group."""
+    gw, runtime, pool, coord = _make_announce_env(hass)
+    opts = {CONF_SOURCE_NAME.format(2): "Cambridge"}
+    z22 = _create_test_zone(hass, gw, runtime, "22", "media_player.zone_22")  # OFF target
+    z35 = _create_test_zone(hass, gw, runtime, "35", "media_player.zone_35")  # Paused leader
+    z36 = _create_test_zone(hass, gw, runtime, "36", "media_player.zone_36")  # Paused member
+    for z in (z22, z35, z36):
+        z.platform.config_entry.options = opts
+
+    z22._attr_state = MediaPlayerState.OFF
+    z35._attr_state = MediaPlayerState.ON
+    z35._attr_source = "Cambridge"
+    z36._attr_state = MediaPlayerState.ON
+    z36._attr_source = "Cambridge"
+
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    await pool.claim("media_player.zone_35", preferred_source=2, environment="3")
+    await pool.add_member("media_player.zone_35", "media_player.zone_36", environment="3")
+    z35._active_decoder = "media_player.dec1"
+    hass.states.async_set("media_player.dec1", MediaPlayerState.PAUSED)
+
+    first_silence_sent = asyncio.Event()
+    sent_frames: list[str] = []
+
+    async def _send_pause_after_first_silence(cmd: Any) -> asyncio.Future[Any]:
+        frame = str(cmd)
+        sent_frames.append(frame)
+        if frame in ("*16*13*35##", "*16*13*36##") and not first_silence_sent.is_set():
+            first_silence_sent.set()
+            await asyncio.sleep(60)
+        return _done_future()
+
+    gw.send = AsyncMock(side_effect=_send_pause_after_first_silence)
+
+    async def _fail_media_mid_step1(*_a: Any, **_kw: Any) -> Any:
+        await first_silence_sent.wait()
+        raise HomeAssistantError("media failed mid-step-1")
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch.object(coord, "_async_prepare_media", side_effect=_fail_media_mid_step1),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        pytest.raises(HomeAssistantError, match="media failed mid-step-1"),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_22",),
+                media_content_id="https://cdn.example.com/mid_step1_park.mp3",
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+
+    # Both rooms in the paused multi-room group were turned OFF and uniformly parked!
+    assert "*16*13*35##" in sent_frames
+    assert "*16*13*36##" in sent_frames
+    assert "*16*3*35##" not in sent_frames
+    assert "*16*3*36##" not in sent_frames
+    assert z35._attr_state == MediaPlayerState.OFF
+    assert z35._parked is True
+    assert z36._attr_state == MediaPlayerState.OFF
+    assert z36._parked is True
+    assert pool.get_members("media_player.zone_35") == ["media_player.zone_36"]
+
+    for z in (z22, z35, z36):
+        z._cancel_auto_off()
 
