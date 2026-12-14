@@ -42,6 +42,8 @@ export const SETTLE_MS = 800;
 /** What counts as the user touching the page, and how long this tab's own press may wait for its answer. */
 const TOUCHES = ["pointerdown", "touchstart", "mousedown", "click", "keydown"];
 const OWN_PRESS_MS = 10000;
+// How long an exit waits for Home Assistant's answer to its Stop or its cancel before it ends all the same.
+const EXIT_LIMIT_MS = 10000;
 /** A new session on the cover within this time of ours ending, this tab still on that screen, is a restart. */
 const RESTART_WINDOW_MS = 600000;
 /** The choices made on the owner's own screens that its readers need to show the same step. */
@@ -52,8 +54,8 @@ const SHARED_FLAGS = ["ackLift", "ackAscent", "ackDescent", "ackReadings", "inva
   "refineEntry", "sessionSlats", "keepTimes", "noChoice", "refineEntry"];
 /** How long a sheet takes to slide in or out (the CSS animations use the same). */
 const SHEET_MS = 220;
-/** Home Assistant keeps a session open this long for its owner at rest (IDLE_LEASE_SECONDS) when the view does not say. */
-const IDLE_LEASE_SECONDS = 1800;
+/** Home Assistant keeps a session left by its owner open this long at most (ABSENT_LEASE_SECONDS in cover_calibration.py). */
+const ABSENT_LEASE_SECONDS = 600;
 /** The positioning of a cover with no known closing time waits this long at most (seconds). */
 const HOME_FALLBACK_S = 120;
 /** After «È già chiusa, avanti» on that positioning, the session starts on a still cover this long after the press at
@@ -83,8 +85,30 @@ export class CalibrationWizard {
     this._root.dataset.theme = dark ? "dark" : "light";
   }
 
-  close() {
+  /**
+   * `ended`: the wizard's own end. Otherwise `cause`, why the tab closes it from outside (the tab's `CAUSES`, told
+   * once by `_cause`): `keep`, its own open session kept to resume; `away`, the element removed or the address on
+   * another page, with a check for a tick later of whether that was the way to another page of Home Assistant: what
+   * then follows is `EXITS`' `page` and `redraw` (`closeAway`). Whatever closes the wizard from outside while an exit is
+   * under way, that exit decides: it cancels (its Stop and its cancel waited for, a cancel sent if none was yet).
+   */
+  close({ cause = null, ended = false } = {}) {
+    const away = cause?.away ?? null;
+    // Read before anything is let go; a state that cannot be read lets go as before.
+    let state = null;
+    try { state = (away || (!ended && this._exiting)) && this._root ? this._exitState("tab") : null; } catch { state = null; }
+    const row = state ? EXITS[state] : null;
+    // Home Assistant's close before «Solo i tempi»: its own Stop (`_act`), the cover and the connection read now.
+    const homing = state === "homing" && this._local.homing ? { hass: this._context.hass, entity: this._local.homing.entity } : null;
+    // What is already on its way, for `closeAway` to wait for, never to send twice: this gateway's Stop (the ✕'s,
+    // the red one, an exit's) and the cancel of the exit under way.
+    const own = (sent) => (sent && sent.gateway === this._gateway ? sent.promise : null);
+    const stopping = own(this._stopping), hass = this._context?.hass;
+    const cancelling = this._exitCancel?.gateway === this._gateway ? this._exitCancel : null;
+    const { onExitHeld, currentHass } = this._context || {};
     clearTimeout(this._stopNoteTimer); this._stopNoteTimer = null;
+    clearTimeout(this._stopLimitTimer); this._stopLimitTimer = null;
+    this._lateS01 = null;
     clearTimeout(this._settleTimer); this._settleTimer = null;
     clearInterval(this._leaseTimer); this._leaseTimer = null;
     clearInterval(this._homeTimer); this._homeTimer = null;
@@ -96,20 +120,43 @@ export class CalibrationWizard {
     this._moreObserver?.disconnect();
     this._moreObserver = null;
     this._moreUpdate = null;
-    this._navResolve?.(true);
+    // A question still waiting: only the wizard's own end lets the panel's navigation go; closed from outside (another
+    // page, a new connection, the shell rebuilt) it is answered «Resta». Unless the user already left under it («Esci
+    // senza salvare»): that exit decides, and the panel goes where it asked (`EXITS.exiting`), at once; on the way out
+    // (`away`) a tick later, as `closeAway` tells it, only if that was not another page of Home Assistant.
+    const answer = this._navResolve;
     this._navResolve = null;
+    if (ended || state !== "exiting") answer?.(ended);
+    else if (!away) answer?.(true);
+    else if (answer) setTimeout(() => { let left = false; try { left = away(); } catch { left = false; } answer(!left); }, 0);
     this._stopping = null;
+    this._exitCancel = null;
     this._unloadGuard(false);
     this._generation++;
     this._staying = null;
-    this._dropping = null;
+    this._exiting = null;
+    this._exitDraws = false;
     clearTimeout(this._guardTimer);
     // Let go first: nothing its close may set off reads it as still this wizard's. Kept to resume (S-01's «Torna
-    // all'elenco»): no `detach`, which Home Assistant takes from the owner as leaving an ended session (`leave`).
-    const gateway = this._gateway, keep = this._keepToResume === gateway;
+    // all'elenco»): the `detach` with `keep`, which Home Assistant never takes as an end (a plain `detach` from the owner
+    // ends a session that has not moved yet, or an interrupted one: `leave`). So does every way out that keeps the
+    // session to resume («Esci e riprendi dopo», another page at rest, a redraw, a new connection): the owner absent at
+    // once, the session held at most 10 minutes unless resumed. A reader's `detach` stays (it only stops following); a
+    // session already over is let go as before.
+    const gateway = this._gateway, view = gateway?.view, owned = !!gateway && !gateway.preview && !!view && !view.read_only
+      && !["saved", "cancelled", "expired"].includes(view.phase) && !gateway.status?.expired;
+    const held = !!gateway && this._keepToResume === gateway, resumable = owned && (held || !!cause?.keep);
     this._gateway = null;
     this._keepToResume = null;
-    gateway?.close(keep ? { leave: false } : undefined);
+    if (row?.page && (gateway || homing) && !held) {
+      // The exit under way decides, on another page or not (a redraw, a new connection).
+      const left = state === "exiting" ? () => true : away;
+      const done = closeAway(gateway, { ...row, homing, away: left, stopping, cancelling, hass, follow: currentHass, resumable, view: view ?? null, limit: this._exitLimitMs ?? EXIT_LIMIT_MS });
+      // That exit still cancelling: the list holds its gateway (neither free nor resumable) until it is over, then reads
+      // it again (Home Assistant says whether the cancel went).
+      if (state === "exiting" && view?.entry_id) onExitHeld?.(view, done);
+    }
+    else gateway?.close(resumable ? { keep: true, limit: this._exitLimitMs ?? EXIT_LIMIT_MS } : undefined);
     this._closeMenu();
     this._undrag?.();
     this._undrag = null;
@@ -122,9 +169,9 @@ export class CalibrationWizard {
     this._context = null;
   }
 
-  open({ host, hass, t, covers, data, picker = null, start = "choose", item = null, session = null, onOpenCover, onRefresh, onDiscarded, onAbandoning, onAbandoned, onClose, onCancelFirst }) {
-    this.close();
-    this._context = { host, hass, t, covers, data, picker, onOpenCover, onRefresh, onDiscarded, onAbandoning, onAbandoned, onClose, onCancelFirst };
+  open({ host, hass, t, covers, data, picker = null, start = "choose", item = null, session = null, onOpenCover, onRefresh, onDiscarded, onAbandoning, onAbandoned, onExitHeld, currentHass, onClose, onCancelFirst }) {
+    this.close({ ended: true });
+    this._context = { host, hass, t, covers, data, picker, onOpenCover, onRefresh, onDiscarded, onAbandoning, onAbandoned, onExitHeld, currentHass, onClose, onCancelFirst };
     // Opened on a given cover, the choice is made; from the tab's generic button it starts empty.
     // `startStatus`, the cover's state when it was chosen, names the process (Calibra or Ricalibra) to the end.
     this._local = { stage: "choose", path: "A", scope: null, coverKey: item ? key(item) : "", coverPicked: !!item, startStatus: item?.status };
@@ -260,7 +307,7 @@ export class CalibrationWizard {
       profiles: this._profiles(), followed, followerNames: cover ? names(cover.followers, language) : "",
       // A cover named as the list shows it (never its entity id), null when Home Assistant has none.
       coverName: (id) => this._covers().find((entry) => entry.cover.entity_id === id)?.name || hass.states?.[id]?.attributes?.friendly_name || null,
-      view: gateway?.view || null, status: gateway?.status || {}, elapsed: gateway?.elapsed() ?? null, runPosition: local.run?.position ?? null, now: Date.now(),
+      view: gateway?.view || null, viewAt: gateway?.viewAt ?? null, status: gateway?.status || {}, elapsed: gateway?.elapsed() ?? null, runPosition: local.run?.position ?? null, now: Date.now(),
       preview: !!gateway?.preview, previews: this._previews, supports: (target) => gateway ? gateway.supports(target) : false,
       // A-35: the covers that can be given the profile just written, and whether Home Assistant assigns several.
       assign: local.stage === "assign" ? this._assignInfo() : null, assignable: this._gatewayData()?.capabilities?.profile_assignment !== false });
@@ -300,9 +347,12 @@ export class CalibrationWizard {
 
   _render() {
     if (!this._root) return;
-    // While the session is cancelled on the way out (`_dropSession`) the screen stays as it was: the Stop's answer
-    // (S-01) never flashes before the wizard closes. Drawn again if it stays open.
-    if (this._dropping) return;
+    // «Calibrazione in corso» open: its minutes from the view just arrived.
+    if (this._navResolve) this._navBody();
+    // While the session is cancelled on the way out without a question (`_dropSession`) the screen stays as it was:
+    // the Stop's answer (S-01) never flashes before the wizard closes. Drawn again if it stays open. An exit the user
+    // chose on screen («Esci senza salvare», «Annulla la misurazione», «Ricomincia») keeps drawing (`_exitDraws`).
+    if (this._exiting && !this._exitDraws) return;
     // While "Close without saving?" is open the screen behind it is not rebuilt: a tap meant for the
     // dialog never lands on a button that appeared under it. It is redrawn when the dialog closes.
     if (this._frame.querySelector(".wiz-dialog:not([hidden])")) { this._patch(this._screen()); return; }
@@ -489,6 +539,7 @@ export class CalibrationWizard {
 
   /** The countdowns on screen, each its time only (an element of its own). */
   _tick() {
+    if (this._navResolve) this._navBody();
     for (const notice of this._frame?.querySelectorAll(".wiz-notice[data-expires]") || []) {
       const time = notice.querySelector(".wiz-countdown-time"), value = screens.clock(Number(notice.dataset.expires) - Date.now());
       if (time && time.textContent !== value) time.textContent = value;
@@ -653,7 +704,7 @@ export class CalibrationWizard {
     // The time is an element of its own (bold, a step larger, on the text's baseline, tabular figures).
     const countdown = (notice) => {
       const [before, after = ""] = notice.countdown.template.split("{time}");
-      return `${esc(before)}<strong class="wiz-countdown-time">${esc(screens.clock(notice.countdown.expires - Date.now()))}</strong>${esc(after)}`;
+      return `${esc(before)}<strong class="wiz-countdown-time" role="timer" aria-live="off">${esc(screens.clock(notice.countdown.expires - Date.now()))}</strong>${esc(after)}`;
     };
     const markup = (list) => list.map((notice) => notice.countdown
       ? `<p class="notice wiz-notice" data-tone="${notice.tone}" data-expires="${notice.countdown.expires}" data-template="${esc(notice.countdown.template)}">${countdown(notice)}</p>`
@@ -667,7 +718,30 @@ export class CalibrationWizard {
     const notices = markup(screen.notices.filter((notice) => !(top && notice.result))) + actionNotes;
     const box = root.querySelector(".wiz-notices");
     if (box.innerHTML !== notices) box.innerHTML = notices;
-    if (top) { const first = markup(screen.notices.filter((notice) => notice.result)); if (top.innerHTML !== first) top.innerHTML = first; }
+    if (top) {
+      const first = markup(screen.notices.filter((notice) => notice.result));
+      if (top.innerHTML !== first) {
+        // The same notices, only a countdown's end moved (every view's seconds count from its own arrival): its end and
+        // its time change in place, the live region is not written again (a screen reader would read it all anew).
+        const next = document.createElement("div");
+        next.innerHTML = first;
+        const ends = (region) => [...region.querySelectorAll(".wiz-notice[data-expires]")];
+        const bare = (region) => {
+          const copy = region.cloneNode(true);
+          for (const notice of ends(copy)) { notice.removeAttribute("data-expires"); notice.querySelector(".wiz-countdown-time")?.replaceChildren(); }
+          return copy.innerHTML;
+        };
+        if (bare(top) !== bare(next)) top.innerHTML = first;
+        else {
+          const fresh = ends(next);
+          ends(top).forEach((notice, index) => {
+            notice.dataset.expires = fresh[index].dataset.expires;
+            const time = notice.querySelector(".wiz-countdown-time"), value = fresh[index].querySelector(".wiz-countdown-time")?.textContent ?? "";
+            if (time && time.textContent !== value) time.textContent = value;
+          });
+        }
+      }
+    }
     const field = root.querySelector(".wiz-field input");
     if (field) field.disabled = !!screen.field?.disabled;
     // Following another device, the content's fields and choices are read only in every way: off, out of the
@@ -849,6 +923,7 @@ export class CalibrationWizard {
 
   /** A tap the hold drops: on a held button, its press begun before the change, or a double tap within the window. */
   _heldTap(button) {
+    if (button.matches(".wiz-head .wiz-x")) return this._doubleExit();
     if (!this._guarded() || STOP_SLOT.includes(button.dataset.wiz) || !button.closest(".wiz-actions")) return false;
     const fresh = this._pressStart != null && this._pressStart >= this._guardFrom;
     const double = performance.now() - (this._lastTap ?? -Infinity) < this._guardMs;
@@ -918,22 +993,27 @@ export class CalibrationWizard {
   /** The window crossed a band: the bar takes the new layout's shape. */
   relayout() { if (this._root) this._patch(this._screen()); }
 
-  /** The dialog's Escape and the browser's Back are the ✕ (with its confirmation when a session is open). */
-  requestExit() {
+  /**
+   * The header's ✕, and what the tab makes of it: the dialog's Escape (`key`), the browser's Back, Android's back and a
+   * close by the browser. One door (`leave`), as the ✕ reads: «Chiudi» where there is nothing to discard, otherwise the
+   * exit. An Escape pressed again within the hold is dropped as a second tap on the ✕ is (`_doubleExit`).
+   */
+  requestExit({ key = false } = {}) {
     const x = this._frame?.querySelector(".wiz-head .wiz-x");
-    if (!x || this._dropping) return;
-    if (x.dataset.wiz === "close") this._closeX(); else this._exit();
+    if (!x) return;
+    if (key) {
+      if (this._doubleExit()) return;
+      this._exitTap = this._ownPress = performance.now(); this._ownAnswered = false;
+    }
+    this.leave(x.dataset.wiz === "close" ? "x-close" : "x");
   }
 
   /**
-   * The ✕ where closing asks nothing, and its Escape, Back, Android's back and a close by the browser. On S-01 of this
-   * tab's own session still open in Home Assistant, leaving without choosing cancels it, as «Annulla la misurazione»
-   * does, then the list (`_dropSession`: a cancel refused for the connection waits for it). «Torna all'elenco» alone
-   * keeps it to resume; «Ricomincia» starts over. A session this tab only follows: it only stops following.
+   * A second ✕ or Escape within the hold that follows a change of the bar (`_guard`), right after the first: one gesture,
+   * one exit (the second would leave the S-01 the first one brought). Never while the ✕ is the Stop.
    */
-  _closeX() {
-    if (this._ownInterrupted()) { this._dropSession(false); return; }
-    this._finish();
+  _doubleExit() {
+    return this._guarded() && performance.now() - (this._exitTap ?? -Infinity) < this._guardMs && !this._stopOffered();
   }
 
   /**
@@ -1064,6 +1144,9 @@ export class CalibrationWizard {
   // ---------- events ----------
 
   _keydown(event) {
+    // An exit under way, or an Escape held down (the key repeating): Escape does nothing (not even «Resta» or «Continua»
+    // on the question the first Escape opened).
+    if ((this._exiting || event.repeat) && event.key === "Escape") { event.preventDefault(); event.stopPropagation(); return; }
     if (this._menuOpen()) {
       // The ⋮ menu: Escape closes it (back on ⋮), the arrows move among its items, Tab leaves it closed.
       const items = [...this._frame.querySelectorAll(".wiz-overflow-menu .wiz-menu-item:not(:disabled)")];
@@ -1142,8 +1225,12 @@ export class CalibrationWizard {
   }
 
   _click(event) {
-    // Leaving already (`_dropSession`): nothing else is pressed meanwhile.
-    if (this._dropping) return;
+    // Leaving already (`_dropSession`): nothing else is pressed meanwhile, but the red Stop, the user's own, always.
+    if (this._exiting) {
+      const stop = event.target.closest?.("button[data-wiz]");
+      if (stop && !stop.disabled && ["stop", "misbehaved"].includes(stop.dataset.wiz)) { event.preventDefault(); this._act(stop.dataset.wiz); }
+      return;
+    }
     // A click on a confirmation's backdrop (outside its card) is "Continue the calibration".
     if (event.target.classList?.contains("wiz-dialog")) {
       if (event.target.classList.contains("wiz-nav-dialog")) this._navAnswer(false); else this._closeDialog();
@@ -1155,7 +1242,10 @@ export class CalibrationWizard {
     if (!button || button.disabled) return;
     event.preventDefault();
     if (this._heldTap(button)) return;
+    // The bar's last tap (its hold and its double tap: `_patch`, `_heldTap`); the ✕ keeps its own (`_doubleExit`), so
+    // the ✕ or Escape never holds the bar that follows them.
     if (button.closest(".wiz-actions")) this._lastTap = performance.now();
+    if (button.matches(".wiz-head .wiz-x")) this._exitTap = performance.now();
     this._ownPress = performance.now(); this._ownAnswered = false;
     // The footer's ⋮ menu; a choice in it closes it first.
     if (button.dataset.wiz === "overflow") { this._toggleMenu(); return; }
@@ -1191,16 +1281,26 @@ export class CalibrationWizard {
       return this._send("check", Number.isFinite(travel) && travel > 0 ? { direction: "closing", target_cm: travel / 2 } : {});
     }
     if (id === "steps-close") { this._closeSteps(); return; }
-    if (id === "exit") { this._exit(); return; }
+    if (id === "exit") { this.leave("x"); return; }
     if (id === "back") { this._back(); return; }
     if (id.startsWith("pick-filter:")) { local.pickFilter = id.slice(12); return this._render(); }
     // The ✕ of a confirmation shown as a sheet keeps the calibration, as «Continua la calibrazione».
     if (id === "dialog-x") { this._act(this._frame.querySelector(".wiz-nav-dialog")?.hidden === false ? "nav-stay" : "stay"); return; }
     if (id === "stay") { this._closeDialog(); return; }
     if (id === "nav-stay") { this._navAnswer(false); return; }
-    if (id === "nav-later") { this._navAnswer(true); return; }
+    if (id === "nav-later") {
+      // The panel moves on, the session left open to resume. A change that keeps the tab in view (a filter) does not
+      // close the wizard: it closes here, a tick later, as the panel's own clear would.
+      const generation = this._generation;
+      // Kept to resume: the wizard sends the `detach` with `keep`, whatever closes it (`close`).
+      this._keepToResume = this._gateway;
+      this._navAnswer(true);
+      setTimeout(() => { if (generation === this._generation && this._root) this._finish(); }, 0);
+      return;
+    }
     if (id === "nav-discard") { this._navDiscard(); return; }
-    if (id === "leave") { this._leave(); return; }
+    // «Esci senza salvare»: the exit under way (`_dropSession`) until Home Assistant answers its cancel.
+    if (id === "leave") { this._dropSession(false, { draws: true }); return; }
     // «Torna all'elenco»: on S-01 of this tab's own session, the one way that keeps it to resume (from its row).
     if (id === "close") { if (this._ownInterrupted()) this._keepToResume = this._gateway; this._finish(); return; }
     // «Annulla» on a flow's first screen, before anything moved: back where it was opened (the details or the list).
@@ -1646,7 +1746,13 @@ export class CalibrationWizard {
     // Called once the gateway it serves is in place (`this._newGateway("live").start({ ...this._liveContext() })`).
     const item = this._item(), { hass, t, onRefresh, onAbandoned } = this._context, generation = this._generation, gateway = this._gateway;
     return { host: this._engineHost(), hass, t, entity: { entry_id: item.entry.entry_id, entity_id: item.cover.entity_id }, revision: item.revision,
-      onSaved: () => { if (generation === this._generation) this._saved(); },
+      onSaved: () => {
+        if (generation !== this._generation) return;
+        // An exit's cancel sent while the save was written: too late, the session ended saved. The wizard closes as the
+        // exit asked (the list reads the gateway again: `ExitCancel.discarded`), never showing the saved screen.
+        if (this._exitCancel?.gateway === gateway && gateway?.cancelling?.()) { this._finish(); return; }
+        this._saved();
+      },
       // A cancel asked to start over closes the session, not the wizard (one-shot, set by `_abortDead`). The
       // flag names the gateway it was set for, so it never swallows the cancel of a later session.
       onCancel: () => {
@@ -1928,6 +2034,11 @@ export class CalibrationWizard {
     if ((view?.step ?? null) !== local.barStep || view?.read_only) Object.assign(local, { barStep: view?.step ?? null, autoStart: null });
     this._autoNext(view);
     this._unloadGuard(this._liveOpen());
+    // The ✕ with the motor on, its Stop answered only past the wait limit: S-01 was where that ✕ was going, so the
+    // question it fell back to («Esci senza salvare?») gives way to it (its title focused, its readers told).
+    if (this._lateS01 === this._gateway && this._ownInterrupted() && this._frame?.querySelector(".wiz-dialog:not(.wiz-nav-dialog):not([hidden])")) {
+      this._closeDialog(false);
+    }
     this._render();
   }
 
@@ -2109,28 +2220,101 @@ export class CalibrationWizard {
   }
 
   /**
-   * The panel asks before it moves away from the tab (another tab, gateway, category, filter): with a live session
-   * open, "Calibration in progress" offers to stay, to leave it open and resume it later, or to cancel it. Returns
-   * null when there is nothing to ask, otherwise a promise of whether the panel may leave.
+   * The panel asks before it moves away from the tab (another tab, gateway, category, filter, link): null when there is
+   * nothing to ask, otherwise a promise of whether the panel may leave (`leave("tab")`).
    */
-  beforeLeave() {
-    if (!this._root) return null;
-    // With the motor on in a run of this tab's session, that Stop ends the whole measurement (`_stopEnds`): Stop, then
-    // the session cancelled, as by «Esci senza salvare», and the panel moves on, with nothing to resume later. So do
-    // the basic calibration's first close and this tab's start before its first view (nothing measured). Home
-    // Assistant's close before «Solo i tempi» is no
-    // session: once stopped, the panel moves on. Where a Stop keeps the measurement (the check), the red Stop first
-    // (`_stopFirst`), then «Calibrazione in corso».
-    if (this._dropping) return this._dropping;
-    if (!this._navResolve && this._dropsOnLeave()) return this._dropSession(this._stopFirst());
-    if (!this._navResolve) this._stopFirst();
+  beforeLeave() { return this._root ? this.leave("tab") : null; }
+
+  /**
+   * Every way out of the wizard, in one place. `door`: "x" (the header's ✕ where it discards, and its Escape, Back,
+   * Android's back, a close by the browser), "x-close" (the same ✕ where it reads «Chiudi»: nothing to discard) or
+   * "tab" (the panel moving away). The state is read once (`_exitState`), `EXITS` says what that door does there, and
+   * one exit at a time: while one is under way (`_exiting`) the ✕ does nothing and the panel's guard gets its promise.
+   * Returns, for "tab", null (the panel moves on) or a promise of whether it may.
+   */
+  leave(door) {
+    const state = this._exitState(door), action = EXITS[state][door === "tab" ? "tab" : "x"];
+    // The Stop the red button sends (`_stopFirst`), or the one already on its way; for the ✕ a question in view stays.
+    const stop = () => this._stopFirst({ close: door === "tab" });
+    switch (action) {
+      case "none": return null;
+      // The panel waits for the exit under way and moves on once it lets go (`_abortDead` lets it go first).
+      case "same": if (door === "tab") this._exitLeaving = true; return this._exiting;
+      case "stay": this._navAnswer(false); return null;
+      case "close": this._finish(); return null;
+      case "stop-close": stop(); this._finish(); return null;
+      case "abort": this._abortDead(); return null;
+      case "drop": return this._dropSession(false);
+      case "stop-drop": return this._dropSession(stop());
+      case "stop-ask": stop(); this._askExit(); return null;
+      case "stop-s01": {
+        // The red Stop and nothing else: S-01 follows as after that Stop (the session interrupted, not cancelled; Back
+        // stays in the wizard). A Stop Home Assistant did not take (refused, or the connection dropped meanwhile): no
+        // S-01 is coming, so the question, as at rest.
+        const stopped = stop(), gateway = this._gateway, generation = this._generation, stopping = this._stopping;
+        const still = () => generation === this._generation && this._gateway === gateway && !!this._root && !this._exiting && !this._navResolve;
+        this._closeDialog(false);
+        Promise.resolve(stopped).then(() => {
+          if (!still()) return;
+          if ((gateway.status.error || gateway.status.lost) && this._sessionOpen()) this._askExit();
+        });
+        // Home Assistant silent past the wait limit: as with the connection lost, the Stop once more, then the question
+        // (once per Stop, whatever ✕ came meanwhile).
+        if (stopping?.gateway === gateway && this._stopLimit !== stopping) {
+          this._stopLimit = stopping;
+          clearTimeout(this._stopLimitTimer);
+          const timer = this._stopLimitTimer = setTimeout(() => {
+            if (this._stopping !== stopping || !still() || !this._stopEnds()) return;
+            this._stopping = null;
+            this._stopFirst();
+            this._askExit();
+            // S-01 is where this ✕ was going: the first Stop answered late still takes it there (`_viewChanged`).
+            this._lateS01 = gateway;
+          }, this._exitLimitMs ?? EXIT_LIMIT_MS);
+          Promise.resolve(stopping.promise).finally(() => clearTimeout(timer));
+        }
+        return null;
+      }
+      case "stop-nav": stop(); return this._askNav();
+      case "nav": return this._askNav();
+      default: return null;
+    }
+  }
+
+  /**
+   * The state every way out reads (`EXITS`' rows), once, in this order: an exit under way, «Calibrazione in corso»
+   * waiting (its «Resta» for every ✕, «Chiudi» included), a «Chiudi» ✕, then the session's own state.
+   */
+  _exitState(door) {
+    if (this._exiting) return "exiting";
+    // The panel moving on again while the question waits for a session no longer open (interrupted under it: S-01):
+    // that session's own row decides (its S-01 cancelled), not the question.
+    if (this._navResolve && (door !== "tab" || this._liveOpen() || !this._ownInterrupted())) return "asking";
+    // A ✕ that reads «Chiudi» closes at once, S-01 of this tab's own session cancelled on the way.
+    if (door === "x-close") return this._ownInterrupted() ? "s01" : "closed";
+    if (this._ownInterrupted()) return "s01";
+    const ended = this._gateway && !this._gateway.preview && (this._gateway.status.expired || this._gateway.view?.reason === "expired");
+    if (ended) return "expired";
+    if (this._opening()) return "opening";
+    if (this._firstPositioning()) return "firstClose";
+    if (this._local.homing) return "homing";
+    if (this._stopEnds()) return this._gateway.status.lost ? "runLost" : "run";
+    const gateway = this._gateway, view = gateway?.view;
+    if (view?.read_only && !gateway.preview) return "reader";
+    if (gateway && !gateway.preview && view?.phase === "interrupted" && view.recoverable) return "interrupted";
+    if (!this._stops() && (STAGES_BEFORE_SESSION.includes(this._local.stage) || !this._sessionOpen())) return "free";
+    return this._stops() ? "check" : "open";
+  }
+
+  /**
+   * «Calibrazione in corso» (another tab, gateway, filter): with a live session this tab owns still open, the question
+   * (to stay, to leave it open and resume it later, or to cancel it), or the one already waiting; otherwise null.
+   */
+  _askNav() {
     if (!this._liveOpen()) return null;
     if (this._navResolve) return this._navPromise;
-    const dialog = this._frame.querySelector(".wiz-nav-dialog"), { t } = this._context;
-    // How long Home Assistant keeps it open for its owner (30 minutes at rest, 10 after a movement).
-    const seconds = this._gateway.view?.recovery_seconds;
-    const minutes = Math.max(1, Math.round((Number.isFinite(seconds) ? seconds : IDLE_LEASE_SECONDS) / 60));
-    dialog.querySelector("#wiz-nav-body").textContent = text.fill(t("wiz_T409"), { minutes, tab: t("calTabTab") });
+    const dialog = this._frame.querySelector(".wiz-nav-dialog");
+    this._navBody(dialog);
     this._closeDialog(false);
     dialog.querySelector(".wiz-dialog-x").hidden = !layout.sheets();
     dialog.hidden = false;
@@ -2138,6 +2322,22 @@ export class CalibrationWizard {
     focusOnOpen(dialog.querySelector(".wiz-dialog-card"), dialog.querySelector('[data-wiz="nav-stay"]'));
     this._navPromise = new Promise((resolve) => { this._navResolve = resolve; });
     return this._navPromise;
+  }
+
+  /**
+   * The question's body: how long Home Assistant keeps the session open if its owner leaves it now, as its view gives it
+   * (`held_if_left_seconds`: 10 minutes, never past the lease it already has) less the time since that view arrived
+   * (`viewAt`, this browser's clock only), rounded up to the minute, never under one. Kept up to date while it is open
+   * (`_tick`, a new view).
+   */
+  _navBody(dialog = this._frame?.querySelector(".wiz-nav-dialog")) {
+    const body = dialog?.querySelector("#wiz-nav-body"), gateway = this._gateway, { t } = this._context || {};
+    if (!body || !gateway || !t) return;
+    const seconds = gateway.view?.held_if_left_seconds;
+    const held = Number.isFinite(seconds) ? seconds - (Date.now() - (gateway.viewAt ?? Date.now())) / 1000 : ABSENT_LEASE_SECONDS;
+    const minutes = Math.max(1, Math.ceil(held / 60));
+    const said = text.fill(t(minutes === 1 ? "wiz_T409_one" : "wiz_T409"), { minutes, tab: t("calTabTab") });
+    if (body.textContent !== said) body.textContent = said;
   }
 
   _navAnswer(leave) {
@@ -2152,15 +2352,55 @@ export class CalibrationWizard {
     resolve?.(leave);
   }
 
-  /** "Leave without saving": Cancel must reach Home Assistant before the panel moves on. */
-  async _navDiscard() {
-    const gateway = this._gateway;
+  /**
+   * "Leave without saving": Cancel must reach Home Assistant before the panel moves on. Refused or lost, the wizard
+   * closes all the same and the panel goes where it was asked, the cancel waiting for the connection, as `_leave` does.
+   */
+  _navDiscard() {
+    const gateway = this._gateway, generation = this._generation;
     if (!gateway) { this._navAnswer(true); return; }
-    const discarded = this._discarded(gateway);
-    await gateway.cancel();
-    if (this._gateway === gateway && gateway.status.cancelPending) { this._navAnswer(false); this._render(); return; }
-    discarded();
-    this._navAnswer(true);
+    // The exit under way until the cancel is answered: the ✕ and Escape do nothing meanwhile, the red Stop still goes;
+    // the screen under the question is drawn as before. Past the limit the wizard closes too (a filter may keep the tab).
+    const exit = this._sendCancel(gateway);
+    this._exitDraws = true;
+    this._exiting = this._inTime(exit.promise, () => { this._navAnswer(true); this._finish(); }).then((answered) => {
+      if (generation === this._generation) { this._exiting = null; this._exitDraws = false; this._exitCancel = null; }
+      if (!answered) return !this._root;
+      if (exit.refused(this._gateway)) {
+        exit.queue(this._context.hass);
+        this._navAnswer(true);
+        this._finish();
+        return true;
+      }
+      exit.discarded(this._gateway);
+      this._navAnswer(true);
+      return !this._root;
+    });
+  }
+
+  /**
+   * An exit waiting for Home Assistant (its Stop, its cancel): answered within the limit (`EXIT_LIMIT_MS`), true;
+   * otherwise it ends as with the connection lost: the cancel waits for the connection (`cancelWhenBack`), and `late`
+   * takes the panel where it was going (only while this wizard still shows that session). Then false.
+   */
+  _inTime(work, late) {
+    const gateway = this._gateway, generation = this._generation;
+    let timer;
+    const limit = new Promise((resolve) => { timer = setTimeout(resolve, this._exitLimitMs ?? EXIT_LIMIT_MS, false); });
+    return Promise.race([Promise.resolve(work).then(() => true, () => true), limit]).then((answered) => {
+      clearTimeout(timer);
+      if (answered || generation !== this._generation || this._gateway !== gateway) return answered;
+      // Every exit waiting here cancels: a cancel now too (a slow connection still alive gets it: the gateway is not
+      // held until the lease ends), and once more when the connection comes back, if the session is still open.
+      if (gateway && !gateway.preview && !gateway.view?.read_only) {
+        const view = gateway.view;
+        queueCancel(this._context.hass, view, this._context.currentHass);
+        // That cancel on its way holds the gateway too (`holdExit`), as the exit's own does: no «Riprendi» meanwhile.
+        gateways.holdExit(view, gateway.close({ cancel: true }));
+      }
+      late();
+      return false;
+    });
   }
 
   /** The browser's own warning before the page closes or reloads while this tab owns an open session. */
@@ -2179,46 +2419,6 @@ export class CalibrationWizard {
     // A live start still waiting for its first view may already have created the session: leaving it asks too.
     if (this._gateway && !this._gateway.preview && !view && this._local.stage === "session" && !this._gateway.status.error) return true;
     return !!view && !["interrupted", "cancelled", "saved"].includes(view.phase) && !(view.read_only && !view.preview);
-  }
-
-  _exit() {
-    // ✕, Escape and Back with the motor on in a run of this tab's session whose Stop ends the whole measurement
-    // (`_stopEnds`): the red Stop and nothing else. S-01 («Calibrazione interrotta», with «Ricomincia» and «Esci»)
-    // follows as after that Stop; the session stays interrupted, not cancelled, and Back stays in the wizard. The basic
-    // calibration's first close (`rehoming`, nothing measured) and this tab's start still waiting for its first view
-    // (`_opening`) are cancelled without asking. Home Assistant's close before «Solo i tempi» is no session yet: once
-    // stopped the wizard closes, as the change of tab does there. Where a Stop keeps the measurement (the check), the
-    // red Stop first, then «Esci senza salvare?».
-    if (this._dropping) return;
-    // «Calibrazione in corso» waiting for its answer (the tab asked to leave): Back, Android's back and the ✕ are its
-    // «Resta», as its Escape is. Never a Stop or a second question under it.
-    if (this._navResolve) { this._navAnswer(false); return; }
-    const homing = !!this._local.homing, drop = this._opening() || this._firstPositioning(), ends = this._stopEnds();
-    // The connection lost: the Stop is sent all the same, but its S-01 cannot come; the question below lets the
-    // wizard go («Esci»: the cancel waits for the connection, `_leave`).
-    const lost = !!this._gateway?.status.lost;
-    // A question already in view stays (the Stop closes it only where S-01 follows).
-    const stopped = this._stopFirst({ close: false });
-    if (stopped && homing) { this._finish(); return; }
-    if (drop) { this._dropSession(stopped); return; }
-    if (stopped && ends && !lost) {
-      this._closeDialog(false);
-      // A Stop Home Assistant did not take (refused, or the connection dropped meanwhile): no S-01 is coming, so the
-      // question, as at rest.
-      const gateway = this._gateway, generation = this._generation;
-      Promise.resolve(stopped).then(() => {
-        if (generation !== this._generation || this._gateway !== gateway || !this._root || this._dropping || this._navResolve) return;
-        if ((gateway.status.error || gateway.status.lost) && this._sessionOpen()) this._askExit();
-      });
-      return;
-    }
-    // An interrupted session still open in Home Assistant is cancelled on the way out, not left holding the cover.
-    const view = this._gateway?.view;
-    // A reader's exit only stops following (it never cancels another device's session).
-    if (view?.read_only && !this._gateway.preview) { this._finish(); return; }
-    if (this._gateway && !this._gateway.preview && view?.phase === "interrupted" && view.recoverable) { this._abortDead(); return; }
-    if (!stopped && (STAGES_BEFORE_SESSION.includes(this._local.stage) || !this._sessionOpen())) { this._finish(); return; }
-    this._askExit();
   }
 
   /** «Esci senza salvare?» in view. */
@@ -2240,13 +2440,18 @@ export class CalibrationWizard {
    * was sent, otherwise false.
    */
   _stopFirst({ close = true } = {}) {
-    const gateway = this._gateway;
-    if (!this._root || gateway?.preview || gateway?.view?.read_only) return false;
-    if (gateway && this._stopping?.gateway === gateway) return this._stopping.promise;
-    if (!this._stopOffered()) return false;
+    if (!this._stops()) return false;
+    if (this._gateway && this._stopping?.gateway === this._gateway) return this._stopping.promise;
     // Home Assistant's close before «Solo i tempi»: its own Stop (`_act`).
     if (this._local.homing) return this._act("stop").catch(() => {});
     return this._sendStop(false, { close });
+  }
+
+  /** Whether `_stopFirst` stops: a Stop of this gateway on its way, or the red Stop on offer (never a preview's or a reader's). */
+  _stops() {
+    const gateway = this._gateway;
+    if (!this._root || gateway?.preview || gateway?.view?.read_only) return false;
+    return (!!gateway && this._stopping?.gateway === gateway) || this._stopOffered();
   }
 
   /**
@@ -2266,13 +2471,6 @@ export class CalibrationWizard {
 
   /** The red Stop on offer, enabled: the motor on (the screens' one rule, `IN_MOTION`). */
   _stopOffered() { return this._screen().actions.some((action) => action.id === "stop" && !action.disabled); }
-
-  /**
-   * Leaving the tab (another tab, gateway, filter) cancels the session without asking: this tab's start before its
-   * first view (`_opening`), its first close (`_firstPositioning`), a run whose Stop ends it (`_stopEnds`), or its
-   * session already interrupted (`_ownInterrupted`, S-01: as its «Annulla la misurazione»).
-   */
-  _dropsOnLeave() { return this._opening() || this._firstPositioning() || this._stopEnds() || this._ownInterrupted(); }
 
   /**
    * S-01 of a session this tab owns, still open in Home Assistant (it holds the gateway): leaving the tab cancels it
@@ -2295,7 +2493,7 @@ export class CalibrationWizard {
   }
 
   /** A question in view, or the session being cancelled on the way out: nothing starts by itself behind it. */
-  _held() { return !!this._dropping || !!this._navResolve || !!this._frame?.querySelector(".wiz-dialog:not([hidden])"); }
+  _held() { return !!this._exiting || !!this._navResolve || !!this._frame?.querySelector(".wiz-dialog:not([hidden])"); }
 
   /**
    * A run of a session this tab owns, with the motor on (the red Stop on offer): Home Assistant's Stop interrupts the
@@ -2324,29 +2522,34 @@ export class CalibrationWizard {
   }
 
   /**
-   * Leaving without asking (`_dropsOnLeave`): once the Stop (`stopping`) is answered, the session is cancelled as by
-   * «Esci senza salvare» (`_leave`, its refused cancel included). Returns a promise of whether the wizard is closed.
+   * Leaving without asking (`EXITS`' drops): once the Stop (`stopping`) is answered, the session is cancelled as by
+   * «Esci senza salvare» (`_leave`, its refused cancel included). The exit under way (`_exiting`) until then. Returns
+   * a promise of whether the wizard is closed.
    */
-  _dropSession(stopping) {
+  _dropSession(stopping, { draws = false } = {}) {
     const generation = this._generation;
-    this._dropping = Promise.resolve(stopping)
-      .then(() => (generation === this._generation ? this._leave() : null))
+    // «Esci senza salvare» chosen on screen: the screen keeps drawing meanwhile (`_render`), as before.
+    this._exitDraws = draws;
+    // The Stop's answer awaited within the limit (`_inTime`), then the cancel within its own (`_leave`).
+    this._exiting = this._inTime(stopping, () => this._finish())
+      .then((answered) => (answered && generation === this._generation ? this._leave() : null))
       .then(() => {
         // Still open (the cancel refused: its notice): the screen as it is now.
-        if (generation === this._generation) { this._dropping = null; this._render(); }
+        if (generation === this._generation) { this._exiting = null; this._exitDraws = false; this._exitCancel = null; this._render(); }
         return !this._root;
       });
-    return this._dropping;
+    return this._exiting;
   }
 
-  /**
-   * The session being cancelled on the way out (`_dropSession`): its promise of whether the wizard closed, otherwise
-   * null. The wizard closes by itself once it is.
-   */
-  isDropping() { return this._dropping || null; }
+  /** The exit under way (`_dropSession`): its promise of whether the wizard closed, otherwise null. */
+  exiting() { return this._exiting || null; }
+
+  /** Whether the wizard is open (not closed by an exit meanwhile). */
+  isOpen() { return !!this._root; }
 
   /** «Esci senza salvare?» closed. Never «Calibrazione in corso»: that one closes only with its answer (`_navAnswer`). */
   _closeDialog(focus = true) {
+    this._lateS01 = null;
     const dialog = this._frame?.querySelector(".wiz-dialog:not(.wiz-nav-dialog):not([hidden])");
     if (!dialog || dialog.classList.contains("is-leaving")) return;
     this._root.classList.remove("has-dialog");
@@ -2372,36 +2575,66 @@ export class CalibrationWizard {
     // free, nor resumable, while that session still lives.
     const opening = !gateway.view && !gateway.lastView && !!this._local.begun;
     if (opening) this._abandoning();
-    const discarded = opening ? () => {} : this._discarded(gateway);
     // An owner's interrupted session too (`abort` takes control first only where it must).
-    await gateway.abort();
+    const exit = this._sendCancel(gateway, { abort: true, quiet: opening });
+    if (!await this._inTime(exit.promise, () => this._finish())) return;
     // Home Assistant refused the cancel too: the wizard closes all the same, as a normal exit; the cancel
-    // stays queued and goes again when the connection returns (`cancelWhenBack`); the session expires by itself anyway.
-    if (gateway.status.cancelPending && this._gateway === gateway) {
-      gateways.cancelWhenBack(this._context.hass, gateway.view);
+    // stays queued and goes again when the connection returns; the session expires by itself anyway.
+    if (exit.refused(this._gateway)) {
+      exit.queue(this._context.hass);
       this._finish();
       return;
     }
-    if (gateway.status.cancelPending || gateway.status.error) { if (this._gateway === gateway) this._render(); return; }
-    discarded();
+    if (exit.failed()) { if (this._gateway === gateway) this._render(); return; }
+    exit.discarded(this._gateway);
   }
 
   /**
    * An interrupted session still open in Home Assistant (it holds the cover) is cancelled, taking control when
-   * this tab only reads it. `stay`: the wizard stays open (Start over); otherwise it closes once cancelled. Returns
-   * whether the session is gone.
+   * this tab only reads it. `stay`: the wizard stays open (Start over); otherwise it closes once cancelled, and for this
+   * tab's own session (S-01) also when the cancel is refused or lost with the connection: as every door of S-01 (rule 6),
+   * the cancel then waits for the connection. Returns whether the session is gone.
    */
   async _abortDead({ stay = false } = {}) {
-    const gateway = this._gateway, view = gateway?.view;
+    const gateway = this._gateway, view = gateway?.view, generation = this._generation, own = this._ownInterrupted();
     if (!gateway || gateway.preview || view?.phase !== "interrupted" || !view.recoverable) return true;
-    const discarded = this._discarded(gateway);
+    // One exit at a time: a second «Annulla la misurazione» or «Ricomincia» while one is on its way does nothing.
+    if (this._exiting) return false;
     // Staying: the view's own close after Cancel must not close the wizard. A one-shot flag, not a new generation,
     // so a refused cancel leaves every callback of this gateway alive.
     if (stay) this._staying = gateway;
-    await gateway.abort();
-    if (gateway.status.cancelPending || gateway.status.error) { if (this._staying === gateway) this._staying = null; if (this._gateway === gateway) this._render(); return false; }
-    discarded();
-    return true;
+    // Whether the panel asked to move on while this exit is under way (`leave`).
+    this._exitLeaving = false;
+    // The exit under way until Home Assistant answers the cancel (S-01's «Annulla la misurazione», «Ricomincia»): the ✕
+    // and the other ways out do nothing meanwhile, a tab asked waits for it (`same`), the screen keeps drawing.
+    const exit = this._sendCancel(gateway, { abort: true });
+    // Past the wait limit out all the same, «Ricomincia» too (the wizard closes): the cancel waiting for the connection.
+    const answer = this._inTime(exit.promise, () => this._finish());
+    let gone = false;
+    this._exitDraws = true;
+    this._exiting = answer.then((answered) => {
+      if (generation === this._generation) { this._exiting = null; this._exitDraws = false; this._exitCancel = null; }
+      if (!answered) return !this._root;
+      if (!stay && own && exit.refused(this._gateway)) {
+        exit.queue(this._context.hass);
+        this._finish();
+        return true;
+      }
+      if (exit.failed()) { if (this._staying === gateway) this._staying = null; if (this._gateway === gateway) this._render(); return false; }
+      // Only now, the cancel confirmed: the row shows the gateway free (the wizard gone meanwhile: only once Home
+      // Assistant confirmed it).
+      if (!exit.discarded(this._gateway)) return !this._root;
+      gone = true;
+      // A tab asked meanwhile: the panel may move on (the wizard closed, or on «Prima di iniziare» after «Ricomincia»).
+      return stay ? true : !this._root;
+    });
+    await this._exiting;
+    // A tab asked meanwhile waits for this exit too, and the panel moves on in its own answer, queued after this one: one
+    // turn more lets it go first, so «Ricomincia» starts nothing in a wizard it closes. A move that keeps the wizard (a
+    // filter that keeps the tab) still starts again.
+    if (this._exitLeaving) await null;
+    // Gone, and this wizard still the same one (a tab asked meanwhile closes it: «Ricomincia» then starts nothing).
+    return gone && generation === this._generation;
   }
 
   /** This tab's start being left before its first view (`_leave`): the list holds its gateway until it is cancelled. */
@@ -2410,17 +2643,113 @@ export class CalibrationWizard {
     if (entryId) this._context?.onAbandoning?.(entryId);
   }
 
-  /** Once the cancel is confirmed the list shows the gateway free at once (taken before the view closes). */
-  _discarded(gateway) {
-    const entryId = this._item()?.entry.entry_id, { onDiscarded } = this._context || {};
-    return () => { if (entryId && !gateway.preview) onDiscarded?.(entryId); };
+  /**
+   * An exit's cancel sent (`ExitCancel`): remembered while on its way (`_exitCancel`: a closing from outside waits for
+   * it, `closeAway`). Its cover and the list's `onDiscarded` taken now, before the view closes. `quiet`: the list is
+   * never told (a start left before its first view: `_abandoning` holds the gateway instead).
+   */
+  _sendCancel(gateway, { abort = false, quiet = false } = {}) {
+    const entryId = quiet ? null : this._item()?.entry.entry_id, { onDiscarded, currentHass } = this._context || {};
+    return (this._exitCancel = new ExitCancel(gateway, { abort, entryId, onDiscarded, follow: currentHass }));
   }
 
   _finish() {
     const { onClose } = this._context || {};
-    this.close();
+    this.close({ ended: true });
     onClose?.();
   }
+}
+
+/**
+ * A cancel Home Assistant has not confirmed, waiting for the connection's return (`cancelWhenBack`): the one place an
+ * exit queues it (an exit's refused cancel, an exit past its wait limit, a closing on the way to another page). It
+ * waits on the panel's connection as it is then (`follow`, read now and whenever the panel is given another one).
+ */
+function queueCancel(hass, view, follow = null) { gateways.cancelWhenBack(hass, view, follow); }
+
+/**
+ * One exit's cancel (`_sendCancel`: «Esci senza salvare» under «Calibrazione in corso» or on screen, a drop, S-01's
+ * «Annulla la misurazione»), the one owner of a cancel Home Assistant has not confirmed yet. Sent once (`abort` takes
+ * control first where it must); every way out, a closing from outside (`closeAway`) and the list go by it:
+ * - `promise`: the command's end (answered, refused or lost), for whatever waits for it;
+ * - `refused(shown)`: refused, or lost with the connection, while the wizard still shows its session (`shown`);
+ *   `failed()`: refused, lost or otherwise not done, the engine says;
+ * - `answered()`: whether Home Assistant confirmed it, also once the wizard has gone;
+ * - `queue(hass)`: it waits for the connection's return (`queueCancel`), on the panel's connection as it is then;
+ * - `discarded(shown)`: the list told at once that the gateway is free; with the wizard gone meanwhile (`shown` no
+ *   longer its gateway), only once Home Assistant confirmed it (otherwise false: the session still holds the gateway).
+ */
+class ExitCancel {
+  constructor(gateway, { abort = false, entryId = null, onDiscarded = null, follow = null } = {}) {
+    this.gateway = gateway;
+    this._entryId = entryId;
+    this._onDiscarded = onDiscarded;
+    this._follow = follow;
+    const view = gateway.view;
+    this.promise = abort ? gateway.abort() : gateway.cancel();
+    // On its way, it holds the session's gateway in every list of the page (`holdExit`): no «Riprendi», no «Calibra».
+    if (!gateway.preview) gateways.holdExit(view, this.promise);
+  }
+
+  refused(shown) { return shown === this.gateway && !!this.gateway.status.cancelPending; }
+
+  failed() { return !!this.gateway.status.cancelPending || !!this.gateway.status.error; }
+
+  answered() { return Promise.resolve(this.promise).then(() => this.gateway.cancelConfirmed?.() ?? false, () => false); }
+
+  queue(hass) { queueCancel(hass, this.gateway.view, this._follow); }
+
+  discarded(shown) {
+    if (shown !== this.gateway && this.gateway.cancelAnswered?.() !== true) return false;
+    if (this._entryId && !this.gateway.preview) this._onDiscarded?.(this._entryId);
+    return true;
+  }
+}
+
+/**
+ * The wizard closed with the panel's element removed, in a state with a `page` in `EXITS`: a tick later, `away()` tells
+ * Home Assistant's other page (that row's `page`) from the panel drawn again on its own page (its `redraw`). Returns a
+ * promise of its end (what it waited for answered, or past the limit), for the list to hold the gateway until then.
+ */
+function closeAway(gateway, { page, redraw, homing, away, stopping, cancelling, hass, follow, resumable, view, limit }) {
+  // The wizard no longer reads: no heartbeat from here on, whatever it still waits for.
+  gateway?.quiet?.();
+  // A promise of its end (whatever it waited for answered, or past the limit).
+  let ended;
+  const end = new Promise((resolve) => { ended = resolve; });
+  // A tick later: the panel's removal and the address are read once Home Assistant has done both. The `detach` of a
+  // redraw waits for that tick too, so a redraw and a way out are told apart before anything is sent.
+  setTimeout(() => {
+    // A page closed meanwhile (no address to read): as a redraw.
+    let left = false;
+    try { left = away(); } catch { left = false; }
+    if (!left) { gateway?.close(redraw === "keep" || resumable ? { keep: true, limit } : undefined); ended(); return; }
+    // An answer waited for within the limit: its value, false past it.
+    const within = (work) => {
+      let timer;
+      const limited = new Promise((resolve) => { timer = setTimeout(resolve, limit, false); });
+      return Promise.race([work, limited]).finally(() => clearTimeout(timer));
+    };
+    // The Stop already on its way, never a second one; otherwise one now (none for a row that only cancels).
+    const stop = stopping ?? (page === "drop" ? null : homing
+      ? Promise.resolve(homing.hass?.callService?.("cover", "stop_cover", { entity_id: homing.entity })) : gateway?.stop());
+    const going = within(Promise.resolve(stop).then(() => true, () => true)).then(async () => {
+      if (page === "stop") { gateway?.close(resumable ? { keep: true, limit } : undefined); return; }
+      if (!gateway) return;
+      // The cancel of the exit under way (its answer no longer reaches the wizard: kept for the connection's return
+      // all the same), or one now. Refused, lost or unanswered, it waits for the connection (`queueCancel`, which
+      // needs only Home Assistant's connection, not this panel). Then the session is let go without a `detach`.
+      // The exit's own cancel: whether Home Assistant confirmed it (`ExitCancel.answered`), queued only if not.
+      const confirmed = await within(cancelling ? cancelling.answered()
+        : gateway.cancelAway ? gateway.cancelAway() : Promise.resolve(gateway.cancel()).then(() => true, () => true));
+      if (!confirmed) queueCancel(hass, view, follow);
+      gateway.close({ leave: false });
+    }).catch(() => {}).finally(ended);
+    // A closing that cancels holds the session's gateway until it is over (`holdExit`): a list shown meanwhile (the
+    // panel shown again) offers neither «Riprendi» nor «Calibra».
+    if (page !== "stop" && gateway) gateways.holdExit(view, going);
+  }, 0);
+  return end;
 }
 
 /** «Conferma presa di controllo · 8 s» while armed, the plain label otherwise. */
@@ -2436,6 +2765,50 @@ function scrollParents(element) {
   if (page && !found.includes(page)) found.push(page);
   return found;
 }
+
+/**
+ * What each way out does (`leave`), by the state it finds (`_exitState`, read once). Columns: `x`, the header's ✕ and
+ * what stands for it (Escape, Back, Android's back, a close by the browser); `tab`, the panel moving away (another tab,
+ * gateway, filter or link); `page`, the panel left for another page of Home Assistant (`closeAway`: "stop-drop" the
+ * Stop then the cancel, "drop" the cancel, "stop" the Stop then let go, resumable; none: let go at once, resumable);
+ * `redraw`, the panel drawn again on its own page ("keep": kept to resume; none: let go). «Let go» is never a plain
+ * `detach` for this tab's own session: the `detach` with `keep`, so the session stays to resume, 10 minutes at most
+ * (`close`); a reader still detaches. Actions:
+ * - "none": nothing (an exit already under way); "same": the panel waits for that exit;
+ * - "stay": «Calibrazione in corso» answered «Resta»; "nav": that question (with a live session this tab owns still
+ *   open; otherwise the panel moves on); "stop-nav": the Stop first where the motor runs, then the same;
+ * - "close": out, nothing cancelled (a reader only stops following); "stop-close": the Stop, then out;
+ * - "drop": the session cancelled without asking, then out (`_dropSession`); "stop-drop": the Stop first;
+ * - "stop-s01": the Stop and nothing else (S-01 follows); "stop-ask": the Stop where the motor runs, then «Esci senza
+ *   salvare?»; "abort": an interrupted session cancelled, then out.
+ */
+const EXITS = {
+  // The exit under way decides for another page too: it cancels (its Stop and its cancel waited for, not sent again).
+  exiting: { x: "none", tab: "same", page: "drop" },
+  // The ✕ reads «Chiudi» (nothing to discard: an ended session, a saved one); `x` only.
+  closed: { x: "close" },
+  asking: { x: "stay", tab: "nav" },
+  // S-01 of this tab's own session, still open in Home Assistant: cancelled, as «Annulla la misurazione».
+  s01: { x: "drop", tab: "stop-drop", page: "drop", redraw: "keep" },
+  // S-06: Home Assistant ended the session (its lease over): nothing to ask, the panel moves on.
+  expired: { x: "close", tab: "none" },
+  // This tab's start before its first view; the basic calibration's first close (C-04): nothing measured yet.
+  opening: { x: "stop-drop", tab: "stop-drop" },
+  firstClose: { x: "stop-drop", tab: "stop-drop", page: "stop-drop" },
+  // Home Assistant's close before «Solo i tempi» (no session yet).
+  homing: { x: "stop-close", tab: "stop-nav", page: "stop" },
+  // The motor on in a run whose Stop ends the measurement; with the connection lost no S-01 can come.
+  run: { x: "stop-s01", tab: "stop-drop", page: "stop-drop" },
+  runLost: { x: "stop-ask", tab: "stop-drop", page: "stop-drop" },
+  reader: { x: "close", tab: "stop-nav" },
+  interrupted: { x: "abort", tab: "stop-nav" },
+  // Nothing to lose: before the session, or the session no longer open.
+  free: { x: "close", tab: "stop-nav" },
+  // The motor on in a run whose Stop keeps the measurement (the check of the model): its Stop first, the session kept.
+  check: { x: "stop-ask", tab: "stop-nav", page: "stop" },
+  // A session open at rest: the question.
+  open: { x: "stop-ask", tab: "stop-nav" },
+};
 
 /** The red actions: the emergency (Stop, filled) and abandoning a process (Cancel the measurement, Exit without saving: outlined). */
 const RED_KINDS = ["danger", "danger-outline", "stop"];

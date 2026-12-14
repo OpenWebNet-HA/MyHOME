@@ -4,7 +4,7 @@ import { JSDOM } from "jsdom";
 
 import { createFakeBackend } from "./fake-calibration.mjs";
 
-export const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "http://localhost/", pretendToBeVisual: true });
+export const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "http://localhost/myhome", pretendToBeVisual: true });
 for (const key of ["window", "document", "HTMLElement", "customElements", "CustomEvent", "Event", "KeyboardEvent", "history"]) {
   globalThis[key] = key === "window" ? dom.window : dom.window[key];
 }
@@ -12,6 +12,7 @@ dom.window.HTMLDialogElement.prototype.showModal = function () { this.open = tru
 dom.window.HTMLDialogElement.prototype.close = function () { this.open = false; };
 await import("../../custom_components/myhome/frontend/panel/myhome-panel.js");
 const { CalibrationWizard } = await import("../../custom_components/myhome/frontend/panel/panel-calibration-wizard.js");
+const gateway = await import("../../custom_components/myhome/frontend/panel/panel-calibration-gateway.js");
 
 export const tick = async (count = 4) => { for (let i = 0; i < count; i++) await new Promise((resolve) => setImmediate(resolve)); };
 // Preview stages advance on zero-delay timers.
@@ -53,7 +54,8 @@ export async function refineCover(context, entity) {
   tab._openWizard({ start: "refine", item });
   await tick();
 }
-export function reset() { document.body.replaceChildren(); window.localStorage.clear(); window.history.replaceState(null, "", "/"); }
+// A new page each time: the register of the exits that cancel starts empty (it belongs to the page, not to a panel).
+export function reset() { document.body.replaceChildren(); window.localStorage.clear(); window.history.replaceState(null, "", "/myhome"); gateway.clearExits?.(); }
 
 /** The panel on the Calibration tab, with the fake backend; preview stages advance with no delay. */
 export async function mount(options = {}) {

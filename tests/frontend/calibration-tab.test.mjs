@@ -5,7 +5,7 @@ import { JSDOM } from "jsdom";
 import { translations } from "../../custom_components/myhome/frontend/panel/panel-translations.js";
 import { PANEL_CSS_FILES, panelCss } from "./panel-css.mjs";
 
-const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "http://localhost/", pretendToBeVisual: true });
+const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "http://localhost/myhome", pretendToBeVisual: true });
 for (const key of ["window", "document", "HTMLElement", "customElements", "CustomEvent", "Event", "KeyboardEvent", "MouseEvent", "history"]) {
   globalThis[key] = key === "window" ? dom.window : dom.window[key];
 }
@@ -17,7 +17,7 @@ const { dateTimeText } = await import("../../custom_components/myhome/frontend/p
 
 const tick = async (count = 3) => { for (let i = 0; i < count; i++) await new Promise((resolve) => setImmediate(resolve)); };
 // A cover's details hold the page on every window (a test may end with them open): nothing held leaks.
-afterEach(() => { document.body.replaceChildren(); window.localStorage.clear(); window.history.replaceState(null, "", "/");
+afterEach(() => { document.body.replaceChildren(); window.localStorage.clear(); window.history.replaceState(null, "", "/myhome");
   for (const element of [document.documentElement, document.body]) { element.style.overflow = ""; element.style.overscrollBehaviorY = ""; } });
 after(() => dom.window.close());
 
@@ -1285,6 +1285,40 @@ test("a filter bar is measured again when its chips grow at the same width (text
   } finally { globalThis.ResizeObserver = original; globalThis.requestAnimationFrame = frame; }
 });
 
+// With the drop-downs the chips are not drawn (`display: none`: no size to watch): a text zoomed back smaller is seen
+// on what stays drawn, the drop-downs' labels, and the chips come back when they fit again.
+test("a filter bar with its drop-downs is measured again when their labels shrink (text zoomed back): the chips again", async () => {
+  const original = globalThis.ResizeObserver, frame = globalThis.requestAnimationFrame;
+  let deliver = null; const observed = new Set(), frames = [];
+  globalThis.ResizeObserver = class { constructor(callback) { deliver = callback; } observe(target) { observed.add(target); } unobserve(target) { observed.delete(target); } disconnect() {} };
+  globalThis.requestAnimationFrame = (callback) => { frames.push(callback); return frames.length; };
+  try {
+    const { fitBars } = await import("../../custom_components/myhome/frontend/panel/panel-calibration-layout.js?f61h");
+    const root = document.createElement("div");
+    root.innerHTML = '<div class="cal-filterbar"><div class="cal-tab-chips"><button class="cal-chip">All</button></div><div class="cal-tab-compact">'
+      + '<label class="cal-compact-sort cal-compact-filter"><span>Show</span><select></select></label>'
+      + '<label class="cal-compact-sort cal-filterbar-sort"><span class="cal-sort-short">Order</span><span class="cal-sort-long">Order by:</span><select></select></label></div></div>';
+    document.body.append(root);
+    const bar = root.firstElementChild, chips = bar.querySelector(".cal-tab-chips"), compact = bar.querySelector(".cal-tab-compact");
+    Object.defineProperty(bar, "clientWidth", { configurable: true, get: () => 640 });
+    let width = 470;
+    chips.getBoundingClientRect = () => ({ width });
+    compact.getBoundingClientRect = () => ({ width: 194 });
+    fitBars(root);
+    assert.equal(bar.classList.contains("is-chips"), false, "470 + 16 + 194 > 640: the drop-downs");
+    const labels = [...compact.querySelectorAll("label > span")];
+    assert.ok(labels.length === 3 && labels.every((label) => observed.has(label)), "the drop-downs' labels watched");
+    // The text zoomed back: a label narrower (the chips, not drawn, send nothing), the bar as wide as before.
+    width = 430;
+    deliver([{ target: labels[1] }]);
+    for (const callback of frames.splice(0)) callback();
+    assert.equal(bar.classList.contains("is-chips"), true, "measured again: the chips");
+    root.remove();
+    fitBars(document.body);
+    assert.equal(labels.some((label) => observed.has(label)), false, "let go with its bar");
+  } finally { globalThis.ResizeObserver = original; globalThis.requestAnimationFrame = frame; }
+});
+
 // The bars kept for a late web font are only those in the page: a bar gone (a tab switch, a redraw) is let go at the next
 // measure, not only when a font arrives (once the fonts are in, none may arrive again).
 test("a filter bar out of the page is let go at the next measure; one put back is measured again", async () => {
@@ -1309,6 +1343,19 @@ test("a filter bar out of the page is let go at the next measure; one put back i
   roots[0].remove(); next.remove();
   fitBars(document.body);
   assert.equal(measuredBars(), before);
+});
+
+// A tab cleared (another tab of the panel, another page, a new connection) lets its bars go at once, while its markup
+// may still be in the page: never kept for a late font until some other bar is measured.
+test("the tab cleared lets its filter bars go at once, its markup still in the page", async () => {
+  const { measuredBars } = await import("../../custom_components/myhome/frontend/panel/panel-calibration-layout.js");
+  const { panel, tab } = await mount();
+  assert.ok(tab.querySelector(".cal-filterbar"), "a filter bar drawn");
+  const kept = measuredBars(), bars = tab.querySelectorAll(".cal-filterbar").length;
+  assert.ok(kept >= bars, "measured, kept for a late font");
+  panel._calibrationTab.clear();
+  assert.ok(tab.querySelector(".cal-filterbar")?.isConnected, "its markup still in the page");
+  assert.equal(measuredBars(), kept - bars, "its bars let go at once");
 });
 
 test("the phone's details page holds the page under it like the wizard, and lets it go when it closes", async () => {

@@ -68,18 +68,21 @@ export const layout = {
  * order control and at least `BAR_GAP` px between them fit the bar's width; otherwise its two drop-downs. Measured, not
  * a container query: the chips' width depends on their labels and counts. Each bar is measured again when its width
  * changes (a ResizeObserver per bar), and when its content's does at the same width (each chip and the order control:
- * the text alone zoomed makes them wider, and chips on one line would then run under «Ordina per», which takes the taps).
+ * the text alone zoomed makes them wider, and chips on one line would then run under «Ordina per», which takes the taps;
+ * with the drop-downs, their labels: the text zoomed back makes them narrower, and the chips may fit again).
  */
 export const BAR_GAP = 16;
 const watched = new WeakSet();
 let observer = null;
 // The bars measured so far, measured again when a web font arrives late: its labels change width with it, and chips
-// measured on the fallback font could wrap (their touch bands then overlap). A bar out of the page is dropped at the
-// next measure or font (`forget`), never kept.
+// measured on the fallback font could wrap (their touch bands then overlap). A bar out of the page stays here (and
+// watched) only until the next measure or font, then is let go with everything of it (`forget`).
 const measured = new Set();
 // The content watched in each bar (its chips and its order control), by bar: redrawn chips are watched in their place.
+// With the drop-downs the chips are not drawn (no size to watch): their labels are (`span`, flex items sized by their
+// text), so a text that shrinks again brings the chips back.
 const parts = new WeakMap();
-const PARTS = ".cal-tab-chips > *, .cal-tab-compact";
+const PARTS = ".cal-tab-chips > *, .cal-tab-compact, .cal-tab-compact label > span";
 let fontsWatched = false;
 function watchFonts() {
   const fonts = globalThis.document?.fonts;
@@ -90,10 +93,13 @@ function watchFonts() {
     for (const bar of measured) fitBar(bar);
   });
 }
-/** The bars no longer in the page let go (measured and watched): one put back is measured and watched again. */
-function forget() {
+/**
+ * The bars no longer in the page let go (measured and watched), and those inside `within` (a tab cleared: its bars are
+ * let go at once, not at the next measure): one put back is measured and watched again.
+ */
+function forget(within = null) {
   for (const bar of measured) {
-    if (bar.isConnected) continue;
+    if (bar.isConnected && !within?.contains?.(bar)) continue;
     measured.delete(bar);
     observer?.unobserve?.(bar);
     for (const part of parts.get(bar) || []) observer?.unobserve?.(part);
@@ -108,6 +114,8 @@ function watchParts(bar) {
   for (const part of now) if (!before.has(part)) observer.observe(part);
   parts.set(bar, now);
 }
+/** A tab cleared: the bars inside `root` let go at once (with any already out of the page). */
+export function releaseBars(root) { forget(root); }
 /** How many bars are kept for a late font (for the tests). */
 export const measuredBars = () => measured.size;
 

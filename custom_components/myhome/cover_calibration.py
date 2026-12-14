@@ -76,10 +76,17 @@ LEASE_SECONDS = 20
 PRESENCE_SECONDS = 45
 IDLE_LEASE_SECONDS = 1800
 MOVED_LEASE_SECONDS = 600
+# A session that has not moved, without its owner (left to resume, `detach` with `keep`, or its presence lapsed), holds
+# the gateway at most this long from the moment it was left in suspension, and never past its idle lease above. A moved
+# session keeps its own lease (10 minutes from its last step), its owner present or not.
+ABSENT_LEASE_SECONDS = 600
 START_SECONDS = 10
 MAX_TRAVEL_SECONDS = 600
 STOP_QUEUE_SECONDS = 30
 TERMINAL = {"interrupted", "cancelled", "saved"}
+# A close asked while the save is being written waits for the write's end at most this long (seconds), then applies as it
+# always did: Home Assistant's shutdown, a config entry reloaded or an entity removed never wait on a write that hangs.
+SAVE_CLOSE_SECONDS = 10.0
 # The runs the bus starts after an armed command, and the phase each one times once it has.
 RUNS = {"starting_open": "opening", "starting_close": "closing", "starting_lift": "lifting"}
 RISING = {"starting_open", "opening", "starting_lift", "lifting"}
@@ -201,6 +208,11 @@ class CalibrationSession:
         # Which client started it ("wizard": the Calibration tab's wizard): a second tab opens it in the same view.
         self.origin: str | None = None
         self.attachment = uuid4().hex
+        # Who guides it (identified clients): `control` moves on each time the session is taken (a claim that changes its
+        # owner) or resumed (its owner acting from another subscription than the one that acted last, `acting`). A cancel
+        # may carry the `control` its panel knew when it decided to leave: one from before such a change is refused.
+        self.control = 0
+        self.acting: str | None = None
         # Used only when the client identifies itself (client_id).
         self.owner = client_id
         self.owner_seen = monotonic()
@@ -217,8 +229,22 @@ class CalibrationSession:
         self.lease_seconds = IDLE_LEASE_SECONDS
         self.lease_expires_at: datetime | None = None
         self.lease: asyncio.TimerHandle | None = None
+        # The last activity (`touch`), when its owner last left it (`keep`, `leave`), and the lease that holds without
+        # the owner (`watch_absence`).
+        self.touched_at = monotonic()
+        self.left_at = float("-inf")
+        self.absence: asyncio.TimerHandle | None = None
+        # The moment the owner's presence lapses, for the lists (`watch_presence`), and whether they were told it has gone.
+        self.presence: asyncio.TimerHandle | None = None
+        self.absence_told = False
         self.deadline: asyncio.TimerHandle | None = None
         self.settle: asyncio.TimerHandle | None = None
+        # While Home Assistant writes the save (`saving`): the write's end (`writing`, set once it is over), and a close
+        # asked meanwhile (`close_asked`: its reason and Stop), applied only if nothing is written (`SAVE_CLOSE_SECONDS`
+        # at most: `close_limit`).
+        self.writing: asyncio.Event | None = None
+        self.close_asked: tuple[str, bool] | None = None
+        self.close_limit: asyncio.TimerHandle | None = None
         self.reservation = CalibrationReservation(self, lambda: monotonic(), STATUS_REPLY_SECONDS)
         # When our status requests reaching this cover were sent, and when the session learnt of the run's movement
         # (see `answers_status_request`).
@@ -229,6 +255,7 @@ class CalibrationSession:
             listeners.add(self.status_requested)
         self.shutdown = hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, self._on_shutdown)
         self.touch()
+        self.watch_presence()
 
     @callback
     def _on_shutdown(self, _event: Any) -> None:
@@ -239,7 +266,9 @@ class CalibrationSession:
 
     @property
     def active(self) -> Any:
-        return self.phase not in TERMINAL
+        # A close asked while the save waits to write (`close_asked`): no longer active, so a write that has not yet
+        # checked the session under the store's lock writes nothing; one already past that check goes to its end.
+        return self.phase not in TERMINAL and self.close_asked is None
 
     def view(self) -> Any:
         return {"entry_id": self.entry_id, "entity_id": self.cover.entity_id,
@@ -259,9 +288,17 @@ class CalibrationSession:
                     "owner_present": self.present() and not self.closed,
                     "next_step": dict(self.next_step) if self.next_step else None,
                     "paused_at": self.paused_at.isoformat() if self.paused_at else None,
-                    "recovery_seconds": self.lease_seconds, "owner": False, "read_only": True,
+                    # The lease that ends the session and its true end: without its owner, the 10 minutes when they
+                    # end first (`absence_first`), otherwise the lease as always.
+                    "recovery_seconds": ABSENT_LEASE_SECONDS if self.absence_first() else self.lease_seconds,
+                    "owner": False, "read_only": True, "control": self.control,
                     "idle_expires_at": None if self.closed or self.lease_expires_at is None
-                    else self.lease_expires_at.isoformat()} if self.client_id else {}),
+                    else (dt_util.utcnow() + timedelta(seconds=max(self.absence_due() - monotonic(), 0))
+                          if self.absence_first() else self.lease_expires_at).isoformat(),
+                    # The same two times in seconds from now, for a panel whose clock is not Home Assistant's: when
+                    # the session ends as it stands, and how long it is held if its owner leaves it now.
+                    **self.seconds_left()}
+                   if self.client_id else {}),
                 # A calibration always saves into a profile: a new one, or the one the cover follows. The cover's
                 # own values (`cover`) stay for the manual overrides only.
                 "save_modes": self.save_modes(),
@@ -277,6 +314,18 @@ class CalibrationSession:
                 **({"screen": copy.deepcopy(self.shown)} if self.shown is not None else {}),
                 **({"direction": self.direction} if self.direction else {})}
 
+    def seconds_left(self) -> dict[str, float | None]:
+        """Relative times for the view, never a clock's date: `expires_in_seconds`, until the session ends as it stands
+        (its `idle_expires_at`); `held_if_left_seconds`, how long it is held if its owner leaves it now: 10 minutes
+        (`ABSENT_LEASE_SECONDS`), never past the lease it already has, whether its owner is there now or not."""
+        if self.closed or self.lease_expires_at is None:
+            return {"expires_in_seconds": None, "held_if_left_seconds": None}
+        now, lease_end = monotonic(), self.touched_at + self.lease_seconds
+        ends = self.absence_due() if self.absence_first() else lease_end
+        # Always a float to the tenth of a second (never the integer 600 or 0 that `min` and `max` may hand back).
+        return {"expires_in_seconds": round(float(max(ends - now, 0)), 1),
+                "held_if_left_seconds": round(float(max(min(ABSENT_LEASE_SECONDS, lease_end - now), 0)), 1)}
+
     def save_modes(self) -> list[str]:
         """Where a review may be saved: always a new profile; the profile the cover follows (`shared`) only from its
         source: a cover that follows a profile measured on another one, or made by hand, saves a profile of its own,
@@ -287,6 +336,14 @@ class CalibrationSession:
     def present(self) -> bool:
         """The owner sent a heartbeat or a verb recently. It never decides who may act."""
         return self.owner is not None and monotonic() - self.owner_seen < PRESENCE_SECONDS
+
+    def absent(self) -> bool:
+        """A session that has not moved, without its owner: held at most `ABSENT_LEASE_SECONDS` (`watch_absence`)."""
+        return bool(self.client_id) and not self.moved and not self.closed and not self.present()
+
+    def absence_first(self) -> bool:
+        """Without its owner, the 10 minutes end it before its idle lease does (otherwise the lease, as always)."""
+        return self.absent() and self.absence_due() < self.touched_at + self.lease_seconds
 
     def unattended(self, step: dict[str, Any], check: Callable[[], None], start: Callable[[], None]) -> bool:
         """An automatic step starts a new movement only while an identified owner is present.
@@ -373,8 +430,80 @@ class CalibrationSession:
             self.lease = self.hass.loop.call_later(LEASE_SECONDS, self.detach, self.attachment, "heartbeat_timeout")
             return
         self.lease_seconds = MOVED_LEASE_SECONDS if self.moved else IDLE_LEASE_SECONDS
+        self.touched_at = monotonic()
         self.lease_expires_at = dt_util.utcnow() + timedelta(seconds=self.lease_seconds)
         self.lease = self.hass.loop.call_later(self.lease_seconds, self.expire)
+        self.watch_absence()
+
+    def absence_due(self) -> float:
+        """When a session without its owner expires: `ABSENT_LEASE_SECONDS` after it was left in suspension.
+
+        That is the latest of its last activity (`touch`), the moment its owner left it (`left_at`: a `detach`, with
+        `keep` or not) and the moment its owner's presence lapsed (its last heartbeat, verb or claim, plus
+        `PRESENCE_SECONDS`): never at once. So the owner's return (present again) starts the count anew from its next
+        absence. Its idle lease still ends it first when that comes sooner (`absence_first`): leaving never renews it.
+        """
+        return max(self.touched_at, self.left_at, self.owner_seen + PRESENCE_SECONDS) + ABSENT_LEASE_SECONDS
+
+    def watch_absence(self) -> None:
+        """A session left in suspension holds the gateway at most `ABSENT_LEASE_SECONDS` from that moment.
+
+        After a movement the lease is that long already. Before one, the idle lease holds only while the owner is
+        present: once the owner has gone (its `detach` with `keep`, or its presence lapsed) the session expires
+        `ABSENT_LEASE_SECONDS` after it was left (`absence_due`). While the owner is present nothing can expire
+        before its presence lapses and that time runs out: looked at again then. Nothing is sent meanwhile.
+        """
+        if self.absence:
+            self.absence.cancel()
+            self.absence = None
+        if self.closed or not self.client_id or self.moved:
+            return
+        now = monotonic()
+        if self.present():
+            due = self.owner_seen + PRESENCE_SECONDS + ABSENT_LEASE_SECONDS
+        else:
+            due = self.absence_due()
+            if now >= due:
+                self.expire()
+                return
+        self.absence = self.hass.loop.call_later(max(due - now, 0), self.watch_absence)
+
+    def watch_presence(self) -> None:
+        """The lists learn when the owner's presence lapses (its last heartbeat, verb or claim + `PRESENCE_SECONDS`).
+
+        Without it their rows would say «guided by a tab» until something else made them read the session again. Set
+        again whenever the owner is seen (`seen`), moved session or not; gone with the session (`close`) or the owner
+        (a `detach`, which tells the lists itself).
+        """
+        if self.presence:
+            self.presence.cancel()
+            self.presence = None
+        if self.closed or not self.client_id or not self.present():
+            return
+        self.presence = self.hass.loop.call_later(max(self.owner_seen + PRESENCE_SECONDS - monotonic(), 0), self.presence_lapsed)
+
+    def presence_lapsed(self) -> None:
+        self.presence = None
+        if self.closed:
+            return
+        if self.present():
+            # Seen again meanwhile (the timer fired a moment early): looked at again then.
+            self.watch_presence()
+            return
+        self.absence_told = True
+        self.notify_list()
+
+    def seen(self, *, tell: bool = True) -> bool:
+        """The owner's heartbeat, verb or claim: present from now. Back after the lists were told it had gone (its
+        presence lapsed, or its `detach`), they are told it is back; `tell=False`: by the caller (a verb's own `emit`
+        tells them once). Returns whether it is back."""
+        back = self.absence_told and not self.present()
+        self.owner_seen = monotonic()
+        self.absence_told = False
+        self.watch_presence()
+        if back and tell:
+            self.notify_list()
+        return back
 
     def expire(self) -> None:
         """Hand the cover back after inactivity; write Stop only while a movement may run."""
@@ -386,6 +515,7 @@ class CalibrationSession:
             self.connection.subscriptions[self.subscription_id] = self.close
             return
         self.add_subscriber(self.connection, self.subscription_id, self.client_id, self.attachment)
+        self.acting = self.attachment
 
     def add_subscriber(self, connection: Any, subscription_id: Any, client_id: str, token: str | None = None) -> Subscriber:
         subscriber = Subscriber(connection, subscription_id, client_id, token or uuid4().hex)
@@ -421,6 +551,12 @@ class CalibrationSession:
         changed = claim and sequence == self.sequence and client_id != self.owner
         if changed:
             self.owner, self.owner_seen = client_id, monotonic()
+            # Taken: a new epoch of control, this subscription's.
+            self.control += 1
+            self.acting = subscriber.token
+            # A new owner, present: its claim's view tells the lists (`emit`).
+            self.absence_told = False
+            self.watch_presence()
             # The previous owner's screen is not the new owner's: readers wait for the new owner's first `show`.
             self.shown = None
         return subscriber, changed
@@ -439,7 +575,28 @@ class CalibrationSession:
         if not self.active or (not self.moved and self.phase in self.safe_phases):
             self.close("left", send_stop=False)
         else:
-            self.owner_seen = float("-inf")
+            self.owner_seen, self.left_at = float("-inf"), monotonic()
+            self.watch_absence()
+            self.watch_presence()
+            self.absence_told = True
+            self.notify_list()
+
+    def keep(self, subscriber: Subscriber) -> None:
+        """The owner leaves the session to resume it later (`detach` with `keep`), whatever its state: never ended here.
+
+        It stops reading and is absent at once (an automatic step pauses, the lists say «waiting»). Before a movement
+        the session expires `ABSENT_LEASE_SECONDS` after leaving unless resumed (`watch_absence`), or with its idle
+        lease if that comes first: leaving is not a step and renews no lease. A moved session keeps its lease (10
+        minutes from its last step). A reader only stops reading, as with `leave`.
+        """
+        self.drop(subscriber.token)
+        if subscriber.client_id != self.owner or self.closed:
+            return
+        self.owner_seen, self.left_at = float("-inf"), monotonic()
+        self.watch_absence()
+        self.watch_presence()
+        self.absence_told = True
+        self.notify_list()
 
     async def perform(self, subscriber: Subscriber, msg: dict[str, Any]) -> Any:
         """Who may send what, for identified clients. The verbs themselves are unchanged.
@@ -452,10 +609,15 @@ class CalibrationSession:
         owner = subscriber.client_id == self.owner
         if action == "heartbeat":
             if owner:
-                self.owner_seen = monotonic()
+                self.acts(subscriber)
+                # Its return after an absence counts for the time held without it (`absence_due`), never for the lease.
+                self.seen()
             return {**self.view(), **self.overlay(subscriber)}
         if action == "detach":
-            self.leave(subscriber)
+            if msg.get("keep"):
+                self.keep(subscriber)
+            else:
+                self.leave(subscriber)
             return {**self.view(), **self.overlay(subscriber, attached=False)}
         if action == "show":
             # L-25: the owner's screen to its readers. Not a transition: no sequence, no lease, nothing to the bus.
@@ -468,11 +630,35 @@ class CalibrationSession:
             return {**self.view(), **self.overlay(subscriber)}
         if not owner and action != "stop":
             raise ProfileError("calibration_owned")
+        if action == "cancel" and self.stale(subscriber, msg.get("control")):
+            # Decided before the session was resumed or taken (from this page or another): that cancel is not the
+            # user's latest choice. Refused as a session guided elsewhere: the panel stops trying.
+            raise ProfileError("calibration_owned")
+        back, sequence = False, self.sequence
         if owner:
-            self.owner_seen = monotonic()
-        result = await self.action(msg)
+            self.acts(subscriber)
+            back = self.seen(tell=False)
+        try:
+            result = await self.action(msg)
+        finally:
+            # Back after an absence: the lists are told once, by the verb's own transition (`emit`) or else here (a
+            # verb refused, or one that moves nothing).
+            if back and self.sequence == sequence and not self.closed:
+                self.notify_list()
         self.touch()
         return {**result, **self.overlay(subscriber)}
+
+    def acts(self, subscriber: Subscriber) -> None:
+        """The owner acts (a heartbeat or a verb) from this subscription. From another one than the one that acted last
+        (a resume: the panel drawn again, another view of the same tab), the session is guided anew: `control` moves."""
+        if subscriber.token != self.acting:
+            self.acting = subscriber.token
+            self.control += 1
+
+    def stale(self, subscriber: Subscriber, known: int | None) -> bool:
+        """A cancel that carries the `control` its panel knew is stale once the session was resumed or taken since by
+        another subscription than the one sending it. Without it (older panels, the Devices tab), never."""
+        return known is not None and known != self.control and subscriber.token != self.acting
 
     def arm_deadline(self, seconds: Any, reason: str) -> None:
         if self.deadline:
@@ -520,7 +706,15 @@ class CalibrationSession:
         self.emit()
 
     def close(self, reason: str="cancelled", *, send_stop: bool=True) -> None:
+        """End the session. While the save is under way every close waits for its end (`write_over`): written, the session
+        ends «saved» whoever asked; failed, or not yet written (`active`), the first close asked applies. Never past
+        `SAVE_CLOSE_SECONDS`."""
         if self.closed:
+            return
+        if self.writing is not None:
+            if self.close_asked is None:
+                self.close_asked = (reason, send_stop)
+                self.close_limit = self.hass.loop.call_later(SAVE_CLOSE_SECONDS, self.write_overdue)
             return
         self.closed = True
         try:
@@ -534,10 +728,35 @@ class CalibrationSession:
             self.subscribers.clear()
             if self.lease:
                 self.lease.cancel()
+            if self.absence:
+                self.absence.cancel()
+            if self.presence:
+                self.presence.cancel()
+                self.presence = None
             if self.deadline:
                 self.deadline.cancel()
             if not self.reservation.pending:
                 self.release()
+
+    def write_over(self) -> tuple[str, bool] | None:
+        """The save's write is over (written, failed, or given up on): whoever waits for it goes on. Returns the close
+        asked meanwhile, if any, for the caller to apply (or to forget, the session saved)."""
+        if self.close_limit:
+            self.close_limit.cancel()
+            self.close_limit = None
+        asked, self.close_asked = self.close_asked, None
+        if self.writing is not None:
+            self.writing.set()
+            self.writing = None
+        return asked
+
+    def write_overdue(self) -> None:
+        """The write still not over `SAVE_CLOSE_SECONDS` after a close was asked: that close applies now («cancelled»,
+        or its reason). A write that ends later changes nothing more (`action`)."""
+        self.close_limit = None
+        asked = self.write_over()
+        if asked is not None:
+            self.close(asked[0], send_stop=asked[1])
 
     def release(self) -> None:
         """Release a closed client only after its outstanding movement is bounded."""
@@ -1177,7 +1396,12 @@ class CalibrationSession:
     async def action(self, msg: dict[str, Any]) -> Any:
         action = msg["action"]
         if action == "cancel":
+            writing = self.writing
             self.close()
+            if writing is not None:
+                # The save under way: the cancel waits for the write's end. Written, the session ends «saved» (too late
+                # to cancel); failed, the cancel applies. The answer is that end.
+                await writing.wait()
             return self.view()
         if action == "stop":
             # In review the endpoints are fixed by the user's taps: Stop is still written, the
@@ -1252,13 +1476,31 @@ class CalibrationSession:
                 raise ProfileError("invalid_profile")
             self.phase = "saving"
             self.emit()
+            self.writing = asyncio.Event()
             try:
                 revision = await self.save_profiles(msg)
             except (ProfileError, vol.Invalid, OSError):
-                if self.store.calibration is self and not self.closed:
+                asked = self.write_over()
+                if asked is not None:
+                    # A close asked while it wrote applies now («cancelled», or its reason): never back to review.
+                    self.close(asked[0], send_stop=asked[1])
+                elif self.store.calibration is self and not self.closed:
                     self.phase = "review"
                     self.emit()
                 raise
+            except asyncio.CancelledError:
+                # The request gone while it wrote: a close asked meanwhile still applies. With none, the session still
+                # closes («cancelled»): never left `saving`, where nothing can go on. The store held in memory never
+                # has this write here (nothing waits between taking the written data and the save's end), so nobody
+                # is told «saved».
+                reason, send_stop = self.write_over() or ("cancelled", True)
+                self.close(reason, send_stop=send_stop)
+                raise
+            # Written: a close asked meanwhile is too late, the session ends «saved».
+            self.write_over()
+            if self.closed:
+                # Closed past `SAVE_CLOSE_SECONDS` while the write went on: everyone was told how it ended; nothing more.
+                return self.view()
             self.revision = revision
             # `saved_profile_id`: set by `save_profiles` from its own write (none for a series: one profile per cover).
             self.phase = "saved"
@@ -1560,6 +1802,10 @@ def shown_screen(value: dict[str, Any]) -> dict[str, Any]:
     vol.Optional("save_mode"): vol.In(["new", "cover", "shared"]),
     vol.Optional("confirmation"): str,
     vol.Optional("names"): vol.All([str], vol.Length(min=1, max=20)),
+    # `detach` only: the owner leaves the session to resume it later (`keep`), never ending it.
+    vol.Optional("keep"): bool,
+    # `cancel` only: the session's `control` the panel knew when it decided to leave (refused if resumed or taken since).
+    vol.Optional("control"): vol.All(int, vol.Range(min=0)),
 }))
 @require_admin
 @async_response

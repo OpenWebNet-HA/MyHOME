@@ -14,11 +14,13 @@
  * `supports(target)` and `close()`. `onChange(kind)` is called with "view", "tick" or "error".
  */
 const asset = (name) => { const url = new URL(name, import.meta.url); url.search = new URL(import.meta.url).search; return url.href; };
-const { CoverCalibration, calibrationClient, checkedCalibrationClient } = await import(asset("panel-cover-calibration.js"));
+const { CoverCalibration, calibrationClient, checkedCalibrationClient, calibrationExits } = await import(asset("panel-cover-calibration.js"));
 
 const RESUME = "myhome/cover_calibration/resume", ACTION = "myhome/cover_calibration/action";
 /** How long «Conferma presa di controllo» waits before it goes back to «Prendi il controllo». */
 export const CONFIRM_TAKE_MS = 10000;
+/** How long a `detach` with `keep` is waited for before the subscription ends all the same (`close`). */
+const KEEP_ANSWER_MS = 10000;
 /** The verbs that start a movement (Stop is shown from the moment one is sent). */
 const STARTS = ["next", "lift", "run", "open", "close", "repeat", "check", "restart"];
 /** The step a reader is looking at: what the owner shows (its screen) and Home Assistant's step and phase. */
@@ -29,8 +31,11 @@ const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * Cancel the gateway's session from the list (the row's ⋮ menu), whoever guides it: this tab takes control
  * (a claim against the sequence it read) and cancels; Home Assistant then frees the cover once nothing moves. Rejects
  * with Home Assistant's error, or `calibration_owned` when the claim did not take (the session moved on meanwhile).
+ * `still`: asked once control is taken, the cancel is sent only if it still holds. `known`: the session's `control` the
+ * caller knew when it decided to cancel (a queued cancel: when it was queued); Home Assistant refuses the cancel if the
+ * session was resumed or taken since. Without it (the row's own «Annulla la calibrazione»), sent as always.
  */
-export async function cancelSession(hass, session) {
+export async function cancelSession(hass, session, still = () => true, known = null) {
   const client_id = calibrationClient() || await checkedCalibrationClient();
   let view = null;
   const unsubscribe = await hass.connection.subscribeMessage((state) => { view = state; },
@@ -38,11 +43,126 @@ export async function cancelSession(hass, session) {
   try {
     for (let i = 0; i < 40 && !(view?.owner && !view.read_only); i++) await pause(50);
     if (!view?.owner || view.read_only) throw { code: "calibration_owned" };
+    // A queued cancel the user overtook meanwhile (`forgetCancel`): nothing sent.
+    if (!still()) return null;
     return await hass.callWS({ type: ACTION, entry_id: session.entry_id, session_id: session.session_id,
-      ...(view.attachment ? { attachment: view.attachment } : {}), action: "cancel" });
+      ...(view.attachment ? { attachment: view.attachment } : {}), action: "cancel", ...(Number.isInteger(known) ? { control: known } : {}) });
   } finally {
     Promise.resolve(unsubscribe?.()).catch(() => {});
   }
+}
+
+/**
+ * The exits that cancel, by session (`session_id`): one register for the page, which every Calibration tab reads (a
+ * tab drawn again included), so that what an exit still owes belongs to its session, never to the tab or the wizard
+ * that started it. A session's entry holds its gateway (`entryId`) and:
+ * - `holds`: the exits whose cancel is still on its way (`holdExit`), and the starts being left before their first
+ *   view (`holdAbandon`): while any, the list holds the gateway (no «Riprendi», no «Calibra»: `exitHeld`), and reads it
+ *   again once they are over (`exitOver`);
+ * - `queued`: its cancel waiting for the connection's return (`cancelWhenBack`), one per connection.
+ * A start whose session is not known yet has an entry of its own (by gateway), moved to its session's once known.
+ * An entry goes once it holds nothing.
+ */
+const exits = new Map(), overs = new Set();
+const exitOf = (session) => {
+  const id = session.session_id;
+  if (!exits.has(id)) exits.set(id, { id, entryId: session.entry_id, holds: new Set(), queued: new Map() });
+  return exits.get(id);
+};
+let unknown = 0;
+const tidy = (entry) => { if (!entry.holds.size && !entry.queued.size && exits.get(entry.id) === entry) exits.delete(entry.id); };
+const listens = (hass) => typeof hass?.connection?.addEventListener === "function";
+
+/**
+ * How long an exit holds its gateway at most: what it waits for always ends (an exit gives up on Home Assistant's
+ * answer after its own limit, 10 s for its Stop and 10 s for its cancel), but a command never answered must not hold the
+ * list for ever.
+ */
+const HOLD_LIMIT_MS = 30000;
+
+/**
+ * An exit's cancel (or the closing that sends it) on its way for this session (`done`, its end): the gateway is held
+ * until it is over, in every Calibration tab of the page (a tab drawn again included).
+ */
+export function holdExit(session, done) {
+  if (!session?.session_id || !session.entry_id) return;
+  const hold = held(exitOf(session));
+  Promise.resolve(done).catch(() => {}).then(hold.done);
+}
+
+/** One hold of a gateway in an entry of the register: let go by `done` (once), or past HOLD_LIMIT_MS. */
+function held(entry) {
+  const hold = { entry };
+  entry.holds.add(hold);
+  const timer = setTimeout(() => hold.done(), HOLD_LIMIT_MS);
+  timer?.unref?.();
+  hold.done = () => {
+    clearTimeout(timer);
+    if (!hold.entry.holds.delete(hold)) return;
+    tidy(hold.entry);
+    for (const over of overs) if (!exitHeld(over.entryId)) { overs.delete(over); over.resolve(); }
+  };
+  return hold;
+}
+
+/**
+ * A start left before its first view (`abandon`, in the engine): its gateway held as an exit's (`holdExit`), by gateway
+ * until its session is known (`known`), then by session; let go by `done` (its cancel settled, or nothing to cancel),
+ * or past HOLD_LIMIT_MS. Every view of the engine on this page goes through it (`calibrationExits.abandoning`).
+ */
+export function holdAbandon(entryId) {
+  if (!entryId) return null;
+  const hold = held(exitOf({ session_id: `start:${entryId}:${++unknown}`, entry_id: entryId }));
+  return {
+    known(session) {
+      if (!session?.session_id || hold.entry.id === session.session_id || !hold.entry.holds.has(hold)) return;
+      const from = hold.entry;
+      from.holds.delete(hold);
+      tidy(from);
+      hold.entry = exitOf(session);
+      hold.entry.holds.add(hold);
+    },
+    done() { hold.done(); },
+  };
+}
+
+/** Whether an exit that cancels still holds this gateway. */
+export function exitHeld(entryId) {
+  for (const entry of exits.values()) if (entry.entryId === entryId && entry.holds.size) return true;
+  return false;
+}
+
+/** A promise of the end of every exit that cancels on this gateway; at once when none does. */
+export function exitOver(entryId) {
+  if (!exitHeld(entryId)) return Promise.resolve();
+  return new Promise((resolve) => { overs.add({ entryId, resolve }); });
+}
+
+/**
+ * The user's latest choice wins: this tab resumes or takes the session again, so the cancel it still had queued for
+ * the connection's return is dropped before that (none is sent for it any more, one already being read included).
+ */
+export function forgetCancel(sessionId) {
+  const entry = sessionId ? exits.get(sessionId) : null;
+  for (const queued of [...(entry?.queued.values() ?? [])]) {
+    queued.dropped = true;
+    queued.drop();
+  }
+}
+
+// Every view of the engine on this page (the Devices tab's included) resumes and abandons through the register.
+calibrationExits.resuming = forgetCancel;
+calibrationExits.abandoning = holdAbandon;
+
+/**
+ * The register as a new page starts it, empty: the queued cancels dropped, the holds and their waiters let go (the
+ * tests' page, which the panel's modules outlive). The panel never calls it.
+ */
+export function clearExits() {
+  for (const entry of [...exits.values()]) for (const queued of [...entry.queued.values()]) { queued.dropped = true; queued.drop(); }
+  exits.clear();
+  for (const over of [...overs]) over.resolve();
+  overs.clear();
 }
 
 /**
@@ -51,25 +171,38 @@ export async function cancelSession(hass, session) {
  * the session is read again and, still open and still this device's (`client_owner`), cancelled (`cancelSession`);
  * dropped once it went through, the session is over, or another device took it meanwhile (its session now: never
  * claimed back from here, and nothing said, the wizard being closed). Meanwhile Home Assistant hands the cover back by
- * itself (the session's inactivity lease).
+ * itself (the session's inactivity lease). Kept in the session's entry of `exits`, once per connection.
  */
-const queuedCancels = new WeakMap();
-export function cancelWhenBack(hass, session) {
-  const connection = hass?.connection, id = session?.session_id;
-  if (!id || !session.entry_id || !session.entity_id || typeof connection?.addEventListener !== "function") return false;
-  const queued = queuedCancels.get(connection) ?? queuedCancels.set(connection, new Set()).get(connection);
-  if (queued.has(id)) return false;
+export function cancelWhenBack(hass, session, follow = null) {
+  const id = session?.session_id;
+  // The connection it waits on: the one given, or the panel's own when that is another one (`follow`, read now and at
+  // `followConnection`).
+  const current = follow?.();
+  if (listens(current) && current.connection !== hass?.connection) hass = current;
+  if (!id || !session.entry_id || !session.entity_id || !listens(hass)) return false;
+  const entry = exitOf(session);
+  if (entry.queued.has(hass.connection)) return false;
+  const queued = { hass, follow, send, drop, dropped: false };
   let sending = false;
-  const drop = () => { connection.removeEventListener?.("ready", send); queued.delete(id); };
+  function drop() {
+    queued.hass.connection.removeEventListener?.("ready", send);
+    if (entry.queued.get(queued.hass.connection) === queued) entry.queued.delete(queued.hass.connection);
+    tidy(entry);
+  }
   async function send() {
-    if (sending) return;
+    if (sending || queued.dropped) return;
     sending = true;
+    const { hass } = queued;
     try {
       const client_id = calibrationClient() || await checkedCalibrationClient();
       const live = (await hass.callWS({ type: "myhome/cover_profiles/read", entry_id: session.entry_id, entity_id: session.entity_id, client_id }))?.calibration;
+      // A session being saved: the cancel waits for the write's end (saved, it is too late; failed, it applies).
       const open = live?.session_id === id && !["saved", "cancelled", "expired"].includes(live.phase) && (live.phase !== "interrupted" || live.recoverable);
       // Only a session this device still owns: the claim in `cancelSession` would otherwise take it from its new owner.
-      if (open && live.client_owner === true) await cancelSession(hass, live);
+      // Never once the user has resumed it meanwhile (`forgetCancel`).
+      // With the session's `control` as it was when queued: resumed or taken since (from any page), Home Assistant
+      // refuses it (`calibration_owned`) and it is dropped.
+      if (open && live.client_owner === true && !queued.dropped) await cancelSession(hass, live, () => !queued.dropped, session.control);
       drop();
     } catch (error) {
       // Refused for good (the session gone, or now guided by another device): nothing left to cancel from here.
@@ -78,9 +211,29 @@ export function cancelWhenBack(hass, session) {
       sending = false;
     }
   }
-  connection.addEventListener("ready", send);
-  queued.add(id);
+  hass.connection.addEventListener("ready", send);
+  entry.queued.set(hass.connection, queued);
   return true;
+}
+
+/**
+ * Home Assistant's frontend keeps one connection for the page (it reconnects it, the same object), but should the panel
+ * be given another one, the cancels still queued wait on that one from now on (`follow`), never on a connection gone.
+ */
+export function followConnection() {
+  for (const entry of exits.values()) for (const queued of [...entry.queued.values()]) {
+    const hass = queued.follow?.(), from = queued.hass.connection;
+    if (!listens(hass) || hass.connection === from) continue;
+    from.removeEventListener?.("ready", queued.send);
+    entry.queued.delete(from);
+    // The same cancel already waits on that connection: this one goes, even if it is being sent now.
+    if (entry.queued.has(hass.connection)) { queued.dropped = true; tidy(entry); continue; }
+    queued.hass = hass;
+    hass.connection.addEventListener("ready", queued.send);
+    entry.queued.set(hass.connection, queued);
+    // A connection already up has no return to wait for: the cancel goes now.
+    if (hass.connected === true) queued.send();
+  }
 }
 
 /** The existing engine, with its DOM replaced by notifications to the wizard. */
@@ -109,7 +262,12 @@ class WizardSession extends CoverCalibration {
     if (this.error?.code === "calibration_step" && this.error.sequence != null && state?.sequence !== this.error.sequence) this.error = null;
     // The last view stays readable after the engine closes on «saved».
     this.lastView = state;
+    // When the view in use arrived, in this browser's clock: the seconds it gives count from then (`viewAt`). Set
+    // before the view is drawn (`_accept` draws it), and back as it was if the view is refused (an older sequence).
+    const viewAt = this.viewAt;
+    this.viewAt = Date.now();
     super._accept(state);
+    if (this._state !== state) this.viewAt = viewAt;
     this.onAccept?.(state);
     // Attached again (Home Assistant reconnected, or the page came back): the interruption is over.
     if (state.attached && !this._lost) this.connection = null;
@@ -155,6 +313,12 @@ export class LiveCalibrationGateway {
     // An armed «Conferma presa di controllo» goes back when the owner shows another step.
     this._engine.onAccept = (state) => {
       if (this._armed && armKey(state) !== this._armed.key) this._disarm();
+      // Back to a session it kept (`resume`): its owner present at once, as its next heartbeat would make it.
+      // Only on its first view: a reader that takes control later gets the engine's own heartbeat.
+      if (this._greet && state) {
+        this._greet = false;
+        if (state.owner && !state.read_only && state.recoverable) Promise.resolve().then(() => this._engine._perform("heartbeat"));
+      }
       // A change of owner (this tab taking control, or losing it): what this tab published before is no longer the
       // session's screen, so the next `show` is sent even if it is the same.
       const owns = !!state?.owner && !state.read_only;
@@ -187,8 +351,9 @@ export class LiveCalibrationGateway {
    * failure (no connection yet): it stays "interrupted" until the next heartbeat or the page's return.
    */
   async _verify() {
+    // The wizard gone (`quiet`): the session read stays as its exit found it, never read again.
     const engine = this._engine, state = engine._state;
-    if (!state || this._verifying || !this._base) return;
+    if (!state || this._verifying || !this._base || this._quiet) return;
     this._verifying = true;
     let alive = null;
     try {
@@ -201,7 +366,7 @@ export class LiveCalibrationGateway {
     } finally {
       this._verifying = false;
     }
-    if (engine._state !== state) return;
+    if (engine._state !== state || this._quiet) return;
     if (alive === false) { engine._expired = true; this._onChange?.("view"); }
     else if (alive) this.reconnect();
   }
@@ -212,6 +377,8 @@ export class LiveCalibrationGateway {
   get view() { return this._engine._state || null; }
   /** The last view received, kept after the session ended (the engine closes on «saved»). */
   get lastView() { return this._engine.lastView || null; }
+  /** When the view in use arrived (`Date.now()`), for the seconds it gives (`expires_in_seconds`, `held_if_left_seconds`). */
+  get viewAt() { return this._engine.viewAt ?? null; }
   get status() {
     const engine = this._engine;
     return { busy: !!engine._busy, lost: !!engine._lost, expired: !!engine._expired, error: engine.error, notice: engine.notice, connection: engine.connection,
@@ -232,15 +399,50 @@ export class LiveCalibrationGateway {
   start({ host, hass, t, entity, revision, mode, slats, keepTimes = false, home = false, onSaved, onCancel, onAbandoned }) {
     // The fine-tuning with the tape on the times already saved (`keep_times`). The basic calibration's session closes
     // the cover itself first (`home`).
-    this._base = { host, hass: wizardHass(hass, mode === "guided" ? { mode: "guided", slats: !!slats, ...(home ? { home: true } : {}) } : keepTimes ? { keep_times: true } : {}), t, entity, revision, onSaved, onCancel, onAbandoned };
+    this._base = { host, hass: this._watched(wizardHass(hass, mode === "guided" ? { mode: "guided", slats: !!slats, ...(home ? { home: true } : {}) } : keepTimes ? { keep_times: true } : {})), t, entity, revision, onSaved, onCancel, onAbandoned };
+    this._greet = false;
+    this._cancelAnswer = null;
     return this._engine.open({ ...this._base, mode, ...(mode === "geometry" ? { slats } : {}) });
   }
 
-  /** Reads the session: never a claim, never a command to the bus. */
+  /**
+   * Reads the session: never a claim, never a command to the bus. Its owner (this tab, back to a session it kept) is
+   * present again at once: a heartbeat as soon as its first view as owner arrives, not 15 s later.
+   */
   resume({ host, hass, t, entity, revision, session, onSaved, onCancel }) {
-    this._base = { host, hass, t, entity, revision, onSaved, onCancel };
+    // Resumed from here: a cancel still queued for this session is dropped first (the engine's `open`).
+    this._base = { host, hass: this._watched(hass), t, entity, revision, onSaved, onCancel };
+    this._greet = true;
+    this._cancelAnswer = null;
     return this._engine.open({ ...this._base, resume: session });
   }
+
+  /**
+   * The Home Assistant the engine talks through, telling the gateway whether each cancel it sends was confirmed
+   * (`cancelConfirmed`): an exit's cancel still answers after the wizard has gone (another page of Home Assistant).
+   */
+  _watched(hass) {
+    return new Proxy(hass, { get: (target, key) => {
+      if (key !== "callWS") { const value = Reflect.get(target, key); return typeof value === "function" ? value.bind(target) : value; }
+      return (message, ...rest) => {
+        const sent = target.callWS(message, ...rest);
+        if (message?.type === ACTION && message.action === "cancel") {
+          this._cancelSettled = null;
+          this._cancelAnswer = Promise.resolve(sent).then(() => (this._cancelSettled = true), () => (this._cancelSettled = false));
+        }
+        return sent;
+      };
+    } });
+  }
+
+  /** Whether Home Assistant confirmed the last cancel sent for this session (false when none was, refused or lost). */
+  cancelConfirmed() { return this._cancelAnswer ?? Promise.resolve(false); }
+
+  /** The same, known now: true once confirmed, false once refused or lost, null while none was answered. */
+  cancelAnswered() { return this._cancelAnswer ? this._cancelSettled ?? null : null; }
+
+  /** Whether the engine's cancel is on its way: sent, its answer not yet handled (one sent while the save is written waits for the write's end). */
+  cancelling() { return !!this._engine?._cancelling; }
 
   reconnect() { return this._engine.open({ ...this._base, claim: false, resume: this._engine._state }); }
 
@@ -253,6 +455,7 @@ export class LiveCalibrationGateway {
       return Promise.resolve();
     }
     this._disarm(false);
+    // Taken again from here: a cancel still queued for this session is dropped first (the engine's `open`).
     return engine.open({ ...this._base, claim: true, resume: engine._state });
   }
 
@@ -279,7 +482,21 @@ export class LiveCalibrationGateway {
   /** Forget a refusal once the session has moved to another phase: its values belonged to that phase. */
   clearError() { this._engine.error = null; }
   stop() { return this._engine._perform("stop"); }
-  cancel() { return this._engine._cancel(this._engine._generation); }
+  /** An exit's cancel, carrying the session's `control` as this tab knows it now (Home Assistant: `stale`). */
+  cancel() { return this._engine._cancel(this._engine._generation, this._engine._state?.control ?? null); }
+
+  /**
+   * The cancel of a wizard already gone (the panel left for another page of Home Assistant): sent as the engine sends
+   * it, straight to Home Assistant (the engine answers only a view still on the page). A promise of whether Home
+   * Assistant confirmed it (or nothing was left to cancel); false when refused or lost.
+   */
+  cancelAway() {
+    const state = this._engine._state;
+    if (!state || state.read_only || ["saved", "cancelled"].includes(state.phase)) return Promise.resolve(true);
+    return Promise.resolve(this._base.hass.callWS({ type: ACTION, entry_id: state.entry_id, session_id: state.session_id,
+      ...(state.attachment ? { attachment: state.attachment } : {}), action: "cancel",
+      ...(Number.isInteger(state.control) ? { control: state.control } : {}) })).then(() => true, () => false);
+  }
 
   /**
    * Cancel the session for good, also from a tab that only reads it (a Stop sent from another tab or device
@@ -330,8 +547,44 @@ export class LiveCalibrationGateway {
     return this._engine._perform("save", target === "profile_new" ? { save_mode: "new", name } : { save_mode: "cover" });
   }
 
-  /** `leave: false`: only stops reading (no `detach`): Home Assistant keeps the session for its owner to resume. */
-  close({ leave = true } = {}) { this._disarm(false); return this._engine.dispose({ leave }); }
+  /**
+   * The wizard has gone and no longer reads (another page of Home Assistant): its heartbeats stop at once, and the
+   * session read is never read again (`_verify`). The connection stays only for the answers still awaited (its Stop,
+   * its cancel), until `close`.
+   */
+  quiet() {
+    this._quiet = true;
+    this._greet = false;
+    clearInterval(this._engine._heartbeat);
+    this._engine._heartbeat = null;
+  }
+
+  /**
+   * `leave: false`: only stops reading (no `detach`). `keep`: this tab's own session left to resume it later: the
+   * `detach` with `keep`, which Home Assistant never takes as an end (moved or not): the owner absent at once, the
+   * session held at most `ABSENT_LEASE_SECONDS` (600 s) unless resumed; a session this tab only reads, or one over,
+   * stops being read with nothing sent. `cancel`: the session ended instead (an owner's; a reader only stops reading).
+   * With `keep` the subscription ends only once Home Assistant has answered that `detach` (or `limit` ms have passed):
+   * ended first, it would take this tab's attachment away and the `detach` would no longer find it.
+   */
+  close({ leave = true, cancel = false, keep = false, limit = KEEP_ANSWER_MS } = {}) {
+    this._disarm(false);
+    this._greet = false;
+    const engine = this._engine, state = engine._state, hass = engine._context?.hass;
+    const keeping = keep && !cancel && state?.recoverable && state.owner && !state.read_only && !["saved", "cancelled"].includes(state.phase);
+    // A cancel carries the session's `control` as this tab knows it (`cancel`).
+    if (!keeping) return engine.dispose({ leave: keep ? false : leave, cancel, control: cancel ? state?.control ?? null : null });
+    const kept = Promise.resolve(hass?.callWS({ type: ACTION, entry_id: state.entry_id, session_id: state.session_id,
+      ...(state.attachment ? { attachment: state.attachment } : {}), action: "detach", keep: true })).catch(() => {});
+    // The engine lets everything else go now; its subscription waits for that answer.
+    const unsubscribe = engine._unsubscribe;
+    engine._unsubscribe = null;
+    const done = engine.dispose({ leave: false });
+    let timer;
+    const limited = new Promise((resolve) => { timer = setTimeout(resolve, limit); });
+    return Promise.race([kept, limited]).finally(() => clearTimeout(timer))
+      .then(() => unsubscribe?.()).catch(() => {}).then(() => done).then(() => {});
+  }
 }
 
 /** Half-up to the whole centimetre: 4.5 cm is 5 cm (the threshold of the check is on the integer). */

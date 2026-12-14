@@ -784,7 +784,13 @@ describe("runs, end stops and the summary", async () => {
     assert.notEqual(label, i18n.it.saving);
     const original = backend.hass.callWS;
     let release = null;
-    backend.hass.callWS = (message) => message.action === "save" ? new Promise((resolve) => { release = () => resolve(original(message)); }) : original(message);
+    // Home Assistant checks the save's sequence as it arrives, then publishes «saving» itself (a new sequence): the
+    // save is held here after that check, so the «saving» view below does not make it stale.
+    backend.hass.callWS = (message) => {
+      if (message.action !== "save") return original(message);
+      const checked = message.sequence === backend.session.sequence;
+      return new Promise((resolve) => { release = () => resolve(original(checked ? { ...message, sequence: backend.session.sequence } : message)); });
+    };
     try {
       await press("save"); await tick(4);
       assert.ok(release, "the save is on its way");
@@ -799,6 +805,49 @@ describe("runs, end stops and the summary", async () => {
       backend.hass.callWS = original;
     }
     assert.deepEqual([i18n.it.saving, i18n.en.saving], ["Salvataggio…", "Saving…"]);
+  });
+
+  // Home Assistant checks Save's sequence as every step's (`calibration_step`): a Save pressed while a newer view is
+  // still on its way is refused. The summary says the state changed, Save is on again, and the view clears the notice.
+  test("Save pressed before a newer view arrives: refused, the summary not stuck; once the view is in, Save saves", async () => {
+    const context = await mount({ language: "it" });
+    const { backend, wiz, code, press } = context;
+    backend.hass.states["cover.kitchen_two"] = { state: "closed", attributes: { current_position: 0 } };
+    await context.startFor("cover.kitchen_two", "base");
+    const no = wiz().querySelector('input[name="slats"][value="no"]'); if (no) { no.checked = true; no.dispatchEvent(new Event("change", { bubbles: true })); await tick(); }
+    await press("begin");
+    await bothRuns(context);
+    await press("ack:descent");
+    assert.equal(code(), "A-21b");
+    const save = () => wiz().querySelector('.wiz-actions [data-wiz="save"]');
+    const notice = () => [...wiz().querySelectorAll('.wiz-notice[data-tone="error"]')].map((item) => item.textContent).join("|");
+    // A transition in Home Assistant whose view has not reached the panel yet.
+    backend.session.sequence += 1;
+    await press("save"); await settle();
+    assert.deepEqual([code(), backend.session.phase], ["A-21b", "review"], "nothing saved");
+    assert.match(notice(), new RegExp(i18n.it.profileError_calibration_step.slice(0, 30)));
+    assert.deepEqual([save().textContent === i18n.it.saving, save().disabled], [false, false], "Save on again, never «Salvataggio…»");
+    backend.emit(); await tick();
+    assert.equal(notice(), "", "the newer view clears the refusal");
+    await press("save"); await settle();
+    assert.equal(code(), "A-34");
+  });
+
+  // The same refusal for a step (`calibration_step`, never another code): said once, gone with the newer view.
+  test("the ascent's ① pressed before a newer view arrives: refused as a changed state, the notice gone with the view", async () => {
+    const context = await mount({ language: "it" });
+    const { backend, wiz, code, press, actions } = context;
+    await toBasic(context);
+    await press("begin");
+    assert.equal(code(), "C-11");
+    const notice = () => [...wiz().querySelectorAll('.wiz-notice[data-tone="error"]')].map((item) => item.textContent).join("|");
+    backend.session.sequence += 1;
+    await press("run:open"); await settle();
+    assert.deepEqual([actions().at(-1), backend.session.phase, code()], ["open", "confirm_closed", "C-11"], "sent, refused, nothing moved");
+    assert.match(notice(), new RegExp(i18n.it.profileError_calibration_step.slice(0, 30)));
+    backend.emit(); await tick();
+    assert.equal(notice(), "", "the newer view clears the refusal");
+    assert.equal(wiz().querySelector('[data-wiz="run:open"]').disabled, false);
   });
 
   test("the descent's ① right after «Avanti» is off (passing look) while a tap would be dropped, then on by itself, and a tap then starts the run", async () => {
@@ -1205,7 +1254,7 @@ describe("Stop, the close and who ended a run", async () => {
     });
   }
 
-  test("the first screen after the close to the rest (C-11): «Esci e riprendi dopo» keeps the session, its owner away, to resume", async () => {
+  test("the first screen after the close to the rest (C-11): «Esci e riprendi dopo» keeps the session to resume: its detach with keep", async () => {
     const context = await mount({ language: "it" });
     const { backend, wiz, code, press, panel, root, tab, actions } = context;
     await toBasic(context);
@@ -1216,8 +1265,10 @@ describe("Stop, the close and who ended a run", async () => {
     wiz().querySelector('.wiz-nav-dialog [data-wiz="nav-later"]').click();
     await settle();
     assert.equal(panel._coverView, "devices");
-    assert.deepEqual(actions(), ["detach"], "let go, nothing cancelled");
-    assert.deepEqual([backend.session.phase, backend.view().owner_present], ["confirm_closed", false], "kept in Home Assistant, the owner away");
+    // The `detach` with keep, never a plain one, which would end a session that has not moved (agreed behaviour: the promise
+    // to resume is kept; its owner away at once, the session held 10 minutes at most).
+    assert.deepEqual([actions(), backend.calls.findLast((message) => message.action === "detach")?.keep], [["detach"], true], "kept, nothing cancelled");
+    assert.deepEqual([backend.session.phase, backend.view().owner_present], ["confirm_closed", false], "kept in Home Assistant, its owner away");
     root.querySelector('[data-action="cover-view"][data-id="calibration"]').click();
     await tick(8);
     tab().querySelector('.cal-row[data-entity="cover.living_one"] [data-action="cal-tab-session"]').click();

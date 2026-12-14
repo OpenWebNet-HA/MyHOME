@@ -469,6 +469,38 @@ async def test_the_automatic_rise_waits_for_its_owner(hass, plant, clocked):
     cal.session.close()
 
 
+async def test_the_automatic_rise_waits_for_an_owner_that_kept_the_session_to_resume_it(hass, plant, clocked):
+    """The owner leaves during the close to the rest with `detach` + `keep` («Esci e riprendi dopo»): absent at once, so
+    the rise pauses (`owner_absent`) instead of starting with no tab reading the session; resumed, `continue` starts it."""
+    seed(plant)
+    cal = await started(hass, plant)
+    cal.clock = clocked
+    session = cal.session
+    await act(cal, "next")
+    cal.queue[-1][1]()
+    cal.queue[-1][3].set_result(cal.clock[0])
+    cal.clock[0] += .5
+    bus(cal, "*2*2*11##")
+    assert session.phase == "closing"
+    owner = session.subscribers[session.attachment]
+    await session.perform(owner, {"action": "detach", "keep": True})
+    assert not session.closed and session.subscribers == {} and not session.present()
+    cal.clock[0] += 10
+    bus(cal, "*2*0*11##")
+    cal.queue[-1][1]()
+    cal.queue[-1][3].set_result(cal.clock[0])
+    await asyncio.sleep(0)
+    commands = len(cal.queue)
+    callback = session.settle._callback
+    session.settle.cancel()
+    callback()
+    assert (session.phase, session.reason, session.next_step["step"], len(cal.queue)) == ("paused", "owner_absent", "lift", commands)
+    again, _ = session.attach(MagicMock(subscriptions={}), 91, "owner")
+    await session.perform(again, {"action": "continue", "sequence": session.sequence})
+    assert session.phase == "starting_open" and "*2*1*" in str(cal.queue[-1][0])
+    session.close()
+
+
 # The two automatic movements of the lift-off run: what may go wrong between them.
 
 async def at_rest(cal, *, stop=True):

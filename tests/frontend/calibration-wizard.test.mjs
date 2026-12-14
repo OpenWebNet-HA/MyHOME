@@ -1600,6 +1600,23 @@ test("what the tab hangs on the window is removed when it is cleared, and added 
   }
 });
 
+test("a wizard asked for on a gateway that could not be read again does not open, as the list's own measure", async () => {
+  const { backend, panel, wiz } = await mount();
+  const tab = panel._calibrationTab;
+  // The overview read before stays; the next read fails: what the gateway shows may be old, a session may hold it.
+  backend.hass.callWS = ((original) => async (message) => {
+    if (message.type === "myhome/cover_profiles/overview") throw new Error("not read");
+    return original(message);
+  })(backend.hass.callWS);
+  tab.refresh(); await tick(6);
+  const row = tab._rows.get("one");
+  assert.ok(row.data && row.error, "the gateway shown, not read again");
+  tab.requestWizard("one", "cover.living_one"); await tick(6);
+  assert.equal(tab._mode.kind, "list", "no new measurement");
+  assert.equal(wiz(), null);
+  assert.equal(tab._pendingWizard, null, "and none later by surprise");
+});
+
 test("closing the wizard gives the focus back to what opened it", async () => {
   const { tab, wiz, panel } = await mount();
   const opener = tab().querySelector('[data-action="cal-tab-measure"]');
@@ -2773,17 +2790,19 @@ test("a refused cancel on «Start over» leaves the wizard alive: the next views
   void panel;
 });
 
-test("«Start over» while «Cancel the measurement» is still on its way: the next session's exit still closes the wizard", async () => {
+// One exit at a time (agreed behaviour): while «Ricomincia»'s cancel is on its way «Annulla la misurazione» does nothing.
+test("«Cancel the measurement» while «Start over»'s cancel is still on its way: nothing; the next session's exit still closes the wizard", async () => {
   const { backend, tab, wiz, code, press } = await mount({ session: interrupted() });
   tab().querySelector('[data-action="cal-tab-session"]').click(); await tick(6);
   assert.equal(code(), "S-01");
   const original = backend.hass.callWS;
-  let release;
-  backend.hass.callWS = (message) => message.action === "cancel" && !release
-    ? new Promise((resolve) => { release = () => resolve(original(message)); }) : original(message);
-  wiz().querySelector('[data-wiz="abort"]').click(); await tick(6);
-  assert.ok(release, "the first cancel is on its way");
+  let release, cancels = 0;
+  backend.hass.callWS = (message) => { if (message.action === "cancel") cancels += 1; return message.action === "cancel" && !release
+    ? new Promise((resolve) => { release = () => resolve(original(message)); }) : original(message); };
   wiz().querySelector('[data-wiz="start-over"]').click(); await tick(6);
+  assert.ok(release, "the first cancel is on its way");
+  wiz().querySelector('[data-wiz="abort"]').click(); await tick(6);
+  assert.equal(cancels, 1, "no second cancel");
   release(); await tick(12);
   backend.hass.callWS = original;
   assert.equal(backend.session.phase, "cancelled");
@@ -3340,7 +3359,7 @@ test("leaving the tab with a live session open asks: continue, leave and resume 
     assert.equal(nav().hidden, false);
     assert.equal(nav().querySelector("h4").textContent, "Calibration in progress");
     assert.equal(nav().querySelector("#wiz-nav-body").textContent,
-      "If you leave now, the calibration will stay open for 30 minutes and you will be able to resume it from the Calibration tab. If you cancel it, the measurements taken so far will be lost.");
+      "If you leave now, the calibration will stay open for 10 minutes and you will be able to resume it from the Calibration tab. If you cancel it, the measurements taken so far will be lost.");
     assert.equal(nav().querySelector(".wiz-dialog-x").hidden, true, "centred: no ✕");
     assert.deepEqual([...nav().querySelectorAll(".actions button")].map((button) => [button.dataset.wiz, button.textContent, button.className]),
       // In the order they are seen (and reached with Tab): continue, leave and resume, leave without saving.
@@ -3625,6 +3644,27 @@ test("at rest the ✕, Escape and leaving the tab send no Stop: only the questio
   assert.equal(backend.calls.some((message) => message.action === "stop"), false, "no Stop");
 });
 
+test("a second ask to leave in the same tick keeps its own guard: the first ask's tick never puts it down", async () => {
+  const { startFor, panel } = await mount();
+  await startFor("cover.living_one");
+  const tab = panel._calibrationTab;
+  let answer = null;
+  // The first ask lets the panel go at once; the second, in the same tick, waits for the user's answer.
+  const asks = [() => null, () => new Promise((resolve) => { answer = resolve; })];
+  tab._wizard.beforeLeave = () => asks.shift()();
+  assert.equal(panel._beforeLeave(), null);
+  const asked = panel._beforeLeave();
+  assert.ok(asked && answer, "the second ask waits for its answer");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(tab._guard, "asked", "still asked after the first ask's tick");
+  answer(true);
+  assert.equal(await asked, true);
+  assert.equal(tab._guard, "yes", "let go");
+  assert.equal(tab._cause().name, "answered");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(tab._guard, null, "down a tick after its own answer");
+});
+
 test("the time it stays open comes from Home Assistant's lease: 10 minutes after a movement", async () => {
   const { backend, wiz, press, startFor, panel } = await mount();
   await startFor("cover.living_one");
@@ -3632,7 +3672,7 @@ test("the time it stays open comes from Home Assistant's lease: 10 minutes after
   // At rest: with the motor on, leaving stops the run and cancels the session without asking (its own test).
   backend.started(); backend.tick(30); backend.emit(); await tick();
   await press("endpoint"); backend.stopped(); await tick();
-  Object.assign(backend.session, { recovery_seconds: 600 }); backend.emit(); await tick();
+  assert.equal(backend.view().recovery_seconds, 600);
   const answer = panel._beforeLeave();
   assert.match(wiz().querySelector("#wiz-nav-body").textContent, /will stay open for 10 minutes/);
   wiz().querySelector('[data-wiz="nav-stay"]').click();
@@ -4297,10 +4337,11 @@ test("two minutes before the idle expiry a waiting screen warns, counting minute
   assert.equal(warning(at(-5)), undefined, "past the deadline the backend's own end decides");
   assert.equal(warning(at(60, { phase: "opening" })), undefined, "not while the cover moves");
   // On screen: only the notice's text changes, every second.
-  const { backend, wiz, startFor, press } = await mount({ language: "it" });
+  const { backend, wiz, startFor, press, panel } = await mount({ language: "it" });
   await startFor("cover.living_one");
   await press("begin"); await move(backend); await press("endpoint"); backend.stopped(); await tick();
-  backend.session.idle_expires_at = new Date(Date.now() + 65000).toISOString(); backend.emit(); await tick();
+  // 535 s after its last step, without a step: the view a heartbeat reads says 65 s left.
+  backend.tick(535); await panel._calibrationTab._wizard._gateway._engine._perform("heartbeat"); await tick();
   const notice = () => wiz().querySelector(".wiz-notice[data-expires]");
   assert.match(notice().textContent, /fra 1:0[45]\. /);
   const node = notice(), frame = wiz().querySelector(".wiz-title"), before = node.textContent;
@@ -4308,6 +4349,20 @@ test("two minutes before the idle expiry a waiting screen warns, counting minute
   assert.notEqual(notice().textContent, before, "seconds later it has counted down");
   assert.match(notice().textContent, /fra 1:0\d\. /);
   assert.deepEqual([notice(), wiz().querySelector(".wiz-title")], [node, frame], "the same nodes: nothing redrawn");
+});
+
+// The browser's clock is not Home Assistant's (a clock skew). The warning counts from the seconds
+// its view gives (`expires_in_seconds`) since that view arrived (`viewAt`), never from its date read on this clock.
+test("the expiry warning counts from the seconds Home Assistant gives since its view arrived, not from its date", () => {
+  const t = (key) => translations.it[key] || key;
+  const now = Date.parse("2026-10-05T13:00:00Z");
+  // Home Assistant's clock 3 minutes behind: its date says 4:43 from here; its seconds say 1:43, 3 s ago.
+  const screen = buildScreen({ t, language: "it", stage: "session", path: "A", local: { ackLift: true, ackAscent: true }, now, viewAt: now - 3000, cover: { name: "Kitchen 2" },
+    view: { mode: "geometry", step: "opening", phase: "briefing", values: {}, samples: {}, readings: {}, slats: true, owner: true, sequence: 9, recoverable: true, attached: true,
+      idle_expires_at: new Date(now + 283000).toISOString(), expires_in_seconds: 106 } });
+  const shown = screen.notices.find((notice) => /scade fra/.test(notice.text));
+  assert.match(shown?.text ?? "", /fra 1:43\. /);
+  assert.equal(shown.countdown.expires, now + 103000);
 });
 
 test("an ended session keeps the step it reached, greyed, in the stepper and the phone's strip", async () => {
@@ -5925,14 +5980,15 @@ describe("S-01 left without choosing", () => {
     });
   }
 
-  test("«Back to the list» on this tab's own S-01 keeps the session to resume: no detach, no cancel; its row opens S-01 again", async () => {
+  test("«Back to the list» on this tab's own S-01 keeps the session to resume: its detach with keep, no cancel; its row opens S-01 again", async () => {
     const context = await mount();
     const { backend, wiz, tab, code, panel } = context;
     await toS01(context);
     const sent = verbs(backend);
     wiz().querySelector('.wiz-actions [data-wiz="close"]').click(); await settle();
     assert.equal(wiz(), null);
-    assert.deepEqual(sent, [], "neither detach (Home Assistant would end it) nor cancel");
+    assert.deepEqual([sent, backend.calls.findLast((message) => message.action === "detach")?.keep], [["detach"], true],
+      "the detach with keep (a plain one: Home Assistant would end it), no cancel");
     assert.equal(backend.session.phase, "interrupted", "kept");
     assert.equal(panel._calibrationTab._mode.kind, "list");
     tab().querySelector('[data-action="cal-tab-session"]').click(); await tick(6);
