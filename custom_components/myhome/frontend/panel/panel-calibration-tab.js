@@ -527,11 +527,14 @@ export class CalibrationTab {
       // The panel moves away (now, or once the wizard lets it): `_guard` says it was asked ("asked", its answer pending)
       // and let go ("yes"), for `_cause` and for the flow's history entry, which goes after the panel's own navigation,
       // never undoing it (`_layerPop`). Only for that navigation: a tick after it (or at once when the wizard keeps the
-      // panel here) it is down again.
+      // panel here) it is down again. Each ask has its own token: what an earlier ask left behind (its tick, its
+      // answer) never puts down the guard of a later one.
+      const token = (this._guardToken = {});
+      const down = () => { if (this._guardToken === token) this._guard = null; };
       this._guard = asked ? "asked" : "yes";
       this._asked = asked;
-      const settled = () => setTimeout(() => { this._guard = null; }, 0);
-      if (asked) Promise.resolve(asked).then((leave) => { if (leave) { this._guard = "yes"; settled(); } else this._guard = null; }, () => { this._guard = null; });
+      const settled = () => setTimeout(down, 0);
+      if (asked) Promise.resolve(asked).then((leave) => { if (this._guardToken !== token) return; if (leave) { this._guard = "yes"; settled(); } else down(); }, down);
       else settled();
       return asked;
     });

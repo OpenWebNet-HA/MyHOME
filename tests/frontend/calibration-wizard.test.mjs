@@ -3627,6 +3627,27 @@ test("at rest the ✕, Escape and leaving the tab send no Stop: only the questio
   assert.equal(backend.calls.some((message) => message.action === "stop"), false, "no Stop");
 });
 
+test("a second ask to leave in the same tick keeps its own guard: the first ask's tick never puts it down", async () => {
+  const { startFor, panel } = await mount();
+  await startFor("cover.living_one");
+  const tab = panel._calibrationTab;
+  let answer = null;
+  // The first ask lets the panel go at once; the second, in the same tick, waits for the user's answer.
+  const asks = [() => null, () => new Promise((resolve) => { answer = resolve; })];
+  tab._wizard.beforeLeave = () => asks.shift()();
+  assert.equal(panel._beforeLeave(), null);
+  const asked = panel._beforeLeave();
+  assert.ok(asked && answer, "the second ask waits for its answer");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(tab._guard, "asked", "still asked after the first ask's tick");
+  answer(true);
+  assert.equal(await asked, true);
+  assert.equal(tab._guard, "yes", "let go");
+  assert.equal(tab._cause().name, "answered");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(tab._guard, null, "down a tick after its own answer");
+});
+
 test("the time it stays open comes from Home Assistant's lease: 10 minutes after a movement", async () => {
   const { backend, wiz, press, startFor, panel } = await mount();
   await startFor("cover.living_one");
