@@ -267,6 +267,7 @@ async def test_play_media_success_and_wake_off_decoder(hass, player, mock_gatewa
     mock_pool.is_configured = True
     mock_pool.claim = AsyncMock(return_value=("media_player.squeezelite_1", 1))
     mock_pool.owned_decoder.return_value = "media_player.squeezelite_1"
+    mock_pool.is_borrowed.return_value = False
     _set_pool(player, mock_pool)
 
     hass.states.async_set("media_player.squeezelite_1", MediaPlayerState.OFF)
@@ -307,6 +308,7 @@ async def test_play_media_failure_releases_decoder(hass, player, mock_gateway):
     mock_pool.is_configured = True
     mock_pool.claim = AsyncMock(return_value=("media_player.squeezelite_1", 1))
     mock_pool.owned_decoder.return_value = "media_player.squeezelite_1"
+    mock_pool.is_borrowed.return_value = False
     mock_pool.release = AsyncMock()
     _set_pool(player, mock_pool)
 
@@ -801,6 +803,7 @@ async def test_play_media_decoder_fails_to_wake_warning(hass, player, mock_gatew
     mock_pool.is_configured = True
     mock_pool.claim = AsyncMock(return_value=("media_player.squeezelite_1", 1))
     mock_pool.owned_decoder.return_value = "media_player.squeezelite_1"
+    mock_pool.is_borrowed.return_value = False
     mock_pool.release = AsyncMock()
     _set_pool(player, mock_pool)
 
@@ -925,6 +928,7 @@ async def test_play_media_routes_to_the_claimed_decoder(hass, player, mock_gatew
     pool.is_configured = True
     pool.claim = AsyncMock(return_value=("media_player.squeezelite_1", 1))
     pool.owned_decoder = MagicMock(return_value="media_player.squeezelite_1")
+    pool.is_borrowed = MagicMock(return_value=False)
     pool.get_pre_gain = MagicMock(return_value=0)
     _set_pool(player, pool)
     hass.states.async_set("media_player.squeezelite_1", MediaPlayerState.IDLE)
@@ -945,6 +949,7 @@ async def test_pool_claim_prefers_the_default_source(hass, player, mock_gateway)
     pool.is_configured = True
     pool.claim = AsyncMock(return_value=("media_player.cambridge_2", 2))
     pool.owned_decoder = MagicMock(return_value="media_player.cambridge_2")
+    pool.is_borrowed = MagicMock(return_value=False)
     _set_pool(player, pool)
     hass.states.async_set("media_player.cambridge_2", MediaPlayerState.IDLE)
 
@@ -960,6 +965,7 @@ def _streaming_pool(decoder="media_player.squeezelite_1", source=1):
     pool.is_configured = True
     pool.claim = AsyncMock(return_value=(decoder, source))
     pool.owned_decoder = MagicMock(return_value=decoder)
+    pool.is_borrowed = MagicMock(return_value=False)
     pool.get_pre_gain = MagicMock(return_value=0)
     pool.environment_owner = MagicMock(return_value=None)
     return pool

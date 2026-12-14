@@ -174,6 +174,7 @@ class UpstreamPlaybackSnapshot:
     pre_play_content_id: str | None
     ma_queue_zones: tuple[tuple[str, tuple[str, ...]], ...] = ()
     decoder_listeners: tuple[str, ...] = ()
+    decoder_ma_queue_entities: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1084,9 +1085,15 @@ def _snapshot_upstream_playback(
     target_decoder: str,
     *,
     from_music_assistant: bool,
-    decoder_listeners: Iterable[str] = (),
+    decoder_listeners: Iterable[str] | None = None,
 ) -> UpstreamPlaybackSnapshot:
     """Capture upstream Music Assistant or direct Cast playback state before interruption."""
+    decoder_listeners_tuple = (
+        tuple(decoder_listeners) if decoder_listeners is not None else ()
+    )
+    decoder_listener_set = (
+        set(decoder_listeners_tuple) if decoder_listeners is not None else None
+    )
     ma_queue_map = (
         {}
         if from_music_assistant
@@ -1095,6 +1102,12 @@ def _snapshot_upstream_playback(
     ma_queues = tuple(ma_queue_map)
     ma_queue_zones = tuple(
         (owner, tuple(zones)) for owner, zones in ma_queue_map.items()
+    )
+    decoder_ma_queues = tuple(
+        owner
+        for owner, zones in ma_queue_map.items()
+        if decoder_listener_set is None
+        or any(z in decoder_listener_set for z in zones)
     )
     dec_state = hass.states.get(decoder_id)
     target_state = hass.states.get(target_decoder)
@@ -1114,7 +1127,7 @@ def _snapshot_upstream_playback(
             pre_play_content_id = raw_cid
         app_id = target_state.attributes.get("app_id")
         if (
-            not ma_queues
+            not decoder_ma_queues
             and not from_music_assistant
             and target_state.state in _DECODER_PLAYING_STATES
             and app_id == CAST_DEFAULT_RECEIVER_APP_ID
@@ -1165,7 +1178,8 @@ def _snapshot_upstream_playback(
         replay_seekable=replay_seekable,
         pre_play_content_id=pre_play_content_id,
         ma_queue_zones=ma_queue_zones,
-        decoder_listeners=tuple(decoder_listeners),
+        decoder_listeners=decoder_listeners_tuple,
+        decoder_ma_queue_entities=decoder_ma_queues,
     )
 
 
@@ -2522,9 +2536,9 @@ class AnnouncementCoordinator:
                 _resolve(eid) in ext_off_set for eid in on_ids
             )
 
+        resumed = False
         if upstream.ma_queue_entities:
             queue_zones = dict(upstream.ma_queue_zones)
-            resumed = False
             for ma_entity in paused_ma_entities:
                 if _all_listeners_turned_off(queue_zones.get(ma_entity)):
                     continue
@@ -2541,14 +2555,10 @@ class AnnouncementCoordinator:
                             blocking=True,
                         )
                         resumed = True
-            return resumed
 
-        if upstream.replay_url is not None:
-            if _all_listeners_turned_off(
-                upstream.decoder_listeners if upstream.decoder_listeners else None
-            ):
-                return False
-            resumed = False
+        if upstream.replay_url is not None and not _all_listeners_turned_off(
+            upstream.decoder_listeners if upstream.decoder_listeners else None
+        ):
             with contextlib.suppress(Exception):
                 await self._hass.services.async_call(
                     "media_player",
@@ -2568,9 +2578,8 @@ class AnnouncementCoordinator:
                         {"entity_id": target_decoder, "seek_position": upstream.replay_position},
                         blocking=True,
                     )
-            return resumed
 
-        return False
+        return resumed
 
     async def _async_execute(self, request: AnnouncementRequest) -> None:
         """Execute one serialized announcement with atomic snapshot and guaranteed restore."""
@@ -2725,7 +2734,7 @@ class AnnouncementCoordinator:
             decoder_silent = (
                 not request.from_music_assistant
                 and not upstream.decoder_was_playing
-                and not upstream.ma_queue_entities
+                and not upstream.decoder_ma_queue_entities
             )
             decoder_is_paused = any(
                 (st := self._hass.states.get(dec_eid)) is not None
@@ -2750,6 +2759,7 @@ class AnnouncementCoordinator:
                     and eid not in borrowed_group_ids
                     and eid not in other_group_ids
                     and pool.get_assignment(eid) in (None, decoder_id)
+                    and source_known
                     and src_num == decoder_source
                 )
                 paused_unparked = (
@@ -2796,7 +2806,10 @@ class AnnouncementCoordinator:
                             blocking=True,
                         )
                         paused_ma_entities.append(ma_entity)
-            elif upstream.decoder_was_playing:
+            if upstream.decoder_was_playing and not any(
+                ma_entity in paused_ma_entities
+                for ma_entity in upstream.decoder_ma_queue_entities
+            ):
                 await leader._async_stop_decoder(decoder_id)
 
             decoder_is_cold = not upstream.decoder_was_playing and _is_decoder_cold(
