@@ -2773,7 +2773,7 @@ test("a refused cancel on «Start over» leaves the wizard alive: the next views
   void panel;
 });
 
-// One exit at a time (ACCORDI-USCITE): while «Ricomincia»'s cancel is on its way «Annulla la misurazione» does nothing.
+// One exit at a time (agreed behaviour): while «Ricomincia»'s cancel is on its way «Annulla la misurazione» does nothing.
 test("«Cancel the measurement» while «Start over»'s cancel is still on its way: nothing; the next session's exit still closes the wizard", async () => {
   const { backend, tab, wiz, code, press } = await mount({ session: interrupted() });
   tab().querySelector('[data-action="cal-tab-session"]').click(); await tick(6);
@@ -4313,7 +4313,7 @@ test("two minutes before the idle expiry a waiting screen warns, counting minute
   assert.deepEqual([notice(), wiz().querySelector(".wiz-title")], [node, frame], "the same nodes: nothing redrawn");
 });
 
-// The browser's clock is not Home Assistant's (round 6 of the audit, the clock skew). The warning counts from the seconds
+// The browser's clock is not Home Assistant's (a clock skew). The warning counts from the seconds
 // its view gives (`expires_in_seconds`) since that view arrived (`viewAt`), never from its date read on this clock.
 test("the expiry warning counts from the seconds Home Assistant gives since its view arrived, not from its date", () => {
   const t = (key) => translations.it[key] || key;

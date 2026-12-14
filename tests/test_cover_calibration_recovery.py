@@ -486,7 +486,7 @@ async def test_stop_is_accepted_from_every_reader_and_nothing_else_is(hass, reco
 
 
 async def test_the_owner_publishes_its_screen_to_readers_without_a_transition(hass, recovering):
-    """L-25: `show` carries the owner's panel screen to its readers; no sequence, lease or bus change; readers cannot."""
+    """`show` carries the owner's panel screen to its readers; no sequence, lease or bus change; readers cannot."""
     cal, session = recovering, recovering.session
     owner = next(item for item in session.subscribers.values() if item.client_id == session.owner)
     other = reader(cal, "second-tab")
@@ -501,7 +501,7 @@ async def test_the_owner_publishes_its_screen_to_readers_without_a_transition(ha
 
 
 async def test_a_screen_too_large_to_travel_with_every_view_is_refused(hass, plant, hass_ws_client):
-    """L-25: `show` takes a small description only (2048 bytes of JSON): a larger one fails the schema, nothing kept."""
+    """`show` takes a small description only (2048 bytes of JSON): a larger one fails the schema, nothing kept."""
     import asyncio
 
     register_api(hass)
@@ -726,7 +726,7 @@ async def test_owner_leaving_an_interrupted_session_releases_it_without_stop(has
     assert session.closed and session.reason == "left" and len(cal.queue) == count
 
 
-# A session left in suspension stays resumable and holds the gateway at most 10 minutes, always (agreed 12 Dec 2026).
+# A session left in suspension stays resumable and holds the gateway at most 10 minutes, always (agreed behaviour).
 @pytest.mark.parametrize("state", ["untouched", "interrupted"])
 async def test_owner_keeping_a_session_never_ends_it_and_frees_the_gateway_600_s_later_not_before(hass, recovering, state):
     cal, session = recovering, recovering.session
@@ -842,7 +842,7 @@ async def test_open_wizard_idle_12_minutes_then_silent_holds_45_s_plus_10_minute
 
 async def test_open_wizard_idle_25_minutes_then_silent_ends_with_its_half_hour_and_its_countdown_says_so(hass, recovering):
     """Never past the idle lease it already had: 5 minutes of it left, so it ends then and the countdown says so
-    (a reader's «scade tra…» shows, as at ceaacdf4), not 10 minutes from its absence."""
+    (a reader's «scade tra…» shows, as before this change), not 10 minutes from its absence."""
     cal, session = recovering, recovering.session
     lease = session.lease
     heartbeats(cal, session, 25 * 60)
@@ -1204,7 +1204,7 @@ async def test_open_session_reads_for_another_tab_and_gives_a_reloaded_owner_its
 
 
 async def test_a_profile_is_neither_assigned_nor_unlinked_while_the_cover_has_a_session(hass, plant, hass_ws_client):
-    """L-105: the panel no longer offers it; Home Assistant refuses it anyway (calibration_busy), for every cover of the gateway."""
+    """The panel no longer offers it; Home Assistant refuses it anyway (calibration_busy), for every cover of the gateway."""
     from custom_components.myhome.cover_profiles import write_profile
     from tests.test_cover_profiles import message
 
@@ -1229,7 +1229,7 @@ async def test_a_profile_is_neither_assigned_nor_unlinked_while_the_cover_has_a_
 
 
 async def test_the_lists_learn_of_a_session_at_once_on_their_profiles_subscription(hass, plant, hass_ws_client):
-    """L-107: a session's transitions (start, moves, close) reach the gateway's profiles subscription without data."""
+    """A session's transitions (start, moves, close) reach the gateway's profiles subscription without data."""
     from custom_components.myhome.cover_profiles import register_api as register_profiles
 
     register_profiles(hass)
@@ -1258,7 +1258,7 @@ async def test_the_lists_learn_of_a_session_at_once_on_their_profiles_subscripti
 
 
 async def test_a_read_says_whether_the_reading_client_owns_the_open_session(hass, plant, hass_ws_client):
-    """L-93: the list names its action by what `resume` will do: the owner's tab resumes, any other follows."""
+    """The list names its action by what `resume` will do: the owner's tab resumes, any other follows."""
     from custom_components.myhome.cover_profiles import register_api as register_profiles
 
     register_profiles(hass)
@@ -1493,7 +1493,7 @@ def told(follower):
 @pytest.mark.parametrize("who", ["owner", "claimer"])
 async def test_a_cancel_while_the_save_writes_waits_and_the_session_ends_saved(hass, recovering, who):
     """Too late to cancel once the profile is written: the cancel waits for the write's end and answers with it,
-    «saved»; nobody is told «cancelled» (fetta 61o point 2; before, refused at once with `calibration_step`)."""
+    «saved»; nobody is told «cancelled» (before, refused at once with `calibration_step`)."""
     cal, session = recovering, recovering.session
     await measured(cal)
     follower = reader(cal, "follower-device", 70)
@@ -1522,7 +1522,7 @@ async def test_a_cancel_while_the_save_writes_waits_and_the_session_ends_saved(h
 @pytest.mark.parametrize("who", ["owner", "claimer"])
 async def test_a_cancel_while_the_save_writes_applies_if_the_write_fails(hass, recovering, who, failure):
     """The write fails (disk, conflict, limit, preview, invalid): the cancel asked meanwhile applies. «cancelled», the
-    gateway free, never back to «review», one «cancelled» told (fetta 61o S1; before, refused, then back to «review»
+    gateway free, never back to «review», one «cancelled» told (before, refused, then back to «review»
     with the gateway held)."""
     cal, session = recovering, recovering.session
     await measured(cal)
@@ -1570,7 +1570,7 @@ CLOSERS = {"cover_removed": "cover_unavailable", "shutdown": "shutdown", "expire
 async def test_a_close_from_outside_while_the_save_writes_waits_for_the_write(hass, recovering, closer, outcome):
     """Home Assistant's shutdown, a cover removed (an entry reloaded), the lease, a legacy client's end: while the save is written each waits for the write's end. Written, the session ends «saved», nobody told
     «cancelled»; failed, the close applies with its reason, the gateway free, never back to «review». Nothing is told
-    after the end. Nothing waits on it: the close returns at once (fetta 61o S2)."""
+    after the end. Nothing waits on it: the close returns at once."""
     cal = recovering
     if closer == "legacy":
         # A client that does not identify itself: its session ends with its subscription, and it is its only reader.
@@ -1604,8 +1604,8 @@ async def test_a_close_from_outside_while_the_save_writes_waits_for_the_write(ha
 
 async def test_a_cancel_while_the_save_waits_for_the_store_still_cancels_and_writes_nothing(hass, recovering):
     """The save not yet writing (it waits for the store's lock, held by another write): the cancel is not too late. The
-    save, once it gets the lock, finds the session no longer active and writes nothing; the cancel applies (fetta 61o
-    point 2, as a close from outside there always did)."""
+    save, once it gets the lock, finds the session no longer active and writes nothing; the cancel applies (as a
+    close from outside there always did)."""
     cal, session = recovering, recovering.session
     await measured(cal)
     store, revision = session.store, session.store.data["revision"]
@@ -1627,7 +1627,7 @@ async def test_a_cancel_while_the_save_waits_for_the_store_still_cancels_and_wri
 @pytest.mark.parametrize("asker", ["cancel", "shutdown"])
 async def test_a_write_that_does_not_end_is_waited_for_ten_seconds_at_most(hass, recovering, asker):
     """A close asked while the write hangs applies `SAVE_CLOSE_SECONDS` later all the same (the cancel answers then),
-    and the write ending later changes nothing more: no «saved», nothing told (fetta 61o point 2)."""
+    and the write ending later changes nothing more: no «saved», nothing told."""
     cal, session = recovering, recovering.session
     await measured(cal)
     follower = reader(cal, "follower-device", 70)
@@ -1656,7 +1656,7 @@ async def test_a_write_that_does_not_end_is_waited_for_ten_seconds_at_most(hass,
 @pytest.mark.parametrize("moved", [False, True])
 async def test_the_lists_learn_when_the_owner_s_presence_lapses(hass, recovering, monkeypatch, moved):
     """The guiding tab closed (no `detach`): its presence lapses 45 s after its last heartbeat and the lists are told
-    then, moved session or not, so their rows stop saying «guidata da una scheda» (fetta 61n B2)."""
+    then, moved session or not, so their rows stop saying «guidata da una scheda»."""
     cal, session = recovering, recovering.session
     if moved:
         await measured(cal)
@@ -1691,7 +1691,7 @@ async def test_every_heartbeat_moves_the_moment_the_lists_learn_of_the_lapse(has
 @pytest.mark.parametrize("how", ["lapse", "keep"])
 async def test_the_lists_learn_when_the_owner_comes_back(hass, recovering, monkeypatch, how):
     """Told the owner had gone (its presence lapsed, or its `detach` with `keep`), the lists are told it is back at its
-    next heartbeat, not at their next refresh (fetta 61n B2)."""
+    next heartbeat, not at their next refresh."""
     cal, session = recovering, recovering.session
     notified = []
     monkeypatch.setattr(session, "notify_list", lambda: notified.append(session.present()))
@@ -1733,7 +1733,7 @@ def _act_from(session, token, action="heartbeat"):
 async def test_a_cancel_decided_before_the_session_was_resumed_is_refused(hass, recovering):
     """The owner's panel decided to leave knowing `control`; the same tab resumed the session meanwhile from another
     view (its new subscription heartbeats): that cancel arrives late and is refused as a session guided elsewhere; the
-    resumed view's own cancel goes (fetta 61o R2)."""
+    resumed view's own cancel goes."""
     cal, session = recovering, recovering.session
     known = session.view()["control"]
     again = reader(cal, session.owner, 99)
@@ -1747,7 +1747,7 @@ async def test_a_cancel_decided_before_the_session_was_resumed_is_refused(hass, 
 
 async def test_a_cancel_without_control_is_sent_as_always(hass, recovering):
     """Without the field (the Devices tab, older panels) nothing changes: the owner's cancel ends the session, resumed
-    elsewhere or not (fetta 61o R2)."""
+    elsewhere or not."""
     cal, session = recovering, recovering.session
     again = reader(cal, session.owner, 99)
     _act_from(session, again.token)
@@ -1757,7 +1757,7 @@ async def test_a_cancel_without_control_is_sent_as_always(hass, recovering):
 async def test_the_cancel_queued_for_the_connection_s_return_still_goes(hass, recovering):
     """The cancel queued for the connection's return claims the session with its own new subscription (the owner's
     claim changes nothing) and carries the `control` known when it was queued: nothing resumed since, it goes. Its own
-    subscription acting first changes nothing either (fetta 61o R2)."""
+    subscription acting first changes nothing either."""
     cal, session = recovering, recovering.session
     known = session.view()["control"]
     disconnect(cal)
@@ -1768,7 +1768,7 @@ async def test_the_cancel_queued_for_the_connection_s_return_still_goes(hass, re
 
 async def test_the_engine_s_own_replayed_subscription_still_cancels_with_what_it_knew(hass, recovering):
     """The wizard's own subscription replayed after a reconnection acts (its heartbeat) before its view says so: its
-    cancel with the `control` it knew still goes, being the one that acted last (fetta 61o R2)."""
+    cancel with the `control` it knew still goes, being the one that acted last."""
     cal, session = recovering, recovering.session
     known = session.view()["control"]
     disconnect(cal)
@@ -1780,7 +1780,7 @@ async def test_the_engine_s_own_replayed_subscription_still_cancels_with_what_it
 
 async def test_a_claim_that_takes_the_session_moves_control_and_its_view_says_so(hass, recovering):
     """Taken by another device: a new epoch of control, its subscription's; the view carries it to every reader. A
-    reader's verbs (its Stop) move nothing (fetta 61o R2)."""
+    reader's verbs (its Stop) move nothing."""
     cal, session = recovering, recovering.session
     follower = reader(cal, "other-device", 98)
     await call(hass, cal, follower.connection, follower.token, "stop")
@@ -1802,7 +1802,7 @@ def test_the_action_command_accepts_control_and_only_as_a_count():
 @pytest.mark.parametrize("verb", ["open", "endpoint"])
 async def test_the_first_verb_after_an_absence_tells_the_lists_once(hass, recovering, monkeypatch, verb):
     """Back after its `detach`, the owner's first verb tells the lists once: by its own transition («open»), or, refused
-    and moving nothing («endpoint» before anything moved), by its return alone (fetta 61o NIT; before, twice)."""
+    and moving nothing («endpoint» before anything moved), by its return alone (before, twice)."""
     cal, session = recovering, recovering.session
     await call(hass, cal, cal.connection, session.attachment, "detach", keep=True)
     again = reader(cal, session.owner, 99)

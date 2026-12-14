@@ -1,5 +1,5 @@
 /**
- * Why the Calibration tab closes: a photograph (fetta 61k, 13 Dec 2026). The tab never closes itself: the panel
+ * Why the Calibration tab closes: a photograph. The tab never closes itself: the panel
  * (`myhome-panel.js`) or Home Assistant clears it or draws it again, and the tab tells why from what it sees. Every cell is
  * one cause × one state, driven with the order of events the panel and Home Assistant really follow, and records what
  * the user and Home Assistant get:
@@ -13,7 +13,7 @@
  * - `row`: the cover's row in the list (its badge and its session's button), where the list shows; `back`: the same
  *   row once back on the Calibration tab, where the panel moved elsewhere and is still on the page;
  * - `phase` and `present`: the session in Home Assistant, its owner present or not.
- * The cells the findings of round 6 changed (fetta 61k) are listed before the matrix runs: a new connection or Home
+ * The cells this change corrected are listed before the matrix runs: a new connection or Home
  * Assistant's own close with «Calibrazione in corso» open decides nothing (kept, the question answered «Resta»).
  */
 import assert from "node:assert/strict";
@@ -346,11 +346,11 @@ const APPLY = {
   settings: ["none", "c11", "rest", "run", "s01", "nav"], "settings-page": ["c11", "rest"],
 };
 /**
- * What each cell sees today (`ceaacdf4` → 61j, `3834ce59`). Fetta 61n (an exit's cancel on its way holds the gateway
- * in every list of the page, which reads it again once the cancel is over): one read fewer in the cells that stop and
- * cancel or cancel at S-01 or under «Esci senza salvare» (`tab`, `gateway`, `gateway-back`, `filter-out`, `filter-in`,
- * `bus`, `settings` × `run`, `firstClose`, `s01`, `s01back`, `exiting`): the read while the cancel travelled is gone,
- * the one after it stays (`back` unchanged).
+ * What each cell sees today. An exit's cancel on its way holds the gateway in every list of the page, which reads it
+ * again once the cancel is over: so there is one read fewer in the cells that stop and cancel or cancel at S-01 or
+ * under «Esci senza salvare» (`tab`, `gateway`, `gateway-back`, `filter-out`, `filter-in`, `bus`, `settings` × `run`,
+ * `firstClose`, `s01`, `s01back`, `exiting`): the read while the cancel travelled is gone, the one after it stays
+ * (`back` unchanged).
  */
 const EXPECT = {
   "bus × nav": { sent: [], hb: 0, beat: true, where: "A-06", q: "nav", hist: "", layer: true, url: "/myhome", focus: "div", row: null, phase: "briefing", present: true, back: null },
@@ -560,23 +560,23 @@ const EXPECT = {
 };
 // After an exit that cancels and leaves the Calibration tab (another tab, gateway, filter, the bus monitor), the
 // gateway's read is one (an overview and a cover's read), not two: the second, for the discard, went once the tab was
-// cleared (the regressions reviewer, round 6): `tab`, `gateway`, `filter-out` × `run`, `firstClose`, `s01`, `s01back`,
+// cleared: `tab`, `gateway`, `filter-out` × `run`, `firstClose`, `s01`, `s01back`,
 // `exiting`, and `bus` × `run`, `s01`. Where the tab stays (`filter-in`) it still reads again.
 //
-// The cells round 6 changed (fetta 61k), and what they said before. With «Calibrazione in corso» open:
-// - a new connection let the session go (a plain `detach`) and the panel went to Devices (probe-r6-nav-newconn):
+// The cells this change corrected, and what they said before. With «Calibrazione in corso» open:
+// - a new connection let the session go (a plain `detach`) and the panel went to Devices:
 //   `conn × nav`, `conn × navC11`, `conn × s01q`; now kept (`detach` with `keep`), the panel on the Calibration tab;
-// - a close by Home Assistant answered the question «yes», so the panel went where it had asked to go
-//   (probe-r6-nav-hijack): `shell × nav|navC11|s01q`, `hidden × nav|navC11|s01q` went to Devices, `settings-page ×
+// - a close by Home Assistant answered the question «yes», so the panel went where it had asked to go:
+//   `shell × nav|navC11|s01q`, `hidden × nav|navC11|s01q` went to Devices, `settings-page ×
 //   c11|rest` on to the settings (`push,push`); now the question is answered «Resta» and the panel stays.
 //
-// The cells round 7 changed (fetta 61l). The shell rebuilt (another language) with the wizard open: the rows are read
-// again once it is closed (probe-r7-shell-row), so a session kept to resume says «In corso · in attesa | Riprendi» at once
+// More cells this change corrected. The shell rebuilt (another language) with the wizard open: the rows are read
+// again once it is closed, so a session kept to resume says «In corso · in attesa | Riprendi» at once
 // (a reader's «guidata da una scheda | Segui»), not «Da calibrare» until the panel's next read: `shell × c11|rest|run|
 // firstClose|check|s01|s01q|s06|reader|nav|navC11` (a `cover_profiles/read` more, the row); `shell × before|s01back|
 // exiting` (the read only: the row already right).
 //
-// The cells round 8 changed (fetta 61m). An exit that cancels still under way when a new connection, the shell rebuilt
+// More cells this change corrected. An exit that cancels still under way when a new connection, the shell rebuilt
 // or the panel hidden and shown closes the wizard: the list holds the gateway until that exit is over and only then
 // reads its session (never «Riprendi» for a session being cancelled): `conn × exiting` and `hidden × exiting` were
 // `read, read, cancel, read, unsub:start`, `shell × exiting` was `read, cancel, read, unsub:start`; now each is
@@ -585,13 +585,13 @@ for (const [cause, states] of Object.entries(APPLY)) {
   describe(`cause: ${cause}`, () => { for (const state of states) cell(cause, state, EXPECT[`${cause} × ${state}`]); });
 }
 
-// Round 6, outside the matrix (fetta 61k): what the closing let happen, and the minutes «Calibrazione in corso» says.
-describe("round 6", () => {
+// Outside the matrix: what the closing let happen, and the minutes «Calibrazione in corso» says.
+describe("outside the matrix: the closing's races and the minutes the question says", () => {
   const minutes = (c) => wiz(c).querySelector("#wiz-nav-body").textContent.match(/for (\d+) minutes?/)?.[1];
   /** Home Assistant's view as a heartbeat reads it. */
   const beat = async (c) => { await wizard(c.panel)._gateway._engine._perform("heartbeat"); await tick(); };
 
-  // LOW probe-r6-verify-race. A heartbeat refused as expired (`_verify`) resolving while another page's exit waits for
+  // A heartbeat refused as expired (`_verify`) resolving while another page's exit waits for
   // its Stop: its reconnect emptied the session read and the exit's cancel was never sent (it sent only the Stop).
   test("another page × run, a verify's reconnect meanwhile: the Stop and the cancel are sent all the same", async () => {
     const c = await mount({ inventory: inventory() }); await toRun(c);
@@ -611,7 +611,7 @@ describe("round 6", () => {
     } finally { unrecord(); }
   });
 
-  // LOW probe-r6-skew. Home Assistant's clock 3 minutes behind the browser's: a moved session, its last step just now, is
+  // Home Assistant's clock 3 minutes behind the browser's: a moved session, its last step just now, is
   // held 10 minutes if left now. Its date read on this clock said 7.
   test("«Calibrazione in corso» with the browser's clock 3 minutes ahead of Home Assistant's: «10 minutes»", async () => {
     const c = await mount({ inventory: inventory() }); await toRest(c);
@@ -621,7 +621,7 @@ describe("round 6", () => {
     assert.equal(minutes(c), "10");
   });
 
-  // NIT probe-r6-stale. The question's minutes were read once: still open 5 minutes later, it said what it said (6).
+  // The question's minutes were read once: still open 5 minutes later, it said what it said (6).
   test("«Calibrazione in corso» still open 5 minutes later: the minutes left now", async () => {
     const c = await mount({ inventory: inventory() }); await toRest(c);
     c.backend.tick(240); await beat(c);
@@ -634,7 +634,7 @@ describe("round 6", () => {
     } finally { Date.now = now; }
   });
 
-  // NIT (the regressions reviewer, round 6). Just back on a session it left 3 minutes ago, before its first heartbeat's
+  // Just back on a session it left 3 minutes ago, before its first heartbeat's
   // answer: the view still says its owner absent, ending 7 minutes from now. Left again now, it would be held 10: the
   // question says what Home Assistant gives (`held_if_left_seconds`), not what that view's end would make of it.
   test("«Calibrazione in corso» on a view from while its owner was away: «10 minutes», what leaving now gives", async () => {
@@ -648,7 +648,7 @@ describe("round 6", () => {
     assert.equal(minutes(c), "10");
   });
 
-  // NIT 7. The kept session's subscription, ended once Home Assistant answered its `detach`: an end that throws at once
+  // The kept session's subscription, ended once Home Assistant answered its `detach`: an end that throws at once
   // stops nothing (the close still finishes).
   test("rest × «Esci e riprendi dopo», its subscription's end throwing at once: the close still finishes", async () => {
     const c = await mount({ inventory: inventory() }); await toRest(c);
@@ -662,8 +662,8 @@ describe("round 6", () => {
   });
 });
 
-// Round 7, outside the matrix (fetta 61l): the reviewers of the whole PR after round 6.
-describe("round 7", () => {
+// Outside the matrix, more: an exit already chosen, the tab left before a new read, the time a view counts from.
+describe("outside the matrix: an exit already chosen, a new read, a view's own time", () => {
   /** A-06, then Devices: «Calibrazione in corso» answered «Esci senza salvare», its cancel held by Home Assistant. */
   async function discarding(c, ask = () => devices(c).click()) {
     await toRest(c);
@@ -674,7 +674,7 @@ describe("round 7", () => {
     return release;
   }
 
-  // MEDIUM probe-r7-navdiscard, probe-r7-exit-then-restart. The user's exit already chosen under the question decides,
+  // The user's exit already chosen under the question decides,
   // whatever closes the tab meanwhile: the panel goes where the user asked (Devices), as the exit with the motor on does.
   for (const name of ["conn", "shell", "hidden"]) {
     test(`«Esci senza salvare» from «Calibrazione in corso», its cancel on its way × ${name}: the panel goes to Devices`, async () => {
@@ -687,7 +687,7 @@ describe("round 7", () => {
   }
 
   // The same exit, and the user goes to another page of Home Assistant meanwhile: the panel never navigates again to
-  // where it had asked to go (the Settings), the other page stays (round 6's probe-r6-nav-hijack, with the exit chosen).
+  // where it had asked to go (the Settings), the other page stays (as with a close by Home Assistant, here with the exit chosen).
   test("«Esci senza salvare» toward the Settings, its cancel on its way × another page: that page stays", async () => {
     const c = await mount({ inventory: inventory() });
     const release = await discarding(c, () => c.root.querySelector("a.button.ghost").click());
@@ -696,7 +696,7 @@ describe("round 7", () => {
     assert.deepEqual([window.location.pathname, c.backend.session.phase], ["/lovelace/0", "cancelled"]);
   });
 
-  // NIT. S-01 under «Calibrazione in corso», then the panel asked again (Devices) and a new connection at once: the tab is
+  // S-01 under «Calibrazione in corso», then the panel asked again (Devices) and a new connection at once: the tab is
   // left before the new connection's read goes out (no `cover_profiles/read` for a tab already gone).
   test("s01q × Devices and a new connection at once: Devices, the session cancelled, no read for the tab left", async () => {
     const c = await mount({ inventory: inventory() });
@@ -719,7 +719,7 @@ describe("round 7", () => {
     return pushed;
   };
 
-  // NIT probe-r7-t541-viewat. A pushed view is drawn as it is accepted: its seconds count from its own arrival, never
+  // A pushed view is drawn as it is accepted: its seconds count from its own arrival, never
   // from the view before it (the 2-minute warning ending early, «Calibrazione in corso» saying a minute less).
   test("a pushed view near the lease's end: the 2-minute warning ends when the session does", async () => {
     const c = await mount({ language: "it" }), pushed = pushing(c);
@@ -755,7 +755,7 @@ describe("round 7", () => {
     assert.equal(engine.viewAt, 1234);
   });
 
-  // NIT (accessibility) probe-r7-t541-live. Every heartbeat's view moves the warning's end by a few milliseconds: its end
+  // Accessibility: every heartbeat's view moves the warning's end by a few milliseconds: its end
   // and its time change in place, the live region is not written again (a screen reader would read it all anew).
   test("a heartbeat moving the 2-minute warning's end by 40 ms leaves its live region as it is", async () => {
     const c = await mount({ language: "it" });
@@ -775,7 +775,7 @@ describe("round 7", () => {
     assert.ok(moved >= 40 && moved < 1000, `its end moved in place (${moved} ms)`);
   });
 
-  // LOW probe-r7-shell-row (see the cells above): the row says at once what the panel's next read would.
+  // The shell rebuilt (see the cells above): the row says at once what the panel's next read would.
   test("the language changed at rest: the list's row offers «Riprendi» at once", async () => {
     const c = await mount({ inventory: inventory() });
     await toRest(c);

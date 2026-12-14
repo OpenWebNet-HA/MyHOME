@@ -189,7 +189,7 @@ for (const reason of ["unexpected_stop", "unexpected_movement"]) {
 }
 
 // `keep` (`detach` with `keep: true`): the owner leaves the session to resume it later. Never ended, moved or not; the
-// owner absent at once; `watch_absence` expires it 600 s later, unless resumed (agreed 12 Dec 2026).
+// owner absent at once; `watch_absence` expires it 600 s later, unless resumed (agreed behaviour).
 for (const moved of [false, true]) {
   test(`fake: the owner's detach with keep never ends the session (moved: ${moved}), its owner absent, expired 600 s later and not before`, async () => {
     const backend = createFakeBackend();
@@ -259,7 +259,7 @@ test("fake: a kept session resumed after 9 minutes, then left again, holds 10 mo
   assert.deepEqual([backend.session.phase, backend.session.reason], ["cancelled", "expired"]);
 });
 
-// `touch` and `watch_absence` (agreed 12 Dec 2026): a moved session ends 600 s after its last step, its owner present or
+// `touch` and `watch_absence` (agreed behaviour): a moved session ends 600 s after its last step, its owner present or
 // not; the owner's presence lapses 45 s after its last heartbeat, not when its socket goes.
 test("fake: a moved session whose owner beats 300 s, then its socket drops, expires 600 s after its last step", async () => {
   const backend = createFakeBackend();
@@ -377,7 +377,7 @@ test("fake: an endpoint against an earlier view of the close back still ends it"
   assert.equal(view.phase, "confirm_closed");
 });
 
-// Fetta 61k (round 6): the times of the view as `view` gives them (`recovery_seconds`, `idle_expires_at`, and in seconds
+// The times of the view as `view` gives them (`recovery_seconds`, `idle_expires_at`, and in seconds
 // from now `expires_in_seconds` and `held_if_left_seconds`), from the fake's own deadlines.
 test("fake: the view gives its times from its deadlines, in seconds from now too", async () => {
   const backend = createFakeBackend();
@@ -428,7 +428,7 @@ test("fake: a claim that changes the owner moves the sequence and renews the lea
   assert.equal(backend.view().expires_in_seconds, 100);
 });
 
-// `drop` and `watch_absence` (round 7): the open wizard beats every 15 s, so a tab closed without a `detach` after a while
+// `drop` and `watch_absence`: the open wizard beats every 15 s, so a tab closed without a `detach` after a while
 // lapses 45 s after its last heartbeat, just before it closed (the fake takes the panel's own as sent), then 10 minutes.
 test("fake: a tab closed after 10 minutes at rest, its heartbeats taken as sent, is held 45 s + 10 minutes from closing", async () => {
   const backend = createFakeBackend();

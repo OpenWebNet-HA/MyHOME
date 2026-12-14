@@ -1,5 +1,5 @@
 /**
- * The row and «Riprendi» during and after an exit that cancels: a photograph (fetta 61n, 13 Dec 2026). Every cell is one
+ * The row and «Riprendi» during and after an exit that cancels: a photograph. Every cell is one
  * exit that cancels × one answer of Home Assistant to its cancel × whether the panel is drawn again meanwhile (a new
  * panel element, as Home Assistant may give) × whether the user resumes the session from its row, and records what the
  * user and Home Assistant get.
@@ -26,8 +26,8 @@
  * The row is the badge, the session's button and `busy` when the list says the gateway is held («occupato», «Calibra»
  * off); null where the list is not in view.
  *
- * `TODO`: the cells that were wrong at `dc6957fd` (the photograph) and still are, with the point of fetta 61n that
- * corrects them; `CHANGED`: those it corrected. A: a queued cancel kills the session resumed meanwhile; A-bis: past
+ * `TODO`: the cells still wrong, with the label of the correction they wait for; `CHANGED`: the cells this change
+ * corrected (wrong when the photograph was taken), with the label of the correction. A: a queued cancel kills the session resumed meanwhile; A-bis: past
  * the wait limit the row offers «Riprendi» while the cancel travels; B: a redrawn panel offers «Riprendi» while the
  * cancel travels; P1: a gateway that could not be read offers a new measurement.
  */
@@ -160,7 +160,7 @@ async function resume(c, when, seen) {
 
 function cell(exit, mode, drawn, resuming, expect, todo = null, changed = null) {
   const name = `${exit} × ${mode} × ${drawn} × ${resuming}`, label = todo ?? changed;
-  test(`${name}${label ? ` (61n ${label})` : ""}`, { todo: todo && !process.env.PHOTO ? `61n ${todo}` : false }, async () => {
+  test(`${name}${label ? ` (${label})` : ""}`, { todo: todo && !process.env.PHOTO ? `${todo}` : false }, async () => {
     const c = await mount({ inventory: inventory() });
     const connection = readyable(c.backend.hass.connection);
     let seen;
@@ -288,11 +288,11 @@ const EXPECT = {
   "x × refused × same × resume": { during: "A-06 · null", resumed: "after → A-06", after: "list · In progress · waiting | Resume | busy · briefing", queued: "0", back: "briefing · A-06 · null", sent: "cancel,detach" },
 };
 
-/** The cells still wrong (todo), with the point of fetta 61n that corrects them. */
+/** The cells still wrong (todo), with the label of the correction they wait for. */
 const TODO = {
 };
 
-/** The cells fetta 61n corrected (todo in the photograph), with the point that did. */
+/** The cells this change corrected (todo in the photograph), with the label of the correction. */
 const CHANGED = {
   "q × dropped × redraw × no": "B",
   "q × dropped × redraw × resume": "B",

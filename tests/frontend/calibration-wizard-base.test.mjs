@@ -1265,7 +1265,7 @@ describe("Stop, the close and who ended a run", async () => {
     wiz().querySelector('.wiz-nav-dialog [data-wiz="nav-later"]').click();
     await settle();
     assert.equal(panel._coverView, "devices");
-    // The `detach` with keep, never a plain one, which would end a session that has not moved (decided 12 Dec: the promise
+    // The `detach` with keep, never a plain one, which would end a session that has not moved (agreed behaviour: the promise
     // to resume is kept; its owner away at once, the session held 10 minutes at most).
     assert.deepEqual([actions(), backend.calls.findLast((message) => message.action === "detach")?.keep], [["detach"], true], "kept, nothing cancelled");
     assert.deepEqual([backend.session.phase, backend.view().owner_present], ["confirm_closed", false], "kept in Home Assistant, its owner away");

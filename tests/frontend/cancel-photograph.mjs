@@ -1,5 +1,5 @@
 /**
- * An exit's cancel not confirmed (yet): a photograph (fetta 61m, 13 Dec 2026). Every cell is one cancelling exit × one
+ * An exit's cancel not confirmed (yet): a photograph. Every cell is one cancelling exit × one
  * answer of Home Assistant × one event from outside meanwhile, and records what the user and Home Assistant get.
  *
  * Exits: «Esci senza salvare» under «Calibrazione in corso» asked by a filter that keeps the tab (`qSame`), by another
@@ -25,7 +25,8 @@
  * The row is the badge, the session's button and `busy` when the list says the gateway is held («occupato», «Calibra»
  * off); null where the list is not in view.
  *
- * `CHANGED`: the cells fetta 61m corrected (marked todo when the photograph was taken), with the point that did.
+ * `CHANGED`: the cells this change corrected (marked todo when the photograph was taken), with the label of the
+ * correction.
  *
  * The cells run from `calibration-cancel-question.test.mjs` (the question's exits), `calibration-cancel-exit.test.mjs`
  * (the ✕, the Stop, «Annulla la misurazione»), `calibration-cancel-s01.test.mjs` and `calibration-cancel-s01-panel.test.mjs`
@@ -178,7 +179,7 @@ const phase = (c) => c.backend.session?.phase ?? null;
 const later = async () => { await new Promise((resolve) => setTimeout(resolve, 300)); await settle(); };
 
 function cell(exit, mode, event, expect, changed = null) {
-  test(`${exit} × ${mode} × ${event}${changed ? ` (61m ${changed})` : ""}`, async () => {
+  test(`${exit} × ${mode} × ${event}${changed ? ` (${changed})` : ""}`, async () => {
     const c = await mount({ inventory: inventory() });
     const old = readyable(c.backend.hass.connection);
     let fresh = null, seen;
@@ -210,8 +211,8 @@ function cell(exit, mode, event, expect, changed = null) {
 const MODES = ["ok", "late", "refused", "dropped", "newConn"];
 
 /**
- * What each cell sees (fetta 61m). Fetta 61n B: `s01Page × late, refused, dropped, newConn × hidden` (the panel shown
- * again while the cancel of its closing travels) hold the gateway (no «Riprendi»), then read it again. Fetta 61n P1:
+ * What each cell sees. `s01Page × late, refused, dropped, newConn × hidden` (the panel shown again while the cancel
+ * of its closing travels) hold the gateway (no «Riprendi»), then read it again. And
  * `x, s01, qSame, s01Filter, s01X, s01Esc, s01Back × dropped × none` (the list read with the connection lost): no new
  * measurement until the gateway is read again.
  */
@@ -608,10 +609,10 @@ const EXPECT = {
   "s01Filter × newConn × gw": { during: "S-01 · null", after: "list · zero · /myhome?entry_id=zero · null · interrupted", queued: "0+1", back: "cancelled · null", sent: "cancel,detach,cancel" },
 };
 /**
- * The cells fetta 61m corrected (todo in the photograph, `a5d43a16`), with the point that did: P1 «Esci senza salvare»
+ * The cells this change corrected (todo in the photograph), with the label of the correction: P1 «Esci senza salvare»
  * under the question closes on a refused cancel too; P2 the row free only once Home Assistant confirmed the cancel; P4
  * no «Riprendi» while an exit cancels, the row read again once it is over; P5 the gateway asked kept; P6 the queued
- * cancel follows the panel's new connection; S-01 (the follow-up, marked todo in `e2a3afa5`): «Annulla la misurazione»,
+ * cancel follows the panel's new connection; S-01 (marked todo in the photograph too): «Annulla la misurazione»,
  * its cancel refused or lost, closes as S-01's other doors do, the cancel waiting for the connection (rule 6).
  */
 const CHANGED = {
@@ -707,7 +708,7 @@ const CHANGED = {
  * panel's new one all the same, and goes when that one is back.
  */
 export function queuedOnTheNewConnection() {
-  test("an exit's cancel lost after the panel was given a new connection waits on that one (61m P6)", async () => {
+  test("an exit's cancel lost after the panel was given a new connection waits on that one (P6)", async () => {
     const c = await mount({ inventory: inventory() });
     const old = readyable(c.backend.hass.connection);
     try {

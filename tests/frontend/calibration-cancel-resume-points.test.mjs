@@ -1,9 +1,9 @@
 /**
- * Fetta 61n, the points the photograph (`resume-photograph.mjs`) does not show:
- * - P1: a gateway that could not be read offers no new measurement, its error says why; once the connection is back
+ * What the photograph (`resume-photograph.mjs`) does not show:
+ * - a gateway that could not be read offers no new measurement, its error says why; once the connection is back
  *   (Home Assistant's `connected`), the list reads it again;
- * - P2: a cancel queued for the connection's return never keeps a panel removed from the page alive;
- * - B1: «Esci senza salvare» while Home Assistant writes the save: the cancel waits for the write's end, the session
+ * - a cancel queued for the connection's return never keeps a panel removed from the page alive;
+ * - «Esci senza salvare» while Home Assistant writes the save: the cancel waits for the write's end, the session
  *   ends saved; the wizard then closes as asked, nothing is queued, the list reads the gateway again.
  */
 import assert from "node:assert/strict";
@@ -46,7 +46,7 @@ function offers(c) {
     busy: !!tab.querySelector(".cal-tab-busy"), error: !!tab.querySelector(".notice.error") };
 }
 
-test("a gateway that could not be read: no new measurement meanwhile, its error says why; read again once the connection is back (61n P1)", async () => {
+test("a gateway that could not be read: no new measurement meanwhile, its error says why; read again once the connection is back", async () => {
   const c = await mount({ inventory: inventory() });
   const callWS = c.backend.hass.callWS;
   assert.deepEqual(offers(c), { measure: true, row: true, busy: false, error: false });
@@ -63,7 +63,7 @@ test("a gateway that could not be read: no new measurement meanwhile, its error 
   assert.deepEqual(offers(c), { measure: true, row: true, busy: false, error: false });
 });
 
-test("a connection back with nothing left unread reads nothing more (61n P1)", async () => {
+test("a connection back with nothing left unread reads nothing more", async () => {
   const c = await mount({ inventory: inventory() });
   const reads = () => c.backend.calls.filter((message) => message.type === "myhome/cover_profiles/read" || /overview/.test(message.type)).length;
   c.panel.hass = { ...c.backend.hass, connected: false };
@@ -80,7 +80,7 @@ function collector() {
   return runInNewContext("gc");
 }
 
-test("the panel's connection, as a queued cancel follows it, keeps no panel removed from the page alive (61n P2)", async () => {
+test("the panel's connection, as a queued cancel follows it, keeps no panel removed from the page alive", async () => {
   const { panelHass } = await import("../../custom_components/myhome/frontend/panel/panel-calibration-tab.js");
   const gc = collector();
   const hass = { connection: {} };
@@ -96,7 +96,7 @@ test("the panel's connection, as a queued cancel follows it, keeps no panel remo
   assert.equal(panelHass(null)(), null);
 });
 
-test("«Esci senza salvare» while Home Assistant writes the save: it waits for the write, then the wizard closes as asked, nothing queued, the list reads the cover saved (61n B1, 61o)", async () => {
+test("«Esci senza salvare» while Home Assistant writes the save: it waits for the write, then the wizard closes as asked, nothing queued, the list reads the cover saved", async () => {
   const c = await mount({ inventory: inventory() });
   const connection = readyable(c.backend.hass.connection);
   const { backend } = c;

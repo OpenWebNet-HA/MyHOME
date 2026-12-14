@@ -1,6 +1,6 @@
 /**
- * The ways out of the calibration wizard, state by state: a photograph of the agreed behaviour (ACCORDI-USCITE,
- * 12 Dec 2026). Every cell is one state × one door, driven with the browser's own sequence of events for that door,
+ * The ways out of the calibration wizard, state by state: a photograph of the agreed behaviour.
+ * Every cell is one state × one door, driven with the browser's own sequence of events for that door,
  * and checks what reaches Home Assistant (in order, how many), what stays in view (the screen or a question), where the
  * panel goes, the history entry and, where it matters, the focus.
  *
@@ -303,9 +303,9 @@ describe("the start before its first view", () => {
 describe("the first close (C-04)", () => {
   for (const door of X_LIKE) cell("firstClose", door, { sent: ["stop", "cancel"], where: "list", phase: "cancelled", layer: false });
   cell("firstClose", "another tab", { sent: ["stop", "cancel"], where: "devices", phase: "cancelled" });
-  // Rule 2 for another page of Home Assistant too: Stop and cancel, as another tab (agreed 12 Dec).
+  // Rule 2 for another page of Home Assistant too: Stop and cancel, as another tab (agreed behaviour).
   cell("firstClose", "another page of Home Assistant", { sent: ["stop", "cancel"], where: "away", phase: "cancelled" });
-  // A redraw never changes the session: it keeps it to resume (decided 12 Dec: the promise to resume is kept; its owner
+  // A redraw never changes the session: it keeps it to resume (agreed behaviour: the promise to resume is kept; its owner
   // absent at once, the session held 10 minutes at most).
   cell("firstClose", "the panel drawn again", { sent: ["detach:keep"], where: "away", phase: "rehoming" });
 });
@@ -314,7 +314,7 @@ describe("the first close (C-04)", () => {
 describe("the close before «Solo i tempi»", () => {
   for (const door of X_LIKE) cell("homing", door, { sent: ["cover.stop_cover"], where: "list", layer: false });
   cell("homing", "another tab", { sent: ["cover.stop_cover"], where: "devices" });
-  // Rule 2 for another page of Home Assistant too: its Stop (agreed 12 Dec); a redraw sends nothing.
+  // Rule 2 for another page of Home Assistant too: its Stop (agreed behaviour); a redraw sends nothing.
   cell("homing", "another page of Home Assistant", { sent: ["cover.stop_cover"], where: "away" });
   cell("homing", "the panel drawn again", { sent: [], where: "away" });
 });
@@ -326,10 +326,10 @@ describe("the motor on in a run (A-04)", () => {
   }
   cell("run", "another tab", { sent: ["stop", "cancel"], where: "devices", phase: "cancelled" });
   cell("run", "a filter", { sent: ["stop", "cancel"], where: "list", phase: "cancelled" });
-  // Rule 3: leaving for another page of Home Assistant is Stop and cancel, as another tab (agreed 12 Dec).
+  // Rule 3: leaving for another page of Home Assistant is Stop and cancel, as another tab (agreed behaviour).
   cell("run", "another page of Home Assistant", { sent: ["stop", "cancel"], where: "away", phase: "cancelled" });
   // A panel drawn again on the same page, or a new connection, never stops anything nor changes the session: it keeps
-  // it to resume (decided 12 Dec: the promise to resume is kept).
+  // it to resume (agreed behaviour: the promise to resume is kept).
   cell("run", "the panel drawn again", { sent: ["detach:keep"], where: "away", phase: "starting_close" });
   cell("run", "a new connection", { sent: ["detach:keep"], where: "list", phase: "starting_close" });
 });
@@ -347,7 +347,7 @@ describe("the check run (A-30)", () => {
   }
   cell("check", "another tab", { sent: ["stop"], where: "A-30", question: "nav", phase: "review" });
   // Another page of Home Assistant: the Stop, the measurement kept, the session resumable (no question can be asked
-  // there, so nothing is cancelled; agreed 12 Dec), then kept to resume. A redraw stops nothing, keeps it.
+  // there, so nothing is cancelled; agreed behaviour), then kept to resume. A redraw stops nothing, keeps it.
   cell("check", "another page of Home Assistant", { sent: ["stop", "detach:keep"], where: "away", phase: "review" });
   cell("check", "the panel drawn again", { sent: ["detach:keep"], where: "away" });
 });
@@ -359,7 +359,7 @@ describe("at rest (A-06) and the summary (A-21v)", () => {
   cell("rest", "a filter", { sent: [], where: "A-06", question: "nav" });
   cell("review", "the ✕", { sent: [], where: "A-21v", question: "exit" });
   cell("review", "another tab", { sent: [], where: "A-21v", question: "nav" });
-  // Leaving the panel keeps the session to resume: the `detach` with keep, never one that ends it (decided 12 Dec: the
+  // Leaving the panel keeps the session to resume: the `detach` with keep, never one that ends it (agreed behaviour: the
   // promise to resume is kept); a redraw the same.
   cell("rest", "another page of Home Assistant", { sent: ["detach:keep"], where: "away", phase: "briefing" });
   cell("rest", "the panel drawn again", { sent: ["detach:keep"], where: "away", phase: "briefing" });
@@ -372,7 +372,7 @@ describe("S-01 of this tab's own session", () => {
   cell("s01", "a filter", { sent: ["cancel"], where: "list", phase: "cancelled" });
   // Leaving for another page of Home Assistant cancels S-01 (as «Annulla la misurazione»).
   cell("s01", "another page of Home Assistant", { sent: ["cancel"], where: "away", phase: "cancelled" });
-  // The panel drawn again on its own page: S-01 kept to resume (agreed 12 Dec; a plain detach would end it).
+  // The panel drawn again on its own page: S-01 kept to resume (agreed behaviour; a plain detach would end it).
   cell("s01", "the panel drawn again", { sent: ["detach:keep"], where: "away", phase: "interrupted" });
 });
 
@@ -388,7 +388,7 @@ describe("«Calibrazione in corso» waiting", () => {
   for (const door of X_LIKE) cell("nav", door, { sent: [], where: "A-06", question: null, layer: true });
   cell("navS06", "Escape", { sent: [], where: "S-06", question: null });
   for (const door of ["the ✕", "the browser's Back", "Android's back", "a close by the browser"]) {
-    // On a «Chiudi» screen too the ✕ is the question's «Resta» (was: probe-nav-back-closex).
+    // On a «Chiudi» screen too the ✕ is the question's «Resta».
     cell("navS06", door, { sent: [], where: "S-06", question: null });
   }
 });
@@ -396,7 +396,7 @@ describe("«Calibrazione in corso» waiting", () => {
 // Rule 9: S-06: every door but its buttons back to the list.
 describe("S-06", () => {
   for (const door of X_LIKE) cell("s06", door, { sent: ["detach"], where: "list", layer: false });
-  // Rule 9 (agreed 12 Dec): another tab asks nothing on S-06; the panel moves on, the wizard back to the list.
+  // Rule 9 (agreed behaviour): another tab asks nothing on S-06; the panel moves on, the wizard back to the list.
   cell("s06", "another tab", { sent: ["detach"], where: "devices", question: null },
     { after: async (c) => { c.root.querySelector('[data-action="cover-view"][data-id="calibration"]').click(); await settle(); assert.equal(where(c), "list"); } });
 });
@@ -537,7 +537,7 @@ describe("one Stop and one exit at a time", () => {
     assert.equal(where(c), "devices");
   });
 
-  // The red Stop is the user's: never dropped, even while a way out is under way (agreed 12 Dec).
+  // The red Stop is the user's: never dropped, even while a way out is under way (agreed behaviour).
   test("another tab with the motor on, its Stop on its way: the red Stop pressed meanwhile is sent", async () => {
     const c = await mount(); await STATES.run(c);
     const release = holdVerbs(c.backend, ["stop"]), sent = record(c.backend);
@@ -641,7 +641,7 @@ describe("an exit Home Assistant never answers", () => {
   hung("cancel", "rest", "«Esci senza salvare»", "list");
   hung("cancel", "rest", "«Calibrazione in corso» → «Esci senza salvare»", "devices");
 
-  // «Annulla la misurazione» on S-01 waits as long, no longer (agreed 12 Dec).
+  // «Annulla la misurazione» on S-01 waits as long, no longer (agreed behaviour).
   test("s01 × «Annulla la misurazione», its cancel never answered: past the limit out, the cancel queued", async () => {
     const c = await mount(); await STATES.s01(c);
     wizard(c)._exitLimitMs = 300;
@@ -654,7 +654,7 @@ describe("an exit Home Assistant never answers", () => {
     } finally { release(); await settle(); }
   });
 
-  // One exit at a time: a cancel on its way is never undone by the ✕ or Escape (agreed 12 Dec).
+  // One exit at a time: a cancel on its way is never undone by the ✕ or Escape (agreed behaviour).
   test("rest × «Esci senza salvare», its cancel on its way: the ✕ and Escape do nothing, another tab waits for it", async () => {
     const c = await mount(); await toRest(c);
     DOORS["the ✕"](c); await settle();
@@ -723,7 +723,7 @@ describe("the connection lost", () => {
   });
 });
 
-// The reviewers' probes of 61g (fetta 61h): the panel's own moves, an exit already under way, a cancel that waits.
+// The panel's own moves, an exit already under way, a cancel that waits.
 describe("another page, another gateway and the exits under way", () => {
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   /** Two gateways: `first` the one Home Assistant falls back to when the address names none. */
@@ -734,7 +734,7 @@ describe("another page, another gateway and the exits under way", () => {
     return inventory;
   };
 
-  // Point 5: Home Assistant writes the new address first; the panel, told so, draws itself on its first gateway.
+  // Home Assistant writes the new address first; the panel, told so, draws itself on its first gateway.
   test("run × another page of Home Assistant, the address naming a gateway that is not the first: Stop and cancel", async () => {
     window.history.replaceState(null, "", "/myhome?entry_id=one");
     const c = await mount({ inventory: gatewaysWith(true) });
@@ -744,7 +744,7 @@ describe("another page, another gateway and the exits under way", () => {
     assert.deepEqual([sent, c.backend.session.phase], [["stop", "cancel"], "cancelled"]);
   });
 
-  // Points 6 and 7: the Stop already on its way is waited for, never sent again; the exit under way decides.
+  // The Stop already on its way is waited for, never sent again; the exit under way decides.
   for (const [first, how] of [["the red Stop", (c) => c.wiz().querySelector('.wiz-actions [data-wiz="stop"]').click()],
     ["the ✕", (c) => DOORS["the ✕"](c)], ["another tab", (c) => DOORS["another tab"](c)]]) {
     test(`run × ${first} (its Stop on its way), then another page of Home Assistant: one Stop, then the cancel`, async () => {
@@ -767,7 +767,7 @@ describe("another page, another gateway and the exits under way", () => {
     assert.deepEqual([sent, c.backend.session.phase], [["cancel"], "cancelled"]);
   });
 
-  // Point 8: the cancel waits for the connection from another page too (rule 3, as another tab).
+  // The cancel waits for the connection from another page too (rule 3, as another tab).
   test("run, the connection lost × another page of Home Assistant: the Stop and the cancel tried, cancelled once back", async () => {
     const c = await mount(); await STATES.run(c);
     const connection = lose(c.backend), sent = record(c.backend);
@@ -778,7 +778,7 @@ describe("another page, another gateway and the exits under way", () => {
     assert.equal(c.backend.session.phase, "cancelled");
   });
 
-  // Point 9: the wizard's history entry never undoes the panel's own move to another gateway.
+  // The wizard's history entry never undoes the panel's own move to another gateway.
   test("run × another gateway: cancelled, the panel stays on the gateway chosen", async () => {
     const c = await mount({ inventory: gatewaysWith(false) });
     c.root.querySelector('[data-action="select-gateway"][data-id="one"]')?.click(); await settle();
@@ -799,7 +799,7 @@ describe("another page, another gateway and the exits under way", () => {
     assert.deepEqual([c.panel._entryId, new URL(window.location.href).searchParams.get("entry_id"), c.backend.session.phase], ["zero", "zero", "briefing"]);
   });
 
-  // Point 10: past the limit the wizard closes even when the panel keeps the Calibration tab (a filter).
+  // Past the limit the wizard closes even when the panel keeps the Calibration tab (a filter).
   test("rest × a filter → «Esci senza salvare», its cancel never answered: past the limit the wizard closed, the filter applied", async () => {
     const c = await mount(); await toRest(c);
     wizard(c)._exitLimitMs = 300;
@@ -813,7 +813,7 @@ describe("another page, another gateway and the exits under way", () => {
     } finally { release(); await settle(); }
   });
 
-  // Point 11: S-01's own exits are exits under way: a tab asked meanwhile waits for the cancel, never a second one.
+  // S-01's own exits are exits under way: a tab asked meanwhile waits for the cancel, never a second one.
   for (const button of ["abort", "start-over"]) {
     test(`s01 × «${button === "abort" ? "Annulla la misurazione" : "Ricomincia"}» (its cancel on its way), then another tab: one cancel, the tab once cancelled`, async () => {
       const c = await mount(); await STATES.s01(c);
@@ -829,7 +829,7 @@ describe("another page, another gateway and the exits under way", () => {
     });
   }
 
-  // Point 12: «Esci e riprendi dopo» from a filter that keeps the tab: the wizard closes, the session kept to resume.
+  // «Esci e riprendi dopo» from a filter that keeps the tab: the wizard closes, the session kept to resume.
   test("rest × a filter → «Esci e riprendi dopo»: the filter applied, the wizard closed, the session kept", async () => {
     const c = await mount(); await toRest(c);
     DOORS["a filter"](c); await settle();
@@ -837,7 +837,7 @@ describe("another page, another gateway and the exits under way", () => {
     assert.deepEqual([c.panel._filters.category, where(c), c.backend.session.phase, c.backend.view().owner_present], ["cover", "list", "briefing", false]);
   });
 
-  // Point 13: a slow connection, still alive (no `ready` to come): past the limit the cancel is sent all the same.
+  // A slow connection, still alive (no `ready` to come): past the limit the cancel is sent all the same.
   test("run × another tab, its Stop answered only past the limit: out, then cancelled with the connection still up", async () => {
     const c = await mount(); await STATES.run(c);
     wizard(c)._exitLimitMs = 300;
@@ -850,10 +850,10 @@ describe("another page, another gateway and the exits under way", () => {
   });
 });
 
-// The behaviour of `ceaacdf4` kept where the consolidation of the exits had changed it (fetta 61h, points 14–15).
+// The behaviour from before this change kept where the consolidation of the exits had changed it.
 describe("as before the consolidation", () => {
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  // Point 14: the ✕ and Escape keep their own double-tap window: S-01's buttons are free at once.
+  // The ✕ and Escape keep their own double-tap window: S-01's buttons are free at once.
   for (const door of ["the ✕", "Escape"]) {
     test(`run × ${door}: S-01's buttons free at once, a tap on «Torna all'elenco» 150 ms later taken`, async () => {
       const c = await mount(); await STATES.run(c);
@@ -872,7 +872,7 @@ describe("as before the consolidation", () => {
     });
   }
 
-  // Point 15: while «Esci senza salvare»'s cancel travels the screen is drawn and published as before (the Stop's
+  // While «Esci senza salvare»'s cancel travels the screen is drawn and published as before (the Stop's
   // answer, the summary, the question closed); still one exit, the tab asked honoured once cancelled. (From
   // «Calibrazione in corso» the question stays open over the screen until the cancel is answered, as before.)
   test("check × the ✕ → «Esci senza salvare», its cancel on its way: the summary drawn and published, the focus on its title", async () => {
@@ -893,7 +893,7 @@ describe("as before the consolidation", () => {
   });
 });
 
-// The promise to resume kept (decided 12 Dec): every way out that keeps the session to resume sends the `detach` with
+// The promise to resume kept (agreed behaviour): every way out that keeps the session to resume sends the `detach` with
 // keep, never a plain one (which Home Assistant takes from the owner of a session that has not moved yet as leaving it:
 // closed): the owner away at once, the session held 10 minutes at most. Back on the tab, the row offers «Riprendi
 // sessione» and resuming finds the owner present again at once.
@@ -969,8 +969,8 @@ describe("the session kept to resume: the detach with keep, the row resumes it",
   }
 });
 
-// Fetta 61i (round 4 of the audit): a session kept is held 10 minutes at most, and the last waits and doors.
-describe("round 4: the session kept 10 minutes at most, the last waits and doors", () => {
+// A session kept is held 10 minutes at most, and the last waits and doors.
+describe("the session kept 10 minutes at most, the last waits and doors", () => {
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const twoGateways = () => {
     const inventory = coverInventory([["cover.living_one", "Living room shutter 1", "living"], ["cover.kitchen_two", "Kitchen shutter 2", "kitchen"]]);
@@ -997,7 +997,7 @@ describe("round 4: the session kept 10 minutes at most, the last waits and doors
     assert.match(c.wiz().querySelector("#wiz-nav-body").textContent, /will stay open for 10 minutes/);
   });
 
-  // Point 7: «Ricomincia» waits as long as «Annulla la misurazione», no longer.
+  // «Ricomincia» waits as long as «Annulla la misurazione», no longer.
   for (const [asked, to] of [[null, "list"], ["another tab", "devices"]]) {
     test(`s01 × «Ricomincia», its cancel never answered${asked ? `, ${asked} asked meanwhile` : ""}: past the limit the wizard closes, the cancel queued`, async () => {
       const c = await mount(); await STATES.s01(c);
@@ -1013,7 +1013,7 @@ describe("round 4: the session kept 10 minutes at most, the last waits and doors
     });
   }
 
-  // Point 8: what is still open decides whether the wizard keeps its history entry, not what the exit answers.
+  // What is still open decides whether the wizard keeps its history entry, not what the exit answers.
   test("s01 × «Ricomincia» (its cancel on its way), then the browser's Back: the wizard open on «Prima di iniziare» keeps its history entry", async () => {
     const c = await mount(); await STATES.s01(c);
     const tab = c.panel._calibrationTab;
@@ -1026,7 +1026,7 @@ describe("round 4: the session kept 10 minutes at most, the last waits and doors
     assert.equal(window.history.state?.myhomeCalibration, tab._layer);
   });
 
-  // Point 9: an Escape held down never answers the question the first one opened (nor «Calibrazione in corso»).
+  // An Escape held down never answers the question the first one opened (nor «Calibrazione in corso»).
   for (const [name, reach, first] of [["rest (A-06)", toRest, "exit"], ["check (A-30)", STATES.check, "exit"]]) {
     test(`${name} × Escape held down: the question the first Escape opened stays`, async () => {
       const c = await mount(); await reach(c);
@@ -1045,7 +1045,7 @@ describe("round 4: the session kept 10 minutes at most, the last waits and doors
     assert.deepEqual([question(c), where(c), sent], ["nav", "A-06", []]);
   });
 
-  // Point 10: the ✕ with the motor on, Home Assistant silent: past the limit as with the connection lost.
+  // The ✕ with the motor on, Home Assistant silent: past the limit as with the connection lost.
   test("run × the ✕, its Stop never answered: past the limit the Stop once more, then «Esci senza salvare?»", async () => {
     const c = await mount(); await STATES.run(c);
     wizard(c)._exitLimitMs = 300;
@@ -1059,7 +1059,7 @@ describe("round 4: the session kept 10 minutes at most, the last waits and doors
     } finally { release(); await settle(); }
   });
 
-  // Point 11: the exit's own cancel confirmed from another page: nothing waits for the connection.
+  // The exit's own cancel confirmed from another page: nothing waits for the connection.
   test("rest × «Esci senza salvare» (its cancel on its way), then another page of Home Assistant: confirmed, nothing queued", async () => {
     const c = await mount(); await toRest(c);
     const connection = readyEvents(c.backend);
@@ -1071,7 +1071,7 @@ describe("round 4: the session kept 10 minutes at most, the last waits and doors
     assert.deepEqual([c.backend.session.phase, connection.waiting()], ["cancelled", false]);
   });
 
-  // Point 12: a redraw or a new connection while an exit that cancels is under way: that exit decides.
+  // A redraw or a new connection while an exit that cancels is under way: that exit decides.
   for (const door of ["the panel drawn again", "a new connection"]) {
     test(`run × another tab (its Stop on its way), then ${door}: that Stop, then the cancel`, async () => {
       const c = await mount(); await STATES.run(c);
@@ -1092,7 +1092,7 @@ describe("round 4: the session kept 10 minutes at most, the last waits and doors
     });
   }
 
-  // Point 13: S-01 under «Calibrazione in corso» (a Stop from elsewhere): the panel moving on cancels it, as the table says.
+  // S-01 under «Calibrazione in corso» (a Stop from elsewhere): the panel moving on cancels it, as the table says.
   for (const door of ["another tab", "another gateway"]) {
     test(`rest × ${door}, «Calibrazione in corso» open, the session interrupted under it, then ${door} again: cancelled, the panel moves on`, async () => {
       const c = await mount({ inventory: twoGateways() });
@@ -1110,8 +1110,8 @@ describe("round 4: the session kept 10 minutes at most, the last waits and doors
     });
   }
 
-  // Point 14: outside the wizard too, the panel's own move to another gateway is never undone by an entry of the tab
-  // (a cover's details): changed on purpose since ceaacdf4 (history.back() took the panel back to the first gateway).
+  // Outside the wizard too, the panel's own move to another gateway is never undone by an entry of the tab
+  // (a cover's details): changed on purpose (before this change, history.back() took the panel back to the first gateway).
   test("a cover's details open, then another gateway chosen in the panel: the gateway chosen stays, the details closed", async () => {
     const c = await mount({ inventory: twoGateways() });
     c.root.querySelector('[data-action="select-gateway"][data-id="one"]').click(); await settle();
@@ -1124,8 +1124,8 @@ describe("round 4: the session kept 10 minutes at most, the last waits and doors
   });
 });
 
-// Fetta 61j (round 5 of the audit): what a way out still sends once the wizard has gone, and S-01 as the ✕'s end.
-describe("round 5: nothing after leaving, the kept session's detach first, S-01 late", () => {
+// What a way out still sends once the wizard has gone, and S-01 as the ✕'s end.
+describe("nothing after leaving, the kept session's detach first, S-01 late", () => {
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   /** The engine's own end of its subscription, counted (it runs once the session is let go). */
   const unsubscribed = (c) => {
@@ -1134,7 +1134,7 @@ describe("round 5: nothing after leaving, the kept session's detach first, S-01 
     return count;
   };
 
-  // Point 8: another page of Home Assistant, its Stop and cancel slow: the wizard has gone, so have its heartbeats.
+  // Another page of Home Assistant, its Stop and cancel slow: the wizard has gone, so have its heartbeats.
   test("run × another page of Home Assistant, Stop and cancel slow: no heartbeat timer once the wizard has gone", async () => {
     const c = await mount(); await STATES.run(c);
     const gateway = wizard(c)._gateway, release = holdVerbs(c.backend, ["stop", "cancel"]);
@@ -1146,7 +1146,7 @@ describe("round 5: nothing after leaving, the kept session's detach first, S-01 
     assert.equal(c.backend.session.phase, "cancelled");
   });
 
-  // Point 9: the wait limit of the ✕'s Stop goes with the wizard.
+  // The wait limit of the ✕'s Stop goes with the wizard.
   test("run × the ✕ (its Stop on its way), then another page: the Stop's wait limit is let go with the wizard", async () => {
     const c = await mount(); await STATES.run(c);
     const w = wizard(c), release = holdVerbs(c.backend, ["stop"]), cleared = new Set(), clear = globalThis.clearTimeout;
@@ -1160,7 +1160,7 @@ describe("round 5: nothing after leaving, the kept session's detach first, S-01 
     } finally { globalThis.clearTimeout = clear; release(); await settle(); await settle(); }
   });
 
-  // Point 10: the kept session's `detach` reaches Home Assistant before the subscription ends (an unsubscribe first
+  // The kept session's `detach` reaches Home Assistant before the subscription ends (an unsubscribe first
   // would take its attachment away and the `keep` would be refused); a `detach` never answered blocks nothing.
   test("rest × another tab → «Esci e riprendi dopo», its detach slow: the subscription ends only after its answer, the session kept", async () => {
     const c = await mount(); await toRest(c);
@@ -1184,7 +1184,7 @@ describe("round 5: nothing after leaving, the kept session's detach first, S-01 
     } finally { release(); await settle(); }
   });
 
-  // Point 11: the ✕ with the motor on, its Stop answered only past the limit: S-01 was its way out, the question gives way.
+  // The ✕ with the motor on, its Stop answered only past the limit: S-01 was its way out, the question gives way.
   test("run × the ✕, its Stop answered past the limit: «Esci senza salvare?» closes and S-01 shows, its title focused, its readers told", async () => {
     const c = await mount(); await STATES.run(c);
     wizard(c)._exitLimitMs = 200;
@@ -1203,7 +1203,7 @@ describe("round 5: nothing after leaving, the kept session's detach first, S-01 
     assert.deepEqual([question(c), c.backend.session.phase], ["exit", "interrupted"]);
   });
 
-  // Point 12: S-01 under «Calibrazione in corso», then «Esci e riprendi dopo»: the user's explicit choice keeps it.
+  // S-01 under «Calibrazione in corso», then «Esci e riprendi dopo»: the user's explicit choice keeps it.
   test("rest × another tab, the session interrupted under «Calibrazione in corso», then «Esci e riprendi dopo»: kept (detach with keep)", async () => {
     const c = await mount(); await toRest(c);
     DOORS["another tab"](c); await settle();
@@ -1215,11 +1215,11 @@ describe("round 5: nothing after leaving, the kept session's detach first, S-01 
   });
 });
 
-// Fetta 61j, follow-up: «Calibrazione in corso» says the time the session really has if its owner leaves now: 10 minutes,
+// «Calibrazione in corso» says the time the session really has if its owner leaves now: 10 minutes,
 // never past the lease it already has (half an hour without steps; 10 minutes from the last step once it has moved), as
-// Home Assistant gives it in the view (`held_if_left_seconds`, fetta 61k), rounded up to the minute. The times are the
+// Home Assistant gives it in the view (`held_if_left_seconds`), rounded up to the minute. The times are the
 // fake's own (its lease and its clock), its view read by a heartbeat.
-describe("follow-up: «Calibrazione in corso» says the minutes the session really has if left now", () => {
+describe("«Calibrazione in corso» says the minutes the session really has if left now", () => {
   /** `seconds` later on Home Assistant's clock, without a step, its owner there (`moved`: or not). */
   const later = async (c, seconds, { moved = true } = {}) => {
     if (!moved) { c.backend.session._moved = false; c.backend.emit(); await tick(); }
@@ -1255,7 +1255,7 @@ describe("follow-up: «Calibrazione in corso» says the minutes the session real
     assert.equal(await asked(c), "6");
   });
 
-  // One minute (agreed 13 Dec): the same sentence in the singular; two minutes, the plural.
+  // One minute (agreed behaviour): the same sentence in the singular; two minutes, the plural.
   for (const [language, one, two] of [
     ["en", "stay open for 1 minute and you will be able to", "stay open for 2 minutes and you will be able to"],
     ["it", "resterà aperta per 1 minuto e potrai", "resterà aperta per 2 minuti e potrai"],

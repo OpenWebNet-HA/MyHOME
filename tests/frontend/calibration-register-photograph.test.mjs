@@ -1,6 +1,6 @@
 /**
- * The register of the exits that cancel, and the save Home Assistant writes, at their edges: a photograph (fetta 61o,
- * 13 Dec 2026). Every cell records what the user and Home Assistant get.
+ * The register of the exits that cancel, and the save Home Assistant writes, at their edges: a photograph.
+ * Every cell records what the user and Home Assistant get.
  *
  * - `n1`: a cancel queued for the connection's return (Home Assistant refused it, or the socket dropped), then the same
  *   page resumes that session outside the wizard: the maintainer's view as the Devices tab opens it (`devices`), the
@@ -16,8 +16,9 @@
  *   the write ending saved (`ok`) or failing (`fails`). Records what is shown before the write ends, then where the
  *   panel is, the session's phase, the cancels queued.
  *
- * `TODO`: the cells that are wrong at `1f62fbad` (the photograph), with the point of fetta 61o that corrects them;
- * `CHANGED`: those it corrected.
+ * `TODO`: the cells still wrong, with the label of the correction they wait for; `CHANGED`: the cells this change
+ * corrected (wrong when the photograph was taken), with the label of the correction (one label for the cells one
+ * correction fixed).
  */
 import assert from "node:assert/strict";
 import { after, afterEach, describe, test } from "node:test";
@@ -89,7 +90,7 @@ async function redraw(c) {
 
 function cell(name, run, expect, todo = null, changed = null) {
   const label = todo ?? changed;
-  test(`${name}${label ? ` (61o ${label})` : ""}`, { todo: todo && !process.env.PHOTO ? `61o ${todo}` : false }, async () => {
+  test(`${name}${label ? ` (${label})` : ""}`, { todo: todo && !process.env.PHOTO ? `${todo}` : false }, async () => {
     const seen = await run();
     if (process.env.PHOTO) { console.log(`PHOTO ${JSON.stringify([name, seen])}`); return; }
     assert.deepEqual(seen, expect);
@@ -289,11 +290,11 @@ const EXPECT = {
   "r2 × late × resume": { phase: "briefing" },
 };
 
-/** The cells still wrong (todo), with the point of fetta 61o that corrects them. */
+/** The cells still wrong (todo), with the label of the correction they wait for. */
 const TODO = {
 };
 
-/** The cells fetta 61o corrected (todo in the photograph), with the point that did. */
+/** The cells this change corrected (todo in the photograph), with the label of the correction. */
 const CHANGED = {
   "n1 × claim × dropped": "N1",
   "n1 × claim × refused": "N1",

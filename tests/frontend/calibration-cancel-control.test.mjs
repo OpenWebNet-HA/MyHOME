@@ -1,5 +1,5 @@
 /**
- * Fetta 61o R2: every cancel of the page's register of exits carries the session's `control` its panel knew when it
+ * Every cancel of the page's register of exits carries the session's `control` its panel knew when it
  * decided to leave (the exits, the starts left before their first view, the cancels queued for the connection's return);
  * Home Assistant refuses one from before a resume or a take (`calibration_owned`), and the panel stops trying. The
  * cancels outside the register (the row's «Annulla la calibrazione», the maintainer's view's Cancel) are sent as always.
