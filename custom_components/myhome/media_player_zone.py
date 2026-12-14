@@ -24,7 +24,7 @@ from homeassistant.components.media_player.const import MediaPlayerEntityFeature
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
-from OWNd.message import OWNSoundCommand, OWNSoundDiffusionCommand
+from OWNd.message import OWNCommand, OWNSoundCommand, OWNSoundDiffusionCommand
 
 from .data import MyHOMERuntimeData, get_runtime_data
 from .decoder_pool import DecoderPool
@@ -222,9 +222,7 @@ class ZoneBase(MyHOMEEntity, MediaPlayerEntity):
             return OWNSoundDiffusionCommand(f"*22*4#1*{self._who22_speaker_addr()}##")
         return OWNSoundCommand.volume_down(self._where)
 
-    def _cmd_status_requests(
-        self,
-    ) -> tuple[OWNSoundCommand | OWNSoundDiffusionCommand, ...]:
+    def _cmd_status_requests(self) -> tuple[OWNCommand, ...]:
         """Build per-zone status poll command(s) for this zone."""
         if self._uses_who22_commands():
             addr = self._who22_speaker_addr()
