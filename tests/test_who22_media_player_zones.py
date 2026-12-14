@@ -2634,7 +2634,9 @@ async def test_options_flow_preserves_who22_source_defaults_across_reload_learni
 
     flow_reload = MyhomeOptionsFlowHandler(entry_reload)
     flow_reload.hass = hass
-    form = await flow_reload.async_step_init()
+    menu = await flow_reload.async_step_init()
+    assert menu["type"] == FlowResultType.MENU
+    form = await flow_reload.async_step_user()
     assert form["type"] == FlowResultType.FORM
     assert flow_reload._audio_environments() == ["1", "7"]
     schema_keys = {str(k) for k in form["data_schema"].schema}
