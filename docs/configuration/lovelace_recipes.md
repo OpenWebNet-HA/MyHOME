@@ -673,10 +673,17 @@ cards:
 <a id="recipe-8-house-intercom-panel"></a>
 ## 📢 Recipe 8: House Intercom Panel
 
-Turn any Home Assistant dashboard into a whole-home intercom for your BTicino `WHO = 16` speakers using [`myhome.announce`](services.md#21-myhomeannounce) and built-in stock Lovelace cards (zero custom cards required). When you broadcast a message, MyHOME silences stray rooms on the streamer source, wakes sleeping rooms and the backend decoder in parallel, routes only environments that need switching, merges an optional chime with `lead_in_ms` silence, plays your TTS announcement, and atomically restores every room's original volume (before powering OFF), power state, source (FM Radio or Music Assistant), and speaker group — without ever turning paused, parked, or stray silent rooms back ON.
+Turn any Home Assistant dashboard into a whole-home intercom for your BTicino `WHO = 16` / `WHO = 22` speakers using [`myhome.announce`](services.md#21-myhomeannounce) and built-in stock Lovelace cards (zero custom cards required). When you broadcast a message, MyHOME silences stray rooms on the streamer source, wakes sleeping rooms and the backend decoder in parallel, routes only environments that need switching, merges an optional chime with automatic lead-in silence, plays your TTS announcement, and atomically restores every room's original volume (before powering OFF), power state, source (FM Radio or Music Assistant), and speaker group — without ever turning paused, parked, or stray silent rooms back ON.
 
 > [!TIP]
-> **No 400-line YAML snapshot/restore script required**: Everything complex — Music Assistant `sync_group` pause/resume, true `_parked` state handling, pre-off hardware volume restoration, stray-room silencing, and parallel bus/decoder waking — runs natively inside `myhome.announce` (and `media_player.play_media` with `announce: true`). The small ~20-line script below only reads your dashboard room toggles and forwards the target list to `myhome.announce`. If you have fixed room presets, you can call `myhome.announce` directly from a dashboard button with zero helper scripts.
+> **No 400-line YAML snapshot/restore script required**: Everything complex — Music Assistant `sync_group` pause/resume, true `_parked` state handling, pre-off hardware volume restoration, stray-room silencing, and parallel bus/decoder waking — runs natively inside `myhome.announce` (and `media_player.play_media` with `announce: true`). The small script below only reads your dashboard room toggles and forwards the target list to `myhome.announce`. If you have fixed room presets, you can call `myhome.announce` directly from a dashboard button with zero helper scripts.
+
+### Before You Start / Adapting to Your Setup
+
+- **Prerequisite**: Map at least one streaming decoder in **Settings → Devices & Services → MyHOME → Configure → Audio** (plus a DLNA DMR or Google Cast **Streaming companion** if your primary streamer such as `cambridge_audio` cannot play direct URLs — see [Backend Stream Compatibility](media_player.md#backend-stream-compatibility-dlna-dmr-cambridge-audio-wiim-squeezelite); never pick a `music_assistant` shadow player).
+- **Room entities**: Replace `media_player.living_room_sound`, `media_player.kitchen_sound`, and `media_player.hallway_sound` below with your own MyHOME room entities — this pattern scales to any number of rooms or floors on both `WHO = 16` and `WHO = 22`.
+- **TTS engine & voice**: The script uses local `tts.piper` by default; uncomment the **Home Assistant Cloud (Nabu Casa)** lines (`tts_entity: tts.home_assistant_cloud`, `language`, `tts_options`) or substitute any other Home Assistant TTS integration.
+- **Optional chime & chime-only**: `pre_announce_url` is optional — omit it for speech-only announcements, or point to a file at `/local/sounds/chime.mp3` (stored in `/config/www/sounds/chime.mp3`) or `media-source://media_source/local/chime.mp3` (stored in `/media/chime.mp3`). For chime-only alerts or fixed-room dashboard buttons without a script, see [Step 4](#4-quick-variations-chime-only-zero-script-button).
 
 ### 1. Helpers (`configuration.yaml` or **Settings → Devices & Services → Helpers**)
 
@@ -716,6 +723,9 @@ input_boolean:
 ```yaml
 send_house_announcement:
   alias: Send house intercom announcement
+  mode: queued
+  max: 2
+  max_exceeded: silent
   fields:
     message:
       description: Optional preset message (falls back to input_text.intercom_message)
@@ -726,17 +736,17 @@ send_house_announcement:
         text: >-
           {{ message if message is defined and message | trim != '' else states('input_text.intercom_message') | trim }}
         targets: >-
-          {% set rooms = [] %}
+          {% set ns = namespace(rooms=[]) %}
           {% if is_state('input_boolean.intercom_living_room', 'on') %}
-            {% set rooms = rooms + ['media_player.living_room_sound'] %}
+            {% set ns.rooms = ns.rooms + ['media_player.living_room_sound'] %}
           {% endif %}
           {% if is_state('input_boolean.intercom_kitchen', 'on') %}
-            {% set rooms = rooms + ['media_player.kitchen_sound'] %}
+            {% set ns.rooms = ns.rooms + ['media_player.kitchen_sound'] %}
           {% endif %}
           {% if is_state('input_boolean.intercom_hallway', 'on') %}
-            {% set rooms = rooms + ['media_player.hallway_sound'] %}
+            {% set ns.rooms = ns.rooms + ['media_player.hallway_sound'] %}
           {% endif %}
-          {{ rooms }}
+          {{ ns.rooms }}
     - condition: template
       value_template: "{{ text != '' and targets | length > 0 }}"
     - action: myhome.announce
@@ -745,10 +755,24 @@ send_house_announcement:
       data:
         message: "{{ text }}"
         tts_entity: tts.piper
-        pre_announce_url: "/local/sounds/chime.mp3"   # Optional: supply your own chime file
+        # Home Assistant Cloud (Nabu Casa) or any other HA TTS integration:
+        # tts_entity: tts.home_assistant_cloud
+        # language: "en-US"
+        # tts_options: { voice: "JennyNeural" }
+        pre_announce_url: "/local/sounds/chime.mp3"   # Optional: omit for speech-only, or use media-source://media_source/local/chime.mp3
         volume: "{{ states('input_number.intercom_volume') | float(0.65) }}"
-        lead_in_ms: 500
+        # Omit lead_in_ms to automatically select 500 ms (warm) / 1800 ms (cold)
+        # lead-in silence for both fast DLNA/WiiM and cold-waking Cast/Cambridge streamers.
         restore: true
+    - if:
+        - condition: template
+          value_template: "{{ message is not defined or message | trim == '' }}"
+      then:
+        - action: input_text.set_value
+          target:
+            entity_id: input_text.intercom_message
+          data:
+            value: ""
 ```
 
 ### 3. Dashboard Card (Stock Lovelace Cards Only)
@@ -796,6 +820,43 @@ cards:
           perform_action: script.send_house_announcement
           data:
             message: "We are leaving in five minutes."
+```
+
+<a id="4-quick-variations-chime-only-zero-script-button"></a>
+### 4. Quick Variations (Chime-Only & Zero-Script Button)
+
+**Chime-Only alert** (pass `media_content_id` without `message` or `tts_entity`):
+
+```yaml
+action: myhome.announce
+target:
+  entity_id:
+    - media_player.living_room_sound
+    - media_player.kitchen_sound
+data:
+  media_content_id: "media-source://media_source/local/chime.mp3"   # Or "/local/sounds/chime.mp3"
+  volume: 0.65
+  restore: true
+```
+
+**Zero-Script Fixed-Room Button** (stock Lovelace button calling `myhome.announce` directly, no helper script required):
+
+```yaml
+type: button
+name: Dinner is ready (Downstairs)
+icon: mdi:silverware-fork-knife
+tap_action:
+  action: perform-action
+  perform_action: myhome.announce
+  target:
+    entity_id:
+      - media_player.living_room_sound
+      - media_player.kitchen_sound
+  data:
+    message: "Dinner is ready!"
+    tts_entity: tts.piper
+    volume: 0.65
+    restore: true
 ```
 
 > [!TIP]
