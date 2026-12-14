@@ -15,8 +15,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from aiohttp.test_utils import make_mocked_request
 from homeassistant.components.media_player.const import (
-    ATTR_MEDIA_ANNOUNCE,
-    ATTR_MEDIA_EXTRA,
     MediaPlayerEntityFeature,
     MediaPlayerState,
     MediaType,
@@ -83,6 +81,10 @@ from custom_components.myhome.media_player_announce import (
     async_close_announce_http_session,
     async_merge_audio_stream,
     async_register_announce_audio_view,
+)
+from custom_components.myhome.typing_compat import (
+    MEDIA_PLAYER_SERVICE_ARG_ANNOUNCE,
+    MEDIA_PLAYER_SERVICE_ARG_EXTRA,
 )
 from tests.test_component_media_player import _create_test_zone
 
@@ -1062,7 +1064,9 @@ async def test_media_announce_feature_gating_and_legacy_fallthrough(hass: HomeAs
         patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock) as svc,
     ):
         await zone.async_play_media(
-            MediaType.MUSIC, "http://local/test.mp3", **{ATTR_MEDIA_ANNOUNCE: True}
+            MediaType.MUSIC,
+            "http://local/test.mp3",
+            **{MEDIA_PLAYER_SERVICE_ARG_ANNOUNCE: True},
         )
         assert any(c.args[1] == "play_media" for c in svc.await_args_list)
 
@@ -1099,8 +1103,8 @@ async def test_coalescing_50ms_and_group_leader_expansion(hass: HomeAssistant) -
                 MediaType.MUSIC,
                 "http://ha/tts.mp3",
                 **{
-                    ATTR_MEDIA_ANNOUNCE: True,
-                    ATTR_MEDIA_EXTRA: {
+                    MEDIA_PLAYER_SERVICE_ARG_ANNOUNCE: True,
+                    MEDIA_PLAYER_SERVICE_ARG_EXTRA: {
                         "volume": 0.5,
                         "pre_announce_url": "  ",
                         "timeout": 20,
@@ -1112,8 +1116,8 @@ async def test_coalescing_50ms_and_group_leader_expansion(hass: HomeAssistant) -
                 MediaType.MUSIC,
                 "http://ha/tts.mp3",
                 **{
-                    ATTR_MEDIA_ANNOUNCE: True,
-                    ATTR_MEDIA_EXTRA: {"volume": 0.5, "lead_in_ms": 250},
+                    MEDIA_PLAYER_SERVICE_ARG_ANNOUNCE: True,
+                    MEDIA_PLAYER_SERVICE_ARG_EXTRA: {"volume": 0.5, "lead_in_ms": 250},
                 },
             ),
             # Duplicate zone_31 (already expanded from leader z1) is deduplicated
@@ -1121,8 +1125,8 @@ async def test_coalescing_50ms_and_group_leader_expansion(hass: HomeAssistant) -
                 MediaType.MUSIC,
                 "http://ha/tts.mp3",
                 **{
-                    ATTR_MEDIA_ANNOUNCE: True,
-                    ATTR_MEDIA_EXTRA: {"volume": 0.5, "lead_in_ms": 250},
+                    MEDIA_PLAYER_SERVICE_ARG_ANNOUNCE: True,
+                    MEDIA_PLAYER_SERVICE_ARG_EXTRA: {"volume": 0.5, "lead_in_ms": 250},
                 },
             ),
         )
@@ -1149,8 +1153,8 @@ async def test_coalescing_50ms_and_group_leader_expansion(hass: HomeAssistant) -
             MediaType.MUSIC,
             "http://ha/tts.mp3",
             **{
-                ATTR_MEDIA_ANNOUNCE: True,
-                ATTR_MEDIA_EXTRA: {"announce_volume": 60},
+                MEDIA_PLAYER_SERVICE_ARG_ANNOUNCE: True,
+                MEDIA_PLAYER_SERVICE_ARG_EXTRA: {"announce_volume": 60},
             },
         )
     assert len(captured) == 1
@@ -1166,7 +1170,10 @@ async def test_coalescing_50ms_and_group_leader_expansion(hass: HomeAssistant) -
             await z2.async_play_media(
                 MediaType.MUSIC,
                 "http://ha/fail.mp3",
-                **{ATTR_MEDIA_ANNOUNCE: True, ATTR_MEDIA_EXTRA: "not-a-mapping"},
+                **{
+                    MEDIA_PLAYER_SERVICE_ARG_ANNOUNCE: True,
+                    MEDIA_PLAYER_SERVICE_ARG_EXTRA: "not-a-mapping",
+                },
             )
 
     # F-5 / F-6: cancelled waiter before flush skips execution; cancelled coalesce task cancels waiters & frees slot

@@ -100,8 +100,6 @@ from homeassistant.components.media_player.browse_media import (
     async_process_play_media_url,
 )
 from homeassistant.components.media_player.const import (
-    ATTR_MEDIA_ANNOUNCE,
-    ATTR_MEDIA_EXTRA,
     MediaPlayerEnqueue,
     MediaPlayerEntityFeature,
     MediaPlayerState,
@@ -163,6 +161,10 @@ from .sound_source import (
     who22_tuner_listener,
 )
 from .tuner_decode import parse_tuner_pictures
+from .typing_compat import (
+    MEDIA_PLAYER_SERVICE_ARG_ANNOUNCE,
+    MEDIA_PLAYER_SERVICE_ARG_EXTRA,
+)
 from .where_grammar import bus_interface_from_message
 
 PARALLEL_UPDATES = 0
@@ -643,7 +645,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         multi-room calls coalesce and hardware state is restored afterward.
         """
         pool = self._get_pool()
-        if kwargs.get(ATTR_MEDIA_ANNOUNCE):
+        if kwargs.get(MEDIA_PLAYER_SERVICE_ARG_ANNOUNCE):
             runtime = self._runtime_data
             if (
                 pool
@@ -651,7 +653,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                 and runtime is not None
                 and runtime.announcement_coordinator is not None
             ):
-                extra = kwargs.get(ATTR_MEDIA_EXTRA)
+                extra = kwargs.get(MEDIA_PLAYER_SERVICE_ARG_EXTRA)
                 extra_map: Mapping[str, Any] = extra if isinstance(extra, Mapping) else {}
                 from_ma = is_music_assistant_announce(
                     self.hass, (self.entity_id,), media_id, extra_map

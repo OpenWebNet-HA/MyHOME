@@ -432,13 +432,15 @@ async def test_ma_member_volume_zero_is_not_mute_and_can_be_raised(hass, mock_ga
 async def test_ma_sync_group_announcement_expands_leader_and_preserves_group(hass, mock_gateway):
     """MA play_announcement on a group leader expands to all members with zero syncgroup dissolution."""
     from homeassistant.components.media_player.const import (
-        ATTR_MEDIA_ANNOUNCE,
-        ATTR_MEDIA_EXTRA,
         MediaPlayerEntityFeature,
         MediaType,
     )
 
     from custom_components.myhome.media_player_announce import AnnouncementCoordinator
+    from custom_components.myhome.typing_compat import (
+        MEDIA_PLAYER_SERVICE_ARG_ANNOUNCE,
+        MEDIA_PLAYER_SERVICE_ARG_EXTRA,
+    )
 
     pool, z = _ma_setup(hass, mock_gateway)
     runtime = z["a"].platform.config_entry.runtime_data
@@ -493,8 +495,8 @@ async def test_ma_sync_group_announcement_expands_leader_and_preserves_group(has
             MediaType.MUSIC,
             "http://ma:8095/announce.mp3",
             **{
-                ATTR_MEDIA_ANNOUNCE: True,
-                ATTR_MEDIA_EXTRA: {"announce_volume": 65, "pre_announce": True},
+                MEDIA_PLAYER_SERVICE_ARG_ANNOUNCE: True,
+                MEDIA_PLAYER_SERVICE_ARG_EXTRA: {"announce_volume": 65, "pre_announce": True},
             },
         )
 
