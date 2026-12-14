@@ -365,10 +365,14 @@ def _follower_delegation(pri_whos: set[int], sec_whos: set[int]) -> tuple[str, s
     """Role, delegated WHOs and audio coupling of a follower next to a primary.
 
     The follower takes the subsystems the primary lacks; when that includes
-    sound (WHO 16 or 22) it takes both, so audio stays on one gateway. With
-    nothing to delegate it is a warm standby.
+    sound (WHO 16 or 22) it takes both, so audio stays on one gateway. When
+    the primary already owns WHO 16 and the follower supports only WHO 22
+    (not WHO 16), audio stays on the primary instead of splitting WHO 16 and
+    WHO 22 across two gateways. With nothing to delegate it is a warm standby.
     """
     delta = sec_whos - pri_whos
+    if 22 in delta and 16 in pri_whos and 16 not in sec_whos:
+        delta.discard(22)
     audio_coupled = False
     if (22 in delta or 16 in delta) and (16 in sec_whos or 22 in sec_whos):
         for audio_who in (16, 22):

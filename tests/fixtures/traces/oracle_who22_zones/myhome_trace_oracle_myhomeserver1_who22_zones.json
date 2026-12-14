@@ -3,7 +3,7 @@
     "kind": "synthetic-firmware-oracle-trace",
     "synthetic": true,
     "source": "firmware-oracle-contract",
-    "provenance": "SYNTHETIC TRACE — NOT A LIVE PLANT CAPTURE. Deterministically synthesized from MyHomeServer1 firmware 2.82.6 (028206) bt_multi binary disassembly (SHA-256 a416779427c9d2b0d8ec1b3a05975b787723b0433818f40df914ef9bdba62396) and own-firmware-oracle QEMU SCS bus verdicts (sound-who22 / ownd-audit-frames / sound-who22-bare-power suites). Covers WHO=22-only room amplifier discovery (3#1#1, Area-4 3#4#1, Area-0 3#0#6), Dimension 12 Stereo (12*1*4) non-source handling, 2-frame matrix routing + active-source notifications, explicit volume commands, atomic OFF + standby, and #669 Dim 1 OFF-wake suppression.",
+    "provenance": "SYNTHETIC TRACE — NOT A LIVE PLANT CAPTURE. Deterministically synthesized from MyHomeServer1 firmware 2.82.6 (028206) bt_multi binary disassembly (SHA-256 64234f6fbd2be0c18c7567d9dff17fbb0a9c515f9e9241d1cf8129d6a2d25f92) and own-firmware-oracle QEMU SCS bus verdicts (sound-who22 / ownd-audit-frames / sound-who22-bare-power suites). Covers WHO=22-only room amplifier discovery (3#1#1, Area-4 3#4#1, Area-0 3#0#6), Dimension 12 Stereo (12*1*4) non-source handling, 2-frame matrix routing + active-source notifications, explicit volume commands, atomic OFF + standby, and #669 Dim 1 OFF-wake suppression.",
     "started_at": "2026-12-06T12:00:00.000Z",
     "filters": {
       "who": "22",

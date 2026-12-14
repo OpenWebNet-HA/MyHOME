@@ -21,7 +21,7 @@ from .const import CONF_SOURCE_SLOTS
 from .discovery import Address, KnownDevices
 from .media_player_power import WAKE_ECHO_WINDOW
 from .sound_source import who22_source_id
-from .where_grammar import bus_interface_from_message
+from .where_grammar import bus_interface_from_message, who22_event_zone
 
 # Maximum time an un-ACKed (still queued) WHO=22 disconnect echo stays live
 # before pruning, preventing >3 s command-queue backlogs from prematurely
@@ -36,9 +36,11 @@ class PendingWho22Echo:
     enqueued_at: float
     written_at: float | None = None
 
-# WHO=22 WHAT base codes that announce or command an active area-to-source route:
-# 1 = Turn On (baseband), 2 = Turn On (high quality),
-# 21 = Active Source Notification (baseband), 23 = Active Source Notification (high quality).
+# WHO=22 WHAT base codes that announce or command an active area-to-source route
+# (bt_multi disassembly):
+# 1 = ON, 2 = OK confirm, 21 = Channel Request, 23 = BUSY (observed in H/L4684 &
+# H4890 traces when an occupying source replies 23#4#<area> to a channel request,
+# matching *16*3*1ES##).
 _WHO22_ACTIVE_AREA_WHAT_CODES = ("1", "2", "21", "23")
 
 
@@ -198,8 +200,12 @@ def who22_routing_listener(
     @callback
     def listener(message: Any) -> None:
         parsed = parse_who22_routing(message)
+        addressed_zone: str | None = None
         if parsed is None:
-            return
+            parsed = parse_who22_zone_routing(message)
+            if parsed is None:
+                return
+            addressed_zone = who22_event_zone(message)
         _source, environment = parsed
         by_device_id = (
             {
@@ -219,9 +225,20 @@ def who22_routing_listener(
         )
         zones: list[str] = []
         for player_id in known:
-            player = by_device_id.get(player_id) or by_where.get(
-                player_id.split("#", 1)[0].split("-")[-1]
-            )
+            raw_where = player_id.split("#", 1)[0].split("-")[-1]
+            player = by_device_id.get(player_id) or by_where.get(raw_where)
+            if (
+                target_who == "22"
+                and addressed_zone is not None
+                and (
+                    raw_where == addressed_zone
+                    or (
+                        player is not None
+                        and getattr(player, "_where", None) == addressed_zone
+                    )
+                )
+            ):
+                continue
             env_fn = (
                 getattr(player, "_matrix_environment", None)
                 if player is not None

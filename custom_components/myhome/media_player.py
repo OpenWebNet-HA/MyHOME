@@ -132,7 +132,7 @@ from .const import (
     SERVICE_TUNER_SET_FREQUENCY,
     SERVICE_TUNER_STORE_STATION,
 )
-from .data import MyHOMEConfigEntry, get_runtime_data
+from .data import MyHOMEConfigEntry, MyHOMERuntimeData, get_runtime_data
 from .decoder_pool import DecoderPool, EnvironmentBusyError
 from .discovery import Address, DeviceContext, PlatformDiscovery, parse_unique_id, prune_entity
 from .media_player_announce import AnnouncementCoordinator, is_music_assistant_announce
@@ -283,28 +283,8 @@ async def async_setup_entry(
         )
 
     if who22_zones_enabled(runtime.gateway):
-        discovery = PlatformDiscovery(
-            hass,
-            config_entry,
-            async_add_entities,
-            platform=Platform.MEDIA_PLAYER,
-            who="22",
-            event_type=OWNSoundDiffusionEvent,
-            build=build,
-            address=_who22_zone_address,
-            key_suffix="#22",
-            registry_address=_who22_registry_address(str(runtime.mac), mac),
-            accept=lambda ctx: (
-                ctx.who == "22"
-                and ctx.address.interface is None
-                and _is_valid_who22_zone_where(ctx.address.clean_where)
-            ),
-            reject_registry_entry=(
-                lambda _entry, ctx: not (
-                    ctx.address.interface is None
-                    and _is_valid_who22_zone_where(ctx.address.clean_where)
-                )
-            ),
+        discovery = _build_who22_zone_discovery(
+            hass, config_entry, async_add_entities, runtime, mac, build
         )
         discovery.start()
         config_entry.async_on_unload(
@@ -319,7 +299,19 @@ async def async_setup_entry(
                 ),
             )
         )
-    elif not uses_who22_commands(runtime.gateway):
+    elif uses_who22_commands(runtime.gateway):
+        if getattr(runtime.gateway, "is_follower", False) is True:
+            _prune_primary_owned_who22_zones(
+                hass,
+                ent_reg,
+                config_entry,
+                _build_who22_zone_discovery(
+                    hass, config_entry, async_add_entities, runtime, mac, build
+                ),
+                runtime,
+                mac,
+            )
+    else:
         discovery = PlatformDiscovery(
             hass,
             config_entry,
@@ -332,6 +324,7 @@ async def async_setup_entry(
             pre_message=route_pseudo_zones(runtime.router),
             route_keys=_sound_route_keys,
             key_suffix="#16",
+            peer_spellings=_audio_zone_peer_spellings,
             accept=lambda ctx: (
                 ctx.who == "16"
                 and ctx.address.interface is None
@@ -449,6 +442,86 @@ def _who22_registry_address(
         return Address.from_device_id(dev_id, "#22")
 
     return _parse
+
+
+def _audio_zone_peer_spellings(unique_id: str) -> list[str]:
+    """Symmetric peer spellings between WHO=22 (``{mac}-22-{EA}#22``) and WHO=16 (``{mac}-16-{EA}#16``) zones."""
+    head, sep, rest = unique_id.rpartition("-")
+    if not sep or not head or not rest:
+        return []
+    if head.endswith("-22") and rest.endswith("#22"):
+        mac_part = head[:-3]
+        zone = rest[:-3]
+        if not mac_part or "-" in mac_part or not _is_valid_who22_zone_where(zone):
+            return []
+        alt_zones = (zone, str(int(zone))) if zone.startswith("0") else (zone,)
+        return [f"{mac_part}-16-{z}#16" for z in alt_zones]
+    if head.endswith("-16") and rest.endswith("#16"):
+        mac_part = head[:-3]
+        zone = rest[:-3]
+        if not mac_part or "-" in mac_part or not _is_valid_zone_where(zone):
+            return []
+        return [f"{mac_part}-22-{zone.zfill(2)}#22"]
+    return []
+
+
+def _build_who22_zone_discovery(
+    hass: HomeAssistant,
+    config_entry: MyHOMEConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+    runtime: MyHOMERuntimeData,
+    mac: str,
+    build: Callable[[DeviceContext], MyHOMEMediaPlayer],
+) -> PlatformDiscovery:
+    """Build the WHO=22 room-amplifier PlatformDiscovery with cross-WHO peer deduplication."""
+    return PlatformDiscovery(
+        hass,
+        config_entry,
+        async_add_entities,
+        platform=Platform.MEDIA_PLAYER,
+        who="22",
+        event_type=OWNSoundDiffusionEvent,
+        build=build,
+        address=_who22_zone_address,
+        key_suffix="#22",
+        registry_address=_who22_registry_address(str(runtime.mac), mac),
+        peer_spellings=_audio_zone_peer_spellings,
+        accept=lambda ctx: (
+            ctx.who == "22"
+            and ctx.address.interface is None
+            and _is_valid_who22_zone_where(ctx.address.clean_where)
+        ),
+        reject_registry_entry=(
+            lambda _entry, ctx: not (
+                ctx.address.interface is None
+                and _is_valid_who22_zone_where(ctx.address.clean_where)
+            )
+        ),
+    )
+
+
+def _prune_primary_owned_who22_zones(
+    hass: HomeAssistant,
+    ent_reg: er.EntityRegistry,
+    config_entry: MyHOMEConfigEntry,
+    discovery: PlatformDiscovery,
+    runtime: MyHOMERuntimeData,
+    mac: str,
+) -> None:
+    """Prune stale follower ``#22`` zone registry entries already owned by the primary gateway."""
+    parse_reg = _who22_registry_address(str(runtime.mac), mac)
+    for reg_entry in list(er.async_entries_for_config_entry(ent_reg, config_entry.entry_id)):
+        if reg_entry.domain != Platform.MEDIA_PLAYER or not reg_entry.unique_id:
+            continue
+        if parse_reg(reg_entry) is None:
+            continue
+        if discovery._owned_by_primary(ent_reg, reg_entry.unique_id):
+            LOGGER.info(
+                "media_player: Pruned duplicate secondary entity %s in favor of primary gateway %s",
+                reg_entry.entity_id,
+                getattr(runtime, "primary_gateway_mac", None),
+            )
+            prune_entity(hass, ent_reg, reg_entry, config_entry.entry_id)
 
 
 def _prune_unchecked_tuner_entities(
@@ -1539,10 +1612,12 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         # F441 and area-0 (3#0#P) installations; ignore broadcast area 0 and
         # frames arriving while an announcement is mutating the matrix.
         if (
-            not self._announcing
+            self._uses_who22_commands()
+            and not self._announcing
             and str(getattr(message, "who", "")) == "22"
             and getattr(message, "target_type", None) not in ("source", "all_sources")
             and not self._is_fallback_area_echo(message)
+            and who22_event_zone(message) in (None, self._where)
         ):
             learned_area = getattr(message, "output_area", None)
             if not (
