@@ -4,7 +4,7 @@ import { JSDOM } from "jsdom";
 
 import { createFakeBackend } from "./fake-calibration.mjs";
 
-export const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "http://localhost/", pretendToBeVisual: true });
+export const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "http://localhost/myhome", pretendToBeVisual: true });
 for (const key of ["window", "document", "HTMLElement", "customElements", "CustomEvent", "Event", "KeyboardEvent", "history"]) {
   globalThis[key] = key === "window" ? dom.window : dom.window[key];
 }
@@ -55,7 +55,7 @@ export async function refineCover(context, entity) {
   await tick();
 }
 // A new page each time: the register of the exits that cancel starts empty (it belongs to the page, not to a panel).
-export function reset() { document.body.replaceChildren(); window.localStorage.clear(); window.history.replaceState(null, "", "/"); gateway.clearExits?.(); }
+export function reset() { document.body.replaceChildren(); window.localStorage.clear(); window.history.replaceState(null, "", "/myhome"); gateway.clearExits?.(); }
 
 /** The panel on the Calibration tab, with the fake backend; preview stages advance with no delay. */
 export async function mount(options = {}) {

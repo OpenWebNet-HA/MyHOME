@@ -5,7 +5,7 @@ import { JSDOM } from "jsdom";
 import { translations } from "../../custom_components/myhome/frontend/panel/panel-translations.js";
 import { PANEL_CSS_FILES, panelCss } from "./panel-css.mjs";
 
-const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "http://localhost/", pretendToBeVisual: true });
+const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "http://localhost/myhome", pretendToBeVisual: true });
 for (const key of ["window", "document", "HTMLElement", "customElements", "CustomEvent", "Event", "KeyboardEvent", "MouseEvent", "history"]) {
   globalThis[key] = key === "window" ? dom.window : dom.window[key];
 }
@@ -17,7 +17,7 @@ const { dateTimeText } = await import("../../custom_components/myhome/frontend/p
 
 const tick = async (count = 3) => { for (let i = 0; i < count; i++) await new Promise((resolve) => setImmediate(resolve)); };
 // A cover's details hold the page on every window (a test may end with them open): nothing held leaks.
-afterEach(() => { document.body.replaceChildren(); window.localStorage.clear(); window.history.replaceState(null, "", "/");
+afterEach(() => { document.body.replaceChildren(); window.localStorage.clear(); window.history.replaceState(null, "", "/myhome");
   for (const element of [document.documentElement, document.body]) { element.style.overflow = ""; element.style.overscrollBehaviorY = ""; } });
 after(() => dom.window.close());
 
