@@ -35,6 +35,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from custom_components.myhome import async_setup, async_unload_entry
 from custom_components.myhome.const import (
     COLD_ANNOUNCE_LEAD_IN_MS,
+    CONF_SOURCE_DEFAULTS,
     CONF_SOURCE_NAME,
     DATA_ANNOUNCE_AUDIO_VIEW,
     DATA_ANNOUNCE_HTTP_SESSION,
@@ -3716,6 +3717,7 @@ async def test_audit2_finding8_snapshot_restore_edge_cases(hass: HomeAssistant) 
         )
     sent = [str(c.args[0]) for c in gw.send.call_args_list]
     assert "*16*3*112##" in sent
+    assert z11._attr_state == MediaPlayerState.ON
     assert z21._attr_state == MediaPlayerState.OFF
     assert z21._attr_is_volume_muted is True
 
@@ -6746,11 +6748,16 @@ async def test_announcing_suppresses_all_mirrored_decoder_media_properties_and_r
         "media_position_updated_at": music_ts,
         "entity_picture": "http://192.168.1.60:8095/imageproxy?url=cover.jpg",
         "media_title": "Original Track",
+        "media_artist": "Original Artist",
+        "media_album_name": "Original Album",
     }
     hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING, music_attrs)
 
-    # Before announcement: all 6 mirrored properties expose live stream values.
+    # Before announcement: all 9 mirrored properties expose live stream values.
     assert z11._should_mirror_decoder_media() is True
+    assert z11.media_title == "Original Track"
+    assert z11.media_artist == "Original Artist"
+    assert z11.media_album_name == "Original Album"
     assert z11.media_content_id == music_attrs["media_content_id"]
     assert z11.media_content_type == "music"
     assert z11.media_duration == 245
@@ -6759,7 +6766,7 @@ async def test_announcing_suppresses_all_mirrored_decoder_media_properties_and_r
     assert z11.entity_picture == music_attrs["entity_picture"]
 
     # During announcement: decoder plays local /api/myhome/announce/... clip;
-    # all 6 mirrored properties MUST return None (both in PLAYING and PAUSED hold).
+    # all 9 mirrored properties MUST return None (both in PLAYING and PAUSED hold).
     z11._announcing = True
     hass.states.async_set(
         "media_player.dec1",
@@ -6772,11 +6779,16 @@ async def test_announcing_suppresses_all_mirrored_decoder_media_properties_and_r
             "media_position_updated_at": announce_ts,
             "entity_picture": "/local/chime.png",
             "media_title": "Doorbell",
+            "media_artist": "Home Assistant",
+            "media_album_name": "Announcements",
         },
     )
     for hold_state in (None, MediaPlayerState.PAUSED):
         z11._announce_hold_state = hold_state
         assert z11._should_mirror_decoder_media() is False
+        assert z11.media_title is None
+        assert z11.media_artist is None
+        assert z11.media_album_name is None
         assert z11.media_content_id is None
         assert z11.media_content_type is None
         assert z11.media_duration is None
@@ -6784,11 +6796,14 @@ async def test_announcing_suppresses_all_mirrored_decoder_media_properties_and_r
         assert z11.media_position_updated_at is None
         assert z11.entity_picture is None
 
-    # After announcement completes: _announcing flips back to False and all 6 recover.
+    # After announcement completes: _announcing flips back to False and all 9 recover.
     z11._announcing = False
     z11._announce_hold_state = None
     hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING, music_attrs)
     assert z11._should_mirror_decoder_media() is True
+    assert z11.media_title == "Original Track"
+    assert z11.media_artist == "Original Artist"
+    assert z11.media_album_name == "Original Album"
     assert z11.media_content_id == music_attrs["media_content_id"]
     assert z11.media_content_type == "music"
     assert z11.media_duration == 245
@@ -6796,9 +6811,12 @@ async def test_announcing_suppresses_all_mirrored_decoder_media_properties_and_r
     assert z11.media_position_updated_at == music_ts
     assert z11.entity_picture == music_attrs["entity_picture"]
 
-    # When zone is OFF after announcement, all 6 remain suppressed.
+    # When zone is OFF after announcement, all 9 remain suppressed.
     z11._attr_state = MediaPlayerState.OFF
     assert z11._should_mirror_decoder_media() is False
+    assert z11.media_title is None
+    assert z11.media_artist is None
+    assert z11.media_album_name is None
     assert z11.media_content_id is None
     assert z11.media_content_type is None
     assert z11.media_duration is None
@@ -6872,5 +6890,461 @@ async def test_async_play_media_announce_kwarg_dispatch_and_false_passthrough(
 
     for z in (z11, z21):
         z._cancel_auto_off()
+
+
+@pytest.mark.asyncio
+async def test_round4_finding1_post_lock_announce_races_in_play_media_media_play_and_join(
+    hass: HomeAssistant,
+) -> None:
+    """PR #1079 Round-4 High #1: announcements starting after _teardown_lock release never get hijacked."""
+    gw, runtime, pool, _coord = _make_announce_env(
+        hass, decoders={"media_player.dec1": 2, "media_player.dec2": 3}
+    )
+    opts = {
+        CONF_SOURCE_NAME.format(1): "Radio",
+        CONF_SOURCE_NAME.format(2): "Cambridge",
+        CONF_SOURCE_NAME.format(3): "WiiM",
+    }
+    z11 = _create_test_zone(hass, gw, runtime, "11", "media_player.zone_11")
+    z21 = _create_test_zone(hass, gw, runtime, "21", "media_player.zone_21")
+    z22 = _create_test_zone(hass, gw, runtime, "22", "media_player.zone_22")
+    z31 = _create_test_zone(hass, gw, runtime, "31", "media_player.zone_31")
+    for z in (z11, z21, z22, z31):
+        z.platform.config_entry.options = dict(opts)
+        z._mark_status_seen()
+
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    hass.states.async_set("media_player.dec2", MediaPlayerState.IDLE)
+
+    # 1a. _async_play_media() loses decoder to announcement borrow while awaiting Step 2 stray OFF future
+    z22._attr_state = MediaPlayerState.ON
+    z22._attr_source = "Cambridge"
+    stray_fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    stray_sent = asyncio.Event()
+
+    async def _send_hold_stray(cmd: Any) -> Any:
+        if str(cmd) == "*16*13*22##":
+            stray_sent.set()
+            return stray_fut
+        return None
+
+    gw.send = AsyncMock(side_effect=_send_hold_stray)
+    play_calls: list[dict[str, Any]] = []
+
+    async def _record_play(_domain: str, service: str, data: dict[str, Any] | None = None, **_kw: Any) -> None:
+        if service == "play_media":
+            play_calls.append(dict(data or {}))
+
+    with patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_record_play):
+        t_play = asyncio.create_task(
+            z11.async_play_media("music", "http://example.invalid/stale_music.flac")
+        )
+        await stray_sent.wait()
+        await asyncio.sleep(0)
+
+        # Announcement borrows dec1 without modifying owned_decoder(z11) or z11._claim_gen
+        borrowed = await pool.borrow_for_announcement(
+            preferred_source=2, exclude={"media_player.dec2"}
+        )
+        assert borrowed == ("media_player.dec1", 2)
+        z11._announcing = True
+        assert pool.owned_decoder(z11.entity_id) == "media_player.dec1"
+
+        stray_fut.set_result(1.0)
+        await t_play
+
+    assert play_calls == []
+    assert z11._attr_state == MediaPlayerState.OFF
+    # Borrowed books stay intact (NOT released by _async_release_after_failure)
+    assert pool.owned_decoder(z11.entity_id) == "media_player.dec1"
+    assert pool.is_borrowed("media_player.dec1") is True
+    assert z11._active_decoder == "media_player.dec1"
+
+    # 1b. _async_release_after_failure() also preserves books while announcing / borrowed
+    await z11._async_release_after_failure(pool, decoder_id="media_player.dec1", claim_gen=z11._claim_gen)
+    assert pool.owned_decoder(z11.entity_id) == "media_player.dec1"
+    assert z11._active_decoder == "media_player.dec1"
+
+    # Clean up announcement borrow for next sub-case
+    z11._announcing = False
+    pool.release_borrowed_decoder("media_player.dec1")
+    gw.send = AsyncMock(return_value=None)
+    await z11.async_turn_off()
+
+    # 1c. Announcement borrows dec1 during Step 3 _route_to -> aborts before Step 4 play_media
+    play_calls.clear()
+
+    async def _borrow_on_route(cmd: Any) -> None:
+        if str(cmd) == "*16*3*112##":
+            pool.reserve_borrowed_decoder("media_player.dec1")
+
+    gw.send = AsyncMock(side_effect=_borrow_on_route)
+    with patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_record_play):
+        await z11.async_play_media("music", "http://example.invalid/mid_step3.flac")
+
+    assert play_calls == []
+    pool.release_borrowed_decoder("media_player.dec1")
+    gw.send = AsyncMock(return_value=None)
+    await z11.async_turn_off()
+
+    # 1d. async_media_play() aborts cleanly if announcement borrows dec1 while silencing strays
+    await pool.claim(z11.entity_id, preferred_source=2, environment="1")
+    z11._active_decoder = "media_player.dec1"
+    z11._attr_state = MediaPlayerState.OFF
+    z11._parked = True
+    z22._attr_state = MediaPlayerState.ON
+    z22._attr_source = "Cambridge"
+
+    mp_fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    mp_sent = asyncio.Event()
+
+    async def _hold_mp_stray(cmd: Any) -> Any:
+        if str(cmd) == "*16*13*22##":
+            mp_sent.set()
+            return mp_fut
+        return None
+
+    gw.send = AsyncMock(side_effect=_hold_mp_stray)
+    mp_services: list[str] = []
+
+    async def _record_mp(_domain: str, service: str, _data: dict[str, Any] | None = None, **_kw: Any) -> None:
+        mp_services.append(service)
+
+    with patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_record_mp):
+        t_resume = asyncio.create_task(z11.async_media_play())
+        await mp_sent.wait()
+        await asyncio.sleep(0)
+        pool.reserve_borrowed_decoder("media_player.dec1")
+        z11._announcing = True
+        mp_fut.set_result(1.0)
+        await t_resume
+
+    assert "media_play" not in mp_services
+    assert z11._attr_state == MediaPlayerState.OFF
+    assert z11._parked is True
+    z11._announcing = False
+    z11._parked = False
+    pool.release_borrowed_decoder("media_player.dec1")
+    gw.send = AsyncMock(return_value=None)
+
+    # 1e. async_join_players() skips orphan power-off, feed volume, and member route/wake when announcing
+    await pool.claim(z21.entity_id, preferred_source=3, environment="2")
+    await pool.add_member(z21.entity_id, z22.entity_id, "2")
+    z21._active_decoder = "media_player.dec2"
+    z21._attr_state = MediaPlayerState.ON
+    z22._attr_state = MediaPlayerState.ON
+    z11._attr_state = MediaPlayerState.ON
+
+    stop_entered = asyncio.Event()
+    stop_release = asyncio.Event()
+
+    async def _slow_stop_dec2(_dec_id: str | None) -> None:
+        stop_entered.set()
+        await stop_release.wait()
+
+    gw.send.reset_mock()
+    with (
+        patch.object(z11, "_async_stop_decoder", side_effect=_slow_stop_dec2),
+        patch.object(z11, "_async_apply_decoder_feed_volume", new_callable=AsyncMock) as mock_feed,
+    ):
+        t_join = asyncio.create_task(z11.async_join_players([z21.entity_id, z31.entity_id]))
+        await stop_entered.wait()
+        # Announcement starts while async_join_players is stopping dec2:
+        # marks orphaned z22 and joined z21 announcing and borrows dec1!
+        z22._announcing = True
+        z21._announcing = True
+        pool.reserve_borrowed_decoder("media_player.dec1")
+        stop_release.set()
+        await t_join
+
+    assert z22._pending_off_task is None  # announcing orphan NOT scheduled off
+    mock_feed.assert_not_awaited()  # borrowed dec1 feed volume skipped
+    sent_join = [str(c.args[0]) for c in gw.send.call_args_list]
+    assert "*16*3*21##" not in sent_join  # announcing z21 NOT woken
+    assert "*16*3*122##" not in sent_join  # announcing z21 NOT routed
+    assert "*16*3*31##" not in sent_join  # borrowed dec1 prevents waking z31 too
+
+    z22._announcing = False
+    z21._announcing = False
+    pool.release_borrowed_decoder("media_player.dec1")
+    for z in (z11, z21, z22, z31):
+        z._cancel_auto_off()
+        z._cancel_pending_off()
+
+
+@pytest.mark.asyncio
+async def test_round4_finding2_multi_decoder_mixed_ma_and_direct_cast_plus_pause_fallback(
+    hass: HomeAssistant,
+) -> None:
+    """PR #1079 Round-4 Medium #2: mixed MA + direct Cast stops/replays dec1 and resumes both."""
+    gw, runtime, pool, coord = _make_announce_env(
+        hass, decoders={"media_player.dec1": 1, "media_player.dec2": 2}
+    )
+    opts = {
+        CONF_SOURCE_NAME.format(1): "CastDirect",
+        CONF_SOURCE_NAME.format(2): "MAStreamer",
+        CONF_SOURCE_DEFAULTS: {"1": 1, "2": 2},
+    }
+    z11 = _create_test_zone(hass, gw, runtime, "11", "media_player.zone_11")
+    z21 = _create_test_zone(hass, gw, runtime, "21", "media_player.zone_21")
+    for z in (z11, z21):
+        z.platform.config_entry.options = dict(opts)
+        z._mark_status_seen()
+
+    # Register MA shadow player ONLY for zone_21 (driving dec2), while dec1 plays direct Cast on zone_11
+    ma_entry = MockConfigEntry(domain="music_assistant")
+    ma_entry.add_to_hass(hass)
+    ent_reg = er.async_get(hass)
+    ent_reg.async_get_or_create(
+        "media_player",
+        "music_assistant",
+        "media_player.zone_21",
+        config_entry=ma_entry,
+        suggested_object_id="ma_z21",
+    )
+
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    hass.states.async_set("media_player.dec2", MediaPlayerState.IDLE)
+    assert await pool.claim(z11.entity_id, preferred_source=1, environment="1") == (
+        "media_player.dec1",
+        1,
+    )
+    assert await pool.claim(z21.entity_id, preferred_source=2, environment="2") == (
+        "media_player.dec2",
+        2,
+    )
+
+    hass.states.async_set(
+        "media_player.dec1",
+        MediaPlayerState.PLAYING,
+        {
+            "app_id": CAST_DEFAULT_RECEIVER_APP_ID,
+            "media_content_id": "https://stream.example.com/jazz.mp3",
+            "media_content_type": MediaType.MUSIC,
+            "media_position": 45.0,
+            "media_duration": 300.0,
+            ATTR_SUPPORTED_FEATURES: int(
+                MediaPlayerEntityFeature.PLAY_MEDIA
+                | MediaPlayerEntityFeature.STOP
+                | MediaPlayerEntityFeature.SEEK
+            ),
+        },
+    )
+    hass.states.async_set(
+        "media_player.dec2",
+        MediaPlayerState.PLAYING,
+        {
+            ATTR_SUPPORTED_FEATURES: int(
+                MediaPlayerEntityFeature.PLAY_MEDIA | MediaPlayerEntityFeature.STOP
+            )
+        },
+    )
+    hass.states.async_set(
+        "media_player.ma_z21",
+        MediaPlayerState.PLAYING,
+        {"mass_player_type": "player", "active_queue": "media_player.ma_z21"},
+    )
+
+    z11._active_decoder = "media_player.dec1"
+    z11._attr_state = MediaPlayerState.ON
+    z11._attr_source = "CastDirect"
+    z21._active_decoder = "media_player.dec2"
+    z21._attr_state = MediaPlayerState.ON
+    z21._attr_source = "MAStreamer"
+
+    service_trace: list[tuple[str, dict[str, Any]]] = []
+
+    async def _svc_handler(
+        _domain: str, service: str, data: dict[str, Any] | None = None, **_kw: Any
+    ) -> None:
+        payload = dict(data or {})
+        service_trace.append((service, payload))
+        if service == "media_pause" and payload.get("entity_id") == "media_player.ma_z21":
+            hass.states.async_set(
+                "media_player.ma_z21",
+                MediaPlayerState.PAUSED,
+                {"mass_player_type": "player", "active_queue": "media_player.ma_z21"},
+            )
+
+    async def _run_trigger(*_a: Any, start_playback: Any, **_kw: Any) -> None:
+        await start_playback()
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_svc_handler),
+        patch.object(coord, "_async_wait_for_playback", side_effect=_run_trigger),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_11", "media_player.zone_21"),
+                media_content_id="https://cdn.example.com/doorbell.mp3",
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+
+    # 1. Both ma_z21 pause AND dec1 media_stop MUST occur BEFORE announcement play_media
+    announce_idx = next(
+        i
+        for i, (svc, data) in enumerate(service_trace)
+        if svc == "play_media" and data.get("media_content_id") == "https://cdn.example.com/doorbell.mp3"
+    )
+    before_announce = service_trace[:announce_idx]
+    assert ("media_pause", {"entity_id": "media_player.ma_z21"}) in before_announce
+    assert ("media_stop", {"entity_id": "media_player.dec1"}) in before_announce
+
+    # 2. On restore, BOTH ma_z21 media_play AND dec1 direct Cast replay_url + media_seek MUST run
+    after_announce = service_trace[announce_idx + 1 :]
+    assert ("media_play", {"entity_id": "media_player.ma_z21"}) in after_announce
+    assert any(
+        svc == "play_media"
+        and data.get("entity_id") == "media_player.dec1"
+        and data.get("media_content_id") == "https://stream.example.com/jazz.mp3"
+        for svc, data in after_announce
+    )
+    assert any(
+        svc == "media_seek"
+        and data.get("entity_id") == "media_player.dec1"
+        and data.get("seek_position") == 45.0
+        for svc, data in after_announce
+    )
+
+    # 3. Single-decoder MA media_pause failure still falls back to stopping borrowed decoder
+    gw2, rt2, pool2, coord2 = _make_announce_env(hass, decoders={"media_player.dec_solo": 2})
+    z31 = _create_test_zone(hass, gw2, rt2, "31", "media_player.zone_31")
+    z31._mark_status_seen()
+    ent_reg.async_get_or_create(
+        "media_player",
+        "music_assistant",
+        "media_player.zone_31",
+        config_entry=ma_entry,
+        suggested_object_id="ma_z31",
+    )
+    hass.states.async_set("media_player.dec_solo", MediaPlayerState.IDLE)
+    assert await pool2.claim(z31.entity_id, preferred_source=2, environment="3") == (
+        "media_player.dec_solo",
+        2,
+    )
+    hass.states.async_set(
+        "media_player.dec_solo",
+        MediaPlayerState.PLAYING,
+        {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.PLAY_MEDIA | MediaPlayerEntityFeature.STOP)},
+    )
+    hass.states.async_set(
+        "media_player.ma_z31",
+        MediaPlayerState.PLAYING,
+        {"mass_player_type": "player", "active_queue": "media_player.ma_z31"},
+    )
+    z31._active_decoder = "media_player.dec_solo"
+    z31._attr_state = MediaPlayerState.ON
+    z31._attr_source = "Source 2"
+
+    solo_trace: list[tuple[str, dict[str, Any]]] = []
+
+    async def _fail_ma_pause(
+        _domain: str, service: str, data: dict[str, Any] | None = None, **_kw: Any
+    ) -> None:
+        payload = dict(data or {})
+        solo_trace.append((service, payload))
+        if service == "media_pause" and payload.get("entity_id") == "media_player.ma_z31":
+            raise RuntimeError("MA temporary disconnect")
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_fail_ma_pause),
+        patch.object(coord2, "_async_wait_for_playback", side_effect=_run_trigger),
+    ):
+        await coord2.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_31",),
+                media_content_id="https://cdn.example.com/chime.mp3",
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+
+    solo_ann_idx = next(
+        i
+        for i, (svc, data) in enumerate(solo_trace)
+        if svc == "play_media" and data.get("media_content_id") == "https://cdn.example.com/chime.mp3"
+    )
+    assert ("media_stop", {"entity_id": "media_player.dec_solo"}) in solo_trace[:solo_ann_idx]
+
+    for z in (z11, z21, z31):
+        z._cancel_auto_off()
+
+
+@pytest.mark.asyncio
+async def test_round4_finding3_unknown_source_on_rooms_survive_restore_when_decoder_idle(
+    hass: HomeAssistant,
+) -> None:
+    """PR #1079 Round-4 Medium #3: stray_silent requires source_known so unknown-source ON rooms stay ON."""
+    gw, runtime, _pool, coord = _make_announce_env(hass, decoders={"media_player.dec1": 2})
+    opts = {
+        CONF_SOURCE_NAME.format(1): "Radio",
+        CONF_SOURCE_NAME.format(2): "Cambridge",
+        CONF_SOURCE_DEFAULTS: {"1": 2, "2": 2, "3": 2},
+    }
+    z11 = _create_test_zone(hass, gw, runtime, "11", "media_player.zone_11")  # Targeted ON, unknown source
+    z22 = _create_test_zone(hass, gw, runtime, "22", "media_player.zone_22")  # Untargeted ON, unknown source
+    z35 = _create_test_zone(hass, gw, runtime, "35", "media_player.zone_35")  # Untargeted ON, bus-confirmed S2
+    for z in (z11, z22, z35):
+        z.platform.config_entry.options = dict(opts)
+
+    z11._attr_state = MediaPlayerState.ON
+    z11._attr_source = None
+    z11._confirmed_hw_source = None
+
+    z22._attr_state = MediaPlayerState.ON
+    z22._attr_source = None
+    z22._confirmed_hw_source = None
+
+    z35._attr_state = MediaPlayerState.ON
+    z35._attr_source = "Cambridge"  # source_known=True -> genuine stray_silent!
+
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", AsyncMock()),
+    ):
+        await coord.async_announce(
+            AnnouncementRequest(
+                target_zones=("media_player.zone_11",),
+                media_content_id="https://cdn.example.com/alert.mp3",
+                lead_in_ms=0,
+                restore=True,
+            )
+        )
+
+    sent = [str(c.args[0]) for c in gw.send.call_args_list]
+    # Targeted unknown-source ON room z11 stays ON (not powered off as stray_silent)
+    assert z11._attr_state == MediaPlayerState.ON
+    assert "*16*13*11##" not in sent
+    # Untargeted unknown-source ON room z22 was silenced during prepare AND woken back ON on restore
+    assert "*16*13*22##" in sent
+    assert "*16*3*22##" in sent
+    assert z22._attr_state == MediaPlayerState.ON
+    # Confirmed stray ON room z35 on idle decoder source was silenced and stays OFF
+    assert "*16*13*35##" in sent
+    assert "*16*3*35##" not in sent
+    assert z35._attr_state == MediaPlayerState.OFF
+
+    for z in (z11, z22, z35):
+        z._cancel_auto_off()
+
 
 

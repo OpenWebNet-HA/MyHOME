@@ -802,6 +802,8 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                 and pool.owned_decoder(self.entity_id) == decoder_id
                 and not self._turning_off
                 and not self._dropping_decoder
+                and not self._is_announcing()
+                and not pool.is_borrowed(decoder_id)
             )
 
         # 2. Resolve media-source:// URIs, wake the target decoder (IDLE decoders
@@ -989,7 +991,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                     )
         members_task = None
         async with self._teardown_lock:
-            if (
+            if self._is_announcing() or (
                 claimed_decoder is not None
                 and pool is not None
                 and (
@@ -997,6 +999,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                     or self._dropping_decoder
                     or self._claim_gen != claim_gen
                     or pool.owned_decoder(self.entity_id) != claimed_decoder
+                    or pool.is_borrowed(claimed_decoder)
                 )
             ):
                 return

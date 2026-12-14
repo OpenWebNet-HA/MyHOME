@@ -452,7 +452,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
             # controls any more.
             for zone_id in [*change.left, *change.orphaned]:
                 zone_ent = runtime.media_players.get(zone_id)
-                if zone_ent:
+                if zone_ent and not zone_ent._is_announcing():
                     await self._async_power_off_zone(zone_ent)
 
         source_num: int | None = None
@@ -463,7 +463,11 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         if source_num is None:
             source_num = self._default_source()
 
-        if self._active_decoder:
+        if (
+            self._active_decoder
+            and not self._is_announcing()
+            and not pool.is_borrowed(self._active_decoder)
+        ):
             await self._async_apply_decoder_feed_volume(
                 self._active_decoder, suppress_errors=True
             )
@@ -488,7 +492,13 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                 )
         for member_id in change.joined:
             member_ent = runtime.media_players[member_id]
-            if source_num is not None:
+            active_dec = self._active_decoder or pool.owned_decoder(self.entity_id)
+            if (
+                source_num is not None
+                and not self._is_announcing()
+                and not member_ent._is_announcing()
+                and not (active_dec is not None and pool.is_borrowed(active_dec))
+            ):
                 if route:
                     await member_ent._route_to(source_num, coalesce=True)
                 await member_ent._async_wake_zone()
@@ -967,8 +977,13 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         change as well as this zone's.
         """
         async with self._teardown_lock:
-            if claim_gen is not None and (
-                self._claim_gen != claim_gen or self._active_decoder != decoder_id
+            if (
+                self._is_announcing()
+                or (decoder_id is not None and pool.is_borrowed(decoder_id))
+                or (
+                    claim_gen is not None
+                    and (self._claim_gen != claim_gen or self._active_decoder != decoder_id)
+                )
             ):
                 return
             members = pool.get_members(self.entity_id)
