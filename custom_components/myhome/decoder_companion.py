@@ -22,7 +22,9 @@ STREAMING_COMPANION_PLATFORMS: frozenset[str] = frozenset({"dlna_dmr", "upnp", "
 
 # Platforms a decoder must never be: a MyHOME zone or a Music Assistant clone
 # routed back into the pool would loop the audio.
-FORBIDDEN_DECODER_PLATFORMS: frozenset[str] = frozenset({"myhome", "mass"})
+FORBIDDEN_DECODER_PLATFORMS: frozenset[str] = frozenset(
+    {"myhome", "mass", "music_assistant"}
+)
 
 # When several streaming entities hang off one device, prefer the renderer that
 # takes an arbitrary stream URL most reliably.
@@ -189,6 +191,9 @@ def async_decoder_platform_problem(hass: HomeAssistant, entity_id: str) -> str |
     entry = er.async_get(hass).async_get(entity_id)
     if entry is not None and entry.platform in FORBIDDEN_DECODER_PLATFORMS:
         return entry.platform
+    state = hass.states.get(entity_id)
+    if state is not None and state.attributes.get("mass_player_type") is not None:
+        return "music_assistant"
     return None
 
 
@@ -196,11 +201,17 @@ def async_get_excluded_decoders(hass: HomeAssistant) -> list[str]:
     """Return entity IDs that must not be selected as decoders.
 
     Excludes internal MyHOME sound zones (preventing circular loops) and
-    Music Assistant cloned entities.
+    Music Assistant cloned entities (legacy ``mass``, official
+    ``music_assistant``, or any ``media_player`` state carrying
+    ``mass_player_type``).
     """
     ent_reg = er.async_get(hass)
-    return [
+    excluded: set[str] = {
         entry.entity_id
         for entry in ent_reg.entities.values()
         if entry.domain == "media_player" and entry.platform in FORBIDDEN_DECODER_PLATFORMS
-    ]
+    }
+    for state in hass.states.async_all("media_player"):
+        if state.attributes.get("mass_player_type") is not None:
+            excluded.add(state.entity_id)
+    return sorted(excluded)

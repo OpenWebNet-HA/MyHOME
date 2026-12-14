@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -468,6 +469,10 @@ async def test_redaction_zero_pii_on_disk_and_diagnostics(hass: HomeAssistant) -
     gz_files = list(trace_dir.glob("myhome_trace_*.jsonl.gz"))
     assert len(gz_files) == 1
     assert expected_tag in gz_files[0].name
+    assert re.fullmatch(
+        rf"myhome_trace_{re.escape(expected_tag)}_\d{{8}}_\d{{6}}(?:_\d+)?\.jsonl\.gz",
+        gz_files[0].name,
+    )
 
     decompressed = gzip.decompress(gz_files[0].read_bytes()).decode("utf-8")
     state_file = trace_dir / f".active_recording_{entry.entry_id}.json"
@@ -512,10 +517,15 @@ async def test_redaction_zero_pii_on_disk_and_diagnostics(hass: HomeAssistant) -
     assert frames[7]["raw"] == "*#REDACTED##"
     assert frames[8]["raw"] == "*#REDACTED##"
     assert frames[9]["raw"] == "*#REDACTED##"
+    # Strip the UTC wall-clock stamp (_YYYYMMDD_HHMMSS) before checking numeric secrets
+    # so times like 11:43:21 UTC (114321) do not false-match synthetic PIN "4321".
+    filename_without_timestamp = re.sub(
+        r"_\d{8}_\d{6}(?:_\d+)?(?=\.jsonl\.gz$)", "", gz_files[0].name
+    )
     for numeric_secret in ("987654", "4321", "49152", "8443"):
         assert numeric_secret not in frames[10]["raw"]
         assert numeric_secret not in json.dumps(diag["config_entry"])
-        assert numeric_secret not in gz_files[0].name
+        assert numeric_secret not in filename_without_timestamp
     assert frames[11]["raw"] == "*#18*51*113*987654##"
     assert handler.trace_recorder._scrub_raw("") == ""
 

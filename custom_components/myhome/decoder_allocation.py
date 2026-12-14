@@ -63,6 +63,8 @@ class DecoderAllocationMixin:
     _released_at: dict[str, datetime]
     _unconfirmed: set[str]
     _displaced_zones: set[str]
+    _event_seq: int
+    _claim_seq: dict[str, int]
 
     def _snapshot(self) -> dict[str, Any]:
         """Return the books in the form that is saved."""
@@ -105,6 +107,9 @@ class DecoderAllocationMixin:
                 zone,
             )
             self._forget_zone_locked(zone)
+        for dec_id, owner in self._assignments.items():
+            if owner is not None:
+                self.mark_claim_epoch(dec_id)
         self._unconfirmed = {
             *(zone for zone in self._assignments.values() if zone),
             *self._groups,
@@ -125,6 +130,21 @@ class DecoderAllocationMixin:
     def confirm_zone(self, zone_entity_id: str) -> None:
         """Note that the bus has reported ``zone_entity_id``'s amplifier."""
         self._unconfirmed.discard(zone_entity_id)
+
+    def next_seq(self) -> int:
+        """Advance and return the monotonic event sequence number for this pool."""
+        self._event_seq += 1
+        return self._event_seq
+
+    def mark_claim_epoch(self, decoder_id: str) -> int:
+        """Record a new playback claim epoch for ``decoder_id``."""
+        seq = self.next_seq()
+        self._claim_seq[decoder_id] = seq
+        return seq
+
+    def claim_seq(self, decoder_id: str) -> int:
+        """Return the latest claim epoch sequence number for ``decoder_id`` (0 if none)."""
+        return self._claim_seq.get(decoder_id, 0)
 
     def _unassign_locked(self, dec_id: str) -> None:
         """Leave a decoder without an owner, noting when: a pause that began before then was ours."""

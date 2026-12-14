@@ -112,6 +112,8 @@ class DecoderPool(DecoderAllocationMixin):
         self._released_at: dict[str, datetime] = {}
         self._unconfirmed: set[str] = set()
         self._displaced_zones: set[str] = set()
+        self._event_seq: int = 0
+        self._claim_seq: dict[str, int] = {}
 
     # ── Persistence ───────────────────────────────────────────────────────────
 
@@ -231,6 +233,7 @@ class DecoderPool(DecoderAllocationMixin):
                         and self.owned_decoder(prev_leader) is None
                     ):
                         self._displaced_zones.add(prev_leader)
+                    self.mark_claim_epoch(dec_id)
                     return (dec_id, self._decoder_map[dec_id])
 
             if environment is not None:
@@ -324,6 +327,7 @@ class DecoderPool(DecoderAllocationMixin):
                     self._assignments[dec_id] = zone_entity_id
                     if environment is not None:
                         self._environments[zone_entity_id] = environment
+                    self.mark_claim_epoch(dec_id)
                     LOGGER.info(
                         "DecoderPool: %s claimed by zone %s (source %s)",
                         dec_id,

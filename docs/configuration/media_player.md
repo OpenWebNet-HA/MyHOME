@@ -625,7 +625,7 @@ stateDiagram-v2
     ON --> PENDING_OFF: Decoder Idle/Off (3s) or Paused (60s)
     ON --> PENDING_OFF: Member Unjoined (5s grace period)
     PENDING_OFF --> ON: Decoder resumes playing (Timer Cancelled)
-    PENDING_OFF --> OFF: Another room claims paused/idle decoder (< 60s, Amp OFF after 5s grace)
+    PENDING_OFF --> OFF: Another room claims paused/idle decoder (< 60s, Amp silenced immediately before playback)
     PENDING_OFF --> PARKED: Auto-Off Timer Expires (Group Preserved, Amp OFF)
     PENDING_OFF --> OFF: Grace Period Expires (Standalone / Unjoined)
     PARKED --> ON: Same group resumes (media_play / play_media / turn_on)
@@ -641,7 +641,7 @@ Music Assistant's player UI only offers **Play / Pause** (it has **no Stop butto
 Because the decoder is paused or idle under a MyHOME room's ownership, it remains **soft-held** and can be reclaimed immediately in both windows (the 5-minute `PAUSE_TAKEOVER_AFTER` lock only protects **unassigned** decoders paused by an external non-MyHOME session such as Spotify Connect started directly on the hardware streamer):
 
 - **Same group resumes**: Calling `media_play`, `play_media`, or `turn_on` on `Room A` cancels the timer (if `< 60s`) or wakes its parked amplifiers (`*16*13*<WHERE>##` → `*16*3*<WHERE>##` if `≥ 60s`) and resumes playback on the same decoder.
-- **Another room starts playback `< 60s` after pause (`PENDING_OFF` takeover)**: If `Room B` (`zone_36`) starts playback before the 60-second anti-hiss timer fires, `DecoderPool.claim()` immediately reassigns the paused/idle decoder to `Room B` and records the displaced group (`zone_17` + `zone_18`). `_reconcile_pool_loss()` clears `_active_decoder` and cancels the 60-second timer on `Room A`, prevents `Room A` from passively mirroring or auto-joining `Room B`'s stream, and schedules the 5-second delayed-off grace timer so `zone_17` and `zone_18` send `*16*13*<WHERE>##` and power off their physical amplifiers cleanly.
+- **Another room starts playback `< 60s` after pause (`PENDING_OFF` takeover)**: If `Room B` (`zone_36`) starts playback before the 60-second anti-hiss timer fires, `DecoderPool.claim()` immediately reassigns the paused/idle decoder to `Room B` and records the displaced group (`zone_17` + `zone_18`). `_reconcile_pool_loss()` clears `_active_decoder` and cancels the 60-second timer on `Room A`, and `_async_silence_stray_zones_on_source()` immediately sends `*16*13*<WHERE>##` (and awaits gateway confirmation) for displaced unparked rooms — as well as any other stray/unowned ON rooms listening to the claimed matrix source or sharing a routed target environment — **before** playback starts, while leaving rooms on other sources (such as FM Radio on Source 1) untouched. Pre-existing ON rooms are also guarded against auto-joining when the decoder transitions to `playing` unless physically activated after the current claim began.
 - **Another room starts playback `≥ 60s` after pause (`PARKED` takeover)**: Once `Room A` is parked (`_parked = True`, physical amplifiers already OFF), `DecoderPool.claim()` immediately reassigns the decoder to `Room B`, dissolves the parked group in the pool, and reconciles the displaced rooms (`_parked = False`, `_active_decoder = None`, HA state `off`) with **zero bus frames** sent to amplifiers that are already physically powered off.
 
 ```mermaid
@@ -649,7 +649,7 @@ stateDiagram-v2
     state "ON (playing) — Amp ON, HA playing, holds decoder_1" as A_ON
     state "PENDING_OFF (0–60s after MA Pause) — Amp ON, HA paused/idle, 60s timer" as A_PENDING
     state "PARKED (>= 60s Soft-Hold) — Amp OFF (*16*13*17/18##), HA idle/paused, group kept" as A_PARKED
-    state "OFF (Displaced < 60s) — Amp OFF (*16*13*17/18## after 5s grace), HA off, group dissolved" as A_OFF_ACTIVE
+    state "OFF (Displaced < 60s) — Amp silenced (*16*13*17/18## before playback), HA off, group dissolved" as A_OFF_ACTIVE
     state "OFF (Displaced >= 60s) — Amp already OFF (0 bus frames), HA off, group dissolved" as A_OFF_PARKED
 
     [*] --> A_ON

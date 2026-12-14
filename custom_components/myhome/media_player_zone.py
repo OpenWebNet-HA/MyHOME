@@ -24,9 +24,11 @@ from homeassistant.components.media_player.const import MediaPlayerEntityFeature
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
+from OWNd.message import OWNSoundCommand
 
 from .data import MyHOMERuntimeData, get_runtime_data
 from .decoder_pool import DecoderPool
+from .media_player_routing import zone_environment
 from .myhome_device import MyHOMEEntity
 
 if TYPE_CHECKING:
@@ -81,6 +83,11 @@ class ZoneBase(MyHOMEEntity, MediaPlayerEntity):
         self._parked: bool = False  # amplifier off by anti-hiss, group kept in the books
         self._wake_pending: bool = False  # a parked room whose wake-up has been asked for
         self._wake_off_sent_at: float | None = None  # monotonic time of the wake sequence's OFF
+        self._wake_off_pending: bool = False  # True until wake OFF delivery future resolves
+        self._wake_off_gen: int = 0  # generation counter invalidating stale wake OFF futures
+        self._dropping_decoder: bool = False  # guard flag — prevents overlapping source-change drops
+        self._teardown_lock: asyncio.Lock = asyncio.Lock()  # serialises per-zone teardown & claim
+        self._claim_gen: int = 0  # generation counter guarding failure release against reclaim
         self._unsub_decoders: Callable[[], None] | None = None  # decoder state watch
         self._auto_off_unsub: Callable[[], None] | None = None  # auto-off when decoder stops (anti-hiss)
         self._auto_off_key: tuple[float, str | None] | None = None  # (delay, decoder) of that timer
@@ -88,6 +95,8 @@ class ZoneBase(MyHOMEEntity, MediaPlayerEntity):
         self._pending_off_task: asyncio.Task[None] | None = None  # grace-period group-leave OFF
         self._status_seen: bool = False  # first bus status report received since being added
         self._auto_joining: bool = False  # guard flag — prevents overlapping auto-join runs
+        self._bus_wake_seq: int = 0  # pool event seq of last physical bus wake/route while ON
+        self._confirmed_hw_source: int | None = None  # last bus/route-confirmed matrix source while ON
 
         # ── Base hardware features (always available) ──────────────────────
         self._attr_supported_features = (
@@ -109,6 +118,18 @@ class ZoneBase(MyHOMEEntity, MediaPlayerEntity):
     def where(self) -> str:
         """Return the zone OpenWebNet address."""
         return self._where
+
+    def _matrix_environment(self) -> str | None:
+        """Return the matrix output environment (``"1"``..``"9"``, or ``"0"``/``None``)."""
+        return zone_environment(self._where)
+
+    def _cmd_turn_off(self) -> OWNSoundCommand:
+        """Build the power-off command for this zone."""
+        return OWNSoundCommand.turn_off(self._where)
+
+    def _cmd_request_volume(self) -> OWNSoundCommand:
+        """Build the Dimension 1 volume status request command for this zone."""
+        return OWNSoundCommand(f"*#16*{self._where}*1##")
 
     @property
     def _runtime_data(self) -> MyHOMERuntimeData | None:
@@ -148,6 +169,12 @@ class ZoneBase(MyHOMEEntity, MediaPlayerEntity):
         zone = runtime.media_players.get(entity_id) if runtime and entity_id else None
         if zone is not None and zone is not self:
             zone.async_write_ha_state()
+
+    def _clear_wake_echo(self) -> None:
+        """Invalidate any in-flight or active wake OFF echo window."""
+        self._wake_off_gen += 1
+        self._wake_off_pending = False
+        self._wake_off_sent_at = None
 
     # ── Hooks implemented further up the chain ────────────────────────────────
     # A lower layer calls these; the layer that owns them sits above it, so they
