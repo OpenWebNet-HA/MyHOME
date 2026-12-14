@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import collections
-import contextlib
 import inspect
 import math
 import re
@@ -314,6 +313,9 @@ def _probe_frame_without_reading(message: Any) -> bool:
 def _has_illuminance_reading(message: Any) -> bool:
     """Return True for a non-writing WHO 1 illuminance reading carrying a numeric lux value."""
     if getattr(message, "is_dimension_writing", False) is True:
+        return False
+    dim = getattr(message, "dimension", None)
+    if isinstance(dim, int) and not isinstance(dim, bool) and dim != 6:
         return False
     lux = getattr(message, "illuminance", None)
     return isinstance(lux, (int, float)) and not isinstance(lux, bool)
@@ -800,9 +802,6 @@ async def async_setup_entry(
     def anonymous_illuminance_reply(message: Any) -> None:
         """Correlate a WHERE=0 / 00#4#IF DIMENSION 6 reply with the in-flight query (#1096)."""
         if not _has_illuminance_reading(message):
-            return
-        dim = getattr(message, "dimension", None)
-        if dim is not None and dim != 6:
             return
         valid_iface, reply_iface = bus_interface_from_message(message)
         if not valid_iface:
@@ -1664,7 +1663,8 @@ async def async_setup_entry(
 
     async def _async_run_motion_illuminance_probes() -> None:
         # Yield once so all motion sensors restored or discovered in the same turn
-        # are queued into ``pending_motion_probes`` despite HA's ``eager_start=True``.
+        # batch into ``pending_motion_probes`` despite HA's ``eager_start=True``;
+        # ``CommandWorkerPool`` spaces immediate-ACK status queries automatically.
         await asyncio.sleep(0)
         while pending_motion_probes:
             wait_disc = getattr(gateway, "wait_for_initial_discovery", None)
@@ -1675,46 +1675,15 @@ async def async_setup_entry(
                 wait_res = wait_disc()
                 if inspect.isawaitable(wait_res):
                     await wait_res
-            if not pending_motion_probes:
-                break
             probe_where, addr = pending_motion_probes.popleft()
             if (
                 _illuminance_known(addr)
                 or getattr(gateway, "illuminance_request_refused", False) is True
             ):
                 continue
-            send_req = getattr(gateway, "send_status_request", None)
-            if not callable(send_req):
-                continue
-            req_res = send_req(OWNLightingCommand.get_illuminance(probe_where))
-            written = await req_res if inspect.isawaitable(req_res) else req_res
-            if not isinstance(written, asyncio.Future):
-                continue
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await written
-            # On immediate-ACK gateways (MH202, MH201, L4686SDK), ``send()`` completes with
-            # ``_empty_reply=True`` before the detector's ~140-170 ms anonymous event-session
-            # reply arrives. Keep the runner active until the reply arrives or the post-ACK
-            # window expires so two unclaimed windows never overlap (critical on MH202, which
-            # strips ``#4#IF`` on ``WHERE=0`` replies).
-            if (
-                not written.cancelled()
-                and getattr(written, "_empty_reply", False) is True
-                and not _illuminance_known(addr)
-            ):
-                from . import gateway_sessions as gs_mod
-
-                window = float(
-                    getattr(
-                        gs_mod,
-                        "RECENT_ACKED_DIMENSION_WINDOW_S",
-                        RECENT_ACKED_DIMENSION_WINDOW_S,
-                    )
-                )
-                deadline = time.monotonic() + window + 0.05
-                poll_step = min(0.05, max(0.01, window / 4.0))
-                while time.monotonic() < deadline and not _illuminance_known(addr):
-                    await asyncio.sleep(poll_step)
+            req_res = gateway.send_status_request(OWNLightingCommand.get_illuminance(probe_where))
+            if inspect.isawaitable(req_res):
+                await req_res
 
     @callback
     def _maybe_probe_motion_illuminance(raw_where: str) -> None:
@@ -1742,17 +1711,10 @@ async def async_setup_entry(
         probed_motion_illuminance.add(probe_where)
         pending_motion_probes.append((probe_where, canon_addr))
         if motion_probe_task is None or motion_probe_task.done():
-            create_bg = getattr(hass, "async_create_background_task", None)
-            if callable(create_bg):
-                task = create_bg(
-                    _async_run_motion_illuminance_probes(),
-                    name=f"myhome_{gateway.mac}_motion_illuminance_probes",
-                )
-            else:
-                task = hass.async_create_task(
-                    _async_run_motion_illuminance_probes(),
-                    name=f"myhome_{gateway.mac}_motion_illuminance_probes",
-                )
+            task = hass.async_create_background_task(
+                _async_run_motion_illuminance_probes(),
+                name=f"myhome_{gateway.mac}_motion_illuminance_probes",
+            )
             motion_probe_task = task if isinstance(task, asyncio.Task) else None
 
     @callback
@@ -2139,10 +2101,6 @@ class MyHOMEPowerSensor(MyHOMESensorEntity):
     async def async_added_to_hass(self) -> None:
         """When entity is added to hass."""
         self._register_entity_ref(str(self._attr_device_class))
-        self._poll_on_add = (
-            self._poll_on_add
-            and getattr(self._gateway_handler, "illuminance_request_refused", False) is not True
-        )
         await super().async_added_to_hass()
 
     async def async_will_remove_from_hass(self) -> None:
@@ -2697,6 +2655,7 @@ class MyHOMEIlluminanceSensor(MyHOMESensorEntity):
         self._fallback_read_refused: bool = False
         self._fallback_refused_on_connection: int | None = None
         self._fallback_refused_by: Any = None
+        self._empty_ack_refusal_handles: list[asyncio.TimerHandle] = []
 
     def _read_gateway(self) -> Any:
         """The gateway that serves this sensor's read: a delegated secondary or warm standby, else its own."""
@@ -2729,8 +2688,16 @@ class MyHOMEIlluminanceSensor(MyHOMESensorEntity):
         )
         await super().async_added_to_hass()
 
+    def _cancel_empty_ack_refusal_timers(self) -> None:
+        """Cancel any pending post-empty-ACK silence checks."""
+        for handle in self._empty_ack_refusal_handles:
+            handle.cancel()
+        self._empty_ack_refusal_handles.clear()
+
     async def async_will_remove_from_hass(self) -> None:
         """When entity is removed from hass."""
+        self._has_been_removed = True
+        self._cancel_empty_ack_refusal_timers()
         self._unregister_entity_ref(str(self._attr_device_class))
 
     @callback
@@ -2772,27 +2739,14 @@ class MyHOMEIlluminanceSensor(MyHOMESensorEntity):
                 lambda future: self._poll_read_done(future, readings_before, served_by, asked_on)
             )
 
-    def _poll_read_done(
+    def _latch_refusal_if_silent(
         self,
         written: asyncio.Future[Any],
         readings_before: int,
-        served_by: Any = None,
-        asked_on: Any = None,
+        served_by: Any,
+        asked_on: Any,
     ) -> None:
-        """Latch refusal only when the gateway NACKed/timed out AND no reading arrived meanwhile.
-
-        Stand-alone detectors answer on the event session with ``WHERE=0 / 00#4#IF`` ~165 ms
-        before the command session NACKs at ~2 s; because ``_readings`` incremented before
-        the NACK completes, those responsive standalone sensors keep polling on schedule while
-        truly silent/offline addresses stop after a single refused poll.
-        """
-        if not written.cancelled():
-            return
-        if not (
-            getattr(written, "_gateway_nack", False) is True
-            or getattr(written, "_command_timeout", False) is True
-        ):
-            return
+        """Latch refusal when the gateway remained connected on the same session and no reading arrived."""
         gateway = served_by if served_by is not None else self._gateway_handler
         if getattr(gateway, "is_connected", False) is not True:
             return
@@ -2810,11 +2764,50 @@ class MyHOMEIlluminanceSensor(MyHOMESensorEntity):
         self._fallback_refused_by = gateway
         self._fallback_refused_on_connection = connections
         LOGGER.debug(
-            "%s %s: the gateway refused illuminance read for %s with no bus reply; pausing polls until reconnect or report",
+            "%s %s: illuminance read for %s produced no bus reply; pausing polls until reconnect or report",
             self._gateway_handler.log_id,
             self.entity_id,
             self._where,
         )
+
+    def _poll_read_done(
+        self,
+        written: asyncio.Future[Any],
+        readings_before: int,
+        served_by: Any = None,
+        asked_on: Any = None,
+    ) -> None:
+        """Latch refusal when a poll NACKed/timed out (or empty-ACKed) with no reading received.
+
+        Stand-alone detectors answer on the event session with ``WHERE=0 / 00 / 00#4#IF`` ~165 ms
+        after TX — either before a ~2 s command-session NACK or shortly after an immediate empty
+        ACK (``_empty_reply=True`` on MH202, MH201, L4686SDK). Responsive standalone sensors
+        increment ``_readings`` within the window and continue polling on schedule, whereas
+        unanswered/offline addresses pause polling until reconnect, failover, or a passive report.
+        """
+        if self._has_been_removed:
+            return
+        if not written.cancelled():
+            if getattr(written, "_empty_reply", False) is True and self._readings == readings_before:
+                handle: asyncio.TimerHandle
+
+                def _on_timeout() -> None:
+                    if handle in self._empty_ack_refusal_handles:
+                        self._empty_ack_refusal_handles.remove(handle)
+                    self._latch_refusal_if_silent(written, readings_before, served_by, asked_on)
+
+                handle = asyncio.get_running_loop().call_later(
+                    RECENT_ACKED_DIMENSION_WINDOW_S + 0.05,
+                    _on_timeout,
+                )
+                self._empty_ack_refusal_handles.append(handle)
+            return
+        if not (
+            getattr(written, "_gateway_nack", False) is True
+            or getattr(written, "_command_timeout", False) is True
+        ):
+            return
+        self._latch_refusal_if_silent(written, readings_before, served_by, asked_on)
 
     @callback
     def handle_event(self, message: OWNLightingEvent) -> None:
@@ -2827,6 +2820,7 @@ class MyHOMEIlluminanceSensor(MyHOMESensorEntity):
             self._gateway_handler.log_id,
             message.human_readable_log,
         )
+        self._cancel_empty_ack_refusal_timers()
         self._attr_native_value = message.illuminance
         self._readings += 1
         self._bus_state_complete = True

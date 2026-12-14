@@ -50,6 +50,7 @@ from custom_components.myhome.sensor import (
 )
 from custom_components.myhome.typing_compat import device_info_to_dict
 from custom_components.myhome.validate import sensor_schema
+from custom_components.myhome.where_grammar import message_is_broadcast_where
 from tests.conftest import attach_runtime
 
 TRACE_PATH = (
@@ -668,10 +669,18 @@ def test_illuminance_request_refused_matches_firmware_oracle_across_all_gateways
             assert product_entry["verdict"] == verdict, model
             assert product_entry["reply"] == cmd_reply, model
 
-    # H4890 / Legrand 067292 shares the H4684 firmware family.
-    assert _gateway_refusal_for_model("H4890") is True
-    assert _gateway_refusal_for_model("067292") is True
-    assert {"F450", "H4684", "H4890", "MH200"} == set(ILLUMINANCE_REQUEST_REFUSED)
+    # H4890 / Legrand 067292 has no oracle firmware image and defaults to allowed (not refused).
+    assert _gateway_refusal_for_model("H4890") is False
+    assert _gateway_refusal_for_model("067292") is False
+    assert {"F450", "H4684", "MH200"} == set(ILLUMINANCE_REQUEST_REFUSED)
+
+    # Shared-bus WHO 1 delegation / failover uses _who1_target()'s model key.
+    delegated_primary = MagicMock()
+    delegated_primary._model_key = "F450"
+    delegated_secondary = MagicMock()
+    delegated_secondary._model_key = "F461"
+    delegated_primary._who1_target.return_value = delegated_secondary
+    assert bool(MyHOMEGatewayHandler.illuminance_request_refused.fget(delegated_primary)) is False  # type: ignore[misc]
 
 
 @pytest.mark.asyncio
@@ -900,3 +909,385 @@ async def test_multi_sensor_immediate_ack_pacing_prevents_window_collision_on_mh
     ]
     assert [s._where for s in added_sensors] == ["42#4#02"]
     assert added_sensors[0].native_value == 253
+
+
+@pytest.mark.asyncio
+async def test_simultaneous_periodic_polls_and_motion_probes_on_mh202_do_not_collide(hass) -> None:
+    """Simultaneous 5-min illuminance polls and multi-sensor DIM 5/7 probes on MH202 are spaced by CommandWorkerPool."""
+    gw, pool = _make_pool_gateway(hass)
+    gw.log_id = "[MH202]"
+    hass.data.setdefault(DOMAIN, {})[MAC] = {
+        "entity": gw,
+        CONF_PLATFORMS: {"binary_sensor": {}, "sensor": {}},
+    }
+    config_entry = MagicMock()
+    config_entry.data = {"mac": MAC}
+    config_entry.options = {}
+    config_entry.entry_id = "entry_1096_mh202_periodic"
+    config_entry.async_on_unload = MagicMock()
+    mock_er = MagicMock()
+
+    replies_for_request = {
+        "*#1*41#4#02*6##": "*#1*0*6*310##",
+        "*#1*42#4#02*6##": "*#1*0*6*520##",
+        "*#1*41#4#02*5##": "*#1*0*5*1##",
+        "*#1*41#4#02*7##": "*#1*0*7*0*1*0##",
+        "*#1*42#4#02*5##": "*#1*0*5*3##",
+        "*#1*42#4#02*7##": "*#1*0*7*0*5*0##",
+    }
+    pending_event_tasks: list[asyncio.Task[None]] = []
+
+    async def _deliver_after_ack(raw_reply: str) -> None:
+        await asyncio.sleep(0.015)
+        async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNEvent.parse(raw_reply))
+
+    async def fake_command_send(message, is_status_request=False):
+        raw = str(message)
+        if raw in replies_for_request:
+            pending_event_tasks.append(asyncio.create_task(_deliver_after_ack(replies_for_request[raw])))
+        return True
+
+    fake_session = MagicMock()
+    fake_session.connect = AsyncMock(return_value={"Success": True})
+    fake_session.close = AsyncMock()
+    fake_session.send = AsyncMock(side_effect=fake_command_send)
+    fake_session.last_error = None
+
+    entries = _registry(
+        ("sensor", f"{MAC}-41#4#02-illuminance", "illuminance"),
+        ("sensor", f"{MAC}-42#4#02-illuminance", "illuminance"),
+    )
+    added_bs: list = []
+    added_sensors: list = []
+    with (
+        patch("custom_components.myhome.discovery.er.async_entries_for_config_entry", return_value=entries),
+        patch("custom_components.myhome.discovery.er.async_get", return_value=mock_er),
+        patch("custom_components.myhome.sensor.er.async_entries_for_config_entry", return_value=entries),
+        patch("custom_components.myhome.sensor.er.async_get", return_value=mock_er),
+        patch("custom_components.myhome.gateway.OWNCommandSession", return_value=fake_session),
+        patch("custom_components.myhome.gateway._session_is_open", return_value=True),
+        patch("custom_components.myhome.gateway_sessions.RECENT_ACKED_DIMENSION_WINDOW_S", 0.25),
+    ):
+        attach_runtime(hass, config_entry)
+        await setup_binary_sensor(hass, config_entry, added_bs.extend)
+        await setup_sensor(hass, config_entry, added_sensors.extend)
+        assert len(added_sensors) == 2
+        by_where = {s._where: s for s in added_sensors}
+        lux_41 = by_where["41#4#02"]
+        lux_42 = by_where["42#4#02"]
+        for ent, eid in ((lux_41, "sensor.lux_41"), (lux_42, "sensor.lux_42")):
+            ent.hass = hass
+            ent.entity_id = eid
+            ent.async_schedule_update_ha_state = MagicMock()
+
+        worker = asyncio.create_task(pool.sending_loop(0))
+        try:
+            # 1. Both illuminance sensors poll simultaneously on the same 5-min tick,
+            #    while a user light command (*1*1*21##) is sent right behind them.
+            await asyncio.gather(lux_41.async_update(), lux_42.async_update())
+            cmd_fut = await pool.send(OWNCommand.parse("*1*1*21##"))
+            await asyncio.wait_for(cmd_fut, timeout=1.0)
+            await pool.send_buffer.join()
+            if pending_event_tasks:
+                await asyncio.gather(*pending_event_tasks)
+                pending_event_tasks.clear()
+            await hass.async_block_till_done()
+
+            assert lux_41.native_value == 310
+            assert lux_42.native_value == 520
+
+            # 2. Two motion sensors added concurrently on MH202 also correlate DIM 5 & DIM 7 without collision.
+            async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNEvent.parse("*1*34*41#4#02##"))
+            async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNEvent.parse("*1*34*42#4#02##"))
+            await hass.async_block_till_done()
+            assert len(added_bs) == 2
+            for m in added_bs:
+                m.hass = hass
+                m.async_write_ha_state = MagicMock()
+            await asyncio.gather(*(m.async_added_to_hass() for m in added_bs))
+            await pool.send_buffer.join()
+            if pending_event_tasks:
+                await asyncio.gather(*pending_event_tasks)
+                pending_event_tasks.clear()
+            await hass.async_block_till_done()
+
+            m_by_where = {m._where: m for m in added_bs}
+            assert m_by_where["41#4#02"].extra_state_attributes["Sensitivity"] == "medium"
+            assert m_by_where["41#4#02"].extra_state_attributes["Timeout"] == 63.0
+            assert m_by_where["42#4#02"].extra_state_attributes["Sensitivity"] == "very high"
+            assert m_by_where["42#4#02"].extra_state_attributes["Timeout"] == 303.0
+        finally:
+            for t in config_entry.async_on_unload.call_args_list:
+                cb = t.args[0]
+                if callable(cb):
+                    cb()
+            pool.close()
+            await asyncio.wait_for(worker, timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_immediate_ack_unanswered_poll_latches_refusal_failover_and_edge_branches(hass) -> None:
+    """Empty-ACK silence on MH202 latches refusal; reconnect, standby failover, and stale callbacks behave cleanly."""
+    gw = MagicMock()
+    gw.mac = MAC
+    gw.log_id = "[MH202]"
+    gw.device_registry_id = None
+    gw.is_connected = True
+    gw.event_connections = 1
+    gw.illuminance_request_refused = False
+    gw._who1_target = MagicMock(return_value=gw)
+
+    sensor = MyHOMEIlluminanceSensor(
+        hass=hass, name="Illuminance 41I02", device_id="41#4#02", who="1", where="41#4#02",
+        device_class=SensorDeviceClass.ILLUMINANCE, manufacturer="BTicino", model="K4659", gateway=gw,
+    )
+    sensor.hass = hass
+    sensor.entity_id = "sensor.illuminance_41i02"
+    sensor.async_schedule_update_ha_state = MagicMock()
+    sensor.async_write_ha_state = MagicMock()
+
+    with patch("custom_components.myhome.sensor.RECENT_ACKED_DIMENSION_WINDOW_S", 0.03):
+        # 1. Empty ACK with NO event-session reading latches refusal once window expires.
+        fut_empty = hass.loop.create_future()
+        setattr(fut_empty, "_empty_reply", True)
+        fut_empty.set_result(time.monotonic())
+        gw.send_status_request = AsyncMock(return_value=fut_empty)
+        await sensor.async_update()
+        assert sensor._fallback_read_refused is False
+        await asyncio.sleep(0.10)
+        assert sensor._fallback_read_refused is True
+
+        # Disconnected target keeps _fallback_refusal_stands() == True.
+        gw.is_connected = False
+        assert sensor._fallback_refusal_stands() is True
+        await sensor.async_update()
+        assert gw.send_status_request.await_count == 1
+        gw.is_connected = True
+
+        # Warm standby failover (_who1_target() != _fallback_refused_by) clears refusal in async_update()!
+        standby = MagicMock()
+        standby.is_connected = True
+        standby.event_connections = 1
+        gw._who1_target.return_value = standby
+        fut_ok = hass.loop.create_future()
+        fut_ok.set_result(time.monotonic())
+        gw.send_status_request = AsyncMock(return_value=fut_ok)
+        await sensor.async_update()
+        assert sensor._fallback_read_refused is False
+        assert gw.send_status_request.await_count == 1
+        gw._who1_target.return_value = gw
+
+        # 2. Cancelled future WITHOUT _gateway_nack / _command_timeout (e.g. socket drop) does NOT latch.
+        fut_drop = hass.loop.create_future()
+        gw.send_status_request = AsyncMock(return_value=fut_drop)
+        await sensor.async_update()
+        fut_drop.cancel()
+        await asyncio.sleep(0)
+        assert sensor._fallback_read_refused is False
+
+        # 3. Gateway disconnected when NACK lands -> does NOT latch.
+        fut_disc = hass.loop.create_future()
+        gw.send_status_request = AsyncMock(return_value=fut_disc)
+        await sensor.async_update()
+        gw.is_connected = False
+        setattr(fut_disc, "_gateway_nack", True)
+        fut_disc.cancel()
+        await asyncio.sleep(0)
+        assert sensor._fallback_read_refused is False
+        gw.is_connected = True
+
+        # 4. event_connections changed since _written_under -> does NOT latch.
+        fut_reconn = hass.loop.create_future()
+        setattr(fut_reconn, "_written_under", (gw, 1))
+        gw.send_status_request = AsyncMock(return_value=fut_reconn)
+        await sensor.async_update()
+        gw.event_connections = 2
+        setattr(fut_reconn, "_gateway_nack", True)
+        fut_reconn.cancel()
+        await asyncio.sleep(0)
+        assert sensor._fallback_read_refused is False
+
+        # 5. Serving gateway switched while NACK was in flight -> does NOT latch.
+        fut_failover = hass.loop.create_future()
+        gw.send_status_request = AsyncMock(return_value=fut_failover)
+        await sensor.async_update()
+        gw._who1_target.return_value = standby
+        setattr(fut_failover, "_gateway_nack", True)
+        fut_failover.cancel()
+        await asyncio.sleep(0)
+        assert sensor._fallback_read_refused is False
+        gw._who1_target.return_value = gw
+
+        # 6. Pending empty-ACK refusal timer (and late done_callback after removal) is cancelled cleanly.
+        fut_remove = hass.loop.create_future()
+        gw.send_status_request = AsyncMock(return_value=fut_remove)
+        await sensor.async_update()
+        setattr(fut_remove, "_empty_reply", True)
+        fut_remove.set_result(time.monotonic())
+        await asyncio.sleep(0)
+        assert len(sensor._empty_ack_refusal_handles) == 1
+        fut_after_remove = hass.loop.create_future()
+        gw.send_status_request = AsyncMock(return_value=fut_after_remove)
+        await sensor.async_update()
+        await sensor.async_will_remove_from_hass()
+        assert sensor._empty_ack_refusal_handles == []
+        setattr(fut_after_remove, "_empty_reply", True)
+        fut_after_remove.set_result(time.monotonic())
+        await asyncio.sleep(0.10)
+        assert sensor._fallback_read_refused is False
+
+
+@pytest.mark.asyncio
+async def test_anonymous_reply_guards_ignored_addresses_and_where_grammar_coverage(hass) -> None:
+    """Cover defensive anonymous-reply guards, ignored discovery, migrated MACs, and where_grammar branches."""
+    from types import SimpleNamespace
+
+    from custom_components.myhome.const import CONF_IGNORED_ADDRESSES, SIGNAL_NEW_MOTION_SENSOR
+    from custom_components.myhome.sensor import _has_illuminance_reading
+
+    # 1. message_is_broadcast_where & _has_illuminance_reading edge branches
+    assert message_is_broadcast_where(SimpleNamespace(where=None, is_general=True)) is True
+    assert message_is_broadcast_where(SimpleNamespace(where="", is_general=False)) is False
+    assert message_is_broadcast_where(SimpleNamespace(where="#1", is_general=False)) is False
+    assert _has_illuminance_reading(SimpleNamespace(is_dimension_writing=False, dimension=5, illuminance=100)) is False
+
+    # 2. validate.sensor_schema malformed inline #4# shapes
+    for bad_where in ("#4#02", "41#4#02#1"):
+        with pytest.raises(vol.Invalid):
+            sensor_schema({"bad": {"where": bad_where, "name": "Bad", "class": "illuminance"}})
+
+    # 3. CommandWorkerPool._pause_status_for_anonymous_reply guards (terminated & longer existing pause)
+    gw_pool, pool = _make_pool_gateway(hass)
+    pool.send_buffer.pause_status(5.0)
+    pool._pause_status_for_anonymous_reply()
+    assert pool._anon_reply_pause_until == 0.0
+    pool._terminate_sender = True
+    pool._pause_status_for_anonymous_reply()
+    pool.close()
+
+    # 4. Ignored address in discover_and_route + legacy 2-arg claim() + non-callable claim + invalid #4#99
+    ALT_MAC = "00:03:50:bb:10:96"
+    gw = MagicMock()
+    gw.hass = hass
+    gw.mac = MAC
+    gw.log_id = "[F461]"
+    gw.sweep_active = True
+    gw.initial_discovery_pending = False
+    gw.wait_for_initial_discovery = AsyncMock()
+    gw.send_status_request = AsyncMock()
+    gw.illuminance_request_refused = False
+    gw._who1_target = MagicMock(return_value=gw)
+    gw.claim_in_flight_dimension_where = None
+
+    entries = _registry(
+        ("binary_sensor", f"{ALT_MAC}-52-motion", "motion"),
+        ("binary_sensor", f"{MAC}-4-1-motion", "motion"),
+        ("binary_sensor", f"{MAC}-21-opening", "opening"),
+        ("light", f"{MAC}-31", None),
+    )
+    hass.data.setdefault(DOMAIN, {})[ALT_MAC] = {
+        "entity": gw,
+        CONF_PLATFORMS: {"binary_sensor": {}, "sensor": {}},
+    }
+    config_entry = MagicMock()
+    config_entry.data = {"mac": ALT_MAC}
+    config_entry.options = {CONF_IGNORED_ADDRESSES: ["1:41#4#02"]}
+    config_entry.entry_id = "entry_1096_guards"
+    config_entry.async_on_unload = MagicMock()
+    mock_er = MagicMock()
+
+    added_bs: list = []
+    added_sensors: list = []
+    with (
+        patch("custom_components.myhome.discovery.er.async_entries_for_config_entry", return_value=entries),
+        patch("custom_components.myhome.discovery.er.async_get", return_value=mock_er),
+        patch("custom_components.myhome.sensor.er.async_entries_for_config_entry", return_value=entries),
+        patch("custom_components.myhome.sensor.er.async_get", return_value=mock_er),
+    ):
+        attach_runtime(hass, config_entry)
+        await setup_binary_sensor(hass, config_entry, added_bs.extend)
+        await setup_sensor(hass, config_entry, added_sensors.extend)
+        await asyncio.sleep(0.02)
+        await hass.async_block_till_done()
+
+        # ALT_MAC registry entry was normalized and probed after awaiting wait_for_initial_discovery().
+        gw.wait_for_initial_discovery.assert_awaited()
+        assert [str(c.args[0]) for c in gw.send_status_request.await_args_list] == ["*#1*52*6##"]
+
+        # Duplicate ("52") and empty / broadcast / group SIGNAL_NEW_MOTION_SENSOR payloads are ignored.
+        gw.send_status_request.reset_mock()
+        for invalid_where in ("52", "", "   ", "0", "#1", "41#4#02"):
+            async_dispatcher_send(hass, SIGNAL_NEW_MOTION_SENSOR.format(MAC), invalid_where)
+        await hass.async_block_till_done()
+        gw.send_status_request.assert_not_awaited()
+
+        # When WHO 1 discovery is delegated away, _maybe_probe_motion_illuminance returns immediately.
+        with patch("custom_components.myhome.discovery.PlatformDiscovery._discovers", return_value=False):
+            async_dispatcher_send(hass, SIGNAL_NEW_MOTION_SENSOR.format(MAC), "63")
+            await hass.async_block_till_done()
+        gw.send_status_request.assert_not_awaited()
+
+        # Invalid #4#99 interface on anonymous DIM 5/6 replies hits valid_iface == False in both platforms.
+        bad_iface_lux = MagicMock(
+            spec=OWNLightingEvent,
+            who=1,
+            where="00",
+            where_param=["4", "99"],
+            is_general=False,
+            is_translation=False,
+            is_dimension_writing=False,
+            dimension=6,
+            illuminance=253,
+            message_type=MESSAGE_TYPE_ILLUMINANCE,
+        )
+        bad_iface_pir = MagicMock(
+            spec=OWNLightingEvent,
+            who=1,
+            where="00",
+            where_param=["4", "99"],
+            is_general=False,
+            is_translation=False,
+            is_dimension_writing=False,
+            dimension=5,
+        )
+        async_dispatcher_send(hass, f"myhome_message_{MAC}", bad_iface_lux)
+        async_dispatcher_send(hass, f"myhome_message_{ALT_MAC}", bad_iface_pir)
+
+        # claim_in_flight_dimension_where is None -> non-callable guard in both platforms.
+        async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNEvent.parse("*#1*00#4#02*6*253##"))
+        async_dispatcher_send(hass, f"myhome_message_{ALT_MAC}", OWNEvent.parse("*#1*0*5*2##"))
+
+        # Legacy 2-arg claim(who, dim) raising TypeError on interface=...:
+        # 1) Mismatched target ("52" for 00#4#02) hits target.interface != reply_iface guard in both platforms.
+        gw.claim_in_flight_dimension_where = lambda who, dim: "52"
+        async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNEvent.parse("*#1*00#4#02*6*253##"))
+        async_dispatcher_send(hass, f"myhome_message_{ALT_MAC}", OWNEvent.parse("*#1*00#4#02*5*2##"))
+        assert added_sensors == []
+
+        # 2) Non-string / empty claim return in binary_sensor + matching ignored target ("41#4#02") in sensor!
+        gw.claim_in_flight_dimension_where = lambda who, dim: None
+        async_dispatcher_send(hass, f"myhome_message_{ALT_MAC}", OWNEvent.parse("*#1*00#4#02*5*2##"))
+        gw.claim_in_flight_dimension_where = lambda who, dim: "41#4#02"
+        async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNEvent.parse("*#1*00#4#02*6*253##"))
+        assert added_sensors == []
+
+        # 3) Active motion_probe_task is cancelled cleanly on config_entry unload while suspended.
+        async_dispatcher_send(hass, SIGNAL_NEW_MOTION_SENSOR.format(MAC), "73")
+        for call in config_entry.async_on_unload.call_args_list:
+            cb = call.args[0]
+            if callable(cb):
+                cb()
+        await hass.async_block_till_done()
+
+    # 5. MyHOMEGatewayHandler._who1_target and claim_in_flight_dimension_where(interface=...) forwarding
+    handler_stub = MagicMock()
+    handler_stub._delegated_target.return_value = None
+    handler_stub._failover_target.return_value = None
+    assert MyHOMEGatewayHandler._who1_target(handler_stub) is handler_stub
+    handler_stub.delegated_away_whos = set()
+    handler_stub.is_connected = True
+    handler_stub._command_pool.claim_in_flight_dimension_where.return_value = "41#4#02"
+    assert (
+        MyHOMEGatewayHandler.claim_in_flight_dimension_where(handler_stub, 1, 6, interface="02")
+        == "41#4#02"
+    )

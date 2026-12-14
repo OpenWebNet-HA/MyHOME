@@ -49,6 +49,7 @@ _UNSET_INTERFACE: object = object()
 # WHO 1 DIMENSION 5/6/7) remains eligible to claim the detector's ~140-170 ms anonymous
 # ``WHERE=0 / 00 / 00#4#IF`` event-session reply (#777, #1096).
 RECENT_ACKED_DIMENSION_WINDOW_S: float = 0.75
+_ANONYMOUS_REPLY_WHO1_DIMS: frozenset[int] = frozenset({5, 6, 7})
 EVENT_RESTART_BACKOFF_MIN: float = 5.0
 EVENT_RESTART_BACKOFF_MAX: float = 60.0
 # Cool-down applied exclusively to _TIER_STATUS after a gateway command_timeout or
@@ -1354,6 +1355,12 @@ class FrameScheduler:
             self._status_resume_handle = None
         self._status_resume_at = 0.0
 
+    def resume_status_now(self) -> None:
+        """Cancel any active status-tier cool-down timer and immediately wake eligible status waiters."""
+        self.clear_status_pause()
+        if self._queue.has_eligible(self._in_flight_targets, allow_status=self._allow_status):
+            self._wakeup_all_getters()
+
     def _on_status_resume(self) -> None:
         """Re-enable status-tier dequeuing once the cool-down expires."""
         self._status_resume_handle = None
@@ -1601,6 +1608,7 @@ class CommandWorkerPool:
         self._recent_acked_dimension_requests: collections.deque[tuple[float, Any]] = (
             collections.deque(maxlen=32)
         )
+        self._anon_reply_pause_until: float = 0.0
         self._recent_who1_polls: collections.deque[tuple[float, Any]] = collections.deque(maxlen=32)
         self._recent_who2_polls: collections.deque[tuple[float, Any]] = collections.deque(maxlen=16)
         # Set once the gateway refused the password: nothing is queued any more.
@@ -1712,6 +1720,14 @@ class CommandWorkerPool:
         for entry in matched_recent:
             with contextlib.suppress(ValueError):
                 self._recent_acked_dimension_requests.remove(entry)
+        if (
+            matched_recent
+            and not self._recent_acked_dimension_requests
+            and isinstance(self.send_buffer, FrameScheduler)
+            and 0.0 < self.send_buffer._status_resume_at <= self._anon_reply_pause_until
+        ):
+            self._anon_reply_pause_until = 0.0
+            self.send_buffer.resume_status_now()
         return next(iter(wheres))
 
     @property
@@ -2159,6 +2175,12 @@ class CommandWorkerPool:
                                     and getattr(sent_msg, "is_dimension_request", False) is True
                                 ):
                                     self._recent_acked_dimension_requests.append((done_at, sent_msg))
+                                    if (
+                                        getattr(sent_msg, "who", None) == 1
+                                        and getattr(sent_msg, "dimension", None)
+                                        in _ANONYMOUS_REPLY_WHO1_DIMS
+                                    ):
+                                        self._pause_status_for_anonymous_reply()
                                 poll_who = getattr(sent_msg, "who", None)
                                 if poll_who == 2:
                                     self._recent_who2_polls.append((done_at, sent_msg))
@@ -2415,6 +2437,24 @@ class CommandWorkerPool:
             _sync_cmd_session_trace(False)
             LOGGER.debug("%s Destroying sending worker %s", self.log_id, worker_id)
 
+    def _pause_status_for_anonymous_reply(self) -> None:
+        """Hold back queued status reads until an immediate-ACK WHO 1 DIM 5/6/7 window clears.
+
+        On MH202 (010024), MH201 (030644), and L4686SDK (012001), WHO 1 DIMENSION 5/6/7
+        reads return ``*#*1##`` immediately while the detector's anonymous ``WHERE=0 / 00 /
+        00#4#IF`` event-session reply arrives ~140-170 ms later. Holding ``_TIER_STATUS``
+        until either ``claim_in_flight_dimension_where`` consumes the reply or the post-ACK
+        window expires prevents concurrent periodic illuminance polls and motion DIM 5/7
+        probes from overlapping and becoming ambiguous (without delaying user commands).
+        """
+        if self._terminate_sender or not isinstance(self.send_buffer, FrameScheduler):
+            return
+        hold = RECENT_ACKED_DIMENSION_WINDOW_S + 0.02
+        prev_until = self.send_buffer._status_resume_at
+        self.send_buffer.pause_status(hold)
+        if self.send_buffer._status_resume_at > prev_until:
+            self._anon_reply_pause_until = self.send_buffer._status_resume_at
+
     def _pause_status_after_desync(self) -> None:
         """Hold back queued status reads briefly after a gateway command_timeout or FIFO bleed."""
         if self._terminate_sender or not isinstance(self.send_buffer, FrameScheduler):
@@ -2478,6 +2518,7 @@ class CommandWorkerPool:
             self.send_buffer.clear_status_pause()
         self._in_flight_messages.clear()
         self._recent_acked_dimension_requests.clear()
+        self._anon_reply_pause_until = 0.0
         self._recent_who1_polls.clear()
         self._recent_who2_polls.clear()
 

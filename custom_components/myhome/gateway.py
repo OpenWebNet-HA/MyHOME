@@ -551,7 +551,7 @@ WHO2_DIM10_REQUEST_SUPPORTED = frozenset(
 # reply=nack and verdict=silent on both local and F422-routed (#4#IF) addresses.
 # All 13 other emulated gateways (3488, F453, F453AV, F454, F455, F459, F460, F461,
 # L4686SDK, MH200N, MH201, MH202, MyHomeServer1) forward D1 <ADDR> <SUBBUS> 43 10.
-ILLUMINANCE_REQUEST_REFUSED = frozenset({"F450", "H4684", "H4890", "MH200"})
+ILLUMINANCE_REQUEST_REFUSED = frozenset({"F450", "H4684", "MH200"})
 # The models the tables know, longest first so ``MH200N`` is not read as ``MH200``.
 _ZONE_REQUEST_MODELS = sorted(
     KNOWN_GATEWAY_MODELS | ACTUATOR_REQUEST_REFUSED | HUMIDITY_REQUEST_REFUSED | set(ALL_ZONE_REQUESTS)
@@ -1470,10 +1470,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
     @property
     def illuminance_request_refused(self) -> bool:
         """Whether this gateway drops WHO 1 illuminance reads (``*#1*<WHERE>*6##``) before the bus."""
-        target = self._who1_target()
-        if target is not self:
-            return target.illuminance_request_refused
-        return self._model_key in ILLUMINANCE_REQUEST_REFUSED
+        return self._who1_target()._model_key in ILLUMINANCE_REQUEST_REFUSED
 
     @property
     def _own_supports_who14_commands(self) -> bool:
