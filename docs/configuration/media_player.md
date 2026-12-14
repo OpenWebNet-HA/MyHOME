@@ -499,7 +499,7 @@ Once at least one streaming decoder is mapped in the integration Options (**Conf
 This works across all three standard Home Assistant announcement entry points:
 
 - **Home Assistant `tts.speak` / Assist pipelines / `media_player.play_media(..., announce=True)`**: standard entity-level announcements.
-- **Music Assistant (`play_announcement`)**: automatically expands announcements sent to an active MyHOME group leader to every member of that group.
+- **Music Assistant (`play_announcement`)**: automatically expands native `announce=True` calls targeting an active MyHOME group leader to every member of that group (see [Music Assistant Announcement Behavior & Recommended Settings](#music-assistant-announcement-behavior-recommended-settings) for Sync Group and volume-strategy settings).
 - **`myhome.announce` action**: single-call multi-zone announcements with optional TTS synthesis, chime prepending (`pre_announce_url`), leading silence (`lead_in_ms`), temporary volume override, and guaranteed hardware restore — also ready to use with the [House Intercom Panel recipe](lovelace_recipes.md#recipe-8-house-intercom-panel) and the `doorbell_audio_announcement.yaml` automation blueprint.
 
 > [!NOTE]
@@ -560,13 +560,22 @@ Many Cast and network DAC streamers stutter between back-to-back short audio cli
 > **Cambridge Audio / StreamMagic (`MXN10` / `CXN`) Announcement Companion Tip**:
 > Automatic streaming-companion discovery prioritizes `dlna_dmr` ahead of `cast`. If your Cambridge Audio StreamMagic player resets or drops short announcement clips over DLNA DMR, open **Settings → Devices & Services → MyHOME → Configure**, locate your decoder slot, and explicitly select the player's **Google Cast (`cast`)** entity in **Streaming companion**.
 
+<a id="music-assistant-announcement-behavior-recommended-settings"></a>
+### Music Assistant Announcement Behavior & Recommended Settings
+
+Music Assistant's Home Assistant Player Provider (`hass_players`) has three upstream announcement behaviors to keep in mind when combining Music Assistant with MyHOME's analog matrix:
+
+- **Announcement volume strategy (`announce_volume_strategy`)**: In newer Music Assistant versions where `HomeAssistantPlayer` omits `AnnouncementFeature.SUPPORTS_VOLUME`, Music Assistant's default `announce_volume_strategy="percentual"` bypasses Home Assistant's native `announce=True` route and falls back to Music Assistant's built-in announcement flow (`stop` → `unjoin` → `volume_set` → regular `play_media` without `announce=True` → restore). Set **`announce_volume_strategy`** to **`"none"`** on your MyHOME player in Music Assistant — or call [`myhome.announce`](services.md#21-myhomeannounce) directly with its `volume` field (or `media_player.play_media(..., announce=True, extra={"volume": ...})`) — so announcements use MyHOME's native single-bus `announce=True` pipeline with full SCS wake, routing, and hardware restore.
+- **Music Assistant Sync Groups bypass `announce=True`**: Because `hass_players` does not advertise `AnnouncementFeature.COORDINATES_START`, announcements sent to a **Music Assistant Sync Group** player always bypass `announce=True` and instead run `join` + a regular leader `play_media` call without `announce=True`. For multi-room native MyHOME announcements with chime merging, TTS synthesis, temporary volume override, and guaranteed snapshot/restore, target your MyHOME room entities directly via Home Assistant `media_player.play_media(..., announce=True)`, `tts.speak`, or [`myhome.announce`](services.md#21-myhomeannounce) — MyHOME automatically coalesces concurrent room targets within `50 ms` and broadcasts them once in sample-accurate lockstep over the single analog matrix bus (while pausing and restoring any active Music Assistant Sync Group without dissolving it).
+- **Native `announce=True` queue-lock timing**: When Music Assistant invokes Home Assistant's native `announce=True` path, Music Assistant's `hass` provider awaits Home Assistant's `media_player.play_media(..., announce=True)` call to completion (which blocks while MyHOME finishes playback and restores the SCS bus) and then sleeps for the clip duration afterward. Expect Music Assistant's queue lock (`announcement_in_progress`) to stay held briefly after MyHOME has already restored playback.
+
 ### Platform Resume Boundaries
 
 | Pre-Announcement Audio Source | Interruption Strategy | Restore & Resume Result |
 | :--- | :--- | :--- |
 | **All zones OFF / PARKED** | Wakes OFF targets (`OFF → ON`), routes environments, applies announcement volume. | **100% Exact** — restores original volumes (including OFF amps), switches OFF, preserves parked groups. |
 | **BTicino F500 FM Radio / Line-In (e.g. Source 1)** | Switches target environment(s) temporarily to the decoder source while the tuner keeps running undisturbed. | **100% Lossless & Instant** — restores environment routing back to Radio and original room volumes. |
-| **Music Assistant (`play_announcement` / `announce=True`)** | MA pauses its own queue and invokes `play_media(..., announce=True)` (expanded to active group members). | **100% Exact & Position-Preserving** — MA resumes its queue natively upon return. |
+| **Music Assistant (`play_announcement` / `announce=True`)** | MA pauses its own queue and invokes `play_media(..., announce=True)` (solo/leader calls when using native `announce=True`; see [Music Assistant Announcement Behavior](#music-assistant-announcement-behavior-recommended-settings)). | **100% Exact & Position-Preserving** — MA resumes its queue natively upon return (after MA's post-call sleep releases its queue lock). |
 | **Music Assistant (`hass_players` / `sync_group`) via `myhome.announce`** | Resolves owning MA `sync_group`/player via Entity Registry, pauses MA once, physically silences non-targeted group rooms while holding HA state non-`off`. | **100% Exact & Position-Preserving** — zero `sync_group` dissolution; wakes silenced rooms, restores books, calls `media_play` on the paused MA entity. |
 | **Multi-decoder plant (idle 2nd decoder available)** | Borrows the idle decoder; active music on another decoder/environment continues undisturbed. | **Zero Interruption** — unrelated active rooms keep playing throughout. |
 | **Raw Google Cast (`default_media_receiver`, direct HTTP/radio URL)** | Stops active stream cleanly before playing the announcement. | **Best-Effort Yes** — replays non-ephemeral `http://`/`https://` URL (with `media_seek` when finite and seekable). |

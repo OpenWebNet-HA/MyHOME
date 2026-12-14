@@ -6722,3 +6722,155 @@ async def test_async_join_players_co_env_silencing_skips_announcing_zone_and_bor
     for z in (z35, z21, z22, z23):
         z._cancel_auto_off()
 
+
+@pytest.mark.asyncio
+async def test_announcing_suppresses_all_mirrored_decoder_media_properties_and_recovers(
+    hass: HomeAssistant,
+) -> None:
+    """All 6 mirrored decoder media properties return None while _announcing and recover afterward."""
+    gw, runtime, pool, _coord = _make_announce_env(hass)
+    z11 = _create_test_zone(hass, gw, runtime, "11", "media_player.zone_11")
+    z11._attr_state = MediaPlayerState.ON
+    z11._active_decoder = "media_player.dec1"
+
+    music_ts = dt_util.parse_datetime("2026-12-14T15:00:00+00:00")
+    announce_ts = dt_util.parse_datetime("2026-12-14T15:01:00+00:00")
+    assert music_ts is not None
+    assert announce_ts is not None
+
+    music_attrs = {
+        "media_content_id": "http://192.168.1.60:8097/flow/queue_1.flac",
+        "media_content_type": "music",
+        "media_duration": 245,
+        "media_position": 42,
+        "media_position_updated_at": music_ts,
+        "entity_picture": "http://192.168.1.60:8095/imageproxy?url=cover.jpg",
+        "media_title": "Original Track",
+    }
+    hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING, music_attrs)
+
+    # Before announcement: all 6 mirrored properties expose live stream values.
+    assert z11._should_mirror_decoder_media() is True
+    assert z11.media_content_id == music_attrs["media_content_id"]
+    assert z11.media_content_type == "music"
+    assert z11.media_duration == 245
+    assert z11.media_position == 42
+    assert z11.media_position_updated_at == music_ts
+    assert z11.entity_picture == music_attrs["entity_picture"]
+
+    # During announcement: decoder plays local /api/myhome/announce/... clip;
+    # all 6 mirrored properties MUST return None (both in PLAYING and PAUSED hold).
+    z11._announcing = True
+    hass.states.async_set(
+        "media_player.dec1",
+        MediaPlayerState.PLAYING,
+        {
+            "media_content_id": "http://192.168.1.50:8123/api/myhome/announce/tok123.mp3",
+            "media_content_type": "audio/mpeg",
+            "media_duration": 6,
+            "media_position": 2,
+            "media_position_updated_at": announce_ts,
+            "entity_picture": "/local/chime.png",
+            "media_title": "Doorbell",
+        },
+    )
+    for hold_state in (None, MediaPlayerState.PAUSED):
+        z11._announce_hold_state = hold_state
+        assert z11._should_mirror_decoder_media() is False
+        assert z11.media_content_id is None
+        assert z11.media_content_type is None
+        assert z11.media_duration is None
+        assert z11.media_position is None
+        assert z11.media_position_updated_at is None
+        assert z11.entity_picture is None
+
+    # After announcement completes: _announcing flips back to False and all 6 recover.
+    z11._announcing = False
+    z11._announce_hold_state = None
+    hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING, music_attrs)
+    assert z11._should_mirror_decoder_media() is True
+    assert z11.media_content_id == music_attrs["media_content_id"]
+    assert z11.media_content_type == "music"
+    assert z11.media_duration == 245
+    assert z11.media_position == 42
+    assert z11.media_position_updated_at == music_ts
+    assert z11.entity_picture == music_attrs["entity_picture"]
+
+    # When zone is OFF after announcement, all 6 remain suppressed.
+    z11._attr_state = MediaPlayerState.OFF
+    assert z11._should_mirror_decoder_media() is False
+    assert z11.media_content_id is None
+    assert z11.media_content_type is None
+    assert z11.media_duration is None
+    assert z11.media_position is None
+    assert z11.media_position_updated_at is None
+    assert z11.entity_picture is None
+
+    z11._cancel_auto_off()
+
+
+@pytest.mark.asyncio
+async def test_async_play_media_announce_kwarg_dispatch_and_false_passthrough(
+    hass: HomeAssistant,
+) -> None:
+    """Typed announce parameter routes announce=True to AnnouncementCoordinator and forwards announce=False."""
+    gw, runtime, pool, coord = _make_announce_env(hass)
+    z11 = _create_test_zone(hass, gw, runtime, "11", "media_player.zone_11")
+    z21 = _create_test_zone(hass, gw, runtime, "21", "media_player.zone_21")
+
+    hass.config.internal_url = "http://192.168.1.50:8123"
+    ma_entry = MockConfigEntry(
+        domain="music_assistant", data={"url": "http://192.168.1.60:8095"}
+    )
+    ma_entry.add_to_hass(hass)
+
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    await pool.claim("media_player.zone_11", preferred_source=2, environment="1")
+    await pool.add_member("media_player.zone_11", "media_player.zone_21")
+
+    # 1. Bare MA play_media(..., announce=True) with no extra still expands leader's group.
+    enqueue_mock = AsyncMock()
+    coord.async_enqueue_entity_announce = enqueue_mock  # type: ignore[method-assign]
+    await z11.async_play_media(
+        MediaType.MUSIC,
+        "http://192.168.1.60:8097/announcement/clip.flac",
+        announce=True,
+    )
+    enqueue_mock.assert_awaited_once()
+    call_args, call_kwargs = enqueue_mock.call_args
+    assert call_args == (("media_player.zone_11", "media_player.zone_21"),)
+    assert call_kwargs["media_type"] == MediaType.MUSIC
+    assert call_kwargs["media_id"] == "http://192.168.1.60:8097/announcement/clip.flac"
+    assert call_kwargs["extra"] == {}
+
+    # 2. Explicit announce=False bypasses AnnouncementCoordinator and forwards announce=False + extra.
+    enqueue_mock.reset_mock()
+    z11._attr_state = MediaPlayerState.ON
+    z21._attr_state = MediaPlayerState.ON
+    caller_extra = {"metadata": {"title": "Live Radio"}}
+    with (
+        patch("asyncio.sleep", return_value=None),
+        patch(
+            "homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock
+        ) as svc_call,
+    ):
+        await z11.async_play_media(
+            MediaType.MUSIC,
+            "http://stream.example.com/live.mp3",
+            announce=False,
+            extra=caller_extra,
+        )
+    enqueue_mock.assert_not_awaited()
+    play_calls = [
+        c for c in svc_call.await_args_list if c.args[:2] == ("media_player", "play_media")
+    ]
+    assert len(play_calls) == 1
+    svc_data = play_calls[0].args[2]
+    assert svc_data["announce"] is False
+    assert svc_data["extra"] == {"metadata": {"title": "Live Radio"}}
+    assert svc_data["extra"] is not caller_extra
+
+    for z in (z11, z21):
+        z._cancel_auto_off()
+
+

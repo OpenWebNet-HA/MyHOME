@@ -374,8 +374,14 @@ class ZoneDecoderLayer(ZoneSourceLayer):
         return MediaPlayerState.IDLE
 
     def _should_mirror_decoder_media(self) -> bool:
-        """Return True when decoder media attributes may be mirrored onto this zone."""
-        return self.state != MediaPlayerState.OFF
+        """Return True when decoder media attributes may be mirrored onto this zone.
+
+        Suppressed while an announcement owns the zone (``self._announcing``) so
+        ephemeral ``/api/myhome/announce/...`` clips are never misread by Music
+        Assistant as external playback takeover and never corrupt Flow Mode
+        timelines or artwork during announcements.
+        """
+        return not self._announcing and self.state != MediaPlayerState.OFF
 
     @property
     def media_content_id(self) -> str | None:
