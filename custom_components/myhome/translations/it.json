@@ -1238,6 +1238,11 @@
     }
   },
   "entity": {
+    "binary_sensor": {
+      "load_disconnected": {
+        "name": "Carico scollegato"
+      }
+    },
     "button": {
       "lock": {
         "name": "Blocca"
@@ -1256,6 +1261,15 @@
       },
       "tuner_seek_down": {
         "name": "Ricerca indietro"
+      },
+      "load_control_enable": {
+        "name": "Abilita"
+      },
+      "load_control_force": {
+        "name": "Forza"
+      },
+      "load_control_end_force": {
+        "name": "Fine forzatura"
       }
     },
     "number": {

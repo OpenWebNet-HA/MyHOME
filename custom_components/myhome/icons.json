@@ -1,5 +1,13 @@
 {
   "entity": {
+    "binary_sensor": {
+      "load_disconnected": {
+        "default": "mdi:power-plug-outline",
+        "state": {
+          "on": "mdi:power-plug-off-outline"
+        }
+      }
+    },
     "button": {
       "lock": {
         "default": "mdi:lock-alert"
@@ -18,6 +26,15 @@
       },
       "tuner_seek_down": {
         "default": "mdi:rewind-outline"
+      },
+      "load_control_enable": {
+        "default": "mdi:power-plug-outline"
+      },
+      "load_control_force": {
+        "default": "mdi:flash-alert-outline"
+      },
+      "load_control_end_force": {
+        "default": "mdi:flash-off-outline"
       }
     },
     "number": {

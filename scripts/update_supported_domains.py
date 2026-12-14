@@ -96,7 +96,8 @@ DOMAIN_METADATA: dict[str, dict[str, str]] = {
         "label": "**`binary_sensor`**",
         "capabilities": (
             "Magnetic contacts, door/window sensors, PIR motion, AUX channels (1–9), "
-            "dry contacts (F482/3477), zone-0 circulation pumps (`WHO=4` `0#1`..`0#9`), inverted contacts"
+            "dry contacts (F482/3477), zone-0 circulation pumps (`WHO=4` `0#1`..`0#9`), "
+            "F522/F523 load-control disconnected status (`WHO=18` Dimension 71, `71#0`..`763#0`), inverted contacts"
         ),
     },
     "sensor": {
@@ -112,6 +113,7 @@ DOMAIN_METADATA: dict[str, dict[str, str]] = {
         "label": "**`button`**",
         "capabilities": (
             "Hardware actuator lock/unlock for lights, switches & covers (WHO=14), "
+            "F522/F523 load-control Enable / Force / End-force buttons (WHO=18, `71#0`..`763#0`), "
             "cover travel time calibration buttons (per cover & gateway-wide, WHO=2), "
             "F500/F500N FM tuner Seek up / Seek down buttons (WHO=16 / 22)"
         ),

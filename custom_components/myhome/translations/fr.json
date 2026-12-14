@@ -1238,6 +1238,11 @@
     }
   },
   "entity": {
+    "binary_sensor": {
+      "load_disconnected": {
+        "name": "Charge délestée"
+      }
+    },
     "button": {
       "lock": {
         "name": "Verrouiller"
@@ -1256,6 +1261,15 @@
       },
       "tuner_seek_down": {
         "name": "Recherche arrière"
+      },
+      "load_control_enable": {
+        "name": "Activer"
+      },
+      "load_control_force": {
+        "name": "Forcer"
+      },
+      "load_control_end_force": {
+        "name": "Fin de forçage"
       }
     },
     "number": {

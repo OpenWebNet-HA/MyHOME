@@ -163,6 +163,7 @@ from .cover_motion import (
     resolve_tilt_geometry,
     validate_slat_pulse_budget,
 )
+from .load_control import normalize_load_control_where
 from .where_grammar import (
     canonical_central_zone,
     canonical_point_spelling,
@@ -913,6 +914,23 @@ def _validate_binary_sensor_entry(device: dict[str, typing.Any]) -> dict[str, ty
             device[CONF_BUS_INTERFACE] = norm_if
         return device
 
+    if who == "18":
+        if device.get(CONF_BUS_INTERFACE) is not None:
+            raise Invalid("WHO=18 load-control actuators do not support bus interface routing.")
+        norm_lc_where = normalize_load_control_where(device[CONF_WHERE])
+        if norm_lc_where is None:
+            raise Invalid(
+                "WHO=18 binary sensors only support load-control actuator addresses "
+                "71#0..763#0 (or 71..763)."
+            )
+        if device.get(CONF_INVERTED):
+            raise Invalid("WHO=18 load-control binary sensors do not support inverted state.")
+        raw_cls = device.get(CONF_DEVICE_CLASS) or device.get("device_class")
+        if raw_cls is None or raw_cls == SwitchDeviceClass.SWITCH:
+            device[CONF_DEVICE_CLASS] = BinarySensorDeviceClass.PROBLEM
+        device[CONF_WHERE] = norm_lc_where
+        return device
+
     raw_where = str(device[CONF_WHERE])
     inline_iface: str | None = None
     if BUS_ROUTING in raw_where:
@@ -944,7 +962,7 @@ def _validate_binary_sensor_entry(device: dict[str, typing.Any]) -> dict[str, ty
 binary_sensor_schema = MyHomeDeviceSchema(
     {
         Required(str): All({
-            Optional(CONF_WHO, default="25"): All(Coerce(str), In(["1", "4", "9", "25"])),
+            Optional(CONF_WHO, default="25"): All(Coerce(str), In(["1", "4", "9", "18", "25"])),
             Required(CONF_WHERE): Coerce(str),
             Optional(CONF_BUS_INTERFACE): All(Coerce(str), BusInterface()),  # type: ignore
             Required(CONF_NAME): str,

@@ -50,9 +50,9 @@ def test_extract_who_mapping():
     assert mapping["lock"] == "WHO=6"
     assert mapping["climate"] == "WHO=4"
     assert mapping["alarm_control_panel"] == "WHO=5"
-    assert mapping["binary_sensor"] == "WHO=1 / 4 / 9 / 25"
+    assert mapping["binary_sensor"] == "WHO=1 / 4 / 9 / 18 / 25"
     assert mapping["sensor"] == "WHO=1 / 4 / 18"
-    assert mapping["button"] == "WHO=14 / 2 / 16 / 22"
+    assert mapping["button"] == "WHO=14 / 2 / 16 / 18 / 22"
     assert mapping["number"] == "WHO=2 / 16 / 22"
     assert mapping["media_player"] == "WHO=16 / 22"
     assert mapping["device_trigger"] == "WHO=15 / 25"
@@ -64,7 +64,7 @@ def test_generate_domains_table():
     assert "| Domain | WHO | Capabilities |" in table
     assert "| **`light`** | WHO=1 |" in table
     assert "| **`switch`** | WHO=1 / 4 / 9 / 25 |" in table
-    assert "| **`button`** | WHO=14 / 2 / 16 / 22 |" in table
+    assert "| **`button`** | WHO=14 / 2 / 16 / 18 / 22 |" in table
     assert "| **`number`** | WHO=2 / 16 / 22 |" in table
     assert "| **`device_trigger`** *(Automations)* | WHO=15 / 25 |" in table
     assert "`timer` parameter" not in table
@@ -107,7 +107,7 @@ def test_temp_readme_detection_and_update(tmp_path: Path):
     content = temp_readme.read_text(encoding="utf-8")
     assert START_MARKER in content
     assert END_MARKER in content
-    assert "| **`button`** | WHO=14 / 2 / 16 / 22 |" in content
+    assert "| **`button`** | WHO=14 / 2 / 16 / 18 / 22 |" in content
 
     changed_again = update_readme(temp_readme)
     assert changed_again is False

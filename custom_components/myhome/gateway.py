@@ -527,6 +527,14 @@ COVER_PRE_MOVE_STOP_OMITTED = frozenset({"L4686SDK", "MH201", "MH202"})
 # - L4686SDK (012001): PIC18 bare-metal disassembly (4686SDK_012001.HEX) proves WHO 14 is
 #   RX-only (SCS -> UART event decode only; outbound *14*...## is rejected).
 WHO14_COMMANDS_REFUSED = frozenset({"F450", "F455", "L4686SDK"})
+# Gateways confirmed not to support WHO=18 load-control actuator commands (*18*71/73/74*7N#0##)
+# or Dimension 71 status reads (*#18*7N#0*71##) in own-firmware-oracle (`energy-actuators`):
+# - F450, H4684, MH200: WHO 18 absent (NACK/silent on all WHO 18 actuator frames).
+# - F453 (Gen 1A): NACKs *#18*7N#0*71##, ignores #0, and corrupts WHAT 73 forcing bytes
+#   (73 -> 01 00, 73#15 -> 01 3C overflow).
+# All 12 other emulated gateways (F453AV, MH200N, MH202, F454, F459, MyHomeServer1, 3488,
+# F461, F460 localhost, F455, MH201, L4686SDK) support DIM 71 + WHAT 71/73/74 on 7N#0 (N=1..63).
+WHO18_ACTUATOR_COMMANDS_REFUSED = frozenset({"F450", "F453", "H4684", "MH200"})
 # Gateways confirmed to forward WHO=2 Dimension 10 (*#2*WHERE*10##) shutter status reads:
 # - 7 Linux coso automation gateways in own-firmware-oracle (3488, F454, F459, F460, F461,
 #   MH202, MyHomeServer1: verdict=out on *#2*31*10## and *#2*11#4#02*10##).
@@ -543,6 +551,7 @@ _ZONE_REQUEST_MODELS = sorted(
     | KNOB_READ_IN_SILENT_ZONE_POLL
     | ZONE_ACTUATOR_REQUEST_REFUSED
     | WHO14_COMMANDS_REFUSED
+    | WHO18_ACTUATOR_COMMANDS_REFUSED
     | WHO2_DIM10_REQUEST_SUPPORTED
     | COVER_PRE_MOVE_STOP_EMITTED
     | COVER_PRE_MOVE_STOP_OMITTED,
@@ -1463,6 +1472,21 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         if self._own_supports_who14_commands:
             return True
         return self._has_pending_who14_secondary()
+
+    @property
+    def _own_supports_who18_actuator_commands(self) -> bool:
+        """Whether this gateway itself supports WHO=18 actuator commands and Dimension 71 reads."""
+        if self._model_key in WHO18_ACTUATOR_COMMANDS_REFUSED:
+            return False
+        return self._profile_supports_who_tx(18)
+
+    @property
+    def supports_who18_actuator_commands(self) -> bool:
+        """Whether this gateway (or its WHO=18 shared-bus secondary) supports WHO=18 actuator commands."""
+        sec = self._get_secondary_for_who(18)
+        if sec is not None and sec is not self:
+            return sec._own_supports_who18_actuator_commands
+        return self._own_supports_who18_actuator_commands
 
     @property
     def zone_actuator_request_refused(self) -> bool:

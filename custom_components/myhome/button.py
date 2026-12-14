@@ -1,4 +1,4 @@
-"""Support for MyHome switches (light modules used for controlled outlets, relays)."""
+"""Support for MyHome buttons (WHO=14 actuator lock/unlock, cover calibration, FM tuner seek, and WHO=18 load-control actuators)."""
 
 from __future__ import annotations
 
@@ -61,6 +61,16 @@ from .discovery import (
 )
 from .expose import is_exposed_on_bus
 from .ignored import IgnoredAddresses
+from .load_control import (
+    SIGNAL_NEW_LOAD_CONTROL_ACTUATOR,
+    build_enable_actuator,
+    build_end_force_actuator,
+    build_force_actuator,
+    normalize_load_control_where,
+    parse_load_control_button_unique_id,
+    resolve_load_control_device_name,
+    wire_load_control_where,
+)
 from .myhome_device import MyHOMEEntity
 from .repairs import (
     async_create_cover_cutoff_issue,
@@ -100,6 +110,30 @@ def prune_who14_lock_buttons(
                 reg_id = registered.unique_id[len(prefix) :]
                 break
         if reg_id.startswith(("1-", "2-")) and reg_id.endswith(("-disable", "-enable")):
+            prune_entity(hass, registry, registered, config_entry.entry_id)
+            removed += 1
+    return removed
+
+
+def prune_who18_actuator_buttons(
+    hass: HomeAssistant,
+    config_entry: Any,
+    gateway: Any,
+) -> int:
+    """Remove stale WHO=18 load-control buttons when a gateway cannot send WHO=18 actuator commands."""
+    if getattr(gateway, "supports_who18_actuator_commands", True) is not False:
+        return 0
+    registry = er.async_get(hass)
+    if not hasattr(registry, "entities") or registry.entities is None:
+        return 0
+    mac = str(getattr(gateway, "mac", "") or "")
+    data = getattr(config_entry, "data", None)
+    raw_mac = str(data.get(CONF_MAC, mac) if isinstance(data, Mapping) else mac)
+    removed = 0
+    for registered in list(er.async_entries_for_config_entry(registry, config_entry.entry_id)):
+        if registered.domain != "button" or registered.platform != DOMAIN:
+            continue
+        if parse_load_control_button_unique_id(registered.unique_id, mac, raw_mac) is not None:
             prune_entity(hass, registry, registered, config_entry.entry_id)
             removed += 1
     return removed
@@ -204,6 +238,7 @@ async def async_setup_entry(
 
     known_button_actuators: set[str] = set()
     known_calibration_covers: set[str] = set()
+    known_load_control_actuators: set[str] = set()
     ignored_actuators = IgnoredAddresses.from_config_entry(config_entry)
 
     def _calibration_button_for_cover(device_id: str | int, name: str | None) -> list[ButtonEntity]:
@@ -280,8 +315,58 @@ async def async_setup_entry(
     def _supports_who14() -> bool:
         return getattr(gateway, "supports_who14_commands", True) is not False
 
+    def _supports_who18_actuators() -> bool:
+        return getattr(gateway, "supports_who18_actuator_commands", True) is not False
+
     if gateway is not None:
         gateway._who14_buttons_enabled = _supports_who14()
+
+    def _create_load_control_buttons(
+        where_raw: Any,
+        info: Mapping[str, Any] | None = None,
+    ) -> list[ButtonEntity]:
+        """Enable, Force, and End-force buttons for one WHO=18 load-control actuator (71#0..763#0)."""
+        if not _supports_who18_actuators():
+            return []
+        norm = normalize_load_control_where(where_raw)
+        if norm is None or norm in known_load_control_actuators:
+            return []
+        wire = wire_load_control_where(norm) or f"{norm}#0"
+        if ignored_actuators.is_ignored(18, norm) or ignored_actuators.is_ignored(18, wire):
+            return []
+        if is_exposed_on_bus(hass, config_entry, 18, wire) or is_exposed_on_bus(
+            hass, config_entry, 18, norm
+        ):
+            return []
+        if runtime.is_follower and 18 not in runtime.delegated_whos:
+            return []
+        known_load_control_actuators.add(norm)
+        meta = info or {}
+        dev_name = resolve_load_control_device_name(
+            hass,
+            config_entry.entry_id,
+            str(gateway.mac),
+            norm,
+            meta.get("name") or meta.get(CONF_NAME),
+        )
+        mfg = str(meta.get("manufacturer") or meta.get(CONF_MANUFACTURER) or "BTicino S.p.A.")
+        model = str(meta.get("model") or meta.get(CONF_DEVICE_MODEL) or "Load Control Actuator")
+        return [
+            button_cls(
+                hass=hass,
+                name=dev_name,
+                device_id=norm,
+                where=norm,
+                manufacturer=mfg,
+                model=model,
+                gateway=gateway,
+            )
+            for button_cls in (
+                LoadControlEnableButtonEntity,
+                LoadControlForceButtonEntity,
+                LoadControlEndForceButtonEntity,
+            )
+        ]
 
     def _create_buttons_for_device(dev_id: str | int, cfg: dict[str, Any]) -> list[ButtonEntity]:
         """Lock and unlock buttons for one actuator (a yaml entry or an announcement)."""
@@ -360,7 +445,9 @@ async def async_setup_entry(
         rebuilt = f"{who}-{dev_id}"
         return rebuilt if rebuilt != registered.unique_id else ""
 
-    if prune_who14_lock_buttons(hass, config_entry, gateway):
+    if prune_who14_lock_buttons(hass, config_entry, gateway) + prune_who18_actuator_buttons(
+        hass, config_entry, gateway
+    ):
         registered_entries = er.async_entries_for_config_entry(registry, config_entry.entry_id)
 
     # Platform setup order is not guaranteed. Determine sensor/switch ownership
@@ -428,6 +515,50 @@ async def async_setup_entry(
             CONF_DEVICE_MODEL: getattr(device, "model", None) or "Actuator",
         }))
 
+    # Restore WHO=18 load-control actuator buttons from registered or configured binary_sensors.
+    from .binary_sensor import classify_binary_sensor_registry_entry
+
+    configured_bs = configured_platforms.get("binary_sensor", {})
+    for bs_dev_id, bs_cfg in configured_bs.items():
+        if isinstance(bs_cfg, Mapping) and str(bs_cfg.get(CONF_WHO) or "") == "18":
+            _buttons.extend(
+                _create_load_control_buttons(bs_cfg.get(CONF_WHERE, bs_dev_id), bs_cfg)
+            )
+
+    for registered in registered_entries:
+        if registered.domain != "binary_sensor" or not registered.unique_id:
+            continue
+        classified_bs = classify_binary_sensor_registry_entry(
+            registered, gateway.mac, entry_mac, configured=configured_bs
+        )
+        if classified_bs is None or classified_bs[0] != "18":
+            continue
+        bs_where = normalize_load_control_where(classified_bs[1])
+        if bs_where is None:
+            continue
+        if registered.device_id and devices is None:
+            devices = dr.async_get(hass)
+        device = (
+            devices.async_get(registered.device_id)
+            if registered.device_id and devices is not None
+            else None
+        )
+        _buttons.extend(
+            _create_load_control_buttons(
+                bs_where,
+                {
+                    CONF_NAME: (
+                        getattr(device, "name_by_user", None) or getattr(device, "name", None)
+                        if device
+                        else None
+                    )
+                    or f"Load Control Actuator {bs_where}",
+                    CONF_MANUFACTURER: getattr(device, "manufacturer", None) or "BTicino S.p.A.",
+                    CONF_DEVICE_MODEL: getattr(device, "model", None) or "Load Control Actuator",
+                },
+            )
+        )
+
     # Prune registered lock/unlock and calibrate buttons whose address is explicitly
     # ignored (without touching un-ignored buttons whose parent platform may load later).
     for reg_entry in list(registered_entries):
@@ -436,17 +567,21 @@ async def async_setup_entry(
         reg_id = _registered_id(reg_entry)
         if not reg_id:
             continue
-        if reg_id.endswith(("-disable", "-enable")):
+        if reg_id.startswith(("1-", "2-")) and reg_id.endswith(("-disable", "-enable")):
             act_key = reg_id.rsplit("-", 1)[0]
-            if act_key.startswith(("1-", "2-")):
-                who_str, _, dev_str = act_key.partition("-")
-                where, _, iface = dev_str.partition("#4#")
-                if ignored_actuators.is_ignored(int(who_str), where, iface or None):
-                    prune_entity(hass, registry, reg_entry, config_entry.entry_id)
+            who_str, _, dev_str = act_key.partition("-")
+            where, _, iface = dev_str.partition("#4#")
+            if ignored_actuators.is_ignored(int(who_str), where, iface or None):
+                prune_entity(hass, registry, reg_entry, config_entry.entry_id)
         elif reg_id.endswith("-calibrate") and reg_id.startswith("2-"):
             dev_str = reg_id[2 : -len("-calibrate")]
             where, _, iface = dev_str.partition("#4#")
             if dev_str and ignored_actuators.is_ignored(2, where, iface or None):
+                prune_entity(hass, registry, reg_entry, config_entry.entry_id)
+        elif (norm_lc := parse_load_control_button_unique_id(reg_id)) is not None:
+            if ignored_actuators.is_ignored(18, norm_lc) or ignored_actuators.is_ignored(
+                18, f"{norm_lc}#0"
+            ):
                 prune_entity(hass, registry, reg_entry, config_entry.entry_id)
 
     if _buttons:
@@ -461,6 +596,15 @@ async def async_setup_entry(
         if new_btns:
             async_add_entities(new_btns)
 
+    @callback
+    def _async_new_load_control_listener(dev_info: dict[str, Any]) -> None:
+        """Add Enable / Force / End-force buttons for a newly discovered WHO=18 actuator."""
+        new_btns = _create_load_control_buttons(
+            dev_info.get("where", dev_info.get("device_id", "")), dev_info
+        )
+        if new_btns:
+            async_add_entities(new_btns)
+
     if hasattr(config_entry, "async_on_unload"):
         config_entry.async_on_unload(
             async_dispatcher_connect(
@@ -469,6 +613,14 @@ async def async_setup_entry(
                 _async_new_device_listener,
             )
         )
+        if gateway is not None:
+            config_entry.async_on_unload(
+                async_dispatcher_connect(
+                    hass,
+                    SIGNAL_NEW_LOAD_CONTROL_ACTUATOR.format(str(gateway.mac)),
+                    _async_new_load_control_listener,
+                )
+            )
 
     return True
 
@@ -1095,3 +1247,99 @@ class TunerSeekDownButtonEntity(_TunerSeekButtonBase):
     async def async_press(self) -> None:
         """Seek backward on the tuner."""
         await tuner_source(self._config_entry, self._where, self.entity_id).async_seek_down()
+
+
+class _LoadControlButtonBase(ButtonEntity, MyHOMEEntity):
+    """Base button for WHO=18 load-control actuator commands (F522 / F523, ``71#0``..``763#0``)."""
+
+    _translation_key: str
+    _unique_suffix: str
+
+    def __init__(
+        self,
+        hass: HomeAssistant | None,
+        name: str,
+        device_id: str,
+        where: str,
+        manufacturer: str | None,
+        model: str | None,
+        gateway: MyHOMEGatewayHandler,
+    ) -> None:
+        norm_where = normalize_load_control_where(where) or str(where).removesuffix("#0")
+        norm_dev = normalize_load_control_where(device_id) or str(device_id).removesuffix("#0")
+        super().__init__(
+            hass=hass,
+            name=name,
+            platform=PLATFORM,
+            device_id=norm_dev,
+            who="18",
+            where=norm_where,
+            manufacturer=manufacturer or "BTicino S.p.A.",
+            model=model or "Load Control Actuator",
+            gateway=gateway,
+            translation_key=self._translation_key,
+        )
+        self._wire_where: str = wire_load_control_where(norm_where) or f"{norm_where}#0"
+        self._attr_unique_id = f"{gateway.mac}-18-{norm_dev}-{self._unique_suffix}"
+        self._attr_extra_state_attributes = {"where": self._wire_where}
+        self._poll_on_add = False
+
+    async def async_update(self) -> None:
+        """Buttons have no state to request."""
+
+    @property
+    def available(self) -> bool:
+        """Return True when WHO=18 is available and the gateway supports WHO=18 actuator commands."""
+        return (
+            self._gateway_handler.is_who_available(18)
+            and getattr(self._gateway_handler, "supports_who18_actuator_commands", True) is not False
+        )
+
+    async def async_added_to_hass(self) -> None:
+        """Register availability listener and entity reference."""
+        self._register_availability_listener()
+        self._register_entity_ref(self._unique_suffix)
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Unregister entity reference on removal."""
+        self._unregister_entity_ref(self._unique_suffix)
+
+    def _build_command(self) -> OWNCommand | None:
+        """Build the OpenWebNet WHO=18 actuator command frame."""
+        raise NotImplementedError  # pragma: no cover
+
+    async def async_press(self) -> None:
+        """Send the WHO=18 actuator command and raise visibly if rejected or undelivered."""
+        cmd = self._build_command()
+        if cmd is not None:
+            await async_send_confirmed(self._gateway_handler, cmd, name=self._display_name)
+
+
+class LoadControlEnableButtonEntity(_LoadControlButtonBase):
+    """Re-enable a shed WHO=18 load-control actuator (``*18*71*7N#0##``)."""
+
+    _translation_key = "load_control_enable"
+    _unique_suffix = "enable"
+
+    def _build_command(self) -> OWNCommand | None:
+        return build_enable_actuator(self._where)
+
+
+class LoadControlForceButtonEntity(_LoadControlButtonBase):
+    """Force a WHO=18 load-control actuator for its default duration (``*18*73*7N#0##``)."""
+
+    _translation_key = "load_control_force"
+    _unique_suffix = "force"
+
+    def _build_command(self) -> OWNCommand | None:
+        return build_force_actuator(self._where)
+
+
+class LoadControlEndForceButtonEntity(_LoadControlButtonBase):
+    """End forcing on a WHO=18 load-control actuator (``*18*74*7N#0##``)."""
+
+    _translation_key = "load_control_end_force"
+    _unique_suffix = "end-force"
+
+    def _build_command(self) -> OWNCommand | None:
+        return build_end_force_actuator(self._where)

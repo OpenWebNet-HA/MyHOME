@@ -1,8 +1,8 @@
-# Binary Sensors & Contacts (WHO = 25, WHO = 1, WHO = 9, WHO = 4)
+# Binary Sensors & Contacts (WHO = 25, WHO = 1, WHO = 9, WHO = 4, WHO = 18)
 
-The **MyHOME** integration provides monitoring for dry contact interfaces, PIR motion sensors, security auxiliary contacts, and zone-0 thermoregulation circulation pump actuators across OpenWebNet **WHO = 25**, **WHO = 1**, **WHO = 9**, and **WHO = 4**.
+The **MyHOME** integration provides monitoring for dry contact interfaces, PIR motion sensors, security auxiliary contacts, zone-0 thermoregulation circulation pump actuators, and energy load-control actuators across OpenWebNet **WHO = 25**, **WHO = 1**, **WHO = 9**, **WHO = 4**, and **WHO = 18**.
 
-`WHO = 25` dry contacts (`3xxx`) and `WHO = 1` motion detectors are **automatically discovered from SCS bus traffic**, whereas `WHO = 9` auxiliary channels (`WHERE = 0..9`) require declaration in `/config/myhome.yaml` and `WHO = 4` zone-0 circulation pumps (`WHERE = 0#1`..`0#9`) are configured via the UI subentry flow or `/config/myhome.yaml`. Device presentation (such as choosing between a door sensor, window contact, or motion detector) can be configured directly in Home Assistant's UI settings.
+`WHO = 25` dry contacts (`3xxx`), `WHO = 1` motion detectors, and `WHO = 18` load-control actuators (`71#0`..`763#0`) are **automatically discovered from SCS bus traffic**, whereas `WHO = 9` auxiliary channels (`WHERE = 0..9`) require declaration in `/config/myhome.yaml` and `WHO = 4` zone-0 circulation pumps (`WHERE = 0#1`..`0#9`) are configured via the UI subentry flow or `/config/myhome.yaml`. Device presentation (such as choosing between a door sensor, window contact, or motion detector) can be configured directly in Home Assistant's UI settings.
 
 ---
 
@@ -50,6 +50,26 @@ binary_sensor:
     where: "0#1"
     name: Heating Pump
     class: running
+```
+
+### 5. Load-Control Actuators (WHO = 18)
+* **Hardware**: BTicino `F522` and `F523` actuators managed by an `F521` load-control central unit in the *Energy Management / Load Control* system.
+* **Addresses**: `WHERE = 71#0` through `763#0` (`N = 1..63`, firmware-enforced ceiling; independent from the actuator's WHO 1 lighting `A`/`PL` address).
+* **Auto-Discovery & Companion Controls**: Automatically discovered whenever an actuator emits a `Dimension 71` status frame (`*#18*7N#0*71*<disabled>*<forcing>*<threshold>*<protection>*<phase>*<advanced>##`) or replies to `myhome.sweep_bus` (which probes `71#0`..`79#0`; higher actuator IDs `710#0`..`763#0` discover passively on their first `Dimension 71` bus frame or poll at startup when declared in `myhome.yaml`). Creates:
+  * A `binary_sensor` (`Load disconnected`, default `device_class: problem`) where `on` (`Problem`) means the load was disconnected/shed by the load-control unit and `off` (`OK`) means enabled, with `forced`, `below_threshold`, `protection`, `local_phase`, `advanced`, `advanced_mode`, and `where` state attributes.
+  * Three companion `button` entities on the same WHO 18 device (grouped automatically with any `F522` power/energy sensors on the same `7N#0` address): **Enable** (`*18*71*7N#0##`), **Force** (`*18*73*7N#0##`, device default forcing duration), and **End force** (`*18*74*7N#0##`). Omitted on gateways that do not support WHO 18 actuator commands (`F450`, `F453`, `H4684`, `MH200`).
+
+> [!IMPORTANT]
+> Pressing **Force** (`*18*73*7N#0##`) immediately overrides active `F521` load shedding for the actuator's configured default forcing window (typically 4 hours on `F522`/`F523`) without a secondary confirmation dialog. Use **End force** (`*18*74*7N#0##`) to return the actuator to normal `F521` priority management early.
+* **Optional YAML Declaration**: You can also declare an actuator upfront under `binary_sensor:` in `/config/myhome.yaml` (e.g. with a custom name) so it is polled at startup (`*#18*72#0*71##`) before any load shedding occurs:
+
+```yaml
+# /config/myhome.yaml
+binary_sensor:
+  oven_load_control:
+    who: "18"
+    where: "72#0"
+    name: Oven Load Control
 ```
 
 ---

@@ -34,6 +34,7 @@ REVIEWED: dict[str, str] = {
     "discovery.py::PlatformDiscovery.handle_message": "general (WHERE 0) broadcast test",
     "binary_sensor.py::_contact_address": "WHO 25 contact: WHERE is the address",
     "binary_sensor.py::_motion_address": "WHO 1 motion sensor: WHERE is the address",
+    "load_control.py::extract_load_control_where": "WHO 18 load-control actuator: validates 71..763 / 71#0..763#0, rejects non-#0 suffixes and F422 routing",
     "sensor.py::async_setup_entry.energy_bus_address": "WHO 18: WHERE is the meter address",
     "sensor.py::async_setup_entry.illuminance_bus_address": "WHO 1 light sensor: WHERE is the address",
     "sensor.py::async_setup_entry.illuminance_route_keys": "WHO 1 light sensor: routes only validated illuminance_bus_address frames onto light_lux:",

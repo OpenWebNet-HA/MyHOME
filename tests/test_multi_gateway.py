@@ -379,13 +379,13 @@ async def test_services_multi_gateway(hass: HomeAssistant, fast_bus_pacing) -> N
     gw_a.send.assert_not_called()
     gw_a.send_status_request.assert_not_called()
     # Secondary (MH202) sends 6 gateway queries, delegated WHO=2, 5, and 16 general requests
-    # (MH202 drops *#4*0## but ships bt_difson WHO 16), plus the 36 delegated WHO=18 energy queries = 45
+    # (MH202 drops *#4*0## but ships bt_difson WHO 16), plus the 45 delegated WHO=18 energy + actuator DIM 71 queries = 54
     gw_b.send.assert_not_called()
     calls_b = [str(c.args[0]) for c in gw_b.send_status_request.call_args_list]
-    assert len(calls_b) == 45
+    assert len(calls_b) == 54
     assert calls_b[:6] == ["*#13**0##", "*#13**15##", "*#13**16##", "*#13**23##", "*#13**24##", "*#1013**1##"]
     assert calls_b[6:9] == ["*#2*0##", "*#5*0##", "*#16*0*5##"]
-    assert len(calls_b[9:]) == 36
+    assert len(calls_b[9:]) == 45
 
     # 4. _get_gateway_handler falls back to next(iter(gateways.values())) if no primary
     hass.config_entries.async_update_entry(
