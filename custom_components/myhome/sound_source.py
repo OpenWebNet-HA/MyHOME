@@ -169,6 +169,47 @@ def is_who_remote_blocked(gateway: Any, who: int) -> bool:
     return is_remote() is True if is_remote is not None else False
 
 
+def _follower_bus_has_who16_owner(gateway: Any) -> bool:
+    """Return True when ``gateway`` is a shared-bus follower on a bus that owns WHO=16.
+
+    When the primary gateway (or another delegated secondary on the same shared
+    bus) already owns WHO=16 audio, a WHO=22-only follower must not run
+    parallel WHO=22 room-zone discovery or polling alongside it.
+    """
+    if getattr(gateway, "is_follower", False) is not True:
+        return False
+    get_primary = defined_callable(gateway, "_get_primary_gateway")
+    primary_gw = get_primary() if get_primary is not None else None
+    if primary_gw is not None:
+        delegated_away = getattr(primary_gw, "delegated_away_whos", None)
+        if isinstance(delegated_away, (set, frozenset, list, tuple)) and 16 in delegated_away:
+            return True
+        supports_16 = defined_callable(
+            primary_gw, "profile_supports_who_tx", "profile_supports_who"
+        )
+        return supports_16(16) is True if supports_16 is not None else False
+    hass = getattr(gateway, "hass", None)
+    primary_mac = getattr(gateway, "primary_gateway_mac", None)
+    if hass is None or not isinstance(primary_mac, str) or not primary_mac:
+        return False
+    from .topology import (
+        delegated_away_whos,
+        entry_firmware,
+        entry_for_mac,
+        entry_model,
+        gateway_supported_whos,
+    )
+
+    if 16 in delegated_away_whos(hass, primary_mac):
+        return True
+    primary_entry = entry_for_mac(hass, primary_mac)
+    if primary_entry is None:
+        return False
+    return 16 in gateway_supported_whos(
+        entry_model(primary_entry), entry_firmware(primary_entry)
+    )
+
+
 def who22_zones_enabled(gateway: Any) -> bool:
     """Return True when ``gateway`` should manage room audio zones via WHO=22.
 
@@ -177,8 +218,9 @@ def who22_zones_enabled(gateway: Any) -> bool:
     loopback ``127.0.0.1`` ``F460``; excluded on remote LAN ``F460`` whose
     stock ``cfg/openserver`` ``BlockWho`` drops WHO=22), unless sound
     diffusion is delegated away to a shared-bus secondary
-    (``16 in delegated_away_whos`` or ``22 in delegated_away_whos``),
-    preventing duplicate ``#22`` room zones alongside the secondary's zones.
+    (``16 in delegated_away_whos`` or ``22 in delegated_away_whos``) or the
+    gateway is a shared-bus follower on a bus that already has a WHO=16
+    owner, preventing duplicate ``#22`` room zones alongside WHO=16 zones.
     """
     if not uses_who22_commands(gateway):
         return False
@@ -191,6 +233,8 @@ def who22_zones_enabled(gateway: Any) -> bool:
     if isinstance(delegated_away, (set, frozenset, list, tuple)) and (
         16 in delegated_away or 22 in delegated_away
     ):
+        return False
+    if _follower_bus_has_who16_owner(gateway):
         return False
     return True
 

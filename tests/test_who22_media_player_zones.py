@@ -61,16 +61,24 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from custom_components.myhome.config_flow_audio import OptionsFlowAudioMixin
 from custom_components.myhome.const import (
     ATTR_GATEWAY,
+    CONF_BUS_TOPOLOGY,
     CONF_DECODER_ENTITY,
     CONF_DECODER_SOURCE,
+    CONF_DELEGATED_WHOS,
     CONF_ENTITY,
     CONF_FIRMWARE,
+    CONF_GATEWAY_ROLE,
     CONF_OUTPUT_AREA,
     CONF_PLATFORMS,
+    CONF_PRIMARY_GATEWAY,
     CONF_SOURCE_DEFAULTS,
     CONF_SOURCE_NAME,
     CONF_SOURCE_TUNER,
     DOMAIN,
+    ROLE_PRIMARY,
+    ROLE_SECONDARY,
+    ROLE_STANDBY,
+    TOPOLOGY_SHARED,
 )
 from custom_components.myhome.data import MyHOMERuntimeData
 from custom_components.myhome.decoder_companion import async_get_excluded_decoders
@@ -84,6 +92,7 @@ from custom_components.myhome.gateway_sessions import _normalize_target_where
 from custom_components.myhome.ignored import IgnoredAddresses
 from custom_components.myhome.media_player import (
     MyHOMEMediaPlayer,
+    _audio_zone_peer_spellings,
     _is_valid_who22_zone_where,
     _who22_registry_address,
     _who22_zone_address,
@@ -121,8 +130,13 @@ from custom_components.myhome.services import (
 )
 from custom_components.myhome.sound_source import (
     MyHOMESoundSource,
+    _follower_bus_has_who16_owner,
     is_who_remote_blocked,
     who22_zones_enabled,
+)
+from custom_components.myhome.topology import (
+    _follower_delegation,
+    recommend_follower,
 )
 from custom_components.myhome.typing_compat import MEDIA_PLAYER_SERVICE_ARG_ANNOUNCE
 from custom_components.myhome.validate import config_schema, media_player_schema
@@ -3362,27 +3376,23 @@ async def test_who22_announce_stray_silent_unknown_vol_restore_order_and_route_s
     assert "*22*1#4#1*3#7#5##" in frames_b
     assert "*#22*3#7#5*#1*16##" in frames_b
 
-    # Case C: Mid-prepare CancelledError on WHO=22 frame 1 still restores env 1, and failed restore NACK leaves _confirmed_hw_source None
+    # Case C1 (PR #1081 Round-4 #3): CancelledError on WHO=22 Frame 1 (*22*0#4#1*6##)
+    # before it is queued discards env 1 from touched_envs / disconnected_envs so
+    # _async_restore_hardware() does NOT unnecessarily disconnect & re-route an untouched env.
     living._attr_state = MediaPlayerState.ON
     living._attr_source = "Radio"
     living._confirmed_hw_source = 1
     living._attr_volume_level = 10 / 31.0
-    sent_c: list[str] = []
-    cancelled_once = False
+    sent_c1: list[str] = []
 
-    async def _cancel_then_nack_restore(cmd: Any) -> asyncio.Future[float]:
-        nonlocal cancelled_once
+    async def _cancel_frame1(cmd: Any) -> asyncio.Future[float]:
         raw = str(cmd)
-        sent_c.append(raw)
-        if raw == "*22*0#4#1*6##" and not cancelled_once:
-            cancelled_once = True
+        sent_c1.append(raw)
+        if raw == "*22*0#4#1*6##":
             raise asyncio.CancelledError
-        fut = _done_future()
-        if raw == "*22*1#4#1*2#1##":
-            fut._gateway_nack = True  # type: ignore[attr-defined]
-        return fut
+        return _done_future()
 
-    gw.send = AsyncMock(side_effect=_cancel_then_nack_restore)
+    gw.send = AsyncMock(side_effect=_cancel_frame1)
     with (
         patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
         pytest.raises(asyncio.CancelledError),
@@ -3396,9 +3406,46 @@ async def test_who22_announce_stray_silent_unknown_vol_restore_order_and_route_s
                 lead_in_ms=0,
             )
         )
-    # Restore ran 2-frame WHO=22 reconnect to Radio S1 despite frame-1 cancellation,
+    assert sent_c1 == ["*22*0#4#1*6##"]
+
+    # Case C2: Mid-prepare CancelledError on WHO=22 Frame 2 (*22*1#4#1*2#2##) AFTER Frame 1
+    # was queued still restores env 1, and failed restore NACK leaves _confirmed_hw_source None.
+    living._attr_state = MediaPlayerState.ON
+    living._attr_source = "Radio"
+    living._confirmed_hw_source = 1
+    living._attr_volume_level = 10 / 31.0
+    sent_c2: list[str] = []
+    cancelled_once = False
+
+    async def _cancel_frame2_then_nack_restore(cmd: Any) -> asyncio.Future[float]:
+        nonlocal cancelled_once
+        raw = str(cmd)
+        sent_c2.append(raw)
+        if raw == "*22*1#4#1*2#2##" and not cancelled_once:
+            cancelled_once = True
+            raise asyncio.CancelledError
+        fut = _done_future()
+        if raw == "*22*1#4#1*2#1##":
+            fut._gateway_nack = True  # type: ignore[attr-defined]
+        return fut
+
+    gw.send = AsyncMock(side_effect=_cancel_frame2_then_nack_restore)
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await coordinator.async_announce(
+            AnnouncementRequest(
+                target_zones=(living.entity_id,),
+                media_content_id="http://192.0.2.50/bell.mp3",
+                media_content_type=MediaType.MUSIC,
+                restore=True,
+                lead_in_ms=0,
+            )
+        )
+    # Restore ran 2-frame WHO=22 reconnect to Radio S1 despite frame-2 cancellation,
     # and because the restore route future was NACKed, _confirmed_hw_source stays None.
-    assert sent_c == ["*22*0#4#1*6##", "*22*0#4#1*6##", "*22*1#4#1*2#1##"]
+    assert sent_c2 == ["*22*0#4#1*6##", "*22*1#4#1*2#2##", "*22*0#4#1*6##", "*22*1#4#1*2#1##"]
     assert living._confirmed_hw_source is None
 
     # Case D: Frame 1 (*22*0#4#1*6##) ACKs while Frame 2 (*22*1#4#1*2#2##) NACKs during
@@ -4166,4 +4213,529 @@ async def test_who22_area0_grouping_feature_and_music_assistant_loop_guard(
     for z in (preconfigured, dynamic):
         z._cancel_auto_off()
         z._cancel_pending_off()
+
+
+# ===========================================================================
+# Round-4 Audit Regression Tests (PR #1081)
+# ===========================================================================
+
+
+def test_r4_audio_zone_peer_spellings_and_follower_delegation() -> None:
+    """PR #1081 Round-4 #1: symmetric #22 <-> #16 peer spellings and WHO=16 primary delegation guard."""
+    # 1. _audio_zone_peer_spellings symmetric mapping (including Area-0 leading zero)
+    assert _audio_zone_peer_spellings(f"{SYNTHETIC_MAC}-22-75#22") == [
+        f"{SYNTHETIC_MAC}-16-75#16"
+    ]
+    assert _audio_zone_peer_spellings(f"{SYNTHETIC_MAC}-22-05#22") == [
+        f"{SYNTHETIC_MAC}-16-05#16",
+        f"{SYNTHETIC_MAC}-16-5#16",
+    ]
+    assert _audio_zone_peer_spellings(f"{SYNTHETIC_MAC}-16-75#16") == [
+        f"{SYNTHETIC_MAC}-22-75#22"
+    ]
+    assert _audio_zone_peer_spellings(f"{SYNTHETIC_MAC}-16-5#16") == [
+        f"{SYNTHETIC_MAC}-22-05#22"
+    ]
+    assert _audio_zone_peer_spellings(f"{SYNTHETIC_MAC}-16-05#16") == [
+        f"{SYNTHETIC_MAC}-22-05#22"
+    ]
+    # Colonless MACs also work
+    assert _audio_zone_peer_spellings("000350002201-22-41#22") == ["000350002201-16-41#16"]
+    # Tuner sources (101-109), malformed IDs, non-audio WHOs, and extra-hyphen stems return []
+    assert _audio_zone_peer_spellings(f"{SYNTHETIC_MAC}-16-101#16") == []
+    assert _audio_zone_peer_spellings(f"{SYNTHETIC_MAC}-22-00#22") == []
+    assert _audio_zone_peer_spellings(f"{SYNTHETIC_MAC}-bad-22-75#22") == []
+    assert _audio_zone_peer_spellings(f"{SYNTHETIC_MAC}-bad-16-75#16") == []
+    assert _audio_zone_peer_spellings("-22-75#22") == []
+    assert _audio_zone_peer_spellings("75#22") == []
+    assert _audio_zone_peer_spellings(f"{SYNTHETIC_MAC}-1-11") == []
+
+    # 2. _follower_delegation keeps audio on WHO=16 primary when follower is WHO=22-only
+    assert _follower_delegation({1, 2, 16}, {1, 2, 22}) == (ROLE_STANDBY, set(), False)
+    assert _follower_delegation({1, 2, 16}, {1, 2, 18, 22, 25}) == (
+        ROLE_SECONDARY,
+        {18, 25},
+        False,
+    )
+    # Dual-stack follower still takes coupled {16, 22}; no-audio primary still delegates {22}
+    assert _follower_delegation({1, 2, 16}, {1, 2, 16, 22}) == (
+        ROLE_SECONDARY,
+        {16, 22},
+        True,
+    )
+    assert _follower_delegation({1, 2, 4, 9, 18, 25}, {1, 2, 4, 9, 15, 18, 22, 25}) == (
+        ROLE_SECONDARY,
+        {15, 22},
+        False,
+    )
+
+    # 3. Real model pairings via recommend_follower
+    for pri_model in ("MH200", "H4684", "L4686SDK"):
+        pri = MagicMock(data={CONF_NAME: pri_model}, options={})
+        for fol_model in ("MyHomeServer1", "F461", "3488"):
+            fol = MagicMock(data={CONF_NAME: fol_model}, options={})
+            _role, delegated = recommend_follower(pri, fol)
+            assert 22 not in delegated, f"{pri_model} + {fol_model} must not split WHO 16 / WHO 22"
+
+
+@pytest.mark.asyncio
+async def test_r4_shared_bus_who16_primary_blocks_who22_follower_and_prunes_duplicates(
+    hass: HomeAssistant,
+) -> None:
+    """PR #1081 Round-4 #1: WHO=16 primary + WHO=22-only follower never polls/discovers #22 and prunes stale #22."""
+    pri_mac = "00:03:50:aa:16:01"
+    sec_mac = "00:03:50:aa:22:02"
+    sec2_mac = "00:03:50:aa:16:03"
+
+    # ── Case A: Loaded MH200 primary (WHO=16-only) + MyHomeServer1 secondary with manual [18, 22, 25] ──
+    pri_entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="MH200 Primary",
+        data={CONF_MAC: pri_mac, CONF_NAME: "MH200", CONF_HOST: "192.0.2.10", CONF_PORT: 20000, CONF_PASSWORD: "12345"},
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+        unique_id=pri_mac,
+        entry_id="r4_mh200_pri",
+    )
+    pri_entry.add_to_hass(hass)
+    pri_gw = MyHOMEGatewayHandler(hass, pri_entry)
+    attach_runtime(hass, pri_entry, gateway=pri_gw)
+    hass.data.setdefault(DOMAIN, {})[pri_mac] = {CONF_ENTITY: pri_gw}
+
+    sec_entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="MHS1 Secondary",
+        data={CONF_MAC: sec_mac, CONF_NAME: "MyHomeServer1", CONF_HOST: "192.0.2.20", CONF_PORT: 20000, CONF_PASSWORD: "12345"},
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: pri_mac,
+            CONF_DELEGATED_WHOS: [18, 22, 25],  # manual/legacy delegation of WHO 22
+            CONF_SOURCE_NAME.format(1): "FM Tuner",
+            CONF_SOURCE_TUNER.format(1): True,
+        },
+        unique_id=sec_mac,
+        entry_id="r4_mhs1_sec",
+    )
+    sec_entry.add_to_hass(hass)
+    sec_gw = MyHOMEGatewayHandler(hass, sec_entry)
+    attach_runtime(hass, sec_entry, gateway=sec_gw)
+    hass.data[DOMAIN][sec_mac] = {CONF_ENTITY: sec_gw}
+
+    # Gating: who22_zones_enabled & startup discovery are suppressed even with 22 in delegated_whos
+    assert who22_zones_enabled(sec_gw) is False
+    assert sec_gw._should_discover_who22_zones() is False
+    assert WHO22_GENERAL_STATUS_REQUEST not in sec_gw._discovery_frames()
+
+    # sweep_bus (force=False) skips WHO=22 general queries on the follower
+    sec_gw.send_status_request = AsyncMock(return_value=_done_future())
+    sec_gw.send_paced = AsyncMock(return_value=0)
+    sec_gw.is_connected = True
+    await async_setup_services(hass)
+    await hass.services.async_call(
+        DOMAIN, SERVICE_SWEEP_BUS, {ATTR_GATEWAY: sec_mac, "force": False}, blocking=True
+    )
+    swept_frames = [
+        str(frame)
+        for call in sec_gw.send_paced.call_args_list
+        for frame in call.args[0]
+    ]
+    assert "*#22*5#3#0#0*12##" not in swept_frames
+    assert "*#22*5#3#0#0*1##" not in swept_frames
+
+    # Pre-seed registry: Primary owns 75#16 & 5#16; Follower has stale duplicates 75#22 & 05#22,
+    # an unowned 88#22, a WHO=16 tuner 101#16, and a non-media_player light entity.
+    ent_reg = er.async_get(hass)
+    ent_reg.async_get_or_create("media_player", DOMAIN, f"{pri_mac}-16-75#16", config_entry=pri_entry)
+    ent_reg.async_get_or_create("media_player", DOMAIN, f"{pri_mac}-16-5#16", config_entry=pri_entry)
+    dup_75 = ent_reg.async_get_or_create("media_player", DOMAIN, f"{sec_mac}-22-75#22", config_entry=sec_entry)
+    dup_05 = ent_reg.async_get_or_create("media_player", DOMAIN, f"{sec_mac}-22-05#22", config_entry=sec_entry)
+    unowned_88 = ent_reg.async_get_or_create("media_player", DOMAIN, f"{sec_mac}-22-88#22", config_entry=sec_entry)
+    tuner_101 = ent_reg.async_get_or_create("media_player", DOMAIN, f"{sec_mac}-16-101#16", config_entry=sec_entry)
+    light_11 = ent_reg.async_get_or_create("light", DOMAIN, f"{sec_mac}-1-11", config_entry=sec_entry)
+
+    # Also add a myhome.yaml media_player config for zone 75 on the follower
+    sec_entry.runtime_data.platforms[Platform.MEDIA_PLAYER] = {"75": {"name": "Living YAML"}}
+
+    added_sec: list[Any] = []
+    await async_setup_entry(hass, sec_entry, lambda ents, _u=False: added_sec.extend(ents))
+    await hass.async_block_till_done()
+
+    # Duplicates 75#22 & 05#22 are pruned; tuner, light, and unowned registry entry are preserved;
+    # zero MyHOMEMediaPlayer entities are restored/configured!
+    assert ent_reg.async_get(dup_75.entity_id) is None
+    assert ent_reg.async_get(dup_05.entity_id) is None
+    assert ent_reg.async_get(unowned_88.entity_id) is not None
+    assert ent_reg.async_get(tuner_101.entity_id) is not None
+    assert ent_reg.async_get(light_11.entity_id) is not None
+    assert [e for e in added_sec if isinstance(e, MyHOMEMediaPlayer)] == []
+    assert [type(e) for e in added_sec] == [MyHOMESoundSource]
+
+    # Incoming WHO=22 room reports create zero duplicate #22 entities
+    async_dispatcher_send(hass, f"myhome_message_{sec_mac}", OWNMessage.parse("*#22*3#7#5*12*1*4##"))
+    async_dispatcher_send(hass, f"myhome_message_{sec_mac}", OWNMessage.parse("*#22*3#4#1*12*1*4##"))
+    await hass.async_block_till_done()
+    assert [e for e in added_sec if isinstance(e, MyHOMEMediaPlayer)] == []
+
+    # Remove unowned_88 and tuner_101 (tuner on follower is an intentional #16 entity tested above)
+    # and verify sync_multiple_audio_gateways sees only 1 audio gateway (zero duplicate #22 zones).
+    ent_reg.async_remove(unowned_88.entity_id)
+    ent_reg.async_remove(tuner_101.entity_id)
+    with patch(
+        "custom_components.myhome.media_player_pool.async_sync_multiple_audio_gateways_issue"
+    ) as mock_issue:
+        sync_multiple_audio_gateways(hass)
+        mock_issue.assert_called_once()
+        assert mock_issue.call_args.args[1] == ["MH200 Primary"]
+
+    for unsub in sec_entry._on_unload:
+        unsub()
+
+    # ── Case B: Unloaded primary fallback (follower loads before primary) & delegated-16 sibling ──
+    pri_entry.runtime_data = None  # simulate primary not yet loaded
+    assert who22_zones_enabled(sec_gw) is False
+
+    # F455 primary (no WHO=16) unloaded -> WHO=22 follower enabled unless another secondary owns WHO=16
+    f455_mac = "00:03:50:aa:f4:55"
+    f461_mac = "00:03:50:aa:f4:61"
+    f455_entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="F455 Primary",
+        data={CONF_MAC: f455_mac, CONF_NAME: "F455", CONF_HOST: "192.0.2.30", CONF_PORT: 20000, CONF_PASSWORD: "12345"},
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+        unique_id=f455_mac,
+        entry_id="r4_f455_pri",
+    )
+    f455_entry.add_to_hass(hass)
+    f461_entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="F461 Secondary",
+        data={CONF_MAC: f461_mac, CONF_NAME: "F461", CONF_HOST: "192.0.2.31", CONF_PORT: 20000, CONF_PASSWORD: "12345"},
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: f455_mac,
+            CONF_DELEGATED_WHOS: [15, 22],
+        },
+        unique_id=f461_mac,
+        entry_id="r4_f461_sec",
+    )
+    f461_entry.add_to_hass(hass)
+    f461_gw = MyHOMEGatewayHandler(hass, f461_entry)
+    # Unloaded F455 primary has no WHO=16 -> F461 WHO=22 zones enabled!
+    assert who22_zones_enabled(f461_gw) is True
+
+    # Add a third secondary owning WHO=16 on the same F455 bus -> blocks F461 both unloaded & loaded
+    mh200_sec_entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="MH200 Audio Sec",
+        data={CONF_MAC: sec2_mac, CONF_NAME: "MH200", CONF_HOST: "192.0.2.32", CONF_PORT: 20000, CONF_PASSWORD: "12345"},
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: f455_mac,
+            CONF_DELEGATED_WHOS: [16],
+        },
+        unique_id=sec2_mac,
+        entry_id="r4_mh200_sec2",
+    )
+    mh200_sec_entry.add_to_hass(hass)
+    # Unloaded F455 path: delegated_away_whos(hass, f455_mac) contains 16
+    assert who22_zones_enabled(f461_gw) is False
+
+    # Loaded F455 path: primary_gw.delegated_away_whos contains 16
+    f455_gw = MyHOMEGatewayHandler(hass, f455_entry)
+    attach_runtime(hass, f455_entry, gateway=f455_gw)
+    assert who22_zones_enabled(f461_gw) is False
+
+    # Defensive branches of _follower_bus_has_who16_owner
+    assert _follower_bus_has_who16_owner(SimpleNamespace(is_follower=False)) is False
+    assert _follower_bus_has_who16_owner(
+        SimpleNamespace(
+            is_follower=True,
+            _get_primary_gateway=lambda: SimpleNamespace(delegated_away_whos=set()),
+        )
+    ) is False
+    assert _follower_bus_has_who16_owner(
+        SimpleNamespace(
+            is_follower=True,
+            hass=hass,
+            primary_gateway_mac="00:03:50:ff:ff:ff",  # non-existent primary entry
+        )
+    ) is False
+
+    # ── Case C: Symmetric WHO=16 secondary deduplicates against previously-solo WHO=22 primary ──
+    solo22_mac = "00:03:50:cc:22:01"
+    f454_sec_mac = "00:03:50:cc:16:02"
+    solo22_entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Solo MHS1 Primary",
+        data={CONF_MAC: solo22_mac, CONF_NAME: "MyHomeServer1"},
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+        unique_id=solo22_mac,
+        entry_id="r4_solo22_pri",
+    )
+    solo22_entry.add_to_hass(hass)
+    f454_sec_entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="F454 Secondary",
+        data={CONF_MAC: f454_sec_mac, CONF_NAME: "F454", CONF_HOST: "192.0.2.40", CONF_PORT: 20000, CONF_PASSWORD: "12345"},
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_SECONDARY,
+            CONF_PRIMARY_GATEWAY: solo22_mac,
+            CONF_DELEGATED_WHOS: [16, 22],
+        },
+        unique_id=f454_sec_mac,
+        entry_id="r4_f454_sec",
+    )
+    f454_sec_entry.add_to_hass(hass)
+    f454_sec_gw = MyHOMEGatewayHandler(hass, f454_sec_entry)
+    attach_runtime(hass, f454_sec_entry, gateway=f454_sec_gw)
+    hass.data[DOMAIN][f454_sec_mac] = {CONF_ENTITY: f454_sec_gw}
+
+    # Primary already owns 75#22 in the registry; F454 secondary has stale 75#16
+    ent_reg.async_get_or_create("media_player", DOMAIN, f"{solo22_mac}-22-75#22", config_entry=solo22_entry)
+    stale_16 = ent_reg.async_get_or_create(
+        "media_player", DOMAIN, f"{f454_sec_mac}-16-75#16", config_entry=f454_sec_entry
+    )
+    added_f454: list[Any] = []
+    await async_setup_entry(hass, f454_sec_entry, lambda ents, _u=False: added_f454.extend(ents))
+    await hass.async_block_till_done()
+    assert ent_reg.async_get(stale_16.entity_id) is None
+    assert added_f454 == []
+
+    # Bus *16*0*75## on F454 secondary also skips creating a duplicate 75#16
+    async_dispatcher_send(hass, f"myhome_message_{f454_sec_mac}", OWNMessage.parse("*16*0*75##"))
+    await hass.async_block_till_done()
+    assert added_f454 == []
+
+    for unsub in f454_sec_entry._on_unload:
+        unsub()
+
+    # ── Case D: Dual-stack F454 primary + Standby MyHomeServer1 follower with stale #22 & YAML ──
+    f454_pri_mac = "00:03:50:dd:16:01"
+    mhs1_sb_mac = "00:03:50:dd:22:02"
+    f454_pri_entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="F454 Primary",
+        data={CONF_MAC: f454_pri_mac, CONF_NAME: "F454", CONF_HOST: "192.0.2.50", CONF_PORT: 20000, CONF_PASSWORD: "12345"},
+        options={CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED, CONF_GATEWAY_ROLE: ROLE_PRIMARY},
+        unique_id=f454_pri_mac,
+        entry_id="r4_f454_pri_d",
+    )
+    f454_pri_entry.add_to_hass(hass)
+    f454_pri_gw = MyHOMEGatewayHandler(hass, f454_pri_entry)
+    attach_runtime(hass, f454_pri_entry, gateway=f454_pri_gw)
+    hass.data[DOMAIN][f454_pri_mac] = {CONF_ENTITY: f454_pri_gw}
+
+    mhs1_sb_entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="MHS1 Standby",
+        data={CONF_MAC: mhs1_sb_mac, CONF_NAME: "MyHomeServer1", CONF_HOST: "192.0.2.51", CONF_PORT: 20000, CONF_PASSWORD: "12345"},
+        options={
+            CONF_BUS_TOPOLOGY: TOPOLOGY_SHARED,
+            CONF_GATEWAY_ROLE: ROLE_STANDBY,
+            CONF_PRIMARY_GATEWAY: f454_pri_mac,
+        },
+        unique_id=mhs1_sb_mac,
+        entry_id="r4_mhs1_sb_d",
+    )
+    mhs1_sb_entry.add_to_hass(hass)
+    mhs1_sb_gw = MyHOMEGatewayHandler(hass, mhs1_sb_entry)
+    attach_runtime(hass, mhs1_sb_entry, gateway=mhs1_sb_gw)
+    hass.data[DOMAIN][mhs1_sb_mac] = {CONF_ENTITY: mhs1_sb_gw}
+
+    assert who22_zones_enabled(mhs1_sb_gw) is False
+    ent_reg.async_get_or_create("media_player", DOMAIN, f"{f454_pri_mac}-16-75#16", config_entry=f454_pri_entry)
+    sb_dup_75 = ent_reg.async_get_or_create(
+        "media_player", DOMAIN, f"{mhs1_sb_mac}-22-75#22", config_entry=mhs1_sb_entry
+    )
+    mhs1_sb_entry.runtime_data.platforms[Platform.MEDIA_PLAYER] = {"75": {"name": "Living Standby YAML"}}
+    added_sb: list[Any] = []
+    await async_setup_entry(hass, mhs1_sb_entry, lambda ents, _u=False: added_sb.extend(ents))
+    await hass.async_block_till_done()
+    assert ent_reg.async_get(sb_dup_75.entity_id) is None
+    assert added_sb == []
+
+    for unsub in mhs1_sb_entry._on_unload:
+        unsub()
+
+
+@pytest.mark.asyncio
+async def test_r4_what35_propagates_to_co_environment_siblings_without_double_delivery(
+    hass: HomeAssistant,
+) -> None:
+    """PR #1081 Round-4 #2: WHAT 35 updates co-env siblings & drops streaming decoders without double-delivering."""
+    # ── 1. Unit check of who22_routing_listener for target_who="22" vs "16" ──
+    gw = _make_gateway(model="MyHomeServer1")
+    runtime = MyHOMERuntimeData(gateway=gw)
+    z75 = _make_who22_zone(
+        hass, gw, where="75", output_area=1, entity_id="media_player.living_75", runtime=runtime
+    )
+    z76 = _make_who22_zone(
+        hass, gw, where="76", output_area=1, entity_id="media_player.kitchen_76", runtime=runtime
+    )
+    z41 = _make_who22_zone(
+        hass, gw, where="41", output_area=4, entity_id="media_player.bed_41", runtime=runtime
+    )
+    # Give z76 a symbolic device_id alias to exercise the player._where == addressed_zone branch
+    z76_alias = MagicMock(_device_id="kitchen_alias", _where="76")
+    z76_alias._matrix_environment.return_value = "1"
+    players_map = {**runtime.media_players, "media_player.kitchen_alias": z76_alias}
+
+    router = MagicMock()
+    listener_22 = who22_routing_listener(
+        router,
+        ["75#22", "75", "76#22", "76", "22-76", "kitchen_alias", "41#22"],
+        target_who="22",
+        media_players=players_map,
+    )
+    msg_what35 = OWNMessage.parse("*22*35#4#1#1*3#7#6##")
+    listener_22(msg_what35)
+    # Only co-environment sibling 75 (and its clean key) is published; addressed speaker 76 & env-4 41 excluded!
+    router.publish.assert_called_once_with("22", ["75#22", "75"], msg_what35)
+
+    # When no co-environment sibling exists (only addressed speaker in env 1), publish is not called
+    router.reset_mock()
+    listener_solo = who22_routing_listener(
+        router, ["76#22", "41#22"], target_who="22", media_players=runtime.media_players
+    )
+    listener_solo(msg_what35)
+    router.publish.assert_not_called()
+
+    # On dual-stack target_who="16", PlatformDiscovery(who="16") does NOT receive WHO=22 frames,
+    # so ALL env-1 zones (including 12#16) receive the forwarded WHAT 35!
+    router.reset_mock()
+    listener_16 = who22_routing_listener(router, ["11#16", "12#16", "21#16"], target_who="16")
+    msg_what35_env1 = OWNMessage.parse("*22*35#4#1#1*3#1#2##")
+    listener_16(msg_what35_env1)
+    router.publish.assert_called_once_with("16", ["11#16", "12#16"], msg_what35_env1)
+
+    # Forwarded WHAT 35 addressed to 3#7#6 must NOT mutate an unlearned sibling's _who22_output_area
+    z11_unlearned = _make_who22_zone(
+        hass, gw, where="11", output_area=None, entity_id="media_player.hall_11", runtime=runtime
+    )
+    z11_unlearned._attr_state = MediaPlayerState.ON
+    z11_unlearned.handle_event(msg_what35)
+    assert z11_unlearned._who22_output_area is None
+    assert z11_unlearned._attr_source == "Source 1"
+    assert z11_unlearned._confirmed_hw_source == 1
+
+    # ── 2. End-to-end async_setup_entry: WHAT 35 updates sibling, releases decoder, delivers once to addressed zone ──
+    gw_e2e = _make_gateway(model="MyHomeServer1", mac=SYNTHETIC_MAC_2)
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_MAC: SYNTHETIC_MAC_2},
+        options={
+            CONF_DECODER_ENTITY.format(1): "media_player.cast_2",
+            CONF_DECODER_SOURCE.format(1): 2,
+            CONF_SOURCE_NAME.format(1): "FM Radio",
+            CONF_SOURCE_NAME.format(2): "Streamer",
+        },
+        entry_id="r4_what35_e2e",
+    )
+    entry.add_to_hass(hass)
+    hass.data.setdefault(DOMAIN, {})[SYNTHETIC_MAC_2] = {CONF_ENTITY: gw_e2e}
+    rt = attach_runtime(hass, entry, gateway=gw_e2e)
+
+    hass.states.async_set(
+        "media_player.cast_2",
+        MediaPlayerState.IDLE,
+        {ATTR_SUPPORTED_FEATURES: MediaPlayerEntityFeature.PLAY_MEDIA | MediaPlayerEntityFeature.STOP},
+    )
+    stop_calls: list[Any] = []
+    hass.services.async_register("media_player", "media_stop", AsyncMock(side_effect=stop_calls.append))
+
+    added_e2e: list[MyHOMEMediaPlayer] = []
+
+    def _add_e2e(ents: list[Any], _update: bool = False) -> None:
+        for ent in ents:
+            if isinstance(ent, MyHOMEMediaPlayer):
+                ent.hass = hass
+                ent.entity_id = f"media_player.zone_{ent._where}"
+                ent.async_write_ha_state = MagicMock()
+                attach_platform(ent, entry)
+                rt.media_players[ent.entity_id] = ent
+                added_e2e.append(ent)
+
+    await async_setup_entry(hass, entry, _add_e2e)
+    await hass.async_block_till_done()
+    pool = rt.decoder_pool
+    assert pool is not None
+
+    # Discover both F441 co-environment rooms on output_area=1
+    async_dispatcher_send(hass, f"myhome_message_{SYNTHETIC_MAC_2}", OWNMessage.parse("*22*1#4#1*3#7#5##"))
+    async_dispatcher_send(hass, f"myhome_message_{SYNTHETIC_MAC_2}", OWNMessage.parse("*22*1#4#1*3#7#6##"))
+    await hass.async_block_till_done()
+
+    living_e2e = rt.media_players["media_player.zone_75"]
+    kitchen_e2e = rt.media_players["media_player.zone_76"]
+    assert living_e2e._matrix_environment() == "1"
+    assert kitchen_e2e._matrix_environment() == "1"
+
+    # Living Room claims cast_2 (Source 2) while both rooms are ON Source 2
+    living_e2e._attr_state = MediaPlayerState.ON
+    living_e2e._attr_source = "Streamer"
+    living_e2e._confirmed_hw_source = 2
+    living_e2e._status_seen = True
+    kitchen_e2e._attr_state = MediaPlayerState.ON
+    kitchen_e2e._attr_source = "Streamer"
+    kitchen_e2e._confirmed_hw_source = 2
+    kitchen_e2e._status_seen = True
+    claimed = await pool.claim(living_e2e.entity_id)
+    assert claimed == ("media_player.cast_2", 2)
+    living_e2e._active_decoder = "media_player.cast_2"
+    hass.states.async_set(
+        "media_player.cast_2",
+        MediaPlayerState.PLAYING,
+        {ATTR_SUPPORTED_FEATURES: MediaPlayerEntityFeature.PLAY_MEDIA | MediaPlayerEntityFeature.STOP},
+    )
+
+    # Spy on kitchen_e2e.handle_event to prove WHAT 35 is delivered EXACTLY ONCE to addressed speaker 76
+    kitchen_calls = 0
+    orig_kitchen_handle = kitchen_e2e.handle_event
+
+    def _counted_kitchen_handle(msg: Any) -> None:
+        nonlocal kitchen_calls
+        kitchen_calls += 1
+        orig_kitchen_handle(msg)
+
+    # Re-bind handler spy via direct patch on the router's subscribed handler list
+    for pair, handlers in rt.router._handlers.items():
+        if pair == ("22", "76#22"):
+            for idx, fn in enumerate(handlers):
+                if fn == orig_kitchen_handle:
+                    handlers[idx] = _counted_kitchen_handle
+
+    # Bus sends ONLY zone-addressed WHAT 35 to Kitchen 3#7#6 switching output area 1 -> Source 1 (FM Radio)
+    async_dispatcher_send(
+        hass, f"myhome_message_{SYNTHETIC_MAC_2}", OWNMessage.parse("*22*35#4#1#1*3#7#6##")
+    )
+    await hass.async_block_till_done()
+
+    assert kitchen_calls == 1
+    assert kitchen_e2e._attr_source == "FM Radio"
+    assert kitchen_e2e._confirmed_hw_source == 1
+    # Co-environment sibling Living Room 75 ALSO received the routing update AND released its streaming decoder!
+    assert living_e2e._attr_source == "FM Radio"
+    assert living_e2e._confirmed_hw_source == 1
+    assert living_e2e._active_decoder is None
+    assert pool.owned_decoder(living_e2e.entity_id) is None
+    assert len(stop_calls) == 1
+
+    for z in (z75, z76, z41, z11_unlearned, living_e2e, kitchen_e2e):
+        z._cancel_auto_off()
+        z._cancel_pending_off()
+    for unsub in entry._on_unload:
+        unsub()
+
+
+def test_r4_oracle_who22_zones_provenance_sha256() -> None:
+    """PR #1081 Round-4 #4: synthetic trace & README record verified MyHomeServer1 028206 bt_multi SHA-256."""
+    expected_sha = "64234f6fbd2be0c18c7567d9dff17fbb0a9c515f9e9241d1cf8129d6a2d25f92"
+    trace_data = json.loads(ORACLE_WHO22_ZONES_FILE.read_text(encoding="utf-8"))
+    assert expected_sha in trace_data["capture"]["provenance"]
+    readme_text = (ORACLE_WHO22_ZONES_FILE.parent / "README.md").read_text(encoding="utf-8")
+    assert expected_sha[:8] in readme_text
+
 

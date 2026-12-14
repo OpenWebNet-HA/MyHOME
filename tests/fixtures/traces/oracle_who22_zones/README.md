@@ -22,4 +22,4 @@ Modern `WHO = 22`-only gateways (`MyHomeServer1`, `F461`, `3488`, plus loopback-
 
 | File | Synthetic Scenario | Gateway Target |
 |---|---|---|
-| `myhome_trace_oracle_myhomeserver1_who22_zones.json` | **Synthetic**: WHO 22-only amplifier discovery (`3#1#1`, Area-4 `3#4#1`, Area-0 `3#0#6`), Dimension 12 `12*1*4` non-source rule, 2-frame routing + active-source notifications, volume steps & absolute set, atomic OFF + standby, and `#669` Dim 1 OFF guard | `MyHomeServer1` (`2.82.6`, `bt_multi` SHA-256 `a4167794...`) |
+| `myhome_trace_oracle_myhomeserver1_who22_zones.json` | **Synthetic**: WHO 22-only amplifier discovery (`3#1#1`, Area-4 `3#4#1`, Area-0 `3#0#6`), Dimension 12 `12*1*4` non-source rule, 2-frame routing + active-source notifications, volume steps & absolute set, atomic OFF + standby, and `#669` Dim 1 OFF guard | `MyHomeServer1` (`2.82.6`, `bt_multi` SHA-256 `64234f6f...`) |

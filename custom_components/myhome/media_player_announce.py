@@ -2081,7 +2081,7 @@ class AnnouncementCoordinator:
                                         co_zone._confirmed_hw_source = None
                             try:
                                 written = await self._async_send_frame(z, cmd, futures)
-                            except Exception:
+                            except BaseException:
                                 if first_frame:
                                     mutations.touched_envs.discard(e)
                                     mutations.disconnected_envs.discard(e)
