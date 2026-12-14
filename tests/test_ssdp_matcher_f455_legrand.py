@@ -4,9 +4,14 @@ Read from an F455 1.0.76 on 2026-11-18: its UPnP description holds ``manufacture
 ``Legrand S.p.A.``, ``modelName`` ``F455``, ``modelNumber`` ``1.0``. It answers Home Assistant's
 search for ``ssdp:all`` with ``ST: ssdp:all`` (not with ``upnp:rootdevice``), and it announces
 itself with ``NOTIFY ssdp:alive``, ``NT upnp:rootdevice``, ``max-age=500`` (seen 378 s and 417 s
-apart). An announcement has no ``ST`` header, so with that search answer nothing on this gateway
-carries ``st: upnp:rootdevice``: a matcher with that key did not start the flow for it (live), and
-every matcher asked for ``BTicino S.p.A.`` anyway.
+apart).
+
+In #1089, live ``async_upnp_client`` testing showed that ``SsdpDeviceTracker._see_device()``
+marks ``new_location=True`` only on the first packet arriving from a new IP; if ``NT: upnp:rootdevice``
+is dropped or arrives after a sibling packet (``uuid:...``, deviceType, or serviceType), a matcher
+that restricts on ``st`` or ``nt`` permanently drops live DHCP IP updates. ``manifest.json``
+therefore matches on ``{"manufacturer": ..., "modelName": ...}`` (Home Assistant's idiomatic
+``PRIMARY_MATCH_KEYS`` pattern) so both search replies and any packet of a ``NOTIFY`` burst match.
 """
 
 from __future__ import annotations
@@ -40,10 +45,14 @@ def test_the_announcement_of_a_legrand_f455_is_matched() -> None:
     assert _is_matched(ANNOUNCEMENT)
 
 
-def test_the_other_announcements_of_its_burst_are_not_matched() -> None:
-    """One flow per burst: the device, UUID and service announcements start none."""
-    for nt in ("urn:schemas-upnp-org:device:RoomC:1.0", "urn:schemas-bticino-it:service:Reachability:1"):
-        assert not _is_matched({**ANNOUNCEMENT, "nt": nt})
+def test_sibling_announcements_of_its_burst_are_also_matched() -> None:
+    """Sibling NOTIFY packets (device, UUID, service) also match so live IP changes survive packet order (#1089)."""
+    for nt in (
+        "uuid:f455-legrand-udn",
+        "urn:schemas-upnp-org:device:RoomC:1.0",
+        "urn:schemas-bticino-it:service:Reachability:1",
+    ):
+        assert _is_matched({**ANNOUNCEMENT, "nt": nt})
 
 
 def test_a_bticino_f455_is_matched_as_before() -> None:
