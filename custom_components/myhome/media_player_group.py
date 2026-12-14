@@ -958,9 +958,20 @@ class ZoneGroupLayer(ZoneDecoderLayer):
 
             # Routing follows the same opt-in as the leader's own; the
             # member's amplifier is switched on either way.
-            if member_ent:
+            if (
+                member_ent
+                and not self._is_announcing()
+                and not member_ent._is_announcing()
+                and not pool.is_borrowed(decoder_id)
+            ):
                 if route:
                     await member_ent._route_to(source_num, sent)
+                    if (
+                        self._is_announcing()
+                        or member_ent._is_announcing()
+                        or pool.is_borrowed(decoder_id)
+                    ):
+                        continue
                 await member_ent._async_wake_zone()
                 member_ent.async_write_ha_state()
 
