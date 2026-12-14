@@ -150,7 +150,7 @@ class ProfileStorage(Store[dict[str, Any]]):
     def native_options(self) -> Any:
         entry_id = self.key.removeprefix(f"{DOMAIN}.cover_profiles.")
         entry = self.hass.config_entries.async_get_entry(entry_id)
-        from .cover import _canonical_from_zero_padded
+        from .cover import _canonical_from_zero_padded  # noqa: PLC0415
 
         stored = entry.options.get(CONF_COVER_TRAVEL_TIMES, {}) if entry else {}
         if not isinstance(stored, dict):
@@ -252,7 +252,7 @@ def snapshot(hass: Any, store: Any, entry: Any, entity: Any, client_id: str | No
     then carries on as owner, any other client's only follows it. Who the owner is stays private.
     """
     cover = store.covers.get(entity.unique_id)
-    writable = bool(entry.state == ConfigEntryState.LOADED and entry.disabled_by is None
+    writable = bool(entry.state is ConfigEntryState.LOADED and entry.disabled_by is None
                     and entity.disabled_by is None and cover and cover.available)
     reason = None if writable else "cover_unavailable"
     if cover and cover._advanced:
@@ -359,7 +359,7 @@ async def write_profile(hass: Any, msg: dict[str, Any], *, calibration: Any=None
         if revision != store.data["revision"]:
             raise ProfileError("revision_conflict")
         if msg["action"] in ("travel", "manual_travel", "manual_slats", "overrides", "preview", "update_shared"):
-            from .cover_profile_mutations import mutate_settings
+            from .cover_profile_mutations import mutate_settings  # noqa: PLC0415
 
             return await mutate_settings(hass, store, entry, entity, msg)
         data = copy.deepcopy(store.data)
@@ -465,7 +465,7 @@ def cover_device_id_for_unique_id(
     )
     if not macs:
         return None
-    from .discovery import parse_unique_id
+    from .discovery import parse_unique_id  # noqa: PLC0415
 
     who, device_id = parse_unique_id(unique_id, macs[0], *macs[1:])
     return device_id if who in (None, "2") and device_id else None
@@ -480,7 +480,7 @@ async def commit_profiles(hass: Any, store: Any, entry_id: str, data: Any, affec
     async_dispatcher_send(hass, f"{WS_SUBSCRIBE}:{entry_id}", {
         "entry_id": entry_id, "revision": data["revision"], "kind": "changed",
     })
-    from .repairs import async_delete_cover_cutoff_issue
+    from .repairs import async_delete_cover_cutoff_issue  # noqa: PLC0415
 
     # Unloaded covers restore on bind; moving covers retain pending semantics.
     for unique_id in affected:
@@ -495,7 +495,7 @@ async def commit_profiles(hass: Any, store: Any, entry_id: str, data: Any, affec
     if affected:
         entry = hass.config_entries.async_get_entry(entry_id)
         if entry is not None:
-            from .cover import async_sync_cover_calibration_issues
+            from .cover import async_sync_cover_calibration_issues  # noqa: PLC0415
 
             async_sync_cover_calibration_issues(hass, entry)
 
@@ -665,9 +665,9 @@ async def ws_subscribe(hass: Any, connection: Any, msg: dict[str, Any]) -> None:
 
 @callback
 def register_api(hass: HomeAssistant) -> None:
-    from .cover_profile_catalogue import ws_manage
-    from .cover_profile_export import ws_export
-    from .cover_settings_api import ws_overview
+    from .cover_profile_catalogue import ws_manage  # noqa: PLC0415
+    from .cover_profile_export import ws_export  # noqa: PLC0415
+    from .cover_settings_api import ws_overview  # noqa: PLC0415
 
     websocket_api.async_register_command(hass, ws_manage)
     websocket_api.async_register_command(hass, ws_export)
@@ -675,5 +675,5 @@ def register_api(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_read)
     websocket_api.async_register_command(hass, ws_write)
     websocket_api.async_register_command(hass, ws_subscribe)
-    from .cover_calibration import register_api as register_calibration
+    from .cover_calibration import register_api as register_calibration  # noqa: PLC0415
     register_calibration(hass)

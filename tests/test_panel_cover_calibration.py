@@ -210,7 +210,7 @@ async def test_unexpected_motion_while_waiting_for_confirmation(calibration):
     assert calibration.session.reason == "unexpected_movement"
 
 
-@pytest.mark.parametrize("method,kwargs", [("async_open_cover", {}), ("async_close_cover", {}),
+@pytest.mark.parametrize(("method", "kwargs"), [("async_open_cover", {}), ("async_close_cover", {}),
                                           ("async_stop_cover", {}), ("async_set_cover_position", {"position": 50})])
 async def test_normal_ha_commands_interrupt_without_blocking_operator(calibration, method, kwargs):
     cal = calibration
@@ -238,7 +238,7 @@ async def test_save_failure_preserves_review_and_does_not_create_profile(calibra
     cal = calibration
     await measured(cal)
     with patch.object(cal.session.store.store, "async_save", side_effect=OSError("full")):
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match="full"):
             await act(cal, "save", name="Measured")
     assert cal.session.phase == "review"
     assert cal.session.values["opening_time"] == 20.5
@@ -270,7 +270,7 @@ async def test_failed_save_after_disconnect_does_not_restore_closed_session(cali
         cal.session.close()
         raise OSError("full")
     with patch.object(cal.session.store.store, "async_save", side_effect=fail):
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match="full"):
             await act(cal, "save", name="Accepted")
     assert cal.session.store.calibration is None
     assert cal.session.store.data["revision"] == 0
@@ -453,7 +453,7 @@ async def test_automatic_three_runs_review_save_provenance_and_export(hass, cali
     assert (await export_profiles(hass, cal.session.entry_id))["profiles"] == []
     assert len(cal.queue) == 3  # Exactly open/close/open, no automatic persistence or Stop.
     with patch.object(cal.session.store.store, "async_save", side_effect=OSError("disk")):
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match="disk"):
             await act(cal, "save", name="Automatic")
     assert cal.session.phase == "review" and cal.session.store.data["revision"] == 0
     await act(cal, "save", name="Automatic")
@@ -466,7 +466,7 @@ async def test_automatic_three_runs_review_save_provenance_and_export(hass, cali
 
 
 @pytest.mark.parametrize("calibration", ["automatic"], indirect=True)
-@pytest.mark.parametrize("duration,reason", [(59, "automatic_cutoff"), (61.5, "automatic_cutoff"),
+@pytest.mark.parametrize(("duration", "reason"), [(59, "automatic_cutoff"), (61.5, "automatic_cutoff"),
                                              (65, "automatic_cutoff"), (181, "automatic_invalid")])
 async def test_automatic_rejects_cutoff_and_excessive_runs_before_another_move(calibration, duration, reason):
     cal = calibration

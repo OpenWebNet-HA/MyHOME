@@ -111,7 +111,7 @@ async def test_failed_save_keeps_review_and_all_committed_data(hass, quick, mode
     if mode == "shared":
         options["confirmation"] = (await act(quick, "preview_save", **options))["save_preview"]["confirmation"]
     with patch.object(session.store.store, "async_save", side_effect=OSError("disk full")):
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match="disk full"):
             await act(quick, "save", **options)
     assert session.phase == "review"
     assert session.store.data == before

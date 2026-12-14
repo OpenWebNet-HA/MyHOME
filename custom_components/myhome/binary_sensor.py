@@ -544,7 +544,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             if raw_cls is not None and str(raw_cls) in BinarySensorDeviceClass._value2member_map_
             else BinarySensorDeviceClass.PROBLEM
         )
-        manufacturer = str(cfg.get(CONF_MANUFACTURER) or "BTicino S.p.A.")
+        manufacturer = str(cfg.get(CONF_MANUFACTURER) or "BTicino")
         model = str(cfg.get(CONF_DEVICE_MODEL) or "Load Control Actuator")
         sensor = MyHOMELoadControlBinarySensor(
             hass=hass,
@@ -634,7 +634,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
         subscribe_keys=load_control_subscribe_keys,
         route_keys=load_control_route_keys,
         address=load_control_bus_address,
-        **common,  # type: ignore
+        **common,  # type: ignore[arg-type]
     )
 
     entities: list[Entity] = []
@@ -1760,7 +1760,7 @@ class MyHOMELoadControlBinarySensor(MyHOMEEntity, BinarySensorEntity):
             device_id=norm_dev,
             who="18",
             where=norm_where,
-            manufacturer=manufacturer or "BTicino S.p.A.",
+            manufacturer=manufacturer or "BTicino",
             model=model or "Load Control Actuator",
             gateway=gateway,
             entity_name=entity_name,

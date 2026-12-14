@@ -8,6 +8,7 @@ import re
 import time
 from collections.abc import Iterable, Mapping
 from typing import Any
+from urllib.parse import urlencode
 
 import voluptuous as vol
 from homeassistant.components import persistent_notification
@@ -1076,7 +1077,7 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
 
     def _panel_profile_store(self, cover: Any) -> Any:
         """Return the gateway's panel cover-profile store, if available."""
-        from .cover_profiles import DATA_KEY
+        from .cover_profiles import DATA_KEY  # noqa: PLC0415
 
         stores = self.hass.data.get(DATA_KEY)
         return (
@@ -1450,9 +1451,7 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> RepairsFlowResult:
         """Show the repair menu: guided timing, manual entry, or reset to default."""
-        from urllib.parse import urlencode
-
-        from .panel import PANEL_URL
+        from .panel import PANEL_URL  # noqa: PLC0415
 
         cover, _entity_id, abort_res = self._preflight_cover()
         if abort_res is not None or cover is None:

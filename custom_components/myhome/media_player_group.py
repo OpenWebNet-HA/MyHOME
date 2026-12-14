@@ -286,7 +286,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                         zone.entity_id,
                         source_num,
                     )
-                except Exception as err:
+                except Exception as err:  # noqa: BLE001
                     LOGGER.debug(
                         "%s: could not silence stray zone %s before playback: %s",
                         self.entity_id,
@@ -697,7 +697,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                     ent._attr_state = MediaPlayerState.OFF
                     try:
                         await ent._gateway_handler.send(OWNSoundCommand.turn_off(ent._where))
-                    except Exception as err:
+                    except Exception as err:  # noqa: BLE001
                         LOGGER.debug(
                             "%s: could not switch off while parking: %s", ent.entity_id, err
                         )

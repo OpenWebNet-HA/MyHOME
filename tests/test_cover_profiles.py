@@ -159,7 +159,7 @@ async def test_provenance_cannot_be_supplied_by_client_or_copied_across_gateways
     store = get_store(hass, plant.entries[0].entry_id)
     before = copy.deepcopy(store.data)
     with patch.object(Store, "_async_write_data", side_effect=WriteError("disk full")):
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match="Could not persist cover profiles"):
             await write_profile(hass, message(plant, 1, profile_id=profile_id,
                                 profile={"name": "Failed", "travel_time": 99}))
     assert store.data == before and plant.covers[0]._travel_time_up == 42.5
@@ -221,7 +221,7 @@ async def test_write_failure_does_not_publish_revision_or_runtime_changes(hass, 
     before = copy.deepcopy(store.data)
     # Exercise the real Store wrapper, including HA's normally swallowed WriteError.
     with patch.object(Store, "_async_write_data", side_effect=WriteError("disk full")):
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match="Could not persist cover profiles"):
             await write_profile(hass, message(plant))
     assert store.data == before
     assert plant.covers[0]._travel_time_up == 30
@@ -555,7 +555,7 @@ async def test_delete_protects_assignments_and_is_atomic_persistent_and_gateway_
     store = get_store(hass, plant.entries[0].entry_id)
     before = copy.deepcopy(store.data)
     with patch.object(Store, "_async_write_data", side_effect=WriteError("full")):
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match="Could not persist cover profiles"):
             await write_profile(hass, message(plant, 2, **delete))
     assert store.data == before
     with pytest.raises(ProfileError, match="revision_conflict"):
@@ -612,7 +612,7 @@ async def test_profile_subscriptions_publish_only_commits_and_isolate_gateways(h
                     "entry_id": entry_id, "revision": 0, "kind": "ready"}
             await write_profile(hass, message(plant, index=2))  # Other gateway: no event.
             with patch.object(store.store, "async_save", side_effect=OSError("full")):
-                with pytest.raises(OSError):
+                with pytest.raises(OSError, match="full"):
                     await write_profile(hass, message(plant))
             result = await write_profile(hass, message(plant))
             profile_id = result["assigned_profile_id"]

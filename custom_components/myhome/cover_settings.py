@@ -214,7 +214,7 @@ def slats_state(data: dict[str, Any], unique: str) -> str:
 def enter_slats(data: dict[str, Any], unique: str, slats: bool | None) -> None:
     """What the card says of the cover's slats (None: not said). Only for a cover that follows no profile; one
     that does inherits them from its profile (refused with `slats_profile`, or `slats_measured` where measured here)."""
-    from .cover_profiles import ProfileError
+    from .cover_profiles import ProfileError  # noqa: PLC0415
     state = slats_state(data, unique)
     if state.endswith("_measured"):
         raise ProfileError("slats_measured")

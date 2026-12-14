@@ -17,23 +17,25 @@ from homeassistant.components import frontend, panel_custom, websocket_api
 from homeassistant.components.http.server import StaticPathConfig
 from homeassistant.components.websocket_api.connection import ActiveConnection
 from homeassistant.components.websocket_api.decorators import require_admin, websocket_command
-from homeassistant.config_entries import ConfigEntry, ConfigEntryState
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME, CONF_PORT
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.storage import Store
+from homeassistant.util.hass_dict import HassKey
 
 from .const import CONF_FIRMWARE, DOMAIN, INTEGRATION_VERSION, is_apl_address
 from .cover_profiles import register_api
-from .data import get_runtime_data
+from .data import MyHOMEConfigEntry, get_runtime_data
 from .typing_compat import as_any
 
 PANEL_URL = "myhome"
 PANEL_VERSION = "0.43.0"
 PANEL_STATIC_URL = "/myhome_panel"
 WS_INVENTORY = "myhome/panel/inventory"
+_PANEL_DATA_KEY: HassKey[dict[str, Any]] = HassKey(f"{DOMAIN}_panel")
 _PANEL_REGISTERED = "_panel_registered"
 _STATIC_REGISTERED = "_panel_static_registered"
 _WS_REGISTERED = "_panel_ws_registered"
@@ -62,7 +64,7 @@ class PanelPreferences:
 
 
 def _preferences(hass: HomeAssistant) -> PanelPreferences:
-    data = hass.data.setdefault(DOMAIN, {})
+    data = hass.data.setdefault(_PANEL_DATA_KEY, {})
     if _PREFERENCES not in data:
         data[_PREFERENCES] = PanelPreferences(hass)
     return cast(PanelPreferences, data[_PREFERENCES])
@@ -266,7 +268,7 @@ def ws_panel_inventory(
 
 async def async_setup_panel(hass: HomeAssistant, bus_card_url: str) -> None:
     """Register once across multiple gateways, setup retries and reloads."""
-    data = hass.data.setdefault(DOMAIN, {})
+    data = hass.data.setdefault(_PANEL_DATA_KEY, {})
     if not data.get(_WS_REGISTERED):
         websocket_api.async_register_command(hass, ws_panel_inventory)
         register_api(hass)
@@ -305,10 +307,10 @@ async def async_setup_panel(hass: HomeAssistant, bus_card_url: str) -> None:
 
 
 @callback
-def async_remove_panel_if_last_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+def async_remove_panel_if_last_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> None:
     """Remove the sidebar only on deletion of the last gateway, not on unload."""
     if any(other.entry_id != entry.entry_id for other in hass.config_entries.async_entries(DOMAIN)):
         return
-    data = hass.data.get(DOMAIN, {})
+    data = hass.data.get(_PANEL_DATA_KEY, {})
     if data.pop(_PANEL_REGISTERED, False):
         frontend.async_remove_panel(hass, PANEL_URL)

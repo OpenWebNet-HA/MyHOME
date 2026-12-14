@@ -292,7 +292,7 @@ async def test_the_platform_delivers_a_lone_translation_to_its_cover_only(hass):
 
     with patch("custom_components.myhome.discovery.er.async_entries_for_config_entry", return_value=[]), \
          patch("custom_components.myhome.discovery.er.async_get"):
-        await async_setup_entry(hass, entry, added.extend)
+        await async_setup_entry(hass, entry, added.extend)  # frenck-ignore: FRENCK-TST-01 - platform unit test with mock entry
     signal = "myhome_message_mac_translation"
     async_dispatcher_send(hass, signal, frame("*2*0*81##"))
     (cover,) = added

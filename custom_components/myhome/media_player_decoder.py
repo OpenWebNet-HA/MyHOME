@@ -225,7 +225,7 @@ class ZoneDecoderLayer(ZoneSourceLayer):
                     "media_player", service, {"entity_id": entity_id}, blocking=True
                 )
             return True
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001
             LOGGER.debug(
                 "%s: failed to call %s on decoder %s: %s",
                 self.entity_id,

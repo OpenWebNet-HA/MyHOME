@@ -269,7 +269,7 @@ async def test_review_save_failure_after_lost_socket_remains_recoverable(hass, r
         disconnect(cal)
         raise OSError("disk")
     with patch.object(session.store.store, "async_save", side_effect=fail):
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match="disk"):
             await act(cal, "save", name="Retry")
     assert session.phase == "review" and session.values == values and session.subscribers == {}
     again = reader(cal, "first-controller", 80)
@@ -1594,7 +1594,7 @@ async def test_a_close_from_outside_while_the_save_writes_waits_for_the_write(ha
         assert [item.args[1]["phase"] for item in events.call_args_list[seen:]][-1:] == ["saved"]
         assert "cancelled" not in [item.args[1]["phase"] for item in events.call_args_list[seen:]]
     else:
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match="disk"):
             await task
         assert session.closed and session.phase == "cancelled" and session.reason == CLOSERS[closer]
         assert len(session.store.data["profiles"]) == before

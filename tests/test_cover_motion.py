@@ -103,7 +103,7 @@ def test_contract_scaling_uses_closing_geometry_for_both_curtain_times():
     assert astuple(scaled.scaled(reference_travel_cm=400, travel_cm=150)) == pytest.approx(astuple(model))
 
 
-@pytest.mark.parametrize("reference,travel", [(None, None), (None, 150), (200, None), (200, 200)])
+@pytest.mark.parametrize(("reference", "travel"), [(None, None), (None, 150), (200, None), (200, 200)])
 def test_missing_dimensions_or_equal_travel_do_not_change_the_model(reference, travel):
     model = CoverMotionModel(26, 20, slat_time_s=2, opening_roll=2, closing_roll=3)
     assert model.scaled(reference_travel_cm=reference, travel_cm=travel) == model
@@ -147,13 +147,13 @@ def test_personal_keys_are_applied_after_scaling_without_mutating_either_input()
 def test_reject_nonfinite_and_nonnumeric_configuration(value):
     for field in ("opening_time_s", "closing_time_s", "slat_time_s", "opening_roll", "closing_roll",
                   "start_delay_s", "stop_latency_s"):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="must be a finite number in"):
             CoverMotionModel(**({"opening_time_s": 30, "closing_time_s": 20} | {field: value}))
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="must be a finite number in"):
         MotionPosition(value, 1)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="must be a finite number in"):
         MotionPosition(0, value)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="must be a finite number in"):
         CoverMotionModel(30, 20).advance(CLOSED, opening=True, motor_seconds=value)
 
 
@@ -163,28 +163,28 @@ def test_reject_nonfinite_and_nonnumeric_configuration(value):
     {"closing_roll": 10001}, {"start_delay_s": -0.1}, {"stop_latency_s": 600.001},
 ])
 def test_invalid_geometry_and_time_limits_fail_atomically(values):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="must be a finite number in|The slat phase must be shorter"):
         CoverMotionModel(**({"opening_time_s": 30, "closing_time_s": 20} | values))
 
 
 def test_reject_impossible_position_direction_elapsed_time_and_scaling():
     model = CoverMotionModel(30, 20, slat_time_s=2)
     for height, slats in ((-0.1, 1), (1.1, 1), (0, -0.1), (0, 1.1), (0.5, 0.5)):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="must be a finite number in|Slats must be fully separated"):
             MotionPosition(height, slats)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="must be a finite number in"):
         model.advance(CLOSED, opening=True, motor_seconds=-0.1)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="opening must be a boolean direction"):
         model.advance(CLOSED, opening="open", motor_seconds=0)
     for value in (True, "200", 0.09, 10000.1, float("nan"), float("inf"), 10**1000):
         for key in ("reference_travel_cm", "travel_cm"):
-            with pytest.raises(ValueError):
+            with pytest.raises(ValueError, match="must be a finite number in"):
                 model.scaled(**({"reference_travel_cm": None, "travel_cm": None} | {key: value}))
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="must be a finite number in"):
         model.scaled(reference_travel_cm=1, travel_cm=10000)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="must be a finite number in"):
         model.scaled(reference_travel_cm=10000, travel_cm=0.1)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="The slat phase must be shorter than both complete runs"):
         model.scaled(reference_travel_cm=200, travel_cm=150, overrides={"opening_time_s": 1})
 
 

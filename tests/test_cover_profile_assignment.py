@@ -77,7 +77,7 @@ async def test_invalid_selections_never_mutate(hass, catalogue, selection):
     assert cat.store.data == before
 
 
-@pytest.mark.parametrize('condition,code', [
+@pytest.mark.parametrize(('condition', 'code'), [
     ('foreign', 'target_not_found'), ('missing', 'target_not_found'),
     ('offline', 'cover_unavailable'), ('unloaded', 'cover_unavailable'),
     ('disabled', 'cover_unavailable'), ('advanced', 'advanced_cover'),
@@ -136,7 +136,7 @@ async def test_disk_failure_does_not_publish_partial_assignments(hass, catalogue
     for cover in cat.plant.covers:
         cover.async_write_ha_state.reset_mock()
     with patch.object(cat.store.store, 'async_save', side_effect=OSError('full')):
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match='full'):
             await manage_profile(hass, {**msg, 'action': 'assign', 'confirmation': preview['confirmation']})
     assert cat.store.data == before
     for cover in cat.plant.covers:

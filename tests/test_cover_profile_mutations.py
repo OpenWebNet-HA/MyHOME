@@ -137,7 +137,7 @@ async def test_write_failure_and_moving_cover_keep_active_timing(hass, plant, ac
     msg.update(action=action, confirmation=preview["confirmation"])
     before = copy.deepcopy(store.data)
     with patch.object(store.store, "async_save", side_effect=OSError("full")):
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match="full"):
             await write_profile(hass, msg)
     assert store.data == before and plant.covers[0]._travel_time_up == 42.5
     for cover in plant.covers[:2]:

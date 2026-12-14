@@ -1,4 +1,6 @@
 """Read a live session from another tab or socket; recovery never sends a command."""
+from __future__ import annotations
+
 from typing import Any
 
 import voluptuous as vol

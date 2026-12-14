@@ -19,7 +19,7 @@ SELECTION = vol.All([str], vol.Length(min=1, max=200), vol.Unique())
 
 def assignment_reason(entry: Any, record: Any, cover: Any, store: Any) -> str | None:
     """Keep selection eligibility and commit-time validation consistent."""
-    if (entry.state != ConfigEntryState.LOADED or entry.disabled_by is not None
+    if (entry.state is not ConfigEntryState.LOADED or entry.disabled_by is not None
             or record.disabled_by is not None or cover is None or not cover.available):
         return "cover_unavailable"
     if cover._advanced:

@@ -100,7 +100,7 @@ async def test_migration_rejects_missing_profile_and_retries_after_write_failure
         migrate({"profiles": {}, "assignments": {"cover": "missing"}, "revision": 0}, {})
     entry, cover, legacy, _ = await seed_legacy(hass, plant)
     with patch.object(Store, "_async_write_data", side_effect=WriteError("full")):
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match="Could not persist cover profiles"):
             await bind_cover(hass, cover)
     assert not get_store(hass, entry.entry_id).loaded
     assert await Store(hass, 4, f"myhome.cover_profiles.{entry.entry_id}").async_load() == legacy
@@ -242,7 +242,7 @@ async def test_failed_main_migration_write_retains_original_and_backup(hass, pla
         await writer(store, *args)
 
     with patch.object(ProfileStorage, "_async_write_data", write):
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match="main file cannot be replaced"):
             await bind_cover(hass, cover)
     store = get_store(hass, entry.entry_id)
     assert not store.loaded and cover._travel_time_up == 30

@@ -122,12 +122,12 @@ async def test_disk_failure_does_not_publish_revision_or_runtime_changes(hass, c
         extra['confirmation'] = (await manage_profile(hass, request(cat, 'preview', profile=extra['profile'])))['confirmation']
     before = copy.deepcopy(cat.store.data)
     with patch.object(cat.store.store, 'async_save', side_effect=OSError('full')):
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match='full'):
             await manage_profile(hass, request(cat, action, **extra))
     assert cat.store.data == before
 
 
-@pytest.mark.parametrize('extra,code', [
+@pytest.mark.parametrize(('extra', 'code'), [
     ({'entry_id': 'missing'}, 'target_not_found'), ({'revision': -1}, 'revision_conflict'),
     ({'profile_id': 'missing'}, 'profile_not_found'), ({'action': 'unsafe'}, 'invalid_profile'),
     ({'profile': {}}, 'invalid_profile'),
@@ -241,7 +241,7 @@ async def test_v5_backup_failure_preserves_original_store(hass, catalogue):
             raise OSError('backup disk full')
         await save(store, data)
     with patch.object(ProfileStorage, 'async_save', reject_backup):
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match='backup disk full'):
             await bind_cover(hass, cat.plant.covers[0])
     assert not get_store(hass, cat.store.entry_id).loaded
     assert await Store(hass, 5, key).async_load() == before

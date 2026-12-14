@@ -164,7 +164,7 @@ async def test_effective_duration_bounds_and_failed_persistence_are_atomic(hass,
     with pytest.raises(vol.Invalid):
         await write(hass, plant, action="travel")
     with patch.object(store.store, "async_save", side_effect=OSError("disk full")):
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match="disk full"):
             await write(hass, plant, action="travel", travel_cm=100)
     assert store.data == before and plant.covers[0]._travel_time_up == 15
     # Orphan followers must also be validated, even without a runtime instance.
@@ -238,7 +238,7 @@ async def test_v6_migration_failure_preserves_original_and_retries(hass, plant, 
             raise OSError("disk full")
         await writer(self, *args)
     with patch.object(ProfileStorage, "_async_write_data", fail):
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match="disk full"):
             await bind_cover(hass, plant.covers[0])
     assert await Store(hass, 6, key).async_load() == original
     assert not get_store(hass, entry_id).loaded

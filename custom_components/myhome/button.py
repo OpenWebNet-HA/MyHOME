@@ -387,7 +387,7 @@ async def async_setup_entry(
             norm,
             meta.get("name") or meta.get(CONF_NAME),
         )
-        mfg = str(meta.get("manufacturer") or meta.get(CONF_MANUFACTURER) or "BTicino S.p.A.")
+        mfg = str(meta.get("manufacturer") or meta.get(CONF_MANUFACTURER) or "BTicino")
         model = str(meta.get("model") or meta.get(CONF_DEVICE_MODEL) or "Load Control Actuator")
         return [
             button_cls(
@@ -554,7 +554,7 @@ async def async_setup_entry(
         }))
 
     # Restore WHO=18 load-control actuator buttons from registered or configured binary_sensors.
-    from .binary_sensor import classify_binary_sensor_registry_entry
+    from .binary_sensor import classify_binary_sensor_registry_entry  # noqa: PLC0415
 
     configured_bs = configured_platforms.get("binary_sensor", {})
     for bs_dev_id, bs_cfg in configured_bs.items():
@@ -591,7 +591,7 @@ async def async_setup_entry(
                         else None
                     )
                     or f"Load Control Actuator {bs_where}",
-                    CONF_MANUFACTURER: getattr(device, "manufacturer", None) or "BTicino S.p.A.",
+                    CONF_MANUFACTURER: getattr(device, "manufacturer", None) or "BTicino",
                     CONF_DEVICE_MODEL: getattr(device, "model", None) or "Load Control Actuator",
                 },
             )
@@ -1115,7 +1115,7 @@ class CalibrateAllCoversButtonEntity(ButtonEntity):
             return
         if _is_gateway_calibration_busy(self.hass, entry_id, hub):
             LOGGER.warning(
-                "%s Another cover calibration is already running on this gateway; ignoring batch press.",
+                "%s Another cover calibration is already running on this gateway; ignoring batch press",
                 self._gateway_handler.log_id,
             )
             persistent_notification.async_create(
@@ -1331,7 +1331,7 @@ class _LoadControlButtonBase(ButtonEntity, MyHOMEEntity):
             device_id=norm_dev,
             who="18",
             where=norm_where,
-            manufacturer=manufacturer or "BTicino S.p.A.",
+            manufacturer=manufacturer or "BTicino",
             model=model or "Load Control Actuator",
             gateway=gateway,
             translation_key=self._translation_key,

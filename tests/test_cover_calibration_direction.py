@@ -169,7 +169,7 @@ async def test_quick_failure_preserves_original_configuration(quick, failure):
             await act(quick, "cancel")
         else:
             with patch.object(quick.session.store.store, "async_save", side_effect=OSError("disk")):
-                with pytest.raises(OSError):
+                with pytest.raises(OSError, match="disk"):
                     await act(quick, "save", name="Retry")
             assert quick.session.phase == "review"
             assert len(quick.session.values) == len(quick.session.provenance) == 2
@@ -269,7 +269,7 @@ async def test_one_leg_retains_other_override_and_new_profile_becomes_authoritat
     assert quick.session.values[f"{retained}_time"] == 47.25
     await measure(quick)
     with patch.object(quick.session.store.store, "async_save", side_effect=OSError("full")):
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match="full"):
             await act(quick, "save", name="One direction")
     assert quick.session.store.data["covers"][quick.cover.unique_id]["overrides"][retained]["value"] == 47.25
     await act(quick, "save", name="One direction")
@@ -311,7 +311,7 @@ async def test_partial_measurement_without_profile_retains_configured_opposite_d
     assert store.data == before
     await measure(quick)
     with patch.object(store.store, "async_save", side_effect=OSError("full")):
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match="full"):
             await act(quick, "save", name="Partial first profile")
     assert store.data == before
     await act(quick, "save", name="Partial first profile")

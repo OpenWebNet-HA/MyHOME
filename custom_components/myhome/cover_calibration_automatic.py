@@ -3,6 +3,8 @@
 Actuator stop feedback is not proof of a physical endpoint. No write-clock
 fallback or automatic persistence: both timings require review before Save.
 """
+from __future__ import annotations
+
 import asyncio
 from typing import Any, cast
 

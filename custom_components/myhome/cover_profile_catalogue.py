@@ -54,7 +54,7 @@ async def manage_profile(hass: Any, msg: dict[str, Any]) -> dict[str, Any]:
         if action not in allowed or set(msg) - {"id", "type", "entry_id", "profile_id", "revision", "action"} - allowed[action]:
             raise ProfileError("invalid_profile")
         if action in ("preview_assign", "assign"):
-            from .cover_profile_assignment import assign_profiles
+            from .cover_profile_assignment import assign_profiles  # noqa: PLC0415
             return await assign_profiles(hass, store, entry, msg)
         data = copy.deepcopy(store.data)
         previous = data["profiles"][profile_id]

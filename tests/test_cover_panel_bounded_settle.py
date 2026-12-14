@@ -12,7 +12,7 @@ from tests.test_cover_travel_scaling import write
 plant = plant_fixture
 
 
-@pytest.mark.parametrize("opening,expected", [(True, 11), (False, 21)])
+@pytest.mark.parametrize(("opening", "expected"), [(True, 11), (False, 21)])
 async def test_linear_profile_uses_directional_remaining_time(hass, plant, opening, expected):
     cover = plant.covers[0]
     await write(hass, plant, profile={"name": "Asymmetric", "opening_time": 20, "closing_time": 40})

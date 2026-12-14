@@ -197,7 +197,7 @@ export function statusBadge(item, t, language = "en", { chain = true } = {}) {
     : t(hint) === hint || (item.status === "profile" && !item.profile?.name) ? "" : fill(t(hint), { profile: item.profile?.name ?? "" });
   // No icon on «Da calibrare» nor on «Stima di base».
   const icon = item.status === "profile" && !chain ? null : STATUS_ICON[item.status];
-  return `<span class="badge cal-badge" data-status="${item.status}"${tone}${said ? ` title="${esc(said)}"` : ""}>${icon ? `<ha-icon icon="${icon}" aria-hidden="true"></ha-icon>` : ""}${esc(label)}</span>`;
+  return `<span class="badge cal-badge" data-status="${esc(item.status)}"${tone}${said ? ` title="${esc(said)}"` : ""}>${icon ? `<ha-icon icon="${esc(icon)}" aria-hidden="true"></ha-icon>` : ""}${esc(label)}</span>`;
 }
 
 /**
@@ -231,7 +231,11 @@ const keepUnits = (shown) => String(shown).replace(/(\d) (s|cm)(?=$|[\s)])/g, "$
  * its row (a refusal, a question), on the row's full width.
  */
 function pairsMarkup(items) {
-  return `<dl class="cal-pairs">${items.map(([label, shown, note, html, kind, below]) => `<div${html ? ` class="${kind || "cal-pairs-travel"}"` : ""}><dt>${esc(label)}</dt><dd>${html ?? `${esc(keepUnits(shown))}${note ? ` <span class="cal-pairs-note">· ${esc(note)}</span>` : ""}`}</dd>${below || ""}</div>`).join("")}</dl>`;
+  return `<dl class="cal-pairs">${items.map(([label, shown, note]) => `<div><dt>${esc(label)}</dt><dd>${esc(keepUnits(shown))}${note ? ` <span class="cal-pairs-note">· ${esc(note)}</span>` : ""}</dd></div>`).join("")}</dl>`;
+}
+
+function pairHtmlRow(label, html, kind = "cal-pairs-travel", below = "") {
+  return `<div class="${esc(kind || "cal-pairs-travel")}"><dt>${esc(label)}</dt><dd>${html}</dd>${below || ""}</div>`;
 }
 
 /** Covers this view can measure: timed covers, never those with a position sensor (no resolved timings). */
@@ -823,11 +827,11 @@ export class CalibrationTab {
    * and «Ordina per» as a compact drop-down on the right; narrow, two native drop-downs at 50 % (the chips' drop-down and
    * the order). The order is the same `<select>` in both states.
    */
-  _filterBar({ chips, chipsClass = "", select, sortAttribute = "data-sort", extra = "", count = "" }) {
+  _filterBar(chips, select, count = "", extra = "", chipsClass = "", sortAttribute = "data-sort") {
     const { t } = this._context;
     // The counts («12 tapparelle · 7 calibrate · 5 da calibrare») only above the two drop-downs; the chips carry them.
-    return `<div class="cal-filterbar${extra}">${count ? `<p class="muted cal-tab-summary" role="status">${esc(count)}</p>` : ""}<div class="cal-filterbar-row">
-          <div class="cal-tab-chips${chipsClass}" role="group" aria-label="${esc(t("calTabFilterLabel"))}">${chips}</div>
+    return `<div class="cal-filterbar${esc(extra)}">${count ? `<p class="muted cal-tab-summary" role="status">${esc(count)}</p>` : ""}<div class="cal-filterbar-row">
+          <div class="cal-tab-chips${esc(chipsClass)}" role="group" aria-label="${esc(t("calTabFilterLabel"))}">${chips}</div>
           <div class="cal-tab-compact">${select}${this._compactSort(sortAttribute)}</div></div></div>`;
   }
 
@@ -841,32 +845,32 @@ export class CalibrationTab {
   /** The filter drop-down of the narrow bar: the four filters with their counts. */
   _filterSelect(counts, current, attribute = "data-filter") {
     const { t } = this._context;
-    return `<label class="cal-compact-sort cal-compact-filter"><span>${esc(t("wiz_T474"))}</span><select ${attribute} aria-label="${esc(t("calTabFilterLabel"))}">${FILTERS.map((filter) =>
-      `<option value="${filter}" ${current === filter ? "selected" : ""}>${esc(t(`calTabFilter_${filter}`))} (${counts[filter]})</option>`).join("")}</select></label>`;
+    return `<label class="cal-compact-sort cal-compact-filter"><span>${esc(t("wiz_T474"))}</span><select ${esc(attribute)} aria-label="${esc(t("calTabFilterLabel"))}">${FILTERS.map((filter) =>
+      `<option value="${esc(filter)}" ${current === filter ? "selected" : ""}>${esc(t(`calTabFilter_${filter}`))} (${esc(counts[filter])})</option>`).join("")}</select></label>`;
   }
 
   /** «Ordina: Tapparella ↑ ⌄» (narrow) or «Ordina per: Tapparella ↑ ⌄» (wide): the order control of every list. */
   _compactSort(attribute = "data-sort") {
     const { t } = this._context;
     const column = (key) => t({ cover: "calTabColCover", status: "calTabColStatus", profile: "calTabColProfile" }[key]);
-    const options = SORT_KEYS.flatMap((key) => ["asc", "desc"].map((dir) =>
-      `<option value="${key}:${dir}" ${this._sort.key === key && this._sort.dir === dir ? "selected" : ""}>${esc(column(key))} ${dir === "asc" ? "↑" : "↓"}</option>`)).join("");
+    const options = SORT_KEYS.map((key) => ["asc", "desc"].map((dir) =>
+      `<option value="${esc(key)}:${esc(dir)}" ${this._sort.key === key && this._sort.dir === dir ? "selected" : ""}>${esc(column(key))} ${dir === "asc" ? "↑" : "↓"}</option>`).join("")).join("");
     // As a chip the drop-down covers the whole chip, invisible; the label and the choice are drawn under it.
     const current = `${column(this._sort.key)} ${this._sort.dir === "asc" ? "↑" : "↓"}`;
-    return `<label class="cal-compact-sort cal-filterbar-sort"><span class="cal-sort-short">${esc(t("wiz_T450"))}</span><span class="cal-sort-long">${esc(t("wiz_T379"))}:</span><span class="cal-sort-value" aria-hidden="true">${esc(current)}</span><select ${attribute}="order" aria-label="${esc(t("wiz_T379"))}">${options}</select></label>`;
+    return `<label class="cal-compact-sort cal-filterbar-sort"><span class="cal-sort-short">${esc(t("wiz_T450"))}</span><span class="cal-sort-long">${esc(t("wiz_T379"))}:</span><span class="cal-sort-value" aria-hidden="true">${esc(current)}</span><select ${esc(attribute)}="order" aria-label="${esc(t("wiz_T379"))}">${options}</select></label>`;
   }
 
   /** The header row of the Calibration table: Cover, Status and Profile sort it (the wizard's lists are cards). */
   _sortHeads(lead = "") {
-    const { t } = this._context, trigger = (key) => `data-action="cal-tab-sort" data-id="${key}"`;
-    return `<div class="cal-list-head" role="group" aria-label="${esc(t("wiz_T379"))}"><span class="cal-head-lead">${lead}</span>${this._sortHead("cover", t("calTabColCover"), trigger)}${this._sortHead("status", t("calTabColStatus"), trigger)}${this._sortHead("profile", t("calTabColProfile"), trigger)}<span></span></div>`;
+    const { t } = this._context;
+    return `<div class="cal-list-head" role="group" aria-label="${esc(t("wiz_T379"))}"><span class="cal-head-lead">${lead}</span>${this._sortHead("cover", t("calTabColCover"))}${this._sortHead("status", t("calTabColStatus"))}${this._sortHead("profile", t("calTabColProfile"))}<span></span></div>`;
   }
 
   /** A column header: a button that sorts by it, with the arrow of the current order. */
-  _sortHead(key, label, trigger) {
+  _sortHead(key, label) {
     const { t } = this._context;
     const active = this._sort.key === key, dir = this._sort.dir;
-    return `<span class="cal-sort-cell"><button type="button" class="cal-sort" ${trigger(key)} aria-pressed="${active}">${esc(label)}${active
+    return `<span class="cal-sort-cell"><button type="button" class="cal-sort" data-action="cal-tab-sort" data-id="${esc(key)}" aria-pressed="${active}">${esc(label)}${active
       ? `<ha-icon icon="mdi:arrow-${dir === "asc" ? "up" : "down"}" aria-hidden="true"></ha-icon><span class="visually-hidden">, ${esc(t(dir === "asc" ? "wiz_T381" : "wiz_T382"))}</span>` : ""}</button></span>`;
   }
 
@@ -894,9 +898,13 @@ export class CalibrationTab {
         <span class="cal-batch-profile">${profile(item)}</span></span>
         ${chosen && notes.length ? `<span class="wiz-pick-notes">${notes.map((note) => `<span class="cal-note${note.tone === "warning" ? " is-warning" : ""}">${esc(note.text)}</span>`).join("")}</span>` : ""}</label>`;
     }).join("");
-    return `${this._filterBar({ chipsClass: " wiz-pick-chips", sortAttribute: "data-pick-sort", extra: " wiz-pick-bar", count: this._countLine(counts),
-        chips: FILTERS.map((id) => `<button type="button" class="cal-chip" data-wiz="pick-filter:${id}" aria-pressed="${filter === id}">${esc(t(`calTabFilter_${id}`))} <span class="count">${counts[id]}</span></button>`).join(""),
-        select: this._filterSelect(counts, filter, "data-pick-filter") })}
+    return `${this._filterBar(
+        FILTERS.map((id) => `<button type="button" class="cal-chip" data-wiz="pick-filter:${esc(id)}" aria-pressed="${filter === id}">${esc(t(`calTabFilter_${id}`))} <span class="count">${esc(counts[id])}</span></button>`).join(""),
+        this._filterSelect(counts, filter, "data-pick-filter"),
+        this._countLine(counts),
+        " wiz-pick-bar",
+        " wiz-pick-chips",
+        "data-pick-sort")}
       <div class="cal-list cal-batch-list wiz-pick-list">
         <div class="cal-batch-rows" role="radiogroup" aria-label="${esc(t("wiz_T005"))}">${rows || `<p class="muted wiz-pick-empty">${esc(t("noResults"))}</p>`}</div></div>`;
   }
@@ -973,7 +981,7 @@ export class CalibrationTab {
     const noMatchTitle = searched && !filtered ? "wiz_T514" : searched && filtered ? "wiz_T515" : "wiz_T493";
     const clear = narrowed ? `<button type="button" class="cal-tab-clear" data-action="cal-tab-clear">${esc(t("wiz_T510"))}</button>` : "";
     // The head's action: the primary; without it the row is not drawn at all.
-    const headActions = this._wizard ? `<button type="button" class="primary${loading ? " is-settling" : ""}" data-action="cal-tab-measure" ${busy || loading || none ? "disabled" : ""}><ha-icon icon="${ICON.calibrate}" aria-hidden="true"></ha-icon><span>${esc(t("calTabMeasureOne"))}</span></button>` : "";
+    const headActions = this._wizard ? `<button type="button" class="primary${loading ? " is-settling" : ""}" data-action="cal-tab-measure" ${busy || loading || none ? "disabled" : ""}><ha-icon icon="${esc(ICON.calibrate)}" aria-hidden="true"></ha-icon><span>${esc(t("calTabMeasureOne"))}</span></button>` : "";
     let html;
     if (!loading && !failed.length && !this._covers().length) {
       // no cover estimated from its travel times on the gateway(s); the tab's title stays above.
@@ -987,9 +995,11 @@ export class CalibrationTab {
           <button type="button" class="cal-tab-how cal-disclosure-toggle" data-action="cal-tab-how" aria-expanded="${!!this._howOpen}" aria-controls="cal-tab-how-text"><span class="cal-disclosure-label">${esc(t("calTabHowItWorks"))}</span><ha-icon icon="mdi:chevron-down" aria-hidden="true"></ha-icon></button></div>
         ${headActions ? `<div class="actions cal-tab-actions">${headActions}</div>` : ""}</div>
         <p class="muted cal-tab-how-text" id="cal-tab-how-text" ${this._howOpen ? "" : "hidden"}>${esc(t("calTabHowItWorksBody"))}</p></div>
-        ${unread ? "" : this._filterBar({ extra: " cal-tab-filters", select: this._filterSelect(counts, this._filter),
-          count: this._countLine(counts),
-          chips: FILTERS.map((filter) => `<button type="button" class="cal-chip" data-action="cal-tab-filter" data-id="${filter}" aria-pressed="${this._filter === filter}">${esc(t(`calTabFilter_${filter}`))} <span class="count">${counts[filter]}</span></button>`).join("") })}
+        ${unread ? "" : this._filterBar(
+          FILTERS.map((filter) => `<button type="button" class="cal-chip" data-action="cal-tab-filter" data-id="${esc(filter)}" aria-pressed="${this._filter === filter}">${esc(t(`calTabFilter_${filter}`))} <span class="count">${esc(counts[filter])}</span></button>`).join(""),
+          this._filterSelect(counts, this._filter),
+          this._countLine(counts),
+          " cal-tab-filters")}
         ${this._done ? `<p class="notice cal-tab-done" role="status"><span>${esc(this._done)}</span></p>` : ""}
         ${busy && !busy.unread ? `<p class="notice cal-tab-busy" role="status"><span>${esc(t(this._busyText(busy)))}</span></p>` : ""}
         ${this._filter === "to_measure" ? `<p class="cal-note cal-tab-help">${esc(t("calTabToMeasureHelp"))}</p>` : ""}
@@ -1138,7 +1148,7 @@ export class CalibrationTab {
 
   /** an empty state as a card: the shutter icon, a title, its explanation and an optional extra. */
   _emptyCard(title, body, extra = "", kind = "") {
-    return `<div class="cal-empty ${kind}" role="status"><span class="cal-empty-icon" aria-hidden="true"><ha-icon icon="mdi:window-shutter"></ha-icon></span>
+    return `<div class="cal-empty ${esc(kind)}" role="status"><span class="cal-empty-icon" aria-hidden="true"><ha-icon icon="mdi:window-shutter"></ha-icon></span>
         <h4>${esc(title)}</h4><p class="muted">${esc(body)}</p>${extra}</div>`;
   }
 
@@ -1164,8 +1174,8 @@ export class CalibrationTab {
     const { shown, menu } = this._rowActions(item, session, busy);
     const menuOpen = this._menu === key;
     // The row's actions carry the menu's icons, shown from the table's band (≥ 1016 px of content) only.
-    const button = (action) => `<button type="button" class="cal-row-action${action.danger ? " cal-menu-danger" : ""}" data-action="${action.action}" data-id="${esc(action.id)}"${action.title ? ` title="${esc(action.title)}" aria-label="${esc(action.title)}"` : ""}${action.disabled ? " disabled" : ""}>${action.icon ? text.iconMarkup(action.icon) : ""}<span>${esc(action.label)}</span></button>`;
-    const item_ = (action) => `<button type="button" role="menuitem"${action.danger ? ' class="cal-menu-danger"' : ""} data-action="${action.action}" data-id="${esc(action.id)}"${action.disabled ? " disabled" : ""}>${text.iconMarkup(action.icon)}${esc(action.label)}</button>`;
+    const button = (action) => `<button type="button" class="cal-row-action${action.danger ? " cal-menu-danger" : ""}" data-action="${esc(action.action)}" data-id="${esc(action.id)}"${action.title ? ` title="${esc(action.title)}" aria-label="${esc(action.title)}"` : ""}${action.disabled ? " disabled" : ""}>${action.icon ? text.iconMarkup(action.icon) : ""}<span>${esc(action.label)}</span></button>`;
+    const item_ = (action) => `<button type="button" role="menuitem"${action.danger ? ' class="cal-menu-danger"' : ""} data-action="${esc(action.action)}" data-id="${esc(action.id)}"${action.disabled ? " disabled" : ""}>${text.iconMarkup(action.icon)}${esc(action.label)}</button>`;
     return `<div class="cal-row${session ? " is-running" : ""}" role="listitem" data-entity="${esc(item.cover.entity_id)}" data-entry="${esc(item.entry.entry_id)}">
       <div class="cal-row-main">
         <button type="button" class="cal-row-toggle" data-action="cal-tab-toggle" data-id="${esc(key)}" aria-haspopup="dialog">
@@ -1259,23 +1269,31 @@ export class CalibrationTab {
     // A cover never calibrated has no tabs and no procedure.
     const tabbed = ctx.role !== "none";
     if (!tabbed) { view.tab = "overview"; view.check = null; }
-    const procedure = view.check ? this._checkMarkup(item, ctx, view.check, busy, language, wide) : null;
+    const procedureBody = view.check ? this._checkBodyMarkup(item, ctx, view.check, busy, language, wide) : "";
+    const procedureActions = view.check ? this._checkActionsMarkup(item, ctx, view.check, busy) : "";
     const notice = this._pageNotice ? `<p class="notice cal-tab-done cal-page-notice" role="status"><span>${esc(this._pageNotice)}</span></p>` : "";
-    const lead = procedure ? `<button type="button" class="icon-button cal-page-back" data-action="cal-tab-check-back" aria-label="${esc(t("cal_D0_back"))}" title="${esc(t("cal_D0_back"))}"><ha-icon icon="mdi:arrow-left" aria-hidden="true"></ha-icon></button>`
+    const lead = view.check ? `<button type="button" class="icon-button cal-page-back" data-action="cal-tab-check-back" aria-label="${esc(t("cal_D0_back"))}" title="${esc(t("cal_D0_back"))}"><ha-icon icon="mdi:arrow-left" aria-hidden="true"></ha-icon></button>`
       : `<button type="button" class="icon-button cal-page-close" data-action="cal-tab-page-close" aria-label="${esc(t("close"))}" title="${esc(t("close"))}"><ha-icon icon="mdi:close" aria-hidden="true"></ha-icon></button>`;
-    const subline = procedure ? esc(procedure.header) : this._subline([this._area(item), gateways.length > 1 ? item.entry.title : ""], item.entity);
-    const tab = (id, key) => `<button type="button" role="tab" id="cal-page-tab-${id}" data-action="cal-tab-page-tab" data-id="${id}" aria-selected="${view.tab === id}" aria-controls="cal-page-panel-${id}" tabindex="${view.tab === id ? 0 : -1}">${esc(t(key))}</button>`;
-    const tabs = procedure || !tabbed ? "" : `<div class="cal-page-tabs" role="tablist" aria-labelledby="cal-page-name">${tab("overview", "calTabTabOverview")}${tab("details", "calTabTabDetails")}</div>`;
+    const subline = view.check ? esc(t("cal_S1_fold")) : this._subline([this._area(item), gateways.length > 1 ? item.entry.title : ""], item.entity);
+    const tab = (id, key) => `<button type="button" role="tab" id="cal-page-tab-${esc(id)}" data-action="cal-tab-page-tab" data-id="${esc(id)}" aria-selected="${view.tab === id}" aria-controls="cal-page-panel-${esc(id)}" tabindex="${view.tab === id ? 0 : -1}">${esc(t(key))}</button>`;
+    const tabs = view.check || !tabbed ? "" : `<div class="cal-page-tabs" role="tablist" aria-labelledby="cal-page-name">${tab("overview", "calTabTabOverview")}${tab("details", "calTabTabDetails")}</div>`;
     // From 1024 px both tabs are two columns (`is-wide`, `.cal-page-column`); the phone reads them as one.
-    const panel = tabbed ? ` role="tabpanel" aria-labelledby="cal-page-tab-${view.tab}"` : "";
-    const body = procedure ? `<div class="cal-page-body cal-check${wide ? " is-wide" : ""}" id="cal-page-check-${view.check.step}" data-tab="check">${procedure.body}</div>`
-      : `<div class="cal-page-body${wide ? " is-wide" : ""}" id="cal-page-panel-${view.tab}"${panel} data-tab="${view.tab}">${notice}${view.tab === "details"
-        ? this._detailsMarkup(item, ctx, language, wide) : this._overviewMarkup(item, ctx, badge, busy, language, open, wide)}</div>`;
+    const panel = tabbed ? ` role="tabpanel" aria-labelledby="cal-page-tab-${esc(view.tab)}"` : "";
+    const wideClass = wide ? " is-wide" : "";
+    if (view.check) {
+      return `<div class="cal-page${session ? " is-running" : ""}" data-entity="${esc(item.cover.entity_id)}" data-closable="">
+        <div class="cal-page-head">${lead}
+          <div class="cal-page-head-text"><h2 id="cal-page-name">${esc(item.name)}</h2>
+          <p class="muted">${subline}</p></div></div>${tabs}<div class="cal-page-body cal-check${wideClass}" id="cal-page-check-${esc(view.check.step)}" data-tab="check">${procedureBody}</div>${procedureActions}</div>`;
+    }
+    const content = view.tab === "details"
+      ? this._detailsMarkup(item, ctx, language, wide)
+      : this._overviewMarkup(item, ctx, badge, busy, language, open, wide);
     // Closing it costs nothing: the tendina's handle and its drag.
     return `<div class="cal-page${session ? " is-running" : ""}" data-entity="${esc(item.cover.entity_id)}" data-closable="">
         <div class="cal-page-head">${lead}
           <div class="cal-page-head-text"><h2 id="cal-page-name">${esc(item.name)}</h2>
-          <p class="muted">${subline}</p></div></div>${tabs}${body}${procedure?.actions || ""}</div>`;
+          <p class="muted">${subline}</p></div></div>${tabs}<div class="cal-page-body${wideClass}" id="cal-page-panel-${esc(view.tab)}"${panel} data-tab="${esc(view.tab)}">${notice}${content}</div></div>`;
   }
 
   /**
@@ -1331,12 +1349,12 @@ export class CalibrationTab {
     // The chip under the title and the text; a cover never calibrated, which has no title, opens with it.
     const state = `<div class="cal-card-body cal-pos-state">${ctx.role === "none" ? chip : ""}${title ? `<h3 class="cal-pos-state-title">${esc(title)}</h3>` : ""}${said ? `<p class="cal-pos-state-desc">${esc(said)}</p>` : ""}${ctx.role === "none" ? "" : chip}</div>`;
     const cta = (button, caption) => `<div class="cal-cta">${button}<p class="cal-caption">${esc(caption)}</p></div>`;
-    const button = (action, kind, icon, label, off) => `<button type="button" class="${kind}" data-action="${action}" data-id="${esc(key)}"${off ? " disabled" : ""}>${text.iconMarkup(icon)}${esc(label)}</button>`;
+    const button = (action, kind, icon, label, off) => `<button type="button" class="${esc(kind)}" data-action="${esc(action)}" data-id="${esc(key)}"${off ? " disabled" : ""}>${text.iconMarkup(icon)}${esc(label)}</button>`;
     const column = (inner) => `<div class="cal-page-column">${inner}</div>`;
     if (ctx.role === "none") {
       // «Come vuoi calibrarla?», two rows, Calibra and Assegna profilo, each with
       // its caption, at every width.
-      const choice = (action, title_, caption, off) => `<button type="button" class="cal-choice" data-action="${action}" data-id="${esc(key)}"${off ? " disabled" : ""}><span class="cal-choice-text"><span class="cal-choice-title">${esc(title_)}</span><span class="cal-choice-desc">${esc(caption)}</span></span><ha-icon icon="mdi:chevron-right" aria-hidden="true"></ha-icon></button>`;
+      const choice = (action, title_, caption, off) => `<button type="button" class="cal-choice" data-action="${esc(action)}" data-id="${esc(key)}"${off ? " disabled" : ""}><span class="cal-choice-text"><span class="cal-choice-title">${esc(title_)}</span><span class="cal-choice-desc">${esc(caption)}</span></span><ha-icon icon="mdi:chevron-right" aria-hidden="true"></ha-icon></button>`;
       const rows = `${this._wizard ? choice("cal-tab-measure-cover", t("cal_POS_none_how_measure"), t("cal_POS_none_measure_caption"), !!busy) : ""}${choice("cal-tab-assign", t("cal_POS_none_how_assign"), t("cal_POS_none_assign_caption"), this._running(item))}`;
       // As on the other covers, the card under its title «Stato»; from 1024 px «Stato» and «Come vuoi
       // calibrarla?» on the left, «Caratteristiche» on the right; the phone in the same order, one under the other.
@@ -1349,7 +1367,7 @@ export class CalibrationTab {
     const asks = answersOf(ctx).length > 0;
     const head = `<ha-icon class="cal-help-icon" icon="mdi:help-circle-outline" aria-hidden="true"></ha-icon><span class="cal-choice-text"><span class="cal-choice-title">${esc(t("cal_S1_fold"))}</span><span class="cal-choice-desc">${esc(t(asks ? "cal_S1_entry_desc" : "cal_S1_fold_follower"))}</span></span>`;
     const help = wide
-      ? `<details class="cal-fold cal-pos-help"${this._view().fold ? " open" : ""}><summary class="cal-help-row">${head}<ha-icon class="cal-help-chevron" icon="mdi:chevron-down" aria-hidden="true"></ha-icon></summary><div class="cal-fold-body">${asks ? this._answersMarkup(ctx) : this._outcomeMarkup(item, ctx, "D2", busy, language).inline}</div></details>`
+      ? `<details class="cal-fold cal-pos-help"${this._view().fold ? " open" : ""}><summary class="cal-help-row">${head}<ha-icon class="cal-help-chevron" icon="mdi:chevron-down" aria-hidden="true"></ha-icon></summary><div class="cal-fold-body">${asks ? this._answersMarkup(ctx) : this._outcomeMarkup(item, ctx, "D2", busy, language, null, null, "inline")}</div></details>`
       : `<div class="cal-pos-help"><button type="button" class="cal-choice cal-help-row" data-action="cal-tab-check-start" data-id="${esc(key)}">${head}<ha-icon icon="mdi:chevron-right" aria-hidden="true"></ha-icon></button></div>`;
     const status = `<section class="cal-section cal-pos-current"><h4 class="cal-section-title">${esc(t("calTabStateSection"))}</h4><div class="cal-card cal-pos-status">${state}${help}</div></section>`;
     // Perfeziona where it was offered (the profile's source, a cover without a profile; never a follower).
@@ -1378,9 +1396,9 @@ export class CalibrationTab {
     const times = `${measure(t("wiz_T093"), t("wiz_T009"), effective.opening?.value, set("opening"))}${measure(t("wiz_T094"), t("wiz_T010"), effective.closing?.value, set("closing"))}${slats
       ? measure(t("wiz_T095"), t("wiz_T656"), slat > 0 ? slat : null, slat > 0 ? "" : t("calTabSlatsToMeasure"), !(slat > 0)) : ""}`;
     const travelNote = follower && item.cover.travel_cm != null ? t("calTabSetHereF") : "";
-    const travel = this._travelMarkup(item, keepUnits(travelText(t, n, item.cover.travel_cm, profile?.reference_travel_cm)), travelNote, ctx.role === "source");
-    const slatsEdit = this._slatsMarkup(item, item.cover.slats_state || "unknown", follower);
-    const rows = pairsMarkup([[t("wiz_T041"), "", "", travel.html, travel.kind, travel.below], [t("calTabSlatsRow"), "", "", slatsEdit.html, slatsEdit.kind, slatsEdit.below]]);
+    const travelRow = this._travelMarkup(t("wiz_T041"), item, keepUnits(travelText(t, n, item.cover.travel_cm, profile?.reference_travel_cm)), travelNote, ctx.role === "source");
+    const slatsRow = this._slatsMarkup(t("calTabSlatsRow"), item, item.cover.slats_state || "unknown", follower);
+    const rows = `<dl class="cal-pairs">${travelRow}${slatsRow}</dl>`;
     const note = ctx.role === "none" ? this._originNote(item, language).replace(/^<p class="[^"]*">([\s\S]*)<\/p>$/, "$1") : "";
     return `<section class="cal-section cal-page-traits"><h4 class="cal-section-title">${esc(t("calTabTraits"))}</h4><div class="cal-card cal-page-status"><div class="cal-measures cal-page-times">${times}</div>${rows}${note ? `<p class="cal-card-tail"><span>${note}</span></p>` : ""}</div></section>`;
   }
@@ -1429,24 +1447,34 @@ export class CalibrationTab {
    * From 1024 px (`wide`) only step 2 with an answer: the three answers on the left as vertical tabs
    * (the wizard's steps column), the one chosen selected, its outcome on the right; no «Cambia risposta».
    */
-  _checkMarkup(item, ctx, check, busy, language, wide = false) {
+  _checkBodyMarkup(item, ctx, check, busy, language, wide = false) {
     const { t } = this._context;
     if (check.step === 1) {
-      return { header: t("cal_S1_fold"), body: `<div class="cal-step"><h3 class="cal-step-title">${esc(t("cal_P1_title"))}</h3>${this._answersMarkup(ctx)}</div>` };
+      return `<div class="cal-step"><h3 class="cal-step-title">${esc(t("cal_P1_title"))}</h3>${this._answersMarkup(ctx)}</div>`;
     }
-    const outcome = this._outcomeMarkup(item, ctx, outcomeOf(ctx, check.answer), busy, language, wide ? null : check.answer, check.answer);
-    const back = `<button type="button" class="cal-check-back" data-action="cal-tab-check-back">${esc(t("cal_D0_back"))}</button>`;
-    const actions = `<div class="cal-page-actions cal-check-actions">${outcome.action}${back}</div>`;
-    if (!wide) return { header: t("cal_S1_fold"), body: outcome.body, actions };
+    const body = this._outcomeMarkup(item, ctx, outcomeOf(ctx, check.answer), busy, language, wide ? null : check.answer, check.answer, "body");
+    if (!wide) return body;
     // Each answer with its chevron at the right, as the rows of «Posizionamento» it came from.
-    const tab = (id) => `<button type="button" role="tab" id="cal-check-tab-${id}" data-action="cal-tab-check-answer" data-id="${esc(id)}" aria-selected="${id === check.answer}" aria-controls="cal-check-detail" tabindex="${id === check.answer ? 0 : -1}"><span class="cal-check-tab-title">${esc(t(`cal_P1_${id}_title`))}</span><ha-icon icon="mdi:chevron-right" aria-hidden="true"></ha-icon></button>`;
+    const tab = (id) => `<button type="button" role="tab" id="cal-check-tab-${esc(id)}" data-action="cal-tab-check-answer" data-id="${esc(id)}" aria-selected="${id === check.answer}" aria-controls="cal-check-detail" tabindex="${id === check.answer ? 0 : -1}"><span class="cal-check-tab-title">${esc(t(`cal_P1_${id}_title`))}</span><ha-icon icon="mdi:chevron-right" aria-hidden="true"></ha-icon></button>`;
     const tabs = `<div class="cal-check-answers" role="tablist" aria-orientation="vertical" aria-label="${esc(t("cal_P1_title"))}">${answersOf(ctx).map(tab).join("")}</div>`;
     // One height for every answer: the other outcomes lie in the same place, unseen (`is-sizer`: hidden,
     // inert, out of the reading order), so the tallest decides it and a change of answer never moves the overlay.
     // One per other answer, «Non so» having its own title and introduction.
     const others = answersOf(ctx).filter((id) => id !== check.answer)
-      .map((id) => `<div class="cal-check-outcome is-sizer" aria-hidden="true" inert>${this._outcomeMarkup(item, ctx, outcomeOf(ctx, id), busy, language, null, id).body}</div>`).join("");
-    return { header: t("cal_S1_fold"), body: `${tabs}<div class="cal-check-detail" id="cal-check-detail" role="tabpanel" aria-labelledby="cal-check-tab-${esc(check.answer)}"><div class="cal-check-outcome">${outcome.body}</div>${others}</div>`, actions };
+      .map((id) => `<div class="cal-check-outcome is-sizer" aria-hidden="true" inert>${this._outcomeMarkup(item, ctx, outcomeOf(ctx, id), busy, language, null, id, "body")}</div>`).join("");
+    return `${tabs}<div class="cal-check-detail" id="cal-check-detail" role="tabpanel" aria-labelledby="cal-check-tab-${esc(check.answer)}"><div class="cal-check-outcome">${body}</div>${others}</div>`;
+  }
+
+  _checkActionsMarkup(item, ctx, check, busy) {
+    const { t } = this._context;
+    if (check.step === 1) return "";
+    const d1 = outcomeOf(ctx, check.answer) === "D1";
+    const key = JSON.stringify([item.entry.entry_id, item.cover.entity_id]);
+    const action = this._wizard
+      ? `<button type="button" class="primary" data-action="${d1 ? "cal-tab-refine" : "cal-tab-measure-cover"}" data-id="${esc(key)}"${busy ? " disabled" : ""}>${text.iconMarkup(d1 ? ICON.refine : ICON.calibrate)}${esc(t(d1 ? "cal_D1_button" : "cal_D2_button"))}</button>`
+      : "";
+    const back = `<button type="button" class="cal-check-back" data-action="cal-tab-check-back">${esc(t("cal_D0_back"))}</button>`;
+    return `<div class="cal-page-actions cal-check-actions">${action}${back}</div>`;
   }
 
   /** The question's answers, rows of one card, and the actuator's note under them (step 1; from 1024 px the fold «Qualcosa non va?»). */
@@ -1463,7 +1491,7 @@ export class CalibrationTab {
    * title. `chosen` is the answer the outcome follows (shown or not, from 1024 px it is the selected
    * tab): «Non so» leads to D2 with a title and an introduction of its own; D1 has its own too.
    */
-  _outcomeMarkup(item, ctx, outcome, busy, language, answer = null, chosen = answer) {
+  _outcomeMarkup(item, ctx, outcome, busy, language, answer = null, chosen = answer, part = "body") {
     const { t } = this._context, key = JSON.stringify([item.entry.entry_id, item.cover.entity_id]);
     const tx = (id) => fill(t(id), { cover: item.name });
     // «Cosa possiamo fare». The answer given, as it was chosen, with «Cambia risposta» (none on a follower: no question).
@@ -1480,19 +1508,14 @@ export class CalibrationTab {
     // On a follower only what is true today (no word on the inherited curve).
     // Without the cover's name (it is in the bar).
     const warnFollower = ctx.role === "follower" ? t("cal_D0_warn_follower_today") : "";
-    const primary = (action, label, icon) => `<button type="button" class="primary" data-action="${action}" data-id="${esc(key)}"${busy ? " disabled" : ""}>${text.iconMarkup(icon)}${esc(label)}</button>`;
-    let todo, warning, action = "";
-    if (outcome === "D1") {
-      todo = card(t("cal_D1_todo")); warning = warn(warnSource);
-      if (this._wizard) action = primary("cal-tab-refine", t("cal_D1_button"), ICON.refine);
-    } else {
-      // Without slats, no word on them.
-      todo = card(t(ctx.slats ? "cal_D2_todo" : ctx.noSlats ? "cal_D2_todo_noslats" : "cal_D2_todo_generic")); warning = warn(warnSource || warnFollower);
-      if (this._wizard) action = primary("cal-tab-measure-cover", t("cal_D2_button"), ICON.calibrate);
-    }
-    const body = (outcome === "D1" ? head(tx("cal_D1_title"), t("cal_D1_lead"))
+    const primary = (action, label, icon) => `<button type="button" class="primary" data-action="${esc(action)}" data-id="${esc(key)}"${busy ? " disabled" : ""}>${text.iconMarkup(icon)}${esc(label)}</button>`;
+    const d1 = outcome === "D1";
+    const todo = card(t(d1 ? "cal_D1_todo" : ctx.slats ? "cal_D2_todo" : ctx.noSlats ? "cal_D2_todo_noslats" : "cal_D2_todo_generic"));
+    const warning = warn(d1 ? warnSource : warnSource || warnFollower);
+    const action = this._wizard ? primary(d1 ? "cal-tab-refine" : "cal-tab-measure-cover", t(d1 ? "cal_D1_button" : "cal_D2_button"), d1 ? ICON.refine : ICON.calibrate) : "";
+    if (part === "inline") return `<div class="cal-pos-outcome">${todo}${warning}${action ? `<div class="cal-pos-action">${action}</div>` : ""}</div>`;
+    return (d1 ? head(tx("cal_D1_title"), t("cal_D1_lead"))
       : chosen === "unsure" ? head(tx("cal_D2_title_unsure"), t("cal_D2_lead_unsure")) : head(tx("cal_D2_title"), t("cal_D2_lead"))) + section(todo + warning);
-    return { body, action, inline: `<div class="cal-pos-outcome">${todo}${warning}${action ? `<div class="cal-pos-action">${action}</div>` : ""}</div>` };
   }
 
   /**
@@ -1504,7 +1527,7 @@ export class CalibrationTab {
    */
   _detailsMarkup(item, ctx, language, wide = false) {
     const { t } = this._context, profile = item.profile;
-    const section = (title, card, kind) => `<section class="cal-section cal-page-${kind}"><h4 class="cal-section-title">${esc(title)}</h4>${card}</section>`;
+    const section = (title, card, kind) => `<section class="cal-section cal-page-${esc(kind)}"><h4 class="cal-section-title">${esc(title)}</h4>${card}</section>`;
     // The tail is its text alone (no chain before it).
     const tail = (content) => `<p class="cal-card-tail"><span>${content}</span></p>`;
     // The source's tail says whether the profile is shared yet; a follower's whether its travel is the
@@ -1522,11 +1545,11 @@ export class CalibrationTab {
       [t("calTabHow"), this._howText(item)]])}</div>`, "last");
     // A check kept at the last save, its date, where (said only at half the travel) and its gap.
     const checked = item.cover.check_cm != null && item.check != null;
-    const checkRows = checked ? [[t("calTabDate"), item.cover.check_at ? text.dateTimeText(item.cover.check_at, language) : "—"],
+    const check = section(t("calTabLastCheck"), `<div class="cal-card">${checked ? pairsMarkup([
+      [t("calTabDate"), item.cover.check_at ? text.dateTimeText(item.cover.check_at, language) : "—"],
       ...(checkAtHalf(item.cover, item.profile) ? [[t("calTabCheckWhere"), t("calTabCheckWhereHalf")]] : []),
-      [t("calTabCheckGap"), `${text.gapText(item.check, language)} cm`]]
-      : [[t("calTabDate"), "", "", `<span class="cal-pairs-note">${esc(t("calTabCheckNone"))}</span>`, "cal-pairs-none"]];
-    const check = section(t("calTabLastCheck"), `<div class="cal-card">${pairsMarkup(checkRows)}</div>`, "check");
+      [t("calTabCheckGap"), `${text.gapText(item.check, language)} cm`],
+    ]) : `<dl class="cal-pairs">${pairHtmlRow(t("calTabDate"), `<span class="cal-pairs-note">${esc(t("calTabCheckNone"))}</span>`, "cal-pairs-none")}</dl>`}</div>`, "check");
     const users = profile ? section(t("calTabAlsoUsedBy"), this._usersMarkup(item, ctx, language), "users") : "";
     if (!wide) return `${compare}${last}${check}${users}`;
     const column = (inner) => `<div class="cal-page-column">${inner}</div>`;
@@ -1612,11 +1635,11 @@ export class CalibrationTab {
       // The coefficients only when measured (a basic profile carries neutral ones, unknown).
       ...(item.rolls ? [timed(t("wiz_T105"), geometry.opening_roll, effective.opening_roll, 2, ""), timed(t("wiz_T106"), geometry.closing_roll, effective.closing_roll, 2, "")] : [])];
     const cell = (value) => value == null ? "—" : esc(value);
-    const body = rows.map((row) => `<tr data-relation="${row.kind}"><th scope="row">${esc(row.label)}</th>
+    const body = rows.map((row) => `<tr data-relation="${esc(row.kind)}"><th scope="row">${esc(row.label)}</th>
         <td class="cal-compare-profile${row.replaced ? " is-replaced" : ""}">${cell(row.theirs)}${row.replaced ? `<span class="cal-compare-note">${esc(t("calTabReplaced"))}</span>` : ""}</td>
-        <td class="cal-compare-cover"><span class="cal-compare-mark" title="${esc(t(LABEL[row.kind]))}"><span aria-hidden="true">${MARK[row.kind]}</span><span class="visually-hidden">${esc(t(LABEL[row.kind]))}</span></span><span class="cal-compare-value">${cell(row.mine)}</span></td></tr>`).join("");
+        <td class="cal-compare-cover"><span class="cal-compare-mark" title="${esc(t(LABEL[row.kind]))}"><span aria-hidden="true">${esc(MARK[row.kind])}</span><span class="visually-hidden">${esc(t(LABEL[row.kind]))}</span></span><span class="cal-compare-value">${cell(row.mine)}</span></td></tr>`).join("");
     const used = Object.keys(MARK).filter((kind) => rows.some((row) => row.kind === kind));
-    const legend = `<p class="cal-compare-legend" aria-hidden="true">${used.map((kind) => `<span><b>${MARK[kind]}</b> ${esc(t(LABEL[kind]))}</span>`).join("")}</p>`;
+    const legend = `<p class="cal-compare-legend" aria-hidden="true">${used.map((kind) => `<span><b>${esc(MARK[kind])}</b> ${esc(t(LABEL[kind]))}</span>`).join("")}</p>`;
     return `<div class="cal-compare"><table class="cal-compare-table"><thead><tr><td></td><th scope="col">${esc(t("calTabCompareProfile"))}</th><th scope="col">${esc(t("calTabCompareCover"))}</th></tr></thead><tbody>${body}</tbody></table>${legend}</div>`;
   }
 
@@ -1632,13 +1655,13 @@ export class CalibrationTab {
    * reference goes too, asked only when covers that follow it adapt their times to a travel of their own («Le N
    * tapparelle…»). 0 stays refused. A note under the row says so while it is edited. Never during a session.
    */
-  _travelMarkup(item, shown, note, source) {
+  _travelMarkup(rowLabel, item, shown, note, source) {
     const { t, hass } = this._context, key = JSON.stringify([item.entry.entry_id, item.cover.entity_id]);
     const edit = this._travelEdit?.key === key ? this._travelEdit : null;
     const value = `<span class="cal-travel-value">${esc(shown)}${note ? ` <span class="cal-pairs-note">· ${esc(note)}</span>` : ""}</span>`;
-    if (this._running(item)) return { html: value };
-    const icon = (action, mdi, label, extra = "") => `<button type="button" class="icon-button cal-inline-icon" data-action="${action}" data-id="${esc(key)}" aria-label="${esc(label)}" title="${esc(label)}"${extra}><ha-icon icon="${mdi}" aria-hidden="true"></ha-icon></button>`;
-    const button = (action, label, kind) => `<button type="button" class="${kind}" data-action="${action}" data-id="${esc(key)}"${edit?.busy ? " disabled" : ""}>${esc(label)}</button>`;
+    if (this._running(item)) return pairHtmlRow(rowLabel, value);
+    const icon = (action, mdi, label, disabled = false) => `<button type="button" class="icon-button cal-inline-icon" data-action="${esc(action)}" data-id="${esc(key)}" aria-label="${esc(label)}" title="${esc(label)}"${disabled ? " disabled" : ""}><ha-icon icon="${esc(mdi)}" aria-hidden="true"></ha-icon></button>`;
+    const button = (action, label, kind) => `<button type="button" class="${esc(kind)}" data-action="${esc(action)}" data-id="${esc(key)}"${edit?.busy ? " disabled" : ""}>${esc(label)}</button>`;
     const reference = item.profile?.reference_travel_cm;
     const edit_ = item.cover.travel_edit ?? (source ? "reference" : reference > 0 ? "scaled" : "display");
     const unlinkable = edit_ === "scaled" && item.cover.travel_cm != null && item.cover.travel_cm !== reference;
@@ -1647,15 +1670,15 @@ export class CalibrationTab {
     const error = edit?.error ? below(`<p class="notice error cal-travel-error" role="alert">${esc(edit.error)}</p>`) : "";
     if (!edit || edit.unlink) {
       const icons = `<span class="cal-inline-icons">${icon("cal-tab-travel-edit", "mdi:pencil-outline", t("calTabTravelEdit"))}${unlinkable ? icon("cal-tab-travel-unlink", "mdi:link-variant", t("calTabTravelUseProfile")) : ""}</span>`;
-      return { html: `${value}${icons}`, below: edit?.unlink ? question(fill(t("calTabTravelUseProfileConfirm"), { cm: number(reference, hass.language || "en") }), "cal-tab-travel-unlink-confirm") + error : error };
+      return pairHtmlRow(rowLabel, `${value}${icons}`, "cal-pairs-travel", edit?.unlink ? question(fill(t("calTabTravelUseProfileConfirm"), { cm: number(reference, hass.language || "en") }), "cal-tab-travel-unlink-confirm") + error : error);
     }
     const current = edit.value ?? String(item.cover.travel_cm ?? reference ?? "").replace(".", (hass.language || "en").startsWith("it") ? "," : ".");
     const field = `<span class="cal-inline-field"><input type="text" name="travel_cm" inputmode="decimal" autocomplete="off" enterkeyhint="done" value="${esc(String(current))}" aria-label="${esc(t("wiz_T041"))}"${edit.error ? ' aria-invalid="true"' : ""}${edit.busy || edit.confirm ? " disabled" : ""}><span class="cal-travel-unit">cm</span></span>`;
-    const icons = `<span class="cal-inline-icons">${icon("cal-tab-travel-save", "mdi:check", t("calTabTravelSave"), edit.busy || edit.confirm ? " disabled" : "")}${icon("cal-tab-travel-cancel", "mdi:close", t("wiz_T025"), edit.busy ? " disabled" : "")}</span>`;
+    const icons = `<span class="cal-inline-icons">${icon("cal-tab-travel-save", "mdi:check", t("calTabTravelSave"), !!(edit.busy || edit.confirm))}${icon("cal-tab-travel-cancel", "mdi:close", t("wiz_T025"), !!edit.busy)}</span>`;
     const asked = edit.clear ? (edit.confirm === 1 ? "calTabTravelClearConfirmOne" : "calTabTravelClearConfirm") : edit.confirm === 1 ? "calTabTravelConfirmOne" : "calTabTravelConfirm";
     const ask = edit.confirm ? question(fill(t(asked), { count: edit.confirm }), "cal-tab-travel-confirm") : "";
     const help = ask ? "" : below(`<p class="muted cal-travel-help">${esc(t(edit_ === "scaled" ? "calTabTravelHelpFollower" : "calTabTravelHelp"))}</p>`);
-    return { html: `${field}${icons}`, kind: "cal-pairs-travel is-editing", below: help + ask + error };
+    return pairHtmlRow(rowLabel, `${field}${icons}`, "cal-pairs-travel is-editing", help + ask + error);
   }
 
   /**
@@ -1666,22 +1689,21 @@ export class CalibrationTab {
    * question; ✕ or Escape cancel; Home Assistant's `manual_slats`). No standing notice here: a contradiction is asked
    * when a profile is given (`slatsConflict`).
    */
-  _slatsMarkup(item, state, follower = false) {
+  _slatsMarkup(rowLabel, item, state, follower = false) {
     const { t } = this._context, key = JSON.stringify([item.entry.entry_id, item.cover.entity_id]);
     const edit = this._slatsEdit?.key === key ? this._slatsEdit : null;
     // The source or a cover alone says only «Sì» / «No» (no label on its own values); a follower «· dal profilo».
     const label = { yes_measured: follower ? "calTabSlatsMarkMeasured" : "calTabSlatsMarkYes", no_measured: follower ? "calTabSlatsMarkMeasuredNo" : "calTabSlatsMarkNo", yes_profile: "calTabSlatsMarkProfileYes",
       no_profile: "calTabSlatsMarkProfileNo", yes: "calTabSlatsMarkYes", no: "calTabSlatsMarkNo" }[state] || "calTabSlatsMarkUnknown";
     const value = `<span class="cal-travel-value">${esc(t(label))}</span>`;
-    const icon = (action, mdi, text, extra = "") => `<button type="button" class="icon-button cal-inline-icon" data-action="${action}" data-id="${esc(key)}" aria-label="${esc(text)}" title="${esc(text)}"${extra}><ha-icon icon="${mdi}" aria-hidden="true"></ha-icon></button>`;
+    const icon = (action, mdi, text, disabled = false) => `<button type="button" class="icon-button cal-inline-icon" data-action="${esc(action)}" data-id="${esc(key)}" aria-label="${esc(text)}" title="${esc(text)}"${disabled ? " disabled" : ""}><ha-icon icon="${esc(mdi)}" aria-hidden="true"></ha-icon></button>`;
     const error = edit?.error ? `<div class="cal-inline-below"><p class="notice error cal-travel-error" role="alert">${esc(edit.error)}</p></div>` : "";
-    if (item.profile || this._running(item)) return { html: value, kind: "cal-pairs-travel cal-pairs-slats" };
-    if (!edit) return { html: `${value}<span class="cal-inline-icons">${icon("cal-tab-slats-edit", "mdi:pencil-outline", t("calTabSlatsEdit"))}</span>`, kind: "cal-pairs-travel cal-pairs-slats", below: error };
+    if (item.profile || this._running(item)) return pairHtmlRow(rowLabel, value, "cal-pairs-travel cal-pairs-slats");
+    if (!edit) return pairHtmlRow(rowLabel, `${value}<span class="cal-inline-icons">${icon("cal-tab-slats-edit", "mdi:pencil-outline", t("calTabSlatsEdit"))}</span>`, "cal-pairs-travel cal-pairs-slats", error);
     const chosen = edit.value ?? (state === "yes" ? "yes" : state === "no" ? "no" : "");
-    const option = (value_, key_) => `<option value="${value_}"${chosen === value_ ? " selected" : ""}>${esc(t(key_))}</option>`;
+    const option = (value_, key_) => `<option value="${esc(value_)}"${chosen === value_ ? " selected" : ""}>${esc(t(key_))}</option>`;
     const field = `<span class="cal-inline-field"><select name="slats_mark" aria-label="${esc(t("calTabSlatsRow"))}"${edit.busy ? " disabled" : ""}>${option("yes", "calTabSlatsMarkYes")}${option("no", "calTabSlatsMarkNo")}${option("", "calTabSlatsMarkUnknown")}</select></span>`;
-    return { html: `${field}<span class="cal-inline-icons">${icon("cal-tab-slats-save", "mdi:check", t("calTabTravelSave"), edit.busy ? " disabled" : "")}${icon("cal-tab-slats-cancel", "mdi:close", t("wiz_T025"), edit.busy ? " disabled" : "")}</span>`,
-      kind: "cal-pairs-travel cal-pairs-slats is-editing", below: error };
+    return pairHtmlRow(rowLabel, `${field}<span class="cal-inline-icons">${icon("cal-tab-slats-save", "mdi:check", t("calTabTravelSave"), !!edit.busy)}${icon("cal-tab-slats-cancel", "mdi:close", t("wiz_T025"), !!edit.busy)}</span>`, "cal-pairs-travel cal-pairs-slats is-editing", error);
   }
 
   /** The row «Lamelle»'s actions: edit, cancel, save (no question). */

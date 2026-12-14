@@ -35,6 +35,7 @@ from .const import (
     PLATFORMS,
     get_ownd_version,
 )
+from .cover_profiles import remove_entry
 from .data import MyHOMEConfigEntry, MyHOMERuntimeData
 from .decoder_pool import decoder_pool_store
 from .device_health import DeviceHealth
@@ -43,6 +44,7 @@ from .expose import ExposeManager
 from .gateway import MyHOMEGatewayHandler, command_session_limit
 from .legacy_yaml import load_legacy_myhome_yaml
 from .migrate import migrate_entry_and_registries, prune_stale_devices
+from .panel import async_remove_panel_if_last_entry, async_setup_panel
 from .services import async_setup_services
 from .thermo_switch import load_thermo_switch_subentries
 from .topology import async_check_primary_links, entry_for_mac, entry_primary_mac
@@ -209,7 +211,6 @@ async def _async_register_frontend(hass: HomeAssistant) -> None:
                 hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _on_ha_started)
             domain_data["_lovelace_listener_registered"] = True
 
-    from .panel import async_setup_panel
     await async_setup_panel(hass, versioned_url)
 
 
@@ -532,9 +533,6 @@ async def async_remove_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> N
         domain_data["_lovelace_unregistered"] = True
         domain_data.pop("_lovelace_listener_registered", None)
         await _async_unregister_lovelace_resource(hass)
-
-    from .cover_profiles import remove_entry
-    from .panel import async_remove_panel_if_last_entry
 
     async_remove_panel_if_last_entry(hass, entry)
     await remove_entry(hass, entry.entry_id)

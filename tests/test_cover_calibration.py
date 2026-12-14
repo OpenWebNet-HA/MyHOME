@@ -3111,7 +3111,7 @@ async def test_explicit_simple_exclusion_and_calibrate_all_filtering(hass, gatew
     hass.data[DOMAIN] = {gateway.mac: {CONF_PLATFORMS: {"button": {}}, CONF_ENTITY: gateway}}
 
     added: list[object] = []
-    await async_setup_entry(hass, entry, added.extend)
+    await async_setup_entry(hass, entry, added.extend)  # frenck-ignore: FRENCK-TST-01 - platform unit test verifying button setup callback
     all_btns = [e for e in added if isinstance(e, CalibrateAllCoversButtonEntity)]
     per_cover_btns = [e for e in added if isinstance(e, CalibrateCoverButtonEntity)]
     assert len(all_btns) == 1

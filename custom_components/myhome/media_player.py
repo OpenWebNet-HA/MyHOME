@@ -1093,7 +1093,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                                             await member_ent._gateway_handler.send(
                                                 OWNSoundCommand.turn_off(member_ent._where)
                                             )
-                                        except Exception:
+                                        except Exception:  # noqa: BLE001
                                             pass
                                         member_ents.append(member_ent)
                             finally:

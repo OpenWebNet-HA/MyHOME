@@ -6330,7 +6330,7 @@ async def test_decoder_stop_timeout_fallback_and_cleanup_races(hass, mock_gatewa
 
     # High #3a: _async_call_decoder_service times out cleanly on stalled socket
     async def _hang(*_args, **_kwargs):
-        await asyncio.sleep(10.0)
+        await asyncio.Event().wait()
 
     with (
         patch("custom_components.myhome.media_player_decoder._DECODER_STOP_TIMEOUT", 0.02),

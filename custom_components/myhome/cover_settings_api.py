@@ -14,6 +14,7 @@ from homeassistant.helpers import entity_registry as er
 from .const import DOMAIN
 from .cover_geometry import NONLINEAR_MODEL, model_name, public_geometry
 from .cover_profile_assignment import assignment_reason
+from .cover_profile_provenance import public_provenance
 from .cover_profiles import WS_OVERVIEW, ProfileError, get_store, public_settings, respond
 from .cover_settings import (
     CHECK_FIELDS,
@@ -70,7 +71,6 @@ async def overview(hass: Any, entry_id: str) -> dict[str, Any]:
         for profile_id, profile in store.data["profiles"].items():
             followers = [unique for unique, assigned in store.data["assignments"].items() if assigned == profile_id]
             # Public evidence uses registry identities; removed origins remain unknown.
-            from .cover_profile_provenance import public_provenance
             profiles.append({"id": profile_id, "name": profile["name"],
                              "opening_time": profile["opening_time"], "closing_time": profile["closing_time"],
                              "reference_travel_cm": profile.get("reference_travel_cm"),

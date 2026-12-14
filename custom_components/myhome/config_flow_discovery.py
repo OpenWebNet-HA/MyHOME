@@ -1000,7 +1000,7 @@ class ConfigFlowDiscoveryMixin:
             if msg == "password_required":
                 if password_submitted:
                     errors[CONF_OWN_PASSWORD] = "password_required"
-                    return await self.async_step_password(errors=errors)  # type: ignore
+                    return await self.async_step_password(errors=errors)  # type: ignore[no-untyped-call]
                 return await self.async_step_password()  # type: ignore
             elif msg in ("password_error", "password_retry"):
                 errors[CONF_OWN_PASSWORD] = msg
@@ -1111,8 +1111,8 @@ class ConfigFlowDiscoveryMixin:
                 "confirm_unsupported_gateway",
             ],
             description_placeholders={
-                CONF_HOST: host,
-                CONF_NAME: model,
+                "host": host,
+                "name": model,
                 "firmware_info": f" (firmware {firmware})" if firmware else "",
                 "blocked_whos": ", ".join(str(w) for w in blocked_whos),
             },
@@ -1128,7 +1128,7 @@ class ConfigFlowDiscoveryMixin:
         self._pending_entry = None
         return self.async_abort(  # type: ignore[attr-defined]
             reason="unsupported_gateway",
-            description_placeholders={CONF_NAME: model},
+            description_placeholders={"name": model},
         )
 
     async def async_step_confirm_unsupported_gateway(

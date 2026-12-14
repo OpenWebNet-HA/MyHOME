@@ -562,13 +562,7 @@ async def test_ssdp_entry_reconfigured_to_f460_raises_and_clears_unsupported_rep
 
     # Reconfigure preserves SSDP metadata (ssdp_location / udn) while pointing at the F460 IP.
     with patch("custom_components.myhome.async_setup_entry", return_value=True):
-        init_res = await hass.config_entries.flow.async_init(
-            DOMAIN,
-            context={
-                "source": config_entries.SOURCE_RECONFIGURE,
-                "entry_id": entry.entry_id,
-            },
-        )
+        init_res = await entry.start_reconfigure_flow(hass)
         assert init_res["type"] == FlowResultType.FORM
         assert init_res["step_id"] == "reconfigure"
         done_res = await hass.config_entries.flow.async_configure(
@@ -753,10 +747,7 @@ async def test_options_and_reconfigure_clear_stale_f460_repair_including_disable
         hass, disabled.entry_id, "F460 Gateway", "F460", "0, 1, 2, 4, 9, 14, 15, 18, 22, 29"
     )
 
-    rec1 = await hass.config_entries.flow.async_init(
-        DOMAIN,
-        context={"source": config_entries.SOURCE_RECONFIGURE, "entry_id": disabled.entry_id},
-    )
+    rec1 = await disabled.start_reconfigure_flow(hass)
     rec_lan = await hass.config_entries.flow.async_configure(
         rec1["flow_id"], {"host": "192.0.2.60", "port": 20000, "password": "12345"}
     )
@@ -764,10 +755,7 @@ async def test_options_and_reconfigure_clear_stale_f460_repair_including_disable
     assert rec_lan["type"] == FlowResultType.ABORT
     assert issue_reg.async_get_issue(DOMAIN, disabled_issue_id) is not None
 
-    rec2 = await hass.config_entries.flow.async_init(
-        DOMAIN,
-        context={"source": config_entries.SOURCE_RECONFIGURE, "entry_id": disabled.entry_id},
-    )
+    rec2 = await disabled.start_reconfigure_flow(hass)
     rec_loopback = await hass.config_entries.flow.async_configure(
         rec2["flow_id"], {"host": "127.0.0.1", "port": 20000, "password": "12345"}
     )
