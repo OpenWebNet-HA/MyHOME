@@ -7347,4 +7347,61 @@ async def test_round4_finding3_unknown_source_on_rooms_survive_restore_when_deco
         z._cancel_auto_off()
 
 
+@pytest.mark.asyncio
+async def test_wake_members_skips_when_announcing_or_decoder_borrowed(
+    hass: HomeAssistant,
+) -> None:
+    """_async_wake_members skips routing/waking silenced members during an active announcement."""
+    gw, runtime, pool, _coord = _make_announce_env(hass, decoders={"media_player.dec1": 2})
+    leader = _create_test_zone(hass, gw, runtime, "11", "media_player.zone_11")
+    member = _create_test_zone(hass, gw, runtime, "21", "media_player.zone_21")
+    await pool.claim(leader.entity_id)
+    await pool.add_group_member(leader.entity_id, member.entity_id)
+
+    member._route_to = AsyncMock()
+    member._async_wake_zone = AsyncMock()
+
+    # 1. Leader announcing -> skip routing & wake
+    leader._announcing = True
+    await leader._async_wake_members(pool, "media_player.dec1", 2, True, set())
+    member._route_to.assert_not_awaited()
+    member._async_wake_zone.assert_not_awaited()
+    leader._announcing = False
+
+    # 2. Member announcing -> skip routing & wake
+    member._announcing = True
+    await leader._async_wake_members(pool, "media_player.dec1", 2, True, set())
+    member._route_to.assert_not_awaited()
+    member._async_wake_zone.assert_not_awaited()
+    member._announcing = False
+
+    # 3. Decoder borrowed by an announcement -> skip routing & wake
+    pool.reserve_borrowed_decoder("media_player.dec1")
+    try:
+        await leader._async_wake_members(pool, "media_player.dec1", 2, True, set())
+        member._route_to.assert_not_awaited()
+        member._async_wake_zone.assert_not_awaited()
+    finally:
+        pool.release_borrowed_decoder("media_player.dec1")
+
+    # 4. Announcement starts while _route_to awaits -> skip wake
+    async def _start_announce_mid_route(*_args: object, **_kwargs: object) -> None:
+        member._announcing = True
+
+    member._route_to = AsyncMock(side_effect=_start_announce_mid_route)
+    await leader._async_wake_members(pool, "media_player.dec1", 2, True, set())
+    member._route_to.assert_awaited_once()
+    member._async_wake_zone.assert_not_awaited()
+    member._announcing = False
+
+    # 5. Normal (idle) state -> routes and wakes member cleanly
+    member._route_to = AsyncMock()
+    await leader._async_wake_members(pool, "media_player.dec1", 2, True, set())
+    member._route_to.assert_awaited_once()
+    member._async_wake_zone.assert_awaited_once()
+
+    for z in (leader, member):
+        z._cancel_auto_off()
+
+
 
