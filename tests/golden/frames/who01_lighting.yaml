@@ -1345,3 +1345,83 @@
     class: OWNLightingCommand
     method: get_brightness
     args: ["0613#4#01"]
+
+- id: light.capture.dim.req.illuminance.bus.41
+  frame: "*#1*41#4#02*6##"
+  direction: dimension_request
+  who: 1
+  what: null
+  where: "41"
+  interface: "02"
+  scope: point
+  dimension: 6
+  source: community-plant-capture
+  mcp_valid: true
+  mcp_notes: "Lighting: DIMENSION 6 illuminance query to Stand-alone BTicino K4659 at WHERE 41 routed through F422 interface 02 (#4#02) on F461 FW 2.0.11; answered on the event session ~162-170 ms later with anonymous *#1*00#4#02*6*253## (MyHOME#1096)"
+  roundtrip: true
+  builder:
+    class: OWNLightingCommand
+    method: get_illuminance
+    args: ["41#4#02"]
+
+- id: light.capture.dim.reply.illuminance.anonymous.bus.00
+  frame: "*#1*00#4#02*6*253##"
+  direction: dimension_response
+  who: 1
+  what: null
+  where: "00"
+  interface: "02"
+  dimension: 6
+  dimension_values: ["253"]
+  source: community-plant-capture
+  mcp_valid: true
+  mcp_notes: "Lighting: Anonymous DIMENSION 6 illuminance reply (253 lx, address byte 00 behind F422 interface 02) from Stand-alone BTicino K4659 at 41#4#02 on F461 FW 2.0.11 (MyHOME#1096)"
+  roundtrip: true
+
+- id: light.capture.dim.reply.illuminance.bus.1003
+  frame: "*#1*1003#4#02*6*1704##"
+  direction: dimension_response
+  who: 1
+  what: null
+  where: "1003"
+  interface: "02"
+  scope: point
+  dimension: 6
+  dimension_values: ["1704"]
+  source: community-plant-capture
+  mcp_valid: true
+  mcp_notes: "Lighting: DIMENSION 6 illuminance reply (1704 lx) from Scenarios-mode BTicino K4659 at 4-digit address 1003 routed through F422 interface 02 (#4#02) on F461 FW 2.0.11 (MyHOME#1096)"
+  roundtrip: true
+
+- id: light.capture.dim.req.motion_timeout.bus.1005
+  frame: "*#1*1005#4#02*7##"
+  direction: dimension_request
+  who: 1
+  what: null
+  where: "1005"
+  interface: "02"
+  scope: point
+  dimension: 7
+  source: community-plant-capture
+  mcp_valid: true
+  mcp_notes: "Lighting: DIMENSION 7 motion timeout query to Scenarios-mode BTicino K4659 at 1005#4#02 on F461 FW 2.0.11; answered ~166-174 ms later with *#1*1005#4#02*7*0*0*5## (MyHOME#1096)"
+  roundtrip: true
+  builder:
+    class: OWNLightingCommand
+    method: get_motion_timeout
+    args: ["1005#4#02"]
+
+- id: light.capture.dim.reply.motion_timeout.bus.1005
+  frame: "*#1*1005#4#02*7*0*0*5##"
+  direction: dimension_response
+  who: 1
+  what: null
+  where: "1005"
+  interface: "02"
+  scope: point
+  dimension: 7
+  dimension_values: ["0", "0", "5"]
+  source: community-plant-capture
+  mcp_valid: true
+  mcp_notes: "Lighting: DIMENSION 7 motion timeout reply (0h 0m 5s) from Scenarios-mode BTicino K4659 at 1005#4#02 on F461 FW 2.0.11 (MyHOME#1096)"
+  roundtrip: true

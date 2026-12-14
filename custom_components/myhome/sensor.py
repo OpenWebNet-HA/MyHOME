@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import collections
+import inspect
 import math
 import re
 import time
@@ -93,7 +95,9 @@ from .const import (
     LOGGER,
     SIGNAL_CLIMATE_HUMIDITY,
     SIGNAL_NEW_CLIMATE_ZONE,
+    SIGNAL_NEW_MOTION_SENSOR,
     central_mode_signal,
+    is_apl_address,
     normalize_where,
 )
 from .data import MyHOMEConfigEntry
@@ -108,6 +112,7 @@ from .discovery import (
 )
 from .expose import is_exposed_on_bus
 from .gateway import MyHOMEGatewayHandler
+from .gateway_sessions import RECENT_ACKED_DIMENSION_WINDOW_S
 from .ignored import IgnoredAddresses
 from .migrate import _carry_entity_customisations
 from .myhome_device import MyHOMEEntity, bind_entity_lifecycle
@@ -116,6 +121,7 @@ from .topology import peer_unique_id
 from .typing_compat import as_any
 from .where_grammar import (
     bus_interface_from_message,
+    canonical_point_spelling,
     canonical_thermo_zone,
     four_zone_central_where,
     four_zone_central_zone,
@@ -126,6 +132,7 @@ from .where_grammar import (
     is_four_zone_central_where,
     is_four_zone_controlled_zone_where,
     is_probe,
+    message_is_broadcast_where,
     parse_thermo_actuator_where,
     thermo_dim19_status,
     thermo_dim20_actuator_target,
@@ -149,6 +156,12 @@ SCAN_INTERVAL = timedelta(seconds=300)
 # (That read was the dimension 15 one; a slave probe is now asked for dimension 0, see
 # `MyHOMETemperatureSensor._fallback_read`.)
 PROBE_PUSH_FRESH = 900.0
+# How long an addressed illuminance reading (e.g. K4659 in Scenarios mode, observed
+# pushing every ~1-5 min on F461, issue #1096) suppresses periodic background polls.
+# Anonymous WHERE=0 / 00#4#IF replies (Stand-alone mode) never refresh this window,
+# so Stand-alone detectors are polled every SCAN_INTERVAL (5 min) while Scenarios-mode
+# detectors trigger zero background polls.
+ILLUMINANCE_PUSH_FRESH = 900.0
 # A single corrupted frame (e.g. zone 1 bit-7 flip -> 129) must not register a
 # permanent phantom probe sensor (#967). Unconfigured bus probes confirm passively
 # on a second independent reading within MAX_AGE; identical echoes within
@@ -300,6 +313,9 @@ def _probe_frame_without_reading(message: Any) -> bool:
 def _has_illuminance_reading(message: Any) -> bool:
     """Return True for a non-writing WHO 1 illuminance reading carrying a numeric lux value."""
     if getattr(message, "is_dimension_writing", False) is True:
+        return False
+    dim = getattr(message, "dimension", None)
+    if isinstance(dim, int) and not isinstance(dim, bool) and dim != 6:
         return False
     lux = getattr(message, "illuminance", None)
     return isinstance(lux, (int, float)) and not isinstance(lux, bool)
@@ -769,17 +785,44 @@ async def async_setup_entry(
 
     def illuminance_route_keys(message: Any, address: Address | None) -> list[str]:
         """Route only validated WHO 1 illuminance readings onto the dedicated ``light_lux:`` namespace."""
-        if address is None:
+        if address is None or not _has_illuminance_reading(message):
             return []
-        where = str(message.where)
+        where = address.where
         iface = address.interface
-        raw_keys = [_sensor_address(message.who, where)[1], where, normalize_where(where)]
+        canon_where = canonical_point_spelling(normalize_where(where) or where)
+        raw_keys = [_sensor_address("1", where)[1], where, normalize_where(where), canon_where]
         keys = [
             Address(k, iface).key if iface and BUS_ROUTING not in k else k
             for k in raw_keys
             if k
         ]
         return [f"light_lux:{k}" for k in dict.fromkeys(keys)]
+
+    @callback
+    def anonymous_illuminance_reply(message: Any) -> None:
+        """Correlate a WHERE=0 / 00#4#IF DIMENSION 6 reply with the in-flight query (#1096)."""
+        if not _has_illuminance_reading(message):
+            return
+        valid_iface, reply_iface = bus_interface_from_message(message)
+        if not valid_iface:
+            return
+        claim = getattr(gateway, "claim_in_flight_dimension_where", None)
+        if not callable(claim):
+            return
+        try:
+            where = claim(1, 6, interface=reply_iface)
+        except TypeError:
+            where = claim(1, 6)
+        if not isinstance(where, str) or not where:
+            return
+        target = Address.from_device_id(where)
+        if reply_iface is not None and target.interface != reply_iface:
+            return
+        canon_target = Address(
+            canonical_point_spelling(normalize_where(target.clean_where) or target.clean_where),
+            target.interface,
+        )
+        discovery_for["1"].discover_and_route(message, canon_target)
 
     def temperature_subscribe_keys(ctx: DeviceContext) -> list[str]:
         """Namespace WHO 4 temperature probe/sensor router subscriptions away from climate zones."""
@@ -1451,7 +1494,8 @@ async def async_setup_entry(
         who="1", event_type=OWNLightingEvent, build=build_illuminance, accept=yaml_class(SensorDeviceClass.ILLUMINANCE),
         registry_address=class_registry_address("-illuminance", SensorDeviceClass.ILLUMINANCE),
         reject_registry_entry=duplicate_illuminance, address=illuminance_bus_address, known_keys=known_keys,
-        subscribe_keys=illuminance_subscribe_keys, route_keys=illuminance_route_keys, **common_args,
+        subscribe_keys=illuminance_subscribe_keys, route_keys=illuminance_route_keys,
+        on_general=anonymous_illuminance_reply, **common_args,
     )
     discovery_for["4"] = PlatformDiscovery(
         who="4", event_type=OWNHeatingEvent, build=build_temperature, accept=accept_temperature,
@@ -1600,6 +1644,106 @@ async def async_setup_entry(
             if target is not None:
                 zone, iface = target
                 runtime.router.publish("4", [f"climate_sensor_zone:{_zone_key(zone, iface)}"], message)
+
+    probed_motion_illuminance: set[str] = set()
+    pending_motion_probes: collections.deque[tuple[str, Address]] = collections.deque()
+    motion_probe_task: asyncio.Task[None] | None = None
+
+    def _illuminance_known(addr: Address) -> bool:
+        canon = canonical_point_spelling(normalize_where(addr.clean_where) or addr.clean_where)
+        candidates = (
+            addr.key,
+            Address(canon, addr.interface).key,
+            *(
+                Address(s, addr.interface).key if addr.interface and BUS_ROUTING not in s else s
+                for s in _spellings(addr.clean_where, "1")
+            ),
+        )
+        return any(k in discovery_for["1"].known for k in candidates if k)
+
+    async def _async_run_motion_illuminance_probes() -> None:
+        # Yield once so all motion sensors restored or discovered in the same turn
+        # batch into ``pending_motion_probes`` despite HA's ``eager_start=True``;
+        # ``CommandWorkerPool`` spaces immediate-ACK status queries automatically.
+        await asyncio.sleep(0)
+        while pending_motion_probes:
+            wait_disc = getattr(gateway, "wait_for_initial_discovery", None)
+            if callable(wait_disc) and (
+                getattr(gateway, "sweep_active", False) is True
+                or getattr(gateway, "initial_discovery_pending", False) is True
+            ):
+                wait_res = wait_disc()
+                if inspect.isawaitable(wait_res):
+                    await wait_res
+            probe_where, addr = pending_motion_probes.popleft()
+            if (
+                _illuminance_known(addr)
+                or getattr(gateway, "illuminance_request_refused", False) is True
+            ):
+                continue
+            req_res = gateway.send_status_request(OWNLightingCommand.get_illuminance(probe_where))
+            if inspect.isawaitable(req_res):
+                await req_res
+
+    @callback
+    def _maybe_probe_motion_illuminance(raw_where: str) -> None:
+        """Probe WHO=1 DIMENSION 6 once for a motion sensor with no illuminance entity yet (#1096)."""
+        nonlocal motion_probe_task
+        if not isinstance(raw_where, str) or not raw_where.strip():
+            return
+        if not discovery_for["1"]._discovers():
+            return
+        addr = Address.from_device_id(raw_where.strip().removeprefix("1-"))
+        clean = addr.clean_where
+        if is_broadcast_where(clean) or not is_apl_address(clean):
+            return
+        canon = canonical_point_spelling(normalize_where(clean) or clean)
+        canon_addr = Address(canon, addr.interface)
+        probe_where = canon_addr.key
+        if probe_where in probed_motion_illuminance:
+            return
+        if (
+            ignored_addresses.is_ignored(1, canon, canon_addr.interface)
+            or is_exposed_on_bus(hass, config_entry, 1, probe_where)
+            or _illuminance_known(canon_addr)
+        ):
+            return
+        probed_motion_illuminance.add(probe_where)
+        pending_motion_probes.append((probe_where, canon_addr))
+        if motion_probe_task is None or motion_probe_task.done():
+            task = hass.async_create_background_task(
+                _async_run_motion_illuminance_probes(),
+                name=f"myhome_{gateway.mac}_motion_illuminance_probes",
+            )
+            motion_probe_task = task if isinstance(task, asyncio.Task) else None
+
+    @callback
+    def _cancel_motion_probe_tasks() -> None:
+        nonlocal motion_probe_task
+        pending_motion_probes.clear()
+        if motion_probe_task is not None and not motion_probe_task.done():
+            motion_probe_task.cancel()
+        motion_probe_task = None
+
+    config_entry.async_on_unload(_cancel_motion_probe_tasks)
+    config_entry.async_on_unload(
+        async_dispatcher_connect(
+            hass, SIGNAL_NEW_MOTION_SENSOR.format(gateway.mac), _maybe_probe_motion_illuminance
+        )
+    )
+
+    for ent in reg_entries:
+        if ent.domain != "binary_sensor" or not ent.unique_id:
+            continue
+        if not (ent.unique_id.endswith("-motion") or ent.original_device_class == "motion"):
+            continue
+        after_mac = ent.unique_id.replace(f"{gateway.mac}-", "", 1)
+        if entry_mac and entry_mac != gateway.mac:
+            after_mac = after_mac.replace(f"{entry_mac}-", "", 1)
+        if after_mac.startswith(("4-", "9-", "25-")):
+            continue
+        raw_motion = after_mac.removesuffix("-motion").removeprefix("1-")
+        _maybe_probe_motion_illuminance(raw_motion)
 
     config_entry.async_on_unload(
         async_dispatcher_connect(hass, f"myhome_message_{gateway.mac}", handle_message)
@@ -2490,29 +2634,180 @@ class MyHOMEIlluminanceSensor(MyHOMESensorEntity):
         )
         self._attr_native_unit_of_measurement = LIGHT_LUX
         self._attr_state_class = SensorStateClass.MEASUREMENT
+        self._attr_should_poll = True
         self._attr_native_value = None
-        self._attr_extra_state_attributes = {
-            "A": where[: len(where) // 2],
-            "PL": where[len(where) // 2 :],
+        where_base, has_iface, iface = str(where).partition(BUS_ROUTING)
+        half = len(where_base) // 2
+        attrs: dict[str, Any] = {
+            "A": where_base[:half] if half > 0 else "0",
+            "PL": where_base[half:] if half > 0 else where_base,
         }
+        if has_iface and iface:
+            attrs["Int"] = iface
+        self._attr_extra_state_attributes = attrs
+        # Monotonic timestamp of the last addressed (non-anonymous) illuminance reading.
+        # Scenarios-mode sensors push periodically (e.g. every 1-5 min) and suppress
+        # background polling while pushes remain fresh; Stand-alone detectors (such as
+        # K4659 in Stand-alone mode, #1096) never push unsolicited and reply with
+        # anonymous WHERE=0 / 00#4#IF, so they are polled every SCAN_INTERVAL (5 min).
+        self._last_push_at: float | None = None
+        self._readings: int = 0
+        self._fallback_read_refused: bool = False
+        self._fallback_refused_on_connection: int | None = None
+        self._fallback_refused_by: Any = None
+        self._empty_ack_refusal_handles: list[asyncio.TimerHandle] = []
+
+    def _read_gateway(self) -> Any:
+        """The gateway that serves this sensor's read: a delegated secondary or warm standby, else its own."""
+        who1_target = getattr(self._gateway_handler, "_who1_target", None)
+        return who1_target() if callable(who1_target) else self._gateway_handler
+
+    def _fallback_refusal_stands(self) -> bool:
+        """Whether the gateway serving this read is still the same one/session that refused it."""
+        target = self._read_gateway()
+        if getattr(target, "is_connected", False) is not True:
+            return True
+        if target is not self._fallback_refused_by:
+            return False
+        connections = getattr(target, "event_connections", None)
+        return not isinstance(connections, int) or connections == self._fallback_refused_on_connection
+
+    def _push_is_fresh(self) -> bool:
+        """Return True when an addressed bus report arrived within ``ILLUMINANCE_PUSH_FRESH``."""
+        return (
+            self._last_push_at is not None
+            and (time.monotonic() - self._last_push_at) < ILLUMINANCE_PUSH_FRESH
+        )
 
     async def async_added_to_hass(self) -> None:
         """When entity is added to hass."""
         self._register_entity_ref(str(self._attr_device_class))
+        self._poll_on_add = (
+            self._poll_on_add
+            and getattr(self._gateway_handler, "illuminance_request_refused", False) is not True
+        )
         await super().async_added_to_hass()
+
+    def _cancel_empty_ack_refusal_timers(self) -> None:
+        """Cancel any pending post-empty-ACK silence checks."""
+        for handle in self._empty_ack_refusal_handles:
+            handle.cancel()
+        self._empty_ack_refusal_handles.clear()
 
     async def async_will_remove_from_hass(self) -> None:
         """When entity is removed from hass."""
+        self._has_been_removed = True
+        self._cancel_empty_ack_refusal_timers()
         self._unregister_entity_ref(str(self._attr_device_class))
 
-    async def async_update(self) -> None:
-        """Update the entity.
+    @callback
+    def _handle_availability_update(self) -> None:
+        """Retry polling once more after the serving gateway reconnects or fails over."""
+        target = self._read_gateway()
+        if (
+            self._fallback_read_refused
+            and getattr(target, "is_connected", False) is True
+            and not self._fallback_refusal_stands()
+        ):
+            self._fallback_read_refused = False
+            LOGGER.debug(
+                "%s %s: the gateway is available again; illuminance sensor %s will be polled again",
+                self._gateway_handler.log_id,
+                self.entity_id,
+                self._where,
+            )
+        super()._handle_availability_update()
 
-        Only used by the generic entity update service.
-        """
-        await self._gateway_handler.send_status_request(
+    async def async_update(self) -> None:
+        """Poll illuminance unless an addressed bus push arrived recently or the read was refused."""
+        if getattr(self._gateway_handler, "illuminance_request_refused", False) is True:
+            return
+        if self._push_is_fresh():
+            return
+        if self._fallback_read_refused:
+            if self._fallback_refusal_stands():
+                return
+            self._fallback_read_refused = False
+        readings_before = self._readings
+        served_by = self._read_gateway()
+        asked_on = getattr(served_by, "event_connections", None)
+        written = await self._gateway_handler.send_status_request(
             OWNLightingCommand.get_illuminance(self._where)
         )
+        if isinstance(written, asyncio.Future):
+            written.add_done_callback(
+                lambda future: self._poll_read_done(future, readings_before, served_by, asked_on)
+            )
+
+    def _latch_refusal_if_silent(
+        self,
+        written: asyncio.Future[Any],
+        readings_before: int,
+        served_by: Any,
+        asked_on: Any,
+    ) -> None:
+        """Latch refusal when the gateway remained connected on the same session and no reading arrived."""
+        gateway = served_by if served_by is not None else self._gateway_handler
+        if getattr(gateway, "is_connected", False) is not True:
+            return
+        connections = getattr(gateway, "event_connections", None)
+        written_by, written_on = getattr(written, "_written_under", None) or (None, None)
+        if written_by is gateway and isinstance(written_on, int):
+            asked_on = written_on
+        if isinstance(asked_on, int) and connections != asked_on:
+            return
+        if gateway is not self._read_gateway():
+            return
+        if self._readings != readings_before:
+            return
+        self._fallback_read_refused = True
+        self._fallback_refused_by = gateway
+        self._fallback_refused_on_connection = connections
+        LOGGER.debug(
+            "%s %s: illuminance read for %s produced no bus reply; pausing polls until reconnect or report",
+            self._gateway_handler.log_id,
+            self.entity_id,
+            self._where,
+        )
+
+    def _poll_read_done(
+        self,
+        written: asyncio.Future[Any],
+        readings_before: int,
+        served_by: Any = None,
+        asked_on: Any = None,
+    ) -> None:
+        """Latch refusal when a poll NACKed/timed out (or empty-ACKed) with no reading received.
+
+        Stand-alone detectors answer on the event session with ``WHERE=0 / 00 / 00#4#IF`` ~165 ms
+        after TX — either before a ~2 s command-session NACK or shortly after an immediate empty
+        ACK (``_empty_reply=True`` on MH202, MH201, L4686SDK). Responsive standalone sensors
+        increment ``_readings`` within the window and continue polling on schedule, whereas
+        unanswered/offline addresses pause polling until reconnect, failover, or a passive report.
+        """
+        if self._has_been_removed:
+            return
+        if not written.cancelled():
+            if getattr(written, "_empty_reply", False) is True and self._readings == readings_before:
+                handle: asyncio.TimerHandle
+
+                def _on_timeout() -> None:
+                    if handle in self._empty_ack_refusal_handles:
+                        self._empty_ack_refusal_handles.remove(handle)
+                    self._latch_refusal_if_silent(written, readings_before, served_by, asked_on)
+
+                handle = asyncio.get_running_loop().call_later(
+                    RECENT_ACKED_DIMENSION_WINDOW_S + 0.05,
+                    _on_timeout,
+                )
+                self._empty_ack_refusal_handles.append(handle)
+            return
+        if not (
+            getattr(written, "_gateway_nack", False) is True
+            or getattr(written, "_command_timeout", False) is True
+        ):
+            return
+        self._latch_refusal_if_silent(written, readings_before, served_by, asked_on)
 
     @callback
     def handle_event(self, message: OWNLightingEvent) -> None:
@@ -2525,7 +2820,13 @@ class MyHOMEIlluminanceSensor(MyHOMESensorEntity):
             self._gateway_handler.log_id,
             message.human_readable_log,
         )
+        self._cancel_empty_ack_refusal_timers()
         self._attr_native_value = message.illuminance
+        self._readings += 1
+        self._bus_state_complete = True
+        self._fallback_read_refused = False
+        if not message_is_broadcast_where(message):
+            self._last_push_at = time.monotonic()
         self._publish_state()
         return None
 

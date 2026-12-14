@@ -48,6 +48,7 @@ from .gateway_confirm import LightEchoWatchdog
 from .gateway_events import GatewayEventDispatcher
 from .gateway_resync import LightingResyncManager
 from .gateway_sessions import (
+    _UNSET_INTERFACE,
     COMMAND_SESSION_IDLE_TIMEOUT,
     EVENT_INACTIVITY_TIMEOUT,
     EVENT_READY_TIMEOUT,
@@ -544,6 +545,13 @@ WHO18_ACTUATOR_COMMANDS_REFUSED = frozenset({"F450", "F453", "H4684", "MH200"})
 WHO2_DIM10_REQUEST_SUPPORTED = frozenset(
     {"3488", "F454", "F459", "F460", "F461", "L4686SDK", "MH201", "MH202", "MYHOMESERVER1"}
 )
+# Gateways confirmed across all 16 emulated targets in own-firmware-oracle
+# (who1-motion-detector and who1-standalone-illuminance, own-firmware-oracle#118 /
+# MyHOME#1096) to drop WHO=1 DIMENSION 6 illuminance reads (*#1*<WHERE>*6##) with
+# reply=nack and verdict=silent on both local and F422-routed (#4#IF) addresses.
+# All 13 other emulated gateways (3488, F453, F453AV, F454, F455, F459, F460, F461,
+# L4686SDK, MH200N, MH201, MH202, MyHomeServer1) forward D1 <ADDR> <SUBBUS> 43 10.
+ILLUMINANCE_REQUEST_REFUSED = frozenset({"F450", "H4684", "MH200"})
 # The models the tables know, longest first so ``MH200N`` is not read as ``MH200``.
 _ZONE_REQUEST_MODELS = sorted(
     KNOWN_GATEWAY_MODELS | ACTUATOR_REQUEST_REFUSED | HUMIDITY_REQUEST_REFUSED | set(ALL_ZONE_REQUESTS)
@@ -553,6 +561,7 @@ _ZONE_REQUEST_MODELS = sorted(
     | WHO14_COMMANDS_REFUSED
     | WHO18_ACTUATOR_COMMANDS_REFUSED
     | WHO2_DIM10_REQUEST_SUPPORTED
+    | ILLUMINANCE_REQUEST_REFUSED
     | COVER_PRE_MOVE_STOP_EMITTED
     | COVER_PRE_MOVE_STOP_OMITTED,
     key=len,
@@ -1116,6 +1125,13 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             return self
         return self._delegated_target(probe) or self._failover_target(probe) or self
 
+    def _who1_target(self) -> MyHOMEGatewayHandler:
+        """The gateway a WHO 1 status request goes through, the way ``send_status_request`` routes it."""
+        probe = OWNCommand.parse("*#1*0##")
+        if probe is None:  # pragma: no cover - a fixed, well-formed frame
+            return self
+        return self._delegated_target(probe) or self._failover_target(probe) or self
+
     @property
     def actuator_request_refused(self) -> bool:
         """Whether this gateway drops the zone actuator request (``*#4*Z*20##``).
@@ -1450,6 +1466,11 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         if not self._profile_supports_who_tx(16):
             return True
         return self._model_key in SOUND_STATUS_REQUEST_REFUSED
+
+    @property
+    def illuminance_request_refused(self) -> bool:
+        """Whether this gateway drops WHO 1 illuminance reads (``*#1*<WHERE>*6##``) before the bus."""
+        return self._who1_target()._model_key in ILLUMINANCE_REQUEST_REFUSED
 
     @property
     def _own_supports_who14_commands(self) -> bool:
@@ -2809,20 +2830,29 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             pools.append(getattr(self._get_standby_gateway(), "_command_pool", None))
         return any(sent is message for pool in pools for sent in getattr(pool, "_in_flight_messages", ()))
 
-    def claim_in_flight_dimension_where(self, who: int, dimension: int) -> str | None:
-        """Claim the sole point-to-point WHERE with an in-flight dimension request (#777)."""
+    def claim_in_flight_dimension_where(
+        self,
+        who: int,
+        dimension: int,
+        *,
+        interface: Any = _UNSET_INTERFACE,
+    ) -> str | None:
+        """Claim the sole point-to-point WHERE with an in-flight dimension request (#777, #1096)."""
+        pool = self._command_pool
         if who not in (13, 1013) and who in self.delegated_away_whos:
             sec = self._get_secondary_for_who(who)
             if sec is not None and sec.is_connected and peer_handles_who_tx(sec, int(who)):
-                return sec._command_pool.claim_in_flight_dimension_where(who, dimension)
-        if who not in (13, 1013) and not self.is_connected:
+                pool = sec._command_pool
+        elif who not in (13, 1013) and not self.is_connected:
             standby = self._get_standby_gateway()
             tx_check = defined_callable(
                 standby, "_profile_supports_who_tx", "_profile_supports_who"
             )
             if standby is not None and standby.is_connected and (tx_check is None or tx_check(int(who))):
-                return standby._command_pool.claim_in_flight_dimension_where(who, dimension)
-        return self._command_pool.claim_in_flight_dimension_where(who, dimension)
+                pool = standby._command_pool
+        if interface is _UNSET_INTERFACE:
+            return pool.claim_in_flight_dimension_where(who, dimension)
+        return pool.claim_in_flight_dimension_where(who, dimension, interface=interface)
 
     def _known_light_areas(self) -> list[str]:
         """Return list of known light areas."""

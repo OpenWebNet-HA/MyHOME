@@ -1032,11 +1032,39 @@ binary_sensor_schema = MyHomeDeviceSchema(
     }
 )
 
+def _validate_sensor_entry(device: dict[str, typing.Any]) -> dict[str, typing.Any]:
+    """Validate sensor WHERE and optional F422 bus interface routing (inline or ``interface:``)."""
+    raw_where = str(device[CONF_WHERE])
+    inline_iface: str | None = None
+    if BUS_ROUTING in raw_where:
+        base, _, tail = raw_where.partition(BUS_ROUTING)
+        if not base or "#" in base or "#" in tail:
+            raise Invalid(
+                f"Invalid WHERE {raw_where}, it must be '<digits>' or '<digits>#4#<interface>'."
+            )
+        raw_where = SpecialWhere()(base)  # type: ignore[no-untyped-call]
+        inline_iface = BusInterface()(tail)  # type: ignore[no-untyped-call]
+    else:
+        raw_where = SpecialWhere()(raw_where)  # type: ignore[no-untyped-call]
+
+    explicit_iface = device.get(CONF_BUS_INTERFACE)
+    if inline_iface is not None:
+        if explicit_iface is not None and explicit_iface != inline_iface:
+            raise Invalid(
+                f"Conflicting bus interface between where '{device[CONF_WHERE]}' and interface '{explicit_iface}'."
+            )
+        device[CONF_BUS_INTERFACE] = inline_iface
+
+    device[CONF_WHERE] = raw_where
+    return device
+
+
 sensor_schema = MyHomeSensorSchema(
     {
-        Required(str): {
+        Required(str): All({
             Optional(CONF_WHO): All(Coerce(str), In(["1", "4", "18"])),
-            Required(CONF_WHERE): All(Coerce(str), SpecialWhere()),  # type: ignore
+            Required(CONF_WHERE): Coerce(str),
+            Optional(CONF_BUS_INTERFACE): All(Coerce(str), BusInterface()),  # type: ignore[no-untyped-call]
             Required(CONF_NAME): str,
             Required(CONF_DEVICE_CLASS): In(
                 [
@@ -1048,7 +1076,7 @@ sensor_schema = MyHomeSensorSchema(
             ),
             Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): str,
             Optional(CONF_DEVICE_MODEL): Coerce(str),
-        }
+        }, _validate_sensor_entry)
     }
 )
 
