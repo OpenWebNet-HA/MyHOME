@@ -266,6 +266,7 @@ async def test_play_media_success_and_wake_off_decoder(hass, player, mock_gatewa
     mock_pool = MagicMock(spec=DecoderPool)
     mock_pool.is_configured = True
     mock_pool.claim = AsyncMock(return_value=("media_player.squeezelite_1", 1))
+    mock_pool.owned_decoder.return_value = "media_player.squeezelite_1"
     _set_pool(player, mock_pool)
 
     hass.states.async_set("media_player.squeezelite_1", MediaPlayerState.OFF)
@@ -305,6 +306,7 @@ async def test_play_media_failure_releases_decoder(hass, player, mock_gateway):
     mock_pool = MagicMock(spec=DecoderPool)
     mock_pool.is_configured = True
     mock_pool.claim = AsyncMock(return_value=("media_player.squeezelite_1", 1))
+    mock_pool.owned_decoder.return_value = "media_player.squeezelite_1"
     mock_pool.release = AsyncMock()
     _set_pool(player, mock_pool)
 
@@ -797,6 +799,7 @@ async def test_play_media_decoder_fails_to_wake_warning(hass, player, mock_gatew
     mock_pool = MagicMock(spec=DecoderPool)
     mock_pool.is_configured = True
     mock_pool.claim = AsyncMock(return_value=("media_player.squeezelite_1", 1))
+    mock_pool.owned_decoder.return_value = "media_player.squeezelite_1"
     mock_pool.release = AsyncMock()
     _set_pool(player, mock_pool)
 
@@ -920,6 +923,7 @@ async def test_play_media_routes_to_the_claimed_decoder(hass, player, mock_gatew
     pool = MagicMock()
     pool.is_configured = True
     pool.claim = AsyncMock(return_value=("media_player.squeezelite_1", 1))
+    pool.owned_decoder = MagicMock(return_value="media_player.squeezelite_1")
     pool.get_pre_gain = MagicMock(return_value=0)
     _set_pool(player, pool)
     hass.states.async_set("media_player.squeezelite_1", MediaPlayerState.IDLE)
@@ -939,6 +943,7 @@ async def test_pool_claim_prefers_the_default_source(hass, player, mock_gateway)
     pool = MagicMock()
     pool.is_configured = True
     pool.claim = AsyncMock(return_value=("media_player.cambridge_2", 2))
+    pool.owned_decoder = MagicMock(return_value="media_player.cambridge_2")
     _set_pool(player, pool)
     hass.states.async_set("media_player.cambridge_2", MediaPlayerState.IDLE)
 
@@ -953,6 +958,7 @@ def _streaming_pool(decoder="media_player.squeezelite_1", source=1):
     pool = MagicMock()
     pool.is_configured = True
     pool.claim = AsyncMock(return_value=(decoder, source))
+    pool.owned_decoder = MagicMock(return_value=decoder)
     pool.get_pre_gain = MagicMock(return_value=0)
     pool.environment_owner = MagicMock(return_value=None)
     return pool
@@ -4457,6 +4463,7 @@ async def _setup_streaming_environment(hass, mock_gateway, options=None):
     zone36 = _create_test_zone(hass, mock_gateway, runtime, "36", "media_player.audio_zone_36")
     zone36._options = lambda: dict(base_options)
     zone36._gateway_handler.config_entry.options = dict(base_options)
+    zone36._mark_status_seen()  # initial startup sweep already confirmed zone36 OFF
     zone36._track_decoders()
 
     return runtime, pool, leader, zone36
@@ -4605,6 +4612,7 @@ async def test_delayed_stream_start_auto_joins_pre_activated_zone(hass, mock_gat
     zone36 = _create_test_zone(hass, mock_gateway, runtime, "36", "media_player.audio_zone_36")
     zone36._options = lambda: dict(base_options)
     zone36._gateway_handler.config_entry.options = dict(base_options)
+    zone36._mark_status_seen()
     zone36._track_decoders()
 
     zone36.handle_event(OWNSoundEvent.parse("*16*3*36##"))
@@ -7718,6 +7726,7 @@ async def test_auto_join_epoch_guard_blocks_preexisting_on_and_preserves_wall_bu
     for z in (leader, keuken, badkamer):
         z._options = lambda: dict(opts)
         z._gateway_handler.config_entry.options = dict(opts)
+        z._mark_status_seen()
         z._track_decoders()
 
     # 1. Keuken was turned ON BEFORE leader claimed the decoder (e.g. earlier intercom / wall press)
@@ -8065,6 +8074,7 @@ async def test_auto_join_blocked_on_same_source_rebroadcast_and_status_poll_whil
         z._track_decoders()
 
     # Pre-existing ON zone_22 on Source 2 BEFORE zone_35 claims the decoder
+    z22._mark_status_seen()
     z22._attr_source = "Cambridge"
     z22.handle_event(OWNSoundEvent.parse("*16*3*22##"))
     await hass.async_block_till_done()
@@ -8399,6 +8409,9 @@ async def test_decoder_media_properties_mirroring_and_off_guard(hass, mock_gatew
         "media_player.squeezelite_1",
         MediaPlayerState.PLAYING,
         {
+            "media_title": "Time",
+            "media_artist": "Pink Floyd",
+            "media_album_name": "The Dark Side of the Moon",
             "media_content_id": "http://ma:8097/stream/abc.flac",
             "media_content_type": MediaType.MUSIC,
             "media_duration": 245.8,
@@ -8408,10 +8421,13 @@ async def test_decoder_media_properties_mirroring_and_off_guard(hass, mock_gatew
         },
     )
 
-    # Zone OFF -> all 6 mirrored properties return None (including entity_picture, Gap #7)
+    # Zone OFF -> all 9 mirrored properties return None (including title/artist/album & entity_picture)
     z21._attr_state = MediaPlayerState.OFF
     assert z21.state == MediaPlayerState.OFF
     assert z21._should_mirror_decoder_media() is False
+    assert z21.media_title is None
+    assert z21.media_artist is None
+    assert z21.media_album_name is None
     assert z21.media_content_id is None
     assert z21.media_content_type is None
     assert z21.media_duration is None
@@ -8419,9 +8435,12 @@ async def test_decoder_media_properties_mirroring_and_off_guard(hass, mock_gatew
     assert z21.media_position_updated_at is None
     assert z21.entity_picture is None
 
-    # Zone ON -> mirrors all 6 properties cleanly with UTC normalization and int coercion
+    # Zone ON -> mirrors all 9 properties cleanly with UTC normalization and int coercion
     z21._attr_state = MediaPlayerState.ON
     assert z21._should_mirror_decoder_media() is True
+    assert z21.media_title == "Time"
+    assert z21.media_artist == "Pink Floyd"
+    assert z21.media_album_name == "The Dark Side of the Moon"
     assert z21.media_content_id == "http://ma:8097/stream/abc.flac"
     assert z21.media_content_type == MediaType.MUSIC
     assert z21.media_duration == 245
@@ -8431,6 +8450,19 @@ async def test_decoder_media_properties_mirroring_and_off_guard(hass, mock_gatew
     assert z21.media_position_updated_at == expected_utc
     assert z21.media_position_updated_at.tzinfo == UTC
     assert z21.entity_picture == "/api/media_player_proxy/media_player.squeezelite_1?token=abc"
+
+    # Subclass / hook override (_should_mirror_decoder_media() -> False while PLAYING, e.g. #1079)
+    with patch.object(z21, "_should_mirror_decoder_media", return_value=False):
+        assert z21.state == MediaPlayerState.PLAYING
+        assert z21.media_title is None
+        assert z21.media_artist is None
+        assert z21.media_album_name is None
+        assert z21.media_content_id is None
+        assert z21.media_content_type is None
+        assert z21.media_duration is None
+        assert z21.media_position is None
+        assert z21.media_position_updated_at is None
+        assert z21.entity_picture is None
 
     # ISO string tz-aware timestamp + radio content type + zero position + int duration
     hass.states.async_set(
@@ -8718,4 +8750,390 @@ async def test_play_media_resolves_media_source_uri_and_releases_on_error(hass, 
     assert mock_call.call_args.args[2]["media_content_type"] == "music"
 
 
+@pytest.mark.asyncio
+async def test_play_media_and_media_play_recheck_ownership_after_step2_and_turn_on_failure(
+    hass, mock_gateway
+):
+    """PR #1078 Round-4 High #1: stale/turned-off play_media & media_play never wake or hijack decoder."""
+    from homeassistant.components.media_source.models import PlayMedia
+
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    pool = DecoderPool(hass, {"media_player.dec1": 2})
+    runtime.decoder_pool = pool
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+
+    opts = {
+        CONF_SOURCE_NAME.format(1): "Radio",
+        CONF_SOURCE_NAME.format(2): "Cambridge",
+    }
+    mock_gateway.config_entry = MagicMock(options=dict(opts))
+
+    def _mk(where: str, eid: str) -> MyHOMEMediaPlayer:
+        z = _create_test_zone(hass, mock_gateway, runtime, where, eid)
+        z._options = lambda: dict(opts)
+        z._gateway_handler.config_entry.options = dict(opts)
+        z._mark_status_seen()
+        return z
+
+    z35 = _mk("35", "media_player.z35")
+    z22 = _mk("22", "media_player.z22")
+    z17 = _mk("17", "media_player.z17")
+
+    # 1a. async_turn_off() + another zone claiming dec1 while Task 1 awaits stray OFF future in Step 2
+    z22._attr_state = MediaPlayerState.ON
+    z22._attr_source = "Cambridge"
+    stray_fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    stray_sent = asyncio.Event()
+
+    async def _send_hold_stray(cmd):
+        if str(cmd) == "*16*13*22##":
+            stray_sent.set()
+            return stray_fut
+        return None
+
+    mock_gateway.send = AsyncMock(side_effect=_send_hold_stray)
+    played_calls: list[dict[str, object]] = []
+
+    async def _record_service(domain, service, data=None, **kwargs):
+        if service == "play_media":
+            played_calls.append(dict(data or {}))
+
+    with patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_record_service):
+        t_stale = asyncio.create_task(
+            z35.async_play_media("music", "http://example.invalid/trackA.flac")
+        )
+        await stray_sent.wait()
+        await asyncio.sleep(0)
+
+        # User turns z35 OFF while t_stale is suspended in Step 2, and z17 claims dec1 next
+        await z35.async_turn_off()
+        assert z35._attr_state == MediaPlayerState.OFF
+        assert pool.owned_decoder(z35.entity_id) is None
+
+        await z17.async_play_media("music", "http://example.invalid/z17_track.flac")
+        assert pool.owned_decoder(z17.entity_id) == "media_player.dec1"
+
+        # Now stray OFF future resolves -> t_stale MUST abort without waking z35 or hijacking dec1
+        stray_fut.set_result(1.0)
+        await t_stale
+
+    assert z35._attr_state == MediaPlayerState.OFF
+    assert z35._active_decoder is None
+    assert pool.owned_decoder(z17.entity_id) == "media_player.dec1"
+    assert [c["media_content_id"] for c in played_calls] == ["http://example.invalid/z17_track.flac"]
+    sent_frames = [str(c.args[0]) for c in mock_gateway.send.call_args_list]
+    assert "*16*3*35##" not in sent_frames
+    assert "*16*3*132##" not in sent_frames
+
+    # Clean up z17 before next scenario
+    mock_gateway.send = AsyncMock(return_value=None)
+    await z17.async_turn_off()
+    played_calls.clear()
+
+    # 1b. Newer play_media("trackB") during media_source.async_resolve_media() of "trackA"
+    resolve_entered = asyncio.Event()
+    resolve_release = asyncio.Event()
+
+    async def _slow_resolve(_hass, _media_id, _target):
+        resolve_entered.set()
+        await resolve_release.wait()
+        return PlayMedia(url="http://example.invalid/trackA.mp3", mime_type="audio/mpeg")
+
+    with (
+        patch(
+            "custom_components.myhome.media_player.media_source.async_resolve_media",
+            side_effect=_slow_resolve,
+        ),
+        patch(
+            "custom_components.myhome.media_player.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_record_service),
+    ):
+        t_track_a = asyncio.create_task(
+            z35.async_play_media("music", "media-source://media_source/local/trackA.mp3")
+        )
+        await resolve_entered.wait()
+        # Newer play_media("trackB") bumps _claim_gen and plays trackB
+        await z35.async_play_media("music", "http://example.invalid/trackB.flac")
+        resolve_release.set()
+        await t_track_a
+
+    assert [c["media_content_id"] for c in played_calls] == ["http://example.invalid/trackB.flac"]
+    assert z35._active_decoder == "media_player.dec1"
+
+    # 1c. Ownership lost during Step 2 decoder wake poll aborts immediately without timeout error
+    await z35.async_turn_off()
+    played_calls.clear()
+    hass.states.async_set("media_player.dec1", MediaPlayerState.OFF)
+    poll_entered = asyncio.Event()
+    poll_release = asyncio.Event()
+
+    async def _pause_first_poll(_secs):
+        poll_entered.set()
+        await poll_release.wait()
+
+    with (
+        patch("custom_components.myhome.media_player.asyncio.sleep", side_effect=_pause_first_poll),
+        patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_record_service),
+    ):
+        t_wake_stale = asyncio.create_task(
+            z35.async_play_media("music", "http://example.invalid/wake_stale.flac")
+        )
+        await poll_entered.wait()
+        await z35.async_turn_off()
+        poll_release.set()
+        await t_wake_stale
+
+    assert z35._attr_state == MediaPlayerState.OFF
+    assert z35._active_decoder is None
+    assert played_calls == []
+
+    # 1d. turn_on service failure in Step 2 releases decoder claim cleanly
+    hass.states.async_set("media_player.dec1", MediaPlayerState.OFF)
+
+    async def _fail_turn_on(domain, service, data=None, **kwargs):
+        if service == "turn_on":
+            raise RuntimeError("decoder offline")
+
+    with patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_fail_turn_on):
+        with pytest.raises(RuntimeError, match="decoder offline"):
+            await z35.async_play_media("music", "http://example.invalid/turn_on_fail.flac")
+
+    assert z35._active_decoder is None
+    assert pool.owned_decoder(z35.entity_id) is None
+
+    # 1e. _turning_off set during Step 3 wake/route aborts cleanly before Step 4 play_media
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    played_calls.clear()
+
+    async def _set_turning_off_on_route(cmd):
+        if str(cmd) == "*16*3*132##":
+            z35._turning_off = True
+        return None
+
+    mock_gateway.send = AsyncMock(side_effect=_set_turning_off_on_route)
+    with patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_record_service):
+        await z35.async_play_media("music", "http://example.invalid/mid_step3.flac")
+
+    assert played_calls == []
+    z35._turning_off = False
+    mock_gateway.send = AsyncMock(return_value=None)
+    await z35.async_turn_off()
+
+    # 1f. async_media_play() loses ownership while awaiting stray OFF future -> aborts cleanly
+    await pool.claim(z35.entity_id, preferred_source=2, environment="3")
+    z35._active_decoder = "media_player.dec1"
+    z35._attr_state = MediaPlayerState.OFF
+    z35._parked = True
+    z22._attr_state = MediaPlayerState.ON
+    z22._attr_source = "Cambridge"
+
+    mp_stray_fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    mp_stray_sent = asyncio.Event()
+
+    async def _send_hold_mp_stray(cmd):
+        if str(cmd) == "*16*13*22##":
+            mp_stray_sent.set()
+            return mp_stray_fut
+        return None
+
+    mock_gateway.send = AsyncMock(side_effect=_send_hold_mp_stray)
+    mp_services: list[str] = []
+
+    async def _record_mp_service(domain, service, data=None, **kwargs):
+        mp_services.append(service)
+
+    with patch("homeassistant.core.ServiceRegistry.async_call", side_effect=_record_mp_service):
+        t_resume = asyncio.create_task(z35.async_media_play())
+        await mp_stray_sent.wait()
+        await asyncio.sleep(0)
+
+        # User turns z35 OFF while async_media_play() is awaiting stray OFF confirmation
+        await z35.async_turn_off()
+        mp_stray_fut.set_result(1.0)
+        await t_resume
+
+    assert z35._attr_state == MediaPlayerState.OFF
+    assert z35._parked is False
+    assert "media_play" not in mp_services
+    sent_mp = [str(c.args[0]) for c in mock_gateway.send.call_args_list]
+    assert "*16*3*35##" not in sent_mp
+
+    # 1g. _still_authorized() in _async_silence_stray_zones_on_source aborts when _turning_off is True
+    await pool.claim(z35.entity_id, preferred_source=2, environment="3")
+    z35._active_decoder = "media_player.dec1"
+    z22._attr_state = MediaPlayerState.ON
+    z22._attr_source = "Cambridge"
+    mock_gateway.send = AsyncMock(return_value=None)
+    z35._turning_off = True
+    await z35._async_silence_stray_zones_on_source(pool, "media_player.dec1", 2, route=True)
+    z35._turning_off = False
+    assert z22._attr_state == MediaPlayerState.ON
+    mock_gateway.send.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_startup_status_sweep_does_not_auto_join_restored_stream(hass, mock_gateway):
+    """PR #1078 Round-4 Medium #2: initial startup *16*3*<WHERE>## must not auto-join restored streams."""
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    pool = DecoderPool(hass, {"media_player.dec": 2})
+    runtime.decoder_pool = pool
+
+    # Restored streaming session on z35 (marks claim_seq(dec) = 1 and adds z35 to _unconfirmed)
+    pool.restore({"assignments": {"media_player.dec": "media_player.z35"}})
+    assert pool.claim_seq("media_player.dec") == 1
+    assert pool.has_unconfirmed is True
+    hass.states.async_set("media_player.dec", MediaPlayerState.PLAYING)
+
+    opts = {
+        CONF_SOURCE_NAME.format(1): "Radio",
+        CONF_SOURCE_NAME.format(2): "Cambridge",
+        CONF_SOURCE_DEFAULTS: {"2": 2, "3": 2},
+    }
+    mock_gateway.config_entry = MagicMock(options=dict(opts))
+
+    def _mk(where: str, eid: str) -> MyHOMEMediaPlayer:
+        z = _create_test_zone(hass, mock_gateway, runtime, where, eid)
+        z._options = lambda: dict(opts)
+        z._gateway_handler.config_entry.options = dict(opts)
+        z._track_decoders()
+        return z
+
+    z35 = _mk("35", "media_player.z35")
+    z22 = _mk("22", "media_player.z22")
+    z23 = _mk("23", "media_player.z23")
+    z24 = _mk("24", "media_player.z24")
+    z25 = _mk("25", "media_player.z25")
+
+    # 1. Pre-existing ON room z22 reports during startup sweep while pool.has_unconfirmed is True
+    assert z22._status_seen is False
+    z22.handle_event(OWNSoundEvent.parse("*16*3*22##"))
+    await hass.async_block_till_done()
+    assert z22._attr_state == MediaPlayerState.ON
+    assert z22._status_seen is True
+    assert z22._bus_wake_seq == 0
+    assert pool.get_leader(z22.entity_id) is None
+
+    # 2. Restored leader z35 reports ON -> pool.has_unconfirmed becomes False
+    z35.handle_event(OWNSoundEvent.parse("*16*3*35##"))
+    await hass.async_block_till_done()
+    assert z35._active_decoder == "media_player.dec"
+    assert pool.has_unconfirmed is False
+
+    # 3. Another pre-existing ON room z23 reports later in the SAME startup sweep (_status_seen=False)
+    assert z23._status_seen is False
+    z23.handle_event(OWNSoundEvent.parse("*16*3*23##"))
+    await hass.async_block_till_done()
+    assert z23._attr_state == MediaPlayerState.ON
+    assert z23._status_seen is True
+    assert z23._bus_wake_seq == 0
+    assert pool.get_leader(z23.entity_id) is None
+
+    # 4. Subsequent decoder IDLE -> PLAYING transition still does NOT auto-join z22 or z23
+    hass.states.async_set("media_player.dec", MediaPlayerState.IDLE)
+    old_st = hass.states.get("media_player.dec")
+    hass.states.async_set("media_player.dec", MediaPlayerState.PLAYING)
+    new_st = hass.states.get("media_player.dec")
+    play_evt = Event(
+        "state_changed",
+        EventStateChangedData(entity_id="media_player.dec", old_state=old_st, new_state=new_st),
+    )
+    z22._async_decoder_state_changed(play_evt)
+    z23._async_decoder_state_changed(play_evt)
+    await hass.async_block_till_done()
+    assert pool.get_leader(z22.entity_id) is None
+    assert pool.get_leader(z23.entity_id) is None
+
+    # 5. Positive control (#579): physical volume-up rocker (*16*1001*24##) IS always physical
+    assert z24._status_seen is False
+    z24.handle_event(OWNSoundEvent.parse("*16*1001*24##"))
+    await hass.async_block_till_done()
+    assert z24._bus_wake_seq > pool.claim_seq("media_player.dec")
+    assert pool.get_leader(z24.entity_id) == z35.entity_id
+
+    # 6. Positive control (#579): zone confirmed OFF at startup (*16*13*25##), then wall ON (*16*3*25##)
+    z25.handle_event(OWNSoundEvent.parse("*16*13*25##"))
+    await hass.async_block_till_done()
+    assert z25._status_seen is True
+    z25.handle_event(OWNSoundEvent.parse("*16*3*25##"))
+    await hass.async_block_till_done()
+    assert z25._bus_wake_seq > pool.claim_seq("media_player.dec")
+    assert pool.get_leader(z25.entity_id) == z35.entity_id
+
+    for z in (z35, z22, z23, z24, z25):
+        z._cancel_auto_off()
+        z._cancel_pending_off()
+
+
+@pytest.mark.asyncio
+async def test_decoders_refusing_skips_companionless_incompatible_for_media_source_uri(
+    hass, mock_gateway
+):
+    """PR #1078 Round-4 Low #4: media-source:// skips companionless stream-incompatible decoders."""
+    from homeassistant.components.media_source.models import PlayMedia
+    from homeassistant.helpers import entity_registry as er
+
+    ent_reg = er.async_get(hass)
+    ent_reg.async_get_or_create(
+        "media_player", "cambridge_audio", "cxn_ms_refuse_uid", suggested_object_id="cxn_ref"
+    )
+    ent_reg.async_get_or_create(
+        "media_player", "dlna_dmr", "dlna_ms_refuse_uid", suggested_object_id="dlna_ref"
+    )
+
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    pool = DecoderPool(
+        hass,
+        {"media_player.cxn_ref": 1, "media_player.dlna_ref": 2},
+        stream_incompatible={"media_player.cxn_ref"},
+    )
+    runtime.decoder_pool = pool
+    hass.states.async_set("media_player.cxn_ref", MediaPlayerState.IDLE)
+    hass.states.async_set("media_player.dlna_ref", MediaPlayerState.IDLE)
+
+    z11 = _create_test_zone(hass, mock_gateway, runtime, "11", "media_player.zone11_ref")
+    z22 = _create_test_zone(hass, mock_gateway, runtime, "22", "media_player.zone22_ref")
+
+    # 1. media-source:// with media_type="internet_radio" skips companionless cambridge_audio -> claims dlna
+    resolved = PlayMedia(url="/media/local/station.mp3", mime_type="audio/mpeg")
+    with (
+        patch(
+            "custom_components.myhome.media_player.media_source.async_resolve_media",
+            new_callable=AsyncMock,
+            return_value=resolved,
+        ),
+        patch(
+            "custom_components.myhome.media_player.async_process_play_media_url",
+            return_value="http://192.168.1.10:8123/media/local/station.mp3",
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock) as mock_call,
+    ):
+        await z11.async_play_media(
+            "internet_radio", "media-source://media_source/local/station.mp3"
+        )
+
+    assert z11._active_decoder == "media_player.dlna_ref"
+    assert mock_call.call_args.args[2]["entity_id"] == "media_player.dlna_ref"
+
+    # 2. Direct non-media-source internet_radio URL still claims companionless cambridge_audio
+    with patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock) as mock_call:
+        await z22.async_play_media("internet_radio", "http://radio.example/stream.mp3")
+
+    assert z22._active_decoder == "media_player.cxn_ref"
+    assert mock_call.call_args.args[2]["entity_id"] == "media_player.cxn_ref"
+
+    # 3. Only companionless cambridge_audio configured -> media-source:// raises incompatible error
+    only_cxn_pool = DecoderPool(
+        hass,
+        {"media_player.cxn_ref": 1},
+        stream_incompatible={"media_player.cxn_ref"},
+    )
+    runtime.decoder_pool = only_cxn_pool
+    z33 = _create_test_zone(hass, mock_gateway, runtime, "33", "media_player.zone33_ref")
+    with pytest.raises(HomeAssistantError) as exc_info:
+        await z33.async_play_media(
+            "internet_radio", "media-source://media_source/local/station.mp3"
+        )
+    assert exc_info.value.translation_key == "decoder_incompatible_platform"
 

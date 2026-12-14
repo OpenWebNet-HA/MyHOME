@@ -77,6 +77,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                 zone._parked = False
                 zone._wake_pending = False
                 zone._active_decoder = None
+                zone._claim_gen += 1
                 zone._cancel_auto_off()
                 if not was_parked and zone._attr_state == MediaPlayerState.ON:
                     reconciled_on.add(zone.entity_id)
@@ -184,6 +185,8 @@ class ZoneGroupLayer(ZoneDecoderLayer):
             return
 
         def _still_authorized() -> bool:
+            if self._turning_off or self._dropping_decoder:
+                return False
             if decoder_id is not None and pool.owned_decoder(self.entity_id) != decoder_id:
                 return False
             return claim_gen is None or self._claim_gen == claim_gen
@@ -257,6 +260,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                     zone._parked = False
                     zone._wake_pending = False
                     zone._active_decoder = None
+                    zone._claim_gen += 1
                     zone._bus_wake_seq = 0
                     zone_env = zone._matrix_environment()
                     if zone_env is not None:
@@ -418,6 +422,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
             for member_id in change.joined:
                 member_ent = runtime.media_players[member_id]
                 member_ent._active_decoder = None
+                member_ent._claim_gen += 1
                 member_ent._cancel_pending_off()
                 member_ent._cancel_auto_off()
 
@@ -532,6 +537,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
             return
         if new_leader_ent:
             new_leader_ent._active_decoder = result[0]
+            new_leader_ent._claim_gen += 1
             await new_leader_ent._async_apply_decoder_feed_volume(
                 result[0], suppress_errors=True
             )
@@ -545,6 +551,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         self._parked = False
         self._wake_pending = False
         self._active_decoder = None
+        self._claim_gen += 1
         self._bus_wake_seq = 0
         if not from_bus:
             await self._gateway_handler.send(OWNSoundCommand.turn_off(self._where))
@@ -846,10 +853,12 @@ class ZoneGroupLayer(ZoneDecoderLayer):
             result = await pool.transfer_leadership(self.entity_id, new_leader_id)
             if result and new_leader_ent:
                 new_leader_ent._active_decoder = result[0]
+                new_leader_ent._claim_gen += 1
                 new_leader_ent._cancel_pending_off()
                 new_leader_ent._cancel_auto_off()
 
             self._active_decoder = None
+            self._claim_gen += 1
             self._cancel_pending_off()
             self._cancel_auto_off()
             self._parked = False
@@ -875,6 +884,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
             # (and releasing in finally while _dropping_decoder stays True).
             active_dec = self._active_decoder or pool.owned_decoder(self.entity_id)
             self._active_decoder = None
+            self._claim_gen += 1
             self._cancel_pending_off()
             self._cancel_auto_off()
             self._parked = False
@@ -950,6 +960,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
             members = pool.get_members(self.entity_id)
             await pool.release(self.entity_id)
             self._active_decoder = None
+            self._claim_gen += 1
             self.async_write_ha_state()
             for member_id in members:
                 self._write_zone_state(member_id)

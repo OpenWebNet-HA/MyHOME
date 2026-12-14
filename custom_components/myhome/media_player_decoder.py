@@ -7,6 +7,7 @@ import math
 from datetime import datetime
 from typing import Any
 
+from homeassistant.components import media_source
 from homeassistant.components.media_player.const import (
     MediaPlayerEntityFeature,
     MediaPlayerState,
@@ -162,8 +163,11 @@ class ZoneDecoderLayer(ZoneSourceLayer):
             return pool.get_decoder_for_source(source_num)
         return None
 
-    def _decoders_refusing(self, pool: DecoderPool, media_type: str) -> set[str]:
-        """Return the decoders whose integration cannot play media_type."""
+    def _decoders_refusing(
+        self, pool: DecoderPool, media_type: str, media_id: str = ""
+    ) -> set[str]:
+        """Return the decoders whose integration cannot play ``media_type`` / ``media_id``."""
+        is_media_src = bool(media_id) and media_source.is_media_source_id(media_id)
         refusing: set[str] = set()
         for decoder_id in pool.stream_incompatible:
             companion_id = self._streaming_target(decoder_id)
@@ -172,7 +176,7 @@ class ZoneDecoderLayer(ZoneSourceLayer):
             accepted = STREAM_INCOMPATIBLE_PLATFORMS.get(
                 self._decoder_platform(decoder_id) or "", frozenset()
             )
-            if media_type not in accepted:
+            if is_media_src or media_type not in accepted:
                 refusing.add(decoder_id)
         return refusing
 
@@ -427,18 +431,24 @@ class ZoneDecoderLayer(ZoneSourceLayer):
     @property
     def media_title(self) -> str | None:
         """Return the current track title from the active decoder."""
+        if not self._should_mirror_decoder_media():
+            return None
         val = self._get_decoder_attr("media_title")
         return str(val) if val is not None else None
 
     @property
     def media_artist(self) -> str | None:
         """Return the current artist name from the active decoder."""
+        if not self._should_mirror_decoder_media():
+            return None
         val = self._get_decoder_attr("media_artist")
         return str(val) if val is not None else None
 
     @property
     def media_album_name(self) -> str | None:
         """Return the current album name from the active decoder."""
+        if not self._should_mirror_decoder_media():
+            return None
         val = self._get_decoder_attr("media_album_name")
         return str(val) if val is not None else None
 

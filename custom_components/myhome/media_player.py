@@ -563,6 +563,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
             else:
                 await pool.release(self.entity_id)
                 self._active_decoder = None
+                self._claim_gen += 1
                 self._parked = False
                 self._wake_pending = False
             for zone_id in group_peers:
@@ -581,6 +582,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                     zone_ent.async_write_ha_state()
         elif new_entity_id is None:
             self._active_decoder = None
+            self._claim_gen += 1
             self._parked = False
             self._wake_pending = False
         await super().async_will_remove_from_hass()
@@ -685,7 +687,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
             route = self._routing_configured()
             # Decoders whose integration cannot take this media are skipped rather
             # than claimed and failed, so another idle decoder can play it.
-            exclude = self._decoders_refusing(pool, media_type)
+            exclude = self._decoders_refusing(pool, media_type, media_id)
             # Playing on a member takes it out of its group (claim() detaches it);
             # the leader's group_members has to be republished.
             old_leader = pool.get_leader(self.entity_id)
@@ -736,6 +738,15 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
             if media_type not in accepted or media_source.is_media_source_id(media_id):
                 target_decoder = companion_id
 
+        def _claim_still_valid() -> bool:
+            return (
+                self._claim_gen == claim_gen
+                and self._active_decoder == decoder_id
+                and pool.owned_decoder(self.entity_id) == decoder_id
+                and not self._turning_off
+                and not self._dropping_decoder
+            )
+
         # 2. Resolve media-source:// URIs, wake the target decoder (IDLE decoders
         #    are already ready to play), and silence any stray or displaced ON
         #    rooms listening to this matrix source (or sharing a target
@@ -755,15 +766,25 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                         pool, decoder_id=decoder_id, claim_gen=claim_gen
                     )
                     raise
+                if not _claim_still_valid():
+                    return
 
             dec_state = self.hass.states.get(target_decoder)
             if dec_state and dec_state.state == MediaPlayerState.OFF:
-                await self.hass.services.async_call(
-                    "media_player", "turn_on", {"entity_id": target_decoder}
-                )
+                try:
+                    await self.hass.services.async_call(
+                        "media_player", "turn_on", {"entity_id": target_decoder}
+                    )
+                except Exception:
+                    await self._async_release_after_failure(
+                        pool, decoder_id=decoder_id, claim_gen=claim_gen
+                    )
+                    raise
                 # Poll until the decoder wakes up (max 5 seconds)
                 for _ in range(10):
                     await asyncio.sleep(0.5)
+                    if not _claim_still_valid():
+                        return
                     dec_state = self.hass.states.get(target_decoder)
                     if dec_state and dec_state.state != MediaPlayerState.OFF:
                         break
@@ -799,29 +820,35 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                 pool, displaced_on, source_num=source_num
             )
 
-        # 3. Activate the BTicino zone amplifier and route it to the decoder.
+        # 3. Re-validate ownership under _teardown_lock after Step 2 awaits, then
+        #    activate the BTicino zone amplifier and route it to the decoder.
         #
         # The zone has to listen to the input this decoder is wired to,
         # otherwise the stream plays into a room that is listening elsewhere.
         # Unconfigured installations keep trusting the wall-panel routing.
-        await self._async_wake_zone()
-        self.async_write_ha_state()
-        sent: set[str] = set()
-        if route:
-            await self._route_to(source_num, sent)
-        else:
-            self._forget_recent_routing()
-
-        # If this zone is a group leader, wake and route the members too. The
-        # gateway takes ~0.8 s per frame, so this runs next to the stream start
-        # instead of in front of it: the leader is audible right away and the
-        # members join as their frames go out.
         members_task = None
-        if pool and pool.get_members(self.entity_id):
-            members_task = self.hass.async_create_background_task(
-                self._async_wake_members(pool, decoder_id, source_num, route, sent),
-                f"{self.entity_id} wake group members",
-            )
+        async with self._teardown_lock:
+            if not _claim_still_valid():
+                return
+            await self._async_wake_zone()
+            self.async_write_ha_state()
+            sent: set[str] = set()
+            if route:
+                await self._route_to(source_num, sent)
+            else:
+                self._forget_recent_routing()
+            if not _claim_still_valid():
+                return
+
+            # If this zone is a group leader, wake and route the members too. The
+            # gateway takes ~0.8 s per frame, so this runs next to the stream start
+            # instead of in front of it: the leader is audible right away and the
+            # members join as their frames go out.
+            if pool and pool.get_members(self.entity_id):
+                members_task = self.hass.async_create_background_task(
+                    self._async_wake_members(pool, decoder_id, source_num, route, sent),
+                    f"{self.entity_id} wake group members",
+                )
 
         # 4. Forward the stream URL to the target decoder (companion or primary)
         service_data: dict[str, Any] = {
@@ -883,24 +910,41 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         """Resume playback on the active decoder."""
         self._cancel_auto_off()
         pool = self._get_pool()
+        claimed_decoder: str | None = None
+        claim_gen: int | None = None
         if pool is not None:
             leader_id = pool.get_leader(self.entity_id)
             if not (leader_id and leader_id != self.entity_id):
-                decoder_id = self._active_decoder or pool.owned_decoder(self.entity_id)
+                decoder_id = pool.owned_decoder(self.entity_id)
                 source_num = pool.decoder_source(decoder_id) if decoder_id else None
                 if decoder_id and source_num is not None:
+                    claimed_decoder = decoder_id
+                    claim_gen = self._claim_gen
                     pool.mark_claim_epoch(decoder_id)
                     await self._async_silence_stray_zones_on_source(
                         pool,
                         decoder_id,
                         source_num,
                         route=self._routing_configured(),
+                        claim_gen=claim_gen,
                     )
         members_task = None
-        if self._parked:
-            members_task = await self._async_unpark_group()
-        elif self._attr_state == MediaPlayerState.OFF:
-            await self._async_wake_zone()
+        async with self._teardown_lock:
+            if (
+                claimed_decoder is not None
+                and pool is not None
+                and (
+                    self._turning_off
+                    or self._dropping_decoder
+                    or self._claim_gen != claim_gen
+                    or pool.owned_decoder(self.entity_id) != claimed_decoder
+                )
+            ):
+                return
+            if self._parked:
+                members_task = await self._async_unpark_group()
+            elif self._attr_state == MediaPlayerState.OFF:
+                await self._async_wake_zone()
         await self._async_finish_group_wake(members_task, self._forward_to_decoder("media_play"))
         await self._async_apply_decoder_feed_volume(self._effective_decoder, suppress_errors=True)
 
@@ -1013,6 +1057,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                         self._evict_env_routing_recent(env)
                 active_dec = self._active_decoder
                 self._active_decoder = None
+                self._claim_gen += 1
                 self._bus_wake_seq = 0
                 self._attr_state = MediaPlayerState.OFF
                 pool = self._get_pool()
@@ -1336,6 +1381,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                 is_wake_echo=self._is_wake_echo(),
             )
             if transition == PowerTransition.WAKE_ON:
+                was_status_seen = self._status_seen
                 was_off_or_parked = (
                     self._attr_state != MediaPlayerState.ON or self._parked
                 )
@@ -1345,13 +1391,13 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                 self._attr_state = MediaPlayerState.ON
                 physical_activation = not self._turning_off and (
                     is_volume_rocker_up(message)
-                    or (was_off_or_parked and not self._is_wake_echo())
+                    or (was_status_seen and was_off_or_parked and not self._is_wake_echo())
                 )
                 if physical_activation:
                     pool = self._get_pool()
                     if pool is not None:
                         self._bus_wake_seq = pool.next_seq()
-                if not self._status_seen:
+                if not was_status_seen:
                     self._mark_status_seen()
                     self._restore_claim()
                     self._check_stray_at_startup()
