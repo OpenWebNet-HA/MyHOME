@@ -2194,6 +2194,7 @@ async def test_step_b_auto_join_guards_merge_fallback_and_muted_decoder_restore(
     z11._active_decoder = "media_player.dec1"
     z21._attr_state = MediaPlayerState.ON
     z21._attr_source = "Cambridge"
+    z21._bus_wake_seq = pool.next_seq()
     hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING)
 
     # Borrowed decoder guard
@@ -6639,5 +6640,85 @@ async def test_mid_step1_cancel_uniformly_parks_multi_room_paused_unparked_group
     assert pool.get_members("media_player.zone_35") == ["media_player.zone_36"]
 
     for z in (z22, z35, z36):
+        z._cancel_auto_off()
+
+
+@pytest.mark.asyncio
+async def test_async_join_players_co_env_silencing_skips_announcing_zone_and_borrowed_decoder(
+    hass: HomeAssistant,
+) -> None:
+    """Co-env silencing in async_join_players never silences an announcing zone or borrowed decoder."""
+    gw, runtime, pool, _coord = _make_announce_env(hass)
+    opts = {
+        CONF_SOURCE_NAME.format(1): "Radio",
+        CONF_SOURCE_NAME.format(2): "Cambridge",
+    }
+    z35 = _create_test_zone(hass, gw, runtime, "35", "media_player.zone_35")  # Env 3 leader
+    z21 = _create_test_zone(hass, gw, runtime, "21", "media_player.zone_21")  # Env 2 joining
+    z22 = _create_test_zone(hass, gw, runtime, "22", "media_player.zone_22")  # Env 2 announcing
+    z23 = _create_test_zone(hass, gw, runtime, "23", "media_player.zone_23")  # Env 2 non-announcing
+    for z in (z35, z21, z22, z23):
+        z.platform.config_entry.options = opts
+
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    claimed = await pool.claim("media_player.zone_35", preferred_source=2, environment="3")
+    assert claimed == ("media_player.dec1", 2)
+    z35._active_decoder = "media_player.dec1"
+    z35._attr_state = MediaPlayerState.ON
+    z35._attr_source = "Cambridge"
+    hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING)
+
+    z21._attr_state = MediaPlayerState.OFF
+    z22._attr_state = MediaPlayerState.ON
+    z22._attr_source = "Radio"
+    z22._announcing = True
+    z23._attr_state = MediaPlayerState.ON
+    z23._attr_source = "Radio"
+
+    sent_frames: list[str] = []
+
+    async def _record_send(cmd: Any) -> asyncio.Future[Any]:
+        sent_frames.append(str(cmd))
+        return _done_future()
+
+    gw.send = AsyncMock(side_effect=_record_send)
+
+    with (
+        patch("asyncio.sleep", return_value=None),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+    ):
+        await z35.async_join_players(["media_player.zone_21"])
+
+    # Non-announcing co-env z23 is silenced BEFORE routing Env 2 to Source 2;
+    # announcing co-env z22 is NEVER silenced.
+    assert "*16*13*23##" in sent_frames
+    assert "*16*3*122##" in sent_frames
+    assert sent_frames.index("*16*13*23##") < sent_frames.index("*16*3*122##")
+    assert "*16*13*22##" not in sent_frames
+    assert z22._attr_state == MediaPlayerState.ON
+    assert z23._attr_state == MediaPlayerState.OFF
+
+    # Direct _async_silence_stray_zones_on_source(..., only_envs=...) also aborts
+    # immediately when self._announcing is True or decoder is borrowed for announcement.
+    z22._announcing = False
+    z23._attr_state = MediaPlayerState.ON
+    z23._attr_source = "Radio"
+    sent_frames.clear()
+
+    z35._announcing = True
+    await z35._async_silence_stray_zones_on_source(
+        pool, "media_player.dec1", 2, route=True, only_envs={"2"}
+    )
+    assert sent_frames == []
+    z35._announcing = False
+
+    await pool.borrow_for_announcement(preferred_source=2)
+    await z35._async_silence_stray_zones_on_source(
+        pool, "media_player.dec1", 2, route=True, only_envs={"2"}
+    )
+    assert sent_frames == []
+    pool.release_borrowed_decoder("media_player.dec1")
+
+    for z in (z35, z21, z22, z23):
         z._cancel_auto_off()
 
