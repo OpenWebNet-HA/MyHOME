@@ -1013,6 +1013,32 @@ describe("the session kept 10 minutes at most, the last waits and doors", () => 
     });
   }
 
+  // Another tab asked while «Ricomincia» cancels waits for that cancel and goes once it is answered: the wizard then
+  // closes, and «Ricomincia» starts nothing in the moment before (the wizard's own wait is answered first).
+  test("s01 × «Ricomincia» (its cancel on its way), then another tab: once answered nothing starts again, the panel moves on", async () => {
+    const c = await mount(); await STATES.s01(c);
+    const wiz = wizard(c), drawn = [], render = wiz._render.bind(wiz);
+    const release = holdVerbs(c.backend, ["cancel"]), sent = record(c.backend);
+    c.wiz().querySelector('.wiz-actions [data-wiz="start-over"]').click(); await settle();
+    DOORS["another tab"](c); await settle();
+    assert.equal(where(c), "S-01", "the tab waits for the cancel");
+    wiz._render = (...args) => { drawn.push(wiz._local.stage); return render(...args); };
+    release(); await settle(); await settle();
+    assert.deepEqual([sent, where(c)], [["cancel"], "devices"]);
+    assert.equal(drawn.includes("before"), false, "«Prima di iniziare» never drawn on the way out");
+  });
+
+  // A filter that keeps the tab asks it too, but the wizard stays: «Ricomincia» goes on to «Prima di iniziare».
+  test("s01 × «Ricomincia» (its cancel on its way), then a filter that keeps the tab: once answered it starts again", async () => {
+    const c = await mount(); await STATES.s01(c);
+    const release = holdVerbs(c.backend, ["cancel"]), sent = record(c.backend);
+    c.wiz().querySelector('.wiz-actions [data-wiz="start-over"]').click(); await settle();
+    DOORS["a filter"](c); await settle();
+    assert.equal(where(c), "S-01", "the filter waits for the cancel");
+    release(); await settle(); await settle();
+    assert.deepEqual([sent, where(c)], [["cancel"], "A-03"]);
+  });
+
   // What is still open decides whether the wizard keeps its history entry, not what the exit answers.
   test("s01 × «Ricomincia» (its cancel on its way), then the browser's Back: the wizard open on «Prima di iniziare» keeps its history entry", async () => {
     const c = await mount(); await STATES.s01(c);

@@ -2238,7 +2238,8 @@ export class CalibrationWizard {
     const stop = () => this._stopFirst({ close: door === "tab" });
     switch (action) {
       case "none": return null;
-      case "same": return this._exiting;
+      // The panel waits for the exit under way and moves on once it lets go (`_abortDead` lets it go first).
+      case "same": if (door === "tab") this._exitLeaving = true; return this._exiting;
       case "stay": this._navAnswer(false); return null;
       case "close": this._finish(); return null;
       case "stop-close": stop(); this._finish(); return null;
@@ -2602,6 +2603,8 @@ export class CalibrationWizard {
     // Staying: the view's own close after Cancel must not close the wizard. A one-shot flag, not a new generation,
     // so a refused cancel leaves every callback of this gateway alive.
     if (stay) this._staying = gateway;
+    // Whether the panel asked to move on while this exit is under way (`leave`).
+    this._exitLeaving = false;
     // The exit under way until Home Assistant answers the cancel (S-01's «Annulla la misurazione», «Ricomincia»): the ✕
     // and the other ways out do nothing meanwhile, a tab asked waits for it (`same`), the screen keeps drawing.
     const exit = this._sendCancel(gateway, { abort: true });
@@ -2626,6 +2629,10 @@ export class CalibrationWizard {
       return stay ? true : !this._root;
     });
     await this._exiting;
+    // A tab asked meanwhile waits for this exit too, and the panel moves on in its own answer, queued after this one: one
+    // turn more lets it go first, so «Ricomincia» starts nothing in a wizard it closes. A move that keeps the wizard (a
+    // filter that keeps the tab) still starts again.
+    if (this._exitLeaving) await null;
     // Gone, and this wizard still the same one (a tab asked meanwhile closes it: «Ricomincia» then starts nothing).
     return gone && generation === this._generation;
   }
