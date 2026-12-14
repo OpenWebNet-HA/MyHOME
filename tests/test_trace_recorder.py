@@ -8,7 +8,7 @@ import hashlib
 import json
 import os
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -656,10 +656,11 @@ async def test_auto_resume_across_entry_reload_and_daily_rotation(hass: HomeAssi
         gw1.trace_recorder.record_frame(channel="event", direction="rx", raw="*1*0*11##")
 
         # Simulate UTC midnight rollover on Day 2 before HA restart
-        tomorrow = datetime.now(timezone.utc) + timedelta(days=1)
-        with patch("custom_components.myhome.trace_recorder.datetime") as mock_dt:
-            mock_dt.now.return_value = tomorrow
-            mock_dt.fromtimestamp = datetime.fromtimestamp
+        tomorrow = datetime.now(UTC) + timedelta(days=1)
+        with patch(
+            "custom_components.myhome.trace_recorder.dt_util.utcnow",
+            return_value=tomorrow,
+        ):
             gw1.trace_recorder.record_frame(channel="event", direction="rx", raw="*2*1*21##")
 
         day1_last_seq = gw1.trace_recorder._seq
@@ -961,7 +962,7 @@ async def test_helper_and_fallback_branches(tmp_path: Path) -> None:
 
     # Start using loop.run_in_executor fallback + same-second segment collision in _rotate_segment_if_needed
     await rec.async_start(duration_hours=1.0, max_megabytes=5, redact=False)
-    fixed_dt = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
+    fixed_dt = datetime(2026, 11, 29, 12, 0, 0, tzinfo=UTC)
     rec._files_created.append(f"myhome_trace_{rec.gw_tag}_20261129_120000.jsonl.gz")
     rec._files_created.append(f"myhome_trace_{rec.gw_tag}_20261129_120000_2.jsonl.gz")
     rec._current_segment_day = "20261128"
@@ -1715,10 +1716,11 @@ async def test_tight_cap_header_invariant_midnight_collision_and_reconciliation(
     # Restrict max_bytes to exact bytes already written on Day 1 so Day 2 has 0 budget
     recorder._max_bytes = recorder.bytes_written
 
-    tomorrow = datetime.now(timezone.utc) + timedelta(days=1)
-    with patch("custom_components.myhome.trace_recorder.datetime") as mock_dt:
-        mock_dt.now.return_value = tomorrow
-        mock_dt.fromtimestamp = datetime.fromtimestamp
+    tomorrow = datetime.now(UTC) + timedelta(days=1)
+    with patch(
+        "custom_components.myhome.trace_recorder.dt_util.utcnow",
+        return_value=tomorrow,
+    ):
         recorder.record_frame(channel="event", direction="rx", raw="*1*1*21##")
 
     if recorder._flush_task is not None:
@@ -1740,7 +1742,7 @@ async def test_tight_cap_header_invariant_midnight_collision_and_reconciliation(
     day1_rot_name = rec_rot.status()["current_file"]
     assert day1_rot_name is not None
 
-    rot_dt = (datetime.now(timezone.utc) + timedelta(days=1)).replace(
+    rot_dt = (datetime.now(UTC) + timedelta(days=1)).replace(
         hour=0, minute=0, second=0, microsecond=0
     )
     stamp = rot_dt.strftime("%Y%m%d_%H%M%S")
@@ -1750,12 +1752,13 @@ async def test_tight_cap_header_invariant_midnight_collision_and_reconciliation(
     pre_2.symlink_to(tmp_path / "dangling_rot_target.jsonl.gz")
 
     with (
-        patch("custom_components.myhome.trace_recorder.datetime") as mock_dt,
+        patch(
+            "custom_components.myhome.trace_recorder.dt_util.utcnow",
+            return_value=rot_dt,
+        ),
         patch.object(Path, "exists", side_effect=AssertionError("Blocking Path.exists on event loop")),
         patch.object(Path, "is_symlink", side_effect=AssertionError("Blocking Path.is_symlink on event loop")),
     ):
-        mock_dt.now.return_value = rot_dt
-        mock_dt.fromtimestamp = datetime.fromtimestamp
         rec_rot.record_frame(channel="event", direction="rx", raw="*1*1*31##")
 
     # Queue a second batch referencing the same tentative path while first flush runs in executor
@@ -1775,9 +1778,10 @@ async def test_tight_cap_header_invariant_midnight_collision_and_reconciliation(
     with patch.object(rec_rot, "_async_run_in_executor", side_effect=_exec_rot):
         flush_t = asyncio.create_task(rec_rot.async_flush(drain_all=False))
         await entered_rot.wait()
-        with patch("custom_components.myhome.trace_recorder.datetime") as mock_dt2:
-            mock_dt2.now.return_value = rot_dt
-            mock_dt2.fromtimestamp = datetime.fromtimestamp
+        with patch(
+            "custom_components.myhome.trace_recorder.dt_util.utcnow",
+            return_value=rot_dt,
+        ):
             rec_rot.record_frame(channel="event", direction="rx", raw="*1*0*31##")
         release_rot.set()
         await flush_t
@@ -2521,10 +2525,11 @@ async def test_atomic_segment_creation_fifo_refusal_and_partial_flush_oserror(
     # Queue Day 1 frames (Batch 0) + Day 2 header & frame (Batch 1)
     rec_partial.record_frame(channel="event", direction="rx", raw="*1*1*11##")
     rec_partial.record_frame(channel="cmd", direction="tx", raw="*1*0*11##", worker_id=0)
-    tomorrow = datetime.now(timezone.utc) + timedelta(days=1)
-    with patch("custom_components.myhome.trace_recorder.datetime") as mock_dt:
-        mock_dt.now.return_value = tomorrow
-        mock_dt.fromtimestamp = datetime.fromtimestamp
+    tomorrow = datetime.now(UTC) + timedelta(days=1)
+    with patch(
+        "custom_components.myhome.trace_recorder.dt_util.utcnow",
+        return_value=tomorrow,
+    ):
         rec_partial.record_frame(channel="event", direction="rx", raw="*2*1*21##")
 
     assert len(rec_partial._pending_batches) == 2

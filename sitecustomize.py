@@ -9,7 +9,7 @@ Aliasing httpx process-wide at Python startup ensures full forward compatibility
 """
 
 try:
-    import httpx2  # noqa: F401
+    import httpx2
 
     httpx2.alias_httpx()
 except (ImportError, AttributeError):

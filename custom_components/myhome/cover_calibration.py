@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
@@ -161,7 +161,7 @@ class CalibrationCutoff(HomeAssistantError):
 class CoverCalibrationHub:
     """Encapsulates calibration state and serialization per gateway."""
 
-    _registry: dict[str, CoverCalibrationHub] = {}
+    _registry: ClassVar[dict[str, CoverCalibrationHub]] = {}
 
     def __init__(self, gateway: Any) -> None:
         self.gateway: MyHOMEGatewayHandler = gateway
