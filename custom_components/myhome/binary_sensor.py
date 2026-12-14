@@ -80,6 +80,7 @@ from .load_control import (
     extract_load_control_where,
     normalize_load_control_where,
     parse_actuator_status,
+    resolve_load_control_device_name,
     wire_load_control_where,
 )
 from .myhome_device import MyHOMEEntity
@@ -528,27 +529,21 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             cfg: dict[str, Any] = dict(ctx.cfg)
         else:
             _, cfg = _who18_load_control_config(norm)
-        name_val = cfg.get(CONF_NAME)
-        if name_val:
-            name = str(name_val)
-        else:
-            existing_name: str | None = None
-            try:
-                dev_reg = dr.async_get(hass)
-                ident = (DOMAIN, f"{gateway.mac}-18-{norm}")
-                if hasattr(dev_reg, "async_get_device_by_identifier"):
-                    existing_dev = dev_reg.async_get_device_by_identifier(
-                        ident, config_entry_id=config_entry.entry_id
-                    )
-                else:
-                    existing_dev = dev_reg.async_get_device(identifiers={ident})
-                if existing_dev is not None:
-                    existing_name = existing_dev.name_by_user or existing_dev.name
-            except Exception:  # pragma: no cover - registry unavailable in minimal mocks
-                existing_name = None
-            name = existing_name or f"Load Control Actuator {norm}"
+        name = resolve_load_control_device_name(
+            hass,
+            config_entry.entry_id,
+            str(gateway.mac),
+            norm,
+            cfg.get(CONF_NAME),
+        )
         raw_entity_name = cfg.get(CONF_ENTITY_NAME)
         entity_name = str(raw_entity_name) if raw_entity_name is not None else None
+        raw_cls = cfg.get(CONF_DEVICE_CLASS) or cfg.get("device_class")
+        device_class = (
+            BinarySensorDeviceClass(str(raw_cls))
+            if raw_cls is not None and str(raw_cls) in BinarySensorDeviceClass._value2member_map_
+            else BinarySensorDeviceClass.PROBLEM
+        )
         manufacturer = str(cfg.get(CONF_MANUFACTURER) or "BTicino S.p.A.")
         model = str(cfg.get(CONF_DEVICE_MODEL) or "Load Control Actuator")
         sensor = MyHOMELoadControlBinarySensor(
@@ -560,6 +555,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             manufacturer=manufacturer,
             model=model,
             gateway=gateway,
+            device_class=device_class,
         )
         if ctx.registry_entry is not None:
             sensor._attr_unique_id = ctx.registry_entry.unique_id
@@ -966,12 +962,13 @@ def classify_binary_sensor_registry_entry(
             return "9", full_cand
         return "9", clean_rem
     if after_mac.startswith("18-"):
-        clean_rem = after_mac[3:]
-        if clean_rem.endswith("-load-control"):
-            clean_rem = clean_rem[: -len("-load-control")]
-        else:
-            clean_rem = _strip_class_suffix(clean_rem)
-        return "18", clean_rem
+        rem = after_mac[3:]
+        if rem.endswith("-load-control"):
+            return "18", rem[: -len("-load-control")]
+        if rem.endswith("-problem") or entry.original_device_class == BinarySensorDeviceClass.PROBLEM:
+            cand_18 = normalize_load_control_where(rem.removesuffix("-problem"))
+            if cand_18 is not None:
+                return "18", cand_18
     if (
         after_mac.startswith("25-")
         or entry.original_device_class in (
@@ -1752,6 +1749,7 @@ class MyHOMELoadControlBinarySensor(MyHOMEEntity, BinarySensorEntity):
         manufacturer: str | None,
         model: str | None,
         gateway: MyHOMEGatewayHandler,
+        device_class: BinarySensorDeviceClass = BinarySensorDeviceClass.PROBLEM,
     ) -> None:
         norm_where = normalize_load_control_where(where) or str(where).removesuffix("#0")
         norm_dev = normalize_load_control_where(device_id) or str(device_id).removesuffix("#0")
@@ -1770,6 +1768,7 @@ class MyHOMELoadControlBinarySensor(MyHOMEEntity, BinarySensorEntity):
         )
         if entity_name:
             self._attr_name = entity_name
+        self._attr_device_class = device_class
         self._wire_where: str = wire_load_control_where(norm_where) or f"{norm_where}#0"
         self._attr_unique_id = f"{gateway.mac}-18-{norm_dev}-load-control"
         self._attr_is_on: bool | None = None

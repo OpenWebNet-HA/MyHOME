@@ -62,12 +62,13 @@ from .discovery import (
 from .expose import is_exposed_on_bus
 from .ignored import IgnoredAddresses
 from .load_control import (
-    LOAD_CONTROL_BUTTON_SUFFIXES,
     SIGNAL_NEW_LOAD_CONTROL_ACTUATOR,
     build_enable_actuator,
     build_end_force_actuator,
     build_force_actuator,
     normalize_load_control_where,
+    parse_load_control_button_unique_id,
+    resolve_load_control_device_name,
     wire_load_control_where,
 )
 from .myhome_device import MyHOMEEntity
@@ -128,20 +129,11 @@ def prune_who18_actuator_buttons(
     mac = str(getattr(gateway, "mac", "") or "")
     data = getattr(config_entry, "data", None)
     raw_mac = str(data.get(CONF_MAC, mac) if isinstance(data, Mapping) else mac)
-    mac_prefixes = tuple(
-        p for p in dict.fromkeys((f"{mac}-".lower(), f"{raw_mac}-".lower())) if p != "-"
-    )
     removed = 0
     for registered in list(er.async_entries_for_config_entry(registry, config_entry.entry_id)):
         if registered.domain != "button" or registered.platform != DOMAIN:
             continue
-        uid_lower = registered.unique_id.lower()
-        reg_id = ""
-        for prefix in mac_prefixes:
-            if uid_lower.startswith(prefix):
-                reg_id = registered.unique_id[len(prefix) :]
-                break
-        if reg_id.startswith("18-") and reg_id.endswith(LOAD_CONTROL_BUTTON_SUFFIXES):
+        if parse_load_control_button_unique_id(registered.unique_id, mac, raw_mac) is not None:
             prune_entity(hass, registry, registered, config_entry.entry_id)
             removed += 1
     return removed
@@ -350,25 +342,13 @@ async def async_setup_entry(
             return []
         known_load_control_actuators.add(norm)
         meta = info or {}
-        name_val = meta.get("name") or meta.get(CONF_NAME)
-        if name_val:
-            dev_name = str(name_val)
-        else:
-            existing_name: str | None = None
-            try:
-                dev_reg = dr.async_get(hass)
-                ident = (DOMAIN, f"{gateway.mac}-18-{norm}")
-                if hasattr(dev_reg, "async_get_device_by_identifier"):
-                    existing_dev = dev_reg.async_get_device_by_identifier(
-                        ident, config_entry_id=config_entry.entry_id
-                    )
-                else:
-                    existing_dev = dev_reg.async_get_device(identifiers={ident})
-                if existing_dev is not None:
-                    existing_name = existing_dev.name_by_user or existing_dev.name
-            except Exception:  # pragma: no cover - registry unavailable in minimal mocks
-                existing_name = None
-            dev_name = existing_name or f"Load Control Actuator {norm}"
+        dev_name = resolve_load_control_device_name(
+            hass,
+            config_entry.entry_id,
+            str(gateway.mac),
+            norm,
+            meta.get("name") or meta.get(CONF_NAME),
+        )
         mfg = str(meta.get("manufacturer") or meta.get(CONF_MANUFACTURER) or "BTicino S.p.A.")
         model = str(meta.get("model") or meta.get(CONF_DEVICE_MODEL) or "Load Control Actuator")
         return [
@@ -598,16 +578,9 @@ async def async_setup_entry(
             where, _, iface = dev_str.partition("#4#")
             if dev_str and ignored_actuators.is_ignored(2, where, iface or None):
                 prune_entity(hass, registry, reg_entry, config_entry.entry_id)
-        elif reg_id.startswith("18-") and reg_id.endswith(LOAD_CONTROL_BUTTON_SUFFIXES):
-            raw_lc = reg_id[3:]
-            for lc_suffix in LOAD_CONTROL_BUTTON_SUFFIXES:
-                if raw_lc.endswith(lc_suffix):
-                    raw_lc = raw_lc[: -len(lc_suffix)]
-                    break
-            norm_lc = normalize_load_control_where(raw_lc)
-            if norm_lc is not None and (
-                ignored_actuators.is_ignored(18, norm_lc)
-                or ignored_actuators.is_ignored(18, f"{norm_lc}#0")
+        elif (norm_lc := parse_load_control_button_unique_id(reg_id)) is not None:
+            if ignored_actuators.is_ignored(18, norm_lc) or ignored_actuators.is_ignored(
+                18, f"{norm_lc}#0"
             ):
                 prune_entity(hass, registry, reg_entry, config_entry.entry_id)
 

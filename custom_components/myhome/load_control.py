@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
 
+from homeassistant.helpers import device_registry as dr
 from OWNd.message import OWNCommand, OWNEnergyCommand
 
+from .const import DOMAIN
 from .where_grammar import where_param
 
 __all__ = [
@@ -28,6 +31,8 @@ __all__ = [
     "extract_load_control_where",
     "normalize_load_control_where",
     "parse_actuator_status",
+    "parse_load_control_button_unique_id",
+    "resolve_load_control_device_name",
     "wire_load_control_where",
 ]
 
@@ -54,6 +59,11 @@ _ADVANCED_MODE_NAMES: dict[int, str] = {
     1: "advanced",
     2: "basic",
 }
+
+_MAC_PREFIX_RE = re.compile(
+    r"^(?:[0-9a-f]{2}(?::[0-9a-f]{2}){5}|[0-9a-f]{2}(?:-[0-9a-f]{2}){5}|[0-9a-f]{12})-",
+    re.ASCII | re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,20 +139,93 @@ def wire_load_control_where(raw: Any) -> str | None:
     return f"{norm}#0" if norm is not None else None
 
 
+def parse_load_control_button_unique_id(unique_id: Any, *macs: str) -> str | None:
+    """Return canonical actuator key ``"7N"`` if ``unique_id`` is a WHO=18 load-control button.
+
+    Strips the gateway MAC prefix first so WHO=14 lock/unlock buttons on a WHO=1
+    or WHO=2 actuator at ``WHERE = 18`` (``{mac}-1-18-enable`` / ``{mac}-2-18-enable``)
+    or gateways whose hyphenated MAC contains ``-18-`` never match.
+    """
+    if not isinstance(unique_id, str) or not unique_id:
+        return None
+    uid_lower = unique_id.lower()
+    rem = ""
+    prefixes: list[str] = []
+    for mac in macs:
+        if not mac:
+            continue
+        clean_hex = mac.replace(":", "").replace("-", "").lower()
+        for form in (
+            mac.lower(),
+            ":".join(clean_hex[i : i + 2] for i in range(0, 12, 2)) if len(clean_hex) == 12 else "",
+            "-".join(clean_hex[i : i + 2] for i in range(0, 12, 2)) if len(clean_hex) == 12 else "",
+            clean_hex if len(clean_hex) == 12 else "",
+        ):
+            if form:
+                pref = f"{form}-"
+                if pref not in prefixes:
+                    prefixes.append(pref)
+    if prefixes:
+        for pref in prefixes:
+            if uid_lower.startswith(pref):
+                rem = unique_id[len(pref) :]
+                break
+    else:
+        match = _MAC_PREFIX_RE.match(unique_id)
+        rem = unique_id[match.end() :] if match is not None else unique_id
+    if not rem.startswith("18-") or not rem.endswith(LOAD_CONTROL_BUTTON_SUFFIXES):
+        return None
+    raw_addr = rem[3:]
+    for suffix in LOAD_CONTROL_BUTTON_SUFFIXES:
+        if raw_addr.endswith(suffix):
+            raw_addr = raw_addr[: -len(suffix)]
+            break
+    return normalize_load_control_where(raw_addr)
+
+
+def resolve_load_control_device_name(
+    hass: Any,
+    entry_id: str,
+    mac: str,
+    norm_where: str,
+    explicit_name: Any = None,
+) -> str:
+    """Return explicit name, existing WHO=18 device registry name, or default actuator label."""
+    if explicit_name:
+        return str(explicit_name)
+    if hass is not None:
+        dev_reg = dr.async_get(hass)
+        ident = (DOMAIN, f"{mac}-18-{norm_where}")
+        if hasattr(dev_reg, "async_get_device_by_identifier"):
+            existing_dev = dev_reg.async_get_device_by_identifier(
+                ident, config_entry_id=entry_id
+            )
+        else:
+            existing_dev = dev_reg.async_get_device(identifiers={ident})
+        if existing_dev is not None:
+            existing_name = existing_dev.name_by_user or existing_dev.name
+            if existing_name:
+                return str(existing_name)
+    return f"Load Control Actuator {norm_where}"
+
+
 def extract_load_control_where(message: Any) -> str | None:
-    """Extract canonical actuator key ``"7N"`` from a WHO=18 message, or ``None``."""
+    """Extract canonical actuator key ``"7N"`` from a WHO=18 ``7N#0`` wire message, or ``None``."""
     if getattr(message, "who", None) != 18:
         return None
     if getattr(message, "is_general", False) is True:
         return None
-    raw_params = where_param(message)
-    if isinstance(raw_params, (list, tuple)) and raw_params:
-        # Reject F422 routing (#4#II) or non-#0 phase/bus suffixes (#1..#3).
-        if len(raw_params) != 1 or str(raw_params[0]) != "0":
-            return None
     candidate = getattr(message, "target_address", None)
     if not candidate:
         candidate = getattr(message, "where", None)
+    raw_params = where_param(message)
+    if raw_params:
+        # Wire actuator frames MUST carry the #0 suffix (OWNd parses 7N#0 as where_param=["0"]);
+        # non-#0 suffixes (#1..#3) and F422 routing (#4#II) are rejected.
+        if len(raw_params) != 1 or str(raw_params[0]) != "0":
+            return None
+    elif not (isinstance(candidate, str) and candidate.strip().endswith("#0")):
+        return None
     return normalize_load_control_where(candidate)
 
 

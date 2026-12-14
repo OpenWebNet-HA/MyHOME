@@ -56,6 +56,8 @@ from custom_components.myhome.load_control import (
     extract_load_control_where,
     normalize_load_control_where,
     parse_actuator_status,
+    parse_load_control_button_unique_id,
+    resolve_load_control_device_name,
     wire_load_control_where,
 )
 from custom_components.myhome.validate import binary_sensor_schema
@@ -181,11 +183,18 @@ def test_parse_actuator_status_ignores_non_dim71_and_invalid_frames() -> None:
         assert parse_actuator_status(msg) is None, f"Should not parse as DIM 71 status: {raw}"
 
 
-def test_extract_load_control_where_rejects_f422_and_non_zero_suffix() -> None:
-    """Non-#0 suffixes and F422 routing parameters are rejected."""
+def test_extract_load_control_where_rejects_bare_f422_and_non_zero_suffix() -> None:
+    """Bare 7N without #0, non-#0 suffixes, and F422 routing parameters are rejected on wire frames."""
+    assert extract_load_control_where(OWNMessage.parse("*#18*72*71*1*0*0*0*0*0##")) is None
     assert extract_load_control_where(OWNMessage.parse("*#18*72#1*71*1*0*0*0*0*0##")) is None
     assert extract_load_control_where(OWNMessage.parse("*#18*72#4#01*71*1*0*0*0*0*0##")) is None
     assert extract_load_control_where(OWNMessage.parse("*#18*764#0*71*1*0*0*0*0*0##")) is None
+    assert (
+        extract_load_control_where(
+            SimpleNamespace(who=18, is_general=False, target_address=None, where="72")
+        )
+        is None
+    )
 
 
 def test_command_builders_native_and_ownd203_fallback() -> None:
@@ -278,8 +287,8 @@ async def test_gateway_supports_who18_actuator_commands(
     assert (model.upper() in WHO18_ACTUATOR_COMMANDS_REFUSED) is (not expected)
 
 
-def test_classify_binary_sensor_registry_entry_who18_not_who25() -> None:
-    """WHO=18 load-control binary sensors classify as WHO=18, never WHO=25."""
+def test_classify_binary_sensor_registry_entry_who18_not_who25_or_who1_where18() -> None:
+    """WHO=18 load-control binary sensors classify as WHO=18 without hijacking WHO=1/25 at WHERE=18."""
     reg_lc = MagicMock(
         unique_id=f"{MAC}-18-72-load-control",
         original_device_class=BinarySensorDeviceClass.PROBLEM,
@@ -291,6 +300,32 @@ def test_classify_binary_sensor_registry_entry_who18_not_who25() -> None:
         original_device_class=BinarySensorDeviceClass.PROBLEM,
     )
     assert classify_binary_sensor_registry_entry(reg_prob, MAC, MAC) == ("18", "72")
+
+    # WHO=1 motion sensor discovered at SCS lighting address WHERE=18 (A=1, PL=8)
+    reg_motion_18 = MagicMock(
+        unique_id=f"{MAC}-18-motion",
+        original_device_class=BinarySensorDeviceClass.MOTION,
+    )
+    assert classify_binary_sensor_registry_entry(reg_motion_18, MAC, MAC) == ("1", "18")
+
+    reg_motion_1_18 = MagicMock(
+        unique_id=f"{MAC}-1-18-motion",
+        original_device_class=BinarySensorDeviceClass.MOTION,
+    )
+    assert classify_binary_sensor_registry_entry(reg_motion_1_18, MAC, MAC) == ("1", "18")
+
+    # Legacy WHO=25 dry contacts at WHERE=18 (including device_class=problem) stay WHO=25
+    reg_opening_18 = MagicMock(
+        unique_id=f"{MAC}-18-opening",
+        original_device_class=BinarySensorDeviceClass.OPENING,
+    )
+    assert classify_binary_sensor_registry_entry(reg_opening_18, MAC, MAC) == ("25", "18")
+
+    reg_dc_prob_18 = MagicMock(
+        unique_id=f"{MAC}-18-problem",
+        original_device_class=BinarySensorDeviceClass.PROBLEM,
+    )
+    assert classify_binary_sensor_registry_entry(reg_dc_prob_18, MAC, MAC) == ("25", "18")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1032,13 +1067,13 @@ async def test_binary_sensor_symbolic_config_invalid_where_entity_name_and_resto
 
     legacy_dev = SimpleNamespace(name_by_user=None, name="Legacy F523 73")
     legacy_dr = _LegacyDeviceRegistry(real_dr, legacy_dev)
-    with patch("custom_components.myhome.binary_sensor.dr.async_get", return_value=legacy_dr):
+    with patch("custom_components.myhome.load_control.dr.async_get", return_value=legacy_dr):
         await _dispatch_raw(hass, "*#18*73#0*71*1*0*0*0*0*0##")
     legacy_dr.async_get_device.assert_called_once_with(identifiers={(DOMAIN, f"{MAC}-18-73")})
     bs73_eid = reg.async_get_entity_id("binary_sensor", DOMAIN, f"{MAC}-18-73-load-control")
     assert bs73_eid is not None
 
-    # Symbolic-keyed WHO=18 config ("oven_load" -> where "72#0") and invalid WHO=18 config ("51")
+    # Symbolic-keyed WHO=18 config ("oven_load" -> where "72#0", custom class) and invalid WHO=18 config ("51")
     reg.async_get_or_create(
         "binary_sensor",
         DOMAIN,
@@ -1051,6 +1086,7 @@ async def test_binary_sensor_symbolic_config_invalid_where_entity_name_and_resto
             "where": "72#0",
             "name": "Oven Load",
             "entity_name": "Oven Shed",
+            "class": BinarySensorDeviceClass.SAFETY,
         },
         "bad_lc": {
             "who": "18",
@@ -1065,6 +1101,7 @@ async def test_binary_sensor_symbolic_config_invalid_where_entity_name_and_resto
     }
     assert set(lc_by_id) == {"72", "73"}
     assert lc_by_id["72"]._attr_name == "Oven Shed"
+    assert lc_by_id["72"].device_class == BinarySensorDeviceClass.SAFETY
 
 
 async def test_button_load_control_guards_nameless_fallback_and_ignored_pruning(
@@ -1163,7 +1200,7 @@ async def test_button_load_control_guards_nameless_fallback_and_ignored_pruning(
             return getattr(self._real, name)
 
     legacy_dr = _LegacyDeviceRegistry(dev_reg)
-    with patch("custom_components.myhome.button.dr.async_get", return_value=legacy_dr):
+    with patch("custom_components.myhome.load_control.dr.async_get", return_value=legacy_dr):
         async_dispatcher_send(hass, signal, {"where": "74"})
         await hass.async_block_till_done()
     legacy_dr.async_get_device.assert_called_once_with(identifiers={(DOMAIN, f"{MAC}-18-74")})
@@ -1199,5 +1236,116 @@ async def test_prune_deviceless_who18_binary_sensor_removes_companion_buttons(
     assert reg.async_get(bs_entry.entity_id) is None
     for btn in btn_entries:
         assert reg.async_get(btn.entity_id) is None
+
+
+def test_parse_load_control_button_unique_id_and_resolve_device_name_helpers(
+    hass: HomeAssistant,
+) -> None:
+    """WHO=14 lock/unlock buttons on WHERE=18 or hyphenated -18- MACs never match WHO=18 pruning."""
+    mac_18 = "00:03:50:00:00:18"
+    mac_18_dash = "00-03-50-00-00-18"
+    foreign_mac = "00:03:50:99:99:99"
+
+    assert parse_load_control_button_unique_id(None) is None
+    assert parse_load_control_button_unique_id("") is None
+    assert parse_load_control_button_unique_id(f"{MAC}-1-18-enable", MAC) is None
+    assert parse_load_control_button_unique_id(f"{MAC}-2-18-enable", MAC) is None
+    assert parse_load_control_button_unique_id(f"{mac_18_dash}-1-72-enable", mac_18) is None
+    assert parse_load_control_button_unique_id(f"{foreign_mac}-18-72-enable", MAC) is None
+    assert parse_load_control_button_unique_id(f"{MAC}-18-51-enable", MAC) is None
+
+    assert parse_load_control_button_unique_id(f"{MAC}-18-72-enable", "", MAC) == "72"
+    assert parse_load_control_button_unique_id(f"{mac_18_dash}-18-72-end-force", mac_18) == "72"
+    assert parse_load_control_button_unique_id(f"{MAC}-18-72-force") == "72"
+    assert parse_load_control_button_unique_id("18-72-enable") == "72"
+
+    # resolve_load_control_device_name with hass=None and unnamed device entry
+    assert (
+        resolve_load_control_device_name(None, "entry1", MAC, "72", None)
+        == "Load Control Actuator 72"
+    )
+    unnamed_dev = SimpleNamespace(name_by_user=None, name=None)
+    fake_dr = SimpleNamespace(
+        async_get_device_by_identifier=MagicMock(return_value=unnamed_dev)
+    )
+    with patch("custom_components.myhome.load_control.dr.async_get", return_value=fake_dr):
+        assert (
+            resolve_load_control_device_name(hass, "entry1", MAC, "72", None)
+            == "Load Control Actuator 72"
+        )
+
+    # Direct prune_who18_actuator_buttons guard branches (entities=None & non-button entry)
+    unsupported_gw = SimpleNamespace(supports_who18_actuator_commands=False, mac=MAC)
+    stub_entry = SimpleNamespace(entry_id="entry1", data={CONF_MAC: MAC})
+    with patch("custom_components.myhome.button.er.async_get", return_value=SimpleNamespace(entities=None)):
+        assert prune_who18_actuator_buttons(hass, stub_entry, unsupported_gw) == 0
+    non_btn_entry = SimpleNamespace(domain="sensor", platform=DOMAIN, unique_id=f"{MAC}-18-72-power")
+    fake_er = SimpleNamespace(entities={"sensor.x": non_btn_entry})
+    with (
+        patch("custom_components.myhome.button.er.async_get", return_value=fake_er),
+        patch("custom_components.myhome.button.er.async_entries_for_config_entry", return_value=[non_btn_entry]),
+    ):
+        assert prune_who18_actuator_buttons(hass, stub_entry, unsupported_gw) == 0
+
+
+async def test_who1_where18_motion_restore_and_pruning_preserves_who14_unlock_button(
+    hass: HomeAssistant,
+) -> None:
+    """WHO=1 motion sensor & light at WHERE=18 (A=1, PL=8) survive reload and pruning without WHO=18 collision."""
+    entry = await _setup_entry(hass, model="MyHomeServer1")
+    reg = er.async_get(hass)
+
+    # Discover a WHO=1 light at WHERE=18 (*1*1*18##), a WHO=1 motion sensor at WHERE=18 (*1*34*18##),
+    # and a WHO=18 load-control actuator at 72#0.
+    await _dispatch_raw(hass, "*1*1*18##")
+    await _dispatch_raw(hass, "*1*34*18##")
+    await _dispatch_raw(hass, "*#18*72#0*71*1*0*0*0*0*0##")
+
+    light_eid = reg.async_get_entity_id("light", DOMAIN, f"{MAC}-18")
+    if light_eid is None:
+        light_eid = reg.async_get_entity_id("light", DOMAIN, f"{MAC}-1-18")
+    assert light_eid is not None
+    motion_eid = reg.async_get_entity_id("binary_sensor", DOMAIN, f"{MAC}-18-motion")
+    assert motion_eid is not None
+    lock_eid = reg.async_get_entity_id("button", DOMAIN, f"{MAC}-1-18-disable")
+    unlock_eid = reg.async_get_entity_id("button", DOMAIN, f"{MAC}-1-18-enable")
+    assert lock_eid is not None
+    assert unlock_eid is not None
+
+    light_ent = reg.async_get(light_eid)
+    motion_ent = reg.async_get(motion_eid)
+    unlock_ent = reg.async_get(unlock_eid)
+    assert light_ent is not None and motion_ent is not None and unlock_ent is not None
+    assert light_ent.device_id == motion_ent.device_id == unlock_ent.device_id
+
+    # Reload the config entry: {MAC}-18-motion must restore as WHO=1 motion (not get hijacked by WHO=18!)
+    patches = _gateway_patches()
+    for p in patches:
+        p.start()
+    try:
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+    finally:
+        for p in patches:
+            p.stop()
+    entry.runtime_data.gateway._available = True
+    entry.runtime_data.gateway._notify_availability()
+    await hass.async_block_till_done()
+
+    motion_state = hass.states.get(motion_eid)
+    assert motion_state is not None
+    assert motion_state.state != "unavailable"
+    assert motion_state.attributes.get("device_class") == BinarySensorDeviceClass.MOTION
+    # No phantom WHO=18 buttons for "18"
+    assert reg.async_get_entity_id("button", DOMAIN, f"{MAC}-18-18-enable") is None
+
+    # Deleting the WHO=1 motion sensor on shared device {MAC}-1-18 MUST NOT delete the light's WHO=14 Unlock button!
+    reg.async_remove(motion_eid)
+    await hass.async_block_till_done()
+
+    assert reg.async_get(motion_eid) is None
+    assert reg.async_get(light_eid) is not None
+    assert reg.async_get(lock_eid) is not None
+    assert reg.async_get(unlock_eid) is not None
 
 

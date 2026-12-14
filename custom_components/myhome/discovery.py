@@ -62,7 +62,11 @@ from .const import (
 from .data import MyHOMEConfigEntry, MyHOMERuntimeData, get_runtime_data
 from .expose import is_exposed_on_bus
 from .ignored import IgnoredAddresses
-from .load_control import LOAD_CONTROL_BUTTON_SUFFIXES, normalize_load_control_where
+from .load_control import (
+    LOAD_CONTROL_BUTTON_SUFFIXES,
+    normalize_load_control_where,
+    parse_load_control_button_unique_id,
+)
 from .migrate import can_remove_entry_device
 from .myhome_device import MyHOMEEntity, bind_entity_lifecycle
 from .thermo_switch import has_thermo_switch_subentry
@@ -1138,6 +1142,11 @@ def prune_companions_for_removed_entry(
                 _remove_companion(delta_number)
     has_sibling_bs = False
     if entry.domain == "binary_sensor":
+        cfg_entry = hass.config_entries.async_get_entry(config_entry_id)
+        runtime = get_runtime_data(cfg_entry) if cfg_entry is not None else None
+        runtime_mac = str(runtime.mac) if runtime is not None and runtime.mac else ""
+        gw_mac = str(getattr(runtime.gateway, "mac", runtime_mac)) if runtime is not None else ""
+        entry_mac = str(cfg_entry.data.get(CONF_MAC, runtime_mac)) if cfg_entry is not None else ""
         if entry.device_id:
             remaining = er.async_entries_for_device(
                 registry, entry.device_id, include_disabled_entities=True
@@ -1162,16 +1171,13 @@ def prune_companions_for_removed_entry(
                         e.domain == "button"
                         and e.platform == DOMAIN
                         and e.config_entry_id == config_entry_id
-                        and "-18-" in (e.unique_id or "")
-                        and (e.unique_id or "").endswith(LOAD_CONTROL_BUTTON_SUFFIXES)
+                        and parse_load_control_button_unique_id(
+                            e.unique_id, gw_mac, entry_mac, runtime_mac
+                        )
+                        is not None
                     ):
                         _remove_companion(e.entity_id)
         elif entry.unique_id:
-            cfg_entry = hass.config_entries.async_get_entry(config_entry_id)
-            runtime = get_runtime_data(cfg_entry) if cfg_entry is not None else None
-            runtime_mac = str(runtime.mac) if runtime is not None and runtime.mac else ""
-            gw_mac = str(getattr(runtime.gateway, "mac", runtime_mac)) if runtime is not None else ""
-            entry_mac = str(cfg_entry.data.get(CONF_MAC, runtime_mac)) if cfg_entry is not None else ""
             configured_bs = runtime.platforms.get("binary_sensor", {}) if runtime is not None else {}
             from .binary_sensor import (
                 binary_sensor_canonical_where,

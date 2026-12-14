@@ -55,9 +55,12 @@ binary_sensor:
 ### 5. Load-Control Actuators (WHO = 18)
 * **Hardware**: BTicino `F522` and `F523` actuators managed by an `F521` load-control central unit in the *Energy Management / Load Control* system.
 * **Addresses**: `WHERE = 71#0` through `763#0` (`N = 1..63`, firmware-enforced ceiling; independent from the actuator's WHO 1 lighting `A`/`PL` address).
-* **Auto-Discovery & Companion Controls**: Automatically discovered whenever an actuator emits a `Dimension 71` status frame (`*#18*7N#0*71*<disabled>*<forcing>*<threshold>*<protection>*<phase>*<advanced>##`) or replies to `myhome.sweep_bus`. Creates:
-  * A `binary_sensor` (`Load disconnected`, `device_class: problem`) where `on` (`Problem`) means the load was disconnected/shed by the load-control unit and `off` (`OK`) means enabled, with `forced`, `below_threshold`, `protection`, `local_phase`, `advanced`, `advanced_mode`, and `where` state attributes.
+* **Auto-Discovery & Companion Controls**: Automatically discovered whenever an actuator emits a `Dimension 71` status frame (`*#18*7N#0*71*<disabled>*<forcing>*<threshold>*<protection>*<phase>*<advanced>##`) or replies to `myhome.sweep_bus` (which probes `71#0`..`79#0`; higher actuator IDs `710#0`..`763#0` discover passively on their first `Dimension 71` bus frame or poll at startup when declared in `myhome.yaml`). Creates:
+  * A `binary_sensor` (`Load disconnected`, default `device_class: problem`) where `on` (`Problem`) means the load was disconnected/shed by the load-control unit and `off` (`OK`) means enabled, with `forced`, `below_threshold`, `protection`, `local_phase`, `advanced`, `advanced_mode`, and `where` state attributes.
   * Three companion `button` entities on the same WHO 18 device (grouped automatically with any `F522` power/energy sensors on the same `7N#0` address): **Enable** (`*18*71*7N#0##`), **Force** (`*18*73*7N#0##`, device default forcing duration), and **End force** (`*18*74*7N#0##`). Omitted on gateways that do not support WHO 18 actuator commands (`F450`, `F453`, `H4684`, `MH200`).
+
+> [!IMPORTANT]
+> Pressing **Force** (`*18*73*7N#0##`) immediately overrides active `F521` load shedding for the actuator's configured default forcing window (typically 4 hours on `F522`/`F523`) without a secondary confirmation dialog. Use **End force** (`*18*74*7N#0##`) to return the actuator to normal `F521` priority management early.
 * **Optional YAML Declaration**: You can also declare an actuator upfront under `binary_sensor:` in `/config/myhome.yaml` (e.g. with a custom name) so it is polled at startup (`*#18*72#0*71##`) before any load shedding occurs:
 
 ```yaml
