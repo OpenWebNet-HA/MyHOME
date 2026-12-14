@@ -1624,6 +1624,47 @@ async def test_a_cancel_while_the_save_waits_for_the_store_still_cancels_and_wri
     assert store.calibration is None
 
 
+async def test_a_save_request_cancelled_while_it_writes_applies_the_close_asked_meanwhile(hass, recovering):
+    """The save's request itself cancelled while Home Assistant writes (its websocket gone): the close asked meanwhile
+    no longer waits for a write's end that will never be told. It applies at once, «cancelled», the gateway free, told
+    once; the cancellation goes on to the request's caller."""
+    cal, session = recovering, recovering.session
+    await measured(cal)
+    follower = reader(cal, "follower-device", 70)
+    task, _gate = await _save_held(cal)
+    answer = asking(hass, cal.connection, cal, session.attachment, "cancel")
+    await asyncio.sleep(0)
+    assert session.close_asked is not None and not session.closed, "the cancel waits for the write"
+    seen = len(told(follower))
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert session.closed and session.phase == "cancelled" and session.reason == "cancelled"
+    assert session.writing is None and session.close_asked is None and session.close_limit is None
+    assert session.store.calibration is None and cal.cover._calibration is None
+    assert told(follower)[seen:] == ["cancelled"], "told once"
+    assert (await answer())["phase"] == "cancelled"
+
+
+async def test_a_save_request_cancelled_while_it_writes_with_no_close_asked_closes_nothing(hass, recovering):
+    """The save's request cancelled while Home Assistant writes, nobody having asked to close: the cancellation goes on
+    to the request's caller and the session is not closed. Nothing waits for the write any more, so a close asked
+    afterwards applies at once."""
+    cal, session = recovering, recovering.session
+    await measured(cal)
+    follower = reader(cal, "follower-device", 70)
+    task, _gate = await _save_held(cal)
+    seen = len(told(follower))
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not session.closed and session.store.calibration is session and session.phase == "saving"
+    assert session.writing is None and session.close_asked is None and session.close_limit is None
+    assert told(follower)[seen:] == [], "nothing told"
+    session.close()
+    assert session.closed and session.phase == "cancelled" and session.store.calibration is None
+
+
 @pytest.mark.parametrize("asker", ["cancel", "shutdown"])
 async def test_a_write_that_does_not_end_is_waited_for_ten_seconds_at_most(hass, recovering, asker):
     """A close asked while the write hangs applies `SAVE_CLOSE_SECONDS` later all the same (the cancel answers then),
