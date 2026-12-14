@@ -793,9 +793,11 @@ async def _async_stop_cover_and_wait(cover: Any) -> bool:
 
 
 def _panel_session_active(session: Any) -> bool:
-    """Return True if a panel calibration session is active or awaiting a stop reservation."""
+    """Return True if a panel calibration session is active, saving, or awaiting a stop reservation."""
     return session is not None and bool(
         getattr(session, "active", True)
+        or getattr(session, "writing", None) is not None
+        or getattr(session, "phase", None) == "saving"
         or getattr(getattr(session, "reservation", None), "pending", False)
     )
 
@@ -1095,6 +1097,7 @@ class CoverManualCalibrationRepairFlow(RepairsFlow):
                 session is not None
                 and not _panel_session_active(session)
                 and not bool(getattr(session, "closed", False))
+                and getattr(session, "phase", None) == "interrupted"
                 and callable(close_fn)
             ):
                 close_fn("cancelled", send_stop=False)

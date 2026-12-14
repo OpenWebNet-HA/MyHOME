@@ -3885,11 +3885,14 @@ async def test_cover_repair_interrupted_at_rest_panel_session_completes_without_
         active_session.reservation.completed()
 
     # 4. Defense-in-depth: lightweight stub cover without begin_manual_timing still closes an
-    #    interrupted-at-rest session in _preflight_motion.
+    #    interrupted-at-rest session in _preflight_motion, while saving+close_asked and non-interrupted
+    #    sessions are NEVER closed (post-#1101 race guard).
     closed_calls: list[tuple[str, bool]] = []
     stub_session = SimpleNamespace(
         active=False,
         closed=False,
+        phase="interrupted",
+        writing=None,
         reservation=SimpleNamespace(pending=False),
         close=lambda reason="cancelled", *, send_stop=True: closed_calls.append((reason, send_stop)),
     )
@@ -3902,6 +3905,77 @@ async def test_cover_repair_interrupted_at_rest_panel_session_completes_without_
     assert flow_sib._preflight_motion(stub_cover) is None
     assert closed_calls == [("cancelled", False)]
     flow_sib._restore_manual_timing()
+
+    # Non-interrupted (e.g. phase="saved" or "cancelled", closed=False) must NOT be closed.
+    non_interrupted_calls: list[tuple[str, bool]] = []
+    saved_stub = SimpleNamespace(
+        active=False,
+        closed=False,
+        phase="saved",
+        writing=None,
+        reservation=SimpleNamespace(pending=False),
+        close=lambda reason="cancelled", *, send_stop=True: non_interrupted_calls.append(
+            (reason, send_stop)
+        ),
+    )
+    stub_cover._calibration = saved_stub
+    assert flow_sib._preflight_motion(stub_cover) is None
+    assert non_interrupted_calls == []
+    flow_sib._restore_manual_timing()
+
+    # 5. Post-#1101 saving + close_asked window: session.active flips False while write is in flight.
+    #    Repairs MUST treat it as busy, refuse motion & reloaded-cover stop, and NEVER call close().
+    from custom_components.myhome.repairs import _can_stop_reloaded_cover
+
+    saving_session = CalibrationSession(hass, store, entry, cover_a, MagicMock(), 3)
+    store.calibration = cover_a._calibration = saving_session
+    saving_session.phase = "saving"
+    saving_session.writing = asyncio.Event()
+    saving_session.close("cancelled", send_stop=False)
+    try:
+        assert saving_session.phase == "saving"
+        assert saving_session.writing is not None
+        assert saving_session.close_asked == ("cancelled", False)
+        assert saving_session.active is False
+        assert saving_session.closed is False
+        assert saving_session.reservation.pending is False
+
+        assert flow_sib._is_busy_with_other_calibration(cover_a) is True
+        assert flow_sib._is_busy_with_other_calibration(cover_b) is True
+        assert _can_stop_reloaded_cover(cover_a, "close") is False
+        assert _can_stop_reloaded_cover(cover_b, "close") is False
+        flow_sib._release_interrupted_panel_session(cover_a)
+        flow_sib._release_interrupted_panel_session(cover_b)
+        assert saving_session.closed is False
+        assert store.calibration is saving_session
+
+        gw.deliveries.clear()
+        res_saving = await flow_sib.async_step_timed_close_ready(user_input={})
+        assert res_saving["type"] == "abort" and res_saving["reason"] == "calibration_in_progress"
+        assert saving_session.closed is False
+        assert store.calibration is saving_session
+        assert gw.deliveries == []
+    finally:
+        saving_session.write_over()
+        saving_session.close("cancelled", send_stop=False)
+        saving_session.reservation.completed()
+
+    # Also cover phase="saving" with writing=None on a lightweight stub cover.
+    saving_stub_calls: list[tuple[str, bool]] = []
+    saving_stub = SimpleNamespace(
+        active=False,
+        closed=False,
+        phase="saving",
+        writing=None,
+        reservation=SimpleNamespace(pending=False),
+        close=lambda reason="cancelled", *, send_stop=True: saving_stub_calls.append((reason, send_stop)),
+    )
+    stub_cover._calibration = saving_stub
+    assert flow_sib._is_busy_with_other_calibration(stub_cover) is True
+    flow_sib._release_interrupted_panel_session(stub_cover)
+    assert saving_stub_calls == []
+    res_stub_saving = flow_sib._preflight_motion(stub_cover)
+    assert res_stub_saving is not None and res_stub_saving["reason"] == "calibration_in_progress"
 
     await cover_a.async_will_remove_from_hass()
     await cover_b.async_will_remove_from_hass()

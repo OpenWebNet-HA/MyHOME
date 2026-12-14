@@ -562,3 +562,241 @@ async def test_persist_calibration_wraps_oserror_and_profile_error_into_ha_error
     with pytest.raises(ServiceValidationError) as exc_managed_persist:
         await cover._persist_calibration({"down": 20.0, "up": 21.0, "source": "manual"})
     assert exc_managed_persist.value.translation_key == "panel_timing_managed"
+
+
+async def test_saving_panel_session_with_pending_close_blocks_native_repairs_and_batch(
+    hass, calibration
+):
+    """Post-#1101 saving+close_asked keeps blocking native calibration, manual timing, and batch runs."""
+    from custom_components.myhome.button import CalibrateAllCoversButtonEntity
+    from custom_components.myhome.const import SERVICE_CALIBRATE_COVER
+    from custom_components.myhome.cover import _panel_session_holds_bus, _release_idle_panel_session
+
+    cal = calibration
+    session = cal.session
+    entry = cal.plant.entries[0]
+    gateway = cal.plant.gateways[0]
+    gateway.config_entry = entry
+    cover_a, cover_b = cal.plant.covers[0], cal.plant.covers[1]
+    store = session.store
+    hub = cover_a.calibration_hub
+
+    # Drive the real panel session to review.
+    await act(cal, "open")
+    assert cal.queue[-1][1]()
+    bus(cal, "*2*1*11##")
+    cal.clock[0] += 20
+    await act(cal, "endpoint")
+    bus(cal, "*2*0*11##")
+    await act(cal, "close")
+    assert cal.queue[-1][1]()
+    bus(cal, "*2*2*11##")
+    cal.clock[0] += 21
+    await act(cal, "endpoint")
+    bus(cal, "*2*0*11##")
+    assert session.phase == "review"
+
+    # Hold save_profiles BEFORE store.lock is acquired so store.lock.locked() is False,
+    # reproducing the exact race window where only _panel_session_holds_bus() protects the bus.
+    gate, entered = asyncio.Event(), asyncio.Event()
+    real_save_profiles = session.save_profiles
+
+    async def _slow_save(msg):
+        entered.set()
+        await gate.wait()
+        return await real_save_profiles(msg)
+
+    session.save_profiles = _slow_save
+    save_task = asyncio.ensure_future(
+        session.action({"action": "save", "name": "InFlight", "sequence": session.sequence})
+    )
+    await entered.wait()
+
+    # Cancel/close while saving: close_asked is queued, active flips False, closed stays False.
+    session.close("cancelled", send_stop=False)
+    assert session.phase == "saving"
+    assert session.writing is not None
+    assert session.close_asked == ("cancelled", False)
+    assert session.active is False
+    assert session.closed is False
+    assert session.reservation.pending is False
+    assert store.lock.locked() is False
+
+    try:
+        assert _panel_session_holds_bus(session) is True
+        assert cover_a.is_panel_calibration_busy() is True
+        assert cover_b.is_panel_calibration_busy() is True
+        assert cover_a.begin_manual_timing("repair_flow") is False
+        assert cover_b.begin_manual_timing("repair_flow") is False
+
+        # Releasing idle sessions MUST be a strict no-op while saving.
+        cover_a.release_interrupted_panel_session()
+        cover_b.release_interrupted_panel_session()
+        assert session.closed is False
+        assert store.calibration is session
+
+        for target in (cover_a, cover_b):
+            with pytest.raises(ServiceValidationError) as exc_cal:
+                await target.async_calibrate()
+            assert exc_cal.value.translation_key == "panel_timing_managed"
+            with pytest.raises(ServiceValidationError) as exc_set:
+                await target.async_set_travel_time(travel_time_down=20.0, travel_time_up=21.0)
+            assert exc_set.value.translation_key == "panel_timing_managed"
+            with pytest.raises(ServiceValidationError) as exc_reset:
+                await target.async_reset_travel_time()
+            assert exc_reset.value.translation_key == "panel_timing_managed"
+
+        # Pressing Calibrate all covers MUST return early without flipping hub.is_batch_running.
+        called: list[str] = []
+
+        async def _fake_calibrate(call):
+            called.append(str(call.data.get("entity_id")))
+
+        hass.services.async_register(DOMAIN, SERVICE_CALIBRATE_COVER, _fake_calibrate)
+        btn_all = CalibrateAllCoversButtonEntity(hass=hass, config_entry=entry, gateway=gateway)
+        with patch("custom_components.myhome.button.persistent_notification.async_create") as mock_notify:
+            await btn_all.async_press()
+            await hass.async_block_till_done(wait_background_tasks=True)
+        assert hub.is_batch_running is False
+        assert called == []
+        mock_notify.assert_called_once()
+        assert "already in progress" in mock_notify.call_args.args[1]
+        assert session.closed is False
+        assert store.calibration is session
+    finally:
+        gate.set()
+        with pytest.raises(ProfileError, match="calibration_expired"):
+            await save_task
+
+    assert session.closed is True
+    assert session.phase == "cancelled"
+    assert store.calibration is None
+    assert cover_a.is_panel_calibration_busy() is False
+    assert cover_b.is_panel_calibration_busy() is False
+
+    # Non-interrupted sessions (e.g. saved/cancelled with closed=False) are never closed by _release_idle_panel_session.
+    closed_calls: list[tuple[str, bool]] = []
+    non_interrupted = SimpleNamespace(
+        active=False,
+        closed=False,
+        phase="saved",
+        writing=None,
+        reservation=SimpleNamespace(pending=False),
+        close=lambda reason="cancelled", *, send_stop=True: closed_calls.append((reason, send_stop)),
+    )
+    _release_idle_panel_session(non_interrupted)
+    assert closed_calls == []
+
+
+async def test_calibrate_all_button_guards_active_repairs_native_and_panel_calibrations(hass, plant):
+    """CalibrateAllCoversButtonEntity.async_press() refuses to start a batch while Repairs, native, or panel owns the gateway."""
+    from custom_components.myhome.button import (
+        CalibrateAllCoversButtonEntity,
+        _is_gateway_calibration_busy,
+    )
+    from custom_components.myhome.const import SERVICE_CALIBRATE_COVER
+
+    entry = plant.entries[0]
+    gateway = plant.gateways[0]
+    gateway.config_entry = entry
+    cover_a, cover_b = plant.covers[0], plant.covers[1]
+    store = get_store(hass, entry.entry_id)
+    hub = cover_a.calibration_hub
+
+    called: list[str] = []
+
+    async def _fake_calibrate(call):
+        called.append(str(call.data.get("entity_id")))
+
+    hass.services.async_register(DOMAIN, SERVICE_CALIBRATE_COVER, _fake_calibrate)
+    btn_all = CalibrateAllCoversButtonEntity(hass=hass, config_entry=entry, gateway=gateway)
+
+    # 1. Active Repairs Guided Start -> Stop manual timing blocks batch start and leaves Repairs untouched.
+    repair_owner = object()
+    assert cover_a.begin_manual_timing(repair_owner) is True
+    try:
+        assert hub.has_manual_timing() is True
+        with patch("custom_components.myhome.button.persistent_notification.async_create") as mock_notify:
+            await btn_all.async_press()
+            await hass.async_block_till_done(wait_background_tasks=True)
+        assert hub.is_batch_running is False
+        assert called == []
+        mock_notify.assert_called_once()
+        assert "already in progress" in mock_notify.call_args.args[1]
+        assert cover_a._manual_timing_owner is repair_owner
+        assert hub.has_manual_timing(exclude_owner=repair_owner) is False
+    finally:
+        cover_a.end_manual_timing(repair_owner)
+
+    # 2. Active single-cover native calibration or queued cover blocks batch start.
+    hub.active_cover = cover_a
+    try:
+        with patch("custom_components.myhome.button.persistent_notification.async_create") as mock_notify:
+            await btn_all.async_press()
+            await hass.async_block_till_done(wait_background_tasks=True)
+        assert hub.is_batch_running is False
+        assert called == []
+        mock_notify.assert_called_once()
+    finally:
+        hub.active_cover = None
+
+    hub.queued_covers.add(cover_b)
+    try:
+        with patch("custom_components.myhome.button.persistent_notification.async_create") as mock_notify:
+            await btn_all.async_press()
+            await hass.async_block_till_done(wait_background_tasks=True)
+        assert hub.is_batch_running is False
+        assert called == []
+        mock_notify.assert_called_once()
+    finally:
+        hub.queued_covers.discard(cover_b)
+
+    # 3. Active panel calibration session (store.calibration) blocks batch start.
+    session, _queue = await _start_panel_session(hass, plant, index=0)
+    try:
+        with patch("custom_components.myhome.button.persistent_notification.async_create") as mock_notify:
+            await btn_all.async_press()
+            await hass.async_block_till_done(wait_background_tasks=True)
+        assert hub.is_batch_running is False
+        assert called == []
+        mock_notify.assert_called_once()
+
+        # Interrupted WITH pending stop reservation still blocks batch start.
+        session.reservation.dispatched()
+        session.interrupt("unexpected_movement", send_stop=False)
+        assert session.active is False and session.reservation.pending is True
+        with patch("custom_components.myhome.button.persistent_notification.async_create") as mock_notify:
+            await btn_all.async_press()
+            await hass.async_block_till_done(wait_background_tasks=True)
+        assert hub.is_batch_running is False
+        assert called == []
+        mock_notify.assert_called_once()
+
+        # Interrupted at rest (no pending reservation, not saving) does NOT block batch start.
+        session.reservation.completed()
+        assert session.phase == "interrupted" and not session.closed and not session.reservation.pending
+        assert _is_gateway_calibration_busy(hass, entry.entry_id, hub) is False
+        with patch("custom_components.myhome.button.persistent_notification.async_create"):
+            await btn_all.async_press()
+            await hass.async_block_till_done(wait_background_tasks=True)
+        assert set(called) == {cover_a.entity_id, cover_b.entity_id}
+        assert hub.is_batch_running is False
+    finally:
+        session.close("cancelled", send_stop=False)
+        session.reservation.completed()
+
+    # 4. Cover-level fallback in store.covers when store.calibration is None (e.g. cover._manual_timing_owner set).
+    called.clear()
+    assert store.calibration is None
+    cover_a._manual_timing_owner = object()
+    try:
+        assert _is_gateway_calibration_busy(hass, entry.entry_id, hub) is True
+        with patch("custom_components.myhome.button.persistent_notification.async_create") as mock_notify:
+            await btn_all.async_press()
+            await hass.async_block_till_done(wait_background_tasks=True)
+        assert hub.is_batch_running is False
+        assert called == []
+        mock_notify.assert_called_once()
+    finally:
+        cover_a._manual_timing_owner = None
+    assert _is_gateway_calibration_busy(hass, entry.entry_id, hub) is False

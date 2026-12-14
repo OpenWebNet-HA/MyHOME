@@ -408,12 +408,14 @@ def _can_auto_promote_advanced(
 
 
 def _panel_session_holds_bus(session: Any) -> bool:
-    """Return True while a panel calibration session is active or awaiting stop confirmation."""
+    """Return True while a panel calibration session is active, saving, or awaiting stop confirmation."""
     if session is None:
         return False
     reservation = getattr(session, "reservation", None)
     return bool(
         getattr(session, "active", True)
+        or getattr(session, "writing", None) is not None
+        or getattr(session, "phase", None) == "saving"
         or getattr(reservation, "pending", False)
     )
 
@@ -424,6 +426,7 @@ def _release_idle_panel_session(session: Any) -> None:
         session is None
         or _panel_session_holds_bus(session)
         or getattr(session, "closed", False)
+        or getattr(session, "phase", None) != "interrupted"
     ):
         return
     close = getattr(session, "close", None)
