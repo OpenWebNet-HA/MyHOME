@@ -91,7 +91,7 @@ The schematic below from the official BTicino MyHOME Diffusion Sonore documentat
 3. **Configure MyHOME Options:** Open **Settings → Devices & Services → MyHOME → Configure**:
     - **Source names** (*Source 1*–*Source 4*): name what is physically wired to each input (e.g. `S1 — WiiM Streamer`) and leave unused inputs blank.
     - **Default source per environment** (optional): set which source a room starts on when switched on.
-    - **Decoder rows** (up to 4): map each streamer's `media_player` entity to its matrix input (S1–S4), and set an optional pre-gain offset (e.g. `+15%`). See [Gain Staging](#gain-staging-bus-noise-elimination).
+    - **Decoder rows** (up to 4): map each streamer's `media_player` entity to its matrix input (S1–S4), and set an optional pre-gain offset (e.g. `+15%`). See [Gain Staging](#gain-staging-bus-noise-elimination). For streamers whose native integration cannot accept direct URLs (such as Cambridge Audio), pair a DLNA DMR or Google Cast **Streaming companion** (see [Backend Stream Compatibility](#backend-stream-compatibility-dlna-dmr-cambridge-audio-wiim-squeezelite)), and never select a `music_assistant` shadow entity as a decoder.
 
     > [!NOTE]
     > Mapping at least one decoder in this step is what unlocks streaming support (`play_media`) on your MyHOME room entities.
@@ -102,6 +102,7 @@ The schematic below from the official BTicino MyHOME Diffusion Sonore documentat
     - Under provider settings, select and enable your MyHOME room amplifier entities (`media_player.<room>`).
     - For smooth multi-room listening across the whole house, create a [Sync Group](#recommended-one-music-assistant-sync-group-for-the-house) with **Dynamic members ON**.
 6. **Dashboard:** The stock `media-control` and `tile` cards work directly on the room entities. See [Dashboard Display](#dashboard-display-lovelace-speaker-cards) for ready-made cards, including dynamic cards that only display actively playing rooms.
+7. **Announcements & Intercom (optional):** Once at least one streaming decoder is mapped, every MyHOME room entity supports native `tts.speak`, `media_player.play_media(..., announce=True)`, and the multi-zone [`myhome.announce`](services.md#21-myhomeannounce) action with optional chime merging and automatic volume/source/group restore (see [Native Announcements & Intercom](#native-announcements-intercom)). For a ready-to-use stock Lovelace intercom panel, follow [Recipe 8: House Intercom Panel](lovelace_recipes.md#recipe-8-house-intercom-panel), or import the bundled `doorbell_audio_announcement.yaml` blueprint for automated doorbell chimes and spoken alerts.
 
 ---
 
