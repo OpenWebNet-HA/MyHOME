@@ -736,7 +736,9 @@ async def test_standalone_illuminance_discovery_and_polling_parity_across_all_16
 
     async def _deliver_after_ack(raw_reply: str) -> None:
         # Simulate the real ~140-170 ms SCS sub-bus turnaround arriving AFTER immediate *#*1## ACK.
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(0)
+        assert pool._recent_acked_dimension_requests
+        assert pool.send_buffer.status_paused is True
         async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNEvent.parse(raw_reply))
 
     async def fake_command_send(message, is_status_request=False):
@@ -786,14 +788,11 @@ async def test_standalone_illuminance_discovery_and_polling_parity_across_all_16
         worker = asyncio.create_task(pool.sending_loop(0))
         try:
             await setup_sensor(hass, config_entry, added_sensors.extend)
-            for _ in range(15):
-                await asyncio.sleep(0.02)
-                await pool.send_buffer.join()
-                if pending_event_tasks:
-                    await asyncio.gather(*pending_event_tasks)
-                    pending_event_tasks.clear()
-                if verdict == "silent" or len(added_sensors) >= 2:
-                    break
+            await hass.async_block_till_done(wait_background_tasks=True)
+            await pool.send_buffer.join()
+            if pending_event_tasks:
+                await asyncio.gather(*pending_event_tasks)
+                pending_event_tasks.clear()
             await hass.async_block_till_done()
 
             if verdict == "silent":
@@ -857,14 +856,21 @@ async def test_multi_sensor_immediate_ack_pacing_prevents_window_collision_on_mh
     config_entry.async_on_unload = MagicMock()
     mock_er = MagicMock()
 
+    from types import SimpleNamespace
+
     pending_event_tasks: list[asyncio.Task[None]] = []
+    first_sent = asyncio.Event()
 
     async def _deliver_bare_after_ack() -> None:
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(0)
+        assert pool._recent_acked_dimension_requests
+        assert pool.send_buffer.status_paused is True
         async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNEvent.parse("*#1*0*6*253##"))
 
     async def fake_command_send(message, is_status_request=False):
-        if str(message) == "*#1*42#4#02*6##":
+        if str(message) == "*#1*41#4#02*6##":
+            first_sent.set()
+        elif str(message) == "*#1*42#4#02*6##":
             pending_event_tasks.append(asyncio.create_task(_deliver_bare_after_ack()))
         # MH202 returns immediate *#*1## ACK even when 41#4#02 has no lux sensor!
         return True
@@ -875,6 +881,13 @@ async def test_multi_sensor_immediate_ack_pacing_prevents_window_collision_on_mh
     fake_session.send = AsyncMock(side_effect=fake_command_send)
     fake_session.last_error = None
 
+    clock = [1000.0]
+    fake_time = SimpleNamespace(
+        monotonic=lambda: clock[0],
+        monotonic_ns=lambda: int(clock[0] * 1_000_000_000),
+        time=time.time,
+    )
+
     added_sensors: list = []
     with (
         patch("custom_components.myhome.discovery.er.async_entries_for_config_entry", return_value=entries),
@@ -883,6 +896,7 @@ async def test_multi_sensor_immediate_ack_pacing_prevents_window_collision_on_mh
         patch("custom_components.myhome.sensor.er.async_get", return_value=mock_er),
         patch("custom_components.myhome.gateway.OWNCommandSession", return_value=fake_session),
         patch("custom_components.myhome.gateway._session_is_open", return_value=True),
+        patch("custom_components.myhome.gateway_sessions.time", fake_time),
         patch("custom_components.myhome.gateway_sessions.RECENT_ACKED_DIMENSION_WINDOW_S", 0.08),
         patch("custom_components.myhome.sensor.RECENT_ACKED_DIMENSION_WINDOW_S", 0.08),
     ):
@@ -890,7 +904,17 @@ async def test_multi_sensor_immediate_ack_pacing_prevents_window_collision_on_mh
         worker = asyncio.create_task(pool.sending_loop(0))
         try:
             await setup_sensor(hass, config_entry, added_sensors.extend)
-            await asyncio.sleep(0.25)
+            await hass.async_block_till_done(wait_background_tasks=True)
+            await asyncio.wait_for(first_sent.wait(), timeout=1.0)
+            await asyncio.sleep(0)
+            # 42#4#02 must remain held back until the unanswered 41#4#02 post-ACK window clears.
+            assert fake_session.send.call_count == 1
+            assert pool.send_buffer.status_paused is True
+            resume_handle = pool.send_buffer._status_resume_handle
+            assert resume_handle is not None
+            clock[0] += 0.11
+            resume_handle.cancel()
+            pool.send_buffer._on_status_resume()
             await pool.send_buffer.join()
             if pending_event_tasks:
                 await asyncio.gather(*pending_event_tasks)
@@ -938,7 +962,9 @@ async def test_simultaneous_periodic_polls_and_motion_probes_on_mh202_do_not_col
     pending_event_tasks: list[asyncio.Task[None]] = []
 
     async def _deliver_after_ack(raw_reply: str) -> None:
-        await asyncio.sleep(0.015)
+        await asyncio.sleep(0)
+        assert pool._recent_acked_dimension_requests
+        assert pool.send_buffer.status_paused is True
         async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNEvent.parse(raw_reply))
 
     async def fake_command_send(message, is_status_request=False):
@@ -1046,16 +1072,36 @@ async def test_immediate_ack_unanswered_poll_latches_refusal_failover_and_edge_b
     sensor.async_schedule_update_ha_state = MagicMock()
     sensor.async_write_ha_state = MagicMock()
 
-    with patch("custom_components.myhome.sensor.RECENT_ACKED_DIMENSION_WINDOW_S", 0.03):
+    captured_timers: list[tuple[float, object, asyncio.TimerHandle]] = []
+    real_call_later = hass.loop.call_later
+
+    def _capture_call_later(delay, callback, *args, **kwargs):
+        handle = real_call_later(delay, callback, *args, **kwargs)
+        captured_timers.append((delay, callback, handle))
+        return handle
+
+    with (
+        patch("custom_components.myhome.sensor.RECENT_ACKED_DIMENSION_WINDOW_S", 0.03),
+        patch.object(hass.loop, "call_later", side_effect=_capture_call_later),
+    ):
         # 1. Empty ACK with NO event-session reading latches refusal once window expires.
         fut_empty = hass.loop.create_future()
         setattr(fut_empty, "_empty_reply", True)
         fut_empty.set_result(time.monotonic())
         gw.send_status_request = AsyncMock(return_value=fut_empty)
         await sensor.async_update()
+        await asyncio.sleep(0)
         assert sensor._fallback_read_refused is False
-        await asyncio.sleep(0.10)
+        assert len(sensor._empty_ack_refusal_handles) == 1
+        delay, on_timeout, timer_handle = next(
+            (d, cb, h) for d, cb, h in captured_timers if h is sensor._empty_ack_refusal_handles[0]
+        )
+        assert delay == pytest.approx(0.08)
+        timer_handle.cancel()
+        assert callable(on_timeout)
+        on_timeout()
         assert sensor._fallback_read_refused is True
+        assert sensor._empty_ack_refusal_handles == []
 
         # Disconnected target keeps _fallback_refusal_stands() == True.
         gw.is_connected = False
@@ -1126,14 +1172,19 @@ async def test_immediate_ack_unanswered_poll_latches_refusal_failover_and_edge_b
         fut_remove.set_result(time.monotonic())
         await asyncio.sleep(0)
         assert len(sensor._empty_ack_refusal_handles) == 1
+        remove_handle = sensor._empty_ack_refusal_handles[0]
         fut_after_remove = hass.loop.create_future()
         gw.send_status_request = AsyncMock(return_value=fut_after_remove)
         await sensor.async_update()
         await sensor.async_will_remove_from_hass()
+        assert remove_handle.cancelled() is True
         assert sensor._empty_ack_refusal_handles == []
+        timers_before = len(captured_timers)
         setattr(fut_after_remove, "_empty_reply", True)
         fut_after_remove.set_result(time.monotonic())
-        await asyncio.sleep(0.10)
+        await asyncio.sleep(0)
+        assert len(captured_timers) == timers_before
+        assert sensor._empty_ack_refusal_handles == []
         assert sensor._fallback_read_refused is False
 
 
@@ -1207,8 +1258,7 @@ async def test_anonymous_reply_guards_ignored_addresses_and_where_grammar_covera
         attach_runtime(hass, config_entry)
         await setup_binary_sensor(hass, config_entry, added_bs.extend)
         await setup_sensor(hass, config_entry, added_sensors.extend)
-        await asyncio.sleep(0.02)
-        await hass.async_block_till_done()
+        await hass.async_block_till_done(wait_background_tasks=True)
 
         # ALT_MAC registry entry was normalized and probed after awaiting wait_for_initial_discovery().
         gw.wait_for_initial_discovery.assert_awaited()

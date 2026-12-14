@@ -1061,25 +1061,22 @@ def _validate_sensor_entry(device: dict[str, typing.Any]) -> dict[str, typing.An
 
 sensor_schema = MyHomeSensorSchema(
     {
-        Required(str): All(
-            {
-                Optional(CONF_WHO): All(Coerce(str), In(["1", "4", "18"])),
-                Required(CONF_WHERE): Coerce(str),
-                Optional(CONF_BUS_INTERFACE): All(Coerce(str), BusInterface()),  # type: ignore
-                Required(CONF_NAME): str,
-                Required(CONF_DEVICE_CLASS): In(
-                    [
-                        SensorDeviceClass.TEMPERATURE,
-                        SensorDeviceClass.POWER,
-                        SensorDeviceClass.ENERGY,
-                        SensorDeviceClass.ILLUMINANCE,
-                    ]
-                ),
-                Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): str,
-                Optional(CONF_DEVICE_MODEL): Coerce(str),
-            },
-            _validate_sensor_entry,
-        )
+        Required(str): All({
+            Optional(CONF_WHO): All(Coerce(str), In(["1", "4", "18"])),
+            Required(CONF_WHERE): Coerce(str),
+            Optional(CONF_BUS_INTERFACE): All(Coerce(str), BusInterface()),  # type: ignore[no-untyped-call]
+            Required(CONF_NAME): str,
+            Required(CONF_DEVICE_CLASS): In(
+                [
+                    SensorDeviceClass.TEMPERATURE,
+                    SensorDeviceClass.POWER,
+                    SensorDeviceClass.ENERGY,
+                    SensorDeviceClass.ILLUMINANCE,
+                ]
+            ),
+            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): str,
+            Optional(CONF_DEVICE_MODEL): Coerce(str),
+        }, _validate_sensor_entry)
     }
 )
 
