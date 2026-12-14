@@ -645,7 +645,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         multi-room calls coalesce and hardware state is restored afterward.
         """
         pool = self._get_pool()
-        if kwargs.get(MEDIA_PLAYER_SERVICE_ARG_ANNOUNCE):
+        if announce:
             runtime = self._runtime_data
             if (
                 pool
@@ -914,13 +914,13 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
             "media_content_id": media_id,
         }
         if announce is not None:
-            service_data["announce"] = announce
+            service_data[MEDIA_PLAYER_SERVICE_ARG_ANNOUNCE] = announce
         if enqueue is not None and self._entity_supports_feature(
             target_decoder, MediaPlayerEntityFeature.MEDIA_ENQUEUE
         ):
             service_data["enqueue"] = enqueue
-        if (extra := kwargs.get("extra")) is not None:
-            service_data["extra"] = self._prepare_play_media_extra(
+        if (extra := kwargs.get(MEDIA_PLAYER_SERVICE_ARG_EXTRA)) is not None:
+            service_data[MEDIA_PLAYER_SERVICE_ARG_EXTRA] = self._prepare_play_media_extra(
                 target_decoder, extra
             )
 

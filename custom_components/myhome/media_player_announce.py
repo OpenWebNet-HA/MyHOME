@@ -1014,7 +1014,15 @@ def is_music_assistant_announce(
     media_id: str,
     extra: Mapping[str, Any],
 ) -> bool:
-    """Return True when an entity-level ``announce=True`` call originated from Music Assistant."""
+    """Return True when an entity-level ``announce=True`` call originated from Music Assistant.
+
+    Upstream Music Assistant's ``hass`` provider currently invokes Home Assistant
+    ``media_player.play_media(..., announce=True)`` without an ``extra`` payload,
+    so live MA calls are detected via trusted MA ``/announcement/`` stream URLs
+    or a matching MA shadow-player ``media_content_id``. The ``announce_volume``,
+    ``pre_announce``, and ``use_pre_announce`` keys in ``extra`` remain accepted
+    as optional caller hints for user automations or future MA releases.
+    """
     return bool(
         extra.get("announce_volume") is not None
         or extra.get("pre_announce") is not None
@@ -1162,7 +1170,7 @@ def _snapshot_upstream_playback(
 
 
 def _normalize_extra_volume(extra: Mapping[str, Any]) -> float | None:
-    """Normalize HA ``extra['volume']`` (0..1) or MA ``extra['announce_volume']`` (0..100)."""
+    """Normalize ``extra['volume']`` (0..1) or optional caller ``extra['announce_volume']`` (0..100)."""
     if (raw := extra.get("volume")) is not None:
         if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
             return None
