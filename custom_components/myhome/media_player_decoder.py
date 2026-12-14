@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+from datetime import datetime
 from typing import Any
 
 from homeassistant.components.media_player.const import (
@@ -13,6 +14,7 @@ from homeassistant.components.media_player.const import (
 from homeassistant.const import ATTR_SUPPORTED_FEATURES, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import Event, EventStateChangedData, callback
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
+from homeassistant.util import dt as dt_util
 
 from .const import LOGGER
 from .decoder_pool import DecoderPool
@@ -29,6 +31,11 @@ from .media_player_source import ZoneSourceLayer
 _AUTO_OFF_IDLE_DELAY = AUTO_OFF_IDLE_DELAY
 _AUTO_OFF_PAUSED_DELAY = AUTO_OFF_PAUSED_DELAY
 _DECODER_PLAYING_STATES = DECODER_PLAYING_STATES
+_ACTIVE_PLAYBACK_STATES: tuple[MediaPlayerState, ...] = (
+    MediaPlayerState.PLAYING,
+    MediaPlayerState.PAUSED,
+    MediaPlayerState.BUFFERING,
+)
 
 # Baseline line-level feed volume (75%) applied to backend streaming decoders
 # before adding the configured pre-gain offset (0 = Pre-Amp OFF / untouched).
@@ -304,28 +311,15 @@ class ZoneDecoderLayer(ZoneSourceLayer):
         companion = self._streaming_target(decoder_id)
         if companion and companion != decoder_id:
             comp_state = self.hass.states.get(companion)
-            if comp_state and comp_state.state in (
-                MediaPlayerState.PLAYING,
-                MediaPlayerState.PAUSED,
-                MediaPlayerState.BUFFERING,
-            ):
+            if comp_state and comp_state.state in _ACTIVE_PLAYBACK_STATES:
                 return MediaPlayerState(comp_state.state)
 
         dec_state = self.hass.states.get(decoder_id)
         if dec_state:
-            valid_states = (
-                (
-                    MediaPlayerState.PLAYING,
-                    MediaPlayerState.PAUSED,
-                    MediaPlayerState.BUFFERING,
-                    MediaPlayerState.IDLE,
-                )
+            valid_states: tuple[MediaPlayerState, ...] = (
+                (*_ACTIVE_PLAYBACK_STATES, MediaPlayerState.IDLE)
                 if allow_idle
-                else (
-                    MediaPlayerState.PLAYING,
-                    MediaPlayerState.PAUSED,
-                    MediaPlayerState.BUFFERING,
-                )
+                else _ACTIVE_PLAYBACK_STATES
             )
             if dec_state.state in valid_states:
                 return MediaPlayerState(dec_state.state)
@@ -371,6 +365,65 @@ class ZoneDecoderLayer(ZoneSourceLayer):
                         return MediaPlayerState.PAUSED
         return MediaPlayerState.IDLE
 
+    def _should_mirror_decoder_media(self) -> bool:
+        """Return True when decoder media attributes may be mirrored onto this zone."""
+        return self.state != MediaPlayerState.OFF
+
+    @property
+    def media_content_id(self) -> str | None:
+        """Return the current media content ID from the active decoder."""
+        if not self._should_mirror_decoder_media():
+            return None
+        val = self._get_decoder_attr("media_content_id")
+        return val if isinstance(val, str) and val else None
+
+    @property
+    def media_content_type(self) -> str | None:
+        """Return the current media content type from the active decoder."""
+        if not self._should_mirror_decoder_media():
+            return None
+        val = self._get_decoder_attr("media_content_type")
+        return val if isinstance(val, str) and val else None
+
+    @property
+    def media_duration(self) -> int | None:
+        """Return the current track duration in seconds from the active decoder."""
+        if not self._should_mirror_decoder_media():
+            return None
+        raw = self._get_decoder_attr("media_duration")
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return None
+        if not math.isfinite(raw) or raw <= 0:
+            return None
+        duration = int(raw)
+        return duration if duration > 0 else None
+
+    @property
+    def media_position(self) -> int | None:
+        """Return the current playback position in seconds from the active decoder."""
+        if not self._should_mirror_decoder_media():
+            return None
+        raw = self._get_decoder_attr("media_position")
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return None
+        if not math.isfinite(raw) or raw < 0:
+            return None
+        return int(raw)
+
+    @property
+    def media_position_updated_at(self) -> datetime | None:
+        """Return the UTC timestamp when ``media_position`` was last updated."""
+        if not self._should_mirror_decoder_media() or self.media_position is None:
+            return None
+        raw = self._get_decoder_attr("media_position_updated_at")
+        if isinstance(raw, datetime):
+            return dt_util.as_utc(raw) if raw.tzinfo is not None else None
+        if isinstance(raw, str):
+            parsed = dt_util.parse_datetime(raw)
+            if parsed is not None and parsed.tzinfo is not None:
+                return dt_util.as_utc(parsed)
+        return None
+
     @property
     def media_title(self) -> str | None:
         """Return the current track title from the active decoder."""
@@ -392,11 +445,20 @@ class ZoneDecoderLayer(ZoneSourceLayer):
     @property
     def entity_picture(self) -> str | None:
         """Return the album art URL from the active decoder."""
+        if not self._should_mirror_decoder_media():
+            return None
         val = self._get_decoder_attr("entity_picture")
         return str(val) if val is not None else None
 
     def _get_decoder_attr(self, attr: str) -> Any:
         """Read an attribute from the active or effective decoder's current HA state.
+
+        Companion-vs-primary precedence matches :meth:`_resolve_playback_state`:
+        an actively playing/paused/buffering companion wins (falling back to the
+        primary if the companion omits ``attr``); when only the primary is
+        actively playing/paused/buffering, read strictly from the primary so an
+        idle/off companion cannot shadow it with stale metadata; otherwise check
+        the primary first and fall back to the companion.
 
         Args:
             attr: The state attribute name (e.g. ``"media_title"``).
@@ -406,15 +468,28 @@ class ZoneDecoderLayer(ZoneSourceLayer):
             attribute is not present.
         """
         eff_dec = self._effective_decoder
-        if eff_dec and self.hass:
-            companion = self._streaming_target(eff_dec)
-            if companion and companion != eff_dec:
-                comp_state = self.hass.states.get(companion)
-                if comp_state and comp_state.attributes.get(attr) is not None:
-                    return comp_state.attributes.get(attr)
-            dec_state = self.hass.states.get(eff_dec)
-            if dec_state:
-                return dec_state.attributes.get(attr)
+        if not eff_dec or not self.hass:
+            return None
+        primary_state = self.hass.states.get(eff_dec)
+        companion = self._streaming_target(eff_dec)
+        comp_state = (
+            self.hass.states.get(companion)
+            if companion and companion != eff_dec
+            else None
+        )
+        if comp_state is not None and comp_state.state in _ACTIVE_PLAYBACK_STATES:
+            val = comp_state.attributes.get(attr)
+            if val is not None:
+                return val
+            return primary_state.attributes.get(attr) if primary_state is not None else None
+        if primary_state is not None and primary_state.state in _ACTIVE_PLAYBACK_STATES:
+            return primary_state.attributes.get(attr)
+        if primary_state is not None:
+            val = primary_state.attributes.get(attr)
+            if val is not None:
+                return val
+        if comp_state is not None:
+            return comp_state.attributes.get(attr)
         return None
 
     def _effective_pair_auto_off_state(

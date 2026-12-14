@@ -8290,3 +8290,432 @@ async def test_route_to_while_off_clears_stale_confirmed_hw_source(hass, mock_ga
     assert z21._confirmed_hw_source == 2
 
 
+@pytest.mark.asyncio
+async def test_get_decoder_attr_companion_vs_primary_precedence(hass, mock_gateway):
+    """Gap #5: _get_decoder_attr matches _resolve_playback_state companion-vs-primary precedence."""
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    pool = DecoderPool(
+        hass,
+        {"media_player.cambridge": 1},
+        companion_map={"media_player.cambridge": "media_player.cambridge_dlna"},
+    )
+    runtime.decoder_pool = pool
+    z21 = _create_test_zone(hass, mock_gateway, runtime, "21", "media_player.z21")
+    z21._attr_state = MediaPlayerState.ON
+
+    # No effective decoder -> None
+    assert z21._get_decoder_attr("media_title") is None
+
+    z21._active_decoder = "media_player.cambridge"
+    z21._companion_cache = {"media_player.cambridge": "media_player.cambridge_dlna"}
+
+    # Missing hass -> None
+    with patch.object(z21, "hass", None):
+        assert z21._get_decoder_attr("media_title") is None
+
+    # 1. Companion actively playing -> companion wins; missing attr falls back to primary
+    hass.states.async_set(
+        "media_player.cambridge",
+        MediaPlayerState.PLAYING,
+        {"media_title": "Primary Title", "media_artist": "Primary Artist"},
+    )
+    hass.states.async_set(
+        "media_player.cambridge_dlna",
+        MediaPlayerState.PLAYING,
+        {"media_title": "Companion Title"},
+    )
+    assert z21._get_decoder_attr("media_title") == "Companion Title"
+    assert z21._get_decoder_attr("media_artist") == "Primary Artist"
+    assert z21._get_decoder_attr("media_album_name") is None
+
+    # Companion active with missing primary state -> None when companion omits attr
+    hass.states.async_remove("media_player.cambridge")
+    assert z21._get_decoder_attr("media_artist") is None
+
+    # 2. Primary actively playing, companion idle/off with stale MA metadata -> primary ONLY
+    hass.states.async_set(
+        "media_player.cambridge",
+        MediaPlayerState.PLAYING,
+        {"media_title": "Spotify Track"},
+    )
+    hass.states.async_set(
+        "media_player.cambridge_dlna",
+        MediaPlayerState.IDLE,
+        {
+            "media_title": "Stale MA Title",
+            "media_content_id": "http://ma:8097/stale_flow.flac",
+            "entity_picture": "http://ma:8097/stale.jpg",
+        },
+    )
+    assert z21._get_decoder_attr("media_title") == "Spotify Track"
+    assert z21._get_decoder_attr("media_content_id") is None
+    assert z21._get_decoder_attr("entity_picture") is None
+
+    # Same when companion is OFF and primary is PAUSED
+    hass.states.async_set("media_player.cambridge", MediaPlayerState.PAUSED, {"media_title": "Paused Native"})
+    hass.states.async_set("media_player.cambridge_dlna", MediaPlayerState.OFF, {"media_content_id": "http://stale"})
+    assert z21._get_decoder_attr("media_title") == "Paused Native"
+    assert z21._get_decoder_attr("media_content_id") is None
+
+    # 3. Neither actively playing -> primary first, then fallback to companion
+    hass.states.async_set(
+        "media_player.cambridge",
+        MediaPlayerState.IDLE,
+        {"media_title": "Idle Primary"},
+    )
+    hass.states.async_set(
+        "media_player.cambridge_dlna",
+        MediaPlayerState.IDLE,
+        {"media_title": "Idle Companion", "media_artist": "Companion Fallback Artist"},
+    )
+    assert z21._get_decoder_attr("media_title") == "Idle Primary"
+    assert z21._get_decoder_attr("media_artist") == "Companion Fallback Artist"
+    assert z21._get_decoder_attr("media_album_name") is None
+
+    # Neither active and companion state missing -> returns primary attr or None
+    hass.states.async_remove("media_player.cambridge_dlna")
+    assert z21._get_decoder_attr("media_title") == "Idle Primary"
+    assert z21._get_decoder_attr("media_artist") is None
+
+
+@pytest.mark.asyncio
+async def test_decoder_media_properties_mirroring_and_off_guard(hass, mock_gateway):
+    """Gaps #2, #4, #7: mirrored media properties, type/range/tz guards, and OFF suppression."""
+    from datetime import UTC, datetime, timedelta, timezone
+
+    from homeassistant.components.media_player.const import MediaType
+
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    pool = DecoderPool(hass, {"media_player.squeezelite_1": 1})
+    runtime.decoder_pool = pool
+    z21 = _create_test_zone(hass, mock_gateway, runtime, "21", "media_player.z21")
+    z21._active_decoder = "media_player.squeezelite_1"
+
+    tz_plus2 = timezone(timedelta(hours=2))
+    sample_dt = datetime(2026, 10, 16, 12, 30, 0, tzinfo=tz_plus2)
+    expected_utc = datetime(2026, 10, 16, 10, 30, 0, tzinfo=UTC)
+
+    hass.states.async_set(
+        "media_player.squeezelite_1",
+        MediaPlayerState.PLAYING,
+        {
+            "media_content_id": "http://ma:8097/stream/abc.flac",
+            "media_content_type": MediaType.MUSIC,
+            "media_duration": 245.8,
+            "media_position": 42.9,
+            "media_position_updated_at": sample_dt,
+            "entity_picture": "/api/media_player_proxy/media_player.squeezelite_1?token=abc",
+        },
+    )
+
+    # Zone OFF -> all 6 mirrored properties return None (including entity_picture, Gap #7)
+    z21._attr_state = MediaPlayerState.OFF
+    assert z21.state == MediaPlayerState.OFF
+    assert z21._should_mirror_decoder_media() is False
+    assert z21.media_content_id is None
+    assert z21.media_content_type is None
+    assert z21.media_duration is None
+    assert z21.media_position is None
+    assert z21.media_position_updated_at is None
+    assert z21.entity_picture is None
+
+    # Zone ON -> mirrors all 6 properties cleanly with UTC normalization and int coercion
+    z21._attr_state = MediaPlayerState.ON
+    assert z21._should_mirror_decoder_media() is True
+    assert z21.media_content_id == "http://ma:8097/stream/abc.flac"
+    assert z21.media_content_type == MediaType.MUSIC
+    assert z21.media_duration == 245
+    assert isinstance(z21.media_duration, int)
+    assert z21.media_position == 42
+    assert isinstance(z21.media_position, int)
+    assert z21.media_position_updated_at == expected_utc
+    assert z21.media_position_updated_at.tzinfo == UTC
+    assert z21.entity_picture == "/api/media_player_proxy/media_player.squeezelite_1?token=abc"
+
+    # ISO string tz-aware timestamp + radio content type + zero position + int duration
+    hass.states.async_set(
+        "media_player.squeezelite_1",
+        MediaPlayerState.PLAYING,
+        {
+            "media_content_id": "http://radio.example/live.mp3",
+            "media_content_type": "radio",
+            "media_duration": 180,
+            "media_position": 0,
+            "media_position_updated_at": "2026-10-16T12:30:00+02:00",
+        },
+    )
+    assert z21.media_content_type == "radio"
+    assert z21.media_duration == 180
+    assert z21.media_position == 0
+    assert z21.media_position_updated_at == expected_utc
+
+    # Edge cases for media_content_id / media_content_type (empty string, non-str)
+    hass.states.async_set(
+        "media_player.squeezelite_1",
+        MediaPlayerState.PLAYING,
+        {"media_content_id": "", "media_content_type": 123},
+    )
+    assert z21.media_content_id is None
+    assert z21.media_content_type is None
+
+    # Edge cases for media_duration: bool, <= 0, sub-second < 1, NaN, inf, non-numeric
+    for bad_dur in (True, False, 0, -5, 0.5, float("nan"), float("inf"), float("-inf"), "120", None):
+        hass.states.async_set(
+            "media_player.squeezelite_1",
+            MediaPlayerState.PLAYING,
+            {"media_duration": bad_dur},
+        )
+        assert z21.media_duration is None, f"Expected None for duration={bad_dur!r}"
+
+    # Edge cases for media_position: bool, negative, NaN, inf, non-numeric
+    for bad_pos in (True, False, -1, -0.5, float("nan"), float("inf"), float("-inf"), "10", None):
+        hass.states.async_set(
+            "media_player.squeezelite_1",
+            MediaPlayerState.PLAYING,
+            {"media_position": bad_pos, "media_position_updated_at": expected_utc},
+        )
+        assert z21.media_position is None, f"Expected None for position={bad_pos!r}"
+        # media_position_updated_at MUST stay None whenever media_position is None
+        assert z21.media_position_updated_at is None
+
+    # Edge cases for media_position_updated_at with valid media_position:
+    # naive datetime, naive ISO string, garbage string, non-str/non-datetime
+    for bad_ts in (
+        datetime(2026, 10, 16, 12, 30, 0),
+        "2026-10-16T12:30:00",
+        "not-a-timestamp",
+        1234567890,
+        None,
+    ):
+        hass.states.async_set(
+            "media_player.squeezelite_1",
+            MediaPlayerState.PLAYING,
+            {"media_position": 15, "media_position_updated_at": bad_ts},
+        )
+        assert z21.media_position == 15
+        assert z21.media_position_updated_at is None, f"Expected None for ts={bad_ts!r}"
+
+
+@pytest.mark.asyncio
+async def test_play_media_dlna_artwork_translation_and_no_mutation(hass, mock_gateway):
+    """Gap #6: translate MA metadata.imageUrl for dlna_dmr without mutating caller dicts."""
+    from homeassistant.helpers import entity_registry as er
+
+    ent_reg = er.async_get(hass)
+    ent_reg.async_get_or_create(
+        "media_player", "cambridge_audio", "cxn_uid", suggested_object_id="cxn"
+    )
+    ent_reg.async_get_or_create(
+        "media_player", "dlna_dmr", "cxn_dlna_uid", suggested_object_id="cxn_dlna"
+    )
+    ent_reg.async_get_or_create(
+        "media_player", "cast", "cast_uid", suggested_object_id="cast_box"
+    )
+
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    pool = DecoderPool(
+        hass,
+        {"media_player.cxn": 1},
+        companion_map={"media_player.cxn": "media_player.cxn_dlna"},
+    )
+    runtime.decoder_pool = pool
+    z21 = _create_test_zone(hass, mock_gateway, runtime, "21", "media_player.z21")
+    z21._companion_cache = {"media_player.cxn": "media_player.cxn_dlna"}
+
+    hass.states.async_set(
+        "media_player.cxn_dlna",
+        MediaPlayerState.IDLE,
+        {"supported_features": int(MediaPlayerEntityFeature.PLAY_MEDIA)},
+    )
+
+    caller_meta = {"title": "Bohemian Rhapsody", "imageUrl": "http://ma:8095/cover.jpg"}
+    caller_extra = {"metadata": caller_meta}
+
+    with patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock) as mock_call:
+        await z21.async_play_media("music", "http://ma:8097/stream.flac", extra=caller_extra)
+
+    mock_call.assert_awaited_once()
+    forwarded = mock_call.call_args.args[2]
+    assert forwarded["entity_id"] == "media_player.cxn_dlna"
+    assert forwarded["extra"]["thumb"] == "http://ma:8095/cover.jpg"
+    assert forwarded["extra"]["metadata"]["album_art_uri"] == "http://ma:8095/cover.jpg"
+    assert forwarded["extra"]["metadata"]["imageUrl"] == "http://ma:8095/cover.jpg"
+    # Original caller dicts MUST NOT be mutated
+    assert "thumb" not in caller_extra
+    assert "album_art_uri" not in caller_meta
+    assert forwarded["extra"] is not caller_extra
+    assert forwarded["extra"]["metadata"] is not caller_meta
+
+    # Explicit thumb / album_art_uri are preserved via setdefault
+    explicit_extra = {
+        "thumb": "http://explicit/thumb.jpg",
+        "metadata": {
+            "imageUrl": "http://ma:8095/cover.jpg",
+            "album_art_uri": "http://explicit/art.jpg",
+        },
+    }
+    prepared = z21._prepare_play_media_extra("media_player.cxn_dlna", explicit_extra)
+    assert prepared["thumb"] == "http://explicit/thumb.jpg"
+    assert prepared["metadata"]["album_art_uri"] == "http://explicit/art.jpg"
+
+    # Empty / whitespace / non-str imageUrl is ignored
+    for bad_img in ("", "   ", 123, None):
+        out = z21._prepare_play_media_extra(
+            "media_player.cxn_dlna", {"metadata": {"imageUrl": bad_img}}
+        )
+        assert "thumb" not in out
+        assert "album_art_uri" not in out["metadata"]
+
+    # Non-dlna_dmr target copies dicts without injecting DLNA artwork keys
+    cast_meta = {"title": "Track", "imageUrl": "http://ma:8095/cover.jpg"}
+    cast_extra = {"metadata": cast_meta}
+    cast_out = z21._prepare_play_media_extra("media_player.cast_box", cast_extra)
+    assert cast_out is not cast_extra
+    assert cast_out["metadata"] is not cast_meta
+    assert "thumb" not in cast_out
+    assert "album_art_uri" not in cast_out["metadata"]
+
+    # Non-Mapping extra passes through unchanged
+    assert z21._prepare_play_media_extra("media_player.cxn_dlna", "raw") == "raw"
+
+
+@pytest.mark.asyncio
+async def test_play_media_enqueue_feature_gating_and_typed_signature(hass, mock_gateway):
+    """Gaps #6 & #9: forward enqueue only when target advertises MEDIA_ENQUEUE."""
+    from homeassistant.components.media_player.const import MediaPlayerEnqueue
+
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    pool = DecoderPool(hass, {"media_player.dec1": 1})
+    runtime.decoder_pool = pool
+    z21 = _create_test_zone(hass, mock_gateway, runtime, "21", "media_player.z21")
+
+    # Target lacks MEDIA_ENQUEUE (e.g. dlna_dmr) -> enqueue omitted
+    hass.states.async_set(
+        "media_player.dec1",
+        MediaPlayerState.IDLE,
+        {"supported_features": int(MediaPlayerEntityFeature.PLAY_MEDIA)},
+    )
+    with patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock) as mock_call:
+        await z21.async_play_media(
+            "music",
+            "http://stream.example/1.flac",
+            enqueue=MediaPlayerEnqueue.REPLACE,
+            announce=False,
+        )
+    forwarded_no_enq = mock_call.call_args.args[2]
+    assert "enqueue" not in forwarded_no_enq
+    assert forwarded_no_enq["announce"] is False
+
+    # Target advertises MEDIA_ENQUEUE -> enqueue forwarded
+    hass.states.async_set(
+        "media_player.dec1",
+        MediaPlayerState.IDLE,
+        {
+            "supported_features": int(
+                MediaPlayerEntityFeature.PLAY_MEDIA | MediaPlayerEntityFeature.MEDIA_ENQUEUE
+            )
+        },
+    )
+    with patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock) as mock_call:
+        await z21.async_play_media(
+            "music",
+            "http://stream.example/2.flac",
+            enqueue=MediaPlayerEnqueue.ADD,
+        )
+    forwarded_enq = mock_call.call_args.args[2]
+    assert forwarded_enq["enqueue"] == MediaPlayerEnqueue.ADD
+    assert "announce" not in forwarded_enq
+
+
+@pytest.mark.asyncio
+async def test_play_media_resolves_media_source_uri_and_releases_on_error(hass, mock_gateway):
+    """Gap #6: resolve media-source:// URIs for target_decoder and release claim on error."""
+    from homeassistant.components.media_source.models import PlayMedia
+    from homeassistant.helpers import entity_registry as er
+
+    ent_reg = er.async_get(hass)
+    ent_reg.async_get_or_create(
+        "media_player", "cambridge_audio", "cxn_ms_uid", suggested_object_id="cxn_ms"
+    )
+    ent_reg.async_get_or_create(
+        "media_player", "dlna_dmr", "cxn_ms_dlna_uid", suggested_object_id="cxn_ms_dlna"
+    )
+
+    runtime = MyHOMERuntimeData(gateway=mock_gateway)
+    pool = DecoderPool(
+        hass,
+        {"media_player.cxn_ms": 1},
+        companion_map={"media_player.cxn_ms": "media_player.cxn_ms_dlna"},
+    )
+    runtime.decoder_pool = pool
+    z21 = _create_test_zone(hass, mock_gateway, runtime, "21", "media_player.z21")
+    z21._companion_cache = {"media_player.cxn_ms": "media_player.cxn_ms_dlna"}
+
+    hass.states.async_set(
+        "media_player.cxn_ms_dlna",
+        MediaPlayerState.IDLE,
+        {"supported_features": int(MediaPlayerEntityFeature.PLAY_MEDIA)},
+    )
+
+    # 1. media-source:// resolves via companion target_decoder and processes URL
+    resolved = PlayMedia(url="/media/local/alert.mp3", mime_type="audio/mpeg")
+    with (
+        patch(
+            "custom_components.myhome.media_player.media_source.async_resolve_media",
+            new_callable=AsyncMock,
+            return_value=resolved,
+        ) as mock_resolve,
+        patch(
+            "custom_components.myhome.media_player.async_process_play_media_url",
+            return_value="http://192.168.1.10:8123/media/local/alert.mp3",
+        ) as mock_process,
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock) as mock_call,
+    ):
+        await z21.async_play_media("music", "media-source://media_source/local/alert.mp3")
+
+    mock_resolve.assert_awaited_once_with(
+        hass, "media-source://media_source/local/alert.mp3", "media_player.cxn_ms_dlna"
+    )
+    mock_process.assert_called_once_with(hass, "/media/local/alert.mp3")
+    forwarded = mock_call.call_args.args[2]
+    assert forwarded["entity_id"] == "media_player.cxn_ms_dlna"
+    assert forwarded["media_content_id"] == "http://192.168.1.10:8123/media/local/alert.mp3"
+    assert forwarded["media_content_type"] == "audio/mpeg"
+
+    # 2. Resolution failure releases decoder cleanly and never calls play_media
+    await pool.release(z21.entity_id)
+    z21._active_decoder = None
+    z21._attr_state = MediaPlayerState.OFF
+
+    with (
+        patch(
+            "custom_components.myhome.media_player.media_source.async_resolve_media",
+            new_callable=AsyncMock,
+            side_effect=HomeAssistantError("Unresolvable media source"),
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock) as mock_call,
+    ):
+        with pytest.raises(HomeAssistantError, match="Unresolvable media source"):
+            await z21.async_play_media("music", "media-source://media_source/local/missing.mp3")
+
+    mock_call.assert_not_awaited()
+    assert z21._active_decoder is None
+    assert pool.owned_decoder(z21.entity_id) is None
+    assert z21._attr_state == MediaPlayerState.OFF
+
+    # 3. Regular HTTP URL does not invoke media_source resolution
+    with (
+        patch(
+            "custom_components.myhome.media_player.media_source.async_resolve_media",
+            new_callable=AsyncMock,
+        ) as mock_resolve,
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock) as mock_call,
+    ):
+        await z21.async_play_media("music", "http://stream.example/live.flac")
+
+    mock_resolve.assert_not_awaited()
+    assert mock_call.call_args.args[2]["media_content_id"] == "http://stream.example/live.flac"
+    assert mock_call.call_args.args[2]["media_content_type"] == "music"
+
+
+

@@ -514,3 +514,97 @@ async def test_options_flow_validates_and_keeps_the_companion(hass):
         )
     assert res_cleared["type"] == "create_entry"
     assert flow.options[key] == ""
+
+
+@pytest.mark.asyncio
+async def test_options_flow_and_build_pool_reject_official_music_assistant_and_mass_player_type(hass):
+    """Options flow and build_pool block official music_assistant and mass_player_type entities."""
+    from homeassistant.const import CONF_HOST, CONF_MAC
+
+    from custom_components.myhome.config_flow import MyhomeOptionsFlowHandler
+    from custom_components.myhome.const import (
+        CONF_ADDRESS,
+        CONF_GENERATE_EVENTS,
+        CONF_TRANSITION_MODE,
+        CONF_WORKER_COUNT,
+    )
+
+    ent_reg = er.async_get(hass)
+    ent_reg.async_get_or_create(
+        "media_player", "music_assistant", "ma_official", suggested_object_id="ma_official"
+    )
+    ent_reg.async_get_or_create(
+        "media_player", "sonos", "sonos_wrapped", suggested_object_id="sonos_ma_attr"
+    )
+    ent_reg.async_get_or_create(
+        "media_player", "sonos", "sonos_real", suggested_object_id="sonos_real"
+    )
+    hass.states.async_set(
+        "media_player.unreg_ma_player",
+        "idle",
+        {"mass_player_type": "player"},
+    )
+    hass.states.async_set(
+        "media_player.sonos_ma_attr",
+        "idle",
+        {"mass_player_type": "sync_group"},
+    )
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_HOST: "192.168.1.50", CONF_MAC: "00:03:50:00:12:35"},
+        options={CONF_WORKER_COUNT: 1, CONF_GENERATE_EVENTS: False, CONF_TRANSITION_MODE: "software"},
+        unique_id="00:03:50:00:12:35",
+    )
+    entry.add_to_hass(hass)
+    flow = MyhomeOptionsFlowHandler(entry)
+    flow.hass = hass
+
+    def _submit(decoder: str, companion: str = ""):
+        return flow.async_step_user(
+            {
+                CONF_ADDRESS: "192.168.1.50",
+                CONF_WORKER_COUNT: 1,
+                CONF_GENERATE_EVENTS: False,
+                CONF_TRANSITION_MODE: "software",
+                CONF_DECODER_ENTITY.format(1): decoder,
+                CONF_DECODER_SOURCE.format(1): 1,
+                CONF_DECODER_COMPANION.format(1): companion,
+            }
+        )
+
+    dec_key = CONF_DECODER_ENTITY.format(1)
+    comp_key = CONF_DECODER_COMPANION.format(1)
+
+    # Official music_assistant domain rejected for both decoder and companion
+    assert (await _submit("media_player.ma_official"))["errors"][dec_key] == "mass_entity_not_allowed"
+    assert (
+        await _submit("media_player.sonos_real", "media_player.ma_official")
+    )["errors"][comp_key] == "mass_entity_not_allowed"
+
+    # Unregistered entity carrying mass_player_type rejected for both decoder and companion
+    assert (await _submit("media_player.unreg_ma_player"))["errors"][dec_key] == "mass_entity_not_allowed"
+    assert (
+        await _submit("media_player.sonos_real", "media_player.unreg_ma_player")
+    )["errors"][comp_key] == "mass_entity_not_allowed"
+
+    # Non-MA registered entity carrying mass_player_type rejected
+    assert (await _submit("media_player.sonos_ma_attr"))["errors"][dec_key] == "mass_entity_not_allowed"
+
+    # Runtime build_pool also drops both official music_assistant and mass_player_type slots
+    pool = build_pool(
+        hass,
+        _entry(
+            {
+                CONF_DECODER_ENTITY.format(1): "media_player.ma_official",
+                CONF_DECODER_ENTITY.format(2): "media_player.unreg_ma_player",
+                CONF_DECODER_SOURCE.format(2): 2,
+                CONF_DECODER_ENTITY.format(3): "media_player.sonos_real",
+                CONF_DECODER_SOURCE.format(3): 3,
+            }
+        ),
+    )
+    assert pool.decoder_entity_ids == ["media_player.sonos_real"]
+    issues = ir.async_get(hass).issues
+    assert (DOMAIN, f"{ISSUE_INVALID_DECODER}_gw_media_player_ma_official") in issues
+    assert (DOMAIN, f"{ISSUE_INVALID_DECODER}_gw_media_player_unreg_ma_player") in issues
