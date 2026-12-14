@@ -127,6 +127,7 @@ async def test_batch_sequences_selected_covers_and_saves_one_atomic_revision(has
         result = await action(batch, "save", names=["Kitchen", "Bedroom"])
     save.assert_awaited_once()
     assert result["revision"] == 2 and result["phase"] == "saved"
+    assert "saved_profile_id" not in result, "one profile per cover: no single profile named"
     assert len(session.store.data["profiles"]) == 3  # The old profile remains untouched.
     for old_id, old_profile in before["profiles"].items():
         assert session.store.data["profiles"][old_id] == old_profile

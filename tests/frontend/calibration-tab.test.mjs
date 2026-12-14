@@ -201,7 +201,7 @@ test("a row opens the cover's details over the list, on every window: the values
     item.querySelector(".cal-measure-value").textContent.replace(/\s+/g, " ").trim()]), [["Opening time", "22.4 s"], ["Closing time", "21.9 s"], ["Slat time", "4.4 s"]]);
   // «Panoramica», «Caratteristiche»: the travel and the slats under the times, a follower's own travel «· set
   // here»; no coefficients (they are in «Dettagli»).
-  assert.deepEqual(pairsOf(details), { "Curtain travel": `196${nb}cm · set here`, Slats: "Not said" });
+  assert.deepEqual(pairsOf(details), { "Curtain travel": `196${nb}cm · set here`, Slats: "Not set" });
   assert.deepEqual(Object.keys(pairsOf(details.querySelector(".cal-page-traits"))), ["Curtain travel", "Slats"]);
   // «Dettagli»: «Ultima calibrazione» (the date, «Come»), «Ultima verifica», who else uses the profile.
   await showTab(tab, "details");
@@ -507,7 +507,7 @@ test("a session in progress marks its cover, blocks new measurements and opens a
     reason: "owner_absent", sequence: 4, values: {}, recoverable: true, attached: false, owner_present: false, cover_index: 0, results: [],
     targets: [{ entity_id: "cover.bedroom", name: "Bedroom" }, { entity_id: "cover.living_one", name: "Living room shutter 1" }],
     next_step: { step: "next_cover", cover_index: 1, entity_id: "cover.living_one" } };
-  const { root, tab, subscriptions, calls } = await mount({ session });
+  const { root, tab, subscriptions, calls, panel } = await mount({ session });
   // Another tab's session (this tab does not own it): it is followed.
   // The row's action is one word, «Follow» (its whole label in its title); the notice names it as shown.
   assert.match(tab.querySelector(".cal-tab-busy").textContent, /follow it with «Follow», or cancel it from the ⋮ menu of its row/);
@@ -540,6 +540,41 @@ test("a session in progress marks its cover, blocks new measurements and opens a
   assert.ok(dialog.querySelector(".cal-resume-entity"), "the view's entity id line is marked, and hidden by the stylesheet");
   dialog.querySelector(".cal-dialog-x").click(); await tick();
   assert.equal(root.querySelector("#dialog-host dialog"), null);
+  // Closed by the browser (a cancel it would not let us prevent, then only `close`): the same way out, nothing left
+  // shut in the host and the page under it no longer held.
+  row(tab, "cover.bedroom").querySelector('[data-action="cal-tab-session"]').click(); await tick();
+  subscriptions.filter((item) => item.request.type === "myhome/cover_calibration/resume").at(-1).callback({ ...session, attachment: "reader", owner: false, read_only: true });
+  const again = root.querySelector("#dialog-host dialog.cal-dialog");
+  assert.equal(again.open, true);
+  again.close(); again.dispatchEvent(new Event("close")); await tick();
+  assert.equal(root.querySelector("#dialog-host dialog"), null, "no shut dialog left behind");
+  assert.equal(panel._calibrationTab._dialog, null);
+});
+
+// A dialog of the host whose `close()` fires its `close` event at once (as a browser may): the tab lets it go before
+// closing it, so that event is never read as a close by the browser (a second way out, the close again, without end).
+test("the tab's own dialog closed by its ✕: let go first, its own close event never a second way out", async () => {
+  const session = { entry_id: "one", entity_id: "cover.bedroom", session_id: "group", mode: "automatic", batch: true, phase: "paused",
+    reason: "owner_absent", sequence: 4, values: {}, recoverable: true, attached: false, owner_present: false, cover_index: 0, results: [],
+    targets: [{ entity_id: "cover.bedroom", name: "Bedroom" }, { entity_id: "cover.living_one", name: "Living room shutter 1" }],
+    next_step: { step: "next_cover", cover_index: 1, entity_id: "cover.living_one" } };
+  const { root, tab, subscriptions, panel } = await mount({ session });
+  const calibration = panel._calibrationTab, dialogDone = calibration._dialogDone.bind(calibration), done = { n: 0 };
+  calibration._dialogDone = () => { done.n++; if (done.n < 5) dialogDone(); };
+  for (const way of ["✕", "Close"]) {
+    row(tab, "cover.bedroom").querySelector('[data-action="cal-tab-session"]').click(); await tick();
+    subscriptions.filter((item) => item.request.type === "myhome/cover_calibration/resume").at(-1).callback({ ...session, attachment: "reader", owner: false, read_only: true });
+    const dialog = root.querySelector("#dialog-host dialog.cal-dialog");
+    assert.equal(dialog.open, true);
+    let closes = 0;
+    dialog.close = function () { closes++; this.open = false; this.dispatchEvent(new Event("close")); };
+    done.n = 0;
+    dialog.querySelector(way === "✕" ? ".cal-dialog-x" : ".cal-dialog-close").click(); await tick();
+    assert.equal(done.n, 1, `${way}: one way out`);
+    assert.equal(closes, 1, `${way}: closed once`);
+    assert.equal(root.querySelector("#dialog-host dialog"), null);
+    assert.equal(calibration._dialog, null);
+  }
 });
 
 test("an empty gateway explains which covers need calibration", async () => {
@@ -1176,6 +1211,17 @@ test("one filter and order bar for the list and A-01: chips and «Ordina per» f
   assert.equal(measure(list, 639, 430, 194), false, "one pixel short: the drop-downs");
   assert.equal(list.classList.contains("is-measuring"), false);
   assert.equal(measure(list, 450, 430, 0), true, "no order control (a table), only the chips count");
+  // A web font arriving after the first measure changes the labels' widths: the bars are measured again.
+  const fonts = new dom.window.EventTarget();
+  Object.defineProperty(document, "fonts", { configurable: true, value: fonts });
+  try {
+    assert.equal(measure(list, 640, 430, 194), true, "measured on the fallback font: the chips");
+    list.querySelector(".cal-tab-chips").getBoundingClientRect = () => ({ width: 470 });
+    fonts.dispatchEvent(new dom.window.Event("loadingdone"));
+    assert.equal(list.classList.contains("is-chips"), false, "the font made them wider: the drop-downs");
+  } finally {
+    delete document.fonts;
+  }
   assert.match(css, /@container caltab \(min-width: 1016px\) \{ \.cal-tab-filters \.cal-filterbar-sort \{ display: none; \} \}/);
   const chipSort = css.match(/\.cal-filterbar\.is-chips \.cal-filterbar-sort \{([^}]*)\}/)?.[1] || "";
   for (const part of ["height: 24px", "padding: 4px 8px 4px 10px", "gap: 6px", "border-radius: var(--cal-r-chip)", "font-size: var(--cal-fs-12)", "font-weight: 500"]) assert.ok(chipSort.includes(part), `the sort chip: ${part}`);
@@ -1188,6 +1234,81 @@ test("one filter and order bar for the list and A-01: chips and «Ordina per» f
   assert.match(css, /\.cal-filterbar\.is-chips \.cal-filterbar-sort::after \{ content: ""; flex: none; width: 16px; height: 16px;/, "a 16 px chevron");
   assert.ok(list.querySelector(":scope > .cal-tab-summary + .cal-filterbar-row"), "the counts above the drop-downs");
   void panel;
+});
+
+// The text alone zoomed (the browser's text size, the bar's width unchanged): the chips on one line grow and would run
+// under «Ordina per», which lies over them and takes the taps. The bar is measured again when its chips or its order
+// control change size, not only its width; redrawn chips are watched in their place.
+test("a filter bar is measured again when its chips grow at the same width (text zoom), and its redrawn chips are watched", async () => {
+  const original = globalThis.ResizeObserver, frame = globalThis.requestAnimationFrame;
+  let deliver = null; const observed = new Set(), frames = [];
+  globalThis.ResizeObserver = class { constructor(callback) { deliver = callback; } observe(target) { observed.add(target); } unobserve(target) { observed.delete(target); } disconnect() {} };
+  globalThis.requestAnimationFrame = (callback) => { frames.push(callback); return frames.length; };
+  try {
+    const { fitBars } = await import("../../custom_components/myhome/frontend/panel/panel-calibration-layout.js?f61e");
+    const root = document.createElement("div");
+    root.innerHTML = '<div class="cal-filterbar"><div class="cal-tab-chips"><button class="cal-chip">All</button><button class="cal-chip">To measure</button></div><div class="cal-tab-compact"></div></div>';
+    document.body.append(root);
+    const bar = root.firstElementChild, chips = bar.querySelector(".cal-tab-chips"), compact = bar.querySelector(".cal-tab-compact");
+    Object.defineProperty(bar, "clientWidth", { configurable: true, get: () => 640 });
+    let width = 430;
+    chips.getBoundingClientRect = () => ({ width });
+    compact.getBoundingClientRect = () => ({ width: 194 });
+    fitBars(root);
+    assert.equal(bar.classList.contains("is-chips"), true, "430 + 16 + 194 = 640: the chips");
+    assert.ok([bar, compact, ...chips.children].every((element) => observed.has(element)), "the bar, each chip and the order control watched");
+    const run = () => { for (const callback of frames.splice(0)) callback(); };
+    // The text grows: a chip wider, the bar as wide as before.
+    width = 470;
+    deliver([{ target: chips.children[1] }]);
+    run();
+    assert.equal(bar.classList.contains("is-chips"), false, "measured again: the drop-downs, nothing under «Ordina per»");
+    // The bar's own notification at the same width still measures nothing.
+    width = 430;
+    deliver([{ target: bar }]);
+    run();
+    assert.equal(bar.classList.contains("is-chips"), false, "the bar's width unchanged: not measured");
+    // The text shrinks back: the order control narrower, measured again.
+    deliver([{ target: compact }]);
+    run();
+    assert.equal(bar.classList.contains("is-chips"), true, "the chips again");
+    // Chips redrawn: the new ones watched, the old ones let go.
+    const old = [...chips.children];
+    chips.innerHTML = '<button class="cal-chip">All</button>';
+    fitBars(root);
+    assert.ok(observed.has(chips.firstElementChild), "the new chip watched");
+    assert.equal(old.some((element) => observed.has(element)), false, "the old ones let go");
+    // The bar gone: it and its parts let go at the next measure.
+    root.remove();
+    fitBars(document.body);
+    assert.equal([bar, compact, chips.firstElementChild].some((element) => observed.has(element)), false, "nothing of it watched");
+  } finally { globalThis.ResizeObserver = original; globalThis.requestAnimationFrame = frame; }
+});
+
+// The bars kept for a late web font are only those in the page: a bar gone (a tab switch, a redraw) is let go at the next
+// measure, not only when a font arrives (once the fonts are in, none may arrive again).
+test("a filter bar out of the page is let go at the next measure; one put back is measured again", async () => {
+  const { fitBars, measuredBars } = await import("../../custom_components/myhome/frontend/panel/panel-calibration-layout.js");
+  const bar = () => {
+    const root = document.createElement("div");
+    root.innerHTML = '<div class="cal-filterbar"><div class="cal-tab-chips"></div><div class="cal-tab-compact"></div></div>';
+    document.body.append(root);
+    return root;
+  };
+  fitBars(document.body);
+  const before = measuredBars(), roots = [bar(), bar(), bar()];
+  for (const root of roots) fitBars(root);
+  assert.equal(measuredBars(), before + 3, "three bars kept");
+  for (const root of roots) root.remove();
+  const next = bar();
+  fitBars(next);
+  assert.equal(measuredBars(), before + 1, "the three gone are let go: only the new one");
+  document.body.append(roots[0]);
+  fitBars(roots[0]);
+  assert.equal(measuredBars(), before + 2, "one put back is kept again");
+  roots[0].remove(); next.remove();
+  fitBars(document.body);
+  assert.equal(measuredBars(), before);
 });
 
 test("the phone's details page holds the page under it like the wizard, and lets it go when it closes", async () => {

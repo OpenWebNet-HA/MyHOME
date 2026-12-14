@@ -673,13 +673,16 @@ class GeometryCalibrationSession(guided.CalibrationSession):
             # Into the profile the cover follows, as the timing session's `shared`.
             revision = await self.shared_save(msg)
         else:
+            # The revision is the session's start; `write_profile` checks `save_revision()` under the store's lock.
             result = await write_profile(self.hass, {
                 "entry_id": self.entry_id, "entity_id": self.cover.entity_id,
                 "revision": self.revision, "action": "save", "profile_id": None,
-                "profile": {"name": msg.get("name", ""), **self.values,
+                "profile": {"name": self.profile_name(msg), **self.values,
                             "reference_travel_cm": self.measured_travel, "geometry": self.geometry},
             }, calibration=self)
             revision = result["revision"]
+            # The profile just written, from the write itself: the panel names it by its id (A-35).
+            self.saved_profile_id = result["assigned_profile_id"]
         # The last tape reading or confirmed end stop is an actual physical observation, not
         # an old-model estimate. Seed the newly applied model only after the atomic save; after
         # a check that moved the cover unread there is nothing to seed.

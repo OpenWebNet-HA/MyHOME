@@ -8,6 +8,8 @@ import { after, afterEach, describe, test } from "node:test";
 import { cascadeCss, winner } from "./css-cascade.mjs";
 import { sampleOverview } from "./fake-calibration.mjs";
 import { panelCss as css } from "./panel-css.mjs";
+
+const calibrationCss = readFileSync(new URL("../../custom_components/myhome/frontend/panel/panel-calibration.css", import.meta.url), "utf8");
 import { dom, mount, move, pageTab, reset, tick } from "./wizard-harness.mjs";
 
 const original = globalThis.matchMedia;
@@ -176,6 +178,107 @@ describe("the chips' corners", async () => {
     const pills = [...css.matchAll(/([^{}]+)\{[^}]*border-radius: 999px/g)].map(([, selector]) => selector.trim().split("\n").at(-1));
     assert.ok(pills.length >= 4);
     for (const pill of pills) assert.match(pill, /count|progress|switch|handle/, `${pill}: never wraps`);
+  });
+});
+
+/** Every `@media (any-pointer: coarse)` block of `text`, whole (its nested braces included), in order. */
+function coarseBlocks(text) {
+  const blocks = [];
+  for (const match of text.matchAll(/@media \(any-pointer: coarse\) \{/g)) {
+    let depth = 0, end = match.index;
+    for (let i = match.index; i < text.length; i++) {
+      if (text[i] === "{") depth++;
+      else if (text[i] === "}" && --depth === 0) { end = i + 1; break; }
+    }
+    blocks.push(text.slice(match.index, end));
+  }
+  return blocks;
+}
+
+describe("the filter chips on a touch screen", async () => {
+  test("a filter chip (a button) answers the finger over 44 px while it still looks 24 px; the label chips keep their size", () => {
+    assert.match(css, /\.cal-chip, \.cal-badge, \.cal-profile-chip \{[^}]*min-height: 24px;/, "the look stays 24 px");
+    // Every touch-screen block of the panel's styles (the shell's and the calibration's, wherever they stand), not
+    // only the first: one more of them sizing the chips would make the band 64 px.
+    const blocks = coarseBlocks(css), chips = blocks.filter((block) => /cal-chip|cal-filterbar-sort/.test(block));
+    assert.equal(chips.length, 1, "one touch-screen block for the chips");
+    const [coarse] = chips;
+    assert.match(coarse, /button\.cal-chip \{ position: relative; \}/);
+    // 24 px with a 1 px border: 11 px past the padding box above and below make 44 px, its width unchanged.
+    assert.match(coarse, /button\.cal-chip::before \{ content: ""; position: absolute; inset: -11px -1px; \}/);
+    // The chips' own rules size nothing: only their transparent band.
+    const chipRules = [...coarse.matchAll(/button\.cal-chip[^{]*\{[^}]*\}/g)].map(([rule]) => rule).join("\n");
+    assert.doesNotMatch(chipRules, /min-height|height:|padding|margin/, "nothing moves");
+    assert.doesNotMatch(coarse, /cal-badge|cal-profile-chip|cal-current-chip/, "the labels are not touched");
+  });
+
+  test("«Ordina per» beside the chips answers the finger over 44 px too: its invisible drop-down reaches past the chip, which keeps its 24 px", () => {
+    const [coarse] = coarseBlocks(css).filter((block) => /cal-chip|cal-filterbar-sort/.test(block));
+    // A drop-down is a replaced element: with `auto` it keeps its own size whatever its insets (Chrome, Safari), so its
+    // size is written: the padding box and 2 × 11 px tall, and the two 1 px borders wide.
+    assert.match(coarse, /\.cal-filterbar\.is-chips label\.cal-filterbar-sort select \{ inset: -11px -1px; width: calc\(100% \+ 2px\); height: calc\(100% \+ 22px\); \}/);
+    const host = dom.window.document.createElement("div");
+    host.innerHTML = '<div class="cal-filterbar is-chips"><label class="cal-compact-sort cal-filterbar-sort"><span></span><select></select></label></div>';
+    dom.window.document.body.append(host);
+    const select = host.querySelector("select"), chip = host.querySelector("label");
+    // (The hand-made cascade reads every @media block as applying: here, the touch screen's.)
+    assert.deepEqual(["inset", "width", "height", "opacity"].map((property) => winner(select, property, cascadeCss)), ["-11px -1px", "calc(100% + 2px)", "calc(100% + 22px)", "0"],
+      "past the chip, invisible");
+    assert.deepEqual(["height", "min-height", "padding", "box-sizing"].map((property) => winner(chip, property, cascadeCss)), ["24px", "24px", "4px 8px 4px 10px", "border-box"], "the chip as it was");
+    // The band in numbers, on the chip's padding box (24 px less its two 1 px borders), its containing block: 44 px
+    // tall, centred on the chip (10 px past its border above and below), as wide as the chip's border box.
+    const border = 1, box = 24 - 2 * border, top = -11, tall = box + 22, left = -1, wide = 2;
+    assert.deepEqual([tall, top + border, tall + top - box - border, left + border, wide - 2 * border], [44, -10, 10, 0, 0]);
+    host.remove();
+  });
+
+  test("beside «Ordina per» the chips stay on one line: their 44 px bands never overlap a row under them", () => {
+    const host = dom.window.document.createElement("div");
+    host.innerHTML = '<div class="cal-filterbar is-chips"><div class="cal-filterbar-row"><div class="cal-tab-chips"><button class="cal-chip"></button></div></div></div>';
+    dom.window.document.body.append(host);
+    assert.equal(winner(host.querySelector(".cal-tab-chips"), "flex-wrap", cascadeCss), "nowrap");
+    host.remove();
+  });
+
+  test("on a touch screen no drop-down, field or picture is stretched by its insets with `auto`: a replaced element keeps its own size there", () => {
+    let checked = 0;
+    const replaced = /(?:^|[\s>+~])(?:select|input|textarea|img|video|iframe|object|embed)(?:[.:#[][^\s,{]*)?\s*$/;
+    for (const block of coarseBlocks(css)) {
+      for (const [, selectors, body] of block.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+        if (!/\binset\s*:|\b(?:top|right|bottom|left)\s*:/.test(body)) continue;
+        if (!selectors.split(",").some((selector) => replaced.test(selector.trim()))) continue;
+        assert.doesNotMatch(body, /\b(?:width|height)\s*:\s*auto\b/, `${selectors.trim()}: \`auto\``);
+        assert.match(body, /\bwidth\s*:/, `${selectors.trim()}: its width written`);
+        assert.match(body, /\bheight\s*:/, `${selectors.trim()}: its height written`);
+        checked++;
+      }
+    }
+    assert.ok(checked >= 1, "«Ordina per»'s drop-down is among them");
+  });
+
+  test("every touch-screen block is read: a second one sizing the chips is caught", () => {
+    const later = `${css}\n@media (any-pointer: coarse) {\n  button.cal-chip, .cal-filterbar.is-chips .cal-filterbar-sort { min-height: var(--cal-target); }\n}\n`;
+    const chips = coarseBlocks(later).filter((block) => /cal-chip|cal-filterbar-sort/.test(block));
+    assert.equal(chips.length, 2);
+    assert.match(chips[1], /min-height/);
+  });
+});
+
+describe("the text colour", async () => {
+  test("no rule of the calibration uses the undefined --panel-text: the theme's primary text colour, as --panel-text-2 uses its secondary", () => {
+    // The calibration's own stylesheet: the shell may define --panel-text and use it.
+    assert.doesNotMatch(calibrationCss, /var\(--panel-text\)/);
+    assert.match(css, /--panel-text-2: var\(--secondary-text-color/);
+    // With the file's fallback (#182b37), as the rest of the calibration's own texts: the confirmation under the
+    // travel, and the two bold names (the profile's role in the details, what was measured in «Cambia profilo»).
+    const host = dom.window.document.createElement("div");
+    host.innerHTML = `<p class="cal-travel-confirm">x</p><div class="cal-page-profile-head"><span class="cal-profile-text"><span class="cal-page-role"><strong>a</strong></span></span></div>
+      <div class="cal-assign-page"><p class="cal-assign-measured"><strong>b</strong></p></div>`;
+    dom.window.document.body.append(host);
+    for (const element of host.querySelectorAll(".cal-travel-confirm, strong")) {
+      assert.equal(winner(element, "color"), "var(--primary-text-color, #182b37)", element.className || element.parentElement.className);
+    }
+    host.remove();
   });
 });
 

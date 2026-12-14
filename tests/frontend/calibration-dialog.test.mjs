@@ -66,7 +66,9 @@ test("Escape is the ✕: no session, back to the list; a session asks first, and
   key(question, "Escape"); await tick();
   assert.equal(question.hidden, true, "Escape closes the question");
   assert.ok(wiz(), "and only the question");
-  // Any other close request of the dialog (Android's back) is the ✕ too, the dialog never closes by itself.
+  // Any other close request of the dialog (Android's back) is the ✕ too, the dialog never closes by itself. A gesture of
+  // its own, after the Escape's task (the cancel of that Escape is its echo, never a second ✕).
+  await new Promise((resolve) => setTimeout(resolve, 2));
   const cancel = new dom.window.Event("cancel", { cancelable: true });
   tab().querySelector("dialog.cal-flow").dispatchEvent(cancel); await tick();
   assert.equal(cancel.defaultPrevented, true);

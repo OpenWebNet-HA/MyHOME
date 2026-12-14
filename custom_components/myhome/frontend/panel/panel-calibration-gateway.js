@@ -130,12 +130,14 @@ class WizardSession extends CoverCalibration {
  * A session the wizard starts says so (`origin: "wizard"` in its view), so a second tab opens it in the wizard's
  * reader view, guided «solo tempi» included; sessions started from Devices keep the maintainer's dialog. Only the
  * start message is marked: the maintainer's engine builds it, so the wizard hands it a Home Assistant that adds the field.
+ * Marked in place, never copied: Home Assistant replays that same object after a reconnection, and the engine names
+ * its session in it (`session_id`) so that the replay reads that session instead of starting another one.
  */
 const START = "myhome/cover_calibration/start";
 export function wizardHass(hass, extra = {}) {
   const bound = (target, key) => { const value = Reflect.get(target, key); return typeof value === "function" ? value.bind(target) : value; };
   const connection = new Proxy(hass.connection, { get: (target, key) => key === "subscribeMessage"
-    ? (callback, message, ...rest) => target.subscribeMessage(callback, message?.type === START ? { ...message, ...extra, origin: "wizard" } : message, ...rest)
+    ? (callback, message, ...rest) => target.subscribeMessage(callback, message?.type === START ? Object.assign(message, extra, { origin: "wizard" }) : message, ...rest)
     : bound(target, key) });
   return new Proxy(hass, { get: (target, key) => key === "connection" ? connection : bound(target, key) });
 }
@@ -227,10 +229,10 @@ export class LiveCalibrationGateway {
    * `mode` is "geometry" (fine-tuning with the tape, path A) or "guided" (the basic calibration). The guided start
    * says `mode: "guided"` and `slats` (true: the ascent takes the tap at the lift-off).
    */
-  start({ host, hass, t, entity, revision, mode, slats, keepTimes = false, home = false, onSaved, onCancel }) {
+  start({ host, hass, t, entity, revision, mode, slats, keepTimes = false, home = false, onSaved, onCancel, onAbandoned }) {
     // The fine-tuning with the tape on the times already saved (`keep_times`). The basic calibration's session closes
     // the cover itself first (`home`).
-    this._base = { host, hass: wizardHass(hass, mode === "guided" ? { mode: "guided", slats: !!slats, ...(home ? { home: true } : {}) } : keepTimes ? { keep_times: true } : {}), t, entity, revision, onSaved, onCancel };
+    this._base = { host, hass: wizardHass(hass, mode === "guided" ? { mode: "guided", slats: !!slats, ...(home ? { home: true } : {}) } : keepTimes ? { keep_times: true } : {}), t, entity, revision, onSaved, onCancel, onAbandoned };
     return this._engine.open({ ...this._base, mode, ...(mode === "geometry" ? { slats } : {}) });
   }
 
@@ -328,7 +330,8 @@ export class LiveCalibrationGateway {
     return this._engine._perform("save", target === "profile_new" ? { save_mode: "new", name } : { save_mode: "cover" });
   }
 
-  close() { this._disarm(false); return this._engine.dispose(); }
+  /** `leave: false`: only stops reading (no `detach`): Home Assistant keeps the session for its owner to resume. */
+  close({ leave = true } = {}) { this._disarm(false); return this._engine.dispose({ leave }); }
 }
 
 /** Half-up to the whole centimetre: 4.5 cm is 5 cm (the threshold of the check is on the integer). */

@@ -137,3 +137,18 @@ export async function move(backend, { stop = false, auto = false, seconds = 30 }
   if (stop) { backend.stopped(); await tick(); }
 }
 
+/**
+ * The session's verbs answered in the order sent, as Home Assistant answers them; those named in `held` wait for
+ * `release()`, and the ones sent after them wait with them.
+ */
+export function holdVerbs(backend, held) {
+  let release, chain = Promise.resolve();
+  const gate = new Promise((resolve) => { release = resolve; }), callWS = backend.hass.callWS;
+  backend.hass.callWS = (message) => {
+    if (message.type !== "myhome/cover_calibration/action" || ["heartbeat", "show"].includes(message.action)) return callWS(message);
+    const answer = chain.then(() => (held.includes(message.action) ? gate : null)).then(() => callWS(message));
+    chain = answer.catch(() => {});
+    return answer;
+  };
+  return () => release();
+}

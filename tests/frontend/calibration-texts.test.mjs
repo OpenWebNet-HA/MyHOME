@@ -23,7 +23,12 @@ describe("the glossary", async () => {
       calTabSlatsNone: ["Nessuna lamella", "No slats"], wiz_T041: ["Corsa del telo", "Curtain travel"], wiz_T105: ["Coefficiente in salita", "Opening coefficient"],
       wiz_T106: ["Coefficiente in discesa", "Closing coefficient"], wiz_T602: ["Tempo di stacco", "Lift-off time"], wiz_T603: ["Sollevamento", "Lift"],
       wiz_T570: ["Precisione", "Precision"], calTabHow: ["Come", "How"], calTabColProfile: ["Profilo", "Profile"],
-      wiz_T018: ["Come una tapparella già misurata", "Like a cover already measured"], calTabFromProfile: ["dal profilo", "from the profile"] };
+      wiz_T018: ["Come una tapparella già misurata", "Like a cover already measured"], calTabFromProfile: ["dal profilo", "from the profile"],
+      // Slats not said: «Non indicato» / "Not set".
+      calTabSlatsMarkUnknown: ["Non indicato", "Not set"],
+      // The actuator's timer, 60 s or 120 s: no number of seconds.
+      wiz_T445: ["La tapparella si è fermata allo scadere del timer dell'attuatore: il tempo non è valido. Ripeti la corsa e premi ② appena il motore si ferma davvero.",
+        "The cover stopped when the actuator's timer ran out: the time is not valid. Repeat the run and press ② as soon as the motor really stops."] };
     for (const [key, [it, en]] of Object.entries(glossary)) assert.deepEqual([translations.it[key], translations.en[key]], [it, en], key);
     // The rolls are coefficients, never «Rullo» as a label; path B has one name, never «misurazione con profilo».
     for (const language of ["it", "en"]) {

@@ -26,8 +26,8 @@ async def save_measurement(session: Any, msg: dict[str, Any], *, preview: bool =
     async with store.lock:
         if store.calibration is not session or not session.active:
             raise ProfileError("calibration_expired")
-        if session.revision != store.data["revision"]:
-            raise ProfileError("revision_conflict")
+        # Only a change to what this save writes or starts from stops it (`save_revision`).
+        session.save_revision()
         entry, entity = target(hass, session.entry_id, session.cover.entity_id)
         if ready_cover(hass, store, entry.entry_id, entity.entity_id) is not session.cover:
             raise ProfileError("cover_unavailable")
@@ -91,6 +91,8 @@ async def save_measurement(session: Any, msg: dict[str, Any], *, preview: bool =
         # Times saved without a check of their own: the measured cover's stored check no longer applies.
         record_check(data, entity.unique_id, getattr(session, "check", None))
         await commit_profiles(hass, store, entry.entry_id, data, affected)
+        # The profile written (the one the cover follows): the panel names it by its id (A-35).
+        session.saved_profile_id = profile_id
         return data["revision"]
 
 
@@ -107,8 +109,8 @@ async def save_geometry(session: Any, msg: dict[str, Any], *, preview: bool = Fa
     async with store.lock:
         if store.calibration is not session or not session.active:
             raise ProfileError("calibration_expired")
-        if session.revision != store.data["revision"]:
-            raise ProfileError("revision_conflict")
+        # Only a change to what this save writes or starts from stops it (`save_revision`).
+        session.save_revision()
         entry, entity = target(hass, session.entry_id, session.cover.entity_id)
         if ready_cover(hass, store, entry.entry_id, entity.entity_id) is not session.cover:
             raise ProfileError("cover_unavailable")
@@ -148,5 +150,7 @@ async def save_geometry(session: Any, msg: dict[str, Any], *, preview: bool = Fa
         # The check made in this session, or none: the stored one described other times.
         record_check(data, entity.unique_id, getattr(session, "check", None))
         await commit_profiles(hass, store, entry.entry_id, data, affected)
+        # The profile written (the one the cover follows): the panel names it by its id (A-35).
+        session.saved_profile_id = profile_id
         return data["revision"]
 

@@ -90,7 +90,7 @@ describe("A-35", async () => {
     }
     return { inventory, overview };
   }
-  async function runToSaved({ backend, press, type, startFor, code }) {
+  async function runToSaved({ backend, press, type, startFor, code }, beforeSave = () => {}) {
     await startFor("cover.living_one");
     await press("begin"); await move(backend); await press("endpoint"); backend.stopped(); await tick();
     await press("ack:lift"); await press("next"); await move(backend, { seconds: 4.4 }); await press("lift"); backend.stopped(); await tick();
@@ -101,6 +101,7 @@ describe("A-35", async () => {
     await press("ack:descent"); await press("ack:readings"); await move(backend, { auto: true, stop: true });
     await type("97"); await move(backend, { seconds: 24 }); await press("endpoint"); backend.stopped(); await tick();
     await move(backend, { auto: true, stop: true }); await type("101"); await press("check-start");
+    beforeSave();
     await press("save");
     assert.equal(code(), "A-34");
     // `persist`: Home Assistant wrote the new profile (followed by this cover) and announced it; the tab reads it again.
@@ -148,6 +149,19 @@ describe("A-35", async () => {
     assert.equal(wiz().querySelector(".wiz-sheet-steps").textContent.includes("Other covers"), false, "nor in the phone's «Passi» sheet");
     assert.deepEqual([...wiz().querySelectorAll(".wiz-segments > span")].map((item) => item.dataset.stepState).at(-1), "done");
     assert.equal(wiz().dataset.code, "A-35");
+  });
+
+  test("A-35 is on the profile just written, by its id: another profile of the same name is not taken for it", async () => {
+    const context = await mount({ ...fixture(), persist: true });
+    // Written elsewhere while the summary was open, first in the list: the name the new profile gets.
+    const profiles = context.backend.overview.profiles;
+    await runToSaved(context, () => profiles.unshift({ ...structuredClone(profiles[0]), id: "twin", name: "Living room shutter 1", assigned_to: [] }));
+    const written = context.backend.overview.profiles.at(-1);
+    assert.equal(written.name, "Living room shutter 1");
+    assert.notEqual(written.id, "twin");
+    await context.press("assign-profile"); await settle();
+    assert.equal(context.code(), "A-35");
+    assert.equal(context.panel._calibrationTab._wizard._assignInfo().profile.id, written.id, "the new profile, not its namesake");
   });
 
   test("the steps end with the summary before, on and after A-35; «Salta» leads back to A-34 and nothing was written", async () => {

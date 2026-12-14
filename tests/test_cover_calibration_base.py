@@ -1109,9 +1109,10 @@ async def test_the_view_says_what_ended_each_run(base):
     assert cal.session.view()["ended_by"] == {"opening": "press", "closing": "bus_stop"}
 
 
-@pytest.mark.parametrize("seconds", [60.4, 120.8])
+@pytest.mark.parametrize("seconds", [60.4, 64.9, 120.8, 127.1, 129.9])
 async def test_a_stop_at_an_actuators_timer_still_waits_for_the_press(base, seconds):
-    """A relay timer (60 s, or 120 s with M=1) is not the end stop: the operator's press says where the cover arrived."""
+    """A relay timer (60 s, or 120 s with M=1) is not the end stop: the operator's press says where the cover arrived.
+    The 120 s timer within `_actuator_cutoff`'s tolerance (M=1 actuators traced at 125.5-127.1 s)."""
     cal = base
     await opening(cal)
     cal.clock[0] += seconds
@@ -1239,6 +1240,23 @@ async def homing(cal):
     cal.clock[0] += .6
     bus(cal, LOWER)
     assert cal.session.back_stage == "running"
+
+
+@pytest.mark.parametrize("base", [{"slats": True, "home": True, "client_id": "tab-1"}], indirect=True)
+async def test_the_owner_leaving_the_first_screen_after_the_close_to_the_rest_keeps_the_session(base):
+    """The close to the rest is a movement (`queue_move`, `moved`): the owner's `detach` on the ascent's first screen
+    (`confirm_closed`, nothing measured) does not end the session. The owner becomes absent and the gateway stays
+    held until the lease ends; only a cancel ends it (the panel's fake backend follows this)."""
+    cal = base
+    await homing(cal)
+    cal.clock[0] += 15
+    bus(cal, STOP)
+    session = cal.session
+    assert (session.phase, session.moved) == ("confirm_closed", True)
+    owner = session.subscribers[session.attachment]
+    session.leave(owner)
+    assert (session.phase, session.closed, session.present()) == ("confirm_closed", False, False)
+    assert session.view()["owner_present"] is False
 
 
 @pytest.mark.parametrize("base", [{"slats": True, "home": True}], indirect=True)
