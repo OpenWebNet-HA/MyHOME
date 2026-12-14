@@ -143,6 +143,7 @@ If Music Assistant does not list your MyHOME amplifier rooms:
 2. **Connect to Home Assistant:** Provide your Home Assistant URL and token (or confirm the auto-discovered connection).
 3. **Enable MyHOME Rooms:** Under the player provider settings, select and enable the MyHOME room amplifier entities (`media_player.<room>`) you want to use.
 4. **Configure Decoders in MyHOME:** A MyHOME room entity only advertises `play_media` (streaming support) once at least one decoder is mapped in the MyHOME integration options (**Settings → Devices & Services → MyHOME → Configure → Decoders**). If no decoders are configured, the room operates in standalone fallback mode (volume/source only) and Music Assistant will not accept stream commands for it.
+5. **`WHO = 22` `3#0#P` Zones & Grouping (`SET_MEMBERS`):** For `WHO = 22` area-`0` (`3#0#P`) zones without a pre-configured `output_area`, MyHOME advertises `GROUPING` only after learning the matrix output area from bus traffic. Because Music Assistant reads `GROUPING` once at startup, configure `output_area` upfront in `myhome.yaml` or reload Music Assistant's **Home Assistant Players** provider after initial bus discovery (see [WHO = 22 Room Amplifier Zones](#who-22-room-amplifier-zones-myhomeserver1-f461-3488)).
 
 ---
 
@@ -805,6 +806,9 @@ Gateways that run `bt_multi` without `bt_difson` (**`MyHomeServer1`**, **`F461`*
       name: "Living Room Sound"
       output_area: 1
 ```
+
+> [!NOTE]
+> **Music Assistant Grouping (`SET_MEMBERS`) on `WHO = 22` `3#0#P` Zones**: For `WHO = 22` `3#0#P` zones without a pre-configured `output_area`, the zone starts in Environment `0` (without `MediaPlayerEntityFeature.GROUPING`) and learns its matrix output area dynamically from bus traffic, after which it advertises `GROUPING`. Because Music Assistant's Home Assistant Players provider (`hass_players`) reads `GROUPING` only once at startup, either configure `output_area` upfront in `myhome.yaml` or reload Music Assistant's **Home Assistant Players** provider after initial bus discovery so Music Assistant exposes `SET_MEMBERS` grouping for those zones.
 
 ---
 

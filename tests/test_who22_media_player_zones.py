@@ -23,6 +23,7 @@ import json
 import time
 import warnings
 from collections import deque
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -31,10 +32,12 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 import pytest
 import voluptuous as vol
 from homeassistant.components.media_player.const import (
+    MediaPlayerEnqueue,
     MediaPlayerEntityFeature,
     MediaPlayerState,
     MediaType,
 )
+from homeassistant.components.media_source import PlayMedia
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import (
     ATTR_SUPPORTED_FEATURES,
@@ -70,6 +73,7 @@ from custom_components.myhome.const import (
     DOMAIN,
 )
 from custom_components.myhome.data import MyHOMERuntimeData
+from custom_components.myhome.decoder_companion import async_get_excluded_decoders
 from custom_components.myhome.decoder_pool import DecoderPool
 from custom_components.myhome.diagnostics import _registry_device_key
 from custom_components.myhome.gateway import (
@@ -3771,6 +3775,395 @@ async def test_who22_join_players_silences_co_env_on_zones_including_area0_befor
     assert kitchen._attr_state == MediaPlayerState.ON
 
     for z in (living, bedroom, kitchen, hall_06, study, announcing_23):
+        z._cancel_auto_off()
+        z._cancel_pending_off()
+
+
+@pytest.mark.asyncio
+async def test_who22_decoder_media_mirroring_companion_precedence_and_announcing_suppression(
+    hass: HomeAssistant,
+) -> None:
+    """WHO=22 zones inherit all #1078/#1079 decoder mirroring, companion precedence, OFF & _announcing guards."""
+    gw = _make_gateway(model="MyHomeServer1")
+    entry = MagicMock()
+    entry.entry_id = "who22_ma_mirror_entry"
+    entry.data = {CONF_MAC: gw.mac}
+    entry.options = {CONF_SOURCE_NAME.format(1): "Streamer"}
+
+    pool = DecoderPool(
+        hass,
+        {"media_player.cxn": 1},
+        companion_map={"media_player.cxn": "media_player.cxn_dlna"},
+    )
+    runtime = MyHOMERuntimeData(gateway=gw, decoder_pool=pool)
+    entry.runtime_data = runtime
+
+    zone = _make_who22_zone(
+        hass,
+        gw,
+        where="75",
+        output_area=1,
+        entity_id="media_player.living_75",
+        entry=entry,
+        runtime=runtime,
+    )
+    zone._active_decoder = "media_player.cxn"
+    zone._attr_state = MediaPlayerState.ON
+    zone._attr_source = "Streamer"
+    zone._companion_cache = {"media_player.cxn": "media_player.cxn_dlna"}
+
+    cet_plus_2 = timezone(timedelta(hours=2))
+    comp_ts = datetime(2026, 6, 15, 14, 30, 0, tzinfo=cet_plus_2)
+    prim_ts = datetime(2026, 6, 15, 14, 35, 0, tzinfo=UTC)
+
+    # 1. Active companion wins over idle primary; timestamp normalized to UTC
+    hass.states.async_set(
+        "media_player.cxn",
+        MediaPlayerState.IDLE,
+        {
+            "media_content_id": "stale://primary",
+            "media_content_type": "radio",
+            "media_duration": 999,
+            "media_position": 99,
+            "media_position_updated_at": prim_ts,
+            "entity_picture": "/api/primary_stale.jpg",
+            "media_title": "Stale Primary",
+        },
+    )
+    hass.states.async_set(
+        "media_player.cxn_dlna",
+        MediaPlayerState.PLAYING,
+        {
+            "media_content_id": "http://192.0.2.10:8097/flow/living.flac",
+            "media_content_type": MediaType.MUSIC,
+            "media_duration": 240.9,
+            "media_position": 45.2,
+            "media_position_updated_at": comp_ts.isoformat(),
+            "entity_picture": "/api/ma/cover.jpg",
+            "media_title": "MA Flow Track",
+        },
+    )
+    assert zone._should_mirror_decoder_media() is True
+    assert zone.media_content_id == "http://192.0.2.10:8097/flow/living.flac"
+    assert zone.media_content_type == MediaType.MUSIC
+    assert zone.media_duration == 240
+    assert zone.media_position == 45
+    assert zone.media_position_updated_at == datetime(2026, 6, 15, 12, 30, 0, tzinfo=UTC)
+    assert zone.entity_picture == "/api/ma/cover.jpg"
+    assert zone.media_title == "MA Flow Track"
+
+    # 2. Active primary is NEVER shadowed by stale attributes on an idle companion
+    hass.states.async_set(
+        "media_player.cxn",
+        MediaPlayerState.PLAYING,
+        {
+            "media_content_id": "radio://fip",
+            "media_content_type": "radio",
+            "media_duration": 0,  # <= 0 -> None (live/chunked stream)
+            "media_position": 12,
+            "media_position_updated_at": prim_ts,
+            "entity_picture": "/api/radio_fip.png",
+            "media_title": "FIP Live",
+        },
+    )
+    hass.states.async_set(
+        "media_player.cxn_dlna",
+        MediaPlayerState.IDLE,
+        {
+            "media_content_id": "http://192.0.2.10:8097/stale_ma_stream.flac",
+            "media_content_type": MediaType.MUSIC,
+            "media_duration": 240,
+            "media_position": 88,
+            "media_position_updated_at": comp_ts,
+            "entity_picture": "/api/stale_ma.jpg",
+            "media_title": "Stale MA Track",
+        },
+    )
+    assert zone.media_content_id == "radio://fip"
+    assert zone.media_content_type == "radio"
+    assert zone.media_duration is None
+    assert zone.media_position == 12
+    assert zone.media_position_updated_at == prim_ts
+    assert zone.entity_picture == "/api/radio_fip.png"
+    assert zone.media_title == "FIP Live"
+
+    # 3. _announcing suppresses all 6 mirrored properties (both PLAYING and PAUSED hold)
+    hass.states.async_set(
+        "media_player.cxn_dlna",
+        MediaPlayerState.PLAYING,
+        {
+            "media_content_id": "http://192.0.2.22:8123/api/myhome/announce/ephemeral.mp3",
+            "media_content_type": MediaType.MUSIC,
+            "media_duration": 8,
+            "media_position": 3,
+            "media_position_updated_at": prim_ts,
+            "entity_picture": "/api/announce_art.jpg",
+        },
+    )
+    for hold_state in (None, MediaPlayerState.PAUSED):
+        zone._announcing = True
+        zone._announce_hold_state = hold_state
+        assert zone._should_mirror_decoder_media() is False
+        assert zone.media_content_id is None
+        assert zone.media_content_type is None
+        assert zone.media_duration is None
+        assert zone.media_position is None
+        assert zone.media_position_updated_at is None
+        assert zone.entity_picture is None
+
+    # Recovers cleanly once _announcing ends
+    zone._announcing = False
+    zone._announce_hold_state = None
+    assert zone._should_mirror_decoder_media() is True
+    assert zone.media_content_id == "http://192.0.2.22:8123/api/myhome/announce/ephemeral.mp3"
+    assert zone.media_duration == 8
+    assert zone.media_position == 3
+    assert zone.media_position_updated_at == prim_ts
+    assert zone.entity_picture == "/api/announce_art.jpg"
+
+    # 4. OFF guard suppresses all 6 properties (including entity_picture)
+    zone._attr_state = MediaPlayerState.OFF
+    assert zone.state == MediaPlayerState.OFF
+    assert zone._should_mirror_decoder_media() is False
+    assert zone.media_content_id is None
+    assert zone.media_content_type is None
+    assert zone.media_duration is None
+    assert zone.media_position is None
+    assert zone.media_position_updated_at is None
+    assert zone.entity_picture is None
+
+
+@pytest.mark.asyncio
+async def test_who22_play_media_dlna_artwork_enqueue_gating_and_media_source_resolution(
+    hass: HomeAssistant,
+) -> None:
+    """WHO=22 play_media inherits DLNA imageUrl translation, feature-gated enqueue, and media-source:// resolution."""
+    gw = _make_gateway(model="MyHomeServer1")
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_MAC: gw.mac},
+        options={CONF_SOURCE_NAME.format(1): "Streamer"},
+    )
+    entry.add_to_hass(hass)
+
+    ent_reg = er.async_get(hass)
+    cambridge_entry = MockConfigEntry(domain="cambridge_audio", data={})
+    cambridge_entry.add_to_hass(hass)
+    dlna_entry = MockConfigEntry(domain="dlna_dmr", data={})
+    dlna_entry.add_to_hass(hass)
+    ent_reg.async_get_or_create(
+        "media_player",
+        "cambridge_audio",
+        "cxn_primary_uid",
+        config_entry=cambridge_entry,
+        suggested_object_id="cxn_primary",
+    )
+    ent_reg.async_get_or_create(
+        "media_player",
+        "dlna_dmr",
+        "cxn_dlna_uid",
+        config_entry=dlna_entry,
+        suggested_object_id="cxn_dlna",
+    )
+
+    pool = DecoderPool(
+        hass,
+        {"media_player.cxn_primary": 1},
+        companion_map={"media_player.cxn_primary": "media_player.cxn_dlna"},
+        stream_incompatible={"media_player.cxn_primary"},
+    )
+    runtime = MyHOMERuntimeData(gateway=gw, decoder_pool=pool)
+    entry.runtime_data = runtime
+
+    zone = _make_who22_zone(
+        hass,
+        gw,
+        where="75",
+        output_area=1,
+        entity_id="media_player.living_75",
+        entry=entry,
+        runtime=runtime,
+    )
+    zone._companion_cache = {"media_player.cxn_primary": "media_player.cxn_dlna"}
+
+    play_calls: list[dict[str, Any]] = []
+
+    async def _handle_play_media(call: Any) -> None:
+        play_calls.append(dict(call.data))
+
+    hass.services.async_register("media_player", "play_media", _handle_play_media)
+    hass.services.async_register("media_player", "volume_set", AsyncMock())
+
+    # 1. DLNA artwork translation (without mutating caller dicts) + enqueue suppressed when unsupported
+    hass.states.async_set(
+        "media_player.cxn_primary",
+        MediaPlayerState.IDLE,
+        {ATTR_SUPPORTED_FEATURES: int(MediaPlayerEntityFeature.PLAY_MEDIA)},
+    )
+    hass.states.async_set(
+        "media_player.cxn_dlna",
+        MediaPlayerState.IDLE,
+        {
+            ATTR_SUPPORTED_FEATURES: int(
+                MediaPlayerEntityFeature.PLAY_MEDIA | MediaPlayerEntityFeature.STOP
+            )
+        },
+    )
+
+    caller_meta = {
+        "title": "Blue in Green",
+        "imageUrl": "http://192.0.2.10:8095/imageproxy?path=cover.jpg",
+    }
+    caller_extra: dict[str, Any] = {"metadata": caller_meta}
+
+    await zone.async_play_media(
+        MediaType.MUSIC,
+        "http://192.0.2.10:8097/flow/living.flac",
+        enqueue=MediaPlayerEnqueue.REPLACE,
+        extra=caller_extra,
+    )
+    await hass.async_block_till_done()
+
+    assert len(play_calls) == 1
+    forwarded = play_calls[0]
+    assert forwarded["entity_id"] == "media_player.cxn_dlna"
+    assert "enqueue" not in forwarded
+    assert forwarded["extra"]["thumb"] == "http://192.0.2.10:8095/imageproxy?path=cover.jpg"
+    assert (
+        forwarded["extra"]["metadata"]["album_art_uri"]
+        == "http://192.0.2.10:8095/imageproxy?path=cover.jpg"
+    )
+    # Caller dicts were shallow-copied, never mutated
+    assert "thumb" not in caller_extra
+    assert "album_art_uri" not in caller_meta
+
+    frames = _sent_frames(gw)
+    assert "*22*0#4#0*3#7#5##" in frames
+    assert "*22*1#4#1*3#7#5##" in frames
+    assert "*22*0#4#1*6##" in frames
+    assert "*22*1#4#1*2#1##" in frames
+    assert all(not f.startswith("*16*") for f in frames)
+
+    # 2. Feature-gated enqueue forwarded when supported + media-source:// resolution on WHO=22
+    play_calls.clear()
+    gw.send.reset_mock()
+    hass.states.async_set(
+        "media_player.cxn_dlna",
+        MediaPlayerState.IDLE,
+        {
+            ATTR_SUPPORTED_FEATURES: int(
+                MediaPlayerEntityFeature.PLAY_MEDIA
+                | MediaPlayerEntityFeature.MEDIA_ENQUEUE
+            )
+        },
+    )
+    with (
+        patch(
+            "custom_components.myhome.media_player.media_source.async_resolve_media",
+            new=AsyncMock(
+                return_value=PlayMedia(url="/local/bell.mp3", mime_type="audio/mpeg")
+            ),
+        ) as mock_resolve,
+        patch(
+            "custom_components.myhome.media_player.async_process_play_media_url",
+            return_value="http://192.0.2.22:8123/local/bell.mp3",
+        ),
+    ):
+        await zone.async_play_media(
+            MediaType.MUSIC,
+            "media-source://media_source/local/bell.mp3",
+            enqueue=MediaPlayerEnqueue.REPLACE,
+        )
+    await hass.async_block_till_done()
+
+    mock_resolve.assert_awaited_once_with(
+        hass, "media-source://media_source/local/bell.mp3", "media_player.cxn_dlna"
+    )
+    assert len(play_calls) == 1
+    assert play_calls[0]["entity_id"] == "media_player.cxn_dlna"
+    assert play_calls[0]["media_content_id"] == "http://192.0.2.22:8123/local/bell.mp3"
+    assert play_calls[0]["media_content_type"] == "audio/mpeg"
+    assert play_calls[0]["enqueue"] == MediaPlayerEnqueue.REPLACE
+    assert all(not f.startswith("*16*") for f in _sent_frames(gw))
+
+    zone._cancel_auto_off()
+    zone._cancel_pending_off()
+
+
+@pytest.mark.asyncio
+async def test_who22_area0_grouping_feature_and_music_assistant_loop_guard(
+    hass: HomeAssistant,
+) -> None:
+    """WHO=22 3#0#P advertises GROUPING once output_area is set/learned; loop guard blocks music_assistant & #22 zones."""
+    gw = _make_gateway(model="MyHomeServer1")
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: gw.mac}, options={})
+    entry.add_to_hass(hass)
+
+    # 1. Pre-configured output_area on 3#0#6 exposes GROUPING immediately; dynamic 3#0#7 learns it from bus
+    preconfigured = _make_who22_zone(
+        hass, gw, where="06", output_area=2, entity_id="media_player.hall_06", entry=entry
+    )
+    dynamic = _make_who22_zone(
+        hass, gw, where="07", output_area=None, entity_id="media_player.porch_07", entry=entry
+    )
+    assert bool(preconfigured.supported_features & MediaPlayerEntityFeature.GROUPING)
+    assert not bool(dynamic.supported_features & MediaPlayerEntityFeature.GROUPING)
+
+    dynamic.handle_event(OWNMessage.parse("*22*1#4#2*3#0#7##"))
+    assert dynamic._who22_output_area == 2
+    assert bool(dynamic.supported_features & MediaPlayerEntityFeature.GROUPING)
+
+    # 2. Loop guard excludes both WHO=22 myhome zones and official music_assistant / mass_player_type entities
+    ent_reg = er.async_get(hass)
+    ma_entry = MockConfigEntry(domain="music_assistant", data={})
+    ma_entry.add_to_hass(hass)
+    ent_reg.async_get_or_create(
+        "media_player",
+        DOMAIN,
+        f"{gw.mac}-22-06#22",
+        config_entry=entry,
+        suggested_object_id="hall_06",
+    )
+    ent_reg.async_get_or_create(
+        "media_player",
+        "music_assistant",
+        "ma_shadow_uid",
+        config_entry=ma_entry,
+        suggested_object_id="ma_hall_06",
+    )
+    hass.states.async_set(
+        "media_player.unregistered_ma_clone",
+        MediaPlayerState.IDLE,
+        {"mass_player_type": "player"},
+    )
+
+    excluded = set(async_get_excluded_decoders(hass))
+    assert "media_player.hall_06" in excluded
+    assert "media_player.ma_hall_06" in excluded
+    assert "media_player.unregistered_ma_clone" in excluded
+
+    mixin = OptionsFlowAudioMixin()
+    mixin.hass = hass
+    mixin.config_entry = entry
+    errors: dict[str, str] = {}
+    mixin._validate_audio_decoders(
+        {
+            CONF_DECODER_ENTITY.format(1): "media_player.hall_06",
+            CONF_DECODER_SOURCE.format(1): 1,
+            CONF_DECODER_ENTITY.format(2): "media_player.ma_hall_06",
+            CONF_DECODER_SOURCE.format(2): 2,
+            CONF_DECODER_ENTITY.format(3): "media_player.unregistered_ma_clone",
+            CONF_DECODER_SOURCE.format(3): 3,
+        },
+        errors,
+    )
+    assert errors == {
+        CONF_DECODER_ENTITY.format(1): "myhome_entity_not_allowed",
+        CONF_DECODER_ENTITY.format(2): "mass_entity_not_allowed",
+        CONF_DECODER_ENTITY.format(3): "mass_entity_not_allowed",
+    }
+
+    for z in (preconfigured, dynamic):
         z._cancel_auto_off()
         z._cancel_pending_off()
 
