@@ -1489,10 +1489,12 @@ class CalibrationSession:
                     self.emit()
                 raise
             except asyncio.CancelledError:
-                # The request gone while it wrote: a close asked meanwhile still applies.
-                asked = self.write_over()
-                if asked is not None:
-                    self.close(asked[0], send_stop=asked[1])
+                # The request gone while it wrote: a close asked meanwhile still applies. With none, the session still
+                # closes («cancelled»): never left `saving`, where nothing can go on. The store held in memory never
+                # has this write here (nothing waits between taking the written data and the save's end), so nobody
+                # is told «saved».
+                reason, send_stop = self.write_over() or ("cancelled", True)
+                self.close(reason, send_stop=send_stop)
                 raise
             # Written: a close asked meanwhile is too late, the session ends «saved».
             self.write_over()
