@@ -13,10 +13,11 @@ import copy
 import json
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from time import monotonic as monotonic
-from typing import TYPE_CHECKING, Any, Callable, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 from uuid import uuid4
 
 import voluptuous as vol
@@ -1977,7 +1978,7 @@ class CalibrationCutoff(HomeAssistantError):
 class CoverCalibrationHub:
     """Encapsulates calibration state and serialization per gateway."""
 
-    _registry: dict[str, CoverCalibrationHub] = {}
+    _registry: ClassVar[dict[str, CoverCalibrationHub]] = {}
 
     def __init__(self, gateway: Any) -> None:
         self.gateway: MyHOMEGatewayHandler = gateway

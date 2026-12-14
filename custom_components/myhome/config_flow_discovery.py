@@ -696,7 +696,9 @@ class ConfigFlowDiscoveryMixin:
             },
         )
 
-    async def async_step_reauth(self, config: dict = None):  # type: ignore
+    async def async_step_reauth(
+        self, config: dict[str, typing.Any] | None = None
+    ) -> typing.Any:
         """Perform reauth upon an authentication error."""
         from . import config_flow as _cf
 

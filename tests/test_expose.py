@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -903,7 +903,7 @@ async def test_who13_bus_clock_sync(hass: HomeAssistant):
     mgr = ExposeManager(hass, entry)
     await mgr.async_start()
     try:
-        fixed_dt = datetime(2026, 7, 15, 14, 30, 45, tzinfo=timezone.utc)
+        fixed_dt = datetime(2026, 7, 15, 14, 30, 45, tzinfo=UTC)
         with patch("custom_components.myhome.expose.dt_util.now", return_value=fixed_dt):
             # Initial sync pushes Dimension 22 write frame (*#13**#22*14*30*45*000*03*15*07*2026##)
             await mgr.async_sync_all()
@@ -956,7 +956,7 @@ async def test_who13_clock_passes_tzinfo_without_zoneinfo_io(hass: HomeAssistant
     await mgr.async_start()
     try:
         # Summer DST (UTC 14:30:45 -> Europe/Brussels 16:30:45+02:00 -> offset 002)
-        fixed_summer_utc = datetime(2026, 7, 15, 14, 30, 45, tzinfo=timezone.utc)
+        fixed_summer_utc = datetime(2026, 7, 15, 14, 30, 45, tzinfo=UTC)
         with (
             patch(
                 "OWNd.message.gateway.ZoneInfo",
@@ -3027,7 +3027,7 @@ async def test_expose_infeasible_inputs_hardening(hass: HomeAssistant):
 
     with patch(
         "custom_components.myhome.expose.dt_util.now",
-        return_value=dt.datetime(1970, 1, 1, 0, 0, 0, tzinfo=dt.timezone.utc),
+        return_value=dt.datetime(1970, 1, 1, 0, 0, 0, tzinfo=dt.UTC),
     ):
         assert mgr._build_frames(b_clock, force=True, is_reply=False) == ([], None)
 
