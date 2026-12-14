@@ -31,7 +31,6 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 import pytest
 import voluptuous as vol
 from homeassistant.components.media_player.const import (
-    ATTR_MEDIA_ANNOUNCE,
     MediaPlayerEntityFeature,
     MediaPlayerState,
     MediaType,
@@ -121,6 +120,7 @@ from custom_components.myhome.sound_source import (
     is_who_remote_blocked,
     who22_zones_enabled,
 )
+from custom_components.myhome.typing_compat import MEDIA_PLAYER_SERVICE_ARG_ANNOUNCE
 from custom_components.myhome.validate import config_schema, media_player_schema
 from custom_components.myhome.where_grammar import (
     parse_who22_zone_where,
@@ -647,11 +647,28 @@ async def test_sound_source_turn_off_evicts_who22_routing_recent(hass: HomeAssis
     tuner.async_write_ha_state = MagicMock()
     attach_platform(tuner, entry)
 
+    z_src2 = _make_who22_zone(
+        hass, gw, where="75", output_area=1, entity_id="media_player.living_75", entry=entry, runtime=runtime
+    )
+    z_src3 = _make_who22_zone(
+        hass, gw, where="21", output_area=2, entity_id="media_player.bed_21", entry=entry, runtime=runtime
+    )
+    z_src2._confirmed_hw_source = 2
+    z_src3._confirmed_hw_source = 3
+
     await tuner.async_turn_off()
     assert "*16*3*102##" not in runtime.routing_recent
     assert "*22*1#4#1*2#2##" not in runtime.routing_recent
     # Unrelated environment 2 / source 3 remains intact
     assert "*22*1#4#2*2#3##" in runtime.routing_recent
+    # NIT-3: turning source 2 off proactively clears _confirmed_hw_source == 2 without waiting for bus echo
+    assert z_src2._confirmed_hw_source is None
+    assert z_src3._confirmed_hw_source == 3
+
+    # Area-scoped WHO=22 bus event through handle_who22_event does NOT cross-evict _confirmed_hw_source
+    z_src2._confirmed_hw_source = 2
+    tuner.handle_who22_event(OWNMessage.parse("*22*0#4#1*2#2##"))
+    assert z_src2._confirmed_hw_source == 2
 
 
 # ===========================================================================
@@ -1519,7 +1536,7 @@ async def test_who22_media_announce_service_and_feature_flag(
         await z75.async_play_media(
             MediaType.MUSIC,
             "http://192.0.2.50/bell.mp3",
-            **{ATTR_MEDIA_ANNOUNCE: True},
+            **{MEDIA_PLAYER_SERVICE_ARG_ANNOUNCE: True},
         )
         coordinator.async_announce.assert_awaited_once()
 
@@ -3074,6 +3091,21 @@ async def test_who22_confirmed_hw_source_lifecycle_rollback_and_source_off(
     assert await z76._route_to(2, sent=batch_sent) is True
     assert z76._confirmed_hw_source == 2
 
+    # 1b. LOW-1 WHO=22 parity: OFF zone calling _route_to() clears stale mismatched self._confirmed_hw_source
+    # (both on batch `sent` hit and on live 2-frame WHO=22 routing), while leaving a matching value untouched.
+    z77._attr_state = MediaPlayerState.OFF
+    z77._confirmed_hw_source = 1
+    assert await z77._route_to(2, sent=batch_sent) is True
+    assert z77._confirmed_hw_source is None
+    runtime.routing_recent.clear()
+    z77._confirmed_hw_source = 1
+    assert await z77._route_to(2) is True
+    assert z77._confirmed_hw_source is None
+    runtime.routing_recent.clear()
+    z77._confirmed_hw_source = 2
+    assert await z77._route_to(2) is True
+    assert z77._confirmed_hw_source == 2
+
     # 2. Failed WHO=22 route future (NACK) rolls back BOTH z75 and co-env sibling z76
     runtime.routing_recent.clear()
     pending_route: asyncio.Future[float] = asyncio.get_running_loop().create_future()
@@ -3462,6 +3494,283 @@ async def test_who22_announce_stray_silent_unknown_vol_restore_order_and_route_s
 
     await coordinator.async_stop()
     for z in (living, kitchen, bedroom, co_off):
+        z._cancel_auto_off()
+        z._cancel_pending_off()
+
+
+@pytest.mark.asyncio
+async def test_who22_auto_join_blocks_wake_echo_and_same_source_rebroadcast_while_playing(
+    hass: HomeAssistant,
+) -> None:
+    """PR #1078/#1081 MEDIUM-1 WHO=22 parity: wake-echo race & same-source re-broadcast while PLAYING never auto-join."""
+    gw = _make_gateway(model="MyHomeServer1")
+    entry = MagicMock()
+    entry.entry_id = "who22_medium1_entry"
+    entry.data = {CONF_MAC: gw.mac}
+    entry.options = {
+        CONF_SOURCE_NAME.format(1): "Radio",
+        CONF_SOURCE_NAME.format(2): "Streamer",
+        CONF_SOURCE_DEFAULTS: {"2": 1},
+    }
+    pool = DecoderPool(hass, {"media_player.cast_2": 2})
+    runtime = MyHOMERuntimeData(gateway=gw, decoder_pool=pool)
+    entry.runtime_data = runtime
+
+    living = _make_who22_zone(
+        hass, gw, where="75", output_area=1, entity_id="media_player.living_75", entry=entry, runtime=runtime
+    )
+    kitchen = _make_who22_zone(
+        hass, gw, where="22", output_area=2, entity_id="media_player.kitchen_22", entry=entry, runtime=runtime
+    )
+
+    living._attr_state = MediaPlayerState.ON
+    living._attr_source = "Streamer"
+    hass.states.async_set("media_player.cast_2", MediaPlayerState.IDLE, {})
+    assert await pool.claim(living.entity_id, environment="1") is not None
+    living._active_decoder = "media_player.cast_2"
+    hass.states.async_set("media_player.cast_2", MediaPlayerState.PLAYING, {})
+
+    # (a) HA async_turn_on() wake-echo race: kitchen is OFF on Streamer (default Radio = 1).
+    # Gateway echoes *22*1#4#2*3#2#2## right after wake ON, BEFORE _apply_default_source() routes Env 2 to Radio.
+    kitchen._attr_state = MediaPlayerState.OFF
+    kitchen._attr_source = "Streamer"
+    kitchen._status_seen = True
+    kitchen._bus_wake_seq = 0
+    sent_frames: list[str] = []
+
+    async def _send_with_wake_echo(cmd: Any) -> asyncio.Future[float]:
+        frame = str(cmd)
+        sent_frames.append(frame)
+        fut = _done_future()
+        if frame == "*22*1#4#2*3#2#2##":
+            # Simulate gateway echoing our own wake ON before _apply_default_source runs
+            kitchen._attr_state = MediaPlayerState.ON
+            kitchen.handle_event(OWNMessage.parse("*22*1#4#2*3#2#2##"))
+        return fut
+
+    gw.send = AsyncMock(side_effect=_send_with_wake_echo)
+    await kitchen.async_turn_on()
+    await hass.async_block_till_done()
+
+    assert kitchen._bus_wake_seq == 0
+    assert pool.get_leader(kitchen.entity_id) is None
+    assert kitchen._attr_source == "Radio"
+    assert "*22*1#4#2*2#1##" in sent_frames
+    assert all(not f.startswith("*16*") for f in sent_frames)
+
+    # (b) Pre-existing ON room receiving same-source WHO=22 re-broadcasts or already-ON echo while PLAYING
+    # MUST NOT bump _bus_wake_seq or auto-join.
+    kitchen._attr_state = MediaPlayerState.ON
+    kitchen._attr_source = "Streamer"
+    kitchen._bus_wake_seq = 0
+
+    for stale_frame in (
+        "*22*23#4#2*5#2#2##",      # WHO=22 active-source notification (same source 2)
+        "*22*1#4#2*2#2##",         # WHO=22 area-source connect re-broadcast (same source 2)
+        "*22*35#4#2#2*3#2#2##",    # WHO=22 WHAT 35 zone-addressed same-source route
+        "*22*1#4#2*3#2#2##",       # WHO=22 already-ON echo while already ON
+    ):
+        kitchen.handle_event(OWNMessage.parse(stale_frame))
+        await hass.async_block_till_done()
+        assert kitchen._bus_wake_seq == 0, f"Unexpected seq bump for {stale_frame}"
+        assert pool.get_leader(kitchen.entity_id) is None, f"False auto-join for {stale_frame}"
+
+    # Direct _async_auto_join_active_stream() call also blocked by _bus_wake_seq <= claim_seq
+    await kitchen._async_auto_join_active_stream()
+    assert pool.get_leader(kitchen.entity_id) is None
+
+    # (c) Positive controls: physical WHO=22 source switch (Radio -> Streamer) via active-source
+    # notification OR WHAT 35 bumps _bus_wake_seq > claim_seq and DOES auto-join while PLAYING.
+    hass.services.async_register("media_player", "volume_set", AsyncMock())
+    kitchen._attr_source = "Radio"
+    kitchen._bus_wake_seq = 0
+    kitchen.handle_event(OWNMessage.parse("*22*23#4#2*5#2#2##"))
+    await hass.async_block_till_done()
+    assert kitchen._bus_wake_seq > pool.claim_seq("media_player.cast_2")
+    assert pool.get_leader(kitchen.entity_id) == living.entity_id
+
+    await pool.remove_member(kitchen.entity_id)
+    kitchen._attr_source = "Radio"
+    kitchen._bus_wake_seq = 0
+    kitchen.handle_event(OWNMessage.parse("*22*35#4#2#2*3#2#2##"))
+    await hass.async_block_till_done()
+    assert kitchen._bus_wake_seq > pool.claim_seq("media_player.cast_2")
+    assert pool.get_leader(kitchen.entity_id) == living.entity_id
+
+    for z in (living, kitchen):
+        z._cancel_auto_off()
+        z._cancel_pending_off()
+
+
+@pytest.mark.asyncio
+async def test_who22_join_players_silences_co_env_on_zones_including_area0_before_routing(
+    hass: HomeAssistant,
+) -> None:
+    """PR #1078/#1079/#1081 MEDIUM-2 WHO=22 parity: async_join_players silences co-env ON rooms (incl. Area-0) first."""
+    gw = _make_gateway(model="MyHomeServer1")
+    entry = MagicMock()
+    entry.entry_id = "who22_medium2_entry"
+    entry.data = {CONF_MAC: gw.mac}
+    entry.options = {
+        CONF_SOURCE_NAME.format(1): "Radio",
+        CONF_SOURCE_NAME.format(2): "Streamer",
+    }
+    pool = DecoderPool(hass, {"media_player.cast_2": 2})
+    runtime = MyHOMERuntimeData(gateway=gw, decoder_pool=pool)
+    entry.runtime_data = runtime
+
+    living = _make_who22_zone(
+        hass, gw, where="35", output_area=3, entity_id="media_player.living_35", entry=entry, runtime=runtime
+    )
+    bedroom = _make_who22_zone(
+        hass, gw, where="21", output_area=2, entity_id="media_player.bedroom_21", entry=entry, runtime=runtime
+    )
+    kitchen = _make_who22_zone(
+        hass, gw, where="22", output_area=2, entity_id="media_player.kitchen_22", entry=entry, runtime=runtime
+    )
+    hall_06 = _make_who22_zone(
+        hass, gw, where="06", output_area=2, entity_id="media_player.hall_06", entry=entry, runtime=runtime
+    )
+    study = _make_who22_zone(
+        hass, gw, where="41", output_area=4, entity_id="media_player.study_41", entry=entry, runtime=runtime
+    )
+    announcing_23 = _make_who22_zone(
+        hass, gw, where="23", output_area=2, entity_id="media_player.announcing_23", entry=entry, runtime=runtime
+    )
+
+    hass.services.async_register("media_player", "volume_set", AsyncMock())
+    hass.states.async_set("media_player.cast_2", MediaPlayerState.IDLE, {})
+    assert await pool.claim(living.entity_id, environment="3") is not None
+    living._active_decoder = "media_player.cast_2"
+    hass.states.async_set("media_player.cast_2", MediaPlayerState.PLAYING, {})
+    living._attr_state = MediaPlayerState.ON
+    living._attr_source = "Streamer"
+
+    bedroom._attr_state = MediaPlayerState.OFF
+    bedroom._attr_source = "Radio"
+
+    kitchen._attr_state = MediaPlayerState.ON
+    kitchen._attr_source = "Radio"
+    kitchen._status_seen = True
+
+    # Area-0 speaker (3#0#6) with learned output_area=2 sharing Env 2
+    hall_06._attr_state = MediaPlayerState.ON
+    hall_06._attr_source = "Radio"
+    hall_06._status_seen = True
+
+    # Other environment (Env 4) ON room — MUST NOT be silenced
+    study._attr_state = MediaPlayerState.ON
+    study._attr_source = "Radio"
+
+    # Co-env ON room currently announcing — MUST NOT be silenced (#1079 guard)
+    announcing_23._attr_state = MediaPlayerState.ON
+    announcing_23._attr_source = "Radio"
+    announcing_23._announcing = True
+
+    # Gate OFF futures to prove async_join_players awaits silencing delivery BEFORE 2-frame WHO=22 routing!
+    wire_order: list[str] = []
+    pending_offs: list[asyncio.Future[float]] = []
+
+    async def _gated_send(cmd: Any) -> asyncio.Future[float]:
+        frame = str(cmd)
+        wire_order.append(frame)
+        if frame in ("*22*0#4#0*3#2#2##", "*22*0#4#0*3#0#6##"):
+            fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+            pending_offs.append(fut)
+            return fut
+        return _done_future()
+
+    gw.send = AsyncMock(side_effect=_gated_send)
+
+    join_task = asyncio.create_task(living.async_join_players([bedroom.entity_id]))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    # Both co-env ungrouped ON rooms (3#2#2 and Area-0 3#0#6) received atomic WHO=22 OFF;
+    # routing has NOT started yet because their OFF futures are still pending!
+    assert "*22*0#4#0*3#2#2##" in wire_order
+    assert "*22*0#4#0*3#0#6##" in wire_order
+    assert "*22*0#4#2*6##" not in wire_order
+    assert "*22*1#4#2*2#2##" not in wire_order
+    assert len(pending_offs) == 2
+
+    # Release OFF futures -> 2-frame WHO=22 routing + bedroom wake now proceed
+    for fut in pending_offs:
+        fut.set_result(time.monotonic())
+    await join_task
+
+    route_idx = wire_order.index("*22*0#4#2*6##")
+    connect_idx = wire_order.index("*22*1#4#2*2#2##")
+    assert wire_order.index("*22*0#4#0*3#2#2##") < route_idx
+    assert wire_order.index("*22*0#4#0*3#0#6##") < route_idx
+    assert route_idx < connect_idx
+    assert "*22*1#4#2*3#2#1##" in wire_order
+    # Zero WHO=16 leaks
+    assert all(not f.startswith("*16*") for f in wire_order)
+
+    # Silenced zones are OFF; other-env & announcing zones remain untouched
+    assert kitchen._attr_state == MediaPlayerState.OFF
+    assert kitchen._bus_wake_seq == 0
+    assert hall_06._attr_state == MediaPlayerState.OFF
+    assert hall_06._bus_wake_seq == 0
+    assert study._attr_state == MediaPlayerState.ON
+    assert announcing_23._attr_state == MediaPlayerState.ON
+    assert "*22*0#4#0*3#4#1##" not in wire_order
+    assert "*22*0#4#0*3#2#3##" not in wire_order
+
+    # Subsequent WHO=22 routing echo for Env 2 -> Source 2 does NOT wake or auto-join silenced rooms
+    for z in (kitchen, hall_06):
+        z.handle_event(OWNMessage.parse("*22*23#4#2*5#2#2##"))
+    await hass.async_block_till_done()
+    assert kitchen._attr_state == MediaPlayerState.OFF
+    assert hall_06._attr_state == MediaPlayerState.OFF
+    assert pool.get_leader(kitchen.entity_id) is None
+    assert pool.get_leader(hall_06.entity_id) is None
+
+    # Area-0 speaker (3#0#6, output_area=2) joining directly also silences co-env ON kitchen (3#2#2) first!
+    await pool.remove_member(bedroom.entity_id)
+    runtime.routing_recent.clear()
+    kitchen._attr_state = MediaPlayerState.ON
+    kitchen._attr_source = "Radio"
+    hall_06._attr_state = MediaPlayerState.OFF
+    announcing_23._announcing = False
+    announcing_23._attr_state = MediaPlayerState.OFF
+    wire_order_2: list[str] = []
+
+    async def _record_send(cmd: Any) -> asyncio.Future[float]:
+        wire_order_2.append(str(cmd))
+        return _done_future()
+
+    gw.send = AsyncMock(side_effect=_record_send)
+    await living.async_join_players([hall_06.entity_id])
+    assert wire_order_2.index("*22*0#4#0*3#2#2##") < wire_order_2.index("*22*0#4#2*6##")
+    assert "*22*1#4#2*2#2##" in wire_order_2
+    assert "*22*1#4#2*3#0#6##" in wire_order_2
+    assert kitchen._attr_state == MediaPlayerState.OFF
+    assert all(not f.startswith("*16*") for f in wire_order_2)
+
+    # Borrowed decoder skips co-env silencing on WHO=22 (#1079 integration guard)
+    await pool.remove_member(hall_06.entity_id)
+    runtime.routing_recent.clear()
+    kitchen._attr_state = MediaPlayerState.ON
+    kitchen._attr_source = "Radio"
+    bedroom._attr_state = MediaPlayerState.OFF
+    wire_order_3: list[str] = []
+
+    async def _record_send_3(cmd: Any) -> asyncio.Future[float]:
+        wire_order_3.append(str(cmd))
+        return _done_future()
+
+    gw.send = AsyncMock(side_effect=_record_send_3)
+    pool.reserve_borrowed_decoder("media_player.cast_2")
+    try:
+        await living.async_join_players([bedroom.entity_id])
+    finally:
+        pool.release_borrowed_decoder("media_player.cast_2")
+    assert "*22*0#4#0*3#2#2##" not in wire_order_3
+    assert kitchen._attr_state == MediaPlayerState.ON
+
+    for z in (living, bedroom, kitchen, hall_06, study, announcing_23):
         z._cancel_auto_off()
         z._cancel_pending_off()
 

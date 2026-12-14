@@ -402,7 +402,9 @@ class MyHOMESoundSource(MyHOMEEntity, MediaPlayerEntity):
         else:
             await self._gateway_handler.send(OWNSoundCommand.turn_on(self._where))
 
-    def _evict_source_routing_recent(self) -> None:
+    def _evict_source_routing_recent(
+        self, *, clear_confirmed_hw_source: bool = False
+    ) -> None:
         """Drop this source's activation stamp from routing_recent when powered off."""
         entry = getattr(getattr(self, "platform", None), "config_entry", None)
         runtime = get_runtime_data(entry) if entry is not None else None
@@ -412,6 +414,10 @@ class MyHOMESoundSource(MyHOMEEntity, MediaPlayerEntity):
                 src_num = int(self._where) - 100
                 for env in range(1, 10):
                     runtime.routing_recent.pop(f"*22*1#4#{env}*2#{src_num}##", None)
+                if clear_confirmed_hw_source:
+                    for zone in list(runtime.media_players.values()):
+                        if getattr(zone, "_confirmed_hw_source", None) == src_num:
+                            zone._confirmed_hw_source = None
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Switch the source device to standby.
@@ -419,7 +425,7 @@ class MyHOMESoundSource(MyHOMEEntity, MediaPlayerEntity):
         Rooms listening to this input fall silent; the matrix routing is not
         changed, so they stay pointed at it.
         """
-        self._evict_source_routing_recent()
+        self._evict_source_routing_recent(clear_confirmed_hw_source=True)
         if self._uses_who22_commands():
             # Published power-off *22*0#<mmtype>#0*2#<sourceID>## (turn_off_atomic);
             # the bare *22*0*2#S## is refused by OWNd for the same crash reason.
