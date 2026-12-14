@@ -4,7 +4,7 @@ import { JSDOM } from "jsdom";
 import { CoverCalibration, calibrationClient } from "../../custom_components/myhome/frontend/panel/panel-cover-calibration.js";
 import { translations } from "../../custom_components/myhome/frontend/panel/panel-translations.js";
 import { calibrationScene } from "../../custom_components/myhome/frontend/panel/panel-calibration-visual.js";
-import { shown } from "../../custom_components/myhome/frontend/panel/panel-cover-calibration.js";
+import { calibrationExits, shown } from "../../custom_components/myhome/frontend/panel/panel-cover-calibration.js";
 
 const dom = new JSDOM("<!doctype html><body></body>", { pretendToBeVisual: true });
 const { document } = dom.window;
@@ -307,6 +307,24 @@ function heldStart() {
 }
 const firstView = { entry_id: "one", entity_id: "cover.bedroom", session_id: "s1", attachment: "a1", sequence: 1, phase: "rehoming",
   owner: true, read_only: false, recoverable: true, attached: true };
+
+test("a start whose view left the page before its answer, never closed: its gateway is held until the start is let go", async () => {
+  const holds = [], abandoning = calibrationExits.abandoning;
+  calibrationExits.abandoning = (entryId) => { const hold = { entryId, over: false, known() {}, done() { hold.over = true; } }; holds.push(hold); return hold; };
+  try {
+    const held = heldStart();
+    held.host.remove();
+    held.waiting.resolve(() => { held.stopped++; });
+    await held.opening;
+    assert.deepEqual(holds.map((hold) => [hold.entryId, hold.over]), [["one", false]], "held while the start is left");
+    held.callback({ ...firstView });
+    await tick(); await tick();
+    assert.deepEqual(held.calls.map((call) => call.action), ["cancel"]);
+    assert.deepEqual([holds.map((hold) => hold.over), held.abandoned], [[true], [[["cancel"], 1]]], "let go once it is over");
+  } finally {
+    calibrationExits.abandoning = abandoning;
+  }
+});
 
 test("a start answered after its view closed: its session is cancelled on its first view, then unsubscribed", async () => {
   const held = heldStart();

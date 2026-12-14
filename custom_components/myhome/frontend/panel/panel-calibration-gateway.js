@@ -226,10 +226,13 @@ export function followConnection() {
     if (!listens(hass) || hass.connection === from) continue;
     from.removeEventListener?.("ready", queued.send);
     entry.queued.delete(from);
-    if (entry.queued.has(hass.connection)) { tidy(entry); continue; }
+    // The same cancel already waits on that connection: this one goes, even if it is being sent now.
+    if (entry.queued.has(hass.connection)) { queued.dropped = true; tidy(entry); continue; }
     queued.hass = hass;
     hass.connection.addEventListener("ready", queued.send);
     entry.queued.set(hass.connection, queued);
+    // A connection already up has no return to wait for: the cancel goes now.
+    if (hass.connected === true) queued.send();
   }
 }
 

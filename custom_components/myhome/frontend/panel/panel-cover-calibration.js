@@ -351,7 +351,9 @@ export class CoverCalibration {
     const leave = (unsubscribe) => {
       const end = () => { Promise.resolve(unsubscribe()).catch(() => {}); };
       if (context.resume) { end(); return; }
-      // Nobody waits for it (the view has closed): whoever opened it hears when it is over.
+      // Nobody waits for it (the view has closed, or its page left without a close): whoever opened it hears when it is
+      // over, its gateway held in the register until then.
+      hold ??= calibrationExits.abandoning(entity.entry_id);
       abandoned = abandon(hass, () => { end(); over(); }, () => first, hold);
       if (first) abandoned();
     };

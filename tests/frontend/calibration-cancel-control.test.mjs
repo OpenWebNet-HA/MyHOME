@@ -10,6 +10,7 @@ import { after, afterEach, test } from "node:test";
 import { dom, mount, move, reset, settle, tick } from "./wizard-harness.mjs";
 
 const { CoverCalibration } = await import("../../custom_components/myhome/frontend/panel/panel-cover-calibration.js");
+const { cancelWhenBack, followConnection } = await import("../../custom_components/myhome/frontend/panel/panel-calibration-gateway.js");
 
 afterEach(async () => {
   for (const element of document.querySelectorAll("myhome-panel")) element.remove();
@@ -148,4 +149,61 @@ test("outside the register: the row's «Annulla la calibrazione» and the mainta
   host.querySelector("#cal-cancel").click(); await settle();
   assert.deepEqual(sentCancels(d.backend).map((message) => "control" in message), [false]);
   assert.equal(d.backend.session.phase, "cancelled");
+});
+
+/**
+ * A connection of its own for the queued cancels: its `ready` fired by the test; the session read open and this device's;
+ * its cancels logged by name. `read`: what the read waits for first.
+ */
+function connectionOf(name, sent, { read = null, connected = false } = {}) {
+  const listeners = new Set();
+  return {
+    connected,
+    ready: () => { for (const listener of [...listeners]) listener(); },
+    connection: {
+      addEventListener: (type, listener) => { if (type === "ready") listeners.add(listener); },
+      removeEventListener: (type, listener) => { if (type === "ready") listeners.delete(listener); },
+      subscribeMessage: async (callback) => { callback({ owner: true, read_only: false, attachment: `${name}-attachment` }); return () => {}; },
+    },
+    callWS: async (message) => {
+      if (message.type === "myhome/cover_profiles/read") {
+        await read;
+        return { calibration: { session_id: "queued-session", phase: "briefing", recoverable: true, client_owner: true, sequence: 3 } };
+      }
+      if (message.type === ACTION && message.action === "cancel") sent.push(`${name}:cancel`);
+      return {};
+    },
+  };
+}
+const queuedSession = { entry_id: "one", entity_id: "cover.living_one", session_id: "queued-session", control: 2 };
+
+test("a cancel queued on a connection the panel has left, its twin already waiting on the new one: one being sent then sends nothing", async () => {
+  const sent = [];
+  let open;
+  const a = connectionOf("a", sent, { read: new Promise((resolve) => { open = resolve; }) }), b = connectionOf("b", sent);
+  let current = a;
+  assert.equal(cancelWhenBack(a, queuedSession, () => current), true);
+  current = b;
+  assert.equal(cancelWhenBack(b, queuedSession, () => current), true);
+  a.ready(); await settle();
+  followConnection();
+  open(); await settle();
+  assert.deepEqual(sent, [], "the one left behind sends nothing");
+  b.ready(); await settle();
+  assert.deepEqual(sent, ["b:cancel"], "the one on the panel's connection, once");
+});
+
+test("a cancel queued for the connection's return follows the panel to a connection already up: it goes at once", async () => {
+  const sent = [];
+  const a = connectionOf("a", sent), down = connectionOf("down", sent), up = connectionOf("up", sent, { connected: true });
+  let current = a;
+  assert.equal(cancelWhenBack(a, queuedSession, () => current), true);
+  current = down;
+  followConnection(); await settle();
+  assert.deepEqual(sent, [], "a connection not up yet: it waits for its return");
+  current = up;
+  followConnection(); await settle();
+  assert.deepEqual(sent, ["up:cancel"], "a connection already up: no return to wait for");
+  up.ready(); down.ready(); a.ready(); await settle();
+  assert.deepEqual(sent, ["up:cancel"], "sent once");
 });

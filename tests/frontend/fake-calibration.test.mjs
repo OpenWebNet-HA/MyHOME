@@ -618,3 +618,12 @@ test("fake: a read says `attached` as Home Assistant's (its owner present), not 
   await act(backend, "detach", { keep: true });
   assert.equal((await read()).attached, false);
 });
+
+// `attach(claim=True)`: a claim that changes the owner is a new epoch of control (`control += 1`).
+test("fake: a session taken by another device moves its control, as Home Assistant's claim does", async () => {
+  const backend = createFakeBackend();
+  await started(backend, { entity_id: "cover.living_one", slats: true });
+  const before = backend.view().control;
+  backend.takenElsewhere();
+  assert.equal(backend.view().control, before + 1);
+});

@@ -159,7 +159,7 @@ export function createFakeBackend({ language = "en", inventory = coverInventory(
     },
     /** Another device claims the session: this client only reads it from now on. A claim is a transition (Home
      * Assistant's `emit`: the sequence moves, the lease runs from it), its new owner present. */
-    takenElsewhere() { owner = false; seen(); session.sequence += 1; touchedAt = clock; listener?.(backend.view()); backend.sessionEvent(); },
+    takenElsewhere() { owner = false; seen(); session.sequence += 1; touchedAt = clock; control += 1; listener?.(backend.view()); backend.sessionEvent(); },
     /** Another tab presses Stop: the session ends and every subscriber gets the view. */
     stopFromElsewhere() { session.phase = "interrupted"; session.reason = "stopped"; session._started = null; forgetTap(); backend.emit(); },
     interrupt(reason) {
