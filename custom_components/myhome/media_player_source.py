@@ -259,6 +259,8 @@ class ZoneSourceLayer(ZoneBase):
         is_on = self._attr_state == MediaPlayerState.ON
         if is_on:
             self._confirmed_hw_source = source_num
+        elif self._confirmed_hw_source != source_num:
+            self._confirmed_hw_source = None
         if self._runtime_data is not None and env is not None:
             for other in list(self._runtime_data.media_players.values()):
                 if (

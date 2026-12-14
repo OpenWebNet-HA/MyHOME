@@ -130,12 +130,13 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         self,
         zone: ZoneGroupLayer,
         pool: DecoderPool,
-        decoder_id: str,
+        decoder_id: str | None,
         source_num: int,
         *,
         group_ids: set[str],
         target_envs: set[str],
         displaced_ids: set[str],
+        co_env_only: bool = False,
     ) -> bool:
         """Return True if ``zone`` is a stray/displaced ON amplifier that must be silenced."""
         if (
@@ -148,45 +149,57 @@ class ZoneGroupLayer(ZoneDecoderLayer):
             return False
         if pool.get_assignment(zone.entity_id) not in (None, decoder_id):
             return False
+        zone_env = zone._matrix_environment()
+        if co_env_only:
+            return bool(target_envs and zone_env is not None and zone_env in target_envs)
         known_src = zone._known_source_number()
         if zone.entity_id in displaced_ids and known_src in (None, source_num):
             return True
         effective_src = known_src if known_src is not None else zone._default_source()
         if effective_src == source_num:
             return True
-        zone_env = zone._matrix_environment()
         return bool(target_envs and zone_env is not None and zone_env in target_envs)
 
     async def _async_silence_stray_zones_on_source(
         self,
         pool: DecoderPool,
-        decoder_id: str,
+        decoder_id: str | None,
         source_num: int,
         *,
         route: bool,
         displaced_ids: Collection[str] = (),
         claim_gen: int | None = None,
+        only_envs: Collection[str] | None = None,
     ) -> None:
         """Turn off any ungrouped/displaced ON rooms listening to ``source_num`` before playback.
 
         On an analog F441M matrix every powered amplifier routed to ``source_num``
         immediately plays whatever the decoder outputs. Silencing stray rooms and
-        awaiting their command ACK futures before starting the stream prevents
-        unrequested rooms from blasting audio.
+        awaiting their command ACK futures before starting the stream (or before
+        re-routing a newly joined member's environment) prevents unrequested rooms
+        from blasting audio.
         """
         runtime = self._runtime_data
         if runtime is None:
             return
-        if pool.owned_decoder(self.entity_id) != decoder_id or (
-            claim_gen is not None and self._claim_gen != claim_gen
-        ):
+
+        def _still_authorized() -> bool:
+            if decoder_id is not None and pool.owned_decoder(self.entity_id) != decoder_id:
+                return False
+            return claim_gen is None or self._claim_gen == claim_gen
+
+        if not _still_authorized():
             return
 
         displaced_set = set(displaced_ids)
+        co_env_only = only_envs is not None
+        scoped_envs = set(only_envs) if only_envs is not None else None
 
         def _active_scope() -> tuple[set[str], set[str]]:
             group_entities = self._group_entities(pool)
             group_ids = {ent.entity_id for ent in group_entities}
+            if scoped_envs is not None:
+                return group_ids, scoped_envs
             target_envs: set[str] = set()
             if route:
                 for ent in group_entities:
@@ -209,6 +222,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                     group_ids=group_ids,
                     target_envs=target_envs,
                     displaced_ids=displaced_set,
+                    co_env_only=co_env_only,
                 )
             ),
             key=lambda z: z.entity_id,
@@ -218,14 +232,10 @@ class ZoneGroupLayer(ZoneDecoderLayer):
 
         off_futures: list[asyncio.Future[Any]] = []
         for zone in candidates:
-            if pool.owned_decoder(self.entity_id) != decoder_id or (
-                claim_gen is not None and self._claim_gen != claim_gen
-            ):
+            if not _still_authorized():
                 break
             async with zone._teardown_lock:
-                if pool.owned_decoder(self.entity_id) != decoder_id or (
-                    claim_gen is not None and self._claim_gen != claim_gen
-                ):
+                if not _still_authorized():
                     break
                 live_group_ids, live_target_envs = _active_scope()
                 if not self._should_silence_stray_zone(
@@ -236,6 +246,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                     group_ids=live_group_ids,
                     target_envs=live_target_envs,
                     displaced_ids=displaced_set,
+                    co_env_only=co_env_only,
                 ):
                     continue
                 zone._turning_off = True
@@ -444,6 +455,21 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         # Routing follows the opt-in of _routing_configured(): until the matrix
         # is described in the options, the wall-panel routing is trusted.
         route = self._routing_configured()
+        if route and source_num is not None and change.joined:
+            joined_envs = {
+                env
+                for member_id in change.joined
+                if member_id in runtime.media_players
+                and (env := runtime.media_players[member_id]._matrix_environment()) is not None
+            }
+            if joined_envs:
+                await self._async_silence_stray_zones_on_source(
+                    pool,
+                    self._active_decoder or pool.owned_decoder(self.entity_id),
+                    source_num,
+                    route=True,
+                    only_envs=joined_envs,
+                )
         for member_id in change.joined:
             member_ent = runtime.media_players[member_id]
             if source_num is not None:
@@ -981,6 +1007,9 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                 or leader_ent._turning_off
                 or leader_ent._dropping_decoder
             ):
+                return
+
+            if self._bus_wake_seq <= pool.claim_seq(decoder_id):
                 return
 
             dec_state = self._resolve_playback_state(decoder_id, allow_idle=False)

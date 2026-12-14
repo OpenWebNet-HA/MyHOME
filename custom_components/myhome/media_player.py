@@ -1253,8 +1253,9 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                     and not self._turning_off
                     and not self._dropping_decoder
                     and self._attr_state == MediaPlayerState.ON
+                    and previous_source != source_num
                 ):
-                    if pool is not None and previous_source != source_num:
+                    if pool is not None:
                         self._bus_wake_seq = pool.next_seq()
                     trigger_auto_join = True
             else:
@@ -1283,10 +1284,11 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                 self._parked = False
                 self._selected_source_while_off = None
                 self._attr_state = MediaPlayerState.ON
-                if not self._turning_off and (
+                physical_activation = not self._turning_off and (
                     is_volume_rocker_up(message)
                     or (was_off_or_parked and not self._is_wake_echo())
-                ):
+                )
+                if physical_activation:
                     pool = self._get_pool()
                     if pool is not None:
                         self._bus_wake_seq = pool.next_seq()
@@ -1294,7 +1296,8 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                     self._mark_status_seen()
                     self._restore_claim()
                     self._check_stray_at_startup()
-                trigger_auto_join = True
+                if physical_activation:
+                    trigger_auto_join = True
             elif transition == PowerTransition.WAKE_ECHO_OFF:
                 # Our own wake sequence's OFF: the ON follows it.
                 LOGGER.debug("%s: ignoring the OFF echo of the wake sequence", self.entity_id)
