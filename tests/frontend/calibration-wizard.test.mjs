@@ -1600,6 +1600,23 @@ test("what the tab hangs on the window is removed when it is cleared, and added 
   }
 });
 
+test("a wizard asked for on a gateway that could not be read again does not open, as the list's own measure", async () => {
+  const { backend, panel, wiz } = await mount();
+  const tab = panel._calibrationTab;
+  // The overview read before stays; the next read fails: what the gateway shows may be old, a session may hold it.
+  backend.hass.callWS = ((original) => async (message) => {
+    if (message.type === "myhome/cover_profiles/overview") throw new Error("not read");
+    return original(message);
+  })(backend.hass.callWS);
+  tab.refresh(); await tick(6);
+  const row = tab._rows.get("one");
+  assert.ok(row.data && row.error, "the gateway shown, not read again");
+  tab.requestWizard("one", "cover.living_one"); await tick(6);
+  assert.equal(tab._mode.kind, "list", "no new measurement");
+  assert.equal(wiz(), null);
+  assert.equal(tab._pendingWizard, null, "and none later by surprise");
+});
+
 test("closing the wizard gives the focus back to what opened it", async () => {
   const { tab, wiz, panel } = await mount();
   const opener = tab().querySelector('[data-action="cal-tab-measure"]');

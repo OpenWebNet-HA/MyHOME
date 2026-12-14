@@ -2238,7 +2238,9 @@ export class CalibrationTab {
     if (!row || (!row.data && !row.error)) return false;
     this._pendingWizard = null;
     const item = this._covers().find((entry) => entry.entry.entry_id === pending.entryId && entry.cover.entity_id === pending.entityId);
-    if (!item || row.session || (row.reserved && !row.sessionKnown)) return false;
+    // As the list's own measure (`_drawList`): not while a session holds the gateway, may hold it, or the gateway could
+    // not be read again.
+    if (!item || row.session || (row.reserved && !row.sessionKnown) || row.error) return false;
     this._openWizard({ start: "path", item });
     return true;
   }
