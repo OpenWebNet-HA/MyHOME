@@ -44,12 +44,17 @@ from .const import (
     LOGGER,
     SERVICE_CALIBRATE_COVER,
 )
-from .cover import is_native_point_cover
+from .cover import (
+    _panel_session_holds_bus,
+    is_explicit_simple_cover,
+    is_native_point_cover,
+)
 from .cover_calibration import (
     CalibrationCutoff,
     CalibrationInterrupted,
     get_calibration_hub,
 )
+from .cover_profiles import DATA_KEY as COVER_PROFILES_DATA_KEY
 from .cover_scope import CoverScope
 from .data import MyHOMEConfigEntry, get_runtime_data
 from .discovery import (
@@ -155,6 +160,8 @@ def _is_non_calibratable_cover(
     address = Address.from_device_id(device_id)
     if CoverScope.of(address.where, address.interface) is not None:
         return True
+    if is_explicit_simple_cover(config_entry, device_id):
+        return True
     return is_native_point_cover(
         hass, config_entry, gateway_mac, device_id, entity_id=entity_id
     )
@@ -178,6 +185,37 @@ def _resolve_cover_device_id(
     )
     _who, dev_id = parse_unique_id(reg_entry.unique_id, gateway_mac, entry_mac)
     return dev_id or None
+
+
+def _is_gateway_calibration_busy(
+    hass: HomeAssistant,
+    entry_id: str | None,
+    hub: Any,
+) -> bool:
+    """Return True if another cover calibration (native, Repairs, or panel) owns the gateway."""
+    if (
+        hub.active_cover is not None
+        or hub.is_calibrating
+        or bool(hub.queued_covers)
+        or hub.has_manual_timing()
+    ):
+        return True
+    stores = hass.data.get(COVER_PROFILES_DATA_KEY)
+    store = (
+        stores.get(entry_id)
+        if entry_id and isinstance(stores, Mapping)
+        else None
+    )
+    if store is None:
+        return False
+    if _panel_session_holds_bus(getattr(store, "calibration", None)):
+        return True
+    covers = getattr(store, "covers", None)
+    return isinstance(covers, Mapping) and any(
+        getattr(cover, "_manual_timing_owner", None) is not None
+        or _panel_session_holds_bus(getattr(cover, "_calibration", None))
+        for cover in covers.values()
+    )
 
 
 def _check_cover_ready_for_calibration(
@@ -1021,6 +1059,7 @@ class CalibrateAllCoversButtonEntity(ButtonEntity):
     def _cover_entity_ids(self) -> list[str]:
         registry = er.async_get(self.hass)
         entry_mac = str(self._config_entry.data.get(CONF_MAC, self._gateway_handler.mac))
+        ignored = IgnoredAddresses.from_config_entry(self._config_entry)
         result: list[str] = []
         for e in er.async_entries_for_config_entry(registry, self._config_entry.entry_id):
             if e.domain != "cover" or e.disabled:
@@ -1030,9 +1069,14 @@ class CalibrateAllCoversButtonEntity(ButtonEntity):
             )
             if who is not None and who != "2":
                 continue
-            if device_id and is_exposed_on_bus(self.hass, self._config_entry, 2, device_id):
+            if not device_id:
                 continue
-            if device_id and _is_non_calibratable_cover(
+            address = Address.from_device_id(device_id)
+            if ignored.is_ignored(2, address.where, address.interface):
+                continue
+            if is_exposed_on_bus(self.hass, self._config_entry, 2, device_id):
+                continue
+            if _is_non_calibratable_cover(
                 self.hass,
                 self._config_entry,
                 self._gateway_handler.mac,
@@ -1051,6 +1095,12 @@ class CalibrateAllCoversButtonEntity(ButtonEntity):
             f"{DOMAIN}_calibrate_all_covers_{re.sub(r'[^a-zA-Z0-9_-]', '_', self._gateway_handler.mac)}"
         )
         hub = get_calibration_hub(self._gateway_handler)
+        cfg_entry = self._config_entry
+        entry_id = (
+            cfg_entry.entry_id
+            if cfg_entry is not None and isinstance(getattr(cfg_entry, "entry_id", None), str)
+            else None
+        )
         if hub.is_batch_running:
             LOGGER.warning(
                 "%s Batch cover calibration is already running; ignoring duplicate press.",
@@ -1063,15 +1113,22 @@ class CalibrateAllCoversButtonEntity(ButtonEntity):
                 notification_id=notification_id,
             )
             return
+        if _is_gateway_calibration_busy(self.hass, entry_id, hub):
+            LOGGER.warning(
+                "%s Another cover calibration is already running on this gateway; ignoring batch press.",
+                self._gateway_handler.log_id,
+            )
+            persistent_notification.async_create(
+                self.hass,
+                "Another cover calibration is already in progress on this gateway. "
+                "Finish or stop it before calibrating all covers.",
+                title="Cover calibration already running",
+                notification_id=notification_id,
+            )
+            return
         entity_ids = self._cover_entity_ids()
         LOGGER.info("%s Calibrating %d covers sequentially.", self._gateway_handler.log_id, len(entity_ids))
         gen = hub.begin_batch()
-        cfg_entry = self._config_entry
-        entry_id = (
-            cfg_entry.entry_id
-            if cfg_entry is not None and isinstance(getattr(cfg_entry, "entry_id", None), str)
-            else None
-        )
 
         async def _run_batch() -> None:
             succeeded: list[str] = []

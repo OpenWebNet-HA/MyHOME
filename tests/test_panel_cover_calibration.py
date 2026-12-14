@@ -586,3 +586,237 @@ async def test_automatic_rejects_manual_actions_and_requires_sequence(calibratio
 async def test_guided_session_rejects_automatic_start(calibration):
     with pytest.raises(ProfileError, match="calibration_step"):
         await act(calibration, "run")
+
+
+async def test_panel_save_clears_cutoff_issues_and_survives_reload(hass, calibration):
+    """Saving a panel calibration clears both cutoff issues + notification without respawning on reload."""
+    from homeassistant.components import persistent_notification
+    from homeassistant.helpers import issue_registry as ir
+
+    from custom_components.myhome.const import DOMAIN
+    from custom_components.myhome.cover import async_sync_cover_calibration_issues
+    from custom_components.myhome.cover_profiles import DATA_KEY, bind_cover
+    from custom_components.myhome.repairs import (
+        ISSUE_COVER_CALIBRATION_CUTOFF,
+        ISSUE_COVER_LEGACY_CUTOFF,
+        async_create_cover_cutoff_issue,
+        cover_calibration_notification_id,
+    )
+
+    cal = calibration
+    entry = cal.plant.entries[0]
+    store = cal.session.store
+    store.data["native_fallbacks"]["11"] = {"down": 61.0, "up": 61.0, "source": "measured"}
+    await store.store.async_save(store.data)
+
+    async_create_cover_cutoff_issue(
+        hass, entry.entry_id, "11", cal.cover.entity_id, "Test cover", 60.0, 61.0
+    )
+    async_sync_cover_calibration_issues(hass, entry)
+    notif_id = cover_calibration_notification_id(entry.entry_id, "11")
+    persistent_notification.async_create(hass, "Cutoff detected", title="Cutoff", notification_id=notif_id)
+
+    issue_reg = ir.async_get(hass)
+    cutoff_id = f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_11"
+    legacy_id = f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_11"
+    assert issue_reg.async_get_issue(DOMAIN, cutoff_id) is not None
+    assert issue_reg.async_get_issue(DOMAIN, legacy_id) is not None
+
+    with patch.object(
+        persistent_notification,
+        "async_dismiss",
+        wraps=persistent_notification.async_dismiss,
+    ) as dismiss_mock:
+        await measured(cal)
+        result = await act(cal, "save", name="Measured bedroom")
+    assert result["phase"] == "saved"
+    assert issue_reg.async_get_issue(DOMAIN, cutoff_id) is None
+    assert issue_reg.async_get_issue(DOMAIN, legacy_id) is None
+    assert any(call.args[1] == notif_id for call in dismiss_mock.call_args_list)
+    # Panel keeps native_fallbacks intact, yet sync/reload must not respawn the legacy cutoff issue.
+    assert store.data["native_fallbacks"]["11"]["down"] == 61.0
+
+    async_sync_cover_calibration_issues(hass, entry)
+    assert issue_reg.async_get_issue(DOMAIN, legacy_id) is None
+
+    # Simulate restart/reload from persisted storage.
+    hass.data[DATA_KEY].pop(entry.entry_id)
+    await bind_cover(hass, cal.cover)
+    async_sync_cover_calibration_issues(hass, entry)
+    assert issue_reg.async_get_issue(DOMAIN, cutoff_id) is None
+    assert issue_reg.async_get_issue(DOMAIN, legacy_id) is None
+
+
+async def test_panel_overrides_partial_vs_complete_and_shared_profile_cleanup(hass, plant):
+    """Partial overrides must not clear cutoffs; complete overrides, profile assign, and shared edits do."""
+    from homeassistant.components import persistent_notification
+    from homeassistant.helpers import entity_registry as er
+    from homeassistant.helpers import issue_registry as ir
+
+    from custom_components.myhome.const import DOMAIN
+    from custom_components.myhome.cover import MyHOMECover, async_sync_cover_calibration_issues
+    from custom_components.myhome.cover_profile_catalogue import manage_profile
+    from custom_components.myhome.cover_profiles import (
+        bind_cover,
+        cover_device_id_for_unique_id,
+        has_complete_panel_timing,
+    )
+    from custom_components.myhome.repairs import (
+        ISSUE_COVER_CALIBRATION_CUTOFF,
+        ISSUE_COVER_LEGACY_CUTOFF,
+        async_create_cover_cutoff_issue,
+        cover_calibration_notification_id,
+    )
+
+    entry = plant.entries[0]
+    cover_11 = plant.covers[0]
+    cover_12 = plant.covers[1]
+    store = get_store(hass, entry.entry_id)
+    issue_reg = ir.async_get(hass)
+
+    # Also add a zero-padded alias cover ("04" entity with "0004" native fallback & cutoff).
+    cover_04 = MyHOMECover(
+        hass, "Hall", "Hall", "04", "2", "04", None, False, "BTicino", "Standard", plant.gateways[0], travel_time=30
+    )
+    rec_04 = er.async_get(hass).async_get_or_create("cover", DOMAIN, cover_04.unique_id, config_entry=entry)
+    cover_04.entity_id = rec_04.entity_id
+    cover_04.hass = hass
+    cover_04.async_write_ha_state = MagicMock()
+    cover_04.async_schedule_update_ha_state = MagicMock()
+    cover_04.async_on_remove = MagicMock()
+    await bind_cover(hass, cover_04)
+
+    store.data["native_fallbacks"]["11"] = {"down": 61.0, "up": 61.0, "source": "measured"}
+    store.data["native_fallbacks"]["0004"] = {"down": 61.0, "up": 61.0, "source": "measured"}
+    await store.store.async_save(store.data)
+
+    async_create_cover_cutoff_issue(hass, entry.entry_id, "11", cover_11.entity_id, "Test 11", 60.0, 61.0)
+    async_create_cover_cutoff_issue(hass, entry.entry_id, "0004", cover_04.entity_id, "Hall", 60.0, 61.0)
+    async_sync_cover_calibration_issues(hass, entry)
+
+    cutoff_11 = f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_11"
+    legacy_11 = f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_11"
+    cutoff_0004 = f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_0004"
+    legacy_04 = f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_04"
+    assert issue_reg.async_get_issue(DOMAIN, cutoff_11) is not None
+    assert issue_reg.async_get_issue(DOMAIN, legacy_11) is not None
+    assert issue_reg.async_get_issue(DOMAIN, cutoff_0004) is not None
+    assert issue_reg.async_get_issue(DOMAIN, legacy_04) is not None
+
+    # 1. Partial override (opening only) must NOT clear cutoff issues.
+    snap = await write_profile(hass, {
+        "entry_id": entry.entry_id, "entity_id": cover_11.entity_id,
+        "revision": store.data["revision"], "action": "overrides",
+        "overrides": {"opening": 22.0},
+    })
+    assert not store.has_complete_panel_timing(cover_11.unique_id)
+    assert issue_reg.async_get_issue(DOMAIN, cutoff_11) is not None
+    assert issue_reg.async_get_issue(DOMAIN, legacy_11) is not None
+
+    # 2. Partial override (closing only) must also NOT clear cutoff issues.
+    snap = await write_profile(hass, {
+        "entry_id": entry.entry_id, "entity_id": cover_11.entity_id,
+        "revision": snap["revision"], "action": "overrides",
+        "overrides": {"opening": None, "closing": 21.0},
+    })
+    assert not store.has_complete_panel_timing(cover_11.unique_id)
+    assert issue_reg.async_get_issue(DOMAIN, cutoff_11) is not None
+    assert issue_reg.async_get_issue(DOMAIN, legacy_11) is not None
+
+    # 3. Complete directional overrides (both opening & closing) clear both cutoff issues + notification.
+    notif_11 = cover_calibration_notification_id(entry.entry_id, "11")
+    with patch.object(
+        persistent_notification, "async_dismiss", wraps=persistent_notification.async_dismiss
+    ) as dismiss_mock:
+        snap = await write_profile(hass, {
+            "entry_id": entry.entry_id, "entity_id": cover_11.entity_id,
+            "revision": snap["revision"], "action": "overrides",
+            "overrides": {"opening": 22.0},
+        })
+    assert store.has_complete_panel_timing(cover_11.unique_id)
+    assert issue_reg.async_get_issue(DOMAIN, cutoff_11) is None
+    assert issue_reg.async_get_issue(DOMAIN, legacy_11) is None
+    assert any(call.args[1] == notif_11 for call in dismiss_mock.call_args_list)
+    async_sync_cover_calibration_issues(hass, entry)
+    assert issue_reg.async_get_issue(DOMAIN, legacy_11) is None
+
+    # 4. Removing one override falls back to the 61s native_fallback and re-surfaces the legacy issue.
+    snap = await write_profile(hass, {
+        "entry_id": entry.entry_id, "entity_id": cover_11.entity_id,
+        "revision": snap["revision"], "action": "overrides",
+        "overrides": {"closing": None},
+    })
+    assert not store.has_complete_panel_timing(cover_11.unique_id)
+    assert issue_reg.async_get_issue(DOMAIN, legacy_11) is not None
+
+    # 5. Creating a profile on cover_12 and assigning it to cover_04 + cover_11 clears all aliases.
+    snap = await write_profile(hass, {
+        "entry_id": entry.entry_id, "entity_id": cover_12.entity_id,
+        "revision": snap["revision"], "action": "save",
+        "profile": {"name": "Shared window", "opening_time": 24.0, "closing_time": 23.0},
+    })
+    profile_id = snap["assigned_profile_id"]
+    preview_assign = await manage_profile(hass, {
+        "entry_id": entry.entry_id, "profile_id": profile_id,
+        "revision": snap["revision"], "action": "preview_assign",
+        "entity_ids": [cover_04.entity_id, cover_11.entity_id],
+    })
+    assigned = await manage_profile(hass, {
+        "entry_id": entry.entry_id, "profile_id": profile_id,
+        "revision": snap["revision"], "action": "assign",
+        "entity_ids": [cover_04.entity_id, cover_11.entity_id],
+        "confirmation": preview_assign["confirmation"],
+    })
+    assert issue_reg.async_get_issue(DOMAIN, cutoff_0004) is None
+    assert issue_reg.async_get_issue(DOMAIN, legacy_04) is None
+    assert issue_reg.async_get_issue(DOMAIN, legacy_11) is None
+
+    # 6. Editing a shared profile clears stale cutoff issues even for offline/unloaded followers.
+    cutoff_12 = f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_12"
+    async_create_cover_cutoff_issue(hass, entry.entry_id, "12", cover_12.entity_id, "Test 12", 60.0, 61.0)
+    assert issue_reg.async_get_issue(DOMAIN, cutoff_12) is not None
+    store.covers.pop(cover_12.unique_id)  # Simulate offline/unloaded follower.
+    edit_profile = {"name": "Shared window", "opening_time": 25.0, "closing_time": 24.0}
+    preview_upd = await manage_profile(hass, {
+        "entry_id": entry.entry_id, "profile_id": profile_id,
+        "revision": assigned["revision"], "action": "preview",
+        "profile": edit_profile,
+    })
+    await manage_profile(hass, {
+        "entry_id": entry.entry_id, "profile_id": profile_id,
+        "revision": assigned["revision"], "action": "update",
+        "profile": edit_profile, "confirmation": preview_upd["confirmation"],
+    })
+    assert issue_reg.async_get_issue(DOMAIN, cutoff_12) is None
+
+    # 7. Helper edge cases for 100% branch coverage (including runtime.mac / gateway.mac & legacy 000X IDs).
+    from types import SimpleNamespace
+
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    assert not has_complete_panel_timing(None, cover_11.unique_id)
+    assert not store.has_complete_panel_timing(None)
+    assert not store.has_complete_panel_timing("")
+    assert cover_device_id_for_unique_id(hass, "missing-entry", cover_12.unique_id) is None
+    assert cover_device_id_for_unique_id(hass, entry.entry_id, "ff:ff:ff:ff:ff:ff-2-12") is None
+    assert cover_device_id_for_unique_id(hass, entry.entry_id, f"{entry.data['mac']}-12") == "12"
+    assert cover_device_id_for_unique_id(hass, entry.entry_id, cover_12.unique_id) == "12"
+
+    # Resolve via runtime.mac, runtime.gateway.mac, and return None when no MAC exists anywhere.
+    no_mac_entry = MockConfigEntry(domain=DOMAIN, data={})
+    no_mac_entry.add_to_hass(hass)
+    assert cover_device_id_for_unique_id(hass, no_mac_entry.entry_id, "aa:bb:cc:dd:ee:01-2-15") is None
+    no_mac_entry.runtime_data = SimpleNamespace(mac="aa:bb:cc:dd:ee:01")
+    assert cover_device_id_for_unique_id(hass, no_mac_entry.entry_id, "aa:bb:cc:dd:ee:01-2-15") == "15"
+    no_mac_entry.runtime_data = SimpleNamespace(gateway=SimpleNamespace(mac="aa:bb:cc:dd:ee:02"))
+    assert cover_device_id_for_unique_id(hass, no_mac_entry.entry_id, "aa:bb:cc:dd:ee:02-2-16") == "16"
+
+    # Legacy 000X registry unique_id (without -2-) matches canonical 0X native_fallback on reload.
+    legacy_uid = f"{entry.data['mac']}-0007"
+    er.async_get(hass).async_get_or_create("cover", DOMAIN, legacy_uid, config_entry=entry)
+    store.data["native_fallbacks"]["07"] = {"down": 61.0, "up": 61.0, "source": "measured"}
+    store.data["assignments"][legacy_uid] = profile_id
+    await store.store.async_save(store.data)
+    async_sync_cover_calibration_issues(hass, entry)
+    assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_07") is None
+    assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_0007") is None

@@ -796,7 +796,7 @@
         "step": {
           "init": {
             "title": "Définir le temps de course de l'ouvrant",
-            "description": "La calibration automatique s'est arrêtée après {seconds} s à la limite de temps de marche de {limit} s de l'actionneur plutôt qu'en butée physique.\n\nChoisissez comment calibrer **{name}** :",
+            "description": "La calibration automatique s'est arrêtée après {seconds} s à la limite de temps de marche de {limit} s de l'actionneur plutôt qu'en butée physique.\n\nPour la calibration guidée de base, le réglage au mètre et les profils d'ouvrants partagés, [ouvrez le panneau MyHOME]({panel_url}) (**Covers · WHO 2 → Calibration**). Vous pouvez aussi calibrer **{name}** directement ici en solution de secours :",
             "menu_options": {
               "timed_close_ready": "Mesure guidée Démarrer → Arrêter",
               "manual_entry": "Saisir les temps de course manuellement",
@@ -805,15 +805,17 @@
           },
           "timed_close_ready": {
             "title": "Étape 1 sur 2 : prêt à mesurer la fermeture",
-            "description": "Assurez-vous que l'ouvrant **{name}** est complètement ouvert, puis cliquez sur **Valider** pour lancer la fermeture. Préparez-vous à cliquer de nouveau sur **Valider** dès que la butée basse est atteinte."
+            "description": "Assurez-vous que l'ouvrant **{name}** est complètement ouvert, puis cliquez sur **Lancer la fermeture**. Préparez-vous à cliquer sur **Arrêter** dès que la butée basse est atteinte.",
+            "submit": "Lancer la fermeture"
           },
           "timed_close_stop": {
-            "title": "Étape 1 sur 2 : fermeture en cours — cliquez sur Valider en butée",
-            "description": "**{name}** se ferme. Cliquez sur **Valider** dès que la butée basse est atteinte (fermer cette fenêtre arrête immédiatement le moteur)."
+            "title": "Étape 1 sur 2 : fermeture en cours — cliquez sur Arrêter en butée basse",
+            "description": "**{name}** se ferme. Cliquez sur **Arrêter** dès que la butée basse est atteinte (fermer cette fenêtre arrête immédiatement le moteur).",
+            "submit": "Arrêter"
           },
           "timed_close_retry": {
             "title": "Étape 1 sur 2 : mesure de fermeture écartée",
-            "description": "**{name}** s'est arrêté avant que vous ne cliquiez sur **Valider** (par exemple à la limite de temps de marche de l'actionneur ou à la suite d'une commande externe), ou la durée mesurée était hors de la plage valide de 1 à 300 s ; cette course a donc été écartée.\n\nAssurez-vous que **{name}** est complètement ouvert et à l'arrêt, puis répétez la mesure de fermeture ou saisissez les temps manuellement :",
+            "description": "**{name}** s'est arrêté avant que vous ne cliquiez sur **Arrêter** (par exemple à la limite de temps de marche de l'actionneur ou à la suite d'une commande externe), ou la durée mesurée était hors de la plage valide de 1 à 300 s ; cette course a donc été écartée.\n\nAssurez-vous que **{name}** est complètement ouvert et à l'arrêt, puis répétez la mesure de fermeture ou saisissez les temps manuellement :",
             "menu_options": {
               "timed_close_ready": "Répéter la mesure de fermeture",
               "manual_entry": "Saisir les temps de course manuellement"
@@ -821,7 +823,7 @@
           },
           "timed_close_check": {
             "title": "Étape 1 sur 2 : confirmer la butée basse",
-            "description": "Temps de fermeture enregistré pour **{name}** : **{down} s**.\n\nL'ouvrant **{name}** a-t-il physiquement atteint sa butée **complètement fermée** au moment précis où vous avez cliqué sur **Valider** ?",
+            "description": "Temps de fermeture enregistré pour **{name}** : **{down} s**.\n\nL'ouvrant **{name}** a-t-il physiquement atteint sa butée **complètement fermée** au moment précis où vous avez cliqué sur **Arrêter** ?",
             "menu_options": {
               "timed_open_ready": "Oui — passer à la mesure d'ouverture",
               "timed_close_ready": "Non — répéter la mesure de fermeture",
@@ -830,15 +832,17 @@
           },
           "timed_open_ready": {
             "title": "Étape 2 sur 2 : prêt à mesurer l'ouverture",
-            "description": "Temps de fermeture confirmé pour **{name}** : **{down} s**. L'ouverture est mesurée séparément car soulever le poids de l'ouvrant contre la gravité est généralement plus lent.\n\nAssurez-vous que **{name}** est complètement fermé, puis cliquez sur **Valider** pour lancer l'ouverture. Préparez-vous à cliquer de nouveau sur **Valider** dès que la butée haute est atteinte."
+            "description": "Temps de fermeture confirmé pour **{name}** : **{down} s**. L'ouverture est mesurée séparément car soulever le poids de l'ouvrant contre la gravité est généralement plus lent.\n\nAssurez-vous que **{name}** est complètement fermé, puis cliquez sur **Lancer l'ouverture**. Préparez-vous à cliquer sur **Arrêter** dès que la butée haute est atteinte.",
+            "submit": "Lancer l'ouverture"
           },
           "timed_open_stop": {
-            "title": "Étape 2 sur 2 : ouverture en cours — cliquez sur Valider en butée",
-            "description": "**{name}** s'ouvre. Cliquez sur **Valider** dès que la butée haute est atteinte (fermer cette fenêtre arrête immédiatement le moteur)."
+            "title": "Étape 2 sur 2 : ouverture en cours — cliquez sur Arrêter en butée haute",
+            "description": "**{name}** s'ouvre. Cliquez sur **Arrêter** dès que la butée haute est atteinte (fermer cette fenêtre arrête immédiatement le moteur).",
+            "submit": "Arrêter"
           },
           "timed_open_retry": {
             "title": "Étape 2 sur 2 : mesure d'ouverture écartée",
-            "description": "**{name}** s'est arrêté avant que vous ne cliquiez sur **Valider** (par exemple à la limite de temps de marche de l'actionneur ou à la suite d'une commande externe), ou la durée mesurée était hors de la plage valide de 1 à 300 s ; cette course a donc été écartée.\n\nAssurez-vous que **{name}** est complètement fermé et à l'arrêt, puis répétez la mesure d'ouverture ou saisissez les temps manuellement :",
+            "description": "**{name}** s'est arrêté avant que vous ne cliquiez sur **Arrêter** (par exemple à la limite de temps de marche de l'actionneur ou à la suite d'une commande externe), ou la durée mesurée était hors de la plage valide de 1 à 300 s ; cette course a donc été écartée.\n\nAssurez-vous que **{name}** est complètement fermé et à l'arrêt, puis répétez la mesure d'ouverture ou saisissez les temps manuellement :",
             "menu_options": {
               "timed_open_ready": "Répéter la mesure d'ouverture",
               "manual_entry": "Saisir les temps de course manuellement"
@@ -846,7 +850,7 @@
           },
           "timed_open_check": {
             "title": "Étape 2 sur 2 : confirmer la butée haute",
-            "description": "Temps d'ouverture enregistré pour **{name}** : **{up} s**.\n\nL'ouvrant **{name}** a-t-il physiquement atteint sa butée **complètement ouverte** au moment précis où vous avez cliqué sur **Valider** ?",
+            "description": "Temps d'ouverture enregistré pour **{name}** : **{up} s**.\n\nL'ouvrant **{name}** a-t-il physiquement atteint sa butée **complètement ouverte** au moment précis où vous avez cliqué sur **Arrêter** ?",
             "menu_options": {
               "confirm_save": "Oui — vérifier et enregistrer les temps de course",
               "timed_open_ready": "Non — répéter la mesure d'ouverture",
@@ -859,19 +863,22 @@
             "data": {
               "travel_time_down": "Temps de course en fermeture (secondes)",
               "travel_time_up": "Temps de course en ouverture (secondes)"
-            }
+            },
+            "submit": "Enregistrer"
           },
           "confirm_save": {
             "title": "Vérifier et enregistrer les temps de course",
-            "description": "Temps de course mesurés pour **{name}** : fermeture **{down} s**, ouverture **{up} s**.\n\nAjustez si nécessaire puis cliquez sur **Valider** pour enregistrer.",
+            "description": "Temps de course mesurés pour **{name}** : fermeture **{down} s**, ouverture **{up} s**.\n\nAjustez si nécessaire puis cliquez sur **Enregistrer**.",
             "data": {
               "travel_time_down": "Temps de course en fermeture (secondes)",
               "travel_time_up": "Temps de course en ouverture (secondes)"
-            }
+            },
+            "submit": "Enregistrer"
           },
           "reset_default": {
             "title": "Réinitialiser le temps de course de l'ouvrant",
-            "description": "Cliquez sur **Valider** pour effacer les temps de course enregistrés pour **{name}** et revenir à `myhome.yaml` ou à la valeur par défaut de 25 s."
+            "description": "Cliquez sur **Réinitialiser** pour effacer les temps de course enregistrés pour **{name}** et revenir à `myhome.yaml` ou à la valeur par défaut de 25 s.",
+            "submit": "Réinitialiser"
           }
         },
         "abort": {
@@ -880,6 +887,8 @@
           "cover_locked": "L'actionneur de l'ouvrant est actuellement verrouillé (WHO=14). Déverrouillez-le avant de lancer une mesure guidée.",
           "calibration_in_progress": "Une autre calibration ou session de mesure guidée est déjà en cours pour cet ouvrant ou cette passerelle.",
           "cover_reports_position": "Cet ouvrant signale nativement sa position ; la calibration du temps de course ne s'applique pas et l'entrée obsolète a été supprimée.",
+          "cover_not_calibratable": "La calibration du temps de course ne s'applique pas aux ouvrants de groupe, de zone, généraux ou explicitement configurés en mode simple.",
+          "panel_timing_managed": "Les temps de course sont gérés par le panneau MyHOME. Terminez la mesure et retirez le profil attribué avant d’utiliser les services de temporisation natifs.",
           "save_failed": "Échec de l'enregistrement des temps de course de l'ouvrant."
         },
         "error": {
@@ -895,7 +904,7 @@
         "step": {
           "init": {
             "title": "Définir le temps de course de l'ouvrant",
-            "description": "Les temps de course enregistrés sont de {down} s (fermeture) et {up} s (ouverture), ce qui correspond à une limite de l'actionneur.\n\nChoisissez comment calibrer **{name}** :",
+            "description": "Les temps de course enregistrés sont de {down} s (fermeture) et {up} s (ouverture), ce qui correspond à une limite de l'actionneur.\n\nPour la calibration guidée de base, le réglage au mètre et les profils d'ouvrants partagés, [ouvrez le panneau MyHOME]({panel_url}) (**Covers · WHO 2 → Calibration**). Vous pouvez aussi calibrer **{name}** directement ici en solution de secours :",
             "menu_options": {
               "timed_close_ready": "Mesure guidée Démarrer → Arrêter",
               "manual_entry": "Saisir les temps de course manuellement",
@@ -904,15 +913,17 @@
           },
           "timed_close_ready": {
             "title": "Étape 1 sur 2 : prêt à mesurer la fermeture",
-            "description": "Assurez-vous que l'ouvrant **{name}** est complètement ouvert, puis cliquez sur **Valider** pour lancer la fermeture. Préparez-vous à cliquer de nouveau sur **Valider** dès que la butée basse est atteinte."
+            "description": "Assurez-vous que l'ouvrant **{name}** est complètement ouvert, puis cliquez sur **Lancer la fermeture**. Préparez-vous à cliquer sur **Arrêter** dès que la butée basse est atteinte.",
+            "submit": "Lancer la fermeture"
           },
           "timed_close_stop": {
-            "title": "Étape 1 sur 2 : fermeture en cours — cliquez sur Valider en butée",
-            "description": "**{name}** se ferme. Cliquez sur **Valider** dès que la butée basse est atteinte (fermer cette fenêtre arrête immédiatement le moteur)."
+            "title": "Étape 1 sur 2 : fermeture en cours — cliquez sur Arrêter en butée basse",
+            "description": "**{name}** se ferme. Cliquez sur **Arrêter** dès que la butée basse est atteinte (fermer cette fenêtre arrête immédiatement le moteur).",
+            "submit": "Arrêter"
           },
           "timed_close_retry": {
             "title": "Étape 1 sur 2 : mesure de fermeture écartée",
-            "description": "**{name}** s'est arrêté avant que vous ne cliquiez sur **Valider** (par exemple à la limite de temps de marche de l'actionneur ou à la suite d'une commande externe), ou la durée mesurée était hors de la plage valide de 1 à 300 s ; cette course a donc été écartée.\n\nAssurez-vous que **{name}** est complètement ouvert et à l'arrêt, puis répétez la mesure de fermeture ou saisissez les temps manuellement :",
+            "description": "**{name}** s'est arrêté avant que vous ne cliquiez sur **Arrêter** (par exemple à la limite de temps de marche de l'actionneur ou à la suite d'une commande externe), ou la durée mesurée était hors de la plage valide de 1 à 300 s ; cette course a donc été écartée.\n\nAssurez-vous que **{name}** est complètement ouvert et à l'arrêt, puis répétez la mesure de fermeture ou saisissez les temps manuellement :",
             "menu_options": {
               "timed_close_ready": "Répéter la mesure de fermeture",
               "manual_entry": "Saisir les temps de course manuellement"
@@ -920,7 +931,7 @@
           },
           "timed_close_check": {
             "title": "Étape 1 sur 2 : confirmer la butée basse",
-            "description": "Temps de fermeture enregistré pour **{name}** : **{down} s**.\n\nL'ouvrant **{name}** a-t-il physiquement atteint sa butée **complètement fermée** au moment précis où vous avez cliqué sur **Valider** ?",
+            "description": "Temps de fermeture enregistré pour **{name}** : **{down} s**.\n\nL'ouvrant **{name}** a-t-il physiquement atteint sa butée **complètement fermée** au moment précis où vous avez cliqué sur **Arrêter** ?",
             "menu_options": {
               "timed_open_ready": "Oui — passer à la mesure d'ouverture",
               "timed_close_ready": "Non — répéter la mesure de fermeture",
@@ -929,15 +940,17 @@
           },
           "timed_open_ready": {
             "title": "Étape 2 sur 2 : prêt à mesurer l'ouverture",
-            "description": "Temps de fermeture confirmé pour **{name}** : **{down} s**. L'ouverture est mesurée séparément car soulever le poids de l'ouvrant contre la gravité est généralement plus lent.\n\nAssurez-vous que **{name}** est complètement fermé, puis cliquez sur **Valider** pour lancer l'ouverture. Préparez-vous à cliquer de nouveau sur **Valider** dès que la butée haute est atteinte."
+            "description": "Temps de fermeture confirmé pour **{name}** : **{down} s**. L'ouverture est mesurée séparément car soulever le poids de l'ouvrant contre la gravité est généralement plus lent.\n\nAssurez-vous que **{name}** est complètement fermé, puis cliquez sur **Lancer l'ouverture**. Préparez-vous à cliquer sur **Arrêter** dès que la butée haute est atteinte.",
+            "submit": "Lancer l'ouverture"
           },
           "timed_open_stop": {
-            "title": "Étape 2 sur 2 : ouverture en cours — cliquez sur Valider en butée",
-            "description": "**{name}** s'ouvre. Cliquez sur **Valider** dès que la butée haute est atteinte (fermer cette fenêtre arrête immédiatement le moteur)."
+            "title": "Étape 2 sur 2 : ouverture en cours — cliquez sur Arrêter en butée haute",
+            "description": "**{name}** s'ouvre. Cliquez sur **Arrêter** dès que la butée haute est atteinte (fermer cette fenêtre arrête immédiatement le moteur).",
+            "submit": "Arrêter"
           },
           "timed_open_retry": {
             "title": "Étape 2 sur 2 : mesure d'ouverture écartée",
-            "description": "**{name}** s'est arrêté avant que vous ne cliquiez sur **Valider** (par exemple à la limite de temps de marche de l'actionneur ou à la suite d'une commande externe), ou la durée mesurée était hors de la plage valide de 1 à 300 s ; cette course a donc été écartée.\n\nAssurez-vous que **{name}** est complètement fermé et à l'arrêt, puis répétez la mesure d'ouverture ou saisissez les temps manuellement :",
+            "description": "**{name}** s'est arrêté avant que vous ne cliquiez sur **Arrêter** (par exemple à la limite de temps de marche de l'actionneur ou à la suite d'une commande externe), ou la durée mesurée était hors de la plage valide de 1 à 300 s ; cette course a donc été écartée.\n\nAssurez-vous que **{name}** est complètement fermé et à l'arrêt, puis répétez la mesure d'ouverture ou saisissez les temps manuellement :",
             "menu_options": {
               "timed_open_ready": "Répéter la mesure d'ouverture",
               "manual_entry": "Saisir les temps de course manuellement"
@@ -945,7 +958,7 @@
           },
           "timed_open_check": {
             "title": "Étape 2 sur 2 : confirmer la butée haute",
-            "description": "Temps d'ouverture enregistré pour **{name}** : **{up} s**.\n\nL'ouvrant **{name}** a-t-il physiquement atteint sa butée **complètement ouverte** au moment précis où vous avez cliqué sur **Valider** ?",
+            "description": "Temps d'ouverture enregistré pour **{name}** : **{up} s**.\n\nL'ouvrant **{name}** a-t-il physiquement atteint sa butée **complètement ouverte** au moment précis où vous avez cliqué sur **Arrêter** ?",
             "menu_options": {
               "confirm_save": "Oui — vérifier et enregistrer les temps de course",
               "timed_open_ready": "Non — répéter la mesure d'ouverture",
@@ -958,19 +971,22 @@
             "data": {
               "travel_time_down": "Temps de course en fermeture (secondes)",
               "travel_time_up": "Temps de course en ouverture (secondes)"
-            }
+            },
+            "submit": "Enregistrer"
           },
           "confirm_save": {
             "title": "Vérifier et enregistrer les temps de course",
-            "description": "Temps de course mesurés pour **{name}** : fermeture **{down} s**, ouverture **{up} s**.\n\nAjustez si nécessaire puis cliquez sur **Valider** pour enregistrer.",
+            "description": "Temps de course mesurés pour **{name}** : fermeture **{down} s**, ouverture **{up} s**.\n\nAjustez si nécessaire puis cliquez sur **Enregistrer**.",
             "data": {
               "travel_time_down": "Temps de course en fermeture (secondes)",
               "travel_time_up": "Temps de course en ouverture (secondes)"
-            }
+            },
+            "submit": "Enregistrer"
           },
           "reset_default": {
             "title": "Réinitialiser le temps de course de l'ouvrant",
-            "description": "Cliquez sur **Valider** pour effacer les temps de course enregistrés pour **{name}** et revenir à `myhome.yaml` ou à la valeur par défaut de 25 s."
+            "description": "Cliquez sur **Réinitialiser** pour effacer les temps de course enregistrés pour **{name}** et revenir à `myhome.yaml` ou à la valeur par défaut de 25 s.",
+            "submit": "Réinitialiser"
           }
         },
         "abort": {
@@ -979,6 +995,8 @@
           "cover_locked": "L'actionneur de l'ouvrant est actuellement verrouillé (WHO=14). Déverrouillez-le avant de lancer une mesure guidée.",
           "calibration_in_progress": "Une autre calibration ou session de mesure guidée est déjà en cours pour cet ouvrant ou cette passerelle.",
           "cover_reports_position": "Cet ouvrant signale nativement sa position ; la calibration du temps de course ne s'applique pas et l'entrée obsolète a été supprimée.",
+          "cover_not_calibratable": "La calibration du temps de course ne s'applique pas aux ouvrants de groupe, de zone, généraux ou explicitement configurés en mode simple.",
+          "panel_timing_managed": "Les temps de course sont gérés par le panneau MyHOME. Terminez la mesure et retirez le profil attribué avant d’utiliser les services de temporisation natifs.",
           "save_failed": "Échec de l'enregistrement des temps de course de l'ouvrant."
         },
         "error": {
@@ -1061,6 +1079,9 @@
     },
     "cover_reports_position": {
       "message": "{name} signale sa position (Dimension 10 / advanced: true) ; la calibration du temps de course ne s'y applique pas. S'il s'agit d'un actionneur temporisé standard (ex. F411) qui ne prend pas en charge la dimension 10, définissez advanced: false ou retirez advanced: true dans myhome.yaml."
+    },
+    "cover_not_calibratable": {
+      "message": "{name} : la calibration du temps de course ne s'applique pas aux ouvrants de groupe, de zone, généraux ou explicitement configurés en mode simple."
     },
     "calibration_in_progress": {
       "message": "{name} est déjà en cours de calibration"

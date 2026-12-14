@@ -40,12 +40,27 @@ EXPECTED_STEP_MENU_OPTIONS: dict[str, set[str]] = {
     "timed_open_retry": {"timed_open_ready", "manual_entry"},
     "timed_open_check": {"confirm_save", "timed_open_ready", "manual_entry"},
 }
+
+BUTTON_PROMPTED_FORM_STEPS = {
+    "timed_close_ready",
+    "timed_close_stop",
+    "timed_open_ready",
+    "timed_open_stop",
+    "confirm_save",
+    "reset_default",
+}
+STALE_DEFAULT_SUBMIT_RE = re.compile(
+    r"\b(?:Submit|Valider|Soumettre|Invia|Verzenden)\b", re.IGNORECASE
+)
+
 EXPECTED_ABORT_REASONS = {
     "cover_missing",
     "cover_unavailable",
     "cover_locked",
     "calibration_in_progress",
     "cover_reports_position",
+    "cover_not_calibratable",
+    "panel_timing_managed",
     "save_failed",
 }
 EXPECTED_ERRORS = {"invalid_travel_time", "panel_timing_managed", "cover_reports_position"}
@@ -133,12 +148,12 @@ def test_generic_who2_cover_terminology_across_locales_and_code() -> None:
         PLACEHOLDER_RE.findall(
             strings_data["issues"]["cover_calibration_cutoff"]["fix_flow"]["step"]["init"]["description"]
         )
-    ) == {"name", "seconds", "limit"}
+    ) == {"name", "seconds", "limit", "panel_url"}
     assert set(
         PLACEHOLDER_RE.findall(
             strings_data["issues"]["cover_legacy_calibration_cutoff"]["fix_flow"]["step"]["init"]["description"]
         )
-    ) == {"name", "down", "up"}
+    ) == {"name", "down", "up", "panel_url"}
     expected_step_placeholders: dict[str, set[str]] = {
         "timed_close_ready": {"name"},
         "timed_close_stop": {"name"},
@@ -198,6 +213,29 @@ def test_generic_who2_cover_terminology_across_locales_and_code() -> None:
                         f"{name}.issues.{issue_key}.{menu_step}.menu_options.{opt_key}: "
                         f"menu_options must not contain placeholders: {opt_label!r}"
                     )
+                assert "submit" not in steps[menu_step], (
+                    f"{name}.issues.{issue_key}.{menu_step}: menu step must not define 'submit'"
+                )
+            for form_step in EXPECTED_FIX_FLOW_STEPS - set(EXPECTED_STEP_MENU_OPTIONS.keys()):
+                submit_label = steps[form_step].get("submit")
+                assert isinstance(submit_label, str) and submit_label.strip(), (
+                    f"{name}.issues.{issue_key}.{form_step}: form step must define a non-empty 'submit' label"
+                )
+                assert not PLACEHOLDER_RE.search(submit_label), (
+                    f"{name}.issues.{issue_key}.{form_step}: 'submit' must not contain placeholders: {submit_label!r}"
+                )
+                if form_step in BUTTON_PROMPTED_FORM_STEPS:
+                    assert f"**{submit_label}**" in steps[form_step]["description"], (
+                        f"{name}.issues.{issue_key}.{form_step}: description must reference '**{submit_label}**'"
+                    )
+            init_desc = steps["init"]["description"]
+            assert "MyHOME" in init_desc and "WHO 2" in init_desc and "]({panel_url})" in init_desc, (
+                f"{name}.issues.{issue_key}.init.description must link to MyHOME panel ({{panel_url}}) and WHO 2"
+            )
+            if name == "it":
+                assert "Tapparelle · WHO 2 → Calibrazione" in init_desc
+            else:
+                assert "Covers · WHO 2 → Calibration" in init_desc
             assert "data" not in steps["timed_open_ready"], (
                 f"{name}.issues.{issue_key}.timed_open_ready must not expose reuse_down_for_up data"
             )
@@ -206,11 +244,14 @@ def test_generic_who2_cover_terminology_across_locales_and_code() -> None:
             assert set(fix_flow.get("abort", {}).keys()) == EXPECTED_ABORT_REASONS
             assert set(fix_flow.get("error", {}).keys()) == EXPECTED_ERRORS
 
-            # Verify no single-quoted placeholders and exact placeholder parity with strings.json.
+            # Verify no single-quoted placeholders, no stale default Submit words, and exact placeholder parity.
             flat_issue = _flatten(issue)
             for leaf_key, text in flat_issue.items():
                 assert not SINGLE_QUOTED_PLACEHOLDER_RE.search(text), (
                     f"{name}.issues.{issue_key}.{leaf_key}: single-quoted placeholder breaks ICU/hassfest"
+                )
+                assert not STALE_DEFAULT_SUBMIT_RE.search(text), (
+                    f"{name}.issues.{issue_key}.{leaf_key}: stale default submit wording found in {text!r}"
                 )
             actual_placeholders = {k: set(PLACEHOLDER_RE.findall(v)) for k, v in flat_issue.items()}
             assert actual_placeholders == en_issue_placeholders[issue_key], (
