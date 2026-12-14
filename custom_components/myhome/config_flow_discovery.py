@@ -9,7 +9,7 @@ import re
 import time
 import typing
 from typing import TYPE_CHECKING
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 
 import voluptuous as vol
 from homeassistant.config_entries import (
@@ -36,6 +36,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import selector
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.event import async_call_later
+from homeassistant.util.hass_dict import HassKey
 from OWNd.connection import OWNCommandSession
 from OWNd.message import OWNGatewayCommand, OWNGatewayDiagnosticCommand, OWNSignaling
 from voluptuous import All, Coerce, Range, Required
@@ -266,14 +267,6 @@ def _no_stored_firmware(value: typing.Any) -> bool:
     return not isinstance(value, str) or value.strip().lower() in ("", "none", "null", "unknown")
 
 
-_DATA_SSDP_RETRY_RELOADS = "_ssdp_retry_reloads"
-# Coalesce multi-packet SSDP bursts arriving while an entry is in SETUP_RETRY — including
-# when a fast failure (e.g. ConnectionRefusedError during gateway reboot) returns the entry
-# to SETUP_RETRY before sibling packets finish, while bounding queued-but-unstarted reloads
-# so an async task failure can never wedge later SSDP IP updates (#1089).
-_SSDP_RETRY_BURST_COALESCE_S: float = 2.0
-
-
 class _PendingSsdpRetryReload:
     """State for a coalesced SSDP SETUP_RETRY reload."""
 
@@ -295,28 +288,28 @@ class _PendingSsdpRetryReload:
         self.unsub_stop: CALLBACK_TYPE | None = None
 
 
+_DATA_SSDP_RETRY_RELOADS: HassKey[dict[str, _PendingSsdpRetryReload]] = HassKey(
+    f"{DOMAIN}_ssdp_retry_reloads"
+)
+# Coalesce multi-packet SSDP bursts arriving while an entry is in SETUP_RETRY — including
+# when a fast failure (e.g. ConnectionRefusedError during gateway reboot) returns the entry
+# to SETUP_RETRY before sibling packets finish, while bounding queued-but-unstarted reloads
+# so an async task failure can never wedge later SSDP IP updates (#1089).
+_SSDP_RETRY_BURST_COALESCE_S: float = 2.0
+
+
 def _ssdp_retry_reloads(hass: HomeAssistant) -> dict[str, _PendingSsdpRetryReload]:
     """Return the per-hass map of entry IDs with a queued or recent SSDP SETUP_RETRY reload."""
-    domain_data: dict[str, typing.Any] = hass.data.setdefault(DOMAIN, {})
-    pending: dict[str, _PendingSsdpRetryReload] | None = domain_data.get(
-        _DATA_SSDP_RETRY_RELOADS
-    )
-    if pending is None:
-        pending = {}
-        domain_data[_DATA_SSDP_RETRY_RELOADS] = pending
-    return pending
+    return hass.data.setdefault(_DATA_SSDP_RETRY_RELOADS, {})
 
 
 def _clear_pending_ssdp_retry_reload(hass: HomeAssistant, entry_id: str) -> None:
     """Clear a queued SSDP SETUP_RETRY reload record and release its listeners and timer."""
-    domain_data = hass.data.get(DOMAIN)
-    if not isinstance(domain_data, dict):
-        return
-    pending = domain_data.get(_DATA_SSDP_RETRY_RELOADS)
-    if not isinstance(pending, dict):
+    pending = hass.data.get(_DATA_SSDP_RETRY_RELOADS)
+    if pending is None:
         return
     record = pending.pop(entry_id, None)
-    if not isinstance(record, _PendingSsdpRetryReload):
+    if record is None:
         return
     for attr in ("unsub_state", "unsub_timer", "unsub_stop"):
         unsub: CALLBACK_TYPE | None = getattr(record, attr)
@@ -346,7 +339,7 @@ def _mark_pending_ssdp_retry_reload(
 
     @callback
     def _on_config_entry_changed(
-        change_type: ConfigEntryChange, changed_entry: ConfigEntry
+        change_type: ConfigEntryChange, changed_entry: ConfigEntry[typing.Any]
     ) -> None:
         if changed_entry.entry_id != entry_id:
             return
@@ -422,7 +415,7 @@ class ConfigFlowDiscoveryMixin:
         address = ssdp_headers.get("_host")
         if not address and isinstance(discovery_info.ssdp_location, str):
             try:
-                address = urlparse(discovery_info.ssdp_location).hostname
+                address = urlsplit(discovery_info.ssdp_location).hostname
             except ValueError:
                 address = None
                 # Avoid forwarding an unparseable location into OWNd's urlparse() fallback.
