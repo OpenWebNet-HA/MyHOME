@@ -484,7 +484,7 @@ async def test_manual_timing_hub_cleanup_on_timeout_removal_and_hub_cleanup(hass
 
 
 async def test_batch_calibration_blocks_panel_and_repairs_while_allowing_sequential_calibrate_cover(hass, plant):
-    """hub.is_batch_running blocks panel & Repairs between covers without breaking CalibrateAllCoversButtonEntity."""
+    """hub.is_batch_running blocks panel & Repairs between covers while allowing sequential calibrate_cover calls."""
     entry = plant.entries[0]
     plant.gateways[0].config_entry = entry
     cover_a, cover_b = plant.covers[0], plant.covers[1]
@@ -502,7 +502,7 @@ async def test_batch_calibration_blocks_panel_and_repairs_while_allowing_sequent
         with pytest.raises(ProfileError, match="calibration_busy"):
             await write_profile(hass, message(plant))
 
-        # Sequential calibrate_cover calls issued by CalibrateAllCoversButtonEntity still succeed!
+        # Sequential calibrate_cover calls during a batch run still succeed.
         with (
             patch.object(cover_a, "_calibration_run", AsyncMock(side_effect=[14.0, 20.0, 21.0])),
             patch("custom_components.myhome.cover.CALIBRATION_SETTLE", 0),

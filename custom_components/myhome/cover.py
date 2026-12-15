@@ -1525,8 +1525,30 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 return resolved
         return None
 
+    def _is_registry_disabled(self) -> bool:
+        """Return True when this cover is disabled in the HA entity registry."""
+        reg_entry = getattr(self, "registry_entry", None)
+        if reg_entry is not None:
+            return bool(reg_entry.disabled)
+        target_hass = self.hass or self._hass
+        if (
+            target_hass is not None
+            and isinstance(getattr(target_hass, "data", None), Mapping)
+            and er.DATA_REGISTRY in target_hass.data
+            and self.unique_id
+        ):
+            ent_reg = er.async_get(target_hass)
+            eid = (
+                self.entity_id
+                if isinstance(self.entity_id, str) and self.entity_id
+                else ent_reg.async_get_entity_id("cover", DOMAIN, self.unique_id)
+            )
+            if isinstance(eid, str) and eid and (reg := ent_reg.async_get(eid)) is not None:
+                return bool(reg.disabled)
+        return False
+
     def _shared_zigbee_timed_entity_ids(self, entry: Any) -> list[str]:
-        """Return timed cover entity_ids sharing this ZigBee product device."""
+        """Return enabled timed cover entity_ids sharing this ZigBee product device."""
         runtime = get_runtime_data(entry) if entry is not None else None
         live_covers: list[MyHOMECover] = [self]
         if runtime is not None:
@@ -1542,12 +1564,32 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         for cov in live_covers:
             if cov.unique_id:
                 seen_uids.add(cov.unique_id)
-            if cov._supports_panel_calibration_link and (cid := cov._resolve_cover_entity_id()):
-                if cid not in timed_ids:
-                    timed_ids.append(cid)
+            if (
+                not cov._is_registry_disabled()
+                and cov._supports_panel_calibration_link
+                and (cid := cov._resolve_cover_entity_id())
+                and cid not in timed_ids
+            ):
+                timed_ids.append(cid)
         target_hass = self.hass or self._hass
         dev_entry = getattr(self, "device_entry", None)
         dev_id = getattr(dev_entry, "id", None)
+        entry_id = getattr(entry, "entry_id", None)
+        if (
+            (not isinstance(dev_id, str) or not dev_id)
+            and target_hass is not None
+            and isinstance(entry_id, str)
+            and entry_id
+            and isinstance(getattr(target_hass, "data", None), Mapping)
+            and dr.DATA_REGISTRY in target_hass.data
+        ):
+            target_ident = (DOMAIN, f"{self._gateway_handler.mac}-zigbee-{self._zb_addr}")
+            for reg_dev in dr.async_entries_for_config_entry(
+                dr.async_get(target_hass), entry_id
+            ):
+                if target_ident in reg_dev.identifiers:
+                    dev_id = reg_dev.id
+                    break
         if (
             target_hass is not None
             and isinstance(dev_id, str)
@@ -1556,6 +1598,12 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             and er.DATA_REGISTRY in target_hass.data
         ):
             mac = str(getattr(self._gateway_handler, "mac", "") or "")
+            entry_data = getattr(entry, "data", None)
+            entry_mac = (
+                str(entry_data.get(CONF_MAC, "") or "")
+                if isinstance(entry_data, Mapping)
+                else ""
+            )
             for reg in er.async_entries_for_device(
                 er.async_get(target_hass), dev_id, include_disabled_entities=False
             ):
@@ -1565,9 +1613,13 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                     and reg.unique_id not in seen_uids
                     and reg.entity_id not in timed_ids
                 ):
-                    _who, dev_key = parse_unique_id(reg.unique_id, mac)
-                    if not is_explicit_simple_cover(entry, dev_key) and not _is_stored_advanced_cover(
-                        entry, dev_key
+                    who, dev_key = parse_unique_id(reg.unique_id, mac, entry_mac)
+                    entry_who = who if who is not None else "2"
+                    if (
+                        entry_who == "2"
+                        and dev_key
+                        and not is_explicit_simple_cover(entry, dev_key)
+                        and not _is_stored_advanced_cover(entry, dev_key)
                     ):
                         timed_ids.append(reg.entity_id)
         return timed_ids
@@ -1602,6 +1654,27 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
                 clean_dev_id = clean_dev_id[len(f"{self._who}-") :]
             identifiers = {(DOMAIN, f"{self._gateway_handler.mac}-{self._who}-{clean_dev_id}")}
         via_id = self._gateway_handler.device_registry_id
+        if self._zb_addr is not None and self._is_registry_disabled():
+            # HA Core runs dev_reg.async_get_or_create(**entity.device_info) before
+            # aborting disabled entities (skipping async_added_to_hass). Omit
+            # configuration_url so a disabled ZigBee sibling never overwrites or
+            # wipes an enabled sibling's deep-link.
+            if via_id:
+                self._attr_device_info = DeviceInfo(
+                    identifiers=identifiers,
+                    name=self._device_name,
+                    manufacturer=self._manufacturer,
+                    model=self._model,
+                    via_device_id=via_id,
+                )
+            else:
+                self._attr_device_info = DeviceInfo(
+                    identifiers=identifiers,
+                    name=self._device_name,
+                    manufacturer=self._manufacturer,
+                    model=self._model,
+                )
+            return
         config_url = self._panel_calibration_url()
         if not self._supports_panel_calibration_link or config_url is not None:
             if via_id:

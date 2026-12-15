@@ -155,6 +155,9 @@ class MyHomePanel extends HTMLElement {
     this._profileEditor.close(); this._catalogueEditor.close();
     this._profileList.clear(); this._calibrationTab.clear();
     this._started = false;
+    this._cancelPendingCoverClear();
+    this._locationAsking = null;
+    this._popAsking = null;
     document.removeEventListener("visibilitychange", this._visibilityChanged);
     window.removeEventListener("popstate", this._popped);
     window.removeEventListener("location-changed", this._locationChanged);
@@ -197,12 +200,15 @@ class MyHomePanel extends HTMLElement {
         this._entryId = data.gateways[0].entry_id;
         this._selectedInitially = true;
       }
-      const deepLinked = this._applyPendingDeepLink();
+      const deepLink = this._resolvePendingDeepLink();
       if (this._entryId && !data.gateways.some((entry) => entry.entry_id === this._entryId)) {
         this._showError(this._t("gatewayNotFound"));
       }
-      if (changed || deepLinked) this._renderInventory();
-      if (deepLinked) this.shadowRoot.getElementById("cover-calibration-tab")?.scrollIntoView?.({ block: "start" });
+      if (changed || deepLink) this._renderInventory();
+      if (deepLink) {
+        this._applyCalibrationDeepLink(deepLink);
+        this.shadowRoot.getElementById("cover-calibration-tab")?.scrollIntoView?.({ block: "start" });
+      }
       this._profileList.refresh();
       this._calibrationTab.refresh();
     } catch (error) {
@@ -236,7 +242,13 @@ class MyHomePanel extends HTMLElement {
     }
   }
 
+  _cancelPendingCoverClear() {
+    this._clearCoverCancel?.();
+    this._clearCoverCancel = null;
+  }
+
   _clearDeepLinkParams({ keepTab = false } = {}) {
+    this._cancelPendingCoverClear();
     this._pendingDeepLink = null;
     const url = new URL(window.location.href);
     if (!this._isPanelUrl(url)) return;
@@ -253,22 +265,55 @@ class MyHomePanel extends HTMLElement {
   }
 
   _clearDeepLinkCoverOnClose(expectedCover) {
-    // Wait a macrotask so CalibrationTab._layerPop()'s async history.back() settles first.
-    setTimeout(() => {
-      if (!this.isConnected || this._coverView !== "calibration" || this._calibrationTab._page || this._calibrationTab._assign) return;
+    this._cancelPendingCoverClear();
+    const session = this._session;
+    const tryClear = () => {
+      if (session !== this._session || !this.isConnected || this._coverView !== "calibration"
+        || this._calibrationTab._page || this._calibrationTab._assign || this._calibrationTab._mode.kind === "wizard") {
+        return;
+      }
       const url = new URL(window.location.href);
       if (!this._isPanelUrl(url)) return;
       const currentCover = (url.searchParams.get("cover") || "").trim() || null;
       if (currentCover !== expectedCover) return;
       this._clearDeepLinkParams({ keepTab: true });
-    }, 0);
+    };
+    const pendingLayer = window.history.state?.myhomeCalibration;
+    if (pendingLayer == null) {
+      tryClear();
+      return;
+    }
+    // Wait for CalibrationTab._layerPop()'s async history.back() popstate to leave the layer entry before rewriting URL.
+    let done = false;
+    let timer = null;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      window.removeEventListener("popstate", onPop);
+      clearTimeout(timer);
+      if (this._clearCoverCancel === cancel) this._clearCoverCancel = null;
+      tryClear();
+    };
+    const onPop = () => {
+      if (window.history.state?.myhomeCalibration === pendingLayer) return;
+      finish();
+    };
+    const cancel = () => {
+      if (done) return;
+      done = true;
+      window.removeEventListener("popstate", onPop);
+      clearTimeout(timer);
+    };
+    this._clearCoverCancel = cancel;
+    window.addEventListener("popstate", onPop);
+    timer = setTimeout(finish, 500);
   }
 
-  _applyPendingDeepLink() {
+  _resolvePendingDeepLink() {
     const deepLink = this._pendingDeepLink;
-    if (!deepLink || !this._data) return false;
+    if (!deepLink || !this._data) return null;
     this._pendingDeepLink = null;
-    if (deepLink.tab !== "calibration") return false;
+    if (deepLink.tab !== "calibration") return null;
     let targetEntryId = deepLink.entryId || "";
     if (!targetEntryId && deepLink.cover) {
       const matched = this._data.entities.find(
@@ -277,31 +322,44 @@ class MyHomePanel extends HTMLElement {
       targetEntryId = matched?.entry_id || "";
     }
     if (!targetEntryId) targetEntryId = this._entryId || this._data.gateways[0]?.entry_id || "";
-    if (!targetEntryId || !this._data.gateways.some((entry) => entry.entry_id === targetEntryId)) return false;
+    if (!targetEntryId || !this._data.gateways.some((entry) => entry.entry_id === targetEntryId)) return null;
     if (targetEntryId !== this._entryId) this._removeMonitor();
     this._entryId = targetEntryId;
     this._selectedInitially = true;
     this._view = "entities";
     this._coverView = "calibration";
     if (this._categoryMode === "single") this._selectedWho = "2";
+    let coverEntityId = null;
     if (deepLink.cover) {
       const matched = this._data.entities.find(
         (item) => item.entry_id === targetEntryId
           && (item.entity_id === deepLink.cover || item.unique_id === deepLink.cover),
       );
-      const rawCover = deepLink.cover;
-      this._calibrationTab.requestCover(targetEntryId, matched?.entity_id || rawCover, {
+      coverEntityId = matched?.entity_id || deepLink.cover;
+    }
+    return { entryId: targetEntryId, cover: coverEntityId, rawCover: deepLink.cover || null };
+  }
+
+  _applyCalibrationDeepLink(deepLink) {
+    if (!deepLink) return;
+    if (deepLink.cover) {
+      this._calibrationTab.leaveWizardForNavigation({ keepLayer: true });
+      const rawCover = deepLink.rawCover;
+      const accepted = this._calibrationTab.requestCover(deepLink.entryId, deepLink.cover, {
         replace: true,
         returnTo: () => this._clearDeepLinkCoverOnClose(rawCover),
       });
+      if (!accepted) this._calibrationTab.dismissOverlay();
+      return;
     }
-    return true;
+    this._calibrationTab.dismissOverlay();
   }
 
   /**
    * Back/Forward or in-app navigation to another gateway or deep-link target: the tab's guard first. While it asks,
-   * the address goes back to the view shown; leaving then proceeds to the target asked for. A second Back while the
-   * question is open returns to the view shown without asking twice. Non-panel Home Assistant URLs are never rewritten.
+   * the address goes back to the view shown; leaving then proceeds to the target asked for. A second Back or
+   * location-changed while the question is open returns to the view shown without asking twice. Non-panel Home
+   * Assistant URLs are never rewritten.
    */
   _guardedLocation(source = "popstate") {
     const url = new URL(window.location.href);
@@ -310,40 +368,58 @@ class MyHomePanel extends HTMLElement {
       return;
     }
     if (source === "location") {
+      if (this._locationAsking || this._popAsking) {
+        const back = new URL(url.href);
+        this._writeUrlQuery(back, this._lastUrlParts);
+        if (back.href !== url.href) history.replaceState(history.state, "", back.href);
+        return;
+      }
       const next = this._readUrlQuery(url);
       const wouldChange = next.key !== this._urlQuery
         || (next.tab === null && (this._view !== "entities" || this._coverView !== "devices"))
-        || (next.tab === "calibration" && (this._coverView !== "calibration" || Boolean(next.cover)));
+        || (next.tab === "calibration" && (
+          this._view !== "entities"
+          || this._coverView !== "calibration"
+          || Boolean(next.cover)
+          || this._calibrationTab.hasOpenOverlay()
+        ));
       const pending = wouldChange && this._beforeLeave ? this._beforeLeave() : null;
       if (!pending) { this._syncGatewayFromUrl({ explicit: true }); return; }
       const targetHref = url.href;
       const back = new URL(url.href);
       this._writeUrlQuery(back, this._lastUrlParts);
       history.replaceState(history.state, "", back.href);
-      Promise.resolve(pending).then((leave) => {
+      const asking = Promise.resolve(pending).then((leave) => {
+        if (this._locationAsking === asking) this._locationAsking = null;
         if (!leave || !this.isConnected || !this._isPanelUrl()) return;
         history.replaceState(history.state, "", targetHref);
         this._syncGatewayFromUrl({ explicit: true });
+      }, () => {
+        if (this._locationAsking === asking) this._locationAsking = null;
       });
+      this._locationAsking = asking;
       return;
     }
     const skip = this._popSkip;
     this._popSkip = null;
     if (skip === "stay") return;
     if (skip === "sync") { this._syncGatewayFromUrl(); return; }
-    if (this._popAsking) { this._popSkip = "stay"; history.forward(); return; }
+    if (this._popAsking || this._locationAsking) { this._popSkip = "stay"; history.forward(); return; }
     const next = this._readUrlQuery(url);
     const pending = next.key !== this._urlQuery && this._beforeLeave ? this._beforeLeave() : null;
     if (!pending) { this._syncGatewayFromUrl(); return; }
     const back = new URL(url.href);
     this._writeUrlQuery(back, this._lastUrlParts);
     history.pushState(null, "", back.href);
-    this._popAsking = Promise.resolve(pending).then((leave) => {
-      this._popAsking = null;
+    const asking = Promise.resolve(pending).then((leave) => {
+      if (this._popAsking === asking) this._popAsking = null;
       if (!leave || !this.isConnected || !this._isPanelUrl()) return;
       this._popSkip = "sync";
       history.back();
+    }, () => {
+      if (this._popAsking === asking) this._popAsking = null;
     });
+    this._popAsking = asking;
   }
 
   _syncGatewayFromUrl({ explicit = false } = {}) {
@@ -359,8 +435,10 @@ class MyHomePanel extends HTMLElement {
     if (sameQuery && !returningFromOtherPage) {
       if (!explicit) return;
       if (parts.tab === null && this._view === "entities" && this._coverView === "devices") return;
-      if (parts.tab === "calibration" && !parts.cover && this._view === "entities" && this._coverView === "calibration") return;
+      if (parts.tab === "calibration" && !parts.cover && this._view === "entities" && this._coverView === "calibration"
+        && !this._calibrationTab.hasOpenOverlay()) return;
     }
+    this._cancelPendingCoverClear();
     this._leftPanel = false;
     const prevTab = this._lastUrlParts?.tab || null;
     const gatewayChanged = this._entryQuery !== parts.entryId;
@@ -386,11 +464,14 @@ class MyHomePanel extends HTMLElement {
       if (prevTab === "calibration" || explicit || returningFromOtherPage) this._coverView = "devices";
     }
     if (this._data) {
-      const deepLinked = this._applyPendingDeepLink();
+      const deepLink = this._resolvePendingDeepLink();
       this._showError(this._entryId && !this._data.gateways.some((item) => item.entry_id === this._entryId)
         ? this._t("gatewayNotFound") : "");
       this._renderInventory();
-      if (deepLinked) this.shadowRoot.getElementById("cover-calibration-tab")?.scrollIntoView?.({ block: "start" });
+      if (deepLink) {
+        this._applyCalibrationDeepLink(deepLink);
+        this.shadowRoot.getElementById("cover-calibration-tab")?.scrollIntoView?.({ block: "start" });
+      }
     }
   }
 
@@ -479,6 +560,7 @@ class MyHomePanel extends HTMLElement {
 
   _selectGateway(entryId) {
     if (entryId === this._entryId || !this._data?.gateways.some((item) => item.entry_id === entryId)) return;
+    this._cancelPendingCoverClear();
     this._profileEditor.close(); this._catalogueEditor.close();
     this._removeMonitor();
     this._pendingDeepLink = null;

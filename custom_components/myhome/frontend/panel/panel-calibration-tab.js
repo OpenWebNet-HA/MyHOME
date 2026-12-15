@@ -2229,6 +2229,61 @@ export class CalibrationTab {
     if (this._context) this._render();
   }
 
+  /** Whether a wizard, cover card, profile-assign sheet, or modal dialog is open over the Calibration list. */
+  hasOpenOverlay() {
+    return this._mode.kind === "wizard" || Boolean(this._page || this._assign || this._dialog);
+  }
+
+  /**
+   * Close an active wizard after the panel's leave guard has already approved navigation (staying on the same
+   * gateway's Calibration tab). Reuses the synthetic history layer only when the navigation did not push a new
+   * history entry and a replacement cover card is about to open on the exact same URL.
+   */
+  leaveWizardForNavigation({ keepLayer = false } = {}) {
+    if (this._mode.kind !== "wizard") return false;
+    const view = this._context?.host?.ownerDocument?.defaultView;
+    const reuseLayer = keepLayer && Boolean(this._layer)
+      && view?.history?.state?.myhomeCalibration === this._layer
+      && view.location.href === this._layerAt;
+    const cause = this._cause();
+    const answering = this._guard === "asked" && this._wizard?.exiting?.() ? this._asked : null;
+    this._guard = null;
+    this._pendingWizard = null;
+    this._pendingCover = null;
+    this._coverReturn = null;
+    this._leaveFlow({ keepLayer: reuseLayer, after: answering });
+    this._closeWizard(cause);
+    if (this._context && !this._context.gateways.some((entry) => this._exitHeld(entry.entry_id))) this.refresh();
+    return true;
+  }
+
+  /**
+   * Close any open wizard, cover card, profile-assign sheet, or dialog on the Calibration tab and return to the
+   * Calibration list (used by URL deep-links targeting `tab=calibration` without a cover).
+   */
+  dismissOverlay() {
+    if (this._mode.kind === "wizard") {
+      this._closeDialog();
+      this.leaveWizardForNavigation();
+      if (this._context) this._render();
+      return true;
+    }
+    if (!this._page && !this._assign && !this._pendingCover && !this._dialog) return false;
+    this._pendingCover = null;
+    this._coverReturn = null;
+    this._page = null;
+    this._pageView = null;
+    this._assign = null;
+    this._pageNotice = "";
+    this._travelEdit = null;
+    this._slatsEdit = null;
+    this._closeDialog();
+    this._closePageDialog();
+    this._layerPop();
+    if (this._context) this._render();
+    return true;
+  }
+
   /**
    * Another tab (Profiles, Devices; docs/panel-calibration-open-cover.md) opens a cover's card
    * here, as soon as the list knows the cover. `returnTo`, when given, is called once when the card, and whatever was
@@ -2238,6 +2293,7 @@ export class CalibrationTab {
   requestCover(entryId, entityId, { returnTo = null, replace = false } = {}) {
     if (this._mode.kind !== "list") return false;
     const onReturn = typeof returnTo === "function" ? returnTo : null;
+    if (replace && this._dialog) this._closeDialog();
     if (this._page || this._assign) {
       if (!replace) return false;
       const inCurrentGateways = Boolean(this._context?.gateways?.some((entry) => entry.entry_id === entryId));
@@ -2269,6 +2325,7 @@ export class CalibrationTab {
       }
       const row = this._rows.get(entryId);
       if (!row || (!row.data && !row.error)) {
+        this.dismissOverlay();
         this._pendingCover = { entryId, entityId, returnTo: onReturn };
         return true;
       }

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { after, afterEach, test } from "node:test";
 import { JSDOM } from "jsdom";
+import { createFakeBackend } from "./fake-calibration.mjs";
 
 const dom = new JSDOM("<!doctype html><html><body></body></html>", {
   url: "http://localhost/myhome",
@@ -13,6 +14,7 @@ for (const key of ["window", "document", "HTMLElement", "customElements", "Custo
 dom.window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
 dom.window.HTMLDialogElement.prototype.close = function () { this.open = false; };
 await import("../../custom_components/myhome/frontend/panel/myhome-panel.js");
+const { CalibrationWizard } = await import("../../custom_components/myhome/frontend/panel/panel-calibration-wizard.js");
 const { BusMonitorView } = await import("../../custom_components/myhome/frontend/panel/panel-bus-monitor-view.js");
 if (!customElements.get("myhome-panel-bus-monitor")) {
   customElements.define("myhome-panel-bus-monitor", class extends BusMonitorView {});
@@ -482,4 +484,394 @@ test("_guardedLocation protects an active calibration guard across deep-link URL
   resolveGuard(false);
   await tick(4);
   assert.equal(panel._coverView, "calibration");
+});
+
+async function mountRealWizardAt(urlPath) {
+  window.history.replaceState(null, "", urlPath);
+  const data = baseInventory();
+  const oneOverview = {
+    entry_id: "one", revision: 1,
+    capabilities: { profile_management: true, profile_assignment: true },
+    profiles: [{ id: "p1", name: "Alluminio", opening_time: 20, closing_time: 22, assigned_to: ["cover.cucina"] }],
+    covers: [
+      {
+        entity_id: "cover.cucina", name: "Tapparella cucina", available: true, advanced: false, overrides: {},
+        effective: { opening: { value: 20, origin: "default" }, closing: { value: 22, origin: "default" } },
+        precision: "none",
+      },
+      {
+        entity_id: "cover.salotto", name: "Tapparella salotto", available: true, advanced: false, overrides: {},
+        effective: { opening: { value: 18, origin: "default" }, closing: { value: 19, origin: "default" } },
+        precision: "none",
+      },
+    ],
+  };
+  const backend = createFakeBackend({ inventory: data, overview: oneOverview });
+  const origCallWS = backend.hass.callWS;
+  backend.hass.callWS = async (message) => {
+    if (message.type === "myhome/cover_profiles/overview" && message.entry_id === "two") {
+      return overviewFor("two");
+    }
+    if (message.type === "myhome/cover_profiles/read" && message.entry_id === "two") {
+      return { session: null };
+    }
+    return origCallWS(message);
+  };
+  const panel = document.createElement("myhome-panel");
+  panel.panel = { url_path: "myhome" };
+  panel.hass = backend.hass;
+  document.body.append(panel);
+  await tick(10);
+  panel._calibrationTab.useWizard(new CalibrationWizard({ stageMs: 0, guardMs: 0, previews: true }));
+  return { panel, root: panel.shadowRoot, backend };
+}
+
+async function openLiveWizardAtRest(panel, root, backend, entityId = "cover.cucina") {
+  const tab = root.getElementById("cover-calibration-tab");
+  const item = panel._calibrationTab._covers().find((entry) => entry.cover.entity_id === entityId);
+  assert.ok(item, `cover ${entityId} loaded in CalibrationTab`);
+  panel._calibrationTab._openWizard({ start: "path", item });
+  await tick(6);
+  const wiz = () => tab.querySelector(".wiz");
+  // Start basic calibration session and finish first positioning so session is live at rest (C-11 / A-06)
+  const slatsNo = wiz().querySelector('input[name="slats"][value="no"]');
+  if (slatsNo) {
+    slatsNo.checked = true;
+    slatsNo.dispatchEvent(new Event("change", { bubbles: true }));
+    await tick(4);
+  }
+  const begin = wiz().querySelector('.wiz-frame [data-wiz="begin"]');
+  assert.ok(begin && !begin.disabled, "begin button enabled");
+  begin.click();
+  await tick(6);
+  if (backend.session?.phase === "rehoming" || backend.session?.phase === "starting_close") {
+    backend.started();
+    backend.tick(30);
+    backend.emit();
+    await tick(4);
+    const endpoint = wiz().querySelector('.wiz-frame [data-wiz="endpoint"]');
+    if (endpoint && !endpoint.disabled) {
+      endpoint.click();
+      await tick(4);
+    }
+    backend.stopped();
+    await tick(6);
+  }
+  assert.equal(panel._calibrationTab._mode.kind, "wizard");
+  assert.ok(backend.session, "live session started");
+}
+
+test("Real calibration wizard (_mode.kind === 'wizard') exits cleanly and opens cross-gateway cover deep-link after confirmation", async () => {
+  const { panel, root, backend } = await mountRealWizardAt("/myhome?entry_id=one&tab=calibration");
+  await openLiveWizardAtRest(panel, root, backend, "cover.cucina");
+
+  // Cross-gateway cover deep-link while live wizard is open asks before leaving
+  window.history.pushState(null, "", "/myhome?entry_id=two&tab=calibration&cover=cover.garage");
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  await tick(6);
+
+  const navDialog = root.querySelector(".wiz-nav-dialog");
+  assert.ok(navDialog && !navDialog.hidden, "wizard leave confirmation dialog shown");
+  assert.equal(panel._entryId, "one");
+  assert.equal(panel._calibrationTab._mode.kind, "wizard");
+  assert.equal(window.location.search, "?entry_id=one&tab=calibration");
+
+  // Stay keeps wizard open on gateway one
+  navDialog.querySelector('[data-wiz="nav-stay"]').click();
+  await tick(6);
+  assert.equal(panel._entryId, "one");
+  assert.equal(panel._calibrationTab._mode.kind, "wizard");
+  assert.equal(openCard(root), null);
+
+  // Try again and choose "Leave and resume later" -> sends detach(keep=true), switches to gateway two, opens cover.garage
+  window.history.pushState(null, "", "/myhome?entry_id=two&tab=calibration&cover=cover.garage");
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  await tick(6);
+  root.querySelector('.wiz-nav-dialog [data-wiz="nav-later"]').click();
+  await tick(12);
+
+  assert.equal(panel._entryId, "two");
+  assert.equal(panel._coverView, "calibration");
+  assert.equal(panel._calibrationTab._mode.kind, "list");
+  assert.equal(root.querySelector(".wiz"), null);
+  assert.equal(openCard(root)?.dataset.entity, "cover.garage");
+  assert.ok(
+    backend.calls.some((msg) => msg.type === "myhome/cover_calibration/action" && msg.action === "detach" && msg.keep === true),
+    "detach(keep=true) sent for resumed session",
+  );
+});
+
+test("Real calibration wizard (_mode.kind === 'wizard') closes on same-gateway cover and list deep-links", async () => {
+  const { panel, root, backend } = await mountRealWizardAt("/myhome?entry_id=one&tab=calibration");
+  await openLiveWizardAtRest(panel, root, backend, "cover.cucina");
+
+  // 1. Same-gateway cover deep-link while wizard is open -> confirm "Leave without saving" -> closes wizard & opens cover.salotto
+  window.history.pushState(null, "", "/myhome?entry_id=one&tab=calibration&cover=cover.salotto");
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  await tick(6);
+  assert.equal(root.querySelector(".wiz-nav-dialog")?.hidden, false);
+
+  root.querySelector('.wiz-nav-dialog [data-wiz="nav-discard"]').click();
+  await tick(12);
+
+  assert.equal(panel._entryId, "one");
+  assert.equal(panel._coverView, "calibration");
+  assert.equal(panel._calibrationTab._mode.kind, "list");
+  assert.equal(root.querySelector(".wiz"), null);
+  assert.equal(openCard(root)?.dataset.entity, "cover.salotto");
+  assert.ok(
+    backend.calls.some((msg) => msg.type === "myhome/cover_calibration/action" && msg.action === "cancel"),
+    "cancel sent on nav-discard",
+  );
+
+  // Close cover.salotto card so URL is ?entry_id=one&tab=calibration, then re-open real wizard on same URL
+  root.querySelector(".cal-page-close").click();
+  await tick(10);
+  assert.equal(window.location.search, "?entry_id=one&tab=calibration");
+  await openLiveWizardAtRest(panel, root, backend, "cover.cucina");
+
+  // 2. Same-gateway list deep-link (/myhome?entry_id=one&tab=calibration, exact same URL) asks guard & closes wizard back to list
+  window.history.pushState(null, "", "/myhome?entry_id=one&tab=calibration");
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  await tick(6);
+  assert.equal(root.querySelector(".wiz-nav-dialog")?.hidden, false);
+
+  root.querySelector('.wiz-nav-dialog [data-wiz="nav-later"]').click();
+  await tick(12);
+
+  assert.equal(panel._entryId, "one");
+  assert.equal(panel._coverView, "calibration");
+  assert.equal(panel._calibrationTab._mode.kind, "list");
+  assert.equal(root.querySelector(".wiz"), null);
+  assert.equal(openCard(root), null);
+
+  // 3. Same-gateway cover deep-link with "Leave and resume later" (nav-later) sends detach(keep=true), closes wizard & opens cover.salotto
+  await openLiveWizardAtRest(panel, root, backend, "cover.cucina");
+  const detachCountBefore = backend.calls.filter(
+    (msg) => msg.type === "myhome/cover_calibration/action" && msg.action === "detach" && msg.keep === true,
+  ).length;
+  window.history.pushState(null, "", "/myhome?entry_id=one&tab=calibration&cover=cover.salotto");
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  await tick(6);
+  assert.equal(root.querySelector(".wiz-nav-dialog")?.hidden, false);
+
+  root.querySelector('.wiz-nav-dialog [data-wiz="nav-later"]').click();
+  await tick(12);
+
+  assert.equal(panel._entryId, "one");
+  assert.equal(panel._coverView, "calibration");
+  assert.equal(panel._calibrationTab._mode.kind, "list");
+  assert.equal(root.querySelector(".wiz"), null);
+  assert.equal(openCard(root)?.dataset.entity, "cover.salotto");
+  const detachCountAfter = backend.calls.filter(
+    (msg) => msg.type === "myhome/cover_calibration/action" && msg.action === "detach" && msg.keep === true,
+  ).length;
+  assert.equal(detachCountAfter, detachCountBefore + 1, "detach(keep=true) sent on same-gateway nav-later");
+});
+
+test("Real pre-session calibration wizard (beforeLeave returns null) closes cleanly on same-gateway and cross-gateway cover deep-links", async () => {
+  const { panel, root } = await mountRealWizardAt("/myhome?entry_id=one&tab=calibration");
+  const item = panel._calibrationTab._covers().find((entry) => entry.cover.entity_id === "cover.cucina");
+  panel._calibrationTab._openWizard({ start: "path", item });
+  await tick(6);
+  assert.equal(panel._calibrationTab._mode.kind, "wizard");
+
+  // Same-gateway cover deep-link without an active session closes wizard immediately and opens cover.salotto
+  window.history.pushState(null, "", "/myhome?entry_id=one&tab=calibration&cover=cover.salotto");
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  await tick(10);
+  assert.equal(panel._calibrationTab._mode.kind, "list");
+  assert.equal(root.querySelector(".wiz"), null);
+  assert.equal(openCard(root)?.dataset.entity, "cover.salotto");
+
+  // Re-open pre-session wizard, then omitted-entry_id cross-gateway deep-link opens cover.garage
+  panel._calibrationTab._openWizard({ start: "path", item });
+  await tick(6);
+  assert.equal(panel._calibrationTab._mode.kind, "wizard");
+  window.history.pushState(null, "", "/myhome?tab=calibration&cover=cover.garage");
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  await tick(12);
+  assert.equal(panel._entryId, "two");
+  assert.equal(panel._calibrationTab._mode.kind, "list");
+  assert.equal(root.querySelector(".wiz"), null);
+  assert.equal(openCard(root)?.dataset.entity, "cover.garage");
+});
+
+test("Same-gateway tab=calibration without cover closes open cover card and assign sheet on both location-changed and popstate", async () => {
+  const { panel, root } = await mountAt("/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+  assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+
+  // 1. location-changed to tab=calibration without cover closes cover card
+  window.history.pushState(null, "", "/myhome?entry_id=one&tab=calibration");
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  await tick(6);
+  assert.equal(panel._coverView, "calibration");
+  assert.equal(openCard(root), null);
+  assert.equal(panel._calibrationTab._page, null);
+
+  // 2. Card manually opened while URL is already ?entry_id=one&tab=calibration closes on same-URL location-changed
+  root.querySelector('.cal-row[data-entity="cover.cucina"] [data-action="cal-tab-toggle"]').click();
+  await tick(6);
+  assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  await tick(6);
+  assert.equal(openCard(root), null);
+  assert.equal(panel._calibrationTab._page, null);
+
+  // 3. Assign sheet open -> location-changed to tab=calibration without cover closes assign sheet
+  window.history.pushState(null, "", "/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  await tick(6);
+  root.querySelector('[data-action="cal-tab-assign"]').click();
+  await tick(4);
+  assert.ok(root.querySelector(".cal-assign-page"));
+  window.history.pushState(null, "", "/myhome?entry_id=one&tab=calibration");
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  await tick(6);
+  assert.equal(root.querySelector(".cal-assign-page"), null);
+  assert.equal(openCard(root), null);
+  assert.equal(panel._calibrationTab._assign, null);
+
+  // 4. popstate from cover deep-link to tab=calibration without cover closes cover card
+  window.history.pushState(null, "", "/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  await tick(6);
+  assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+  window.history.pushState(null, "", "/myhome?entry_id=one&tab=calibration");
+  window.dispatchEvent(new window.PopStateEvent("popstate", { state: null }));
+  await tick(6);
+  assert.equal(openCard(root), null);
+  assert.equal(panel._calibrationTab._page, null);
+
+  // 5. popstate while assign sheet is open closes assign sheet
+  window.history.pushState(null, "", "/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  await tick(6);
+  root.querySelector('[data-action="cal-tab-assign"]').click();
+  await tick(4);
+  assert.ok(root.querySelector(".cal-assign-page"));
+  window.history.pushState(null, "", "/myhome?entry_id=one&tab=calibration");
+  window.dispatchEvent(new window.PopStateEvent("popstate", { state: null }));
+  await tick(6);
+  assert.equal(root.querySelector(".cal-assign-page"), null);
+  assert.equal(panel._calibrationTab._assign, null);
+  assert.equal(panel._calibrationTab._page, null);
+
+  // 6. Unknown cover while a card is already open closes the stale card cleanly
+  window.history.pushState(null, "", "/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  await tick(6);
+  assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+  window.history.pushState(null, "", "/myhome?entry_id=one&tab=calibration&cover=cover.does_not_exist");
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  await tick(6);
+  assert.equal(openCard(root), null);
+});
+
+test("_guardedLocation('location') deduplicates concurrent location-changed events while _beforeLeave is pending", async () => {
+  const { panel } = await mountAt("/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+  let resolveGuard;
+  let guardCalls = 0;
+  panel._beforeLeave = () => {
+    guardCalls += 1;
+    return new Promise((resolve) => { resolveGuard = resolve; });
+  };
+
+  // First location-changed opens the prompt and restores current URL
+  window.history.pushState(null, "", "/myhome?entry_id=two");
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  assert.equal(guardCalls, 1);
+  assert.equal(window.location.search, "?entry_id=one&tab=calibration&cover=cover.cucina");
+
+  // Second location-changed while first prompt is still pending must NOT re-invoke _beforeLeave or hijack target
+  window.history.pushState(null, "", "/myhome?entry_id=two&tab=calibration&cover=cover.garage");
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  assert.equal(guardCalls, 1);
+  assert.equal(window.location.search, "?entry_id=one&tab=calibration&cover=cover.cucina");
+
+  // Declining first prompt keeps current view and releases the lock so a later location-changed asks again
+  resolveGuard(false);
+  await tick(4);
+  assert.equal(panel._entryId, "one");
+  assert.equal(panel._coverView, "calibration");
+  assert.equal(window.location.search, "?entry_id=one&tab=calibration&cover=cover.cucina");
+
+  // Next location-changed asks again; a concurrent duplicate is still deduplicated; accepting navigates to first target
+  window.history.pushState(null, "", "/myhome?entry_id=two");
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  assert.equal(guardCalls, 2);
+  window.history.pushState(null, "", "/myhome?entry_id=two&tab=calibration&cover=cover.garage");
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  assert.equal(guardCalls, 2);
+
+  resolveGuard(true);
+  await tick(6);
+  assert.equal(panel._entryId, "two");
+  assert.equal(panel._coverView, "devices");
+  assert.equal(window.location.search, "?entry_id=two");
+  assert.equal(panel._locationAsking, null);
+  panel._beforeLeave = null;
+});
+
+test("_clearDeepLinkCoverOnClose waits for delayed CalibrationTab._layerPop() history.back() popstate before stripping cover param", async () => {
+  window.history.replaceState(null, "", "/config/devices/device/dev-cover-1");
+  window.history.pushState(null, "", "/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+  const { panel, root } = await mountAt("/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+  assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+  assert.ok(window.history.state?.myhomeCalibration != null, "layer history entry active");
+
+  const origOpenPage = panel._calibrationTab._openPage.bind(panel._calibrationTab);
+  const openPageCalls = [];
+  panel._calibrationTab._openPage = (...args) => {
+    openPageCalls.push(args);
+    return origOpenPage(...args);
+  };
+
+  const origBack = window.history.back.bind(window.history);
+  let backCalls = 0;
+  let releaseBack;
+  const backGate = new Promise((resolve) => { releaseBack = resolve; });
+  window.history.back = () => {
+    backCalls += 1;
+    backGate.then(() => origBack());
+  };
+  try {
+    root.querySelector(".cal-page-close").click();
+    // Advance multiple macrotasks BEFORE history.back() settles (would have lost the race with setTimeout(..., 0))
+    await tick(6);
+    assert.equal(openCard(root), null);
+    assert.equal(backCalls, 1);
+    assert.equal(window.location.search, "?entry_id=one&tab=calibration&cover=cover.cucina");
+
+    // Now let history.back() settle onto the underlying deep-link entry -> popstate fires, cover param stripped, _openPage never re-fires
+    releaseBack();
+    await tick(8);
+    assert.equal(openCard(root), null);
+    assert.deepEqual(openPageCalls, [], "_openPage must not re-fire when delayed history.back() settles");
+    assert.equal(window.history.state?.myhomeCalibration, undefined);
+    assert.equal(window.location.search, "?entry_id=one&tab=calibration");
+
+    // Re-open via warm deep-link and close with Escape under a real 20 ms async history.back() delay
+    window.history.back = origBack;
+    window.history.pushState(null, "", "/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+    window.dispatchEvent(new CustomEvent("location-changed"));
+    await tick(8);
+    assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+    openPageCalls.length = 0;
+
+    window.history.back = () => {
+      setTimeout(() => origBack(), 20);
+    };
+    const tabHost = root.getElementById("cover-calibration-tab");
+    tabHost.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await tick(6);
+    assert.equal(openCard(root), null);
+    assert.deepEqual(openPageCalls, [], "_openPage must not re-fire on Escape close with 20 ms delayed history.back()");
+    assert.equal(window.history.state?.myhomeCalibration, undefined);
+    assert.equal(window.location.search, "?entry_id=one&tab=calibration");
+  } finally {
+    window.history.back = origBack;
+    panel._calibrationTab._openPage = origOpenPage;
+  }
 });
