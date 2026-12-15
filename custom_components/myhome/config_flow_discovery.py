@@ -13,7 +13,6 @@ from urllib.parse import urlsplit
 
 import voluptuous as vol
 from homeassistant.config_entries import (
-    DISCOVERY_SOURCES,
     SIGNAL_CONFIG_ENTRY_CHANGED,
     SOURCE_IGNORE,
     SOURCE_REAUTH,
@@ -59,7 +58,9 @@ from .const import (
 )
 from .data import MyHOMEConfigEntry
 from .gateway import (
+    KNOWN_GATEWAY_MODELS,
     _profile_for_model,
+    _resolve_model_key,
     async_delete_unsupported_gateway_issue,
     command_session_default,
     gateway_remote_blocked_whos,
@@ -299,6 +300,418 @@ _DATA_SSDP_RETRY_RELOADS: HassKey[dict[str, _PendingSsdpRetryReload]] = HassKey(
 # to SETUP_RETRY before sibling packets finish, while bounding queued-but-unstarted reloads
 # so an async task failure can never wedge later SSDP IP updates (#1089).
 _SSDP_RETRY_BURST_COALESCE_S: float = 2.0
+# Protect low-socket bare-metal gateways (e.g. MH201 26-refusal MCU watchdog) from repeated
+# unchanged-host SETUP_RETRY reload loops and spoofed-SSDP old-host probe floods.
+_SSDP_SAME_HOST_RETRY_COOLDOWN_S: float = 30.0
+_SSDP_OLD_HOST_PROBE_COOLDOWN_S: float = 30.0
+_SSDP_RECENT_RX_WINDOW_S: float = 10.0
+_SSDP_PROBE_TIMEOUT_S: float = 2.5
+_SSDP_CANDIDATE_TTL_S: float = 120.0
+
+
+class _SsdpHostGuardState:
+    """Per-entry SSDP host-verification cooldown, M16 retry throttle, and deferred recovery."""
+
+    __slots__ = (
+        "last_old_probe_at",
+        "last_same_host_retry_at",
+        "last_same_host_retry_host",
+        "candidate_host",
+        "candidate_location",
+        "candidate_udn",
+        "candidate_expires_at",
+        "recovery_task",
+        "handler_ref",
+        "unsub_state",
+        "unsub_stop",
+    )
+
+    def __init__(self) -> None:
+        self.last_old_probe_at: float = 0.0
+        self.last_same_host_retry_at: float = 0.0
+        self.last_same_host_retry_host: str | None = None
+        self.candidate_host: str | None = None
+        self.candidate_location: str | None = None
+        self.candidate_udn: str | None = None
+        self.candidate_expires_at: float = 0.0
+        self.recovery_task: asyncio.Task[None] | None = None
+        self.handler_ref: typing.Any = None
+        self.unsub_state: CALLBACK_TYPE | None = None
+        self.unsub_stop: CALLBACK_TYPE | None = None
+
+
+_DATA_SSDP_HOST_GUARDS: HassKey[dict[str, _SsdpHostGuardState]] = HassKey(
+    f"{DOMAIN}_ssdp_host_guards"
+)
+
+
+def _ssdp_host_guards(hass: HomeAssistant) -> dict[str, _SsdpHostGuardState]:
+    """Return the per-hass map of SSDP host-verification and retry-cooldown guards."""
+    return hass.data.setdefault(_DATA_SSDP_HOST_GUARDS, {})
+
+
+def _clear_ssdp_candidate(guard: _SsdpHostGuardState) -> None:
+    """Clear any stashed deferred SSDP candidate and detach its disconnect hook."""
+    guard.candidate_host = None
+    guard.candidate_location = None
+    guard.candidate_udn = None
+    guard.candidate_expires_at = 0.0
+    handler = guard.handler_ref
+    if handler is not None:
+        guard.handler_ref = None
+        if getattr(handler, "_on_ssdp_host_recovery_disconnect", None) is not None:
+            handler._on_ssdp_host_recovery_disconnect = None
+
+
+def _clear_ssdp_host_guard(hass: HomeAssistant, entry_id: str) -> None:
+    """Remove per-entry SSDP host-guard state and release listeners/tasks cleanly."""
+    guards = hass.data.get(_DATA_SSDP_HOST_GUARDS)
+    if guards is None:
+        return
+    guard = guards.pop(entry_id, None)
+    if guard is None:
+        return
+    _clear_ssdp_candidate(guard)
+    if guard.recovery_task is not None and not guard.recovery_task.done():
+        guard.recovery_task.cancel()
+    guard.recovery_task = None
+    for attr in ("unsub_state", "unsub_stop"):
+        unsub: CALLBACK_TYPE | None = getattr(guard, attr)
+        if unsub is not None:
+            setattr(guard, attr, None)
+            unsub()
+
+
+def _get_or_create_ssdp_host_guard(
+    hass: HomeAssistant, entry_id: str
+) -> _SsdpHostGuardState:
+    """Return or initialize the lifecycle-managed SSDP guard state for ``entry_id``."""
+    guards = _ssdp_host_guards(hass)
+    existing = guards.get(entry_id)
+    if existing is not None:
+        return existing
+    guard = _SsdpHostGuardState()
+
+    @callback
+    def _clear_if_current() -> None:
+        if guards.get(entry_id) is guard:
+            _clear_ssdp_host_guard(hass, entry_id)
+
+    @callback
+    def _clear_if_still_not_loaded() -> None:
+        current = hass.config_entries.async_get_entry(entry_id)
+        if current is None or current.state is ConfigEntryState.NOT_LOADED:
+            _clear_if_current()
+
+    @callback
+    def _on_entry_changed(
+        change_type: ConfigEntryChange, changed_entry: MyHOMEConfigEntry
+    ) -> None:
+        if changed_entry.entry_id != entry_id:
+            return
+        if (
+            change_type is ConfigEntryChange.REMOVED
+            or changed_entry.disabled_by is not None
+        ):
+            _clear_if_current()
+        elif changed_entry.state is ConfigEntryState.LOADED:
+            guard.last_same_host_retry_at = 0.0
+            guard.last_same_host_retry_host = None
+            _clear_ssdp_candidate(guard)
+        elif changed_entry.state is ConfigEntryState.NOT_LOADED:
+            hass.loop.call_soon(_clear_if_still_not_loaded)
+
+    @callback
+    def _on_stop(_event: typing.Any) -> None:
+        guard.unsub_stop = None
+        _clear_if_current()
+
+    guard.unsub_state = async_dispatcher_connect(
+        hass, SIGNAL_CONFIG_ENTRY_CHANGED, _on_entry_changed
+    )
+    guard.unsub_stop = hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _on_stop)
+    guards[entry_id] = guard
+    return guard
+
+
+def _normalize_ip_literal(host: str | None) -> str | None:
+    """Parse an IP literal (stripping any IPv6 zone suffix) into canonical form."""
+    if not isinstance(host, str) or not host.strip():
+        return None
+    try:
+        return str(ipaddress.ip_address(host.strip().split("%", 1)[0]))
+    except ValueError:
+        return None
+
+
+def _is_valid_ssdp_lan_ip(host: str | None) -> bool:
+    """Return True only for private or link-local non-loopback/unspecified/multicast/reserved IPs."""
+    if not isinstance(host, str) or not host.strip():
+        return False
+    try:
+        ip = ipaddress.ip_address(host.strip().split("%", 1)[0])
+    except ValueError:
+        return False
+    return (ip.is_private or ip.is_link_local) and not (
+        ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_reserved
+    )
+
+
+def _ssdp_location_matches_host(ssdp_location: typing.Any, address: str | None) -> bool:
+    """Verify ``ssdp_location`` hostname agrees with the SSDP sender ``address`` when both exist."""
+    if not isinstance(ssdp_location, str) or not ssdp_location.strip():
+        return True
+    try:
+        loc_host = urlsplit(ssdp_location).hostname
+    except ValueError:
+        return False
+    if not loc_host or not address:
+        return False
+    norm_loc = _normalize_ip_literal(loc_host)
+    norm_addr = _normalize_ip_literal(address)
+    if norm_loc is not None and norm_addr is not None:
+        return norm_loc == norm_addr
+    return loc_host.strip().lower() == address.strip().lower()
+
+
+def _ssdp_udn_matches(stored_udn: typing.Any, announced_udn: typing.Any) -> bool:
+    """Require announced UDN equality whenever the entry already stores a non-empty UDN."""
+    if not isinstance(stored_udn, str) or not stored_udn.strip():
+        return True
+    return (
+        isinstance(announced_udn, str)
+        and announced_udn.strip().lower() == stored_udn.strip().lower()
+    )
+
+
+def _ssdp_model_compatible(stored_model: typing.Any, announced_model: typing.Any) -> bool:
+    """Require announced UPnP model to belong to the same canonical gateway family."""
+    if (
+        not isinstance(stored_model, str)
+        or stored_model.strip().lower() in UNTRUSTED_MODEL_LABELS
+    ):
+        return True
+    stored_key = _resolve_model_key(stored_model)
+    if stored_key not in KNOWN_GATEWAY_MODELS:
+        return True
+    if not isinstance(announced_model, str) or not announced_model.strip():
+        return False
+    announced_key = _resolve_model_key(announced_model)
+    return bool(announced_key) and announced_key == stored_key
+
+
+async def _async_probe_ssdp_openwebnet_greeting(host: str, port: int) -> bool:
+    """Run a single-attempt unauthenticated OpenWebNet banner check (``*#*1##``).
+
+    Never transmits ``*99*0##`` or any password/HMAC bytes, preventing OPEN-nonce
+    downgrade exposure and avoiding ``OWNd``'s multi-attempt retry loop.
+    """
+    writer: asyncio.StreamWriter | None = None
+    try:
+        async with asyncio.timeout(_SSDP_PROBE_TIMEOUT_S):
+            reader, writer = await asyncio.open_connection(host, port)
+            banner = await reader.readuntil(b"##")
+    except (
+        OSError,
+        TimeoutError,
+        asyncio.IncompleteReadError,
+        asyncio.LimitOverrunError,
+    ):
+        return False
+    finally:
+        if writer is not None:
+            writer.close()
+            with contextlib.suppress(OSError, RuntimeError):
+                await writer.wait_closed()
+    return OWNSignaling(banner.decode("ascii", errors="ignore").strip()).is_ack()
+
+
+def _stash_ssdp_host_candidate(
+    hass: HomeAssistant,
+    entry: MyHOMEConfigEntry,
+    handler: typing.Any,
+    new_host: str,
+    new_location: str | None,
+    new_udn: str | None,
+) -> None:
+    """Stash a validated SSDP host candidate to recover if ``old_host`` later disconnects."""
+    guard = _get_or_create_ssdp_host_guard(hass, entry.entry_id)
+    _clear_ssdp_candidate(guard)
+    guard.candidate_host = new_host
+    guard.candidate_location = new_location
+    guard.candidate_udn = new_udn
+    guard.candidate_expires_at = time.monotonic() + _SSDP_CANDIDATE_TTL_S
+    guard.handler_ref = handler
+
+    async def _async_recover_on_disconnect() -> None:
+        try:
+            current = hass.config_entries.async_get_entry(entry.entry_id)
+            if current is None or current.state not in (
+                ConfigEntryState.LOADED,
+                ConfigEntryState.SETUP_RETRY,
+            ):
+                return
+            if getattr(handler, "is_connected", False) or getattr(
+                handler, "_auth_refused", False
+            ):
+                return
+            if current.data.get(CONF_HOST) == new_host:
+                return
+            port = int(current.data.get(CONF_PORT, 20000))
+            if not await _async_probe_ssdp_openwebnet_greeting(new_host, port):
+                return
+            # Re-verify after awaiting the probe: if old_host reconnected in the meantime, abort.
+            current = hass.config_entries.async_get_entry(entry.entry_id)
+            if (
+                current is None
+                or getattr(handler, "is_connected", False)
+                or getattr(handler, "_auth_refused", False)
+            ):
+                return
+            new_data: dict[str, typing.Any] = {**current.data, CONF_HOST: new_host}
+            if new_location:
+                new_data[CONF_SSDP_LOCATION] = new_location
+            if new_udn and not current.data.get(CONF_UDN):
+                new_data[CONF_UDN] = new_udn
+            LOGGER.info(
+                "Gateway %s disconnected from %s; switching to verified SSDP address %s",
+                current.unique_id,
+                current.data.get(CONF_HOST),
+                new_host,
+            )
+            hass.config_entries.async_update_entry(current, data=new_data)
+            hass.config_entries.async_schedule_reload(current.entry_id)
+        finally:
+            guard.recovery_task = None
+
+    @callback
+    def _on_disconnect() -> None:
+        if (
+            guard.candidate_host != new_host
+            or time.monotonic() > guard.candidate_expires_at
+        ):
+            _clear_ssdp_candidate(guard)
+            return
+        _clear_ssdp_candidate(guard)
+        if guard.recovery_task is None or guard.recovery_task.done():
+            guard.recovery_task = hass.async_create_task(
+                _async_recover_on_disconnect(),
+                name=f"myhome_ssdp_disconnect_recover_{entry.entry_id}",
+            )
+
+    handler._on_ssdp_host_recovery_disconnect = _on_disconnect
+
+
+async def _async_verify_ssdp_host_change(
+    hass: HomeAssistant,
+    entry: MyHOMEConfigEntry,
+    handler: typing.Any,
+    *,
+    new_host: str,
+    new_location: str | None,
+    new_udn: str | None,
+    waits_for_password: bool,
+) -> bool:
+    """Verify an SSDP ``CONF_HOST`` change without leaking passwords or overloading MH201."""
+    if handler is not None and getattr(handler, "_auth_refused", False):
+        LOGGER.warning(
+            "Refusing SSDP host update for %s to %s while existing gateway refused authentication",
+            entry.unique_id,
+            new_host,
+        )
+        return False
+
+    port = int(entry.data.get(CONF_PORT, 20000))
+    old_host = str(entry.data.get(CONF_HOST) or "")
+
+    if entry.state is ConfigEntryState.SETUP_RETRY and not waits_for_password:
+        return await _async_probe_ssdp_openwebnet_greeting(new_host, port)
+
+    now = time.monotonic()
+    guard = _get_or_create_ssdp_host_guard(hass, entry.entry_id)
+
+    if handler is not None:
+        if getattr(handler, "is_connected", False):
+            last_rx = float(getattr(handler, "_last_event_frame_at", 0.0) or 0.0)
+            if last_rx > 0.0 and (now - last_rx) < _SSDP_RECENT_RX_WINDOW_S:
+                _stash_ssdp_host_candidate(
+                    hass, entry, handler, new_host, new_location, new_udn
+                )
+                LOGGER.debug(
+                    "Deferring SSDP host update for %s to %s: active gateway received traffic %.1fs ago",
+                    entry.unique_id,
+                    new_host,
+                    now - last_rx,
+                )
+                return False
+            if (
+                guard.last_old_probe_at > 0.0
+                and (now - guard.last_old_probe_at) < _SSDP_OLD_HOST_PROBE_COOLDOWN_S
+            ):
+                _stash_ssdp_host_candidate(
+                    hass, entry, handler, new_host, new_location, new_udn
+                )
+                LOGGER.debug(
+                    "Deferring SSDP host update for %s to %s: old-host probe cooldown active",
+                    entry.unique_id,
+                    new_host,
+                )
+                return False
+            guard.last_old_probe_at = now
+            old_alive = False
+            pool = getattr(handler, "_command_pool", None)
+            if (
+                pool is not None
+                and getattr(pool, "sending_workers", None)
+                and callable(getattr(pool, "send_status_request", None))
+            ):
+                written = await pool.send_status_request(
+                    OWNGatewayCommand.request_device_type()
+                )
+                if not written.cancelled():
+                    try:
+                        async with asyncio.timeout(_SSDP_PROBE_TIMEOUT_S):
+                            await written
+                        old_alive = not getattr(written, "_not_written", False)
+                    except TimeoutError:
+                        written.cancel()
+                        old_alive = False
+                    except asyncio.CancelledError:
+                        if not getattr(written, "_not_written", False):
+                            raise
+                        old_alive = False
+            elif old_host:
+                old_alive = await _async_probe_ssdp_openwebnet_greeting(old_host, port)
+            if old_alive:
+                LOGGER.warning(
+                    "Refusing SSDP host update for %s to %s: active gateway at %s is still reachable",
+                    entry.unique_id,
+                    new_host,
+                    old_host,
+                )
+                return False
+    elif old_host:
+        if (
+            guard.last_old_probe_at > 0.0
+            and (now - guard.last_old_probe_at) < _SSDP_OLD_HOST_PROBE_COOLDOWN_S
+        ):
+            LOGGER.debug(
+                "Refusing SSDP host update for %s to %s: old-host probe cooldown active",
+                entry.unique_id,
+                new_host,
+            )
+            return False
+        guard.last_old_probe_at = now
+        if await _async_probe_ssdp_openwebnet_greeting(old_host, port):
+            LOGGER.warning(
+                "Refusing SSDP host update for %s to %s: existing gateway at %s still responds",
+                entry.unique_id,
+                new_host,
+                old_host,
+            )
+            return False
+
+    return await _async_probe_ssdp_openwebnet_greeting(new_host, port)
 
 
 def _ssdp_retry_reloads(hass: HomeAssistant) -> dict[str, _PendingSsdpRetryReload]:
@@ -439,15 +852,30 @@ class ConfigFlowDiscoveryMixin:
         # the stored one) is not reloaded: the reload would present the refused password
         # again. The metadata is still stored; the reauth's own reload applies it.
         entry = self.hass.config_entries.async_entry_for_domain_unique_id(DOMAIN, self.unique_id)  # type: ignore[attr-defined]
-        updates = self._ssdp_entry_updates(gateway)
+        updates = self._ssdp_entry_updates(gateway, raw_ssdp_location=discovery_info.ssdp_location)
         if entry is not None:
+            handler = getattr(getattr(entry, "runtime_data", None), "gateway", None)
             waits_for_password = any(
                 entry.async_get_active_flows(self.hass, {SOURCE_REAUTH})
-            ) or getattr(
-                getattr(getattr(entry, "runtime_data", None), "gateway", None),
-                "_auth_refused",
-                False,
-            )
+            ) or bool(getattr(handler, "_auth_refused", False))
+            if updates and CONF_HOST in updates:
+                verified = await _async_verify_ssdp_host_change(
+                    self.hass,
+                    entry,
+                    handler,
+                    new_host=str(updates[CONF_HOST]),
+                    new_location=updates.get(CONF_SSDP_LOCATION),
+                    new_udn=updates.get(CONF_UDN),
+                    waits_for_password=waits_for_password,
+                )
+                if not verified:
+                    return self.async_abort(reason="already_configured")  # type: ignore[attr-defined]
+                LOGGER.info(
+                    "Gateway %s is announced at %s (stored: %s); the entry follows the new address",
+                    gateway.unique_id,
+                    updates[CONF_HOST],
+                    entry.data.get(CONF_HOST),
+                )
             if waits_for_password:
                 if updates:
                     self.hass.config_entries.async_update_entry(
@@ -458,6 +886,22 @@ class ConfigFlowDiscoveryMixin:
                 entry.state is ConfigEntryState.SETUP_RETRY
                 and entry.source != SOURCE_IGNORE
             ):
+                data = entry.data
+                is_ssdp_managed = bool(data.get(CONF_SSDP_LOCATION) or data.get(CONF_UDN))
+                if not is_ssdp_managed:
+                    # Manual Custom (IP Gateway) entries are never updated or reloaded from SSDP.
+                    return self.async_abort(reason="already_configured")  # type: ignore[attr-defined]
+                if (
+                    not _is_valid_ssdp_lan_ip(gateway.address)
+                    or not _ssdp_location_matches_host(
+                        discovery_info.ssdp_location, gateway.address
+                    )
+                    or not _ssdp_udn_matches(data.get(CONF_UDN), gateway.udn)
+                    or not _ssdp_model_compatible(
+                        data.get(CONF_NAME), gateway.model_name
+                    )
+                ):
+                    return self.async_abort(reason="already_configured")  # type: ignore[attr-defined]
                 # FlowDispatcher flushes all matching SSDP packets of a cold-start burst
                 # concurrently while the entry is still in SETUP_RETRY; coalesce them into
                 # a single scheduled reload so low-socket gateways (e.g. MH201) are not hit
@@ -466,7 +910,7 @@ class ConfigFlowDiscoveryMixin:
                 target_host = (
                     updates[CONF_HOST]
                     if updates and CONF_HOST in updates
-                    else entry.data.get(CONF_HOST)
+                    else data.get(CONF_HOST)
                 )
                 existing = pending.get(entry.entry_id)
                 should_coalesce = False
@@ -493,21 +937,40 @@ class ConfigFlowDiscoveryMixin:
                         entry.entry_id,
                     )
                     return self.async_abort(reason="already_configured")  # type: ignore[attr-defined]
+                host_changed = bool(updates and CONF_HOST in updates)
                 updated = bool(
                     updates
                     and self.hass.config_entries.async_update_entry(
                         entry, data={**entry.data, **updates}
                     )
                 )
-                if updated or self.source in DISCOVERY_SOURCES:  # type: ignore[attr-defined]
-                    _mark_pending_ssdp_retry_reload(
-                        self.hass, entry.entry_id, entry.data.get(CONF_HOST)
+                guard = _get_or_create_ssdp_host_guard(self.hass, entry.entry_id)
+                now = time.monotonic()
+                if not updated and (
+                    guard.last_same_host_retry_host == target_host
+                    and guard.last_same_host_retry_at > 0.0
+                    and (now - guard.last_same_host_retry_at)
+                    < _SSDP_SAME_HOST_RETRY_COOLDOWN_S
+                ):
+                    LOGGER.debug(
+                        "Throttling unchanged-host SSDP SETUP_RETRY reload for entry %s at %s",
+                        entry.entry_id,
+                        target_host,
                     )
-                    try:
-                        self.hass.config_entries.async_schedule_reload(entry.entry_id)
-                    except Exception:
-                        _clear_pending_ssdp_retry_reload(self.hass, entry.entry_id)
-                        raise
+                    return self.async_abort(reason="already_configured")  # type: ignore[attr-defined]
+                if host_changed or not updated:
+                    guard.last_same_host_retry_at = now
+                    guard.last_same_host_retry_host = (
+                        str(target_host) if target_host else None
+                    )
+                _mark_pending_ssdp_retry_reload(
+                    self.hass, entry.entry_id, entry.data.get(CONF_HOST)
+                )
+                try:
+                    self.hass.config_entries.async_schedule_reload(entry.entry_id)
+                except Exception:
+                    _clear_pending_ssdp_retry_reload(self.hass, entry.entry_id)
+                    raise
                 return self.async_abort(reason="already_configured")  # type: ignore[attr-defined]
         self._abort_if_unique_id_configured(updates=updates)  # type: ignore[attr-defined]
         if not gateway.address:
@@ -530,7 +993,12 @@ class ConfigFlowDiscoveryMixin:
 
         return await self.async_step_discovery_confirm()  # type: ignore
 
-    def _ssdp_entry_updates(self, gateway: OWNGateway) -> dict[str, typing.Any] | None:
+    def _ssdp_entry_updates(
+        self,
+        gateway: OWNGateway,
+        *,
+        raw_ssdp_location: typing.Any = None,
+    ) -> dict[str, typing.Any] | None:
         """What an SSDP announcement may write to the existing entry of ``gateway`` (#947).
 
         Only a new address changes a configured entry (updating ``host`` and keeping
@@ -549,10 +1017,9 @@ class ConfigFlowDiscoveryMixin:
         A value the announcement does not carry (an empty ``<friendlyName/>`` or ``<UDN/>``)
         is never written over a stored one. The port is not announced and stays as configured.
 
-        Not written at all: an ignored gateway, and a gateway that was added by hand (Custom
-        (IP Gateway): no SSDP location and no UDN in its entry). Its address is the one the
-        user typed, possibly a routed one, and a UDN written into it would turn its
-        identification source into ``ssdp`` without the announced model.
+        Not written at all: an ignored gateway, a gateway that was added by hand (Custom
+        (IP Gateway): no SSDP location and no UDN in its entry), or an announcement that
+        fails zero-I/O identity validation (mismatched stored UDN or gateway model family).
         """
         entry = self.hass.config_entries.async_entry_for_domain_unique_id(DOMAIN, self.unique_id)  # type: ignore[attr-defined]
         if entry is None or entry.source == SOURCE_IGNORE:
@@ -560,14 +1027,35 @@ class ConfigFlowDiscoveryMixin:
         data = entry.data
         if not data.get(CONF_SSDP_LOCATION) and not data.get(CONF_UDN):
             return None
-        updates: dict[str, typing.Any] = {}
-        if gateway.address and gateway.address != data.get(CONF_HOST):
-            LOGGER.info(
-                "Gateway %s is announced at %s (stored: %s); the entry follows the new address",
+        if not _ssdp_udn_matches(data.get(CONF_UDN), gateway.udn):
+            LOGGER.debug(
+                "Ignoring SSDP update for %s: announced UDN %s does not match stored UDN",
                 gateway.unique_id,
-                gateway.address,
-                data.get(CONF_HOST),
+                gateway.udn,
             )
+            return None
+        if not _ssdp_model_compatible(data.get(CONF_NAME), gateway.model_name):
+            LOGGER.debug(
+                "Ignoring SSDP update for %s: announced model %s does not match stored model %s",
+                gateway.unique_id,
+                gateway.model_name,
+                data.get(CONF_NAME),
+            )
+            return None
+        updates: dict[str, typing.Any] = {}
+        location_to_check = (
+            raw_ssdp_location if raw_ssdp_location is not None else gateway.ssdp_location
+        )
+        if gateway.address and gateway.address != data.get(CONF_HOST):
+            if not _is_valid_ssdp_lan_ip(gateway.address) or not _ssdp_location_matches_host(
+                location_to_check, gateway.address
+            ):
+                LOGGER.warning(
+                    "Ignoring SSDP host update for %s to %s (invalid LAN IP or location mismatch)",
+                    gateway.unique_id,
+                    gateway.address,
+                )
+                return None
             updates[CONF_HOST] = gateway.address
             if gateway.ssdp_location:
                 updates[CONF_SSDP_LOCATION] = gateway.ssdp_location
