@@ -1108,6 +1108,9 @@
     "setpoint_refused": {
       "message": "{name}: de gateway heeft het schrijven van het setpoint geweigerd ({frame})"
     },
+    "local_offset_uncertain": {
+      "message": "{name}: de lokale draaiknop-offset is niet bevestigd na een niet-numerieke statusmelding; wacht tot de zone haar setpoint meldt en probeer opnieuw"
+    },
     "zone_no_setpoint_known": {
       "message": "{name} heeft nog geen setpoint gemeld: stel eerst een temperatuur in"
     },

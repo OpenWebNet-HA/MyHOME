@@ -578,10 +578,20 @@ class ZoneDiscovery:
                 dst._enable_humidity()
             dst._attr_current_humidity = src._attr_current_humidity
             dst._humidity_reported = True
-        if not getattr(dst, "_local_offset_reported", False) and getattr(src, "_local_offset_reported", False):
+        if (
+            not getattr(dst, "_local_offset_reported", False)
+            and not getattr(dst, "_local_offset_numeric_known", False)
+            and (getattr(src, "_local_offset_reported", False) or getattr(src, "_local_offset_numeric_known", False))
+        ):
             dst._local_offset = src._local_offset
-            dst._local_offset_reported = True
+            dst._local_offset_reported = src._local_offset_reported
+            dst._local_offset_dim13_numeric = getattr(src, "_local_offset_dim13_numeric", False)
+            dst._local_offset_numeric_known = getattr(src, "_local_offset_numeric_known", False)
+            dst._local_offset_reconcile_needed = getattr(src, "_local_offset_reconcile_needed", False)
+            dst._local_offset_reconcile_sent = getattr(src, "_local_offset_reconcile_sent", False)
             dst._knob_pos = src._knob_pos
+            if dst._local_offset_reconcile_needed:
+                dst._local_offset_reconcile_event.clear()
         if (
             not getattr(dst, "_local_target_reported", False)
             and getattr(src, "_local_target_reported", False)

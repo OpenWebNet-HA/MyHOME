@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 from homeassistant.components.climate import HVACAction, HVACMode
@@ -234,10 +234,10 @@ async def test_p0_4_inbound_dim14_on_f455_and_dim11_write_echoes(hass: HomeAssis
     dispatcher = GatewayEventDispatcher(handler)
     dispatcher._is_active_for_who = lambda who: True  # type: ignore[method-assign]
 
-    # Setpoint write echo on !supports_zone_status -> coalesced dimension 14 read, never *#4*Z##
+    # Setpoint write echo on !supports_zone_status -> coalesced dimension 14 + 12 reads, never *#4*Z##
     await dispatcher.process_message(OWNMessage.parse("*#4*2*#14*0215*3##"))
     handler.send_status_request.assert_not_awaited()
-    handler.request_zone_dimension.assert_called_once_with("2", 14)
+    assert handler.request_zone_dimension.call_args_list == [call("2", 14), call("2", 12)]
 
     # Fan-speed write echo -> coalesced dimension 11 read
     handler.request_zone_dimension.reset_mock()
@@ -560,9 +560,9 @@ async def test_audit_bug7_gateway_events_rejects_malformed_where_and_zone_00(
     handler.request_zone_dimension.assert_not_called()
     handler.send_status_request.assert_not_called()
 
-    # Positive control: a valid plain-zone #14 echo DOES reach request_zone_dimension.
+    # Positive control: a valid plain-zone #14 echo DOES reach request_zone_dimension (14 + 12).
     await dispatcher.process_message(OWNMessage.parse("*#4*2*#14*0215*3##"))
-    handler.request_zone_dimension.assert_called_once_with("2", 14)
+    assert handler.request_zone_dimension.call_args_list == [call("2", 14), call("2", 12)]
 
 
 def test_live_bus2_3488_who1013_model_128_resolved() -> None:
@@ -955,7 +955,7 @@ async def test_gateway_events_normalizes_leading_zero_and_bounds_f422_interface(
     dispatcher._is_active_for_who = lambda who: True  # type: ignore[method-assign]
 
     await dispatcher.process_message(OWNMessage.parse("*#4*02*#14*0215*3##"))
-    handler.request_zone_dimension.assert_called_once_with("2", 14)
+    assert handler.request_zone_dimension.call_args_list == [call("2", 14), call("2", 12)]
 
     handler.request_zone_dimension.reset_mock()
     for bad_iface in ("00", "16", "99"):

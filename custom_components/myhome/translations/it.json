@@ -1108,6 +1108,9 @@
     "setpoint_refused": {
       "message": "{name}: il gateway ha rifiutato la scrittura del setpoint ({frame})"
     },
+    "local_offset_uncertain": {
+      "message": "{name}: l'offset locale della manopola non è confermato dopo uno stato non numerico; attendi che la zona segnali il setpoint e riprova"
+    },
     "zone_no_setpoint_known": {
       "message": "{name} non ha ancora segnalato alcun setpoint: imposta prima una temperatura"
     },

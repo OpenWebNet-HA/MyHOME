@@ -1108,6 +1108,9 @@
     "setpoint_refused": {
       "message": "{name} : la passerelle a refusé l'écriture de la consigne ({frame})"
     },
+    "local_offset_uncertain": {
+      "message": "{name} : le décalage local de la molette n'est pas confirmé après un état non numérique ; attendez que la zone signale sa consigne et réessayez"
+    },
     "zone_no_setpoint_known": {
       "message": "{name} n'a pas encore signalé de consigne : définissez d'abord une température"
     },

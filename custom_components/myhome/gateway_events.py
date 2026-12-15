@@ -703,13 +703,15 @@ class GatewayEventDispatcher:
                     await self.handler.send_status_request(OWNHCmd.status(where))
                 elif callable(getattr(self.handler, "request_zone_dimension", None)):
                     # Gateways where *#4*Z## is unsupported or stalls ~9 s (e.g. F455, #674)
-                    # still answer single-dimension *#4*Z*14## in ~0.1 s (issue_466).
+                    # still answer single-dimension *#4*Z*14## and *#4*Z*12## in ~0.1 s:
+                    # requesting both updates the commanded setpoint and the setpoint in force.
                     self._logger.debug(
-                        "%s Received heating setpoint write echo, requesting dimension 14 for zone %s",
+                        "%s Received heating setpoint write echo, requesting dimensions 14 and 12 for zone %s",
                         self.handler.log_id,
                         where,
                     )
                     self.handler.request_zone_dimension(where, 14)
+                    self.handler.request_zone_dimension(where, 12)
                 else:
                     self._log_heating_command(message)
             elif message.dimension == 11:
