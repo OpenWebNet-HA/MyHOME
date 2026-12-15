@@ -1,4 +1,6 @@
 """Explicit sequential automatic selection with one reviewed atomic profile save."""
+from __future__ import annotations
+
 import copy
 from typing import Any
 from uuid import uuid4

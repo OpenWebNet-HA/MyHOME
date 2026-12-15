@@ -212,7 +212,7 @@ def test_command_builders_native_and_ownd203_fallback() -> None:
     assert build_end_force_actuator("70#0") is None
 
     for bad_duration in (0, 255, -1, True, False):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="WHO 18 force duration_tens must be an int"):
             build_force_actuator("72", bad_duration)  # type: ignore[arg-type]
 
     # Exercise explicit OWNd==2.0.3 fallback (when OWNEnergyCommand lacks the new classmethods)

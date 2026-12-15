@@ -8,7 +8,7 @@ name: Integration Quality Scale
 
 on:
   push:
-    branches: [main, master, "v2-*", "fix/*", "feat/*", "release/*", "chore/release-*"]
+    branches: [main, master, "v2-*", "release/*", "chore/release-*"]
   pull_request:
     branches: [main, master, "v2-*", "release/*", "chore/release-*"]
   schedule:
@@ -32,6 +32,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -39,7 +40,11 @@ jobs:
           python-version: "3.14"
 
       - name: Install audit dependencies
-        run: python -m pip install --upgrade pip pyyaml jsonschema ruff
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUFF_PIN="$(python -c 'import pathlib, tomllib; deps = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["optional-dependencies"]["test"]; print(next(d for d in deps if d.startswith("ruff==")))')"
+          python -m pip install --upgrade pip pyyaml jsonschema "${RUFF_PIN}"
 
       - name: Validate OpenWebNet Golden Corpus sync
         run: python tools/golden/validate_corpus.py --check
@@ -47,7 +52,153 @@ jobs:
       - name: Automated rule checks (verify_ha_standards.py)
         # Mechanical checks behind the rules the manifest marks as done
         # (action-setup, parallel-updates, reconfiguration-flow, diagnostics, manifest pin, ...).
-        run: python scripts/verify_ha_standards.py
+        run: python scripts/verify_ha_standards.py --require-ruff
+
+      - name: "@frenck Standards, Diff & Commit-History Audit"
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPO_FULL_NAME: ${{ github.repository }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REF: ${{ github.head_ref }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_AFTER_SHA: ${{ github.sha }}
+          PUSH_REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=(--tree --require-ruff --step-summary)
+          if [ "${EVENT_NAME:-}" = "pull_request" ]; then
+            DIFF_RANGE=""
+            if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+              BASE="$(git rev-parse HEAD^1)"
+              HEAD_COMMIT="$(git rev-parse HEAD^2)"
+              DIFF_RANGE="${BASE}..HEAD"
+            elif [ -n "${PR_BASE_SHA:-}" ] && [ -n "${PR_HEAD_SHA:-}" ] \
+                 && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null \
+                 && git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+              BASE="${PR_BASE_SHA}"
+              HEAD_COMMIT="${PR_HEAD_SHA}"
+              DIFF_RANGE="${BASE}...${HEAD_COMMIT}"
+            else
+              BASE=""
+              HEAD_COMMIT=""
+            fi
+            if [ -n "${BASE}" ] && [ "${BASE}" != "${HEAD_COMMIT}" ]; then
+              if [ -n "${PR_HEAD_REPO:-}" ] && [ "${PR_HEAD_REPO}" = "${REPO_FULL_NAME:-}" ]; then
+                case "${PR_HEAD_REF:-}" in
+                  release/*|chore/release-*|v2-*)
+                    EXTRA_ARGS+=(--allow-merge-commits)
+                    ;;
+                esac
+              fi
+              EXTRA_ARGS+=(--commits "${BASE}..${HEAD_COMMIT}" --diff "${DIFF_RANGE}")
+            fi
+          elif [ "${EVENT_NAME:-}" = "push" ]; then
+            HEAD_COMMIT="${PUSH_AFTER_SHA:-HEAD}"
+            DEFAULT_SHA=""
+            for default_ref in refs/remotes/origin/master refs/remotes/origin/main; do
+              if DEFAULT_SHA="$(git rev-parse --verify --quiet "${default_ref}^{commit}" 2>/dev/null)" && [ -n "${DEFAULT_SHA}" ]; then
+                break
+              fi
+              DEFAULT_SHA=""
+            done
+
+            COMMIT_RANGE=""
+            DIFF_RANGE=""
+            case "${PUSH_REF_NAME:-}" in
+              master|main)
+                if [ -n "${PUSH_BEFORE_SHA:-}" ] \
+                   && [ "${PUSH_BEFORE_SHA}" != "0000000000000000000000000000000000000000" ] \
+                   && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null \
+                   && git merge-base --is-ancestor "${PUSH_BEFORE_SHA}" "${HEAD_COMMIT}" 2>/dev/null \
+                   && [ "${PUSH_BEFORE_SHA}" != "${HEAD_COMMIT}" ]; then
+                  COMMIT_RANGE="${PUSH_BEFORE_SHA}..${HEAD_COMMIT}"
+                  DIFF_RANGE="${PUSH_BEFORE_SHA}...${HEAD_COMMIT}"
+                fi
+                # When PUSH_BEFORE_SHA is unavailable/non-ancestor on master/main, run --tree only
+                # rather than comparing against stale release/* or v2-* refs.
+                ;;
+              *)
+                if [ -n "${DEFAULT_SHA}" ] \
+                   && git merge-base --is-ancestor "${HEAD_COMMIT}" "${DEFAULT_SHA}" 2>/dev/null; then
+                  # Release/integration branch fast-forwarded or reset to default branch: nothing new.
+                  :
+                elif [ -n "${PUSH_BEFORE_SHA:-}" ] \
+                     && [ "${PUSH_BEFORE_SHA}" != "0000000000000000000000000000000000000000" ] \
+                     && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null \
+                     && git merge-base --is-ancestor "${PUSH_BEFORE_SHA}" "${HEAD_COMMIT}" 2>/dev/null; then
+                  if [ "${PUSH_BEFORE_SHA}" != "${HEAD_COMMIT}" ]; then
+                    SYNC_MB=""
+                    if [ -n "${DEFAULT_SHA}" ]; then
+                      SYNC_MB="$(git merge-base "${DEFAULT_SHA}" "${HEAD_COMMIT}" 2>/dev/null || true)"
+                    fi
+                    if [ -n "${SYNC_MB}" ] \
+                       && ! git merge-base --is-ancestor "${SYNC_MB}" "${PUSH_BEFORE_SHA}" 2>/dev/null; then
+                      # Default-branch commits were merged into this release branch since PUSH_BEFORE_SHA.
+                      COMMIT_RANGE="${PUSH_BEFORE_SHA}..${HEAD_COMMIT} ^${DEFAULT_SHA}"
+                      if [ "${SYNC_MB}" != "${HEAD_COMMIT}" ]; then
+                        DIFF_RANGE="${SYNC_MB}...${HEAD_COMMIT}"
+                      fi
+                    else
+                      COMMIT_RANGE="${PUSH_BEFORE_SHA}..${HEAD_COMMIT}"
+                      DIFF_RANGE="${PUSH_BEFORE_SHA}...${HEAD_COMMIT}"
+                    fi
+                  fi
+                else
+                  BASE=""
+                  BEST_DIST=""
+                  SELF_REMOTE_REF="refs/remotes/origin/${PUSH_REF_NAME:-}"
+                  while IFS= read -r cand_ref; do
+                    [ -n "${cand_ref}" ] || continue
+                    [ "${cand_ref}" = "${SELF_REMOTE_REF}" ] && continue
+                    MB="$(git merge-base "${cand_ref}" "${HEAD_COMMIT}" 2>/dev/null || true)"
+                    [ -n "${MB}" ] || continue
+                    if [ "${MB}" = "${HEAD_COMMIT}" ]; then
+                      BASE="${MB}"
+                      BEST_DIST=0
+                      break
+                    fi
+                    DIST="$(git rev-list --count "${MB}..${HEAD_COMMIT}" 2>/dev/null || true)"
+                    if [ -n "${DIST}" ] && { [ -z "${BEST_DIST}" ] || [ "${DIST}" -lt "${BEST_DIST}" ]; }; then
+                      BEST_DIST="${DIST}"
+                      BASE="${MB}"
+                    fi
+                  done < <(git for-each-ref --format='%(refname)' \
+                    refs/remotes/origin/master \
+                    refs/remotes/origin/main \
+                    'refs/remotes/origin/release/*' \
+                    'refs/remotes/origin/chore/release-*' \
+                    'refs/remotes/origin/v2-*')
+                  if [ -n "${BASE}" ] && [ "${BASE}" != "${HEAD_COMMIT}" ]; then
+                    SYNC_MB=""
+                    if [ -n "${DEFAULT_SHA}" ]; then
+                      SYNC_MB="$(git merge-base "${DEFAULT_SHA}" "${HEAD_COMMIT}" 2>/dev/null || true)"
+                    fi
+                    if [ -n "${SYNC_MB}" ] \
+                       && ! git merge-base --is-ancestor "${SYNC_MB}" "${BASE}" 2>/dev/null; then
+                      COMMIT_RANGE="${BASE}..${HEAD_COMMIT} ^${DEFAULT_SHA}"
+                      if [ "${SYNC_MB}" != "${HEAD_COMMIT}" ]; then
+                        DIFF_RANGE="${SYNC_MB}...${HEAD_COMMIT}"
+                      fi
+                    else
+                      COMMIT_RANGE="${BASE}..${HEAD_COMMIT}"
+                      DIFF_RANGE="${BASE}...${HEAD_COMMIT}"
+                    fi
+                  fi
+                fi
+                ;;
+            esac
+            if [ -n "${COMMIT_RANGE}" ]; then
+              EXTRA_ARGS+=(--allow-merge-commits --commits "${COMMIT_RANGE}")
+            fi
+            if [ -n "${DIFF_RANGE}" ]; then
+              EXTRA_ARGS+=(--diff "${DIFF_RANGE}")
+            fi
+          fi
+          # On schedule / workflow_dispatch: run --tree --require-ruff cleanly without historical range breakage.
+          python scripts/verify_frenck_standards.py "${EXTRA_ARGS[@]}"
 
       - name: Translation anti-drift check (manage_translations.py check -v)
         run: python scripts/manage_translations.py check -v

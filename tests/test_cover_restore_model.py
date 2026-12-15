@@ -31,7 +31,7 @@ async def restart(cover, extra, last_state="open", position=None):
     await cover.async_restore_last_state(SimpleNamespace(state=last_state, attributes=attributes))
 
 
-@pytest.mark.parametrize("position,expected", [
+@pytest.mark.parametrize(("position", "expected"), [
     (MotionPosition(0.5, 1), ("open", 50)),
     (MotionPosition(0, 0.4), ("open", 0)),  # on the sill with the slats still open: not closed
     (MotionPosition(0, 0), ("closed", 0)),
@@ -72,7 +72,7 @@ async def test_restored_estimate_is_re_anchored_by_the_next_full_run(modelled):
     assert saved(m.cover)["motion"]["height"] == 0
 
 
-@pytest.mark.parametrize("extra,last_state,position", [
+@pytest.mark.parametrize(("extra", "last_state", "position"), [
     (None, "open", None),  # no data at all
     (None, "open", 50),  # an old HA percentage without the model state
     (None, "closed", 0),

@@ -2045,7 +2045,7 @@ class CommandWorkerPool:
                                 return
                             if not session_is_open(_command_session):
                                 LOGGER.warning(
-                                    "%s Command session unavailable; message `%s` not sent.",
+                                    "%s Command session unavailable; message `%s` not sent",
                                     self.log_id,
                                     task["message"],
                                 )
@@ -2057,7 +2057,7 @@ class CommandWorkerPool:
                                 # (~13.3 s + handshake latency) can outlast LOCK_WRITE_TIMEOUT,
                                 # and zero bytes of this frame have been written yet.
                                 LOGGER.debug(
-                                    "%s Message `%s` was withdrawn while opening command session; not sending.",
+                                    "%s Message `%s` was withdrawn while opening command session; not sending",
                                     self.log_id,
                                     task["message"],
                                 )
@@ -2266,7 +2266,7 @@ class CommandWorkerPool:
                             # session again with the same password.
                             LOGGER.error(
                                 "%s Command session authentication refused (%s). "
-                                "Terminating sending worker %s to prevent gateway lockout.",
+                                "Terminating sending worker %s to prevent gateway lockout",
                                 self.log_id,
                                 last_error.reason,
                                 worker_id,
@@ -2276,7 +2276,7 @@ class CommandWorkerPool:
                             return
                         if bleed_zones is not None:
                             LOGGER.warning(
-                                "%s Gateway FIFO desync on `%s`: command session returned delayed replies for zone(s) %s instead of target zone; backing off status queue.",
+                                "%s Gateway FIFO desync on `%s`: command session returned delayed replies for zone(s) %s instead of target zone; backing off status queue",
                                 self.log_id,
                                 task["message"],
                                 ", ".join(sorted(bleed_zones, key=int)),

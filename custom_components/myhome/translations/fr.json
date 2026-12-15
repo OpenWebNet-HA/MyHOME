@@ -1256,6 +1256,9 @@
     },
     "bus_recording_io_error": {
       "message": "Impossible de démarrer l'enregistrement de trace du bus en raison d'une erreur d'E/S disque ; vérifiez les permissions et l'espace disque disponible"
+    },
+    "cover_travel_time_save_failed": {
+      "message": "{name} : impossible d'enregistrer les temps de course de l'ouvrant : {error}"
     }
   },
   "entity": {

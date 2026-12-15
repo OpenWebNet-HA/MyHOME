@@ -46,7 +46,7 @@ def mock_ws_connection():
 
 
 @pytest.mark.parametrize("user", [None, SimpleNamespace(is_admin=False)])
-@pytest.mark.parametrize("handler,command", [
+@pytest.mark.parametrize(("handler", "command"), [
     (ws_bus_monitor_history, "history"),
     (ws_bus_monitor_stream, "stream"),
     (ws_bus_monitor_send, "send"),

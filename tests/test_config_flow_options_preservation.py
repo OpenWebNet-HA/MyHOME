@@ -1438,15 +1438,7 @@ async def test_password_step_selector_no_reflection_and_blank_payloads(
     assert entry.data[CONF_PASSWORD] == "rotated-secret"
 
     # 3. Reauth when password was removed on gateway (open LAN): blank submit succeeds and stores None.
-    reauth_open = await hass.config_entries.flow.async_init(
-        DOMAIN,
-        context={
-            "source": config_entries.SOURCE_REAUTH,
-            "entry_id": entry.entry_id,
-            "unique_id": entry.unique_id,
-        },
-        data=entry.data,
-    )
+    reauth_open = await entry.start_reauth_flow(hass)
     assert reauth_open["type"] == FlowResultType.FORM
     assert reauth_open["step_id"] == "password"
     with (

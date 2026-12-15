@@ -605,7 +605,7 @@ export class CalibrationWizard {
           : active.dataset.pickSort ? ["pickSort", active.dataset.pickSort] : active.matches("[data-pick-filter]") ? ["pickFilter", ""] : null) : null;
         this._pickerHtml = html;
         // Patched in place: the rows, the scroll and the focus stay.
-        morph(picker, html);
+        morph(picker, html);  // frenck-ignore: FRENCK-STY-07 - picker.markup is escaped in panel-calibration-tab.js (_pickerMarkup)
         fitBars(picker);
         fitRows(picker);
         // A new choice only shows as selected (its notes open under it): nothing scrolls, the row stays where the
@@ -677,8 +677,8 @@ export class CalibrationWizard {
       // right). A single run (A-17 and the like) has no mark at all; its line, bar and time left start at
       // the box's edge (`is-single`).
       const single = screen.wait.stages.length === 1;
-      const mark = (stage) => single ? "" : `<ha-icon icon="${STAGE_ICON[stage.state]}" aria-hidden="true"></ha-icon>`;
-      const stages = screen.wait.stages.map((stage, index) => `<li data-step-state="${stage.state}">${mark(stage)}${label(stage.text)}${index === current ? '<div class="wiz-wait-slot"></div>' : ""}</li>`).join("");
+      const mark = (stage) => single ? "" : `<ha-icon icon="${esc(STAGE_ICON[stage.state])}" aria-hidden="true"></ha-icon>`;
+      const stages = screen.wait.stages.map((stage, index) => `<li data-step-state="${esc(stage.state)}">${mark(stage)}${label(stage.text)}${index === current ? '<div class="wiz-wait-slot"></div>' : ""}</li>`).join("");
       const list = wait.querySelector(".wiz-wait-stages"), meter = wait.querySelector(".wiz-wait-meter");
       if (list.dataset.stages !== stages) {
         wait.append(meter);
@@ -707,8 +707,8 @@ export class CalibrationWizard {
       return `${esc(before)}<strong class="wiz-countdown-time" role="timer" aria-live="off">${esc(screens.clock(notice.countdown.expires - Date.now()))}</strong>${esc(after)}`;
     };
     const markup = (list) => list.map((notice) => notice.countdown
-      ? `<p class="notice wiz-notice" data-tone="${notice.tone}" data-expires="${notice.countdown.expires}" data-template="${esc(notice.countdown.template)}">${countdown(notice)}</p>`
-      : `<p class="notice wiz-notice" data-tone="${notice.tone}" ${notice.tone === "error" ? 'role="alert"' : ""}>${text.units(esc(notice.text))}${notice.action
+      ? `<p class="notice wiz-notice" data-tone="${esc(notice.tone)}" data-expires="${esc(notice.countdown.expires)}" data-template="${esc(notice.countdown.template)}">${countdown(notice)}</p>`
+      : `<p class="notice wiz-notice" data-tone="${esc(notice.tone)}" ${notice.tone === "error" ? 'role="alert"' : ""}>${text.units(esc(notice.text))}${notice.action
         ? ` <button type="button" class="wiz-notice-action" data-wiz="${esc(notice.action.id)}">${esc(notice.action.label)}</button>` : ""}</p>`).join("");
     const top = root.querySelector(".wiz-result-notices");
     // What an action's note says (a preview saves nothing, …) is in the content, under the notices: the
@@ -783,9 +783,6 @@ export class CalibrationWizard {
     const dialog = this._medium();
     const { readOnlyKey, slotAction, barActions, signature: actions } = barParts(screen, dialog);
     const column = root.querySelector(".wiz-actions");
-    const one = (action) => action.kind === "status" || action.kind === "state"
-      ? `<p class="wiz-action status${action.kind === "state" ? " is-still" : ""}" data-wiz="${esc(action.id)}" role="status">${action.kind === "status" ? '<span class="wiz-spinner" aria-hidden="true"></span>' : ""}${esc(action.label)}</p>`
-      : `<button type="button" class="wiz-action ${action.kind}" data-wiz="${esc(action.id)}"${action.note ? ` aria-describedby="wiz-note-${esc(action.id.replace(/\W/g, "-"))}"` : ""}>${action.icon ? text.iconMarkup(action.icon) : ""}${esc(action.label)}</button>`;
     if (actions !== this._actionsSignature) {
       // The hold protects a tap from landing on a button that just appeared or changed. A button that only goes away
       // (Stop when the motor stops by itself) holds nothing back: the end stop never flickers disabled.
@@ -802,15 +799,9 @@ export class CalibrationWizard {
       this._closeMenu();
       column.classList.toggle("is-footer", dialog);
       const take = screen.readOnly?.take ? `<button type="button" class="wiz-take primary" data-wiz="take">${esc(takeLabel(screen.readOnly))}</button>` : "";
-      column.innerHTML = `${dialog ? this._footerMarkup(barActions, slotAction, one, take) : (() => {
-          // The slot stays out of the count of «Altre opzioni»: Stop or its finished line, the same bar.
-          // One rule for the phone and the dialog: the primary and one secondary in view, the rest folded.
-          const { shown, more, red } = footer(barActions);
-          // The emergency Stop is the last of the actions, after a gap and a hairline (CSS), never next to ②;
-          // leaving a process (outlined) follows it.
-          return `${take}${shown.map(one).join("")}${more.length ? `<div class="wiz-more"><button type="button" class="wiz-more-toggle" data-wiz="more" aria-expanded="false" aria-controls="wiz-more-list">${esc(t("wiz_T529"))}<ha-icon icon="mdi:chevron-down" aria-hidden="true"></ha-icon></button>
-            <div class="wiz-more-list" id="wiz-more-list">${more.map(one).join("")}</div></div>` : ""}${slotAction ? '<div class="wiz-stop-slot"></div>' : ""}${red.map(one).join("")}`;
-        })()}`;
+      column.innerHTML = dialog
+        ? this._footerMarkup(barActions, slotAction, take)
+        : this._phoneBarMarkup(barActions, slotAction, take);
       if (focused) column.querySelector(`[data-wiz="${focused}"]`)?.focus({ preventScroll: true });
     }
     // The slot's content follows the step (Stop ↔ «La corsa è finita»); the slot itself is never redrawn.
@@ -824,7 +815,7 @@ export class CalibrationWizard {
         // Stop was, no line saying the run has ended).
         slot.innerHTML = slotAction.kind === "state"
           ? `<button type="button" class="wiz-action stop is-finished" data-wiz="${esc(slotAction.id)}" disabled aria-disabled="true">${esc(slotAction.label)}</button>`
-          : one(slotAction);
+          : this._actionMarkup(slotAction);
         if (focusedStop) slot.firstElementChild.focus?.({ preventScroll: true });
       }
     }
@@ -938,12 +929,29 @@ export class CalibrationWizard {
    * labels do not fit the primary goes on the line ABOVE it, never under); the actions beyond them in the ⋮ menu at the
    * far right. A reader's «Prendi il controllo» is its primary.
    */
-  _footerMarkup(barActions, slotAction, one, take = "") {
+  _actionMarkup(action) {
+    return action.kind === "status" || action.kind === "state"
+      ? `<p class="wiz-action status${action.kind === "state" ? " is-still" : ""}" data-wiz="${esc(action.id)}" role="status">${action.kind === "status" ? '<span class="wiz-spinner" aria-hidden="true"></span>' : ""}${esc(action.label)}</p>`
+      : `<button type="button" class="wiz-action ${esc(action.kind)}" data-wiz="${esc(action.id)}"${action.note ? ` aria-describedby="wiz-note-${esc(action.id.replace(/\W/g, "-"))}"` : ""}>${action.icon ? text.iconMarkup(action.icon) : ""}${esc(action.label)}</button>`;
+  }
+
+  _phoneBarMarkup(barActions, slotAction, take = "") {
+    const { t } = this._context;
+    // The slot stays out of the count of «Altre opzioni»: Stop or its finished line, the same bar.
+    // One rule for the phone and the dialog: the primary and one secondary in view, the rest folded.
+    const { shown, more, red } = footer(barActions);
+    // The emergency Stop is the last of the actions, after a gap and a hairline (CSS), never next to ②;
+    // leaving a process (outlined) follows it.
+    return `${take}${shown.map((action) => this._actionMarkup(action)).join("")}${more.length ? `<div class="wiz-more"><button type="button" class="wiz-more-toggle" data-wiz="more" aria-expanded="false" aria-controls="wiz-more-list">${esc(t("wiz_T529"))}<ha-icon icon="mdi:chevron-down" aria-hidden="true"></ha-icon></button>
+      <div class="wiz-more-list" id="wiz-more-list">${more.map((action) => this._actionMarkup(action)).join("")}</div></div>` : ""}${slotAction ? '<div class="wiz-stop-slot"></div>' : ""}${red.map((action) => this._actionMarkup(action)).join("")}`;
+  }
+
+  _footerMarkup(barActions, slotAction, take = "") {
     const { t } = this._context, { shown, more, red } = footer(barActions);
     const menu = more.length ? `<div class="wiz-overflow"><button type="button" class="icon-button wiz-overflow-toggle" data-wiz="overflow" aria-haspopup="menu" aria-expanded="false" aria-controls="wiz-overflow-menu" aria-label="${esc(t("wiz_T529"))}" title="${esc(t("wiz_T529"))}"><ha-icon icon="mdi:dots-vertical" aria-hidden="true"></ha-icon></button>
       <div class="wiz-overflow-menu" id="wiz-overflow-menu" role="menu" tabindex="-1" aria-label="${esc(t("wiz_T529"))}" hidden>${more.map((action) => `<button type="button" role="menuitem" class="wiz-menu-item" data-wiz="${esc(action.id)}">${esc(action.label)}</button>`).join("")}</div></div>` : "";
-    const main = take || shown.length ? `<div class="wiz-footer-main">${take}${shown.map(one).join("")}</div>` : "";
-    return `${main}${menu}${slotAction ? '<div class="wiz-stop-slot"></div>' : ""}${red.map(one).join("")}`;
+    const main = take || shown.length ? `<div class="wiz-footer-main">${take}${shown.map((action) => this._actionMarkup(action)).join("")}</div>` : "";
+    return `${main}${menu}${slotAction ? '<div class="wiz-stop-slot"></div>' : ""}${red.map((action) => this._actionMarkup(action)).join("")}`;
   }
 
   /** The footer's ⋮ menu opens (focus on its first item after a key) or closes (focus back on ⋮ after a key). */
@@ -1039,7 +1047,7 @@ export class CalibrationWizard {
       <ol>${screen.stepper.phases.map((phase) => {
         // The variant under the title is not said again under «Scelta del percorso».
         const substeps = title && variant && phase.key === "intro" ? phase.substeps.filter((item) => item.label || item.value !== variant) : phase.substeps;
-        return `<li data-step-state="${phase.state}"${phase.state === "current" ? ' aria-current="step"' : ""}><span class="wiz-step-mark" aria-hidden="true"></span><span class="wiz-step-label">${esc(phase.label)}</span>
+        return `<li data-step-state="${esc(phase.state)}"${phase.state === "current" ? ' aria-current="step"' : ""}><span class="wiz-step-mark" aria-hidden="true"></span><span class="wiz-step-label">${esc(phase.label)}</span>
         ${substeps.length ? `<ul>${substeps.map((item) => `<li>${item.label ? `${esc(item.label)}: <strong>${esc(item.value)}</strong>` : esc(item.value)}</li>`).join("")}</ul>` : ""}</li>`; }).join("")}</ol>`;
   }
 
@@ -1088,7 +1096,7 @@ export class CalibrationWizard {
    */
   _fieldMarkup(field) {
     const value = field.value == null ? "" : `${field.value}`;
-    return `<form class="wiz-field" novalidate autocomplete="off"><label>${esc(field.label)}<span class="input-suffix"><input name="reading_cm" type="text" inputmode="decimal" autocomplete="off" value="${esc(value)}" aria-describedby="wiz-field-error wiz-field-warning wiz-field-hint" data-kind="${esc(field.kind)}" data-min="${field.min}" data-max="${field.max}"><span>cm</span></span></label>
+    return `<form class="wiz-field" novalidate autocomplete="off"><label>${esc(field.label)}<span class="input-suffix"><input name="reading_cm" type="text" inputmode="decimal" autocomplete="off" value="${esc(value)}" aria-describedby="wiz-field-error wiz-field-warning wiz-field-hint" data-kind="${esc(field.kind)}" data-min="${esc(field.min)}" data-max="${esc(field.max)}"><span>cm</span></span></label>
       <div class="wiz-field-slot"><p id="wiz-field-error" class="cal-note is-error wiz-field-message wiz-field-error" role="alert" hidden></p><p id="wiz-field-warning" class="cal-note is-warning wiz-field-message wiz-field-warning" role="status" hidden></p></div>
       <p id="wiz-field-hint" class="muted">${text.units(esc(field.hint))}</p>${field.note ? `<p class="muted wiz-field-note">${text.units(esc(field.note))}</p>` : ""}</form>`;
   }
@@ -1123,7 +1131,7 @@ export class CalibrationWizard {
     const plain = screen.results.filter((tile) => !tile.tail), toned = screen.results.filter((tile) => tile.tail);
     const block = plain.length ? `<section class="cal-section wiz-results-block">${screen.resultsTitle ? `<h5 class="cal-section-title">${esc(screen.resultsTitle)}</h5>` : ""}
       <div class="cal-card"><div class="cal-measures">${plain.map(measure).join("")}</div>${screen.provisional ? `<p class="cal-card-tail wiz-provisional">${esc(t("wiz_T598"))}</p>` : ""}</div></section>` : "";
-    const cards = toned.map((tile) => `<section class="cal-card is-${tile.tone} wiz-result-card" aria-label="${esc(tile.label)}"><div class="cal-measures">${measure(tile)}</div>
+    const cards = toned.map((tile) => `<section class="cal-card is-${esc(tile.tone)} wiz-result-card" aria-label="${esc(tile.label)}"><div class="cal-measures">${measure(tile)}</div>
       <details class="cal-card-tail wiz-result-more"><summary><span>${text.units(esc(tile.tail.summary))}</span><ha-icon icon="mdi:chevron-down" aria-hidden="true"></ha-icon></summary><p>${text.units(esc(tile.tail.text))}</p></details></section>`).join("");
     return `<div class="wiz-results">${cards}${block}</div>`;
   }
@@ -1134,7 +1142,7 @@ export class CalibrationWizard {
       ${block.fixed ? "" : `<label class="wiz-switch"><input type="checkbox" role="switch" name="save_profile" ${block.on ? "checked" : ""}><span>${esc(block.switchLabel)}</span></label>`}
       <p class="muted">${esc(block.explanation)}</p>
       ${block.choice ? `<fieldset class="wiz-radios">${block.choice.options.map((option) => `<label class="wiz-radio${option.disabled ? " is-disabled" : ""}"><input type="radio" name="save_choice" value="${esc(option.value)}" ${option.value === block.choice.value ? "checked" : ""} ${option.disabled ? "disabled" : ""}>
-        <span class="wiz-radio-text"><span class="wiz-radio-label">${esc(option.label)}</span>${option.note ? `<span class="cal-note is-${option.note.tone} wiz-radio-notice wiz-option-note">${esc(option.note.text)}</span>` : ""}${option.description ? `<small class="muted">${esc(option.description)}</small>` : ""}</span></label>`).join("")}</fieldset>` : ""}
+        <span class="wiz-radio-text"><span class="wiz-radio-label">${esc(option.label)}</span>${option.note ? `<span class="cal-note is-${esc(option.note.tone)} wiz-radio-notice wiz-option-note">${esc(option.note.text)}</span>` : ""}${option.description ? `<small class="muted">${esc(option.description)}</small>` : ""}</span></label>`).join("")}</fieldset>` : ""}
       ${block.name ? `<label>${esc(block.name.label)}<input class="wiz-name-input" name="profile_name" maxlength="64" autocomplete="off" value="${esc(block.name.value)}" aria-describedby="wiz-name-error wiz-name-hint"></label>
         <p id="wiz-name-error" class="wiz-name-error" role="alert" hidden></p>
         <p id="wiz-name-hint" class="muted">${esc(block.name.hint)}</p>${block.name.line ? `<p class="wiz-name-line">${esc(block.name.line)}</p>` : ""}` : ""}</div>

@@ -1256,6 +1256,9 @@
     },
     "bus_recording_io_error": {
       "message": "Failed to start bus trace recording due to a disk I/O error; check storage permissions and available disk space"
+    },
+    "cover_travel_time_save_failed": {
+      "message": "{name}: could not save cover travel times: {error}"
     }
   },
   "entity": {

@@ -501,7 +501,7 @@ export class CoverCalibration {
       if (state.phase === "review" && !review.children.length) {
         review.innerHTML = state.results.map((result) => `<label>${esc(state.targets[result.index].name)} · ${esc(this._shown(result.values.opening_time, "s"))} / ${esc(this._shown(result.values.closing_time, "s"))} s
           ${state.targets[result.index].travel_cm != null ? `<span class="muted">${esc(t("profileReferenceTravel"))}: ${esc(this._shown(state.targets[result.index].travel_cm, "cm"))} cm</span>` : ""}
-          <span class="muted">${esc(t("profileName"))}</span><input data-batch-name="${result.index}" required maxlength="64" value="${esc(state.targets[result.index].name.slice(0, 64))}"></label>`).join("");
+          <span class="muted">${esc(t("profileName"))}</span><input data-batch-name="${esc(result.index)}" required maxlength="64" value="${esc(state.targets[result.index].name.slice(0, 64))}"></label>`).join("");
       }
     }
   }

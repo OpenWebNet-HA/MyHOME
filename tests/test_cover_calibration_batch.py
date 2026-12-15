@@ -337,7 +337,7 @@ async def test_targets_gateway_scope_unavailable_entries_and_removed_during_load
             with pytest.raises(profiles.ProfileError, match="target_not_found"):
                 await operation()
     with patch.object(store, "load", side_effect=OSError("disk")):
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match="disk"):
             await read_targets(hass, entry_id)
 
 
@@ -402,7 +402,7 @@ async def test_batch_new_profiles_replace_old_overrides_only_after_durable_save(
     before = copy.deepcopy(batch.session.store.data["covers"])
     await measure(batch)
     with patch.object(batch.session.store.store, "async_save", side_effect=OSError("full")):
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match="full"):
             await action(batch, "save", names=["Kitchen", "Bedroom"])
     assert batch.session.store.data["covers"] == before
     await action(batch, "save", names=["Kitchen", "Bedroom"])

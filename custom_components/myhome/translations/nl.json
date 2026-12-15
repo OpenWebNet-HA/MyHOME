@@ -1256,6 +1256,9 @@
     },
     "bus_recording_io_error": {
       "message": "Kan bustrace-opname niet starten vanwege een schijf-I/O-fout; controleer de schrijfrechten en beschikbare schijfruimte"
+    },
+    "cover_travel_time_save_failed": {
+      "message": "{name}: kan de looptijden van de raambedekking niet opslaan: {error}"
     }
   },
   "entity": {

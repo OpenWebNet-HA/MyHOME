@@ -154,7 +154,7 @@ async def test_invalid_effective_phase_or_storage_failure_is_atomic_and_unknown_
     with pytest.raises(vol.Invalid):
         await write(hass, plant, action="overrides", overrides={"opening": 1})
     with patch.object(store.store, "async_save", side_effect=OSError("full")):
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match="full"):
             await write(hass, plant, profile_id=data["assigned_profile_id"], profile=nonlinear(geometry=None))
     assert store.data == before and plant.covers[0]._motion.model is not None
     profile = store.data["profiles"][data["assigned_profile_id"]]
@@ -180,7 +180,7 @@ async def test_v7_migration_preserves_exact_data_and_removes_its_backup_on_entry
     hass.data[DATA_KEY].pop(entry.entry_id)
     store = get_store(hass, entry.entry_id)
     with patch('custom_components.myhome.cover_profiles.ProfileStorage.async_save', side_effect=OSError("full")):
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match="full"):
             await bind_cover(hass, cover)
     assert not store.loaded
     assert await Store(hass, 7, key).async_load() == original

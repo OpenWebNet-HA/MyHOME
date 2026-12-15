@@ -665,7 +665,7 @@ class GeometryCalibrationSession(guided.CalibrationSession):
         self.emit()
 
     async def shared_save(self, msg: dict[str, Any], *, preview: bool = False) -> Any:
-        from .cover_calibration_save import save_geometry
+        from .cover_calibration_save import save_geometry  # noqa: PLC0415
         return await save_geometry(self, msg, preview=preview)
 
     async def save_profiles(self, msg: dict[str, Any]) -> Any:

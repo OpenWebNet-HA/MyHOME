@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import voluptuous as vol
 
 from custom_components.myhome.cover_calibration_check import deviation_cm
 from custom_components.myhome.cover_profiles import get_store, write_profile
@@ -176,7 +177,7 @@ def test_records_saved_with_a_whole_gap_still_load():
 
 @pytest.mark.parametrize("bad", [{"check_cm": -1}, {"check_cm": -.1}, {"check_cm": "a few"}, {"check_measured_cm": -3}])
 def test_the_stored_check_is_validated(bad):
-    with pytest.raises(Exception):
+    with pytest.raises(vol.Invalid):
         COVER_RECORD({"overrides": {}, **OLD, **bad})
 
 

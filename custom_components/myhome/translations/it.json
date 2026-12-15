@@ -1256,6 +1256,9 @@
     },
     "bus_recording_io_error": {
       "message": "Impossibile avviare la registrazione della traccia del bus a causa di un errore di I/O su disco; verifica i permessi e lo spazio disponibile su disco"
+    },
+    "cover_travel_time_save_failed": {
+      "message": "{name}: impossibile salvare i tempi di corsa della tapparella: {error}"
     }
   },
   "entity": {

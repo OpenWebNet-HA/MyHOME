@@ -182,7 +182,15 @@ from .cover_motion import (
     SEGMENT_TRAVEL_DRIFT_FACTOR as SEGMENT_TRAVEL_DRIFT_FACTOR,
 )
 from .cover_motion_runtime import CoverMotionTracker
-from .cover_profiles import ProfileError, bind_cover, get_store, write_native_timing
+from .cover_profiles import (
+    DATA_KEY,
+    ProfileError,
+    bind_cover,
+    cover_device_id_for_unique_id,
+    get_store,
+    has_complete_panel_timing,
+    write_native_timing,
+)
 from .cover_settings import resolve
 from .cover_strategies import (
     CoverKinematicsStrategy,
@@ -657,12 +665,6 @@ def async_sync_cover_calibration_issues(
         return
     options = getattr(config_entry, "options", None)
     stored = options.get(CONF_COVER_TRAVEL_TIMES) if isinstance(options, Mapping) else None
-    from .cover_profiles import (
-        DATA_KEY,
-        cover_device_id_for_unique_id,
-        has_complete_panel_timing,
-    )
-
     store = hass.data.get(DATA_KEY, {}).get(config_entry.entry_id)
     if store is not None and store.loaded:
         stored = store.data["native_fallbacks"]
@@ -1646,8 +1648,6 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
 
     def _panel_profile_store(self) -> Any:
         """Return the active gateway cover profile store, if any."""
-        from .cover_profiles import DATA_KEY
-
         entry = getattr(self._gateway_handler, "config_entry", None)
         entry_id = getattr(entry, "entry_id", None)
         hass = self.hass or self._hass
@@ -3333,7 +3333,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         """The saved model position, only if it was estimated with the active motion model."""
         try:
             extra = await self.async_get_last_extra_data()
-        except Exception:  # pylint: disable=broad-except  # not registered with the restore cache
+        except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):  # not registered with the restore cache
             return None
         motion = extra.as_dict().get("motion") if extra is not None else None
         if not isinstance(motion, dict) or motion.get("model") != _motion_fingerprint(model):
@@ -4213,7 +4213,13 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             await write_native_timing(hass, entry, self, result)
         except (OSError, ProfileError) as err:
             raise HomeAssistantError(
-                f"{self._display_name}: could not save cover travel times: {err}"
+                f"{self._display_name}: could not save cover travel times: {err}",
+                translation_domain=DOMAIN,
+                translation_key="cover_travel_time_save_failed",
+                translation_placeholders={
+                    "name": self._display_name,
+                    "error": str(err),
+                },
             ) from err
         if result is None or {"up", "down"} <= result.keys():
             async_delete_cover_cutoff_issue(hass, entry.entry_id, str(self._device_id))
@@ -4687,7 +4693,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             except (asyncio.CancelledError, _MoveSuperseded):
                 pass
 
-        self._stop_task = asyncio.create_task(_auto_stop())
+        self._stop_task = asyncio.create_task(_auto_stop())  # frenck-ignore: FRENCK-STY-07 - tracked in self._stop_task and cancelled on stop/removal
 
     async def async_set_cover_position(self, **kwargs: Any) -> None:
         """Move the cover to a specific position."""
@@ -4882,7 +4888,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             except (asyncio.CancelledError, _MoveSuperseded):
                 pass
 
-        self._stop_task = asyncio.create_task(_auto_stop())
+        self._stop_task = asyncio.create_task(_auto_stop())  # frenck-ignore: FRENCK-STY-07 - tracked in self._stop_task and cancelled on stop/removal
 
     def _should_anchor_confirmed_move(self) -> bool:
         """Return True when a newly confirmed run still needs its real motor-start anchor."""

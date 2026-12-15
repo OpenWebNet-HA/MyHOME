@@ -578,7 +578,7 @@ class GatewayIdentityMixin:
         the configured model/host is no longer remote-blocked without logging or re-creating
         issues during early ``ConfigEntryNotReady`` / ``ConfigEntryAuthFailed`` exits.
         """
-        from . import gateway as _gw
+        from . import gateway as _gw  # noqa: PLC0415
 
         entry = getattr(self, "config_entry", None)
         entry_id = getattr(entry, "entry_id", None)
@@ -706,7 +706,7 @@ class GatewayIdentityMixin:
         entry = getattr(self, "config_entry", None)
         if hass is None or entry is None:
             return
-        from .button import prune_who14_lock_buttons, prune_who18_actuator_buttons
+        from .button import prune_who14_lock_buttons, prune_who18_actuator_buttons  # noqa: PLC0415
 
         removed = prune_who14_lock_buttons(hass, entry, self) + prune_who18_actuator_buttons(
             hass, entry, self

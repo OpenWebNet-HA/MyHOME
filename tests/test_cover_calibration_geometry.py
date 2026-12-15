@@ -147,7 +147,7 @@ async def test_basic_measurement_atomic_save_runtime_provenance_and_no_accuracy(
     assert cal.cover._travel_time_up == 30
     before = copy.deepcopy(cal.session.store.data)
     with patch.object(cal.session.store.store, "async_save", side_effect=OSError("disk")):
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match="disk"):
             await act(cal, "save", name="Measured roll")
     assert cal.session.phase == "review" and cal.session.store.data == before
     # L-36: the cover still looks in motion when the profile is written (a stale flag): the new model applies at once.

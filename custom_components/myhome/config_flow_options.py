@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import typing
 from types import SimpleNamespace
+from urllib.parse import urlencode
 
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState, OptionsFlowWithReload
@@ -42,6 +43,12 @@ from .gateway import (
     gateway_remote_blocked_whos,
 )
 from .ignored import validate_ignored_addresses
+from .panel import (
+    CONF_SHOW_SIDEBAR,
+    PANEL_URL,
+    async_get_panel_sidebar,
+    async_set_panel_sidebar,
+)
 from .topology import (
     entry_for_mac,
     entry_is_follower,
@@ -77,21 +84,12 @@ class MyhomeOptionsFlowHandler(
             return self.hass.config_entries.async_get_entry(self.handler)
         return None
 
-    async def async_step_init(self, user_input: dict[str, typing.Any] | None = None) -> typing.Any:  # pylint: disable=unused-argument
+    async def async_step_init(self, user_input: dict[str, typing.Any] | None = None) -> typing.Any:
         """Keep panel access separate from gateway connection settings."""
         return self.async_show_menu(step_id="init", menu_options=["panel", "user"])
 
     async def async_step_panel(self, user_input: dict[str, typing.Any] | None = None) -> typing.Any:
         """Link to this gateway's panel and manage its shared sidebar shortcut."""
-        from urllib.parse import urlencode
-
-        from .panel import (
-            CONF_SHOW_SIDEBAR,
-            PANEL_URL,
-            async_get_panel_sidebar,
-            async_set_panel_sidebar,
-        )
-
         errors = {}
         if user_input is not None:
             try:
@@ -408,7 +406,7 @@ class MyhomeOptionsFlowHandler(
             )
         ] = selector.SelectSelector(
             selector.SelectSelectorConfig(
-                options=[  # type: ignore
+                options=[  # type: ignore[typeddict-item]
                     {
                         "value": "software_stepped",
                         "label": "software_stepped (recommended - reliable stepped fades)",

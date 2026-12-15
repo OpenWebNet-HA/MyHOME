@@ -13,10 +13,11 @@ import copy
 import json
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from time import monotonic as monotonic
-from typing import TYPE_CHECKING, Any, Callable, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 from uuid import uuid4
 
 import voluptuous as vol
@@ -30,6 +31,8 @@ from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import CoreState, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.util import dt as dt_util
 from OWNd.message import OWNAutomationCommand
 
@@ -46,6 +49,7 @@ from .cover_motion import ECHO_WINDOW, MotionPosition
 from .cover_profile_provenance import EVIDENCE, evidence, unknown_provenance
 from .cover_profiles import (
     DATA_KEY,
+    WS_SUBSCRIBE,
     ProfileError,
     get_store,
     snapshot,
@@ -147,7 +151,7 @@ class CalibrationSession:
     measured_travel: float | None = None
     # The profile the save wrote (new or the one followed), named in the saved view: the panel finds it by its id.
     saved_profile_id: str | None = None
-    safe_phases = {"confirm_closed", "confirm_open", "confirm_automatic", "review", "saving"}
+    safe_phases: ClassVar[set[str]] = {"confirm_closed", "confirm_open", "confirm_automatic", "review", "saving"}
 
     def __init__(self, hass: Any, store: Any, entry: Any, cover: Any, connection: Any, subscription_id: Any, *, direction: Any=None, profile: dict[str, Any] | None=None, client_id: str | None=None, slats: bool | None=None) -> None:
         self.hass, self.store, self.cover = hass, store, cover
@@ -405,10 +409,6 @@ class CalibrationSession:
 
         Sent on the profiles subscription they already hold, without data: each list reads the session again.
         """
-        from homeassistant.helpers.dispatcher import async_dispatcher_send
-
-        from .cover_profiles import WS_SUBSCRIBE
-
         async_dispatcher_send(self.hass, f"{WS_SUBSCRIBE}:{self.entry_id}", {
             "entry_id": self.entry_id, "revision": self.store.data["revision"], "kind": "session"})
 
@@ -1511,7 +1511,7 @@ class CalibrationSession:
 
     async def shared_save(self, msg: dict[str, Any], *, preview: bool = False) -> Any:
         """`shared`: the measurement saved into the profile the cover follows, after a revision-bound preview."""
-        from .cover_calibration_save import save_measurement
+        from .cover_calibration_save import save_measurement  # noqa: PLC0415
         return await save_measurement(self, msg, preview=preview)
 
     def geometry_action(self, msg: dict[str, Any]) -> None:
@@ -1520,7 +1520,7 @@ class CalibrationSession:
 
     async def save_profiles(self, msg: dict[str, Any]) -> Any:
         if msg.get("save_mode", "new") != "new":
-            from .cover_calibration_save import save_measurement
+            from .cover_calibration_save import save_measurement  # noqa: PLC0415
             revision = await save_measurement(self, msg)
             # Saved into the profile the cover follows: the same re-anchoring as a new profile.
             self._apply_saved_times()
@@ -1554,7 +1554,6 @@ class CalibrationSession:
         its cover (the name the panel offers)."""
         if "name" in msg:
             return str(msg["name"])
-        from homeassistant.helpers import entity_registry as er
         record = er.async_get(self.hass).async_get(self.cover.entity_id)
         state = self.hass.states.get(self.cover.entity_id)
         # The name Home Assistant shows (as the panel's cards), else the registry's, else the entity id.
@@ -1725,7 +1724,7 @@ async def begin(hass: Any, connection: Any, msg: dict[str, Any]) -> Any:
             }}
         session_type: type[CalibrationSession] = CalibrationSession
         if msg.get("mode", "guided") == "automatic":
-            from .cover_calibration_automatic import AutomaticCalibrationSession
+            from .cover_calibration_automatic import AutomaticCalibrationSession  # noqa: PLC0415
             session_type = AutomaticCalibrationSession
         if msg.get("keep_times") and (msg.get("mode") != "geometry" or precision_class(
                 cover.resolve_cover_settings(store.profile(cover.unique_id)),
@@ -1733,7 +1732,7 @@ async def begin(hass: Any, connection: Any, msg: dict[str, Any]) -> Any:
             # The fine-tuning on the times already saved needs times measured (or inherited) to keep.
             raise ProfileError("invalid_profile")
         if msg.get("mode") == "geometry":
-            from .cover_calibration_geometry import GeometryCalibrationSession
+            from .cover_calibration_geometry import GeometryCalibrationSession  # noqa: PLC0415
             session_type = GeometryCalibrationSession
             options = {"slats": msg.get("slats", True), "keep_times": msg.get("keep_times", False)}
         elif "slats" in msg:
@@ -1836,8 +1835,8 @@ async def ws_action(hass: Any, connection: Any, msg: dict[str, Any]) -> None:
 
 @callback
 def register_api(hass: Any) -> None:
-    from .cover_calibration_batch import ws_batch_start, ws_targets
-    from .cover_calibration_recovery import ws_resume
+    from .cover_calibration_batch import ws_batch_start, ws_targets  # noqa: PLC0415
+    from .cover_calibration_recovery import ws_resume  # noqa: PLC0415
     websocket_api.async_register_command(hass, ws_resume)
     websocket_api.async_register_command(hass, ws_batch_start)
     websocket_api.async_register_command(hass, ws_targets)
@@ -1977,7 +1976,7 @@ class CalibrationCutoff(HomeAssistantError):
 class CoverCalibrationHub:
     """Encapsulates calibration state and serialization per gateway."""
 
-    _registry: dict[str, CoverCalibrationHub] = {}
+    _registry: ClassVar[dict[str, CoverCalibrationHub]] = {}
 
     def __init__(self, gateway: Any) -> None:
         self.gateway: MyHOMEGatewayHandler = gateway
