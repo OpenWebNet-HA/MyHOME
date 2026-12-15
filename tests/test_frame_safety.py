@@ -2303,12 +2303,16 @@ def test_review_6113446797_m2_m5_a6_gen_c_hyphens_and_polish() -> None:
 
 
 def test_l4686sdk_who13_clock_reset_rule_in_frame_safety() -> None:
-    """L4686SDK *#13*0*0## / *#13*0*1## (and leading-zero forms) are hard-blocked per-gateway."""
+    """L4686SDK *#13**0## / *#13**1## / *#13*0*0## / *#13*0*1## are hard-blocked per-gateway."""
     from custom_components.myhome.frame_safety import active_gateway_protections
 
     for alias in ("L4686SDK", "3559", "03559", "003559", "088230", "N4686SDK", "0 882 30", "0 035 59"):
         h = _make_handler(alias, mac="00:03:50:10:86:01")
         for frame in (
+            "*#13**0##",
+            "*#13**1##",
+            "*#013**00##",
+            "*#013**01##",
             "*#13*0*0##",
             "*#13*0*1##",
             "*#013*00*00##",
@@ -2326,19 +2330,22 @@ def test_l4686sdk_who13_clock_reset_rule_in_frame_safety() -> None:
             assert v.oracle_ref == "own-firmware-oracle/4686SDK_012001", (alias, frame)
 
         # Malformed truncated clock writes/reads remain blocked as invalid_frame_format
-        for malformed in ("*#13*0*#0##", "*#13*0*#1##", "*#13*0*0*##"):
+        for malformed in ("*#13*0*#0##", "*#13*0*#1##", "*#13*0*0*##", "*#13**#0##", "*#13**#1##"):
             v_bad = evaluate_frame_safety(h, malformed)
             assert v_bad.blocked is True, (alias, malformed)
             assert v_bad.severity == "invalid", (alias, malformed)
 
-        # Explicit writes, non-clock reads, empty-WHERE reads, and clock reports remain allowed
+        # Explicit writes, non-clock reads, and clock reports remain allowed
         for safe_frame in (
             "*#13*0*#0*12*30*00*001##",
+            "*#13**#0*12*30*00*001##",
             "*#13*0*#1*00*01*01*2026##",
+            "*#13**#1*00*01*01*2026##",
             "*#13*0*16##",
-            "*#13**0##",
-            "*#13**1##",
+            "*#13**15##",
+            "*#13**16##",
             "*#13*0*0*12*30*00*001##",
+            "*#13**0*12*30*00*001##",
         ):
             v_safe = evaluate_frame_safety(h, safe_frame)
             assert v_safe.blocked is False, (alias, safe_frame)
@@ -2352,7 +2359,7 @@ def test_l4686sdk_who13_clock_reset_rule_in_frame_safety() -> None:
 
     # Emulated Linux gateways are unaffected (not blocked, no warning)
     f461 = _make_handler("F461")
-    for frame in ("*#13*0*0##", "*#13*0*1##"):
+    for frame in ("*#13**0##", "*#13**1##", "*#13*0*0##", "*#13*0*1##"):
         v_f461 = evaluate_frame_safety(f461, frame)
         assert v_f461.blocked is False
         assert v_f461.severity is None
@@ -2365,7 +2372,7 @@ def test_l4686sdk_who13_clock_reset_rule_in_frame_safety() -> None:
         delegated=lambda _msg: l4686_sec,
         failover=lambda _msg: l4686_sec,
     )
-    v_local_f461 = evaluate_frame_safety(f461_with_l4686, "*#13*0*0##")
+    v_local_f461 = evaluate_frame_safety(f461_with_l4686, "*#13**0##")
     assert v_local_f461.blocked is False
     assert v_local_f461.target_model == "F461"
     assert v_local_f461.delegated_from is None
@@ -2376,19 +2383,21 @@ def test_l4686sdk_who13_clock_reset_rule_in_frame_safety() -> None:
         delegated=lambda _msg: f461,
         failover=lambda _msg: f461,
     )
-    v_local_sdk = evaluate_frame_safety(l4686_with_f461, "*#13*0*0##")
-    assert v_local_sdk.blocked is True
-    assert v_local_sdk.rule_id == "l4686sdk_who13_clock_reset"
-    assert v_local_sdk.target_model == "L4686SDK"
-    assert v_local_sdk.delegated_from is None
+    for frame in ("*#13**0##", "*#13*0*0##"):
+        v_local_sdk = evaluate_frame_safety(l4686_with_f461, frame)
+        assert v_local_sdk.blocked is True
+        assert v_local_sdk.rule_id == "l4686sdk_who13_clock_reset"
+        assert v_local_sdk.target_model == "L4686SDK"
+        assert v_local_sdk.delegated_from is None
 
     # Unemulated / unknown gateways receive non-blocking amber caution
     unknown = _make_handler("")
-    v_unk = evaluate_frame_safety(unknown, "*#13*0*0##")
-    assert v_unk.blocked is False
-    assert v_unk.severity == "warning"
-    assert v_unk.rule_id == "unknown_gateway_model_specific"
-    assert v_unk.affected_models == ("L4686SDK",)
+    for frame in ("*#13**0##", "*#13**1##", "*#13*0*0##"):
+        v_unk = evaluate_frame_safety(unknown, frame)
+        assert v_unk.blocked is False
+        assert v_unk.severity == "warning"
+        assert v_unk.rule_id == "unknown_gateway_model_specific"
+        assert v_unk.affected_models == ("L4686SDK",)
 
 
 def test_topology_tx_only_routing_parity_and_trigger_ownd_hook(

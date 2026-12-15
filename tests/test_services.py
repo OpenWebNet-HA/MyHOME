@@ -141,6 +141,7 @@ async def test_sweep_bus_queries_sent(hass: HomeAssistant, attach_gateway) -> No
     await async_setup_services(hass)
 
     mock_handler = MagicMock()
+    mock_handler._model_key = "F454"
     mock_handler.profile_supports_who = MagicMock(return_value=True)
     mock_handler.send = AsyncMock()
     mock_handler.send_status_request = AsyncMock()
@@ -170,7 +171,7 @@ async def test_sweep_bus_queries_sent(hass: HomeAssistant, attach_gateway) -> No
 
     sent_raw = [str(call.args[0]) for call in mock_handler.send_status_request.await_args_list]
     assert sent_raw[:6] == [
-        "*#13**0##", "*#13**15##", "*#13**16##", "*#13**23##", "*#13**24##", "*#1013**1##",
+        "*#13**15##", "*#13**16##", "*#13**0##", "*#13**23##", "*#13**24##", "*#1013**1##",
     ]
     assert not any(raw.startswith(("*#1*", "*#2*", "*#4*", "*#5*", "*#16*")) for raw in sent_raw)
     mock_handler.send.assert_not_called()
@@ -238,6 +239,7 @@ async def test_sweep_bus_follower_delegated_who1(hass: HomeAssistant, attach_gat
     await async_setup_services(hass)
 
     mock_handler = MagicMock()
+    mock_handler._model_key = "F454"
     mock_handler.send = AsyncMock()
     mock_handler.send_status_request = AsyncMock()
     mock_handler.send_paced = AsyncMock()
@@ -255,8 +257,50 @@ async def test_sweep_bus_follower_delegated_who1(hass: HomeAssistant, attach_gat
 
     mock_handler.send_paced.assert_awaited_once_with(["*#1*0##"])
     sent_raw = [str(call.args[0]) for call in mock_handler.send_status_request.await_args_list]
-    assert sent_raw == ["*#13**0##", "*#13**15##", "*#13**16##", "*#13**23##", "*#13**24##", "*#1013**1##"]
+    assert sent_raw == ["*#13**15##", "*#13**16##", "*#13**0##", "*#13**23##", "*#13**24##", "*#1013**1##"]
     mock_handler.send.assert_not_called()
+
+
+@pytest.mark.parametrize("model_key", ("L4686SDK", "3559", "088230", ""))
+@pytest.mark.parametrize("force", (False, True))
+async def test_sweep_bus_omits_who13_clock_read_on_l4686sdk_and_unknown(
+    hass: HomeAssistant, attach_gateway, model_key: str, force: bool
+) -> None:
+    """sweep_bus omits *#13**0## on L4686SDK aliases and unidentified gateways even with force=True."""
+    from unittest.mock import AsyncMock
+
+    await async_setup_services(hass)
+
+    mock_handler = MagicMock()
+    mock_handler._model_key = model_key if model_key == "L4686SDK" else ""
+    mock_handler.model = model_key
+    mock_handler.gateway = MagicMock(model_name=model_key, model=model_key, profile=None)
+    mock_handler.config_entry = None
+    mock_handler.is_follower = False
+    mock_handler.delegated_away_whos = set()
+    mock_handler.profile_supports_who = MagicMock(return_value=False)
+    mock_handler.send = AsyncMock()
+    mock_handler.send_status_request = AsyncMock()
+    mock_handler.send_paced = AsyncMock()
+    gw_mac = f"00:03:50:10:86:{len(model_key) + int(force):02x}"
+    attach_gateway(gw_mac, mock_handler)
+
+    await hass.services.async_call(
+        DOMAIN,
+        SERVICE_SWEEP_BUS,
+        {ATTR_GATEWAY: gw_mac, "force": force},
+        blocking=True,
+    )
+
+    sent_raw = [str(call.args[0]) for call in mock_handler.send_status_request.await_args_list]
+    assert "*#13**0##" not in sent_raw
+    assert sent_raw[:5] == [
+        "*#13**15##",
+        "*#13**16##",
+        "*#13**23##",
+        "*#13**24##",
+        "*#1013**1##",
+    ]
 
 
 async def test_sweep_bus_profile_filtering(hass: HomeAssistant, attach_gateway) -> None:
