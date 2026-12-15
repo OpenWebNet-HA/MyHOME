@@ -58,7 +58,7 @@ def test_zigbee_where_regex_constants() -> None:
 
 def test_context_gating_on_string_helpers() -> None:
     """Contextless and SCS strings never classify as ZigBee without address_family='zigbee'."""
-    for sample in ("32818401#9", "012#9", "100#9", "#25#9", "0#9", "0#00#9", "0#01#9"):
+    for sample in ("32818401#9", "112#9", "100#9", "#25#9", "0#9", "0#00#9", "0#01#9"):
         assert is_zigbee_where(sample) is False
         assert is_zigbee_where(sample, address_family="scs") is False
         assert is_zigbee_where(sample, address_family="zigbee") is True
@@ -76,8 +76,25 @@ def test_parse_zigbee_where_and_group_and_is_zigbee_where() -> None:
     assert parse_zigbee_where("32818401#9", address_family="zigbee") == ("328184", "01")
     assert parse_zigbee_where(" 702053501#9 ", address_family="zigbee") == ("7020535", "01")
     assert parse_zigbee_where("100#9", address_family="zigbee") == ("1", "00")
-    assert parse_zigbee_where("012#9", address_family="zigbee") == ("0", "12")
-    for bad_uni in (None, 123, "", "12#9", "12#4#9", "12#4#09", "#25#9", "0#9", "0#00#9", "abc01#9"):
+    assert parse_zigbee_where("429496729501#9", address_family="zigbee") == ("4294967295", "01")
+    for bad_uni in (
+        None,
+        123,
+        "",
+        "12#9",
+        "000#9",
+        "001#9",
+        "012#9",
+        "0004#9",
+        "429496729601#9",
+        "999999999901#9",
+        "12#4#9",
+        "12#4#09",
+        "#25#9",
+        "0#9",
+        "0#00#9",
+        "abc01#9",
+    ):
         assert parse_zigbee_where(bad_uni, address_family="zigbee") is None  # type: ignore[arg-type]
 
     assert parse_zigbee_group_where("#1#9", address_family="zigbee") == 1
@@ -119,15 +136,15 @@ def test_effective_message_where_and_expose_guards() -> None:
     assert effective_message_where(SimpleNamespace(where="")) is None
 
     # normalize_expose_where and expose_message_where
-    assert normalize_expose_where(1, "0004#9", address_family="zigbee") == "0004#9"
-    assert normalize_expose_where(2, "0009#9", address_family="zigbee") == "0009#9"
+    assert normalize_expose_where(1, "0104#9", address_family="zigbee") == "0104#9"
+    assert normalize_expose_where(2, "0109#9", address_family="zigbee") == "0109#9"
     assert normalize_expose_where(1, "0004") == "04"
     assert normalize_expose_where(4, "012#9") == "012#9"
     assert normalize_expose_where(1, "0004#9") == "04#9"
 
     zb_00104 = OWNMessage.parse("*1*1*00104#9##", gateway=zb)
     assert expose_message_where(zb_00104) == "00104#9"
-    assert expose_message_where(SimpleNamespace(who=1, is_zigbee=True, where="0004", where_param=["9"])) == "0004#9"
+    assert expose_message_where(SimpleNamespace(who=1, is_zigbee=True, where="0104", where_param=["9"])) == "0104#9"
     assert expose_message_where(OWNMessage.parse("*1*1*0004#9##")) == "04#9"
     assert expose_message_where(OWNMessage.parse("*4*1*012#9##")) == "012#9"
     assert expose_message_where(OWNMessage.parse("*1*1*#9##", gateway=zb)) == "#9"
@@ -351,9 +368,9 @@ async def test_zigbee_unicast_max_digits_and_scheduler_target_overlap() -> None:
     assert parse_zigbee_where("1234567890101#9", address_family="zigbee") is None
     assert is_zigbee_where("1234567890101#9", address_family="zigbee") is False
 
-    # _normalize_target_where preserves 0004#9 / 0009#9 on ZigBee while keeping SCS 0004 -> 04.
-    assert _normalize_target_where(1, "0004#9") == "0004#9"
-    assert _normalize_target_where(2, "0009#9") == "0009#9"
+    # _normalize_target_where preserves 0104#9 / 0109#9 on ZigBee while keeping SCS 0004 -> 04.
+    assert _normalize_target_where(1, "0104#9") == "0104#9"
+    assert _normalize_target_where(2, "0109#9") == "0109#9"
     assert _normalize_target_where(1, "0004") == "04"
 
     # _wheres_overlap handles ZigBee general (0#9, 0#00#9) and unit-specific (0#01#9) broadcasts.

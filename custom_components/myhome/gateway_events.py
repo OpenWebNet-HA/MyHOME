@@ -49,6 +49,7 @@ from .const import (
 )
 from .cover_translation import movement_translation
 from .gateway_confirm import echo_watchdog_of
+from .myhome_device import gateway_address_family
 from .topology import peer_handles_who
 from .where_grammar import (
     central_report_zone,
@@ -489,13 +490,23 @@ class GatewayEventDispatcher:
                     is_not_dimension = not (isinstance(dim, int) and not isinstance(dim, bool))
 
                     if is_toggle and is_not_dimension:
+                        event_data: dict[str, Any] = {
+                            "message": str(message),
+                            "where": effective_message_where(
+                                message,
+                                address_family=gateway_address_family(self.handler),
+                            ),
+                            "event": "toggle",
+                            "gateway_mac": self.handler.mac,
+                        }
+                        entry_id = getattr(
+                            getattr(self.handler, "config_entry", None), "entry_id", None
+                        )
+                        if isinstance(entry_id, str) and entry_id:
+                            event_data["entry_id"] = entry_id
                         self.hass.bus.async_fire(
                             "myhome_zigbee_light_event",
-                            {
-                                "message": str(message),
-                                "where": effective_message_where(message),
-                                "event": "toggle",
-                            },
+                            event_data,
                         )
 
                     # A dim step (WHAT 30/31) says the light changed, not that it is on (#367).

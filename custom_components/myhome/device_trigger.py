@@ -28,6 +28,7 @@ from .const import (
     CONF_ROTARY_CCW_SLOW,
     CONF_ROTARY_CW_FAST,
     CONF_ROTARY_CW_SLOW,
+    CONF_SERIAL_PORT,
     CONF_SHORT_PRESS,
     CONF_SHORT_RELEASE,
     DOMAIN,
@@ -293,6 +294,30 @@ def _get_cen_family_from_device(device: dr.BaseDeviceEntry) -> str | None:
     return None
 
 
+def _is_zigbee_gateway_device(
+    hass: HomeAssistant, device: dr.AnyDeviceEntry
+) -> bool:
+    """Return True when ``device`` represents a USB/serial OpenZigBee gateway."""
+    entry_id = getattr(device, "config_entry_id", None)
+    if isinstance(entry_id, str) and entry_id:
+        entry = hass.config_entries.async_get_entry(entry_id)
+        if entry is not None:
+            if CONF_SERIAL_PORT in entry.data:
+                return True
+            runtime = getattr(entry, "runtime_data", None)
+            if (
+                getattr(
+                    getattr(runtime, "gateway", None),
+                    "is_zigbee_address_family",
+                    False,
+                )
+                is True
+            ):
+                return True
+    gw_mac = _get_gateway_mac_from_device(device)
+    return isinstance(gw_mac, str) and gw_mac.count(":") == 7
+
+
 async def async_get_triggers(
     hass: HomeAssistant, device_id: str
 ) -> list[dict[str, Any]]:
@@ -311,18 +336,19 @@ async def async_get_triggers(
         _get_cen_family_from_device(device) or "", set()
     )
     triggers = []
-    for trigger_type in TRIGGER_TYPES - unsupported:
-        for subtype in TRIGGER_SUBTYPES:
-            trigger: dict[str, Any] = {
-                CONF_PLATFORM: "device",
-                CONF_DEVICE_ID: device_id,
-                CONF_DOMAIN: DOMAIN,
-                CONF_TYPE: trigger_type,
-                CONF_SUBTYPE: subtype,
-            }
-            if address is not None:
-                trigger[CONF_ADDRESS] = address
-            triggers.append(trigger)
+    if not (address is None and _is_zigbee_gateway_device(hass, device)):
+        for trigger_type in TRIGGER_TYPES - unsupported:
+            for subtype in TRIGGER_SUBTYPES:
+                trigger: dict[str, Any] = {
+                    CONF_PLATFORM: "device",
+                    CONF_DEVICE_ID: device_id,
+                    CONF_DOMAIN: DOMAIN,
+                    CONF_TYPE: trigger_type,
+                    CONF_SUBTYPE: subtype,
+                }
+                if address is not None:
+                    trigger[CONF_ADDRESS] = address
+                triggers.append(trigger)
 
     if address is None:
         for gw_trigger_type in sorted(GATEWAY_TRIGGER_TYPES):

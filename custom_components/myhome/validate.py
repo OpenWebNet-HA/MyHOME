@@ -174,6 +174,7 @@ from .where_grammar import (
     canonical_point_spelling,
     canonical_thermo_zone,
     is_four_zone_central_where,
+    is_zigbee_where,
     parse_thermo_actuator_where,
     parse_who22_zone_where,
     parse_zigbee_group_where,
@@ -346,6 +347,41 @@ class BusInterface(object):
         return "BusInterface(%s, msg=%r)" % ("String", self.msg)
 
 
+def _is_eui64_mac(mac: object) -> bool:
+    """Return True when ``mac`` normalizes to an 8-octet IEEE EUI-64."""
+    formatted = format_mac(mac)
+    return isinstance(formatted, str) and formatted.count(":") == 7
+
+
+def _reject_zigbee_wheres_on_scs_gateway(
+    gateway_mac: str,
+    platforms: Mapping[str, Mapping[str, Mapping[str, typing.Any]]],
+) -> None:
+    """Reject OpenZigBee ``#9`` WHEREs / members inside non-EUI-64 wired SCS gateway blocks."""
+    for platform_devices in platforms.values():
+        for dev_cfg in platform_devices.values():
+            if str(dev_cfg.get(CONF_WHO, "")) not in ("1", "2", "13"):
+                continue
+            where_val = dev_cfg.get(CONF_WHERE)
+            if isinstance(where_val, str) and is_zigbee_where(
+                where_val, address_family="zigbee"
+            ):
+                raise Invalid(
+                    f"OpenZigBee '#9' WHERE '{where_val}' is only valid under an "
+                    f"8-octet EUI-64 ZigBee gateway (got '{gateway_mac}')."
+                )
+            members_val = dev_cfg.get(CONF_MEMBERS)
+            if isinstance(members_val, list):
+                for member in members_val:
+                    if isinstance(member, str) and is_zigbee_where(
+                        member, address_family="zigbee"
+                    ):
+                        raise Invalid(
+                            f"OpenZigBee '#9' member WHERE '{member}' is only valid under an "
+                            f"8-octet EUI-64 ZigBee gateway (got '{gateway_mac}')."
+                        )
+
+
 class MyHomeConfigSchema(Schema):
     def __call__(self, data):  # type: ignore
         data = super().__call__(data)  # type: ignore
@@ -359,6 +395,11 @@ class MyHomeConfigSchema(Schema):
                     _rekeyed_data[gateway_mac][CONF_EXPOSE] = data[gateway][CONF_EXPOSE]
                 elif platform != CONF_MAC:
                     _rekeyed_data[gateway_mac][CONF_PLATFORMS][platform] = data[gateway][platform]
+
+            if not _is_eui64_mac(gateway_mac):
+                _reject_zigbee_wheres_on_scs_gateway(
+                    str(gateway_mac), _rekeyed_data[gateway_mac][CONF_PLATFORMS]
+                )
 
             if (
                 (LIGHT in _rekeyed_data[gateway_mac][CONF_PLATFORMS])

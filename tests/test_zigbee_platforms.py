@@ -342,6 +342,7 @@ async def test_zigbee_what_32_34_39_event_only_in_light_and_dispatcher(
             "message": "*1*32*32818401#9##",
             "where": "32818401#9",
             "event": "toggle",
+            "gateway_mac": EUI64_MAC,
         }
     ]
 
