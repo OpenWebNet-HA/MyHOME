@@ -497,6 +497,11 @@ ALL_ZONE_REQUESTS: dict[str, dict[int, str]] = {
 STARTUP_ALL_ACTUATORS_REQUEST = frozenset(
     {"3488", "F450", "F453", "F453AV", "F454", "F455", "F459", "F460", "F461", "MH200N", "MH201", "MYHOMESERVER1"}
 )
+# Gen B gateways execute ``*#4*0#0*20##`` in Mode 0, stalling ``cmd:`` for ~8 s -> NACK when
+# no zone-0 pump is present (Phase 0.5 MH200N 010108: 8.02 s). Defer it behind critical startup
+# readiness so platforms and status polls unblock immediately while actuator-only discovery
+# still awaits its completion (``wait_for_actuator_sweep``).
+DEFERRED_STARTUP_ALL_ACTUATORS_REQUEST = frozenset({"F453", "F453AV", "MH200N"})
 STARTUP_CENTRAL_STATUS_REQUEST = frozenset({"3488", "F460", "F461", "MYHOMESERVER1"})
 # A zone created from the answers to the sweep's all-actuator request asks for its actuators as
 # it is added (``watch_zone_actuators``). For this long after the sweep sent that request the
@@ -986,6 +991,9 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._recent_ptp: collections.deque[tuple[float, str, str | None]] = self._resync_manager.recent_ptp
         self._sender_stop: asyncio.Event = self._command_pool.sender_stop
         self._initial_discovery_done: asyncio.Event = asyncio.Event()
+        self._actuator_sweep_done: asyncio.Event = asyncio.Event()
+        self._actuator_sweep_done.set()  # No pending actuator read until a discovery starts.
+        self._deferred_actuator_sweep_task: asyncio.Task[None] | None = None
         # Told of every automation (WHO 2) status request sent through this handler, once queued, so that a
         # calibration run can tell the actuator's reply to a request from the motor stopping.
         self.automation_status_listeners: set[Callable[[OWNCommand], None]] = set()
@@ -1859,6 +1867,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         _sync_event_session_trace(self, False)
         self._event_session_ready.clear()
         self._startup_catchup_abort.set()
+        self._cancel_deferred_actuator_sweep()
         if was_connected and self._startup_sweep_in_progress:
             self._startup_sweep_disconnected = True
         lock_resync_task = getattr(self, "_lock_resync_task", None)
@@ -1902,6 +1911,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self.event_connections += 1
         self.connected_since = dt_util.utcnow()
         self._notify_connection_state()
+        self._cancel_deferred_actuator_sweep()
         if self._initial_discovery_done.is_set() or self._startup_sweep_in_progress:
             self._schedule_actuator_lock_resync(startup=False)
         elif not self._awaiting_startup_event_session and (
@@ -1958,6 +1968,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self.is_connected = False
         self._event_runner.is_connected = False
         self._startup_catchup_abort.set()
+        self._cancel_deferred_actuator_sweep()
         self._mark_unavailable(None, auth_refused=True)
         entry = getattr(self, "config_entry", None)
         if entry is None or entry.state is ConfigEntryState.UNLOAD_IN_PROGRESS:
@@ -2240,13 +2251,20 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 return
             await self._wait_for_bus_quiet(self._last_event_frame_at)
 
-    async def send_paced(self, frames: Iterable[str], *, status_request: bool = True) -> list[str]:
+    async def send_paced(
+        self,
+        frames: Iterable[str],
+        *,
+        status_request: bool = True,
+        hold_sweep: bool = True,
+    ) -> list[str]:
         """Send general requests one at a time, each once the bus finished answering the last.
 
         Returns the frames the gateway did not refuse or lose: acknowledged, or written through
-        a sender that tells nothing about the delivery.
+        a sender that tells nothing about the delivery. When ``hold_sweep`` is False, the paced
+        drain runs in the background without blocking ``wait_for_initial_discovery``.
         """
-        epoch = self._begin_sweep()
+        epoch = self._begin_sweep() if hold_sweep else None
         delivered: list[str] = []
         try:
             for frame in frames:
@@ -2254,7 +2272,11 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 if cmd is None:
                     continue
                 written: object = await (self.send_status_request(cmd) if status_request else self.send(cmd))
-                await self._wait_for_write(written, cmd)
+                if hold_sweep:
+                    await self._wait_for_write(written, cmd)
+                else:
+                    # Do not let a queued read escape after the event session disconnected.
+                    await self._await_resync_write(written, cmd)
                 if not isinstance(written, asyncio.Future) or (
                     written.done() and not written.cancelled() and written.exception() is None
                 ):
@@ -2267,7 +2289,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 if getattr(cmd, "who", None) == 4:
                     await self._wait_for_who4_recovery(written)
         finally:
-            self._end_sweep(epoch)
+            if epoch is not None:
+                self._end_sweep(epoch)
         return delivered
 
     def _refused_by_gateway(self, frame: str) -> bool:
@@ -2427,6 +2450,51 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         if clean in ("#0", "0"):
             self._known_central_status = True
 
+    def _note_all_actuators_swept(self) -> None:
+        """Record a completed startup all-actuator sweep and drop redundant queued zone Dim 20 reads."""
+        self._all_actuators_swept_at = time.monotonic()
+        if self.all_zone_request(20) == ALL_ACTUATORS_REQUEST:
+            # The sweep has just asked every actuator: the zones that were waiting for it
+            # with their own actuator request (``watch_zone_actuators``) are served, and a
+            # second burst is not put on the bus (43 actuators on one MyHomeServer1 plant).
+            # Still asked: a zone behind an interface, and an actuator named by a thermo
+            # switch where the zone form is refused, as in ``_send_zone_requests``.
+            own_actuators = self.zone_actuator_request_refused
+            self._zone_requests = {
+                (where, dimension)
+                for where, dimension in self._zone_requests
+                if dimension != 20
+                or BUS_ROUTING in where
+                or (_is_pump_actuator_where(where) and not self.pump_actuator_request_refused)
+                or (own_actuators and not _is_zone_level_where(where))
+            }
+
+    def _cancel_deferred_actuator_sweep(self) -> None:
+        """Withdraw a pending read, even when the task has not started yet."""
+        if (task := self._deferred_actuator_sweep_task) is not None:
+            task.cancel()
+
+    @callback
+    def _finish_actuator_sweep(self, task: asyncio.Task[None]) -> None:
+        """An old task must never release the waiter for its replacement."""
+        if self._deferred_actuator_sweep_task is task:
+            self._deferred_actuator_sweep_task = None
+            self._actuator_sweep_done.set()
+
+    async def _run_deferred_actuator_sweep(self) -> None:
+        """Use the same command queue and reply drain as the critical startup reads."""
+        try:
+            delivered = await self.send_paced([ALL_ACTUATORS_REQUEST], hold_sweep=False)
+            task = asyncio.current_task()
+            if (
+                task is not None and task is self._deferred_actuator_sweep_task and not task.cancelling()
+                and isinstance(delivered, list)
+                and ALL_ACTUATORS_REQUEST in delivered
+            ):
+                self._note_all_actuators_swept()
+        except Exception:
+            LOGGER.exception("%s Deferred actuator sweep failed", self.log_id)
+
     async def initial_discovery(self) -> None:
         """Send the startup sweep that discovers devices missing from the config."""
         if self.zigbee_inventory is not None:
@@ -2439,37 +2507,44 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 self._initial_discovery_done.set()
             self.zigbee_inventory.schedule_background_refresh()
             return
+        self._cancel_deferred_actuator_sweep()
+        self._deferred_actuator_sweep_task = None  # Disown the cancelled task's done callback.
+        self._actuator_sweep_done.clear()
+        self._initial_discovery_done.clear()
+        self._all_actuators_swept_at = 0.0
         self._startup_reapplied_keys.clear()
         try:
             await self._run_startup_lock_reapply()
             frames = self._discovery_frames()
+            defer_actuators = (
+                self._model_key in DEFERRED_STARTUP_ALL_ACTUATORS_REQUEST
+                and ALL_ACTUATORS_REQUEST in frames
+            )
+            if defer_actuators:
+                frames = [frame for frame in frames if frame != ALL_ACTUATORS_REQUEST]
             self._startup_sweep_in_progress = True
             delivered = await self.send_paced(frames)
             # Only a request the gateway took counts as asked: after a refused or lost one the
             # zones' own actuator requests still go out.
-            swept = isinstance(delivered, list) and ALL_ACTUATORS_REQUEST in delivered
-            if swept:
-                self._all_actuators_swept_at = time.monotonic()
+            if isinstance(delivered, list) and ALL_ACTUATORS_REQUEST in delivered:
+                self._note_all_actuators_swept()
             if isinstance(delivered, list) and CENTRAL_STATUS_REQUEST in delivered:
                 self._central_status_swept_at = time.monotonic()
-            if swept and self.all_zone_request(20) == ALL_ACTUATORS_REQUEST:
-                # The sweep has just asked every actuator: the zones that were waiting for it
-                # with their own actuator request (``watch_zone_actuators``) are served, and a
-                # second burst is not put on the bus (43 actuators on one MyHomeServer1 plant).
-                # Still asked: a zone behind an interface, and an actuator named by a thermo
-                # switch where the zone form is refused, as in ``_send_zone_requests``.
-                own_actuators = self.zone_actuator_request_refused
-                self._zone_requests = {
-                    (where, dimension)
-                    for where, dimension in self._zone_requests
-                    if dimension != 20
-                    or BUS_ROUTING in where
-                    or (_is_pump_actuator_where(where) and not self.pump_actuator_request_refused)
-                    or (own_actuators and not _is_zone_level_where(where))
-                }
+            if defer_actuators and not self._sender_stop.is_set() and not self._startup_catchup_abort.is_set():
+                run = self._run_deferred_actuator_sweep()
+                task: object = self.hass.async_create_background_task(
+                    run, name=f"myhome_{self.mac}_actuator_sweep", eager_start=False
+                )
+                if isinstance(task, asyncio.Task):
+                    self._deferred_actuator_sweep_task = task
+                    task.add_done_callback(self._finish_actuator_sweep)
+                else:
+                    run.close()  # a hass double that schedules nothing
         finally:
             self._startup_sweep_in_progress = False
             self._startup_sweep_disconnected = False
+            if self._deferred_actuator_sweep_task is None:
+                self._actuator_sweep_done.set()
             self._initial_discovery_done.set()
         runtime = getattr(self.config_entry, "runtime_data", None)
         expose_mgr = getattr(runtime, "expose_manager", None)
@@ -2808,7 +2883,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         )
 
     async def _await_resync_write(self, written: Any, message: OWNCommand) -> None:
-        """Wait for a lock-resync frame to finish on the wire, withdrawing it if cancelled."""
+        """Wait for a resync frame to finish on the wire, withdrawing it if cancelled."""
         try:
             await self._wait_for_write(written, message)
         except asyncio.CancelledError:
@@ -2931,6 +3006,21 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         except TimeoutError:
             LOGGER.debug("%s Timed out waiting for initial discovery", self.log_id)
 
+    async def wait_for_actuator_sweep(self, timeout: float | None = None) -> None:
+        """Wait until critical initial discovery AND any deferred startup actuator sweep finish."""
+        if timeout is None:
+            # Include startup, a queued write and all post-timeout WHO 4 drain windows.
+            timeout = (len(DISCOVERY_REQUESTS) + 1) * (PACED_WRITE_TIMEOUT + BUS_QUIET_CAP)
+            timeout += WHO4_RECOVERY_QUIET_WINDOWS * BUS_QUIET_CAP
+        try:
+            async with asyncio.timeout(timeout):
+                await self.wait_for_initial_discovery()
+                # A restart may clear the event again before a woken waiter runs.
+                while not self._actuator_sweep_done.is_set():
+                    await self._actuator_sweep_done.wait()
+        except TimeoutError:
+            LOGGER.debug("%s Timed out waiting for startup actuator sweep", self.log_id)
+
     async def close_listener(self) -> bool:
         """Close event listener and cancel pending actions."""
         LOGGER.info("%s Closing event listener", self.log_id)
@@ -2948,6 +3038,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         if self._central_status_task is not None:
             self._central_status_task.cancel()
             self._central_status_task = None
+        pending_actuators = self._deferred_actuator_sweep_task
+        self._cancel_deferred_actuator_sweep()
         lock_resync_task = getattr(self, "_lock_resync_task", None)
         if lock_resync_task is not None:
             lock_resync_task.cancel()
@@ -2973,6 +3065,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._active_sweeps = 0
         self._sweep_epoch += 1
         self._sweep_idle.set()
+        self._actuator_sweep_done.set()
         self._initial_discovery_done.set()
         if self.is_standby:
             primary = self._get_primary_gateway()
@@ -2991,6 +3084,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             self.zigbee_inventory.cancel()
         self._event_runner.close()
         self._command_pool.close()
+        if pending_actuators is not None:
+            await asyncio.wait({pending_actuators})
         if (recorder := trace_recorder_of(self)) is not None:
             await recorder.async_suspend()
         if self.serial_runtime is not None:

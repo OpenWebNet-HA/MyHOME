@@ -22,6 +22,7 @@ from custom_components.myhome import climate
 from custom_components.myhome.climate import MyHOMEClimate
 from custom_components.myhome.const import DOMAIN
 from custom_components.myhome.gateway import (
+    ALL_ACTUATORS_REQUEST,
     CENTRAL_STATUS_REQUEST,
     STARTUP_CENTRAL_STATUS_REQUEST,
     MyHOMEGatewayHandler,
@@ -669,7 +670,7 @@ async def test_f06_known_central_status_inserted_once_ahead_of_sweep(hass: HomeA
         )
         entry.add_to_hass(hass)
         gw = MyHOMEGatewayHandler(hass, entry)
-        gw.send_paced = AsyncMock(side_effect=lambda frames: list(frames))  # type: ignore[method-assign]
+        gw.send_paced = AsyncMock(side_effect=lambda frames, *, hold_sweep=True: list(frames))  # type: ignore[method-assign]
         return gw
 
     # 1. F459 without known #0: does NOT send *#4*#0##
@@ -708,7 +709,13 @@ async def test_f06_known_central_status_inserted_once_ahead_of_sweep(hass: HomeA
     )
     await climate.async_setup_entry(hass, entry, entities.extend)
     await gw_saved.initial_discovery()
-    assert gw_saved.send_paced.await_args.args[0][0] == CENTRAL_STATUS_REQUEST
+    await gw_saved.wait_for_actuator_sweep()
+    critical, deferred = gw_saved.send_paced.await_args_list
+    assert critical.args[0][0] == CENTRAL_STATUS_REQUEST
+    assert critical.args[0].count(CENTRAL_STATUS_REQUEST) == 1
+    assert ALL_ACTUATORS_REQUEST not in critical.args[0]
+    assert deferred.args == ([ALL_ACTUATORS_REQUEST],)
+    assert deferred.kwargs == {"hold_sweep": False}
 
     # 3. F461 (already in STARTUP_CENTRAL_STATUS_REQUEST) deduplicates *#4*#0## at position 0
     gw_f461 = _make_handler("F461")

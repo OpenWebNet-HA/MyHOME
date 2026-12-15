@@ -249,8 +249,8 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             entity_name=cfg.get(CONF_ENTITY_NAME),
             inverted=resolve_binary_sensor_inverted(config_entry, "25", where, cfg),
             device_class=device_class or BinarySensorDeviceClass.OPENING,
-            manufacturer=cfg.get(CONF_MANUFACTURER, "BTicino"),
-            model=cfg.get(CONF_DEVICE_MODEL, model),
+            manufacturer=cfg.get(CONF_MANUFACTURER) or "BTicino",
+            model=cfg.get(CONF_DEVICE_MODEL) or model,
             gateway=gateway,
         )
         if ctx.registry_entry is not None:
@@ -282,8 +282,8 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             entity_name=cfg.get(CONF_ENTITY_NAME),
             inverted=resolve_binary_sensor_inverted(config_entry, "9", where, cfg),
             device_class=device_class,
-            manufacturer=cfg.get(CONF_MANUFACTURER, "BTicino"),
-            model=cfg.get(CONF_DEVICE_MODEL, "Auxiliary Channel"),
+            manufacturer=cfg.get(CONF_MANUFACTURER) or "BTicino",
+            model=cfg.get(CONF_DEVICE_MODEL) or "Auxiliary Channel",
             gateway=gateway,
         )
         if ctx.registry_entry is not None:
@@ -331,7 +331,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             inverted=cfg.get(CONF_INVERTED, False),
             device_class=BinarySensorDeviceClass.MOTION,
             manufacturer=cfg.get(CONF_MANUFACTURER) or default_mfg,
-            model=cfg.get(CONF_DEVICE_MODEL, "Motion Sensor"),
+            model=cfg.get(CONF_DEVICE_MODEL) or "Motion Sensor",
             gateway=gateway,
         )
         if ctx.registry_entry is not None:

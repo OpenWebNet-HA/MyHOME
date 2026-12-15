@@ -544,7 +544,9 @@ async def async_setup_entry(
             device_id = ctx.config_id or ctx.key
             common: dict[str, Any] = dict(
                 hass=hass, device_id=device_id, who=cfg[CONF_WHO], where=cfg[CONF_WHERE], name=cfg[CONF_NAME],
-                manufacturer=cfg[CONF_MANUFACTURER], model=cfg[CONF_DEVICE_MODEL], gateway=gateway,
+                manufacturer=cfg.get(CONF_MANUFACTURER) or "BTicino",
+                model=cfg.get(CONF_DEVICE_MODEL) or ("Power Meter" if dev_class == SensorDeviceClass.POWER else "Energy Meter"),
+                gateway=gateway,
             )
             measurements = list(cfg[CONF_ENTITIES].keys())
             sensors: list[MyHOMEEntity] = []
@@ -637,8 +639,9 @@ async def async_setup_entry(
                 return None
             return MyHOMEIlluminanceSensor(
                 hass=hass, device_id=ctx.config_id or ctx.key, who=cfg[CONF_WHO], where=ctx.address.key,
-                name=cfg[CONF_NAME], device_class=SensorDeviceClass.ILLUMINANCE, manufacturer=cfg[CONF_MANUFACTURER],
-                model=cfg[CONF_DEVICE_MODEL], gateway=gateway,
+                name=cfg[CONF_NAME], device_class=SensorDeviceClass.ILLUMINANCE,
+                manufacturer=cfg.get(CONF_MANUFACTURER) or "BTicino",
+                model=cfg.get(CONF_DEVICE_MODEL) or "Light Sensor", gateway=gateway,
             )
         where = ctx.address.key
         clean = where.split("-")[-1]
@@ -756,8 +759,9 @@ async def async_setup_entry(
             dev_id = f"4-{canon_key}" if raw_dev_id.startswith("4-") else raw_dev_id
             sensor = MyHOMETemperatureSensor(
                 hass=hass, device_id=dev_id, who=cfg[CONF_WHO], where=canon_key,
-                name=cfg[CONF_NAME], device_class=SensorDeviceClass.TEMPERATURE, manufacturer=cfg[CONF_MANUFACTURER],
-                model=cfg[CONF_DEVICE_MODEL], gateway=gateway,
+                name=cfg[CONF_NAME], device_class=SensorDeviceClass.TEMPERATURE,
+                manufacturer=cfg.get(CONF_MANUFACTURER) or "BTicino",
+                model=cfg.get(CONF_DEVICE_MODEL) or "Temperature Probe", gateway=gateway,
             )
             _apply_legacy_compat_name(sensor, reg_obj)
             return sensor

@@ -57,8 +57,8 @@ async def async_setup_entry(
         name = str(name_val) if name_val else f"Alarm {ctx.address.clean_where}"
         raw_entity_name = cfg.get(CONF_ENTITY_NAME)
         entity_name = str(raw_entity_name) if raw_entity_name is not None else None
-        manufacturer = str(cfg.get(CONF_MANUFACTURER, "BTicino"))
-        model = str(cfg.get(CONF_DEVICE_MODEL, "Burglar Alarm"))
+        manufacturer = str(cfg.get(CONF_MANUFACTURER) or "BTicino")
+        model = str(cfg.get(CONF_DEVICE_MODEL) or "Burglar Alarm")
         return MyHOMEAlarmControlPanel(
             hass=hass,
             name=name,

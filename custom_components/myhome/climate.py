@@ -353,10 +353,15 @@ async def async_setup_entry(
         """The entity of one zone or central unit, from its ``myhome.yaml`` entry where it has one."""
         where, interface = ctx.address.where, ctx.address.interface
         clean_where = where.removeprefix("4-")
+        device_id = ctx.key
+        if clean_where == "0":
+            clean_where = "#0"
+            where = "#0"
+            device_id = f"#0{BUS_ROUTING}{interface}" if interface else "#0"
         master_zone = four_zone_central_zone(clean_where)
         zone = master_zone.zfill(2) if master_zone is not None else zone_number(where)
         suffix = f"{zone}I{interface}" if interface else zone
-        is_central = clean_where in ("0", "#0") or is_four_zone_central_where(clean_where) or (
+        is_central = clean_where == "#0" or is_four_zone_central_where(clean_where) or (
             ctx.source != "bus" and bool(cfg.get(CONF_CENTRAL, False))
         )
         # One default name whatever the source: a central unit found on the bus was "Climate
@@ -374,7 +379,7 @@ async def async_setup_entry(
         )
         entity = MyHOMEClimate(
             hass=hass,
-            device_id=ctx.key,
+            device_id=device_id,
             who=ctx.who,
             where=where,
             interface=interface,
@@ -400,8 +405,8 @@ async def async_setup_entry(
                 (master := four_zone_central_zone(clean_where)) is not None
                 and not zones._has_separate_master_zone(master, interface)
             ),
-            manufacturer=cfg.get(CONF_MANUFACTURER, "BTicino"),
-            model=cfg.get(CONF_DEVICE_MODEL, default_model),
+            manufacturer=cfg.get(CONF_MANUFACTURER) or "BTicino",
+            model=cfg.get(CONF_DEVICE_MODEL) or default_model,
             gateway=gateway,
         )
         return entity

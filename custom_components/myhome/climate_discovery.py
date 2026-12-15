@@ -63,6 +63,7 @@ from .expose import is_exposed_on_bus
 from .gateway_events import ambiguous_central_report
 from .migrate import can_remove_entry_device
 from .myhome_device import MyHOMEEntity
+from .topology import defined_callable
 from .where_grammar import (
     canonical_central_zone,
     canonical_thermo_zone,
@@ -136,6 +137,10 @@ _SAVED_CENTRAL_DOUBLED = re.compile(
     r"|(#0(?:#[1-9]\d?)?)(#4#\d)"
     r")"
 )
+# Climate entity saved under bare zone 0 (``zone: "0"`` without ``central: true``):
+# ``<mac>-4-0`` / ``<mac>-4-0#4#II`` -> canonical ``<mac>-4-#0`` (#F-16(3)).
+# ``00`` is broadcast WHERE and stays pruned by ``duplicate`` / ``is_broadcast_where``.
+_SAVED_CENTRAL_ZERO = re.compile(r"#?0(?:#4#(?:0?[0-9]|1[0-5]))?")
 _ACTUATOR_OUTPUT_SUFFIX_RE = re.compile(
     r"^4-([1-9][0-9]?)#[1-9](?:#4#(0?[0-9]|1[0-5]))?-output-level$",
     re.ASCII,
@@ -1037,7 +1042,7 @@ class ZoneDiscovery:
         return False
 
     def correct_saved_central_address(self) -> None:
-        """Give a central unit that 2.0.0 saved as ``#0#0`` its address ``#0`` back.
+        """Give a central unit saved as ``0`` or ``#0#0`` its address ``#0`` back.
 
         ``zone: "0"`` with ``central: true`` was filed under ``#0#0`` (``#0#0#4#II`` behind an
         interface), an address the WHERE table does not have (WHO 4 PDF p. 6: ``#0`` Central
@@ -1053,43 +1058,71 @@ class ZoneDiscovery:
         except Exception:  # registry not loaded in some harnesses (as ``PlatformDiscovery.registry_entries``)
             return
         configured = {Address.from_config(key, cfg).key for key, cfg in self._configured.items() if isinstance(cfg, dict)}
-        for entry in entries:
-            match = _SAVED_CENTRAL_DOUBLED.fullmatch(str(entry.unique_id))
-            if entry.domain != Platform.CLIMATE or match is None:
+        mac = str(self._gateway.mac)
+        # Normalize a saved #0's MAC before folding bare zero into it, in either registry order.
+        climates = (e for e in entries if e.domain == Platform.CLIMATE and e.platform == DOMAIN)
+        for entry in sorted(climates, key=lambda e: not e.unique_id.rpartition("-4-")[2].startswith("#0")):
+            uid = entry.unique_id
+            prefix, _, raw_addr = uid.rpartition("-4-")
+            if dr.format_mac(prefix) != dr.format_mac(mac):
                 continue
-            prefix = match[1]
-            raw_addr = f"{match[2]}{match[3]}" if match[2] is not None else f"{match[4]}{match[5]}"
-            if raw_addr in configured:
+            if not _SAVED_CENTRAL_ZERO.fullmatch(raw_addr) and (
+                raw_addr in configured or not _SAVED_CENTRAL_DOUBLED.fullmatch(uid)
+            ):
                 continue
             fixed_addr = canonical_central_zone(raw_addr)
-            corrected = f"{prefix}{fixed_addr}"
-            if corrected == str(entry.unique_id):
+            corrected = f"{mac}-4-{fixed_addr}"
+            if corrected == uid:
                 continue
             kept = registry.async_get_entity_id(entry.domain, entry.platform, corrected)
-            if kept and kept != entry.entity_id:
-                removed_device_id = entry.device_id
-                self._hand_over_device_settings(removed_device_id, getattr(registry.async_get(kept), "device_id", None))
+            kept_entry = registry.async_get(kept) if kept else None
+            if kept_entry is not None and kept_entry.config_entry_id != self._config_entry.entry_id:
+                continue
+            devices = dr.async_get(self._hass)
+            target = devices.async_get_device_by_identifier(
+                (DOMAIN, corrected), config_entry_id=self._config_entry.entry_id
+            )
+            target_id = target.id if target else kept_entry.device_id if kept_entry else None
+            updates: dict[str, Any] = {}
+            if kept_entry is not None:
+                for field in ("name", "icon", "area_id", "disabled_by", "hidden_by"):
+                    value = getattr(entry, field)
+                    if value and not getattr(kept_entry, field):
+                        updates[field] = value
+                # HA seeds new entries with a computed name, not a user alias.
+                if any(isinstance(alias, str) for alias in entry.aliases) and not any(
+                    isinstance(alias, str) for alias in kept_entry.aliases
+                ):
+                    updates["aliases"] = entry.aliases
+            else:
+                updates["new_unique_id"] = corrected
+            if target_id is None:
+                target_id = self._move_device_identifier(entry.device_id, uid, corrected)
+            elif target_id != entry.device_id:
+                self._hand_over_device_settings(entry.device_id, target_id)
+            survivor = kept_entry or entry
+            # For a bare zero, a device can already own #0 even before its entity is restored.
+            if target_id and target_id != survivor.device_id and (not survivor.device_id or raw_addr.startswith("0")):
+                updates["device_id"] = target_id
+            if updates:
+                registry.async_update_entity(survivor.entity_id, **updates)
+            if kept_entry is not None:
                 registry.async_remove(entry.entity_id)
-                if removed_device_id:
-                    devices = dr.async_get(self._hass)
-                    removed_dev = devices.async_get(removed_device_id)
-                    if can_remove_entry_device(
-                        removed_dev, self._config_entry.entry_id
-                    ) and not er.async_entries_for_device(
-                        registry, removed_device_id, include_disabled_entities=True
-                    ):
-                        devices.async_remove_device(removed_device_id)
                 LOGGER.info(
                     "climate: %s was saved as central unit %s next to the central unit %s; removed",
                     entry.entity_id, raw_addr, fixed_addr,
                 )
             else:
-                registry.async_update_entity(entry.entity_id, new_unique_id=corrected)
-                self._move_device_identifier(entry.device_id, str(entry.unique_id), corrected)
                 LOGGER.info(
                     "climate: %s was saved as central unit %s; it is the central unit %s",
                     entry.entity_id, raw_addr, fixed_addr,
                 )
+            if entry.device_id and can_remove_entry_device(
+                devices.async_get(entry.device_id), self._config_entry.entry_id
+            ) and not er.async_entries_for_device(
+                registry, entry.device_id, include_disabled_entities=True
+            ):
+                devices.async_remove_device(entry.device_id)
 
     def _hand_over_device_settings(self, removed_id: str | None, kept_id: str | None) -> None:
         """The name and the area the user gave a removed central unit go to the one that stays.
@@ -1106,19 +1139,23 @@ class ZoneDiscovery:
         if removed.area_id and not kept.area_id:
             devices.async_update_device(kept.id, area_id=removed.area_id)
 
-    def _move_device_identifier(self, device_id: str | None, old: str, new: str) -> None:
-        """The device of a renamed entity follows it: its name, area and settings stay with the entity.
-
-        A device is identified by the unique id of its entity (``MyHOMEEntity``). Left as it is
-        where the entity has no device, or another device already holds the new identifier.
-        """
+    def _move_device_identifier(self, device_id: str | None, old: str, new: str) -> str | None:
+        """Keep the original device and settings even if its MAC spelling differs from the entity's."""
         devices = dr.async_get(self._hass)
         device = devices.async_get(device_id) if device_id else None
-        if device is None or (DOMAIN, old) not in device.identifiers:
-            return
-        if any((DOMAIN, new) in other.identifiers for other in dr.async_entries_for_config_entry(devices, self._config_entry.entry_id)):
-            return
-        devices.async_update_device(device.id, new_identifiers=(set(device.identifiers) - {(DOMAIN, old)}) | {(DOMAIN, new)})
+        if device is None or not can_remove_entry_device(device, self._config_entry.entry_id):
+            return None
+        mac, _, address = old.rpartition("-4-")
+        matching = {
+            (domain, identifier)
+            for domain, identifier in device.identifiers
+            if domain == DOMAIN and identifier.endswith(f"-4-{address}")
+            and dr.format_mac(identifier.rpartition("-4-")[0]) == dr.format_mac(mac)
+        }
+        if not matching:
+            return None
+        devices.async_update_device(device.id, new_identifiers=(set(device.identifiers) - matching) | {(DOMAIN, new)})
+        return device.id
 
     def duplicate(self, entry: er.RegistryEntry, ctx: DeviceContext) -> bool:
         """Whether a registry entry is not a zone of its own and is removed."""
@@ -1221,7 +1258,11 @@ class ZoneDiscovery:
         interface, and a zone that has a thermo switch configured.
         """
         gateway = self._gateway
-        await gateway.wait_for_initial_discovery()
+        wait_actuators = defined_callable(gateway, "wait_for_actuator_sweep")
+        if wait_actuators is not None:
+            await wait_actuators()
+        else:
+            await gateway.wait_for_initial_discovery()
         if getattr(gateway, "asks_every_actuator_at_start", False) is not True:
             # Only where the sweep asks every actuator in place of the general request the
             # firmware drops. Where that request is forwarded every thermostat has answered it,

@@ -277,25 +277,27 @@ async def test_discovery_skips_unsupported_who(gateway_handler, fast_bus_pacing)
     not _OWND_MH200N_HAS_SOUND,
     reason="installed OWNd omits WHO 16 from MH200N (OWNd#63)",
 )
-async def test_discovery_asks_an_mh200n_for_its_amplifiers(gateway_handler, fast_bus_pacing):
+async def test_discovery_asks_an_mh200n_for_its_amplifiers(hass, mock_config_entry, fast_bus_pacing):
     """A live MH200N answers *#16*0*5## with every amplifier and source (OWNd#63), and its energy meter (OWNd 184)."""
+    gateway_handler = MyHOMEGatewayHandler(hass, mock_config_entry)
     gateway_handler.gateway.profile = get_gateway_profile("MH200N")
     await gateway_handler.initial_discovery()
+    await gateway_handler.wait_for_actuator_sweep()
 
     queued = []
     while not gateway_handler.send_buffer.empty():
         queued.append(str(gateway_handler.send_buffer.get_nowait()["message"]))
     # Gen B MH200N *#4*0## polls non-existent zone 0 (findings/bt-termo.md QUIRK-15),
     # so the sweep omits *#4*0## and sends the oracle-verified all-actuators read *#4*0#0*20##
-    # while still querying lighting, covers, sound, and energy.
+    # after the critical lighting, cover, alarm, sound and energy reads.
     assert queued == [
         "*#1*0##",
         "*#2*0##",
-        "*#4*0#0*20##",
         "*#5*0##",
         "*#16*0*5##",
         "*#18*51*51##",
         "*#18*51*113##",
+        "*#4*0#0*20##",
     ]
 
 

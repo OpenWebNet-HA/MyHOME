@@ -172,7 +172,7 @@ async def async_setup_entry(
             else "BTicino"
         )
         manufacturer = str(cfg.get(CONF_MANUFACTURER) or default_mfg)
-        model = str(cfg.get(CONF_DEVICE_MODEL, "Switch / Relay"))
+        model = str(cfg.get(CONF_DEVICE_MODEL) or "Switch / Relay")
         return MyHOMESwitch(
             hass=hass,
             name=name,
@@ -541,8 +541,8 @@ async def async_setup_entry(
             where=bs_addr.key,
             device_id=str(dev_id),
             name=str(bs_cfg.get(CONF_NAME) or default_name),
-            manufacturer=str(bs_cfg.get(CONF_MANUFACTURER, "BTicino")),
-            model=str(bs_cfg.get(CONF_DEVICE_MODEL, default_model)),
+            manufacturer=str(bs_cfg.get(CONF_MANUFACTURER) or "BTicino"),
+            model=str(bs_cfg.get(CONF_DEVICE_MODEL) or default_model),
             cfg=bs_cfg,
         )
         if inv is None:
