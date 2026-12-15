@@ -52,7 +52,7 @@ from .media_player_announce import (
     async_register_announce_audio_view,
 )
 from .migrate import migrate_entry_and_registries, prune_stale_devices
-from .panel import async_remove_panel_if_last_entry, async_setup_panel
+from .panel import async_remove_panel_if_last_entry, async_setup_panel, panel_gateway_url
 from .services import async_setup_services
 from .thermo_switch import load_thermo_switch_subentries
 from .topology import async_check_primary_links, entry_for_mac, entry_primary_mac
@@ -420,6 +420,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyHOMEConfigEntry) -> bo
             model=gateway.model,
             sw_version=_fw,
             serial_number=gateway.mac or None,
+            configuration_url=panel_gateway_url(entry.entry_id),
         )
 
         gateway.device_registry_id = gateway_device_entry.id

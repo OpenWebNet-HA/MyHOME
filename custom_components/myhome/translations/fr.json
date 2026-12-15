@@ -1383,15 +1383,6 @@
       "unlock": {
         "name": "Déverrouiller"
       },
-      "calibrate_travel_time": {
-        "name": "Calibrer le temps de course"
-      },
-      "calibrate_travel_time_unit": {
-        "name": "Calibrer le temps de course (Unité {unit})"
-      },
-      "calibrate_all_covers": {
-        "name": "Calibrer tous les ouvrants"
-      },
       "tuner_seek_up": {
         "name": "Recherche avant"
       },

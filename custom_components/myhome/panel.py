@@ -11,6 +11,7 @@ import hashlib
 import re
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import urlencode
 
 import voluptuous as vol
 from homeassistant.components import frontend, panel_custom, websocket_api
@@ -57,6 +58,34 @@ CONF_SHOW_SIDEBAR = "show_sidebar"
 _ZIGBEE_COMPANION_SUFFIX_RE = re.compile(
     r"-(?:calibrate|min_position_delta|invert|disable|enable|motion|illuminance)$"
 )
+
+
+def panel_gateway_path(entry_id: str) -> str:
+    """Return the relative MyHOME panel path for a gateway overview."""
+    return f"/{PANEL_URL}?{urlencode({'entry_id': entry_id})}"
+
+
+def panel_gateway_url(entry_id: str) -> str:
+    """Return the homeassistant:// configuration_url for a gateway overview."""
+    return f"homeassistant://{PANEL_URL}?{urlencode({'entry_id': entry_id})}"
+
+
+def panel_calibration_url(entry_id: str) -> str:
+    """Return the homeassistant:// configuration_url for a gateway's Calibration tab."""
+    query = urlencode({"entry_id": entry_id, "tab": "calibration"})
+    return f"homeassistant://{PANEL_URL}?{query}"
+
+
+def panel_cover_calibration_path(entry_id: str, cover_entity_id: str) -> str:
+    """Return the relative MyHOME panel path for one cover's Calibration view."""
+    query = urlencode({"entry_id": entry_id, "tab": "calibration", "cover": cover_entity_id})
+    return f"/{PANEL_URL}?{query}"
+
+
+def panel_cover_calibration_url(entry_id: str, cover_entity_id: str) -> str:
+    """Return the homeassistant:// configuration_url for one cover's Calibration view."""
+    query = urlencode({"entry_id": entry_id, "tab": "calibration", "cover": cover_entity_id})
+    return f"homeassistant://{PANEL_URL}?{query}"
 
 
 class PanelPreferences:

@@ -201,6 +201,7 @@ class MyHOMEScopeCover(MyHOMECover):
         self._run_timeout_direction: str | None = None
         super().__init__(*args, **kwargs)
         self.scope = scope
+        self._refresh_device_info()
         self._attr_extra_state_attributes["scope"] = scope.kind
         self._unsub_members: CALLBACK_TYPE | None = None
         self._pulse_followers: list[MyHOMECover] = []

@@ -15,7 +15,6 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.myhome import button, cover, light
 from custom_components.myhome.button import (
-    CalibrateCoverButtonEntity,
     DisableCommandButtonEntity,
     EnableCommandButtonEntity,
     _valid_device_address,
@@ -156,13 +155,13 @@ def test_myhome_device_groups_zigbee_units_and_reads_inventory_model(hass: HomeA
         manufacturer="Legrand",
         model="Shutter / Cover",
         gateway=gw_no_inv,
-        translation_key="calibrate_travel_time",
+        translation_key="lock",
     )
     assert btn_like.device_info is not None
     btn_like_info = device_info_to_dict(btn_like.device_info)
     assert btn_like_info["identifiers"] == {(DOMAIN, f"{EUI64_MAC}-zigbee-700001")}
     assert btn_like_info["model"] == "Shutter / Cover"
-    assert btn_like.translation_key == "calibrate_travel_time"
+    assert btn_like.translation_key == "lock"
 
     # SCS gateway never treats 012#9 as ZigBee.
     scs_gw = SimpleNamespace(
@@ -496,23 +495,26 @@ async def test_zigbee_buttons_keep_cover_calibration_and_skip_who14_locks(
     }
     attach_runtime(hass, entry, EUI64_MAC, gw)
 
+    old_cal = reg.async_get_or_create(
+        "button",
+        DOMAIN,
+        f"{EUI64_MAC}-2-32818401#9-calibrate",
+        config_entry=entry,
+        device_id=zb_dev.id,
+    )
+
     added: list[object] = []
     await button.async_setup_entry(hass, entry, added.extend)  # frenck-ignore: FRENCK-TST-01 - platform unit test capturing async_add_entities
 
-    cal_btns = [e for e in added if isinstance(e, CalibrateCoverButtonEntity)]
     lock_btns = [
         e
         for e in added
         if isinstance(e, (DisableCommandButtonEntity, EnableCommandButtonEntity))
     ]
-    assert len(cal_btns) == 1
-    assert cal_btns[0].unique_id == f"{EUI64_MAC}-2-32818401#9-calibrate"
-    assert cal_btns[0].device_info is not None
-    assert device_info_to_dict(cal_btns[0].device_info)["identifiers"] == {
-        (DOMAIN, f"{EUI64_MAC}-zigbee-328184")
-    }
-    assert cal_btns[0].translation_key == "calibrate_travel_time"
+    assert added == []
     assert lock_btns == []
+    assert reg.async_get(old_cal.entity_id) is None
+    assert dev_reg.async_get(zb_dev.id) is not None
 
 
 async def test_zigbee_dimmer_curve_900ms_debounce_1pct_status_and_dynamic_promotion(

@@ -431,7 +431,7 @@ async def test_wired_scs_light_cover_and_companion_buttons_delete_and_rediscover
     )
     assert (
         ent_reg.async_get_entity_id("button", DOMAIN, f"{gw.mac}-2-21-calibrate")
-        is not None
+        is None
     )
 
     light_dev = _find_entry_device(
@@ -442,6 +442,9 @@ async def test_wired_scs_light_cover_and_companion_buttons_delete_and_rediscover
     )
     assert light_dev is not None
     assert cover_dev is not None
+    assert cover_dev.configuration_url == (
+        f"homeassistant://myhome?entry_id={entry.entry_id}&tab=calibration&cover=cover.cover_21"
+    )
 
     # Delete both wired devices in HA UI
     assert await async_remove_config_entry_device(hass, entry, light_dev) is True
@@ -453,7 +456,7 @@ async def test_wired_scs_light_cover_and_companion_buttons_delete_and_rediscover
     assert ent_reg.async_get_entity_id("light", DOMAIN, f"{gw.mac}-1-12") is None
     assert ent_reg.async_get_entity_id("button", DOMAIN, f"{gw.mac}-1-12-disable") is None
     assert ent_reg.async_get_entity_id("cover", DOMAIN, f"{gw.mac}-2-21") is None
-    assert ent_reg.async_get_entity_id("button", DOMAIN, f"{gw.mac}-2-21-calibrate") is None
+    assert ent_reg.async_get_entity_id("button", DOMAIN, f"{gw.mac}-2-21-disable") is None
 
     # Subsequent bus frames / Sweep Bus replies immediately re-discover actuators + buttons
     async_dispatcher_send(
@@ -476,7 +479,8 @@ async def test_wired_scs_light_cover_and_companion_buttons_delete_and_rediscover
         ent_reg.async_get_entity_id("button", DOMAIN, f"{gw.mac}-1-12-enable")
         is not None
     )
-    assert ent_reg.async_get_entity_id("cover", DOMAIN, f"{gw.mac}-2-21") is not None
+    re_cover = ent_reg.async_get_entity_id("cover", DOMAIN, f"{gw.mac}-2-21")
+    assert re_cover is not None
     assert (
         ent_reg.async_get_entity_id("button", DOMAIN, f"{gw.mac}-2-21-disable")
         is not None
@@ -487,7 +491,14 @@ async def test_wired_scs_light_cover_and_companion_buttons_delete_and_rediscover
     )
     assert (
         ent_reg.async_get_entity_id("button", DOMAIN, f"{gw.mac}-2-21-calibrate")
-        is not None
+        is None
+    )
+    re_cover_dev = _find_entry_device(
+        dev_reg, entry.entry_id, (DOMAIN, f"{gw.mac}-2-21")
+    )
+    assert re_cover_dev is not None
+    assert re_cover_dev.configuration_url == (
+        f"homeassistant://myhome?entry_id={entry.entry_id}&tab=calibration&cover={re_cover}"
     )
 
     assert await hass.config_entries.async_unload(entry.entry_id) is True

@@ -20,6 +20,7 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant, State, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.entity_component import DATA_INSTANCES
@@ -214,16 +215,19 @@ async def test_fedem95_mh201_ack_only_poll_promotes_and_updates_calibration_butt
             sent_poll = _drain_sent(handler, harness)
             assert "*#2*0110##" in sent_poll
 
-            cal_btn_id = registry.async_get_entity_id("button", DOMAIN, f"{MAC}-2-0110-calibrate")
-            cal_all_id = registry.async_get_entity_id("button", DOMAIN, f"{MAC}-calibrate-all-covers")
-            assert cal_btn_id is not None and cal_all_id is not None
-            assert hass.states.get(cal_btn_id).state != "unavailable"
-            assert hass.states.get(cal_all_id).state != "unavailable"
+            # Retired cover calibration buttons are pruned at startup; timed cover device carries panel deep-link.
+            assert registry.async_get_entity_id("button", DOMAIN, f"{MAC}-2-0110-calibrate") is None
+            assert registry.async_get_entity_id("button", DOMAIN, f"{MAC}-calibrate-all-covers") is None
+            dev_reg = dr.async_get(hass)
+            cov_reg = registry.async_get("cover.cover_0110")
+            assert cov_reg is not None and cov_reg.device_id is not None
+            assert dev_reg.async_get(cov_reg.device_id).configuration_url == (
+                f"homeassistant://myhome?entry_id={entry.entry_id}&tab=calibration&cover=cover.cover_0110"
+            )
 
             # Event session may echo the request *#2*0110## before actuator replies: must not create a phantom entity.
             await _feed(hass, "*#2*0110##")
             assert hass.states.async_entity_ids("cover") == ["cover.cover_0110"]
-            assert hass.states.get(cal_btn_id).state != "unavailable"
 
             # Exact MH201 fw 3.6.27 event-session replies from issue #926 comment #6910228975
             await _feed(hass, "*#2*0110*10*10*75*001*0##")
@@ -237,9 +241,8 @@ async def test_fedem95_mh201_ack_only_poll_promotes_and_updates_calibration_butt
             assert "travel_time" not in state.attributes
             assert entry.options.get(CONF_ADVANCED_COVERS) == {"0110": True}
 
-            # Calibration buttons immediately turn unavailable in the running session
-            assert hass.states.get(cal_btn_id).state == "unavailable"
-            assert hass.states.get(cal_all_id).state == "unavailable"
+            # Dynamic promotion immediately clears the timed-cover calibration configuration_url
+            assert dev_reg.async_get(cov_reg.device_id).configuration_url is None
 
             # Subsequent position command uses native Dimension 11
             harness.received_messages.clear()
@@ -253,11 +256,11 @@ async def test_fedem95_mh201_ack_only_poll_promotes_and_updates_calibration_butt
             await hass.async_block_till_done()
             assert "*#2*0110*#11#001*40##" in _drain_sent(handler, harness)
 
-            # On reload, persisted advanced cover prunes the redundant per-cover calibrate button
+            # On reload, persisted advanced cover keeps configuration_url cleared and no retired buttons exist
             assert await hass.config_entries.async_reload(entry.entry_id)
             await hass.async_block_till_done()
             assert registry.async_get_entity_id("button", DOMAIN, f"{MAC}-2-0110-calibrate") is None
-            assert hass.states.get(cal_all_id).state == "unavailable"
+            assert dev_reg.async_get(cov_reg.device_id).configuration_url is None
     finally:
         await hass.config_entries.async_unload(entry.entry_id)
         await hass.async_block_till_done()
@@ -561,25 +564,30 @@ mh201:
             assert st_cosmetic_cal.attributes.get("travel_time_down") == 16.0
             assert "min_position_delta" not in st_cosmetic_cal.attributes
 
-            # Non-calibratable YAML / scope / impulse covers have no calibration button and are excluded
-            # from CalibrateAllCoversButtonEntity
+            # Non-calibratable YAML / scope / impulse covers have no calibration button and no calibration configuration_url;
+            # timed covers carry the Calibration deep-link and gateway carries the panel overview deep-link.
+            assert reg.async_get_entity_id("button", DOMAIN, f"{MAC}-calibrate-all-covers") is None
             for dev_id in ("0712", "0801", "1"):
                 assert reg.async_get_entity_id("button", DOMAIN, f"{MAC}-2-{dev_id}-calibrate") is None
-
-            cal_all_btn = hass.states.get(
-                reg.async_get_entity_id("button", DOMAIN, f"{MAC}-calibrate-all-covers")
+            dev_reg = dr.async_get(hass)
+            for non_cal_eid in (
+                "cover.cosmetic_blind",
+                "cover.explicit_native",
+                "cover.explicit_adv_true",
+                "cover.area_1_scope",
+                "cover.explicit_simple",
+            ):
+                ent = reg.async_get(non_cal_eid)
+                assert ent is not None and ent.device_id is not None
+                assert dev_reg.async_get(ent.device_id).configuration_url is None
+            imp_ent = reg.async_get("cover.impulse_gate")
+            if imp_ent is not None and imp_ent.device_id is not None:
+                assert dev_reg.async_get(imp_ent.device_id).configuration_url is None
+            timed_ent = reg.async_get("cover.explicit_adv_false")
+            assert timed_ent is not None and timed_ent.device_id is not None
+            assert dev_reg.async_get(timed_ent.device_id).configuration_url == (
+                f"homeassistant://myhome?entry_id={entry.entry_id}&tab=calibration&cover=cover.explicit_adv_false"
             )
-            assert cal_all_btn is not None and cal_all_btn.state != "unavailable"
-            from custom_components.myhome.button import CalibrateAllCoversButtonEntity
-
-            cal_all_helper = CalibrateAllCoversButtonEntity(hass=hass, config_entry=entry, gateway=handler)
-            cal_targets = cal_all_helper._cover_entity_ids()
-            assert "cover.cosmetic_blind" not in cal_targets
-            assert "cover.explicit_native" not in cal_targets
-            assert "cover.explicit_adv_true" not in cal_targets
-            assert "cover.area_1_scope" not in cal_targets
-            assert "cover.impulse_gate" not in cal_targets
-            assert "cover.explicit_adv_false" in cal_targets
 
             # 2. Explicit YAML covers with kinematics / model / scope NEVER auto-promote
             for where, entity_id in (
@@ -731,22 +739,30 @@ async def test_entity_removal_cleans_advanced_covers_and_button_promotion_edges(
             # Discover two timed covers 0110 and 0111
             await _feed(hass, "*2*0*0110##")
             await _feed(hass, "*2*0*0111##")
-            btn_110 = registry.async_get_entity_id("button", DOMAIN, f"{MAC}-2-0110-calibrate")
-            btn_111 = registry.async_get_entity_id("button", DOMAIN, f"{MAC}-2-0111-calibrate")
-            cal_all = registry.async_get_entity_id("button", DOMAIN, f"{MAC}-calibrate-all-covers")
-            assert btn_110 and btn_111 and cal_all
+            assert registry.async_get_entity_id("button", DOMAIN, f"{MAC}-2-0110-calibrate") is None
+            assert registry.async_get_entity_id("button", DOMAIN, f"{MAC}-2-0111-calibrate") is None
+            assert registry.async_get_entity_id("button", DOMAIN, f"{MAC}-calibrate-all-covers") is None
+            dev_reg = dr.async_get(hass)
+            dev_110 = registry.async_get("cover.cover_0110").device_id
+            dev_111 = registry.async_get("cover.cover_0111").device_id
+            assert dev_reg.async_get(dev_110).configuration_url == (
+                f"homeassistant://myhome?entry_id={entry.entry_id}&tab=calibration&cover=cover.cover_0110"
+            )
+            assert dev_reg.async_get(dev_111).configuration_url == (
+                f"homeassistant://myhome?entry_id={entry.entry_id}&tab=calibration&cover=cover.cover_0111"
+            )
 
-            # Promote 0110 only -> 0110's calibrate button turns unavailable, 0111's and calibrate-all stay available
+            # Promote 0110 only -> 0110's configuration_url clears, 0111's stays set
             await _feed(hass, "*#2*0110*10*10*75*001*0##")
-            assert hass.states.get(btn_110).state == "unavailable"
-            assert hass.states.get(btn_111).state != "unavailable"
-            assert hass.states.get(cal_all).state != "unavailable"
+            assert dev_reg.async_get(dev_110).configuration_url is None
+            assert dev_reg.async_get(dev_111).configuration_url == (
+                f"homeassistant://myhome?entry_id={entry.entry_id}&tab=calibration&cover=cover.cover_0111"
+            )
 
-            # Promote 0111 too -> both stored in advanced_covers, calibrate-all turns unavailable
+            # Promote 0111 too -> both stored in advanced_covers, both configuration_urls cleared
             await _feed(hass, "*#2*0111*10*10*20*001*0##")
             assert entry.options.get(CONF_ADVANCED_COVERS) == {"0110": True, "0111": True}
-            assert hass.states.get(btn_111).state == "unavailable"
-            assert hass.states.get(cal_all).state == "unavailable"
+            assert dev_reg.async_get(dev_111).configuration_url is None
 
             # Remove 0110 from entity registry -> removes "0110", preserves "0111"
             registry.async_remove("cover.cover_0110")
@@ -805,16 +821,23 @@ mh201:
             for raw in ("*2*0*52##", "*2*0*53##", "*2*0*52#4#01##", "*2*0*53#4#01##"):
                 await _feed(hass, raw)
 
-            btn_52 = registry.async_get_entity_id("button", DOMAIN, f"{MAC}-2-52-calibrate")
-            btn_53 = registry.async_get_entity_id("button", DOMAIN, f"{MAC}-2-53-calibrate")
-            btn_52_i01 = registry.async_get_entity_id("button", DOMAIN, f"{MAC}-2-52#4#01-calibrate")
-            btn_53_i01 = registry.async_get_entity_id("button", DOMAIN, f"{MAC}-2-53#4#01-calibrate")
-            cal_all = registry.async_get_entity_id("button", DOMAIN, f"{MAC}-calibrate-all-covers")
-            assert btn_52 and btn_53 and btn_52_i01 and btn_53_i01 and cal_all
+            for uid in (
+                f"{MAC}-2-52-calibrate",
+                f"{MAC}-2-53-calibrate",
+                f"{MAC}-2-52#4#01-calibrate",
+                f"{MAC}-2-53#4#01-calibrate",
+                f"{MAC}-calibrate-all-covers",
+            ):
+                assert registry.async_get_entity_id("button", DOMAIN, uid) is None
+            dev_reg = dr.async_get(hass)
+            dev_for = {
+                eid: registry.async_get(eid).device_id
+                for eid in ("cover.cover_52", "cover.cover_53", "cover.cover_52i01", "cover.cover_53i01")
+            }
 
             # 1. Area 5 (*#2*5*10*10*50*001*0##), General (*#2*0*10*10*30*001*0##),
             # and Group #5 (*#2*#5*10*10*40*001*0##) update position as before, but keep
-            # 52 and 53 timed with calibration buttons active and advanced_covers untouched.
+            # 52 and 53 timed with Calibration configuration_url intact and advanced_covers untouched.
             for scope_frame, expected_pos in (
                 ("*#2*5*10*10*50*001*0##", 50),
                 ("*#2*0*10*10*30*001*0##", 30),
@@ -828,10 +851,10 @@ mh201:
                     assert st.attributes.get("current_position") == expected_pos
                     assert st.attributes.get("travel_time") == 25
                     assert "min_position_delta" not in st.attributes
+                    assert dev_reg.async_get(dev_for[eid]).configuration_url == (
+                        f"homeassistant://myhome?entry_id={entry.entry_id}&tab=calibration&cover={eid}"
+                    )
                 assert CONF_ADVANCED_COVERS not in entry.options
-                assert hass.states.get(btn_52).state != "unavailable"
-                assert hass.states.get(btn_53).state != "unavailable"
-                assert hass.states.get(cal_all).state != "unavailable"
 
             # 2. F422-routed scope Dimension 10 frames (*#2*5#4#01*10*...##, *#2*0#4#01*10*...##)
             # also leave 52#4#01 and 53#4#01 timed.
@@ -846,9 +869,10 @@ mh201:
                     assert st.attributes.get("current_position") == expected_pos
                     assert st.attributes.get("travel_time") == 25
                     assert "min_position_delta" not in st.attributes
+                    assert dev_reg.async_get(dev_for[eid]).configuration_url == (
+                        f"homeassistant://myhome?entry_id={entry.entry_id}&tab=calibration&cover={eid}"
+                    )
                 assert CONF_ADVANCED_COVERS not in entry.options
-                assert hass.states.get(btn_52_i01).state != "unavailable"
-                assert hass.states.get(btn_53_i01).state != "unavailable"
 
             # 3. Point-to-point Dimension 10 on 52#4#01 and 52 promotes ONLY that cover,
             # leaving sibling 53#4#01 and 53 timed.
@@ -856,16 +880,19 @@ mh201:
             assert entry.options.get(CONF_ADVANCED_COVERS) == {"52#4#01": True}
             assert hass.states.get("cover.cover_52i01").attributes.get("min_position_delta") == 2
             assert hass.states.get("cover.cover_53i01").attributes.get("travel_time") == 25
-            assert hass.states.get(btn_52_i01).state == "unavailable"
-            assert hass.states.get(btn_53_i01).state != "unavailable"
+            assert dev_reg.async_get(dev_for["cover.cover_52i01"]).configuration_url is None
+            assert dev_reg.async_get(dev_for["cover.cover_53i01"]).configuration_url == (
+                f"homeassistant://myhome?entry_id={entry.entry_id}&tab=calibration&cover=cover.cover_53i01"
+            )
 
             await _feed(hass, "*#2*52*10*10*80*001*0##")
             assert entry.options.get(CONF_ADVANCED_COVERS) == {"52#4#01": True, "52": True}
             assert hass.states.get("cover.cover_52").attributes.get("min_position_delta") == 2
             assert hass.states.get("cover.cover_53").attributes.get("travel_time") == 25
-            assert hass.states.get(btn_52).state == "unavailable"
-            assert hass.states.get(btn_53).state != "unavailable"
-            assert hass.states.get(cal_all).state != "unavailable"
+            assert dev_reg.async_get(dev_for["cover.cover_52"]).configuration_url is None
+            assert dev_reg.async_get(dev_for["cover.cover_53"]).configuration_url == (
+                f"homeassistant://myhome?entry_id={entry.entry_id}&tab=calibration&cover=cover.cover_53"
+            )
     finally:
         await hass.config_entries.async_unload(entry.entry_id)
         await hass.async_block_till_done()
@@ -1109,8 +1136,13 @@ async def test_fedem95_midmove_moving_dim10_promotes_and_hands_off_dim11(
             assert st_init.attributes.get("current_position") == 100
             assert st_init.attributes.get("travel_time") == 25
             assert "min_position_delta" not in st_init.attributes
-            cal_btn_id = registry.async_get_entity_id("button", DOMAIN, f"{MAC}-2-0110-calibrate")
-            assert cal_btn_id is not None and hass.states.get(cal_btn_id).state != "unavailable"
+            assert registry.async_get_entity_id("button", DOMAIN, f"{MAC}-2-0110-calibrate") is None
+            dev_reg = dr.async_get(hass)
+            cov_reg = registry.async_get("cover.cover_0110")
+            assert cov_reg is not None and cov_reg.device_id is not None
+            assert dev_reg.async_get(cov_reg.device_id).configuration_url == (
+                f"homeassistant://myhome?entry_id={entry.entry_id}&tab=calibration&cover=cover.cover_0110"
+            )
 
             harness.received_messages.clear()
             await hass.services.async_call(
@@ -1138,7 +1170,7 @@ async def test_fedem95_midmove_moving_dim10_promotes_and_hands_off_dim11(
             assert cover._stop_task is None
             assert isinstance(cover.strategy, NativePositionStrategy)
             assert entry.options.get(CONF_ADVANCED_COVERS) == {"0110": True}
-            assert hass.states.get(cal_btn_id).state == "unavailable"
+            assert dev_reg.async_get(cov_reg.device_id).configuration_url is None
 
             st_mid = hass.states.get("cover.cover_0110")
             assert st_mid is not None
@@ -1778,8 +1810,7 @@ async def test_queued_calibration_promoted_while_waiting_on_lock_aborts_cleanly(
             cover_0110 = _get_cover_entity(hass, "cover.cover_0110")
             cover_0111 = _get_cover_entity(hass, "cover.cover_0111")
             cover_0112 = _get_cover_entity(hass, "cover.cover_0112")
-            cal_all_id = registry.async_get_entity_id("button", DOMAIN, f"{MAC}-calibrate-all-covers")
-            assert cal_all_id is not None
+            assert registry.async_get_entity_id("button", DOMAIN, f"{MAC}-calibrate-all-covers") is None
 
             # 1. Concurrent calibrate_cover calls:
             # 0110 acquires lock first, then 0111 queues behind it; 0111 promotes via Dim 10 while waiting.
@@ -1834,15 +1865,17 @@ async def test_queued_calibration_promoted_while_waiting_on_lock_aborts_cleanly(
                 for e in cal_events
             )
 
-            # 2. Sequential batch via CalibrateAllCoversButtonEntity: 0110 waits on lock while
-            # 0112 promotes to Dim 10 before its turn; 0112 never sweeps and pre-lock check raises cleanly.
+            # 2. Multi-target calibrate_cover service call: 0110 waits on lock while
+            # 0112 promotes to Dim 10 before its turn; 0112 never sweeps and raises cleanly.
             swept_covers.clear()
             async with cover_0112.calibration_hub.lock:
-                await hass.services.async_call(
-                    "button",
-                    "press",
-                    {"entity_id": cal_all_id},
-                    blocking=True,
+                multi_task = asyncio.create_task(
+                    hass.services.async_call(
+                        DOMAIN,
+                        "calibrate_cover",
+                        {"entity_id": ["cover.cover_0110", "cover.cover_0112"]},
+                        blocking=True,
+                    )
                 )
                 for _ in range(20):
                     if cover_0110 in cover_0110.calibration_hub.queued_covers:
@@ -1854,14 +1887,9 @@ async def test_queued_calibration_promoted_while_waiting_on_lock_aborts_cleanly(
                 async_dispatcher_send(hass, f"myhome_message_{MAC}", msg_0112)
                 await asyncio.sleep(0)
 
-            for _ in range(50):
-                if (
-                    len(swept_covers) >= 3
-                    and not cover_0110.calibration_hub.is_calibrating
-                    and cover_0110.calibration_hub._active_batch_gen is None
-                ):
-                    break
-                await asyncio.sleep(0.01)
+            with pytest.raises(HomeAssistantError) as multi_exc:
+                await asyncio.wait_for(multi_task, timeout=5.0)
+            assert multi_exc.value.translation_key == "cover_reports_position"
             await hass.async_block_till_done()
             assert "0112" not in [w for w, _ in swept_covers]
             assert [w for w, _ in swept_covers] == ["0110", "0110", "0110"]

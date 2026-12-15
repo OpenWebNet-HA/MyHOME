@@ -497,15 +497,16 @@ async def test_zigbee_review_followups_repairs_node_poll_panel_button_and_who18(
     from homeassistant.helpers.dispatcher import async_dispatcher_send
 
     from custom_components.myhome import binary_sensor
-    from custom_components.myhome.button import CalibrateCoverButtonEntity
     from custom_components.myhome.const import CONF_BROADCAST_RESYNC, CONF_SERIAL_PORT
     from custom_components.myhome.data import MyHOMERuntimeData
     from custom_components.myhome.gateway import MyHOMEGatewayHandler
-    from custom_components.myhome.panel import _zigbee_entity_metadata
+    from custom_components.myhome.migrate import prune_removed_cover_calibration_buttons
+    from custom_components.myhome.panel import _zigbee_entity_metadata, panel_cover_calibration_url
     from custom_components.myhome.repairs import (
         _canonical_cover_device_id,
         _legacy_zero_padded_alias,
     )
+    from custom_components.myhome.typing_compat import device_info_to_dict
 
     zb_addr = "328184"
 
@@ -543,7 +544,7 @@ async def test_zigbee_review_followups_repairs_node_poll_panel_button_and_who18(
     assert who == "1"
     assert addr == {"raw": zb_addr, "a": None, "pl": None, "interface": None}
 
-    # 4. Disabled CalibrateCoverButtonEntity skips async_write_ha_state in _qualify_zigbee_unit
+    # 4. Retired ZigBee calibration button (even disabled) is pruned; ZigBee cover preserves unified device id and links to Calibration
     reg = er.async_get(hass)
     reg_entry = reg.async_get_or_create(
         "button",
@@ -552,23 +553,14 @@ async def test_zigbee_review_followups_repairs_node_poll_panel_button_and_who18(
         config_entry=zigbee_plant.zb_entry,
         disabled_by=er.RegistryEntryDisabler.USER,
     )
-    btn = CalibrateCoverButtonEntity(
-        hass=hass,
-        platform="button",
-        device_id=ZB_WHERE,
-        where=ZB_WHERE,
-        interface=None,
-        name="ZigBee Cover",
-        gateway=zigbee_plant.zb_gateway,
-        config_entry=zigbee_plant.zb_entry,
+    assert prune_removed_cover_calibration_buttons(hass, zigbee_plant.zb_entry) == 1
+    assert reg.async_get(reg_entry.entity_id) is None
+    zigbee_plant.zb_cover._refresh_device_info()
+    zb_info = device_info_to_dict(zigbee_plant.zb_cover.device_info)
+    assert zb_info["identifiers"] == {(DOMAIN, f"{EUI64}-zigbee-{zb_addr}")}
+    assert zb_info["configuration_url"] == panel_cover_calibration_url(
+        zigbee_plant.zb_entry.entry_id, zigbee_plant.zb_record.entity_id
     )
-    btn.hass = hass
-    btn.entity_id = reg_entry.entity_id
-    btn.registry_entry = reg_entry
-    btn.platform = MagicMock()
-    btn.async_write_ha_state = MagicMock()
-    btn._qualify_zigbee_unit()
-    btn.async_write_ha_state.assert_not_called()
 
     # 5. ZigBee gateway rejects WHO=18 load-control commands & binary sensor discovery
     zb_entry_lc = MockConfigEntry(

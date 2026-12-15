@@ -30,6 +30,7 @@ from .const import (
     SUBENTRY_TYPE_EXPOSE,
     normalize_gateway_mac,
 )
+from .data import MyHOMEConfigEntry
 from .where_grammar import canonical_point_address, canonical_point_spelling
 
 
@@ -340,6 +341,82 @@ def migrate_entry_and_registries(
         migrate_canonical_point_addresses(hass, entry)
     except Exception as err:  # pylint: disable=broad-except  # a registry problem must not block the setup
         LOGGER.warning("Could not migrate 4-digit point addresses to their canonical spelling: %s", err)
+
+    prune_removed_cover_calibration_buttons(hass, entry)
+
+
+def prune_removed_cover_calibration_buttons(
+    hass: HomeAssistant,
+    entry: MyHOMEConfigEntry,
+    gateway_mac: str | None = None,
+) -> int:
+    """Remove retired cover calibration button entities from the entity registry.
+
+    v2.1.0 replaced ``button.<cover>_calibrate_travel_time`` and
+    ``button.<gateway>_calibrate_all_covers`` with device ``configuration_url``
+    deep-links to the MyHOME panel while keeping ``myhome.calibrate_cover`` and
+    ``myhome.stop_cover_calibration`` for automations.
+    """
+    entity_registry = er.async_get(hass)
+    if getattr(entity_registry, "entities", None) is None:
+        return 0
+    raw_mac = str(entry.data.get(CONF_MAC, "") or "")
+    candidates = [m for m in (raw_mac, gateway_mac or "") if m]
+    if not candidates:
+        return 0
+    formatted_macs: set[str] = set()
+    raw_macs: set[str] = set()
+    for candidate in candidates:
+        raw_macs.add(candidate.lower())
+        formatted = normalize_gateway_mac(candidate) or dr.format_mac(candidate)
+        formatted_macs.add(formatted.lower())
+        raw_macs.add(formatted.lower())
+
+    removed = 0
+    empty_device_candidates: set[str] = set()
+    for reg_entry in list(er.async_entries_for_config_entry(entity_registry, entry.entry_id)):
+        if (
+            reg_entry.domain != "button"
+            or reg_entry.platform != DOMAIN
+            or not reg_entry.unique_id
+        ):
+            continue
+        uid = reg_entry.unique_id
+        is_gateway_btn = False
+        is_cover_btn = False
+        if uid.endswith("-calibrate-all-covers"):
+            mac_part = uid[: -len("-calibrate-all-covers")]
+            if mac_part:
+                norm_mac = (normalize_gateway_mac(mac_part) or dr.format_mac(mac_part)).lower()
+                is_gateway_btn = mac_part.lower() in raw_macs or norm_mac in formatted_macs
+        elif uid.endswith("-calibrate"):
+            stem = uid[: -len("-calibrate")]
+            mac_part, sep, dev_part = stem.partition("-2-")
+            if sep and mac_part and dev_part:
+                norm_mac = (normalize_gateway_mac(mac_part) or dr.format_mac(mac_part)).lower()
+                is_cover_btn = mac_part.lower() in raw_macs or norm_mac in formatted_macs
+        if is_gateway_btn or is_cover_btn:
+            entity_registry.async_remove(reg_entry.entity_id)
+            if is_cover_btn and reg_entry.device_id:
+                empty_device_candidates.add(reg_entry.device_id)
+            LOGGER.info(
+                "Removed retired cover calibration button %s (%s)",
+                reg_entry.entity_id,
+                reg_entry.unique_id,
+            )
+            removed += 1
+    if empty_device_candidates:
+        device_registry = dr.async_get(hass)
+        for dev_id in empty_device_candidates:
+            dev = device_registry.async_get(dev_id)
+            if not can_remove_entry_device(dev, entry.entry_id):
+                continue
+            if er.async_entries_for_device(
+                entity_registry, dev_id, include_disabled_entities=True
+            ):
+                continue
+            device_registry.async_remove_device(dev_id)
+    return removed
 
 
 # Platforms whose unique ids may carry a WHO 1 / WHO 2 point address:
