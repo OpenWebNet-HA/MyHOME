@@ -12,6 +12,8 @@ import pytest
 from homeassistant.components.media_player.const import MediaPlayerState, MediaType
 from homeassistant.const import CONF_MAC
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers.entity import EntityPlatformState
 from OWNd.message import OWNMessage, OWNSoundCommand, OWNSoundDiffusionCommand
 
 from custom_components.myhome.const import (
@@ -174,24 +176,55 @@ async def test_h4_confirm_env_hw_source_syncs_co_env_siblings_on_passive_rca(
     z22._attr_state = MediaPlayerState.OFF
     z22._attr_source = "Radio"
     z22._selected_source_while_off = 1
+    z22._platform_state = EntityPlatformState.ADDED
+    z22.async_write_ha_state()
     z31._attr_state = MediaPlayerState.ON
     z31._attr_source = "Radio"
+    z31._platform_state = EntityPlatformState.ADDED
+    z31.async_write_ha_state()
 
-    z21._confirm_env_hw_source("2", 2)
+    with (
+        patch.object(
+            z22,
+            "async_schedule_update_ha_state",
+            wraps=z22.async_schedule_update_ha_state,
+        ) as z22_sched,
+        patch.object(
+            z31,
+            "async_schedule_update_ha_state",
+            wraps=z31.async_schedule_update_ha_state,
+        ) as z31_sched,
+    ):
+        z21._confirm_env_hw_source("2", 2)
 
-    assert z21._confirmed_hw_source == 2
-    assert z22._confirmed_hw_source is None
-    assert z22._attr_source == "Streamer"
-    assert z22._selected_source_while_off is None
-    # Zone in another environment is untouched
-    assert z31._confirmed_hw_source is None
-    assert z31._attr_source == "Radio"
+        assert z21._confirmed_hw_source == 2
+        assert z22._confirmed_hw_source is None
+        assert z22._attr_source == "Streamer"
+        assert z22._selected_source_while_off is None
+        assert z22_sched.call_count == 1
+        # HA MediaPlayerEntity omits the 'source' state attribute while OFF, so
+        # verify the state write fired and check the live attribute once ON below.
+        assert hass.states.get(z22.entity_id) is not None
+        # Zone in another environment is untouched
+        assert z31._confirmed_hw_source is None
+        assert z31._attr_source == "Radio"
+        z31_sched.assert_not_called()
 
-    # When sibling is ON, both _attr_source and _confirmed_hw_source propagate
-    z22._attr_state = MediaPlayerState.ON
-    z21._confirm_env_hw_source("2", 3)
-    assert z22._attr_source == "TV"
-    assert z22._confirmed_hw_source == 3
+        # Re-confirming identical source does not emit a redundant HA state push
+        z21._confirm_env_hw_source("2", 2)
+        assert z22_sched.call_count == 1
+
+        # When sibling is ON, _attr_source, HA state attribute, and _confirmed_hw_source propagate
+        z22._attr_state = MediaPlayerState.ON
+        z22.async_write_ha_state()
+        st22_before = hass.states.get(z22.entity_id)
+        assert st22_before is not None and st22_before.attributes.get("source") == "Streamer"
+        z21._confirm_env_hw_source("2", 3)
+        assert z22._attr_source == "TV"
+        assert z22._confirmed_hw_source == 3
+        assert z22_sched.call_count == 2
+        st22 = hass.states.get(z22.entity_id)
+        assert st22 is not None and st22.attributes.get("source") == "TV"
 
 
 # ── H5: DecoderPool allow_borrowed + 3-tier lock hierarchy & races ───────────
@@ -644,3 +677,324 @@ async def test_l5_ownd_builders_and_area_scoped_who22_disconnect(
         ),
     ]
     assert "*22*0#4#0*6##" not in sent_frames
+
+
+# ── Round-2 PR #1119 concurrency regressions (split-lock + dynamic removal) ──
+
+
+@pytest.mark.asyncio
+async def test_h5_zero_split_lock_window_across_turn_off_parked_handover_and_source_drop(
+    hass: HomeAssistant,
+) -> None:
+    """Round-2 #1: borrow_for_announcement() runs inside zone_locks so no split-lock window exists."""
+    gw, runtime, pool, coord = _make_env(hass)
+    z11 = _make_zone(hass, gw, runtime, "11", "media_player.zone_11")
+    z21 = _make_zone(hass, gw, runtime, "21", "media_player.zone_21")
+    z31 = _make_zone(hass, gw, runtime, "31", "media_player.zone_31")
+
+    # ── 1. Standalone async_turn_off() suspended at gw.send(turn_off) ────────
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    await pool.claim(z11.entity_id, preferred_source=2, environment="1")
+    hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING)
+    z11._active_decoder = "media_player.dec1"
+    z11._attr_state = MediaPlayerState.ON
+    z21._attr_state = MediaPlayerState.OFF
+    z31._attr_state = MediaPlayerState.OFF
+
+    in_off_send = asyncio.Event()
+    resume_off_send = asyncio.Event()
+    orig_send = gw.send.side_effect
+
+    async def _blocking_z11_off(cmd: Any) -> asyncio.Future[float]:
+        if str(cmd) == "*16*13*11##" and not in_off_send.is_set():
+            in_off_send.set()
+            await resume_off_send.wait()
+        return orig_send(cmd)
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", new_callable=AsyncMock),
+        patch.object(gw, "send", AsyncMock(side_effect=_blocking_z11_off)),
+    ):
+        t_off = asyncio.create_task(z11.async_turn_off())
+        await in_off_send.wait()
+        t_ann = asyncio.create_task(
+            coord.async_announce(
+                AnnouncementRequest(
+                    target_zones=(z21.entity_id,),
+                    media_content_id="https://cdn.example.com/s1.mp3",
+                    lead_in_ms=0,
+                    restore=True,
+                )
+            )
+        )
+        for _ in range(5):
+            await asyncio.sleep(0)
+        # Coordinator MUST NOT borrow dec1 until z11 releases _teardown_lock
+        assert pool.is_borrowed("media_player.dec1") is False
+        resume_off_send.set()
+        await asyncio.wait_for(asyncio.gather(t_off, t_ann), timeout=5.0)
+
+    assert z11._attr_state == MediaPlayerState.OFF
+    assert z11._active_decoder is None
+    assert pool.get_decoder_owner("media_player.dec1") is None
+
+    # ── 2. Parked leader async_turn_off() + defensive borrowed guard ─────────
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    await pool.claim(z11.entity_id, preferred_source=2, environment="1")
+    await pool.add_member(z11.entity_id, z21.entity_id, "2")
+    z11._active_decoder = "media_player.dec1"
+    z11._attr_state = MediaPlayerState.OFF
+    z11._parked = True
+    z21._attr_state = MediaPlayerState.OFF
+    z21._parked = True
+
+    in_park_off = asyncio.Event()
+    resume_park_off = asyncio.Event()
+
+    async def _blocking_park_off(cmd: Any) -> asyncio.Future[float]:
+        if str(cmd) == "*16*13*11##" and not in_park_off.is_set():
+            in_park_off.set()
+            await resume_park_off.wait()
+        return orig_send(cmd)
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", new_callable=AsyncMock),
+        patch.object(gw, "send", AsyncMock(side_effect=_blocking_park_off)),
+    ):
+        t_off = asyncio.create_task(z11.async_turn_off())
+        await in_park_off.wait()
+        t_ann = asyncio.create_task(
+            coord.async_announce(
+                AnnouncementRequest(
+                    target_zones=(z31.entity_id,),
+                    media_content_id="https://cdn.example.com/s2.mp3",
+                    lead_in_ms=0,
+                    restore=True,
+                )
+            )
+        )
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert pool.is_borrowed("media_player.dec1") is False
+        resume_park_off.set()
+        await asyncio.wait_for(asyncio.gather(t_off, t_ann), timeout=5.0)
+
+    assert z11._parked is False
+    assert z21._parked is False
+    assert pool.get_decoder_owner("media_player.dec1") is None
+    assert pool.get_members(z11.entity_id) == []
+
+    # Defensive guard at media_player.py:1356: if initial_owned IS borrowed while
+    # a non-announcing member is in a parked group, member is NOT turned off/unparked.
+    await pool.claim(z11.entity_id, preferred_source=2, environment="1")
+    await pool.add_member(z11.entity_id, z21.entity_id, "2")
+    z11._active_decoder = "media_player.dec1"
+    z11._attr_state = MediaPlayerState.OFF
+    z11._parked = True
+    z21._attr_state = MediaPlayerState.OFF
+    z21._parked = True
+    z21._announcing = False
+
+    async def _borrow_on_leader_off(_cmd: Any) -> asyncio.Future[float]:
+        pool.reserve_borrowed_decoder("media_player.dec1")
+        return _done_future()
+
+    with patch.object(gw, "send", AsyncMock(side_effect=_borrow_on_leader_off)) as send_mock:
+        await z11._async_handle_turn_off(from_bus=False)
+        # Only z11's own turn-off went out; z21 was skipped because initial_owned was borrowed
+        assert [str(c.args[0]) for c in send_mock.call_args_list] == ["*16*13*11##"]
+    assert z21._parked is True
+    assert pool.owned_decoder(z11.entity_id) == "media_player.dec1"
+    pool.release_borrowed_decoder("media_player.dec1")
+    await pool.release(z11.entity_id)
+    z11._active_decoder = None
+    z21._parked = False
+
+    # ── 3. Active ON leader wall-panel OFF (from_bus=True) vs borrow inside zone_locks ─
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    await pool.claim(z11.entity_id, preferred_source=2, environment="1")
+    await pool.add_member(z11.entity_id, z21.entity_id, "2")
+    hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING)
+    z11._active_decoder = "media_player.dec1"
+    z11._attr_state = MediaPlayerState.ON
+    z21._attr_state = MediaPlayerState.ON
+
+    in_borrow = asyncio.Event()
+    resume_borrow = asyncio.Event()
+    orig_borrow = pool.borrow_for_announcement
+
+    async def _slow_borrow(*args: Any, **kwargs: Any):
+        result = await orig_borrow(*args, **kwargs)
+        in_borrow.set()
+        await resume_borrow.wait()
+        return result
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", new_callable=AsyncMock),
+        patch.object(pool, "borrow_for_announcement", side_effect=_slow_borrow),
+    ):
+        t_ann = asyncio.create_task(
+            coord.async_announce(
+                AnnouncementRequest(
+                    target_zones=(z31.entity_id,),
+                    media_content_id="https://cdn.example.com/s3.mp3",
+                    lead_in_ms=0,
+                    restore=True,
+                )
+            )
+        )
+        await in_borrow.wait()
+        # Wall-panel OFF arrives while coordinator already borrowed dec1 inside zone_locks:
+        # must wait on z11._teardown_lock until _announcing=True and then record_external_off!
+        t_bus_off = asyncio.create_task(z11._async_handle_turn_off(from_bus=True))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not t_bus_off.done()
+        resume_borrow.set()
+        await asyncio.wait_for(asyncio.gather(t_ann, t_bus_off), timeout=5.0)
+
+    # z11 MUST stay OFF (never resurrected ON) and leadership transfers to z21
+    assert z11._attr_state == MediaPlayerState.OFF
+    assert z11._active_decoder is None
+    assert pool.owned_decoder(z21.entity_id) == "media_player.dec1"
+    await pool.release(z21.entity_id)
+    z21._active_decoder = None
+
+    # ── 4. Wall-panel source change suspended at _async_stop_decoder() ───────
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    await pool.claim(z11.entity_id, preferred_source=2, environment="1")
+    hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING)
+    z11._active_decoder = "media_player.dec1"
+    z11._attr_state = MediaPlayerState.ON
+    z21._attr_state = MediaPlayerState.OFF
+
+    in_stop = asyncio.Event()
+    resume_stop = asyncio.Event()
+    orig_stop = z11._async_stop_decoder
+
+    async def _blocking_stop(dec_id: str | None) -> None:
+        if not in_stop.is_set():
+            in_stop.set()
+            await resume_stop.wait()
+        await orig_stop(dec_id)
+
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", new_callable=AsyncMock),
+        patch.object(z11, "_async_stop_decoder", side_effect=_blocking_stop),
+    ):
+        t_drop = asyncio.create_task(
+            z11._async_drop_leader_on_source_change(pool, 1, "1")
+        )
+        await in_stop.wait()
+        t_ann = asyncio.create_task(
+            coord.async_announce(
+                AnnouncementRequest(
+                    target_zones=(z21.entity_id,),
+                    media_content_id="https://cdn.example.com/s4.mp3",
+                    lead_in_ms=0,
+                    restore=True,
+                )
+            )
+        )
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert pool.is_borrowed("media_player.dec1") is False
+        resume_stop.set()
+        await asyncio.wait_for(asyncio.gather(t_drop, t_ann), timeout=5.0)
+
+    assert z11._active_decoder is None
+    assert pool.get_decoder_owner("media_player.dec1") is None
+    for z in (z11, z21, z31):
+        z._cancel_auto_off()
+        z._cancel_pending_off()
+
+
+@pytest.mark.asyncio
+async def test_h5_target_zone_removed_or_renamed_while_awaiting_zone_locks(
+    hass: HomeAssistant,
+) -> None:
+    """Round-2 #2: Removing/renaming target zone while awaiting zone_locks never raises KeyError."""
+    gw, runtime, pool, coord = _make_env(hass)
+    z11 = _make_zone(hass, gw, runtime, "11", "media_player.zone_11")
+    z21 = _make_zone(hass, gw, runtime, "21", "media_player.zone_21")
+    hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    z11._attr_state = MediaPlayerState.OFF
+    z21._attr_state = MediaPlayerState.OFF
+
+    # 1. Sole target zone removed while awaiting z21._teardown_lock -> clean ServiceValidationError
+    async with z21._teardown_lock:
+        ann_task = asyncio.create_task(
+            coord.async_announce(
+                AnnouncementRequest(
+                    target_zones=(z11.entity_id,),
+                    media_content_id="https://cdn.example.com/gone.mp3",
+                    lead_in_ms=0,
+                )
+            )
+        )
+        for _ in range(3):
+            await asyncio.sleep(0)
+        runtime.media_players.pop(z11.entity_id)
+
+    with pytest.raises(ServiceValidationError) as err_info:
+        await asyncio.wait_for(ann_task, timeout=5.0)
+    assert err_info.value.translation_key == "announce_no_target_zones"
+    assert not z21._teardown_lock.locked()
+    assert pool.is_borrowed("media_player.dec1") is False
+
+    # 2. One of two target zones removed while awaiting z21._teardown_lock -> proceeds on surviving z21
+    runtime.media_players[z11.entity_id] = z11
+    with (
+        patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            side_effect=lambda _h, u: u,
+        ),
+        patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
+        patch.object(coord, "_async_wait_for_playback", new_callable=AsyncMock),
+    ):
+        async with z21._teardown_lock:
+            ann_partial = asyncio.create_task(
+                coord.async_announce(
+                    AnnouncementRequest(
+                        target_zones=(z11.entity_id, z21.entity_id),
+                        media_content_id="https://cdn.example.com/survive.mp3",
+                        lead_in_ms=0,
+                    )
+                )
+            )
+            for _ in range(3):
+                await asyncio.sleep(0)
+            runtime.media_players.pop(z11.entity_id)
+
+        await asyncio.wait_for(ann_partial, timeout=5.0)
+
+    assert not z21._teardown_lock.locked()
+    assert z21._announcing is False
+    assert pool.is_borrowed("media_player.dec1") is False
+    z21._cancel_auto_off()
+    z21._cancel_pending_off()

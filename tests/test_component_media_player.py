@@ -5404,7 +5404,7 @@ def test_parse_who22_routing_variants():
 
     from custom_components.myhome.media_player_routing import parse_who22_routing
 
-    # Confirmed WHO 22 routing notifications (WHAT 2 OK, WHAT 23 Active High Quality)
+    # Confirmed WHO 22 routing notifications (WHAT 2 OK, WHAT 23 BUSY)
     assert parse_who22_routing(OWNMessage.parse("*22*23#4#2*5#2#2##")) == (2, "2")
     assert parse_who22_routing(OWNMessage.parse("*22*2#4#1*2#3##")) == (3, "1")
     # Unconfirmed requests/commands (WHAT 21 Channel Request, WHAT 1 Command) must NOT tear down active streams

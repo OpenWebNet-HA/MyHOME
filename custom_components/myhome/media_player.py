@@ -1353,7 +1353,14 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                                     member_ent = (
                                         runtime.media_players.get(member_id) if runtime else None
                                     )
-                                    if member_ent and not member_ent._is_announcing():
+                                    if (
+                                        member_ent
+                                        and not member_ent._is_announcing()
+                                        and not (
+                                            initial_owned is not None
+                                            and pool.is_borrowed(initial_owned)
+                                        )
+                                    ):
                                         # The member's OFF echo runs its own turn-off later;
                                         # all that does is leave a group released below.
                                         member_ent._parked = False

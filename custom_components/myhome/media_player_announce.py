@@ -2697,31 +2697,64 @@ class AnnouncementCoordinator:
                 translation_placeholders={"entry_title": self._entry_title},
             )
 
-        target_zones: list[MyHOMEMediaPlayer] = [
-            self._runtime.media_players[eid]
-            for eid in request.target_zones
-            if eid in self._runtime.media_players
-        ]
-        if not target_zones:
-            raise ServiceValidationError(
-                "No valid MyHOME audio zones targeted for announcement",
-                translation_domain=DOMAIN,
-                translation_key="announce_no_target_zones",
-            )
+        # Acquire every live zone's _teardown_lock in canonical entity_id order
+        # (Tier 1 coordinator._lock -> Tier 2 sorted zone._teardown_lock ->
+        # Tier 3 pool._lock) BEFORE resolving targets, borrowing the decoder,
+        # snapshotting, and latching zone._announcing = True so pool.is_borrowed()
+        # and zone._announcing flip atomically with zero split-lock window.
+        zone_locks = contextlib.AsyncExitStack()
+        try:
+            while True:
+                live_items = sorted(self._runtime.media_players.items())
+                seen_sig = [(eid, id(z)) for eid, z in live_items]
+                seen_locks: list[asyncio.Lock] = []
+                seen_lock_ids: set[int] = set()
+                for _, lock_zone in live_items:
+                    lock_obj = lock_zone._teardown_lock
+                    if id(lock_obj) not in seen_lock_ids:
+                        seen_lock_ids.add(id(lock_obj))
+                        seen_locks.append(lock_obj)
+                for lock_obj in seen_locks:
+                    await zone_locks.enter_async_context(lock_obj)
+                current_sig = [
+                    (eid, id(z))
+                    for eid, z in sorted(self._runtime.media_players.items())
+                ]
+                if current_sig != seen_sig:
+                    await zone_locks.aclose()
+                    zone_locks = contextlib.AsyncExitStack()
+                    continue
+                break
 
-        leader = target_zones[0]
-        exclude = leader._decoders_refusing(pool, MediaType.MUSIC)
-        borrowed = await pool.borrow_for_announcement(
-            preferred_source=leader._default_source(),
-            exclude=exclude,
-        )
-        if borrowed is None:
-            raise ServiceValidationError(
-                f"No stream-compatible decoders are available on gateway {self._entry_title} for announcement.",
-                translation_domain=DOMAIN,
-                translation_key="announce_no_compatible_decoders",
-                translation_placeholders={"gateway": self._entry_title},
+            target_zones: list[MyHOMEMediaPlayer] = [
+                self._runtime.media_players[eid]
+                for eid in request.target_zones
+                if eid in self._runtime.media_players
+            ]
+            if not target_zones:
+                raise ServiceValidationError(
+                    "No valid MyHOME audio zones targeted for announcement",
+                    translation_domain=DOMAIN,
+                    translation_key="announce_no_target_zones",
+                )
+
+            leader = target_zones[0]
+            exclude = leader._decoders_refusing(pool, MediaType.MUSIC)
+            borrowed = await pool.borrow_for_announcement(
+                preferred_source=leader._default_source(),
+                exclude=exclude,
             )
+            if borrowed is None:
+                raise ServiceValidationError(
+                    f"No stream-compatible decoders are available on gateway {self._entry_title} for announcement.",
+                    translation_domain=DOMAIN,
+                    translation_key="announce_no_compatible_decoders",
+                    translation_placeholders={"gateway": self._entry_title},
+                )
+        except BaseException:
+            await zone_locks.aclose()
+            raise
+
         decoder_id, decoder_source = borrowed
         borrowed_decoders: list[str] = [decoder_id]
         target_decoder = leader._streaming_target(decoder_id) or decoder_id
@@ -2739,197 +2772,172 @@ class AnnouncementCoordinator:
         ]
         target_ids = {eid for eid, _ in target_zone_pairs}
         try:
-            # Snapshot all target zones, co-environment zones, active group on the
-            # borrowed decoder, and any active groups on OTHER decoders whose rooms
-            # overlap target/co-environment zones (multi-decoder setups).
-            #
-            # Acquire every live zone's _teardown_lock in canonical entity_id order
-            # (Tier 1 coordinator._lock -> Tier 2 sorted zone._teardown_lock ->
-            # Tier 3 pool._lock) for the atomic snapshot + _announcing latch,
-            # releasing all zone locks before bus/HA awaits.
-            while True:
-                live_items = sorted(self._runtime.media_players.items())
-                seen_sig = [(eid, id(z)) for eid, z in live_items]
-                seen_locks: list[asyncio.Lock] = []
-                seen_lock_ids: set[int] = set()
-                for _, lock_zone in live_items:
-                    lock_obj = lock_zone._teardown_lock
-                    if id(lock_obj) not in seen_lock_ids:
-                        seen_lock_ids.add(id(lock_obj))
-                        seen_locks.append(lock_obj)
-                async with contextlib.AsyncExitStack() as zone_locks:
-                    for lock_obj in seen_locks:
-                        await zone_locks.enter_async_context(lock_obj)
-                    current_sig = [
-                        (eid, id(z))
-                        for eid, z in sorted(self._runtime.media_players.items())
-                    ]
-                    if current_sig != seen_sig:
+            async with zone_locks:
+                # Snapshot all target zones, co-environment zones, active group on the
+                # borrowed decoder, and any active groups on OTHER decoders whose rooms
+                # overlap target/co-environment zones (multi-decoder setups).
+                target_envs = {
+                    env
+                    for z in target_zones
+                    if (env := z._matrix_environment()) not in (None, "0")
+                }
+                co_env_ids = {
+                    eid
+                    for eid, zone in self._runtime.media_players.items()
+                    if zone._matrix_environment() in target_envs
+                }
+                physically_touched_ids = target_ids | co_env_ids
+
+                borrowed_group_ids: set[str] = set()
+                stream_owner = pool.get_decoder_owner(decoder_id)
+                if stream_owner is not None:
+                    borrowed_group_ids.add(stream_owner)
+                    borrowed_group_ids.update(pool.get_members(stream_owner))
+
+                other_group_ids: set[str] = set()
+                co_env_streaming_ids: set[str] = set()
+                for eid in physically_touched_ids:
+                    zone = self._runtime.media_players[eid]
+                    zone_dec = pool.get_assignment(eid) or zone._active_decoder
+                    if (
+                        zone_dec is None
+                        and zone._attr_state == MediaPlayerState.ON
+                        and zone._pending_off_task is None
+                    ):
+                        zone_dec = zone._stray_decoder()
+                    if zone_dec is not None and zone_dec != decoder_id:
+                        if zone_dec not in borrowed_decoders:
+                            pool.reserve_borrowed_decoder(zone_dec)
+                            borrowed_decoders.append(zone_dec)
+                        other_owner = pool.get_decoder_owner(zone_dec)
+                        if other_owner is not None:
+                            other_group_ids.add(other_owner)
+                            other_group_ids.update(pool.get_members(other_owner))
+                        if eid in co_env_ids and eid not in target_ids:
+                            co_env_streaming_ids.add(eid)
+
+                stray_on_decoder_source_ids: set[str] = set()
+                pending_off_co_env_ids: set[str] = set()
+                for eid, zone in self._runtime.media_players.items():
+                    if zone._attr_state != MediaPlayerState.ON or zone._parked:
                         continue
-
-                    target_envs = {
-                        env
-                        for z in target_zones
-                        if (env := z._matrix_environment()) not in (None, "0")
-                    }
-                    co_env_ids = {
-                        eid
-                        for eid, zone in self._runtime.media_players.items()
-                        if zone._matrix_environment() in target_envs
-                    }
-                    physically_touched_ids = target_ids | co_env_ids
-
-                    borrowed_group_ids: set[str] = set()
-                    stream_owner = pool.get_decoder_owner(decoder_id)
-                    if stream_owner is not None:
-                        borrowed_group_ids.add(stream_owner)
-                        borrowed_group_ids.update(pool.get_members(stream_owner))
-
-                    other_group_ids: set[str] = set()
-                    co_env_streaming_ids: set[str] = set()
-                    for eid in physically_touched_ids:
-                        zone = self._runtime.media_players[eid]
-                        zone_dec = pool.get_assignment(eid) or zone._active_decoder
-                        if (
-                            zone_dec is None
-                            and zone._attr_state == MediaPlayerState.ON
-                            and zone._pending_off_task is None
-                        ):
-                            zone_dec = zone._stray_decoder()
-                        if zone_dec is not None and zone_dec != decoder_id:
-                            if zone_dec not in borrowed_decoders:
-                                pool.reserve_borrowed_decoder(zone_dec)
-                                borrowed_decoders.append(zone_dec)
-                            other_owner = pool.get_decoder_owner(zone_dec)
-                            if other_owner is not None:
-                                other_group_ids.add(other_owner)
-                                other_group_ids.update(pool.get_members(other_owner))
-                            if eid in co_env_ids and eid not in target_ids:
-                                co_env_streaming_ids.add(eid)
-
-                    stray_on_decoder_source_ids: set[str] = set()
-                    pending_off_co_env_ids: set[str] = set()
-                    for eid, zone in self._runtime.media_players.items():
-                        if zone._attr_state != MediaPlayerState.ON or zone._parked:
-                            continue
-                        if eid in co_env_ids and zone._pending_off_task is not None:
-                            pending_off_co_env_ids.add(eid)
-                        if pool.get_assignment(eid) not in (None, decoder_id):
-                            continue
-                        z_known_src = zone._known_source_number()
-                        z_eff_src = (
-                            z_known_src if z_known_src is not None else zone._default_source()
-                        )
-                        if z_eff_src == decoder_source or zone._stray_decoder() == decoder_id:
-                            stray_on_decoder_source_ids.add(eid)
-
-                    silenced_candidates = (
-                        borrowed_group_ids
-                        | co_env_streaming_ids
-                        | stray_on_decoder_source_ids
-                        | pending_off_co_env_ids
+                    if eid in co_env_ids and zone._pending_off_task is not None:
+                        pending_off_co_env_ids.add(eid)
+                    if pool.get_assignment(eid) not in (None, decoder_id):
+                        continue
+                    z_known_src = zone._known_source_number()
+                    z_eff_src = (
+                        z_known_src if z_known_src is not None else zone._default_source()
                     )
-                    affected_zones = dict(target_zone_pairs)
-                    for eid, zone in self._runtime.media_players.items():
-                        if (
-                            eid in borrowed_group_ids
-                            or eid in other_group_ids
-                            or eid in co_env_ids
-                            or eid in stray_on_decoder_source_ids
-                        ):
-                            affected_zones[eid] = zone
+                    if z_eff_src == decoder_source or zone._stray_decoder() == decoder_id:
+                        stray_on_decoder_source_ids.add(eid)
 
-                    decoder_listeners = tuple(
-                        eid
-                        for eid, zone in affected_zones.items()
-                        if eid in borrowed_group_ids
-                        or (
-                            zone._attr_state == MediaPlayerState.ON
-                            and zone._pending_off_task is None
-                            and (zone._active_decoder or zone._stray_decoder()) == decoder_id
-                        )
-                    )
-                    pool_books = await pool.snapshot_books(decoder_id)
-                    decoder_was_externally_paused = pool.is_externally_paused(decoder_id)
-                    upstream = _snapshot_upstream_playback(
-                        self._hass,
-                        affected_zones.keys(),
-                        decoder_id,
-                        target_decoder,
-                        from_music_assistant=request.from_music_assistant,
-                        decoder_listeners=decoder_listeners,
-                    )
-                    self._externally_turned_off.clear()
+                silenced_candidates = (
+                    borrowed_group_ids
+                    | co_env_streaming_ids
+                    | stray_on_decoder_source_ids
+                    | pending_off_co_env_ids
+                )
+                affected_zones = dict(target_zone_pairs)
+                for eid, zone in self._runtime.media_players.items():
+                    if (
+                        eid in borrowed_group_ids
+                        or eid in other_group_ids
+                        or eid in co_env_ids
+                        or eid in stray_on_decoder_source_ids
+                    ):
+                        affected_zones[eid] = zone
 
-                    decoder_silent = (
-                        not request.from_music_assistant
-                        and not upstream.decoder_was_playing
-                        and not upstream.decoder_ma_queue_entities
+                decoder_listeners = tuple(
+                    eid
+                    for eid, zone in affected_zones.items()
+                    if eid in borrowed_group_ids
+                    or (
+                        zone._attr_state == MediaPlayerState.ON
+                        and zone._pending_off_task is None
+                        and (zone._active_decoder or zone._stray_decoder()) == decoder_id
                     )
-                    decoder_is_paused = any(
-                        (st := self._hass.states.get(dec_eid)) is not None
-                        and st.state == MediaPlayerState.PAUSED
-                        for dec_eid in {decoder_id, target_decoder}
-                    )
-                    is_multi_room_borrowed = len(borrowed_group_ids) > 1
+                )
+                pool_books = await pool.snapshot_books(decoder_id)
+                decoder_was_externally_paused = pool.is_externally_paused(decoder_id)
+                upstream = _snapshot_upstream_playback(
+                    self._hass,
+                    affected_zones.keys(),
+                    decoder_id,
+                    target_decoder,
+                    from_music_assistant=request.from_music_assistant,
+                    decoder_listeners=decoder_listeners,
+                )
+                self._externally_turned_off.clear()
 
-                    for eid, zone in affected_zones.items():
-                        physically_on = (
-                            zone._attr_state == MediaPlayerState.ON and not zone._parked
-                        )
-                        had_pending_off = zone._pending_off_task is not None
-                        was_on = physically_on and not had_pending_off
-                        temporarily_silenced = (
-                            physically_on
-                            and eid in silenced_candidates
-                            and eid not in target_ids
-                        )
-                        known_src = zone._known_source_number()
-                        source_known = known_src is not None
-                        src_num = known_src if source_known else zone._default_source()
-                        stray_silent = (
-                            was_on
-                            and decoder_silent
-                            and eid not in borrowed_group_ids
-                            and eid not in other_group_ids
-                            and pool.get_assignment(eid) in (None, decoder_id)
-                            and source_known
-                            and src_num == decoder_source
-                        )
-                        paused_unparked = (
-                            was_on
-                            and decoder_silent
-                            and decoder_is_paused
-                            and eid in borrowed_group_ids
-                        )
-                        snapshots[eid] = ZoneAnnouncementSnapshot(
-                            entity_id=eid,
-                            where=zone._where,
-                            environment=zone._matrix_environment(),
-                            was_on=was_on,
-                            was_parked=zone._parked,
-                            temporarily_silenced=temporarily_silenced,
-                            source_num=src_num,
-                            volume_level=zone._attr_volume_level,
-                            is_muted=zone._attr_is_volume_muted,
-                            active_decoder=zone._active_decoder,
-                            had_pending_off=had_pending_off,
-                            source_known=source_known,
-                            stray_silent=stray_silent,
-                            paused_unparked=paused_unparked,
-                            is_multi_room_group=eid in borrowed_group_ids
-                            and is_multi_room_borrowed,
-                            confirmed_hw_source=zone._confirmed_hw_source,
-                            selected_source_while_off=zone._selected_source_while_off,
-                        )
-                        zone._announcing = True
-                        zone._cancel_auto_off()
-                        zone._cancel_pending_off()
-                        if (
-                            temporarily_silenced and was_on and not stray_silent
-                        ) or (was_on and upstream.ma_queue_entities):
-                            zone._announce_hold_state = MediaPlayerState.PAUSED
-                    break
+                decoder_silent = (
+                    not request.from_music_assistant
+                    and not upstream.decoder_was_playing
+                    and not upstream.decoder_ma_queue_entities
+                )
+                decoder_is_paused = any(
+                    (st := self._hass.states.get(dec_eid)) is not None
+                    and st.state == MediaPlayerState.PAUSED
+                    for dec_eid in {decoder_id, target_decoder}
+                )
+                is_multi_room_borrowed = len(borrowed_group_ids) > 1
+
+                for eid, zone in affected_zones.items():
+                    physically_on = (
+                        zone._attr_state == MediaPlayerState.ON and not zone._parked
+                    )
+                    had_pending_off = zone._pending_off_task is not None
+                    was_on = physically_on and not had_pending_off
+                    temporarily_silenced = (
+                        physically_on
+                        and eid in silenced_candidates
+                        and eid not in target_ids
+                    )
+                    known_src = zone._known_source_number()
+                    source_known = known_src is not None
+                    src_num = known_src if source_known else zone._default_source()
+                    stray_silent = (
+                        was_on
+                        and decoder_silent
+                        and eid not in borrowed_group_ids
+                        and eid not in other_group_ids
+                        and pool.get_assignment(eid) in (None, decoder_id)
+                        and source_known
+                        and src_num == decoder_source
+                    )
+                    paused_unparked = (
+                        was_on
+                        and decoder_silent
+                        and decoder_is_paused
+                        and eid in borrowed_group_ids
+                    )
+                    snapshots[eid] = ZoneAnnouncementSnapshot(
+                        entity_id=eid,
+                        where=zone._where,
+                        environment=zone._matrix_environment(),
+                        was_on=was_on,
+                        was_parked=zone._parked,
+                        temporarily_silenced=temporarily_silenced,
+                        source_num=src_num,
+                        volume_level=zone._attr_volume_level,
+                        is_muted=zone._attr_is_volume_muted,
+                        active_decoder=zone._active_decoder,
+                        had_pending_off=had_pending_off,
+                        source_known=source_known,
+                        stray_silent=stray_silent,
+                        paused_unparked=paused_unparked,
+                        is_multi_room_group=eid in borrowed_group_ids
+                        and is_multi_room_borrowed,
+                        confirmed_hw_source=zone._confirmed_hw_source,
+                        selected_source_while_off=zone._selected_source_while_off,
+                    )
+                    zone._announcing = True
+                    zone._cancel_auto_off()
+                    zone._cancel_pending_off()
+                    if (
+                        temporarily_silenced and was_on and not stray_silent
+                    ) or (was_on and upstream.ma_queue_entities):
+                        zone._announce_hold_state = MediaPlayerState.PAUSED
 
             # Pause upstream MA queue (preserving track+position) or stop active decoder cleanly.
             if upstream.ma_queue_entities:

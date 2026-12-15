@@ -210,13 +210,17 @@ class ZoneSourceLayer(ZoneBase):
                         or other._selected_source_while_off != source_num
                     ):
                         other._selected_source_while_off = None
-                    other._attr_source = other._source_label(source_num)
+                    new_label = other._source_label(source_num)
+                    source_changed = other._attr_source != new_label
+                    other._attr_source = new_label
                     if other._confirmed_hw_source != source_num:
                         other._confirmed_hw_source = (
                             source_num
                             if is_on and other._attr_state == MediaPlayerState.ON
                             else None
                         )
+                    if source_changed and other.hass is not None and other.entity_id:
+                        other.async_schedule_update_ha_state()
 
     def _rollback_env_hw_source(
         self, env: str | None, source_num: int | None

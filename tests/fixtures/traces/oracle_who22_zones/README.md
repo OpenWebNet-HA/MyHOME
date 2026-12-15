@@ -14,7 +14,7 @@ Modern `WHO = 22`-only gateways (`MyHomeServer1`, `F461`, `3488`, plus loopback-
 
 1. **Per-Zone Status & Volume Poll**: `*#22*3#1#1*12##` and `*#22*3#1#1*1##` answered by `*#22*3#1#1*12*1*4##` (Dimension 12 `STATE=1, TYPE=4` Stereo — must turn zone ON **without** inferring source 4) and `*#22*3#1#1*1*17##` (volume 17).
 2. **Area-4 Address Collision Safety (`3#4#1`)**: `*#22*3#4#1*12*1*4##` and `*#22*3#4#1*1*6##` must normalize to canonical zone `41` (`#22`), never an F422 `#4#` bus-interface suffix.
-3. **2-Frame Immediate-ACK Matrix Routing & Active-Source Echoes**: `*22*0#4#1*6##` (all-sources disconnect on area 1 — must only evict routing cache, never power off or blank zones) followed by `*22*1#4#1*2#1##` and `*22*23#4#1*5#2#1##` (source 1), then `*22*21#4#1*5#2#2##` (source 2).
+3. **2-Frame Immediate-ACK Matrix Routing & Active-Source Echoes**: `*22*0#4#1*6##` (all-sources disconnect on area 1 — must only evict routing cache, never power off or blank zones) followed by `*22*1#4#1*2#1##` and `*22*23#4#1*5#2#1##` (source 1), then `*22*2#4#1*5#2#2##` (source 2).
 4. **Explicit Volume Commands**: `*#22*3#1#1*#1*20##` (absolute level 20), `*22*3#1*3#1#1##` (`+1` rocker), `*22*4#1*3#1#1##` (`-1` rocker).
 5. **Atomic Power OFF, Standby & `#669` Dimension 1 Guard**: `*22*1#4#2*3#2#1##` → `*22*0#4#0*3#2#1##` → `*#22*3#2#1*12*0*10##` (standby OFF), followed by `*#22*3#2#1*1*17##` (volume report while OFF must NOT wake the amplifier), plus Area-0 speaker `3#0#6` preserving canonical leading zero `"06"`.
 
