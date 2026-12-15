@@ -459,7 +459,7 @@ async def test_ssdp_rediscovery_only_updates_the_host(hass: HomeAssistant) -> No
 
     with patch(
         "custom_components.myhome.config_flow_discovery._async_probe_ssdp_tcp",
-        side_effect=lambda host, _port, **_kw: host == "192.0.2.11",
+        side_effect=lambda host, _port: "ack" if host == "192.0.2.11" else "dead",
     ):
         result = await hass.config_entries.flow.async_init(
             DOMAIN, context={"source": config_entries.SOURCE_SSDP}, data=Info()
