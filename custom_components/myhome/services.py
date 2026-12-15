@@ -697,13 +697,17 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                         sweep_task.add_done_callback(_cleanup_sweep_unload)
                 continue
             gateway_queries = [
-                "*#13**0##",     # Gateway real-time clock
-                "*#13**15##",    # Gateway device model
+                "*#13**15##",    # Gateway device model (before clock read so model is identified first)
                 "*#13**16##",    # Gateway firmware version
                 "*#13**23##",    # Gateway kernel version (modern Linux gateways; NACK ignored on older)
                 "*#13**24##",    # Gateway distribution version (modern Linux gateways; NACK ignored on older)
                 "*#1013**1##",   # Gateway diagnostic OBJECT_MODEL (empty WHERE required on F455/MH201)
             ]
+            # L4686SDK (3559 / 088230, 012001) ignores the '#' write flag on *#13**0## and
+            # broadcasts 00:00:00 onto the SCS bus (own-firmware-oracle who13-clock-readback.tsv).
+            # Omit *#13**0## for L4686SDK and unidentified gateways even when force=True.
+            if _handler_model_key(handler) not in ("", "L4686SDK"):
+                gateway_queries.insert(2, "*#13**0##")  # Gateway real-time clock
             general_queries: tuple[tuple[int, str], ...] = (
                 (1, "*#1*0##"),
                 (2, "*#2*0##"),
