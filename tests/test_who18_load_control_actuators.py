@@ -163,6 +163,27 @@ def test_parse_actuator_status_all_flags_and_advanced_variants() -> None:
     assert status_pdf.advanced_mode == "basic"
     assert status_pdf.advanced_raw == 2
 
+    # Exercise explicit OWNd==2.0.3 fallback (Dimension 71 frame without native actuator_status fields).
+    legacy_msg = SimpleNamespace(
+        who=18,
+        is_general=False,
+        is_dimension_writing=False,
+        is_dimension_request=False,
+        message_type=None,
+        dimension=71,
+        dimension_value=["1", "0", "1", "0", "1", "2"],
+    )
+    status_legacy = parse_actuator_status(legacy_msg)
+    assert status_legacy is not None
+    assert status_legacy.disabled is True
+    assert status_legacy.forced is False
+    assert status_legacy.below_threshold is True
+    assert status_legacy.protection is False
+    assert status_legacy.local_phase is True
+    assert status_legacy.advanced is False
+    assert status_legacy.advanced_mode == "basic"
+    assert status_legacy.advanced_raw == 2
+
 
 def test_parse_actuator_status_ignores_non_dim71_and_invalid_frames() -> None:
     """Power, energy, requests, F455 command echoes, and malformed DIM 71 frames return None."""

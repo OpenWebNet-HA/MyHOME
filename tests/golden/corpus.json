@@ -8470,6 +8470,13 @@
     "mcp_valid": true,
     "mcp_notes": "Energy Management (Actuator): Request Dimension 71 actuator status for F522/F523 actuator 72#0 (WHO_18.pdf 5.2.23; own-firmware-oracle energy-actuators)",
     "roundtrip": true,
+    "builder": {
+      "class": "OWNEnergyCommand",
+      "method": "request_actuator_status",
+      "args": [
+        "72#0"
+      ]
+    },
     "_file": "who18_energy.yaml"
   },
   {
@@ -8561,6 +8568,13 @@
     "mcp_valid": true,
     "mcp_notes": "Energy Management (Actuator): Enable F523 actuator 72#0 (WHAT 71; MyHomeServer1 fw 2.87.13 capture, MyHOME#466/#1097)",
     "roundtrip": true,
+    "builder": {
+      "class": "OWNEnergyCommand",
+      "method": "enable_actuator",
+      "args": [
+        "72#0"
+      ]
+    },
     "_file": "who18_energy.yaml"
   },
   {
@@ -8577,6 +8591,13 @@
     "mcp_valid": true,
     "mcp_notes": "Energy Management (Actuator): Force F522/F523 actuator 72#0 for default duration (WHAT 73; WHO_18.pdf 5.1.9; own-firmware-oracle energy-actuators)",
     "roundtrip": true,
+    "builder": {
+      "class": "OWNEnergyCommand",
+      "method": "force_actuator",
+      "args": [
+        "72#0"
+      ]
+    },
     "_file": "who18_energy.yaml"
   },
   {
@@ -8593,6 +8614,14 @@
     "mcp_valid": true,
     "mcp_notes": "Energy Management (Actuator): Force F522/F523 actuator 72#0 for 150 minutes (WHAT 73#15; WHO_18.pdf 5.1.8; own-firmware-oracle energy-actuators)",
     "roundtrip": true,
+    "builder": {
+      "class": "OWNEnergyCommand",
+      "method": "force_actuator",
+      "args": [
+        "72#0",
+        15
+      ]
+    },
     "_file": "who18_energy.yaml"
   },
   {
@@ -8609,6 +8638,13 @@
     "mcp_valid": true,
     "mcp_notes": "Energy Management (Actuator): End forcing on F522/F523 actuator 72#0 (WHAT 74; WHO_18.pdf 5.1.10; own-firmware-oracle energy-actuators)",
     "roundtrip": true,
+    "builder": {
+      "class": "OWNEnergyCommand",
+      "method": "end_force_actuator",
+      "args": [
+        "72#0"
+      ]
+    },
     "_file": "who18_energy.yaml"
   },
   {
