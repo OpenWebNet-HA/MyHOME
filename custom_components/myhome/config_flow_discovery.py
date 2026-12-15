@@ -706,7 +706,7 @@ class ConfigFlowDiscoveryMixin:
             data_schema=schema,
             errors=errors,
             description_placeholders={
-                CONF_NAME: entry.data.get(CONF_NAME, "Gateway"),
+                "name": entry.data.get(CONF_NAME, "Gateway"),
             },
         )
 
