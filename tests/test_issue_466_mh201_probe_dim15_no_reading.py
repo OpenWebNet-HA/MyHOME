@@ -122,8 +122,11 @@ async def test_the_all_zero_frame_creates_no_sensor_and_the_report_does(hass) ->
     entry.entry_id = "mh201_probe_105"
     entry.data = {CONF_MAC: MAC}
     attach_runtime(hass, entry)
+    from custom_components.myhome.sensor import MyHOMEGatewayDiagnosticSensor
+
     added: list = []
     await async_setup_entry(hass, entry, lambda entities: added.extend(entities))
+    added[:] = [e for e in added if not isinstance(e, MyHOMEGatewayDiagnosticSensor)]
 
     for frame in _who4_probe_frames(SWEEP):
         async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNEvent.parse(frame["raw"]))

@@ -1,6 +1,6 @@
 import asyncio
 import time
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from homeassistant.const import (
@@ -102,22 +102,28 @@ def test_gateway_properties(gateway_handler, mock_config_entry):
 def test_gateway_availability_requires_connection(gateway_handler):
     """Availability changes only after a real event-session transition."""
     assert gateway_handler.available is False
+    assert gateway_handler.own_available is False
+    assert gateway_handler.connected_since is None
 
     with patch("custom_components.myhome.gateway.async_dispatcher_send") as send:
         gateway_handler._on_event_connection_state_change(True)
 
     assert gateway_handler.available is True
+    assert gateway_handler.own_available is True
     assert gateway_handler.is_connected is True
-    send.assert_called_once_with(
-        gateway_handler.hass,
-        gateway_handler.availability_signal,
-    )
+    assert gateway_handler.connected_since is not None
+    assert gateway_handler.event_connections == 1
+    assert send.call_args_list == [
+        call(gateway_handler.hass, gateway_handler.availability_signal),
+        call(gateway_handler.hass, gateway_handler.connection_state_signal),
+    ]
 
 
 def test_gateway_transient_disconnect_stays_available(gateway_handler):
     """A recovery inside the grace period must not flap entity availability."""
     cancel_timer = MagicMock()
     gateway_handler._on_event_connection_state_change(True)
+    first_connected = gateway_handler.connected_since
 
     with (
         patch(
@@ -134,7 +140,14 @@ def test_gateway_transient_disconnect_stays_available(gateway_handler):
 
     cancel_timer.assert_called_once()
     assert gateway_handler.available is True
-    send.assert_not_called()
+    assert gateway_handler.event_connections == 2
+    assert gateway_handler.connected_since is not None
+    assert first_connected is not None
+    assert gateway_handler.connected_since >= first_connected
+    send.assert_called_once_with(
+        gateway_handler.hass,
+        gateway_handler.connection_state_signal,
+    )
 
 
 def test_gateway_sustained_disconnect_marks_unavailable(gateway_handler):
@@ -150,11 +163,12 @@ def test_gateway_sustained_disconnect_marks_unavailable(gateway_handler):
         mark_unavailable(None)
 
     assert gateway_handler.available is False
+    assert gateway_handler.own_available is False
     assert gateway_handler.is_connected is False
-    send.assert_called_once_with(
-        gateway_handler.hass,
-        gateway_handler.availability_signal,
-    )
+    assert send.call_args_list == [
+        call(gateway_handler.hass, gateway_handler.connection_state_signal),
+        call(gateway_handler.hass, gateway_handler.availability_signal),
+    ]
 
 
 def test_gateway_stale_unavailable_callback_is_ignored(gateway_handler):

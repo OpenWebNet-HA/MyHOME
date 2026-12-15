@@ -1416,6 +1416,12 @@
       },
       "actuator_output_level": {
         "name": "Niveau de sortie actionneur {actuator}"
+      },
+      "connected_since": {
+        "name": "Connecté depuis"
+      },
+      "event_connections": {
+        "name": "Connexions d'événements"
       }
     },
     "switch": {

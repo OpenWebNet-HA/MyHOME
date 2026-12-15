@@ -838,10 +838,18 @@ async def test_four_zone_central_upgrade_prunes_companions_empty_device_and_atta
     runtime.platforms["climate"] = {}
     runtime.platforms["sensor"] = {}
 
+    from custom_components.myhome.sensor import MyHOMEGatewayDiagnosticSensor
+
     # Run sensor setup FIRST (worst-case concurrent startup order) then climate setup.
     sensors: list = []
     climates: list[MyHOMEClimate] = []
-    await sensor_setup_entry(hass, entry, sensors.extend)
+    await sensor_setup_entry(
+        hass,
+        entry,
+        lambda ents: sensors.extend(
+            e for e in ents if not isinstance(e, MyHOMEGatewayDiagnosticSensor)
+        ),
+    )
     await async_setup_entry(hass, entry, climates.extend)
     await hass.async_block_till_done()
 

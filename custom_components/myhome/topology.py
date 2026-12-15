@@ -734,6 +734,11 @@ class GatewayTopologyMixin:
         standby = self._get_standby_gateway()
         return bool(standby is not None and standby.available)
 
+    @property
+    def own_available(self) -> bool:
+        """Return this gateway's own grace-filtered availability (never standby-masked)."""
+        return bool(self._available)
+
     def _who14_secondary(
         self,
         *,
@@ -897,6 +902,11 @@ class GatewayTopologyMixin:
     def availability_signal(self) -> str:
         """Return the dispatcher signal for availability changes."""
         return f"{DOMAIN}_{self.mac}_availability"
+
+    @property
+    def connection_state_signal(self) -> str:
+        """Return the dispatcher signal for this gateway's own connection state changes."""
+        return f"{DOMAIN}_{self.mac}_connection_state"
 
     @property
     def bus_topology(self) -> str:

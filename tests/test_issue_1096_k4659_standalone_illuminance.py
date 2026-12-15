@@ -43,10 +43,11 @@ from custom_components.myhome.gateway_sessions import CommandWorkerPool
 from custom_components.myhome.sensor import (
     ILLUMINANCE_PUSH_FRESH,
     SCAN_INTERVAL,
+    MyHOMEGatewayDiagnosticSensor,
     MyHOMEIlluminanceSensor,
 )
 from custom_components.myhome.sensor import (
-    async_setup_entry as setup_sensor,
+    async_setup_entry as _raw_setup_sensor,
 )
 from custom_components.myhome.typing_compat import device_info_to_dict
 from custom_components.myhome.validate import sensor_schema
@@ -61,6 +62,17 @@ TRACE_PATH = (
     / "f461_k4659_standalone_where41_if02.json"
 )
 MAC = "00:03:50:aa:10:96"
+
+
+async def setup_sensor(hass, entry, add_entities):
+    """Wrap sensor setup while excluding gateway-level diagnostic sensors from WHO 1 assertions."""
+    return await _raw_setup_sensor(
+        hass,
+        entry,
+        lambda ents: add_entities(
+            [e for e in ents if not isinstance(e, MyHOMEGatewayDiagnosticSensor)]
+        ),
+    )
 
 
 def _load_trace() -> dict:

@@ -63,7 +63,7 @@ Lighting states are queried at startup via `*#1*0##`. If a specific light remain
 
 ### Entities go unavailable for about a minute, then recover
 
-Log: `Event connection lost, reconnecting...` (OWNd) followed by a reconnect. This is normal on gateways that close idle event sockets (MH200 / MH201); the 60 s grace period keeps entities available across short drops. If it happens every few minutes, check the network path (Wi-Fi bridge, DHCP lease renewals, a second client stealing the session).
+Log: `Event connection lost, reconnecting...` (OWNd) followed by a reconnect. This is normal on gateways that close idle event sockets (MH200 / MH201); the 60 s grace period keeps entities available across short drops. Check the gateway device's **`Connected since`** diagnostic sensor (`sensor.<gateway>_connected_since`) to see when the last reconnect occurred (it updates even on brief `< 60 s` and in-band reconnects), or enable its disabled-by-default **`Event connections`** diagnostic counter (`sensor.<gateway>_event_connections`) to track reconnect frequency over time (see [Gateway Diagnostic Sensors](gateways.md#gateway-diagnostic-sensors)). If reconnects happen every few minutes, check the network path (Wi-Fi bridge, DHCP lease renewals, a second client stealing the session).
 
 ### A wall switch turned a light on, but Home Assistant still shows it off
 

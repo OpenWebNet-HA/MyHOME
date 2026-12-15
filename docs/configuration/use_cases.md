@@ -290,3 +290,70 @@ automation:
           entity_id: switch.bathroom_fan
 ```
 
+## 12. Alert when a MyHOME gateway goes offline or reconnects
+
+Every MyHOME gateway device (standalone LAN, shared-bus primary, secondary, warm standby, and USB/serial OpenZigBee `3578`) exposes an enabled-by-default **`Connected since`** diagnostic timestamp sensor (`sensor.<gateway>_connected_since`). Because it follows *that* gateway's own grace-filtered availability — never masked by a warm standby — it transitions to `unavailable` whenever the gateway drops past the 60-second grace period, refuses authentication, or fails to come up at boot, and updates to the new UTC connection time as soon as the session reconnects (including brief `< 60 s` reconnects).
+
+The example below also handles a Home Assistant restart while the gateway is already offline (via a `homeassistant` `start` trigger) and guards the recovery branch against short `< 60 s` `unavailable` transitions such as an integration reload:
+
+```yaml
+automation:
+  - alias: "MyHOME Gateway Offline / Reconnected Alert"
+    id: myhome_gateway_offline_alert
+    mode: parallel
+    triggers:
+      - trigger: state
+        entity_id: sensor.f454_gateway_connected_since
+        to: "unavailable"
+        for: "00:01:00"
+        id: offline
+      - trigger: homeassistant
+        event: start
+        id: start
+      - trigger: state
+        entity_id: sensor.f454_gateway_connected_since
+        from: "unavailable"
+        not_to:
+          - "unavailable"
+          - "unknown"
+        id: online
+    actions:
+      - choose:
+          - conditions:
+              - condition: trigger
+                id: offline
+            sequence:
+              - action: notify.mobile_app_phone
+                data:
+                  title: "MyHOME gateway offline"
+                  message: "The F454 gateway has been unreachable for over 2 minutes."
+          - conditions:
+              - condition: trigger
+                id: start
+            sequence:
+              - delay: "00:01:00"
+              - condition: state
+                entity_id: sensor.f454_gateway_connected_since
+                state: "unavailable"
+              - action: notify.mobile_app_phone
+                data:
+                  title: "MyHOME gateway offline"
+                  message: "The F454 gateway is still unreachable 1 minute after Home Assistant started."
+          - conditions:
+              - condition: trigger
+                id: online
+              - condition: template
+                value_template: >-
+                  {{ trigger.from_state is not none and
+                     (now() - trigger.from_state.last_changed).total_seconds() >= 60 }}
+            sequence:
+              - action: notify.mobile_app_phone
+                data:
+                  title: "MyHOME gateway back online"
+                  message: >-
+                    The F454 gateway reconnected at
+                    {{ as_local(states('sensor.f454_gateway_connected_since') | as_datetime).strftime('%H:%M:%S') }}.
+```
+
+On a shared bus, add a matching trigger for your warm standby's `Connected since` sensor so you know if the backup gateway drops before you ever need failover. To track how often a gateway reconnects over time (even across short `< 60 s` drops), enable the gateway device's disabled-by-default **`Event connections`** diagnostic counter (`sensor.<gateway>_event_connections`). See [Gateways & Connection → Gateway Diagnostic Sensors](gateways.md#gateway-diagnostic-sensors).
+

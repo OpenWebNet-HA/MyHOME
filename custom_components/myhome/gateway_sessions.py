@@ -495,14 +495,21 @@ class EventSessionRunner:
                     if not reachable:
                         _sync_event_session_trace(self.handler, False)
                     else:
+                        # SerialEventAdapter always reports drops and reconnects via
+                        # explicit on_state_change(False/True); a queued None sentinel
+                        # popped after reconnect is stale, not an OWNd in-band recycle.
+                        is_serial = (
+                            getattr(self.handler, "is_serial_transport", False) is True
+                        )
                         disc_now = int(
                             getattr(self.handler, "_event_trace_disconnects", 0)
                         )
-                        if was_open_before and disc_now == disc_before:
+                        if not is_serial and was_open_before and disc_now == disc_before:
                             _sync_event_session_trace(self.handler, False)
                         _sync_event_session_trace(self.handler, True)
                         if (
-                            was_connected_before
+                            not is_serial
+                            and was_connected_before
                             and bool(getattr(self.handler, "is_connected", False))
                             and int(getattr(self.handler, "event_connections", 0)) == conns_before
                         ):

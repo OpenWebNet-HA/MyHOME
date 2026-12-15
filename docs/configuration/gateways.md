@@ -182,6 +182,91 @@ See [Runtime Behaviour Notes](runtime_behaviour.md) for the reasoning behind eac
 
 ---
 
+## 🩺 Gateway Diagnostic Sensors
+
+Every configured MyHOME gateway device — standalone LAN gateways, shared-bus primary, secondary, and warm-standby gateways, and USB/serial OpenZigBee (`BTicino 3578` / `Legrand 088328`) gateways — exposes two integration-level `EntityCategory.DIAGNOSTIC` sensors derived purely from Home Assistant's event-session lifecycle (zero extra OpenWebNet bus frames are sent or parsed; this is distinct from `WHO = 13` Dimension 19 gateway hardware uptime):
+
+| Entity | Device / State Class | Default | Semantics |
+| :--- | :--- | :---: | :--- |
+| **`Connected since`** (`sensor.<gateway>_connected_since`) | `device_class: timestamp` | **Enabled** | UTC timestamp of when *this* gateway's event session last connected. Updates immediately on initial connect, brief reconnects shorter than the 60 s grace window, OWNd in-band reconnects, and recovery after an outage. |
+| **`Event connections`** (`sensor.<gateway>_event_connections`) | `state_class: total_increasing` | **Disabled** | Monotonically increasing count of event-session connections (`1` on initial connect, incremented on every reconnect including brief `< 60 s` and OWNd in-band reconnects; resets across config-entry reload or Home Assistant restart). Enable in **Settings → Devices & Services → Entities** to monitor reconnect frequency and network stability trends. |
+
+### Availability & Shared-Bus Independence
+
+- **Own grace-filtered availability**: Both sensors follow *this* gateway's own event-session availability (`60 s` reconnect grace) — **never** standby-masked availability. They turn `unavailable` uniformly across all failure modes:
+  1. A sustained runtime disconnect lasting longer than the `60 s` grace period.
+  2. A runtime authentication refusal (immediately, with zero grace).
+  3. Boot-time connection failures retrying via `ConfigEntryNotReady`.
+- **Shared-bus visibility**: On a shared bus with a warm standby, when the primary gateway drops past `60 s`, the primary's `Connected since` turns `unavailable` even while bus child entities stay available via failover. Conversely, the warm-standby gateway owns zero child bus entities yet still exposes its own `Connected since` (and optional `Event connections`) sensor so you can monitor standby health directly.
+
+> [!NOTE]
+> **Why there is no `connectivity` binary sensor or gateway-offline Repair issue**: Following Home Assistant's Integration Quality Scale conventions (similar to Home Assistant Core's `knx` integration), gateway reachability is modeled through standard entity `unavailable` states rather than a duplicate `connectivity` `binary_sensor` or transient outage Repair issue. `Connected since` provides both uptime visibility and a clean outage/reconnect trigger in a single diagnostic entity.
+
+### Example: Gateway Outage & Recovery Notification
+
+Trigger directly on `sensor.<gateway>_connected_since` becoming `unavailable` (with an optional `for:` buffer on top of the built-in `60 s` reconnect grace) and recovering from `unavailable`. Include a `homeassistant` `start` trigger so an already-offline gateway is still reported after a Home Assistant restart, and guard the recovery branch with the same `60 s` outage threshold so short `unavailable` transitions (such as reloading the integration) do not send a false "back online" alert:
+
+```yaml
+automation:
+  - alias: "MyHOME Gateway Offline / Reconnected Alert"
+    id: myhome_gateway_offline_alert
+    mode: parallel
+    triggers:
+      - trigger: state
+        entity_id: sensor.f454_gateway_connected_since
+        to: "unavailable"
+        for: "00:01:00"
+        id: offline
+      - trigger: homeassistant
+        event: start
+        id: start
+      - trigger: state
+        entity_id: sensor.f454_gateway_connected_since
+        from: "unavailable"
+        not_to:
+          - "unavailable"
+          - "unknown"
+        id: online
+    actions:
+      - choose:
+          - conditions:
+              - condition: trigger
+                id: offline
+            sequence:
+              - action: notify.mobile_app_phone
+                data:
+                  title: "MyHOME gateway offline"
+                  message: "The F454 gateway has been unreachable for over 2 minutes."
+          - conditions:
+              - condition: trigger
+                id: start
+            sequence:
+              - delay: "00:01:00"
+              - condition: state
+                entity_id: sensor.f454_gateway_connected_since
+                state: "unavailable"
+              - action: notify.mobile_app_phone
+                data:
+                  title: "MyHOME gateway offline"
+                  message: "The F454 gateway is still unreachable 1 minute after Home Assistant started."
+          - conditions:
+              - condition: trigger
+                id: online
+              - condition: template
+                value_template: >-
+                  {{ trigger.from_state is not none and
+                     (now() - trigger.from_state.last_changed).total_seconds() >= 60 }}
+            sequence:
+              - action: notify.mobile_app_phone
+                data:
+                  title: "MyHOME gateway back online"
+                  message: >-
+                    The F454 gateway reconnected at
+                    {{ as_local(states('sensor.f454_gateway_connected_since') | as_datetime).strftime('%H:%M:%S') }}.
+```
+
+---
+
 ## 🕒 Gateway Timezone Configuration
 
 OpenWebNet gateways manage an internal real-time clock (RTC) queried via WHO=13 dimension 0 (`*#13**0##`) or dimension 22 (`*#13**22##`). When the timezone has not been configured in the gateway's management interface, the gateway emits a placeholder sentinel value `999` in the timezone field (e.g. `*#13**0*<HH>*<MM>*<SS>*999##` or `*#13**22*...*999*...##`).
@@ -311,7 +396,7 @@ Without proper coordination on a shared bus:
     - Set `bus_topology: shared` and `gateway_role: standby`.
     - Select the **Primary Gateway** in the dropdown.
     - Functions as a warm backup (e.g. an MH202 or secondary F454 standing by behind a main F454).
-    - While the primary gateway is healthy, duplicate entity discovery and startup sweeps are suppressed.
+    - While the primary gateway is healthy, duplicate entity discovery and startup sweeps are suppressed. Both the primary and the warm-standby gateway still expose their own independent `Connected since` (and disabled-by-default `Event connections`) diagnostic sensors (see [Gateway Diagnostic Sensors](#gateway-diagnostic-sensors)).
     - **Transparent Failover**: If the primary gateway loses connection or becomes unresponsive:
         - Outbound commands and status polls are seamlessly dispatched via the standby gateway, and so are their replies.
         - Inbound bus frames received by the standby gateway are bridged to primary entities (only from the standby, so a secondary on the same bus does not deliver them twice).

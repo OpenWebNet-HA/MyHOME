@@ -35,10 +35,12 @@ from custom_components.myhome.light import MyHOMELight
 from custom_components.myhome.media_player import MyHOMEMediaPlayer
 from custom_components.myhome.number import MyHOMECoverMinPositionDeltaNumber
 from custom_components.myhome.sensor import (
+    GATEWAY_DIAGNOSTIC_SENSORS,
     MyHOMEActuatorOutputSensor,
     MyHOMEClimateHumiditySensor,
     MyHOMEClimateTemperatureSensor,
     MyHOMEEnergySensor,
+    MyHOMEGatewayDiagnosticSensor,
     MyHOMEIlluminanceSensor,
     MyHOMEPowerSensor,
     MyHOMETemperatureSensor,
@@ -180,6 +182,20 @@ AUDIT = [
     ("illuminance", lambda h, g: _sensor(MyHOMEIlluminanceSensor, h, g, SensorDeviceClass.ILLUMINANCE),
      SensorDeviceClass.ILLUMINANCE, None, True),
     ("actuator output", _actuator_output, None, None, True),
+    (
+        "gateway connected since",
+        lambda _h, g: MyHOMEGatewayDiagnosticSensor(g, GATEWAY_DIAGNOSTIC_SENSORS[0]),
+        SensorDeviceClass.TIMESTAMP,
+        EntityCategory.DIAGNOSTIC,
+        True,
+    ),
+    (
+        "gateway event connections",
+        lambda _h, g: MyHOMEGatewayDiagnosticSensor(g, GATEWAY_DIAGNOSTIC_SENSORS[1]),
+        None,
+        EntityCategory.DIAGNOSTIC,
+        False,
+    ),
     ("media player", _media, MediaPlayerDeviceClass.SPEAKER, None, True),
     ("lock button", lambda h, g: _button(DisableCommandButtonEntity, h, g), None, EntityCategory.CONFIG, True),
     ("unlock button", lambda h, g: _button(EnableCommandButtonEntity, h, g), None, EntityCategory.CONFIG, True),

@@ -48,6 +48,12 @@
       },
       "actuator_output_level": {
         "default": "mdi:gauge"
+      },
+      "connected_since": {
+        "default": "mdi:clock-check-outline"
+      },
+      "event_connections": {
+        "default": "mdi:counter"
       }
     },
     "switch": {

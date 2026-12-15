@@ -321,6 +321,9 @@ async def test_who4_bus_discovered_probe_uses_thermo_temp_namespace_and_survives
 
     added: list[Any] = []
     await sensor.async_setup_entry(hass, entry, added.extend)
+    added[:] = [
+        e for e in added if not isinstance(e, sensor.MyHOMEGatewayDiagnosticSensor)
+    ]
 
     # Two independent readings confirm probe 105 (#967)
     async_dispatcher_send(hass, f"myhome_message_{MAC}", OWNHeatingEvent("*#4*105*0*0185##"))

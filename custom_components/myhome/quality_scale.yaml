@@ -52,10 +52,10 @@ rules:
     comment: Entities subscribe to dispatcher signals in async_added_to_hass and unsubscribe via async_on_remove.
   entity-unique-id:
     status: done
-    comment: Every entity has a unique_id of the form {gateway mac}-{who}-{where}.
+    comment: Every entity has a unique_id of the form {gateway mac}-{who}-{where} (bus entities) or {gateway mac}-gateway-<key> (gateway diagnostic sensors).
   has-entity-name:
     status: done
-    comment: MyHOMEEntity sets has_entity_name=True; primary entities carry the device name (_attr_name None), sensors / binary sensors are named after their device class or entity_name, buttons and energy counters by translation key; no manual entity_id assignment (tests/test_entity_naming.py pins ids and friendly names and the delete / re-add restore).
+    comment: MyHOMEEntity and gateway diagnostic sensors set has_entity_name=True; primary entities carry the device name (_attr_name None), sensors / binary sensors are named after their device class or entity_name, and buttons, energy counters, and gateway diagnostic sensors (Connected since, Event connections) are named by translation key; no manual entity_id assignment (tests/test_entity_naming.py pins ids and friendly names and the delete / re-add restore).
   runtime-data:
     status: done
     comment: entry.runtime_data holds a typed MyHOMERuntimeData (data.py) set before platforms load; platforms, services, WebSocket API and diagnostics read only it (enforced by verify_ha_standards.py). hass.data[DOMAIN][mac] survives one release as a deprecated alias.
@@ -140,16 +140,16 @@ rules:
     comment: PlatformDiscovery (discovery.py) creates an entity from the first frame of an unknown address and routes later frames to it; registry entries are restored first so devices exist before the bus speaks.
   entity-category:
     status: done
-    comment: Audited in tests/test_entity_audit.py - lock/unlock buttons, binary-sensor invert switches, and native-cover minimum position step numbers are EntityCategory.CONFIG; every other entity is a primary control or measurement and carries no category (there are no diagnostic entities).
+    comment: Audited in tests/test_entity_audit.py - lock/unlock buttons, binary-sensor invert switches, and native-cover minimum position step numbers are EntityCategory.CONFIG; gateway Connected since and Event connections sensors are EntityCategory.DIAGNOSTIC; every other entity is a primary control or measurement and carries no category.
   entity-device-class:
     status: done
-    comment: Audited in tests/test_entity_audit.py - switch (switch/outlet; config invert switch has none), cover (shutter), binary sensors, sensors (power/energy/temperature/humidity/illuminance; proportional actuator output level has none applicable), media player (speaker), and tuner frequency number (frequency; cover minimum position step config number has none) declare device classes; light, climate, button and alarm panel have none applicable.
+    comment: Audited in tests/test_entity_audit.py - switch (switch/outlet; config invert switch has none), cover (shutter), binary sensors, sensors (power/energy/temperature/humidity/illuminance/timestamp; proportional actuator output level and gateway event_connections counter have none applicable), media player (speaker), and tuner frequency number (frequency; cover minimum position step config number has none) declare device classes; light, climate, button and alarm panel have none applicable.
   entity-disabled-by-default:
     status: done
-    comment: Audited in tests/test_entity_audit.py - the daily and monthly energy counters are disabled by default; all other entities are primary controls and stay enabled.
+    comment: Audited in tests/test_entity_audit.py - the daily and monthly energy counters and the gateway Event connections diagnostic counter are disabled by default; Connected since and all other primary controls and measurements stay enabled.
   entity-translations:
     status: done
-    comment: Translation keys for the lock / unlock buttons, ZigBee multi-unit endpoints (`zigbee_unit`), the binary-sensor invert switch, the cover minimum position step and tuner frequency numbers, and the energy counters under `entity` in strings.json and translations/en.json; device-class-named sensors and binary sensors use Home Assistant's own translations.
+    comment: Translation keys for the lock / unlock buttons, ZigBee multi-unit endpoints (`zigbee_unit`), the binary-sensor invert switch, the cover minimum position step and tuner frequency numbers, the energy counters, proportional actuator output level, and gateway diagnostic sensors (`connected_since`, `event_connections`) under `entity` in strings.json and translations/*.json; device-class-named sensors and binary sensors use Home Assistant's own translations.
   exception-translations:
     status: done
     comment: HomeAssistantError/ServiceValidationError raised from cover calibration, travel-time services and the media player decoder proxy carry translation keys defined under `exceptions` in strings.json / translations/en.json (guarded by test_every_raised_translation_key_is_defined).

@@ -77,6 +77,17 @@ Light intensity sensors operating on WHO 1 report ambient lux levels (`DIMENSION
 
 ---
 
+## 🩺 Gateway Diagnostic Sensors
+
+Every configured MyHOME gateway device (standalone LAN, shared-bus primary/secondary/warm standby, and USB/serial OpenZigBee `3578`) automatically exposes two `EntityCategory.DIAGNOSTIC` event-session telemetry sensors directly on the gateway device (zero OpenWebNet bus frames are sent or parsed):
+
+* **`Connected since`** (`sensor.<gateway>_connected_since`, `device_class: timestamp`, **enabled by default**): UTC timestamp of when *this* gateway's event session last connected (updated on initial connect, brief `< 60 s` reconnects, OWNd in-band reconnects, and post-outage reconnects). Follows *this* gateway's own grace-filtered availability independently of warm-standby masking, turning `unavailable` on sustained disconnects (`> 60 s`), auth refusal, or boot-time `ConfigEntryNotReady`.
+* **`Event connections`** (`sensor.<gateway>_event_connections`, `state_class: total_increasing`, **disabled by default**): Monotonically increasing count of event-session connections (`1` on initial connect, incremented on every reconnect; resets on entry reload or restart). Enable in Home Assistant's Entity Registry to graph reconnect stability.
+
+For shared-bus behavior and a ready-to-use gateway outage/recovery notification automation, see [Gateways & Connection → Gateway Diagnostic Sensors](gateways.md#gateway-diagnostic-sensors).
+
+---
+
 ## 🔄 Legacy YAML Note
 
 > [!NOTE]

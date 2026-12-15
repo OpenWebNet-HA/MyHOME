@@ -520,7 +520,7 @@ async def test_a_restored_illuminance_sensor_keeps_its_registry_unique_id(hass: 
     from homeassistant.const import CONF_MAC
 
     from custom_components.myhome.const import CONF_ENTITY, CONF_PLATFORMS, DOMAIN
-    from custom_components.myhome.sensor import async_setup_entry
+    from custom_components.myhome.sensor import MyHOMEGatewayDiagnosticSensor, async_setup_entry
     from tests.conftest import attach_runtime
 
     mac = "00:11:22:33:44:55"
@@ -536,5 +536,6 @@ async def test_a_restored_illuminance_sensor_keeps_its_registry_unique_id(hass: 
     ), patch("custom_components.myhome.discovery.er.async_get", return_value=MagicMock()):
         attach_runtime(hass, config_entry)
         await async_setup_entry(hass, config_entry, added.extend)
+        added[:] = [e for e in added if not isinstance(e, MyHOMEGatewayDiagnosticSensor)]
 
     assert [e._attr_unique_id for e in added] == [registry_entry.unique_id]

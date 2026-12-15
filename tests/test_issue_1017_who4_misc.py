@@ -164,6 +164,9 @@ async def test_who4_yaml_leading_zero_sensor_routes_live_local_and_f422_frames(
 
     added: list[MyHOMETemperatureSensor] = []
     assert await sensor_platform.async_setup_entry(hass, entry, added.extend) is True
+    added[:] = [
+        e for e in added if not isinstance(e, sensor_platform.MyHOMEGatewayDiagnosticSensor)
+    ]
     await hass.async_block_till_done()
 
     by_uid = {s.unique_id: s for s in added}
@@ -247,6 +250,9 @@ async def test_temperature_bus_address_rejects_foreign_hash_and_out_of_range_int
         "custom_components.myhome.sensor.PlatformDiscovery", wraps=PlatformDiscovery
     ) as mock_pd:
         assert await sensor_platform.async_setup_entry(hass, entry, added.extend) is True
+        added[:] = [
+            e for e in added if not isinstance(e, sensor_platform.MyHOMEGatewayDiagnosticSensor)
+        ]
         await hass.async_block_till_done()
 
     pd_4 = next(call.kwargs for call in mock_pd.call_args_list if call.kwargs.get("who") == "4")
@@ -323,6 +329,9 @@ async def test_illuminance_bus_address_rejects_empty_and_whitespace_where(
         "custom_components.myhome.sensor.PlatformDiscovery", wraps=PlatformDiscovery
     ) as mock_pd:
         assert await sensor_platform.async_setup_entry(hass, entry, added.extend) is True
+        added[:] = [
+            e for e in added if not isinstance(e, sensor_platform.MyHOMEGatewayDiagnosticSensor)
+        ]
         await hass.async_block_till_done()
 
     pd_1 = next(call.kwargs for call in mock_pd.call_args_list if call.kwargs.get("who") == "1")

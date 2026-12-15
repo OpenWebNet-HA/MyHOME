@@ -853,15 +853,20 @@ async def test_illuminance_sensor_setup_keeps_the_yaml_entity_when_its_bus_twin_
         for sensor in added:  # what EntityPlatform does on add
             ent_reg.async_get_or_create("sensor", DOMAIN, sensor.unique_id, config_entry=config_entry)
 
-    assert [type(e) for e in added] == [MyHOMEIlluminanceSensor]
-    assert added[0].unique_id == f"{MAC}-1-04-illuminance"
+    from custom_components.myhome.sensor import MyHOMEGatewayDiagnosticSensor
+
+    bus_added = [e for e in added if not isinstance(e, MyHOMEGatewayDiagnosticSensor)]
+    assert [type(e) for e in bus_added] == [MyHOMEIlluminanceSensor]
+    assert bus_added[0].unique_id == f"{MAC}-1-04-illuminance"
     assert ent_reg.async_get(bus_id) is None
     survivor = ent_reg.async_get(mine_id)
     assert survivor is not None and survivor.unique_id == f"{MAC}-1-04-illuminance"
     assert (survivor.area_id, survivor.icon, survivor.name, survivor.labels) == ("hall", "mdi:eye", "Hall", {"hall"})
-    assert [e.unique_id for e in er.async_entries_for_config_entry(ent_reg, config_entry.entry_id) if e.domain == "sensor"] == [
-        f"{MAC}-1-04-illuminance"
-    ]
+    assert [
+        e.unique_id
+        for e in er.async_entries_for_config_entry(ent_reg, config_entry.entry_id)
+        if e.domain == "sensor" and "-gateway-" not in (e.unique_id or "")
+    ] == [f"{MAC}-1-04-illuminance"]
 
 
 # ── persisted cover calibration (`cover_travel_times`) ───────────────────────────
