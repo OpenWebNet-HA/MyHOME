@@ -213,7 +213,7 @@ async def test_f16_2_missing_and_none_models_across_all_platforms(hass: HomeAssi
         ("button", button),
     ):
         ents: list[Any] = []
-        await mod.async_setup_entry(hass, entry, ents.extend)
+        await mod.async_setup_entry(hass, entry, ents.extend)  # frenck-ignore: FRENCK-TST-01 - isolated platform unit test
         collected[name] = ents
 
     # The gateway's own diagnostic sensors (#1108) have no YAML metadata to default.
@@ -448,7 +448,7 @@ async def test_f16_3_registry_migration_bare_zero_preserves_settings_handles_col
         }
     }
     built: list[Any] = []
-    await climate.async_setup_entry(hass, entry3, built.extend)
+    await climate.async_setup_entry(hass, entry3, built.extend)  # frenck-ignore: FRENCK-TST-01 - isolated platform unit test
     by_uid = {e.unique_id: e for e in built}
     assert f"{mac3}-4-#0" in by_uid
     assert f"{mac3}-4-#0#4#01" in by_uid
@@ -584,7 +584,7 @@ async def test_f17_1_gen_b_with_pump_disconnect_and_non_task_hass(
     await gw2.initial_discovery()
     await asyncio.wait_for(started2.wait(), timeout=0.5)
     waiter = asyncio.create_task(gw2.wait_for_actuator_sweep())
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(0.01)  # frenck-ignore: FRENCK-TST-04 - exercises real timer/grace window
     assert not waiter.done()
     await gw2.close_listener()
     await asyncio.wait_for(waiter, timeout=0.5)
@@ -712,7 +712,7 @@ async def test_mixed_mac_routed_registry_collision_and_broadcast_pruning(hass: H
     for phantom in phantoms:
         assert registry.async_get(phantom.entity_id).unique_id == phantom.unique_id
     built: list[Any] = []
-    await climate.async_setup_entry(hass, entry, built.extend)
+    await climate.async_setup_entry(hass, entry, built.extend)  # frenck-ignore: FRENCK-TST-01 - isolated platform unit test
     assert [entity.unique_id for entity in built] == [survivor.unique_id]
     assert all(registry.async_get(phantom.entity_id) is None for phantom in phantoms)
 

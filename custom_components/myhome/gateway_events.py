@@ -80,7 +80,9 @@ def ambiguous_central_report(handler: Any, message: Any) -> bool:
     source = getattr(message, "_source_gateway", None) or handler
     if getattr(getattr(source, "profile", None), "supports_four_zone_central", None) is not False:
         return False
-    from .gateway import four_zone_topology
+    from .gateway import (  # frenck-ignore: FRENCK-STY-04 - breaks circular import with gateway.py
+        four_zone_topology,
+    )
 
     interface = thermo_event_interface(message)
     return any(bus == interface for bus, _ in four_zone_topology(handler).masters)
@@ -110,7 +112,9 @@ def note_central_unit_report(handler: Any, message: Any) -> tuple[bool, bool]:
     """
     # Both sessions can deliver evidence before climate discovery has created
     # the zone. Keep it on the gateway, separate from the local 3550 flag.
-    from .gateway import four_zone_topology
+    from .gateway import (  # frenck-ignore: FRENCK-STY-04 - breaks circular import with gateway.py
+        four_zone_topology,
+    )
 
     if ambiguous_central_report(handler, message):
         LOGGER.debug("Ignoring ambiguous #0 report: gateway collapses configured #0#N to #0")

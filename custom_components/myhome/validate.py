@@ -612,7 +612,7 @@ light_schema = MyHomeDeviceSchema(
             Optional(CONF_RGB): Boolean(),
             Optional(CONF_HS): Boolean(),
             Optional(CONF_LOCK_FEATURES): Boolean(),
-            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,
+            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,  # frenck-ignore: FRENCK-STY-01 - preserves pre-existing YAML default
             Optional(CONF_DEVICE_MODEL): _device_metadata,
             Optional(CONF_MEMBERS): [All(Coerce(str), PointToPoint())],
         }
@@ -706,7 +706,7 @@ switch_schema = MyHomeDeviceSchema(
                         SwitchDeviceClass.SWITCH,
                     ]
                 ),
-                Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,
+                Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,  # frenck-ignore: FRENCK-STY-01 - preserves pre-existing YAML default
                 Optional(CONF_DEVICE_MODEL): _device_metadata,
             },
             _validate_switch_entry,
@@ -845,7 +845,7 @@ cover_schema = MyHomeDeviceSchema(
             ),
             Optional(CONF_MIN_POSITION_DELTA): All(Coerce(int), Range(min=1, max=MAX_MIN_POSITION_DELTA)),
             Optional(CONF_STOP_BEFORE_MOVE): Boolean(),
-            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,
+            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,  # frenck-ignore: FRENCK-STY-01 - preserves pre-existing YAML default
             Optional(CONF_DEVICE_MODEL): _device_metadata,
             Optional(CONF_MEMBERS): [All(Coerce(str), PointToPoint())],
         }
@@ -1117,7 +1117,7 @@ binary_sensor_schema = MyHomeDeviceSchema(
                     BinarySensorDeviceClass.WINDOW,
                 ]
             ),
-            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,
+            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,  # frenck-ignore: FRENCK-STY-01 - preserves pre-existing YAML default
             Optional(CONF_DEVICE_MODEL): _device_metadata,
         }, _validate_binary_sensor_entry)
     }
@@ -1165,7 +1165,7 @@ sensor_schema = MyHomeSensorSchema(
                     SensorDeviceClass.ILLUMINANCE,
                 ]
             ),
-            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,
+            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,  # frenck-ignore: FRENCK-STY-01 - preserves pre-existing YAML default
             Optional(CONF_DEVICE_MODEL): _device_metadata,
         }, _validate_sensor_entry)
     }
@@ -1184,7 +1184,7 @@ climate_schema = MyHomeDeviceSchema(
             Optional(CONF_HUMIDITY_SUPPORT, default=False): Boolean(),
             Optional(CONF_STANDALONE): Boolean(),
             Optional(CONF_CENTRAL, default=False): Boolean(),
-            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,
+            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,  # frenck-ignore: FRENCK-STY-01 - preserves pre-existing YAML default
             Optional(CONF_DEVICE_MODEL): _device_metadata,
         }
     }
@@ -1206,7 +1206,7 @@ alarm_control_panel_schema = MyHomeDeviceSchema(
             ),
             Required(CONF_NAME): str,
             Optional(CONF_ENTITY_NAME): str,
-            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,
+            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,  # frenck-ignore: FRENCK-STY-01 - preserves pre-existing YAML default
             Optional(CONF_DEVICE_MODEL, default="F4201"): _device_metadata,
         }
     }
@@ -1248,7 +1248,7 @@ lock_schema = MyHomeDeviceSchema(
             Optional(CONF_PULSE_DURATION, default=5.0): All(
                 Coerce(float), Range(min=0.1, max=10.0)
             ),
-            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,
+            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): _manufacturer,  # frenck-ignore: FRENCK-STY-01 - preserves pre-existing YAML default
             Optional(CONF_DEVICE_MODEL, default="Door Entry Lock"): _device_metadata,
         }
     }

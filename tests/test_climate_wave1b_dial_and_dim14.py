@@ -179,7 +179,7 @@ async def test_f01_first_write_waits_for_reconcile_then_compensates(
     _feed(zone, "*4*1*1##", "*#4*1*13*4##")
 
     async def deliver_pair() -> None:
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(0.02)  # frenck-ignore: FRENCK-TST-04 - exercises real timer/grace window
         _feed(zone, "*#4*1*12*0220*3##", "*#4*1*14*0200*3##")
 
     feeder = asyncio.create_task(deliver_pair())
@@ -364,7 +364,7 @@ async def test_f02_pending_echo_invalidated_on_nack_exception_expiry_and_unload(
         gw.send = AsyncMock(return_value=ack)
         await zone.async_set_temperature(temperature=21.0)
         assert zone._pending_dim12_echo is not None
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.05)  # frenck-ignore: FRENCK-TST-04 - exercises real timer/grace window
         _feed(zone, "*#4*1*12*0210*3##")
         assert zone._pending_dim12_echo is None
         assert zone._unpaired_dim12_at is not None
@@ -432,7 +432,7 @@ async def test_f03_plain_dim14_changed_within_2s_polls_dim12_without_autopromoti
         assert zone.native_target_temperature == 20.0
         assert zone._target_temperature == 22.0
 
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.05)  # frenck-ignore: FRENCK-TST-04 - exercises real timer/grace window
         assert gw.request_zone_dimension.call_args_list == [call("1", 12, again=True)]
         # Still no auto-promotion if Dim 12 timed out!
         assert zone.native_target_temperature == 20.0
@@ -440,7 +440,7 @@ async def test_f03_plain_dim14_changed_within_2s_polls_dim12_without_autopromoti
         # Repeat identical plain Dim 14 must NOT create a poll loop.
         gw.request_zone_dimension.reset_mock()
         _feed(zone, "*#4*1*14*0220*3##")
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.05)  # frenck-ignore: FRENCK-TST-04 - exercises real timer/grace window
         gw.request_zone_dimension.assert_not_called()
 
         # Once Dim 12 answers, UI updates cleanly to 22.0.
@@ -471,7 +471,7 @@ async def test_f03_gen_abc_1frame_c2_polls_dim12_and_cancels_when_dim14_arrives(
         if mode_frame == "*4*310*#1##":
             assert zone._central_zone_seen is False
 
-        await asyncio.sleep(0.08)
+        await asyncio.sleep(0.08)  # frenck-ignore: FRENCK-TST-04 - exercises real timer/grace window
         assert gw.request_zone_dimension.call_args_list == [
             call("1", 12, again=True),
             call("1", 14, again=True),
@@ -482,7 +482,7 @@ async def test_f03_gen_abc_1frame_c2_polls_dim12_and_cancels_when_dim14_arrives(
         _feed(zone, "*#4*1*13*00##", "*#4*1*12*0200*3##", "*#4*1*14*0200*3##")
         _feed(zone, mode_frame)
         _feed(zone, "*#4*#1*14*0220*1##")
-        await asyncio.sleep(0.08)
+        await asyncio.sleep(0.08)  # frenck-ignore: FRENCK-TST-04 - exercises real timer/grace window
         gw.request_zone_dimension.assert_not_called()
     finally:
         await component.async_remove_entity(zone.entity_id)
@@ -773,11 +773,11 @@ async def test_f03_duplicate_plain_reports_do_not_cancel_the_poll(live_zone: MyH
     zone = live_zone
     _feed(zone, "*#4*1*13*00##", "*#4*1*14*0200*3##", "*#4*1*12*0200*3##",
           "*#4*1*14*0220*3##", "*#4*1*14*0220*3##")
-    await asyncio.sleep(0.06)
+    await asyncio.sleep(0.06)  # frenck-ignore: FRENCK-TST-04 - exercises real timer/grace window
     zone._gateway_handler.request_zone_dimension.assert_called_once_with("1", 12, again=True)
     assert zone.native_target_temperature == 20
     _feed(zone, "*#4*1*12*0220*3##", "*4*110*#1##")
-    await asyncio.sleep(0.05)
+    await asyncio.sleep(0.05)  # frenck-ignore: FRENCK-TST-04 - exercises real timer/grace window
     assert zone._gateway_handler.request_zone_dimension.call_count == 1
     assert zone.native_target_temperature == 22
 
@@ -788,7 +788,7 @@ async def test_f03_only_a_subsequent_setpoint_answers_one_frame(
 ) -> None:
     zone = live_zone
     _feed(zone, "*#4*1*14*0200*3##", f"*4*{what}*#1##")
-    await asyncio.sleep(0.07)
+    await asyncio.sleep(0.07)  # frenck-ignore: FRENCK-TST-04 - exercises real timer/grace window
     zone._gateway_handler.request_zone_dimension.assert_called_once_with("1", 12, again=True)
     _feed(zone, "*#4*1*12*0220*3##")
     assert zone.native_target_temperature == 22
@@ -810,13 +810,13 @@ async def test_f03_cancel_on_newer_setpoint_mode_write_or_unload(
         zone._cancel_generic_zone_frame()
     else:
         _feed(zone, answer)
-    await asyncio.sleep(0.07)
+    await asyncio.sleep(0.07)  # frenck-ignore: FRENCK-TST-04 - exercises real timer/grace window
     zone._gateway_handler.request_zone_dimension.assert_not_called()
 
 
 async def test_f03_early_dim12_leaves_only_missing_dim14_read(live_zone: MyHOMEClimate) -> None:
     _feed(live_zone, "*4*110*#1##", "*#4*1*12*0220*3##")
-    await asyncio.sleep(0.05)
+    await asyncio.sleep(0.05)  # frenck-ignore: FRENCK-TST-04 - exercises real timer/grace window
     live_zone._gateway_handler.request_zone_dimension.assert_called_once_with("1", 14, again=True)
     _feed(live_zone, "*#4*1*14*0200*1##")
     assert live_zone._local_offset == 2 and live_zone.native_target_temperature == 22
@@ -831,7 +831,7 @@ async def test_f03_plain_and_central_do_not_override_presets_or_protection(
           "*#4*1*14*0230*3##", "*#4*#1*14*0220*1##")
     assert zone.native_target_temperature == 21
     assert not zone._local_offset_numeric_known
-    await asyncio.sleep(0.05)
+    await asyncio.sleep(0.05)  # frenck-ignore: FRENCK-TST-04 - exercises real timer/grace window
     zone._gateway_handler.request_zone_dimension.assert_not_called()
 
 
@@ -844,7 +844,7 @@ async def test_f03_wrong_zone_master_and_mode_target_are_not_dim14(live_zone: My
     _feed(zone, "*4*110#0250*#1##")
     assert zone._last_dim14_temperature == 20
     assert zone._target_temperature == 25
-    await asyncio.sleep(0.05)
+    await asyncio.sleep(0.05)  # frenck-ignore: FRENCK-TST-04 - exercises real timer/grace window
     zone._gateway_handler.request_zone_dimension.assert_not_called()
 
 

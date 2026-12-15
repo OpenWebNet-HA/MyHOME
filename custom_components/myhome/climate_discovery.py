@@ -609,8 +609,8 @@ class ZoneDiscovery:
                     self._configured, address, address.key
                 ).get(CONF_STANDALONE):
                     LOGGER.warning(
-                        "Zone %s is the integrated master of %s. Its separate climate entity is read-only "
-                        "for temperature and mode. Use the central unit for these writes.",
+                        "Zone %s is the integrated master of %s; its separate climate entity is read-only "
+                        "for temperature and mode, use the central unit for these writes",
                         master, ctx.address.key,
                     )
             else:

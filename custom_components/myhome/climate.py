@@ -1323,7 +1323,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         try:
             extra = await self.async_get_last_extra_data()
             data = extra.as_dict() if extra is not None else None
-        except Exception:
+        except Exception:  # frenck-ignore: FRENCK-STY-04 - HA restore storage may raise arbitrary deserialization errors
             data = None
         if (
             isinstance(data, dict)
@@ -4111,7 +4111,24 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         self._central_ambiguity = key
         self._central_poll_needed = True
         if self._central_poll_task is None or self._central_poll_task.done():
-            self._central_poll_task = asyncio.create_task(self._poll_ambiguous_central())
+            coro = self._poll_ambiguous_central()
+            target_hass = self.hass or self._hass
+            create_bg = (
+                getattr(target_hass, "async_create_background_task", None)
+                if target_hass is not None
+                else None
+            )
+            task = (
+                create_bg(coro, name=f"myhome_central_poll_{self._request_where}")
+                if callable(create_bg)
+                else None
+            )
+            if isinstance(task, asyncio.Task):
+                self._central_poll_task = task
+            else:
+                self._central_poll_task = asyncio.create_task(  # frenck-ignore: FRENCK-STY-07 - unit double without HA task factory
+                    coro
+                )
 
     async def _poll_ambiguous_central(self) -> None:
         """Coalesce a burst, including an event copy just ahead of a C0 reply."""
@@ -4129,7 +4146,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             self._central_poll_needed = False
             try:
                 await self._gateway_handler.send_status_request(OWNHeatingCommand.status(self._request_where))
-            except Exception:
+            except Exception:  # frenck-ignore: FRENCK-STY-04 - best-effort background confirmation poll
                 LOGGER.debug("Could not confirm central status at %s", self._request_where, exc_info=True)
 
     def _watch_central_poll(self, source: Any, message: OWNHeatingEvent) -> None:
@@ -4693,7 +4710,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             written: Any = await self._gateway_handler.send_status_request(
                 OWNHeatingCommand.status(self._request_where)
             )
-        except Exception:
+        except Exception:  # frenck-ignore: FRENCK-STY-04 - transport error handled as unconfirmed season
             LOGGER.debug(
                 "%s %s: status query for turn_on could not be sent",
                 self._gateway_handler.log_id,

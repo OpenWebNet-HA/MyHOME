@@ -463,7 +463,7 @@ async def test_f05_off_is_non_blocking_and_fast_heat_waits_for_c0() -> None:
 
     # 2. Fast HEAT starts before *4*103*#0## arrives -> waits boundedly for C0, does NOT send *4*1*#0## early.
     heat_task = asyncio.create_task(central.async_set_hvac_mode(HVACMode.HEAT))
-    await asyncio.sleep(0.03)
+    await asyncio.sleep(0.03)  # frenck-ignore: FRENCK-TST-04 - exercises real timer/grace window
     assert _sent(gw) == ["*4*303*#0##"]
 
     # 3. C0 (*4*103*#0##) arrives -> HEAT sends *4*1*#0## and *4*3100*#0##!
@@ -521,11 +521,11 @@ async def test_f05_unresolved_off_timeout_still_restores_when_late_c0_follows_he
 
     # HEAT starts; pending OFF times out (unresolved_off=True), HEAT sends *4*1*#0##
     heat_task = asyncio.create_task(central.async_set_hvac_mode(HVACMode.HEAT))
-    await asyncio.sleep(0.09)
+    await asyncio.sleep(0.09)  # frenck-ignore: FRENCK-TST-04 - exercises real timer/grace window
     await _until(lambda: len(futures) == 2)
     assert _sent(gw) == ["*4*303*#0##", HEAT]
     futures[1].set_result(time.monotonic())
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(0.01)  # frenck-ignore: FRENCK-TST-04 - exercises real timer/grace window
 
     # Late C0 (*4*103*#0##) arrives in reply to *4*1*#0## -> leaves_idle recomputed True -> sends *4*3100*#0##!
     _replay(central, [HEATING_OFF, *FLAGS])
@@ -552,7 +552,7 @@ async def test_f05_pending_off_unload_and_setpoint_and_expired_timestamp(
     await asyncio.wait_for(off_task, 0.5)
 
     auto_task = asyncio.create_task(central.async_set_hvac_mode(HVACMode.AUTO))
-    await asyncio.sleep(0.02)
+    await asyncio.sleep(0.02)  # frenck-ignore: FRENCK-TST-04 - exercises real timer/grace window
     central._on_central_remove()
     await asyncio.wait_for(auto_task, 0.5)
     assert _sent(gw) == ["*4*303*#0##"]
@@ -561,7 +561,7 @@ async def test_f05_pending_off_unload_and_setpoint_and_expired_timestamp(
     central._central_unloading = False
     central._pending_central_off = (99, time.monotonic())
     sp_task = asyncio.create_task(central.async_set_temperature(temperature=21.0))
-    await asyncio.sleep(0.02)
+    await asyncio.sleep(0.02)  # frenck-ignore: FRENCK-TST-04 - exercises real timer/grace window
     central._on_central_remove()
     await asyncio.wait_for(sp_task, 0.5)
     assert _sent(gw) == ["*4*303*#0##"]
@@ -575,7 +575,7 @@ async def test_f05_pending_off_unload_and_setpoint_and_expired_timestamp(
     # Unload during turn_on pending OFF wait aborts cleanly
     central._pending_central_off = (102, time.monotonic())
     turn_task = asyncio.create_task(central.async_turn_on())
-    await asyncio.sleep(0.02)
+    await asyncio.sleep(0.02)  # frenck-ignore: FRENCK-TST-04 - exercises real timer/grace window
     central._on_central_remove()
     await asyncio.wait_for(turn_task, 0.5)
 
@@ -592,7 +592,7 @@ async def test_f06_cold_start_off_to_heat_and_heat_to_cool_restore_on_c0() -> No
     await _until(lambda: len(f1) == 1)
     assert _sent(gw1) == [HEAT]
     f1[0].set_result(time.monotonic())
-    await asyncio.sleep(0.02)
+    await asyncio.sleep(0.02)  # frenck-ignore: FRENCK-TST-04 - exercises real timer/grace window
     _replay(cu1, [HEATING_OFF, *FLAGS])
     await _until(lambda: len(f1) == 2)
     assert _sent(gw1) == [HEAT, RESTORE]
@@ -609,7 +609,7 @@ async def test_f06_cold_start_off_to_heat_and_heat_to_cool_restore_on_c0() -> No
     await _until(lambda: len(f2) == 1)
     assert _sent(gw2) == [COOL]
     f2[0].set_result(time.monotonic())
-    await asyncio.sleep(0.02)
+    await asyncio.sleep(0.02)  # frenck-ignore: FRENCK-TST-04 - exercises real timer/grace window
     _replay(cu2, [THERMAL_PROTECTION, *FLAGS])
     assert cu2.hvac_mode == HVACMode.COOL
     assert cu2.extra_state_attributes["central_operation"] == "thermal_protection"
@@ -625,7 +625,7 @@ async def test_f06_cold_start_off_to_heat_and_heat_to_cool_restore_on_c0() -> No
     t3 = asyncio.create_task(cu3.async_set_hvac_mode(HVACMode.HEAT))
     await _until(lambda: len(f3) == 1)
     f3[0].set_result(time.monotonic())
-    await asyncio.sleep(0.02)
+    await asyncio.sleep(0.02)  # frenck-ignore: FRENCK-TST-04 - exercises real timer/grace window
     _replay(cu3, ["*4*302*#0##"])
     await _until(lambda: len(f3) == 2)
     assert _sent(gw3) == [HEAT, RESTORE]
@@ -685,7 +685,7 @@ async def test_f06_known_central_status_inserted_once_ahead_of_sweep(hass: HomeA
     runtime = attach_runtime(hass, entry, gw_known.mac, gw_known)
     runtime.platforms["climate"] = {"central_unit": {"zone": "#0", "central": True}}
     entities: list[MyHOMEClimate] = []
-    await climate.async_setup_entry(hass, entry, entities.extend)
+    await climate.async_setup_entry(hass, entry, entities.extend)  # frenck-ignore: FRENCK-TST-01 - isolated platform unit test
     (cu,) = entities
     gw_known.send_status_request = AsyncMock()  # type: ignore[method-assign]
     await gw_known.initial_discovery()
@@ -707,7 +707,7 @@ async def test_f06_known_central_status_inserted_once_ahead_of_sweep(hass: HomeA
     er.async_get(hass).async_get_or_create(
         domain="climate", platform=DOMAIN, unique_id=f"{gw_saved.mac}-4-#0", config_entry=entry
     )
-    await climate.async_setup_entry(hass, entry, entities.extend)
+    await climate.async_setup_entry(hass, entry, entities.extend)  # frenck-ignore: FRENCK-TST-01 - isolated platform unit test
     await gw_saved.initial_discovery()
     await gw_saved.wait_for_actuator_sweep()
     critical, deferred = gw_saved.send_paced.await_args_list
@@ -925,7 +925,7 @@ async def test_turn_on_waits_for_status_mode_after_leading_frame(
     assert str(gateway.send_status_request.await_args.args[0]) == f"*#4*{where}##"
     assert cu._central_command_lock.locked()
     _replay(cu, [f"*4*{leading}*{where}##"])
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(0.01)  # frenck-ignore: FRENCK-TST-04 - exercises real timer/grace window
     assert not task.done()
     assert _sent(gateway) == []
     _replay(cu, [f"*4*{operating_mode}*{where}##"])
@@ -994,7 +994,7 @@ async def test_cold_settle_ignores_old_season_until_fresh_mode(
     task = asyncio.create_task(cu.async_set_hvac_mode(target))
     await _until(lambda: gateway.send.await_count == 1)
     _replay(cu, [old_mode])
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(0.01)  # frenck-ignore: FRENCK-TST-04 - exercises real timer/grace window
     assert not task.done()
     assert len(_sent(gateway)) == 1
     _replay(cu, [new_mode])

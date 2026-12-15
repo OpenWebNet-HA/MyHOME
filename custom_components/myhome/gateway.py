@@ -2492,7 +2492,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 and ALL_ACTUATORS_REQUEST in delivered
             ):
                 self._note_all_actuators_swept()
-        except Exception:
+        except Exception:  # frenck-ignore: FRENCK-STY-04 - top-level background task exception boundary
             LOGGER.exception("%s Deferred actuator sweep failed", self.log_id)
 
     async def initial_discovery(self) -> None:

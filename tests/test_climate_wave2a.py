@@ -53,7 +53,7 @@ async def test_compound_snapshot_and_routing(hass: HomeAssistant, compound_first
         else:
             assert mapping["zone_1"]["name"] == "Room 1"
     created = []
-    await climate.async_setup_entry(hass, entry, created.extend)
+    await climate.async_setup_entry(hass, entry, created.extend)  # frenck-ignore: FRENCK-TST-01 - isolated platform unit test
     by_where = {entity._where: entity for entity in created}
     assert sorted(by_where) == ["#3#1", "1", "3"]
     slave = by_where["#3#1"]
@@ -254,7 +254,7 @@ async def test_actuator_first_cold_boot(
     runtime.platforms["climate"] = {}
     created = []
     monkeypatch.setattr(climate_discovery, "MASTER_DISCOVERY_GRACE", 0.02)
-    await climate.async_setup_entry(hass, entry, created.extend)
+    await climate.async_setup_entry(hass, entry, created.extend)  # frenck-ignore: FRENCK-TST-01 - isolated platform unit test
     for raw in ("*#4*1#1*20*1##", "*#4*1*0*0200##", "*#4*1*0*0210##", "*#4*1*60*48##"):
         async_dispatcher_send(hass, f"myhome_message_{gw.mac}", OWNEvent.parse(raw))
     assert created == []
