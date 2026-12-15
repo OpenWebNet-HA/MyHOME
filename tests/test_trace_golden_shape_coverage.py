@@ -490,3 +490,153 @@ def test_zigbee_context_parsing_in_shape_gate(
         "\n".join(line for line in out.splitlines() if not line.startswith("#"))
     )
     assert any(r["frame"] == "*13*66*##" and r["context"] == "zigbee" for r in parsed_yaml)
+
+
+def test_sync_golden_corpus_additive_schema_superset_and_drift_rejection(
+    tmp_path: Path,
+) -> None:
+    """`schema.json` accepts strict backwards-compatible additive supersets and rejects drift."""
+    import copy
+
+    new_schema = json.loads(
+        (REPO_ROOT / "tests" / "golden" / "schema.json").read_text(encoding="utf-8")
+    )
+    old_schema = copy.deepcopy(new_schema)
+    old_schema.pop("allOf", None)
+    old_schema["properties"]["source"]["enum"] = [
+        val for val in old_schema["properties"]["source"]["enum"] if val != "firmware-oracle"
+    ]
+    old_schema["properties"]["mcp_valid"] = {
+        "type": "boolean",
+        "description": "Whether openwebnet-mcp accepted this frame's grammar.",
+    }
+
+    rec_base = {
+        "id": "lighting.event.on.point11",
+        "frame": "*1*1*11##",
+        "direction": "event",
+        "who": 1,
+        "what": 1,
+        "where": "11",
+        "source": "legrand-spec",
+        "mcp_valid": True,
+        "roundtrip": True,
+    }
+    rec_oracle = {
+        "id": "thermo.oracle.central.holiday_return.1100",
+        "frame": "*4*3000#1100*#0##",
+        "direction": "event",
+        "who": 4,
+        "what": "3000#1100",
+        "where": "#0",
+        "source": "firmware-oracle",
+        "mcp_valid": None,
+        "mcp_notes": "F461 020011 oracle replay",
+        "roundtrip": True,
+    }
+
+    mh_dir = tmp_path / "mh_schema"
+    ow_dir = tmp_path / "ow_schema"
+    _seed_mini_repo(mh_dir, [rec_base, rec_oracle])
+    _seed_mini_repo(ow_dir, [rec_base])
+
+    # Pin OWNd synthetic repo to pre-OWNd#199 schema (like v2.1.0-b3) while MyHOME has OWNd@master schema.
+    ow_schema_path = ow_dir / "tests" / "golden" / "schema.json"
+    mh_schema_path = mh_dir / "tests" / "golden" / "schema.json"
+    ow_schema_path.write_text(json.dumps(old_schema, indent=2) + "\n", encoding="utf-8", newline="\n")
+    assert sync_corpus._run_validate_corpus(ow_dir, check_only=False) == 0
+
+    # 1. Valid additive superset (MyHOME >= OWNd): passes with explicit notice.
+    ok_superset, msgs_superset = sync_corpus.check_staged_superset(mh_dir, ow_dir, require_ownd=True)
+    assert ok_superset, "\n".join(msgs_superset)
+    assert any("Schema Staged-Superset OK" in m for m in msgs_superset)
+
+    # 2. Reverse direction (MyHOME behind OWNd): must FAIL loudly.
+    mh_behind_dir = tmp_path / "mh_behind"
+    ow_ahead_dir = tmp_path / "ow_ahead"
+    _seed_mini_repo(mh_behind_dir, [rec_base])
+    _seed_mini_repo(ow_ahead_dir, [rec_base])
+    (mh_behind_dir / "tests" / "golden" / "schema.json").write_text(
+        json.dumps(old_schema, indent=2) + "\n", encoding="utf-8", newline="\n"
+    )
+    ok_behind, msgs_behind = sync_corpus.check_staged_superset(
+        mh_behind_dir, ow_ahead_dir, require_ownd=True
+    )
+    assert not ok_behind
+    assert any(
+        "Infrastructure drift between MyHOME and OWNd: tests/golden/schema.json" in m
+        for m in msgs_behind
+    )
+
+    # 3. Valid additive optional property + vacuous allOf requiring that new property: passes.
+    opt_schema = copy.deepcopy(old_schema)
+    opt_schema["properties"]["extra_tag"] = {"type": "string", "description": "Optional tag."}
+    opt_schema["allOf"] = [
+        {
+            "if": {"required": ["extra_tag"], "properties": {"extra_tag": {"type": "string"}}},
+            "then": {"properties": {"source": {"const": "legrand-spec"}}},
+        }
+    ]
+    assert sync_corpus._check_schema_superset(opt_schema, old_schema, [rec_base]) == []
+
+    # 4. Non-vacuous allOf (missing 'required' for new property -> triggers on absent key): rejected.
+    bad_allof_absent = copy.deepcopy(opt_schema)
+    bad_allof_absent["allOf"] = [
+        {
+            "if": {"properties": {"extra_tag": {"type": "string"}}},
+            "then": {"properties": {"source": {"const": "legrand-spec"}}},
+        }
+    ]
+    errs_absent = sync_corpus._check_schema_superset(bad_allof_absent, old_schema, [rec_base])
+    assert any("non-vacuous 'allOf'" in e for e in errs_absent)
+
+    # 5. Non-vacuous allOf targeting an already-allowed OWNd type: rejected.
+    bad_allof_active = copy.deepcopy(new_schema)
+    bad_allof_active["allOf"].append(
+        {
+            "if": {"properties": {"mcp_valid": {"type": "boolean"}}},
+            "then": {"properties": {"source": {"const": "legrand-spec"}}},
+        }
+    )
+    errs_active = sync_corpus._check_schema_superset(bad_allof_active, old_schema, [rec_base])
+    assert any("non-vacuous 'allOf'" in e for e in errs_active)
+
+    # 6. Narrowing changes (adding required field, dropping enum, changing description without widening,
+    #    or whitespace-only formatting drift) must all be rejected.
+    bad_req = copy.deepcopy(old_schema)
+    bad_req["required"].append("mcp_notes")
+    assert sync_corpus._check_schema_superset(bad_req, old_schema, [rec_base])
+
+    bad_enum = copy.deepcopy(old_schema)
+    bad_enum["properties"]["source"]["enum"].remove("conflict")
+    assert sync_corpus._check_schema_superset(bad_enum, old_schema, [rec_base])
+
+    bad_desc_only = copy.deepcopy(old_schema)
+    bad_desc_only["properties"]["id"]["description"] = "Cosmetic edit only."
+    assert any(
+        "changed description without widening schema" in e
+        for e in sync_corpus._check_schema_superset(bad_desc_only, old_schema, [rec_base])
+    )
+
+    assert any(
+        "without additive schema widening" in e
+        for e in sync_corpus._check_schema_superset(old_schema, old_schema, [rec_base])
+    )
+
+    # 7. Non-schema lockstep files (e.g. test_golden_privacy.py) remain strictly byte-identical.
+    mh_privacy = mh_dir / "tests" / "test_golden_privacy.py"
+    mh_privacy.write_text(
+        mh_privacy.read_text(encoding="utf-8") + "\n# stray local drift\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    ok_infra, msgs_infra = sync_corpus.check_staged_superset(mh_dir, ow_dir, require_ownd=True)
+    assert not ok_infra
+    assert any(
+        "Infrastructure drift between MyHOME and OWNd: tests/test_golden_privacy.py" in m
+        for m in msgs_infra
+    )
+    # 8. Malformed/invalid Draft-07 schema or non-object root fails closed.
+    assert sync_corpus._check_schema_superset("not-an-object", old_schema, [rec_base])
+    assert sync_corpus._check_schema_superset({"type": "bogus_type"}, old_schema, [rec_base])
+    assert mh_schema_path.is_file()
