@@ -54,6 +54,7 @@ from .topology import peer_handles_who
 from .where_grammar import (
     central_report_zone,
     central_unit_season,
+    central_unit_where,
     controlled_zone_address,
     controlled_zone_parts,
     effective_message_where,
@@ -70,6 +71,19 @@ if TYPE_CHECKING:
 
 # WHO 8 call kinds of the entrance panels PE1..PE4 (6: handset to handset, 14: pager).
 ENTRANCE_PANEL_KINDS = frozenset({1, 2, 3, 4})
+
+
+def ambiguous_central_report(handler: Any, message: Any) -> bool:
+    """Gen A flattens a known 4695 to #0. Never infer a 3550 from that address."""
+    if central_unit_where(message) is None:
+        return False
+    source = getattr(message, "_source_gateway", None) or handler
+    if getattr(getattr(source, "profile", None), "supports_four_zone_central", None) is not False:
+        return False
+    from .gateway import four_zone_topology
+
+    interface = thermo_event_interface(message)
+    return any(bus == interface for bus, _ in four_zone_topology(handler).masters)
 
 
 def note_central_unit_report(handler: Any, message: Any) -> tuple[bool, bool]:
@@ -98,6 +112,9 @@ def note_central_unit_report(handler: Any, message: Any) -> tuple[bool, bool]:
     # the zone. Keep it on the gateway, separate from the local 3550 flag.
     from .gateway import four_zone_topology
 
+    if ambiguous_central_report(handler, message):
+        LOGGER.debug("Ignoring ambiguous #0 report: gateway collapses configured #0#N to #0")
+        return False, False
     interface = thermo_event_interface(message)
     if (central := four_zone_central_where(message)) is not None:
         if getattr(message, "dimension", None) is None and (master := four_zone_central_zone(central)):
@@ -446,6 +463,8 @@ class GatewayEventDispatcher:
 
         # Before the entities see the frame: the central unit's entity hands its mode to its
         # zones while it handles it, and they compare their season with this one.
+        if isinstance(message, OWNMessage) and getattr(message, "_source_gateway", None) is None:
+            setattr(message, "_source_gateway", self.handler)
         central = self.note_central_unit(message)
         if isinstance(message, OWNMessage):
             dispatcher_send(self.hass, f"myhome_message_{self.handler.mac}", message)

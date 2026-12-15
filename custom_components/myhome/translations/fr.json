@@ -1147,6 +1147,15 @@
     "central_turn_on_season_conflict": {
       "message": "{name} est en saison {season}, qui est désactivée dans sa configuration"
     },
+    "central_address_collapsed": {
+      "message": "Impossible de commander {name} en toute sécurité. Le micrologiciel de cette passerelle remplace #0#N par #0 sur le bus SCS. Utilisez une passerelle qui conserve l’adresse de la centrale."
+    },
+    "central_season_unsupported": {
+      "message": "Impossible de changer la saison de {name} car le micrologiciel de cette passerelle refuse *4*1*#0## et *4*0*#0##. Changez la saison directement sur la centrale."
+    },
+    "central_state_unconfirmed": {
+      "message": "Impossible de confirmer la saison et le mode de fonctionnement de la centrale pour {name}. Vérifiez la centrale et réessayez."
+    },
     "central_turn_on_season_unknown": {
       "message": "{name} : la saison active est inconnue et la centrale n'a pas répondu à la demande d'état ; sélectionnez Chauffage ou Climatisation explicitement"
     },

@@ -2263,6 +2263,7 @@ class CommandWorkerPool:
                                 parsed=tx_parsed,
                             )
                         written_at = time.monotonic()
+                        event_session = getattr(self.handler, "event_connections", 0)
                         zb_inv = (
                             getattr(self.handler, "zigbee_inventory", None)
                             if is_zigbee and not task["is_status_request"]
@@ -2571,16 +2572,42 @@ class CommandWorkerPool:
                                         )
                                     continue
                                 raw_resp = str(resp)
-                                if self.bus_monitor.has_frame_since(
+                                # Capture C0 provenance before either monitor dedup path. An
+                                # identical event-session copy alone cannot identify a poll.
+                                if isinstance(resp, OWNMessage):
+                                    if getattr(resp, "_source_gateway", None) is None:
+                                        setattr(resp, "_source_gateway", self.handler)
+                                    if task["is_status_request"]:
+                                        setattr(resp, "_from_status_request", True)
+                                        setattr(resp, "_status_request_frame", str(task["message"]))
+                                        setattr(resp, "_status_request_session", event_session)
+                                        setattr(resp, "_status_request_at", time.monotonic())
+                                duplicate = self.bus_monitor.has_frame_since(
                                     task_start, direction="rx", raw=raw_resp
-                                ):
-                                    continue
-                                frame = self.bus_monitor.record_frame(
-                                    direction="rx",
-                                    raw=raw_resp,
-                                    parsed=resp if isinstance(resp, OWNMessage) else None,
                                 )
-                                if not getattr(frame, "is_duplicate", False) and isinstance(resp, OWNMessage):
+                                if not duplicate:
+                                    frame = self.bus_monitor.record_frame(
+                                        direction="rx",
+                                        raw=raw_resp,
+                                        parsed=resp if isinstance(resp, OWNMessage) else None,
+                                    )
+                                    duplicate = getattr(frame, "is_duplicate", False)
+                                if duplicate:
+                                    # Only the CU that saw the event copy needs the missing
+                                    # provenance. Never dispatch a second general bus event.
+                                    if (
+                                        task["is_status_request"]
+                                        and isinstance(resp, OWNMessage)
+                                        and str(task["message"]).startswith("*#4*#0#")
+                                    ):
+                                        source = getattr(resp, "_source_gateway")
+                                        listeners = gw_module.four_zone_topology(source).poll_listeners
+                                        ref = listeners.get(str(task["message"]))
+                                        if ref is not None and (notify := ref()) is not None:
+                                            setattr(resp, "_status_request_duplicate", True)
+                                            notify(resp)
+                                    continue
+                                if isinstance(resp, OWNMessage):
                                     self._dispatch_collected_message(
                                         resp,
                                         dispatcher_send,

@@ -60,6 +60,7 @@ from .discovery import (
     prune_entity,
 )
 from .expose import is_exposed_on_bus
+from .gateway_events import ambiguous_central_report
 from .migrate import can_remove_entry_device
 from .myhome_device import MyHOMEEntity
 from .where_grammar import (
@@ -495,6 +496,8 @@ class ZoneDiscovery:
 
     def address(self, message: Any) -> Address | None:
         """Route #Z#C to its exact configured identity, or learn it on plain Z."""
+        if ambiguous_central_report(self._gateway, message):
+            return None
         address = _zone_address(message)
         if address is None or (pair := _zone_pair(address)) not in self._compound:
             return address

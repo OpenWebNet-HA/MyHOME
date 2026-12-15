@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime
 from typing import Any
+from weakref import WeakMethod
 
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import (
@@ -806,6 +807,9 @@ class FourZoneTopology:
 
     def __init__(self) -> None:
         self.masters: set[tuple[str | None, str]] = set()
+        # One listener per canonical CU status request (including the interface).
+        # The receiver may be a standby serving an entity on the primary.
+        self.poll_listeners: dict[str, WeakMethod[Callable[[Any], None]]] = {}
         # A local 3550's #Z report resolves a candidate even before discovery.
         self.reported_by_3550: set[str] = set()
         self.slaves: dict[tuple[str | None, str], set[str]] = {}
@@ -1204,6 +1208,26 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             target.model,
             profile=getattr(target.gateway, "profile", None),
         )
+
+    @property
+    def supports_central_season_commands(self) -> bool | None:
+        """Season selectors on the actual WHO 4 transmitter, if verified."""
+        profile = self._who4_target().profile
+        supported = getattr(profile, "supports_central_season_commands", None)
+        return supported if isinstance(supported, bool) else None
+
+    @property
+    def supports_four_zone_central(self) -> bool | None:
+        """Whether the transmitter preserves #0#N on the SCS bus."""
+        profile = self._who4_target().profile
+        supported = getattr(profile, "supports_four_zone_central", None)
+        return supported if isinstance(supported, bool) else None
+
+    @property
+    def has_four_zone_c1_program_offset_quirk(self) -> bool | None:
+        """QUIRK-10 belongs to the receiver, even on warm standby."""
+        quirk = getattr(self.profile, "has_four_zone_c1_program_offset_quirk", None)
+        return quirk if isinstance(quirk, bool) else None
 
     def _who4_target(self) -> MyHOMEGatewayHandler:
         """The gateway a WHO 4 status request goes through, the way ``send_status_request`` routes it.

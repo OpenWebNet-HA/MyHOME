@@ -1147,6 +1147,15 @@
     "central_turn_on_season_conflict": {
       "message": "{name} è nella stagione {season}, che è disabilitata nella sua configurazione"
     },
+    "central_address_collapsed": {
+      "message": "Impossibile controllare {name} in sicurezza. Il firmware di questo gateway sostituisce #0#N con #0 sul bus SCS. Usa un gateway che mantenga l’indirizzo della centrale."
+    },
+    "central_season_unsupported": {
+      "message": "Impossibile cambiare la stagione di {name} perché il firmware di questo gateway rifiuta *4*1*#0## e *4*0*#0##. Cambia la stagione direttamente sulla centrale."
+    },
+    "central_state_unconfirmed": {
+      "message": "Impossibile confermare la stagione e la modalità di funzionamento della centrale per {name}. Controlla la centrale e riprova."
+    },
     "central_turn_on_season_unknown": {
       "message": "{name}: la stagione attiva è sconosciuta e la centrale non ha risposto alla richiesta di stato; seleziona esplicitamente Riscaldamento o Raffrescamento"
     },

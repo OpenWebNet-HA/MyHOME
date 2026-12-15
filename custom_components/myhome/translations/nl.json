@@ -1147,6 +1147,15 @@
     "central_turn_on_season_conflict": {
       "message": "{name} staat in het seizoen {season}, dat in de configuratie is uitgeschakeld"
     },
+    "central_address_collapsed": {
+      "message": "{name} kan niet veilig worden aangestuurd. De firmware van deze gateway vervangt #0#N door #0 op de SCS-bus. Gebruik een gateway die het adres van de centrale behoudt."
+    },
+    "central_season_unsupported": {
+      "message": "Het seizoen van {name} kan niet worden gewijzigd omdat de firmware van deze gateway *4*1*#0## en *4*0*#0## weigert. Wijzig het seizoen op de centrale zelf."
+    },
+    "central_state_unconfirmed": {
+      "message": "Het seizoen en de bedrijfsmodus van de centrale konden voor {name} niet worden bevestigd. Controleer de centrale en probeer het opnieuw."
+    },
     "central_turn_on_season_unknown": {
       "message": "{name}: het actieve seizoen is onbekend en de centrale eenheid heeft niet op de statusaanvraag gereageerd; kies expliciet Verwarmen of Koelen"
     },
