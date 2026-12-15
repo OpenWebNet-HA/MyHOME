@@ -344,8 +344,10 @@ class MyHomePanel extends HTMLElement {
     this._entryId = entryId;
     this._selectedInitially = true;
     const url = new URL(window.location.href);
-    url.searchParams.set("entry_id", entryId);
-    window.history.replaceState(window.history.state, "", url);
+    if (this._isPanelUrl(url)) {
+      url.searchParams.set("entry_id", entryId);
+      window.history.replaceState(window.history.state, "", url);
+    }
     this._entryQuery = entryId;
     this._showError("");
     this._renderInventory();

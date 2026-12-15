@@ -429,6 +429,49 @@ test("_guardedLocation never appends entry_id onto non-panel Home Assistant URLs
   panel.remove();
 });
 
+test("_selectGateway writes entry_id only on panel URLs and never rewrites non-panel Home Assistant URLs", async () => {
+  // Panel URL: selecting a gateway updates ?entry_id= in place.
+  window.history.replaceState(null, "", "/myhome?entry_id=one");
+  const { panel, root } = await mount();
+  root.querySelector('[data-action="select-gateway"][data-id="two"]').click();
+  assert.equal(panel._entryId, "two");
+  assert.equal(new URL(window.location.href).pathname, "/myhome");
+  assert.equal(new URL(window.location.href).searchParams.get("entry_id"), "two");
+  panel.remove();
+
+  // Deferred gateway pick landing after navigation away to a non-panel URL must leave that URL clean.
+  for (const targetUrl of ["/lovelace/0", "/config/integrations/integration/myhome", "/", "/myhome-other"]) {
+    window.history.replaceState(null, "", "/myhome?entry_id=one");
+    const mounted = await mount();
+    let resolveLeave;
+    mounted.panel.setBeforeLeave(() => new Promise((resolve) => { resolveLeave = resolve; }));
+    mounted.root.querySelector('[data-action="select-gateway"][data-id="two"]').click();
+    window.history.pushState(null, "", targetUrl);
+    window.dispatchEvent(new Event("location-changed"));
+    mounted.panel.remove();
+    resolveLeave(true);
+    await tick();
+    assert.equal(mounted.panel._entryId, "two");
+    assert.equal(new URL(window.location.href).pathname, targetUrl);
+    assert.equal(new URL(window.location.href).searchParams.get("entry_id"), null, `must not rewrite ${targetUrl}`);
+  }
+
+  // Custom panel url_path is respected by _selectGateway() too.
+  window.history.replaceState(null, "", "/myhome_custom?entry_id=one");
+  const custom = await mount({ panel: { url_path: "myhome_custom", config: {} } });
+  let resolveCustomLeave;
+  custom.panel.setBeforeLeave(() => new Promise((resolve) => { resolveCustomLeave = resolve; }));
+  custom.root.querySelector('[data-action="select-gateway"][data-id="two"]').click();
+  window.history.pushState(null, "", "/myhome");
+  window.dispatchEvent(new Event("location-changed"));
+  custom.panel.remove();
+  resolveCustomLeave(true);
+  await tick();
+  assert.equal(custom.panel._entryId, "two");
+  assert.equal(new URL(window.location.href).pathname, "/myhome");
+  assert.equal(new URL(window.location.href).searchParams.get("entry_id"), null);
+});
+
 test("locale normalization resolves underscore and mixed-case locales cleanly", async () => {
   const { panel, root, hass } = await mount({ language: "it_IT" });
   assert.equal(root.querySelector('#who-buttons [data-who="all"] .who-label').textContent, "Tutte");
