@@ -22,6 +22,8 @@ from custom_components.myhome.const import (
 )
 from custom_components.myhome.discovery import Address, DeviceContext, PlatformDiscovery
 from custom_components.myhome.sensor import (
+    GATEWAY_DIAGNOSTIC_SENSORS,
+    MyHOMEGatewayDiagnosticSensor,
     MyHOMEIlluminanceSensor,
     MyHOMEPowerSensor,
     MyHOMETemperatureSensor,
@@ -96,12 +98,19 @@ async def test_async_setup_entry_power_migration(mock_hass, mock_config_entry):
                 new_unique_id=f"sensor_power_1-{SensorDeviceClass.POWER}"
             )
 
-            # We should have added two entities: 1 Power, 1 Energy
+            # We should have added 2 bus entities (1 Power, 1 Energy) + gateway diagnostic sensors
             assert mock_add_entities.call_count == 1
             sensors_added = mock_add_entities.call_args[0][0]
-            assert len(sensors_added) == 2
+            bus_sensors = [
+                s for s in sensors_added if not isinstance(s, MyHOMEGatewayDiagnosticSensor)
+            ]
+            diag_sensors = [
+                s for s in sensors_added if isinstance(s, MyHOMEGatewayDiagnosticSensor)
+            ]
+            assert len(bus_sensors) == 2
+            assert len(diag_sensors) == len(GATEWAY_DIAGNOSTIC_SENSORS)
 
-            power_sens = [s for s in sensors_added if isinstance(s, MyHOMEPowerSensor)]
+            power_sens = [s for s in bus_sensors if isinstance(s, MyHOMEPowerSensor)]
             assert len(power_sens) == 1
             assert power_sens[0]._display_name == "Power Sensor Power"
     finally:
@@ -127,7 +136,10 @@ async def test_async_setup_entry_no_migration(mock_hass, mock_config_entry):
 
             assert mock_add_entities.call_count == 1
             sensors_added = mock_add_entities.call_args[0][0]
-            assert len(sensors_added) == 2
+            bus_sensors = [
+                s for s in sensors_added if not isinstance(s, MyHOMEGatewayDiagnosticSensor)
+            ]
+            assert len(bus_sensors) == 2
     finally:
         entity_platform.current_platform.reset(platform_token)
 
@@ -188,7 +200,11 @@ async def test_async_setup_entry_temperature_illuminance_and_legacy_power(mock_h
             await async_setup_entry(mock_hass, mock_config_entry, mock_add_entities)
 
             mock_add_entities.assert_called_once()
-            added = mock_add_entities.call_args[0][0]
+            added = [
+                s
+                for s in mock_add_entities.call_args[0][0]
+                if not isinstance(s, MyHOMEGatewayDiagnosticSensor)
+            ]
             assert len(added) == 3
             assert any(isinstance(s, MyHOMETemperatureSensor) for s in added)
             assert any(isinstance(s, MyHOMEIlluminanceSensor) for s in added)
@@ -298,7 +314,9 @@ async def test_async_setup_entry_illuminance_registry_and_discovery(hass, mock_c
     ):
         added = []
         def fake_add(entities):
-            added.extend(entities)
+            added.extend(
+                e for e in entities if not isinstance(e, MyHOMEGatewayDiagnosticSensor)
+            )
 
         attach_runtime(hass, mock_config_entry)
         assert await async_setup_entry(hass, mock_config_entry, fake_add) is True
@@ -449,6 +467,7 @@ async def test_illuminance_sensor_zero_padded_where_and_deduplication(hass: Home
         added = []
         attach_runtime(hass, config_entry)
         assert await async_setup_entry(hass, config_entry, lambda e: added.extend(e)) is True
+        added[:] = [e for e in added if not isinstance(e, MyHOMEGatewayDiagnosticSensor)]
         mock_er.async_remove.assert_called_with("sensor.illuminance_0015_legacy")
         assert len(added) == 1
         sensor = added[0]
@@ -520,6 +539,7 @@ async def test_async_setup_entry_illuminance_deduplication_exception_and_padded_
         added = []
         attach_runtime(hass, config_entry)
         assert await async_setup_entry(hass, config_entry, lambda e: added.extend(e)) is True
+        added[:] = [e for e in added if not isinstance(e, MyHOMEGatewayDiagnosticSensor)]
         assert len(added) == 1
         sensor = added[0]
         assert sensor._where == "021"
@@ -584,6 +604,7 @@ async def test_illuminance_sensor_ignores_broadcast_and_prunes_registry_ghost(ha
         added = []
         attach_runtime(hass, config_entry)
         assert await async_setup_entry(hass, config_entry, lambda e: added.extend(e)) is True
+        added[:] = [e for e in added if not isinstance(e, MyHOMEGatewayDiagnosticSensor)]
 
         # Both phantom entries must be removed from the entity registry
         mock_er.async_remove.assert_any_call("sensor.illuminance_0_eclairement")
@@ -664,6 +685,7 @@ async def test_build_illuminance_rejects_where_0_and_00(hass: HomeAssistant):
          patch("custom_components.myhome.discovery.er.async_entries_for_config_entry", return_value=[]), \
          patch("custom_components.myhome.discovery.er.async_get", return_value=MagicMock()):
         assert await async_setup_entry(hass, config_entry, lambda e: added.extend(e)) is True
+        added[:] = [e for e in added if not isinstance(e, MyHOMEGatewayDiagnosticSensor)]
 
     # YAML with WHERE 0 and 00 must return None and produce no entities
     assert len(added) == 0

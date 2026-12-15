@@ -29,7 +29,8 @@ from custom_components.myhome.const import (
     CONF_WHO,
     DOMAIN,
 )
-from custom_components.myhome.sensor import async_setup_entry
+from custom_components.myhome.sensor import MyHOMEGatewayDiagnosticSensor
+from custom_components.myhome.sensor import async_setup_entry as _raw_sensor_setup
 from tests.conftest import attach_runtime
 
 MAC = "00:03:50:a6:02:a0"
@@ -57,7 +58,10 @@ async def _setup(hass: HomeAssistant, sensors: dict) -> tuple[MockConfigEntry, l
 
 
 async def _start(hass: HomeAssistant, entry: MockConfigEntry, added: list) -> None:
-    assert await async_setup_entry(hass, entry, added.extend) is True
+    def _collect(entities):
+        added.extend(e for e in entities if not isinstance(e, MyHOMEGatewayDiagnosticSensor))
+
+    assert await _raw_sensor_setup(hass, entry, _collect) is True
     await hass.async_block_till_done()
 
 

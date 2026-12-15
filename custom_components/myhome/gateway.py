@@ -8,6 +8,7 @@ import inspect
 import re
 import time
 from collections.abc import Callable, Iterable, Mapping
+from datetime import datetime
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
@@ -24,6 +25,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_call_later
+from homeassistant.util import dt as dt_util
 from OWNd.connection import OWNCommandSession, OWNEventSession, OWNGateway, OWNSession
 from OWNd.message import OWNCommand, OWNHeatingCommand
 from OWNd.profiles import GenericGatewayProfile, get_gateway_profile
@@ -812,6 +814,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
     _event_trace_open: bool = False
     _event_trace_disconnects: int = 0
     _remote_blocked_warned: bool = False
+    connected_since: datetime | None = None
+    event_connections: int = 0
 
     def __init__(
         self,
@@ -944,6 +948,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self.automation_status_listeners: set[Callable[[OWNCommand], None]] = set()
         # Event sessions opened so far (counted when the session comes up after being down).
         self.event_connections = 0
+        # UTC timestamp of when this gateway's event session last connected.
+        self.connected_since: datetime | None = None
         # Paced sweeps in flight; close_listener() bumps the epoch so a sweep that was
         # running at the time cannot end one started after the reconnect.
         self._active_sweeps: int = 0
@@ -1738,10 +1744,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
             if self._unavailable_timer is not None:
                 self._unavailable_timer()
                 self._unavailable_timer = None
-            if not self._available:
-                self._available = True
-                LOGGER.info("%s Gateway available again.", self.log_id)
-                self._notify_availability()
+            became_available = not self._available
             if not was_connected:
                 # Frames may have been missed while the event session was down: the zones'
                 # actuator requests that follow are not taken as served by the startup sweep,
@@ -1751,6 +1754,13 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 self._central_status_swept_at = 0.0
                 self.central_season = None
                 self.event_connections += 1
+                self.connected_since = dt_util.utcnow()
+            if became_available:
+                self._available = True
+                LOGGER.info("%s Gateway available again", self.log_id)
+                self._notify_availability()
+            if became_available or not was_connected:
+                self._notify_connection_state()
             _sync_event_session_trace(self, True)
             if not was_connected and self._initial_discovery_done.is_set():
                 if self.zigbee_inventory is not None and self.is_zigbee_address_family:
@@ -1814,6 +1824,11 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
     @callback
     def _on_event_inband_reconnect(self) -> None:
         """Handle an in-band OWNd event-session reconnect where ``is_connected`` stayed True."""
+        if self._auth_refused or self._terminate_listener:
+            return
+        self.event_connections += 1
+        self.connected_since = dt_util.utcnow()
+        self._notify_connection_state()
         if self._initial_discovery_done.is_set() or self._startup_sweep_in_progress:
             self._schedule_actuator_lock_resync(startup=False)
         elif not self._awaiting_startup_event_session and (
@@ -1910,6 +1925,7 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         if self.is_connected or not self._available:
             return
         self._available = False
+        self._notify_connection_state()
         self._evaluate_failover()
         if self.available:  # carried by the warm standby; refresh entities whose standby coverage differs
             async_dispatcher_send(self.hass, self.availability_signal)
@@ -1921,6 +1937,12 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 AVAILABILITY_GRACE,
             )
         self._notify_availability()
+
+    @callback
+    def _notify_connection_state(self) -> None:
+        """Notify diagnostic entities bound to this gateway's own connection state."""
+        if getattr(self, "hass", None) is not None:
+            async_dispatcher_send(self.hass, self.connection_state_signal)
 
     @callback
     def _update_event_watchdog(self, *, progress: bool) -> None:
@@ -2856,7 +2878,10 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         self._unavailable_timer = None
         self.is_connected = False
         self._startup_catchup_abort.set()
+        was_available = self._available
         self._available = False
+        if was_available:
+            self._notify_connection_state()
         self._clear_failover()
         self._active_sweeps = 0
         self._sweep_epoch += 1

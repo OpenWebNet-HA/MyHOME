@@ -43,7 +43,7 @@ async def setup_gateway(hass, mac=MAC, options=None):
 def sensor_entries(hass, entry):
     return [
         item for item in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
-        if item.domain == "sensor"
+        if item.domain == "sensor" and "-gateway-" not in (item.unique_id or "")
     ]
 
 

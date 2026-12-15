@@ -451,9 +451,11 @@ async def test_mh201_3_6_43_sweep_replay_discovers_five_lights_and_no_phantom_en
         "climate",
         "media_player",
         "alarm_control_panel",
-        "sensor",
     ):
         assert by_domain.get(forbidden_domain, []) == []
+    assert [
+        e for e in by_domain.get("sensor", []) if "-gateway-" not in (e.unique_id or "")
+    ] == []
 
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()

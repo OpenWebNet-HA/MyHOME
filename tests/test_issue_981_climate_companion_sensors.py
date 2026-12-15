@@ -236,7 +236,11 @@ def _make_entity_adders(
                 hass.async_create_task(_add_entities_sync_safe(ent, eid, climates))
 
     def _add_sensors(entities: list[Any], update_before_add: bool = False) -> None:
+        from custom_components.myhome.sensor import MyHOMEGatewayDiagnosticSensor
+
         for idx, ent in enumerate(entities):
+            if isinstance(ent, MyHOMEGatewayDiagnosticSensor):
+                continue
             ent.hass = hass
             ent.platform = MagicMock()
             ent.entity_id = f"sensor.mock_sensor_{len(sensors) + idx}"
@@ -1950,7 +1954,7 @@ async def test_runtime_dim15_non_probe_where_creates_no_collision(
         sensor_entries = [
             e
             for e in er.async_entries_for_config_entry(ent_reg, entry.entry_id)
-            if e.domain == "sensor"
+            if e.domain == "sensor" and "-gateway-" not in (e.unique_id or "")
         ]
         assert {e.unique_id for e in sensor_entries} == {
             f"{mac}-4-1-temperature",

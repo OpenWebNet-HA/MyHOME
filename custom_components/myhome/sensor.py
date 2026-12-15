@@ -8,6 +8,7 @@ import math
 import re
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from functools import partial
@@ -19,6 +20,7 @@ from homeassistant.components.sensor import (
     RestoreSensor,
     SensorDeviceClass,
     SensorEntity,
+    SensorEntityDescription,
     SensorStateClass,
 )
 from homeassistant.components.sensor.const import (
@@ -34,6 +36,7 @@ from homeassistant.const import (
     PERCENTAGE,
     STATE_UNAVAILABLE,
     STATE_UNKNOWN,
+    EntityCategory,
     UnitOfEnergy,
     UnitOfPower,
     UnitOfTemperature,
@@ -1545,8 +1548,11 @@ async def async_setup_entry(
     sensors: list[Entity] = list(companion_sensors)
     for discovery in discovery_for.values():
         sensors.extend(discovery.start(listen=False, add=False))
-    if sensors:
-        async_add_entities(sensors)
+    sensors.extend(
+        MyHOMEGatewayDiagnosticSensor(gateway, description)
+        for description in GATEWAY_DIAGNOSTIC_SENSORS
+    )
+    async_add_entities(sensors)
 
     @callback
     def _async_new_climate_zone(info: dict[str, Any]) -> None:
@@ -3312,3 +3318,77 @@ class MyHOMEClimateHumiditySensor(_MyHOMEClimateZoneSensor):
         if val is not None and not (0.0 <= val <= 100.0):
             return
         self._apply_reading(message, val)
+
+
+@dataclass(frozen=True, kw_only=True)
+class MyHOMEGatewaySensorEntityDescription(SensorEntityDescription):
+    """Describes a gateway-level diagnostic sensor (#1108)."""
+
+    value_fn: Callable[[MyHOMEGatewayHandler], datetime | int | None]
+
+
+GATEWAY_DIAGNOSTIC_SENSORS: tuple[MyHOMEGatewaySensorEntityDescription, ...] = (
+    MyHOMEGatewaySensorEntityDescription(
+        key="connected_since",
+        translation_key="connected_since",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=True,
+        value_fn=lambda gateway: gateway.connected_since,
+    ),
+    MyHOMEGatewaySensorEntityDescription(
+        key="event_connections",
+        translation_key="event_connections",
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+        value_fn=lambda gateway: gateway.event_connections,
+    ),
+)
+
+
+class MyHOMEGatewayDiagnosticSensor(SensorEntity):
+    """Diagnostic sensor reporting the connection state of a single MyHOME gateway (#1108)."""
+
+    entity_description: MyHOMEGatewaySensorEntityDescription
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+
+    def __init__(
+        self,
+        gateway: MyHOMEGatewayHandler,
+        description: MyHOMEGatewaySensorEntityDescription,
+    ) -> None:
+        """Initialize the gateway diagnostic sensor."""
+        self.entity_description = description
+        self._gateway_handler = gateway
+        raw_uid = getattr(gateway, "unique_id", None)
+        gateway_id = raw_uid if isinstance(raw_uid, str) and raw_uid else str(gateway.mac)
+        self._attr_unique_id = f"{gateway_id}-gateway-{description.key}"
+        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, gateway_id)})
+
+    @property
+    def available(self) -> bool:
+        """Follow this gateway's own grace-filtered availability (never standby-masked)."""
+        return bool(self._gateway_handler.own_available)
+
+    @property
+    def native_value(self) -> datetime | int | None:
+        """Return the current diagnostic value from the gateway handler."""
+        return self.entity_description.value_fn(self._gateway_handler)
+
+    async def async_added_to_hass(self) -> None:
+        """Subscribe to this gateway's own connection state updates."""
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                self._gateway_handler.connection_state_signal,
+                self._handle_connection_state_update,
+            )
+        )
+
+    @callback
+    def _handle_connection_state_update(self) -> None:
+        """Publish updated state when this gateway's own connection state changes."""
+        self.async_write_ha_state()

@@ -465,9 +465,11 @@ async def test_mh201_f414_live_integration_replay_sweep_wall_dimming_and_ha_cont
         "climate",
         "media_player",
         "alarm_control_panel",
-        "sensor",
     ):
         assert by_domain.get(forbidden_domain, []) == []
+    assert [
+        e for e in by_domain.get("sensor", []) if "-gateway-" not in (e.unique_id or "")
+    ] == []
 
     # ── Phase 2: Replay manual wall-switch sequence (`frames[57..84]`) ───────
     # Relay 32: *1*1000#1*32## leaves it OFF until *1*1*32## confirms ON, and stays ColorMode.ONOFF

@@ -1871,7 +1871,8 @@ async def test_real_ownd_event_session_inband_reconnect_triggers_lock_resync(
         connections_during_test = connections_seen
         inband_calls_during_reconnect = inband_reconnect_calls
         assert handler.is_connected is True
-        assert handler.event_connections == 1
+        assert handler.event_connections == 2
+        assert handler.connected_since is not None
     finally:
         runner._terminate_listener = True
         read_task.cancel()

@@ -28,8 +28,11 @@ from custom_components.myhome.discovery import Address, DeviceContext, PlatformD
 from custom_components.myhome.sensor import (
     PROBE_DISCOVERY_ECHO_WINDOW,
     PROBE_DISCOVERY_MAX_AGE,
+    MyHOMEGatewayDiagnosticSensor,
     MyHOMETemperatureSensor,
-    async_setup_entry,
+)
+from custom_components.myhome.sensor import (
+    async_setup_entry as _raw_sensor_setup,
 )
 from tests.conftest import attach_runtime
 
@@ -59,6 +62,17 @@ def _gateway() -> MagicMock:
     gateway.send = AsyncMock()
     gateway.send_status_request = AsyncMock()
     return gateway
+
+
+async def async_setup_entry(hass, entry, add_entities):
+    """Wrap sensor setup while excluding gateway-level diagnostic sensors from probe assertions."""
+    return await _raw_sensor_setup(
+        hass,
+        entry,
+        lambda ents: add_entities(
+            [e for e in ents if not isinstance(e, MyHOMEGatewayDiagnosticSensor)]
+        ),
+    )
 
 
 async def _setup_sensor_platform(
