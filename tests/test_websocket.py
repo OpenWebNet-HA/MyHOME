@@ -1,4 +1,6 @@
 """Tests for MyHOME WebSocket API commands."""
+import ast
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -29,6 +31,7 @@ from custom_components.myhome.websocket import (
     ws_bus_monitor_info,
     ws_bus_monitor_send,
     ws_bus_monitor_stream,
+    ws_cover_calibration_trace,
 )
 
 
@@ -738,6 +741,57 @@ async def test_all_ws_commands_require_admin(hass: HomeAssistant, attach_gateway
     ws_cover_calibration_trace(hass, admin, {"id": 17, "type": "myhome/cover/calibration_trace"})
     await hass.async_block_till_done()
     assert admin.send_result.call_count == 5
+
+
+def test_ws_command_decorator_ordering_and_uniqueness() -> None:
+    """All websocket.py handlers use canonical @websocket_command -> @require_admin -> @async_response order."""
+    ws_source = Path(__file__).resolve().parent.parent / "custom_components" / "myhome" / "websocket.py"
+    tree = ast.parse(ws_source.read_text(encoding="utf-8"))
+
+    def _decorator_name(node: ast.expr) -> str:
+        target = node.func if isinstance(node, ast.Call) else node
+        if isinstance(target, ast.Name):
+            return target.id
+        if isinstance(target, ast.Attribute):
+            return target.attr
+        return ""
+
+    discovered: dict[str, list[str]] = {}
+    for node in tree.body:
+        if isinstance(node, ast.AsyncFunctionDef) and node.name.startswith("ws_"):
+            discovered[node.name] = [_decorator_name(dec) for dec in node.decorator_list]
+
+    expected_handlers = {
+        "ws_bus_monitor_history",
+        "ws_bus_monitor_stream",
+        "ws_bus_monitor_check_frame",
+        "ws_bus_monitor_send",
+        "ws_bus_monitor_clear",
+        "ws_bus_monitor_info",
+        "ws_cover_calibration_trace",
+    }
+    assert set(discovered) == expected_handlers
+    for name, decorators in discovered.items():
+        assert decorators == ["websocket_command", "require_admin", "async_response"], (
+            f"{name} has non-standard decorators: {decorators}"
+        )
+
+    for handler in (
+        ws_bus_monitor_history,
+        ws_bus_monitor_stream,
+        ws_bus_monitor_check_frame,
+        ws_bus_monitor_send,
+        ws_bus_monitor_clear,
+        ws_bus_monitor_info,
+        ws_cover_calibration_trace,
+    ):
+        assert hasattr(handler, "_ws_command")
+        assert hasattr(handler, "_ws_schema")
+        outer_code_name = handler.__code__.co_name
+        inner = getattr(handler, "__wrapped__", None)
+        assert outer_code_name == "with_admin"
+        assert inner is not None
+        assert inner.__code__.co_name == "schedule_handler"
 
 
 def test_cached_ownd_version_without_domain_data(hass: HomeAssistant):

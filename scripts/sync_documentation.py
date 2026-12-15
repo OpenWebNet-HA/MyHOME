@@ -835,7 +835,7 @@ def extract_manifest_version_info() -> tuple[str, str]:
 
 
 def sync_version_references(update: bool = False) -> tuple[bool, list[str]]:
-    """Verify and synchronize integration version and OWNd requirements across documentation."""
+    """Verify and synchronize integration version, frontend CARD_VERSION, and OWNd requirements."""
     messages: list[str] = []
     all_ok = True
 
@@ -927,6 +927,34 @@ def sync_version_references(update: bool = False) -> tuple[bool, list[str]]:
                     all_ok = False
             else:
                 messages.append(f"OWNd requirement '{ownd_req}' in sync: {rel_path(roadmap_doc)}")
+
+    # 5. Check fallback CARD_VERSION in panel-bus-monitor-view.js
+    if BUS_VIEW_JS.exists():
+        view_content = BUS_VIEW_JS.read_text(encoding="utf-8")
+        card_version_re = re.compile(r'(const\s+CARD_VERSION\s*=\s*["\'])([^"\']+)(["\']\s*;)')
+        card_match = card_version_re.search(view_content)
+        if not card_match:
+            messages.append(f"Could not read CARD_VERSION from {rel_path(BUS_VIEW_JS)}")
+            all_ok = False
+        elif card_match.group(2) != const_version:
+            if update:
+                new_view = card_version_re.sub(
+                    lambda match: f"{match.group(1)}{const_version}{match.group(3)}",
+                    view_content,
+                    count=1,
+                )
+                BUS_VIEW_JS.write_text(new_view, encoding="utf-8")
+                messages.append(
+                    f"Updated CARD_VERSION to '{const_version}' in {rel_path(BUS_VIEW_JS)}"
+                )
+            else:
+                messages.append(
+                    f"Outdated CARD_VERSION in {rel_path(BUS_VIEW_JS)} "
+                    f"(got '{card_match.group(2)}', expected '{const_version}')"
+                )
+                all_ok = False
+        else:
+            messages.append(f"CARD_VERSION '{const_version}' in sync: {rel_path(BUS_VIEW_JS)}")
 
     return all_ok, messages
 

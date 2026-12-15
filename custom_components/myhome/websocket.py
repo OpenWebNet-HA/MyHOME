@@ -287,7 +287,6 @@ def _matches_filter(
     return True
 
 
-@require_admin
 @websocket_command(SCHEMA_WS_HISTORY)
 @require_admin
 @async_response
@@ -330,7 +329,6 @@ async def ws_bus_monitor_history(
     )
 
 
-@require_admin
 @websocket_command(SCHEMA_WS_STREAM)
 @require_admin
 @async_response
@@ -365,8 +363,8 @@ async def ws_bus_monitor_stream(
     connection.send_result(msg["id"])
 
 
-@require_admin
 @websocket_command(SCHEMA_WS_CHECK_FRAME)
+@require_admin
 @async_response
 async def ws_bus_monitor_check_frame(
     hass: HomeAssistant,
@@ -387,7 +385,6 @@ async def ws_bus_monitor_check_frame(
     connection.send_result(msg["id"], verdict.to_dict())
 
 
-@require_admin
 @websocket_command(SCHEMA_WS_SEND)
 @require_admin
 @async_response
@@ -489,7 +486,6 @@ async def ws_bus_monitor_clear(
     connection.send_result(msg["id"], {"success": True})
 
 
-@require_admin
 @websocket_command(SCHEMA_WS_INFO)
 @require_admin
 @async_response
@@ -517,8 +513,8 @@ async def ws_bus_monitor_info(
     )
 
 
-@require_admin
 @websocket_command(SCHEMA_WS_CALIBRATION_TRACE)
+@require_admin
 @async_response
 async def ws_cover_calibration_trace(
     hass: HomeAssistant,
