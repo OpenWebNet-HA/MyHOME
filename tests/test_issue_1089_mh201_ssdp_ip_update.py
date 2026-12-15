@@ -63,7 +63,9 @@ from pytest_homeassistant_custom_component.common import (
 from custom_components.myhome.config_flow_discovery import (
     _DATA_SSDP_HOST_GUARDS,
     _DATA_SSDP_RETRY_RELOADS,
+    _async_probe_ssdp_old_host_alive,
     _async_probe_ssdp_openwebnet_greeting,
+    _async_probe_ssdp_tcp,
     _clear_pending_ssdp_retry_reload,
     _clear_ssdp_host_guard,
     _is_valid_ssdp_lan_ip,
@@ -76,14 +78,16 @@ from custom_components.myhome.const import CONF_FIRMWARE, CONF_SSDP_LOCATION, CO
 from custom_components.myhome.gateway import MyHOMEGatewayHandler
 from custom_components.myhome.identity import IDENTIFICATION_MANUAL
 
+_REAL_PROBE_SSDP_TCP = _async_probe_ssdp_tcp
+
 
 @pytest.fixture(autouse=True)
 def _mock_ssdp_openwebnet_probe():
     """Simulate OLD_HOST unreachable and NEW_HOST/THIRD_HOST answering OpenWebNet ``*#*1##``."""
     with patch(
-        "custom_components.myhome.config_flow_discovery._async_probe_ssdp_openwebnet_greeting",
+        "custom_components.myhome.config_flow_discovery._async_probe_ssdp_tcp",
         new_callable=AsyncMock,
-        side_effect=lambda host, _port: host != OLD_HOST,
+        side_effect=lambda host, _port, **_kw: host != OLD_HOST,
     ) as probe:
         yield probe
 
@@ -561,7 +565,7 @@ async def test_setup_retry_concurrent_ssdp_burst_via_flow_dispatcher_reloads_onc
         assert hass.data.get(_DATA_SSDP_RETRY_RELOADS, {}) == {}
 
         # 3. A subsequent live DHCP IP change (NEW_HOST -> THIRD_HOST) still triggers a reload!
-        _mock_ssdp_openwebnet_probe.side_effect = lambda host, _port: host == THIRD_HOST
+        _mock_ssdp_openwebnet_probe.side_effect = lambda host, _port, **_kw: host == THIRD_HOST
         result = await hass.config_entries.flow.async_init(
             DOMAIN,
             context={"source": config_entries.SOURCE_SSDP, "discovery_key": key},
@@ -1273,9 +1277,31 @@ def test_ssdp_zero_io_validators_enforce_lan_ip_location_udn_and_model() -> None
     assert _normalize_ip_literal("") is None
     assert _normalize_ip_literal("not-an-ip") is None
 
-    for valid_ip in ("192.168.1.29", "10.0.0.5", "172.16.0.1", "169.254.1.5", "fe80::1%eth0", "fc00::1", "192.0.2.77"):
+    for valid_ip in (
+        "192.168.1.29",
+        "10.0.0.5",
+        "172.16.0.1",
+        "169.254.1.5",
+        "fe80::1%eth0",
+        "fc00::1",
+        "192.0.2.77",
+        "::ffff:192.168.1.29",
+    ):
         assert _is_valid_ssdp_lan_ip(valid_ip) is True, valid_ip
-    for invalid_ip in (None, "", "127.0.0.1", "::1", "0.0.0.0", "239.255.255.250", "8.8.8.8", "100.64.0.1", "gateway.local"):
+    for invalid_ip in (
+        None,
+        "",
+        "127.0.0.1",
+        "::1",
+        "0.0.0.0",
+        "0.0.0.1",
+        "::ffff:0.0.0.1",
+        "2002:0808:0808::1",
+        "239.255.255.250",
+        "8.8.8.8",
+        "100.64.0.1",
+        "gateway.local",
+    ):
         assert _is_valid_ssdp_lan_ip(invalid_ip) is False, invalid_ip
 
     assert _ssdp_location_matches_host(None, NEW_HOST) is True
@@ -1302,9 +1328,15 @@ def test_ssdp_zero_io_validators_enforce_lan_ip_location_udn_and_model() -> None
     assert _ssdp_model_compatible("MH201", "F454") is False
 
 
-async def test_ssdp_openwebnet_greeting_probe_is_unauthenticated_and_single_attempt() -> None:
-    """Greeting probe reads only ``*#*1##`` without writing password or ``*99*0##`` frames."""
-    def _make_stream(banner: bytes | Exception) -> tuple[AsyncMock, MagicMock]:
+async def test_ssdp_openwebnet_greeting_probe_is_unauthenticated_and_single_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Greeting probe requires strict ``*#*1##`` for new_host, while old_host also treats ``*#*0##``/EOF as alive."""
+    import custom_components.myhome.config_flow_discovery as cfd
+
+    def _make_stream(
+        banner: bytes | Exception, *, hang_close: bool = False
+    ) -> tuple[AsyncMock, MagicMock]:
         reader = AsyncMock()
         if isinstance(banner, Exception):
             reader.readuntil.side_effect = banner
@@ -1312,29 +1344,55 @@ async def test_ssdp_openwebnet_greeting_probe_is_unauthenticated_and_single_atte
             reader.readuntil.return_value = banner
         writer = MagicMock()
         writer.close = MagicMock()
-        writer.wait_closed = AsyncMock()
+        if hang_close:
+            writer.wait_closed = AsyncMock(side_effect=TimeoutError)
+        else:
+            writer.wait_closed = AsyncMock()
         return reader, writer
 
-    reader_ok, writer_ok = _make_stream(b"*#*1##")
-    with patch("asyncio.open_connection", new_callable=AsyncMock, return_value=(reader_ok, writer_ok)) as open_conn:
-        assert await _async_probe_ssdp_openwebnet_greeting(NEW_HOST, 20000) is True
-        open_conn.assert_awaited_once_with(NEW_HOST, 20000)
-        writer_ok.write.assert_not_called()
-        writer_ok.close.assert_called_once()
-        writer_ok.wait_closed.assert_awaited_once()
+    with patch(
+        "custom_components.myhome.config_flow_discovery._async_probe_ssdp_tcp",
+        side_effect=_REAL_PROBE_SSDP_TCP,
+    ):
+        reader_ok, writer_ok = _make_stream(b"*#*1##")
+        with patch("asyncio.open_connection", new_callable=AsyncMock, return_value=(reader_ok, writer_ok)) as open_conn:
+            assert await _async_probe_ssdp_openwebnet_greeting(NEW_HOST, 20000) is True
+            open_conn.assert_awaited_once_with(NEW_HOST, 20000)
+            writer_ok.write.assert_not_called()
+            writer_ok.close.assert_called_once()
+            writer_ok.wait_closed.assert_awaited_once()
 
-    reader_nack, writer_nack = _make_stream(b"*#*0##")
-    with patch("asyncio.open_connection", new_callable=AsyncMock, return_value=(reader_nack, writer_nack)):
-        assert await _async_probe_ssdp_openwebnet_greeting(NEW_HOST, 20000) is False
-        writer_nack.close.assert_called_once()
+        # new_host strictly requires *#*1##; *#*0## and accept+FIN (IncompleteReadError) are rejected.
+        reader_nack, writer_nack = _make_stream(b"*#*0##")
+        with patch("asyncio.open_connection", new_callable=AsyncMock, return_value=(reader_nack, writer_nack)):
+            assert await _async_probe_ssdp_openwebnet_greeting(NEW_HOST, 20000) is False
+            writer_nack.close.assert_called_once()
 
-    reader_eof, writer_eof = _make_stream(asyncio.IncompleteReadError(b"", 6))
-    with patch("asyncio.open_connection", new_callable=AsyncMock, return_value=(reader_eof, writer_eof)):
-        assert await _async_probe_ssdp_openwebnet_greeting(NEW_HOST, 20000) is False
-        writer_eof.close.assert_called_once()
+        reader_eof, writer_eof = _make_stream(asyncio.IncompleteReadError(b"", 6))
+        with patch("asyncio.open_connection", new_callable=AsyncMock, return_value=(reader_eof, writer_eof)):
+            assert await _async_probe_ssdp_openwebnet_greeting(NEW_HOST, 20000) is False
+            writer_eof.close.assert_called_once()
 
-    with patch("asyncio.open_connection", new_callable=AsyncMock, side_effect=OSError("unreachable")):
-        assert await _async_probe_ssdp_openwebnet_greeting(NEW_HOST, 20000) is False
+        with patch("asyncio.open_connection", new_callable=AsyncMock, side_effect=OSError("unreachable")):
+            assert await _async_probe_ssdp_openwebnet_greeting(NEW_HOST, 20000) is False
+
+        # old_host predicate treats *#*1##, *#*0## (Gen 2/3 MaxClient), and accept+FIN (HMAC 60s ban / MH201 slot-full) as alive.
+        for banner in (b"*#*1##", b"*#*0##", asyncio.IncompleteReadError(b"", None)):
+            r_old, w_old = _make_stream(banner)
+            with patch("asyncio.open_connection", new_callable=AsyncMock, return_value=(r_old, w_old)):
+                assert await _async_probe_ssdp_old_host_alive(OLD_HOST, 20000) is True
+                w_old.write.assert_not_called()
+                w_old.close.assert_called_once()
+
+        # Non-OWN banner or unreachable TCP on old_host returns False; tarpitted wait_closed is bounded.
+        monkeypatch.setattr(cfd, "_SSDP_CLOSE_TIMEOUT_S", 0.01)
+        r_garbage, w_garbage = _make_stream(b"HTTP/1.1 200 OK##", hang_close=True)
+        with patch("asyncio.open_connection", new_callable=AsyncMock, return_value=(r_garbage, w_garbage)):
+            assert await _async_probe_ssdp_old_host_alive(OLD_HOST, 20000) is False
+            w_garbage.close.assert_called_once()
+
+        with patch("asyncio.open_connection", new_callable=AsyncMock, side_effect=TimeoutError):
+            assert await _async_probe_ssdp_old_host_alive(OLD_HOST, 20000) is False
 
 
 async def test_s3_spoofed_ssdp_rejected_by_local_guards_without_network_io(
@@ -1415,7 +1473,7 @@ async def test_s3_auth_refused_and_reachable_old_host_block_reauth_and_live_hija
     with (
         patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload,
         patch(
-            "custom_components.myhome.config_flow_discovery._async_probe_ssdp_openwebnet_greeting",
+            "custom_components.myhome.config_flow_discovery._async_probe_ssdp_tcp",
             new_callable=AsyncMock,
             return_value=True,
         ) as probe,
@@ -1428,22 +1486,50 @@ async def test_s3_auth_refused_and_reachable_old_host_block_reauth_and_live_hija
         schedule_reload.assert_not_called()
         probe.assert_not_called()
 
-    # SETUP_RETRY + active SOURCE_REAUTH with reachable OLD_HOST: refuse hijack, then enforce cooldown.
+    # SETUP_RETRY + active SOURCE_REAUTH with HMAC-banned / slot-full OLD_HOST (accept+FIN or *#*0##):
+    # refuse hijack using real _async_probe_ssdp_tcp logic, then enforce 30s cooldown.
     entry.runtime_data = None
     entry.mock_state(hass, ConfigEntryState.SETUP_RETRY)
     entry.async_start_reauth(hass)
     await hass.async_block_till_done()
-    with patch(
-        "custom_components.myhome.config_flow_discovery._async_probe_ssdp_openwebnet_greeting",
-        new_callable=AsyncMock,
-        return_value=True,
-    ) as probe:
+
+    def _make_fake_open_conn(old_banner: bytes | Exception):
+        async def _open_conn(host: str, _port: int):
+            reader = AsyncMock()
+            writer = MagicMock()
+            writer.close = MagicMock()
+            writer.wait_closed = AsyncMock()
+            if host == OLD_HOST:
+                if isinstance(old_banner, Exception):
+                    reader.readuntil.side_effect = old_banner
+                else:
+                    reader.readuntil.return_value = old_banner
+            else:
+                reader.readuntil.return_value = b"*#*1##"
+            return reader, writer
+
+        return _open_conn
+
+    # Exercise real _async_probe_ssdp_tcp (bypassing the autouse fixture):
+    # 1) 60s HMAC IP-banned / slot-full MH201 (accept+FIN -> IncompleteReadError) blocks SOURCE_REAUTH hijack.
+    with (
+        patch(
+            "custom_components.myhome.config_flow_discovery._async_probe_ssdp_tcp",
+            side_effect=_REAL_PROBE_SSDP_TCP,
+        ),
+        patch(
+            "asyncio.open_connection",
+            new_callable=AsyncMock,
+            side_effect=_make_fake_open_conn(asyncio.IncompleteReadError(b"", None)),
+        ) as open_conn,
+    ):
         res1 = await hass.config_entries.flow.async_init(
             DOMAIN, context={"source": config_entries.SOURCE_SSDP}, data=_mh201_service_info(NEW_HOST)
         )
         assert res1["reason"] == "already_configured"
         assert entry.data[CONF_HOST] == OLD_HOST
-        assert probe.await_count == 1
+        assert open_conn.await_count == 1
+        assert open_conn.await_args_list[0].args == (OLD_HOST, 20000)
 
         # Second attempt within 30s cooldown refuses with zero additional old_host probes.
         now += 5.0
@@ -1452,13 +1538,34 @@ async def test_s3_auth_refused_and_reachable_old_host_block_reauth_and_live_hija
         )
         assert res2["reason"] == "already_configured"
         assert entry.data[CONF_HOST] == OLD_HOST
-        assert probe.await_count == 1
+        assert open_conn.await_count == 1
+
+    # 2) After cooldown, Gen 2/3 MaxClient (*#*0##) on OLD_HOST also blocks SOURCE_REAUTH hijack.
+    now += cfd._SSDP_OLD_HOST_PROBE_COOLDOWN_S + 1.0
+    with (
+        patch(
+            "custom_components.myhome.config_flow_discovery._async_probe_ssdp_tcp",
+            side_effect=_REAL_PROBE_SSDP_TCP,
+        ),
+        patch(
+            "asyncio.open_connection",
+            new_callable=AsyncMock,
+            side_effect=_make_fake_open_conn(b"*#*0##"),
+        ) as open_conn,
+    ):
+        res3 = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": config_entries.SOURCE_SSDP}, data=_mh201_service_info(NEW_HOST)
+        )
+        assert res3["reason"] == "already_configured"
+        assert entry.data[CONF_HOST] == OLD_HOST
+        assert open_conn.await_count == 1
+        assert open_conn.await_args_list[0].args == (OLD_HOST, 20000)
 
 
-async def test_s3_recent_rx_defers_with_zero_io_and_recovers_on_gateway_disconnect(
+async def test_s3_recent_rx_defers_with_zero_io_and_recovers_only_when_old_host_unreachable(
     hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Recent bus RX avoids old_host probes; if gateway then disconnects, stashed candidate recovers."""
+    """Recent bus RX avoids old_host probes; disconnect recovery checks old_host is dead before switching."""
     import custom_components.myhome.config_flow_discovery as cfd
 
     now = 3000.0
@@ -1477,15 +1584,15 @@ async def test_s3_recent_rx_defers_with_zero_io_and_recovers_on_gateway_disconne
     handler._last_event_frame_at = now - 2.0
     entry.runtime_data = SimpleNamespace(gateway=handler)
 
+    # 1. Transient disconnect while OLD_HOST is still reachable -> abort recovery, never probe NEW_HOST.
     with (
         patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload,
         patch(
-            "custom_components.myhome.config_flow_discovery._async_probe_ssdp_openwebnet_greeting",
+            "custom_components.myhome.config_flow_discovery._async_probe_ssdp_tcp",
             new_callable=AsyncMock,
-            side_effect=lambda host, _port: host == NEW_HOST,
+            return_value=True,
         ) as probe,
     ):
-        # Recent RX (< 10s): zero I/O, stashes candidate, does not overwrite yet.
         res = await hass.config_entries.flow.async_init(
             DOMAIN, context={"source": config_entries.SOURCE_SSDP}, data=_mh201_service_info(NEW_HOST)
         )
@@ -1495,11 +1602,38 @@ async def test_s3_recent_rx_defers_with_zero_io_and_recovers_on_gateway_disconne
         schedule_reload.assert_not_called()
         assert callable(getattr(handler, "_on_ssdp_host_recovery_disconnect", None))
 
-        # Gateway event session drops -> gateway.py hook invokes disconnect recovery.
+        handler._on_event_connection_state_change(False)
+        await hass.async_block_till_done()
+        probe.assert_awaited_once_with(OLD_HOST, 20000, accept_busy_or_eof=True)
+        assert entry.data[CONF_HOST] == OLD_HOST
+        schedule_reload.assert_not_called()
+
+    # 2. Genuine DHCP IP change: reconnect briefly, re-stash, then disconnect with OLD_HOST unreachable -> switches!
+    handler.is_connected = True
+    handler._last_event_frame_at = now - 1.0
+    with (
+        patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload,
+        patch(
+            "custom_components.myhome.config_flow_discovery._async_probe_ssdp_tcp",
+            new_callable=AsyncMock,
+            side_effect=lambda host, _port, **_kw: host == NEW_HOST,
+        ) as probe,
+    ):
+        res2 = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": config_entries.SOURCE_SSDP}, data=_mh201_service_info(NEW_HOST)
+        )
+        assert res2["reason"] == "already_configured"
+        assert entry.data[CONF_HOST] == OLD_HOST
+        probe.assert_not_called()
+
         handler._on_event_connection_state_change(False)
         await hass.async_block_till_done()
 
-        probe.assert_awaited_once_with(NEW_HOST, 20000)
+        assert probe.await_count == 2
+        assert probe.await_args_list[0].args == (OLD_HOST, 20000)
+        assert probe.await_args_list[0].kwargs == {"accept_busy_or_eof": True}
+        assert probe.await_args_list[1].args == (NEW_HOST, 20000)
+        assert probe.await_args_list[1].kwargs == {"accept_busy_or_eof": False}
         assert entry.data[CONF_HOST] == NEW_HOST
         assert entry.data[CONF_SSDP_LOCATION] == f"http://{NEW_HOST}/scenMod.xml"
         assert entry.data[CONF_UDN] == MH201_UDN
@@ -1510,10 +1644,10 @@ async def test_s3_recent_rx_defers_with_zero_io_and_recovers_on_gateway_disconne
         handler._unavailable_timer = None
 
 
-async def test_s3_loaded_command_pool_probe_cooldown_and_failure_branches(
+async def test_s3_loaded_direct_old_host_probe_busy_pool_cooldown_and_disconnected_handler(
     hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Loaded handler probes old_host via _command_pool with 30s cooldown, handles alive/timeout/not_written/disconnect."""
+    """Loaded entry probes old_host directly (immune to busy _command_pool), does not stash on cooldown, and checks old_host even when disconnected."""
     import custom_components.myhome.config_flow_discovery as cfd
 
     now = 4000.0
@@ -1527,195 +1661,296 @@ async def test_s3_loaded_command_pool_probe_cooldown_and_failure_branches(
         udn=MH201_UDN,
     )
 
-    loop = asyncio.get_running_loop()
-
-    # 1. Active pool resolves written future -> old_host is alive -> refuse, then 30s cooldown defers.
-    resolved_fut: asyncio.Future[float] = loop.create_future()
-    resolved_fut.set_result(now)
-    pool_alive = SimpleNamespace(
+    # Busy _command_pool (_TIER_STATUS congestion) must NEVER be used or trigger a false-dead hijack.
+    busy_pool = SimpleNamespace(
         sending_workers=[object()],
-        send_status_request=AsyncMock(return_value=resolved_fut),
+        send_status_request=AsyncMock(side_effect=AssertionError("must not enqueue on busy _command_pool")),
     )
     handler = SimpleNamespace(
         _auth_refused=False,
         is_connected=True,
         _last_event_frame_at=now - 60.0,
-        _command_pool=pool_alive,
+        _command_pool=busy_pool,
     )
     entry.runtime_data = SimpleNamespace(gateway=handler)
 
-    with patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload:
+    # 1. Idle connected gateway with alive OLD_HOST -> refused directly via TCP liveness check (0 pool calls).
+    with (
+        patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload,
+        patch(
+            "custom_components.myhome.config_flow_discovery._async_probe_ssdp_tcp",
+            new_callable=AsyncMock,
+            return_value=True,
+        ) as probe,
+    ):
         res1 = await hass.config_entries.flow.async_init(
             DOMAIN, context={"source": config_entries.SOURCE_SSDP}, data=_mh201_service_info(NEW_HOST)
         )
         assert res1["reason"] == "already_configured"
         assert entry.data[CONF_HOST] == OLD_HOST
-        assert pool_alive.send_status_request.await_count == 1
+        probe.assert_awaited_once_with(OLD_HOST, 20000, accept_busy_or_eof=True)
+        busy_pool.send_status_request.assert_not_called()
         schedule_reload.assert_not_called()
 
-        # Within 30s cooldown: zero additional command_pool probes; candidate stashed.
-        now += 10.0
+        # 2. Second packet within 30s cooldown refuses WITHOUT probing again AND WITHOUT stashing a candidate!
+        now += 5.0
         res2 = await hass.config_entries.flow.async_init(
             DOMAIN, context={"source": config_entries.SOURCE_SSDP}, data=_mh201_service_info(NEW_HOST)
         )
         assert res2["reason"] == "already_configured"
-        assert pool_alive.send_status_request.await_count == 1
-        assert callable(getattr(handler, "_on_ssdp_host_recovery_disconnect", None))
-
-        # Expire stashed candidate and verify disconnect hook drops it cleanly.
-        now += cfd._SSDP_CANDIDATE_TTL_S + 1.0
-        handler._on_ssdp_host_recovery_disconnect()
+        assert entry.data[CONF_HOST] == OLD_HOST
+        assert probe.await_count == 1
         assert getattr(handler, "_on_ssdp_host_recovery_disconnect", None) is None
+        guard = hass.data[_DATA_SSDP_HOST_GUARDS][entry.entry_id]
+        assert guard.candidate_host is None
 
-    # 2. Pool future cancels with _not_written=True -> old_host unreachable -> NEW_HOST accepted.
-    async def _cancel_not_written(_req: Any) -> asyncio.Future[float]:
-        fut: asyncio.Future[float] = loop.create_future()
-        setattr(fut, "_not_written", True)
-        loop.call_soon(fut.cancel)
-        return fut
-
-    pool_nw = SimpleNamespace(
-        sending_workers=[object()],
-        send_status_request=AsyncMock(side_effect=_cancel_not_written),
-    )
-    handler._command_pool = pool_nw
+    # 3. LOADED entry with handler.is_connected == False still probes OLD_HOST (never skips old_host check).
+    handler.is_connected = False
     now += cfd._SSDP_OLD_HOST_PROBE_COOLDOWN_S + 1.0
-    with patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload:
+    with (
+        patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload,
+        patch(
+            "custom_components.myhome.config_flow_discovery._async_probe_ssdp_tcp",
+            new_callable=AsyncMock,
+            return_value=True,
+        ) as probe,
+    ):
         res3 = await hass.config_entries.flow.async_init(
             DOMAIN, context={"source": config_entries.SOURCE_SSDP}, data=_mh201_service_info(NEW_HOST)
         )
         assert res3["reason"] == "already_configured"
-        assert entry.data[CONF_HOST] == NEW_HOST
-        schedule_reload.assert_called_once_with(entry.entry_id)
+        assert entry.data[CONF_HOST] == OLD_HOST
+        probe.assert_awaited_once_with(OLD_HOST, 20000, accept_busy_or_eof=True)
+        schedule_reload.assert_not_called()
 
-    # 3. Pool future times out -> cancels future, probes THIRD_HOST, updates.
-    # Unfreeze global time.monotonic before awaiting real asyncio.timeout(0.01).
-    monkeypatch.undo()
-    handler._last_event_frame_at = 0.0
-    monkeypatch.setattr(cfd, "_SSDP_PROBE_TIMEOUT_S", 0.01)
-    cfd._get_or_create_ssdp_host_guard(hass, entry.entry_id).last_old_probe_at = 0.0
-    pending_fut: asyncio.Future[float] = loop.create_future()
-    handler._command_pool = SimpleNamespace(
-        sending_workers=[object()],
-        send_status_request=AsyncMock(return_value=pending_fut),
-    )
-    with patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload:
+    # 4. Disconnected LOADED entry when OLD_HOST is genuinely unreachable and NEW_HOST answers *#*1## -> switches.
+    now += cfd._SSDP_OLD_HOST_PROBE_COOLDOWN_S + 1.0
+    with (
+        patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload,
+        patch(
+            "custom_components.myhome.config_flow_discovery._async_probe_ssdp_tcp",
+            new_callable=AsyncMock,
+            side_effect=lambda host, _port, **_kw: host == NEW_HOST,
+        ) as probe,
+    ):
         res4 = await hass.config_entries.flow.async_init(
-            DOMAIN, context={"source": config_entries.SOURCE_SSDP}, data=_mh201_service_info(THIRD_HOST)
+            DOMAIN, context={"source": config_entries.SOURCE_SSDP}, data=_mh201_service_info(NEW_HOST)
         )
         assert res4["reason"] == "already_configured"
-        assert pending_fut.cancelled()
-        assert entry.data[CONF_HOST] == THIRD_HOST
+        assert entry.data[CONF_HOST] == NEW_HOST
+        assert probe.await_count == 2
         schedule_reload.assert_called_once_with(entry.entry_id)
 
-    # 4. Half-open connection_lost (written.cancel() without _not_written) => old_host unreachable;
-    #    explicit _gateway_nack / _gateway_busy => old_host alive; outer task cancel => re-raises.
-    async def _cancel_connection_lost(_req: Any) -> asyncio.Future[float]:
-        fut: asyncio.Future[float] = loop.create_future()
-        loop.call_soon(fut.cancel)
-        return fut
-
-    handler._command_pool = SimpleNamespace(
-        sending_workers=[object()],
-        send_status_request=AsyncMock(side_effect=_cancel_connection_lost),
+    # 5. Stashed candidate expires cleanly when disconnect fires past TTL.
+    handler.is_connected = True
+    handler._last_event_frame_at = now - 1.0
+    cfd._stash_ssdp_host_candidate(
+        hass, entry, handler, THIRD_HOST, f"http://{THIRD_HOST}/scenMod.xml", MH201_UDN
     )
-    cfd._get_or_create_ssdp_host_guard(hass, entry.entry_id).last_old_probe_at = 0.0
-    assert await cfd._async_verify_ssdp_host_change(
+    now += cfd._SSDP_CANDIDATE_TTL_S + 1.0
+    handler._on_ssdp_host_recovery_disconnect()
+    assert getattr(handler, "_on_ssdp_host_recovery_disconnect", None) is None
+
+
+async def test_s3_auth_refused_and_entry_toctou_during_ssdp_probe_abort_safely(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Auth refusal, reauth start, disable, reconfigure, removal, or SETUP_RETRY->LOADED mid-probe all abort safely."""
+    import custom_components.myhome.config_flow_discovery as cfd
+
+    now = 5000.0
+    monkeypatch.setattr(cfd.time, "monotonic", lambda: now)
+
+    entry = _make_mh201_entry(
         hass,
-        entry,
-        handler,
-        new_host=NEW_HOST,
-        new_location=f"http://{NEW_HOST}/scenMod.xml",
-        new_udn=MH201_UDN,
-        waits_for_password=False,
-    ) is True
-
-    async def _cancel_gateway_nack(_req: Any) -> asyncio.Future[float]:
-        fut: asyncio.Future[float] = loop.create_future()
-        setattr(fut, "_gateway_nack", True)
-        loop.call_soon(fut.cancel)
-        return fut
-
-    handler._command_pool = SimpleNamespace(
-        sending_workers=[object()],
-        send_status_request=AsyncMock(side_effect=_cancel_gateway_nack),
+        host=OLD_HOST,
+        state=ConfigEntryState.LOADED,
+        ssdp_location=f"http://{OLD_HOST}/scenMod.xml",
+        udn=MH201_UDN,
     )
-    cfd._get_or_create_ssdp_host_guard(hass, entry.entry_id).last_old_probe_at = 0.0
-    assert await cfd._async_verify_ssdp_host_change(
-        hass,
-        entry,
-        handler,
-        new_host=NEW_HOST,
-        new_location=f"http://{NEW_HOST}/scenMod.xml",
-        new_udn=MH201_UDN,
-        waits_for_password=False,
-    ) is False
+    handler = SimpleNamespace(_auth_refused=False, is_connected=False)
+    entry.runtime_data = SimpleNamespace(gateway=handler)
 
-    # Outer task cancellation propagates cleanly instead of being swallowed.
-    monkeypatch.setattr(cfd, "_SSDP_PROBE_TIMEOUT_S", 5.0)
-    entered_probe = asyncio.Event()
+    # Case 1: handler._auth_refused flips True while awaiting old_host probe -> abort before probing new_host.
+    async def _flip_auth_on_old(host: str, _port: int, **_kw: Any) -> bool:
+        assert host == OLD_HOST
+        handler._auth_refused = True
+        return False
 
-    async def _hang_until_cancelled(_req: Any) -> asyncio.Future[float]:
-        entered_probe.set()
-        return loop.create_future()
-
-    handler._command_pool = SimpleNamespace(
-        sending_workers=[object()],
-        send_status_request=AsyncMock(side_effect=_hang_until_cancelled),
-    )
-    cfd._get_or_create_ssdp_host_guard(hass, entry.entry_id).last_old_probe_at = 0.0
-    outer_task = asyncio.create_task(
-        cfd._async_verify_ssdp_host_change(
-            hass,
-            entry,
-            handler,
-            new_host=NEW_HOST,
-            new_location=f"http://{NEW_HOST}/scenMod.xml",
-            new_udn=MH201_UDN,
-            waits_for_password=False,
+    with (
+        patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload,
+        patch(
+            "custom_components.myhome.config_flow_discovery._async_probe_ssdp_tcp",
+            side_effect=_flip_auth_on_old,
+        ) as probe,
+    ):
+        res = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": config_entries.SOURCE_SSDP}, data=_mh201_service_info(NEW_HOST)
         )
-    )
-    await entered_probe.wait()
-    await asyncio.sleep(0)
-    outer_task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await outer_task
+        assert res["reason"] == "already_configured"
+        assert entry.data[CONF_HOST] == OLD_HOST
+        assert probe.call_count == 1
+        schedule_reload.assert_not_called()
 
-    # 5. Connected handler with no sending_workers falls back to greeting probe; disconnected skips old probe.
-    handler._command_pool = None
-    cfd._get_or_create_ssdp_host_guard(hass, entry.entry_id).last_old_probe_at = 0.0
-    with patch(
-        "custom_components.myhome.config_flow_discovery._async_probe_ssdp_openwebnet_greeting",
-        new_callable=AsyncMock,
-        return_value=True,
-    ) as probe:
-        assert await cfd._async_verify_ssdp_host_change(
-            hass,
-            entry,
-            handler,
-            new_host=NEW_HOST,
-            new_location=f"http://{NEW_HOST}/scenMod.xml",
-            new_udn=MH201_UDN,
-            waits_for_password=False,
-        ) is False
-        probe.assert_awaited_once_with(THIRD_HOST, 20000)
+    # Case 2: handler._auth_refused flips True while awaiting new_host probe -> abort without updating CONF_HOST.
+    handler._auth_refused = False
+    now += cfd._SSDP_OLD_HOST_PROBE_COOLDOWN_S + 1.0
 
-    handler.is_connected = False
-    with patch(
-        "custom_components.myhome.config_flow_discovery._async_probe_ssdp_openwebnet_greeting",
-        new_callable=AsyncMock,
-        return_value=True,
-    ) as probe:
-        assert await cfd._async_verify_ssdp_host_change(
-            hass,
-            entry,
-            handler,
-            new_host=NEW_HOST,
-            new_location=f"http://{NEW_HOST}/scenMod.xml",
-            new_udn=MH201_UDN,
-            waits_for_password=False,
-        ) is True
-        probe.assert_awaited_once_with(NEW_HOST, 20000)
+    async def _flip_auth_on_new(host: str, _port: int, **_kw: Any) -> bool:
+        if host == OLD_HOST:
+            return False
+        handler._auth_refused = True
+        return True
+
+    with (
+        patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload,
+        patch(
+            "custom_components.myhome.config_flow_discovery._async_probe_ssdp_tcp",
+            side_effect=_flip_auth_on_new,
+        ),
+    ):
+        res = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": config_entries.SOURCE_SSDP}, data=_mh201_service_info(NEW_HOST)
+        )
+        assert res["reason"] == "already_configured"
+        assert entry.data[CONF_HOST] == OLD_HOST
+        schedule_reload.assert_not_called()
+
+    # Case 3: post-await TOCTOU in async_step_ssdp when _auth_refused flips after verify returns True.
+    handler._auth_refused = False
+
+    async def _verify_then_auth_refused(*_args: Any, **_kwargs: Any) -> bool:
+        handler._auth_refused = True
+        return True
+
+    with (
+        patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload,
+        patch(
+            "custom_components.myhome.config_flow_discovery._async_verify_ssdp_host_change",
+            side_effect=_verify_then_auth_refused,
+        ),
+    ):
+        res = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": config_entries.SOURCE_SSDP}, data=_mh201_service_info(NEW_HOST)
+        )
+        assert res["reason"] == "already_configured"
+        assert entry.data[CONF_HOST] == OLD_HOST
+        schedule_reload.assert_not_called()
+
+    # Case 4a: SOURCE_REAUTH opens mid-await in async_step_ssdp -> aborts without writing CONF_HOST or reloading.
+    handler._auth_refused = False
+    reauth_active = False
+    orig_get_flows = entry.async_get_active_flows
+
+    def _dynamic_active_flows(hass_obj: HomeAssistant, sources: set[str]):
+        if reauth_active and config_entries.SOURCE_REAUTH in sources:
+            return [{"flow_id": "reauth-mid-await"}]
+        return orig_get_flows(hass_obj, sources)
+
+    async def _verify_then_start_reauth(*_args: Any, **_kwargs: Any) -> bool:
+        nonlocal reauth_active
+        reauth_active = True
+        return True
+
+    with (
+        patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload,
+        patch.object(entry, "async_get_active_flows", side_effect=_dynamic_active_flows),
+        patch(
+            "custom_components.myhome.config_flow_discovery._async_verify_ssdp_host_change",
+            side_effect=_verify_then_start_reauth,
+        ),
+    ):
+        res = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": config_entries.SOURCE_SSDP}, data=_mh201_service_info(NEW_HOST)
+        )
+        assert res["reason"] == "already_configured"
+        assert entry.data[CONF_HOST] == OLD_HOST
+        schedule_reload.assert_not_called()
+
+    # Case 4b: real SOURCE_REAUTH open before SSDP is aborted/completed mid-await -> aborts safely.
+    await entry.start_reauth_flow(hass)
+    assert any(entry.async_get_active_flows(hass, {config_entries.SOURCE_REAUTH}))
+
+    async def _verify_then_finish_reauth(*_args: Any, **_kwargs: Any) -> bool:
+        for flow in list(entry.async_get_active_flows(hass, {config_entries.SOURCE_REAUTH})):
+            hass.config_entries.flow.async_abort(flow["flow_id"])
+        return True
+
+    with (
+        patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload,
+        patch(
+            "custom_components.myhome.config_flow_discovery._async_verify_ssdp_host_change",
+            side_effect=_verify_then_finish_reauth,
+        ),
+    ):
+        res = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": config_entries.SOURCE_SSDP}, data=_mh201_service_info(NEW_HOST)
+        )
+        assert res["reason"] == "already_configured"
+        assert entry.data[CONF_HOST] == OLD_HOST
+        schedule_reload.assert_not_called()
+
+    # Case 5: manual reconfigure updates CONF_HOST mid-await -> aborts without clobbering user's host.
+    async def _verify_then_reconfigure(*_args: Any, **_kwargs: Any) -> bool:
+        hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_HOST: THIRD_HOST})
+        return True
+
+    with (
+        patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload,
+        patch(
+            "custom_components.myhome.config_flow_discovery._async_verify_ssdp_host_change",
+            side_effect=_verify_then_reconfigure,
+        ),
+    ):
+        res = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": config_entries.SOURCE_SSDP}, data=_mh201_service_info(NEW_HOST)
+        )
+        assert res["reason"] == "already_configured"
+        assert entry.data[CONF_HOST] == THIRD_HOST
+        schedule_reload.assert_not_called()
+
+    # Case 6: SETUP_RETRY transitions to LOADED mid-await -> aborts without overwriting live host.
+    hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_HOST: OLD_HOST})
+    entry.mock_state(hass, ConfigEntryState.SETUP_RETRY)
+
+    async def _verify_then_loaded(*_args: Any, **_kwargs: Any) -> bool:
+        entry.mock_state(hass, ConfigEntryState.LOADED)
+        return True
+
+    with (
+        patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload,
+        patch(
+            "custom_components.myhome.config_flow_discovery._async_verify_ssdp_host_change",
+            side_effect=_verify_then_loaded,
+        ),
+    ):
+        res = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": config_entries.SOURCE_SSDP}, data=_mh201_service_info(NEW_HOST)
+        )
+        assert res["reason"] == "already_configured"
+        assert entry.data[CONF_HOST] == OLD_HOST
+        schedule_reload.assert_not_called()
+
+    # Case 7: entry disabled mid-await -> aborts cleanly.
+    async def _verify_then_disable(*_args: Any, **_kwargs: Any) -> bool:
+        await hass.config_entries.async_set_disabled_by(
+            entry.entry_id, config_entries.ConfigEntryDisabler.USER
+        )
+        return True
+
+    with (
+        patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload,
+        patch(
+            "custom_components.myhome.config_flow_discovery._async_verify_ssdp_host_change",
+            side_effect=_verify_then_disable,
+        ),
+    ):
+        res = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": config_entries.SOURCE_SSDP}, data=_mh201_service_info(NEW_HOST)
+        )
+        assert res["reason"] == "already_configured"
+        assert entry.data[CONF_HOST] == OLD_HOST
+        schedule_reload.assert_not_called()
 
 
 async def test_s3_disconnect_recovery_aborts_on_reconnect_failed_probe_or_removal(
@@ -1751,11 +1986,11 @@ async def test_s3_disconnect_recovery_aborts_on_reconnect_failed_probe_or_remova
 
     handler = SimpleNamespace(_auth_refused=False, is_connected=False)
 
-    # Case A: new_host probe returns False -> no update/reload.
+    # Case A: old_host unreachable but new_host probe returns False -> no update/reload.
     with (
         patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload,
         patch(
-            "custom_components.myhome.config_flow_discovery._async_probe_ssdp_openwebnet_greeting",
+            "custom_components.myhome.config_flow_discovery._async_probe_ssdp_tcp",
             new_callable=AsyncMock,
             return_value=False,
         ),
@@ -1772,7 +2007,9 @@ async def test_s3_disconnect_recovery_aborts_on_reconnect_failed_probe_or_remova
     gate = asyncio.Event()
     started = asyncio.Event()
 
-    async def _slow_probe(_host: str, _port: int) -> bool:
+    async def _slow_probe(host: str, _port: int, **_kw: Any) -> bool:
+        if host == OLD_HOST:
+            return False
         started.set()
         await gate.wait()
         return True
@@ -1780,7 +2017,7 @@ async def test_s3_disconnect_recovery_aborts_on_reconnect_failed_probe_or_remova
     with (
         patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload,
         patch(
-            "custom_components.myhome.config_flow_discovery._async_probe_ssdp_openwebnet_greeting",
+            "custom_components.myhome.config_flow_discovery._async_probe_ssdp_tcp",
             side_effect=_slow_probe,
         ),
     ):
@@ -1800,7 +2037,9 @@ async def test_s3_disconnect_recovery_aborts_on_reconnect_failed_probe_or_remova
     gate_reauth = asyncio.Event()
     started_reauth = asyncio.Event()
 
-    async def _slow_probe_reauth(_host: str, _port: int) -> bool:
+    async def _slow_probe_reauth(host: str, _port: int, **_kw: Any) -> bool:
+        if host == OLD_HOST:
+            return False
         started_reauth.set()
         await gate_reauth.wait()
         return True
@@ -1808,7 +2047,7 @@ async def test_s3_disconnect_recovery_aborts_on_reconnect_failed_probe_or_remova
     with (
         patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload,
         patch(
-            "custom_components.myhome.config_flow_discovery._async_probe_ssdp_openwebnet_greeting",
+            "custom_components.myhome.config_flow_discovery._async_probe_ssdp_tcp",
             side_effect=_slow_probe_reauth,
         ),
     ):
@@ -1828,7 +2067,16 @@ async def test_s3_disconnect_recovery_aborts_on_reconnect_failed_probe_or_remova
         hass.config_entries.flow.async_abort(flow["flow_id"])
     handler.is_connected = True
 
-    # Case C: handler already connected before task runs / already at candidate host / not loaded.
+    # Case C: handler already connected before task runs / already at candidate host / SETUP_IN_PROGRESS clears candidate.
+    cfd._stash_ssdp_host_candidate(
+        hass, entry, handler, NEW_HOST, f"http://{NEW_HOST}/scenMod.xml", MH201_UDN
+    )
+    entry.mock_state(hass, ConfigEntryState.SETUP_IN_PROGRESS)
+    guard = hass.data[_DATA_SSDP_HOST_GUARDS][entry.entry_id]
+    assert guard.handler_ref is None
+    assert getattr(handler, "_on_ssdp_host_recovery_disconnect", None) is None
+    entry.mock_state(hass, ConfigEntryState.LOADED)
+
     cfd._stash_ssdp_host_candidate(
         hass, entry, handler, NEW_HOST, f"http://{NEW_HOST}/scenMod.xml", MH201_UDN
     )
@@ -1851,13 +2099,15 @@ async def test_s3_disconnect_recovery_aborts_on_reconnect_failed_probe_or_remova
     gate2 = asyncio.Event()
     started2 = asyncio.Event()
 
-    async def _slow_probe2(_host: str, _port: int) -> bool:
+    async def _slow_probe2(host: str, _port: int, **_kw: Any) -> bool:
+        if host == OLD_HOST:
+            return False
         started2.set()
         await gate2.wait()
         return True
 
     with patch(
-        "custom_components.myhome.config_flow_discovery._async_probe_ssdp_openwebnet_greeting",
+        "custom_components.myhome.config_flow_discovery._async_probe_ssdp_tcp",
         side_effect=_slow_probe2,
     ):
         cfd._stash_ssdp_host_candidate(
@@ -1882,35 +2132,53 @@ async def test_s3_disconnect_recovery_aborts_on_reconnect_failed_probe_or_remova
     assert entry.entry_id not in hass.data.get(_DATA_SSDP_HOST_GUARDS, {})
 
 
-async def test_m16_setup_retry_rejects_spoofed_udn_and_removes_guard_on_entry_delete(
-    hass: HomeAssistant,
+async def test_m16_setup_retry_rejects_spoofed_udn_records_cooldown_on_backfill_and_cleans_on_delete(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Spoofed UDN in SETUP_RETRY never reloads, and removing entry cleans up host guard."""
+    """Spoofed UDN in SETUP_RETRY never reloads; metadata backfill still engages 30s cooldown; delete cleans guard."""
+    import custom_components.myhome.config_flow_discovery as cfd
+
+    now = 7000.0
+    monkeypatch.setattr(cfd.time, "monotonic", lambda: now)
+
     entry = _make_mh201_entry(
         hass,
         host=OLD_HOST,
         state=ConfigEntryState.SETUP_RETRY,
         ssdp_location=f"http://{OLD_HOST}/scenMod.xml",
-        udn=MH201_UDN,
+        udn=None,
     )
     with patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload:
+        # First same-host announcement backfills UDN, schedules 1 reload, AND records same-host cooldown.
+        res_backfill = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP},
+            data=_mh201_service_info(OLD_HOST, udn=MH201_UDN),
+        )
+        assert res_backfill["reason"] == "already_configured"
+        assert entry.data[CONF_UDN] == MH201_UDN
+        schedule_reload.assert_called_once_with(entry.entry_id)
+        assert entry.entry_id in hass.data[_DATA_SSDP_HOST_GUARDS]
+
+        # Past 2.0s burst window but inside 30.0s cooldown -> throttled with 0 extra reloads!
+        now += cfd._SSDP_RETRY_BURST_COALESCE_S + 1.0
+        res_throttled = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_SSDP},
+            data=_mh201_service_info(OLD_HOST, udn=MH201_UDN),
+        )
+        assert res_throttled["reason"] == "already_configured"
+        schedule_reload.assert_called_once_with(entry.entry_id)
+
+        # Spoofed UDN in SETUP_RETRY is rejected even after cooldown expires.
+        now += cfd._SSDP_SAME_HOST_RETRY_COOLDOWN_S + 1.0
         res_bad = await hass.config_entries.flow.async_init(
             DOMAIN,
             context={"source": config_entries.SOURCE_SSDP},
             data=_mh201_service_info(OLD_HOST, udn="uuid:rotating-attacker"),
         )
         assert res_bad["reason"] == "already_configured"
-        schedule_reload.assert_not_called()
-
-        # First legitimate same-host wake in SETUP_RETRY reloads once and creates host guard.
-        res_ok = await hass.config_entries.flow.async_init(
-            DOMAIN,
-            context={"source": config_entries.SOURCE_SSDP},
-            data=_mh201_service_info(OLD_HOST, udn=MH201_UDN),
-        )
-        assert res_ok["reason"] == "already_configured"
         schedule_reload.assert_called_once_with(entry.entry_id)
-        assert entry.entry_id in hass.data[_DATA_SSDP_HOST_GUARDS]
 
     with patch("custom_components.myhome.async_remove_entry", return_value=None):
         await hass.config_entries.async_remove(entry.entry_id)

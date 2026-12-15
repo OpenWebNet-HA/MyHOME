@@ -145,8 +145,8 @@ async def test_new_address_still_updates_and_reloads(hass: HomeAssistant, reload
     entry = _entry(hass, **{CONF_FIRMWARE: REPORTED_FIRMWARE})
 
     with patch(
-        "custom_components.myhome.config_flow_discovery._async_probe_ssdp_openwebnet_greeting",
-        side_effect=lambda host, _port: host == "192.0.2.77",
+        "custom_components.myhome.config_flow_discovery._async_probe_ssdp_tcp",
+        side_effect=lambda host, _port, **_kw: host == "192.0.2.77",
     ):
         result = await _announce(hass, _Announcement(host="192.0.2.77"))
 
@@ -295,8 +295,8 @@ async def test_a_new_address_is_logged_at_info(
     caplog.set_level(logging.INFO, logger="custom_components.myhome")
     _entry(hass, **{CONF_FIRMWARE: REPORTED_FIRMWARE})
     with patch(
-        "custom_components.myhome.config_flow_discovery._async_probe_ssdp_openwebnet_greeting",
-        side_effect=lambda host, _port: host == "192.0.2.77",
+        "custom_components.myhome.config_flow_discovery._async_probe_ssdp_tcp",
+        side_effect=lambda host, _port, **_kw: host == "192.0.2.77",
     ):
         await _announce(hass, _Announcement(host="192.0.2.77"))
     assert any("is announced at 192.0.2.77" in record.getMessage() for record in caplog.records)

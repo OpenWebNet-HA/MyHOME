@@ -306,7 +306,10 @@ _SSDP_SAME_HOST_RETRY_COOLDOWN_S: float = 30.0
 _SSDP_OLD_HOST_PROBE_COOLDOWN_S: float = 30.0
 _SSDP_RECENT_RX_WINDOW_S: float = 10.0
 _SSDP_PROBE_TIMEOUT_S: float = 2.5
+_SSDP_CLOSE_TIMEOUT_S: float = 1.0
 _SSDP_CANDIDATE_TTL_S: float = 120.0
+_SSDP_IPV4_THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
+_SSDP_IPV6_6TO4_NETWORK = ipaddress.IPv6Network("2002::/16")
 
 
 class _SsdpHostGuardState:
@@ -418,7 +421,10 @@ def _get_or_create_ssdp_host_guard(
             guard.last_same_host_retry_at = 0.0
             guard.last_same_host_retry_host = None
             _clear_ssdp_candidate(guard)
+        elif changed_entry.state is ConfigEntryState.SETUP_IN_PROGRESS:
+            _clear_ssdp_candidate(guard)
         elif changed_entry.state is ConfigEntryState.NOT_LOADED:
+            _clear_ssdp_candidate(guard)
             hass.loop.call_soon(_clear_if_still_not_loaded)
 
     @callback
@@ -451,6 +457,14 @@ def _is_valid_ssdp_lan_ip(host: str | None) -> bool:
     try:
         ip = ipaddress.ip_address(host.strip().split("%", 1)[0])
     except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if (
+        isinstance(ip, ipaddress.IPv4Address) and ip in _SSDP_IPV4_THIS_NETWORK
+    ) or (
+        isinstance(ip, ipaddress.IPv6Address) and ip in _SSDP_IPV6_6TO4_NETWORK
+    ):
         return False
     return (ip.is_private or ip.is_link_local) and not (
         ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_reserved
@@ -500,30 +514,53 @@ def _ssdp_model_compatible(stored_model: typing.Any, announced_model: typing.Any
     return bool(announced_key) and announced_key == stored_key
 
 
-async def _async_probe_ssdp_openwebnet_greeting(host: str, port: int) -> bool:
-    """Run a single-attempt unauthenticated OpenWebNet banner check (``*#*1##``).
+async def _async_probe_ssdp_tcp(
+    host: str, port: int, *, accept_busy_or_eof: bool
+) -> bool:
+    """Run a single-attempt unauthenticated OpenWebNet banner check on ``host:port``.
 
     Never transmits ``*99*0##`` or any password/HMAC bytes, preventing OPEN-nonce
     downgrade exposure and avoiding ``OWNd``'s multi-attempt retry loop.
+
+    When ``accept_busy_or_eof`` is False (for ``new_host``), requires a strict
+    OpenWebNet ACK greeting (``*#*1##``). When True (for ``old_host``), also treats
+    ``*#*0##`` (Gen 2/3 ``MaxClient``) and TCP accept + immediate FIN
+    (``IncompleteReadError`` on 60 s HMAC IP ban or saturated ``MH201``/Gen 1) as
+    proof that the existing gateway is still listening at ``old_host``.
     """
     writer: asyncio.StreamWriter | None = None
     try:
         async with asyncio.timeout(_SSDP_PROBE_TIMEOUT_S):
             reader, writer = await asyncio.open_connection(host, port)
             banner = await reader.readuntil(b"##")
+    except asyncio.IncompleteReadError:
+        return accept_busy_or_eof
     except (
         OSError,
         TimeoutError,
-        asyncio.IncompleteReadError,
         asyncio.LimitOverrunError,
     ):
         return False
     finally:
         if writer is not None:
             writer.close()
-            with contextlib.suppress(OSError, RuntimeError):
-                await writer.wait_closed()
-    return OWNSignaling(banner.decode("ascii", errors="ignore").strip()).is_ack()
+            with contextlib.suppress(OSError, RuntimeError, TimeoutError):
+                async with asyncio.timeout(_SSDP_CLOSE_TIMEOUT_S):
+                    await writer.wait_closed()
+    signaling = OWNSignaling(banner.decode("ascii", errors="ignore").strip())
+    if signaling.is_ack():
+        return True
+    return accept_busy_or_eof and signaling.is_nack()
+
+
+async def _async_probe_ssdp_openwebnet_greeting(host: str, port: int) -> bool:
+    """Verify ``new_host`` answers a single unauthenticated OpenWebNet ``*#*1##`` greeting."""
+    return await _async_probe_ssdp_tcp(host, port, accept_busy_or_eof=False)
+
+
+async def _async_probe_ssdp_old_host_alive(host: str, port: int) -> bool:
+    """Check whether ``old_host`` still listens (``*#*1##``, ``*#*0##``, or accept+FIN)."""
+    return await _async_probe_ssdp_tcp(host, port, accept_busy_or_eof=True)
 
 
 def _stash_ssdp_host_candidate(
@@ -561,11 +598,26 @@ def _stash_ssdp_host_candidate(
             if not _can_recover(current) or current is None:
                 return
             port = int(current.data.get(CONF_PORT, 20000))
+            old_host = str(current.data.get(CONF_HOST) or "")
+            if old_host:
+                guard.last_old_probe_at = time.monotonic()
+                if await _async_probe_ssdp_old_host_alive(old_host, port):
+                    LOGGER.warning(
+                        "Refusing deferred SSDP host switch for %s to %s: existing gateway at %s is still reachable",
+                        current.unique_id,
+                        new_host,
+                        old_host,
+                    )
+                    return
             if not await _async_probe_ssdp_openwebnet_greeting(new_host, port):
                 return
-            # Re-verify full entry/reauth/connection state after awaiting the probe.
+            # Re-verify full entry/reauth/connection/host state after awaiting probes.
             current = hass.config_entries.async_get_entry(entry.entry_id)
-            if not _can_recover(current) or current is None:
+            if (
+                not _can_recover(current)
+                or current is None
+                or str(current.data.get(CONF_HOST) or "") != old_host
+            ):
                 return
             new_data: dict[str, typing.Any] = {**current.data, CONF_HOST: new_host}
             if new_location:
@@ -629,72 +681,21 @@ async def _async_verify_ssdp_host_change(
     now = time.monotonic()
     guard = _get_or_create_ssdp_host_guard(hass, entry.entry_id)
 
-    if handler is not None:
-        if getattr(handler, "is_connected", False):
-            last_rx = float(getattr(handler, "_last_event_frame_at", 0.0) or 0.0)
-            if last_rx > 0.0 and (now - last_rx) < _SSDP_RECENT_RX_WINDOW_S:
-                _stash_ssdp_host_candidate(
-                    hass, entry, handler, new_host, new_location, new_udn
-                )
-                LOGGER.debug(
-                    "Deferring SSDP host update for %s to %s: active gateway received traffic %.1fs ago",
-                    entry.unique_id,
-                    new_host,
-                    now - last_rx,
-                )
-                return False
-            if (
-                guard.last_old_probe_at > 0.0
-                and (now - guard.last_old_probe_at) < _SSDP_OLD_HOST_PROBE_COOLDOWN_S
-            ):
-                _stash_ssdp_host_candidate(
-                    hass, entry, handler, new_host, new_location, new_udn
-                )
-                LOGGER.debug(
-                    "Deferring SSDP host update for %s to %s: old-host probe cooldown active",
-                    entry.unique_id,
-                    new_host,
-                )
-                return False
-            guard.last_old_probe_at = now
-            old_alive = False
-            pool = getattr(handler, "_command_pool", None)
-            if (
-                pool is not None
-                and getattr(pool, "sending_workers", None)
-                and callable(getattr(pool, "send_status_request", None))
-            ):
-                written = await pool.send_status_request(
-                    OWNGatewayCommand.request_device_type()
-                )
-                try:
-                    async with asyncio.timeout(_SSDP_PROBE_TIMEOUT_S):
-                        await written
-                    old_alive = not getattr(written, "_not_written", False)
-                except TimeoutError:
-                    written.cancel()
-                    old_alive = False
-                except asyncio.CancelledError:
-                    cur = asyncio.current_task()
-                    if not written.cancelled() or (
-                        cur is not None and cur.cancelling()
-                    ):
-                        raise
-                    old_alive = bool(
-                        getattr(written, "_gateway_nack", False)
-                        or getattr(written, "_gateway_busy", False)
-                    )
-            elif old_host:
-                old_alive = await _async_probe_ssdp_openwebnet_greeting(old_host, port)
-            if old_alive:
-                LOGGER.warning(
-                    "Refusing SSDP host update for %s to %s: active gateway at %s is still reachable",
-                    entry.unique_id,
-                    new_host,
-                    old_host,
-                )
-                return False
-    elif old_host:
+    if handler is not None and getattr(handler, "is_connected", False):
+        last_rx = float(getattr(handler, "_last_event_frame_at", 0.0) or 0.0)
+        if last_rx > 0.0 and (now - last_rx) < _SSDP_RECENT_RX_WINDOW_S:
+            _stash_ssdp_host_candidate(
+                hass, entry, handler, new_host, new_location, new_udn
+            )
+            LOGGER.debug(
+                "Deferring SSDP host update for %s to %s: active gateway received traffic %.1fs ago",
+                entry.unique_id,
+                new_host,
+                now - last_rx,
+            )
+            return False
+
+    if old_host:
         if (
             guard.last_old_probe_at > 0.0
             and (now - guard.last_old_probe_at) < _SSDP_OLD_HOST_PROBE_COOLDOWN_S
@@ -706,16 +707,26 @@ async def _async_verify_ssdp_host_change(
             )
             return False
         guard.last_old_probe_at = now
-        if await _async_probe_ssdp_openwebnet_greeting(old_host, port):
+        if await _async_probe_ssdp_old_host_alive(old_host, port):
             LOGGER.warning(
-                "Refusing SSDP host update for %s to %s: existing gateway at %s still responds",
+                "Refusing SSDP host update for %s to %s: existing gateway at %s is still reachable",
                 entry.unique_id,
                 new_host,
                 old_host,
             )
             return False
+        if handler is not None and getattr(handler, "_auth_refused", False):
+            LOGGER.warning(
+                "Refusing SSDP host update for %s to %s while existing gateway refused authentication",
+                entry.unique_id,
+                new_host,
+            )
+            return False
 
-    return await _async_probe_ssdp_openwebnet_greeting(new_host, port)
+    verified_new = await _async_probe_ssdp_openwebnet_greeting(new_host, port)
+    if handler is not None and getattr(handler, "_auth_refused", False):
+        return False
+    return verified_new
 
 
 def _ssdp_retry_reloads(hass: HomeAssistant) -> dict[str, _PendingSsdpRetryReload]:
@@ -858,10 +869,16 @@ class ConfigFlowDiscoveryMixin:
         entry = self.hass.config_entries.async_entry_for_domain_unique_id(DOMAIN, self.unique_id)  # type: ignore[attr-defined]
         updates = self._ssdp_entry_updates(gateway, raw_ssdp_location=discovery_info.ssdp_location)
         if entry is not None:
+            entry_id = entry.entry_id
+            expected_old_host = entry.data.get(CONF_HOST)
+            initial_state = entry.state
             handler = getattr(getattr(entry, "runtime_data", None), "gateway", None)
-            waits_for_password = any(
+            had_reauth_flow = any(
                 entry.async_get_active_flows(self.hass, {SOURCE_REAUTH})
-            ) or bool(getattr(handler, "_auth_refused", False))
+            )
+            waits_for_password = had_reauth_flow or bool(
+                getattr(handler, "_auth_refused", False)
+            )
             if updates and CONF_HOST in updates:
                 verified = await _async_verify_ssdp_host_change(
                     self.hass,
@@ -874,6 +891,28 @@ class ConfigFlowDiscoveryMixin:
                 )
                 if not verified:
                     return self.async_abort(reason="already_configured")  # type: ignore[attr-defined]
+                # Re-fetch entry and re-check state after awaiting network probes to close
+                # TOCTOU windows (manual reconfigure, disable/remove, or auth/reauth changes).
+                entry = self.hass.config_entries.async_get_entry(entry_id)
+                if (
+                    entry is None
+                    or entry.disabled_by is not None
+                    or entry.data.get(CONF_HOST) != expected_old_host
+                    or (
+                        initial_state is ConfigEntryState.SETUP_RETRY
+                        and entry.state is ConfigEntryState.LOADED
+                    )
+                ):
+                    return self.async_abort(reason="already_configured")  # type: ignore[attr-defined]
+                handler = getattr(getattr(entry, "runtime_data", None), "gateway", None)
+                if getattr(handler, "_auth_refused", False):
+                    return self.async_abort(reason="already_configured")  # type: ignore[attr-defined]
+                has_reauth_now = any(
+                    entry.async_get_active_flows(self.hass, {SOURCE_REAUTH})
+                )
+                if has_reauth_now != had_reauth_flow:
+                    return self.async_abort(reason="already_configured")  # type: ignore[attr-defined]
+                waits_for_password = has_reauth_now
                 LOGGER.info(
                     "Gateway %s is announced at %s (stored: %s); the entry follows the new address",
                     gateway.unique_id,
@@ -941,7 +980,6 @@ class ConfigFlowDiscoveryMixin:
                         entry.entry_id,
                     )
                     return self.async_abort(reason="already_configured")  # type: ignore[attr-defined]
-                host_changed = bool(updates and CONF_HOST in updates)
                 updated = bool(
                     updates
                     and self.hass.config_entries.async_update_entry(
@@ -962,11 +1000,10 @@ class ConfigFlowDiscoveryMixin:
                         target_host,
                     )
                     return self.async_abort(reason="already_configured")  # type: ignore[attr-defined]
-                if host_changed or not updated:
-                    guard.last_same_host_retry_at = now
-                    guard.last_same_host_retry_host = (
-                        str(target_host) if target_host else None
-                    )
+                guard.last_same_host_retry_at = now
+                guard.last_same_host_retry_host = (
+                    str(target_host) if target_host else None
+                )
                 _mark_pending_ssdp_retry_reload(
                     self.hass, entry.entry_id, entry.data.get(CONF_HOST)
                 )
