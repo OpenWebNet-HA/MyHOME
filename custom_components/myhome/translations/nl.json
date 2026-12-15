@@ -1141,6 +1141,18 @@
     "central_command_unconfirmed": {
       "message": "{name}: de gateway heeft {frame} niet bevestigd; de opdracht heeft de centrale mogelijk toch bereikt"
     },
+    "central_remote_control_disabled": {
+      "message": "{name}: afstandsbediening (Telegestione) is uitgeschakeld op de centrale eenheid; schakel deze op het apparaat in voordat je opdrachten verzendt"
+    },
+    "central_turn_on_season_conflict": {
+      "message": "{name} staat in het seizoen {season}, dat in de configuratie is uitgeschakeld"
+    },
+    "central_turn_on_season_unknown": {
+      "message": "{name}: het actieve seizoen is onbekend en de centrale eenheid heeft niet op de statusaanvraag gereageerd; kies expliciet Verwarmen of Koelen"
+    },
+    "slave_turn_on_season_unknown": {
+      "message": "{name} volgt de 4-zone centrale {controller}, waarvan het actieve seizoen onbekend is; kies Verwarmen of Koelen of wacht op een rapport van de centrale"
+    },
     "setpoint_not_taken_via_central": {
       "message": "{name} heeft het setpoint {temperature} °C dat via de centrale is verzonden ({frame}) niet overgenomen: deze meldt nog steeds {reported} °C. Als dit een zelfstandige thermostaat is, vermeld de zone dan onder \"Zelfstandige thermostaten\" in de gateway-opties (of stel `standalone: true` in myhome.yaml in)"
     },

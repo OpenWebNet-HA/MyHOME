@@ -1141,6 +1141,18 @@
     "central_command_unconfirmed": {
       "message": "{name} : la passerelle n'a pas confirmé {frame} ; la commande a peut-être tout de même atteint la centrale"
     },
+    "central_remote_control_disabled": {
+      "message": "{name} : la commande à distance (Telegestione) est désactivée sur la centrale ; activez-la sur l'appareil avant d'envoyer des commandes"
+    },
+    "central_turn_on_season_conflict": {
+      "message": "{name} est en saison {season}, qui est désactivée dans sa configuration"
+    },
+    "central_turn_on_season_unknown": {
+      "message": "{name} : la saison active est inconnue et la centrale n'a pas répondu à la demande d'état ; sélectionnez Chauffage ou Climatisation explicitement"
+    },
+    "slave_turn_on_season_unknown": {
+      "message": "{name} suit la centrale 4 zones {controller}, dont la saison active est inconnue ; sélectionnez Chauffage ou Climatisation ou attendez un rapport de la centrale"
+    },
     "setpoint_not_taken_via_central": {
       "message": "{name} n'a pas pris en compte la consigne de {temperature} °C envoyée via la centrale ({frame}) : il signale toujours {reported} °C. S'il s'agit d'un thermostat autonome, ajoutez sa zone dans « Thermostats autonomes » dans les options de la passerelle (ou définissez `standalone: true` dans myhome.yaml)"
     },

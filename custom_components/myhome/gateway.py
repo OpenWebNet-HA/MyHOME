@@ -1010,6 +1010,8 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         # The same for the central unit's status (``CENTRAL_STATUS_REQUEST``), asked by the
         # sweep or by ``request_central_status``.
         self._central_status_swept_at: float = 0.0
+        # Known local #0 central unit (from registry or YAML) to poll once ahead of the sweep.
+        self._known_central_status = False
         # Zones (number, interface) found not to be run by the plant's central unit
         # (``climate._mark_standalone_detected``), for what else hangs on the zone's device.
         self.standalone_detected_zones: set[tuple[str, str | None]] = set()
@@ -2377,15 +2379,29 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                     self.gateway.model_name,
                 )
                 continue
+            if frame == "*#4*0##" and self._known_central_status:
+                # The same topology and TX gates apply to the point request.
+                if not self.central_status_just_asked and not self._refused_by_gateway(CENTRAL_STATUS_REQUEST):
+                    frames.insert(0, CENTRAL_STATUS_REQUEST)
             if self._refused_by_gateway(frame):
                 LOGGER.debug("%s Skipping `%s`: %s firmware refuses it.", self.log_id, frame, self.gateway.model_name)
                 if frame == "*#4*0##":
-                    frames.extend(self._heating_startup_requests())
+                    frames.extend(
+                        request for request in self._heating_startup_requests()
+                        if request != CENTRAL_STATUS_REQUEST or not self._known_central_status
+                    )
                 continue
             frames.append(frame)
         if self._should_discover_who22_zones():
             frames.append(WHO22_GENERAL_STATUS_REQUEST)
         return frames
+
+    @callback
+    def register_known_central_status(self, where: str) -> None:
+        """Record a known local #0 central unit (registry/YAML) to poll once ahead of the sweep."""
+        clean = where.strip().removeprefix("4-")
+        if clean in ("#0", "0"):
+            self._known_central_status = True
 
     async def initial_discovery(self) -> None:
         """Send the startup sweep that discovers devices missing from the config."""
@@ -2399,10 +2415,10 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 self._initial_discovery_done.set()
             self.zigbee_inventory.schedule_background_refresh()
             return
-        frames = self._discovery_frames()
         self._startup_reapplied_keys.clear()
         try:
             await self._run_startup_lock_reapply()
+            frames = self._discovery_frames()
             self._startup_sweep_in_progress = True
             delivered = await self.send_paced(frames)
             # Only a request the gateway took counts as asked: after a refused or lost one the

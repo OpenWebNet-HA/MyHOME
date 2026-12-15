@@ -98,7 +98,7 @@ def _parse_or_mock(
 
 
 def test_holiday_plan_heating_program(mock_gateway, mock_entity_base_init):
-    """*4*115#1102*#0## sets HEAT mode, exposes program=2, and does NOT corrupt setpoint."""
+    """*4*115#1102*#0## sets HEAT mode, exposes program=2, and clears stale manual setpoint (F-12)."""
     climate = _climate(mock_gateway, central=True, where="#0")
     climate._target_temperature = 20.5
     climate._local_target_temperature = 20.5
@@ -107,7 +107,7 @@ def test_holiday_plan_heating_program(mock_gateway, mock_entity_base_init):
     climate.handle_event(event)
 
     assert climate.hvac_mode == HVACMode.HEAT
-    assert climate.target_temperature == 20.5
+    assert climate.target_temperature is None
     assert climate.extra_state_attributes.get("program") == 2
     assert climate.extra_state_attributes.get("holiday_days") is None
 

@@ -30,6 +30,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from homeassistant.components.climate import HVACAction, HVACMode
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from OWNd.message import OWNEvent, OWNHeatingEvent, OWNMessage
@@ -2382,10 +2383,14 @@ async def test_four_zone_auto_schedule_delivery_knob_and_burst_window(
     await cu3.async_set_hvac_mode(HVACMode.AUTO)
     assert cu3.hvac_mode == HVACMode.HEAT
 
-    cu99 = _climate(_gateway(has_central_unit=True), "#0", standalone=None, central=True)
+    # On a 3550 (#0), live remote_control == "disabled" (*4*20*#0##) refuses writes under lock (F-17(3)).
+    gw99 = _gateway(has_central_unit=True)
+    cu99 = _climate(gw99, "#0", standalone=None, central=True)
     cu99.handle_event(OWNHeatingEvent("*4*1101*#0##"))
     cu99.handle_event(OWNHeatingEvent("*4*20*#0##"))
-    await cu99.async_set_hvac_mode(HVACMode.OFF)
+    with pytest.raises(ServiceValidationError):
+        await cu99.async_set_hvac_mode(HVACMode.OFF)
+    gw99.send.assert_not_awaited()
     assert cu99.hvac_mode == HVACMode.HEAT
 
     # #5d: Delayed master Dim 12 matching manual + local_offset must NOT be stashed in pending.

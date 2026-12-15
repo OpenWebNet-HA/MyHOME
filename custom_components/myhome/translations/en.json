@@ -1138,6 +1138,18 @@
     "central_command_unconfirmed": {
       "message": "{name}: the gateway did not confirm {frame}; it may still have reached the central unit"
     },
+    "central_remote_control_disabled": {
+      "message": "{name}: remote control (Telegestione) is disabled on the central unit; enable remote control on the physical unit before sending commands"
+    },
+    "central_turn_on_season_conflict": {
+      "message": "{name} is in the {season} season, which is disabled in its configuration"
+    },
+    "central_turn_on_season_unknown": {
+      "message": "{name}: the active season is unknown and the central unit did not answer a status query; select Heat or Cool explicitly"
+    },
+    "slave_turn_on_season_unknown": {
+      "message": "{name} follows the 4-zone central unit {controller}, whose active season is unknown; select Heat or Cool explicitly or wait for the central unit to report"
+    },
     "setpoint_not_taken_via_central": {
       "message": "{name} did not take the setpoint {temperature} °C sent through the central unit ({frame}): it still reports {reported} °C. If it is a standalone thermostat, list its zone under \"Standalone thermostats\" in the gateway options (or set `standalone: true` in myhome.yaml)"
     },

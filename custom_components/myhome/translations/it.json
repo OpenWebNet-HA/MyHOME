@@ -1141,6 +1141,18 @@
     "central_command_unconfirmed": {
       "message": "{name}: il gateway non ha confermato {frame}; potrebbe comunque aver raggiunto la centrale"
     },
+    "central_remote_control_disabled": {
+      "message": "{name}: la telegestione è disabilitata sulla centrale; abilita la telegestione sul dispositivo prima di inviare comandi"
+    },
+    "central_turn_on_season_conflict": {
+      "message": "{name} è nella stagione {season}, che è disabilitata nella sua configurazione"
+    },
+    "central_turn_on_season_unknown": {
+      "message": "{name}: la stagione attiva è sconosciuta e la centrale non ha risposto alla richiesta di stato; seleziona esplicitamente Riscaldamento o Raffrescamento"
+    },
+    "slave_turn_on_season_unknown": {
+      "message": "{name} segue la centrale a 4 zone {controller}, la cui stagione attiva è sconosciuta; seleziona Riscaldamento o Raffrescamento o attendi un report dalla centrale"
+    },
     "setpoint_not_taken_via_central": {
       "message": "{name} non ha accettato il setpoint di {temperature} °C inviato tramite la centrale ({frame}): segnala ancora {reported} °C. Se si tratta di un termostato autonomo, elenca la sua zona in \"Termostati autonomi\" nelle opzioni del gateway (oppure imposta `standalone: true` in myhome.yaml)"
     },
