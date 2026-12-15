@@ -1243,7 +1243,7 @@ describe("sentences and dates", async () => {
       profile: { provenance: { opening: { origin_entity_id: "cover.living_one" } } } };
     const sentence = "Alla verifica a metà corsa si è fermata a 6 cm dal punto atteso. Oltre 4 cm conviene misurare di nuovo i tempi.";
     assert.equal(checkSentence(follower, t, "it"), sentence);
-    assert.match(statusBadge(follower, t, "it"), new RegExp(`title="${sentence.replace(/\./g, "\\.")}"`), "the chip's title too");
+    assert.ok(statusBadge(follower, t, "it").includes(`title="${sentence}"`), "the chip's title too");
     assert.equal(checkSentence({ ...follower, check: 3 }, t, "it"), "Alla verifica a metà corsa si è fermata a 3 cm dal punto atteso.", "within 4 cm: the sentence alone");
     assert.match(checkSentence({ ...follower, profile: { provenance: { opening: { origin_entity_id: "cover.kitchen_two" } } } }, t, "it"), /Oltre 4 cm conviene perfezionare il posizionamento\.$/, "the source");
     assert.match(checkSentence({ ...follower, profile: null }, t, "it"), /Oltre 4 cm conviene perfezionare il posizionamento\.$/, "a cover alone");
