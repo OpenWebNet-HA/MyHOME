@@ -4810,6 +4810,125 @@
     "_file": "who04_thermo.yaml"
   },
   {
+    "id": "thermo.oracle.central.holiday_return.1100",
+    "frame": "*4*3000#1100*#0##",
+    "direction": "event",
+    "who": 4,
+    "what": "3000#1100",
+    "where": "#0",
+    "source": "firmware-oracle",
+    "mcp_valid": null,
+    "mcp_notes": "F461 020011, phase0-3d.tsv row 22. C1 B7=0 names no return program.",
+    "roundtrip": true,
+    "_file": "who04_thermo.yaml"
+  },
+  {
+    "id": "thermo.oracle.central.holiday_return.1355",
+    "frame": "*4*3000#1355*#0##",
+    "direction": "event",
+    "who": 4,
+    "what": "3000#1355",
+    "where": "#0",
+    "source": "firmware-oracle",
+    "mcp_valid": null,
+    "mcp_notes": "F461 020011, phase0-3d.tsv row 23. C1 B7=0xFF yields no valid return program.",
+    "roundtrip": true,
+    "_file": "who04_thermo.yaml"
+  },
+  {
+    "id": "thermo.oracle.central.holiday_return.11255",
+    "frame": "*4*3000#11255*#0##",
+    "direction": "event",
+    "who": 4,
+    "what": "3000#11255",
+    "where": "#0",
+    "source": "firmware-oracle",
+    "mcp_valid": null,
+    "mcp_notes": "MH202 010024, phase0-2d.tsv row 23. C1 B7=0xFF yields a five-digit parameter with no valid return program.",
+    "roundtrip": true,
+    "_file": "who04_thermo.yaml"
+  },
+  {
+    "id": "thermo.oracle.central.timed_manual.heat.02",
+    "frame": "*4*112#0220#02*#0#1##",
+    "direction": "event",
+    "who": 4,
+    "what": "112#0220#02",
+    "where": "#0",
+    "where_param": [
+      "1"
+    ],
+    "source": "firmware-oracle",
+    "mcp_valid": null,
+    "mcp_notes": "F461 020011, phase0-3d.tsv row 39. C1 heating at 22 degrees Celsius for two hours.",
+    "roundtrip": true,
+    "_file": "who04_thermo.yaml"
+  },
+  {
+    "id": "thermo.oracle.central.timed_manual.heat.2",
+    "frame": "*4*112#0220#2*#0#1##",
+    "direction": "event",
+    "who": 4,
+    "what": "112#0220#2",
+    "where": "#0",
+    "where_param": [
+      "1"
+    ],
+    "source": "firmware-oracle",
+    "mcp_valid": null,
+    "mcp_notes": "MH202 010024, phase0-2d.tsv row 39. C1 heating at 22 degrees Celsius for two hours.",
+    "roundtrip": true,
+    "_file": "who04_thermo.yaml"
+  },
+  {
+    "id": "thermo.oracle.central.timed_manual.heat.c0",
+    "frame": "*4*112#0220*#0#1##",
+    "direction": "event",
+    "who": 4,
+    "what": "112#0220",
+    "where": "#0",
+    "where_param": [
+      "1"
+    ],
+    "source": "firmware-oracle",
+    "mcp_valid": null,
+    "mcp_notes": "F461 020011, phase0-3d.tsv row 29. C0 heating at 22 degrees Celsius without a duration.",
+    "roundtrip": true,
+    "_file": "who04_thermo.yaml"
+  },
+  {
+    "id": "thermo.oracle.central.timed_manual.auto.03",
+    "frame": "*4*312#0230#03*#0#1##",
+    "direction": "event",
+    "who": 4,
+    "what": "312#0230#03",
+    "where": "#0",
+    "where_param": [
+      "1"
+    ],
+    "source": "firmware-oracle",
+    "mcp_valid": null,
+    "mcp_notes": "F461 020011, phase0-3d.tsv row 34. C1 automatic mode at 23 degrees Celsius for three hours.",
+    "roundtrip": true,
+    "_file": "who04_thermo.yaml"
+  },
+  {
+    "id": "thermo.oracle.central.timed_manual.auto.3",
+    "frame": "*4*312#0230#3*#0#1##",
+    "direction": "event",
+    "who": 4,
+    "what": "312#0230#3",
+    "where": "#0",
+    "where_param": [
+      "1"
+    ],
+    "source": "firmware-oracle",
+    "mcp_valid": null,
+    "mcp_notes": "MH202 010024, phase0-2d.tsv row 34. C1 automatic mode at 23 degrees Celsius for three hours.",
+    "roundtrip": true,
+    "_file": "who04_thermo.yaml"
+  },
+  {
     "id": "thermo.capture.dim20.proportional_20pct.zone1.act3",
     "frame": "*#4*1#3*20*120##",
     "direction": "dimension_response",

@@ -28,6 +28,12 @@
       }
     }
   },
+  "allOf": [
+    {
+      "if": {"properties": {"mcp_valid": {"type": "null"}}},
+      "then": {"properties": {"source": {"const": "firmware-oracle"}}}
+    }
+  ],
   "properties": {
     "id": {
       "type": "string",
@@ -109,6 +115,7 @@
         "legrand-spec",
         "encyclopedia",
         "openwebnet4j",
+        "firmware-oracle",
         "mcp-draft",
         "conflict",
         "community-plant-capture"
@@ -116,8 +123,8 @@
       "description": "Authority or provenance of this test frame."
     },
     "mcp_valid": {
-      "type": "boolean",
-      "description": "Whether openwebnet-mcp accepted this frame's grammar. Not evidence of its meaning; see Provenance in README.md."
+      "type": ["boolean", "null"],
+      "description": "Whether openwebnet-mcp accepted this frame's grammar. Null means no MCP verdict for a firmware-oracle output."
     },
     "mcp_notes": {
       "type": "string",
