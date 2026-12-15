@@ -138,10 +138,41 @@ async def capture_trace(args: argparse.Namespace) -> None:
             sys.exit(1)
         print("      [Connected] Command session established.")
 
-        sweep_queries = [
-            "*#13**0##",   # Gateway real-time clock
+        # Query device type (*#13**15##) BEFORE clock (*#13**0##) so L4686SDK
+        # (device type 27 / 3559 / 088230) never receives *#13**0##, which ignores
+        # the '#' write flag and broadcasts 00:00:00 onto the SCS bus.
+        l4686sdk_aliases = {"L4686SDK", "N4686SDK", "3559", "03559", "003559", "088230"}
+        detected_l4686sdk = args.model.strip().upper().replace(" ", "") in l4686sdk_aliases
+        dispatched = 0
+
+        async def _dispatch_query(query: str) -> list[str]:
+            nonlocal dispatched
+            dispatched += 1
+            bm.record_frame("tx", query, OWNMessage.parse(query))
+            res = await session.send(query, is_status_request=True)
+            rx_frames: list[str] = []
+            if isinstance(res, list):
+                for frame in res:
+                    raw_str = str(frame)
+                    rx_frames.append(raw_str)
+                    bm.record_frame("rx", raw_str, OWNMessage.parse(raw_str))
+            elif res is True:
+                bm.record_frame("rx", "*#*1##", None)
+            await asyncio.sleep(0.1)
+            return rx_frames
+
+        for query in (
             "*#13**15##",  # Gateway model & device type
             "*#13**16##",  # Gateway firmware version
+        ):
+            rx_frames = await _dispatch_query(query)
+            if query == "*#13**15##" and any(
+                raw_str.endswith("*15*27##") for raw_str in rx_frames
+            ):
+                detected_l4686sdk = True
+
+        sweep_queries = [
+            *([] if detected_l4686sdk else ["*#13**0##"]),  # Gateway real-time clock (unsafe on L4686SDK)
             "*#1*0##",     # All lighting & switch actuators
             "*#2*0##",     # All cover actuators
             "*#4*0##",     # Thermoregulation master status
@@ -150,17 +181,9 @@ async def capture_trace(args: argparse.Namespace) -> None:
         ]
 
         for query in sweep_queries:
-            bm.record_frame("tx", query, OWNMessage.parse(query))
-            res = await session.send(query, is_status_request=True)
-            if isinstance(res, list):
-                for frame in res:
-                    raw_str = str(frame)
-                    bm.record_frame("rx", raw_str, OWNMessage.parse(raw_str))
-            elif res is True:
-                bm.record_frame("rx", "*#*1##", None)
-            await asyncio.sleep(0.1)
+            await _dispatch_query(query)
 
-        print(f"      [Completed] Active sweep dispatched {len(sweep_queries)} queries.")
+        print(f"      [Completed] Active sweep dispatched {dispatched} queries.")
     finally:
         await session.close()
         # Brief pause for legacy gateway socket recycling

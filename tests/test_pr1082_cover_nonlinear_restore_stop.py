@@ -105,7 +105,7 @@ async def test_nonlinear_restore_preserves_venetian_tilt_and_m0_relay_hold(hass,
 
 
 async def test_nonlinear_restore_respects_live_frame_during_or_before_restore(hass, plant) -> None:
-    """If a real frame ran before or during nonlinear restore await, tilt and relay-hold are not overwritten (M10)."""
+    """If a real frame ran during nonlinear restore await, motion position and relay-hold are not overwritten (M10)."""
     cover = await _make_nonlinear_cover(hass, plant, slat_tilt=True)
     hold_until = (dt_util.utcnow() + timedelta(seconds=45)).isoformat()
 
@@ -287,3 +287,45 @@ async def test_profile_position_handles_superseded_and_unknown_after_pre_move_st
     ):
         await cover.async_set_cover_position(position=50)
     plant.gateways[0].send.assert_not_awaited()
+
+
+async def test_nonlinear_external_stop_and_abort_align_attr_is_closed_with_motion_model(
+    hass, plant
+) -> None:
+    """#1116-NB1: External stops and aborts align internal _attr_is_closed with _motion_is_closed()."""
+    from OWNd.message import OWNAutomationEvent
+
+    # Non-slat_tilt roller shutter resting on the sill with open ventilation slots
+    shutter = await _make_nonlinear_cover(hass, plant, slat_tilt=False)
+    shutter._motion.position = MotionPosition(0.0, 0.25)
+    shutter._attr_current_cover_position = 0
+
+    # 1. External bus STOP frame (*2*0*11##) while idle at height=0, slats=0.25
+    shutter.handle_event(OWNAutomationEvent.parse("*2*0*11##"))
+    assert shutter._attr_is_closed is False
+    assert shutter.is_closed is False
+
+    # 2. _settle_unconfirmed_stop() keeps _attr_is_closed aligned with _motion_is_closed()
+    shutter._attr_is_closed = True
+    shutter._settle_unconfirmed_stop()
+    assert shutter._attr_is_closed is False
+
+    # 3. _abort_motion() keeps _attr_is_closed aligned with _motion_is_closed()
+    shutter._attr_is_closed = True
+    shutter._abort_motion()
+    assert shutter._attr_is_closed is False
+
+    # 4. _apply_scope_interlock_stop() path (line 2358)
+    shutter._attr_is_closed = True
+    shutter._motion.position = MotionPosition(0.0, 0.25)
+    shutter._attr_current_cover_position = 0
+    shutter._apply_scope_interlock_stop(100.0)
+    assert shutter._attr_is_closed is False
+
+    # 5. Venetian blind (slat_tilt=True) at height=0, slats=0.25 stays _attr_is_closed is True
+    blind = await _make_nonlinear_cover(hass, plant, slat_tilt=True)
+    blind._motion.position = MotionPosition(0.0, 0.25)
+    blind._attr_current_cover_position = 0
+    blind.handle_event(OWNAutomationEvent.parse("*2*0*11##"))
+    assert blind._attr_is_closed is True
+    assert blind.is_closed is True

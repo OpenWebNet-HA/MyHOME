@@ -836,11 +836,11 @@ async def test_valid_calls_still_queue_their_frames(hass: HomeAssistant, sending
     assert all(f.startswith(("*#13**#22*", "*#13**#0*")) for f in frames)
 
 
-@pytest.mark.parametrize("model", ("MyHomeServer1", "3488", "MH201", "F455", "L4686SDK"))
+@pytest.mark.parametrize("model", ("MyHomeServer1", "3488", "MH201", "F455"))
 async def test_sync_time_skips_dim0_write_on_dim22_only_gateways(
     hass: HomeAssistant, attach_gateway, model: str
 ) -> None:
-    """MyHomeServer1, 3488, MH201, F455, and L4686SDK skip empty-WHERE *#13**#0*...## in sync_time."""
+    """MyHomeServer1, 3488, MH201, and F455 skip redundant empty-WHERE *#13**#0*...## in sync_time."""
     from unittest.mock import AsyncMock
 
     await async_setup_services(hass)
@@ -858,6 +858,33 @@ async def test_sync_time_skips_dim0_write_on_dim22_only_gateways(
     sent = [str(call.args[0]) for call in gw.send.await_args_list]
     assert len(sent) == 1
     assert sent[0].startswith("*#13**#22*")
+
+
+@pytest.mark.parametrize("model", ("L4686SDK", "3559"))
+async def test_sync_time_sends_dim0_and_dim1_on_l4686sdk(
+    hass: HomeAssistant, attach_gateway, model: str
+) -> None:
+    """L4686SDK NACKs DIM #22 and ACKs empty-WHERE DIM #0 (time) + DIM #1 (date) bus writes."""
+    from unittest.mock import AsyncMock
+
+    await async_setup_services(hass)
+    gw = MagicMock()
+    gw.is_follower = False
+    gw.model = model
+    gw._model_key = "L4686SDK" if model == "L4686SDK" else ""
+    gw.gateway = MagicMock(model_name=model, model=model, profile=None)
+    gw.config_entry = None
+    gw.send = AsyncMock()
+    gw_mac = f"00:03:50:aa:dd:{len(model):02d}"
+    attach_gateway(gw_mac, gw)
+
+    await hass.services.async_call(
+        DOMAIN, SERVICE_SYNC_TIME, {ATTR_GATEWAY: gw_mac}, blocking=True
+    )
+    sent = [str(call.args[0]) for call in gw.send.await_args_list]
+    assert len(sent) == 2
+    assert sent[0].startswith("*#13**#0*")
+    assert sent[1].startswith("*#13**#1*")
 
 
 async def test_newline_after_frame(hass, sending_gateway):

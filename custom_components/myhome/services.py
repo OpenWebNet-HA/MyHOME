@@ -398,8 +398,8 @@ def _build_time_sync_commands(
     time_zone: dt.tzinfo,
     *,
     tz_name: str | None = None,
-) -> tuple[Any, Any]:
-    """Build the WHO 13 datetime and time frames for ``time_zone``.
+) -> tuple[Any, Any, Any]:
+    """Build the WHO 13 datetime, time, and date frames for ``time_zone``.
 
     The WHO 13 offset field (``0HH`` / ``1HH``) only carries whole hours, so
     OWNd >= 2.0.0b11 raises ``ValueError`` for zones such as Asia/Kolkata
@@ -412,6 +412,7 @@ def _build_time_sync_commands(
         return (
             OWNGatewayCommand.set_datetime(now, time_zone),
             OWNGatewayCommand.set_time(now, time_zone),
+            OWNGatewayCommand.set_date(now),
         )
     except ValueError as err:
         tz_key = getattr(time_zone, "key", None)
@@ -463,19 +464,28 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         tz = dt_util.get_default_time_zone()
         tz_name = str(hass.config.time_zone or tz)
 
-        async def _send_time_sync(gw_handler: Any, cmd_dt: Any, cmd_t: Any) -> None:
+        async def _send_time_sync(
+            gw_handler: Any, cmd_dt: Any, cmd_t: Any, cmd_d: Any
+        ) -> None:
+            model_key = _handler_model_key(gw_handler)
+            # L4686SDK (012001) has no internal RTC, NACKs combined DIM #22
+            # (*#13**#22*...##), and ACKs separate empty-WHERE DIM #0 (time) and
+            # DIM #1 (date) bus writes: oracle results/L4686SDK/012001/oracle/full/who13-clock.tsv:16-32.
+            if model_key == "L4686SDK":
+                await gw_handler.send(cmd_t)
+                await gw_handler.send(cmd_d)
+                return
             await gw_handler.send(cmd_dt)
             # MyHomeServer1 and 3488 are silent on WHO 13 DIM #0 (*#13**#0*...##) when NTP is
             # enabled while ACKing DIM #22 (*#13**#22*...##, which already writes date + time):
             # oracle results/{MyHomeServer1/028206,3488/030205}/oracle/full/who13-clock.tsv:16-32.
-            # Bare-metal MH201 (030644, 0x080296c2) and F455 (010102, 0x08010f78) implement local
-            # write #22 only and NACK empty-WHERE #0; L4686SDK (012001) requires WHERE=0 for #0.
-            if _handler_model_key(gw_handler) not in (
+            # Bare-metal MH201 (030644) and F455 (010102) update their STM32 RTC and broadcast
+            # both SCS date and time on DIM #22 alone (extra #0 only re-broadcasts SCS time).
+            if model_key not in (
                 "MYHOMESERVER1",
                 "3488",
                 "MH201",
                 "F455",
-                "L4686SDK",
             ):
                 await gw_handler.send(cmd_t)
 
@@ -498,10 +508,10 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                     "Skipping sync_time: OpenZigBee gateways do not support WHO 13 clock writes"
                 )
                 return
-            cmd_datetime, cmd_time = _build_time_sync_commands(tz, tz_name=tz_name)
+            cmd_datetime, cmd_time, cmd_date = _build_time_sync_commands(tz, tz_name=tz_name)
             # Once per bus: a secondary/standby shares its primary's bus
             for gw_handler in syncable:
-                await _send_time_sync(gw_handler, cmd_datetime, cmd_time)
+                await _send_time_sync(gw_handler, cmd_datetime, cmd_time, cmd_date)
             return
 
         handler = _require_gateway_handler(hass, gateway)
@@ -511,8 +521,8 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 _redact_gateway_log_id(gateway),
             )
             return
-        cmd_datetime, cmd_time = _build_time_sync_commands(tz, tz_name=tz_name)
-        await _send_time_sync(handler, cmd_datetime, cmd_time)
+        cmd_datetime, cmd_time, cmd_date = _build_time_sync_commands(tz, tz_name=tz_name)
+        await _send_time_sync(handler, cmd_datetime, cmd_time, cmd_date)
 
     async def handle_send_message(call: ServiceCall) -> None:
         """Handle sending an arbitrary OpenWebNet message."""

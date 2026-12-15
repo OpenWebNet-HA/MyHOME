@@ -7592,6 +7592,9 @@ async def test_pr1082_m7_url_validation_unconditional_before_signing(
         "rtsp://192.168.1.10/live",
         "http://[invalid/audio.mp3",
         "http://example.com:99999/audio.mp3",
+        r"http://example.com\foo/audio.mp3",
+        r"http://192.168.1.50:8123\api/config",
+        "://".join(("http", r"192.168.1.50:8123\@evil.example.com/local/chime.mp3")),
         "//evil.example.com/audio.mp3",
         "///api/config",
         "/api/config",
@@ -7599,6 +7602,9 @@ async def test_pr1082_m7_url_validation_unconditional_before_signing(
         "http://192.168.1.50:8123/api/config",
         "http://192.168.1.50:8123/local/../api/config",
     ]
+    # Also verify download validator rejects backslash-in-authority URLs directly
+    with pytest.raises(_InvalidMediaUrlError):
+        await _async_validate_download_url(hass, r"http://example.com\foo/audio.mp3")
     with (
         patch(
             "custom_components.myhome.media_player_announce.async_process_play_media_url",
