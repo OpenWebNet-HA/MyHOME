@@ -7,7 +7,7 @@ command-builder class coverage, and documentation matrix sync against OWNd.
 
 from __future__ import annotations
 
-import datetime
+import datetime as dt
 import inspect
 import json
 import re
@@ -59,18 +59,18 @@ def coerce_builder_args(cls: type[Any], method_name: str, args: list[Any]) -> li
     coerced = list(args)
     if cls is OWNGatewayCommand and coerced and isinstance(coerced[0], str):
         if method_name in ("set_datetime", "report_datetime"):
-            coerced[0] = datetime.datetime.fromisoformat(coerced[0])
+            coerced[0] = dt.datetime.fromisoformat(coerced[0])
         elif method_name in ("set_date", "report_date"):
-            coerced[0] = datetime.date.fromisoformat(coerced[0])
+            coerced[0] = dt.date.fromisoformat(coerced[0])
         elif method_name in ("set_time", "report_time"):
-            coerced[0] = datetime.time.fromisoformat(coerced[0])
+            coerced[0] = dt.time.fromisoformat(coerced[0])
     elif (
         cls is OWNEnergyCommand
         and method_name == "get_hourly_consumption"
         and len(coerced) >= 2
         and isinstance(coerced[1], str)
     ):
-        coerced[1] = datetime.date.fromisoformat(coerced[1])
+        coerced[1] = dt.date.fromisoformat(coerced[1])
     return coerced
 
 

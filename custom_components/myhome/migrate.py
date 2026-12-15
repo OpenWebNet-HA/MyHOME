@@ -529,15 +529,19 @@ def migrate_canonical_point_addresses(hass: HomeAssistant, entry: ConfigEntry) -
         }
         if not renamed:
             continue
-        twins = list(
-            {
-                other.id: other
-                for new_ident in renamed.values()
-                if (other := _device_for_identifier(device_registry, entry, new_ident)) is not None
-                and other.id != device.id
-                and can_remove_entry_device(other, entry.entry_id)
-            }.values()
-        )
+        colliding = [
+            other
+            for new_ident in renamed.values()
+            if (other := _device_for_identifier(device_registry, entry, new_ident)) is not None
+            and other.id != device.id
+        ]
+        if any(not can_remove_entry_device(other, entry.entry_id) for other in colliding):
+            LOGGER.warning(
+                "Could not migrate device %s to the canonical address: target identifier is held by a non-removable device",
+                device.id,
+            )
+            continue
+        twins = list({other.id: other for other in colliding}.values())
         # The registry refuses an identifier another device holds, so the bus-created twin
         # goes first: its entities move to the surviving device and it is removed, to come
         # back as it was (same id, area, labels, user-given name) if the rename is refused.

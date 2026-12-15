@@ -55,6 +55,8 @@ body:
         - "H4684 / AM4890 / LN4890 (Touch Screen Gateway)"
         - "F452 / F453 / F453AV (Web Server)"
         - "F459 (Integration Gateway)"
+        - "3488 / 067259 (HOMETOUCH 7\" Touch Screen)"
+        - "BTicino 3578 / Legrand 088328 (USB OpenZigBee Dongle)"
         - "Other / Custom OpenWebNet Server"
     validations:
       required: true
@@ -76,6 +78,7 @@ body:
       options:
         - "Ethernet / IP (TCP port 20000, HMAC-SHA2 / SHA1 / OPEN password)"
         - "Ethernet / IP (TCP port 20000, unencrypted / IP range whitelist)"
+        - "USB / Serial (OpenZigBee / local serial port)"
         - "Virtual / TCP Tunnel"
         - "Other"
     validations:
