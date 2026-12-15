@@ -544,29 +544,28 @@ def _stash_ssdp_host_candidate(
     guard.handler_ref = handler
 
     async def _async_recover_on_disconnect() -> None:
+        def _can_recover(current: MyHOMEConfigEntry | None) -> bool:
+            return (
+                current is not None
+                and current.state
+                in (ConfigEntryState.LOADED, ConfigEntryState.SETUP_RETRY)
+                and current.disabled_by is None
+                and not any(current.async_get_active_flows(hass, {SOURCE_REAUTH}))
+                and not getattr(handler, "is_connected", False)
+                and not getattr(handler, "_auth_refused", False)
+                and current.data.get(CONF_HOST) != new_host
+            )
+
         try:
             current = hass.config_entries.async_get_entry(entry.entry_id)
-            if current is None or current.state not in (
-                ConfigEntryState.LOADED,
-                ConfigEntryState.SETUP_RETRY,
-            ):
-                return
-            if getattr(handler, "is_connected", False) or getattr(
-                handler, "_auth_refused", False
-            ):
-                return
-            if current.data.get(CONF_HOST) == new_host:
+            if not _can_recover(current) or current is None:
                 return
             port = int(current.data.get(CONF_PORT, 20000))
             if not await _async_probe_ssdp_openwebnet_greeting(new_host, port):
                 return
-            # Re-verify after awaiting the probe: if old_host reconnected in the meantime, abort.
+            # Re-verify full entry/reauth/connection state after awaiting the probe.
             current = hass.config_entries.async_get_entry(entry.entry_id)
-            if (
-                current is None
-                or getattr(handler, "is_connected", False)
-                or getattr(handler, "_auth_refused", False)
-            ):
+            if not _can_recover(current) or current is None:
                 return
             new_data: dict[str, typing.Any] = {**current.data, CONF_HOST: new_host}
             if new_location:
@@ -668,18 +667,23 @@ async def _async_verify_ssdp_host_change(
                 written = await pool.send_status_request(
                     OWNGatewayCommand.request_device_type()
                 )
-                if not written.cancelled():
-                    try:
-                        async with asyncio.timeout(_SSDP_PROBE_TIMEOUT_S):
-                            await written
-                        old_alive = not getattr(written, "_not_written", False)
-                    except TimeoutError:
-                        written.cancel()
-                        old_alive = False
-                    except asyncio.CancelledError:
-                        if not getattr(written, "_not_written", False):
-                            raise
-                        old_alive = False
+                try:
+                    async with asyncio.timeout(_SSDP_PROBE_TIMEOUT_S):
+                        await written
+                    old_alive = not getattr(written, "_not_written", False)
+                except TimeoutError:
+                    written.cancel()
+                    old_alive = False
+                except asyncio.CancelledError:
+                    cur = asyncio.current_task()
+                    if not written.cancelled() or (
+                        cur is not None and cur.cancelling()
+                    ):
+                        raise
+                    old_alive = bool(
+                        getattr(written, "_gateway_nack", False)
+                        or getattr(written, "_gateway_busy", False)
+                    )
             elif old_host:
                 old_alive = await _async_probe_ssdp_openwebnet_greeting(old_host, port)
             if old_alive:

@@ -1608,19 +1608,64 @@ async def test_s3_loaded_command_pool_probe_cooldown_and_failure_branches(
         assert entry.data[CONF_HOST] == THIRD_HOST
         schedule_reload.assert_called_once_with(entry.entry_id)
 
-    # 4. Outer task CancelledError without _not_written propagates rather than being swallowed.
-    async def _cancel_outer(_req: Any) -> asyncio.Future[float]:
+    # 4. Half-open connection_lost (written.cancel() without _not_written) => old_host unreachable;
+    #    explicit _gateway_nack / _gateway_busy => old_host alive; outer task cancel => re-raises.
+    async def _cancel_connection_lost(_req: Any) -> asyncio.Future[float]:
         fut: asyncio.Future[float] = loop.create_future()
         loop.call_soon(fut.cancel)
         return fut
 
     handler._command_pool = SimpleNamespace(
         sending_workers=[object()],
-        send_status_request=AsyncMock(side_effect=_cancel_outer),
+        send_status_request=AsyncMock(side_effect=_cancel_connection_lost),
     )
     cfd._get_or_create_ssdp_host_guard(hass, entry.entry_id).last_old_probe_at = 0.0
-    with pytest.raises(asyncio.CancelledError):
-        await cfd._async_verify_ssdp_host_change(
+    assert await cfd._async_verify_ssdp_host_change(
+        hass,
+        entry,
+        handler,
+        new_host=NEW_HOST,
+        new_location=f"http://{NEW_HOST}/scenMod.xml",
+        new_udn=MH201_UDN,
+        waits_for_password=False,
+    ) is True
+
+    async def _cancel_gateway_nack(_req: Any) -> asyncio.Future[float]:
+        fut: asyncio.Future[float] = loop.create_future()
+        setattr(fut, "_gateway_nack", True)
+        loop.call_soon(fut.cancel)
+        return fut
+
+    handler._command_pool = SimpleNamespace(
+        sending_workers=[object()],
+        send_status_request=AsyncMock(side_effect=_cancel_gateway_nack),
+    )
+    cfd._get_or_create_ssdp_host_guard(hass, entry.entry_id).last_old_probe_at = 0.0
+    assert await cfd._async_verify_ssdp_host_change(
+        hass,
+        entry,
+        handler,
+        new_host=NEW_HOST,
+        new_location=f"http://{NEW_HOST}/scenMod.xml",
+        new_udn=MH201_UDN,
+        waits_for_password=False,
+    ) is False
+
+    # Outer task cancellation propagates cleanly instead of being swallowed.
+    monkeypatch.setattr(cfd, "_SSDP_PROBE_TIMEOUT_S", 5.0)
+    entered_probe = asyncio.Event()
+
+    async def _hang_until_cancelled(_req: Any) -> asyncio.Future[float]:
+        entered_probe.set()
+        return loop.create_future()
+
+    handler._command_pool = SimpleNamespace(
+        sending_workers=[object()],
+        send_status_request=AsyncMock(side_effect=_hang_until_cancelled),
+    )
+    cfd._get_or_create_ssdp_host_guard(hass, entry.entry_id).last_old_probe_at = 0.0
+    outer_task = asyncio.create_task(
+        cfd._async_verify_ssdp_host_change(
             hass,
             entry,
             handler,
@@ -1629,6 +1674,12 @@ async def test_s3_loaded_command_pool_probe_cooldown_and_failure_branches(
             new_udn=MH201_UDN,
             waits_for_password=False,
         )
+    )
+    await entered_probe.wait()
+    await asyncio.sleep(0)
+    outer_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await outer_task
 
     # 5. Connected handler with no sending_workers falls back to greeting probe; disconnected skips old probe.
     handler._command_pool = None
@@ -1743,6 +1794,39 @@ async def test_s3_disconnect_recovery_aborts_on_reconnect_failed_probe_or_remova
         await hass.async_block_till_done()
         assert entry.data[CONF_HOST] == OLD_HOST
         schedule_reload.assert_not_called()
+
+    # Case B2: entry enters SOURCE_REAUTH while new_host probe is in flight -> aborts after await.
+    handler.is_connected = False
+    gate_reauth = asyncio.Event()
+    started_reauth = asyncio.Event()
+
+    async def _slow_probe_reauth(_host: str, _port: int) -> bool:
+        started_reauth.set()
+        await gate_reauth.wait()
+        return True
+
+    with (
+        patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload,
+        patch(
+            "custom_components.myhome.config_flow_discovery._async_probe_ssdp_openwebnet_greeting",
+            side_effect=_slow_probe_reauth,
+        ),
+    ):
+        cfd._stash_ssdp_host_candidate(
+            hass, entry, handler, NEW_HOST, f"http://{NEW_HOST}/scenMod.xml", MH201_UDN
+        )
+        handler._on_ssdp_host_recovery_disconnect()
+        await started_reauth.wait()
+        await entry.start_reauth_flow(hass)
+        assert any(entry.async_get_active_flows(hass, {config_entries.SOURCE_REAUTH}))
+        gate_reauth.set()
+        await hass.async_block_till_done()
+        assert entry.data[CONF_HOST] == OLD_HOST
+        schedule_reload.assert_not_called()
+
+    for flow in list(entry.async_get_active_flows(hass, {config_entries.SOURCE_REAUTH})):
+        hass.config_entries.flow.async_abort(flow["flow_id"])
+    handler.is_connected = True
 
     # Case C: handler already connected before task runs / already at candidate host / not loaded.
     cfd._stash_ssdp_host_candidate(
