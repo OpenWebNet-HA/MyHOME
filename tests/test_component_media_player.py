@@ -267,6 +267,7 @@ async def test_play_media_success_and_wake_off_decoder(hass, player, mock_gatewa
     mock_pool.is_configured = True
     mock_pool.claim = AsyncMock(return_value=("media_player.squeezelite_1", 1))
     mock_pool.owned_decoder.return_value = "media_player.squeezelite_1"
+    mock_pool.is_borrowed.return_value = False
     _set_pool(player, mock_pool)
 
     hass.states.async_set("media_player.squeezelite_1", MediaPlayerState.OFF)
@@ -307,6 +308,7 @@ async def test_play_media_failure_releases_decoder(hass, player, mock_gateway):
     mock_pool.is_configured = True
     mock_pool.claim = AsyncMock(return_value=("media_player.squeezelite_1", 1))
     mock_pool.owned_decoder.return_value = "media_player.squeezelite_1"
+    mock_pool.is_borrowed.return_value = False
     mock_pool.release = AsyncMock()
     _set_pool(player, mock_pool)
 
@@ -547,6 +549,7 @@ def test_diagnostics_state_reports_the_zone_without_an_entity_id(player):
         "parked": True,
         "wake_pending": False,
         "status_seen": False,
+        "announcing": False,
     }
 
 
@@ -800,6 +803,7 @@ async def test_play_media_decoder_fails_to_wake_warning(hass, player, mock_gatew
     mock_pool.is_configured = True
     mock_pool.claim = AsyncMock(return_value=("media_player.squeezelite_1", 1))
     mock_pool.owned_decoder.return_value = "media_player.squeezelite_1"
+    mock_pool.is_borrowed.return_value = False
     mock_pool.release = AsyncMock()
     _set_pool(player, mock_pool)
 
@@ -924,6 +928,7 @@ async def test_play_media_routes_to_the_claimed_decoder(hass, player, mock_gatew
     pool.is_configured = True
     pool.claim = AsyncMock(return_value=("media_player.squeezelite_1", 1))
     pool.owned_decoder = MagicMock(return_value="media_player.squeezelite_1")
+    pool.is_borrowed = MagicMock(return_value=False)
     pool.get_pre_gain = MagicMock(return_value=0)
     _set_pool(player, pool)
     hass.states.async_set("media_player.squeezelite_1", MediaPlayerState.IDLE)
@@ -944,6 +949,7 @@ async def test_pool_claim_prefers_the_default_source(hass, player, mock_gateway)
     pool.is_configured = True
     pool.claim = AsyncMock(return_value=("media_player.cambridge_2", 2))
     pool.owned_decoder = MagicMock(return_value="media_player.cambridge_2")
+    pool.is_borrowed = MagicMock(return_value=False)
     _set_pool(player, pool)
     hass.states.async_set("media_player.cambridge_2", MediaPlayerState.IDLE)
 
@@ -959,6 +965,7 @@ def _streaming_pool(decoder="media_player.squeezelite_1", source=1):
     pool.is_configured = True
     pool.claim = AsyncMock(return_value=(decoder, source))
     pool.owned_decoder = MagicMock(return_value=decoder)
+    pool.is_borrowed = MagicMock(return_value=False)
     pool.get_pre_gain = MagicMock(return_value=0)
     pool.environment_owner = MagicMock(return_value=None)
     return pool
@@ -1177,10 +1184,13 @@ def test_routing_to_a_source_outside_the_matrix_is_not_labelled(hass, player, mo
 
 
 def test_environment_zero_has_no_routing_address():
-    """``10S`` is a source device; environment 0 has no ``1ES`` form."""
+    """``10S`` is a source device; environment 0 and invalid source slots have no ``1ES`` form."""
     from custom_components.myhome.media_player_routing import routing_address
 
     assert routing_address("05", 2) is None
+    assert routing_address("15", 0) is None
+    assert routing_address("15", 5) is None
+    assert routing_address("15", True) is None
     assert routing_address("15", 2) == "112"
 
 
@@ -5544,7 +5554,7 @@ async def test_select_source_while_off_reapplies_after_turn_on_wake(hass, mock_g
     ]
 
 
-# ── Dynamic proxy audio hardening: Bugs 1, 2, and 3 ──────────────────────────
+# ── v2.1.0 Phase 1: Bug 1, Bug 2, and Bug 3 hardening ────────────────────────
 
 
 @pytest.mark.asyncio
@@ -5918,6 +5928,24 @@ async def test_auto_turn_off_rechecks_companion_playing_before_killing(hass, moc
     await asyncio.sleep(0)
     mock_gateway.send.assert_not_awaited()
     assert zone._attr_state == MediaPlayerState.ON
+
+    # When _announcing is True, _arm_auto_off and _auto_turn_off are completely suspended
+    zone._announcing = True
+    with patch("custom_components.myhome.media_player_decoder.async_call_later", side_effect=_capture_call_later):
+        zone._arm_auto_off(3.0, "media_player.hw_cambridge")
+    assert zone._auto_off_unsub is None
+
+    # Arm while not announcing, then set _announcing=True before callback fires
+    zone._announcing = False
+    scheduled_cb = None
+    hass.states.async_set("media_player.cast_mxn10", MediaPlayerState.IDLE)
+    with patch("custom_components.myhome.media_player_decoder.async_call_later", side_effect=_capture_call_later):
+        zone._arm_auto_off(3.0, "media_player.hw_cambridge")
+    zone._announcing = True
+    assert scheduled_cb is not None
+    scheduled_cb(None)
+    await asyncio.sleep(0)
+    mock_gateway.send.assert_not_awaited()
 
 
 @pytest.mark.asyncio

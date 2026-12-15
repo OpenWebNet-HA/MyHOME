@@ -89,7 +89,7 @@ from __future__ import annotations
 import asyncio
 import math
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from functools import partial
 from typing import Any
@@ -105,7 +105,7 @@ from homeassistant.components.media_player.const import (
     MediaPlayerState,
     MediaType,
 )
-from homeassistant.const import CONF_MAC, Platform
+from homeassistant.const import CONF_MAC, CONF_NAME, EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
@@ -114,9 +114,13 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.event import async_call_later
-from OWNd.message import OWNSoundCommand, OWNSoundEvent
+from OWNd.message import OWNSoundDiffusionEvent, OWNSoundEvent
 
 from .const import (
+    CONF_DEVICE_MODEL,
+    CONF_ENTITY_NAME,
+    CONF_MANUFACTURER,
+    CONF_OUTPUT_AREA,
     CONF_SOURCE_NAME,
     CONF_SOURCE_SLOTS,
     CONF_SOURCE_TUNER,
@@ -128,9 +132,10 @@ from .const import (
     SERVICE_TUNER_SET_FREQUENCY,
     SERVICE_TUNER_STORE_STATION,
 )
-from .data import MyHOMEConfigEntry, get_runtime_data
-from .decoder_pool import EnvironmentBusyError
-from .discovery import Address, DeviceContext, PlatformDiscovery, prune_entity
+from .data import MyHOMEConfigEntry, MyHOMERuntimeData, get_runtime_data
+from .decoder_pool import DecoderPool, EnvironmentBusyError
+from .discovery import Address, DeviceContext, PlatformDiscovery, parse_unique_id, prune_entity
+from .media_player_announce import AnnouncementCoordinator, is_music_assistant_announce
 from .media_player_decoder import DEFAULT_DECODER_FEED_LEVEL, decoder_feed_volume
 from .media_player_group import ZoneGroupLayer
 from .media_player_pool import (
@@ -147,20 +152,27 @@ from .media_player_power import (
 from .media_player_routing import (
     parse_routing_address,
     parse_who22_routing,
+    parse_who22_zone_routing,
     route_pseudo_zones,
     source_off_cache_listener,
     who22_routing_listener,
-    zone_environment,
 )
 from .myhome_device import bind_entity_lifecycle
 from .sound_source import (
     MyHOMESoundSource,
+    is_who_remote_blocked,
     parse_station_slot,
     source_address,
+    uses_who22_commands,
     who22_tuner_listener,
+    who22_zones_enabled,
 )
 from .tuner_decode import parse_tuner_pictures
-from .where_grammar import bus_interface_from_message
+from .typing_compat import (
+    MEDIA_PLAYER_SERVICE_ARG_ANNOUNCE,
+    MEDIA_PLAYER_SERVICE_ARG_EXTRA,
+)
+from .where_grammar import bus_interface_from_message, who22_event_zone
 
 PARALLEL_UPDATES = 0
 
@@ -196,6 +208,17 @@ async def async_setup_entry(
     ent_reg = er.async_get(hass)
     await pool.drop_unregistered(lambda entity_id: ent_reg.async_get(entity_id) is not None)
     runtime.decoder_pool = pool
+    coord = AnnouncementCoordinator(
+        hass, runtime, config_entry=config_entry, entry_title=config_entry.title
+    )
+    runtime.announcement_coordinator = coord
+
+    async def _async_stop_announcements(_event: Any) -> None:
+        await coord.async_stop()
+
+    config_entry.async_on_unload(
+        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _async_stop_announcements)
+    )
     if pool.has_unconfirmed:
 
         @callback
@@ -213,16 +236,26 @@ async def async_setup_entry(
 
     def build(ctx: DeviceContext) -> MyHOMEMediaPlayer:
         zone = ctx.address.where
+        cfg = ctx.cfg if isinstance(ctx.cfg, Mapping) else {}
+        raw_output_area = cfg.get(CONF_OUTPUT_AREA)
+        output_area = (
+            raw_output_area
+            if isinstance(raw_output_area, int)
+            and not isinstance(raw_output_area, bool)
+            and 1 <= raw_output_area <= 9
+            else None
+        )
         return MyHOMEMediaPlayer(
             hass=hass,
-            name=f"Audio Zone {zone}",
-            entity_name=None,
+            name=str(cfg.get(CONF_NAME) or f"Audio Zone {zone}"),
+            entity_name=cfg.get(CONF_ENTITY_NAME),
             device_id=ctx.key,
             who=ctx.who,
             where=zone,
-            manufacturer="BTicino",
-            model="Audio System",
+            manufacturer=str(cfg.get(CONF_MANUFACTURER) or "BTicino"),
+            model=str(cfg.get(CONF_DEVICE_MODEL) or "Audio System"),
             gateway=runtime.gateway,
+            output_area=output_area,
         )
 
     # Declared tuner sources exist before any bus traffic; zones are discovered.
@@ -249,46 +282,82 @@ async def async_setup_entry(
             )
         )
 
-    discovery = PlatformDiscovery(
-        hass,
-        config_entry,
-        async_add_entities,
-        platform=Platform.MEDIA_PLAYER,
-        who="16",
-        event_type=OWNSoundEvent,
-        build=build,
-        address=_zone_address,
-        pre_message=route_pseudo_zones(runtime.router),
-        route_keys=_sound_route_keys,
-        key_suffix="#16",
-        accept=lambda ctx: (
-            ctx.address.interface is None
-            and _is_valid_zone_where(ctx.address.clean_where)
-        ),
-        reject_registry_entry=(
-            lambda _entry, ctx: not (
-                ctx.address.interface is None
-                and (
-                    _is_valid_zone_where(ctx.address.clean_where)
-                    or ctx.address.clean_where in runtime.sound_sources
-                )
-            )
-        ),
-    )
-    # Audio zones are keyed "<zone>#16" in unique ids; the registry restore reads that key back.
-    discovery.start()
-    config_entry.async_on_unload(
-        async_dispatcher_connect(
-            hass,
-            f"myhome_message_{mac}",
-            who22_routing_listener(runtime.router, discovery.known),
+    if who22_zones_enabled(runtime.gateway):
+        discovery = _build_who22_zone_discovery(
+            hass, config_entry, async_add_entities, runtime, mac, build
         )
-    )
+        discovery.start()
+        config_entry.async_on_unload(
+            async_dispatcher_connect(
+                hass,
+                f"myhome_message_{mac}",
+                who22_routing_listener(
+                    runtime.router,
+                    discovery.known,
+                    target_who="22",
+                    media_players=runtime.media_players,
+                ),
+            )
+        )
+    elif uses_who22_commands(runtime.gateway):
+        if getattr(runtime.gateway, "is_follower", False) is True:
+            _prune_primary_owned_who22_zones(
+                hass,
+                ent_reg,
+                config_entry,
+                _build_who22_zone_discovery(
+                    hass, config_entry, async_add_entities, runtime, mac, build
+                ),
+                runtime,
+                mac,
+            )
+    else:
+        discovery = PlatformDiscovery(
+            hass,
+            config_entry,
+            async_add_entities,
+            platform=Platform.MEDIA_PLAYER,
+            who="16",
+            event_type=OWNSoundEvent,
+            build=build,
+            address=_zone_address,
+            pre_message=route_pseudo_zones(runtime.router),
+            route_keys=_sound_route_keys,
+            key_suffix="#16",
+            peer_spellings=_audio_zone_peer_spellings,
+            accept=lambda ctx: (
+                ctx.who == "16"
+                and ctx.address.interface is None
+                and _is_valid_zone_where(ctx.address.clean_where)
+            ),
+            reject_registry_entry=(
+                lambda _entry, ctx: not (
+                    ctx.address.interface is None
+                    and (
+                        _is_valid_zone_where(ctx.address.clean_where)
+                        or ctx.address.clean_where in runtime.sound_sources
+                    )
+                )
+            ),
+        )
+        # Audio zones are keyed "<zone>#16" in unique ids; the registry restore reads that key back.
+        discovery.start()
+        config_entry.async_on_unload(
+            async_dispatcher_connect(
+                hass,
+                f"myhome_message_{mac}",
+                who22_routing_listener(runtime.router, discovery.known),
+            )
+        )
     config_entry.async_on_unload(
         async_dispatcher_connect(
             hass,
             f"myhome_message_{mac}",
-            source_off_cache_listener(runtime.routing_recent, runtime.media_players),
+            source_off_cache_listener(
+                runtime.routing_recent,
+                runtime.media_players,
+                who22_disconnect_echoes=runtime.who22_disconnect_echoes,
+            ),
         )
     )
 
@@ -346,6 +415,113 @@ def _is_source_where(where: str) -> bool:
 def _is_valid_zone_where(where: str) -> bool:
     """Return True when ``where`` is an individual WHO=16 amplifier address (01-99 / 1-99)."""
     return where.isascii() and where.isdigit() and len(where) <= 2 and 1 <= int(where) <= 99
+
+
+def _is_valid_who22_zone_where(where: str) -> bool:
+    """Return True when ``where`` is a canonical two-digit WHO=22 speaker address (01-99)."""
+    return len(where) == 2 and where.isascii() and where.isdigit() and where != "00"
+
+
+def _who22_zone_address(message: Any) -> Address | None:
+    """Extract canonical two-digit zone ``EA`` from a WHO=22 speaker or zone-control frame."""
+    zone = who22_event_zone(message)
+    if zone is None:
+        return None
+    return Address(zone, key_suffix="#22")
+
+
+def _who22_registry_address(
+    runtime_mac: str, entry_mac: str
+) -> Callable[[er.RegistryEntry], Address | None]:
+    """Parse WHO=22 zone registry entries while preserving WHO=16 tuner entries."""
+
+    def _parse(reg_entry: er.RegistryEntry) -> Address | None:
+        parsed_who, dev_id = parse_unique_id(reg_entry.unique_id, runtime_mac, entry_mac)
+        if parsed_who != "22":
+            return None
+        return Address.from_device_id(dev_id, "#22")
+
+    return _parse
+
+
+def _audio_zone_peer_spellings(unique_id: str) -> list[str]:
+    """Symmetric peer spellings between WHO=22 (``{mac}-22-{EA}#22``) and WHO=16 (``{mac}-16-{EA}#16``) zones."""
+    head, sep, rest = unique_id.rpartition("-")
+    if not sep or not head or not rest:
+        return []
+    if head.endswith("-22") and rest.endswith("#22"):
+        mac_part = head[:-3]
+        zone = rest[:-3]
+        if not mac_part or "-" in mac_part or not _is_valid_who22_zone_where(zone):
+            return []
+        alt_zones = (zone, str(int(zone))) if zone.startswith("0") else (zone,)
+        return [f"{mac_part}-16-{z}#16" for z in alt_zones]
+    if head.endswith("-16") and rest.endswith("#16"):
+        mac_part = head[:-3]
+        zone = rest[:-3]
+        if not mac_part or "-" in mac_part or not _is_valid_zone_where(zone):
+            return []
+        return [f"{mac_part}-22-{zone.zfill(2)}#22"]
+    return []
+
+
+def _build_who22_zone_discovery(
+    hass: HomeAssistant,
+    config_entry: MyHOMEConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+    runtime: MyHOMERuntimeData,
+    mac: str,
+    build: Callable[[DeviceContext], MyHOMEMediaPlayer],
+) -> PlatformDiscovery:
+    """Build the WHO=22 room-amplifier PlatformDiscovery with cross-WHO peer deduplication."""
+    return PlatformDiscovery(
+        hass,
+        config_entry,
+        async_add_entities,
+        platform=Platform.MEDIA_PLAYER,
+        who="22",
+        event_type=OWNSoundDiffusionEvent,
+        build=build,
+        address=_who22_zone_address,
+        key_suffix="#22",
+        registry_address=_who22_registry_address(str(runtime.mac), mac),
+        peer_spellings=_audio_zone_peer_spellings,
+        accept=lambda ctx: (
+            ctx.who == "22"
+            and ctx.address.interface is None
+            and _is_valid_who22_zone_where(ctx.address.clean_where)
+        ),
+        reject_registry_entry=(
+            lambda _entry, ctx: not (
+                ctx.address.interface is None
+                and _is_valid_who22_zone_where(ctx.address.clean_where)
+            )
+        ),
+    )
+
+
+def _prune_primary_owned_who22_zones(
+    hass: HomeAssistant,
+    ent_reg: er.EntityRegistry,
+    config_entry: MyHOMEConfigEntry,
+    discovery: PlatformDiscovery,
+    runtime: MyHOMERuntimeData,
+    mac: str,
+) -> None:
+    """Prune stale follower ``#22`` zone registry entries already owned by the primary gateway."""
+    parse_reg = _who22_registry_address(str(runtime.mac), mac)
+    for reg_entry in list(er.async_entries_for_config_entry(ent_reg, config_entry.entry_id)):
+        if reg_entry.domain != Platform.MEDIA_PLAYER or not reg_entry.unique_id:
+            continue
+        if parse_reg(reg_entry) is None:
+            continue
+        if discovery._owned_by_primary(ent_reg, reg_entry.unique_id):
+            LOGGER.info(
+                "Media player pruned duplicate secondary entity %s in favor of primary gateway %s",
+                reg_entry.entity_id,
+                getattr(runtime, "primary_gateway_mac", None),
+            )
+            prune_entity(hass, ent_reg, reg_entry, config_entry.entry_id)
 
 
 def _prune_unchecked_tuner_entities(
@@ -469,7 +645,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
 
     def diagnostics_state(self) -> dict[str, Any]:
         """Return what a bug report needs to know about this zone (no entity ids)."""
-        return {
+        state: dict[str, Any] = {
             "state": str(self._attr_state) if self._attr_state is not None else None,
             "source": self._source_number(self._attr_source) if self._attr_source else None,
             "volume_level": self._attr_volume_level,
@@ -478,7 +654,16 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
             "parked": self._parked,
             "wake_pending": self._wake_pending,
             "status_seen": self._status_seen,
+            "announcing": self._announcing,
         }
+        if self._who22_output_area is not None:
+            state["output_area"] = self._who22_output_area
+        return state
+
+    def _has_announce_compatible_decoder(self, pool: DecoderPool) -> bool:
+        """Return True if at least one configured decoder can stream announcements."""
+        exclude = self._decoders_refusing(pool, MediaType.MUSIC) if self.hass else set()
+        return pool.has_compatible_decoder(exclude)
 
     @property
     def supported_features(self) -> MediaPlayerEntityFeature:
@@ -490,7 +675,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         entity backward-compatible for users without a streaming setup.
         """
         features = self._attr_supported_features
-        if zone_environment(self._where) in (None, "0"):
+        if self._matrix_environment() in (None, "0"):
             features &= ~MediaPlayerEntityFeature.GROUPING
         pool = self._get_pool()
         if pool and pool.is_configured:
@@ -502,6 +687,8 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                 | MediaPlayerEntityFeature.NEXT_TRACK
                 | MediaPlayerEntityFeature.PREVIOUS_TRACK
             )
+            if self._has_announce_compatible_decoder(pool):
+                features |= MediaPlayerEntityFeature.MEDIA_ANNOUNCE
         return features
 
     async def async_added_to_hass(self) -> None:
@@ -510,6 +697,9 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         runtime = self._runtime_data
         if runtime is not None:
             runtime.media_players[self.entity_id] = self
+        pool = self._get_pool()
+        if pool is not None:
+            pool.clear_renamed_zone(self.entity_id)
         sync_multiple_audio_gateways(self.hass)
 
         # ── Decoder state listener ────────────────────────────────────────
@@ -521,7 +711,12 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         # MH200's) would otherwise leave every room looking off after a
         # restart, whatever the amplifier is doing. Gateways that do send it
         # get one frame for all zones instead of one per zone.
-        if not self._has_been_removed and not self._gateway_handler.profile_supports_who(16):
+        active_who = 22 if self._uses_who22_commands() else 16
+        if (
+            not self._has_been_removed
+            and not self._gateway_handler.profile_supports_who(active_who)
+            and not is_who_remote_blocked(self._gateway_handler, active_who)
+        ):
             await self.async_update()
 
     async def async_will_remove_from_hass(self) -> None:
@@ -613,9 +808,37 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
     ) -> None:
         """Play media, showing a parked group as on for as long as the wake takes.
 
-        Whatever way the play ends, no room is left reporting on while its
-        amplifier is still off; see :meth:`_async_play_media` for the steps.
+        When ``announce=True`` is passed (``MediaPlayerEntityFeature.MEDIA_ANNOUNCE``),
+        delegates to the gateway's :class:`AnnouncementCoordinator` so concurrent
+        multi-room calls coalesce and hardware state is restored afterward.
         """
+        pool = self._get_pool()
+        if announce:
+            runtime = self._runtime_data
+            if (
+                pool
+                and pool.is_configured
+                and runtime is not None
+                and runtime.announcement_coordinator is not None
+            ):
+                extra = kwargs.get(MEDIA_PLAYER_SERVICE_ARG_EXTRA)
+                extra_map: Mapping[str, Any] = extra if isinstance(extra, Mapping) else {}
+                from_ma = is_music_assistant_announce(
+                    self.hass, (self.entity_id,), media_id, extra_map
+                )
+                members = pool.get_members(self.entity_id) if from_ma else []
+                target_ids = (self.entity_id, *members) if members else (self.entity_id,)
+                context_id = self._context.id if self._context is not None else None
+                await runtime.announcement_coordinator.async_enqueue_entity_announce(
+                    target_ids,
+                    context_id=context_id,
+                    media_type=media_type,
+                    media_id=media_id,
+                    extra=extra_map,
+                )
+                return
+        if self._announcing:
+            return
         woken_group: list[MyHOMEMediaPlayer] = []
         try:
             await self._async_play_media(
@@ -681,6 +904,8 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         #    With routing configured the claim is per environment: the zones of one
         #    environment share a matrix output, so they cannot play two streams.
         async with self._teardown_lock:
+            if self._announcing:
+                return
             if _woken_group is not None:
                 _woken_group.extend(self._group_entities(pool))
                 self._begin_wake_of_parked_group(pool)
@@ -695,7 +920,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                 result = await pool.claim(
                     self.entity_id,
                     preferred_source=self._default_source(),
-                    environment=zone_environment(self._where) if route else None,
+                    environment=self._matrix_environment() if route else None,
                     exclude=exclude,
                 )
             except EnvironmentBusyError as err:
@@ -745,6 +970,8 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                 and pool.owned_decoder(self.entity_id) == decoder_id
                 and not self._turning_off
                 and not self._dropping_decoder
+                and not self._is_announcing()
+                and not pool.is_borrowed(decoder_id)
             )
 
         # 2. Resolve media-source:// URIs, wake the target decoder (IDLE decoders
@@ -857,13 +1084,13 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
             "media_content_id": media_id,
         }
         if announce is not None:
-            service_data["announce"] = announce
+            service_data[MEDIA_PLAYER_SERVICE_ARG_ANNOUNCE] = announce
         if enqueue is not None and self._entity_supports_feature(
             target_decoder, MediaPlayerEntityFeature.MEDIA_ENQUEUE
         ):
             service_data["enqueue"] = enqueue
-        if (extra := kwargs.get("extra")) is not None:
-            service_data["extra"] = self._prepare_play_media_extra(
+        if (extra := kwargs.get(MEDIA_PLAYER_SERVICE_ARG_EXTRA)) is not None:
+            service_data[MEDIA_PLAYER_SERVICE_ARG_EXTRA] = self._prepare_play_media_extra(
                 target_decoder, extra
             )
 
@@ -908,6 +1135,8 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
 
     async def async_media_play(self) -> None:
         """Resume playback on the active decoder."""
+        if self._announcing:
+            return
         self._cancel_auto_off()
         pool = self._get_pool()
         claimed_decoder: str | None = None
@@ -930,7 +1159,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                     )
         members_task = None
         async with self._teardown_lock:
-            if (
+            if self._is_announcing() or (
                 claimed_decoder is not None
                 and pool is not None
                 and (
@@ -938,6 +1167,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                     or self._dropping_decoder
                     or self._claim_gen != claim_gen
                     or pool.owned_decoder(self.entity_id) != claimed_decoder
+                    or pool.is_borrowed(claimed_decoder)
                 )
             ):
                 return
@@ -950,6 +1180,8 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
 
     async def async_media_stop(self) -> None:
         """Stop playback on the active decoder, or leave group if caller is a member."""
+        if self._announcing:
+            return
         pool = self._get_pool()
         if pool:
             leader_id = pool.get_leader(self.entity_id)
@@ -990,16 +1222,21 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
             wake_gen = self._wake_off_gen
             self._wake_off_sent_at = time.monotonic()
             self._wake_off_pending = True
+            fallback_gen: int | None = None
             try:
                 # No pause between the two: the command worker waits for the
                 # gateway's ACK (~0.8 s per audio frame) after each frame.
-                written = await self._gateway_handler.send(OWNSoundCommand.turn_off(self._where))
+                written = await self._gateway_handler.send(self._cmd_turn_off())
                 self._stamp_wake_echo_when_written(written, wake_gen)
-                await self._gateway_handler.send(OWNSoundCommand.turn_on(self._where))
+                fallback_gen = self._arm_fallback_area_echo()
+                on_written = await self._gateway_handler.send(self._cmd_turn_on())
+                self._stamp_fallback_area_echo_when_written(on_written, fallback_gen)
             except BaseException:
                 if self._wake_off_gen == wake_gen:
                     self._parked = was_parked  # cancelled mid-wake: the amplifier is not on
                     self._clear_wake_echo()
+                if fallback_gen is not None:
+                    self._clear_fallback_area_echo(fallback_gen)
                 raise
             self._attr_state = MediaPlayerState.ON
         self._wake_pending = False
@@ -1014,6 +1251,8 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         and a zone that is already on is never re-routed: the route is shared
         by the whole environment and may be carrying a stream.
         """
+        if self._announcing:
+            return
         self._cancel_auto_off()
         if self._parked:
             await self._async_finish_group_wake(await self._async_unpark_group())
@@ -1021,15 +1260,37 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
             await self._async_wake_zone()
             await self._apply_default_source()
 
+    async def _async_handle_announcing_turn_off(self, from_bus: bool) -> None:
+        """Silence this room locally during an announcement without touching the decoder."""
+        self._cancel_pending_off()
+        self._clear_wake_echo()
+        self._parked = False
+        self._wake_pending = False
+        self._announce_hold_state = None
+        self._bus_wake_seq = 0
+        self._attr_state = MediaPlayerState.OFF
+        runtime = self._runtime_data
+        if runtime is not None and runtime.announcement_coordinator is not None:
+            runtime.announcement_coordinator.record_external_off(self.entity_id)
+        if not from_bus:
+            await self._gateway_handler.send(self._cmd_turn_off())
+        self.async_write_ha_state()
+
     async def _async_handle_turn_off(self, from_bus: bool = False) -> None:
         """Coordinated turn-off sequence for zones, groups, and decoders."""
         self._cancel_auto_off()
         if self._turning_off:
             return
+        if self._announcing:
+            await self._async_handle_announcing_turn_off(from_bus)
+            return
         self._turning_off = True
         try:
             self._clear_wake_echo()
             async with self._teardown_lock:
+                if self._is_announcing():
+                    await self._async_handle_announcing_turn_off(from_bus)
+                    return
                 # A leader that goes off while rooms are still listening hands the
                 # group on instead of stopping it (same path as unjoin). A parked
                 # group is silent already: turning its leader off is the "I want
@@ -1052,7 +1313,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                 if leaving_pool is None or leaving_pool.get_leader(self.entity_id) is None:
                     self._forget_recent_routing()
                 else:
-                    env = zone_environment(self._where)
+                    env = self._matrix_environment()
                     if env is not None:
                         self._evict_env_routing_recent(env)
                 active_dec = self._active_decoder
@@ -1066,7 +1327,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                 initial_owned = pool.owned_decoder(self.entity_id) if pool else None
                 try:
                     if not from_bus:
-                        await self._gateway_handler.send(OWNSoundCommand.turn_off(self._where))
+                        await self._gateway_handler.send(self._cmd_turn_off())
                     if active_dec:
                         await self._async_stop_decoder(active_dec)
                 finally:
@@ -1091,7 +1352,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                                         member_ent._attr_state = MediaPlayerState.OFF
                                         try:
                                             await member_ent._gateway_handler.send(
-                                                OWNSoundCommand.turn_off(member_ent._where)
+                                                member_ent._cmd_turn_off()
                                             )
                                         except Exception:  # noqa: BLE001
                                             pass
@@ -1131,11 +1392,11 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
 
     async def async_volume_up(self) -> None:
         """Increase zone volume one step."""
-        await self._gateway_handler.send(OWNSoundCommand.volume_up(self._where))
+        await self._gateway_handler.send(self._cmd_volume_up())
 
     async def async_volume_down(self) -> None:
         """Decrease zone volume one step."""
-        await self._gateway_handler.send(OWNSoundCommand.volume_down(self._where))
+        await self._gateway_handler.send(self._cmd_volume_down())
 
     async def async_set_volume_level(self, volume: float) -> None:
         """Set zone volume and ensure fixed line-level gain staging on the active decoder.
@@ -1173,11 +1434,11 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
 
         # BTicino hardware uses a 0–31 integer scale
         hw_volume = max(0, min(31, int(round(volume * 31.0))))
-        await self._gateway_handler.send(OWNSoundCommand.set_volume(self._where, hw_volume))
+        await self._gateway_handler.send(self._cmd_set_volume(hw_volume))
 
         # Gain staging: maintain fixed high line-level feed on the backend decoder
         # when the room is audible (never pull the shared feed down to 0).
-        if volume > 0 and self._active_decoder:
+        if volume > 0 and self._active_decoder and not self._announcing:
             await self._async_apply_decoder_feed_volume(self._active_decoder)
 
     async def async_mute_volume(self, mute: bool) -> None:
@@ -1205,7 +1466,8 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         self._attr_is_volume_muted = mute
 
         # Propagate mute to decoder only when this zone is not leading a group
-        if self._active_decoder:
+        # and not currently participating in an active announcement.
+        if self._active_decoder and not self._announcing:
             pool = self._get_pool()
             members = pool.get_members(self.entity_id) if pool else []
             if not (isinstance(members, list) and members):
@@ -1225,11 +1487,8 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
 
     async def async_update(self) -> None:
         """Request a status update from the gateway."""
-        # WHO=16 zone state uses the extended *5 status request. The library's
-        # generic status() omits it, so ask explicitly for this zone's state.
-        command = OWNSoundCommand.parse(f"*#16*{self._where}*5##")
-        if command is not None:
-            await self._gateway_handler.send_status_request(command)
+        for cmd in self._cmd_status_requests():
+            await self._gateway_handler.send_status_request(cmd)
 
     def _stamp_wake_echo_when_written(self, written: Any, gen: int | None = None) -> None:
         """Start the echo window when the OFF is written, not when it is queued.
@@ -1275,8 +1534,71 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         window = _WAKE_ECHO_PENDING_CAP if self._wake_off_pending else _WAKE_ECHO_WINDOW
         return time.monotonic() - sent < window
 
+    def _arm_fallback_area_echo(self) -> int | None:
+        """Open a short self-echo window when WHO=22 power-on uses placeholder area 1."""
+        if not self._uses_who22_fallback_area():
+            return None
+        self._fallback_area_gen += 1
+        self._fallback_area_sent_at = time.monotonic()
+        self._fallback_area_pending = True
+        return self._fallback_area_gen
+
+    def _clear_fallback_area_echo(self, gen: int) -> None:
+        """Invalidate the fallback area-1 turn-on echo window if ``gen`` is still current."""
+        if self._fallback_area_gen != gen:
+            return
+        self._fallback_area_gen += 1
+        self._fallback_area_pending = False
+        self._fallback_area_sent_at = None
+
+    def _stamp_fallback_area_echo_when_written(
+        self, written: Any, gen: int | None
+    ) -> None:
+        """Anchor the fallback area-1 echo window when the ON frame is written, or clear on failure."""
+        if gen is None:
+            return
+        if not isinstance(written, asyncio.Future):
+            if self._fallback_area_gen == gen:
+                self._fallback_area_pending = False
+                self._fallback_area_sent_at = time.monotonic()
+            return
+
+        def _on_written(fut: asyncio.Future[float]) -> None:
+            if self._fallback_area_gen != gen:
+                return
+            self._fallback_area_pending = False
+            if (
+                fut.cancelled()
+                or fut.exception() is not None
+                or getattr(fut, "_not_written", False)
+                or getattr(fut, "_gateway_nack", False)
+                or getattr(fut, "_no_answer", False)
+            ):
+                self._fallback_area_sent_at = None
+            else:
+                self._fallback_area_sent_at = fut.result()
+
+        written.add_done_callback(_on_written)
+
+    def _is_fallback_area_echo(
+        self, message: OWNSoundEvent | OWNSoundDiffusionEvent
+    ) -> bool:
+        """Return ``True`` when ``message`` is our own area-1 fallback turn-on echo."""
+        sent = self._fallback_area_sent_at
+        if sent is None:
+            return False
+        window = (
+            _WAKE_ECHO_PENDING_CAP
+            if self._fallback_area_pending
+            else _WAKE_ECHO_WINDOW
+        )
+        if time.monotonic() - sent >= window:
+            return False
+        what = getattr(message, "what", getattr(message, "_what", None))
+        return what == 1 and getattr(message, "output_area", None) == 1
+
     @callback
-    def handle_event(self, message: OWNSoundEvent) -> None:
+    def handle_event(self, message: OWNSoundEvent | OWNSoundDiffusionEvent) -> None:
         """Handle incoming state updates directly from the bus."""
         # `where`, not `zone`: the frame's own address, in every OWNd version.
         zone_str = message.where or ""
@@ -1285,6 +1607,37 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
             # nothing about this zone: acting on it would turn zones on that
             # were never addressed.
             return
+        # Learn dynamic WHO=22 matrix output area (1..9) from zone-addressed
+        # frames (WHAT 1/2/0/34 output_area, WHAT 35 matrix_area) for 2-channel
+        # F441 and area-0 (3#0#P) installations; ignore broadcast area 0 and
+        # frames arriving while an announcement is mutating the matrix.
+        if (
+            self._uses_who22_commands()
+            and not self._announcing
+            and str(getattr(message, "who", "")) == "22"
+            and getattr(message, "target_type", None) not in ("source", "all_sources")
+            and not self._is_fallback_area_echo(message)
+            and who22_event_zone(message) in (None, self._where)
+        ):
+            learned_area = getattr(message, "output_area", None)
+            if not (
+                isinstance(learned_area, int)
+                and not isinstance(learned_area, bool)
+                and 1 <= learned_area <= 9
+            ):
+                learned_area = getattr(message, "matrix_area", None)
+            if (
+                isinstance(learned_area, int)
+                and not isinstance(learned_area, bool)
+                and 1 <= learned_area <= 9
+            ):
+                old_env = self._matrix_environment()
+                self._who22_output_area = learned_area
+                new_env = self._matrix_environment()
+                if new_env != old_env:
+                    self._confirmed_hw_source = None
+                    if (pool := self._get_pool()) is not None:
+                        pool.update_zone_environment(self.entity_id, new_env)
         # Parse matrix routing events (e.g. 121 -> route the amplifiers of
         # environment 2 to source 1). These come from wall panels or
         # scenarios.
@@ -1294,10 +1647,14 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         # that was just turned OFF would be resurrected as a ghost "On" entity
         # whenever a different zone turns on.
         trigger_auto_join = False
-        routing = parse_routing_address(zone_str) or parse_who22_routing(message)
+        routing = (
+            parse_routing_address(zone_str)
+            or parse_who22_zone_routing(message)
+            or parse_who22_routing(message)
+        )
         if routing is not None:
             source_num, environment = routing
-            if zone_environment(self._where) != environment:
+            if self._matrix_environment() != environment or self._announcing:
                 pass
             elif 1 <= source_num <= CONF_SOURCE_SLOTS:
                 self._evict_env_routing_recent(environment, keep_source=source_num)
@@ -1360,6 +1717,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                     not dropping
                     and not self._turning_off
                     and not self._dropping_decoder
+                    and not self._announcing
                     and self._attr_state == MediaPlayerState.ON
                     and previous_source != source_num
                 ):
@@ -1393,9 +1751,20 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                 self._parked = False
                 self._selected_source_while_off = None
                 self._attr_state = MediaPlayerState.ON
-                physical_activation = not self._turning_off and (
-                    is_volume_rocker_up(message)
-                    or (was_status_seen and was_off_or_parked and not self._is_wake_echo())
+                is_who22_status_reply = (
+                    str(getattr(message, "who", "")) == "22"
+                    and getattr(message, "dimension", None) == 12
+                )
+                is_fallback_echo = self._is_fallback_area_echo(message)
+                physical_activation = (
+                    not self._turning_off
+                    and not self._announcing
+                    and not is_who22_status_reply
+                    and not is_fallback_echo
+                    and (
+                        is_volume_rocker_up(message)
+                        or (was_status_seen and was_off_or_parked and not self._is_wake_echo())
+                    )
                 )
                 if physical_activation:
                     pool = self._get_pool()
@@ -1438,7 +1807,14 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                     or pool.get_leader(self.entity_id) is not None
                     or pool.is_leader(self.entity_id)
                 )
-                if not self._turning_off and (not was_off_idle or has_pool_state):
+                if self._announcing:
+                    self._parked = False
+                    self._wake_pending = False
+                    self._announce_hold_state = None
+                    runtime = self._runtime_data
+                    if runtime is not None and runtime.announcement_coordinator is not None:
+                        runtime.announcement_coordinator.record_external_off(self.entity_id)
+                elif not self._turning_off and (not was_off_idle or has_pool_state):
                     self.hass.async_create_task(self._async_handle_turn_off(from_bus=True))
 
         volume = getattr(message, "volume", None)

@@ -21,10 +21,10 @@ Legend: ✅ supported · 👁️ read-only · ⚙️ via a service, not an entit
 | 13 | Gateway management | — | ⚙️ | Clock sync (`myhome.sync_time`), firmware / model / identity for the device registry and diagnostics. |
 | 14 | Actuator lock | `button` | ✅ | Lock / unlock buttons on every light, switch and cover device. |
 | 15 | CEN scenario pushbuttons | device triggers | ✅ | Short / long press and short / long release (buttons `00..31`), `myhome_cen_event`. |
-| 16 | Sound system | `media_player`, `number`, `button` | ✅ | F441 / F441M matrices, F500 / F500N FM radio tuners, streaming proxy for network decoders. |
+| 16 | Sound system | `media_player`, `number`, `button` | ✅ | F441 / F441M matrices, F500 / F500N FM radio tuners, streaming proxy for network decoders, native audio announcements (`MEDIA_ANNOUNCE` & `myhome.announce`). |
 | 17 | Scenario programmer (scenes) | — | 👁️ | Fires `myhome_scene_event` on scene start/stop/enable/disable; no entity is created. |
 | 18 | Energy management | `sensor`, `binary_sensor`, `button` | ✅ | Instantaneous active power (W), total / daily / monthly energy counters (Wh), and F522 / F523 load-control actuator Dimension 71 status (`binary_sensor`) + Enable / Force / End-force buttons (`71#0`..`763#0`). |
-| 22 | Sound diffusion (audio matrix & FM tuner) | `media_player`, `number`, `button` | ✅ | F500 / F500N FM tuner control and telemetry (`5#2#S` / `2#S`) on dual-stack gateways (including `H/L4684` FW ≥ `6.0.0`) and `WHO 22`-only gateways (`MyHomeServer1`, `F461`), plus active-source area routing (`4#<area>`) on dual-stack plants (room amplifier discovery and zone commands require `WHO 16`). |
+| 22 | Sound diffusion (audio matrix & FM tuner) | `media_player`, `number`, `button` | ✅ | Full room amplifier zone discovery (`3#A#P` / `5#3#A#P`), power, volume, 2-frame immediate-ACK matrix routing, Dynamic Proxy streaming, speaker groups, and native announcements (`MEDIA_ANNOUNCE` & `myhome.announce`) on `WHO 22`-only gateways (`MyHomeServer1`, `F461`, `3488`; stock `F460` blocks `WHO 22` over LAN via `BlockWho`, localhost `127.0.0.1` only), F500 / F500N FM tuner control and telemetry (`5#2#S` / `2#S`) across `WHO 22`-only and dual-stack gateways, plus active-source area routing (`4#<area>`) on dual-stack plants. |
 | 24 | Lighting management (commercial) | — | ❌ | BMNE500 / BMview controllers; not implemented. |
 | 25 | CEN+ pushbuttons and dry contacts | device triggers, `binary_sensor`, `switch` | ✅ | Short / long press, hold repeat, release, rotary dials (`myhome_cenplus_event`), Scenario Plus actions `WHAT = 11..15` (`myhome_scenario_plus_event` + `CEN+ Scenario Plus Control` devices), F482 / 3477 dry contacts, and per-device **Invert state** configuration switches. |
 
@@ -136,11 +136,12 @@ Legend: ✅ supported · 👁️ read-only · ⚙️ via a service, not an entit
 
 | Function | Status | Notes |
 | :--- | :---: | :--- |
-| On / off, volume, mute, source 1–4 | ✅ | Per zone / amplifier. |
+| On / off, volume, mute, source 1–4 | ✅ | Per zone / amplifier (`WHO 16` on `WHO 16` / dual-stack gateways; native `WHO 22` `3#A#P` commands and 2-frame matrix routing on `WHO 22`-only gateways `MyHomeServer1`, `F461`, `3488`; stock `F460` blocks `WHO 22` over LAN via `BlockWho`). |
 | FM radio tuner sources (F500 / F500N) | ✅ | Power on/off, stored presets (`Station 1`–`5` by default, dynamically expanding up to `Station 1`–`15` on `WHO 22`), RDS programme text, custom `tuner_pictures` (`MHz=URL`), Media Browser (`BROWSE_MEDIA`), direct frequency tuning (`myhome.tuner_set_frequency` / `play_media`), hardware seek (`myhome.tuner_seek_up` / `tuner_seek_down`), and preset storage (`myhome.tuner_store_station`). |
-| Streaming (play, pause, next, previous) | ✅ | Only when decoders are mapped in the options flow: the zone becomes a Music Assistant / Spotify target and routes the matrix to a free decoder. |
+| Streaming (play, pause, next, previous) | ✅ | Only when decoders are mapped in the options flow: the zone becomes a Music Assistant / Spotify target and routes the matrix (`WHO 16` or `WHO 22`) to a free decoder. |
 | Media metadata | 👁️ | Mirrored from the decoder while a stream is active, or decoded from live FM RDS on tuner sources. |
-| Speaker groups | ✅ | Home Assistant `join` / `unjoin`, optional `auto_join_streaming`, and Music Assistant sync groups: rooms of a group share one decoder and one source (Environment `0` zones `01`–`09` omit `GROUPING`). See [Multi-Room Audio Grouping](media_player.md#multi-room-audio-grouping-music-assistant-home-assistant). |
+| Speaker groups | ✅ | Home Assistant `join` / `unjoin`, optional `auto_join_streaming`, and Music Assistant sync groups: rooms of a group share one decoder and one source (Environment `0` zones `01`–`09` omit `GROUPING` unless an explicit `WHO 22` `output_area` `1`–`9` is known/configured). See [Multi-Room Audio Grouping](media_player.md#multi-room-audio-grouping-music-assistant-home-assistant). |
+| Audio announcements (`MEDIA_ANNOUNCE` & `myhome.announce`) | ✅ | Available on both `WHO 16` and `WHO 22`-only room zones once at least one streaming decoder is mapped in Options: supports standard `play_media(..., announce=True)` (with 50 ms `tts.speak` multi-zone coalescing and active group-leader expansion) and `myhome.announce` (optional `ffmpeg` single-stream chime + `lead_in_ms` merge, Music Assistant `sync_group` zero-dissolution pause/resume, and atomic hardware/volume/group restore). See [Native Announcements & Intercom](media_player.md#native-announcements-intercom). |
 
 ### Device triggers (WHO 15 / 25)
 
@@ -157,7 +158,7 @@ Buttons `0`–`31` (`button_0`..`button_31`) per device for both CEN and CEN+; e
 
 ## Services
 
-All services are documented in the [Services Reference](services.md): `send_message`, `turn_on_timed`, `sync_time`, `start_sending_instant_power`, `stop_sending_instant_power`, `sweep_bus`, `calibrate_cover`, `stop_cover_calibration`, `set_cover_travel_time`, `reset_cover_travel_time`, `tuner_seek_up`, `tuner_seek_down`, `tuner_set_frequency`, `tuner_store_station`, `send_scenario_plus_command`, `cancel_cover_request`, `acknowledge_cover_fault`.
+All services are documented in the [Services Reference](services.md): `send_message`, `turn_on_timed`, `sync_time`, `start_sending_instant_power`, `stop_sending_instant_power`, `sweep_bus`, `calibrate_cover`, `stop_cover_calibration`, `set_cover_travel_time`, `reset_cover_travel_time`, `tuner_seek_up`, `tuner_seek_down`, `tuner_set_frequency`, `tuner_store_station`, `send_scenario_plus_command`, `cancel_cover_request`, `acknowledge_cover_fault`, `start_bus_recording`, `stop_bus_recording`, `bus_recording_status`, `announce`.
 
 ## Diagnostics and tooling
 

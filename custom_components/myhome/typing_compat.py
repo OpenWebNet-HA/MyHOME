@@ -14,6 +14,7 @@ from typing import Any, cast
 
 import homeassistant.components.cover as _ha_cover
 import homeassistant.components.light as _ha_light
+import homeassistant.components.media_player as _ha_media_player
 import homeassistant.helpers.typing as _ha_typing
 from voluptuous import Schema
 
@@ -107,6 +108,37 @@ LIGHT_SERVICE_ARG_RGB_COLOR: str = _resolve_light_service_argument(
 )
 LIGHT_SERVICE_ARG_TRANSITION: str = _resolve_light_service_argument(
     _ha_light, "TRANSITION", "ATTR_TRANSITION"
+)
+
+
+def _resolve_media_player_service_argument(
+    media_player_module: Any,
+    enum_member: str,
+    legacy_attr: str,
+) -> str:
+    """Resolve a media player service argument key across Home Assistant core versions.
+
+    Home Assistant 2026.11 (``home-assistant/core#187458``, extended with
+    ``EXTRA`` in ``home-assistant/core#188746``) introduced
+    ``MediaPlayerServiceArgument`` and Home Assistant 2027.1
+    (``home-assistant/core#197730``) deprecated ``ATTR_MEDIA_ANNOUNCE`` and
+    ``ATTR_MEDIA_EXTRA`` (removal in 2028.2.0). Reading
+    ``vars(media_player_module)`` resolves ``MediaPlayerServiceArgument`` on
+    2026.11+/2027.1+ without invoking module ``__getattr__`` deprecation
+    checks, while falling back cleanly to the legacy ``ATTR_MEDIA_*``
+    constant on 2026.8..2026.10.
+    """
+    enum_cls = vars(media_player_module).get("MediaPlayerServiceArgument")
+    if enum_cls is not None and hasattr(enum_cls, enum_member):
+        return cast("str", getattr(enum_cls, enum_member))
+    return cast("str", getattr(media_player_module, legacy_attr))
+
+
+MEDIA_PLAYER_SERVICE_ARG_ANNOUNCE: str = _resolve_media_player_service_argument(
+    _ha_media_player, "ANNOUNCE", "ATTR_MEDIA_ANNOUNCE"
+)
+MEDIA_PLAYER_SERVICE_ARG_EXTRA: str = _resolve_media_player_service_argument(
+    _ha_media_player, "EXTRA", "ATTR_MEDIA_EXTRA"
 )
 
 

@@ -85,7 +85,15 @@ from .const import (
 )
 from .data import get_runtime_data
 from .myhome_device import MyHOMEEntity
-from .topology import defined_callable, effective_peer_profile
+from .topology import (
+    defined_callable,
+    delegated_away_whos,
+    effective_peer_profile,
+    entry_firmware,
+    entry_for_mac,
+    entry_model,
+    gateway_supported_whos,
+)
 from .tuner_decode import FM_MAX_KHZ, FM_MIN_KHZ, decode_who22_tuner, rds_text
 
 if TYPE_CHECKING:
@@ -97,6 +105,7 @@ __all__ = [
     "FM_MAX_KHZ",
     "FM_MIN_KHZ",
     "MyHOMESoundSource",
+    "is_who_remote_blocked",
     "parse_station_slot",
     "rds_text",
     "source_address",
@@ -105,6 +114,7 @@ __all__ = [
     "uses_who22_commands",
     "who22_source_id",
     "who22_tuner_listener",
+    "who22_zones_enabled",
 ]
 
 
@@ -155,6 +165,79 @@ def uses_who22_commands(gateway: Any) -> bool:
     if isinstance(supported_who, (tuple, list, set, frozenset)):
         return 16 not in supported_who and 22 in supported_who
     return False
+
+
+def is_who_remote_blocked(gateway: Any, who: int) -> bool:
+    """Return True when ``who`` is blocked by the gateway's remote LAN ``BlockWho``."""
+    profile = effective_peer_profile(gateway)
+    remote_blocked = getattr(profile, "remote_blocked_who", ())
+    if not isinstance(remote_blocked, (tuple, list, set, frozenset)) or who not in remote_blocked:
+        return False
+    is_remote = defined_callable(gateway, "_is_remote_tcp")
+    return is_remote() is True if is_remote is not None else False
+
+
+def _follower_bus_has_who16_owner(gateway: Any) -> bool:
+    """Return True when ``gateway`` is a shared-bus follower on a bus that owns WHO=16.
+
+    When the primary gateway (or another delegated secondary on the same shared
+    bus) already owns WHO=16 audio, a WHO=22-only follower must not run
+    parallel WHO=22 room-zone discovery or polling alongside it.
+    """
+    if getattr(gateway, "is_follower", False) is not True:
+        return False
+    get_primary = defined_callable(gateway, "_get_primary_gateway")
+    primary_gw = get_primary() if get_primary is not None else None
+    if primary_gw is not None:
+        delegated_away = getattr(primary_gw, "delegated_away_whos", None)
+        if isinstance(delegated_away, (set, frozenset, list, tuple)) and 16 in delegated_away:
+            return True
+        supports_16 = defined_callable(
+            primary_gw, "profile_supports_who_tx", "profile_supports_who"
+        )
+        return supports_16(16) is True if supports_16 is not None else False
+    hass = getattr(gateway, "hass", None)
+    primary_mac = getattr(gateway, "primary_gateway_mac", None)
+    if hass is None or not isinstance(primary_mac, str) or not primary_mac:
+        return False
+
+    if 16 in delegated_away_whos(hass, primary_mac):
+        return True
+    primary_entry = entry_for_mac(hass, primary_mac)
+    if primary_entry is None:
+        return False
+    return 16 in gateway_supported_whos(
+        entry_model(primary_entry), entry_firmware(primary_entry)
+    )
+
+
+def who22_zones_enabled(gateway: Any) -> bool:
+    """Return True when ``gateway`` should manage room audio zones via WHO=22.
+
+    True on WHO=22-only gateways whose active connection can receive and
+    transmit WHO=22 traffic (``MyHomeServer1``, ``3488``, ``F461``, and
+    loopback ``127.0.0.1`` ``F460``; excluded on remote LAN ``F460`` whose
+    stock ``cfg/openserver`` ``BlockWho`` drops WHO=22), unless sound
+    diffusion is delegated away to a shared-bus secondary
+    (``16 in delegated_away_whos`` or ``22 in delegated_away_whos``) or the
+    gateway is a shared-bus follower on a bus that already has a WHO=16
+    owner, preventing duplicate ``#22`` room zones alongside WHO=16 zones.
+    """
+    if not uses_who22_commands(gateway):
+        return False
+    supports_22 = defined_callable(
+        gateway, "profile_supports_who_tx", "profile_supports_who"
+    )
+    if supports_22 is None or supports_22(22) is not True:
+        return False
+    delegated_away = getattr(gateway, "delegated_away_whos", None)
+    if isinstance(delegated_away, (set, frozenset, list, tuple)) and (
+        16 in delegated_away or 22 in delegated_away
+    ):
+        return False
+    if _follower_bus_has_who16_owner(gateway):
+        return False
+    return True
 
 
 def _seek_who22(where: str, what: int) -> OWNSoundDiffusionCommand:
@@ -364,12 +447,22 @@ class MyHOMESoundSource(MyHOMEEntity, MediaPlayerEntity):
         else:
             await self._gateway_handler.send(OWNSoundCommand.turn_on(self._where))
 
-    def _evict_source_routing_recent(self) -> None:
+    def _evict_source_routing_recent(
+        self, *, clear_confirmed_hw_source: bool = False
+    ) -> None:
         """Drop this source's activation stamp from routing_recent when powered off."""
         entry = getattr(getattr(self, "platform", None), "config_entry", None)
         runtime = get_runtime_data(entry) if entry is not None else None
         if runtime is not None:
             runtime.routing_recent.pop(f"*16*3*{self._where}##", None)
+            if self._where.isdigit() and 101 <= int(self._where) <= 109:
+                src_num = int(self._where) - 100
+                for env in range(1, 10):
+                    runtime.routing_recent.pop(f"*22*1#4#{env}*2#{src_num}##", None)
+                if clear_confirmed_hw_source:
+                    for zone in list(runtime.media_players.values()):
+                        if getattr(zone, "_confirmed_hw_source", None) == src_num:
+                            zone._confirmed_hw_source = None
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Switch the source device to standby.
@@ -377,7 +470,7 @@ class MyHOMESoundSource(MyHOMEEntity, MediaPlayerEntity):
         Rooms listening to this input fall silent; the matrix routing is not
         changed, so they stay pointed at it.
         """
-        self._evict_source_routing_recent()
+        self._evict_source_routing_recent(clear_confirmed_hw_source=True)
         if self._uses_who22_commands():
             # Published power-off *22*0#<mmtype>#0*2#<sourceID>## (turn_off_atomic);
             # the bare *22*0*2#S## is refused by OWNd for the same crash reason.

@@ -348,7 +348,10 @@ def _registry_device_key(
                 if dev_id.endswith(suffix):
                     dev_id = dev_id[: -len(suffix)]
                     break
-    key_suffix = "#16" if reg_entry.domain == "media_player" else ""
+    if reg_entry.domain == "media_player":
+        key_suffix = "#22" if dev_id.endswith("#22") else "#16"
+    else:
+        key_suffix = ""
     addr = Address.from_device_id(dev_id, key_suffix)
     raw_who = who or _PLATFORM_DEFAULT_WHO.get(reg_entry.domain, "")
     clean_where = _canonical_match_where(reg_entry.domain, raw_who, addr.clean_where)
@@ -607,7 +610,7 @@ def _build_audio_diagnostics(
     entry: ConfigEntry,
     runtime: MyHOMERuntimeData | None,
 ) -> dict[str, Any]:
-    """Describe the WHO=16 sound system: zones, decoders, groups and what is parked.
+    """Describe the WHO=16 / WHO=22 sound system: zones, decoders, groups and what is parked.
 
     Rooms and decoders are user-named, so they never appear by entity id: a zone
     is ``zone_<WHERE>`` (its bus address) and a decoder is ``decoder_<slot>``,

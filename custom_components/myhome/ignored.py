@@ -9,7 +9,12 @@ if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
 
 from .const import CONF_IGNORED_ADDRESSES, CONF_WHERE, CONF_WHO
-from .where_grammar import canonical_contact_where, canonical_point_spelling, is_apl_address
+from .where_grammar import (
+    canonical_contact_where,
+    canonical_point_spelling,
+    is_apl_address,
+    parse_who22_zone_where,
+)
 
 _PAIR_PATTERN = re.compile(
     r"^(?:who\s*[:=]?\s*)?(\d+)\s*(?:[/:\-,]|\s+(?:where\s*[:=]?\s*)?)\s*(?:where\s*[:=]?\s*)?(#?[0-9A-Za-z#]+)$",
@@ -270,6 +275,11 @@ class IgnoredAddresses:
         if who == 22:
             # WHO=22 speaker addresses use ``3#<area>#<point>`` (e.g. ``3#4#1``), never F422 ``#4#II`` routing.
             base, sep, iface = where, "", ""
+            parsed_who22 = parse_who22_zone_where(base)
+            if parsed_who22 is not None:
+                return parsed_who22
+            if _is_ascii_digits(base) and len(base) == 2 and base != "00":
+                return base
         else:
             base, sep, iface = where.rpartition("#4#")
             if not sep or not base:

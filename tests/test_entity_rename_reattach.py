@@ -79,7 +79,9 @@ PLANT = f"""
 """
 
 
-def _entry(tmp_path, *, extra_options: dict | None = None) -> MockConfigEntry:
+def _entry(
+    tmp_path, *, extra_options: dict | None = None, gateway_name: str = "F461"
+) -> MockConfigEntry:
     (tmp_path / "myhome.yaml").write_text(PLANT, encoding="utf-8")
     options = {"file_path": str(tmp_path / "myhome.yaml")}
     if extra_options:
@@ -91,7 +93,7 @@ def _entry(tmp_path, *, extra_options: dict | None = None) -> MockConfigEntry:
             CONF_PORT: 20000,
             CONF_PASSWORD: "p",
             CONF_MAC: MAC,
-            "name": "F461",
+            "name": gateway_name,
         },
         options=options,
         unique_id=MAC,
@@ -277,6 +279,7 @@ async def test_rename_preserves_climate_companion_sensors_and_sound_source(
         extra_options={
             CONF_SOURCE_TUNER.format(1): True,
         },
+        gateway_name="F454",
     )
     await _setup_entry(hass, entry)
 
@@ -548,7 +551,7 @@ async def test_round_trip_rename_preserves_live_state_and_skips_redundant_polls(
             CONF_PORT: 20000,
             CONF_PASSWORD: "p",
             CONF_MAC: MAC,
-            "name": "F461",
+            "name": "F454",
         },
         options={
             "file_path": str(tmp_path / "myhome.yaml"),
@@ -901,7 +904,7 @@ async def test_media_player_rename_preserves_stream_and_group_and_removal_clears
             CONF_PORT: 20000,
             CONF_PASSWORD: "p",
             CONF_MAC: MAC,
-            "name": "F461",
+            "name": "F454",
         },
         options={
             "file_path": str(tmp_path / "myhome.yaml"),

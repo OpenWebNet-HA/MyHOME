@@ -24,12 +24,13 @@ from homeassistant.components.media_player.const import MediaPlayerEntityFeature
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
-from OWNd.message import OWNSoundCommand
+from OWNd.message import OWNCommand, OWNSoundCommand, OWNSoundDiffusionCommand
 
 from .data import MyHOMERuntimeData, get_runtime_data
 from .decoder_pool import DecoderPool
 from .media_player_routing import zone_environment
 from .myhome_device import MyHOMEEntity
+from .where_grammar import who22_speaker_address
 
 if TYPE_CHECKING:
     from .gateway import MyHOMEGatewayHandler
@@ -40,6 +41,7 @@ class ZoneBase(MyHOMEEntity, MediaPlayerEntity):
 
     # Audio zones are amplified speaker outputs of the SCS sound system.
     _attr_device_class = MediaPlayerDeviceClass.SPEAKER
+    _WHO22_MM_TYPE = 4  # Stereo multimedia type
 
     def __init__(
         self,
@@ -52,6 +54,8 @@ class ZoneBase(MyHOMEEntity, MediaPlayerEntity):
         manufacturer: str,
         model: str,
         gateway: MyHOMEGatewayHandler,
+        *,
+        output_area: int | None = None,
     ) -> None:
         """Initialise the MyHOME media player entity."""
         super().__init__(
@@ -74,6 +78,13 @@ class ZoneBase(MyHOMEEntity, MediaPlayerEntity):
         self._warned_sources: set[int] = set()
         self._attr_volume_level: float | None = None
         self._attr_is_volume_muted: bool = False
+        self._who22_output_area: int | None = (
+            output_area
+            if isinstance(output_area, int)
+            and not isinstance(output_area, bool)
+            and 1 <= output_area <= 9
+            else None
+        )
 
         # ── Proxy state ────────────────────────────────────────────────────
         self._active_decoder: str | None = None  # entity_id of the claimed decoder
@@ -85,6 +96,9 @@ class ZoneBase(MyHOMEEntity, MediaPlayerEntity):
         self._wake_off_sent_at: float | None = None  # monotonic time of the wake sequence's OFF
         self._wake_off_pending: bool = False  # True until wake OFF delivery future resolves
         self._wake_off_gen: int = 0  # generation counter invalidating stale wake OFF futures
+        self._fallback_area_sent_at: float | None = None  # monotonic time of area-1 fallback WHO=22 ON
+        self._fallback_area_pending: bool = False  # True until fallback ON delivery future resolves
+        self._fallback_area_gen: int = 0  # generation counter invalidating stale fallback ON futures
         self._dropping_decoder: bool = False  # guard flag — prevents overlapping source-change drops
         self._teardown_lock: asyncio.Lock = asyncio.Lock()  # serialises per-zone teardown & claim
         self._claim_gen: int = 0  # generation counter guarding failure release against reclaim
@@ -97,6 +111,8 @@ class ZoneBase(MyHOMEEntity, MediaPlayerEntity):
         self._auto_joining: bool = False  # guard flag — prevents overlapping auto-join runs
         self._bus_wake_seq: int = 0  # pool event seq of last physical bus wake/route while ON
         self._confirmed_hw_source: int | None = None  # last bus/route-confirmed matrix source while ON
+        self._announcing: bool = False  # guard flag — suspends anti-hiss/auto-join during announce
+        self._announce_hold_state: MediaPlayerState | None = None  # non-OFF hold for silenced zones
 
         # ── Base hardware features (always available) ──────────────────────
         self._attr_supported_features = (
@@ -119,17 +135,105 @@ class ZoneBase(MyHOMEEntity, MediaPlayerEntity):
         """Return the zone OpenWebNet address."""
         return self._where
 
+    def _uses_who22_commands(self) -> bool:
+        """Return True when this zone uses WHO=22 commands (MyHomeServer1, 3488, F461; loopback F460)."""
+        return self._who == "22"
+
+    def _uses_who22_fallback_area(self) -> bool:
+        """Return True when WHO=22 power-on falls back to placeholder output area 1."""
+        return (
+            self._uses_who22_commands()
+            and self._who22_output_area is None
+            and zone_environment(self._where) in (None, "0")
+        )
+
+    def _who22_speaker_addr(self) -> str:
+        """Return the WHO=22 speaker address ``3#A#P`` for this zone."""
+        return who22_speaker_address(self._where) or f"3#0#{self._where}"
+
+    def _who22_power_area(self) -> int:
+        """Return the output area (1..9) to carry in WHO=22 power-on commands."""
+        if self._who22_output_area is not None and 1 <= self._who22_output_area <= 9:
+            return self._who22_output_area
+        env = zone_environment(self._where)
+        if env is not None and env != "0":
+            return int(env)
+        return 1
+
     def _matrix_environment(self) -> str | None:
-        """Return the matrix output environment (``"1"``..``"9"``, or ``"0"``/``None``)."""
+        """Return the matrix output environment (``"1"``..``"9"``, or ``"0"``/``None``).
+
+        On WHO=22 plants, a 2-channel F441 or area-0 speaker (``3#0#P``) may
+        have an active matrix output area (learned from the bus or configured
+        via ``output_area``) that differs from the speaker's address area digit.
+        """
+        if (
+            self._uses_who22_commands()
+            and self._who22_output_area is not None
+            and 1 <= self._who22_output_area <= 9
+        ):
+            return str(self._who22_output_area)
         return zone_environment(self._where)
 
-    def _cmd_turn_off(self) -> OWNSoundCommand:
-        """Build the power-off command for this zone."""
+    def _cmd_turn_on(self) -> OWNSoundCommand | OWNSoundDiffusionCommand:
+        """Build the power-on command for this zone (WHO=16 or WHO=22)."""
+        if self._uses_who22_commands():
+            return OWNSoundDiffusionCommand.turn_on_with_source(
+                self._who22_speaker_addr(),
+                self._who22_power_area(),
+                self._WHO22_MM_TYPE,
+            )
+        return OWNSoundCommand.turn_on(self._where)
+
+    def _cmd_turn_off(self) -> OWNSoundCommand | OWNSoundDiffusionCommand:
+        """Build the power-off command for this zone (WHO=16 or WHO=22)."""
+        if self._uses_who22_commands():
+            return OWNSoundDiffusionCommand.turn_off_atomic(
+                self._who22_speaker_addr(),
+                self._WHO22_MM_TYPE,
+            )
         return OWNSoundCommand.turn_off(self._where)
 
-    def _cmd_request_volume(self) -> OWNSoundCommand:
+    def _cmd_set_volume(
+        self, hw_volume: int
+    ) -> OWNSoundCommand | OWNSoundDiffusionCommand:
+        """Build the absolute volume command (0..31) for this zone."""
+        if self._uses_who22_commands():
+            return OWNSoundDiffusionCommand.set_volume(
+                self._who22_speaker_addr(), hw_volume
+            )
+        return OWNSoundCommand.set_volume(self._where, hw_volume)
+
+    def _cmd_request_volume(self) -> OWNSoundCommand | OWNSoundDiffusionCommand:
         """Build the Dimension 1 volume status request command for this zone."""
+        if self._uses_who22_commands():
+            return OWNSoundDiffusionCommand.request_volume(self._who22_speaker_addr())
         return OWNSoundCommand(f"*#16*{self._where}*1##")
+
+    def _cmd_volume_up(self) -> OWNSoundCommand | OWNSoundDiffusionCommand:
+        """Build the volume-up (+1) command (explicit ``#1`` step on WHO=22)."""
+        if self._uses_who22_commands():
+            return OWNSoundDiffusionCommand(f"*22*3#1*{self._who22_speaker_addr()}##")
+        return OWNSoundCommand.volume_up(self._where)
+
+    def _cmd_volume_down(self) -> OWNSoundCommand | OWNSoundDiffusionCommand:
+        """Build the volume-down (-1) command (explicit ``#1`` step on WHO=22)."""
+        if self._uses_who22_commands():
+            return OWNSoundDiffusionCommand(f"*22*4#1*{self._who22_speaker_addr()}##")
+        return OWNSoundCommand.volume_down(self._where)
+
+    def _cmd_status_requests(self) -> tuple[OWNCommand, ...]:
+        """Build per-zone status poll command(s) for this zone."""
+        if self._uses_who22_commands():
+            addr = self._who22_speaker_addr()
+            return (
+                OWNSoundDiffusionCommand.request_device_state(addr),
+                OWNSoundDiffusionCommand.request_volume(addr),
+            )
+        # WHO=16 zone state uses the extended *5 status request. The library's
+        # generic status() omits it, so ask explicitly for this zone's state.
+        command = OWNSoundCommand.parse(f"*#16*{self._where}*5##")
+        return (command,) if command is not None else ()
 
     @property
     def _runtime_data(self) -> MyHOMERuntimeData | None:
@@ -175,6 +279,10 @@ class ZoneBase(MyHOMEEntity, MediaPlayerEntity):
         self._wake_off_gen += 1
         self._wake_off_pending = False
         self._wake_off_sent_at = None
+
+    def _is_announcing(self) -> bool:
+        """Return True while an announcement holds this zone (re-evaluated across awaits)."""
+        return self._announcing
 
     # ── Hooks implemented further up the chain ────────────────────────────────
     # A lower layer calls these; the layer that owns them sits above it, so they

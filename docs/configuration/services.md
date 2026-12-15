@@ -29,6 +29,7 @@ This document provides a comprehensive reference for all custom services registe
 | [`myhome.start_bus_recording`](#18-myhomestart_bus_recording) | Gateway | Starts a lossless, daily-rotated gzipped JSONL bus trace capture (myhome_bus_trace_v1) under myhome_traces/ using existing gateway sessions without opening extra sockets, preserving rapid repeats and command outcomes across Home Assistant restarts. |
 | [`myhome.stop_bus_recording`](#19-myhomestop_bus_recording) | Gateway | Stops an active lossless OpenWebNet bus trace recording, flushes remaining buffered frames to disk, and clears the auto-resume state file. |
 | [`myhome.bus_recording_status`](#20-myhomebus_recording_status) | Gateway | Returns the active or most recent lossless bus trace recording status, segment filenames, byte usage, and frame counters. |
+| [`myhome.announce`](#21-myhomeannounce) | `media_player` | Plays a TTS message or audio clip across one or more MyHOME audio zones, optionally prepending a chime merged into a single gapless stream, then atomically restores prior amplifier power, matrix sources, volumes, and groups. |
 <!-- SERVICES_TABLE_END -->
 
 ---
@@ -162,7 +163,7 @@ target:
 Actively queries status across all configured subsystems (lighting, automation, thermoregulation, and gateway diagnostics). It is used to refresh entity states and populate the in-band **Bus Monitor** with fresh data for troubleshooting. Interactive calls require a Home Assistant **administrator** account (non-administrator users receive `Unauthorized`; automations and system calls without a user context remain allowed).
 
 > [!NOTE]
-> With the default `force: false` the service sends the same general requests as the startup sweep, so on the gateways whose firmware drops or misroutes `*#4*0##` (3488, F450, F453, F453AV, F454, F455, F459, F460, F461, H4684, MH200, MH200N, MH201, MH202 and MyHomeServer1) it sends **no WHO 4 frame at all**: the general request is left out and the service triggers no per-zone `*#4*<WHERE>##` or `*#4*<WHERE>*0##` poll (those belong to the climate entities' own polling, see [climate](climate.md)). `*#16*0*5##` is left out the same way on 3488, F450, F459, F460, F461, MH202 and MyHomeServer1. On WHO 18 energy gateways it queries `Dimension 51` and `Dimension 113` on `51`..`59` and `71#0`..`79#0`, plus `Dimension 71` load-control actuator status on `71#0`..`79#0` when the gateway supports WHO 18 actuator commands (omitted on F450, F453, H4684 and MH200 unless `force: true`; actuators at `710#0`..`763#0` discover passively from bus events or poll directly when declared in `myhome.yaml`). With `force: true` the requests are sent, and the firmware still drops unsupported frames before they reach the bus (a NACK on the command session, nothing on the event session).
+> With the default `force: false` the service sends the same general requests as the startup sweep, so on the gateways whose firmware drops or misroutes `*#4*0##` (3488, F450, F453, F453AV, F454, F455, F459, F460, F461, H4684, MH200, MH200N, MH201, MH202 and MyHomeServer1) it sends **no WHO 4 frame at all**: the general request is left out and the service triggers no per-zone `*#4*<WHERE>##` or `*#4*<WHERE>*0##` poll (those belong to the climate entities' own polling, see [climate](climate.md)). `*#16*0*5##` is left out the same way on 3488, F450, F459, F460, F461, MH202 and MyHomeServer1; on `WHO = 22`-only gateways (`MyHomeServer1`, `F461`, `3488`, plus loopback `127.0.0.1` `F460` — remote LAN `F460` skips `WHO = 22` because stock `BlockWho` rejects it), `myhome.sweep_bus` instead sends the `WHO = 22` general sound status and volume polls (`*#22*5#3#0#0*12##` and `*#22*5#3#0#0*1##`, unless `WHO = 16` or `WHO = 22` is delegated away on a shared bus). On WHO 18 energy gateways it queries `Dimension 51` and `Dimension 113` on `51`..`59` and `71#0`..`79#0`, plus `Dimension 71` load-control actuator status on `71#0`..`79#0` when the gateway supports WHO 18 actuator commands (omitted on F450, F453, H4684 and MH200 unless `force: true`; actuators at `710#0`..`763#0` discover passively from bus events or poll directly when declared in `myhome.yaml`). With `force: true` the requests (including `WHO = 22` general sound polls) are sent, and any unsupported general frames are still dropped by the gateway firmware before they reach the bus (a NACK on the command session, nothing on the event session).
 
 ### Fields
 | Parameter | Type | Required | Description | Example |
@@ -467,4 +468,55 @@ Returns the runtime status of the lossless bus trace recorder (`SupportsResponse
 ```yaml
 action: myhome.bus_recording_status
 response_variable: trace_status
+```
+
+---
+
+## 21. `myhome.announce`
+
+Plays a text-to-speech (`message`) or audio clip (`media_content_id`) announcement across one or more MyHOME `WHO = 16` or `WHO = 22` room amplifier zones (using native `WHO = 16` commands on `WHO = 16` / dual-stack gateways, and immediate-ACK `WHO = 22` power, volume, and 2-frame matrix routing commands on `WHO = 22`-only gateways such as `MyHomeServer1`, `F461`, and `3488`; stock `F460` blocks `WHO = 22` over LAN via `BlockWho`), optionally prepending a chime (`pre_announce_url`) and leading DAC wake-up silence (`lead_in_ms`) merged into a single gapless MP3 stream, then atomically restores prior amplifier power states, matrix source routing, hardware volumes (including previously-OFF rooms), and `DecoderPool` groups.
+
+Announcements on each gateway are serialized by a per-gateway `AnnouncementCoordinator` with a bounded FIFO queue (up to `5` pending announcements; exceeding the queue raises `announce_queue_full`). Before starting playback on the backend decoder, the coordinator suspends anti-hiss auto-off and auto-join timers, pauses any active owning Music Assistant player or `sync_group` without reporting `off` (preventing `sync_group` dissolution), silences any non-targeted ON rooms on the decoder's source, runs media preparation, IP decoder waking, and SCS bus framing concurrently (skipping redundant routing on bus-confirmed environments and querying unknown target volumes best-effort before applying `volume`), awaits deterministic SCS bus delivery (`written` futures) with smart relay-settle overlap, and guarantees silent-first restore (`Volume → Power OFF → Matrix Routing → Wake active silenced listeners`, never waking parked, paused, or stray silent rooms back ON) in a `finally` block even on error or cancellation.
+
+> [!NOTE]
+> - **Source Selection (`message` XOR `media_content_id`)**: Provide **either** `message` **or** `media_content_id`, never both and never neither (`announce_invalid_source`).
+> - **Target Filtering & Multi-Gateway Support**: Any Home Assistant target (`entity_id`, `area_id`, `device_id`, `floor_id`, `label_id`) is supported. `MyHOMESoundSource` FM tuner entities are automatically skipped when mixed with room amplifier zones; if zero valid room zones remain, the action raises `ServiceValidationError` (`announce_no_target_zones`). Targets spanning multiple gateways run concurrently per gateway.
+> - **Decoder Prerequisite**: At least one streaming decoder must be configured in the gateway's integration Options (**Configure → Decoders**); otherwise the action raises `ServiceValidationError` (`announce_no_decoders`).
+> - **Single-Stream `ffmpeg` Merge**: When `pre_announce_url` is provided (or `lead_in_ms > 0` during merging), the integration merges the silence pad, optional chime, and speech into a single 192 kbps stereo MP3 served over an ephemeral cryptographic token URL (`/api/myhome/announce/<token>.mp3`). If `ffmpeg` is not available on the host, the integration logs a warning and falls back to sequential playback.
+> - **Music Assistant Sync Groups**: Because Music Assistant Sync Groups bypass HA's native `announce=True` route, call `myhome.announce` (or `tts.speak` / `media_player.play_media(..., announce=True)`) directly against your MyHOME room targets for multi-room native chime/TTS announcements with full snapshot/restore. See [Music Assistant Announcement Behavior & Recommended Settings](media_player.md#music-assistant-announcement-behavior-recommended-settings).
+
+### Fields
+| Parameter | Type | Required | Description | Example |
+| :--- | :---: | :---: | :--- | :--- |
+| `entity_id` | target | **Yes** | One or more MyHOME `media_player` room amplifier entities (also accepts `area_id`, `device_id`, `floor_id`, or `label_id`). | `media_player.living_room_sound` |
+| `message` | string | No* | Text to synthesize via Home Assistant text-to-speech (mutually exclusive with `media_content_id`). | `"Dinner is ready!"` |
+| `tts_entity` | entity id | No | Target `tts.*` entity used to synthesize `message` (required when `message` is set and no default TTS engine is configured). | `tts.piper` |
+| `language` | string | No | Optional language override passed to the TTS engine (e.g. `en-US`, `nl-NL`, `fr-FR`, `it-IT`). | `"en-US"` |
+| `tts_options` | mapping | No | Optional engine-specific TTS options dictionary (for example a voice name). | `{"voice": "en_US-lessac-medium"}` |
+| `media_content_id` | string | No* | Audio URL, `/local/...` path, or `media-source://` URI to play (mutually exclusive with `message`). | `"media-source://media_source/local/alerts/doorbell.mp3"` |
+| `media_content_type` | string | No | Media MIME or Home Assistant content type for `media_content_id` (default `music`). | `"music"` |
+| `pre_announce_url` | string | No | Optional chime URL, `/local/...` path, or `media-source://` URI merged ahead of the announcement into a single gapless stream. | `"/local/sounds/chime.mp3"` |
+| `volume` | float | No | Temporary amplifier volume (`0.0`–`1.0`) applied to targeted zones during the announcement. | `0.65` |
+| `restore` | boolean | No | Restore pre-announcement amplifier power, matrix sources, volumes, and groups after playback (default `true`). | `true` |
+| `lead_in_ms` | integer | No | Optional leading silence (`0`–`2000` ms; automatic `500` ms warm / `1800` ms cold when omitted) prepended before the chime/speech when merging audio so Cast/network DAC output unmute never clips the opening of the announcement. | `500` |
+| `timeout` | float | No | Maximum seconds to wait for announcement playback to finish before restoring hardware state (`5`–`300` s, default `60` s). | `60` |
+
+\* Exactly one of `message` or `media_content_id` must be provided.
+
+### Example YAML Call
+```yaml
+action: myhome.announce
+target:
+  entity_id:
+    - media_player.living_room_sound
+    - media_player.kitchen_sound
+data:
+  message: "Dinner is ready!"
+  tts_entity: tts.piper
+  language: "en-US"
+  pre_announce_url: "/local/sounds/chime.mp3"
+  volume: 0.65
+  lead_in_ms: 500
+  restore: true
+  timeout: 60
 ```

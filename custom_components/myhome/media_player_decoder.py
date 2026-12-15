@@ -286,6 +286,8 @@ class ZoneDecoderLayer(ZoneSourceLayer):
         Args:
             service: HA service name e.g. ``"media_pause"``.
         """
+        if self._announcing:
+            return
         pool = self._get_pool()
         if pool:
             leader_id = pool.get_leader(self.entity_id)
@@ -299,7 +301,7 @@ class ZoneDecoderLayer(ZoneSourceLayer):
                 return
 
         eff_dec = self._effective_decoder
-        if eff_dec:
+        if eff_dec and not (pool is not None and pool.is_borrowed(eff_dec)):
             if service == "media_stop":
                 await self._async_stop_decoder(eff_dec)
                 return
@@ -338,6 +340,8 @@ class ZoneDecoderLayer(ZoneSourceLayer):
         decoder.  A directly claimed decoder also mirrors IDLE.  The zone's
         own ON/OFF state (from BTicino hardware events) is used as the fallback.
         """
+        if self._announce_hold_state is not None:
+            return self._announce_hold_state
         if self._attr_state == MediaPlayerState.OFF:
             # A parked room has its amplifier off but its group intact. Music
             # Assistant dissolves a group whose leader reports "off", so a
@@ -370,8 +374,14 @@ class ZoneDecoderLayer(ZoneSourceLayer):
         return MediaPlayerState.IDLE
 
     def _should_mirror_decoder_media(self) -> bool:
-        """Return True when decoder media attributes may be mirrored onto this zone."""
-        return self.state != MediaPlayerState.OFF
+        """Return True when decoder media attributes may be mirrored onto this zone.
+
+        Suppressed while an announcement owns the zone (``self._announcing``) so
+        ephemeral ``/api/myhome/announce/...`` clips are never misread by Music
+        Assistant as external playback takeover and never corrupt Flow Mode
+        timelines or artwork during announcements.
+        """
+        return not self._announcing and self.state != MediaPlayerState.OFF
 
     @property
     def media_content_id(self) -> str | None:
@@ -567,41 +577,42 @@ class ZoneDecoderLayer(ZoneSourceLayer):
         if event_entity != eff_dec and event_entity != companion:
             return
 
-        # Auto power-off when decoder stops playing (anti-hiss). Applies to the
-        # zone that owns the decoder and to any other room that is on and
-        # listening to its input (see _stray_decoder).
-        new_state = event.data.get("new_state")
-        if watched and new_state and event_entity:
-            target_dec = self._streaming_target(watched) or watched
-            if event_entity in (watched, target_dec):
-                old_state = event.data.get("old_state")
-                unchanged = old_state is not None and old_state.state == new_state.state
-                # A room without a claim only follows real transitions: an
-                # attribute update on an idle decoder (volume, position) must
-                # not switch off a room someone just turned on to start playing.
-                if not (unchanged and not self._active_decoder):
-                    effective_state = self._effective_pair_auto_off_state(
-                        watched, target_dec, event_entity, new_state.state
-                    )
-                    self._apply_decoder_state(effective_state, watched)
+        if not self._announcing:
+            # Auto power-off when decoder stops playing (anti-hiss). Applies to the
+            # zone that owns the decoder and to any other room that is on and
+            # listening to its input (see _stray_decoder).
+            new_state = event.data.get("new_state")
+            if watched and new_state and event_entity:
+                target_dec = self._streaming_target(watched) or watched
+                if event_entity in (watched, target_dec):
+                    old_state = event.data.get("old_state")
+                    unchanged = old_state is not None and old_state.state == new_state.state
+                    # A room without a claim only follows real transitions: an
+                    # attribute update on an idle decoder (volume, position) must
+                    # not switch off a room someone just turned on to start playing.
+                    if not (unchanged and not self._active_decoder):
+                        effective_state = self._effective_pair_auto_off_state(
+                            watched, target_dec, event_entity, new_state.state
+                        )
+                        self._apply_decoder_state(effective_state, watched)
 
-        if (
-            new_state
-            and new_state.state in _DECODER_PLAYING_STATES
-            and self._attr_state == MediaPlayerState.ON
-            and not self._active_decoder
-            and not self._parked
-            and not self._turning_off
-            and not self._dropping_decoder
-            and self._pending_off_task is None
-        ):
-            pool = self._get_pool()
             if (
-                pool is not None
-                and not pool.get_leader(self.entity_id)
-                and self._bus_wake_seq > pool.claim_seq(eff_dec)
+                new_state
+                and new_state.state in _DECODER_PLAYING_STATES
+                and self._attr_state == MediaPlayerState.ON
+                and not self._active_decoder
+                and not self._parked
+                and not self._turning_off
+                and not self._dropping_decoder
+                and self._pending_off_task is None
             ):
-                self.hass.async_create_task(self._async_auto_join_active_stream())
+                pool = self._get_pool()
+                if (
+                    pool is not None
+                    and not pool.get_leader(self.entity_id)
+                    and self._bus_wake_seq > pool.claim_seq(eff_dec)
+                ):
+                    self.hass.async_create_task(self._async_auto_join_active_stream())
 
         self.async_schedule_update_ha_state()
 
@@ -644,7 +655,12 @@ class ZoneDecoderLayer(ZoneSourceLayer):
         decoder (the room was moved to another input) or another delay (a
         pause turned into a stop, or the other way round) is replaced.
         """
-        if self._attr_state == MediaPlayerState.OFF or self._turning_off or self._dropping_decoder:
+        if (
+            self._attr_state == MediaPlayerState.OFF
+            or self._turning_off
+            or self._dropping_decoder
+            or self._announcing
+        ):
             return
         key = (delay, decoder_id)
         if self._auto_off_unsub:
@@ -661,6 +677,7 @@ class ZoneDecoderLayer(ZoneSourceLayer):
                 self._attr_state == MediaPlayerState.OFF
                 or self._turning_off
                 or self._dropping_decoder
+                or self._announcing
             ):
                 return
             if (self._active_decoder or self._stray_decoder()) != decoder_id:
