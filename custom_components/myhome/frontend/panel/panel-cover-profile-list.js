@@ -1,6 +1,6 @@
 /** Read-only shared-profile view. Saved settings and associations come from HA. */
 const asset = (name) => { const url = new URL(name, import.meta.url); url.search = new URL(import.meta.url).search; return url.href; };
-const [{ escapeHtml: esc, replacePreservingFocus }, model] = await Promise.all([
+const [{ escapeHtml: esc, replacePreservingFocus, normalizeLocale }, model] = await Promise.all([
   import(asset("panel-dom.js")), import(asset("panel-model.js")),
 ]);
 
@@ -113,7 +113,7 @@ export class CoverProfileList {
       const source = ["manual", "guided", "automatic"].includes(evidence?.source) ? evidence.source : "unknown";
       let date = t("profileDateUnknown");
       if (evidence?.recorded_at && !Number.isNaN(Date.parse(evidence.recorded_at))) {
-        try { date = new Intl.DateTimeFormat(hass.language || "en", { dateStyle: "medium", timeStyle: "short" }).format(new Date(evidence.recorded_at)); }
+        try { date = new Intl.DateTimeFormat(normalizeLocale(hass.language), { dateStyle: "medium", timeStyle: "short" }).format(new Date(evidence.recorded_at)); }
         catch { date = new Date(evidence.recorded_at).toISOString(); }
       }
       return `<div><strong>${esc(t(direction === "opening" ? "calStepOpening" : "calStepClosing"))}</strong>
@@ -122,15 +122,16 @@ export class CoverProfileList {
     }).join("")}</div>`;
   }
 
-  _follower({ id, cover, entity }) {
+  _follower({ id, cover, entity, disabled = false }) {
     const { t, hass, addressDetails } = this._context;
     if (!id || !cover) return `<li class="shared-profile-follower"><p class="muted">${esc(t("profileMissingCover"))}</p></li>`;
     const name = entity ? model.entityName(entity, hass) : cover.name;
     const personal = Object.keys(cover.overrides || {});
+    const isDisabled = Boolean(disabled || cover.disabled_by || entity?.disabled_by);
     return `<li class="shared-profile-follower"><div class="shared-profile-follower-head"><strong>${esc(name)}</strong>
       ${entity ? `<button type="button" data-action="cover-profile" data-id="${esc(id)}">${esc(t("profileManageCover"))}</button>` : ""}</div>
       ${entity ? addressDetails(entity) : `<p class="muted">${esc(id)}</p>`}
-      ${!cover.available ? `<span class="badge offline">${esc(t("unavailable"))}</span>` : ""}
+      ${isDisabled ? `<span class="badge">${esc(t("disabled"))}</span>` : !cover.available ? `<span class="badge offline">${esc(t("unavailable"))}</span>` : ""}
       ${personal.length ? `<p class="muted">${esc(t("profilePersonalDirections"))}: ${personal.map((direction) => esc(t(direction === "opening" ? "calStepOpening" : "calStepClosing"))).join(", ")}</p>` : ""}
       ${cover.pending ? `<p class="profile-pending">${esc(t("profilePending"))}</p>` : ""}
     </li>`;
@@ -143,12 +144,15 @@ export class CoverProfileList {
     const menuKey = JSON.stringify([entry.entry_id, profile.id, "menu"]);
     const id = `shared-profile-${encodeURIComponent(key)}`;
     const count = profile.assigned_to.length;
+    const disabledCount = followers.filter((item) => item.disabled).length;
+    const disabledLabel = disabledCount === 1 ? t("profileDisabledFollowerOne") : t("profileDisabledFollowers").replace("{count}", String(disabledCount));
     const capabilities = this._rows.get(entry.entry_id).data.capabilities;
     const toggle = (stateKey, targetId, label, icon = "mdi:chevron-down") => `<button type="button" class="ghost" data-action="toggle-shared-profile" data-profile-part="${stateKey === key ? "associations" : stateKey === detailsKey ? "details" : "menu"}" data-group="${esc(stateKey)}" aria-expanded="${this._expanded.has(stateKey)}" aria-controls="${esc(targetId)}"><span>${esc(label)}</span><ha-icon icon="${icon}" aria-hidden="true"></ha-icon></button>`;
     const action = (operation, label, icon = "") => `<button type="button" class="${operation === "assign" ? "primary" : operation === "edit" ? "icon-button" : "ghost"}" data-action="manage-profile" data-id="${esc(profile.id)}" data-operation="${operation}" data-entry="${esc(entry.entry_id)}" ${operation === "delete" && count ? `disabled title="${esc(t("profileDeleteHelp"))}"` : `title="${esc(label)}"`} aria-label="${esc(label)}">${icon ? `<ha-icon icon="${icon}" aria-hidden="true"></ha-icon>` : esc(label)}</button>`;
     return `<section class="device-group shared-profile-card" data-entry="${esc(entry.entry_id)}" data-profile="${esc(profile.id)}">
       <header class="shared-profile-heading"><strong class="device-name">${esc(profile.name)}</strong>
-        <span class="count">${count ? esc(usageLabel(count, t)) : esc(t("profileUnusedShort"))}</span></header>
+        <span class="count">${count ? esc(usageLabel(count, t)) : esc(t("profileUnusedShort"))}</span>
+        ${disabledCount ? `<span class="badge">${esc(disabledLabel)}</span>` : ""}</header>
       <div class="shared-profile-summary">
         <p class="profile-times-inline"><span><ha-icon icon="mdi:arrow-up" aria-hidden="true"></ha-icon><span class="muted">${esc(t("calStepOpening"))}</span> <strong>${esc(duration(profile.opening_time ?? profile.travel_time, hass.language))} s</strong></span>
           <span><ha-icon icon="mdi:arrow-down" aria-hidden="true"></ha-icon><span class="muted">${esc(t("calStepClosing"))}</span> <strong>${esc(duration(profile.closing_time ?? profile.travel_time, hass.language))} s</strong></span></p>
@@ -210,10 +214,11 @@ export class CoverProfileList {
         else if (!row.data) body = `<p class="muted" role="status">${esc(t("loading"))}</p>`;
         else {
           const cards = [...row.data.profiles].sort((a, b) => a.name.localeCompare(b.name)).map((profile) => {
-            const followers = profile.assigned_to.map((id) => ({ id,
-              cover: row.data.covers.find((cover) => cover.entity_id === id),
-              entity: inventory.entities.find((entity) => entity.entity_id === id && entity.entry_id === entry.entry_id),
-            }));
+            const followers = profile.assigned_to.map((id) => {
+              const cover = row.data.covers.find((item) => item.entity_id === id);
+              const entity = inventory.entities.find((item) => item.entity_id === id && item.entry_id === entry.entry_id);
+              return { id, cover, entity, disabled: Boolean(cover?.disabled_by || entity?.disabled_by) };
+            });
             return this._matches(profile, followers) ? this._card(entry, profile, followers) : "";
           }).join("");
           body = cards ? `<div class="device-groups">${cards}</div>` : `<p class="muted">${esc(t(row.data.profiles.length ? "noResults" : "profileListEmpty"))}</p>`;

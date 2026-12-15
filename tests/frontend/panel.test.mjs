@@ -328,7 +328,8 @@ test("home groups mixed sensor WHOs numerically and filters categories without l
   assert.equal(root.querySelector('[data-who="99"] h2').textContent, "WHO 99");
   assert.equal(root.querySelector('[data-who="__unknown__"] h2').textContent, "Senza categoria WHO");
   assert.equal(root.querySelectorAll(".item-card").length, 6);
-  assert.deepEqual([...root.querySelectorAll("#who-buttons button")].map((button) => button.dataset.who), groups());
+  assert.deepEqual([...root.querySelectorAll("#who-buttons button")].map((button) => button.dataset.who), ["all", ...groups()]);
+  assert.equal(root.querySelector('#who-buttons [data-who="all"]').getAttribute("aria-pressed"), "true");
   root.querySelector('#who-buttons [data-who="__unknown__"]').click();
   assert.deepEqual(groups(), ["__unknown__"]);
   root.querySelector('#who-buttons [data-who="99"]').click();
@@ -345,13 +346,14 @@ test("home groups mixed sensor WHOs numerically and filters categories without l
   assert.deepEqual(groups(), ["1"]);
 });
 
-test("category buttons and layout toggle preserve selection, focus, filters and browser preference", async () => {
+test("category buttons and All pill preserve selection, focus, filters and browser preference", async () => {
   const { panel, root, hass, data } = await mount();
-  const toggle = root.querySelector('[data-action="toggle-category-view"]');
+  const allPill = () => root.querySelector('#who-buttons [data-who="all"]');
   const groups = () => [...root.querySelectorAll(".who-group")].map((group) => group.dataset.who);
-  assert.equal(toggle.textContent, "Tutte le categorie WHO");
-  assert.equal(toggle.getAttribute("title"), "Mostra solo categoria");
-  assert.equal(toggle.getAttribute("aria-pressed"), "true");
+  assert.equal(root.querySelector('[data-action="toggle-category-view"]'), null);
+  assert.equal(allPill().querySelector(".who-label").textContent, "Tutte");
+  assert.equal(allPill().querySelector(".count").textContent, "2");
+  assert.equal(allPill().getAttribute("aria-pressed"), "true");
   assert.equal(root.querySelector('#who-buttons [data-who="1"] .who-label').textContent, "Luci · WHO 1");
   root.querySelector('[data-view="entities"]').click();
   const cen = root.querySelector('#who-buttons [data-who="25"]');
@@ -359,13 +361,15 @@ test("category buttons and layout toggle preserve selection, focus, filters and 
   cen.click();
   assert.deepEqual(groups(), ["25"]);
   assert.equal(root.activeElement.dataset.who, "25");
-  assert.equal(toggle.textContent, "Solo categoria");
-  assert.equal(toggle.getAttribute("title"), "Mostra tutto");
-  assert.equal(toggle.getAttribute("aria-pressed"), "false");
-  toggle.click();
+  assert.equal(allPill().getAttribute("aria-pressed"), "false");
+  assert.equal(root.querySelector('#who-buttons [data-who="25"]').getAttribute("aria-pressed"), "true");
+  allPill().focus();
+  allPill().click();
   assert.deepEqual(groups(), ["1", "25"]);
-  assert.equal(root.querySelector('#who-buttons [aria-pressed="true"]'), null);
-  toggle.click();
+  assert.equal(root.activeElement.dataset.who, "all");
+  assert.equal(allPill().getAttribute("aria-pressed"), "true");
+  assert.equal(root.querySelector('#who-buttons [data-who="25"]').getAttribute("aria-pressed"), "false");
+  root.querySelector('#who-buttons [data-who="25"]').click();
   assert.deepEqual(groups(), ["25"]);
 
   // Unrelated live updates must not change the user's chosen category.
@@ -374,8 +378,8 @@ test("category buttons and layout toggle preserve selection, focus, filters and 
   assert.deepEqual(groups(), ["25"]);
   change(root.getElementById("search"), "missing");
   assert.equal(root.querySelectorAll(".item-card").length, 0);
-  assert.equal(root.querySelectorAll("#who-buttons button").length, 2);
-  toggle.click();
+  assert.equal(root.querySelectorAll("#who-buttons button").length, 3);
+  allPill().click();
   assert.equal(root.getElementById("search").value, "missing");
   assert.equal(root.querySelectorAll(".item-card").length, 0);
   change(root.getElementById("search"), "");
@@ -387,7 +391,7 @@ test("category buttons and layout toggle preserve selection, focus, filters and 
   root.querySelector('[data-view="entities"]').click();
   assert.deepEqual(groups(), ["25"]);
   panel.hass = { ...hass, language: "en" };
-  assert.equal(root.querySelector('[data-action="toggle-category-view"]').textContent, "Selected category");
+  assert.equal(allPill().querySelector(".who-label").textContent, "All");
   assert.deepEqual(groups(), ["25"]);
 
   // Reopening the panel restores the preference if the category is available.
@@ -422,7 +426,7 @@ test("category navigation recovers from removed categories, empty inventories an
     data.entities = inventory().entities;
     await panel._refresh();
     assert.equal(root.getElementById("who-navigation").hidden, false);
-    root.querySelector('[data-action="toggle-category-view"]').click();
+    root.querySelector('#who-buttons [data-who="all"]').click();
     assert.equal(root.querySelectorAll(".device-group").length, 2);
   } finally {
     Object.defineProperty(window, "localStorage", storage);
@@ -900,6 +904,14 @@ test("native bus section ignores the legacy resource and isolates gateway subscr
   assert.equal(streams[0].stopped, true);
   assert.equal(streams[1].mac, "00:03:50:00:00:01");
   root.querySelector('[data-view="entities"]').click();
+  assert.equal(root.getElementById("monitor").hidden, true);
+  assert.equal(streams[1].stopped, false);
+  assert.ok(root.querySelector("myhome-panel-bus-monitor"));
+  root.querySelector('[data-view="bus"]').click();
+  assert.equal(root.getElementById("monitor").hidden, false);
+  assert.equal(streams.length, 2);
+  root.querySelector('[data-view="entities"]').click();
+  selectGateway(root, "two");
   assert.equal(streams[1].stopped, true);
   assert.equal(root.querySelector("myhome-panel-bus-monitor"), null);
 });
@@ -1840,4 +1852,74 @@ test("the calibration's styles are a stylesheet of their own, linked right after
   assert.deepEqual(links, PANEL_CSS_FILES, "the shell's first, then the calibration's: its rules come later in the cascade, as before");
   const { root } = await mount();
   assert.deepEqual([...root.querySelectorAll('link[rel="stylesheet"]')].map((link) => new URL(link.href).pathname.split("/").pop()), PANEL_CSS_FILES);
+});
+
+test("_entityGroup passes scoped gateways to _entityRow so _scope() stays O(1) per render", async () => {
+  const { panel, root } = await mount({
+    prepare: (data) => {
+      data.gateways[0].device_id = "gw-dev";
+      data.devices.push({ id: "gw-dev", entry_ids: ["one"], name: "F454 Gateway", area_id: null, who: null, is_gateway: true });
+      for (let i = 0; i < 20; i++) {
+        data.entities.push({
+          entity_id: `light.lamp_${i}`, entry_id: "one", domain: "light", who: "1",
+          address: { raw: `${i + 20}`, a: "2", pl: String(i % 10), interface: null },
+          name: `Lamp ${i}`, original_name: `Lamp ${i}`, device_id: "device-one", area_id: null, unique_id: `u-lamp-${i}`,
+        });
+      }
+      for (let i = 0; i < 5; i++) {
+        data.entities.push({
+          entity_id: `button.cfg_${i}`, entry_id: "one", domain: "button", who: "1",
+          entity_category: "config", address: { raw: `${i + 50}`, a: "5", pl: String(i), interface: null },
+          name: `Config ${i}`, original_name: `Config ${i}`, device_id: "device-one", area_id: null, unique_id: `u-btn-${i}`,
+        });
+      }
+      data.entities.push({
+        entity_id: "sensor.gw_uptime", entry_id: "one", domain: "sensor", who: null,
+        address: null, name: "Gateway uptime", original_name: "Gateway uptime",
+        device_id: "gw-dev", is_gateway: true, area_id: null, unique_id: "u-gw-uptime",
+      });
+    },
+  });
+
+  let scopeCalls = 0;
+  const originalScope = panel._scope.bind(panel);
+  panel._scope = () => {
+    scopeCalls += 1;
+    return originalScope();
+  };
+
+  panel._renderContent();
+  assert.equal(scopeCalls, 1, "_renderContent must call _scope() once, not once per entity row");
+  assert.equal(root.querySelectorAll(".entity-row").length, 27);
+
+  scopeCalls = 0;
+  panel._renderInventory();
+  assert.equal(scopeCalls, 2, "_renderInventory must call _scope() O(1) times regardless of entity count");
+
+  // Direct _entityRow() fallback still works if a caller omits gateways.
+  scopeCalls = 0;
+  const fallbackHtml = panel._entityRow(panel._data.entities[0], panel._data.devices[0], null, false, false);
+  assert.equal(scopeCalls, 1, "omitting gateways falls back safely to _scope().gateways");
+  assert.match(fallbackHtml, /data-entity="light\.sala"/);
+
+  // Passing gateways explicitly to _entityRow() avoids _scope() and still identifies gateway entities without address.
+  scopeCalls = 0;
+  const gwEntity = panel._data.entities.find((item) => item.entity_id === "sensor.gw_uptime");
+  const gwRowHtml = panel._entityRow(gwEntity, null, null, false, false, originalScope().gateways);
+  assert.equal(scopeCalls, 0);
+  assert.doesNotMatch(gwRowHtml, /class="address/);
+});
+
+test("manage-profile does not pass unused entityId to ProfileCatalogueEditor.open()", async () => {
+  const { panel, root } = await mountSharedProfiles();
+  let openedContext = null;
+  panel._catalogueEditor.open = (context) => { openedContext = context; };
+  root.querySelector('[data-action="cover-view"][data-id="profiles"]').click();
+  await tick();
+  root.querySelector('[data-profile-part="associations"]').click();
+  const editButton = root.querySelector('[data-operation="edit"]');
+  editButton.dataset.entity = "cover.shutter";
+  editButton.click();
+  assert.ok(openedContext);
+  assert.equal("entityId" in openedContext, false);
 });

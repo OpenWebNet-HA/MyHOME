@@ -199,6 +199,25 @@ export class BusMonitorView extends HTMLElement {
     this._localize();
   }
 
+  scrollToLatest() {
+    if (this._isPaused) return;
+    const container = this.shadowRoot?.getElementById("stream");
+    if (container) container.scrollTop = container.scrollHeight;
+  }
+
+  reconnect() {
+    if (this._disconnected || !this._hass) return false;
+    if (this._unsub || this._isSubscribing || this._connectionStatus !== "disconnected") return false;
+    if (this._retryTimeout) {
+      clearTimeout(this._retryTimeout);
+      this._timers.delete(this._retryTimeout);
+      this._retryTimeout = null;
+    }
+    this._retryDelay = 1000;
+    this._subscribeStream();
+    return true;
+  }
+
   _t(key, values) { return busText(this._language, key, values); }
 
   _label(key) { return `<span data-bus-text="${key}">${this._escapeHtml(this._t(key))}</span>`; }
@@ -690,13 +709,25 @@ export class BusMonitorView extends HTMLElement {
         :host {
           display: block;
           font-family: var(--ha-card-font-family, inherit);
+          --bus-surface: var(--ha-card-background, var(--card-background-color, #fff));
+          --bus-surface-secondary: var(--secondary-background-color, #eef2f5);
+          --bus-text: var(--primary-text-color, #212121);
+          --bus-text-secondary: var(--secondary-text-color, #727272);
+          --bus-divider: var(--divider-color, #e0e0e0);
+          --bus-success: var(--success-color, #43a047);
+          --bus-warning: var(--warning-color, #ffa600);
+          --bus-error: var(--error-color, #db4437);
+          --bus-success-ink: color-mix(in srgb, var(--bus-success) 58%, var(--bus-text));
+          --bus-warning-ink: color-mix(in srgb, var(--bus-warning) 42%, var(--bus-text));
+          --bus-error-ink: color-mix(in srgb, var(--bus-error) 62%, var(--bus-text));
         }
         ha-card {
           padding: 16px;
-          background: var(--ha-card-background, var(--card-background-color, #fff));
+          background: var(--bus-surface);
+          color: var(--bus-text);
           border-radius: var(--ha-card-border-radius, 12px);
           box-shadow: var(--ha-card-box-shadow, none);
-          border: var(--ha-card-border-width, 1px) solid var(--ha-card-border-color, var(--divider-color, #e0e0e0));
+          border: var(--ha-card-border-width, 1px) solid var(--ha-card-border-color, var(--bus-divider));
         }
         .header {
           display: flex;
@@ -715,7 +746,7 @@ export class BusMonitorView extends HTMLElement {
           min-width: 0;
           font-size: 1.15rem;
           font-weight: 600;
-          color: var(--primary-text-color);
+          color: var(--bus-text);
           white-space: nowrap;
           overflow: hidden;
           text-overflow: ellipsis;
@@ -752,33 +783,33 @@ export class BusMonitorView extends HTMLElement {
           white-space: nowrap;
         }
         .badge-live {
-          background: rgba(76, 175, 80, 0.15);
-          color: #2e7d32;
+          background: color-mix(in srgb, var(--bus-success) 15%, var(--bus-surface));
+          color: var(--bus-success-ink);
         }
         .badge-connecting {
-          background: rgba(255, 152, 0, 0.15);
-          color: #f57c00;
+          background: color-mix(in srgb, var(--bus-warning) 15%, var(--bus-surface));
+          color: var(--bus-warning-ink);
         }
         .badge-disconnected {
-          background: rgba(244, 67, 54, 0.15);
-          color: #d32f2f;
+          background: color-mix(in srgb, var(--bus-error) 15%, var(--bus-surface));
+          color: var(--bus-error-ink);
         }
         .badge-unauthorized {
-          background: rgba(244, 67, 54, 0.15);
-          color: #d32f2f;
+          background: color-mix(in srgb, var(--bus-error) 15%, var(--bus-surface));
+          color: var(--bus-error-ink);
         }
         .badge-paused {
-          background: rgba(244, 67, 54, 0.15);
-          color: #d32f2f;
+          background: color-mix(in srgb, var(--bus-error) 15%, var(--bus-surface));
+          color: var(--bus-error-ink);
         }
         .badge-recording {
-          background: rgba(198, 40, 40, 0.2);
-          color: #ef5350;
+          background: color-mix(in srgb, var(--bus-error) 20%, var(--bus-surface));
+          color: var(--bus-error-ink);
           animation: rec-blink 1.2s ease-in-out infinite;
         }
         @keyframes rec-blink { 50% { opacity: 0.45; } }
         .placeholder-msg {
-          color: #888;
+          color: #a0a0a0;
           font-style: italic;
           padding: 24px 16px;
           text-align: center;
@@ -788,14 +819,14 @@ export class BusMonitorView extends HTMLElement {
           flex-wrap: wrap;
           gap: 8px 16px;
           font-size: 0.8rem;
-          color: var(--secondary-text-color);
+          color: var(--bus-text-secondary);
           margin-bottom: 12px;
           padding-bottom: 8px;
-          border-bottom: 1px solid var(--divider-color, #eee);
+          border-bottom: 1px solid var(--bus-divider);
         }
         .stat-val {
           font-weight: 600;
-          color: var(--primary-text-color);
+          color: var(--bus-text);
         }
         .controls {
           display: flex;
@@ -804,15 +835,15 @@ export class BusMonitorView extends HTMLElement {
           margin-bottom: 12px;
         }
         select, input[type="text"] {
-          background: var(--card-background-color, #fafafa);
-          color: var(--primary-text-color);
-          border: 1px solid var(--divider-color, #ccc);
+          background: var(--bus-surface);
+          color: var(--bus-text);
+          border: 1px solid var(--bus-divider);
           border-radius: 6px;
           padding: 6px 10px;
           font-size: 0.85rem;
         }
         button {
-          background: var(--primary-color, #03a9f4);
+          background: color-mix(in srgb, var(--primary-color, #0277bd) 70%, #000);
           color: #fff;
           border: none;
           border-radius: 6px;
@@ -820,23 +851,40 @@ export class BusMonitorView extends HTMLElement {
           font-size: 0.85rem;
           cursor: pointer;
           font-weight: 500;
-          transition: opacity 0.2s;
+          transition: background-color 0.2s;
         }
-        button:hover { opacity: 0.85; }
+        button:hover { background: color-mix(in srgb, var(--primary-color, #0277bd) 60%, #000); }
         button.btn-secondary {
-          background: var(--secondary-background-color, #eceff1);
-          color: var(--primary-text-color);
+          background: var(--bus-surface-secondary);
+          color: var(--bus-text);
+          border: 1px solid var(--bus-divider);
+        }
+        button.btn-secondary:hover {
+          background: color-mix(in srgb, var(--bus-text) 8%, var(--bus-surface-secondary));
         }
         .stream-container {
           background: #1e1e1e;
           color: #d4d4d4;
           font-family: monospace, monospace;
           font-size: 0.82rem;
-          height: 280px;
+          height: var(--myhome-bus-stream-height, 280px);
           overflow-y: auto;
           border-radius: 8px;
           padding: 8px 12px;
           box-shadow: inset 0 2px 4px rgba(0,0,0,0.3);
+        }
+        :host(myhome-panel-bus-monitor) .stream-container {
+          height: var(--myhome-bus-stream-height, clamp(380px, 52vh, 680px));
+        }
+        @media (max-width: 600px) {
+          :host(myhome-panel-bus-monitor) .stream-container {
+            height: var(--myhome-bus-stream-height, clamp(280px, 46vh, 460px));
+          }
+        }
+        @media (max-height: 500px) {
+          :host(myhome-panel-bus-monitor) .stream-container {
+            height: var(--myhome-bus-stream-height, clamp(220px, 48vh, 360px));
+          }
         }
         .frame-line {
           display: flex;
@@ -845,7 +893,7 @@ export class BusMonitorView extends HTMLElement {
           border-bottom: 1px solid rgba(255, 255, 255, 0.05);
           align-items: center;
         }
-        .col-time { color: #888; flex-shrink: 0; }
+        .col-time { color: #a0a0a0; flex-shrink: 0; }
         .col-dir {
           font-weight: 600;
           padding: 1px 4px;
@@ -854,7 +902,7 @@ export class BusMonitorView extends HTMLElement {
           flex-shrink: 0;
         }
         .dir-rx { background: #1b5e20; color: #a5d6a7; }
-        .dir-tx { background: #e65100; color: #ffcc80; }
+        .dir-tx { background: #b54500; color: #fff3e0; }
         .col-who {
           font-size: 0.75rem;
           padding: 1px 6px;
@@ -863,18 +911,18 @@ export class BusMonitorView extends HTMLElement {
         }
         .who-light { background: #4a3b00; color: #ffe082; }
         .who-cover { background: #0d47a1; color: #90caf9; }
-        .who-thermo { background: #b71c1c; color: #ef9a9a; }
-        .who-alarm { background: #880e4f; color: #f48fb1; }
+        .who-thermo { background: #8e0000; color: #ffcdd2; }
+        .who-alarm { background: #880e4f; color: #f8bbd0; }
         .who-cen { background: #4a148c; color: #ce93d8; }
         .who-sound { background: #004d40; color: #80cbc4; }
         .who-energy { background: #006064; color: #80deea; }
-        .who-access { background: #bf360c; color: #ffcc80; }
+        .who-access { background: #8c2300; color: #ffe0b2; }
         .who-video { background: #1a237e; color: #c5cae9; }
         .who-diag { background: #263238; color: #cfd8dc; }
-        .who-default { background: #37474f; color: #b0bec5; }
+        .who-default { background: #37474f; color: #cfd8dc; }
         .col-raw { color: #fff; word-break: break-all; }
         .raw-ack { color: #69f0ae; font-weight: 600; }
-        .raw-nack { color: #ff5252; font-weight: 600; }
+        .raw-nack { color: #ff8a80; font-weight: 600; }
         .sender-bar {
           display: flex;
           gap: 8px;
@@ -885,10 +933,10 @@ export class BusMonitorView extends HTMLElement {
           background: #c62828;
           color: #fff;
         }
-        .btn-trace:hover { opacity: 0.85; }
+        .btn-trace:hover { background: #a81f1f; }
         .btn-help {
           flex-shrink: 0;
-          background: #0288d1;
+          background: #0277bd;
           color: #fff;
           border: none;
           border-radius: 50%;
@@ -901,17 +949,19 @@ export class BusMonitorView extends HTMLElement {
           font-size: 0.9rem;
           line-height: 26px;
           text-align: center;
-          box-shadow: 0 0 0 2px rgba(2, 136, 209, 0.25);
+          box-shadow: 0 0 0 2px color-mix(in srgb, #0277bd 25%, transparent);
         }
-        .btn-help:hover { background: #039be5; opacity: 1; }
+        .btn-help:hover { background: #01579b; }
         .btn-help.open { background: #ffb300; color: #212121; box-shadow: 0 0 0 2px rgba(255, 179, 0, 0.35); }
+        .btn-help.open:hover { background: #ffa000; color: #212121; }
         .help-panel {
           display: none;
           margin: 0 0 12px 0;
           padding: 10px 14px;
           border-radius: 6px;
-          border: 1px solid var(--divider-color, #555);
-          background: var(--secondary-background-color, #263238);
+          border: 1px solid var(--bus-divider);
+          background: var(--bus-surface-secondary);
+          color: var(--bus-text);
           font-size: 0.82rem;
           line-height: 1.5;
         }
@@ -926,22 +976,23 @@ export class BusMonitorView extends HTMLElement {
           margin-top: 14px;
           padding: 8px 12px;
           border-radius: 6px;
-          border: 1px solid #ef6c00;
-          background: rgba(239, 108, 0, 0.12);
+          border: 1px solid color-mix(in srgb, var(--bus-warning) 55%, var(--bus-divider));
+          background: color-mix(in srgb, var(--bus-warning) 12%, var(--bus-surface));
+          color: var(--bus-text);
           font-size: 0.8rem;
           line-height: 1.4;
         }
         .arm-bar.armed {
-          border-color: #c62828;
-          background: rgba(198, 40, 40, 0.15);
+          border-color: color-mix(in srgb, var(--bus-error) 65%, var(--bus-divider));
+          background: color-mix(in srgb, var(--bus-error) 14%, var(--bus-surface));
         }
         .arm-bar label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-weight: 600; white-space: nowrap; }
-        .arm-bar .arm-text { flex-grow: 1; opacity: 0.9; }
+        .arm-bar .arm-text { flex-grow: 1; }
         .sender-bar button:disabled, .sender-bar input:disabled { opacity: 0.45; cursor: not-allowed; }
         .sender-bar input.frame-blocked {
-          border-color: #d32f2f;
-          box-shadow: 0 0 0 1px rgba(211, 47, 47, 0.35);
-          background: rgba(244, 67, 54, 0.08);
+          border-color: var(--bus-error);
+          box-shadow: 0 0 0 1px color-mix(in srgb, var(--bus-error) 40%, transparent);
+          background: color-mix(in srgb, var(--bus-error) 10%, var(--bus-surface));
         }
         .send-safety-notice {
           display: none;
@@ -956,14 +1007,14 @@ export class BusMonitorView extends HTMLElement {
           font-size: 0.78rem;
         }
         .safety-notice-blocked {
-          background: rgba(244, 67, 54, 0.14);
-          color: #c62828;
-          border: 1px solid rgba(211, 47, 47, 0.45);
+          background: color-mix(in srgb, var(--bus-error) 14%, var(--bus-surface));
+          color: var(--bus-error-ink);
+          border: 1px solid color-mix(in srgb, var(--bus-error) 45%, var(--bus-surface));
         }
         .safety-notice-warning {
-          background: rgba(255, 152, 0, 0.14);
-          color: #e65100;
-          border: 1px solid rgba(239, 108, 0, 0.45);
+          background: color-mix(in srgb, var(--bus-warning) 14%, var(--bus-surface));
+          color: var(--bus-warning-ink);
+          border: 1px solid color-mix(in srgb, var(--bus-warning) 45%, var(--bus-surface));
         }
         .btn-sweep {
           background: #1976d2;
@@ -980,11 +1031,11 @@ export class BusMonitorView extends HTMLElement {
           background: #1b5e20;
         }
         .btn-report {
-          background: #ff9800;
+          background: #b35300;
           color: #fff;
         }
         .btn-report:hover {
-          background: #f57c00;
+          background: #964400;
         }
         .feedback-banner {
           display: none;
@@ -998,14 +1049,14 @@ export class BusMonitorView extends HTMLElement {
           gap: 8px;
         }
         .banner-success {
-          background: rgba(76, 175, 80, 0.15);
-          color: #2e7d32;
-          border: 1px solid rgba(76, 175, 80, 0.35);
+          background: color-mix(in srgb, var(--bus-success) 15%, var(--bus-surface));
+          color: var(--bus-success-ink);
+          border: 1px solid color-mix(in srgb, var(--bus-success) 40%, var(--bus-surface));
         }
         .banner-warning {
-          background: rgba(255, 152, 0, 0.15);
-          color: #e65100;
-          border: 1px solid rgba(255, 152, 0, 0.35);
+          background: color-mix(in srgb, var(--bus-warning) 15%, var(--bus-surface));
+          color: var(--bus-warning-ink);
+          border: 1px solid color-mix(in srgb, var(--bus-warning) 40%, var(--bus-surface));
         }
         .banner-link {
           color: inherit;

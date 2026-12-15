@@ -10,6 +10,7 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import device_registry as dr
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.myhome import _get_card_info
 from custom_components.myhome.const import CONF_PLATFORMS, DOMAIN
 from tests.conftest import attach_runtime
 
@@ -764,6 +765,30 @@ async def test_register_frontend_branches(hass: HomeAssistant):
     assert _get_card_url("/non/existent/path/card.js") == "/myhome_static/myhome-bus-card.js"
     with patch("builtins.open", side_effect=Exception("Read error")):
         assert _get_card_url(card_path) == "/myhome_static/myhome-bus-card.js"
+
+
+def test_get_card_info_hashes_bus_monitor_view_and_translations(tmp_path):
+    """_get_card_info busts cache when sibling view or translations files change."""
+    panel_dir = tmp_path / "panel"
+    panel_dir.mkdir()
+    card = tmp_path / "myhome-bus-card.js"
+    view = panel_dir / "panel-bus-monitor-view.js"
+    translations = panel_dir / "panel-bus-translations.js"
+    card.write_text("export const card = 1;\n", encoding="utf-8")
+    view.write_text("export const view = 1;\n", encoding="utf-8")
+    translations.write_text("export const texts = 1;\n", encoding="utf-8")
+
+    url_initial, exists = _get_card_info(str(card))
+    assert exists is True
+    assert "?v=" in url_initial
+
+    view.write_text("export const view = 2;\n", encoding="utf-8")
+    url_after_view, _ = _get_card_info(str(card))
+    assert url_after_view != url_initial
+
+    translations.write_text("export const texts = 2;\n", encoding="utf-8")
+    url_after_translations, _ = _get_card_info(str(card))
+    assert url_after_translations != url_after_view
 
 
 async def test_setup_entry_myhome_yaml_loading(hass: HomeAssistant):

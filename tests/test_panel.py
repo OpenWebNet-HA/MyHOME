@@ -8,17 +8,26 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from aiohttp.resolver import ThreadedResolver
+from attr import evolve
 from homeassistant.components import frontend
 from homeassistant.config_entries import ConfigEntryState
-from homeassistant.exceptions import Unauthorized
+from homeassistant.const import ATTR_RESTORED, STATE_UNAVAILABLE
+from homeassistant.exceptions import (
+    HomeAssistantError,
+    Unauthorized,
+    UnsupportedStorageVersionError,
+)
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.storage import Store
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_socket import socket_enabled  # noqa: F401  (pyproject disables the socket plugin)
 
 from custom_components.myhome import async_remove_entry
 from custom_components.myhome.const import CONF_ENTITY, DOMAIN
+from custom_components.myhome.cover_profile_provenance import unknown_provenance
+from custom_components.myhome.cover_profiles import _ProfileProbeStorage, get_store
 from custom_components.myhome.data import MyHOMERuntimeData
 from custom_components.myhome.panel import (
     PANEL_URL,
@@ -423,8 +432,6 @@ async def test_explicit_missing_gateway_never_uses_another_bus(hass, installatio
 @pytest.mark.parametrize("second_who", ["1", "2"])
 async def test_legacy_shared_device_snapshot_keeps_gateway_metadata_ambiguous(hass, installation, second_who):
     """Current HA cannot create a shared device; model the older registry read contract."""
-    from attr import evolve
-
     first, second = installation.entries[:2]
     shared = evolve(installation.devices[0], identifiers={
         (DOMAIN, f"{first.data['mac']}-1-0015"),
@@ -438,3 +445,289 @@ async def test_legacy_shared_device_snapshot_keeps_gateway_metadata_ambiguous(ha
     assert device["entry_ids"] == [first.entry_id, second.entry_id]
     assert device["address"] is None
     assert device["who"] == ("1" if second_who == "1" else None)
+    assert device["is_gateway"] is False
+    assert device["gateway_entry_ids"] == []
+
+
+async def test_inventory_marks_gateway_hub_entities_and_restored_availability(hass, installation):
+    """Gateway hub devices/entities are flagged separately with restored/available state."""
+    devices = dr.async_get(hass)
+    entities = er.async_get(hass)
+    loaded_entry, offline_entry = installation.entries[:2]
+
+    loaded_hub = devices.async_get_or_create(
+        config_entry_id=loaded_entry.entry_id,
+        identifiers={(DOMAIN, loaded_entry.data["mac"])},
+        connections={(dr.CONNECTION_NETWORK_MAC, loaded_entry.data["mac"])},
+        name="F454 Gateway",
+    )
+    installation.entries[0].runtime_data.gateway.device_registry_id = loaded_hub.id
+
+    # Offline gateway hub matched by MAC identifier even without runtime device_registry_id.
+    offline_hub = devices.async_get_or_create(
+        config_entry_id=offline_entry.entry_id,
+        identifiers={(DOMAIN, offline_entry.data["mac"])},
+        name="Offline F454",
+    )
+
+    # Third gateway matched purely via CONNECTION_NETWORK_MAC (different identifier format).
+    conn_entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Gateway Conn",
+        data={"mac": "00:03:50:00:00:09", "host": "192.0.2.9", "port": 20000, "name": "MH202"},
+        state=ConfigEntryState.SETUP_RETRY,
+    )
+    conn_entry.add_to_hass(hass)
+    conn_hub = devices.async_get_or_create(
+        config_entry_id=conn_entry.entry_id,
+        identifiers={(DOMAIN, "legacy-gateway-id")},
+        connections={(dr.CONNECTION_NETWORK_MAC, "00:03:50:00:00:09")},
+        name="MH202 Hub",
+    )
+
+    # Fourth gateway matched via CONNECTION_ZIGBEE and entry.unique_id fallback (no CONF_MAC in data).
+    zigbee_entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="OpenZigBee Stick",
+        unique_id="00:13:a2:00:40:ab:cd:ef",
+        data={"serial_port": "/dev/ttyUSB0", "name": "OpenZigBee"},
+        state=ConfigEntryState.SETUP_RETRY,
+    )
+    zigbee_entry.add_to_hass(hass)
+    zigbee_hub = devices.async_get_or_create(
+        config_entry_id=zigbee_entry.entry_id,
+        identifiers={(DOMAIN, "serial-usb-hub")},
+        connections={(dr.CONNECTION_ZIGBEE, "00:13:a2:00:40:ab:cd:ef")},
+        name="OpenZigBee Hub",
+    )
+
+    cal_btn = entities.async_get_or_create(
+        "button",
+        DOMAIN,
+        f"{loaded_entry.data['mac']}-calibrate-all-covers",
+        config_entry=loaded_entry,
+        device_id=loaded_hub.id,
+        original_name="Calibrate all covers",
+    )
+    unavail_btn = entities.async_get_or_create(
+        "button",
+        DOMAIN,
+        f"{loaded_entry.data['mac']}-hub-unavail",
+        config_entry=loaded_entry,
+        device_id=loaded_hub.id,
+        original_name="Unavailable hub button",
+    )
+    restored_btn = entities.async_get_or_create(
+        "button",
+        DOMAIN,
+        f"{loaded_entry.data['mac']}-hub-restored",
+        config_entry=loaded_entry,
+        device_id=loaded_hub.id,
+        original_name="Old hub button",
+    )
+    disabled_btn = entities.async_get_or_create(
+        "button",
+        DOMAIN,
+        f"{loaded_entry.data['mac']}-hub-disabled",
+        config_entry=loaded_entry,
+        device_id=loaded_hub.id,
+        original_name="Disabled hub button",
+        disabled_by=er.RegistryEntryDisabler.USER,
+    )
+    offline_btn = entities.async_get_or_create(
+        "button",
+        DOMAIN,
+        f"{offline_entry.data['mac']}-calibrate-all-covers",
+        config_entry=offline_entry,
+        device_id=offline_hub.id,
+        original_name="Offline calibrate all",
+    )
+
+    hass.states.async_set(installation.entities[0].entity_id, "on")
+    hass.states.async_set(cal_btn.entity_id, "unknown")
+    hass.states.async_set(unavail_btn.entity_id, STATE_UNAVAILABLE)
+    hass.states.async_set(restored_btn.entity_id, STATE_UNAVAILABLE, {ATTR_RESTORED: True})
+
+    payload = async_panel_inventory(hass)
+    gws = {gw["entry_id"]: gw for gw in payload["gateways"]}
+    devs = {dev["id"]: dev for dev in payload["devices"]}
+    ents = {ent["entity_id"]: ent for ent in payload["entities"]}
+
+    assert gws[loaded_entry.entry_id]["device_id"] == loaded_hub.id
+    assert gws[offline_entry.entry_id]["device_id"] == offline_hub.id
+    assert gws[conn_entry.entry_id]["device_id"] == conn_hub.id
+    assert gws[zigbee_entry.entry_id]["device_id"] == zigbee_hub.id
+
+    for entry_obj, hub_id in (
+        (loaded_entry, loaded_hub.id),
+        (offline_entry, offline_hub.id),
+        (conn_entry, conn_hub.id),
+        (zigbee_entry, zigbee_hub.id),
+    ):
+        assert devs[hub_id]["is_gateway"] is True
+        assert devs[hub_id]["gateway_entry_ids"] == [entry_obj.entry_id]
+        assert devs[hub_id]["who"] is None
+        assert devs[hub_id]["address"] is None
+
+    assert devs[installation.devices[0].id]["is_gateway"] is False
+    assert devs[installation.devices[0].id]["gateway_entry_ids"] == []
+    assert devs[installation.cen.id]["is_gateway"] is False
+    assert devs[installation.cen.id]["gateway_entry_ids"] == []
+
+    # Normal bus entity
+    light_ent = ents[installation.entities[0].entity_id]
+    assert light_ent["is_gateway"] is False
+    assert light_ent["restored"] is False
+    assert light_ent["available"] is True
+
+    # Active hub utility button (state="unknown" is available for HA buttons)
+    assert ents[cal_btn.entity_id]["is_gateway"] is True
+    assert ents[cal_btn.entity_id]["who"] is None
+    assert ents[cal_btn.entity_id]["address"] is None
+    assert ents[cal_btn.entity_id]["restored"] is False
+    assert ents[cal_btn.entity_id]["available"] is True
+
+    # Live unavailable hub button (not restored)
+    assert ents[unavail_btn.entity_id]["is_gateway"] is True
+    assert ents[unavail_btn.entity_id]["restored"] is False
+    assert ents[unavail_btn.entity_id]["available"] is False
+
+    # Restored stale hub button
+    assert ents[restored_btn.entity_id]["is_gateway"] is True
+    assert ents[restored_btn.entity_id]["restored"] is True
+    assert ents[restored_btn.entity_id]["available"] is False
+
+    # Disabled hub button
+    assert ents[disabled_btn.entity_id]["is_gateway"] is True
+    assert ents[disabled_btn.entity_id]["disabled_by"] == "user"
+    assert ents[disabled_btn.entity_id]["restored"] is False
+    assert ents[disabled_btn.entity_id]["available"] is False
+
+    # Offline gateway hub button (no state in state machine)
+    assert ents[offline_btn.entity_id]["is_gateway"] is True
+    assert ents[offline_btn.entity_id]["restored"] is False
+    assert ents[offline_btn.entity_id]["available"] is False
+
+
+async def test_shared_hub_device_tracks_gateway_entry_ids_per_entry(hass, installation):
+    """A legacy shared device that is only Entry B's hub exposes gateway_entry_ids=[B]."""
+    first, second = installation.entries[:2]
+    shared = evolve(
+        installation.devices[1],
+        identifiers={(DOMAIN, second.data["mac"])},
+        connections=set(),
+    )
+    with patch(
+        "custom_components.myhome.panel.dr.async_entries_for_config_entry",
+        return_value=[shared],
+    ):
+        payload = async_panel_inventory(hass)
+    device = payload["devices"][0]
+    assert device["entry_ids"] == [first.entry_id, second.entry_id]
+    assert device["is_gateway"] is True
+    assert device["gateway_entry_ids"] == [second.entry_id]
+
+
+async def test_inventory_exposes_has_cover_profiles_from_cache_and_cold_storage(
+    hass, hass_storage, hass_ws_client, installation
+):
+    """Gateways report has_cover_profiles from memory and cold storage with caching and error safety."""
+    first, second = installation.entries[:2]
+    # Zero-cover third gateway with no storage file on disk.
+    empty_gw = MockConfigEntry(
+        domain=DOMAIN,
+        title="Gateway Empty",
+        data={
+            "mac": "00:03:50:00:00:08",
+            "host": "192.0.2.8",
+            "port": 20000,
+            "name": "F454",
+        },
+        state=ConfigEntryState.SETUP_RETRY,
+    )
+    empty_gw.add_to_hass(hass)
+    # Sync inventory defaults to False when no profiles are loaded.
+    sync_payload = async_panel_inventory(hass)
+    assert all(gw["has_cover_profiles"] is False for gw in sync_payload["gateways"])
+
+    # Loaded store in memory updates sync inventory immediately.
+    store = get_store(hass, first.entry_id)
+    store.loaded = True
+    store.data["profiles"]["p1"] = {
+        "name": "Living",
+        "opening_time": 20.0,
+        "closing_time": 22.0,
+        "provenance": unknown_provenance(),
+    }
+    sync_loaded = async_panel_inventory(hass)
+    flags_sync = {gw["entry_id"]: gw["has_cover_profiles"] for gw in sync_loaded["gateways"]}
+    assert flags_sync[first.entry_id] is True
+    assert flags_sync[second.entry_id] is False
+    assert flags_sync[empty_gw.entry_id] is False
+
+    # Cold on-disk profile store for second gateway (zero covers, store never loaded).
+    await Store(hass, 8, f"{DOMAIN}.cover_profiles.{second.entry_id}").async_save(
+        {
+            "revision": 1,
+            "profiles": {
+                "orphan_p": {
+                    "name": "Orphaned",
+                    "opening_time": 25.0,
+                    "closing_time": 25.0,
+                    "provenance": unknown_provenance(),
+                }
+            },
+            "assignments": {},
+            "covers": {},
+            "native_fallbacks": {},
+        }
+    )
+
+    await async_setup_panel(hass, "/myhome_static/myhome-bus-card.js?v=test")
+    orig_probe_load = _ProfileProbeStorage.async_load
+    with patch("aiohttp.connector.DefaultResolver", ThreadedResolver):
+        client = await hass_ws_client(hass)
+        try:
+            # First poll probes cold entries once; second poll uses cached results with zero disk reads.
+            with patch.object(
+                _ProfileProbeStorage, "async_load", autospec=True, wraps=orig_probe_load
+            ) as probe_spy:
+                await client.send_json({"id": 1, "type": WS_INVENTORY})
+                response = await client.receive_json()
+                assert response["success"] is True
+                ws_flags = {
+                    gw["entry_id"]: gw["has_cover_profiles"] for gw in response["result"]["gateways"]
+                }
+                assert ws_flags[first.entry_id] is True
+                assert ws_flags[second.entry_id] is True
+                assert ws_flags[empty_gw.entry_id] is False
+                assert f"{DOMAIN}.cover_profiles.{empty_gw.entry_id}" not in hass_storage
+
+                await client.send_json({"id": 2, "type": WS_INVENTORY})
+                second_response = await client.receive_json()
+                assert second_response["success"] is True
+                assert {
+                    gw["entry_id"]: gw["has_cover_profiles"]
+                    for gw in second_response["result"]["gateways"]
+                } == ws_flags
+            assert probe_spy.call_count == 2  # once for second, once for empty_gw
+
+            # Unloading invalidates the probe cache so HomeAssistantError / version errors are tested cleanly.
+            await second._async_process_on_unload(hass)
+            for req_id, error in (
+                (3, HomeAssistantError("permission denied")),
+                (4, UnsupportedStorageVersionError("k", 9, 8)),
+                (5, OSError("disk error")),
+            ):
+                with patch.object(_ProfileProbeStorage, "async_load", side_effect=error):
+                    await client.send_json({"id": req_id, "type": WS_INVENTORY})
+                    fallback = await client.receive_json()
+                assert fallback["success"] is True
+                fb_flags = {
+                    gw["entry_id"]: gw["has_cover_profiles"] for gw in fallback["result"]["gateways"]
+                }
+                assert fb_flags[first.entry_id] is True
+                assert fb_flags[second.entry_id] is False
+                assert fb_flags[empty_gw.entry_id] is False
+        finally:
+            await client.close()

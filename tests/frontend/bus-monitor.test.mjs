@@ -10,7 +10,7 @@ const { BusMonitorView } = await import("../../custom_components/myhome/frontend
 const { BusMonitorSection } = await import("../../custom_components/myhome/frontend/panel/panel-bus-monitor.js");
 customElements.define("test-native-monitor", class extends BusMonitorView {});
 const tick = () => new Promise((resolve) => setImmediate(resolve));
-const deferred = () => { let resolve; const promise = new Promise((r) => { resolve = r; }); return { promise, resolve }; };
+const deferred = () => { let resolve, reject; const promise = new Promise((r, j) => { resolve = r; reject = j; }); return { promise, resolve, reject }; };
 const frame = (n, extra = {}) => ({ timestamp: 100 + n, direction: "rx", raw: `*1*1*${n}##`, who: "1", what: "1", where: String(n), ...extra });
 const views = [];
 function mount({ history = { frames: [] }, call, subscribe } = {}) {
@@ -164,13 +164,19 @@ test("stream failure retries once while mounted and removal cancels its timer", 
   view.remove(); context.mock.timers.tick(30000); await tick(); assert.equal(attempts, 2); assert.equal(view._timers.size, 0);
 });
 
-test("legacy card adapter uses the same view and keeps both names and Lovelace configuration", async () => {
+test("legacy card adapter uses the same view, forwards version search query, and keeps both names and Lovelace configuration", async () => {
   // Resolve the HA static route to the actual local module for this Node test.
-  const core = new URL("../../custom_components/myhome/frontend/panel/panel-bus-monitor-view.js?v=0.35.0", import.meta.url).href;
+  const core = new URL("../../custom_components/myhome/frontend/panel/panel-bus-monitor-view.js", import.meta.url).href;
   const source = await readFile(new URL("../../custom_components/myhome/frontend/myhome-bus-card.js", import.meta.url), "utf8");
-  assert.match(source, /from "\/myhome_static\/panel\/panel-bus-monitor-view.js\?v=0.35.0"/);
+  assert.match(source, /const viewPath = "\/myhome_static\/panel\/panel-bus-monitor-view\.js";/);
+  assert.match(source, /if \(cardUrl\.search\) viewUrl\.search = cardUrl\.search;/);
+  assert.match(source, /const \{ BusMonitorView \} = await import\(viewUrl\.href\);/);
+  // Verify query-string forwarding against a real HTTP/HTTPS origin (HA Companion WebView cache-busting).
+  const resolved = new URL("/myhome_static/panel/panel-bus-monitor-view.js", new URL("https://ha.local:8123/myhome_static/myhome-bus-card.js?v=deadbeef"));
+  resolved.search = new URL("https://ha.local:8123/myhome_static/myhome-bus-card.js?v=deadbeef").search;
+  assert.equal(resolved.href, "https://ha.local:8123/myhome_static/panel/panel-bus-monitor-view.js?v=deadbeef");
   window.customCards = [{ type: "myhome-bus-card" }, { type: "myhome-openwebnet-bus-monitor" }, { type: "unrelated-card" }];
-  await import(`data:text/javascript,${encodeURIComponent(source.replace('/myhome_static/panel/panel-bus-monitor-view.js?v=0.35.0', core))}`);
+  await import(`data:text/javascript,${encodeURIComponent(source.replace('/myhome_static/panel/panel-bus-monitor-view.js', core))}`);
   for (const tag of ["myhome-openwebnet-bus-monitor", "myhome-bus-card"]) {
     const card = document.createElement(tag); views.push(card); card.setConfig({ title: "Existing dashboard" });
     assert.equal(card._config.title, "Existing dashboard"); assert.equal(card.getCardSize(), 6);
@@ -231,4 +237,293 @@ test("monitor text catalogs have matching keys and fallback, and diagnostics kee
   assert.match(view._generateDiagnosticPayload(), /### MyHOME Diagnostic Bundle/);
   const card = document.createElement("myhome-openwebnet-bus-monitor"); views.push(card); card.setConfig({}); card.hass = { language: "it" };
   assert.equal(card.shadowRoot.getElementById("btn-clear").textContent, "Svuota");
+});
+
+test("BusMonitorSection uses max_frames=500, preserves active trace across visibility toggles and re-renders, and clears on gateway switch", async () => {
+  const host = document.createElement("section");
+  document.body.append(host);
+  const streams = [];
+  const hass = {
+    config: { version: "2026.9.1" },
+    connection: {
+      subscribeMessage: async (callback, request) => {
+        const stream = { callback, request, stopped: false };
+        streams.push(stream);
+        return () => { stream.stopped = true; };
+      },
+    },
+    callWS: async (request) => request.type.endsWith("/history") ? { frames: [] } : { gateway: { model: "F454" } },
+  };
+  const section = new BusMonitorSection(async () => ({ BusMonitorView }));
+  section.hass = hass;
+  assert.equal(section.hasView(), false);
+
+  const gw1 = { entry_id: "gw-1", mac: "00:03:50:00:00:01", title: "Main GW", monitor_available: true };
+  await section.render({ container: host, entry: gw1, t: (k) => k, empty: (text) => text });
+  await tick();
+  assert.equal(section.hasView(), true);
+  assert.equal(section.view._maxDisplayFrames, 500);
+  assert.equal(streams.length, 1);
+
+  // Start an active trace and capture a frame.
+  await section.view._handleStartTrace();
+  streams[0].callback(frame(1));
+  assert.equal(section.view._tracing, true);
+  assert.equal(section.view._frames.length, 1);
+
+  // Switching to Entities hides the container without tearing down the view or active trace.
+  section.setVisible(host, false);
+  assert.equal(host.hidden, true);
+  assert.equal(section.hasView(), true);
+  assert.equal(streams[0].stopped, false);
+
+  // Frames arriving while hidden stay buffered in the active trace.
+  streams[0].callback(frame(2));
+  assert.equal(section.view._frames.length, 2);
+
+  // Returning to Bus Monitor unhides, scrolls to latest, and keeps the same view and trace.
+  const streamEl = section.view.shadowRoot.getElementById("stream");
+  Object.defineProperty(streamEl, "scrollHeight", { value: 420, configurable: true });
+  streamEl.scrollTop = 0;
+  section.setVisible(host, true);
+  assert.equal(host.hidden, false);
+  assert.equal(streamEl.scrollTop, 420);
+
+  // Re-rendering for the same gateway (e.g. inventory refresh or title update) keeps the trace intact.
+  const mountedView = section.view;
+  await section.render({ container: host, entry: { ...gw1, title: "Renamed GW" }, t: (k) => k, empty: (text) => text });
+  assert.equal(section.view, mountedView);
+  assert.equal(section.view._tracing, true);
+  assert.equal(section.view._frames.length, 2);
+  assert.match(section.view.shadowRoot.querySelector(".title").textContent, /Renamed GW/);
+
+  // Paused stream does not jump scroll position on scrollToLatest().
+  section.view._togglePause();
+  streamEl.scrollTop = 50;
+  section.view.scrollToLatest();
+  assert.equal(streamEl.scrollTop, 50);
+
+  // Switching to a different gateway tears down the old stream cleanly.
+  const gw2 = { entry_id: "gw-2", mac: "00:03:50:00:00:02", title: "Second GW", monitor_available: true };
+  await section.render({ container: host, entry: gw2, t: (k) => k, empty: (text) => text });
+  await tick();
+  assert.equal(streams[0].stopped, true);
+  assert.notEqual(section.view, mountedView);
+  assert.equal(section.view._maxDisplayFrames, 500);
+  assert.equal(section.view._frames.length, 0);
+
+  section.clear();
+  assert.equal(section.hasView(), false);
+  assert.equal(streams[1].stopped, true);
+});
+
+test("BusMonitorSection ignores duplicate render while async view import is still in flight", async () => {
+  const host = document.createElement("section");
+  document.body.append(host);
+  const pending = deferred();
+  let loads = 0;
+  const section = new BusMonitorSection(() => { loads++; return pending.promise; });
+  const entry = { entry_id: "gw-1", mac: "00:03:50:00:00:01", title: "Main GW", monitor_available: true };
+  const args = { container: host, entry, t: (k) => k, empty: (text) => text };
+  const first = section.render(args);
+  const second = section.render(args);
+  pending.resolve({ BusMonitorView });
+  await Promise.all([first, second]);
+  assert.equal(loads, 1);
+  assert.equal(section.hasView(), true);
+  section.clear();
+});
+
+test("panel Bus Monitor uses responsive tall stream height while standalone card keeps 280px default and 2.1.0b1 version", async () => {
+  const viewSrc = await readFile(new URL("../../custom_components/myhome/frontend/panel/panel-bus-monitor-view.js", import.meta.url), "utf8");
+  const cardSrc = await readFile(new URL("../../custom_components/myhome/frontend/myhome-bus-card.js", import.meta.url), "utf8");
+  const sectionSrc = await readFile(new URL("../../custom_components/myhome/frontend/panel/panel-bus-monitor.js", import.meta.url), "utf8");
+  assert.match(viewSrc, /const CARD_VERSION = "2\.1\.0b1";/);
+  assert.match(viewSrc, /height:\s*var\(--myhome-bus-stream-height,\s*280px\);/);
+  assert.match(viewSrc, /:host\(myhome-panel-bus-monitor\)\s*\.stream-container\s*\{\s*height:\s*var\(--myhome-bus-stream-height,\s*clamp\(380px,\s*52vh,\s*680px\)\);/);
+  assert.match(viewSrc, /@media \(max-width: 600px\)[\s\S]*:host\(myhome-panel-bus-monitor\)\s*\.stream-container/);
+  assert.match(cardSrc, /class MyHomeBusCard extends BusMonitorView/);
+  assert.doesNotMatch(sectionSrc, /\.innerHTML\s*(?:\+=|=)/, "panel-bus-monitor.js must avoid innerHTML sinks");
+});
+
+test("BusMonitorSection and BusMonitorView reconnect() retries disconnected backoff immediately without clearing trace", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const host = document.createElement("section");
+  document.body.append(host);
+  let attempts = 0;
+  let shouldFail = true;
+  const streams = [];
+  const hass = {
+    config: { version: "2026.9.1" },
+    connection: {
+      subscribeMessage: async (callback, request) => {
+        attempts++;
+        if (shouldFail) throw new Error("offline");
+        const stream = { callback, request, stopped: false };
+        streams.push(stream);
+        return () => { stream.stopped = true; };
+      },
+    },
+    callWS: async () => ({ frames: [] }),
+  };
+  const section = new BusMonitorSection(async () => ({ BusMonitorView }));
+  section.hass = hass;
+  assert.equal(section.reconnect(), false, "no-op before mount");
+
+  await section.render({
+    container: host,
+    entry: { entry_id: "gw-1", mac: "00:03:50:00:00:01", title: "Main GW", monitor_available: true },
+    t: (k) => k,
+  });
+  await tick();
+  assert.equal(attempts, 1);
+  assert.equal(section.view._connectionStatus, "disconnected");
+  assert.equal(section.view._retryDelay, 2000);
+  assert.ok(section.view._retryTimeout !== null);
+  // Seed buffered frames to ensure reconnect() is non-destructive.
+  section.view._frames = [frame(1)];
+  section.view._tracing = true;
+
+  // Backoff timer would wait 2s; reconnect() cancels it, resets delay to 1000, and reconnects immediately.
+  shouldFail = false;
+  assert.equal(section.reconnect(), true);
+  assert.equal(section.view._retryTimeout, null);
+  assert.equal(section.view._timers.size, 0);
+  await tick();
+  assert.equal(attempts, 2);
+  assert.equal(section.view._connectionStatus, "connected");
+  assert.equal(section.view._retryDelay, 1000);
+  assert.equal(section.view._frames.length, 1);
+  assert.equal(section.view._tracing, true);
+
+  // Already connected: reconnect() is a no-op.
+  assert.equal(section.reconnect(), false);
+  assert.equal(attempts, 2);
+
+  // Paused or unauthorized states: reconnect() is a no-op.
+  section.view._unsub();
+  section.view._unsub = null;
+  section.view._connectionStatus = "paused";
+  assert.equal(section.reconnect(), false);
+  section.view._connectionStatus = "unauthorized";
+  assert.equal(section.reconnect(), false);
+
+  // Safe empty state escapes HTML payloads without innerHTML.
+  section.clear();
+  await section.render({
+    container: host,
+    entry: { entry_id: "gw-1", mac: "", title: "Main GW", monitor_available: false },
+    t: () => '<img src=x onerror="bad()">',
+  });
+  assert.equal(host.querySelector("img"), null);
+  assert.equal(host.querySelector(".empty h2").textContent, '<img src=x onerror="bad()">');
+});
+
+test("BusMonitorSection clears _loading when container disconnects mid-load and remounts for the same key", async () => {
+  const host = document.createElement("section");
+  document.body.append(host);
+  const firstLoad = deferred();
+  const secondLoad = deferred();
+  const thirdLoad = deferred();
+  const loads = [firstLoad.promise, secondLoad.promise, thirdLoad.promise];
+  let loadCalls = 0;
+  const section = new BusMonitorSection(() => {
+    const promise = loads[loadCalls++];
+    return promise;
+  });
+  const entry = { entry_id: "gw-1", mac: "00:03:50:00:00:01", title: "Main GW", monitor_available: true };
+  const args = { container: host, entry, t: (k) => k };
+
+  // Success path: container disconnects while _loadView() is in flight without clear().
+  const disconnectedSuccess = section.render(args);
+  assert.equal(section._loading, true);
+  host.remove();
+  firstLoad.resolve({ BusMonitorView });
+  await disconnectedSuccess;
+  assert.equal(section._loading, false, "_loading must not stay latched after disconnected resolve");
+  assert.equal(section.view, null);
+
+  // Reconnect container and render the exact same key: must not be blocked and must mount cleanly.
+  document.body.append(host);
+  const remount = section.render(args);
+  secondLoad.resolve({ BusMonitorView });
+  await remount;
+  assert.equal(loadCalls, 2);
+  assert.equal(section._loading, false);
+  assert.equal(section.hasView(), true);
+
+  // Error path: container disconnects mid-load and _loadView() rejects; subsequent render still works.
+  section.clear();
+  const failingLoad = deferred();
+  loads[2] = failingLoad.promise;
+  const disconnectedFailure = section.render(args);
+  host.remove();
+  failingLoad.reject(new Error("network"));
+  await disconnectedFailure;
+  assert.equal(section._loading, false);
+  assert.equal(section.view, null);
+
+  document.body.append(host);
+  loads.push(Promise.resolve({ BusMonitorView }));
+  await section.render(args);
+  assert.equal(loadCalls, 4);
+  assert.equal(section._loading, false);
+  assert.equal(section.hasView(), true);
+  section.clear();
+});
+
+test("BusMonitorSection superseded in-flight load cannot clobber a newer load's _loading flag", async () => {
+  const host = document.createElement("section");
+  document.body.append(host);
+  const entry1 = { entry_id: "gw-1", mac: "00:03:50:00:00:01", title: "First GW", monitor_available: true };
+  const entry2 = { entry_id: "gw-2", mac: "00:03:50:00:00:02", title: "Second GW", monitor_available: true };
+  const load1 = deferred();
+  const load2 = deferred();
+  const load3 = deferred();
+  const load4 = deferred();
+  const queue = [load1.promise, load2.promise, load3.promise, load4.promise];
+  let loadCalls = 0;
+  const section = new BusMonitorSection(() => queue[loadCalls++]);
+
+  // Start load #1, then clear() and start load #2 before load #1 settles.
+  const first = section.render({ container: host, entry: entry1, t: (k) => k });
+  assert.equal(section._loading, true);
+  section.clear();
+  const second = section.render({ container: host, entry: entry2, t: (k) => k });
+  assert.equal(section._loading, true);
+
+  // Load #1 resolves late: must NOT clear load #2's _loading flag or mount entry1.
+  load1.resolve({ BusMonitorView });
+  await first;
+  assert.equal(section._loading, true, "stale load must not clear active load's _loading");
+  assert.equal(section.view, null);
+
+  // A duplicate render for entry2 while load #2 is still pending must still be ignored.
+  await section.render({ container: host, entry: entry2, t: (k) => k });
+  assert.equal(loadCalls, 2);
+
+  load2.resolve({ BusMonitorView });
+  await second;
+  assert.equal(section._loading, false);
+  assert.equal(section.hasView(), true);
+  assert.match(section.view.shadowRoot.querySelector(".title").textContent, /Second GW/);
+
+  // Same race when the superseded load rejects, plus superseding across a replaced container.
+  section.clear();
+  const staleHost = document.createElement("section");
+  document.body.append(staleHost);
+  const third = section.render({ container: staleHost, entry: entry1, t: (k) => k });
+  staleHost.remove();
+  const freshHost = document.createElement("section");
+  document.body.append(freshHost);
+  const fourth = section.render({ container: freshHost, entry: entry1, t: (k) => k });
+  assert.equal(loadCalls, 4, "a new container must supersede a load on a different container");
+  load3.reject(new Error("stale failure"));
+  await third;
+  assert.equal(section._loading, true, "stale rejection must not clear active load's _loading");
+  load4.resolve({ BusMonitorView });
+  await fourth;
+  assert.equal(section._loading, false);
+  assert.equal(freshHost.contains(section.view), true);
+  section.clear();
 });
