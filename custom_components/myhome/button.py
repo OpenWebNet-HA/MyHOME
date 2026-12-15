@@ -160,7 +160,8 @@ async def async_setup_entry(
     def _prune_deleted_button_keys() -> None:
         """Drop tracking keys for actuators whose companion buttons were removed from the registry."""
         reg = er.async_get(hass)
-        prefixes = {gateway.mac, mac}
+        entry_mac_pref = str(config_entry.data.get(CONF_MAC, mac) or "")
+        prefixes = {p for p in (gateway.mac, entry_mac_pref, mac) if p}
         for act_key in list(known_button_actuators):
             act_who, _, act_addr = act_key.partition("-")
             clean_addr = Address.from_device_id(act_addr).clean_key
@@ -170,6 +171,13 @@ async def async_setup_entry(
                 for suf in ("-disable", "-enable")
             ):
                 known_button_actuators.discard(act_key)
+        for lc_where in list(known_load_control_actuators):
+            if not any(
+                reg.async_get_entity_id("button", DOMAIN, f"{p}-18-{lc_where}{suf}")
+                for p in prefixes
+                for suf in ("-enable", "-force", "-end-force")
+            ):
+                known_load_control_actuators.discard(lc_where)
     if gateway is not None:
         options = getattr(config_entry, "options", None)
         if isinstance(options, Mapping) and not (
@@ -231,7 +239,7 @@ async def async_setup_entry(
         )
         mfg = str(meta.get("manufacturer") or meta.get(CONF_MANUFACTURER) or "BTicino")
         model = str(meta.get("model") or meta.get(CONF_DEVICE_MODEL) or "Load Control Actuator")
-        return [
+        lc_buttons: list[ButtonEntity] = [
             button_cls(
                 hass=hass,
                 name=dev_name,
@@ -247,6 +255,10 @@ async def async_setup_entry(
                 LoadControlEndForceButtonEntity,
             )
         ]
+        for btn in lc_buttons:
+            if isinstance(btn, MyHOMEEntity):
+                btn.async_on_registry_remove(_prune_deleted_button_keys)
+        return lc_buttons
 
     def _create_buttons_for_device(dev_id: str | int, cfg: dict[str, Any]) -> list[ButtonEntity]:
         """Lock and unlock buttons for one actuator (a yaml entry or an announcement)."""

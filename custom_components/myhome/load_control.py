@@ -230,32 +230,15 @@ def extract_load_control_where(message: Any) -> str | None:
 
 
 def parse_actuator_status(message: Any) -> LoadControlStatus | None:
-    """Parse WHO=18 Dimension 71 actuator status from an ``OWNEnergyEvent``.
-
-    Prefers typed properties exposed by ``OWNd`` >= 2.0.4 (``actuator_status`` /
-    ``is_disabled`` / ...) and falls back cleanly to raw ``dimension == 71`` +
-    ``dimension_value`` on released ``OWNd==2.0.3``.
-    """
+    """Parse WHO=18 Dimension 71 actuator status from a native ``OWNd`` ``OWNEnergyEvent``."""
     if getattr(message, "who", None) != 18:
         return None
     if getattr(message, "is_dimension_writing", False) is True:
         return None
     if getattr(message, "is_dimension_request", False) is True:
         return None
-
-    raw_vals = getattr(message, "dimension_value", None)
-    parsed_raw: tuple[int, int, int, int, int, int] | None = None
-    if isinstance(raw_vals, (list, tuple)) and raw_vals:
-        if len(raw_vals) < 6:
-            return None
-        raw_parsed = [_parse_ascii_uint(item) for item in raw_vals[:6]]
-        if any(val is None for val in raw_parsed):
-            return None
-        flags_i = [int(v) for v in raw_parsed[:5] if v is not None]
-        raw_adv = raw_parsed[5]
-        if any(flag not in (0, 1) for flag in flags_i) or raw_adv not in (0, 1, 2):
-            return None
-        parsed_raw = (flags_i[0], flags_i[1], flags_i[2], flags_i[3], flags_i[4], raw_adv)
+    if getattr(message, "dimension_param", None):
+        return None
 
     mtype = getattr(message, "message_type", None)
     is_disabled = getattr(message, "is_disabled", None)
@@ -291,20 +274,7 @@ def parse_actuator_status(message: Any) -> LoadControlStatus | None:
                 advanced_raw=adv_raw,
             )
 
-    # Released OWNd==2.0.3 fallback: Dimension 71 with 6 positional integer fields.
-    if getattr(message, "dimension", None) != WHO18_ACTUATOR_DIM_STATUS or parsed_raw is None:
-        return None
-    disabled_i, forced_i, threshold_i, protection_i, phase_i, adv_raw = parsed_raw
-    return LoadControlStatus(
-        disabled=disabled_i == 1,
-        forced=forced_i == 1,
-        below_threshold=threshold_i == 1,
-        protection=protection_i == 1,
-        local_phase=phase_i == 1,
-        advanced=adv_raw == 1,
-        advanced_mode=_ADVANCED_MODE_NAMES[adv_raw],
-        advanced_raw=adv_raw,
-    )
+    return None
 
 
 def build_request_actuator_status(where: str) -> OWNCommand | None:

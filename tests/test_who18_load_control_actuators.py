@@ -163,7 +163,32 @@ def test_parse_actuator_status_all_flags_and_advanced_variants() -> None:
     assert status_pdf.advanced_mode == "basic"
     assert status_pdf.advanced_raw == 2
 
-    # Exercise explicit OWNd==2.0.3 fallback (Dimension 71 frame without native actuator_status fields).
+    # Native actuator_status with ASCII string advanced_mode parses cleanly via _parse_ascii_uint.
+    status_str_adv = parse_actuator_status(
+        SimpleNamespace(
+            who=18,
+            is_dimension_writing=False,
+            is_dimension_request=False,
+            dimension_param=[],
+            message_type="actuator_status",
+            is_disabled=False,
+            is_forced=False,
+            is_below_threshold=False,
+            is_in_protection=False,
+            is_local_phase_disabled=False,
+            advanced_mode="2",
+        )
+    )
+    assert status_str_adv is not None
+    assert status_str_adv.advanced is False
+    assert status_str_adv.advanced_mode == "basic"
+    assert status_str_adv.advanced_raw == 2
+
+    # Malformed parameterized Dimension 71 frames (*#18*72#0*71#1*...##) must be rejected.
+    ev_param = OWNMessage.parse("*#18*72#0*71#1*0*0*0*0*0*0##")
+    assert parse_actuator_status(ev_param) is None
+
+    # Synthetic frames lacking native OWNd actuator_status or carrying dimension_param are rejected.
     legacy_msg = SimpleNamespace(
         who=18,
         is_general=False,
@@ -173,16 +198,25 @@ def test_parse_actuator_status_all_flags_and_advanced_variants() -> None:
         dimension=71,
         dimension_value=["1", "0", "1", "0", "1", "2"],
     )
-    status_legacy = parse_actuator_status(legacy_msg)
-    assert status_legacy is not None
-    assert status_legacy.disabled is True
-    assert status_legacy.forced is False
-    assert status_legacy.below_threshold is True
-    assert status_legacy.protection is False
-    assert status_legacy.local_phase is True
-    assert status_legacy.advanced is False
-    assert status_legacy.advanced_mode == "basic"
-    assert status_legacy.advanced_raw == 2
+    assert parse_actuator_status(legacy_msg) is None
+    assert (
+        parse_actuator_status(
+            SimpleNamespace(
+                who=18,
+                is_dimension_writing=False,
+                is_dimension_request=False,
+                dimension_param=["1"],
+                message_type="actuator_status",
+                is_disabled=False,
+                is_forced=False,
+                is_below_threshold=False,
+                is_in_protection=False,
+                is_local_phase_disabled=False,
+                advanced_mode=0,
+            )
+        )
+        is None
+    )
 
 
 def test_parse_actuator_status_ignores_non_dim71_and_invalid_frames() -> None:
@@ -198,6 +232,7 @@ def test_parse_actuator_status_ignores_non_dim71_and_invalid_frames() -> None:
         "*#18*72#0*71*1*0*0##",
         "*#18*72#0*71*2*0*0*0*0*0##",
         "*#18*72#0*71*0*0*0*0*0*9##",
+        "*#18*72#0*71#1*0*0*0*0*0*0##",
         "*1*0*72##",
     ):
         msg = OWNMessage.parse(raw)
@@ -1368,5 +1403,52 @@ async def test_who1_where18_motion_restore_and_pruning_preserves_who14_unlock_bu
     assert reg.async_get(light_eid) is not None
     assert reg.async_get(lock_eid) is not None
     assert reg.async_get(unlock_eid) is not None
+
+
+async def test_deleted_load_control_actuator_rediscovers_companion_buttons_without_reload(
+    hass: HomeAssistant,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Deleting all 3 WHO=18 companion buttons prunes known_load_control_actuators; partial deletion avoids duplicate IDs."""
+    await _setup_entry(hass, model="MyHomeServer1")
+    reg = er.async_get(hass)
+
+    await _dispatch_raw(hass, "*#18*72#0*71*1*0*0*0*0*0##")
+
+    bs_eid = reg.async_get_entity_id("binary_sensor", DOMAIN, f"{MAC}-18-72-load-control")
+    en_eid = reg.async_get_entity_id("button", DOMAIN, f"{MAC}-18-72-enable")
+    fo_eid = reg.async_get_entity_id("button", DOMAIN, f"{MAC}-18-72-force")
+    ef_eid = reg.async_get_entity_id("button", DOMAIN, f"{MAC}-18-72-end-force")
+    assert bs_eid is not None
+    assert en_eid is not None and fo_eid is not None and ef_eid is not None
+
+    # 1. Partial deletion (only 1 of 3 buttons removed): key stays tracked so rediscovery
+    # does NOT attempt to re-add duplicate unique_ids for the 2 surviving buttons.
+    caplog.clear()
+    reg.async_remove(en_eid)
+    await hass.async_block_till_done()
+    assert reg.async_get_entity_id("button", DOMAIN, f"{MAC}-18-72-enable") is None
+
+    await _dispatch_raw(hass, "*#18*72#0*71*0*0*0*0*0*0##")
+    assert reg.async_get_entity_id("button", DOMAIN, f"{MAC}-18-72-enable") is None
+    assert "does not generate unique IDs" not in caplog.text
+
+    # 2. Full device deletion (binary_sensor + remaining 2 buttons removed): key is pruned,
+    # and the next Dimension 71 frame recreates the sensor and all 3 companion buttons without reload.
+    reg.async_remove(bs_eid)
+    reg.async_remove(fo_eid)
+    reg.async_remove(ef_eid)
+    await hass.async_block_till_done()
+    assert reg.async_get_entity_id("binary_sensor", DOMAIN, f"{MAC}-18-72-load-control") is None
+    assert reg.async_get_entity_id("button", DOMAIN, f"{MAC}-18-72-force") is None
+    assert reg.async_get_entity_id("button", DOMAIN, f"{MAC}-18-72-end-force") is None
+
+    await _dispatch_raw(hass, "*#18*72#0*71*1*0*0*0*0*0##")
+    assert reg.async_get_entity_id("binary_sensor", DOMAIN, f"{MAC}-18-72-load-control") is not None
+    assert reg.async_get_entity_id("button", DOMAIN, f"{MAC}-18-72-enable") is not None
+    assert reg.async_get_entity_id("button", DOMAIN, f"{MAC}-18-72-force") is not None
+    assert reg.async_get_entity_id("button", DOMAIN, f"{MAC}-18-72-end-force") is not None
+    assert "does not generate unique IDs" not in caplog.text
+
 
 
