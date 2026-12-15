@@ -32,9 +32,11 @@ export const weight = (selector) => {
 
 export const winner = (element, property, css = cascadeCss) => {
   let best = null, order = 0;
+  const escapedProperty = property.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const declaration = new RegExp(`(?:^|;)\\s*${escapedProperty}\\s*:\\s*([^;]+)`);
   for (const [, selectors, body] of css.matchAll(/(?<=^|[{}])\s*([^{}@]+?)\s*\{([^{}]*)\}/g)) {
     order += 1;
-    const value = body.match(new RegExp(`(?:^|;)\\s*${property.replace(/[-]/g, "\\-")}\\s*:\\s*([^;]+)`))?.[1]?.trim();
+    const value = body.match(declaration)?.[1]?.trim();
     if (!value) continue;
     for (const selector of topLevel(selectors)) {
       let hit = false; try { hit = element.matches(selector); } catch { /* selectors jsdom does not know */ }

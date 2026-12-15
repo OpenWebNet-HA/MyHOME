@@ -682,7 +682,7 @@ test("backend send error renders inline safety notice and warning banner without
     assert.match(notice.className, /safety-notice-blocked/);
     assert.match(notice.innerHTML, /Frame rejected/);
     assert.match(notice.innerHTML, /&lt;script&gt;x&lt;\/script&gt;/);
-    assert.doesNotMatch(notice.innerHTML, /<script>/);
+    assert.equal(notice.innerHTML.toLowerCase().includes("<script"), false);
 
     const banner = el("feedback-banner");
     assert.equal(banner.style.display, "flex");
