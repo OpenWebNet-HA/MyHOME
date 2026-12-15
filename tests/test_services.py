@@ -836,11 +836,11 @@ async def test_valid_calls_still_queue_their_frames(hass: HomeAssistant, sending
     assert all(f.startswith(("*#13**#22*", "*#13**#0*")) for f in frames)
 
 
-@pytest.mark.parametrize("model", ("MyHomeServer1", "3488", "MH201", "F455", "L4686SDK"))
+@pytest.mark.parametrize("model", ("MyHomeServer1", "3488", "MH201", "F455"))
 async def test_sync_time_skips_dim0_write_on_dim22_only_gateways(
     hass: HomeAssistant, attach_gateway, model: str
 ) -> None:
-    """MyHomeServer1, 3488, MH201, F455, and L4686SDK skip empty-WHERE *#13**#0*...## in sync_time."""
+    """MyHomeServer1, 3488, MH201, and F455 skip redundant empty-WHERE *#13**#0*...## in sync_time."""
     from unittest.mock import AsyncMock
 
     await async_setup_services(hass)
@@ -858,6 +858,74 @@ async def test_sync_time_skips_dim0_write_on_dim22_only_gateways(
     sent = [str(call.args[0]) for call in gw.send.await_args_list]
     assert len(sent) == 1
     assert sent[0].startswith("*#13**#22*")
+
+
+@pytest.mark.parametrize("model", ("L4686SDK", "3559"))
+async def test_sync_time_sends_dim0_and_dim1_on_l4686sdk(
+    hass: HomeAssistant, attach_gateway, model: str
+) -> None:
+    """L4686SDK NACKs DIM #22 and ACKs empty-WHERE DIM #0 (time) + DIM #1 (date) bus writes."""
+    from unittest.mock import AsyncMock
+
+    await async_setup_services(hass)
+    gw = MagicMock()
+    gw.is_follower = False
+    gw.model = model
+    gw._model_key = "L4686SDK" if model == "L4686SDK" else ""
+    gw.gateway = MagicMock(model_name=model, model=model, profile=None)
+    gw.config_entry = None
+    gw.send = AsyncMock()
+    gw_mac = f"00:03:50:aa:dd:{len(model):02d}"
+    attach_gateway(gw_mac, gw)
+
+    await hass.services.async_call(
+        DOMAIN, SERVICE_SYNC_TIME, {ATTR_GATEWAY: gw_mac}, blocking=True
+    )
+    sent = [str(call.args[0]) for call in gw.send.await_args_list]
+    assert len(sent) == 2
+    assert sent[0].startswith("*#13**#0*")
+    assert sent[1].startswith("*#13**#1*")
+
+
+def test_record_gateway_trace_should_query_who13_time_fail_closed() -> None:
+    """record_gateway_trace._should_query_who13_time fails closed on unknown/L4686SDK and honors live *15*27##."""
+    from scripts.record_gateway_trace import _should_query_who13_time
+
+    # Fail-closed when model is generic/unknown and *#13**15## returned no frames (e.g., L4686SDK ACK timeout)
+    assert _should_query_who13_time("Generic", []) is False
+    assert _should_query_who13_time("", []) is False
+    assert _should_query_who13_time("unknown", []) is False
+    assert _should_query_who13_time("Generic", ["*#13**15*27##"]) is False
+    assert _should_query_who13_time("Generic", ["*#13*0*15*27##"]) is False
+
+    # Confirmed live non-27 model code allows *#13**0## even with --model Generic
+    assert _should_query_who13_time("Generic", ["*#13**15*2##"]) is True
+
+    # Known non-L4686SDK model allows *#13**0## when empty, unless live *15*27## overrides wrong --model
+    assert _should_query_who13_time("MH200N", []) is True
+    assert _should_query_who13_time("F455", []) is True
+    assert _should_query_who13_time("MH200N", ["*#13**15*27##"]) is False
+    assert _should_query_who13_time("MH200N", ["*#13**15*2##", "*#13**15*27##"]) is False
+
+    # Every canonical L4686SDK alias is blocked unconditionally
+    for alias in (
+        "L4686SDK",
+        "4686SDK",
+        "L4686USB",
+        "L4686/USB",
+        "NT4686SDK",
+        "L4686-SDK",
+        "BTicino L4686SDK",
+        "Legrand 088230",
+        "3559",
+        "03559",
+        "003559",
+        "N4686SDK",
+        "0 882 30",
+        "0 035 59",
+    ):
+        assert _should_query_who13_time(alias, []) is False, alias
+        assert _should_query_who13_time(alias, ["*#13**15*2##"]) is False, alias
 
 
 async def test_newline_after_frame(hass, sending_gateway):

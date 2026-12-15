@@ -2355,7 +2355,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._attr_is_opening = False
         self._attr_is_closing = False
         if self._attr_current_cover_position is not None:
-            self._attr_is_closed = self._attr_current_cover_position == 0
+            self._attr_is_closed = self._closed_for_current_position()
         self._relay_hold_until = now + PRE_MOVE_STOP_SETTLE_DELAY
         self._relay_hold_opening = None
 
@@ -2812,10 +2812,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._probing_p2p_direction = None
         self._following_scope = False
         if self._attr_current_cover_position is not None:
-            if self._motion.model is not None and not self._advanced:
-                self._attr_is_closed = self._motion_is_closed(self._motion.position)
-            else:
-                self._attr_is_closed = (self._attr_current_cover_position == 0)
+            self._attr_is_closed = self._closed_for_current_position()
         elif unwritten_move:
             self._attr_is_closed = self._is_closed_before_move
         elif self._strategy.assumed_state and (is_opening or is_closing):
@@ -2851,7 +2848,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._attr_is_closing = False
         if self._attr_current_cover_position is not None:
             self._start_position = self._attr_current_cover_position
-            self._attr_is_closed = self._attr_current_cover_position == 0
+            self._attr_is_closed = self._closed_for_current_position()
         else:
             self._start_position = None
             self._attr_is_closed = self._is_closed_before_move
@@ -2890,7 +2887,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._is_tilting = False
         if self._attr_current_cover_position is not None:
             self._start_position = self._attr_current_cover_position
-            self._attr_is_closed = (self._attr_current_cover_position == 0)
+            self._attr_is_closed = self._closed_for_current_position()
         else:
             # No position to derive the state from (unknown, or an assumed-state
             # cover): nothing moved, so the state is what it was before the command.
@@ -3275,6 +3272,12 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
     def is_closing(self) -> bool:
         """Return if the cover is closing."""
         return self._attr_is_closing  # type: ignore
+
+    def _closed_for_current_position(self) -> bool | None:
+        """Return closed state aligned with ``_motion_is_closed()`` for nonlinear timed covers."""
+        if self._motion.model is not None and not self._advanced:
+            return self._motion_is_closed(self._motion.position)
+        return self._attr_current_cover_position == 0
 
     def _motion_is_closed(self, position: MotionPosition | None) -> bool | None:
         """Return closed state for a nonlinear ``MotionPosition``.
@@ -7282,7 +7285,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             if (is_closed := getattr(message, "is_closed", None)) is not None:
                 self._attr_is_closed = bool(is_closed)
             elif self._attr_current_cover_position is not None:
-                self._attr_is_closed = (self._attr_current_cover_position == 0)
+                self._attr_is_closed = self._closed_for_current_position()
 
         if position_unknown and self._advanced:
             # The actuator itself does not know where it is: stop showing a stale level.

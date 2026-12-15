@@ -726,7 +726,7 @@ def _validate_resolved_media_url(
     ):
         _validate_hass_audio_path(parsed.path)
         return
-    if parsed.scheme not in ("http", "https") or not hostname:
+    if parsed.scheme not in ("http", "https") or not hostname or "\\" in parsed.netloc:
         raise _InvalidMediaUrlError("Unsupported audio URL scheme")
     try:
         _ = parsed.port
@@ -774,7 +774,7 @@ async def _async_validate_download_url(
         raise _InvalidMediaUrlError(
             "Unsupported redirect URL" if is_redirect else "Invalid audio URL"
         ) from err
-    if parsed.scheme not in ("http", "https") or not hostname:
+    if parsed.scheme not in ("http", "https") or not hostname or "\\" in parsed.netloc:
         raise _InvalidMediaUrlError(
             "Unsupported redirect URL" if is_redirect else "Unsupported audio URL scheme"
         )

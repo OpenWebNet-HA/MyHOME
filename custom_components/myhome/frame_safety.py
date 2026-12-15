@@ -10,7 +10,7 @@ guards, and non-blocking caution notices across all transmit paths:
 - ``CommandWorkerPool`` pre-wire defense-in-depth ([gateway_sessions.py])
 
 All crash rules are empirically verified against the ``own-firmware-oracle``
-13-gateway QEMU fleet (``origin/main`` + ``origin/pr/92`` boundary sweep).
+16-gateway emulated fleet (13 Linux QEMU + 3 bare-metal; ``origin/main`` + ``origin/pr/92`` boundary sweep).
 """
 from __future__ import annotations
 
@@ -52,12 +52,15 @@ ALL_EMULATED_GATEWAYS: frozenset[str] = frozenset(
         "F453",
         "F453AV",
         "F454",
+        "F455",
         "F459",
         "F460",
         "F461",
         "H4684",
+        "L4686SDK",
         "MH200",
         "MH200N",
+        "MH201",
         "MH202",
         "MYHOMESERVER1",
     }
@@ -124,6 +127,7 @@ _WHO4_BT_TERMO_GEN_C_D_MODELS: tuple[str, ...] = (
 _WHO13_NET_DIM_MODELS: tuple[str, ...] = ("H4684", "MH200")
 _WHO13_DIM50_MODELS: tuple[str, ...] = ("F453", "F453AV", "MH200N")
 _L4686SDK_MODELS: tuple[str, ...] = ("L4686SDK",)
+_WHO13_WHERE0_CLOCK_RESET_MODELS: tuple[str, ...] = ("F455", "L4686SDK")
 _MH202_MODELS: tuple[str, ...] = ("MH202",)
 _NOREPLY_WHO1_WHAT19_MODELS: tuple[str, ...] = ("H4684", "MH200")
 _NOREPLY_WHO13_DIM27_MODELS: tuple[str, ...] = ("3488", "MH200", "MH200N", "MYHOMESERVER1")
@@ -266,12 +270,21 @@ _GATEWAY_RULE_CATALOG: tuple[_GatewayRuleDescriptor, ...] = (
     _GatewayRuleDescriptor(
         rule_id="l4686sdk_who13_clock_reset",
         summary=(
-            "WHO 13 time/date reads (*#13**0## / *#13**1## / *#13*0*0## / *#13*0*1##) "
+            "WHO 13 empty-WHERE time/date reads (*#13**0## / *#13**1##) "
             "ignore the '#' write flag on L4686SDK and broadcast 00:00:00 / 00/00/0000 "
             "onto the SCS bus."
         ),
         affected_models=_L4686SDK_MODELS,
         oracle_ref="own-firmware-oracle/4686SDK_012001",
+    ),
+    _GatewayRuleDescriptor(
+        rule_id="who13_where0_clock_reset",
+        summary=(
+            "WHO 13 WHERE=0 time/date reads (*#13*0*0## / *#13*0*1##) "
+            "broadcast zeroed clock/date frames (00:00:00 / 00/00/0000) onto the SCS bus."
+        ),
+        affected_models=_WHO13_WHERE0_CLOCK_RESET_MODELS,
+        oracle_ref="own-firmware-oracle/ownd-audit-frames",
     ),
     _GatewayRuleDescriptor(
         rule_id="mh202_who4_all_probes_001_099",
@@ -1271,22 +1284,32 @@ def _match_per_gateway_crash_rule(
     if (
         is_dim_frame
         and who == 13
-        and (raw_where == "" or _is_token_int(raw_where, 0))
         and dim in (0, 1)
         and raw_dim_token is not None
         and not raw_dim_token.startswith("#")
         and not dim_values
     ):
-        return (
-            "l4686sdk_who13_clock_reset",
-            (
-                "WHO 13 time/date read (*#13**0## / *#13**1## / *#13*0*0## / *#13*0*1##) "
-                "ignores the '#' write flag (4686SDK_012001.HEX 0xA92C..0xAB58) and "
-                "broadcasts 00:00:00 / 00/00/0000 onto the SCS bus"
-            ),
-            _L4686SDK_MODELS,
-            "own-firmware-oracle/4686SDK_012001",
-        )
+        if raw_where == "":
+            return (
+                "l4686sdk_who13_clock_reset",
+                (
+                    "WHO 13 empty-WHERE time/date read (*#13**0## / *#13**1##) "
+                    "ignores the '#' write flag (4686SDK_012001.HEX 0xA92C..0xAB58) and "
+                    "broadcasts 00:00:00 / 00/00/0000 onto the SCS bus"
+                ),
+                _L4686SDK_MODELS,
+                "own-firmware-oracle/4686SDK_012001",
+            )
+        if _is_token_int(raw_where, 0):
+            return (
+                "who13_where0_clock_reset",
+                (
+                    "WHO 13 WHERE=0 time/date read (*#13*0*0## / *#13*0*1##) "
+                    "broadcasts zeroed clock/date frames (00:00:00 / 00/00/0000) onto the SCS bus"
+                ),
+                _WHO13_WHERE0_CLOCK_RESET_MODELS,
+                "own-firmware-oracle/ownd-audit-frames",
+            )
 
     if is_dim_frame and who == 4:
         if _MH202_ALL_PROBES_WHERE_RE.fullmatch(raw_where) is not None:
