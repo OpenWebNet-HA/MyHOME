@@ -128,6 +128,9 @@ _WHO13_NET_DIM_MODELS: tuple[str, ...] = ("H4684", "MH200")
 _WHO13_DIM50_MODELS: tuple[str, ...] = ("F453", "F453AV", "MH200N")
 _L4686SDK_MODELS: tuple[str, ...] = ("L4686SDK",)
 _WHO13_WHERE0_CLOCK_RESET_MODELS: tuple[str, ...] = ("F455", "L4686SDK")
+_BAREMETAL_DIAGNOSTIC_WHOS: frozenset[int] = frozenset(
+    {1000, 1001, 1004, 1005, 1008, 1013, 1018, 1022}
+)
 _MH202_MODELS: tuple[str, ...] = ("MH202",)
 _NOREPLY_WHO1_WHAT19_MODELS: tuple[str, ...] = ("H4684", "MH200")
 _NOREPLY_WHO13_DIM27_MODELS: tuple[str, ...] = ("3488", "MH200", "MH200N", "MYHOMESERVER1")
@@ -280,7 +283,8 @@ _GATEWAY_RULE_CATALOG: tuple[_GatewayRuleDescriptor, ...] = (
     _GatewayRuleDescriptor(
         rule_id="who13_where0_clock_reset",
         summary=(
-            "WHO 13 WHERE=0 time/date reads (*#13*0*0## / *#13*0*1##) "
+            "WHO 13 WHERE=0 time/date reads (*#13*0*0## / *#13*0*1##) and bare-metal "
+            "mod-256 WHO > 255 aliases (*#269**0## / *#269*0*0##) "
             "broadcast zeroed clock/date frames (00:00:00 / 00/00/0000) onto the SCS bus."
         ),
         affected_models=_WHO13_WHERE0_CLOCK_RESET_MODELS,
@@ -364,6 +368,21 @@ def _is_placeholder_model_key(value: object, raw_candidate: object = None) -> bo
 def _is_token_int(token: str, target: int) -> bool:
     """True when ``token`` is an ASCII decimal integer equal to ``target``."""
     return token.isascii() and token.isdigit() and int(token) == target
+
+
+def _is_baremetal_mod256_who_alias(who: int | None, target_who: int) -> bool:
+    """True when non-diagnostic ``who > 255`` aliases ``target_who`` mod 256 on F455 / L4686SDK.
+
+    Both F455 (``0x080176b8: uxtb r0, r0``) and L4686SDK (``0x6E3C``) match the
+    8 diagnostic WHOs (``1000, 1001, 1004, 1005, 1008, 1013, 1018, 1022``) first
+    and truncate every other ``WHO`` mod 256 before subsystem dispatch.
+    """
+    return (
+        who is not None
+        and who > 255
+        and who not in _BAREMETAL_DIAGNOSTIC_WHOS
+        and (who & 0xFF) == target_who
+    )
 
 
 def _parsed_int(value: Any) -> int | None:
@@ -1281,14 +1300,27 @@ def _match_per_gateway_crash_rule(
             "own-firmware-oracle/gateway-who13-dimension-range",
         )
 
+    is_aliased_who13 = _is_baremetal_mod256_who_alias(who, 13)
     if (
         is_dim_frame
-        and who == 13
+        and (who == 13 or is_aliased_who13)
         and dim in (0, 1)
         and raw_dim_token is not None
         and not raw_dim_token.startswith("#")
-        and not dim_values
+        and (not any(dim_values) if is_aliased_who13 else not dim_values)
     ):
+        if is_aliased_who13 and (raw_where == "" or _is_token_int(raw_where, 0)):
+            return (
+                "who13_where0_clock_reset",
+                (
+                    f"WHO {who} aliases WHO 13 mod 256 in bare-metal firmware "
+                    "(F455 0x080176b8 uxtb / L4686SDK 0x6E3C) and time/date read "
+                    f"({clean}) broadcasts zeroed clock/date frames (00:00:00 / 00/00/0000) "
+                    "onto the SCS bus"
+                ),
+                _WHO13_WHERE0_CLOCK_RESET_MODELS,
+                "own-firmware-oracle/ownd-audit-frames",
+            )
         if raw_where == "":
             return (
                 "l4686sdk_who13_clock_reset",

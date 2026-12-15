@@ -1984,58 +1984,73 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         """Reconcile a timed or simple cover's state after a delayed end-stop proved it ran with a scope move."""
         if self._advanced:
             return
-        travel = self._travel_for(opening)
+        is_opening = bool(opening)
+        travel = self._travel_for(is_opening)
         if not self._strategy.assumed_state and travel <= 0:
             return
         elapsed = max(0.0, now - started_at)
         self._last_stop_at = now
         self._ran_since_start = True
+        self._run_generation += 1
         self._last_run = {
             "seconds": round(elapsed, 2),
-            "direction": "open" if opening else "close",
+            "direction": "open" if is_opening else "close",
             "ended_at": dt_util.utcnow().isoformat(timespec="milliseconds"),
         }
         if self._strategy.assumed_state:
-            self._attr_is_closed = not opening
+            self._attr_is_closed = not is_opening
             self._strategy.on_run_ended(self, "stop", None, now)
             self._refresh_travel_attributes()
             return
         end_stop = elapsed + END_STOP_TOLERANCE >= travel
         if end_stop:
-            end_pos = 100 if opening else 0
+            end_pos = 100 if is_opening else 0
+            if self._motion.model is not None:
+                self._motion.confirm(end_pos)
             self._attr_current_cover_position = end_pos
             self._start_position = end_pos
-            self._attr_is_closed = not opening
+            self._attr_is_closed = self._closed_for_current_position()
             self._position_drift_bound = 0.0
             if self._slat_tilt and not self._is_tilting:
                 self._turn_slats_for_run(
-                    max(now, started_at + self._slat_time), started_at, opening, not opening
+                    max(now, started_at + self._slat_time), started_at, is_opening, not is_opening
                 )
             self._strategy.on_run_ended(self, "end_stop", end_pos, now)
             self._strategy.on_position_confirmed(self, end_pos, "end_stop")
         else:
-            base = self._attr_current_cover_position
-            if base is not None:
-                lead = self._slat_lead_time(opening, not opening)
-                new_pos: int | None = self._strategy.position_after(
-                    base,
-                    elapsed,
-                    "open" if opening else "close",
-                    entity=self,
-                    lead=lead,
+            if self._motion.model is not None:
+                self._motion.anchor = None
+                self._motion.pending = None
+                self._motion.prepare(is_opening)
+                self._motion.start(started_at)
+                self._motion.stop(started_at + elapsed)
+                motion_pos = self._motion.position
+                new_pos: int | None = (
+                    round(motion_pos.height * 100) if motion_pos is not None else None
                 )
             else:
-                new_pos = None
+                base = self._attr_current_cover_position
+                if base is not None:
+                    lead = self._slat_lead_time(is_opening, not is_opening)
+                    new_pos = self._strategy.position_after(
+                        base,
+                        elapsed,
+                        "open" if is_opening else "close",
+                        entity=self,
+                        lead=lead,
+                    )
+                else:
+                    new_pos = None
             self._attr_current_cover_position = new_pos
             self._start_position = new_pos
             if new_pos is not None:
-                self._attr_is_closed = new_pos == 0
-                self._accumulate_position_drift(elapsed, opening)
+                self._attr_is_closed = self._closed_for_current_position()
+                self._accumulate_position_drift(elapsed, is_opening)
             else:
                 self._attr_is_closed = None
                 self._position_drift_bound = None
             if self._slat_tilt and not self._is_tilting:
-                self._turn_slats_for_run(now, started_at, opening, not opening)
+                self._turn_slats_for_run(now, started_at, is_opening, not is_opening)
             self._strategy.on_run_ended(self, "stop", new_pos, now)
         self._refresh_travel_attributes()
 

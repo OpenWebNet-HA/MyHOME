@@ -2548,3 +2548,106 @@ def test_topology_tx_only_routing_parity_and_trigger_ownd_hook(
         match=r"Refusing OpenWebNet trigger command \*1\*1\*11##: synthetic OWNd destructive reason",
     ):
         validate_thermo_trigger_command("*1*1*11##")
+
+
+def test_baremetal_who_gt_255_mod256_who13_aliasing_in_frame_safety() -> None:
+    """F455 (0x080176b8 uxtb) and L4686SDK (0x6E3C) truncate non-diagnostic WHO > 255 mod 256."""
+    from custom_components.myhome.frame_safety import (
+        _BAREMETAL_DIAGNOSTIC_WHOS,
+        _GATEWAY_RULE_CATALOG,
+        _is_baremetal_mod256_who_alias,
+    )
+
+    # Unit checks for helper predicate across diagnostic, canonical, and wrapped WHO IDs
+    assert _is_baremetal_mod256_who_alias(None, 13) is False
+    assert _is_baremetal_mod256_who_alias(13, 13) is False
+    assert _is_baremetal_mod256_who_alias(255, 255) is False
+    assert _is_baremetal_mod256_who_alias(269, 13) is True
+    assert _is_baremetal_mod256_who_alias(525, 13) is True
+    assert _is_baremetal_mod256_who_alias(1037, 13) is True
+    assert _is_baremetal_mod256_who_alias(65549, 13) is True
+    assert _is_baremetal_mod256_who_alias(270, 13) is False
+    for diag_who in _BAREMETAL_DIAGNOSTIC_WHOS:
+        assert _is_baremetal_mod256_who_alias(diag_who, diag_who & 0xFF) is False
+
+    aliased_clock_reads = (
+        "*#269**0##",
+        "*#269**1##",
+        "*#0269**00##",
+        "*#269**0#1##",
+        "*#269**0*##",
+        "*#269*0*0##",
+        "*#269*0*1##",
+        "*#0269*00*00##",
+        "*#269*0*0#1##",
+        "*#269*0*0*##",
+        "*#525**0##",
+        "*#1037*0*1##",
+        "*#65549**0##",
+    )
+
+    # Both F455 (bypasses local WHO == 13 check at 0x08010f78 even on empty WHERE, then uxtb -> 13 ->
+    # Bus/EZ 0x08026ff4) and L4686SDK (0x6E3C low-byte -> 13) hard-block all mod-256 WHO 13 clock reads.
+    for model_alias, expected_target in (
+        ("F455", "F455"),
+        ("L4686SDK", "L4686SDK"),
+        ("3559", "L4686SDK"),
+        ("088230", "L4686SDK"),
+    ):
+        handler = _make_handler(model_alias)
+        for frame in aliased_clock_reads:
+            verdict = evaluate_frame_safety(handler, frame)
+            assert verdict.valid is True, (model_alias, frame)
+            assert verdict.blocked is True, (model_alias, frame)
+            assert verdict.severity == "crash", (model_alias, frame)
+            assert verdict.scope == "gateway", (model_alias, frame)
+            assert verdict.rule_id == "who13_where0_clock_reset", (model_alias, frame)
+            assert verdict.target_model == expected_target, (model_alias, frame)
+            assert verdict.affected_models == ("F455", "L4686SDK"), (model_alias, frame)
+            assert "aliases WHO 13 mod 256" in (verdict.reason or ""), (model_alias, frame)
+
+        # Explicit writes, non-zero WHERE, non-clock dims, reports, and diagnostic WHOs remain unblocked
+        for safe_frame in (
+            "*#269**#0*12*30*00*001##",
+            "*#269*0*#0*12*30*00*001##",
+            "*#269**#1*00*01*01*2026##",
+            "*#269*0*#1*00*01*01*2026##",
+            "*#269*1*0##",
+            "*#269**15##",
+            "*#269*0*16##",
+            "*#269**0*12*30*00*001##",
+            "*#269*0*0*12*30*00*001##",
+            "*#1013**0##",
+            "*#1013*0*0##",
+            "*#1001**0##",
+        ):
+            v_safe = evaluate_frame_safety(handler, safe_frame)
+            assert v_safe.blocked is False, (model_alias, safe_frame)
+            assert v_safe.rule_id is None, (model_alias, safe_frame)
+
+        # Malformed truncated writes remain invalid_frame_format
+        for malformed in ("*#269**#0##", "*#269*0*#0##", "*#269**#1##", "*#269*0*#1##"):
+            v_bad = evaluate_frame_safety(handler, malformed)
+            assert v_bad.blocked is True, (model_alias, malformed)
+            assert v_bad.severity == "invalid", (model_alias, malformed)
+
+    # MH201 and all 13 Linux gateways compare full WHO and are unaffected
+    for unaffected in ("MH201", *ALL_13_MODELS):
+        h_ok = _make_handler(unaffected)
+        for frame in ("*#269**0##", "*#269*0*0##", "*#525**1##"):
+            v_ok = evaluate_frame_safety(h_ok, frame)
+            assert v_ok.blocked is False, (unaffected, frame)
+            assert v_ok.severity is None, (unaffected, frame)
+
+    # Unknown / unemulated models emit non-blocking amber caution naming F455 and L4686SDK
+    for unk_model in ("", "F452"):
+        h_unk = _make_handler(unk_model)
+        for frame in ("*#269**0##", "*#269*0*0##"):
+            v_unk = evaluate_frame_safety(h_unk, frame)
+            assert v_unk.blocked is False, (unk_model, frame)
+            assert v_unk.severity == "warning", (unk_model, frame)
+            assert v_unk.rule_id == "unknown_gateway_model_specific", (unk_model, frame)
+            assert v_unk.affected_models == ("F455", "L4686SDK"), (unk_model, frame)
+
+    summaries = {r.rule_id: r.summary for r in _GATEWAY_RULE_CATALOG}
+    assert "*#269**0##" in summaries["who13_where0_clock_reset"]
