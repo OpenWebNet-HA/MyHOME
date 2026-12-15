@@ -116,13 +116,12 @@ Legend: ✅ supported · 👁️ read-only · ⚙️ via a service, not an entit
 | Illuminance (lux) | ✅ | WHO 1 light sensors. |
 | Humidity | ✅ | Dynamically created passive companion `sensor` (`%`, `state_class: measurement`) attached to the zone's `climate` device only when the zone reports `Dimension 60` humidity, restores prior humidity state, or configures `humidity: true`; never polls `*#4*Z*60##`. |
 
-### `button` (WHO 14 / 2 / 16 / 18 / 22)
+### `button` (WHO 14 / 16 / 18 / 22)
 
 | Function | Status | Notes |
 | :--- | :---: | :--- |
 | Lock / unlock actuator | ✅ | On every light, switch and cover device (`EntityCategory.CONFIG`) on gateways that accept outbound `WHO = 14` commands. Omitted and pruned on `F450` and `F455` (whose firmware rejects outbound `*14*0/1*<WHERE>##` before the bus with `*#*0##` NACK, unless backed by a `WHO = 14`-capable shared-bus secondary), while passive `*14*0/1*<WHERE>##` event tracking stays active on `F455`. A press waits for the gateway's answer and raises an error when the gateway rejects the frame with NACK (`command_rejected`, e.g. an unpopulated address `*14*0*99##` on `F461` / `MyHomeServer1`, `tests/fixtures/traces/f461_who14_live_2026-10-18/README.md`), when the frame could not be delivered (`command_not_delivered`), or when it was not confirmed within 15 s (`command_not_confirmed`). |
 | Load-control actuator Enable / Force / End force | ✅ | On every discovered or configured `WHO = 18` `F522` / `F523` load-control actuator (`71#0`..`763#0`): **Enable** (`*18*71*7N#0##`), **Force** (`*18*73*7N#0##`, device default forcing duration), and **End force** (`*18*74*7N#0##`). Omitted and pruned on gateways without WHO 18 actuator support (`F450`, `F453`, `H4684`, `MH200`). Each press waits for gateway confirmation and raises `HomeAssistantError` on NACK or delivery failure. |
-| Calibrate travel time | ✅ | On every timed cover device, plus *Calibrate all covers* on the gateway device. |
 | FM tuner seek up / down | ✅ | Companion *Seek up* and *Seek down* buttons on every declared F500 / F500N `Audio Source` device (`WHO 16` `*16*5000/5100*10S##` or `WHO 22` `*22*5/6*2#S##`). |
 
 ### `number` (WHO 2 / 16 / 22)

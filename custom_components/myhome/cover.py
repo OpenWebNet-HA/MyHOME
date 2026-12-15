@@ -39,6 +39,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_platform
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import service as service_helper
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import (
     async_dispatcher_connect,
     async_dispatcher_send,
@@ -220,6 +221,7 @@ from .gateway import (
 )
 from .ignored import IgnoredAddresses
 from .myhome_device import MyHOMEEntity, extra_where_attributes, gateway_address_family
+from .panel import panel_cover_calibration_url
 from .repairs import (
     async_create_cover_cutoff_issue,
     async_delete_cover_cutoff_issue,
@@ -1492,6 +1494,99 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._scope_run_opening = None
         self._unconfirmed_move_unsub = None
         self._unconfirmed_move_task = None
+        self._refresh_device_info()
+
+    @property
+    def _supports_panel_calibration_link(self) -> bool:
+        """Return True when this cover is a timed WHO=2 cover with a Calibration tab view."""
+        from .cover_scope import CoverScope  # noqa: PLC0415
+
+        return (
+            not self._advanced
+            and self.scope is None
+            and CoverScope.of(self._where, self._interface) is None
+            and self._strategy_name != "simple"
+        )
+
+    def _panel_calibration_url(self) -> str | None:
+        """Return the homeassistant:// deep-link to this cover's Calibration view, or None."""
+        if not self._supports_panel_calibration_link:
+            return None
+        entry = getattr(self._gateway_handler, "config_entry", None)
+        entry_id = getattr(entry, "entry_id", None)
+        if not isinstance(entry_id, str) or not entry_id:
+            return None
+        entity_id: str | None = self.entity_id if isinstance(self.entity_id, str) and self.entity_id else None
+        if entity_id is None:
+            target_hass = self.hass or self._hass
+            if (
+                target_hass is not None
+                and isinstance(getattr(target_hass, "data", None), Mapping)
+                and self.unique_id
+            ):
+                resolved = er.async_get(target_hass).async_get_entity_id(
+                    "cover", DOMAIN, self.unique_id
+                )
+                if isinstance(resolved, str) and resolved:
+                    entity_id = resolved
+        if entity_id is None:
+            return None
+        return panel_cover_calibration_url(entry_id, entity_id)
+
+    def _refresh_device_info(self) -> None:
+        """Rebuild ``_attr_device_info`` with the panel Calibration deep-link when eligible."""
+        if self._zb_addr is not None:
+            identifiers = {(DOMAIN, f"{self._gateway_handler.mac}-zigbee-{self._zb_addr}")}
+        else:
+            clean_dev_id = str(self._device_id)
+            if clean_dev_id.startswith(f"{self._who}-"):
+                clean_dev_id = clean_dev_id[len(f"{self._who}-") :]
+            identifiers = {(DOMAIN, f"{self._gateway_handler.mac}-{self._who}-{clean_dev_id}")}
+        via_id = self._gateway_handler.device_registry_id
+        config_url = self._panel_calibration_url()
+        if not self._supports_panel_calibration_link or config_url is not None:
+            if via_id:
+                self._attr_device_info = DeviceInfo(
+                    identifiers=identifiers,
+                    name=self._device_name,
+                    manufacturer=self._manufacturer,
+                    model=self._model,
+                    via_device_id=via_id,
+                    configuration_url=config_url,
+                )
+            else:
+                self._attr_device_info = DeviceInfo(
+                    identifiers=identifiers,
+                    name=self._device_name,
+                    manufacturer=self._manufacturer,
+                    model=self._model,
+                    configuration_url=config_url,
+                )
+
+    def _sync_device_configuration_url(self) -> None:
+        """Sync both ``_attr_device_info`` and the device registry's ``configuration_url``."""
+        self._refresh_device_info()
+        target_hass = self.hass or self._hass
+        dev_entry = getattr(self, "device_entry", None)
+        dev_id = getattr(dev_entry, "id", None)
+        if (
+            target_hass is None
+            or not isinstance(dev_id, str)
+            or not dev_id
+            or not isinstance(getattr(target_hass, "data", None), Mapping)
+            or dr.DATA_REGISTRY not in target_hass.data
+        ):
+            return
+        target_url = self._panel_calibration_url()
+        if self._supports_panel_calibration_link and target_url is None:
+            return
+        dev_reg = dr.async_get(target_hass)
+        live_dev = dev_reg.async_get(dev_id)
+        if not isinstance(live_dev, dr.DeviceEntry) or live_dev.configuration_url == target_url:
+            return
+        updated = dev_reg.async_update_device(dev_id, configuration_url=target_url)
+        if updated is not None:
+            self.device_entry = updated
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -3063,6 +3158,7 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             await bind_cover(target_hass, self)
         self._restored_in_add = False
         await super().async_added_to_hass()
+        self._sync_device_configuration_url()
         entry = getattr(self._gateway_handler, "config_entry", None)
         runtime = get_runtime_data(entry) if entry is not None else None
         if runtime is not None:
@@ -7018,15 +7114,17 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
         self._finish_handle_event(promoted)
 
     def _finish_handle_event(self, promoted: bool) -> None:
-        """Publish entity state and notify companion calibration buttons when promoted."""
+        """Publish entity state and update device/companions when promoted to Dimension 10."""
         self._apply_pending_cover_profile()
         self._publish_state()
-        if promoted and (target_hass := (self.hass or self._hass)) is not None:
-            async_dispatcher_send(
-                target_hass,
-                f"myhome_cover_promoted_{self._gateway_handler.mac}",
-                str(self._device_id),
-            )
+        if promoted:
+            self._sync_device_configuration_url()
+            if (target_hass := (self.hass or self._hass)) is not None:
+                async_dispatcher_send(
+                    target_hass,
+                    f"myhome_cover_promoted_{self._gateway_handler.mac}",
+                    str(self._device_id),
+                )
 
     async def async_cancel_request(self) -> None:
         """Raise when cancel_cover_request is called on a WHO=2 shutter."""

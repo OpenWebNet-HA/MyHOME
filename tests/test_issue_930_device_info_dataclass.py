@@ -27,18 +27,15 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
-from custom_components.myhome import button, myhome_device, switch
-from custom_components.myhome.button import (
-    CalibrateAllCoversButtonEntity,
-    CalibrateCoverButtonEntity,
-    DisableCommandButtonEntity,
-)
+from custom_components.myhome import cover, myhome_device, switch
+from custom_components.myhome.button import DisableCommandButtonEntity
 from custom_components.myhome.const import (
     DOMAIN,
     ROLE_PRIMARY,
     ROLE_STANDBY,
     TOPOLOGY_SHARED,
 )
+from custom_components.myhome.cover import MyHOMECover
 from custom_components.myhome.myhome_device import MyHOMEEntity
 from custom_components.myhome.typing_compat import device_info_to_dict
 from tests.test_multi_gateway import _create_mock_gateway
@@ -304,34 +301,57 @@ async def test_switch_shared_bus_follower_pruning_with_dataclass_device_info(
         assert isinstance(ent.device_info, StrictDataclassDeviceInfo)
 
 
-def test_button_entities_construct_dataclass_device_info(
+def test_button_and_cover_entities_construct_dataclass_device_info(
     hass: HomeAssistant,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Both gateway-level and device-level buttons construct dataclass DeviceInfo cleanly."""
-    monkeypatch.setattr(button, "DeviceInfo", StrictDataclassDeviceInfo)
+    """Button and cover entities construct dataclass DeviceInfo cleanly (including configuration_url)."""
+    monkeypatch.setattr(cover, "DeviceInfo", StrictDataclassDeviceInfo)
     monkeypatch.setattr(myhome_device, "DeviceInfo", StrictDataclassDeviceInfo)
 
     entry, gw = _create_mock_gateway(hass, "00:03:50:93:00:03")
     gw.device_registry_id = "gw-btn-930"
+    ent_reg = er.async_get(hass)
+    cov_reg = ent_reg.async_get_or_create(
+        "cover", DOMAIN, "00:03:50:93:00:03-2-21", suggested_object_id="shutter_21", config_entry=entry
+    )
 
-    cal_all = CalibrateAllCoversButtonEntity(hass, entry, gw)
-    assert isinstance(cal_all.device_info, StrictDataclassDeviceInfo)
-    assert device_info_to_dict(cal_all.device_info) == {
-        "identifiers": {(DOMAIN, gw.unique_id)}
-    }
-
-    cal_one = CalibrateCoverButtonEntity(
-        hass,
-        platform="button",
+    timed_cover = MyHOMECover(
+        hass=hass,
+        name="Shutter 21",
+        entity_name=None,
         device_id="21",
+        who="2",
         where="21",
         interface=None,
-        name="Shutter 21",
+        advanced=False,
+        manufacturer="BTicino",
+        model="F411/2",
         gateway=gw,
     )
-    assert isinstance(cal_one.device_info, StrictDataclassDeviceInfo)
-    assert device_info_to_dict(cal_one.device_info)["via_device_id"] == "gw-btn-930"
+    assert isinstance(timed_cover.device_info, StrictDataclassDeviceInfo)
+    timed_dict = device_info_to_dict(timed_cover.device_info)
+    assert timed_dict["via_device_id"] == "gw-btn-930"
+    assert (
+        timed_dict["configuration_url"]
+        == f"homeassistant://myhome?entry_id={entry.entry_id}&tab=calibration&cover={cov_reg.entity_id}"
+    )
+
+    advanced_cover = MyHOMECover(
+        hass=hass,
+        name="Native 22",
+        entity_name=None,
+        device_id="22",
+        who="2",
+        where="22",
+        interface=None,
+        advanced=True,
+        manufacturer="BTicino",
+        model="F401",
+        gateway=gw,
+    )
+    assert isinstance(advanced_cover.device_info, StrictDataclassDeviceInfo)
+    assert device_info_to_dict(advanced_cover.device_info)["configuration_url"] is None
 
     disable_btn = DisableCommandButtonEntity(
         hass,

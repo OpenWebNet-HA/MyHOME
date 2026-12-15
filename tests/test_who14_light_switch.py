@@ -2933,7 +2933,6 @@ async def test_group2b_who14_buttons_omitted_and_pruned_on_refusing_gateways(
 
     from custom_components.myhome import button as button_mod
     from custom_components.myhome.button import (
-        CalibrateCoverButtonEntity,
         DisableCommandButtonEntity,
         EnableCommandButtonEntity,
     )
@@ -2944,7 +2943,7 @@ async def test_group2b_who14_buttons_omitted_and_pruned_on_refusing_gateways(
     mac = GW_MAC
     assert handler.supports_who14_commands is False
 
-    # Pre-seed registry with an actuator light, a cover, stale lock/unlock buttons, and a calibration button
+    # Pre-seed registry with an actuator light, a cover, stale lock/unlock buttons, and a retired calibration button
     ent_reg = er.async_get(hass)
     ent_reg.async_get_or_create("light", DOMAIN, f"{mac}-1-05", config_entry=entry)
     ent_reg.async_get_or_create("cover", DOMAIN, f"{mac}-2-06", config_entry=entry)
@@ -2952,7 +2951,7 @@ async def test_group2b_who14_buttons_omitted_and_pruned_on_refusing_gateways(
     stale_l_en = ent_reg.async_get_or_create("button", DOMAIN, f"{mac}-1-05-enable", config_entry=entry)
     stale_c_dis = ent_reg.async_get_or_create("button", DOMAIN, f"{mac}-2-06-disable", config_entry=entry)
     stale_c_en = ent_reg.async_get_or_create("button", DOMAIN, f"{mac}-2-06-enable", config_entry=entry)
-    keep_cal = ent_reg.async_get_or_create("button", DOMAIN, f"{mac}-2-06-calibrate", config_entry=entry)
+    retired_cal = ent_reg.async_get_or_create("button", DOMAIN, f"{mac}-2-06-calibrate", config_entry=entry)
 
     entry.runtime_data.platforms["button"] = {
         "07": {"who": "1", "where": "07", "name": "YAML Light 07"},
@@ -2961,16 +2960,15 @@ async def test_group2b_who14_buttons_omitted_and_pruned_on_refusing_gateways(
     added: list[Any] = []
     assert await button_mod.async_setup_entry(hass, entry, added.extend) is True
 
-    # Zero Lock/Unlock buttons created; cover calibration button still created
+    # Zero Lock/Unlock buttons created; retired cover calibration button is pruned too
     assert not any(isinstance(e, (DisableCommandButtonEntity, EnableCommandButtonEntity)) for e in added)
-    assert any(isinstance(e, CalibrateCoverButtonEntity) for e in added)
+    assert added == []
 
-    # All 4 stale Lock/Unlock registry entries pruned; calibration button preserved
-    for stale in (stale_l_dis, stale_l_en, stale_c_dis, stale_c_en):
+    # All 4 stale Lock/Unlock registry entries and the retired calibration button are pruned
+    for stale in (stale_l_dis, stale_l_en, stale_c_dis, stale_c_en, retired_cal):
         assert ent_reg.async_get(stale.entity_id) is None
-    assert ent_reg.async_get(keep_cal.entity_id) is not None
 
-    # Dynamic new-device signal on F455/F450 still creates no Lock/Unlock buttons, but creates cover calibration
+    # Dynamic new-device signal on F455/F450 creates no Lock/Unlock or retired calibration buttons
     added.clear()
     async_dispatcher_send(
         hass,
@@ -2983,8 +2981,7 @@ async def test_group2b_who14_buttons_omitted_and_pruned_on_refusing_gateways(
         {"who": "2", "device_id": "09", "where": "09", "name": "Cover 09"},
     )
     await hass.async_block_till_done()
-    assert not any(isinstance(e, (DisableCommandButtonEntity, EnableCommandButtonEntity)) for e in added)
-    assert any(isinstance(e, CalibrateCoverButtonEntity) for e in added)
+    assert added == []
 
     # Passive incoming *14*0*05## on F455/F450 still updates ActuatorLockManager cleanly
     assert handler._actuator_locks.observe(OWNMessage.parse("*14*0*05##")) is True

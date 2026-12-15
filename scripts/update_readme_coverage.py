@@ -47,7 +47,7 @@ COMPONENT_NOTES = {
     "custom_components/myhome/alarm_control_panel.py": "Read-only WHO=5 burglar alarm central unit status (3485/3486) and broadcast sync",
     "custom_components/myhome/binary_sensor.py": "WHO=1 PIR motion, WHO=4 pumps, WHO=9 AUX, WHO=18 load-control actuators, and WHO=25 dry contacts",
     "custom_components/myhome/bus_monitor.py": "In-band 500-frame circular ring buffer tap (0 extra gateway sockets)",
-    "custom_components/myhome/button.py": "WHO=14 actuator lock/unlock, WHO=18 load-control commands, WHO=2 cover calibration, and WHO=16/22 FM tuner seek",
+    "custom_components/myhome/button.py": "WHO=14 actuator lock/unlock, WHO=18 load-control commands, and WHO=16/22 FM tuner seek",
     "custom_components/myhome/climate.py": "WHO=4 zone thermostats, 4-pipe/fancoil controls, and Central Unit 3550/4695 sync",
     "custom_components/myhome/climate_discovery.py": "WHO=4 zone discovery: registry, myhome.yaml and bus frames, held actuator-only frames (#785), and the thermostat reads at start",
     "custom_components/myhome/command_delivery.py": "Delivery confirmation for entity actions: translated errors on gateway NACK, lost or unconfirmed commands",

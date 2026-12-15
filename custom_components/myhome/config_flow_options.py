@@ -5,7 +5,6 @@ from __future__ import annotations
 import ipaddress
 import typing
 from types import SimpleNamespace
-from urllib.parse import urlencode
 
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState, OptionsFlowWithReload
@@ -46,9 +45,9 @@ from .gateway import (
 from .ignored import validate_ignored_addresses
 from .panel import (
     CONF_SHOW_SIDEBAR,
-    PANEL_URL,
     async_get_panel_sidebar,
     async_set_panel_sidebar,
+    panel_gateway_path,
 )
 from .topology import (
     entry_for_mac,
@@ -104,7 +103,7 @@ class MyhomeOptionsFlowHandler(
             step_id="panel",
             data_schema=flow_schema({Required(CONF_SHOW_SIDEBAR, default=visible): bool}),
             description_placeholders={
-                "panel_url": f"/{PANEL_URL}?{urlencode({'entry_id': self.config_entry.entry_id})}",
+                "panel_url": panel_gateway_path(self.config_entry.entry_id),
             },
             errors=errors,
         )

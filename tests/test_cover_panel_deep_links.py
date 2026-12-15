@@ -1,0 +1,539 @@
+"""Tests for cover/gateway panel configuration_url deep-links and retired calibration button pruning."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME, CONF_PASSWORD, CONF_PORT, Platform
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.myhome.button import (
+    DisableCommandButtonEntity,
+    EnableCommandButtonEntity,
+)
+from custom_components.myhome.const import DOMAIN
+from custom_components.myhome.cover import MyHOMECover, MyHOMEImpulseCover
+from custom_components.myhome.cover_scope import CoverScope, MyHOMEScopeCover
+from custom_components.myhome.data import MyHOMERuntimeData
+from custom_components.myhome.migrate import (
+    migrate_entry_and_registries,
+    prune_removed_cover_calibration_buttons,
+)
+from custom_components.myhome.panel import (
+    panel_cover_calibration_path,
+    panel_cover_calibration_url,
+    panel_gateway_path,
+    panel_gateway_url,
+)
+from custom_components.myhome.repairs import (
+    ISSUE_COVER_CALIBRATION_CUTOFF,
+    ISSUE_COVER_LEGACY_CUTOFF,
+    async_create_fix_flow,
+)
+from custom_components.myhome.typing_compat import device_info_to_dict
+
+MAC = "00:03:50:11:22:33"
+
+
+def _make_gateway(
+    entry: MockConfigEntry | None = None,
+    mac: str = MAC,
+    via_device_id: str | None = "gw-dev-id",
+) -> MagicMock:
+    gw = MagicMock()
+    gw.mac = mac
+    gw.host = "192.0.2.10"
+    gw.model = "F454"
+    gw.log_id = "[F454]"
+    gw.available = True
+    gw.is_who_available = lambda _w: True
+    gw.availability_signal = f"myhome_avail_{mac}"
+    gw.device_registry_id = via_device_id
+    gw.config_entry = entry
+    gw.unique_id = mac
+    gw.send_status_request = AsyncMock()
+    return gw
+
+
+def _make_cover(
+    hass: HomeAssistant | None,
+    gw: MagicMock,
+    *,
+    device_id: str = "21",
+    where: str = "21",
+    interface: str | None = None,
+    name: str = "Kitchen Shutter",
+    advanced: bool = False,
+    strategy_name: str | None = None,
+) -> MyHOMECover:
+    return MyHOMECover(
+        hass=hass,
+        name=name,
+        entity_name=None,
+        device_id=device_id,
+        who="2",
+        where=where,
+        interface=interface,
+        advanced=advanced,
+        strategy_name=strategy_name,
+        manufacturer="BTicino",
+        model="F411",
+        gateway=gw,
+    )
+
+
+def test_panel_url_builders_format_and_encode_queries() -> None:
+    """Panel helper functions emit exact relative paths and homeassistant:// deep-links."""
+    assert panel_gateway_path("entry-1") == "/myhome?entry_id=entry-1"
+    assert panel_gateway_url("entry-1") == "homeassistant://myhome?entry_id=entry-1"
+    assert (
+        panel_cover_calibration_path("entry-1", "cover.cucina")
+        == "/myhome?entry_id=entry-1&tab=calibration&cover=cover.cucina"
+    )
+    assert (
+        panel_cover_calibration_url("entry-1", "cover.cucina")
+        == "homeassistant://myhome?entry_id=entry-1&tab=calibration&cover=cover.cucina"
+    )
+    assert (
+        panel_cover_calibration_url("a&b", "cover.x y#1")
+        == "homeassistant://myhome?entry_id=a%26b&tab=calibration&cover=cover.x+y%231"
+    )
+
+
+async def test_gateway_device_registers_panel_overview_configuration_url(hass: HomeAssistant) -> None:
+    """Gateway DeviceInfo sets configuration_url to homeassistant://myhome?entry_id=... (not Calibration)."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="F454 Main",
+        data={
+            CONF_HOST: "192.0.2.10",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: "12345",
+            CONF_MAC: MAC,
+            CONF_NAME: "F454",
+        },
+        unique_id=MAC,
+    )
+    entry.add_to_hass(hass)
+
+    with (
+        patch("custom_components.myhome.gateway.OWNSession.test_connection", return_value={"Success": True, "Message": None}),
+        patch("custom_components.myhome.gateway.MyHOMEGatewayHandler.listening_loop"),
+        patch("homeassistant.config_entries.ConfigEntries.async_forward_entry_setups", AsyncMock()),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    try:
+        dev_reg = dr.async_get(hass)
+        gw_dev = next(
+            (
+                dev
+                for dev in dr.async_entries_for_config_entry(dev_reg, entry.entry_id)
+                if (DOMAIN, MAC) in dev.identifiers
+            ),
+            None,
+        )
+        assert gw_dev is not None
+        assert gw_dev.configuration_url == panel_gateway_url(entry.entry_id)
+        assert "tab=calibration" not in (gw_dev.configuration_url or "")
+    finally:
+        await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
+
+
+async def test_timed_cover_configuration_url_discovery_reload_rename_and_companions(
+    hass: HomeAssistant,
+) -> None:
+    """Timed cover sets Calibration configuration_url on discovery, reload, disabled reload, rename, and keeps it with WHO=14 companions."""
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: MAC}, unique_id=MAC)
+    entry.add_to_hass(hass)
+    dev_reg = dr.async_get(hass)
+    ent_reg = er.async_get(hass)
+    gw_dev = dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, MAC)},
+        name="F454",
+    )
+    gw = _make_gateway(entry, via_device_id=gw_dev.id)
+
+    # 1. Brand-new discovery (entity_id not yet in registry during __init__, synced on async_added_to_hass)
+    cov_new = _make_cover(hass, gw, device_id="2-21#4#02", where="21", interface="02", name="Routed 21I02")
+    assert device_info_to_dict(cov_new.device_info).get("configuration_url") is None
+    cov_dev = dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, f"{MAC}-2-21#4#02")},
+        name="Routed 21I02",
+    )
+    cov_new.hass = hass
+    cov_new.entity_id = "cover.routed_21i02"
+    cov_new.device_entry = cov_dev
+    await cov_new.async_added_to_hass()
+    expected_url = panel_cover_calibration_url(entry.entry_id, "cover.routed_21i02")
+    assert dev_reg.async_get(cov_dev.id).configuration_url == expected_url
+    assert device_info_to_dict(cov_new.device_info)["configuration_url"] == expected_url
+
+    # Calling _sync_device_configuration_url again when already matching is a clean no-op
+    with patch.object(dev_reg, "async_update_device", wraps=dev_reg.async_update_device) as spy_update:
+        cov_new._sync_device_configuration_url()
+        spy_update.assert_not_called()
+
+    # 2. Companion WHO=14 Lock/Unlock buttons on the same device do NOT clobber configuration_url
+    lock_btn = DisableCommandButtonEntity(
+        hass,
+        platform="button",
+        name="Routed 21I02",
+        device_id="21#4#02",
+        who="2",
+        where="21",
+        interface="02",
+        manufacturer="BTicino",
+        model="F411",
+        gateway=gw,
+    )
+    unlock_btn = EnableCommandButtonEntity(
+        hass,
+        platform="button",
+        name="Routed 21I02",
+        device_id="21#4#02",
+        who="2",
+        where="21",
+        interface="02",
+        manufacturer="BTicino",
+        model="F411",
+        gateway=gw,
+    )
+    lock_info = device_info_to_dict(lock_btn.device_info)
+    unlock_info = device_info_to_dict(unlock_btn.device_info)
+    assert "configuration_url" not in lock_info
+    assert "configuration_url" not in unlock_info
+    dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers=lock_info["identifiers"],
+        name=lock_info["name"],
+    )
+    assert dev_reg.async_get(cov_dev.id).configuration_url == expected_url
+
+    # 3. User renames entity_id -> next add updates device_registry configuration_url
+    cov_new.entity_id = "cover.kitchen_blind_renamed"
+    cov_new._sync_device_configuration_url()
+    assert dev_reg.async_get(cov_dev.id).configuration_url == panel_cover_calibration_url(
+        entry.entry_id, "cover.kitchen_blind_renamed"
+    )
+
+    # 4. Reload (including disabled cover): entity_id is resolved from entity_registry inside __init__
+    disabled_reg = ent_reg.async_get_or_create(
+        "cover",
+        DOMAIN,
+        f"{MAC}-2-25",
+        suggested_object_id="disabled_shutter",
+        config_entry=entry,
+        disabled_by=er.RegistryEntryDisabler.USER,
+    )
+    gw_no_via = _make_gateway(entry, via_device_id=None)
+    cov_disabled = _make_cover(hass, gw_no_via, device_id="25", where="25", name="Disabled 25")
+    disabled_info = device_info_to_dict(cov_disabled.device_info)
+    assert disabled_info["configuration_url"] == panel_cover_calibration_url(
+        entry.entry_id, disabled_reg.entity_id
+    )
+    assert "via_device_id" not in disabled_info
+
+
+async def test_non_timed_covers_clear_stale_configuration_url_and_guard_edge_cases(
+    hass: HomeAssistant,
+) -> None:
+    """Native, explicit simple, scope, impulse, and promoted covers clear configuration_url; missing-context guards never raise."""
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: MAC}, unique_id=MAC)
+    entry.add_to_hass(hass)
+    dev_reg = dr.async_get(hass)
+    gw = _make_gateway(entry, via_device_id=None)
+
+    # Pre-seed stale URLs on devices that belong to non-timed covers
+    def _seed_dev(dev_id: str) -> dr.DeviceEntry:
+        return dev_reg.async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(DOMAIN, f"{MAC}-2-{dev_id}")},
+            name=f"Cover {dev_id}",
+            configuration_url=f"homeassistant://myhome?entry_id={entry.entry_id}&tab=calibration&cover=cover.stale_{dev_id}",
+        )
+
+    dev_native = _seed_dev("31")
+    cov_native = _make_cover(hass, gw, device_id="31", where="31", advanced=True)
+    cov_native.entity_id = "cover.native_31"
+    cov_native.device_entry = dev_native
+    assert device_info_to_dict(cov_native.device_info)["configuration_url"] is None
+    cov_native._sync_device_configuration_url()
+    assert dev_reg.async_get(dev_native.id).configuration_url is None
+
+    dev_simple = _seed_dev("32")
+    cov_simple = _make_cover(hass, gw, device_id="32", where="32", strategy_name="simple")
+    cov_simple.entity_id = "cover.simple_32"
+    cov_simple.device_entry = dev_simple
+    assert device_info_to_dict(cov_simple.device_info)["configuration_url"] is None
+    cov_simple._sync_device_configuration_url()
+    assert dev_reg.async_get(dev_simple.id).configuration_url is None
+
+    dev_scope = _seed_dev("0")
+    scope = CoverScope.of("0", None)
+    assert scope is not None
+    cov_scope = MyHOMEScopeCover(
+        scope=scope,
+        hass=hass,
+        name="All Shutters",
+        entity_name=None,
+        device_id="0",
+        who="2",
+        where="0",
+        interface=None,
+        advanced=False,
+        manufacturer="BTicino",
+        model="F411",
+        gateway=gw,
+    )
+    cov_scope.entity_id = "cover.all_shutters"
+    cov_scope.device_entry = dev_scope
+    assert device_info_to_dict(cov_scope.device_info)["configuration_url"] is None
+    cov_scope._sync_device_configuration_url()
+    assert dev_reg.async_get(dev_scope.id).configuration_url is None
+
+    # WHO=1 impulse cover does not set a calibration configuration_url
+    cov_impulse = MyHOMEImpulseCover(
+        hass=hass,
+        name="Garage Gate",
+        entity_name=None,
+        device_id="51",
+        who="1",
+        where="51",
+        interface=None,
+        device_class=None,
+        travel_time=20.0,
+        pulse_duration=0.5,
+        min_cycle_time=1.0,
+        pin_code=None,
+        state_sensor=None,
+        manufacturer="BTicino",
+        model="F411",
+        gateway=gw,
+    )
+    assert device_info_to_dict(cov_impulse.device_info).get("configuration_url") is None
+
+    # Dynamic Dimension 10 promotion clears configuration_url via _finish_handle_event(promoted=True)
+    dev_promo = _seed_dev("34")
+    cov_promo = _make_cover(hass, gw, device_id="34", where="34")
+    cov_promo.entity_id = "cover.promo_34"
+    cov_promo.device_entry = dev_promo
+    cov_promo._sync_device_configuration_url()
+    assert dev_reg.async_get(dev_promo.id).configuration_url == panel_cover_calibration_url(
+        entry.entry_id, "cover.promo_34"
+    )
+    cov_promo._advanced = True
+    cov_promo._finish_handle_event(promoted=True)
+    assert dev_reg.async_get(dev_promo.id).configuration_url is None
+    assert device_info_to_dict(cov_promo.device_info)["configuration_url"] is None
+
+    # Guard branches: no config_entry, unregistered device_entry id, missing device_entry, missing entity_id
+    gw_no_entry = _make_gateway(entry=None)
+    cov_orphan = _make_cover(hass, gw_no_entry, device_id="40", where="40")
+    assert cov_orphan._panel_calibration_url() is None
+    cov_orphan.device_entry = dev_promo
+    cov_orphan._sync_device_configuration_url()  # timed cover with target_url=None -> clean return
+
+    cov_ghost = _make_cover(hass, gw, device_id="41", where="41")
+    cov_ghost.entity_id = "cover.ghost_41"
+    cov_ghost.device_entry = SimpleNamespace(id="non-existent-device-id")
+    cov_ghost._sync_device_configuration_url()  # live_dev is None -> clean return
+
+    cov_no_dev = _make_cover(None, gw, device_id="42", where="42")
+    cov_no_dev._sync_device_configuration_url()  # hass=None & device_entry=None -> clean return
+
+
+async def test_prune_removed_cover_calibration_buttons_edges_and_idempotency(
+    hass: HomeAssistant,
+) -> None:
+    """prune_removed_cover_calibration_buttons handles MAC formats, preserves unrelated buttons/gateway device, and is idempotent."""
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: MAC.upper()}, unique_id=MAC)
+    entry.add_to_hass(hass)
+    other_entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: "00:03:50:99:99:99"}, unique_id="00:03:50:99:99:99")
+    other_entry.add_to_hass(hass)
+
+    dev_reg = dr.async_get(hass)
+    ent_reg = er.async_get(hass)
+    gw_dev = dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, MAC)},
+        name="F454",
+    )
+    active_cover_dev = dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, f"{MAC}-2-21")},
+        name="Active Cover 21",
+    )
+    orphan_cover_dev = dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, f"{MAC}-2-23")},
+        name="Orphan Cover 23",
+    )
+    foreign_dev = dev_reg.async_get_or_create(
+        config_entry_id=other_entry.entry_id,
+        identifiers={(DOMAIN, "00:03:50:99:99:99-2-24")},
+        name="Other Entry Cover 24",
+    )
+
+    # Retired calibration buttons in various historical formats (including raw unformatted MAC, routed, 4-digit, disabled)
+    raw_mac = MAC.replace(":", "")
+    retired = [
+        ent_reg.async_get_or_create("button", DOMAIN, f"{MAC}-calibrate-all-covers", config_entry=entry, device_id=gw_dev.id),
+        ent_reg.async_get_or_create("button", DOMAIN, f"{MAC}-2-21-calibrate", config_entry=entry, device_id=active_cover_dev.id),
+        ent_reg.async_get_or_create("button", DOMAIN, f"{MAC}-2-22#4#02-calibrate", config_entry=entry),
+        ent_reg.async_get_or_create("button", DOMAIN, f"{MAC.upper()}-2-0110-calibrate", config_entry=entry, disabled_by=er.RegistryEntryDisabler.USER),
+        ent_reg.async_get_or_create("button", DOMAIN, f"{raw_mac}-2-23-calibrate", config_entry=entry, device_id=orphan_cover_dev.id),
+        ent_reg.async_get_or_create("button", DOMAIN, f"{MAC}-2-24-calibrate", config_entry=entry, device_id=foreign_dev.id),
+    ]
+    # Entities that MUST survive
+    preserved = [
+        ent_reg.async_get_or_create("button", DOMAIN, f"{MAC}-2-21-disable", config_entry=entry, device_id=active_cover_dev.id),
+        ent_reg.async_get_or_create("button", DOMAIN, f"{MAC}-2-21-enable", config_entry=entry, device_id=active_cover_dev.id),
+        ent_reg.async_get_or_create("button", DOMAIN, f"{MAC}-18-11-enable", config_entry=entry),
+        ent_reg.async_get_or_create("button", DOMAIN, f"{MAC}-16-1-seek-up", config_entry=entry),
+        ent_reg.async_get_or_create("button", DOMAIN, f"{MAC}-2--calibrate", config_entry=entry),
+        ent_reg.async_get_or_create("button", DOMAIN, "ff:ff:ff:ff:ff:ff-2-21-calibrate", config_entry=entry),
+        ent_reg.async_get_or_create("cover", DOMAIN, f"{MAC}-2-21", config_entry=entry, device_id=active_cover_dev.id),
+        ent_reg.async_get_or_create("button", "other_integration", f"{MAC}-2-21-calibrate", config_entry=entry),
+        ent_reg.async_get_or_create("button", DOMAIN, "00:03:50:99:99:99-calibrate-all-covers", config_entry=other_entry),
+    ]
+
+    removed = prune_removed_cover_calibration_buttons(hass, entry)
+    assert removed == len(retired)
+    for item in retired:
+        assert ent_reg.async_get(item.entity_id) is None
+    for item in preserved:
+        assert ent_reg.async_get(item.entity_id) is not None
+    # Gateway device, non-empty cover device, and foreign device survive; empty orphan cover shell is removed
+    assert dev_reg.async_get(gw_dev.id) is not None
+    assert dev_reg.async_get(active_cover_dev.id) is not None
+    assert dev_reg.async_get(foreign_dev.id) is not None
+    assert dev_reg.async_get(orphan_cover_dev.id) is None
+    # Idempotent on repeat
+    assert prune_removed_cover_calibration_buttons(hass, entry) == 0
+
+    # Guard branches: no MAC candidates, and stub registry with entities=None
+    entry_no_mac = MockConfigEntry(domain=DOMAIN, data={}, unique_id="no-mac")
+    entry_no_mac.add_to_hass(hass)
+    assert prune_removed_cover_calibration_buttons(hass, entry_no_mac) == 0
+
+    with patch("custom_components.myhome.migrate.er.async_get", return_value=SimpleNamespace(entities=None)):
+        assert prune_removed_cover_calibration_buttons(hass, entry) == 0
+
+    # Invoked via migrate_entry_and_registries too
+    legacy_again = ent_reg.async_get_or_create("button", DOMAIN, f"{MAC}-2-29-calibrate", config_entry=entry)
+    migrate_entry_and_registries(hass, entry, {})
+    assert ent_reg.async_get(legacy_again.entity_id) is None
+
+
+async def test_repairs_cutoff_flows_deep_link_to_cover_and_fallback_when_entity_id_missing(
+    hass: HomeAssistant,
+) -> None:
+    """Cutoff repair flows link directly to that cover's Calibration view, or gateway overview when entity_id is absent."""
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: MAC}, unique_id=MAC)
+    entry.add_to_hass(hass)
+    gw_dev = dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, MAC)},
+        name="F454",
+    )
+    gw = _make_gateway(entry, via_device_id=gw_dev.id)
+    cover = _make_cover(hass, gw, device_id="21", where="21", name="Living Shutter")
+    runtime = MyHOMERuntimeData(gateway=gw)
+    runtime.entities["cover"] = {"21": cover}
+    entry.runtime_data = runtime
+
+    ent_reg = er.async_get(hass)
+    cov_reg = ent_reg.async_get_or_create(
+        "cover", DOMAIN, f"{MAC}-2-21", suggested_object_id="living_shutter", config_entry=entry
+    )
+    cover.entity_id = cov_reg.entity_id
+
+    # 1. Runtime cutoff repair with registered entity_id -> cover deep-link
+    flow_runtime = await async_create_fix_flow(
+        hass,
+        f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_21",
+        {"entry_id": entry.entry_id, "device_id": "21", "entity_id": cov_reg.entity_id, "name": "Living Shutter", "limit": 60, "seconds": 61.0},
+    )
+    flow_runtime.hass = hass
+    res_runtime = await flow_runtime.async_step_init()
+    assert res_runtime["description_placeholders"]["panel_url"] == panel_cover_calibration_path(
+        entry.entry_id, cov_reg.entity_id
+    )
+
+    # 2. Legacy cutoff repair with registered entity_id -> cover deep-link
+    flow_legacy = await async_create_fix_flow(
+        hass,
+        f"{ISSUE_COVER_LEGACY_CUTOFF}_{entry.entry_id}_21",
+        {"entry_id": entry.entry_id, "device_id": "21", "entity_id": cov_reg.entity_id, "name": "Living Shutter", "down": 61.0, "up": 61.0},
+    )
+    flow_legacy.hass = hass
+    res_legacy = await flow_legacy.async_step_init()
+    assert res_legacy["description_placeholders"]["panel_url"] == panel_cover_calibration_path(
+        entry.entry_id, cov_reg.entity_id
+    )
+
+    # 3. Runtime cover without entity_id (not in registry) -> falls back to gateway panel path
+    cover.entity_id = None
+    ent_reg.async_remove(cov_reg.entity_id)
+    flow_fallback = await async_create_fix_flow(
+        hass,
+        f"{ISSUE_COVER_CALIBRATION_CUTOFF}_{entry.entry_id}_21",
+        {"entry_id": entry.entry_id, "device_id": "21", "name": "Living Shutter", "limit": 60, "seconds": 61.0},
+    )
+    flow_fallback.hass = hass
+    res_fallback = await flow_fallback.async_step_init()
+    assert res_fallback["description_placeholders"]["panel_url"] == panel_gateway_path(entry.entry_id)
+
+
+async def test_config_entry_setup_prunes_legacy_buttons_and_creates_only_who14(
+    hass: HomeAssistant,
+) -> None:
+    """End-to-end config entry setup for button platform prunes retired buttons and creates only WHO=14 buttons."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="F454 Main",
+        data={
+            CONF_HOST: "192.0.2.10",
+            CONF_PORT: 20000,
+            CONF_PASSWORD: "12345",
+            CONF_MAC: MAC,
+            CONF_NAME: "F454",
+        },
+        unique_id=MAC,
+    )
+    entry.add_to_hass(hass)
+
+    ent_reg = er.async_get(hass)
+    ent_reg.async_get_or_create("cover", DOMAIN, f"{MAC}-2-21", suggested_object_id="shutter_21", config_entry=entry)
+    old_cov_btn = ent_reg.async_get_or_create("button", DOMAIN, f"{MAC}-2-21-calibrate", config_entry=entry)
+    old_all_btn = ent_reg.async_get_or_create("button", DOMAIN, f"{MAC}-calibrate-all-covers", config_entry=entry)
+
+    with (
+        patch("custom_components.myhome.gateway.OWNSession.test_connection", return_value={"Success": True, "Message": None}),
+        patch("custom_components.myhome.gateway.MyHOMEGatewayHandler.listening_loop"),
+        patch("custom_components.myhome.PLATFORMS", [Platform.BUTTON]),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    try:
+        assert ent_reg.async_get(old_cov_btn.entity_id) is None
+        assert ent_reg.async_get(old_all_btn.entity_id) is None
+        remaining = [
+            e.unique_id
+            for e in er.async_entries_for_config_entry(ent_reg, entry.entry_id)
+            if e.domain == "button"
+        ]
+        assert sorted(remaining) == [f"{MAC}-2-21-disable", f"{MAC}-2-21-enable"]
+    finally:
+        await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()

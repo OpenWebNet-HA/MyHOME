@@ -556,7 +556,7 @@ async def test_cover_manual_calibration_repair_flow_guided_start_stop(hass: Home
         "name": "Gordijn woonkamer",
         "seconds": "60.9",
         "limit": "60",
-        "panel_url": f"/myhome?entry_id={entry.entry_id}",
+        "panel_url": f"/myhome?entry_id={entry.entry_id}&tab=calibration&cover={cover.entity_id}",
     }
 
     # 2. Close ready -> real async_close_cover queues *2*2*22#4#02## with _settles_on_timer=False
@@ -951,7 +951,7 @@ async def test_cover_manual_calibration_repair_flow_manual_and_reset(hass: HomeA
         "name": "Gordijn badkamer",
         "down": "60.9",
         "up": "61.0",
-        "panel_url": f"/myhome?entry_id={entry.entry_id}",
+        "panel_url": f"/myhome?entry_id={entry.entry_id}&tab=calibration&cover={cover.entity_id}",
     }
 
     # Minor #2: cutoff values (60.9 / 61.0) are NOT pre-filled; falls back to 25.0 s default

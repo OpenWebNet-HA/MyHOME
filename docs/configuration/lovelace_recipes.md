@@ -552,7 +552,15 @@ entities:
     entity: cover.living_room_cover
     attribute: calibration_source
     name: Source
-  - entity: button.living_room_cover_calibrate_travel_time   # on-bus calibration, when the actuator supports it
+  - type: button
+    name: Auto-calibrate on bus
+    icon: mdi:ruler-square-compass
+    action_name: Calibrate
+    tap_action:
+      action: perform-action
+      perform_action: myhome.calibrate_cover
+      target:
+        entity_id: cover.living_room_cover
 ```
 
 **Workflow**: if your cover takes longer than the `25 s` default (e.g. a `60–90 s` cover), first set a temporary larger `travel_time` (such as `180` s) via `myhome.set_cover_travel_time` so the cover does not settle before you press **Stop**. Then press **Close** on the first row, press **Stop** the instant the cover physically reaches the bottom, check *Last run* / *Last run direction*, and press **Save** (never click **Save** after an unattended `~60 s` `M=0` or `~120 s` `M=1` actuator hardware cutoff). Repeat with **Open**. `calibration_source` flips to `manual` and the position slider follows the new times immediately.

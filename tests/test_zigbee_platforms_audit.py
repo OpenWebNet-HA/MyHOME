@@ -18,7 +18,6 @@ from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
-from homeassistant.helpers.entity_platform import PlatformData
 from homeassistant.util import dt as dt_util
 from OWNd.message import (
     OWNAutomationCommand,
@@ -43,10 +42,6 @@ from custom_components.myhome import (
 from custom_components.myhome.binary_sensor import (
     MyHOMEMotionSensor,
     _is_zigbee_inventory_motion_sensor,
-)
-from custom_components.myhome.button import (
-    CalibrateCoverButtonEntity,
-    _is_multi_unit_zigbee_cover,
 )
 from custom_components.myhome.const import (
     CONF_MEMBERS,
@@ -975,109 +970,13 @@ async def test_switch_sensor_and_motion_zigbee_boundaries_and_what32_keepalive(
         m._cancel_timeout_timer()
 
 
-async def test_button_zigbee_manufacturer_and_multi_unit_shutter_qualification(
+async def test_button_zigbee_prunes_legacy_calibration_buttons_and_eui64_signals(
     hass: HomeAssistant,
 ) -> None:
-    """Low: button.py uses Legrand / BTicino on ZigBee and qualifies multi-unit shutter buttons."""
-    # 1. Inventory-backed 2-unit shutter vs single-unit shutter
-    inv_multi = SimpleNamespace(
-        products={
-            "7000701": {
-                "reachable": True,
-                "units": {"01": {"dev_id": 513}, "02": {"dev_id": 513}},
-            },
-            "7000702": {
-                "reachable": True,
-                "units": {"01": {"dev_id": 513}},
-            },
-        },
-        get_node_model=lambda _a: "Shutter Switch",
-    )
-    zb_gw = _make_gateway(zigbee=True, inventory=inv_multi)
-    scs_gw = _make_gateway(zigbee=False)
+    """button.py prunes retired ZigBee calibration buttons (including hyphenated EUI-64) and skips WHO=14 / calibration creation."""
+    from custom_components.myhome.panel import panel_cover_calibration_url
 
-    btn_single = CalibrateCoverButtonEntity(
-        hass=hass,
-        platform="button",
-        device_id="700070201#9",
-        where="700070201#9",
-        interface=None,
-        name="ZigBee 7000702",
-        gateway=zb_gw,
-    )
-    btn_u1 = CalibrateCoverButtonEntity(
-        hass=hass,
-        platform="button",
-        device_id="700070101#9",
-        where="700070101#9",
-        interface=None,
-        name="ZigBee 7000701",
-        gateway=zb_gw,
-    )
-    btn_u2 = CalibrateCoverButtonEntity(
-        hass=hass,
-        platform="button",
-        device_id="700070102#9",
-        where="700070102#9",
-        interface=None,
-        name="ZigBee 7000701",
-        gateway=zb_gw,
-    )
-    btn_scs = CalibrateCoverButtonEntity(
-        hass=hass,
-        platform="button",
-        device_id="12",
-        where="12",
-        interface=None,
-        name="Cover 12",
-        gateway=scs_gw,
-    )
-
-    assert btn_single._manufacturer == "Legrand / BTicino"
-    assert not hasattr(btn_single, "_attr_name")
-    assert btn_single.translation_key == "calibrate_travel_time"
-    assert btn_single.translation_placeholders == {}
-
-    assert btn_u1._manufacturer == "Legrand / BTicino"
-    assert not hasattr(btn_u1, "_attr_name")
-    assert btn_u1.translation_key == "calibrate_travel_time_unit"
-    assert btn_u1.translation_placeholders == {"unit": "1"}
-    assert not hasattr(btn_u2, "_attr_name")
-    assert btn_u2.translation_key == "calibrate_travel_time_unit"
-    assert btn_u2.translation_placeholders == {"unit": "2"}
-    # Idempotent re-call & non-ZigBee no-op
-    btn_u1._qualify_zigbee_unit()
-    assert btn_u1.translation_key == "calibrate_travel_time_unit"
-    assert btn_u1.translation_placeholders == {"unit": "1"}
-    assert not hasattr(btn_u1, "_attr_name")
-    btn_scs._qualify_zigbee_unit()
-    assert btn_scs._manufacturer == "BTicino"
-    assert btn_scs.translation_key == "calibrate_travel_time"
-    assert not hasattr(btn_scs, "_attr_name")
-
-    # 2. Config platforms & EntityRegistry multi-unit detection when inventory is empty
     gw_no_inv = _make_gateway(zigbee=True, inventory=None)
-    entry_cfg = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: EUI64_MAC})
-    entry_cfg.add_to_hass(hass)
-    hass.data[DOMAIN] = {
-        EUI64_MAC: {
-            "entity": gw_no_inv,
-            CONF_PLATFORMS: {
-                "button": {},
-                "cover": {
-                    "700080101#9": {CONF_WHERE: "700080101#9"},
-                    "700080102#9": {CONF_WHERE: "700080102#9"},
-                },
-            },
-        }
-    }
-    attach_runtime(hass, entry_cfg, EUI64_MAC, gw_no_inv)
-    assert (
-        _is_multi_unit_zigbee_cover(hass, entry_cfg, gw_no_inv, "7000801", "01")
-        is True
-    )
-
-    # Registry-backed 2-unit detection + incremental bus announcement (Unit 1 first, Unit 2 32.5ms later)
     entry_dyn = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: EUI64_MAC})
     entry_dyn.add_to_hass(hass)
     reg = er.async_get(hass)
@@ -1087,7 +986,7 @@ async def test_button_zigbee_manufacturer_and_multi_unit_shutter_qualification(
         identifiers={(DOMAIN, f"{EUI64_MAC}-zigbee-7000802")},
         name="ZigBee 7000802",
     )
-    reg.async_get_or_create(
+    cov_u1 = reg.async_get_or_create(
         "cover",
         DOMAIN,
         f"{EUI64_MAC}-2-700080201#9",
@@ -1101,139 +1000,57 @@ async def test_button_zigbee_manufacturer_and_multi_unit_shutter_qualification(
         config_entry=entry_dyn,
         device_id=reg_dev.id,
     )
-    hass.data[DOMAIN][EUI64_MAC][CONF_PLATFORMS]["cover"] = {}
+    legacy_u1 = reg.async_get_or_create(
+        "button",
+        DOMAIN,
+        f"{EUI64_MAC}-2-700080201#9-calibrate",
+        config_entry=entry_dyn,
+        device_id=reg_dev.id,
+    )
+    legacy_all = reg.async_get_or_create(
+        "button",
+        DOMAIN,
+        f"{EUI64_MAC}-calibrate-all-covers",
+        config_entry=entry_dyn,
+    )
+    hass.data[DOMAIN] = {
+        EUI64_MAC: {
+            "entity": gw_no_inv,
+            CONF_PLATFORMS: {"button": {}, "cover": {}},
+        }
+    }
     attach_runtime(hass, entry_dyn, EUI64_MAC, gw_no_inv)
 
     added_btns: list[object] = []
     await button.async_setup_entry(hass, entry_dyn, added_btns.extend)  # frenck-ignore: FRENCK-TST-01 - platform unit test capturing async_add_entities
-    reg_cal = [
-        b
-        for b in added_btns
-        if isinstance(b, CalibrateCoverButtonEntity)
-        and b._device_id.startswith("7000802")
-    ]
-    assert {
-        (b.translation_key, b.translation_placeholders.get("unit")) for b in reg_cal
-    } == {
-        ("calibrate_travel_time_unit", "1"),
-        ("calibrate_travel_time_unit", "2"),
-    }
-    assert all(not hasattr(b, "_attr_name") for b in reg_cal)
+    assert added_btns == []
+    assert reg.async_get(legacy_u1.entity_id) is None
+    assert reg.async_get(legacy_all.entity_id) is None
+    assert dev_reg.async_get(reg_dev.id) is not None
 
-    # Incremental discovery: Unit 1 announced alone -> initially unqualified;
-    # once registered in ER and Unit 2 announced -> BOTH switch to localized
-    # calibrate_travel_time_unit, invalidate all 4 cached properties, update ER,
-    # and write state when attached to a platform!
-    new_signal = f"myhome_new_device_{normalize_gateway_mac(EUI64_MAC)}"
-    async_dispatcher_send(
-        hass,
-        new_signal,
-        {"who": "2", "device_id": "700080301#9", "name": "ZigBee 7000803"},
+    # ZigBee MyHOMECover keeps unified zigbee device identifier and exposes Calibration panel configuration_url
+    gw_no_inv.config_entry = entry_dyn
+    zb_cov = MyHOMECover(
+        hass=hass,
+        name="ZigBee 7000802",
+        entity_name=None,
+        device_id="700080201#9",
+        who="2",
+        where="700080201#9",
+        interface=None,
+        advanced=False,
+        manufacturer="Legrand / BTicino",
+        model="Shutter Switch",
+        gateway=gw_no_inv,
     )
-    dyn_u1 = next(
-        b
-        for b in added_btns
-        if isinstance(b, CalibrateCoverButtonEntity) and b._device_id == "700080301#9"
+    zb_info = device_info_to_dict(zb_cov.device_info)
+    assert zb_info["identifiers"] == {(DOMAIN, f"{EUI64_MAC}-zigbee-7000802")}
+    assert zb_info["configuration_url"] == panel_cover_calibration_url(
+        entry_dyn.entry_id, cov_u1.entity_id
     )
-    assert not hasattr(dyn_u1, "_attr_name")
-    assert dyn_u1.translation_key == "calibrate_travel_time"
-    reg_u1_btn = reg.async_get_or_create(
-        "button",
-        DOMAIN,
-        dyn_u1.unique_id,
-        config_entry=entry_dyn,
-        original_name="Calibrer le temps de course",
-        translation_key="calibrate_travel_time",
-    )
-    dyn_u1.hass = hass
-    dyn_u1.entity_id = reg_u1_btn.entity_id
-    platform_data = PlatformData(hass, domain="button", platform_name=DOMAIN)
-    platform_data.platform_translations = {
-        f"component.{DOMAIN}.entity.button.calibrate_travel_time.name": (
-            "Calibrer le temps de course"
-        ),
-        f"component.{DOMAIN}.entity.button.calibrate_travel_time_unit.name": (
-            "Calibrer le temps de course (Unité {unit})"
-        ),
-    }
-    dyn_u1.platform_data = platform_data
-    dyn_u1.platform = MagicMock()
-    dyn_u1.async_write_ha_state = MagicMock()
-    # Populate all 4 propcache.cached_property entries before Unit 2 arrives
-    assert dyn_u1.translation_key == "calibrate_travel_time"
-    assert dyn_u1.translation_placeholders == {}
-    assert dyn_u1._name_translation_key == (
-        f"component.{DOMAIN}.entity.button.calibrate_travel_time.name"
-    )
-    assert dyn_u1.name == "Calibrer le temps de course"
 
-    async_dispatcher_send(
-        hass,
-        new_signal,
-        {"who": "2", "device_id": "700080302#9", "name": "ZigBee 7000803"},
-    )
-    dyn_u2 = next(
-        b
-        for b in added_btns
-        if isinstance(b, CalibrateCoverButtonEntity) and b._device_id == "700080302#9"
-    )
-    assert not hasattr(dyn_u1, "_attr_name")
-    assert dyn_u1.translation_key == "calibrate_travel_time_unit"
-    assert dyn_u1.translation_placeholders == {"unit": "1"}
-    assert dyn_u1._name_translation_key == (
-        f"component.{DOMAIN}.entity.button.calibrate_travel_time_unit.name"
-    )
-    assert dyn_u1.name == "Calibrer le temps de course (Unité 1)"
-    assert not hasattr(dyn_u2, "_attr_name")
-    assert dyn_u2.translation_key == "calibrate_travel_time_unit"
-    assert dyn_u2.translation_placeholders == {"unit": "2"}
-    updated_reg_u1 = reg.async_get(reg_u1_btn.entity_id)
-    assert updated_reg_u1 is not None
-    assert updated_reg_u1.translation_key == "calibrate_travel_time_unit"
-    assert updated_reg_u1.original_name == "Calibrer le temps de course (Unité 1)"
-    dyn_u1.async_write_ha_state.assert_called_once()
-
-    # Incremental discovery without platform_data / platform: updates ER translation_key
-    # without clobbering original_name or writing state before platform attachment.
-    async_dispatcher_send(
-        hass,
-        new_signal,
-        {"who": "2", "device_id": "700080401#9", "name": "ZigBee 7000804"},
-    )
-    dyn_no_pd = next(
-        b
-        for b in added_btns
-        if isinstance(b, CalibrateCoverButtonEntity) and b._device_id == "700080401#9"
-    )
-    reg_no_pd = reg.async_get_or_create(
-        "button",
-        DOMAIN,
-        dyn_no_pd.unique_id,
-        config_entry=entry_dyn,
-        original_name="Calibrate travel time",
-        translation_key="calibrate_travel_time",
-    )
-    dyn_no_pd.hass = hass
-    dyn_no_pd.entity_id = reg_no_pd.entity_id
-    dyn_no_pd.async_write_ha_state = MagicMock()
-    async_dispatcher_send(
-        hass,
-        new_signal,
-        {"who": "2", "device_id": "700080402#9", "name": "ZigBee 7000804"},
-    )
-    updated_no_pd = reg.async_get(reg_no_pd.entity_id)
-    assert updated_no_pd is not None
-    assert updated_no_pd.translation_key == "calibrate_travel_time_unit"
-    assert updated_no_pd.original_name == "Calibrate travel time"
-    dyn_no_pd.async_write_ha_state.assert_not_called()
-
-    # Removing dyn_u1's button entry prunes zb_calibration_buttons cleanly
-    reg.async_remove(reg_u1_btn.entity_id)
-    await hass.async_block_till_done()
-    assert dt_util.utcnow() is not None
-
-    # Signal normalization in button.py: non-canonical 8-octet EUI-64 (uppercase/hyphenated,
-    # which dr.format_mac leaves unchanged) subscribes on normalize_gateway_mac(mac).
+    # Non-canonical 8-octet EUI-64 (uppercase/hyphenated, which dr.format_mac leaves unchanged):
+    # button.py normalizes via normalize_gateway_mac(mac) and prunes legacy retired buttons cleanly.
     raw_eui64 = "00-03-50-00-00-01-02-AA"
     norm_eui64 = "00:03:50:00:00:01:02:aa"
     assert dr.format_mac(raw_eui64) == raw_eui64
@@ -1241,6 +1058,12 @@ async def test_button_zigbee_manufacturer_and_multi_unit_shutter_qualification(
     gw_norm = _make_gateway(zigbee=True, mac=norm_eui64, inventory=None)
     entry_norm = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: raw_eui64})
     entry_norm.add_to_hass(hass)
+    legacy_norm = reg.async_get_or_create(
+        "button",
+        DOMAIN,
+        f"{norm_eui64}-2-700090101#9-calibrate",
+        config_entry=entry_norm,
+    )
     hass.data[DOMAIN][raw_eui64] = {
         "entity": gw_norm,
         CONF_PLATFORMS: {"button": {}, "cover": {}},
@@ -1248,12 +1071,11 @@ async def test_button_zigbee_manufacturer_and_multi_unit_shutter_qualification(
     attach_runtime(hass, entry_norm, raw_eui64, gw_norm)
     norm_btns: list[object] = []
     await button.async_setup_entry(hass, entry_norm, norm_btns.extend)  # frenck-ignore: FRENCK-TST-01 - platform unit test capturing async_add_entities
+    assert reg.async_get(legacy_norm.entity_id) is None
     async_dispatcher_send(
         hass,
         f"myhome_new_device_{norm_eui64}",
         {"who": "2", "device_id": "700090101#9", "name": "ZigBee 7000901"},
     )
-    assert any(
-        isinstance(b, CalibrateCoverButtonEntity) and b._device_id == "700090101#9"
-        for b in norm_btns
-    )
+    assert norm_btns == []
+    assert dt_util.utcnow() is not None
