@@ -1249,9 +1249,15 @@ def test_gate6_blueprints_and_stable_version_branch_transition(
 
     fake_docs = tmp_path / "docs"
     (fake_docs / "guides").mkdir(parents=True)
+    (fake_docs / "configuration").mkdir(parents=True)
     hw_guide = fake_docs / "guides" / "hardware-coupled-sensors.md"
     hw_guide.write_text(
         (DOCS_DIR / "guides" / "hardware-coupled-sensors.md").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    intercom_guide = fake_docs / "configuration" / "intercom.md"
+    intercom_guide.write_text(
+        (DOCS_DIR / "configuration" / "intercom.md").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
     mkdocs_main = tmp_path / "mkdocs.yml"
@@ -1315,11 +1321,13 @@ def test_gate6_blueprints_and_stable_version_branch_transition(
     assert "edit_uri: edit/master/docs/" in mkdocs_main.read_text(encoding="utf-8")
     assert "edit_uri: edit/master/docs-v0.9/" in mkdocs_v09.read_text(encoding="utf-8")
     assert "v2-phase1-architecture" not in hw_guide.read_text(encoding="utf-8")
+    assert "v2-phase1-architecture" not in intercom_guide.read_text(encoding="utf-8")
+    assert "blob%2Fmaster%2Fblueprints%2F" in intercom_guide.read_text(encoding="utf-8")
 
     #    c) Transition sandbox from stable to v2.1 pre-release ("2.1.0b1" -> chore/release-2.1.0):
     #       - check mode must FAIL while URLs point to master
-    #       - update mode must rewrite all 4 target groups to chore/release-2.1.0
-    #         (using percent-encoded chore%2Frelease-2.1.0 in hardware-coupled-sensors.md)
+    #       - update mode must rewrite all target groups to chore/release-2.1.0
+    #         (using percent-encoded chore%2Frelease-2.1.0 in hardware-coupled-sensors.md & intercom.md)
     #       - subsequent check mode must PASS
     assert sync_doc._expected_repo_branch("2.1.0b1") == ("chore/release-2.1.0", "master")
     fake_manifest.write_text(
@@ -1336,6 +1344,11 @@ def test_gate6_blueprints_and_stable_version_branch_transition(
     hw_text_beta = hw_guide.read_text(encoding="utf-8")
     assert "blob%2Fchore%2Frelease-2.1.0%2Fblueprints%2F" in hw_text_beta
     assert "blob%2Fchore/release-2.1.0%2Fblueprints%2F" not in hw_text_beta
+    intercom_text_beta = intercom_guide.read_text(encoding="utf-8")
+    assert "blob%2Fchore%2Frelease-2.1.0%2Fblueprints%2F" in intercom_text_beta
+    assert "blob%2Fchore/release-2.1.0%2Fblueprints%2F" not in intercom_text_beta
+    assert "doorbell_intercom_notification.yaml" in intercom_text_beta
+    assert "doorbell_audio_announcement.yaml" in intercom_text_beta
 
     #    d) Transition sandbox from v2.1 pre-release back to stable ("2.1.0" -> master):
     assert sync_doc._expected_repo_branch("2.1.0") == ("master", "v2-phase1-architecture")
@@ -1354,6 +1367,104 @@ def test_gate6_blueprints_and_stable_version_branch_transition(
     hw_text_stable = hw_guide.read_text(encoding="utf-8")
     assert "chore%2Frelease-2.1.0" not in hw_text_stable
     assert "blob%2Fmaster%2Fblueprints%2F" in hw_text_stable
+    intercom_text_stable = intercom_guide.read_text(encoding="utf-8")
+    assert "chore%2Frelease-2.1.0" not in intercom_text_stable
+    assert "blob%2Fmaster%2Fblueprints%2F" in intercom_text_stable
+
+
+def test_intercom_and_openzigbee_nav_and_intercom_blueprint_url_drift(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify intercom.md and openzigbee.md stay in mkdocs.yml nav and intercom.md blueprint URLs auto-sync."""
+    from urllib.parse import quote
+
+    mkdocs_data = sync_doc._load_mkdocs_yaml(REPO_ROOT / "mkdocs.yml")
+    nav_paths = sync_doc._collect_nav_paths(mkdocs_data.get("nav", []))
+    assert "configuration/intercom.md" in nav_paths
+    assert "configuration/openzigbee.md" in nav_paths
+    assert "sidepanel.md" in nav_paths
+    assert len(nav_paths) == len(set(nav_paths)), "Duplicate entries in mkdocs.yml nav"
+
+    diag_section = next(
+        (
+            entry["Diagnostics & Monitoring"]
+            for entry in mkdocs_data.get("nav", [])
+            if isinstance(entry, dict) and "Diagnostics & Monitoring" in entry
+        ),
+        None,
+    )
+    assert diag_section is not None
+    assert "sidepanel.md" in sync_doc._collect_nav_paths(diag_section)
+
+    assert (DOCS_DIR / "configuration" / "intercom.md").is_file()
+    assert (DOCS_DIR / "configuration" / "openzigbee.md").is_file()
+
+    # Verify live intercom.md carries both blueprint import badges targeting the active manifest branch
+    manifest_ver, _ = sync_doc.extract_manifest_version_info()
+    expected_branch, _ = sync_doc._expected_repo_branch(manifest_ver)
+    expected_branch_enc = quote(expected_branch, safe="")
+    live_intercom = (DOCS_DIR / "configuration" / "intercom.md").read_text(encoding="utf-8")
+    for bp_name in (
+        "doorbell_intercom_notification.yaml",
+        "doorbell_audio_announcement.yaml",
+    ):
+        assert (
+            f"blob%2F{expected_branch_enc}%2Fblueprints%2Fautomation%2Fmyhome%2F{bp_name}"
+            in live_intercom
+        )
+
+    # Sandbox drift test: drift ONLY intercom.md while blueprints/mkdocs/hardware-coupled-sensors stay synced
+    bp_dir = tmp_path / "blueprints" / "automation" / "myhome"
+    bp_dir.mkdir(parents=True)
+    for src_bp in (REPO_ROOT / "blueprints" / "automation" / "myhome").glob("*.yaml"):
+        (bp_dir / src_bp.name).write_text(src_bp.read_text(encoding="utf-8"), encoding="utf-8")
+
+    fake_docs = tmp_path / "docs"
+    (fake_docs / "guides").mkdir(parents=True)
+    (fake_docs / "configuration").mkdir(parents=True)
+    (fake_docs / "guides" / "hardware-coupled-sensors.md").write_text(
+        (DOCS_DIR / "guides" / "hardware-coupled-sensors.md").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    drifted_intercom = fake_docs / "configuration" / "intercom.md"
+    stale_branch_enc = "master" if expected_branch != "master" else "chore%2Frelease-2.1.0"
+    drifted_intercom.write_text(
+        live_intercom.replace(
+            f"blob%2F{expected_branch_enc}%2Fblueprints%2F",
+            f"blob%2F{stale_branch_enc}%2Fblueprints%2F",
+        ),
+        encoding="utf-8",
+    )
+
+    mkdocs_main = tmp_path / "mkdocs.yml"
+    mkdocs_main.write_text((REPO_ROOT / "mkdocs.yml").read_text(encoding="utf-8"), encoding="utf-8")
+    mkdocs_v09 = tmp_path / "mkdocs-v0.9.yml"
+    mkdocs_v09.write_text(
+        (REPO_ROOT / "mkdocs-v0.9.yml").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    fake_manifest = tmp_path / "manifest.json"
+    fake_manifest.write_text(
+        (REPO_ROOT / "custom_components" / "myhome" / "manifest.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(sync_doc, "BLUEPRINTS_DIR", bp_dir)
+    monkeypatch.setattr(sync_doc, "DOCS_DIR", fake_docs)
+    monkeypatch.setattr(sync_doc, "MKDOCS_YML", mkdocs_main)
+    monkeypatch.setattr(sync_doc, "MKDOCS_V09_YML", mkdocs_v09)
+    monkeypatch.setattr(sync_doc, "MANIFEST_JSON", fake_manifest)
+
+    ok_before, msgs_before = sync_doc.sync_blueprints_and_branch_urls(update=False)
+    assert ok_before is False
+    assert any("intercom.md" in m for m in msgs_before)
+
+    ok_upd, _ = sync_doc.sync_blueprints_and_branch_urls(update=True)
+    assert ok_upd is True
+    assert sync_doc.sync_blueprints_and_branch_urls(update=False)[0] is True
+    healed = drifted_intercom.read_text(encoding="utf-8")
+    assert f"blob%2F{stale_branch_enc}%2Fblueprints%2F" not in healed
+    assert healed.count(f"blob%2F{expected_branch_enc}%2Fblueprints%2F") >= 2
 
 
 def test_gate7_packaging_metadata_drift_and_autofix(

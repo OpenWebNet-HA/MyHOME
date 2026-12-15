@@ -87,6 +87,11 @@ MODEL_CANONICAL_ALIASES: dict[str, str] = {
     "573958": "573958",
     "078479": "078479",
     "H4684": "H4684",
+    "Legrand 3578": "Legrand 3578",
+    "BTicino 3578": "Legrand 3578",
+    "Legrand 088328": "Legrand 3578",
+    "3578": "Legrand 3578",
+    "088328": "Legrand 3578",
 }
 
 _CASE_INSENSITIVE_MODELS: dict[str, str] = {
@@ -107,6 +112,10 @@ class GatewayRoadmapRowSpec:
     missing_target: str
     deferred_note: str = ""
     unsupported_note: str = ""
+    untraced_status_cell: str = ""
+    untraced_evidence: str = ""
+    untraced_mermaid_subtitle: str = ""
+    untraced_mermaid_class: str = "needed"
     optional_submodel_families: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
@@ -264,20 +273,25 @@ GATEWAY_ROADMAP_ROWS: tuple[GatewayRoadmapRowSpec, ...] = (
     ),
     GatewayRoadmapRowSpec(
         key="legrand_3578",
-        display_name="**Legrand 3578 USB/Serial**",
+        display_name="**Legrand 3578 / BTicino 3578 (088328) USB/Serial**",
         mermaid_id="GW_3578",
         mermaid_title="Legrand 3578",
-        models=(),
+        models=("Legrand 3578", "BTicino 3578", "Legrand 088328"),
         covered_note="*Physical OpenZigBee USB/Serial stream active in CI.*",
         missing_target=(
-            "**Hardware tester & raw serial stream**: Active tester + raw byte capture "
-            "([Issue #466](https://github.com/OpenWebNet-HA/MyHOME/issues/466)) from a physical "
-            "OpenZigBee installation (`WHERE=<id>#9`)."
+            "**Live OpenZigBee mesh trace**: Physical USB/serial Bus Monitor or trace-recorder capture "
+            "([Issue #233](https://github.com/OpenWebNet-HA/MyHOME/issues/233), "
+            "[Issue #466](https://github.com/OpenWebNet-HA/MyHOME/issues/466)) from a "
+            "`BTicino 3578` / `Legrand 088328` installation (`WHERE=<id>#9`)."
         ),
-        deferred_note=(
-            "Deferred out of `v2.0.0` "
-            "([Discussion #879](https://github.com/orgs/OpenWebNet-HA/discussions/879))"
+        untraced_status_cell="🟡 **Shipped (v2.1.0 · Trace Needed)**",
+        untraced_evidence=(
+            "Shipped in `v2.1.0` ([#956](https://github.com/OpenWebNet-HA/MyHOME/pull/956), "
+            "[#233](https://github.com/OpenWebNet-HA/MyHOME/issues/233)) — unit & mock-serial tests only "
+            "(0 physical captures in `tests/fixtures/`)"
         ),
+        untraced_mermaid_subtitle="🟡 Legrand 3578<br/>(Shipped v2.1.0 · trace needed)",
+        untraced_mermaid_class="partial",
     ),
 )
 
@@ -643,6 +657,10 @@ _FREE_TEXT_MODEL_TOKENS: tuple[str, ...] = (
     "067292",
     "573958",
     "078479",
+    "Legrand 3578",
+    "BTicino 3578",
+    "Legrand 088328",
+    "088328",
 )
 
 
@@ -1232,6 +1250,19 @@ def evaluate_gateway_rows(summary: FixtureCorpusSummary) -> list[EvaluatedRow]:
             )
             target_cell = spec.missing_target
             mermaid_subtitle = f"🟡 {spec.mermaid_title}<br/>(Firmware oracle only)"
+        elif spec.untraced_status_cell:
+            status_cell = spec.untraced_status_cell
+            mermaid_class = spec.untraced_mermaid_class
+            active_in_harness = False
+            evidence_cell = (
+                spec.untraced_evidence
+                or "Unit / profile tests only (0 physical captures in `tests/fixtures/`)"
+            )
+            target_cell = spec.missing_target
+            mermaid_subtitle = (
+                spec.untraced_mermaid_subtitle
+                or f"🟡 {spec.mermaid_title}<br/>(Physical capture needed)"
+            )
         else:
             status_cell = "🔴 **Needed**"
             mermaid_class = "needed"

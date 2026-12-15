@@ -2,12 +2,6 @@
 
 Welcome to the development roadmap and architectural status overview for the **MyHOME for Home Assistant** integration.
 
-> **Administration panel update — 22 November 2026:** development work through
-> fork PR #23 is merged into `feat/myhome-sidepanel`. Upstream
-> [#374](https://github.com/OpenWebNet-HA/MyHOME/pull/374) remains draft for combined
-> field validation. The panel is separate from the shipped integration features
-> listed below. See [panel implementation and validation status](panel-status.md).
-
 Our overarching mission is to provide the most reliable, complete, and high-performance integration between Home Assistant and the BTicino / Legrand SCS OpenWebNet ecosystem. We adhere to strict standards: **zero-latency asynchronous architecture**, **hardware-level protocol fidelity**, **100% automated test coverage**, and **full Home Assistant Core 2025/2026 compatibility**.
 
 > [!TIP]
@@ -15,9 +9,9 @@ Our overarching mission is to provide the most reliable, complete, and high-perf
 
 ---
 
-## 🗺️ Current Delivery Status (v2.0.0 Stable Release Ready)
+## 🗺️ Current Delivery Status (v2.0.x Stable & v2.1.0 Integration Line)
 
-The major architectural milestones originally planned across Phases 1 through 4 have been **consolidated, fully implemented, and validated with 100% statement and branch test coverage** (shipped in **v2.0.0**; currently pinned to `OWNd==2.1.0b3`).
+The major architectural milestones originally planned across Phases 1 through 4 shipped across **`v2.0.0` – `v2.0.4`** on `master`, and the **`v2.1.0` integration line** (`chore/release-2.1.0`, pinned to `OWNd==2.1.0b3`) delivers the dedicated **MyHOME Administration Sidepanel**, **Native Intercom (`MEDIA_ANNOUNCE` / `myhome.announce`) & `WHO = 22`-only Room Audio Zones**, **USB/Serial OpenZigBee Gateways (`BTicino 3578` / `Legrand 088328`)**, and **`WHO = 18` `F522`/`F523` Load Control** — all validated with **100% statement test coverage**.
 
 ```mermaid
 gantt
@@ -71,37 +65,51 @@ gantt
     RestoreSensor kWh Fix, Dim 19/20 Idle & N4692 Knob (#913, #914, #921) :done, 2026-11-14, 2026-11-15
     Marketplace 2026.11, Apache-2.0 Docs & Golden Corpus (#906, #922, #923) :done, 2026-11-14, 2026-11-15
     Dim 10 Auto-Detect, Silent-Zone Poll, Motion Timer & OWNd 2.0.1 (#927, #931, #933, #935, #938–#940, #942) :done, 2026-11-16, 2026-11-17
-    section Final Stabilization
-    v2.0.0 Release Stabilization :done, 2026-10-05, 2026-11-17
+    section Delivered in v2.0.1 – v2.0.4
+    WHO 14 Lock Tracking, 4695 4-Zone CU & Climate Companions (#977, #995, #1000) :done, 2026-11-18, 2026-11-26
+    Lossless Gzipped Bus Trace Recorder, 3488 Gateway & Zone-0 Pumps (#1039, #1040, #1046) :done, 2026-11-27, 2026-12-02
+    HA 2026.12 Cover Slat Tilt Geometry & Security Hardening (#1072, v2.0.4) :done, 2026-12-03, 2026-12-08
+    section Delivered in v2.1.0 Integration Line
+    MyHOME Administration Sidepanel & Cover Deep-Links (#374, #1077, #1085, #1109) :done, 2026-11-22, 2026-12-14
+    Native Intercom (MEDIA_ANNOUNCE / myhome.announce) & WHO 22 Room Zones (#1078, #1079, #1081) :done, 2026-12-08, 2026-12-14
+    USB / Serial OpenZigBee Gateways — BTicino 3578 / Legrand 088328 (#233, #956) :done, 2026-12-08, 2026-12-14
+    WHO 18 F522/F523 Load Control, F460 LAN Guard & Standalone Lux (#1083, #1099, #1100) :done, 2026-12-09, 2026-12-14
+    section Release Milestones
+    Stable v2.0.0 – v2.0.4 on master :done, 2026-11-17, 2026-12-08
+    v2.1.0 Integration Line & GA Stabilization (chore/release-2.1.0) :active, 2026-12-09, 2026-12-20
 ```
 
 ---
 
-## 📦 What is Shipped & Operational in the v2.0.0 Series
+## 📦 What is Shipped & Operational (v2.0.x & v2.1.0)
 
-The following table summarizes the completed architectural features and protocol subsystems verified for the v2.0.0 release:
+The following table summarizes the completed architectural features and protocol subsystems verified across the `v2.0.x` stable releases and the `v2.1.0` integration line:
 
 | Priority / Feature | Subsystem | Implementation Status | Highlights |
 |---|---|---|---|
-| **Standalone Protocol Engine (P1)** | Core | ✅ **Shipped** (`OWNd==2.1.0b3`) | Fully decoupled, strongly typed async engine on PyPI; supports legacy clear-text, numeric, and modern HMAC-SHA1 / HMAC-SHA256 session handshakes plus firmware-aware gateway profiles. |
-| **Expose HA Entities to the Bus** | Core / WHO=1, 2, 4, 13, 18 | ✅ **Shipped** (#750, #883, #904) | Declarative `expose` engine: virtual WHO 1 / WHO 2 actuators, firmware-gated WHO 4 / WHO 18 virtual probes, and the WHO 13 bus clock. |
-| **Multi-Gateway Isolation Architecture** | Core / Routing | ✅ **Shipped** (#453) | Namespaced dispatchers, independent session queues, and cross-gateway bus protection eliminating cross-talk in multi-gateway installations. |
+| **MyHOME Administration Sidepanel & Deep-Links** | Frontend / WHO=2 | ✅ **Shipped (v2.1.0)** (#374, #1077, #1085, #1091, #1101, #1109) | Built-in administrator panel ([guide](sidepanel.md)) with gateway cards, searchable WHO-grouped inventory, inline name/area editing, embedded per-gateway Bus Monitor with tab-persistent tracing, guided WHO=2 cover calibration (basic + nonlinear tape refinement + reusable shared profiles), and `homeassistant://` device/Repairs deep-links. |
+| **Native Intercom & `WHO = 22` Room Audio Zones** | WHO=16 / 22 | ✅ **Shipped (v2.1.0)** (#1078, #1079, #1081) | Full `WHO = 22`-only room amplifier zone support (`MyHomeServer1`, `F461`, `3488`), native `MediaPlayerEntityFeature.MEDIA_ANNOUNCE` (`tts.speak`, Assist, Music Assistant), `myhome.announce` with FFmpeg chime + TTS merging and atomic matrix restore, and ready-to-use doorbell blueprints ([guide](configuration/intercom.md)). |
+| **USB / Serial OpenZigBee Gateways (`3578` / `088328`)** | Serial / WHO=1, 2, 13 | ✅ **Shipped (v2.1.0)** (#233, #956) | Native `19200 8N1` USB/serial and remote `socket://` / `rfc2217://` coordinator transport ([guide](configuration/openzigbee.md)), zero-RF `.storage` boot, yield-aware mesh discovery (`*13*65*##`, `*#13**66*<p>##`), `#9` lights/dimmers/shutters/motion sensors, and `myhome_zigbee_light_event` wireless toggle events. |
+| **Lossless Background Bus Trace Recorder** | Core / Diagnostics | ✅ **Shipped (v2.0.2)** (#1046) | Admin-only `myhome.start_bus_recording`, `myhome.stop_bus_recording`, and `myhome.bus_recording_status` writing daily-rotated, privacy-scrubbed `.jsonl.gz` traces with zero extra gateway sockets. |
+| **Standalone Protocol Engine (P1)** | Core | ✅ **Shipped** (`OWNd==2.1.0b3`) | Fully decoupled, strongly typed async engine on PyPI; supports legacy clear-text, numeric, and modern HMAC-SHA1 / HMAC-SHA256 session handshakes plus firmware-aware gateway profiles (including `3488` and `3578`). |
+| **Expose HA Entities to the Bus** | Core / WHO=1, 2, 4, 13, 18 | ✅ **Shipped** (#750, #883, #904, #993) | Declarative `expose` engine with 2-step `A`/`PL` wizard: virtual WHO 1 / WHO 2 actuators, firmware-gated WHO 4 / WHO 18 virtual probes, and event-loop-safe WHO 13 bus clock. |
+| **Multi-Gateway Isolation Architecture** | Core / Routing | ✅ **Shipped** (#453, #1032) | Namespaced dispatchers, independent session queues, shared-bus secondary delegation (including `WHO = 6 / 8 / 14 / 16`), warm-standby failover, and cross-gateway bus protection. |
 | **CEN / CEN+ UI Device Triggers (P2)** | WHO=15 / 25 | ✅ **Shipped** | Native Home Assistant UI device triggers with preserved 4-digit addressing (`"0001"`), parent gateway isolation, and all 8 press/held/release actions with repeat debouncing. |
-| **In-Place Gateway Reconfiguration** | Config / Options | ✅ **Shipped** | Update IP address (`host`), `port`, or `password` via **Reconfigure**, and change hardware `model` or runtime options via **Configure** (Options Flow) without deleting devices or breaking entity IDs. |
+| **In-Place Gateway Reconfiguration** | Config / Options | ✅ **Shipped** | Update IP address (`host`), `port`, `serial_port`, or masked `password` via **Reconfigure**, and change hardware `model` or runtime options via **Configure** (Options Flow) without deleting devices or breaking entity IDs. |
 | **Dynamic Command Worker Concurrency** | Transports | ✅ **Shipped** | User-configurable (1–4 workers) command concurrency automatically capped to hardware-safe limits per gateway model (e.g. 1 for MH200/MH201, 4 for F454/MHS1). |
 | **Native Hardware Bus Timers** | WHO=1 | ✅ **Shipped** | Offloaded countdown timers on Legrand DIN actuators (F411) via the dedicated `myhome.turn_on_timed` service action (`0.5–918,000` seconds). |
-| **Central Unit Coordination (P4)** | WHO=4 | ✅ **Shipped** (#817, #846, #909) | Dedicated master coordination for 99-zone Central Unit (`#0`, model 3550, including `*4*3100*#0##` auto restore) and 4-zone Central Unit (`#0#1`, model 4695). Master Seasonal switches propagate to subordinate zones. |
-| **Climate Zone State Diagnostics** | WHO=4 | ✅ **Shipped** (#404, #457, #908, #914, #921, #933, #940) | Dynamic HVAC action deduction (`heating`, `cooling`, `idle` incl. Dimension 19/20 codes `14..16` & `100` and multi-actuator `F455` Dimension 19 status), `Dimension 11` / `20` fancoils, `Dimension 13` knob detents, fan mode persistence across restarts, and paced startup/silent-zone sweeps. |
+| **Central Unit Coordination (P4)** | WHO=4 | ✅ **Shipped** (#817, #846, #909, #983, #1000, #1067) | Dedicated master coordination for 99-zone Central Unit (`#0`, model 3550, including `*4*3100*#0##` auto restore) and unified 4-zone Central Unit (`#0#1..#0#96`, model 4695), plus zone-0 circulation pumps (`0#1..0#9`). |
+| **Climate Zone State Diagnostics** | WHO=4 | ✅ **Shipped** (#404, #457, #908, #914, #921, #933, #940, #952, #995, #1045) | Dynamic HVAC action deduction (`heating`, `cooling`, `idle` incl. Dimension 19/20 codes), passive companion temperature/humidity & 0–10 V actuator output sensors, off-season fan hiding, `Dimension 11` / `20` fancoils, `Dimension 13` knob detents, and paced startup/silent-zone sweeps. |
 | **Real-World CI Trace Replay Engine (P5)** | Testing / CI | ✅ **Shipped** | Automated pytest fixture engine (`tests/test_trace_replay.py`) replaying authentic on-wire captures across 12 physical gateway families directly against Home Assistant state machines. |
-| **DALI Tunable White & Color** | WHO=1 | ✅ **Shipped** | DALI DT8 tunable white (Kelvin 2000K–6535K / mireds, Dimension 14), native HSV color promotion (Dimension 12), and smooth dimming speed curves. |
-| **Declared Groups & Assumed State** | WHO=1 | ✅ **Shipped** (#368, #376, #377) | Lighting groups declared under `light:` (`where: '#G'`, optional `members:`) with aggregate/assumed-state inference and 500 ms debounced targeted status sweeps (`broadcast_resync`) upon intercepting group (`WHERE=#1`), area, or general (`WHERE=0`) frames. |
-| **Cover Live Animation, Venetian Tilt & Travel Calibration** | WHO=2 | ✅ **Shipped** (#433, #870, #900) | ~1 s interpolated live travel-time positioning, `Dimension 10` / `11` position feedback, Venetian slat-tilt tracking across intermediate `Dimension 10` stops, dedicated cover run-stop locks, and travel-time calibration via the **MyHOME** panel (**Calibration** tab with device/Repairs deep-links) and `myhome.calibrate_cover`. |
-| **Sound System 2.0, WHO 22 RDS Tuners & Streaming Proxy** | WHO=16 / 22 | ✅ **Shipped** (#695, #839, #844) | Multi-room matrix amplifier control (`F441`/`F441M` over `WHO = 16`), `F500`/`F500N` FM RDS tuner controls (`media_player`, `number`, `button`) on both `WHO = 22`-only (`MyHomeServer1`, `F461`) and dual-stack gateways, `4#<area>` active-source area tracking, and Dynamic Proxy Decoders for Music Assistant / Spotify. |
-| **Door Entry Locks & Intercom Events** | WHO=6 / 8 | ✅ **Shipped** (#667) | Door lock release entities (`lock.py`, configurable hold pulse and optional PIN confirmation) and video intercom call event triggers. |
-| **Energy Management & Metering** | WHO=18 | ✅ **Shipped** (#494, #907, #913) | Instantaneous active power (W), unit-safe `RestoreSensor` cumulative total/daily/monthly Wh/kWh counters, and proactive bus sweeps for `F520` / `F521` / `3522` DIN meters. |
+| **DALI Tunable White & Color** | WHO=1 | ✅ **Shipped** (#1100) | DALI DT8 tunable white (Kelvin 2000K–6535K / mireds, Dimension 14), native HSV color promotion (Dimension 12), standalone illuminance sensors (`Dimension 6`), and smooth dimming speed curves. |
+| **Declared Groups & Assumed State** | WHO=1 | ✅ **Shipped** (#368, #376, #377, #964, #1013) | Lighting groups declared under `light:` (`where: '#G'`, optional `members:`) with aggregate/assumed-state inference, point-to-point read-back confirmation, and 500 ms debounced targeted status sweeps (`broadcast_resync`) with echo-loop protection. |
+| **Cover Live Animation, Tilt Geometry, WHO=14 Locks & Calibration** | WHO=2 / WHO=14 | ✅ **Shipped** (#433, #870, #900, #977, #1072, #1109) | ~1 s interpolated live travel-time positioning, `Dimension 10` / `11` position feedback, HA 2026.12 opt-in slat tilt geometry, bidirectional `WHO = 14` actuator lock tracking with reconnect re-apply, and travel-time calibration via the **MyHOME** panel (**Calibration** tab with device/Repairs deep-links) and `myhome.calibrate_cover`. |
+| **Sound System 2.0, WHO 22 RDS Tuners & Streaming Proxy** | WHO=16 / 22 | ✅ **Shipped** (#695, #839, #844, #1078, #1079, #1081) | Multi-room matrix amplifier control (`F441`/`F441M` over `WHO = 16` and `WHO = 22`-only zones on `MyHomeServer1`/`F461`/`3488`), `F500`/`F500N` FM RDS tuner controls (`media_player`, `number`, `button`), `4#<area>` active-source tracking, native `MEDIA_ANNOUNCE` / `myhome.announce` intercom, and Dynamic Proxy Decoders for Music Assistant / Spotify. |
+| **Door Entry Locks & Intercom Events** | WHO=6 / 8 | ✅ **Shipped** (#667) | Door lock release entities (`lock.py`, configurable hold pulse and optional PIN confirmation), `myhome_doorbell_event` call triggers, and ready-to-use doorbell blueprints ([guide](configuration/intercom.md)). |
+| **Energy Management, Metering & Load Control** | WHO=18 | ✅ **Shipped** (#494, #907, #913, #1099) | Instantaneous active power (`W`), unit-safe `RestoreSensor` cumulative total/daily/monthly Wh/kWh counters for `F520` / `F521` / `3522`, plus `F522` / `F523` load-control `Dimension 71` disconnected `binary_sensor` and Enable / Force / End-force `button` entities (`v2.1.0`). |
 | **Burglar Alarm** | WHO=5 | ✅ **Shipped** (#564) | Armed / disarmed / triggered state (read-only panel), zone 0 synchronization, `myhome_alarm_event` notifications, and optional AUX (`WHO = 9`) arming/disarming bridge for central units (`3485`/`3486`). |
-| **Dry Contacts & Technical Alarms** | WHO=25 | ✅ **Shipped** | Dynamic discovery, device class suffix stripping (#247), inverted contact states, and event dispatching for Legrand 3477 binary sensors. |
-| **Lovelace Bus Monitor Card** | Frontend | ✅ **Shipped** (`<myhome-openwebnet-bus-monitor>`) | Live scrolling stream, color-coded WHO badges, scoped custom element registry self-healing (#277), syntax injector, **`🔴 Start Trace` / `⏹ Stop Trace`** recording, and **`📋 Copy Trace`** / **`💾 Export Trace`** export. |
+| **Dry Contacts & Technical Alarms** | WHO=25 | ✅ **Shipped** | Dynamic discovery, device class suffix stripping (#247), `F455` `301–309` canonical normalization, inverted contact states, and event dispatching for Legrand 3477 binary sensors. |
+| **Lovelace Bus Monitor Card** | Frontend | ✅ **Shipped** (`<myhome-openwebnet-bus-monitor>`) | Live scrolling stream, color-coded WHO badges, Firmware Oracle crash guards, scoped custom element registry self-healing (#277), syntax injector, privacy-scrubbed **`🔴 Start Trace` / `⏹ Stop Trace`** recording, and **`📋 Copy Trace`** / **`💾 Export Trace`** export. |
 
 ---
 
@@ -204,7 +212,7 @@ graph TD
         GW_F453["🟢 F452 / F453 / F453AV<br/>(10 captures · 1,065 rx)"]
         GW_H4890["🟢 H4890 / AM4890 / 067292<br/>(5 captures · 983 rx)"]
         GW_H4684["🟢 H4684 / H/L4684<br/>(11 captures · 1,179 rx)"]
-        GW_3578["🔴 Legrand 3578<br/>(Deferred to v2.1+ · #879)"]
+        GW_3578["🟡 Legrand 3578<br/>(Shipped v2.1.0 · trace needed)"]
     end
 
     subgraph Subsystems["⚙️ Protocol Subsystems & Edge Scenarios"]
@@ -274,8 +282,8 @@ graph TD
     classDef partial fill:#f57f17,stroke:#e65100,color:#ffffff;
     classDef needed fill:#c62828,stroke:#b71c1c,color:#ffffff;
     class GW_MHS1,GW_F454,GW_F455,GW_F459,GW_F461,GW_MH202,GW_MH201,GW_MH200N,GW_MH200,GW_F453,GW_H4890,GW_H4684,SUB_LIGHT,SUB_DALI,SUB_TIMER,SUB_GRP,SUB_COV_V,SUB_COV_H,SUB_THERMO_ZONES,SUB_CU3550,SUB_CU4695,SUB_FANCOIL,SUB_ALARM,SUB_DOOR,SUB_DRY,SUB_CEN,SUB_SCENARIOS,SUB_LOCK14,SUB_WHO16,SUB_WHO22,SUB_ENERGY,SUB_DIAG,SUB_ROUTER covered;
-    class SUB_COV_255 partial;
-    class GW_F450,GW_F460,GW_3578 needed;
+    class GW_3578,SUB_COV_255 partial;
+    class GW_F450,GW_F460 needed;
 ```
 <!-- ROADMAP_COVERAGE_MERMAID_END -->
 
@@ -300,7 +308,7 @@ graph TD
 | **F452 / F453 / F453AV** | 🟢 **Covered** | Traced `F453AV, F453`: 10 physical captures (1,065 `rx` frames; `WHO = 1, 2, 4, 5, 13, 25, 1001, 1013`) — e.g. `tests/fixtures/traces/issue_619/`, `tests/fixtures/traces/discussion_770_f453_n4692/` | *Family covered by physical `F453AV` & `F453` captures; optional legacy `F452 / F452V` captures welcomed.* |
 | **H4890 / AM4890 / 067292** | 🟢 **Covered** | Traced `H4890, 067292`: 5 physical captures (983 `rx` frames; `WHO = 1, 2, 4, 5, 9, 13, 16, 18, 22, 25`) — e.g. `tests/fixtures/traces/issue_832/`, `tests/fixtures/traces/issue_466/` | *None needed — 3.5" touchscreen IP gateways (BTicino & Legrand) active in CI.* |
 | **H4684 / H/L4684** | 🟢 **Covered** | Traced `H/L4684`: 11 physical captures (1,179 `rx` frames; `WHO = 1, 2, 3, 4, 5, 6, 9, 13, 16, 22, 1001, 1004`) — e.g. `tests/fixtures/traces/issue_466/` | *None needed — colour touchscreen IP gateway (FW 2.x & 6.x) active in CI.* |
-| **Legrand 3578 USB/Serial** | 🔴 **Deferred (v2.1+)** | Deferred out of `v2.0.0` ([Discussion #879](https://github.com/orgs/OpenWebNet-HA/discussions/879)) | **Hardware tester & raw serial stream**: Active tester + raw byte capture ([Issue #466](https://github.com/OpenWebNet-HA/MyHOME/issues/466)) from a physical OpenZigBee installation (`WHERE=<id>#9`). |
+| **Legrand 3578 / BTicino 3578 (088328) USB/Serial** | 🟡 **Shipped (v2.1.0 · Trace Needed)** | Shipped in `v2.1.0` ([#956](https://github.com/OpenWebNet-HA/MyHOME/pull/956), [#233](https://github.com/OpenWebNet-HA/MyHOME/issues/233)) — unit & mock-serial tests only (0 physical captures in `tests/fixtures/`) | **Live OpenZigBee mesh trace**: Physical USB/serial Bus Monitor or trace-recorder capture ([Issue #233](https://github.com/OpenWebNet-HA/MyHOME/issues/233), [Issue #466](https://github.com/OpenWebNet-HA/MyHOME/issues/466)) from a `BTicino 3578` / `Legrand 088328` installation (`WHERE=<id>#9`). |
 
 *Table 1 is automatically generated and verified from physical bus captures in `tests/fixtures/` and supported models in `custom_components/myhome/const.py` by `scripts/sync_documentation.py`.*
 <!-- ROADMAP_GATEWAY_TABLE_END -->

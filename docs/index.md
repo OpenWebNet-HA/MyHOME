@@ -2,19 +2,21 @@
 
 Welcome to the official documentation for the **MyHOME** Home Assistant integration.
 
-This integration connects your BTicino / Legrand MyHOME SCS bus systems via OpenWebNet TCP/IP gateways (such as **F454**, **F455**, **MH200**, **MH200N**, **MH201**, **MH202**, **MyHomeServer1**, or **F461**) directly into Home Assistant.
+This integration connects your BTicino / Legrand MyHOME SCS bus systems via OpenWebNet TCP/IP gateways (such as **F454**, **F455**, **F459**, **F461**, **MH200**, **MH200N**, **MH201**, **MH202**, **MyHomeServer1**, or **3488**) and USB/serial OpenZigBee gateways (**BTicino 3578** / **Legrand 088328**) directly into Home Assistant.
 
 ---
 
-## 🌟 Next-Gen Architecture: v2.0
+## 🌟 Next-Gen Architecture: v2.1
 
-The v2.0 architecture represents a complete modernization of the integration, featuring:
+The v2.1 architecture builds on the modernized v2 foundation with integrated administration tooling, native audio intercom, USB OpenZigBee gateways, and expanded energy load control:
 
-- **UI-First Configuration**: Streamlined gateway setup, automatic on-wire bus discovery, and device management via Home Assistant's native Config Flow and Options Flow (with backward compatibility for existing `myhome.yaml` files and SCS groups).
-- **Native Automation Device Triggers**: Automate physical CEN (`WHO = 15`) and CEN+ (`WHO = 25`) scenario pushbuttons directly in Home Assistant's automation builder (Short press, Long press, Release, and Rotary Encoder dials).
-- **In-Band Diagnostic Bus Monitor**: Real-time Lovelace card (`custom:myhome-openwebnet-bus-monitor`) providing live OpenWebNet frame monitoring, filtering, bus sweeping, and 1-click trace export without consuming extra gateway sockets.
-- **Diffusione Sonora & Dynamic Proxy**: Stream music from Music Assistant or Spotify into BTicino analog audio matrix amplifier zones (`WHO = 16`, with `WHO = 22` active-source area tracking), control F500/F500N FM RDS radio tuners (`WHO = 16` / `WHO = 22`), and get automatic power management with anti-hiss gain staging.
-- **Decoupled OWNd 2.0 Engine**: Clean protocol abstraction preventing drift, backed by 5,700+ automated tests with 100% statement coverage.
+- **UI-First Configuration & MyHOME Administration Sidepanel**: Streamlined gateway setup, automatic on-wire bus discovery, and an integrated administrator [MyHOME Sidepanel](sidepanel.md) featuring gateway status, searchable WHO-grouped inventory, inline name/area editing, guided WHO=2 cover calibration with reusable travel profiles and `homeassistant://` device deep-links, and an embedded per-gateway Bus Monitor (with backward compatibility for existing `myhome.yaml` files and SCS groups).
+- **Native Intercom, `MEDIA_ANNOUNCE` & `WHO = 22` Room Audio Zones**: Door-entry call events (`WHO = 8`), electric strike locks (`WHO = 6`), native `MediaPlayerEntityFeature.MEDIA_ANNOUNCE` (`tts.speak`, Assist, Music Assistant) and `myhome.announce` chime/TTS orchestration with atomic power/source/volume/group restore, plus full `WHO = 22`-only room amplifier zone support (`MyHomeServer1`, `F461`, `3488`) alongside `WHO = 16` F441/F441M matrices, F500/F500N FM RDS tuners, and `DecoderPool` streaming proxy with anti-hiss gain staging.
+- **USB / Serial OpenZigBee Gateways (`BTicino 3578` / `Legrand 088328`)**: Native `19200 8N1` serial transport (direct USB or remote `socket://` / `rfc2217://`), zero-RF `.storage` startup, yield-aware mesh discovery, and `#9` lighting, cover, motion, and wireless switch support.
+- **Energy Metering & `WHO = 18` Load Control**: Instantaneous power and cumulative energy sensors (`F520` / `F521` / `3522`) plus `F522` / `F523` load-control `Dimension 71` disconnected status (`binary_sensor`) and Enable / Force / End-force buttons (`WHO = 18`).
+- **Native Automation Device Triggers & Bus Projection (`expose`)**: Automate physical CEN (`WHO = 15`) and CEN+ (`WHO = 25`) scenario pushbuttons directly in Home Assistant's automation builder (Short press, Long press, Release, and Rotary Encoder dials), and project HA entities back onto the SCS bus.
+- **In-Band Diagnostic Bus Monitor & Lossless Trace Recorder**: Real-time Lovelace card (`custom:myhome-openwebnet-bus-monitor`) and admin-only gzipped background trace recorder (`myhome.start_bus_recording`) providing live frame monitoring, filtering, bus sweeping, and trace export without consuming extra gateway sockets.
+- **Decoupled OWNd Engine**: Clean async protocol abstraction preventing drift, backed by strict typing, Platinum Quality Scale alignment, and 100% statement test coverage.
 
 ---
 
@@ -32,7 +34,13 @@ The v2.0 architecture represents a complete modernization of the integration, fe
 
     ---
 
-    F454, MyHomeServer1, MH200N, HMAC authentication, keep-alive, and worker tuning.
+    F454, F461, MyHomeServer1, MH200N, HMAC authentication, keep-alive, and worker tuning.
+
+-   :material-usb-port: __[OpenZigBee USB Gateways](configuration/openzigbee.md)__
+
+    ---
+
+    `BTicino 3578` / `Legrand 088328` USB/serial setup, `#9` mesh discovery, and wireless devices.
 
 -   :material-lightbulb: __[Lighting & Dimming](configuration/lights.md)__
 
@@ -44,7 +52,7 @@ The v2.0 architecture represents a complete modernization of the integration, fe
 
     ---
 
-    Timed-cover positioning model, full-run calibration, and hardware status tracking.
+    Timed-cover positioning model, full-run calibration, nonlinear profiles, and hardware status tracking.
 
 -   :material-thermostat: __[Climate & Probes](configuration/climate.md)__
 
@@ -56,7 +64,13 @@ The v2.0 architecture represents a complete modernization of the integration, fe
 
     ---
 
-    F441/F441M matrix routing, F500/F500N FM RDS tuners (`WHO = 16` / `WHO = 22`), multiroom streaming proxy, and decoder pooling.
+    F441/F441M (`WHO = 16`) & `WHO = 22`-only room zones, F500/F500N FM RDS tuners, multiroom streaming proxy, and decoder pooling.
+
+-   :material-doorbell-video: __[Intercom & Door Entry](configuration/intercom.md)__
+
+    ---
+
+    2-wire door entry (`WHO = 6 / 8`), electric strikes, `MEDIA_ANNOUNCE` / `myhome.announce` house intercom, and ready-to-use blueprints.
 
 -   :material-gesture-tap-button: __[CEN & CEN+ Triggers](configuration/cen_cenplus.md)__
 
@@ -64,11 +78,17 @@ The v2.0 architecture represents a complete modernization of the integration, fe
 
     Physical wall buttons, scenario triggers, and ready-to-use blueprints.
 
+-   :material-view-dashboard-edit: __[Administration Panel](sidepanel.md)__
+
+    ---
+
+    Built-in MyHOME sidepanel for gateway inventory, guided cover calibration, reusable travel profiles, and live bus monitoring.
+
 -   :material-monitor-dashboard: __[Bus Monitor & Tools](configuration/bus_monitor.md)__
 
     ---
 
-    Real-time Lovelace bus monitor card, trace capture, and bus sweep utility.
+    Real-time Lovelace bus monitor card, lossless trace recorder, and bus sweep utility.
 
 -   :material-wrench: __[Repairs & Diagnostics](diagnostics/repair-issues.md)__
 
