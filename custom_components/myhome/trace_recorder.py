@@ -119,10 +119,11 @@ _TRUNCATED_SENSITIVE_RE = re.compile(
 )
 
 _URL_RE = re.compile(
-    r"(?:https?|socket|rfc2217|spy|hwgrep)://[^\s\"'<>\]]+", re.IGNORECASE
+    r"(?:https?|socket|rfc2217|spy|hwgrep|tcp|esphome)://[^\s\"'<>\]]+",
+    re.IGNORECASE,
 )
 _SERIAL_BY_ID_RE = re.compile(
-    r"(?:/dev/serial/by-(?:id|path)/[^\s\"'<>\]]+|/dev/(?:cu|tty)\.[A-Za-z0-9_.-]+)"
+    r"(?:/dev/serial/by-(?:id|path)/[^\s\"'<>\]]+|/dev/(?:cu|tty)\.[^\s\"'<>\]]+)"
 )
 _WIN_USER_PATH_RE = re.compile(r"[A-Za-z]:[\\/]+Users[\\/]+[^\s\"'<>]+", re.IGNORECASE)
 _POSIX_USER_PATH_RE = re.compile(r"/(?:home|Users)/[A-Za-z0-9_.-]+(?:/[^\s\"'<>]*)?")

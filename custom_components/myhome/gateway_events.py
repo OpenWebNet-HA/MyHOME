@@ -573,7 +573,13 @@ class GatewayEventDispatcher:
                     else:
                         event = "stop"
 
-                    where_val = effective_message_where(message) or "0"
+                    where_val = (
+                        effective_message_where(
+                            message,
+                            address_family=gateway_address_family(self.handler),
+                        )
+                        or "0"
+                    )
 
                     auto_payload: dict[str, Any] = {
                         "message": str(message),

@@ -91,11 +91,39 @@ def test_m4_validate_gates_hash9_on_eui64_gateway_mac() -> None:
                 "climate": {
                     "living": {"zone": "1", "name": "Living Room"},
                 },
+                "switch": {
+                    "pump9": {
+                        "who": "4",
+                        "where": "0#9",
+                        "name": "Circulation Pump 9",
+                        "turn_on_command": "*4*20*0#9##",
+                        "turn_off_command": "*4*0*0#9##",
+                    }
+                },
+                "alarm_control_panel": {
+                    "panel": {"where": "0", "name": "Home Alarm"},
+                },
             },
         }
     )
     assert "1-32818401#9" in cfg[EUI64_MAC][CONF_PLATFORMS]["light"]
     assert "1-#9" in cfg[SCS_MAC][CONF_PLATFORMS]["light"]
+    assert "4-0#9" in cfg[SCS_MAC][CONF_PLATFORMS]["switch"]
+    assert "5-0" in cfg[SCS_MAC][CONF_PLATFORMS]["alarm_control_panel"]
+
+    # WHO 5 (alarm_control_panel) rejects OpenZigBee #9 addresses on BOTH SCS and EUI-64 gateways
+    for gw_key in (SCS_MAC, EUI64_MAC):
+        for bad_alarm_where in ("32818401#9", "#25#9", "0#9", "0#00#9"):
+            with pytest.raises(Invalid):
+                config_schema(
+                    {
+                        gw_key: {
+                            "alarm_control_panel": {
+                                "bad": {"where": bad_alarm_where, "name": "Bad Alarm"}
+                            }
+                        }
+                    }
+                )
 
     # Rejected on 6-octet wired SCS gateway: unicast, group, broadcast, and group members
     for bad_section in (
@@ -168,6 +196,27 @@ async def test_m5_zigbee_gateway_omits_cen_triggers_but_keeps_gateway_triggers(
     rt_triggers = await async_get_triggers(hass, rt_device.id)
     assert {t[CONF_TYPE] for t in rt_triggers} == GATEWAY_TRIGGER_TYPES
 
+    # 2b. Loaded wired-SCS serial gateway (is_zigbee_address_family=False) keeps CEN triggers
+    #     even when CONF_SERIAL_PORT is present (runtime_data checked BEFORE CONF_SERIAL_PORT).
+    scs_serial_entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_MAC: SCS_MAC, CONF_SERIAL_PORT: "/dev/ttyUSB1"},
+    )
+    scs_serial_entry.add_to_hass(hass)
+    scs_serial_entry.runtime_data = SimpleNamespace(
+        gateway=SimpleNamespace(is_zigbee_address_family=False)
+    )
+    scs_serial_device = dev_reg.async_get_or_create(
+        config_entry_id=scs_serial_entry.entry_id,
+        identifiers={(DOMAIN, "scs-serial-l4686sdk")},
+        name="L4686SDK USB",
+    )
+    scs_serial_triggers = await async_get_triggers(hass, scs_serial_device.id)
+    expected_scs_count = len(TRIGGER_TYPES) * len(TRIGGER_SUBTYPES) + len(
+        GATEWAY_TRIGGER_TYPES
+    )
+    assert len(scs_serial_triggers) == expected_scs_count
+
     # 3. Orphan config_entry_id + 8-octet EUI-64 fallback still skips CEN triggers
     eui_only_device = MagicMock()
     eui_only_device.identifiers = {(DOMAIN, EUI64_MAC)}
@@ -191,9 +240,6 @@ async def test_m5_zigbee_gateway_omits_cen_triggers_but_keeps_gateway_triggers(
         name="F454",
     )
     scs_triggers = await async_get_triggers(hass, scs_device.id)
-    expected_scs_count = len(TRIGGER_TYPES) * len(TRIGGER_SUBTYPES) + len(
-        GATEWAY_TRIGGER_TYPES
-    )
     assert len(scs_triggers) == expected_scs_count
     assert GATEWAY_TRIGGER_TYPES <= {t[CONF_TYPE] for t in scs_triggers}
 
@@ -250,6 +296,24 @@ async def test_m5_zigbee_light_toggle_event_includes_gateway_mac_and_entry_id(
         },
     ]
 
+    # WHO 2 general automation event also passes address_family to effective_message_where()
+    auto_events: list[dict[str, object]] = []
+    hass.bus.async_listen(
+        "myhome_general_automation_event", lambda ev: auto_events.append(dict(ev.data))
+    )
+    shutter_bcast_no_profile = OWNMessage.parse("*2*1*0#9##")
+    await dispatcher.process_message(shutter_bcast_no_profile)
+    await hass.async_block_till_done()
+    assert auto_events == [
+        {
+            "message": "*2*1*0#9##",
+            "event": "open",
+            "where": "0#9",
+            "gateway_mac": EUI64_MAC,
+            "entry_id": entry.entry_id,
+        }
+    ]
+
 
 # ---------------------------------------------------------------------------
 # M6: Serial URI (socket/rfc2217/spy/hwgrep) & macOS /dev/cu.* / /dev/tty.* redaction
@@ -278,6 +342,16 @@ def test_m6_serial_redaction_covers_bridge_uris_and_macos_devices(
         == "hwgrep://**REDACTED**"
     )
     assert (
+        redact_serial_port_for_log("tcp://192.168.1.50:20000")
+        == "tcp://**REDACTED**"
+    )
+    assert (
+        redact_serial_port_for_log(
+            "esphome://192.168.1.60:6053?noise_psk=TopSecretKey&password=MyPass&port_serial_number=SN98765"
+        )
+        == "esphome://**REDACTED**"
+    )
+    assert (
         redact_serial_port_for_log("[3578 - /dev/cu.usbserial-FT12345]")
         == "[3578 - /dev/cu.**REDACTED**]"
     )
@@ -295,8 +369,10 @@ def test_m6_serial_redaction_covers_bridge_uris_and_macos_devices(
         "rfc2217": "rfc2217://my-bridge.example:4001",
         "spy": "spy:///dev/ttyUSB0?raw=1",
         "hwgrep": "hwgrep://0403:6001",
-        "cu": "Opened /dev/cu.usbserial-A50285BI at 19200",
-        "tty_mac": "Opened /dev/tty.usbmodem14101 at 19200",
+        "tcp": "Connecting via tcp://10.0.0.43:6638]",
+        "esphome": "esphome://esp-zb.local:6053?noise_psk=SecretPsk123&password=EspPass&port_serial_number=DEV42",
+        "cu": "Opened /dev/cu.usbserial-A50285BI:1 at 19200",
+        "tty_mac": "Opened /dev/tty.usbmodem14101+0 at 19200",
         "linux": "/dev/ttyUSB0",
     }
     redacted = _redact_serial_paths(payload)
@@ -304,6 +380,11 @@ def test_m6_serial_redaction_covers_bridge_uris_and_macos_devices(
     assert "my-bridge.example" not in redacted["rfc2217"]
     assert "ttyUSB0?raw=1" not in redacted["spy"]
     assert "0403:6001" not in redacted["hwgrep"]
+    assert "10.0.0.43" not in redacted["tcp"]
+    assert "esp-zb.local" not in redacted["esphome"]
+    assert "SecretPsk123" not in redacted["esphome"]
+    assert "EspPass" not in redacted["esphome"]
+    assert "DEV42" not in redacted["esphome"]
     assert "A50285BI" not in redacted["cu"]
     assert "usbmodem14101" not in redacted["tty_mac"]
     assert redacted["linux"] == "/dev/ttyUSB0"
@@ -316,14 +397,20 @@ def test_m6_serial_redaction_covers_bridge_uris_and_macos_devices(
     gw.config_entry = None
     recorder = BusTraceRecorder(gw)
 
-    for sensitive, leaked_token in (
-        ("Connecting [3578 - socket://192.168.1.99:20000]", "192.168.1.99"),
-        ("Bridge rfc2217://serial-gw.local:4001 failed", "serial-gw.local"),
-        ("spy:///dev/ttyUSB0?file=/var/log/s.log", "/var/log/s.log"),
-        ("hwgrep://0403:6001&ser=FT9999", "FT9999"),
-        ("Port /dev/cu.usbserial-FT12345 disconnected", "FT12345"),
-        ("Port /dev/tty.usbmodem98765 disconnected", "usbmodem98765"),
+    for sensitive, leaked_tokens in (
+        ("Connecting [3578 - socket://192.168.1.99:20000]", ("192.168.1.99",)),
+        ("Bridge rfc2217://serial-gw.local:4001 failed", ("serial-gw.local",)),
+        ("spy:///dev/ttyUSB0?file=/var/log/s.log", ("/var/log/s.log",)),
+        ("hwgrep://0403:6001&ser=FT9999", ("FT9999",)),
+        ("Connecting [3578 - tcp://192.168.1.77:6638]", ("192.168.1.77",)),
+        (
+            "Bridge esphome://esp-proxy.local:6053?noise_psk=PskSecret9&password=PwSecret&port_serial_number=SER777",
+            ("esp-proxy.local", "PskSecret9", "PwSecret", "SER777"),
+        ),
+        ("Port /dev/cu.usbserial-FT12345:1 disconnected", ("FT12345",)),
+        ("Port /dev/tty.usbmodem98765+2 disconnected", ("usbmodem98765",)),
     ):
         scrubbed = recorder._scrub_non_frame_text(sensitive)
-        assert leaked_token not in scrubbed, (sensitive, scrubbed)
+        for token in leaked_tokens:
+            assert token not in scrubbed, (sensitive, scrubbed)
         assert "[REDACTED]" in scrubbed, (sensitive, scrubbed)

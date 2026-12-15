@@ -51,7 +51,7 @@ DATA_ANNOUNCE_HTTP_SESSION: HassKey[aiohttp.ClientSession] = HassKey(
 )
 
 _SERIAL_LOG_PATH_RE = re.compile(
-    r"(/dev/serial/by-(?:id|path)/|(?i:socket|rfc2217|spy|hwgrep)://|/dev/(?:cu|tty)\.)"
+    r"(/dev/serial/by-(?:id|path)/|(?i:socket|rfc2217|spy|hwgrep|tcp|esphome)://|/dev/(?:cu|tty)\.)"
     r"[^\s\"'<>\]]+"
 )
 _HEX_MAC_OR_EUI64_RE = re.compile(r"^[0-9a-fA-F]{12}(?:[0-9a-fA-F]{4})?$", re.ASCII)

@@ -111,8 +111,8 @@ TO_REDACT = {
 
 _SERIAL_PATH_RE = re.compile(
     r"(?:/dev/serial/by-(?:id|path)/[^\s\"'<>\]]+"
-    r"|(?i:socket|rfc2217|spy|hwgrep)://[^\s\"'<>\]]+"
-    r"|/dev/(?:cu|tty)\.[A-Za-z0-9_.-]+)"
+    r"|(?i:socket|rfc2217|spy|hwgrep|tcp|esphome)://[^\s\"'<>\]]+"
+    r"|/dev/(?:cu|tty)\.[^\s\"'<>\]]+)"
 )
 _EUI64_HEX_RE = re.compile(
     r"(?<![0-9a-fA-F:-])(?:[0-9a-fA-F]{2}[:-]){7}[0-9a-fA-F]{2}(?![0-9a-fA-F:-])"

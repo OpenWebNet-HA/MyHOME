@@ -249,12 +249,15 @@ class Area(object):
 
 
 class Group(object):
-    def __init__(self, msg=None):  # type: ignore
+    def __init__(self, msg: str | None = None, allow_zigbee: bool = True) -> None:
         self.msg = msg
+        self.allow_zigbee = allow_zigbee
 
     def __call__(self, v):  # type: ignore
         if isinstance(v, str):
-            if (zb_grp := parse_zigbee_group_where(v, address_family="zigbee")) is not None:
+            if self.allow_zigbee and (
+                zb_grp := parse_zigbee_group_where(v, address_family="zigbee")
+            ) is not None:
                 return f"#{zb_grp}#9"
             if v.startswith("#") and v[1:].isascii() and v[1:].isdigit() and 1 <= int(v[1:]) <= 255:
                 return f"#{int(v[1:])}"
@@ -292,13 +295,21 @@ def canonical_point_where(where: str) -> str:
 
 
 class PointToPoint:
-    def __init__(self, msg: str | None = None, canonical: bool = True) -> None:
+    def __init__(
+        self,
+        msg: str | None = None,
+        canonical: bool = True,
+        allow_zigbee: bool = True,
+    ) -> None:
         self.msg = msg
         self.canonical = canonical
+        self.allow_zigbee = allow_zigbee
 
     def __call__(self, v: typing.Any) -> typing.Any:
         if isinstance(v, str):
-            if (zb := parse_zigbee_where(v, address_family="zigbee")) is not None:
+            if self.allow_zigbee and (
+                zb := parse_zigbee_where(v, address_family="zigbee")
+            ) is not None:
                 return f"{zb[0]}{zb[1]}#9"
             if v.isascii() and v.isdigit():
                 _length = len(v)
@@ -360,7 +371,7 @@ def _reject_zigbee_wheres_on_scs_gateway(
     """Reject OpenZigBee ``#9`` WHEREs / members inside non-EUI-64 wired SCS gateway blocks."""
     for platform_devices in platforms.values():
         for dev_cfg in platform_devices.values():
-            if str(dev_cfg.get(CONF_WHO, "")) not in ("1", "2", "13"):
+            if str(dev_cfg.get(CONF_WHO, "")) not in ("1", "2", "5", "13"):
                 continue
             where_val = dev_cfg.get(CONF_WHERE)
             if isinstance(where_val, str) and is_zigbee_where(
@@ -565,7 +576,7 @@ light_schema = MyHomeDeviceSchema(
                 Any(
                     General(allow_zigbee=False),
                     Area(),  # type: ignore[no-untyped-call]
-                    Group(),  # type: ignore[no-untyped-call]
+                    Group(),
                     PointToPoint(),
                     msg="Invalid <WHERE>, expecting a valid General, Area, Group or Point-to-Point <WHERE>",
                 ),
@@ -605,7 +616,7 @@ light_schema = All(light_schema, _validate_light_members)  # type: ignore[assign
 _WHO1_WHERE_VALIDATOR = Any(
     General(),
     Area(),  # type: ignore[no-untyped-call]
-    Group(),  # type: ignore[no-untyped-call]
+    Group(),
     PointToPoint(),
     msg="Invalid <WHERE>, expecting a valid General, Area, Group or Point-to-Point <WHERE>",
 )
@@ -1166,7 +1177,16 @@ alarm_control_panel_schema = MyHomeDeviceSchema(
     {
         Required(str): {
             Optional(CONF_WHO, default="5"): All(Coerce(str), In(["5"])),
-            Required(CONF_WHERE): All(Coerce(str), Any(General(), Area(), Group(), PointToPoint(canonical=False), SpecialWhere())),  # type: ignore
+            Required(CONF_WHERE): All(
+                Coerce(str),
+                Any(
+                    General(allow_zigbee=False),
+                    Area(),  # type: ignore[no-untyped-call]
+                    Group(allow_zigbee=False),
+                    PointToPoint(canonical=False, allow_zigbee=False),
+                    SpecialWhere(),  # type: ignore[no-untyped-call]
+                ),
+            ),
             Required(CONF_NAME): str,
             Optional(CONF_ENTITY_NAME): str,
             Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): str,

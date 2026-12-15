@@ -302,17 +302,13 @@ def _is_zigbee_gateway_device(
     if isinstance(entry_id, str) and entry_id:
         entry = hass.config_entries.async_get_entry(entry_id)
         if entry is not None:
-            if CONF_SERIAL_PORT in entry.data:
-                return True
             runtime = getattr(entry, "runtime_data", None)
-            if (
-                getattr(
-                    getattr(runtime, "gateway", None),
-                    "is_zigbee_address_family",
-                    False,
-                )
-                is True
-            ):
+            gateway = getattr(runtime, "gateway", None)
+            if gateway is not None:
+                is_zb = getattr(gateway, "is_zigbee_address_family", None)
+                if isinstance(is_zb, bool):
+                    return is_zb
+            if CONF_SERIAL_PORT in entry.data:
                 return True
     gw_mac = _get_gateway_mac_from_device(device)
     return isinstance(gw_mac, str) and gw_mac.count(":") == 7
