@@ -240,13 +240,13 @@ class DecoderAllocationMixin:
         return members
 
     def _transfer_leadership_locked(
-        self, old_leader: str, new_leader: str
+        self, old_leader: str, new_leader: str, *, allow_borrowed: bool = False
     ) -> tuple[str, int] | None:
         """Transfer group leadership while holding self._lock."""
         if old_leader not in self._groups or new_leader not in self._groups[old_leader]:
             return None
         owned = self._owned_decoder(old_leader)
-        if owned is not None and owned in self._borrowed_decoders:
+        if not allow_borrowed and owned is not None and owned in self._borrowed_decoders:
             return None
         current_members = self._groups.pop(old_leader, set())
         remaining = current_members - {new_leader}

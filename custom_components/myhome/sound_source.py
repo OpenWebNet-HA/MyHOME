@@ -240,11 +240,6 @@ def who22_zones_enabled(gateway: Any) -> bool:
     return True
 
 
-def _seek_who22(where: str, what: int) -> OWNSoundDiffusionCommand:
-    """Automatic frequency search (``WHAT`` 5 up / 6 down, empty step); OWNd has no builder."""
-    return OWNSoundDiffusionCommand(f"*22*{what}*{where}##")
-
-
 def tuner_source(config_entry: Any, where: str, entity_id: str | None) -> MyHOMESoundSource:
     """Return the declared tuner a companion number or button drives.
 
@@ -508,7 +503,9 @@ class MyHOMESoundSource(MyHOMEEntity, MediaPlayerEntity):
     async def async_seek_up(self) -> None:
         """Seek forward to the next receivable FM frequency."""
         if self._uses_who22_commands():
-            await self._gateway_handler.send(_seek_who22(self._who22_addr(), 5))
+            await self._gateway_handler.send(
+                OWNSoundDiffusionCommand.seek_up(self._who22_addr())
+            )
         else:
             await self._gateway_handler.send(
                 OWNSoundCommand.seek_up(self._where)
@@ -517,7 +514,9 @@ class MyHOMESoundSource(MyHOMEEntity, MediaPlayerEntity):
     async def async_seek_down(self) -> None:
         """Seek backward to the previous receivable FM frequency."""
         if self._uses_who22_commands():
-            await self._gateway_handler.send(_seek_who22(self._who22_addr(), 6))
+            await self._gateway_handler.send(
+                OWNSoundDiffusionCommand.seek_down(self._who22_addr())
+            )
         else:
             await self._gateway_handler.send(
                 OWNSoundCommand.seek_down(self._where)
@@ -594,8 +593,7 @@ class MyHOMESoundSource(MyHOMEEntity, MediaPlayerEntity):
         if use_who22_only or st > TUNER_STATION_COUNT:
             cmd = OWNSoundDiffusionCommand.store_preset(self._who22_addr(), st)
         else:
-            # Memorized-station write (DIMENSION 10, 1–5); OWNd has no builder for it.
-            cmd = OWNSoundCommand(f"*#16*{self._where}*#10*{st}##")
+            cmd = OWNSoundCommand.store_station(self._where, st)
         await self._gateway_handler.send(cmd)
         self._station = st
         if st > self._station_count:

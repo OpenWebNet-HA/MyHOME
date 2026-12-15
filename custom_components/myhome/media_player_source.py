@@ -192,7 +192,7 @@ class ZoneSourceLayer(ZoneBase):
                 recent.pop(f"*22*1#4#{environment}*2#{slot}##", None)
 
     def _confirm_env_hw_source(self, env: str | None, source_num: int) -> None:
-        """Update ``_confirmed_hw_source`` on this zone and co-environment siblings."""
+        """Update ``_confirmed_hw_source`` and source label on this zone and co-environment siblings."""
         is_on = self._attr_state == MediaPlayerState.ON
         if is_on:
             self._confirmed_hw_source = source_num
@@ -204,13 +204,19 @@ class ZoneSourceLayer(ZoneBase):
                     other is not self
                     and isinstance(other, ZoneSourceLayer)
                     and other._matrix_environment() == env
-                    and other._confirmed_hw_source != source_num
                 ):
-                    other._confirmed_hw_source = (
-                        source_num
-                        if is_on and other._attr_state == MediaPlayerState.ON
-                        else None
-                    )
+                    if (
+                        other._attr_state == MediaPlayerState.ON
+                        or other._selected_source_while_off != source_num
+                    ):
+                        other._selected_source_while_off = None
+                    other._attr_source = other._source_label(source_num)
+                    if other._confirmed_hw_source != source_num:
+                        other._confirmed_hw_source = (
+                            source_num
+                            if is_on and other._attr_state == MediaPlayerState.ON
+                            else None
+                        )
 
     def _rollback_env_hw_source(
         self, env: str | None, source_num: int | None
