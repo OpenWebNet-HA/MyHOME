@@ -457,6 +457,9 @@ async def test_ma_sync_group_announcement_expands_leader_and_preserves_group(has
         assert set(pool.get_members("media_player.a")) == {"media_player.b", "media_player.c"}
 
     # MA sends announce=True to the group leader (with announce_volume 0..100)
+    MockConfigEntry(
+        domain="music_assistant", data={"url": "http://ma:8095"}
+    ).add_to_hass(hass)
     z["a"]._attr_state = MediaPlayerState.ON
     z["b"]._attr_state = MediaPlayerState.ON
     z["c"]._attr_state = MediaPlayerState.ON
@@ -493,7 +496,7 @@ async def test_ma_sync_group_announcement_expands_leader_and_preserves_group(has
     ):
         await z["a"].async_play_media(
             MediaType.MUSIC,
-            "http://ma:8095/announce.mp3",
+            "http://ma:8095/announcement/announce.mp3",
             **{
                 MEDIA_PLAYER_SERVICE_ARG_ANNOUNCE: True,
                 MEDIA_PLAYER_SERVICE_ARG_EXTRA: {"announce_volume": 65, "pre_announce": True},

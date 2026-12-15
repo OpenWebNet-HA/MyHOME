@@ -83,6 +83,7 @@ from .const import (
 from .media_player_power import DECODER_PLAYING_STATES
 from .media_player_routing import async_send_who22_route
 from .media_player_source import _ROUTE_REPEAT_WINDOW, _rollback_frame_stamp
+from .typing_compat import MEDIA_PLAYER_SERVICE_ARG_ANNOUNCE
 
 if TYPE_CHECKING:
     from .data import MyHOMEConfigEntry, MyHOMERuntimeData
@@ -110,7 +111,20 @@ _DECODER_COLD_STATES = frozenset({MediaPlayerState.OFF, "standby"})
 _CAST_IDLE_APP_IDS = frozenset({"", "E8C28D3C"})
 _EPHEMERAL_URL_MARKERS = ("/api/tts_proxy/", f"{ANNOUNCE_AUDIO_URL_BASE}/")
 _ALLOWED_HASS_AUDIO_PREFIXES = ("/api/tts_proxy/", "/local/", "/media/")
-_PLAYLIST_PREFIXES = (b"ffconcat", b"#extm3u")
+_FFMPEG_FORMAT_WHITELIST = (
+    "mp3,wav,flac,ogg,aac,mov,matroska,asf,aiff,amr,ac3,eac3,dts,ape,wv,caf"
+)
+_PLAYLIST_PREFIXES = (
+    b"ffconcat",
+    b"#extm3u",
+    b"v=0\n",
+    b"v=0\r\n",
+    b"<?xml",
+    b"<mpd",
+    b"<asx",
+    b"[playlist]",
+)
+_FIRST_NON_ASCII_WS_RE = re.compile(rb"[^ \t\r\n\x0b\x0c]")
 _DECODER_PLAYING_STATES = DECODER_PLAYING_STATES
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,64}$")
 _NO_STORE_HEADERS = {
@@ -127,7 +141,7 @@ _REDACT_QUERY_SECRET_RE = re.compile(
     r"(?<=[?&])([^=&\s'\"]*(?:sig|token|key|pass|secret|auth|cred)[^=&\s'\"]*)=[^&\s'\"]+",
     re.IGNORECASE,
 )
-_REDACT_USERINFO_RE = re.compile(r"://[^/\s@]+@")
+_REDACT_USERINFO_RE = re.compile(r"://[^/?#\s'\"]+@")
 
 
 class _InvalidMediaUrlError(ValueError):
@@ -685,6 +699,60 @@ def _is_hass_url_safe(hass: HomeAssistant, url: str) -> bool:
         return False
 
 
+def _validate_hass_audio_path(raw_path: str) -> None:
+    """Enforce that a Home Assistant path resolves within allowed audio prefixes."""
+    norm_path = posixpath.normpath(unquote(raw_path).replace("\\", "/"))
+    if not norm_path.startswith(_ALLOWED_HASS_AUDIO_PREFIXES):
+        raise _InvalidMediaUrlError("Blocked Home Assistant URL outside audio paths")
+
+
+def _validate_resolved_media_url(
+    hass: HomeAssistant,
+    url: str,
+    *,
+    allow_ma_local: bool = False,
+) -> None:
+    """Validate URL scheme/port and HA audio-path allowlist before signing or playback."""
+    try:
+        parsed = urlsplit(url)
+        hostname = parsed.hostname
+    except ValueError as err:
+        raise _InvalidMediaUrlError("Invalid audio URL") from err
+    if (
+        not parsed.scheme
+        and not parsed.netloc
+        and url.startswith("/")
+        and not url.startswith("//")
+    ):
+        _validate_hass_audio_path(parsed.path)
+        return
+    if parsed.scheme not in ("http", "https") or not hostname:
+        raise _InvalidMediaUrlError("Unsupported audio URL scheme")
+    try:
+        _ = parsed.port
+    except ValueError as err:
+        raise _InvalidMediaUrlError("Invalid port in audio URL") from err
+    if allow_ma_local and _is_ma_stream_url(hass, url):
+        return
+    if _is_hass_url_safe(hass, url):
+        _validate_hass_audio_path(parsed.path)
+
+
+def _is_playlist_or_manifest_payload(buf: bytes | bytearray) -> bool:
+    """Return True when ``buf`` begins with a playlist or manifest header."""
+    match = _FIRST_NON_ASCII_WS_RE.search(buf)
+    if match is None:
+        return False
+    pos = match.start()
+    if buf[pos : pos + 3] == b"\xef\xbb\xbf":
+        after_bom = _FIRST_NON_ASCII_WS_RE.search(buf, pos + 3)
+        if after_bom is None:
+            return False
+        pos = after_bom.start()
+    head = bytes(buf[pos : pos + 32]).lower()
+    return head.startswith(_PLAYLIST_PREFIXES)
+
+
 async def _async_validate_download_url(
     hass: HomeAssistant,
     url: str,
@@ -719,9 +787,7 @@ async def _async_validate_download_url(
     if _is_hass_url_safe(hass, url):
         if not allow_hass:
             raise _PrivateHostError("Blocked redirect to private or local address")
-        norm_path = posixpath.normpath(unquote(parsed.path).replace("\\", "/"))
-        if not norm_path.startswith(_ALLOWED_HASS_AUDIO_PREFIXES):
-            raise _InvalidMediaUrlError("Blocked Home Assistant URL outside audio paths")
+        _validate_hass_audio_path(parsed.path)
         return True
     if _is_local_or_private_host(hostname):
         raise _PrivateHostError(
@@ -793,8 +859,7 @@ async def _async_download_audio(
                     raise ValueError("Announcement audio exceeds 25 MB safety limit")
             if not buf:
                 raise ValueError("Announcement audio response is empty")
-            head = bytes(buf[:32]).lstrip().lower()
-            if head.startswith(_PLAYLIST_PREFIXES):
+            if _is_playlist_or_manifest_payload(buf):
                 raise _InvalidMediaUrlError(
                     "Announcement audio payload must not be a playlist"
                 )
@@ -846,11 +911,18 @@ def _build_ffmpeg_args(
         "-loglevel",
         "error",
         "-y",
-        "-protocol_whitelist",
-        "file",
     ]
     for path in input_paths:
-        args.extend(["-i", path])
+        args.extend(
+            [
+                "-protocol_whitelist",
+                "file",
+                "-format_whitelist",
+                _FFMPEG_FORMAT_WHITELIST,
+                "-i",
+                path,
+            ]
+        )
 
     norm = "aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo"
     filters: list[str] = []
@@ -1023,22 +1095,20 @@ def is_music_assistant_announce(
     hass: HomeAssistant,
     entity_ids: Iterable[str],
     media_id: str,
-    extra: Mapping[str, Any],
+    extra: Mapping[str, Any] | None = None,
 ) -> bool:
     """Return True when an entity-level ``announce=True`` call originated from Music Assistant.
 
-    Upstream Music Assistant's ``hass`` provider currently invokes Home Assistant
-    ``media_player.play_media(..., announce=True)`` without an ``extra`` payload,
-    so live MA calls are detected via trusted MA ``/announcement/`` stream URLs
-    or a matching MA shadow-player ``media_content_id``. The ``announce_volume``,
-    ``pre_announce``, and ``use_pre_announce`` keys in ``extra`` remain accepted
-    as optional caller hints for user automations or future MA releases.
+    Upstream Music Assistant's ``hass`` provider invokes Home Assistant
+    ``media_player.play_media(..., announce=True)`` using trusted MA
+    ``/announcement/`` stream URLs or a matching MA shadow-player
+    ``media_content_id``. Caller-supplied ``extra`` keys (such as
+    ``announce_volume``, ``pre_announce``, or ``use_pre_announce``) are
+    announcement options and do not imply Music Assistant origin.
     """
+    _ = extra
     return bool(
-        extra.get("announce_volume") is not None
-        or extra.get("pre_announce") is not None
-        or extra.get("use_pre_announce") is not None
-        or _is_ma_stream_url(hass, media_id)
+        _is_ma_stream_url(hass, media_id)
         or _is_ma_announcement_stream(hass, entity_ids, media_id)
     )
 
@@ -1539,6 +1609,7 @@ class AnnouncementCoordinator:
         media_id: str | None,
         target_media_player: str,
         entity_id: str,
+        allow_ma_local: bool = False,
     ) -> str:
         """Resolve a TTS message, ``media-source://`` URI, or relative path into a full URL."""
         raw_id = media_id
@@ -1604,6 +1675,18 @@ class AnnouncementCoordinator:
                     translation_key="announce_media_prepare_failed",
                     translation_placeholders={"entity_id": entity_id, "error": reason},
                 ) from err
+        try:
+            _validate_resolved_media_url(
+                self._hass, resolved_url, allow_ma_local=allow_ma_local
+            )
+        except _InvalidMediaUrlError as err:
+            reason = _redact_url_secrets(str(err))
+            raise ServiceValidationError(
+                f"Invalid announcement audio URL for {entity_id}: {reason}",
+                translation_domain=DOMAIN,
+                translation_key="announce_invalid_media_url",
+                translation_placeholders={"entity_id": entity_id, "error": reason},
+            ) from err
         return async_process_play_media_url(self._hass, resolved_url)
 
     async def _async_prepare_media(
@@ -1627,6 +1710,7 @@ class AnnouncementCoordinator:
             media_id=request.media_content_id,
             target_media_player=target_decoder,
             entity_id=entity_id,
+            allow_ma_local=request.from_music_assistant,
         )
         if request.pre_announce_url:
             pre_coro = self._async_resolve_media_url(
@@ -2398,6 +2482,14 @@ class AnnouncementCoordinator:
             hw = live if live is not None else fallback_zones.get(snap_eid)
             return live, hw
 
+        def _log_restore_error(step: str, target: str, err: Exception) -> None:
+            LOGGER.debug(
+                "MyHOME announce restore %s failed for %s: %s",
+                step,
+                target,
+                _redact_url_secrets(str(err)),
+            )
+
         # 1. Restore hardware volumes FIRST (while decoder is stopped/silent and amps are still
         #    awake) for every targeted zone whose volume we changed, including OFF/parked rooms.
         if request.volume is not None:
@@ -2407,9 +2499,13 @@ class AnnouncementCoordinator:
                 if hw_zone is None:
                     continue
                 if snap.is_muted:
-                    await self._async_send_frame(
-                        hw_zone, hw_zone._cmd_set_volume(0), futures
-                    )
+                    try:
+                        await self._async_send_frame(
+                            hw_zone, hw_zone._cmd_set_volume(0), futures
+                        )
+                    except Exception as err:  # noqa: BLE001
+                        _log_restore_error("volume", eid, err)
+                        continue
                     if live_zone is not None:
                         live_zone._attr_volume_level = 0.0
                         live_zone._attr_is_volume_muted = True
@@ -2421,9 +2517,13 @@ class AnnouncementCoordinator:
                     )
                     if orig_vol is not None:
                         orig_hw = max(0, min(31, int(round(orig_vol * 31.0))))
-                        await self._async_send_frame(
-                            hw_zone, hw_zone._cmd_set_volume(orig_hw), futures
-                        )
+                        try:
+                            await self._async_send_frame(
+                                hw_zone, hw_zone._cmd_set_volume(orig_hw), futures
+                            )
+                        except Exception as err:  # noqa: BLE001
+                            _log_restore_error("volume", eid, err)
+                            continue
                         if live_zone is not None:
                             live_zone._attr_volume_level = orig_vol
                             live_zone._attr_is_volume_muted = False
@@ -2465,12 +2565,15 @@ class AnnouncementCoordinator:
                 or (silent_cleanup and snap.entity_id not in mutations.silenced_zones)
             )
             if needs_off_frame:
-                await self._async_send_frame(
-                    hw_zone,
-                    hw_zone._cmd_turn_off(),
-                    futures,
-                    stamp_wake_echo=True,
-                )
+                try:
+                    await self._async_send_frame(
+                        hw_zone,
+                        hw_zone._cmd_turn_off(),
+                        futures,
+                        stamp_wake_echo=True,
+                    )
+                except Exception as err:  # noqa: BLE001
+                    _log_restore_error("turn_off", snap.entity_id, err)
             if live_zone is not None:
                 live_zone._attr_state = MediaPlayerState.OFF
                 live_zone._bus_wake_seq = 0
@@ -2526,24 +2629,37 @@ class AnnouncementCoordinator:
                         _sent.append(written)
                         return written
 
-                    await async_send_who22_route(
-                        _send_restore,
-                        env,
-                        orig_src,
-                        routing_recent=self._runtime.routing_recent,
-                        who22_disconnect_echoes=self._runtime.who22_disconnect_echoes,
-                    )
+                    try:
+                        await async_send_who22_route(
+                            _send_restore,
+                            env,
+                            orig_src,
+                            routing_recent=self._runtime.routing_recent,
+                            who22_disconnect_echoes=self._runtime.who22_disconnect_echoes,
+                        )
+                    except Exception as err:  # noqa: BLE001
+                        _log_restore_error("route_who22", env, err)
+                        continue
                     restored_env_futures.append((env, orig_src, sent_restore[-1]))
                 else:
                     env_zone._evict_env_routing_recent(env, keep_source=orig_src)
-                    if orig_src not in restored_sources:
-                        restored_sources.add(orig_src)
-                        src_frame = f"*16*3*{100 + orig_src}##"
-                        await self._async_send_routing_frame(leader, src_frame, futures)
-                    route_frame = f"*16*3*1{env}{orig_src}##"
-                    route_written = await self._async_send_routing_frame(
-                        env_zone, route_frame, futures
-                    )
+                    try:
+                        if orig_src not in restored_sources:
+                            src_frame = f"*16*3*{100 + orig_src}##"
+                            await self._async_send_routing_frame(leader, src_frame, futures)
+                            restored_sources.add(orig_src)
+                        route_frame = f"*16*3*1{env}{orig_src}##"
+                        route_written = await self._async_send_routing_frame(
+                            env_zone, route_frame, futures
+                        )
+                    except Exception as err:  # noqa: BLE001
+                        _log_restore_error("route_who16", env, err)
+                        for s in snapshots.values():
+                            if s.environment == env:
+                                co_zone = _lookup_zone(s.entity_id)[0]
+                                if co_zone is not None:
+                                    co_zone._confirmed_hw_source = None
+                        continue
                     restored_env_futures.append((env, orig_src, route_written))
                 label = env_zone._source_label(orig_src)
                 for s in snapshots.values():
@@ -2567,18 +2683,22 @@ class AnnouncementCoordinator:
             ):
                 continue
             if snap.entity_id in mutations.silenced_zones:
-                await self._async_send_frame(
-                    live_zone,
-                    live_zone._cmd_turn_off(),
-                    futures,
-                    stamp_wake_echo=True,
-                )
-                await self._async_send_frame(
-                    live_zone,
-                    live_zone._cmd_turn_on(),
-                    futures,
-                    stamp_fallback_area_echo=True,
-                )
+                try:
+                    await self._async_send_frame(
+                        live_zone,
+                        live_zone._cmd_turn_off(),
+                        futures,
+                        stamp_wake_echo=True,
+                    )
+                    await self._async_send_frame(
+                        live_zone,
+                        live_zone._cmd_turn_on(),
+                        futures,
+                        stamp_fallback_area_echo=True,
+                    )
+                except Exception as err:  # noqa: BLE001
+                    _log_restore_error("wake_silenced", snap.entity_id, err)
+                    continue
             live_zone._attr_state = MediaPlayerState.ON
             live_zone._attr_is_volume_muted = snap.is_muted
 
@@ -3021,7 +3141,7 @@ class AnnouncementCoordinator:
                     ),
                 }
                 if forward_announce:
-                    svc_data["announce"] = True
+                    svc_data[MEDIA_PLAYER_SERVICE_ARG_ANNOUNCE] = True
                 clip_token = tokens_to_revoke[0] if (tokens_to_revoke and idx == 0) else None
 
                 async def _call_play(data: dict[str, Any] = svc_data) -> None:

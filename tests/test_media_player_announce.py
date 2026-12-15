@@ -360,10 +360,20 @@ async def test_resolve_ffmpeg_binary_and_temp_helpers(hass: HomeAssistant) -> No
 
 
 def test_build_ffmpeg_args_single_and_dual_inputs() -> None:
-    """_build_ffmpeg_args builds safe argv with dynamic concat=n=<k>, -t cap, and -protocol_whitelist."""
+    """_build_ffmpeg_args places per-input -protocol_whitelist and -format_whitelist before every -i."""
     args_1_lead = _build_ffmpeg_args("/usr/bin/ffmpeg", ["/tmp/a.bin"], "/tmp/out.mp3", 500)
-    assert "-protocol_whitelist" in args_1_lead
-    assert args_1_lead[args_1_lead.index("-protocol_whitelist") + 1] == "file"
+    idx_i0 = args_1_lead.index("-i")
+    assert args_1_lead[idx_i0 - 4 : idx_i0] == [
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        args_1_lead[idx_i0 - 1],
+    ]
+    assert "mp3" in args_1_lead[idx_i0 - 1]
+    assert "hls" not in args_1_lead[idx_i0 - 1]
+    assert "concat" not in args_1_lead[idx_i0 - 1]
+    assert "sdp" not in args_1_lead[idx_i0 - 1]
+    assert "dash" not in args_1_lead[idx_i0 - 1]
     assert args_1_lead[args_1_lead.index("-t") + 1] == "315.000"
     fc_1 = args_1_lead[args_1_lead.index("-filter_complex") + 1]
     assert "atrim=duration=0.500[pad]" in fc_1
@@ -376,6 +386,12 @@ def test_build_ffmpeg_args_single_and_dual_inputs() -> None:
         500,
         max_duration=45.0,
     )
+    i_positions = [idx for idx, tok in enumerate(args_2_lead) if tok == "-i"]
+    assert len(i_positions) == 2
+    for pos in i_positions:
+        assert args_2_lead[pos - 4 : pos - 2] == ["-protocol_whitelist", "file"]
+        assert args_2_lead[pos - 2] == "-format_whitelist"
+        assert "wav" in args_2_lead[pos - 1]
     assert args_2_lead[args_2_lead.index("-t") + 1] == "45.000"
     fc_2 = args_2_lead[args_2_lead.index("-filter_complex") + 1]
     assert "[pad][chime][gap][main][trail]concat=n=5:v=0:a=1[out]" in fc_2
@@ -1170,7 +1186,8 @@ async def test_coalescing_50ms_and_group_leader_expansion(hass: HomeAssistant) -
     assert captured[0].timeout == 20.0
     assert captured[0].lead_in_ms == 250
 
-    # Music Assistant play_announcement on active group leader expands to [leader, *members]
+    # User automation passing extra={"announce_volume": 60} on a non-MA URL sets volume=0.6
+    # WITHOUT misclassifying as Music Assistant or expanding to group members (M8).
     captured.clear()
     with (
         patch("custom_components.myhome.media_player_announce.ANNOUNCE_COALESCE_WINDOW", 0.01),
@@ -1185,7 +1202,31 @@ async def test_coalescing_50ms_and_group_leader_expansion(hass: HomeAssistant) -
             },
         )
     assert len(captured) == 1
+    assert captured[0].target_zones == ("media_player.zone_11",)
+    assert captured[0].volume == pytest.approx(0.6)
+    assert captured[0].from_music_assistant is False
+
+    # Verified Music Assistant /announcement/ stream on active group leader expands to [leader, *members]
+    ma_entry = MockConfigEntry(
+        domain="music_assistant", data={"url": "http://192.168.1.60:8095"}
+    )
+    ma_entry.add_to_hass(hass)
+    captured.clear()
+    with (
+        patch("custom_components.myhome.media_player_announce.ANNOUNCE_COALESCE_WINDOW", 0.01),
+        patch.object(coord, "async_announce", side_effect=_record_announce),
+    ):
+        await z1.async_play_media(
+            MediaType.MUSIC,
+            "http://192.168.1.60:8097/announcement/tts.flac",
+            **{
+                MEDIA_PLAYER_SERVICE_ARG_ANNOUNCE: True,
+                MEDIA_PLAYER_SERVICE_ARG_EXTRA: {"announce_volume": 60},
+            },
+        )
+    assert len(captured) == 1
     assert captured[0].target_zones == ("media_player.zone_11", "media_player.zone_31")
+    assert captured[0].volume == pytest.approx(0.6)
     assert captured[0].from_music_assistant is True
 
     # Exception in _run_coalesced_bucket propagates to all awaiting callers
@@ -2360,7 +2401,7 @@ async def test_step_b_auto_join_guards_merge_fallback_and_muted_decoder_restore(
     with (
         patch(
             "custom_components.myhome.media_player_announce.async_merge_audio_stream",
-            AsyncMock(side_effect=_InvalidMediaUrlError("Unsupported audio URL scheme")),
+            AsyncMock(side_effect=_InvalidMediaUrlError("Announcement audio payload must not be a playlist")),
         ),
         patch(
             "custom_components.myhome.media_player_announce.async_process_play_media_url",
@@ -2377,6 +2418,17 @@ async def test_step_b_auto_join_guards_merge_fallback_and_muted_decoder_restore(
                 )
             )
         assert exc_invalid.value.translation_key == "announce_invalid_media_url"
+
+        # Playlist / redirect _InvalidMediaUrlError raised during merge also maps to announce_invalid_media_url
+        with pytest.raises(ServiceValidationError) as exc_playlist:
+            await coord.async_announce(
+                AnnouncementRequest(
+                    target_zones=("media_player.zone_11",),
+                    media_content_id="https://cdn.example.com/playlist.mp3",
+                    lead_in_ms=500,
+                )
+            )
+        assert exc_playlist.value.translation_key == "announce_invalid_media_url"
 
 
 @pytest.mark.asyncio
@@ -2725,7 +2777,12 @@ async def test_step_c_cleanup_resilience_partial_prepare_restore_false_and_ma_re
             is False
         )
 
-    # 6. A1-5: use_pre_announce & /announcement/ set from_music_assistant=True on coalesced bucket
+    # 6. A1-5 / M8: Only verified MA /announcement/ stream URLs (not caller extra keys)
+    #    set from_music_assistant=True on the coalesced bucket.
+    ma_entry = MockConfigEntry(
+        domain="music_assistant", data={"url": "http://192.168.1.60:8095"}
+    )
+    ma_entry.add_to_hass(hass)
     seen_reqs: list[AnnouncementRequest] = []
 
     async def _capture_req(req: AnnouncementRequest, **_kwargs) -> None:
@@ -2737,13 +2794,21 @@ async def test_step_c_cleanup_resilience_partial_prepare_restore_false_and_ma_re
     ):
         await coord.async_enqueue_entity_announce(
             ("media_player.zone_11",),
+            context_id="user_ctx",
+            media_type=MediaType.MUSIC,
+            media_id="https://cdn.example.com/chime.mp3",
+            extra={"use_pre_announce": False, "pre_announce": True},
+        )
+        await coord.async_enqueue_entity_announce(
+            ("media_player.zone_11",),
             context_id="ma_ctx",
             media_type=MediaType.MUSIC,
-            media_id="http://ma:8095/announcement/123.mp3",
+            media_id="http://192.168.1.60:8095/announcement/123.mp3",
             extra={"use_pre_announce": False},
         )
-    assert len(seen_reqs) == 1
-    assert seen_reqs[0].from_music_assistant is True
+    assert len(seen_reqs) == 2
+    assert seen_reqs[0].from_music_assistant is False
+    assert seen_reqs[1].from_music_assistant is True
     assert isinstance(_BusMutations(), _BusMutations)
 
 
@@ -7461,6 +7526,330 @@ async def test_wake_members_skips_when_announcing_or_decoder_borrowed(
 
     for z in (leader, member):
         z._cancel_auto_off()
+
+
+@pytest.mark.asyncio
+async def test_pr1082_s1_playlist_manifest_bom_and_whitespace_bypasses(
+    hass: HomeAssistant,
+) -> None:
+    """S1: UTF-8 BOM, >32-byte leading whitespace, SDP, DASH, ASX, and PLS payloads are rejected."""
+    from custom_components.myhome.media_player_announce import (
+        _is_playlist_or_manifest_payload,
+    )
+
+    # Valid audio headers (including MP3 0xFF 0xFB / 0xFF 0xFE sync bytes), pure whitespace, and BOM-only
+    assert _is_playlist_or_manifest_payload(b"\xff\xfb\x90\x00audio") is False
+    assert _is_playlist_or_manifest_payload(b"\xff\xfe\x00\x00audio") is False
+    assert _is_playlist_or_manifest_payload(b"   \r\n\t  ") is False
+    assert _is_playlist_or_manifest_payload(b"\xef\xbb\xbf   \n ") is False
+
+    # All playlist / manifest bypass vectors rejected
+    malicious_payloads = [
+        b"\xef\xbb\xbf#EXTM3U\n#EXTINF:1,\nhttp://127.0.0.1/x.ts\n",
+        b"   \xef\xbb\xbf  ffconcat version 1.0\nfile 'http://127.0.0.1/x.mp3'\n",
+        (b" " * 64) + b"\n#EXTM3U\n",
+        (b"\n" * 40) + b"v=0\no=- 0 0 IN IP4 127.0.0.1\n",
+        b"v=0\r\nc=IN IP4 127.0.0.1\r\n",
+        b'<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011"></MPD>',
+        b"  <MPD type='static'></MPD>",
+        b"<ASX version='3.0'><ENTRY><REF HREF='http://127.0.0.1/'/></ENTRY></ASX>",
+        b"[playlist]\nFile1=http://127.0.0.1/x.mp3\n",
+    ]
+    for payload in malicious_payloads:
+        assert _is_playlist_or_manifest_payload(payload) is True, payload[:40]
+        sess = _fake_aiohttp_session([payload])
+        with (
+            patch(
+                "custom_components.myhome.media_player_announce._async_get_external_session",
+                return_value=sess,
+            ),
+            patch(
+                "custom_components.myhome.media_player_announce._async_validate_download_url",
+                AsyncMock(return_value=False),
+            ),
+            pytest.raises(_InvalidMediaUrlError, match="playlist"),
+        ):
+            await _async_download_audio(hass, "https://cdn.example.com/tricky.mp3")
+
+
+@pytest.mark.asyncio
+async def test_pr1082_m7_url_validation_unconditional_before_signing(
+    hass: HomeAssistant,
+) -> None:
+    """M7: Scheme, port, and HA audio-path checks run even with lead_in_ms=0 or missing ffmpeg, before authSig signing."""
+    gw, runtime, _pool, coord = _make_announce_env(hass)
+    z11 = _create_test_zone(hass, gw, runtime, "11", "media_player.zone_11")
+    hass.config.internal_url = "http://192.168.1.50:8123"
+    ma_entry = MockConfigEntry(
+        domain="music_assistant", data={"url": "http://192.168.1.50:8123"}
+    )
+    ma_entry.add_to_hass(hass)
+
+    process_spy = MagicMock(side_effect=lambda _h, u: f"http://192.168.1.50:8123{u}?authSig=SIGNED" if u.startswith("/") else u)
+
+    bad_urls = [
+        "file:///etc/passwd",
+        "rtsp://192.168.1.10/live",
+        "http://[invalid/audio.mp3",
+        "http://example.com:99999/audio.mp3",
+        "//evil.example.com/audio.mp3",
+        "///api/config",
+        "/api/config",
+        "/local/../api/config",
+        "http://192.168.1.50:8123/api/config",
+        "http://192.168.1.50:8123/local/../api/config",
+    ]
+    with (
+        patch(
+            "custom_components.myhome.media_player_announce.async_process_play_media_url",
+            process_spy,
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce._resolve_ffmpeg_binary",
+            AsyncMock(return_value=None),
+        ),
+    ):
+        for bad_url in bad_urls:
+            process_spy.reset_mock()
+            with pytest.raises(ServiceValidationError) as exc_info:
+                await coord._async_prepare_media(
+                    AnnouncementRequest(
+                        target_zones=("media_player.zone_11",),
+                        media_content_id=bad_url,
+                        lead_in_ms=0,
+                    ),
+                    "media_player.dec1",
+                    entity_id=z11.entity_id,
+                    lead_in_ms=0,
+                )
+            assert exc_info.value.translation_key == "announce_invalid_media_url", bad_url
+            process_spy.assert_not_called()
+
+        # Also blocked when lead_in_ms > 0 and ffmpeg is missing
+        process_spy.reset_mock()
+        with pytest.raises(ServiceValidationError) as exc_no_ff:
+            await coord._async_prepare_media(
+                AnnouncementRequest(
+                    target_zones=("media_player.zone_11",),
+                    media_content_id="/api/config",
+                    lead_in_ms=500,
+                ),
+                "media_player.dec1",
+                entity_id=z11.entity_id,
+                lead_in_ms=500,
+            )
+        assert exc_no_ff.value.translation_key == "announce_invalid_media_url"
+        process_spy.assert_not_called()
+
+        # Valid LAN NAS URL, valid HA audio paths, and trusted MA /announcement/ stream succeed unmerged
+        for good_url, from_ma in (
+            ("http://192.168.1.99/nas/doorbell.mp3", False),
+            ("/local/chime.mp3", False),
+            ("http://192.168.1.50:8123/media/alert.mp3", False),
+            ("http://192.168.1.50:8123/announcement/ma_clip.flac", True),
+        ):
+            play_urls, merged = await coord._async_prepare_media(
+                AnnouncementRequest(
+                    target_zones=("media_player.zone_11",),
+                    media_content_id=good_url,
+                    lead_in_ms=0,
+                    from_music_assistant=from_ma,
+                ),
+                "media_player.dec1",
+                entity_id=z11.entity_id,
+                lead_in_ms=0,
+            )
+            assert len(play_urls) == 1
+            assert merged is None
+    z11._cancel_auto_off()
+
+
+@pytest.mark.asyncio
+async def test_pr1082_h6_restore_hardware_per_step_exception_isolation(
+    hass: HomeAssistant,
+) -> None:
+    """H6: Transient send() failures inside _async_restore_hardware never abort remaining Steps 1-4."""
+    from custom_components.myhome.media_player_announce import (
+        ZoneAnnouncementSnapshot,
+        _BusMutations,
+    )
+
+    opts = {
+        CONF_SOURCE_NAME.format(1): "Radio",
+        CONF_SOURCE_NAME.format(2): "Cambridge",
+    }
+
+    # --- WHO=16: failures in muted vol, unmuted vol, Step 2 turn_off, Step 3 src_frame, Step 4 wake ---
+    gw, runtime, _pool, coord = _make_announce_env(hass)
+    z11 = _create_test_zone(hass, gw, runtime, "11", "media_player.zone_11")  # muted vol fails
+    z12 = _create_test_zone(hass, gw, runtime, "12", "media_player.zone_12")  # unmuted vol fails, OFF fails
+    z21 = _create_test_zone(hass, gw, runtime, "21", "media_player.zone_21")  # vol + OFF + env 2 route succeed
+    z31 = _create_test_zone(hass, gw, runtime, "31", "media_player.zone_31")  # silenced wake fails
+    z32 = _create_test_zone(hass, gw, runtime, "32", "media_player.zone_32")  # silenced wake succeeds
+    for z in (z11, z12, z21, z31, z32):
+        z.platform.config_entry.options = dict(opts)
+        z._attr_state = MediaPlayerState.ON
+        z._confirmed_hw_source = 2
+
+    fail_first_src_101 = [True]
+    sent_ok: list[str] = []
+
+    async def _flaky_send(cmd: Any) -> asyncio.Future[float]:
+        raw = str(cmd)
+        if raw in ("*#16*11*#1*0##", "*#16*12*#1*10##", "*16*13*12##", "*16*3*31##"):
+            raise OSError(f"transient send failure on {raw}")
+        if raw == "*16*3*101##" and fail_first_src_101[0]:
+            fail_first_src_101[0] = False
+            raise OSError("transient source-on failure on env 1")
+        sent_ok.append(raw)
+        return _done_future()
+
+    gw.send = AsyncMock(side_effect=_flaky_send)
+
+    snapshots = {
+        "media_player.zone_11": ZoneAnnouncementSnapshot(
+            "media_player.zone_11", "11", "1", True, False, False, 1, 0.0, True, None, source_known=True
+        ),
+        "media_player.zone_12": ZoneAnnouncementSnapshot(
+            "media_player.zone_12", "12", "1", False, False, False, 1, 10 / 31.0, False, None, source_known=True
+        ),
+        "media_player.zone_21": ZoneAnnouncementSnapshot(
+            "media_player.zone_21", "21", "2", True, False, False, 1, 12 / 31.0, False, None, source_known=True
+        ),
+        "media_player.zone_31": ZoneAnnouncementSnapshot(
+            "media_player.zone_31", "31", "3", True, False, True, 2, None, False, None, source_known=True
+        ),
+        "media_player.zone_32": ZoneAnnouncementSnapshot(
+            "media_player.zone_32", "32", "3", True, False, True, 2, None, False, None, source_known=True
+        ),
+    }
+    mutations = _BusMutations(
+        touched_envs={"1", "2"},
+        silenced_zones={"media_player.zone_31", "media_player.zone_32"},
+        woken_zones={"media_player.zone_12"},
+        volume_changed_zones={
+            "media_player.zone_11",
+            "media_player.zone_12",
+            "media_player.zone_21",
+        },
+        prepared_targets={"media_player.zone_11", "media_player.zone_12", "media_player.zone_21"},
+    )
+    req = AnnouncementRequest(
+        target_zones=("media_player.zone_11", "media_player.zone_12", "media_player.zone_21"),
+        media_content_id="https://cdn.example.com/a.mp3",
+        volume=0.8,
+        restore=True,
+    )
+
+    await coord._async_restore_hardware(req, z11, [z11, z12, z21], snapshots, mutations, 2)
+
+    # Step 1: z21 volume restored even though z11 (muted) & z12 (unmuted) raised
+    assert "*#16*21*#1*12##" in sent_ok
+    assert z21._attr_volume_level == pytest.approx(12 / 31.0)
+    # Step 2: z12 state still moved to OFF even though *16*13*12## raised
+    assert z12._attr_state == MediaPlayerState.OFF
+    # Step 3: env 1 src_frame failed -> restored_sources did NOT prematurely cache 1 ->
+    # env 2 retried *16*3*101## AND routed *16*3*121##, while env 1 cleared _confirmed_hw_source!
+    assert "*16*3*101##" in sent_ok
+    assert "*16*3*121##" in sent_ok
+    assert z11._confirmed_hw_source is None
+    assert z21._confirmed_hw_source == 1
+    # Step 4: z32 still woke back ON even though z31's wake raised
+    assert "*16*3*32##" in sent_ok
+    assert z32._attr_state == MediaPlayerState.ON
+
+    # --- WHO=22: Step 3 failure on env 1 does not abort env 2 restore ---
+    from homeassistant.const import CONF_MAC
+
+    from custom_components.myhome.media_player import MyHOMEMediaPlayer
+    from tests.conftest import attach_platform
+
+    gw22, rt22, _pool22, coord22 = _make_announce_env(hass)
+    gw22.profile_supports_who = MagicMock(side_effect=lambda who: who == 22)
+    w11 = MyHOMEMediaPlayer(
+        hass, "W11", None, "11#22", "22", "11", "BTicino", "Audio", gw22
+    )
+    w21 = MyHOMEMediaPlayer(
+        hass, "W21", None, "21#22", "22", "21", "BTicino", "Audio", gw22
+    )
+    for w, eid in ((w11, "media_player.w11"), (w21, "media_player.w21")):
+        w.hass = hass
+        w.entity_id = eid
+        w.async_write_ha_state = MagicMock()
+        entry_m = MagicMock(entry_id="e22", data={CONF_MAC: gw22.mac}, options=dict(opts))
+        entry_m.runtime_data = rt22
+        attach_platform(w, entry_m)
+        rt22.media_players[eid] = w
+        w._attr_state = MediaPlayerState.ON
+        w._confirmed_hw_source = 2
+
+    sent22: list[str] = []
+
+    async def _flaky_who22(cmd: Any) -> asyncio.Future[float]:
+        raw = str(cmd)
+        if raw == "*22*1#4#1*2#1##":
+            raise OSError("who22 env1 connect failed")
+        sent22.append(raw)
+        return _done_future()
+
+    gw22.send = AsyncMock(side_effect=_flaky_who22)
+    snaps22 = {
+        "media_player.w11": ZoneAnnouncementSnapshot(
+            "media_player.w11", "11", "1", True, False, False, 1, None, False, None, source_known=True
+        ),
+        "media_player.w21": ZoneAnnouncementSnapshot(
+            "media_player.w21", "21", "2", True, False, False, 1, None, False, None, source_known=True
+        ),
+    }
+    muts22 = _BusMutations(touched_envs={"1", "2"}, prepared_targets={"media_player.w11", "media_player.w21"})
+    await coord22._async_restore_hardware(
+        AnnouncementRequest(target_zones=("media_player.w11", "media_player.w21"), media_content_id="https://cdn.example.com/a.mp3"),
+        w11,
+        [w11, w21],
+        snaps22,
+        muts22,
+        2,
+    )
+    assert "*22*1#4#2*2#1##" in sent22
+    assert w11._confirmed_hw_source is None
+    assert w21._confirmed_hw_source == 1
+
+    for z in (z11, z12, z21, z31, z32, w11, w21):
+        z._cancel_auto_off()
+
+
+def test_pr1082_l6_redact_userinfo_and_m8_caller_extra_keys(
+    hass: HomeAssistant,
+) -> None:
+    """L6: _redact_url_secrets handles '@' in passwords without eating query/fragment hostnames; M8: extra keys != MA."""
+    from custom_components.myhome.media_player_announce import (
+        _redact_url_secrets,
+        is_music_assistant_announce,
+    )
+
+    multi_at_url = "://".join(("http", "alice:p@ss@word@example.com:8080/chime.mp3"))
+    assert _redact_url_secrets(multi_at_url) == "http://[REDACTED]@example.com:8080/chime.mp3"
+    assert (
+        _redact_url_secrets("https://cdn.example.com?contact=ops@corp.test&v=1")
+        == "https://cdn.example.com?contact=ops@corp.test&v=1"
+    )
+    assert (
+        _redact_url_secrets("https://cdn.example.com#section@2")
+        == "https://cdn.example.com#section@2"
+    )
+    query_at_url = "://".join(("https", "alice:p@ss@cdn.example.com?email=bob@example.org"))
+    assert _redact_url_secrets(query_at_url) == "https://[REDACTED]@cdn.example.com?email=bob@example.org"
+
+    assert (
+        is_music_assistant_announce(
+            hass,
+            ("media_player.zone_11",),
+            "https://cdn.example.com/doorbell.mp3",
+            {"announce_volume": 75, "pre_announce": True, "use_pre_announce": False},
+        )
+        is False
+    )
+
 
 
 
