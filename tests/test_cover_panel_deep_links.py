@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -9,8 +11,10 @@ from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME, CONF_PASSWORD, C
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.entity_platform import EntityPlatform
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.myhome import cover as cover_platform
 from custom_components.myhome.button import (
     DisableCommandButtonEntity,
     EnableCommandButtonEntity,
@@ -525,6 +529,230 @@ async def test_multi_unit_openzigbee_shutter_device_configuration_url(
     c1._advanced = True
     c1._finish_handle_event(promoted=True)
     assert dev_reg.async_get(zb_dev.id).configuration_url is None
+
+
+async def test_shared_zigbee_timed_entity_ids_filters_non_who2_and_uses_entry_mac(
+    hass: HomeAssistant,
+) -> None:
+    """Shared ZigBee entity-registry scan ignores WHO!=2 covers and passes entry.data[CONF_MAC] to parse_unique_id."""
+    entry_eui64 = "00:03:50:00:00:01:02:cc"
+    gw_eui64 = "00:03:50:00:00:01:02:dd"
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: entry_eui64}, unique_id=entry_eui64)
+    entry.add_to_hass(hass)
+    dev_reg = dr.async_get(hass)
+    ent_reg = er.async_get(hass)
+
+    gw = _make_gateway(entry, mac=gw_eui64, via_device_id=None)
+    gw.is_zigbee_address_family = True
+    gw.address_family = "zigbee"
+    gw.zigbee_inventory = None
+
+    runtime = MyHOMERuntimeData(gateway=gw)
+    entry.runtime_data = runtime
+
+    zb_dev = dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, f"{gw_eui64}-zigbee-7000903")},
+        name="ZigBee 7000903",
+    )
+    u1_reg = ent_reg.async_get_or_create(
+        "cover",
+        DOMAIN,
+        f"{gw_eui64}-2-700090301#9",
+        suggested_object_id="zb_timed_u1",
+        config_entry=entry,
+        device_id=zb_dev.id,
+    )
+    # Non-WHO=2 sibling (WHO=1 impulse cover on the same ZigBee device) MUST NOT be counted as a timed WHO=2 cover
+    ent_reg.async_get_or_create(
+        "cover",
+        DOMAIN,
+        f"{gw_eui64}-1-700090302#9",
+        suggested_object_id="zb_impulse_u2",
+        config_entry=entry,
+        device_id=zb_dev.id,
+    )
+
+    c1 = _make_cover(hass, gw, device_id="700090301#9", where="700090301#9", name="ZigBee 7000903")
+    c1.hass = hass
+    c1.entity_id = u1_reg.entity_id
+    c1.device_entry = zb_dev
+    runtime.entities["cover"] = {"700090301#9": c1}
+
+    c1._sync_device_configuration_url()
+    assert dev_reg.async_get(zb_dev.id).configuration_url == panel_cover_calibration_url(
+        entry.entry_id, u1_reg.entity_id
+    )
+
+    # Sibling WHO=2 cover registered under entry.data[CONF_MAC] (not gateway.mac)
+    u3_reg = ent_reg.async_get_or_create(
+        "cover",
+        DOMAIN,
+        f"{entry_eui64}-2-700090303#9",
+        suggested_object_id="zb_entry_mac_u3",
+        config_entry=entry,
+        device_id=zb_dev.id,
+    )
+    # Without explicit simple config -> parsed via entry_mac as WHO=2 -> >1 timed units -> tab=calibration
+    c1._sync_device_configuration_url()
+    assert dev_reg.async_get(zb_dev.id).configuration_url == panel_calibration_url(entry.entry_id)
+
+    # Configured as explicit simple under dev_key "700090303#9" -> entry_mac strips prefix so dev_key matches -> excluded!
+    runtime.platforms["cover"] = {"700090303#9": {"strategy": "simple"}}
+    c1._sync_device_configuration_url()
+    assert dev_reg.async_get(zb_dev.id).configuration_url == panel_cover_calibration_url(
+        entry.entry_id, u1_reg.entity_id
+    )
+    assert u3_reg.entity_id not in c1._shared_zigbee_timed_entity_ids(entry)
+
+    # Legacy unique_id without WHO segment ({entry_eui64}-700090304#9) defaults to WHO=2 and is counted
+    ent_reg.async_get_or_create(
+        "cover",
+        DOMAIN,
+        f"{entry_eui64}-700090304#9",
+        suggested_object_id="zb_legacy_u4",
+        config_entry=entry,
+        device_id=zb_dev.id,
+    )
+    c1._sync_device_configuration_url()
+    assert dev_reg.async_get(zb_dev.id).configuration_url == panel_calibration_url(entry.entry_id)
+
+
+async def test_multi_unit_openzigbee_disabled_unit_preserves_enabled_configuration_url(
+    hass: HomeAssistant,
+) -> None:
+    """Real HA EntityPlatform.async_add_entities must not let a disabled ZigBee sibling overwrite or wipe configuration_url."""
+    eui64 = "00:03:50:00:00:01:02:ee"
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: eui64}, unique_id=eui64)
+    entry.add_to_hass(hass)
+    dev_reg = dr.async_get(hass)
+    ent_reg = er.async_get(hass)
+
+    gw_dev = dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, eui64)},
+        name="Legrand 3578",
+    )
+    gw = _make_gateway(entry, mac=eui64, via_device_id=gw_dev.id)
+    gw.is_zigbee_address_family = True
+    gw.address_family = "zigbee"
+    gw.zigbee_inventory = None
+
+    runtime = MyHOMERuntimeData(gateway=gw)
+    entry.runtime_data = runtime
+
+    zb_dev = dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, f"{eui64}-zigbee-7000802")},
+        name="ZigBee 7000802",
+        configuration_url=panel_calibration_url(entry.entry_id),
+    )
+    u1_reg = ent_reg.async_get_or_create(
+        "cover",
+        DOMAIN,
+        f"{eui64}-2-700080201#9",
+        suggested_object_id="zb_u1",
+        config_entry=entry,
+        device_id=zb_dev.id,
+    )
+    u2_reg = ent_reg.async_get_or_create(
+        "cover",
+        DOMAIN,
+        f"{eui64}-2-700080202#9",
+        suggested_object_id="zb_u2",
+        config_entry=entry,
+        device_id=zb_dev.id,
+        disabled_by=er.RegistryEntryDisabler.USER,
+    )
+    expected_u1_url = panel_cover_calibration_url(entry.entry_id, u1_reg.entity_id)
+
+    def _new_platform() -> EntityPlatform:
+        plat = EntityPlatform(
+            hass=hass,
+            logger=logging.getLogger(__name__),
+            domain="cover",
+            platform_name=DOMAIN,
+            platform=cover_platform,
+            scan_interval=timedelta(seconds=30),
+            entity_namespace=None,
+        )
+        plat.config_entry = entry
+        return plat
+
+    # 1. Unit 1 enabled timed + Unit 2 disabled timed -> [c1, c2] narrows from tab=calibration to cover.zb_u1 (never cover.zb_u2)
+    c1 = _make_cover(hass, gw, device_id="700080201#9", where="700080201#9", name="ZigBee 7000802")
+    c2 = _make_cover(hass, gw, device_id="700080202#9", where="700080202#9", name="ZigBee 7000802")
+    assert "configuration_url" not in device_info_to_dict(c2.device_info)
+    assert device_info_to_dict(c2.device_info)["via_device_id"] == gw_dev.id
+    assert c2._panel_calibration_url() == expected_u1_url
+    plat1 = _new_platform()
+    await plat1.async_add_entities([c1, c2])
+    await hass.async_block_till_done()
+    assert dev_reg.async_get(zb_dev.id).configuration_url == expected_u1_url
+    assert c2.hass is None  # disabled entity aborted before async_added_to_hass
+    await plat1.async_reset()
+    runtime.entities["cover"].clear()
+
+    # 2. Reverse order [c2, c1] and without via_device_id -> still resolves to cover.zb_u1
+    gw_no_via = _make_gateway(entry, mac=eui64, via_device_id=None)
+    gw_no_via.is_zigbee_address_family = True
+    gw_no_via.address_family = "zigbee"
+    gw_no_via.zigbee_inventory = None
+    c1_rev = _make_cover(hass, gw_no_via, device_id="700080201#9", where="700080201#9", name="ZigBee 7000802")
+    c2_rev = _make_cover(hass, gw_no_via, device_id="700080202#9", where="700080202#9", name="ZigBee 7000802")
+    c2_rev_info = device_info_to_dict(c2_rev.device_info)
+    assert "configuration_url" not in c2_rev_info
+    assert "via_device_id" not in c2_rev_info
+    # Direct registry_entry check branch on _is_registry_disabled
+    c2_rev.registry_entry = u2_reg
+    assert c2_rev._is_registry_disabled() is True
+    c2_rev.registry_entry = None
+    plat2 = _new_platform()
+    await plat2.async_add_entities([c2_rev, c1_rev])
+    await hass.async_block_till_done()
+    assert dev_reg.async_get(zb_dev.id).configuration_url == expected_u1_url
+    await plat2.async_reset()
+    runtime.entities["cover"].clear()
+
+    # 3. Unit 1 enabled timed + Unit 2 disabled strategy="simple" -> never wipes zb_dev.configuration_url to None
+    c1_s = _make_cover(hass, gw, device_id="700080201#9", where="700080201#9", name="ZigBee 7000802")
+    c2_s = _make_cover(
+        hass, gw, device_id="700080202#9", where="700080202#9", name="ZigBee 7000802", strategy_name="simple"
+    )
+    assert "configuration_url" not in device_info_to_dict(c2_s.device_info)
+    plat3 = _new_platform()
+    await plat3.async_add_entities([c1_s, c2_s])
+    await hass.async_block_till_done()
+    assert dev_reg.async_get(zb_dev.id).configuration_url == expected_u1_url
+    await plat3.async_reset()
+    runtime.entities["cover"].clear()
+
+    # 4. Unit 1 enabled timed + Unit 2 disabled advanced=True -> never wipes zb_dev.configuration_url to None
+    c1_a = _make_cover(hass, gw, device_id="700080201#9", where="700080201#9", name="ZigBee 7000802")
+    c2_a = _make_cover(
+        hass, gw, device_id="700080202#9", where="700080202#9", name="ZigBee 7000802", advanced=True
+    )
+    assert "configuration_url" not in device_info_to_dict(c2_a.device_info)
+    plat4 = _new_platform()
+    await plat4.async_add_entities([c1_a, c2_a])
+    await hass.async_block_till_done()
+    assert dev_reg.async_get(zb_dev.id).configuration_url == expected_u1_url
+    await plat4.async_reset()
+    runtime.entities["cover"].clear()
+
+    # 5. Re-enable Unit 2 as strategy="simple": even during __init__ (device_entry=None, runtime.entities empty),
+    # dr.async_get(hass) lookup finds zb_dev and preserves Unit 1's URL without transiently writing None
+    ent_reg.async_update_entity(u2_reg.entity_id, disabled_by=None)
+    runtime.platforms["cover"] = {"700080202#9": {"strategy": "simple"}}
+    c2_enabled_simple = _make_cover(
+        hass, gw, device_id="700080202#9", where="700080202#9", name="ZigBee 7000802", strategy_name="simple"
+    )
+    assert device_info_to_dict(c2_enabled_simple.device_info)["configuration_url"] == expected_u1_url
+
+    # 6. Brand-new unregistered ZigBee cover is not considered disabled and omits configuration_url until registered
+    c_new_zb = _make_cover(hass, gw, device_id="700089901#9", where="700089901#9", name="ZigBee 7000899")
+    assert c_new_zb._is_registry_disabled() is False
+    assert "configuration_url" not in device_info_to_dict(c_new_zb.device_info)
 
 
 async def test_repairs_cutoff_flows_deep_link_to_cover_and_fallback_when_entity_id_missing(

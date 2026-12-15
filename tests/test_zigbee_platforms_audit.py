@@ -974,7 +974,10 @@ async def test_button_zigbee_prunes_legacy_calibration_buttons_and_eui64_signals
     hass: HomeAssistant,
 ) -> None:
     """button.py prunes retired ZigBee calibration buttons (including hyphenated EUI-64) and skips WHO=14 / calibration creation."""
-    from custom_components.myhome.panel import panel_cover_calibration_url
+    from custom_components.myhome.panel import (
+        panel_calibration_url,
+        panel_cover_calibration_url,
+    )
 
     gw_no_inv = _make_gateway(zigbee=True, inventory=None)
     entry_dyn = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: EUI64_MAC})
@@ -993,7 +996,7 @@ async def test_button_zigbee_prunes_legacy_calibration_buttons_and_eui64_signals
         config_entry=entry_dyn,
         device_id=reg_dev.id,
     )
-    reg.async_get_or_create(
+    cov_u2 = reg.async_get_or_create(
         "cover",
         DOMAIN,
         f"{EUI64_MAC}-2-700080202#9",
@@ -1028,7 +1031,8 @@ async def test_button_zigbee_prunes_legacy_calibration_buttons_and_eui64_signals
     assert reg.async_get(legacy_all.entity_id) is None
     assert dev_reg.async_get(reg_dev.id) is not None
 
-    # ZigBee MyHOMECover keeps unified zigbee device identifier and exposes Calibration panel configuration_url
+    # ZigBee MyHOMECover keeps unified zigbee device identifier and exposes Calibration panel configuration_url:
+    # with 2 enabled timed units sharing reg_dev -> gateway Calibration tab; disabling Unit 2 narrows to Unit 1.
     gw_no_inv.config_entry = entry_dyn
     zb_cov = MyHOMECover(
         hass=hass,
@@ -1045,7 +1049,10 @@ async def test_button_zigbee_prunes_legacy_calibration_buttons_and_eui64_signals
     )
     zb_info = device_info_to_dict(zb_cov.device_info)
     assert zb_info["identifiers"] == {(DOMAIN, f"{EUI64_MAC}-zigbee-7000802")}
-    assert zb_info["configuration_url"] == panel_cover_calibration_url(
+    assert zb_info["configuration_url"] == panel_calibration_url(entry_dyn.entry_id)
+    reg.async_update_entity(cov_u2.entity_id, disabled_by=er.RegistryEntryDisabler.USER)
+    zb_cov._refresh_device_info()
+    assert device_info_to_dict(zb_cov.device_info)["configuration_url"] == panel_cover_calibration_url(
         entry_dyn.entry_id, cov_u1.entity_id
     )
 
