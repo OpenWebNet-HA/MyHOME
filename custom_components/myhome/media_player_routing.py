@@ -36,12 +36,15 @@ class PendingWho22Echo:
     enqueued_at: float
     written_at: float | None = None
 
-# WHO=22 WHAT base codes that announce or command an active area-to-source route
-# (bt_multi disassembly):
-# 1 = ON, 2 = OK confirm, 21 = Channel Request, 23 = BUSY (observed in H/L4684 &
-# H4890 traces when an occupying source replies 23#4#<area> to a channel request,
-# matching *16*3*1ES##).
-_WHO22_ACTIVE_AREA_WHAT_CODES = ("1", "2", "21", "23")
+# WHO=22 WHAT base codes that confirm an active area-to-source route
+# (bt_multi disassembly & H/L4684 / MH202 traces):
+# 2 = confirmed ON ("Source turned on", ownkb:claim:c002711),
+# 23 = BUSY / occupying source reply (observed in H/L4684 & H4890 traces
+# when an occupying source replies 23#4#<area> to a channel request,
+# matching *16*3*1ES##). Unconfirmed pre-arbitration WHAT 21 (Channel
+# Request) and WHAT 1 (Command) are excluded so rejected arbitration
+# requests never tear down playing streams or groups.
+_WHO22_ACTIVE_AREA_WHAT_CODES = ("2", "23")
 
 
 def zone_environment(zone: str) -> str | None:
@@ -126,12 +129,14 @@ def parse_who22_routing(message: Any) -> tuple[int, str] | None:
     Dual-stack gateways (such as the H/L4684 on FW 5.0) sometimes omit or
     mis-translate the WHO=16 ``*16*3*1ES##`` pseudo-zone frame when an
     amplifier wakes up on its stored source, while ``bt_multi`` still emits the
-    canonical WHO=22 active-source notification ``*22*23#4#<area>*5#2#<S>##``
-    (or ``*22*21#4#<area>*5#2#<S>##`` / ``*22*1#4#<area>*2#<S>##``).
+    canonical WHO=22 confirmed active-source notification
+    ``*22*2#4#<area>*5#2#<S>##`` or occupying-source reply
+    ``*22*23#4#<area>*5#2#<S>##``.
 
-    Only area-scoped active source frames (``<cmd>#4#<area>`` with ``<cmd>`` in
-    ``1``, ``2``, ``21``, ``23`` and ``<area>`` in ``1``-``9``) are matched;
-    general area ``0`` and inactive notifications (``22#4#<area>``) are ignored.
+    Only area-scoped confirmed active source frames (``<cmd>#4#<area>`` with
+    ``<cmd>`` in ``2``, ``23`` and ``<area>`` in ``1``-``9``) are matched;
+    general area ``0``, unconfirmed arbitration requests/commands (``21``,
+    ``1``), and inactive notifications (``22#4#<area>``) are ignored.
     """
     if str(getattr(message, "who", "")) != "22":
         return None
@@ -413,8 +418,13 @@ async def async_send_who22_route(
 
     Returns ``True`` if frames were sent, or ``False`` if skipped by coalescing.
     """
+    # Area-scoped all-sources disconnect; OWNd.turn_off_atomic("6") hardcodes
+    # area 0 (*22*0#4#0*6##, house-wide disconnect) and cannot target one env.
     disconnect_frame = f"*22*0#4#{env}*6##"
-    route_frame = f"*22*1#4#{env}*2#{source_num}##"
+    route_cmd = OWNSoundDiffusionCommand.turn_on_with_source(
+        OWNSoundDiffusionCommand.source_address(source_num), int(env)
+    )
+    route_frame = str(route_cmd)
     now = time.monotonic()
     if routing_recent is not None:
         for slot in range(1, CONF_SOURCE_SLOTS + 1):
@@ -440,7 +450,7 @@ async def async_send_who22_route(
             refresh_who22_echo_when_written(
                 who22_disconnect_echoes, env, pending_echo, written
             )
-        route_written = await send_command(OWNSoundDiffusionCommand(route_frame))
+        route_written = await send_command(route_cmd)
     except BaseException:
         if pending_echo is not None and who22_disconnect_echoes is not None:
             discard_who22_disconnect_echo(who22_disconnect_echoes, env, pending_echo)

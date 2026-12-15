@@ -1059,13 +1059,15 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                 return
             await self._async_wake_zone()
             self.async_write_ha_state()
+            if not _claim_still_valid():
+                return
             sent: set[str] = set()
             if route:
                 await self._route_to(source_num, sent)
+                if not _claim_still_valid():
+                    return
             else:
                 self._forget_recent_routing()
-            if not _claim_still_valid():
-                return
 
             # If this zone is a group leader, wake and route the members too. The
             # gateway takes ~0.8 s per frame, so this runs next to the stream start
@@ -1253,12 +1255,21 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
         """
         if self._announcing:
             return
-        self._cancel_auto_off()
-        if self._parked:
-            await self._async_finish_group_wake(await self._async_unpark_group())
-        elif self._attr_state != MediaPlayerState.ON:
-            await self._async_wake_zone()
-            await self._apply_default_source()
+        members_task: asyncio.Task[None] | None = None
+        unparked = False
+        async with self._teardown_lock:
+            if self._is_announcing():
+                return
+            self._cancel_auto_off()
+            if self._parked:
+                unparked = True
+                members_task = await self._async_unpark_group()
+            elif self._attr_state != MediaPlayerState.ON:
+                await self._async_wake_zone()
+                if not self._is_announcing():
+                    await self._apply_default_source()
+        if unparked:
+            await self._async_finish_group_wake(members_task)
 
     async def _async_handle_announcing_turn_off(self, from_bus: bool) -> None:
         """Silence this room locally during an announcement without touching the decoder."""
@@ -1328,7 +1339,9 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                 try:
                     if not from_bus:
                         await self._gateway_handler.send(self._cmd_turn_off())
-                    if active_dec:
+                    if active_dec and not (
+                        pool is not None and pool.is_borrowed(active_dec)
+                    ):
                         await self._async_stop_decoder(active_dec)
                 finally:
                     if pool:
@@ -1340,7 +1353,14 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                                     member_ent = (
                                         runtime.media_players.get(member_id) if runtime else None
                                     )
-                                    if member_ent:
+                                    if (
+                                        member_ent
+                                        and not member_ent._is_announcing()
+                                        and not (
+                                            initial_owned is not None
+                                            and pool.is_borrowed(initial_owned)
+                                        )
+                                    ):
                                         # The member's OFF echo runs its own turn-off later;
                                         # all that does is leave a group released below.
                                         member_ent._parked = False
@@ -1358,7 +1378,11 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                                             pass
                                         member_ents.append(member_ent)
                             finally:
-                                await pool.release(self.entity_id)
+                                if not (
+                                    initial_owned is not None
+                                    and pool.is_borrowed(initial_owned)
+                                ):
+                                    await pool.release(self.entity_id)
                                 for member_ent in member_ents:
                                     member_ent.async_write_ha_state()
                         else:
@@ -1367,6 +1391,7 @@ class MyHOMEMediaPlayer(ZoneGroupLayer):
                                 (
                                     initial_owned is not None
                                     and pool.owned_decoder(self.entity_id) == initial_owned
+                                    and not pool.is_borrowed(initial_owned)
                                 )
                                 or (
                                     initial_leader is not None

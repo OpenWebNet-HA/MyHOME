@@ -230,10 +230,9 @@ class ZoneBase(MyHOMEEntity, MediaPlayerEntity):
                 OWNSoundDiffusionCommand.request_device_state(addr),
                 OWNSoundDiffusionCommand.request_volume(addr),
             )
-        # WHO=16 zone state uses the extended *5 status request. The library's
-        # generic status() omits it, so ask explicitly for this zone's state.
-        command = OWNSoundCommand.parse(f"*#16*{self._where}*5##")
-        return (command,) if command is not None else ()
+        if not self._where:
+            return ()
+        return (OWNSoundCommand.status(self._where),)
 
     @property
     def _runtime_data(self) -> MyHOMERuntimeData | None:

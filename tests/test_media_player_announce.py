@@ -3344,7 +3344,7 @@ async def test_audit2_finding1_lock_exclusion_and_inner_cleanup_cancel(
     await pool.claim("media_player.zone_11", preferred_source=2, environment="1")
     detach_entered = asyncio.Event()
 
-    async def _hang_release(_eid: str) -> str | None:
+    async def _hang_release(_eid: str, **_kwargs: Any) -> str | None:
         detach_entered.set()
         await asyncio.Event().wait()
         return None

@@ -818,7 +818,7 @@ async def test_who22_routing_listener_and_source_off_cache_listener(hass: HomeAs
         media_players=runtime.media_players,
     )
     # Unrelated area-7 route must NOT match "75" or "22-75" because output_area overrides env to "1"
-    listener(OWNMessage.parse("*22*1#4#7*2#3##"))
+    listener(OWNMessage.parse("*22*2#4#7*2#3##"))
     router.publish.assert_not_called()
 
     # Area-1 route matches all aliases of zone 75 plus unloaded zone 11#22, never 41#22
@@ -1896,7 +1896,7 @@ async def test_replay_synthetic_oracle_myhomeserver1_who22_zones_trace(
             # *22*23#4#1*5#2#1## -> active source 1 ("FM Radio") on area 1
             assert zones["11"].source == "FM Radio"
         elif idx == 6:
-            # *22*21#4#1*5#2#2## -> switched to source 2 ("AUX 2") on area 1
+            # *22*2#4#1*5#2#2## -> confirmed switch to source 2 ("AUX 2") on area 1
             assert zones["11"].source == "AUX 2"
         elif idx == 7:
             # *#22*3#1#1*1*20## -> volume 20/31

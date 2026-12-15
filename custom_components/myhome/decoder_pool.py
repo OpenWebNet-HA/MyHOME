@@ -539,10 +539,12 @@ class DecoderPool(DecoderAllocationMixin):
 
     add_group_member = add_member
 
-    async def remove_member(self, member_entity_id: str) -> str | None:
+    async def remove_member(
+        self, member_entity_id: str, *, allow_borrowed: bool = False
+    ) -> str | None:
         """Remove a member zone from whichever group it joined."""
         async with self._books():
-            if self._is_zone_on_borrowed_decoder(member_entity_id):
+            if not allow_borrowed and self._is_zone_on_borrowed_decoder(member_entity_id):
                 return None
             return self._remove_member_locked(member_entity_id)
 
@@ -556,11 +558,13 @@ class DecoderPool(DecoderAllocationMixin):
             return self._disband_group_locked(leader_entity_id)
 
     async def transfer_leadership(
-        self, old_leader: str, new_leader: str
+        self, old_leader: str, new_leader: str, *, allow_borrowed: bool = False
     ) -> tuple[str, int] | None:
         """Transfer group leadership and active decoder from old_leader to new_leader."""
         async with self._books():
-            return self._transfer_leadership_locked(old_leader, new_leader)
+            return self._transfer_leadership_locked(
+                old_leader, new_leader, allow_borrowed=allow_borrowed
+            )
 
     def update_zone_environment(
         self, entity_id: str, environment: str | None
@@ -578,10 +582,12 @@ class DecoderPool(DecoderAllocationMixin):
         async with self._books():
             return self._rename_zone_locked(old_entity_id, new_entity_id)
 
-    async def release(self, zone_entity_id: str) -> str | None:
+    async def release(
+        self, zone_entity_id: str, *, allow_borrowed: bool = False
+    ) -> str | None:
         """Release the decoder assigned to *zone_entity_id* or detach from group."""
         async with self._books():
-            if self._is_zone_on_borrowed_decoder(zone_entity_id):
+            if not allow_borrowed and self._is_zone_on_borrowed_decoder(zone_entity_id):
                 return None
             leader_decoder = self._remove_member_locked(zone_entity_id)
             if leader_decoder is not None:

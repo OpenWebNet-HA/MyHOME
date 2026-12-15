@@ -490,17 +490,28 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                 )
         for member_id in change.joined:
             member_ent = runtime.media_players[member_id]
-            active_dec = self._active_decoder or pool.owned_decoder(self.entity_id)
-            if (
-                source_num is not None
-                and not self._is_announcing()
-                and not member_ent._is_announcing()
-                and not (active_dec is not None and pool.is_borrowed(active_dec))
-            ):
-                if route:
-                    await member_ent._route_to(source_num, coalesce=True)
-                await member_ent._async_wake_zone()
-            member_ent.async_write_ha_state()
+            async with member_ent._teardown_lock:
+                active_dec = self._active_decoder or pool.owned_decoder(self.entity_id)
+                if (
+                    source_num is not None
+                    and not self._is_announcing()
+                    and not member_ent._is_announcing()
+                    and not (active_dec is not None and pool.is_borrowed(active_dec))
+                ):
+                    if route:
+                        await member_ent._route_to(source_num, coalesce=True)
+                        active_dec = self._active_decoder or pool.owned_decoder(
+                            self.entity_id
+                        )
+                        if (
+                            self._is_announcing()
+                            or member_ent._is_announcing()
+                            or (active_dec is not None and pool.is_borrowed(active_dec))
+                        ):
+                            member_ent.async_write_ha_state()
+                            continue
+                    await member_ent._async_wake_zone()
+                member_ent.async_write_ha_state()
 
         self.async_write_ha_state()
 
@@ -602,15 +613,22 @@ class ZoneGroupLayer(ZoneDecoderLayer):
             # We are the leader: handover to the first remaining member
             await self._async_hand_over_leadership(pool, members)
         else:
-            # We are a member: leave our group
-            leader_id = pool.get_leader(self.entity_id)
-            if leader_id:
-                await pool.remove_group_member(self.entity_id)
-                self._schedule_delayed_off()
-                self.async_write_ha_state()
-                leader_ent = runtime.media_players.get(leader_id) if runtime else None
-                if leader_ent:
-                    leader_ent.async_write_ha_state()
+            # We are a member: leave our group (or standalone: power off cleanly)
+            if pool.get_leader(self.entity_id):
+                async with self._teardown_lock:
+                    leader_id = pool.get_leader(self.entity_id)
+                    if self._is_announcing() or not leader_id:
+                        return
+                    await pool.remove_group_member(self.entity_id)
+                    if pool.get_leader(self.entity_id) is not None:
+                        return
+                    self._schedule_delayed_off()
+                    self.async_write_ha_state()
+                    leader_ent = (
+                        runtime.media_players.get(leader_id) if runtime else None
+                    )
+                    if leader_ent:
+                        leader_ent.async_write_ha_state()
             else:
                 # Standalone player: power off cleanly
                 await self.async_turn_off()
@@ -688,18 +706,22 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         """
         async with self._teardown_lock:
             pool = self._get_pool()
+            owned_dec = (
+                self._active_decoder or pool.owned_decoder(self.entity_id)
+                if pool is not None
+                else None
+            )
             if (
                 pool is None
                 or self._turning_off
                 or self._dropping_decoder
-                or self._announcing
+                or self._is_announcing()
                 or self._attr_state == MediaPlayerState.OFF
                 or self._wake_pending
                 or not pool.get_members(self.entity_id)
+                or (owned_dec is not None and pool.is_borrowed(owned_dec))
                 or self._is_decoder_pair_playing(
-                    self._active_decoder
-                    or pool.owned_decoder(self.entity_id)
-                    or self._stray_decoder()
+                    owned_dec or self._stray_decoder()
                 )
             ):
                 return
@@ -711,6 +733,12 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                     self.entity_id,
                 )
                 for ent in self._group_entities(pool):
+                    if (
+                        self._is_announcing()
+                        or ent._is_announcing()
+                        or (owned_dec is not None and pool.is_borrowed(owned_dec))
+                    ):
+                        continue
                     ent._parked = True  # before the frame: its OFF echo must not leave the group
                     ent._wake_pending = False
                     ent._cancel_auto_off()
@@ -735,7 +763,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         still reporting paused or idle, so the members must already say "on".
         """
         for ent in self._group_entities(pool):
-            if ent._parked:
+            if ent._parked and not ent._is_announcing():
                 ent._wake_pending = True
                 ent.async_write_ha_state()
 
@@ -751,22 +779,41 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         if pool is None:
             await self._async_wake_zone()
             return None
-        self._begin_wake_of_parked_group(pool)
         decoder_id = self._active_decoder or pool.owned_decoder(self.entity_id)
+        if self._is_announcing() or (
+            decoder_id is not None and pool.is_borrowed(decoder_id)
+        ):
+            return None
+        self._begin_wake_of_parked_group(pool)
         source_num = pool.decoder_source(decoder_id) if decoder_id else None
         route = self._routing_configured() and source_num is not None
         sent: set[str] = set()
         await self._async_wake_zone()
-        if route and source_num is not None:
+        if route and source_num is not None and not (
+            self._is_announcing()
+            or (decoder_id is not None and pool.is_borrowed(decoder_id))
+        ):
             await self._route_to(source_num, sent)
-        if decoder_id:
+        if decoder_id and not (
+            self._is_announcing() or pool.is_borrowed(decoder_id)
+        ):
             await self._async_apply_decoder_feed_volume(decoder_id, suppress_errors=True)
         self.async_write_ha_state()
         members = self._group_entities(pool)[1:]
-        if not members:
+        if (
+            not members
+            or self._is_announcing()
+            or (decoder_id is not None and pool.is_borrowed(decoder_id))
+        ):
             return None
         return self.hass.async_create_background_task(
-            self._async_wake_parked_members(members, source_num if route else None, sent),
+            self._async_wake_parked_members(
+                members,
+                source_num if route else None,
+                sent,
+                pool=pool,
+                decoder_id=decoder_id,
+            ),
             f"{self.entity_id} wake parked group members",
         )
 
@@ -775,13 +822,35 @@ class ZoneGroupLayer(ZoneDecoderLayer):
         members: list[MyHOMEMediaPlayer],
         source_num: int | None,
         sent: set[str],
+        *,
+        pool: DecoderPool | None = None,
+        decoder_id: str | None = None,
     ) -> None:
         """Wake the members of a parked group one after another, routing each to the source."""
         for ent in members:
-            await ent._async_wake_zone()
-            if source_num is not None:
-                await ent._route_to(source_num, sent)
-            ent.async_write_ha_state()
+            async with ent._teardown_lock:
+                if (
+                    self._is_announcing()
+                    or ent._is_announcing()
+                    or (
+                        pool is not None
+                        and decoder_id is not None
+                        and pool.is_borrowed(decoder_id)
+                    )
+                ):
+                    continue
+                await ent._async_wake_zone()
+                if source_num is not None and not (
+                    self._is_announcing()
+                    or ent._is_announcing()
+                    or (
+                        pool is not None
+                        and decoder_id is not None
+                        and pool.is_borrowed(decoder_id)
+                    )
+                ):
+                    await ent._route_to(source_num, sent)
+                ent.async_write_ha_state()
 
     async def _async_finish_group_wake(
         self,
@@ -812,16 +881,24 @@ class ZoneGroupLayer(ZoneDecoderLayer):
 
     async def _async_drop_from_group(self, pool: DecoderPool, leader_id: str) -> None:
         """Drop this member from group when its source changes on the bus."""
-        await pool.remove_group_member(self.entity_id)
-        self._cancel_pending_off()
-        self._cancel_auto_off()
-        self._parked = False
-        self._wake_pending = False
-        self.async_write_ha_state()
-        runtime = self._runtime_data
-        leader_ent = runtime.media_players.get(leader_id) if runtime else None
-        if leader_ent:
-            leader_ent.async_write_ha_state()
+        async with self._teardown_lock:
+            current_leader = pool.get_leader(self.entity_id)
+            if self._is_announcing() or current_leader is None:
+                return
+            await pool.remove_group_member(self.entity_id)
+            if pool.get_leader(self.entity_id) is not None:
+                return
+            self._cancel_pending_off()
+            self._cancel_auto_off()
+            self._parked = False
+            self._wake_pending = False
+            self.async_write_ha_state()
+            runtime = self._runtime_data
+            leader_ent = (
+                runtime.media_players.get(current_leader) if runtime else None
+            )
+            if leader_ent:
+                leader_ent.async_write_ha_state()
 
     async def _async_drop_leader_on_source_change(
         self, pool: DecoderPool, source_num: int, environment: str
@@ -912,7 +989,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
             self._parked = False
             self._wake_pending = False
             try:
-                if active_dec:
+                if active_dec and not pool.is_borrowed(active_dec):
                     await self._async_stop_decoder(active_dec)
             finally:
                 if pool.get_leader(self.entity_id) is None and (
@@ -956,22 +1033,23 @@ class ZoneGroupLayer(ZoneDecoderLayer):
 
             # Routing follows the same opt-in as the leader's own; the
             # member's amplifier is switched on either way.
-            if (
-                member_ent
-                and not self._is_announcing()
-                and not member_ent._is_announcing()
-                and not pool.is_borrowed(decoder_id)
-            ):
-                if route:
-                    await member_ent._route_to(source_num, sent)
+            if member_ent:
+                async with member_ent._teardown_lock:
                     if (
-                        self._is_announcing()
-                        or member_ent._is_announcing()
-                        or pool.is_borrowed(decoder_id)
+                        not self._is_announcing()
+                        and not member_ent._is_announcing()
+                        and not pool.is_borrowed(decoder_id)
                     ):
-                        continue
-                await member_ent._async_wake_zone()
-                member_ent.async_write_ha_state()
+                        if route:
+                            await member_ent._route_to(source_num, sent)
+                            if (
+                                self._is_announcing()
+                                or member_ent._is_announcing()
+                                or pool.is_borrowed(decoder_id)
+                            ):
+                                continue
+                        await member_ent._async_wake_zone()
+                        member_ent.async_write_ha_state()
 
     async def _async_release_after_failure(
         self,
@@ -1036,7 +1114,11 @@ class ZoneGroupLayer(ZoneDecoderLayer):
             ):
                 return
 
-            source_num = self._source_number(self._attr_source) if self._attr_source else None
+            source_num = (
+                self._source_number(self._attr_source)
+                if self._attr_source
+                else None
+            )
             if source_num is None:
                 source_num = self._default_source()
             if source_num is None:
@@ -1055,7 +1137,7 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                 leader_ent is None
                 or leader_ent._turning_off
                 or leader_ent._dropping_decoder
-                or leader_ent._announcing
+                or leader_ent._is_announcing()
             ):
                 return
 
@@ -1063,35 +1145,71 @@ class ZoneGroupLayer(ZoneDecoderLayer):
                 return
 
             dec_state = self._resolve_playback_state(decoder_id, allow_idle=False)
-            if dec_state not in (MediaPlayerState.PLAYING, MediaPlayerState.BUFFERING):
+            if dec_state not in (
+                MediaPlayerState.PLAYING,
+                MediaPlayerState.BUFFERING,
+            ):
                 return
 
-            member_env = self._matrix_environment()
-            try:
-                await pool.add_member(leader_id, self.entity_id, member_env)
-            except EnvironmentBusyError as err:
-                LOGGER.debug("%s: cannot auto-join group of %s: %s", self.entity_id, leader_id, err)
-                return
-            except Exception as err:
-                LOGGER.warning("%s: unexpected error auto-joining group of %s: %s", self.entity_id, leader_id, err)
-                return
+            async with self._teardown_lock:
+                if (
+                    self._is_announcing()
+                    or self._attr_state != MediaPlayerState.ON
+                    or self._parked
+                    or self._turning_off
+                    or self._dropping_decoder
+                    or self._pending_off_task is not None
+                    or pool.get_leader(self.entity_id)
+                    or pool.is_leader(self.entity_id)
+                    or self._active_decoder
+                    or pool.owned_decoder(self.entity_id)
+                    or pool.is_borrowed(decoder_id)
+                    or pool.get_decoder_owner(decoder_id) != leader_id
+                    or leader_ent._turning_off
+                    or leader_ent._dropping_decoder
+                    or leader_ent._is_announcing()
+                    or self._bus_wake_seq <= pool.claim_seq(decoder_id)
+                ):
+                    return
 
-            self._active_decoder = None
-            self._cancel_auto_off()
-            self._cancel_pending_off()
-            if self._attr_source is None:
-                self._attr_source = self._source_label(source_num)
+                member_env = self._matrix_environment()
+                try:
+                    added = await pool.add_member(leader_id, self.entity_id, member_env)
+                except EnvironmentBusyError as err:
+                    LOGGER.debug(
+                        "%s: cannot auto-join group of %s: %s",
+                        self.entity_id,
+                        leader_id,
+                        err,
+                    )
+                    return
+                except Exception as err:  # noqa: BLE001
+                    LOGGER.warning(
+                        "%s: unexpected error auto-joining group of %s: %s",
+                        self.entity_id,
+                        leader_id,
+                        err,
+                    )
+                    return
+                if added is None:
+                    return
 
-            await leader_ent._async_apply_decoder_feed_volume(
-                decoder_id, suppress_errors=True
-            )
-            self.async_write_ha_state()
-            leader_ent.async_write_ha_state()
-            LOGGER.info(
-                "%s: physical wall activation auto-joined active streaming group of %s on source %d",
-                self.entity_id,
-                leader_id,
-                source_num,
-            )
+                self._active_decoder = None
+                self._cancel_auto_off()
+                self._cancel_pending_off()
+                if self._attr_source is None:
+                    self._attr_source = self._source_label(source_num)
+
+                await leader_ent._async_apply_decoder_feed_volume(
+                    decoder_id, suppress_errors=True
+                )
+                self.async_write_ha_state()
+                leader_ent.async_write_ha_state()
+                LOGGER.info(
+                    "%s: physical wall activation auto-joined active streaming group of %s on source %d",
+                    self.entity_id,
+                    leader_id,
+                    source_num,
+                )
         finally:
             self._auto_joining = False
