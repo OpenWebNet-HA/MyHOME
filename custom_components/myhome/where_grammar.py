@@ -272,6 +272,7 @@ def parse_zigbee_where(
 ) -> tuple[str, str] | None:
     """Split ZigBee unicast ``<ADDR><UNIT>#9`` into ``('<ADDR>', '<UNIT>')`` under ``address_family='zigbee'``.
 
+    Enforces ``OWNd``'s 32-bit unsigned node-address bounds (``1..4294967295``).
     Contextless strings (``address_family=None``) and wired SCS strings
     (``address_family='scs'``) return ``None`` so wired ``Z#N`` actuator
     strings like ``012#9`` never misclassify as ZigBee.
@@ -281,7 +282,10 @@ def parse_zigbee_where(
     match = ZIGBEE_UNICAST_WHERE_RE.fullmatch(where.strip())
     if match is None:
         return None
-    return match.group(1), match.group(2)
+    addr, unit = match.group(1), match.group(2)
+    if not (1 <= int(addr) <= 4294967295):
+        return None
+    return addr, unit
 
 
 def parse_zigbee_group_where(
@@ -314,7 +318,7 @@ def is_zigbee_where(
     if not candidate.endswith("#9") or "#4#" in candidate:
         return False
     return (
-        ZIGBEE_UNICAST_WHERE_RE.fullmatch(candidate) is not None
+        parse_zigbee_where(candidate, address_family=address_family) is not None
         or parse_zigbee_group_where(candidate, address_family=address_family) is not None
         or ZIGBEE_BROADCAST_WHERE_RE.fullmatch(candidate) is not None
     )

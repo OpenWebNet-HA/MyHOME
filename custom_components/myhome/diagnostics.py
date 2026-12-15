@@ -109,14 +109,18 @@ TO_REDACT = {
     "eui64",
 }
 
-_SERIAL_PATH_RE = re.compile(r"/dev/serial/by-(?:id|path)/[^\s\"']+")
+_SERIAL_PATH_RE = re.compile(
+    r"(?:/dev/serial/by-(?:id|path)/[^\s\"'<>\]]+"
+    r"|(?i:socket|rfc2217|spy|hwgrep|tcp|esphome)://[^\s\"'<>\]]+"
+    r"|/dev/(?:cu|tty)\.[^\s\"'<>\]]+)"
+)
 _EUI64_HEX_RE = re.compile(
     r"(?<![0-9a-fA-F:-])(?:[0-9a-fA-F]{2}[:-]){7}[0-9a-fA-F]{2}(?![0-9a-fA-F:-])"
 )
 
 
 def _redact_serial_paths(obj: Any, *, extra_tokens: tuple[str, ...] = ()) -> Any:
-    """Replace ``/dev/serial/by-(id|path)/...`` and 8-octet EUI-64s anywhere in diagnostics."""
+    """Replace serial paths, serial bridge URIs, and 8-octet EUI-64s anywhere in diagnostics."""
     if isinstance(obj, str):
         out = _SERIAL_PATH_RE.sub(REDACTED, obj)
         out = _EUI64_HEX_RE.sub(REDACTED, out)

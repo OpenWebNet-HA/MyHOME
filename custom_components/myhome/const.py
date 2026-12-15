@@ -50,7 +50,10 @@ DATA_ANNOUNCE_HTTP_SESSION: HassKey[aiohttp.ClientSession] = HassKey(
     f"{DOMAIN}_announce_http_session"
 )
 
-_SERIAL_LOG_PATH_RE = re.compile(r"(/dev/serial/by-(?:id|path)/)[^\s\"'\]]+")
+_SERIAL_LOG_PATH_RE = re.compile(
+    r"(/dev/serial/by-(?:id|path)/|(?i:socket|rfc2217|spy|hwgrep|tcp|esphome)://|/dev/(?:cu|tty)\.)"
+    r"[^\s\"'<>\]]+"
+)
 _HEX_MAC_OR_EUI64_RE = re.compile(r"^[0-9a-fA-F]{12}(?:[0-9a-fA-F]{4})?$", re.ASCII)
 
 
@@ -76,7 +79,7 @@ def normalize_gateway_mac(raw: object) -> str | None:
 
 
 def redact_serial_port_for_log(port: str) -> str:
-    """Scrub USB serial-number tokens from ``/dev/serial/by-(id|path)/...`` log prefixes."""
+    """Scrub serial-number tokens and remote bridge endpoints from serial port log strings."""
     return _SERIAL_LOG_PATH_RE.sub(r"\1**REDACTED**", port)
 
 

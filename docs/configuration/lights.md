@@ -123,7 +123,7 @@ action:
 ```
 
 ### Wireless OpenZigBee Toggle Senders (`myhome_zigbee_light_event`)
-On USB OpenZigBee gateways (`BTicino 3578` / `Legrand 088328`), battery-powered wireless switches and senders emit `WHO = 1`, `WHAT = 32` toggle events (`*1*32*<ADDR><UNIT>#9##`) when pressed (`ownkb:record:r000288`). Because wireless senders are not controllable actuators and may sleep, they are never auto-discovered as `light` entities or polled. Instead, the integration fires `myhome_zigbee_light_event` onto the Home Assistant event bus with `message`, `where`, and `event: "toggle"`:
+On USB OpenZigBee gateways (`BTicino 3578` / `Legrand 088328`), battery-powered wireless switches and senders emit `WHO = 1`, `WHAT = 32` toggle events (`*1*32*<ADDR><UNIT>#9##`) when pressed (`ownkb:record:r000288`). Because wireless senders are not controllable actuators and may sleep, they are never auto-discovered as `light` entities or polled. Instead, the integration fires `myhome_zigbee_light_event` onto the Home Assistant event bus with `message`, `where`, `event: "toggle"`, `gateway_mac`, and (when attached to a config entry) `entry_id`:
 
 ```yaml
 alias: "React to OpenZigBee wireless toggle"
