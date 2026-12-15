@@ -2056,28 +2056,28 @@ def test_resolve_identity_clears_timezone_issue_for_f461(gateway_handler):
 
 def test_compat_gateway_timezone():
     """Verify native OWNd handles F454 '999' unconfigured timezone frames directly."""
-    import datetime
+    import datetime as dt
 
     # 1. Unconfigured F454 timezone sentinel '999'
     cmd_999 = OWNCommand.parse("*#13**#0*23*06*59*999##")
     assert cmd_999 is not None
     assert cmd_999._timezone == ""
-    assert cmd_999._time == datetime.time(23, 6, 59)
+    assert cmd_999._time == dt.time(23, 6, 59)
     assert "23:06:59" in cmd_999.human_readable_log
 
     # 2. Standard timezone offset (001 -> +01:00)
     cmd_valid = OWNCommand.parse("*#13**#0*23*06*59*001##")
     assert cmd_valid is not None
     assert cmd_valid._timezone == "+01:00"
-    assert cmd_valid._time == datetime.time(
-        23, 6, 59, tzinfo=datetime.timezone(datetime.timedelta(hours=1))
+    assert cmd_valid._time == dt.time(
+        23, 6, 59, tzinfo=dt.timezone(dt.timedelta(hours=1))
     )
 
     # 3. Short values list without timezone element
     cmd_short = OWNCommand.parse("*#13**#0*23*06*59##")
     assert cmd_short is not None
     assert cmd_short._timezone == ""
-    assert cmd_short._time == datetime.time(23, 6, 59)
+    assert cmd_short._time == dt.time(23, 6, 59)
 
 
 @pytest.mark.asyncio

@@ -734,9 +734,11 @@ class GatewayIdentityMixin:
         if getattr(self, "supports_who14_commands", True) is False:
             setattr(self, "_who14_buttons_enabled", False)
         notify = getattr(self, "_notify_availability", None)
-        if (removed or getattr(self, "_own_supports_who14_commands", True) is False) and callable(
-            notify
-        ):
+        if (
+            removed
+            or getattr(self, "_own_supports_who14_commands", True) is False
+            or getattr(self, "_own_supports_who18_actuator_commands", True) is False
+        ) and callable(notify):
             notify()
         if getattr(self, "is_follower", False):
             primary_fn = getattr(self, "_get_primary_gateway", None)
@@ -751,7 +753,10 @@ class GatewayIdentityMixin:
                 pri_notify = getattr(primary, "_notify_availability", None)
                 if (
                     pri_removed
+                    or getattr(primary, "supports_who14_commands", True) is False
+                    or getattr(primary, "supports_who18_actuator_commands", True) is False
                     or getattr(self, "_own_supports_who14_commands", True) is False
+                    or getattr(self, "_own_supports_who18_actuator_commands", True) is False
                 ) and callable(pri_notify):
                     pri_notify()
 

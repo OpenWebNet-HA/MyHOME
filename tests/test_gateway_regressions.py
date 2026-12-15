@@ -1,7 +1,7 @@
 """Regressions from F454 bus traces and complete command transactions."""
 
 import asyncio
-import datetime
+import datetime as dt
 import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -23,7 +23,7 @@ from OWNd.message import OWNMessage
 def test_gateway_time_optional_timezone(dimension, suffix, expected):
     """Both broadcasts and replies accept omitted, empty and explicit offsets."""
     message = OWNMessage.parse(f"*#13**{dimension}*15*00*01{suffix}##")
-    assert message._time == datetime.time.fromisoformat(expected)
+    assert message._time == dt.time.fromisoformat(expected)
 
 
 @pytest.mark.parametrize("dimension", ["0", "1", "22"])

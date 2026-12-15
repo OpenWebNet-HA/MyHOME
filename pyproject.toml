@@ -138,6 +138,8 @@ ignore = [
 "scripts/**/*.py" = ["T20"]
 "tools/**/*.py" = ["T20"]
 "tests/**/*.py" = ["RUF012"]
+# Maintained byte-identical to OWNd (LOCKSTEP_INFRA_RELPATHS in scripts/sync_golden_corpus.py).
+"tests/test_golden_conformance.py" = ["ICN001"]
 
 [tool.ruff.lint.flake8-import-conventions.extend-aliases]
 "homeassistant.helpers.area_registry" = "ar"

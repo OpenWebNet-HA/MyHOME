@@ -77,6 +77,7 @@ from voluptuous import (
     Range,
 )
 
+from .binary_sensor import classify_binary_sensor_registry_entry
 from .climate_discovery import has_humidity_state, has_thermostat_state
 from .const import (
     BUS_ROUTING,
@@ -1756,15 +1757,10 @@ async def async_setup_entry(
     for ent in reg_entries:
         if ent.domain != "binary_sensor" or not ent.unique_id:
             continue
-        if not (ent.unique_id.endswith("-motion") or ent.original_device_class == "motion"):
+        classified = classify_binary_sensor_registry_entry(ent, gateway.mac, entry_mac)
+        if classified is None or classified[0] != "1":
             continue
-        after_mac = ent.unique_id.replace(f"{gateway.mac}-", "", 1)
-        if entry_mac and entry_mac != gateway.mac:
-            after_mac = after_mac.replace(f"{entry_mac}-", "", 1)
-        if after_mac.startswith(("4-", "9-", "25-")):
-            continue
-        raw_motion = after_mac.removesuffix("-motion").removeprefix("1-")
-        _maybe_probe_motion_illuminance(raw_motion)
+        _maybe_probe_motion_illuminance(classified[1])
 
     config_entry.async_on_unload(
         async_dispatcher_connect(hass, f"myhome_message_{gateway.mac}", handle_message)

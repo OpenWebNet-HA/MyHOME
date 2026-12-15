@@ -1514,7 +1514,13 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
     @property
     def illuminance_request_refused(self) -> bool:
         """Whether this gateway drops WHO 1 illuminance reads (``*#1*<WHERE>*6##``) before the bus."""
-        return self._who1_target()._model_key in ILLUMINANCE_REQUEST_REFUSED
+        target = self._who1_target()
+        if (
+            getattr(target, "is_zigbee_address_family", False) is True
+            or target._profile_supports_who_tx(1) is False
+        ):
+            return True
+        return target._model_key in ILLUMINANCE_REQUEST_REFUSED
 
     @property
     def _own_supports_who14_commands(self) -> bool:
