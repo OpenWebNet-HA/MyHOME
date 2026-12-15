@@ -875,3 +875,97 @@ test("_clearDeepLinkCoverOnClose waits for delayed CalibrationTab._layerPop() hi
     panel._calibrationTab._openPage = origOpenPage;
   }
 });
+
+test("Same-URL location-changed without pushState on unknown ?cover= pops wizard synthetic layer cleanly", async () => {
+  window.history.replaceState(null, "", "/config/devices/device/dev-cover-1");
+  window.history.pushState(null, "", "/myhome?entry_id=one&tab=calibration&cover=cover.does_not_exist");
+  const { panel, root, backend } = await mountRealWizardAt(
+    "/myhome?entry_id=one&tab=calibration&cover=cover.does_not_exist",
+  );
+  const tab = panel._calibrationTab;
+  assert.equal(openCard(root), null);
+  assert.equal(tab._layer, null);
+
+  // 1. Pre-session wizard opened while URL already holds unknown ?cover=, then same-URL location-changed without pushState
+  const item = tab._covers().find((entry) => entry.cover.entity_id === "cover.cucina");
+  assert.ok(item);
+  tab._openWizard({ start: "path", item });
+  await tick(6);
+  assert.equal(tab._mode.kind, "wizard");
+  assert.ok(tab._layer != null, "wizard pushed synthetic layer");
+  assert.equal(window.history.state?.myhomeCalibration, tab._layer);
+
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  await tick(10);
+  assert.equal(tab._mode.kind, "list");
+  assert.equal(root.querySelector(".wiz"), null);
+  assert.equal(openCard(root), null);
+  assert.equal(tab._pendingCover, null);
+  assert.equal(tab._layer, null, "orphaned synthetic layer popped when pending cover is unknown");
+  assert.equal(window.history.state?.myhomeCalibration, undefined);
+
+  // 2. Live wizard (active session at rest) on unknown ?cover= -> nav-discard closes wizard and pops synthetic layer
+  await openLiveWizardAtRest(panel, root, backend, "cover.cucina");
+  assert.ok(tab._layer != null);
+  assert.equal(window.history.state?.myhomeCalibration, tab._layer);
+
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  await tick(6);
+  assert.equal(root.querySelector(".wiz-nav-dialog")?.hidden, false);
+
+  root.querySelector('.wiz-nav-dialog [data-wiz="nav-discard"]').click();
+  await tick(12);
+  assert.equal(tab._mode.kind, "list");
+  assert.equal(root.querySelector(".wiz"), null);
+  assert.equal(openCard(root), null);
+  assert.equal(tab._layer, null, "orphaned synthetic layer popped after live wizard nav-discard");
+  assert.equal(window.history.state?.myhomeCalibration, undefined);
+
+  // Next Back press leaves /myhome immediately instead of being swallowed by an orphaned layer entry
+  window.history.back();
+  await tick(6);
+  assert.equal(window.location.pathname, "/config/devices/device/dev-cover-1");
+});
+
+test("Same-URL location-changed without pushState on valid ?cover= reuses wizard synthetic layer and dismissOverlay cleans orphan layer", async () => {
+  window.history.replaceState(null, "", "/config/devices/device/dev-cover-1");
+  window.history.pushState(null, "", "/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+  const { panel, root } = await mountRealWizardAt(
+    "/myhome?entry_id=one&tab=calibration&cover=cover.cucina",
+  );
+  const tab = panel._calibrationTab;
+  assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+  const layerId = tab._layer;
+  assert.ok(layerId != null);
+
+  // Open wizard over the deep-linked card (reuses same layer)
+  const item = tab._covers().find((entry) => entry.cover.entity_id === "cover.cucina");
+  tab._openWizard({ start: "path", item });
+  await tick(6);
+  assert.equal(tab._mode.kind, "wizard");
+  assert.equal(tab._layer, layerId);
+
+  // Same-URL location-changed without pushState transitions wizard -> cover.cucina card reusing the same layer
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  await tick(10);
+  assert.equal(tab._mode.kind, "list");
+  assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+  assert.equal(tab._layer, layerId, "valid cover card reuses the preserved synthetic layer");
+  assert.equal(window.history.state?.myhomeCalibration, layerId);
+
+  // Closing the card pops the reused layer and strips ?cover=
+  root.querySelector(".cal-page-close").click();
+  await tick(10);
+  assert.equal(openCard(root), null);
+  assert.equal(tab._layer, null);
+  assert.equal(window.history.state?.myhomeCalibration, undefined);
+  assert.equal(window.location.search, "?entry_id=one&tab=calibration");
+
+  // dismissOverlay() also cleans up a dangling _layer with no open overlay
+  tab._layerPush();
+  assert.ok(tab._layer != null);
+  assert.equal(tab.dismissOverlay(), true);
+  await tick(6);
+  assert.equal(tab._layer, null);
+  assert.equal(window.history.state?.myhomeCalibration, undefined);
+});

@@ -2268,7 +2268,7 @@ export class CalibrationTab {
       if (this._context) this._render();
       return true;
     }
-    if (!this._page && !this._assign && !this._pendingCover && !this._dialog) return false;
+    if (!this._page && !this._assign && !this._pendingCover && !this._dialog && !this._layer) return false;
     this._pendingCover = null;
     this._coverReturn = null;
     this._page = null;
@@ -2340,10 +2340,13 @@ export class CalibrationTab {
     const pending = this._pendingCover;
     if (!pending || this._mode.kind !== "list") return false;
     const row = this._rows.get(pending.entryId);
-    if (!row || (!row.data && !row.error)) return false;
+    if (!row || (!row.data && !row.error && !row.removed)) return false;
     this._pendingCover = null;
     const item = this._covers().find((entry) => entry.entry.entry_id === pending.entryId && entry.cover.entity_id === pending.entityId);
-    if (!item) return false;
+    if (!item) {
+      if (!this._page && !this._assign) this._layerPop();
+      return false;
+    }
     this._coverReturn = pending.returnTo;
     this._openPage(JSON.stringify([item.entry.entry_id, item.cover.entity_id]));
     return true;
