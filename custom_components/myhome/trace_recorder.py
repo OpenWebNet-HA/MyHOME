@@ -119,7 +119,8 @@ _TRUNCATED_SENSITIVE_RE = re.compile(
 )
 
 _URL_RE = re.compile(
-    r"(?:https?|socket|rfc2217|spy|hwgrep|tcp|esphome)://[^\s\"'<>\]]+",
+    r"(?:https?|socket|rfc2217|spy|hwgrep|tcp|esphome)://"
+    r"(?:[^\s\"'<>\[\]]*\[[^\s\]\"'<>]+\][^\s\"'<>\]]*|[^\s\"'<>\]]+)",
     re.IGNORECASE,
 )
 _SERIAL_BY_ID_RE = re.compile(

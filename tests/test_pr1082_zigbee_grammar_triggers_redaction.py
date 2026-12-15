@@ -414,3 +414,63 @@ def test_m6_serial_redaction_covers_bridge_uris_and_macos_devices(
         for token in leaked_tokens:
             assert token not in scrubbed, (sensitive, scrubbed)
         assert "[REDACTED]" in scrubbed, (sensitive, scrubbed)
+
+
+def test_ipv6_bracketed_uri_redaction_preserves_outer_log_brackets(
+    hass: HomeAssistant,
+) -> None:
+    """#1120-NB1: Bracketed IPv6 literal URIs redact full :port?query suffix while keeping outer log brackets."""
+    esphome_v6 = "esphome://[2001:db8::1]:6053?noise_psk=TopSecretPsk&password=MyPw"
+    socket_v6 = "socket://[fe80::1%25eth0]:20000"
+    https_v6 = "https://[2001:db8::1]:8443/secret?token=abc123"
+    https_v6_auth = "://".join(("https", "alice:pw99@[2001:db8::1]:8443/secret?token=xyz"))
+
+    # 1. const.redact_serial_port_for_log
+    assert (
+        redact_serial_port_for_log(f"[3578 - {esphome_v6}]")
+        == "[3578 - esphome://**REDACTED**]"
+    )
+    assert (
+        redact_serial_port_for_log(f"[3578 - {socket_v6}]")
+        == "[3578 - socket://**REDACTED**]"
+    )
+    assert (
+        redact_serial_port_for_log("Failed socket://192.168.1.50:20000 [retry 1]")
+        == "Failed socket://**REDACTED** [retry 1]"
+    )
+
+    # 2. diagnostics._redact_serial_paths
+    diag_redacted = _redact_serial_paths(
+        {
+            "esphome_v6": f"[3578 - {esphome_v6}]",
+            "socket_v6": f"[3578 - {socket_v6}]",
+            "retry_note": "Failed tcp://10.0.0.5:6638 [retry 2]",
+        }
+    )
+    assert diag_redacted["esphome_v6"] == "[3578 - **REDACTED**]"
+    assert diag_redacted["socket_v6"] == "[3578 - **REDACTED**]"
+    assert diag_redacted["retry_note"] == "Failed **REDACTED** [retry 2]"
+    for secret in ("2001:db8::1", "6053", "TopSecretPsk", "MyPw", "fe80::1", "20000"):
+        assert secret not in diag_redacted["esphome_v6"]
+        assert secret not in diag_redacted["socket_v6"]
+
+    # 3. trace_recorder._scrub_non_frame_text
+    gw = MagicMock()
+    gw.hass = hass
+    gw.mac = EUI64_MAC
+    gw.gateway = SimpleNamespace(host="", password=None)
+    gw.config_entry = None
+    recorder = BusTraceRecorder(gw)
+
+    assert (
+        recorder._scrub_non_frame_text(f"[3578 - {esphome_v6}]")
+        == "[3578 - [REDACTED]]"
+    )
+    assert (
+        recorder._scrub_non_frame_text(f"Fetch {https_v6} [done]")
+        == "Fetch [REDACTED] [done]"
+    )
+    scrubbed_auth = recorder._scrub_non_frame_text(f"Link [{https_v6_auth}]")
+    assert scrubbed_auth == "Link [[REDACTED]]"
+    for secret in ("alice", "pw99", "2001:db8::1", "8443", "secret", "xyz"):
+        assert secret not in scrubbed_auth
