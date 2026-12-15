@@ -15,8 +15,6 @@ from .cover_profile_provenance import evidence
 from .cover_profiles import ProfileError, snapshot, target
 
 SETTLE_SECONDS = 1
-CUTOFF_MIN = 59
-CUTOFF_MAX = 65
 
 
 class AutomaticCalibrationSession(guided.CalibrationSession):
@@ -50,11 +48,11 @@ class AutomaticCalibrationSession(guided.CalibrationSession):
                 # Its copy on the monitor session: the reply to one of our status requests sent before the movement,
                 # not the run's stop. It neither ends nor times the run.
                 return
-            if CUTOFF_MIN <= elapsed <= CUTOFF_MAX:
-                self.interrupt("automatic_cutoff")
-                return
             if elapsed > self.travel_seconds or (self.run_index > 0 and elapsed < 1):
                 self.interrupt("automatic_invalid")
+                return
+            if guided._actuator_cutoff(elapsed) is not None:
+                self.interrupt("automatic_cutoff")
                 return
             cast(asyncio.TimerHandle, self.deadline).cancel()
             self.started_at = None

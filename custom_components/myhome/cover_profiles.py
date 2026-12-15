@@ -674,6 +674,19 @@ async def bind_cover(hass: Any, cover: Any) -> None:
     cover.async_on_remove(unbind)
 
 
+async def unload_entry(hass: Any, entry_id: str, *, flush_stop: bool = True) -> None:
+    """Release any active or reserved panel calibration session when unloading a config entry."""
+    store = hass.data.get(DATA_KEY, {}).get(entry_id)
+    if store is None or store.calibration is None:
+        return
+    session = store.calibration
+    stop_written = session.cancel_for_unload("cover_unavailable")
+    if flush_stop and isinstance(stop_written, asyncio.Future) and not stop_written.done():
+        handler = getattr(getattr(session, "cover", None), "_gateway_handler", None)
+        if getattr(handler, "is_connected", False) is True:
+            await asyncio.wait({stop_written}, timeout=1.0)
+
+
 async def remove_entry(hass: Any, entry_id: str) -> None:
     """Delete this gateway's stored assignments when its config entry is removed."""
     store = get_store(hass, entry_id)
@@ -684,7 +697,7 @@ async def remove_entry(hass: Any, entry_id: str) -> None:
         await Store(hass, 6, f"{store.store.key}.pre_travel").async_remove()
         await Store(hass, 7, f"{store.store.key}.pre_nonlinear").async_remove()
         if store.calibration:
-            store.calibration.close("cover_unavailable")
+            store.calibration.cancel_for_unload("cover_unavailable")
         async_dispatcher_send(hass, f"{WS_SUBSCRIBE}:{entry_id}", {
             "entry_id": entry_id, "revision": store.data["revision"], "kind": "removed",
         })

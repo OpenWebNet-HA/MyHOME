@@ -2151,53 +2151,61 @@ class CommandWorkerPool:
                         )
                         _cancel_written(task, not_written=True)
                         continue
-                    async with task.get("command_lock", asyncio.Lock()):
-                        guard = task.get("guard")
-                        if guard is not None and not guard():
+                    guard = task.get("guard")
+                    pre_check = getattr(guard, "pre_check", guard) if guard is not None else None
+                    if pre_check is not None and not pre_check():
+                        _cancel_written(task, not_written=True)
+                        continue
+                    # Reopening a closed session (e.g. after COMMAND_SESSION_IDLE_TIMEOUT
+                    # or a prior failed send) calls `connect()` directly, preserving
+                    # OWNd's full MAX_CONNECT_ATTEMPTS=5 (~13.3 s) retry loop when
+                    # single-slot gateways like MH201 momentarily close TCP during
+                    # negotiation (OpenWebNet-HA/OWNd#132). Running `connect()` outside
+                    # `command_lock` and before the committing `guard()` keeps a dead
+                    # primary's reconnect from blocking a warm standby's emergency Stop
+                    # on the shared calibration lock and prevents a failed connect from
+                    # arming the 600 s reservation with zero bytes transmitted.
+                    if not session_is_open(_command_session):
+                        _sync_cmd_session_trace(False)
+                        res = await _command_session.connect()
+                        if (
+                            self._terminate_sender
+                            or self._auth_refused
+                            or self._connect_refused(res, worker_id)
+                        ):
+                            _cancel_written(task, not_written=True)
+                            return
+                        if not session_is_open(_command_session):
+                            LOGGER.warning(
+                                "%s Command session unavailable; message `%s` not sent",
+                                self.log_id,
+                                task["message"],
+                            )
                             _cancel_written(task, not_written=True)
                             continue
-                        # Reopening a closed session (e.g. after COMMAND_SESSION_IDLE_TIMEOUT
-                        # or a prior failed send) calls `connect()` directly, preserving
-                        # OWNd's full MAX_CONNECT_ATTEMPTS=5 (~13.3 s) retry loop when
-                        # single-slot gateways like MH201 momentarily close TCP during
-                        # negotiation (OpenWebNet-HA/OWNd#132). Only a mid-flight socket
-                        # drop inside `send()` uses OWNd's single-attempt fast reconnect;
-                        # if `send()` returns None, `_cancel_written(task)` aborts without
-                        # re-queuing so non-idempotent commands whose ACK was lost are
-                        # never replayed.
-                        if not session_is_open(_command_session):
-                            _sync_cmd_session_trace(False)
-                            res = await _command_session.connect()
-                            if (
-                                self._terminate_sender
-                                or self._auth_refused
-                                or self._connect_refused(res, worker_id)
-                            ):
-                                _cancel_written(task, not_written=True)
-                                return
-                            if not session_is_open(_command_session):
-                                LOGGER.warning(
-                                    "%s Command session unavailable; message `%s` not sent",
-                                    self.log_id,
-                                    task["message"],
-                                )
-                                _cancel_written(task, not_written=True)
-                                continue
-                            _sync_cmd_session_trace(True)
-                            if isinstance(written, asyncio.Future) and written.cancelled():
-                                # Re-check after `connect()`: OWNd's 5-attempt retry loop
-                                # (~13.3 s + handshake latency) can outlast LOCK_WRITE_TIMEOUT,
-                                # and zero bytes of this frame have been written yet.
-                                LOGGER.debug(
-                                    "%s Message `%s` was withdrawn while opening command session; not sending",
-                                    self.log_id,
-                                    task["message"],
-                                )
-                                continue
-                        if guard is not None and not guard():
+                        _sync_cmd_session_trace(True)
+                        if isinstance(written, asyncio.Future) and written.cancelled():
+                            # Re-check after `connect()`: OWNd's 5-attempt retry loop
+                            # (~13.3 s + handshake latency) can outlast LOCK_WRITE_TIMEOUT,
+                            # and zero bytes of this frame have been written yet.
+                            LOGGER.debug(
+                                "%s Message `%s` was withdrawn while opening command session; not sending",
+                                self.log_id,
+                                task["message"],
+                            )
+                            continue
+                    async with task.get("command_lock", asyncio.Lock()):
+                        if (
+                            self._terminate_sender
+                            or self._auth_refused
+                            or not session_is_open(_command_session)
+                        ):
                             _cancel_written(task, not_written=True)
                             continue
                         if isinstance(written, asyncio.Future) and written.cancelled():
+                            continue
+                        if guard is not None and not guard():
+                            _cancel_written(task, not_written=True)
                             continue
                         is_serial = getattr(self.handler, "is_serial_transport", False) is True
                         is_zigbee = getattr(self.handler, "is_zigbee_address_family", False) is True

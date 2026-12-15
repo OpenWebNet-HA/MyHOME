@@ -2892,6 +2892,14 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
         command_lock: asyncio.Lock,
     ) -> asyncio.Future[float]:
         """Queue a calibration command with a guard checked at write time."""
+        delegated = self._delegated_target(message)
+        if delegated is not None:
+            setattr(message, "_myhome_handed_to", delegated)
+            return delegated.async_queue_calibration(message, guard, command_lock)
+        standby = self._failover_target(message)
+        if standby is not None:
+            setattr(message, "_myhome_handed_to", standby)
+            return standby.async_queue_calibration(message, guard, command_lock)
         written: asyncio.Future[float] = asyncio.get_running_loop().create_future()
         self.send_buffer.put_nowait(
             {
