@@ -640,3 +640,142 @@ def test_sync_golden_corpus_additive_schema_superset_and_drift_rejection(
     assert sync_corpus._check_schema_superset("not-an-object", old_schema, [rec_base])
     assert sync_corpus._check_schema_superset({"type": "bogus_type"}, old_schema, [rec_base])
     assert mh_schema_path.is_file()
+
+
+def test_sync_golden_corpus_numeric_type_overlap_and_open_object_guards() -> None:
+    """Draft-07 integer/number overlap and open-object property additions fail closed."""
+    import copy
+
+    base_schema = json.loads(
+        (REPO_ROOT / "tests" / "golden" / "schema.json").read_text(encoding="utf-8")
+    )
+    base_schema.pop("allOf", None)
+    base_schema["properties"]["score"] = {"type": "integer", "description": "Integer metric."}
+    base_schema["required"] = [*base_schema["required"], "score"]
+
+    rec_int = {
+        "id": "lighting.event.on.point11",
+        "frame": "*1*1*11##",
+        "direction": "event",
+        "who": 1,
+        "what": 1,
+        "where": "11",
+        "source": "legrand-spec",
+        "mcp_valid": True,
+        "roundtrip": True,
+        "score": 1,
+    }
+
+    # 1. integer -> number is a valid Draft-07 widening, while number -> integer narrows
+    #    and number -> ["number", "integer"] is a redundant no-op (not a widening).
+    widened_num = copy.deepcopy(base_schema)
+    widened_num["properties"]["score"] = {"type": "number", "description": "Numeric metric."}
+    assert sync_corpus._check_schema_superset(widened_num, base_schema, [rec_int]) == []
+
+    narrowed_int = copy.deepcopy(widened_num)
+    narrowed_int["properties"]["score"] = {"type": "integer", "description": "Integer metric."}
+    errs_narrow = sync_corpus._check_schema_superset(narrowed_int, widened_num, [rec_int])
+    assert any("narrowed type" in e for e in errs_narrow)
+
+    redundant_alias = copy.deepcopy(widened_num)
+    redundant_alias["properties"]["score"] = {
+        "type": ["number", "integer"],
+        "description": "Numeric metric.",
+    }
+    errs_alias = sync_corpus._check_schema_superset(redundant_alias, widened_num, [rec_int])
+    assert any("without additive schema widening" in e for e in errs_alias)
+
+    # 2. _is_prop_cond_disjoint_from_ownd treats integer and number as overlapping in both
+    #    directions, while keeping numeric types disjoint from null/string.
+    assert not sync_corpus._is_prop_cond_disjoint_from_ownd(
+        {"type": "number"}, {"type": "integer"}
+    )
+    assert not sync_corpus._is_prop_cond_disjoint_from_ownd(
+        {"type": "integer"}, {"type": "number"}
+    )
+    assert sync_corpus._is_prop_cond_disjoint_from_ownd({"type": "null"}, {"type": "number"})
+    assert sync_corpus._is_prop_cond_disjoint_from_ownd({"type": "string"}, {"type": "integer"})
+
+    # allOf targeting `type: "number"` when OWNd allows `integer` is NOT vacuous.
+    bad_allof_num = copy.deepcopy(widened_num)
+    bad_allof_num["allOf"] = [
+        {
+            "if": {"properties": {"score": {"type": "number"}}},
+            "then": {"properties": {"source": {"const": "firmware-oracle"}}},
+        }
+    ]
+    errs_allof_num = sync_corpus._check_schema_superset(bad_allof_num, base_schema, [rec_int])
+    assert any("non-vacuous 'allOf'" in e for e in errs_allof_num)
+
+    # allOf targeting `type: "integer"` when OWNd allows `number` is NOT vacuous.
+    bad_allof_int = copy.deepcopy(widened_num)
+    bad_allof_int["properties"]["score"] = {
+        "type": ["number", "null"],
+        "description": "Numeric or null metric.",
+    }
+    bad_allof_int["allOf"] = [
+        {
+            "if": {"properties": {"score": {"type": "integer"}}},
+            "then": {"properties": {"source": {"const": "firmware-oracle"}}},
+        }
+    ]
+    errs_allof_int = sync_corpus._check_schema_superset(bad_allof_int, widened_num, [rec_int])
+    assert any("non-vacuous 'allOf'" in e for e in errs_allof_int)
+
+    # allOf targeting `type: "null"` when OWNd allows `number` IS vacuous and passes.
+    good_allof_null = copy.deepcopy(bad_allof_int)
+    good_allof_null["allOf"] = [
+        {
+            "if": {"properties": {"score": {"type": "null"}}},
+            "then": {"properties": {"source": {"const": "firmware-oracle"}}},
+        }
+    ]
+    assert sync_corpus._check_schema_superset(good_allof_null, widened_num, [rec_int]) == []
+
+    # 3. Adding top-level properties requires enclosing `additionalProperties: false`
+    #    and a schema mapping (not boolean `false`).
+    for open_ap in (None, True, {"type": "string"}):
+        ow_open = copy.deepcopy(base_schema)
+        if open_ap is None:
+            ow_open.pop("additionalProperties", None)
+        else:
+            ow_open["additionalProperties"] = open_ap
+        mh_open = copy.deepcopy(ow_open)
+        mh_open["properties"]["extra_tag"] = {"type": "integer", "description": "Constrained key."}
+        errs_open = sync_corpus._check_schema_superset(mh_open, ow_open, [rec_int])
+        assert any("without 'additionalProperties: false'" in e for e in errs_open)
+
+    mh_bool_prop = copy.deepcopy(base_schema)
+    mh_bool_prop["properties"]["extra_tag"] = False
+    errs_bool_prop = sync_corpus._check_schema_superset(mh_bool_prop, base_schema, [rec_int])
+    assert any("non-mapping schema property" in e for e in errs_bool_prop)
+
+    # 4. Adding nested properties (e.g. under `builder`) likewise requires enclosing
+    #    `additionalProperties: false` and a schema mapping.
+    mh_nested_ok = copy.deepcopy(base_schema)
+    mh_nested_ok["properties"]["builder"]["properties"]["extra_opt"] = {
+        "type": "boolean",
+        "description": "Optional builder flag.",
+    }
+    assert sync_corpus._check_schema_superset(mh_nested_ok, base_schema, [rec_int]) == []
+
+    mh_nested_bool = copy.deepcopy(base_schema)
+    mh_nested_bool["properties"]["builder"]["properties"]["extra_opt"] = False
+    errs_nested_bool = sync_corpus._check_schema_superset(mh_nested_bool, base_schema, [rec_int])
+    assert any("non-mapping nested key" in e for e in errs_nested_bool)
+
+    for open_nested_ap in (None, True, {"type": "string"}):
+        ow_nested_open = copy.deepcopy(base_schema)
+        if open_nested_ap is None:
+            ow_nested_open["properties"]["builder"].pop("additionalProperties", None)
+        else:
+            ow_nested_open["properties"]["builder"]["additionalProperties"] = open_nested_ap
+        mh_nested_open = copy.deepcopy(ow_nested_open)
+        mh_nested_open["properties"]["builder"]["properties"]["extra_opt"] = {
+            "type": "boolean",
+            "description": "Constrained nested key.",
+        }
+        errs_nested_open = sync_corpus._check_schema_superset(
+            mh_nested_open, ow_nested_open, [rec_int]
+        )
+        assert any("without 'additionalProperties: false'" in e for e in errs_nested_open)
