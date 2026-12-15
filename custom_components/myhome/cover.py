@@ -221,7 +221,7 @@ from .gateway import (
 )
 from .ignored import IgnoredAddresses
 from .myhome_device import MyHOMEEntity, extra_where_attributes, gateway_address_family
-from .panel import panel_cover_calibration_url
+from .panel import panel_calibration_url, panel_cover_calibration_url
 from .repairs import (
     async_create_cover_cutoff_issue,
     async_delete_cover_cutoff_issue,
@@ -1508,27 +1508,86 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             and self._strategy_name != "simple"
         )
 
+    def _resolve_cover_entity_id(self) -> str | None:
+        """Return this cover's entity_id from live state or the entity registry."""
+        if isinstance(self.entity_id, str) and self.entity_id:
+            return self.entity_id
+        target_hass = self.hass or self._hass
+        if (
+            target_hass is not None
+            and isinstance(getattr(target_hass, "data", None), Mapping)
+            and self.unique_id
+        ):
+            resolved = er.async_get(target_hass).async_get_entity_id(
+                "cover", DOMAIN, self.unique_id
+            )
+            if isinstance(resolved, str) and resolved:
+                return resolved
+        return None
+
+    def _shared_zigbee_timed_entity_ids(self, entry: Any) -> list[str]:
+        """Return timed cover entity_ids sharing this ZigBee product device."""
+        runtime = get_runtime_data(entry) if entry is not None else None
+        live_covers: list[MyHOMECover] = [self]
+        if runtime is not None:
+            for other in runtime.entities.get(PLATFORM, {}).values():
+                if (
+                    isinstance(other, MyHOMECover)
+                    and other is not self
+                    and other._zb_addr == self._zb_addr
+                ):
+                    live_covers.append(other)
+        timed_ids: list[str] = []
+        seen_uids: set[str] = set()
+        for cov in live_covers:
+            if cov.unique_id:
+                seen_uids.add(cov.unique_id)
+            if cov._supports_panel_calibration_link and (cid := cov._resolve_cover_entity_id()):
+                if cid not in timed_ids:
+                    timed_ids.append(cid)
+        target_hass = self.hass or self._hass
+        dev_entry = getattr(self, "device_entry", None)
+        dev_id = getattr(dev_entry, "id", None)
+        if (
+            target_hass is not None
+            and isinstance(dev_id, str)
+            and dev_id
+            and isinstance(getattr(target_hass, "data", None), Mapping)
+            and er.DATA_REGISTRY in target_hass.data
+        ):
+            mac = str(getattr(self._gateway_handler, "mac", "") or "")
+            for reg in er.async_entries_for_device(
+                er.async_get(target_hass), dev_id, include_disabled_entities=False
+            ):
+                if (
+                    reg.domain == "cover"
+                    and reg.platform == DOMAIN
+                    and reg.unique_id not in seen_uids
+                    and reg.entity_id not in timed_ids
+                ):
+                    _who, dev_key = parse_unique_id(reg.unique_id, mac)
+                    if not is_explicit_simple_cover(entry, dev_key) and not _is_stored_advanced_cover(
+                        entry, dev_key
+                    ):
+                        timed_ids.append(reg.entity_id)
+        return timed_ids
+
     def _panel_calibration_url(self) -> str | None:
         """Return the homeassistant:// deep-link to this cover's Calibration view, or None."""
-        if not self._supports_panel_calibration_link:
-            return None
         entry = getattr(self._gateway_handler, "config_entry", None)
         entry_id = getattr(entry, "entry_id", None)
         if not isinstance(entry_id, str) or not entry_id:
             return None
-        entity_id: str | None = self.entity_id if isinstance(self.entity_id, str) and self.entity_id else None
-        if entity_id is None:
-            target_hass = self.hass or self._hass
-            if (
-                target_hass is not None
-                and isinstance(getattr(target_hass, "data", None), Mapping)
-                and self.unique_id
-            ):
-                resolved = er.async_get(target_hass).async_get_entity_id(
-                    "cover", DOMAIN, self.unique_id
-                )
-                if isinstance(resolved, str) and resolved:
-                    entity_id = resolved
+        if self._zb_addr is not None:
+            timed_ids = self._shared_zigbee_timed_entity_ids(entry)
+            if len(timed_ids) > 1:
+                return panel_calibration_url(entry_id)
+            if len(timed_ids) == 1:
+                return panel_cover_calibration_url(entry_id, timed_ids[0])
+            return None
+        if not self._supports_panel_calibration_link:
+            return None
+        entity_id = self._resolve_cover_entity_id()
         if entity_id is None:
             return None
         return panel_cover_calibration_url(entry_id, entity_id)
@@ -3158,11 +3217,11 @@ class MyHOMECover(MyHOMEEntity, CoverEntity):
             await bind_cover(target_hass, self)
         self._restored_in_add = False
         await super().async_added_to_hass()
-        self._sync_device_configuration_url()
         entry = getattr(self._gateway_handler, "config_entry", None)
         runtime = get_runtime_data(entry) if entry is not None else None
         if runtime is not None:
             runtime.entities.setdefault(PLATFORM, {})[str(self._device_id)] = self
+        self._sync_device_configuration_url()
         if not self._has_been_removed and self._advanced and not self._restored_in_add:
             record = await self._async_last_restore_record()
             self._restore_last_run(record)

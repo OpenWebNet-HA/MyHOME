@@ -365,12 +365,12 @@ def prune_removed_cover_calibration_buttons(
     if not candidates:
         return 0
     formatted_macs: set[str] = set()
-    raw_prefixes: set[str] = set()
+    raw_macs: set[str] = set()
     for candidate in candidates:
-        raw_prefixes.add(f"{candidate}-".lower())
+        raw_macs.add(candidate.lower())
         formatted = normalize_gateway_mac(candidate) or dr.format_mac(candidate)
         formatted_macs.add(formatted.lower())
-        raw_prefixes.add(f"{formatted}-".lower())
+        raw_macs.add(formatted.lower())
 
     removed = 0
     empty_device_candidates: set[str] = set()
@@ -382,25 +382,19 @@ def prune_removed_cover_calibration_buttons(
         ):
             continue
         uid = reg_entry.unique_id
-        uid_lower = uid.lower()
-        after_mac = ""
-        for prefix in raw_prefixes:
-            if uid_lower.startswith(prefix):
-                after_mac = uid[len(prefix) :]
-                break
-        if not after_mac:
-            mac_prefix, sep, rest = uid.partition("-")
-            norm_prefix = normalize_gateway_mac(mac_prefix) or dr.format_mac(mac_prefix)
-            if sep and mac_prefix and norm_prefix.lower() in formatted_macs:
-                after_mac = rest
-        if not after_mac:
-            continue
-        is_gateway_btn = after_mac == "calibrate-all-covers"
-        is_cover_btn = (
-            after_mac.startswith("2-")
-            and after_mac.endswith("-calibrate")
-            and len(after_mac) > len("2--calibrate")
-        )
+        is_gateway_btn = False
+        is_cover_btn = False
+        if uid.endswith("-calibrate-all-covers"):
+            mac_part = uid[: -len("-calibrate-all-covers")]
+            if mac_part:
+                norm_mac = (normalize_gateway_mac(mac_part) or dr.format_mac(mac_part)).lower()
+                is_gateway_btn = mac_part.lower() in raw_macs or norm_mac in formatted_macs
+        elif uid.endswith("-calibrate"):
+            stem = uid[: -len("-calibrate")]
+            mac_part, sep, dev_part = stem.partition("-2-")
+            if sep and mac_part and dev_part:
+                norm_mac = (normalize_gateway_mac(mac_part) or dr.format_mac(mac_part)).lower()
+                is_cover_btn = mac_part.lower() in raw_macs or norm_mac in formatted_macs
         if is_gateway_btn or is_cover_btn:
             entity_registry.async_remove(reg_entry.entity_id)
             if is_cover_btn and reg_entry.device_id:

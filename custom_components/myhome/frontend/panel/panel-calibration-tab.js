@@ -2237,24 +2237,44 @@ export class CalibrationTab {
    */
   requestCover(entryId, entityId, { returnTo = null, replace = false } = {}) {
     if (this._mode.kind !== "list") return false;
+    const onReturn = typeof returnTo === "function" ? returnTo : null;
     if (this._page || this._assign) {
       if (!replace) return false;
       const inCurrentGateways = Boolean(this._context?.gateways?.some((entry) => entry.entry_id === entryId));
       if (!inCurrentGateways) {
-        this._pendingCover = { entryId, entityId, returnTo: typeof returnTo === "function" ? returnTo : null };
+        this._pendingCover = { entryId, entityId, returnTo: onReturn };
         return true;
       }
-      if (this._assign) return false;
       const key = JSON.stringify([entryId, entityId]);
-      if (this._page === key) return true;
+      if (this._page === key && !this._assign) {
+        this._coverReturn = onReturn;
+        return true;
+      }
       if (this._item(key)) {
-        this._coverReturn = typeof returnTo === "function" ? returnTo : null;
-        this._switchPage(key);
+        const wasAssign = Boolean(this._assign);
+        if (!this._page && this._assign?.opener) this._pageOpener = this._assign.opener;
+        this._assign = null;
+        this._coverReturn = onReturn;
+        if (this._page && key !== this._page) this._switchPage(key);
+        else if (wasAssign || !this._page) {
+          this._pageNotice = "";
+          this._travelEdit = null;
+          this._slatsEdit = null;
+          this._page = key;
+          this._pageView = { key, tab: "overview", check: null, fold: false };
+          this._renderView();
+          this._pageDialog?.querySelector(".cal-flow-box")?.focus({ preventScroll: true });
+        }
+        return true;
+      }
+      const row = this._rows.get(entryId);
+      if (!row || (!row.data && !row.error)) {
+        this._pendingCover = { entryId, entityId, returnTo: onReturn };
         return true;
       }
       return false;
     }
-    this._pendingCover = { entryId, entityId, returnTo: typeof returnTo === "function" ? returnTo : null };
+    this._pendingCover = { entryId, entityId, returnTo: onReturn };
     if (this._context) this._render();
     return true;
   }

@@ -24,6 +24,7 @@ from custom_components.myhome.migrate import (
     prune_removed_cover_calibration_buttons,
 )
 from custom_components.myhome.panel import (
+    panel_calibration_url,
     panel_cover_calibration_path,
     panel_cover_calibration_url,
     panel_gateway_path,
@@ -90,6 +91,10 @@ def test_panel_url_builders_format_and_encode_queries() -> None:
     """Panel helper functions emit exact relative paths and homeassistant:// deep-links."""
     assert panel_gateway_path("entry-1") == "/myhome?entry_id=entry-1"
     assert panel_gateway_url("entry-1") == "homeassistant://myhome?entry_id=entry-1"
+    assert (
+        panel_calibration_url("entry-1")
+        == "homeassistant://myhome?entry_id=entry-1&tab=calibration"
+    )
     assert (
         panel_cover_calibration_path("entry-1", "cover.cucina")
         == "/myhome?entry_id=entry-1&tab=calibration&cover=cover.cucina"
@@ -383,11 +388,14 @@ async def test_prune_removed_cover_calibration_buttons_edges_and_idempotency(
         name="Other Entry Cover 24",
     )
 
-    # Retired calibration buttons in various historical formats (including raw unformatted MAC, routed, 4-digit, disabled)
+    # Retired calibration buttons in various historical formats (colon, hyphen, raw, uppercase, routed, 4-digit, disabled)
     raw_mac = MAC.replace(":", "")
+    hyphen_mac = MAC.replace(":", "-")
     retired = [
         ent_reg.async_get_or_create("button", DOMAIN, f"{MAC}-calibrate-all-covers", config_entry=entry, device_id=gw_dev.id),
+        ent_reg.async_get_or_create("button", DOMAIN, f"{hyphen_mac}-calibrate-all-covers", config_entry=entry, device_id=gw_dev.id),
         ent_reg.async_get_or_create("button", DOMAIN, f"{MAC}-2-21-calibrate", config_entry=entry, device_id=active_cover_dev.id),
+        ent_reg.async_get_or_create("button", DOMAIN, f"{hyphen_mac}-2-26-calibrate", config_entry=entry),
         ent_reg.async_get_or_create("button", DOMAIN, f"{MAC}-2-22#4#02-calibrate", config_entry=entry),
         ent_reg.async_get_or_create("button", DOMAIN, f"{MAC.upper()}-2-0110-calibrate", config_entry=entry, disabled_by=er.RegistryEntryDisabler.USER),
         ent_reg.async_get_or_create("button", DOMAIN, f"{raw_mac}-2-23-calibrate", config_entry=entry, device_id=orphan_cover_dev.id),
@@ -400,6 +408,7 @@ async def test_prune_removed_cover_calibration_buttons_edges_and_idempotency(
         ent_reg.async_get_or_create("button", DOMAIN, f"{MAC}-18-11-enable", config_entry=entry),
         ent_reg.async_get_or_create("button", DOMAIN, f"{MAC}-16-1-seek-up", config_entry=entry),
         ent_reg.async_get_or_create("button", DOMAIN, f"{MAC}-2--calibrate", config_entry=entry),
+        ent_reg.async_get_or_create("button", DOMAIN, "-calibrate-all-covers", config_entry=entry),
         ent_reg.async_get_or_create("button", DOMAIN, "ff:ff:ff:ff:ff:ff-2-21-calibrate", config_entry=entry),
         ent_reg.async_get_or_create("cover", DOMAIN, f"{MAC}-2-21", config_entry=entry, device_id=active_cover_dev.id),
         ent_reg.async_get_or_create("button", "other_integration", f"{MAC}-2-21-calibrate", config_entry=entry),
@@ -428,10 +437,94 @@ async def test_prune_removed_cover_calibration_buttons_edges_and_idempotency(
     with patch("custom_components.myhome.migrate.er.async_get", return_value=SimpleNamespace(entities=None)):
         assert prune_removed_cover_calibration_buttons(hass, entry) == 0
 
-    # Invoked via migrate_entry_and_registries too
+    # Invoked via migrate_entry_and_registries too (including 8-octet OpenZigBee EUI-64 hyphenated & raw formats)
     legacy_again = ent_reg.async_get_or_create("button", DOMAIN, f"{MAC}-2-29-calibrate", config_entry=entry)
     migrate_entry_and_registries(hass, entry, {})
     assert ent_reg.async_get(legacy_again.entity_id) is None
+
+    eui64_colon = "00:03:50:00:00:01:02:aa"
+    eui64_entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: eui64_colon}, unique_id=eui64_colon)
+    eui64_entry.add_to_hass(hass)
+    eui_hyphen = ent_reg.async_get_or_create(
+        "button", DOMAIN, "00-03-50-00-00-01-02-AA-2-700090101#9-calibrate", config_entry=eui64_entry
+    )
+    eui_raw = ent_reg.async_get_or_create(
+        "button", DOMAIN, "00035000000102aa-2-700090102#9-calibrate", config_entry=eui64_entry
+    )
+    eui_all = ent_reg.async_get_or_create(
+        "button", DOMAIN, "00-03-50-00-00-01-02-aa-calibrate-all-covers", config_entry=eui64_entry
+    )
+    assert prune_removed_cover_calibration_buttons(hass, eui64_entry) == 3
+    assert ent_reg.async_get(eui_hyphen.entity_id) is None
+    assert ent_reg.async_get(eui_raw.entity_id) is None
+    assert ent_reg.async_get(eui_all.entity_id) is None
+
+
+async def test_multi_unit_openzigbee_shutter_device_configuration_url(
+    hass: HomeAssistant,
+) -> None:
+    """Multi-unit OpenZigBee shutter devices link to tab=calibration when >1 timed unit exists and preserve 1 timed unit when a sibling is non-timed."""
+    eui64 = "00:03:50:00:00:01:02:bb"
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_MAC: eui64}, unique_id=eui64)
+    entry.add_to_hass(hass)
+    dev_reg = dr.async_get(hass)
+    ent_reg = er.async_get(hass)
+
+    gw = _make_gateway(entry, mac=eui64, via_device_id=None)
+    gw.is_zigbee_address_family = True
+    gw.address_family = "zigbee"
+    gw.zigbee_inventory = None
+
+    runtime = MyHOMERuntimeData(gateway=gw)
+    entry.runtime_data = runtime
+
+    zb_dev = dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, f"{eui64}-zigbee-7000802")},
+        name="ZigBee 7000802",
+    )
+    u1_reg = ent_reg.async_get_or_create(
+        "cover", DOMAIN, f"{eui64}-2-700080201#9", suggested_object_id="zb_shutter_u1", config_entry=entry, device_id=zb_dev.id
+    )
+    u2_reg = ent_reg.async_get_or_create(
+        "cover", DOMAIN, f"{eui64}-2-700080202#9", suggested_object_id="zb_shutter_u2", config_entry=entry, device_id=zb_dev.id
+    )
+
+    c1 = _make_cover(hass, gw, device_id="700080201#9", where="700080201#9", name="ZigBee 7000802")
+    c1.hass = hass
+    c1.entity_id = u1_reg.entity_id
+    c1.device_entry = zb_dev
+    runtime.entities["cover"] = {"700080201#9": c1}
+    # Before Unit 2 loads, entity_registry already shows 2 registered non-simple/non-advanced units -> tab=calibration
+    c1._sync_device_configuration_url()
+    assert dev_reg.async_get(zb_dev.id).configuration_url == panel_calibration_url(entry.entry_id)
+
+    # Both live timed units -> stays tab=calibration (never silently overwrites Unit 1 with Unit 2)
+    c2 = _make_cover(hass, gw, device_id="700080202#9", where="700080202#9", name="ZigBee 7000802")
+    c2.hass = hass
+    c2.entity_id = u2_reg.entity_id
+    c2.device_entry = zb_dev
+    runtime.entities["cover"]["700080202#9"] = c2
+    c2._sync_device_configuration_url()
+    assert dev_reg.async_get(zb_dev.id).configuration_url == panel_calibration_url(entry.entry_id)
+
+    # Unit 2 configured as explicit strategy: simple -> narrows to sole timed Unit 1 (never wipes to None!)
+    c2_simple = _make_cover(
+        hass, gw, device_id="700080202#9", where="700080202#9", name="ZigBee 7000802", strategy_name="simple"
+    )
+    c2_simple.hass = hass
+    c2_simple.entity_id = u2_reg.entity_id
+    c2_simple.device_entry = zb_dev
+    runtime.entities["cover"]["700080202#9"] = c2_simple
+    c2_simple._sync_device_configuration_url()
+    assert dev_reg.async_get(zb_dev.id).configuration_url == panel_cover_calibration_url(
+        entry.entry_id, u1_reg.entity_id
+    )
+
+    # Promoting the remaining Unit 1 to Dimension 10 -> 0 timed units left -> clears to None
+    c1._advanced = True
+    c1._finish_handle_event(promoted=True)
+    assert dev_reg.async_get(zb_dev.id).configuration_url is None
 
 
 async def test_repairs_cutoff_flows_deep_link_to_cover_and_fallback_when_entity_id_missing(
