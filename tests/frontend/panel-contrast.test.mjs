@@ -75,15 +75,18 @@ function resolveColor(expr, vars, backdrop = null) {
 
 const pointerCascadeCss = cascadeCss.replace(block("@media (hover: none)", cascadeCss), "");
 
+const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 /** Resolve the winning CSS property value when `element` is hovered under `@media (hover: hover)`. */
 function hoverWinner(element, property, css = pointerCascadeCss) {
   element.setAttribute("data-sim-hover", "");
   try {
     let best = null;
     let order = 0;
+    const declaration = new RegExp(`(?:^|;)\\s*${escapeRegExp(property)}\\s*:\\s*([^;]+)`);
     for (const [, selectors, body] of css.matchAll(/(?<=^|[{}])\s*([^{}@]+?)\s*\{([^{}]*)\}/g)) {
       order += 1;
-      const value = body.match(new RegExp(`(?:^|;)\\s*${property.replace(/[-]/g, "\\-")}\\s*:\\s*([^;]+)`))?.[1]?.trim();
+      const value = body.match(declaration)?.[1]?.trim();
       if (!value) continue;
       for (const selector of topLevel(selectors)) {
         const matchable = selector.replace(/:hover\b/g, "[data-sim-hover]");
@@ -110,7 +113,7 @@ function findTopLevelComma(text) {
 }
 
 function extractCssVar(cssText, name) {
-  const m = cssText.match(new RegExp(`${name.replace(/[-]/g, "\\-")}\\s*:\\s*([^;]+);`));
+  const m = cssText.match(new RegExp(`${escapeRegExp(name)}\\s*:\\s*([^;]+);`));
   assert.ok(m, `Expected CSS variable ${name}`);
   return m[1].trim();
 }
@@ -118,7 +121,7 @@ function extractCssVar(cssText, name) {
 function extractRuleProp(cssText, selectorRegex, prop) {
   const m = cssText.match(new RegExp(`(?:^|\\n)\\s*${selectorRegex}\\s*\\{([^}]*)\\}`));
   assert.ok(m, `Expected rule matching ${selectorRegex}`);
-  const p = m[1].match(new RegExp(`(?:^|;)\\s*${prop}\\s*:\\s*([^;]+)`));
+  const p = m[1].match(new RegExp(`(?:^|;)\\s*${escapeRegExp(prop)}\\s*:\\s*([^;]+)`));
   assert.ok(p, `Expected ${prop} in rule matching ${selectorRegex}`);
   return p[1].trim();
 }
