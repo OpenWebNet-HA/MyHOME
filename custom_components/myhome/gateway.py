@@ -1830,6 +1830,9 @@ class MyHOMEGatewayHandler(GatewayTopologyMixin, GatewayIdentityMixin):
                 AVAILABILITY_GRACE,
                 self._mark_unavailable,
             )
+        on_ssdp_disconnect = getattr(self, "_on_ssdp_host_recovery_disconnect", None)
+        if not self._auth_refused and callable(on_ssdp_disconnect):
+            on_ssdp_disconnect()
 
     @callback
     def _on_event_inband_reconnect(self) -> None:
