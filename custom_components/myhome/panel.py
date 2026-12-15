@@ -70,6 +70,12 @@ def panel_gateway_url(entry_id: str) -> str:
     return f"homeassistant://{PANEL_URL}?{urlencode({'entry_id': entry_id})}"
 
 
+def panel_calibration_url(entry_id: str) -> str:
+    """Return the homeassistant:// configuration_url for a gateway's Calibration tab."""
+    query = urlencode({"entry_id": entry_id, "tab": "calibration"})
+    return f"homeassistant://{PANEL_URL}?{query}"
+
+
 def panel_cover_calibration_path(entry_id: str, cover_entity_id: str) -> str:
     """Return the relative MyHOME panel path for one cover's Calibration view."""
     query = urlencode({"entry_id": entry_id, "tab": "calibration", "cover": cover_entity_id})

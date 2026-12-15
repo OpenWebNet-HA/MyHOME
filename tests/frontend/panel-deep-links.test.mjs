@@ -254,17 +254,151 @@ test("Warm location-changed switches open card to another cover on the same gate
   assert.equal(openCard(root), null);
 });
 
-test("Closing a deep-linked cover card is not undone by subsequent inventory refreshes", async () => {
+test("Closing a deep-linked cover card is not undone by refreshes and strips cover param so browser reload stays on Calibration list", async () => {
   const { panel, root } = await mountAt("/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
   assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
 
   root.querySelector(".cal-page-close").click();
-  await tick(6);
+  await tick(8);
   assert.equal(openCard(root), null);
+  assert.equal(window.location.search, "?entry_id=one&tab=calibration");
 
   await panel._refresh();
   await tick(6);
   assert.equal(openCard(root), null);
+
+  // Re-visiting the exact same cover deep-link after closing re-opens the card cleanly
+  window.history.pushState(null, "", "/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  await tick(8);
+  assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+});
+
+test("Cached panel element re-attached after navigating away re-applies cover and gateway deep-links", async () => {
+  const { panel, root } = await mountAt("/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+  assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+
+  // Leave panel to a HA device page (HA's router detaches and caches <myhome-panel>)
+  window.history.pushState(null, "", "/config/devices/device/dev-cover-1");
+  window.dispatchEvent(new Event("location-changed"));
+  panel.remove();
+  await tick(6);
+
+  // Click Visit on the exact same cover again -> HA re-attaches cached panel
+  window.history.pushState(null, "", "/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+  document.body.append(panel);
+  await tick(8);
+  assert.equal(openCard(root)?.dataset.entity, "cover.cucina");
+
+  // Leave again and click Gateway Visit (/myhome?entry_id=one) -> opens gateway overview (devices), not calibration
+  window.history.pushState(null, "", "/config/devices/device/gw-one");
+  window.dispatchEvent(new Event("location-changed"));
+  panel.remove();
+  await tick(6);
+
+  window.history.pushState(null, "", "/myhome?entry_id=one");
+  document.body.append(panel);
+  await tick(8);
+  assert.equal(panel._view, "entities");
+  assert.equal(panel._coverView, "devices");
+  assert.equal(openCard(root), null);
+});
+
+test("Warm location-changed to gateway overview leaves manual Calibration or Bus Monitor, and respects active wizard _beforeLeave guard", async () => {
+  const { panel, root } = await mountAt("/myhome?entry_id=one");
+
+  // 1. Manually switch to Calibration tab (no tab= in URL), then click Gateway two overview link -> opens devices overview
+  root.querySelector('[data-action="cover-view"][data-id="calibration"]').click();
+  await tick(6);
+  assert.equal(panel._coverView, "calibration");
+
+  window.history.pushState(null, "", "/myhome?entry_id=two");
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  await tick(6);
+  assert.equal(panel._entryId, "two");
+  assert.equal(panel._view, "entities");
+  assert.equal(panel._coverView, "devices");
+
+  // 2. Switch to Bus Monitor on gateway two, then click Gateway two overview link (same URL) -> returns to entities/devices
+  root.querySelector('[data-view="bus"]').click();
+  await tick(4);
+  assert.equal(panel._view, "bus");
+
+  window.history.pushState(null, "", "/myhome?entry_id=two");
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  await tick(4);
+  assert.equal(panel._view, "entities");
+  assert.equal(panel._coverView, "devices");
+
+  // 3. Active calibration wizard guard protects against warm location-changed
+  window.history.pushState(null, "", "/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  await tick(8);
+  let resolveGuard;
+  let guardCalls = 0;
+  panel._beforeLeave = () => {
+    guardCalls += 1;
+    return new Promise((resolve) => { resolveGuard = resolve; });
+  };
+  window.history.pushState(null, "", "/myhome?entry_id=two");
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  assert.equal(guardCalls, 1);
+  assert.equal(panel._entryId, "one");
+  assert.equal(panel._coverView, "calibration");
+  assert.equal(window.location.search, "?entry_id=one&tab=calibration&cover=cover.cucina");
+
+  // Decline -> stays on gateway one Calibration
+  resolveGuard(false);
+  await tick(4);
+  assert.equal(panel._entryId, "one");
+  assert.equal(panel._coverView, "calibration");
+
+  // Try again and accept -> proceeds to gateway two overview
+  window.history.pushState(null, "", "/myhome?entry_id=two");
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  assert.equal(guardCalls, 2);
+  resolveGuard(true);
+  await tick(6);
+  assert.equal(panel._entryId, "two");
+  assert.equal(panel._coverView, "devices");
+  panel._beforeLeave = null;
+});
+
+test("Omitted entry_id deep-link switching gateways removes previous Bus Monitor, select-who strips deep-link params, and replace handles open Assign sheet", async () => {
+  const { panel, root } = await mountAt("/myhome");
+  root.querySelector('[data-view="bus"]').click();
+  await tick(4);
+  assert.ok(root.querySelector("myhome-panel-bus-monitor"));
+
+  // Omitted entry_id cover on gateway two must tear down gateway one's bus monitor
+  window.history.pushState(null, "", "/myhome?tab=calibration&cover=cover.garage");
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  await tick(8);
+  assert.equal(panel._entryId, "two");
+  assert.equal(root.querySelector("myhome-panel-bus-monitor"), null);
+  assert.equal(openCard(root)?.dataset.entity, "cover.garage");
+
+  // Switching WHO category clears tab & cover params
+  root.querySelector('[data-action="select-who"][data-who="all"]').click();
+  await tick(4);
+  assert.equal(new URL(window.location.href).searchParams.get("tab"), null);
+  assert.equal(new URL(window.location.href).searchParams.get("cover"), null);
+
+  // Same-gateway replace while "Assign profile" (_assign) is open replaces it cleanly
+  window.history.pushState(null, "", "/myhome?entry_id=one&tab=calibration&cover=cover.cucina");
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  await tick(8);
+  const assignBtn = root.querySelector('[data-action="cal-tab-assign"]');
+  assert.ok(assignBtn);
+  assignBtn.click();
+  await tick(4);
+  assert.ok(root.querySelector(".cal-assign-page"));
+
+  window.history.pushState(null, "", "/myhome?entry_id=one&tab=calibration&cover=cover.salotto");
+  window.dispatchEvent(new CustomEvent("location-changed"));
+  await tick(6);
+  assert.equal(root.querySelector(".cal-assign-page"), null);
+  assert.equal(openCard(root)?.dataset.entity, "cover.salotto");
 });
 
 test("Switching tabs or gateways clears tab/cover deep-link query params on panel URLs only", async () => {

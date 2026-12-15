@@ -77,7 +77,8 @@ expose `homeassistant://myhome?entry_id=<config entry ID>` as their Home Assista
 devices and cutoff Repair dialogs deep-link directly to
 `homeassistant://myhome?entry_id=<config entry ID>&tab=calibration&cover=<entity_id>`
 (or `/myhome?entry_id=...&tab=calibration&cover=...`), opening straight into that
-cover's **Calibration** view. **Gateway settings** in
+cover's **Calibration** view (multi-unit OpenZigBee shutter devices with multiple
+timed units link to `homeassistant://myhome?entry_id=<config entry ID>&tab=calibration`). **Gateway settings** in
 the same Configure menu retains the existing connection and decoder Options Flow.
 
 The **MyHOME** sidebar shortcut is shown by default for compatibility. The panel
