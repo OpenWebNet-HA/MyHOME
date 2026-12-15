@@ -887,6 +887,47 @@ async def test_sync_time_sends_dim0_and_dim1_on_l4686sdk(
     assert sent[1].startswith("*#13**#1*")
 
 
+def test_record_gateway_trace_should_query_who13_time_fail_closed() -> None:
+    """record_gateway_trace._should_query_who13_time fails closed on unknown/L4686SDK and honors live *15*27##."""
+    from scripts.record_gateway_trace import _should_query_who13_time
+
+    # Fail-closed when model is generic/unknown and *#13**15## returned no frames (e.g., L4686SDK ACK timeout)
+    assert _should_query_who13_time("Generic", []) is False
+    assert _should_query_who13_time("", []) is False
+    assert _should_query_who13_time("unknown", []) is False
+    assert _should_query_who13_time("Generic", ["*#13**15*27##"]) is False
+    assert _should_query_who13_time("Generic", ["*#13*0*15*27##"]) is False
+
+    # Confirmed live non-27 model code allows *#13**0## even with --model Generic
+    assert _should_query_who13_time("Generic", ["*#13**15*2##"]) is True
+
+    # Known non-L4686SDK model allows *#13**0## when empty, unless live *15*27## overrides wrong --model
+    assert _should_query_who13_time("MH200N", []) is True
+    assert _should_query_who13_time("F455", []) is True
+    assert _should_query_who13_time("MH200N", ["*#13**15*27##"]) is False
+    assert _should_query_who13_time("MH200N", ["*#13**15*2##", "*#13**15*27##"]) is False
+
+    # Every canonical L4686SDK alias is blocked unconditionally
+    for alias in (
+        "L4686SDK",
+        "4686SDK",
+        "L4686USB",
+        "L4686/USB",
+        "NT4686SDK",
+        "L4686-SDK",
+        "BTicino L4686SDK",
+        "Legrand 088230",
+        "3559",
+        "03559",
+        "003559",
+        "N4686SDK",
+        "0 882 30",
+        "0 035 59",
+    ):
+        assert _should_query_who13_time(alias, []) is False, alias
+        assert _should_query_who13_time(alias, ["*#13**15*2##"]) is False, alias
+
+
 async def test_newline_after_frame(hass, sending_gateway):
     # Deliberately invalid service input: published frame (test_services.py:777) plus a pasted newline.
     with pytest.raises(ServiceValidationError) as exc:

@@ -10,7 +10,7 @@ guards, and non-blocking caution notices across all transmit paths:
 - ``CommandWorkerPool`` pre-wire defense-in-depth ([gateway_sessions.py])
 
 All crash rules are empirically verified against the ``own-firmware-oracle``
-13-gateway QEMU fleet (``origin/main`` + ``origin/pr/92`` boundary sweep).
+16-gateway emulated fleet (13 Linux QEMU + 3 bare-metal; ``origin/main`` + ``origin/pr/92`` boundary sweep).
 """
 from __future__ import annotations
 

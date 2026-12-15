@@ -7,11 +7,15 @@ thermoregulation, clock, diagnostics), captures on-wire bus traffic, anonymizes
 credentials, and generates a ready-to-commit CI replay fixture in tests/fixtures/plants/.
 """
 
+from __future__ import annotations
+
 import argparse
 import asyncio
 import json
+import re
 import shutil
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 # Ensure repo root and custom_components are in sys.path
@@ -31,6 +35,40 @@ except ImportError:
     sys.exit(1)
 
 from custom_components.myhome.bus_monitor import BusMonitor  # noqa: E402
+from custom_components.myhome.gateway import (  # noqa: E402
+    KNOWN_GATEWAY_MODELS,
+    _resolve_model_key,
+)
+
+_WHO13_DIM15_MODEL_RE = re.compile(r"^\*#0*13\*(?:0*)?\*15\*([0-9]+)##$", re.ASCII)
+
+
+def _should_query_who13_time(model: str, rx_frames: Sequence[str]) -> bool:
+    """Return True only when the gateway is confirmed to be a non-L4686SDK model.
+
+    L4686SDK (device type 27 / 3559 / 088230, fw 012001) ignores the '#' write
+    flag on ``*#13**0##`` and broadcasts 00:00:00 onto the SCS bus. Worse, it
+    answers ``*#13**15##`` with ``*#13**15*27##`` and no trailing ``*#*1##``
+    ACK, so ``OWNCommandSession.send()`` can time out with ``rx_frames == []``.
+    Fail closed (matching ``myhome.sweep_bus``) unless either a live
+    ``*#13**15*<code>##`` reply confirms ``code != 27`` or ``--model`` resolves
+    to a known non-L4686SDK gateway model.
+    """
+    resolved = _resolve_model_key(model)
+    if resolved == "L4686SDK":
+        return False
+
+    confirmed_non_l4686sdk = False
+    for raw_str in rx_frames:
+        match = _WHO13_DIM15_MODEL_RE.fullmatch(raw_str.strip())
+        if match is not None:
+            if int(match.group(1)) == 27:
+                return False
+            confirmed_non_l4686sdk = True
+
+    if confirmed_non_l4686sdk:
+        return True
+    return resolved in KNOWN_GATEWAY_MODELS
 
 
 def parse_args() -> argparse.Namespace:
@@ -138,11 +176,10 @@ async def capture_trace(args: argparse.Namespace) -> None:
             sys.exit(1)
         print("      [Connected] Command session established.")
 
-        # Query device type (*#13**15##) BEFORE clock (*#13**0##) so L4686SDK
-        # (device type 27 / 3559 / 088230) never receives *#13**0##, which ignores
-        # the '#' write flag and broadcasts 00:00:00 onto the SCS bus.
-        l4686sdk_aliases = {"L4686SDK", "N4686SDK", "3559", "03559", "003559", "088230"}
-        detected_l4686sdk = args.model.strip().upper().replace(" ", "") in l4686sdk_aliases
+        # Query device type (*#13**15##) BEFORE clock (*#13**0##) and fail
+        # closed so L4686SDK (device type 27 / 3559 / 088230) never receives
+        # *#13**0##, even if *#13**15## times out with no trailing *#*1## ACK.
+        dim15_rx_frames: list[str] = []
         dispatched = 0
 
         async def _dispatch_query(query: str) -> list[str]:
@@ -166,13 +203,12 @@ async def capture_trace(args: argparse.Namespace) -> None:
             "*#13**16##",  # Gateway firmware version
         ):
             rx_frames = await _dispatch_query(query)
-            if query == "*#13**15##" and any(
-                raw_str.endswith("*15*27##") for raw_str in rx_frames
-            ):
-                detected_l4686sdk = True
+            if query == "*#13**15##":
+                dim15_rx_frames = rx_frames
 
+        query_who13_time = _should_query_who13_time(args.model, dim15_rx_frames)
         sweep_queries = [
-            *([] if detected_l4686sdk else ["*#13**0##"]),  # Gateway real-time clock (unsafe on L4686SDK)
+            *(["*#13**0##"] if query_who13_time else []),  # Gateway real-time clock (fail-closed for L4686SDK/unknown)
             "*#1*0##",     # All lighting & switch actuators
             "*#2*0##",     # All cover actuators
             "*#4*0##",     # Thermoregulation master status
