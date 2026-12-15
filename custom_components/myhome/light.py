@@ -418,7 +418,9 @@ async def async_setup_entry(
             if valid_iface:
                 sensor_addr = Address(address.where, iface)
                 foreign.mark_sensor(sensor_addr)
-                if not foreign.is_configured_light(sensor_addr):
+                if not foreign.is_configured_light(
+                    sensor_addr
+                ) and not _is_zigbee_inventory_unenriched(gateway, sensor_addr.where):
                     known.discard(sensor_addr.key)
                     known.discard(address.key)
             return True

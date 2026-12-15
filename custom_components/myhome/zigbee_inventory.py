@@ -1144,7 +1144,7 @@ class ZigbeeInventoryManager:
         if isinstance(platforms, dict):
             self.seed_configured_platforms(platforms)
             hass = getattr(self.handler, "hass", None)
-            if who in (1, 2) and isinstance(hass, HomeAssistant):
+            if unit != "00" and who in (1, 2) and isinstance(hass, HomeAssistant):
                 async_dispatcher_send(
                     hass,
                     f"myhome_reconfigure_{self.handler.mac}",
@@ -1158,7 +1158,7 @@ class ZigbeeInventoryManager:
         if prev_unit != new_unit or not was_reachable:
             self._schedule_save()
             self._notify_availability()
-        if prev_unit is None and who in (1, 2):
+        if prev_unit is None and unit != "00" and who in (1, 2):
             self._enqueue_unit_poll(who, zb_where)
         if cur_scan_id is not None:
             with contextlib.suppress(AttributeError, TypeError):
@@ -1254,16 +1254,32 @@ class ZigbeeInventoryManager:
                     return
                 now_iso = dt_util.utcnow().isoformat()
                 known_idx = existing.get("index") if existing is not None else None
-                if isinstance(known_idx, int) and not isinstance(known_idx, bool):
+                if (
+                    existing is not None
+                    and isinstance(known_idx, int)
+                    and not isinstance(known_idx, bool)
+                ):
                     info_outcome = await self._send_lowest_tier(
                         OWNGatewayCommand.get_product_info(known_idx),
                         timeout=PRODUCT_INFO_TIMEOUT,
                     )
+                    resp_addrs: set[str] = set()
                     if info_outcome.responses:
                         self._ingest_dim66_frames(
                             known_idx, info_outcome.responses, now_iso, op_epoch=eff_epoch
                         )
-                    return
+                        for ev in info_outcome.responses:
+                            if (
+                                isinstance(ev, OWNGatewayEvent)
+                                and getattr(ev, "dimension", None) == 66
+                            ):
+                                resp_addr = self._extract_zigbee_addr(ev)
+                                if resp_addr:
+                                    resp_addrs.add(resp_addr)
+                    if resp_addrs and addr not in resp_addrs:
+                        existing["index"] = None
+                    else:
+                        return
 
                 old_count = _safe_nonneg_int(self._data.get("product_count"), 0)
                 count_outcome = await self._send_lowest_tier(

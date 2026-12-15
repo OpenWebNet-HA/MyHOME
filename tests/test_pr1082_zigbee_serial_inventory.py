@@ -239,7 +239,7 @@ async def test_h1_unknown_dev_id_not_classified_or_pruned_as_non_actuator(
     # dev_id=266 (700088801#9) are rejected by both route_foreign() and accept()
     non_act_on = OWNMessage.parse("*1*1*700088801#9##", gateway=Legrand3578Profile())
     assert isinstance(non_act_on, OWNLightingEvent)
-    async_dispatcher_send(hass, f"myhome_light_event_{EUI64_MAC}", non_act_on)
+    async_dispatcher_send(hass, f"myhome_message_{EUI64_MAC}", non_act_on)
     entry.runtime_data.platforms["light"]["700088801#9"] = {}
     async_dispatcher_send(hass, f"myhome_reconfigure_{EUI64_MAC}")
     await hass.async_block_till_done()
@@ -289,9 +289,34 @@ async def test_h2_combo_motion_light_survives_early_motion_and_cold_start(
 
     # Cold-start light MUST NOT be ghost-pruned before DIM 66 runs!
     assert ent_reg.async_get(cold_light_row.entity_id) is not None
-    assert any(
-        isinstance(e, MyHOMELight) and e.unique_id == f"{EUI64_MAC}-1-700050101#9"
-        for e in added_lights
+    assert (
+        sum(
+            1
+            for e in added_lights
+            if isinstance(e, MyHOMELight) and e.unique_id == f"{EUI64_MAC}-1-700050101#9"
+        )
+        == 1
+    )
+
+    # Cold-start early WHAT 34 motion frame on 700050101#9 BEFORE DIM 66 MUST NOT evict
+    # the restored light from PlatformDiscovery.known (preventing duplicate entity on DIM 66).
+    cold_motion = OWNMessage.parse("*1*34*700050101#9##", gateway=Legrand3578Profile())
+    assert isinstance(cold_motion, OWNLightingEvent)
+    async_dispatcher_send(hass, f"myhome_message_{EUI64_MAC}", cold_motion)
+    await hass.async_block_till_done()
+    mgr._ingest_dim66_frames(
+        0, [_dim66("7000501", "01", 0, 259)], "2026-12-15T12:00:00+00:00"
+    )
+    mgr.seed_configured_platforms(entry.runtime_data.platforms)
+    async_dispatcher_send(hass, f"myhome_reconfigure_{EUI64_MAC}")
+    await hass.async_block_till_done()
+    assert (
+        sum(
+            1
+            for e in added_lights
+            if isinstance(e, MyHOMELight) and e.unique_id == f"{EUI64_MAC}-1-700050101#9"
+        )
+        == 1
     )
 
     # 2. Early WHAT 34 (motion) & WHAT 32 (toggle) arrive for a second combo actuator
@@ -300,13 +325,13 @@ async def test_h2_combo_motion_light_survives_early_motion_and_cold_start(
     toggle_msg = OWNMessage.parse("*1*32*700050301#9##", gateway=Legrand3578Profile())
     assert isinstance(motion_msg, OWNLightingEvent)
     assert isinstance(toggle_msg, OWNLightingEvent)
-    async_dispatcher_send(hass, f"myhome_light_event_{EUI64_MAC}", motion_msg)
-    async_dispatcher_send(hass, f"myhome_light_event_{EUI64_MAC}", toggle_msg)
+    async_dispatcher_send(hass, f"myhome_message_{EUI64_MAC}", motion_msg)
+    async_dispatcher_send(hass, f"myhome_message_{EUI64_MAC}", toggle_msg)
     await hass.async_block_till_done()
 
     # Now DIM 66 arrives and identifies 700050301#9 as DEV_ID 269 (combo switch+motion)!
     mgr._ingest_dim66_frames(
-        0, [_dim66("7000503", "01", 0, 269)], "2026-12-15T12:00:00+00:00"
+        1, [_dim66("7000503", "01", 1, 269)], "2026-12-15T12:00:00+00:00"
     )
     assert _is_zigbee_motion_detector(handler, "700050301#9") is False
 
@@ -315,20 +340,44 @@ async def test_h2_combo_motion_light_survives_early_motion_and_cold_start(
     async_dispatcher_send(hass, f"myhome_reconfigure_{EUI64_MAC}")
     await hass.async_block_till_done()
 
-    assert any(
-        isinstance(e, MyHOMELight) and e.unique_id == f"{EUI64_MAC}-1-700050301#9"
-        for e in added_lights
+    assert (
+        sum(
+            1
+            for e in added_lights
+            if isinstance(e, MyHOMELight) and e.unique_id == f"{EUI64_MAC}-1-700050301#9"
+        )
+        == 1
     )
 
     # Subsequent WHAT 32 toggle on DEV_ID 269 does NOT mark sensor or discard the light!
-    async_dispatcher_send(hass, f"myhome_light_event_{EUI64_MAC}", toggle_msg)
+    async_dispatcher_send(hass, f"myhome_message_{EUI64_MAC}", toggle_msg)
+    async_dispatcher_send(hass, f"myhome_reconfigure_{EUI64_MAC}")
     await hass.async_block_till_done()
+    assert (
+        sum(
+            1
+            for e in added_lights
+            if isinstance(e, MyHOMELight) and e.unique_id == f"{EUI64_MAC}-1-700050301#9"
+        )
+        == 1
+    )
 
-    # Contrast: pure motion detector DEV_ID 268 IS still blocked by light.py on WHAT 32.
+    # Contrast: pure motion detector DEV_ID 268 IS still blocked by light.py on WHAT 32 & WHAT 1.
     mgr._ingest_dim66_frames(
-        1, [_dim66("7000502", "01", 1, 268)], "2026-12-15T12:00:00+00:00"
+        2, [_dim66("7000502", "01", 2, 268)], "2026-12-15T12:00:00+00:00"
     )
     assert _is_zigbee_motion_detector(handler, "700050201#9") is True
+    pure_toggle = OWNMessage.parse("*1*32*700050201#9##", gateway=Legrand3578Profile())
+    pure_on = OWNMessage.parse("*1*1*700050201#9##", gateway=Legrand3578Profile())
+    assert isinstance(pure_toggle, OWNLightingEvent)
+    assert isinstance(pure_on, OWNLightingEvent)
+    async_dispatcher_send(hass, f"myhome_message_{EUI64_MAC}", pure_toggle)
+    async_dispatcher_send(hass, f"myhome_message_{EUI64_MAC}", pure_on)
+    await hass.async_block_till_done()
+    assert not any(
+        isinstance(e, MyHOMELight) and e.unique_id == f"{EUI64_MAC}-1-700050201#9"
+        for e in added_lights
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -560,24 +609,58 @@ async def test_m3_joined_node_discovery_serialized_and_deduplicated(
     mgr._send_lowest_tier = _fake_send  # type: ignore[method-assign]
 
     # Launch two concurrent _async_discover_joined_node tasks (simulating burst before lock).
+    sup_sched_calls = 0
+    orig_sched_sup = mgr._schedule_supervisor_restore
+
+    def _spy_sched_sup() -> None:
+        nonlocal sup_sched_calls
+        sup_sched_calls += 1
+        orig_sched_sup()
+
+    mgr._schedule_supervisor_restore = _spy_sched_sup  # type: ignore[method-assign]
     t1 = asyncio.create_task(mgr._async_discover_joined_node("7001002"))
     await asyncio.wait_for(first_scan_entered.wait(), timeout=1.0)
-    # While t1 holds _scan_lock, t2 waits on _scan_lock; t1 enriches 7001001 AND 7001002!
+    # While t1 holds _scan_lock, t2 waits on _scan_lock AND a mid-scan join for 7001009 queues
+    # into _pending_join_addrs + _pending_supervisor_restore for post-lock drain!
+    mgr._handle_zigbee_join("7001009")
+    assert "7001009" in mgr._pending_join_addrs
+    assert mgr._pending_supervisor_restore is True
     t2 = asyncio.create_task(mgr._async_discover_joined_node("7001001"))
     await asyncio.sleep(0)
     release_first_scan.set()
     await asyncio.gather(t1, t2)
+    # Drain background task spawned for queued 7001009 join and cancel debounce timer
+    await hass.async_block_till_done()
+    mgr.cancel()
+    await hass.async_block_till_done()
 
-    # t2 saw 7001001 already enriched inside _scan_lock -> ZERO duplicate DIM 67 / DIM 66 calls!
-    assert dim67_calls == 1
-    assert dim66_calls == [0, 1]
+    # t2 saw 7001001 already enriched inside _scan_lock; queued join & supervisor restore drained!
+    assert "7001009" not in mgr._pending_join_addrs
+    assert mgr._pending_supervisor_restore is False
+    assert sup_sched_calls == 1
+    assert dim66_calls[:2] == [0, 1]
 
-    # Known-index fast path: product exists with index=1 but empty units -> queries ONLY index 1!
+    # Reset dim67/dim66 counters after queued-join drain to test known-index fast path & shift self-heal
+    dim67_calls = 0
+    dim66_calls.clear()
     mgr._data["products"]["7001002"]["units"] = {}
+    mgr._data["products"]["7001002"]["index"] = 1
+    await mgr._async_discover_joined_node("7001002")
+    assert dim67_calls == 0  # NO DIM 67 needed!
+    assert dim66_calls == [1]
+    assert "01" in mgr._data["products"]["7001002"]["units"]
+
+    # Self-healing shifted known_idx: cached index=0 now returns 7001001 instead of 7001002 ->
+    # clears stale index=None and falls through to DIM 67 + tail/fallback loop to find index=1!
+    mgr._data["products"]["7001002"]["units"] = {}
+    mgr._data["products"]["7001002"]["index"] = 0
+    mgr._data["product_count"] = 0
+    dim67_calls = 0
     dim66_calls.clear()
     await mgr._async_discover_joined_node("7001002")
-    assert dim67_calls == 1  # NO DIM 67 needed!
-    assert dim66_calls == [1]
+    assert dim67_calls == 1
+    assert dim66_calls == [0, 0, 1]
+    assert mgr._data["products"]["7001002"]["index"] == 1
     assert "01" in mgr._data["products"]["7001002"]["units"]
 
     # Mid-loop break when addr is enriched or forgotten while awaiting DIM 67
