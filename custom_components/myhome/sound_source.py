@@ -85,7 +85,15 @@ from .const import (
 )
 from .data import get_runtime_data
 from .myhome_device import MyHOMEEntity
-from .topology import defined_callable, effective_peer_profile
+from .topology import (
+    defined_callable,
+    delegated_away_whos,
+    effective_peer_profile,
+    entry_firmware,
+    entry_for_mac,
+    entry_model,
+    gateway_supported_whos,
+)
 from .tuner_decode import FM_MAX_KHZ, FM_MIN_KHZ, decode_who22_tuner, rds_text
 
 if TYPE_CHECKING:
@@ -192,13 +200,6 @@ def _follower_bus_has_who16_owner(gateway: Any) -> bool:
     primary_mac = getattr(gateway, "primary_gateway_mac", None)
     if hass is None or not isinstance(primary_mac, str) or not primary_mac:
         return False
-    from .topology import (
-        delegated_away_whos,
-        entry_firmware,
-        entry_for_mac,
-        entry_model,
-        gateway_supported_whos,
-    )
 
     if 16 in delegated_away_whos(hass, primary_mac):
         return True

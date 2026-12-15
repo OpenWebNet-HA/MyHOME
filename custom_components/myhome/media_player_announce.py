@@ -896,6 +896,17 @@ def _build_ffmpeg_args(
     return args
 
 
+async def _async_gather_or_raise[T](*coros: Coroutine[Any, Any, T]) -> list[T]:
+    """Await ``coros`` with ``return_exceptions=True`` and re-raise the first error."""
+    results = await asyncio.gather(*coros, return_exceptions=True)
+    values: list[T] = []
+    for item in results:
+        if isinstance(item, BaseException):
+            raise item
+        values.append(item)
+    return values
+
+
 async def async_merge_audio_stream(
     hass: HomeAssistant,
     urls: list[str],
@@ -925,14 +936,12 @@ async def async_merge_audio_stream(
             )
         ]
     else:
-        payloads = list(
-            await asyncio.gather(
-                *(
-                    _async_download_audio(
-                        hass, url, allow_ma_local=url in ma_allowed
-                    )
-                    for url in urls
+        payloads = await _async_gather_or_raise(
+            *(
+                _async_download_audio(
+                    hass, url, allow_ma_local=url in ma_allowed
                 )
+                for url in urls
             )
         )
     downloaded = [(f"in_{idx}.bin", payload) for idx, payload in enumerate(payloads)]
@@ -1468,7 +1477,7 @@ class AnnouncementCoordinator:
                 if not waiter.done():
                     waiter.cancel()
             raise
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001
             for waiter in bucket.waiters:
                 if not waiter.done():
                     waiter.set_exception(err)
@@ -1629,7 +1638,7 @@ class AnnouncementCoordinator:
                 target_media_player=target_decoder,
                 entity_id=entity_id,
             )
-            main_url, pre_url = await asyncio.gather(main_coro, pre_coro)
+            main_url, pre_url = await _async_gather_or_raise(main_coro, pre_coro)
             urls_to_merge = [pre_url, main_url]
         else:
             main_url = await main_coro
@@ -1844,7 +1853,8 @@ class AnnouncementCoordinator:
         )
         if len(wake_targets) > 1:
             await asyncio.gather(
-                *(self._async_wake_decoder(wake_eid) for wake_eid in wake_targets)
+                *(self._async_wake_decoder(wake_eid) for wake_eid in wake_targets),
+                return_exceptions=True,
             )
         else:
             await self._async_wake_decoder(wake_targets[0])
@@ -1861,7 +1871,10 @@ class AnnouncementCoordinator:
                         blocking=True,
                     )
 
-            await asyncio.gather(*(_unmute(eid) for eid in muted))
+            await asyncio.gather(
+                *(_unmute(eid) for eid in muted),
+                return_exceptions=True,
+            )
 
     async def _async_wait_volume_reports(
         self,
@@ -2949,7 +2962,7 @@ class AnnouncementCoordinator:
                 name="myhome_announce_prepare_bus",
             )
             try:
-                (play_urls, merged_clip), _, last_wake_or_route_at = await asyncio.gather(
+                (play_urls, merged_clip), _, last_wake_or_route_at = await asyncio.gather(  # frenck-ignore: FRENCK-STY-07 - explicit except BaseException cancels and awaits siblings
                     media_task, decoder_task, bus_task
                 )
             except BaseException:
@@ -2988,12 +3001,11 @@ class AnnouncementCoordinator:
             forward_announce = _explicitly_supports_feature(
                 self._hass, target_decoder, MediaPlayerEntityFeature.MEDIA_ANNOUNCE
             )
-            play_loop = asyncio.get_running_loop()
-            overall_deadline = play_loop.time() + request.timeout
+            overall_deadline = time.monotonic() + request.timeout
             prev_content_id = upstream.pre_play_content_id
             prev_was_playing = upstream.decoder_was_playing
             for idx, url in enumerate(play_urls):
-                remaining_timeout = overall_deadline - play_loop.time()
+                remaining_timeout = overall_deadline - time.monotonic()
                 if remaining_timeout <= 0:
                     break
                 is_pre_chime = (
@@ -3041,7 +3053,7 @@ class AnnouncementCoordinator:
             async def _best_effort(label: str, awaitable: Any) -> Any:
                 try:
                     return await awaitable
-                except Exception as err:
+                except Exception as err:  # noqa: BLE001
                     LOGGER.debug(
                         "MyHOME announce cleanup %s failed: %s",
                         label,

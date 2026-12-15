@@ -1755,7 +1755,8 @@ async def test_who22_targets_overlap_and_preserve_fifo_across_multi_worker_pool(
 
         # Worker 1 sends the unrelated WHO=1 light immediately, while ALL WHO=22 frames wait.
         await asyncio.wait_for(f_light, timeout=1.0)
-        await asyncio.sleep(0.02)
+        for _ in range(5):
+            await asyncio.sleep(0)
         assert wire_order == [(1, "*1*1*11##")]
         assert not f_route1.done()
         assert not f_disc2.done()

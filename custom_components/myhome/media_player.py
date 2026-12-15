@@ -517,7 +517,7 @@ def _prune_primary_owned_who22_zones(
             continue
         if discovery._owned_by_primary(ent_reg, reg_entry.unique_id):
             LOGGER.info(
-                "media_player: Pruned duplicate secondary entity %s in favor of primary gateway %s",
+                "Media player pruned duplicate secondary entity %s in favor of primary gateway %s",
                 reg_entry.entity_id,
                 getattr(runtime, "primary_gateway_mac", None),
             )

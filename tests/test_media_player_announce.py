@@ -30,7 +30,10 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.network import NoURLAvailableError
 from homeassistant.util import dt as dt_util
 from OWNd.message import OWNSoundEvent
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_fire_time_changed,
+)
 
 from custom_components.myhome import async_setup, async_unload_entry
 from custom_components.myhome.const import (
@@ -262,7 +265,8 @@ async def test_announce_audio_view_head_get_range_ttl_and_revocation(hass: HomeA
     with patch("custom_components.myhome.media_player_announce.MIN_ANNOUNCE_CLIP_TTL", 0.01):
         auto_tok, _ = view.store_clip(b"ephemeral", ttl=0.01)
         assert auto_tok in view._clips
-        await asyncio.sleep(0.03)
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=1))
+        await hass.async_block_till_done()
         assert auto_tok not in view._clips
         assert auto_tok not in view._expiry_unsubs
 
@@ -795,7 +799,7 @@ async def test_async_merge_audio_stream_success_fallback_error_and_timeout(
     proc_timeout.wait = AsyncMock(return_value=-9)
 
     async def _slow_comm():
-        await asyncio.sleep(10)
+        await asyncio.Event().wait()
         return b"", b""
 
     proc_timeout.communicate = _slow_comm
@@ -828,7 +832,7 @@ async def test_async_merge_audio_stream_success_fallback_error_and_timeout(
 
     async def _blocking_comm():
         started_comm.set()
-        await asyncio.sleep(60)
+        await asyncio.Event().wait()
         return b"", b""
 
     proc_cancel.communicate = _blocking_comm
@@ -853,6 +857,28 @@ async def test_async_merge_audio_stream_success_fallback_error_and_timeout(
             await merge_task
         proc_cancel.kill.assert_called_once()
         proc_cancel.wait.assert_awaited_once()
+
+    # 6. Parallel 2-URL download error awaits sibling cleanly and re-raises first error
+    async def _partial_fail_download(_h: HomeAssistant, url: str, **_kw: Any) -> bytes:
+        if "chime" in url:
+            raise ValueError("chime 404")
+        await asyncio.sleep(0)
+        return b"raw_mp3"
+
+    with (
+        patch(
+            "custom_components.myhome.media_player_announce._resolve_ffmpeg_binary",
+            AsyncMock(return_value="/usr/bin/ffmpeg"),
+        ),
+        patch(
+            "custom_components.myhome.media_player_announce._async_download_audio",
+            side_effect=_partial_fail_download,
+        ),
+    ):
+        with pytest.raises(ValueError, match="chime 404"):
+            await async_merge_audio_stream(
+                hass, ["http://local/chime.mp3", "http://local/tts.mp3"], 500
+            )
 
 
 # ── MA Detection, Upstream Snapshot, & Helper Unit Tests ─────────────────────
@@ -1197,7 +1223,8 @@ async def test_coalescing_50ms_and_group_leader_expansion(hass: HomeAssistant) -
         t_cancelled.cancel()
         with pytest.raises(asyncio.CancelledError):
             await t_cancelled
-        await asyncio.sleep(0.025)
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=1))
+        await hass.async_block_till_done()
     skip_mock.assert_not_awaited()
     assert coord._pending_count == 0
 
@@ -1206,7 +1233,7 @@ async def test_coalescing_50ms_and_group_leader_expansion(hass: HomeAssistant) -
 
     async def _block_announce(_req: AnnouncementRequest, **_kwargs) -> None:
         in_announce.set()
-        await asyncio.sleep(60)
+        await asyncio.Event().wait()
 
     with (
         patch("custom_components.myhome.media_player_announce.ANNOUNCE_COALESCE_WINDOW", 0.01),
@@ -1279,7 +1306,8 @@ async def test_coalescing_50ms_and_group_leader_expansion(hass: HomeAssistant) -
         )
         await asyncio.sleep(0)
         coord_stopped._stopped = True
-        await asyncio.sleep(0.025)
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=1))
+        await hass.async_block_till_done()
         t_st.cancel()
         with pytest.raises(asyncio.CancelledError):
             await t_st
@@ -1968,9 +1996,25 @@ async def test_wait_for_playback_all_branches(hass: HomeAssistant) -> None:
     # Case 1: Event-driven start with token mismatch, entity removal (new_state=None),
     # token match, idle bounce back to playing during debounce, then final idle.
     hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+    bounce_done = asyncio.Event()
+    debounce_calls = 0
+    orig_sleep = asyncio.sleep
+
+    async def _fake_case1_sleep(delay: float) -> None:
+        nonlocal debounce_calls
+        if delay > 0:
+            debounce_calls += 1
+            if debounce_calls == 1:
+                hass.states.async_set(
+                    "media_player.dec1",
+                    MediaPlayerState.PLAYING,
+                    {"media_content_id": "http://ha/TOK123.mp3"},
+                )
+                bounce_done.set()
+        await orig_sleep(0)
 
     async def _drive_case1():
-        await asyncio.sleep(0.01)
+        await orig_sleep(0)
         # Non-playing state ignored
         hass.states.async_set("media_player.dec1", MediaPlayerState.PAUSED)
         # Removal event -> new_state is None -> ignored
@@ -1979,18 +2023,18 @@ async def test_wait_for_playback_all_branches(hass: HomeAssistant) -> None:
         hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING, {"media_content_id": "http://ha/other.mp3"})
         # Playing with matching token -> starts!
         hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING, {"media_content_id": "http://ha/TOK123.mp3"})
-        await asyncio.sleep(0.01)
-        # Transition to IDLE, then bounce back to PLAYING before debounce finishes
+        await orig_sleep(0)
+        # Transition to IDLE -> _fake_case1_sleep bounces back to PLAYING during debounce
         hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
-        await asyncio.sleep(0.005)
-        hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING, {"media_content_id": "http://ha/TOK123.mp3"})
-        await asyncio.sleep(0.03)
+        await bounce_done.wait()
+        await orig_sleep(0)
         # Final IDLE
         hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
 
     with (
         patch("custom_components.myhome.media_player_announce.ANNOUNCE_IDLE_DEBOUNCE", 0.02),
         patch("custom_components.myhome.media_player_announce.ANNOUNCE_TAIL_OUT_DELAY", 0.0),
+        patch("custom_components.myhome.media_player_announce.asyncio.sleep", side_effect=_fake_case1_sleep),
     ):
         driver = asyncio.create_task(_drive_case1())
         await coord._async_wait_for_playback(
@@ -2003,14 +2047,15 @@ async def test_wait_for_playback_all_branches(hass: HomeAssistant) -> None:
             timeout=5.0,
         )
         await driver
+    assert debounce_calls == 2
 
     # Case 2: was_playing=True with pre_play_content_id (no token) -> waits until content_id changes
     hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING, {"media_content_id": "http://old"})
 
     async def _drive_case2():
-        await asyncio.sleep(0.01)
+        await asyncio.sleep(0)
         hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING, {"media_content_id": "http://new"})
-        await asyncio.sleep(0.01)
+        await asyncio.sleep(0)
         hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
 
     with (
@@ -2093,7 +2138,7 @@ async def test_cancellation_shielded_cleanup_and_unload_stop_order(hass: HomeAss
 
     async def _hang_playback(*args, **kwargs):
         in_playback.set()
-        await asyncio.sleep(60)
+        await asyncio.Event().wait()
 
     with (
         patch("custom_components.myhome.media_player_announce.ANNOUNCE_COALESCE_WINDOW", 60.0),
@@ -2164,7 +2209,7 @@ async def test_cancellation_shielded_cleanup_and_unload_stop_order(hass: HomeAss
         view = hass.data[DATA_ANNOUNCE_AUDIO_VIEW]
         view.store_clip(b"unload_me", ttl=30.0)
         assert view._clips
-        assert await async_unload_entry(hass, entry) is True
+        assert await async_unload_entry(hass, entry) is True  # frenck-ignore: FRENCK-TST-01 - unit test verifying unload cleanup ordering with mocked platforms
         assert not view._clips
         assert not view._expiry_unsubs
         assert ext_session.closed
@@ -2222,7 +2267,7 @@ async def test_step_b_auto_join_guards_merge_fallback_and_muted_decoder_restore(
     # z31 is ON in same env 1? Put z31 in env 3 ON with pending_off_task (grace window) -> treated as was_on=False!
     z31._attr_state = MediaPlayerState.ON
     z31._attr_source = "Cambridge"
-    pending_dummy = asyncio.create_task(asyncio.sleep(60))
+    pending_dummy = asyncio.create_task(asyncio.Event().wait())
     z31._pending_off_task = pending_dummy
 
     hass.states.async_set(
@@ -2401,7 +2446,7 @@ async def test_step_b_stopped_guards_cleanup_await_and_removed_zone_resilience(
 
     async def _hang_wait(*args, **kwargs):
         in_play.set()
-        await asyncio.sleep(60)
+        await asyncio.Event().wait()
 
     async def _slow_restore(*args, **kwargs):
         in_cleanup.set()
@@ -2541,7 +2586,7 @@ async def test_step_c_cleanup_resilience_partial_prepare_restore_false_and_ma_re
     gw.send.reset_mock()
 
     async def _slow_prepare_bus(*_args, **_kwargs):
-        await asyncio.sleep(5.0)
+        await asyncio.Event().wait()
 
     with (
         patch(
@@ -2934,7 +2979,7 @@ async def test_frenck_audit_hardening_rollback_priority_detach_and_stop(
         patch.object(DecoderPool, "async_load", AsyncMock()),
         patch.object(DecoderPool, "drop_unregistered", AsyncMock()),
     ):
-        await mp_platform.async_setup_entry(hass, mp_entry, MagicMock())
+        await mp_platform.async_setup_entry(hass, mp_entry, MagicMock())  # frenck-ignore: FRENCK-TST-01 - platform unit test verifying media_player stop listener setup
     mp_coord = mp_runtime.announcement_coordinator
     assert mp_coord is not None
     assert mp_coord._stopped is False
@@ -3126,7 +3171,7 @@ async def test_audit2_finding1_lock_exclusion_and_inner_cleanup_cancel(
         if not in_play.is_set():
             events.append("play1")
             in_play.set()
-            await asyncio.sleep(60)
+            await asyncio.Event().wait()
         else:
             events.append("play2")
 
@@ -3174,7 +3219,8 @@ async def test_audit2_finding1_lock_exclusion_and_inner_cleanup_cancel(
         with pytest.raises(asyncio.CancelledError):
             await t1
         # Even after t1 exited async with self._lock, t2 MUST still wait for cleanup1!
-        await asyncio.sleep(0.02)
+        for _ in range(5):
+            await asyncio.sleep(0)
         assert "play2" not in events
         assert pool.is_borrowed("media_player.dec1") is True
 
@@ -3193,7 +3239,8 @@ async def test_audit2_finding1_lock_exclusion_and_inner_cleanup_cancel(
         t2.cancel()
         with pytest.raises(asyncio.CancelledError):
             await t2
-        await asyncio.sleep(0.02)
+        for _ in range(5):
+            await asyncio.sleep(0)
         assert "play2" not in events
 
         allow_cleanup.set()
@@ -3234,7 +3281,7 @@ async def test_audit2_finding1_lock_exclusion_and_inner_cleanup_cancel(
 
     async def _hang_release(_eid: str) -> str | None:
         detach_entered.set()
-        await asyncio.sleep(60)
+        await asyncio.Event().wait()
         return None
 
     async def _play_with_ext_off(*_args, **_kwargs) -> None:
@@ -3273,10 +3320,13 @@ async def test_audit2_finding2_fast_media_fail_cancels_prepare_futures_and_rolls
 ) -> None:
     """Finding #2 & #8.5: fast media_task error cancels queued prepare futures and rolls back routing_recent."""
     queued_futs: list[asyncio.Future[float]] = []
+    bus_queued = asyncio.Event()
 
     def _pending_factory(_cmd: Any) -> asyncio.Future[float]:
         f: asyncio.Future[float] = asyncio.get_running_loop().create_future()
         queued_futs.append(f)
+        if len(queued_futs) >= 3:
+            bus_queued.set()
         return f
 
     gw, runtime, _pool, coord = _make_announce_env(hass, future_factory=_pending_factory)
@@ -3286,7 +3336,8 @@ async def test_audit2_finding2_fast_media_fail_cancels_prepare_futures_and_rolls
 
     async def _slow_fail_media(*_args, **_kwargs) -> Any:
         # Let bus_task queue its prepare frames and enter _async_await_futures
-        await asyncio.sleep(0.02)
+        await bus_queued.wait()
+        await asyncio.sleep(0)
         raise ServiceValidationError("bad media url")
 
     with (
@@ -3725,7 +3776,7 @@ async def test_audit2_finding8_snapshot_restore_edge_cases(hass: HomeAssistant) 
     gw.send.reset_mock()
     z11._attr_source = "Source 2"
     z12._attr_state = MediaPlayerState.ON
-    z12._pending_off_task = asyncio.create_task(asyncio.sleep(60))
+    z12._pending_off_task = asyncio.create_task(asyncio.Event().wait())
     with (
         patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
         patch("custom_components.myhome.media_player_announce.async_process_play_media_url", side_effect=lambda _h, u: u),
@@ -3855,19 +3906,25 @@ async def test_audit2_finding10_playback_tracking_2clip_cast_position_and_featur
         {"media_content_id": "http://ha/repeat.mp3"},
     )
     finished_after_budget = False
+    orig_wait_for = asyncio.wait_for
+    wait_calls = 0
 
-    async def _stay_playing_then_idle() -> None:
-        nonlocal finished_after_budget
-        await asyncio.sleep(0.05)
+    async def _budget_then_idle_wait_for(aw: Any, timeout: float | None = None) -> Any:
+        nonlocal finished_after_budget, wait_calls
+        wait_calls += 1
+        if wait_calls == 1:
+            aw.close()
+            raise TimeoutError
         finished_after_budget = True
         hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
+        return await orig_wait_for(aw, timeout=timeout)
 
     with (
         patch("custom_components.myhome.media_player_announce.ANNOUNCE_START_BUDGET_SWITCH", 0.01),
         patch("custom_components.myhome.media_player_announce.ANNOUNCE_IDLE_DEBOUNCE", 0.0),
         patch("custom_components.myhome.media_player_announce.ANNOUNCE_TAIL_OUT_DELAY", 0.0),
+        patch("custom_components.myhome.media_player_announce.asyncio.wait_for", side_effect=_budget_then_idle_wait_for),
     ):
-        drv = asyncio.create_task(_stay_playing_then_idle())
         await coord._async_wait_for_playback(
             "media_player.dec1",
             "media_player.dec1",
@@ -3877,20 +3934,20 @@ async def test_audit2_finding10_playback_tracking_2clip_cast_position_and_featur
             merged_duration=None,
             timeout=5.0,
         )
-        await drv
     assert finished_after_budget is True
+    assert wait_calls == 2
 
     # 4. Finding #10.2: non-echoing player finishes fast on PLAYING -> IDLE without burning 8 s budget
     hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
 
     async def _non_echo_short_chime() -> None:
-        await asyncio.sleep(0.01)
+        await asyncio.sleep(0)
         hass.states.async_set(
             "media_player.dec1",
             MediaPlayerState.PLAYING,
             {"media_content_id": "opaque_internal_id"},
         )
-        await asyncio.sleep(0.01)
+        await asyncio.sleep(0)
         hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
 
     with (
@@ -3955,15 +4012,17 @@ async def test_audit2_finding10_playback_tracking_2clip_cast_position_and_featur
 
     # When clip 1 consumes the entire timeout budget, clip 2 is skipped (no 2x timeout!)
     seen_wait_calls.clear()
+    fake_clock = [1000.0]
 
     async def _exhaust_budget(*_args, **kwargs) -> None:
         seen_wait_calls.append(dict(kwargs))
-        await asyncio.sleep(0.03)
+        fake_clock[0] += 0.03
 
     with (
         patch("custom_components.myhome.media_player_announce.DEFAULT_RELAY_SETTLE_DELAY", 0.0),
         patch("custom_components.myhome.media_player_announce.async_merge_audio_stream", AsyncMock(return_value=None)),
         patch("custom_components.myhome.media_player_announce.async_process_play_media_url", side_effect=lambda _h, u: u),
+        patch("custom_components.myhome.media_player_announce.time.monotonic", side_effect=lambda: fake_clock[0]),
         patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock),
         patch.object(coord, "_async_wait_for_playback", side_effect=_exhaust_budget),
     ):
@@ -5305,7 +5364,7 @@ async def test_stray_silent_on_and_pending_off_rooms_silenced_and_never_resurrec
 
     z23._attr_state = MediaPlayerState.ON
     z23._attr_source = "Cambridge"
-    pending_task = asyncio.create_task(asyncio.sleep(60))
+    pending_task = asyncio.create_task(asyncio.Event().wait())
     z23._pending_off_task = pending_task
 
     z35._attr_state = MediaPlayerState.ON
@@ -5700,12 +5759,12 @@ async def test_unknown_original_volume_best_effort_query_and_restore(
     z52 = _create_test_zone(hass, gw4, rt4, "52", "media_player.zone_52")
     z51._attr_state = MediaPlayerState.OFF
     z52._attr_state = MediaPlayerState.ON
-    p52 = asyncio.create_task(asyncio.sleep(60))
+    p52 = asyncio.create_task(asyncio.Event().wait())
     z52._pending_off_task = p52
     hass.states.async_set("media_player.dec1", MediaPlayerState.IDLE)
 
     async def _slow_bus(*_args: Any, **_kwargs: Any) -> None:
-        await asyncio.sleep(5.0)
+        await asyncio.Event().wait()
 
     with (
         patch.object(coord4, "_async_prepare_bus", side_effect=_slow_bus),
@@ -6266,7 +6325,7 @@ async def test_parallel_prepare_bus_cancellation_still_restores_all_mutations(
         sent_frames.append(frame)
         if frame == "*#16*11*#1*23##":
             vol_sent.set()
-            await asyncio.sleep(60)
+            await asyncio.Event().wait()
         return _done_future()
 
     gw.send = AsyncMock(side_effect=_send_pause_on_vol)
@@ -6312,7 +6371,7 @@ async def test_parallel_prepare_bus_cancellation_still_restores_all_mutations(
         sent_frames_b.append(frame)
         if frame == "*16*3*11##":
             wake_sent.set()
-            await asyncio.sleep(60)
+            await asyncio.Event().wait()
         return _done_future()
 
     gw.send = AsyncMock(side_effect=_send_pause_on_wake)
@@ -6430,14 +6489,14 @@ async def test_on_target_unconfirmed_hw_source_still_routes_and_norestore_clears
     z22._attr_state = MediaPlayerState.ON
     z22._attr_source = "Radio"
     z22._bus_wake_seq = 9
-    pending_z22 = asyncio.create_task(asyncio.sleep(60))
+    pending_z22 = asyncio.create_task(asyncio.Event().wait())
     z22._pending_off_task = pending_z22
 
     # Also test a pending-off non-target zone NOT in silenced_zones (e.g. pending-off in co-env
     # where silenced_zones didn't turn it off — here z22 IS in co-env so silenced_zones handles z22;
     # make z31 silenced via borrowed_group and add z22 pending-off via early failure? Better: put z31
     # in borrowed_group with pending_off_task so it's in pending_off_bus if not silenced, or test both!)
-    z31_pending = asyncio.create_task(asyncio.sleep(60))
+    z31_pending = asyncio.create_task(asyncio.Event().wait())
     z31._pending_off_task = z31_pending
     hass.states.async_set("media_player.dec1", MediaPlayerState.PLAYING)
 
@@ -6606,7 +6665,7 @@ async def test_mid_step1_cancel_uniformly_parks_multi_room_paused_unparked_group
         sent_frames.append(frame)
         if frame in ("*16*13*35##", "*16*13*36##") and not first_silence_sent.is_set():
             first_silence_sent.set()
-            await asyncio.sleep(60)
+            await asyncio.Event().wait()
         return _done_future()
 
     gw.send = AsyncMock(side_effect=_send_pause_after_first_silence)

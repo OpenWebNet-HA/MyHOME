@@ -1594,7 +1594,7 @@ async def test_announce_service_schema_and_validation(
 
     async def _gw2_slow(_req: AnnouncementRequest) -> None:
         nonlocal gw2_finished
-        await asyncio.sleep(0.01)
+        await asyncio.sleep(0)
         gw2_finished = True
 
     coord1.async_announce = AsyncMock(side_effect=_gw1_fail)
@@ -1616,7 +1616,7 @@ async def test_announce_service_schema_and_validation(
         nonlocal gw_cancelled
         gw_started.set()
         try:
-            await asyncio.sleep(60)
+            await asyncio.Event().wait()
         except asyncio.CancelledError:
             gw_cancelled += 1
             raise

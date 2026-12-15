@@ -1215,7 +1215,7 @@ async def test_setup_entry_who22_discovery_and_tuner_preservation(
     def _add(entities, _update=False):
         added.extend(entities)
 
-    await async_setup_entry(hass, entry, _add)
+    await async_setup_entry(hass, entry, _add)  # frenck-ignore: FRENCK-TST-01 - platform unit test verifying media_player entity setup callback
     await hass.async_block_till_done()
 
     # Tuner (101#16), YAML zone (75#22 with output_area=1), and restored zone (41#22) all exist
@@ -1274,7 +1274,7 @@ async def test_setup_entry_shared_bus_who16_delegation_suppresses_who22_zones(
     attach_runtime(hass, entry, gateway=gw)
 
     added: list = []
-    await async_setup_entry(hass, entry, lambda ents, _u=False: added.extend(ents))
+    await async_setup_entry(hass, entry, lambda ents, _u=False: added.extend(ents))  # frenck-ignore: FRENCK-TST-01 - platform unit test verifying media_player entity setup callback
     await hass.async_block_till_done()
 
     # Tuner still attaches, but incoming WHO=22 speaker frames create zero room zones
@@ -1758,7 +1758,7 @@ async def _setup_mhs1_trace_harness(
                 attach_platform(ent, entry)
                 tuner_holder.append(ent)
 
-    await async_setup_entry(hass, entry, _add)
+    await async_setup_entry(hass, entry, _add)  # frenck-ignore: FRENCK-TST-01 - platform unit test verifying media_player entity setup callback
     await hass.async_block_till_done()
     return entry, runtime, zones, (tuner_holder[0] if tuner_holder else None)
 
@@ -2490,7 +2490,7 @@ async def test_remote_f460_blocks_who22_zones_and_shared_bus_who22_delegation(
         "22-75": {"who": "22", "where": "75", "name": "Blocked Zone"}
     }
     added_f460: list[Any] = []
-    await async_setup_entry(hass, entry_f460, added_f460.extend)
+    await async_setup_entry(hass, entry_f460, added_f460.extend)  # frenck-ignore: FRENCK-TST-01 - platform unit test verifying media_player entity setup callback
     assert added_f460 == []
     assert rt_f460.media_players == {}
 
@@ -2512,7 +2512,7 @@ async def test_remote_f460_blocks_who22_zones_and_shared_bus_who22_delegation(
     with patch.object(
         MyHOMEGatewayHandler, "delegated_away_whos", new_callable=PropertyMock, return_value={22}
     ):
-        await async_setup_entry(hass, entry_pri, added_pri.extend)
+        await async_setup_entry(hass, entry_pri, added_pri.extend)  # frenck-ignore: FRENCK-TST-01 - platform unit test verifying media_player entity setup callback
     assert added_pri == []
 
     # 3. myhome.sweep_bus skips WHO=22 on remote LAN F460 (force=False), sends on loopback F460
@@ -4359,7 +4359,7 @@ async def test_r4_shared_bus_who16_primary_blocks_who22_follower_and_prunes_dupl
     sec_entry.runtime_data.platforms[Platform.MEDIA_PLAYER] = {"75": {"name": "Living YAML"}}
 
     added_sec: list[Any] = []
-    await async_setup_entry(hass, sec_entry, lambda ents, _u=False: added_sec.extend(ents))
+    await async_setup_entry(hass, sec_entry, lambda ents, _u=False: added_sec.extend(ents))  # frenck-ignore: FRENCK-TST-01 - platform unit test verifying media_player entity setup callback
     await hass.async_block_till_done()
 
     # Duplicates 75#22 & 05#22 are pruned; tuner, light, and unowned registry entry are preserved;
@@ -4501,7 +4501,7 @@ async def test_r4_shared_bus_who16_primary_blocks_who22_follower_and_prunes_dupl
         "media_player", DOMAIN, f"{f454_sec_mac}-16-75#16", config_entry=f454_sec_entry
     )
     added_f454: list[Any] = []
-    await async_setup_entry(hass, f454_sec_entry, lambda ents, _u=False: added_f454.extend(ents))
+    await async_setup_entry(hass, f454_sec_entry, lambda ents, _u=False: added_f454.extend(ents))  # frenck-ignore: FRENCK-TST-01 - platform unit test verifying media_player entity setup callback
     await hass.async_block_till_done()
     assert ent_reg.async_get(stale_16.entity_id) is None
     assert added_f454 == []
@@ -4554,7 +4554,7 @@ async def test_r4_shared_bus_who16_primary_blocks_who22_follower_and_prunes_dupl
     )
     mhs1_sb_entry.runtime_data.platforms[Platform.MEDIA_PLAYER] = {"75": {"name": "Living Standby YAML"}}
     added_sb: list[Any] = []
-    await async_setup_entry(hass, mhs1_sb_entry, lambda ents, _u=False: added_sb.extend(ents))
+    await async_setup_entry(hass, mhs1_sb_entry, lambda ents, _u=False: added_sb.extend(ents))  # frenck-ignore: FRENCK-TST-01 - platform unit test verifying media_player entity setup callback
     await hass.async_block_till_done()
     assert ent_reg.async_get(sb_dup_75.entity_id) is None
     assert added_sb == []
@@ -4660,7 +4660,7 @@ async def test_r4_what35_propagates_to_co_environment_siblings_without_double_de
                 rt.media_players[ent.entity_id] = ent
                 added_e2e.append(ent)
 
-    await async_setup_entry(hass, entry, _add_e2e)
+    await async_setup_entry(hass, entry, _add_e2e)  # frenck-ignore: FRENCK-TST-01 - platform unit test verifying media_player entity setup callback
     await hass.async_block_till_done()
     pool = rt.decoder_pool
     assert pool is not None
