@@ -91,7 +91,7 @@ OpenZigBee frames identify wireless endpoints with a trailing `#9` suffix (stric
 
 | Scope | Format | Example | Meaning |
 | :--- | :--- | :--- | :--- |
-| **Unicast Endpoint** | `<ADDR><UNIT>#9` | `701234501#9` | Node ID (`1–10` decimal digits) + 2-digit unit (`01`, `02`, …; `00` addresses the node itself) + `#9` |
+| **Unicast Endpoint** | `<ADDR><UNIT>#9` | `701234501#9` | Node ID (`1–10` decimal digits, 32-bit unsigned range `1`–`4294967295`) + 2-digit unit (`01`, `02`, …; `00` addresses the node itself) + `#9` |
 | **ZigBee Group** | `#<G>#9` | `#10#9` | ZigBee group `G` (`1`–`65535`) |
 | **ZigBee Broadcast** | `0#9` / `0#<UNIT>#9` | `0#9`, `0#01#9` | All units on the PAN, or unit `<UNIT>` across all nodes |
 
@@ -101,7 +101,8 @@ OpenZigBee frames identify wireless endpoints with a trailing `#9` suffix (stric
 
 - **On/Off Switch Actuators** (`DEV_ID` `256` On/Off Switch, `261` SCS On/Off Switch, `264` Waterproof 1-Gang Switch, `275` Auxiliary On/Off 1-Gang Switch): Discovered as `light` entities (`turn_on` / `turn_off`).
 - **Dimmer Actuators** (`DEV_ID` `258` Dimmer Switch, `263` SCS Dimmer Switch, `265` Automatic Dimmer Switch): Automatically promoted to brightness control once `Dimension 66` identifies the `DEV_ID`. OpenZigBee dimmers use coarse `WHAT = 2..10` brightness levels (`5, 10, 20, 30, 40, 50, 60, 75, 100 %`; status `WHAT = 1` maps to `1 %`), with a `0.9 s` debounce for physical `+` / `-` button taps.
-- **Motion Sensors** (`DEV_ID` `259` Switch Motion Detector, `268` Motion Detector, `269` Switch Motion Detector II, `270` Motion Detector II): Exposed as `binary_sensor` motion entities. `WHO = 1`, `WHAT = 32` occupancy keepalives on motion detectors keep occupancy active without creating bogus light entities.
+- **Combo Switch + Motion Actuators** (`DEV_ID` `259` Switch Motion Detector, `269` Switch Motion Detector II): Own a built-in `WHO = 1` relay load alongside a motion sensor (`ownkb:claim:c001899` / `c001919`), exposing **both** a controllable `light` entity (`turn_on` / `turn_off`) **and** a `binary_sensor` motion entity (`WHO = 1`, `WHAT = 32` occupancy keepalives refresh motion occupancy).
+- **Pure Motion Sensors** (`DEV_ID` `268` Motion Detector, `270` Motion Detector II): Sensor-only (`who = None`), exposed strictly as `binary_sensor` motion entities. `WHO = 1`, `WHAT = 32` occupancy keepalives keep occupancy active without creating phantom `light` entities.
 
 #### `WHO = 2` — Shutters & Multi-Unit Cover Devices
 
@@ -111,7 +112,8 @@ OpenZigBee frames identify wireless endpoints with a trailing `#9` suffix (stric
 #### `WHO = 13` — Coordinator Info & Diagnostics
 
 - Handles serial handshake (`*13*60*##`), firmware (`*#13**16##`), IEEE EUI-64 (`*#13**12##`), mesh scan (`*13*65*##`), supervisor mode (`*13*66*##`), product count (`*#13**67##`), product inventory (`*#13**66*<p>##`), and node join/leave events (`WHAT = 33 / 34`).
-- **Download diagnostics** includes a redacted `zigbee_inventory` section (product count, reachable/unreachable totals, `last_scan_at`, and per-node `dev_id`, model, and unit counts) with the gateway EUI-64 and serial port path scrubbed automatically.
+- **Gateway Diagnostic Sensors**: Exposes **`Connected since`** (enabled by default) and **`Event connections`** (disabled by default) session diagnostic sensors on the coordinator device with zero extra serial or RF frames (see [Gateway Diagnostic Sensors](gateways.md#gateway-diagnostic-sensors)).
+- **Download diagnostics** includes a redacted `zigbee_inventory` section (product count, reachable/unreachable totals, `last_scan_at`, and per-node `dev_id`, model, and unit counts) with the gateway EUI-64, local serial port paths, and remote serial bridge URIs (`socket://`, `rfc2217://`, `tcp://`, `esphome://`) scrubbed automatically.
 
 ---
 
@@ -124,6 +126,8 @@ Battery-powered wireless ZigBee toggle controls (`DEV_ID` `266` Toggle Control, 
 | `message` | `"*1*32*701234501#9##"` | Raw OpenWebNet frame received from the ZigBee mesh |
 | `where` | `"701234501#9"` | OpenZigBee `<ADDR><UNIT>#9` address of the wireless toggle switch |
 | `event` | `"toggle"` | Toggle action emitted on `WHAT = 32` |
+| `gateway_mac` | `"00:03:50:00:00:00:00:01"` | Normalized IEEE EUI-64 identifier of the receiving OpenZigBee gateway |
+| `entry_id` | `"01J..."` | Home Assistant Config Entry ID of the gateway (present when attached to a config entry) |
 
 ### Example Automation
 
@@ -195,7 +199,7 @@ Live community traces from real BTicino `3578` / Legrand `088328` plants directl
 
 1. Open the in-band [Lovelace Bus Monitor Card](bus_monitor.md), click **🧹 Sweep Bus** (or **🔴 Start Trace** while operating your ZigBee switches, dimmers, shutters, and motion sensors), and click **💾 Export Trace** / **Export Sweep**.
 2. For multi-hour or overnight captures (especially intermittent RF drops or rapid dimmer bursts), use the [Lossless Background Bus Trace Recorder (`myhome_traces/`)](bus_monitor.md#lossless-background-bus-trace-recorder-myhome_traces) with `redact: true` (the default).
-3. Download sanitized gateway diagnostics (**Settings → Devices & Services → MyHOME → ⋮ → Download diagnostics** — your IEEE EUI-64 and serial port path are redacted automatically).
+3. Download sanitized gateway diagnostics (**Settings → Devices & Services → MyHOME → ⋮ → Download diagnostics** — your IEEE EUI-64, local serial port paths, and remote serial bridge URIs such as `socket://`, `rfc2217://`, `tcp://`, and `esphome://` are redacted automatically).
 4. Attach the trace and diagnostics to the OpenZigBee tracking issue ([#233](https://github.com/OpenWebNet-HA/MyHOME/issues/233)) or the hardware trace registry ([#466](https://github.com/OpenWebNet-HA/MyHOME/issues/466)).
 
 ---

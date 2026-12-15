@@ -6,8 +6,10 @@ and its upstream follow-up PRs
 [#1085](https://github.com/OpenWebNet-HA/MyHOME/pull/1085),
 [#1091](https://github.com/OpenWebNet-HA/MyHOME/pull/1091),
 [#1101](https://github.com/OpenWebNet-HA/MyHOME/pull/1101),
-[#1109](https://github.com/OpenWebNet-HA/MyHOME/pull/1109), and cover runtime hardening in
-[#1116](https://github.com/OpenWebNet-HA/MyHOME/pull/1116)) are **merged on
+[#1109](https://github.com/OpenWebNet-HA/MyHOME/pull/1109),
+[#1114](https://github.com/OpenWebNet-HA/MyHOME/pull/1114),
+[#1116](https://github.com/OpenWebNet-HA/MyHOME/pull/1116), and
+[#1118](https://github.com/OpenWebNet-HA/MyHOME/pull/1118)) are **merged on
 `chore/release-2.1.0`** (the `v2.1.0` integration line).
 Panel asset version: **0.43.0** (`PANEL_VERSION` in `custom_components/myhome/panel.py`).
 
@@ -25,10 +27,10 @@ describe their stated historical baselines.
 | Calibration view | One suggested action per cover, an Overview/Details dialog, local travel/slat editing, a shared Change profile sheet, stale-revision refresh, filter-chip refit and 44 px touch targets on `Sort by` (`#1091`). |
 | Basic calibration | Guided opening/closing runs and, when applicable, a separate lift-off step for slats. A tape measure is not required for this path. |
 | Tape refinement | Geometry measurements and a positioning check, including refinement using saved times (`keep_times`). Times measured on the source cover are preserved when its reference travel is corrected. |
-| Profile persistence & cutoff guards | Revision checks and atomic storage; a shared profile can be updated only from its source cover (follower calibration creates its own profile). Orphan cover references are pruned safely while protecting registered disabled covers (`#1085`). Hardened whole-minute configurator cutoff detection and panel-governed cutoff Repair clearing (`#1077`), plus nonlinear restore and stop-before-move handling (`#1116`). |
+| Profile persistence, WHO 14 & cutoff guards | Revision checks, atomic storage, and unload save-in-flight protection (`#1114`); a shared profile can be updated only from its source cover (follower calibration creates its own profile). Orphan cover references are pruned safely while protecting registered disabled covers (`#1085`). Hardened whole-minute configurator cutoff detection (including `M >= 2` timer windows, `#1114`) and panel-governed cutoff Repair clearing (`#1077`), WHO 14 panel calibration start/refusal and mid-session lock interruption guards, shared-bus `WHO = 2` calibration delegation, and `myhome.stop_cover_calibration` hardening (`#1114`), plus nonlinear restore and stop-before-move handling (`#1116`). |
 | Shared save | Preview requested on arrival at review. Save is disabled until the current preview is available; Retry refreshes a refused preview without saving. A fresh tap saves, with explicit impact or unchanged-followers wording, revision-locked saves past unrelated edits (`#1091`), and save-in-flight close coordination (`#1101`). |
 | Unified exit & recovery (`#1091`, `#1101`) | Every wizard exit door (header **✕**, Escape, Back, tab/gateway switch, or leaving to another Home Assistant page) routes through one guarded exit table with immediate Stop priority, a 10-second wait ceiling, control-epoch protection against stale cancels, and **10-minute maximum suspended-session retention** (`ABSENT_LEASE_SECONDS = 600`) when left without its owner. |
-| Accessibility, mobile & browser support | Responsive sheets/dialogs, layered module loading for Safari, full truncated cover name in the steps sheet, instructions matching the actual measurement order, WCAG 2.1 AA (`>= 4.5:1`) contrast across light and dark themes (`#1085`), and normalized English/Italian locale handling (`#1085`). |
+| Accessibility, mobile & browser support | Responsive sheets/dialogs, layered module loading for Safari, full truncated cover name in the steps sheet, instructions matching the actual measurement order, WCAG 2.1 AA (`>= 4.5:1`) contrast across light and dark themes (`#1085`), normalized English/Italian locale handling (`#1085`), and deterministic keyboard/view listener teardown with `WeakRef` calibration view cleanup (`#1118`). |
 
 The Calibration tab measures one cover at a time. Its former **Calibrate in
 sequence** entry was removed; the existing profile-dialog batch measurement
@@ -47,7 +49,9 @@ shared profile, not to a cover-only calibration destination.
 | [#1091](https://github.com/OpenWebNet-HA/MyHOME/pull/1091) | Calibration tab `#374` review follow-ups: motor stop before leaving, refused-start retries, revision-locked saves past unrelated edits, stale-revision refresh, filter-chip refit, and 44 px touch targets. |
 | [#1101](https://github.com/OpenWebNet-HA/MyHOME/pull/1101) | Unified wizard exit flow (single exit table across all close/navigation doors, immediate Stop priority, 10 s wait ceiling, control-epoch cancel guard, save-in-flight close coordination) and 10-minute maximum suspended-session retention (`ABSENT_LEASE_SECONDS = 600`). |
 | [#1109](https://github.com/OpenWebNet-HA/MyHOME/pull/1109) | Replaced legacy cover calibration buttons with `homeassistant://myhome?...` gateway, timed cover, multi-unit OpenZigBee, and cutoff Repair deep-links, plus panel URL query routing and synthetic history-layer cleanup. |
+| [#1114](https://github.com/OpenWebNet-HA/MyHOME/pull/1114) | Dedicated panel calibration session WHO 14 start/refusal and mid-session lock interruption guards, shared-bus `WHO = 2` calibration delegation, unload save-in-flight awaiting, `M >= 2` multi-minute cutoff window sync, and `myhome.stop_cover_calibration` hardening. |
 | [#1116](https://github.com/OpenWebNet-HA/MyHOME/pull/1116) | Cover runtime hardening for nonlinear restore (`tilt` / relay-hold), `slat_tilt` `is_closed` preservation, and stop-before-nonlinear-move handling. |
+| [#1118](https://github.com/OpenWebNet-HA/MyHOME/pull/1118) | Panel frontend lifecycle hygiene: deterministic `followKeyboard` listener teardown, `WeakRef`-backed calibration view registry cleanup, and scoped `<myhome-bus-card>` compatibility registration and versioning. |
 
 ### Fork development history (`xtimmy86x/MyHOME`, consolidated into `#374`)
 
@@ -72,7 +76,7 @@ not a PR intended for merge.
 ## Validation evidence
 
 - Every merged upstream PR on `chore/release-2.1.0` (`#374`, `#1077`, `#1085`,
-  `#1091`, `#1101`, `#1109`, `#1116`) passed CI across backend pytest (100%
+  `#1091`, `#1101`, `#1109`, `#1114`, `#1116`, `#1118`) passed CI across backend pytest (100%
   line coverage), frontend JSDOM panel suites (including WCAG 2.1 AA contrast,
   Bus Monitor persistence, unified exit state matrices, and deep-link routing),
   strict typing, Ruff, hassfest, HACS validation, and Home Assistant
@@ -101,18 +105,6 @@ not a PR intended for merge.
    follow-up work. The old path B profile-check and path C points-only designs
    remain development previews, disabled by default; assigning a profile through
    Change profile is implemented and must not be confused with those previews.
-3. **WHO 14 panel calibration guard follow-up ([PR #1114](https://github.com/OpenWebNet-HA/MyHOME/pull/1114)):**
-   upstream [#975](https://github.com/OpenWebNet-HA/MyHOME/pull/975) and
-   [#977](https://github.com/OpenWebNet-HA/MyHOME/pull/977) WHO 14 actuator-lock
-   tracking and native calibration guards are already merged on
-   `chore/release-2.1.0`. Linear covers retain drift-bounded settle; the panel
-   retains nonlinear geometry, atomic profile/native timing writes, deferred
-   profile application, and Dimension 10 promotion guards. Nonlinear restore
-   records retain both model state and actuator locks, and legacy synthetic
-   command translation cannot confirm motor motion when WHO 14 tracking is
-   active. **Dedicated panel calibration session WHO 14 start/refusal and
-   mid-session interruption guards** remain an active follow-up tracked in
-   [PR #1114](https://github.com/OpenWebNet-HA/MyHOME/pull/1114).
 
 ## References
 
