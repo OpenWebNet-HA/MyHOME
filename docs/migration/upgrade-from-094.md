@@ -10,7 +10,7 @@ This guide provides a step-by-step roadmap for migrating an existing **MyHOME v0
 | :--- | :--- | :--- |
 | **Setup Model** | Manual YAML (`/config/myhome.yaml`) | **100% UI-First** (Config Flow & Auto-Discovery) |
 | **Entity Discovery** | Strict YAML parsing at startup | Dynamic on-wire SCS bus discovery (`WHO = 1, 2, 4, 5, 16, 18, 25` entities + `WHO = 15 / 25` device triggers; `WHO = 9` via `myhome.yaml`, `WHO = 13` diagnostics) |
-| **Cover Calibration** | Manual `travel_time` integers in YAML | Automated on-bus calibration (button & service action), direction-aware up/down times |
+| **Cover Calibration** | Manual `travel_time` integers in YAML | Guided calibration via the [MyHOME administration panel](../sidepanel.md) (Calibration tab & cover device deep-links) and `myhome.calibrate_cover` service action, with direction-aware up/down times |
 | **Light Capabilities** | Manual `dimmable: true` YAML flags | Dynamically learned from bus telemetry (dimming, HSV, color temp, DALI DT8) |
 | **Entity Naming** | Configured exclusively in `myhome.yaml` | Managed natively in Home Assistant Device & Entity Registry |
 | **Diagnostics** | Basic logs | Lovelace Bus Monitor Card, Home Assistant Repairs, and telemetry downloads |
@@ -39,7 +39,7 @@ This guide provides a step-by-step roadmap for migrating an existing **MyHOME v0
 - **Home Assistant 2026.11+ (Marketplace)**: Open **Settings → Marketplace**, open **MyHOME** *(or add `https://github.com/OpenWebNet-HA/MyHOME` via **Add from link** → **Integration**)*, install or update to **v2.0+**, and restart Home Assistant.
 - **Home Assistant 2026.8 – 2026.10 (HACS)**: Open **HACS → Integrations → MyHOME**, update/download **v2.0+**, and restart Home Assistant.
 
-*(Note: To install a `2.0.0bX` pre-release tag published ahead of stable `v2.0.0` on `master`, use Option B below.)*
+*(Note: To install a `2.1.0bX` pre-release tag published ahead of stable `v2.1.0` on `master`, select a pre-release in Marketplace / HACS or use Option B below.)*
 
 ### Option B: Terminal & SSH or Manual ZIP Archive
 
