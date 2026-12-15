@@ -1418,7 +1418,7 @@
         "name": "Livello uscita attuatore {actuator}"
       },
       "connected_since": {
-        "name": "Connesso da"
+        "name": "Ultima connessione"
       },
       "event_connections": {
         "name": "Connessioni eventi"

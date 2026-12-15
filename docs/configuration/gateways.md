@@ -204,20 +204,24 @@ Every configured MyHOME gateway device — standalone LAN gateways, shared-bus p
 
 ### Example: Gateway Outage & Recovery Notification
 
-Trigger directly on `sensor.<gateway>_connected_since` becoming `unavailable` (with an optional `for:` buffer on top of the built-in `60 s` reconnect grace) and recovering from `unavailable`:
+Trigger directly on `sensor.<gateway>_connected_since` becoming `unavailable` (with an optional `for:` buffer on top of the built-in `60 s` reconnect grace) and recovering from `unavailable`. Include a `homeassistant` `start` trigger so an already-offline gateway is still reported after a Home Assistant restart, and guard the recovery branch with the same `60 s` outage threshold so short `unavailable` transitions (such as reloading the integration) do not send a false "back online" alert:
 
 ```yaml
 automation:
   - alias: "MyHOME Gateway Offline / Reconnected Alert"
     id: myhome_gateway_offline_alert
+    mode: parallel
     triggers:
       - trigger: state
-        entity_id: sensor.myhome_f454_connected_since
+        entity_id: sensor.f454_gateway_connected_since
         to: "unavailable"
         for: "00:01:00"
         id: offline
+      - trigger: homeassistant
+        event: start
+        id: start
       - trigger: state
-        entity_id: sensor.myhome_f454_connected_since
+        entity_id: sensor.f454_gateway_connected_since
         from: "unavailable"
         not_to:
           - "unavailable"
@@ -235,14 +239,30 @@ automation:
                   message: "The F454 gateway has been unreachable for over 2 minutes."
           - conditions:
               - condition: trigger
+                id: start
+            sequence:
+              - delay: "00:01:00"
+              - condition: state
+                entity_id: sensor.f454_gateway_connected_since
+                state: "unavailable"
+              - action: notify.mobile_app_phone
+                data:
+                  title: "MyHOME gateway offline"
+                  message: "The F454 gateway is still unreachable 1 minute after Home Assistant started."
+          - conditions:
+              - condition: trigger
                 id: online
+              - condition: template
+                value_template: >-
+                  {{ trigger.from_state is not none and
+                     (now() - trigger.from_state.last_changed).total_seconds() >= 60 }}
             sequence:
               - action: notify.mobile_app_phone
                 data:
                   title: "MyHOME gateway back online"
                   message: >-
                     The F454 gateway reconnected at
-                    {{ as_local(states('sensor.myhome_f454_connected_since') | as_datetime).strftime('%H:%M:%S') }}.
+                    {{ as_local(states('sensor.f454_gateway_connected_since') | as_datetime).strftime('%H:%M:%S') }}.
 ```
 
 ---

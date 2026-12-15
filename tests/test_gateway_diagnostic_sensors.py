@@ -1,6 +1,7 @@
 """Tests for gateway-level diagnostic sensors (Connected since & Event connections, #1108)."""
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -23,6 +24,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.util import dt as dt_util
+from OWNd.message import OWNMessage
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_fire_time_changed,
@@ -174,6 +176,10 @@ class _FakeSerialTransport:
 
     async def send(self, *args, **kwargs):
         return True
+
+    def emit_message(self, msg) -> None:
+        for cb in list(self._listeners):
+            cb(msg)
 
 
 @pytest.mark.asyncio
@@ -699,6 +705,114 @@ async def test_serial_openzigbee_3578_gateway_diagnostic_sensors_lifecycle(
     assert gw.event_connections == 2
 
     await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_serial_stale_none_sentinel_after_reconnect_does_not_double_count(
+    hass: HomeAssistant,
+) -> None:
+    """Stale None sentinel queued on serial disconnect must not trigger in-band reconnect double-count."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="3578 Gateway",
+        data={
+            CONF_SERIAL_PORT: SERIAL_PORT,
+            CONF_BAUDRATE: DEFAULT_BAUDRATE,
+            CONF_MAC: EUI64_SERIAL,
+            CONF_NAME: "3578",
+        },
+        unique_id=EUI64_SERIAL,
+    )
+    entry.add_to_hass(hass)
+
+    transports: list[_FakeSerialTransport] = []
+
+    def _make_transport(**kwargs):
+        tr = _FakeSerialTransport(**kwargs)
+        transports.append(tr)
+        return tr
+
+    with (
+        patch(
+            "custom_components.myhome.gateway_serial.AsyncSerialTransport",
+            side_effect=_make_transport,
+        ),
+        patch.object(MyHOMEGatewayHandler, "listening_loop", AsyncMock()),
+        patch.object(MyHOMEGatewayHandler, "sending_loop", AsyncMock()),
+        patch.object(MyHOMEGatewayHandler, "send", AsyncMock()),
+        patch.object(MyHOMEGatewayHandler, "send_status_request", AsyncMock()),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    gw: MyHOMEGatewayHandler = entry.runtime_data.gateway
+    assert gw.is_serial_transport is True
+    assert gw.serial_runtime is not None
+    transport = transports[0]
+    conn_eid = _entity_id_for(hass, EUI64_SERIAL, "connected_since")
+
+    t1 = datetime(2026, 6, 1, 18, 10, 0, tzinfo=UTC)
+    t2 = datetime(2026, 6, 1, 18, 11, 0, tzinfo=UTC)
+    t3 = datetime(2026, 6, 1, 18, 12, 0, tzinfo=UTC)
+    now_box = [t1]
+
+    frame1 = OWNMessage.parse("*1*1*700123401#9##", gateway=gw.profile)
+    frame2 = OWNMessage.parse("*1*0*700123401#9##", gateway=gw.profile)
+    processed: list[object] = []
+
+    async def _fake_process_message(msg: object) -> None:
+        processed.append(msg)
+        if len(processed) == 1:
+            # While frame1 is being processed, serial drops (enqueuing None sentinel)
+            # and reconnects before the next get_next() iteration pops that stale None.
+            assert gw.event_connections == 1
+            assert gw.connected_since == t1
+            transport.is_connected = False
+            transport.on_state_change(False)
+            now_box[0] = t2
+            transport.is_connected = True
+            transport.on_state_change(True)
+            assert gw.event_connections == 2
+            assert gw.connected_since == t2
+            # Advance clock so any bogus in-band reconnect would overwrite connected_since with t3.
+            now_box[0] = t3
+            # Queue frame2 behind the stale None so the runner processes stale None first,
+            # then stops cleanly on frame2.
+            transport.emit_message(frame2)
+        else:
+            gw._event_runner._terminate_listener = True
+
+    adapter = gw.serial_runtime.create_event_session(
+        on_state_change=gw._on_event_connection_state_change
+    )
+    gw._event_runner._terminate_listener = False
+
+    with (
+        patch(
+            "custom_components.myhome.gateway.dt_util.utcnow",
+            side_effect=lambda: now_box[0],
+        ),
+        patch.object(gw, "_process_message", side_effect=_fake_process_message),
+    ):
+        task = asyncio.create_task(gw._event_runner._read_event_session(adapter))
+        try:
+            await asyncio.wait_for(gw._event_session_ready.wait(), timeout=5.0)
+            transport.emit_message(frame1)
+            await asyncio.wait_for(task, timeout=5.0)
+        finally:
+            if not task.done():
+                gw._event_runner._terminate_listener = True
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            await adapter.close()
+
+    await hass.async_block_till_done()
+
+    assert processed == [frame1, frame2]
+    assert gw.event_connections == 2
+    assert gw.connected_since == t2
+    assert gw._event_trace_disconnects == 1
+    assert dt_util.parse_datetime(hass.states.get(conn_eid).state) == t2
 
 
 @pytest.mark.asyncio
