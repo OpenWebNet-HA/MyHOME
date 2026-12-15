@@ -1032,7 +1032,7 @@ async def test_play_media_is_refused_while_the_environment_streams(hass, player,
         await player.async_play_media("music", "http://stream")
 
     assert err.value.translation_key == "environment_busy"
-    assert err.value.translation_placeholders["owner"] == "media_player.audio_zone_22"
+    assert err.value.translation_placeholders["owner_name"] == "media_player.audio_zone_22"
     mock_gateway.send.assert_not_called()
     assert pool.get_assignment(player.entity_id) is None
 
@@ -1114,7 +1114,6 @@ async def test_select_source_is_refused_while_the_environment_streams(hass, play
     assert err.value.translation_key == "environment_busy"
     assert err.value.translation_placeholders == {
         "entity_id": player.entity_id,
-        "owner": "media_player.audio_zone_22",
         "owner_name": "media_player.audio_zone_22",
         "environment": "2",
         "rooms": "no other room",

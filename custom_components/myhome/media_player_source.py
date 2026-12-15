@@ -396,7 +396,6 @@ class ZoneSourceLayer(ZoneBase):
             translation_key="environment_busy",
             translation_placeholders={
                 "entity_id": str(self.entity_id),
-                "owner": owner,
                 "owner_name": label(owner),
                 "environment": environment,
                 "rooms": rooms,
